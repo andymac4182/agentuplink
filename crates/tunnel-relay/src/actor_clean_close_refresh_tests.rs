@@ -177,6 +177,7 @@ impl Fixture {
         session.generation = GENERATION;
         session.connection_id = carrier.connection_id.clone();
         session.active_carrier = Some(DataCarrier {
+            disconnecting: Default::default(),
             context: carrier.context(),
             tx: data_tx,
         });

@@ -4,22 +4,18 @@
 //! No HTTP bytes are consumed here and no completed or uncertain admission
 //! is ever repeated against another member.
 
-use std::{
-    collections::{HashMap, VecDeque},
-    sync::OnceLock,
-};
+use std::collections::{HashMap, VecDeque};
 
 use axum::{http::StatusCode, response::Response};
 use chrono::Utc;
-use tokio::{
-    sync::{mpsc, oneshot},
-    time::timeout,
-};
-use tunnel_catalog::{AuthenticatedConsumer, DeviceListFilter, DeviceSummary};
+use tokio::sync::oneshot;
+use tunnel_catalog::{AuthenticatedConsumer, DeviceSummary, ServiceCandidates, ServiceOwnerQuery};
 use uuid::Uuid;
 
 use super::{
-    HttpState, OwnerRoute, OwnerScope, catalog_error, error_response, failure_outcome,
+    ADMISSION_LIMIT_RETRY_AFTER_MS, HttpState, OwnerRoute, OwnerScope, ScopedAdmission,
+    ScopedAdmissionPermit, ScopedAdmissionRequest, admission_limit_response, catalog_error,
+    error_response, failure_outcome,
     forward::{forwards_workload, proxy_group_capability_matches},
     is_no_live_owner, peer_failure_response,
 };
@@ -30,7 +26,6 @@ use crate::peer_runtime::peer_readiness::PeerRouteTarget;
 /// from a truncated group. The catalog also bounds its filtered list.
 const MAX_MEMBERS: usize = 32;
 const MAX_CURSORS: usize = 1024;
-const TURN_QUEUE: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct Scope {
@@ -41,68 +36,120 @@ struct Scope {
     workload: bool,
 }
 
-struct Turn {
-    scope: Scope,
-    ready: Vec<Uuid>,
-    reply: oneshot::Sender<Uuid>,
+/// A selected exit always comes with the single owner permit for this call.
+/// It stays held through the final service check and the whole response.
+pub(super) struct Selection {
+    pub(super) device: Uuid,
+    pub(super) permit: ScopedAdmissionPermit,
 }
 
-/// Retain only the last choice for fairness, never a grant, owner lease,
-/// cached list or session. Eviction only restarts the round-robin order.
+pub(super) struct Turn {
+    scope: Scope,
+    ready: Vec<Uuid>,
+    reply: oneshot::Sender<Option<Selection>>,
+}
+
+/// The ingress's scoped admission task owns this history alongside its
+/// semaphores. Only UUIDs survive a turn. Eviction restarts the order.
 #[derive(Default)]
-pub(super) struct Turns(OnceLock<mpsc::Sender<Turn>>);
+pub(super) struct Turns {
+    last: HashMap<Scope, Uuid>,
+    order: VecDeque<Scope>,
+}
 
 impl Turns {
-    async fn choose(&self, scope: Scope, ready: Vec<Uuid>) -> Option<Uuid> {
-        if ready.is_empty() {
-            return None;
+    /// No awaits between looking up the next member and reserving capacity.
+    /// Try only this request's authorized, preferred set (at most 32), and
+    /// take at most one permit. A full group does not consume a turn.
+    pub(super) fn reserve(
+        &mut self,
+        Turn {
+            scope,
+            ready,
+            reply,
+        }: Turn,
+        mut acquire: impl FnMut(OwnerScope) -> Option<ScopedAdmissionPermit>,
+    ) {
+        if reply.is_closed() {
+            return;
         }
-        let queue = self.0.get_or_init(|| {
-            let (tx, rx) = mpsc::channel(TURN_QUEUE);
-            tokio::spawn(run(rx));
-            tx
+        // Members arrive sorted in UUID order. Start after the previous
+        // winner even if it has since disconnected or lost its grant.
+        let next = self
+            .last
+            .get(&scope)
+            .map_or(0, |id| ready.partition_point(|candidate| candidate <= id));
+        let (before, after) = ready.split_at(next);
+        let selection = after.iter().chain(before).find_map(|&device| {
+            let permit = acquire(OwnerScope::new(scope.tenant, device))?;
+            Some(Selection { device, permit })
         });
+        let Some(selected) = selection else {
+            let _ = reply.send(None);
+            return;
+        };
+        let chosen = selected.device;
+        if reply.send(Some(selected)).is_err() {
+            // The dropped selection returns the permit.
+            return;
+        }
+        if !self.last.contains_key(&scope) {
+            if self.last.len() == MAX_CURSORS
+                && let Some(old) = self.order.pop_front()
+            {
+                self.last.remove(&old);
+            }
+            self.order.push_back(scope);
+        }
+        self.last.insert(scope, chosen);
+    }
+}
+
+impl ScopedAdmission {
+    async fn reserve_member(&self, scope: Scope, ready: Vec<Uuid>) -> Result<Selection, Response> {
+        if ready.is_empty() {
+            return Err(failure_outcome("DEVICE_OFFLINE", "not_dispatched"));
+        }
         let (reply, answer) = oneshot::channel();
-        queue
-            .send(Turn {
+        self.requests()
+            .send(ScopedAdmissionRequest::Group(Turn {
                 scope,
                 ready,
                 reply,
-            })
+            }))
             .await
-            .ok()?;
-        answer.await.ok()
+            .map_err(|_| unavailable())?;
+        answer
+            .await
+            .map_err(|_| unavailable())?
+            .ok_or_else(|| admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS))
     }
 }
 
-async fn run(mut queue: mpsc::Receiver<Turn>) {
-    let mut last = HashMap::<Scope, Uuid>::new();
-    let mut order = VecDeque::new();
-    while let Some(Turn {
-        scope,
-        ready,
-        reply,
-    }) = queue.recv().await
-    {
-        // Members arrive sorted in UUID order. Start after the previous
-        // winner even if it has since disconnected or lost its grant.
-        let next = last
-            .get(&scope)
-            .map_or(0, |id| ready.partition_point(|candidate| candidate <= id));
-        let chosen = ready[next % ready.len()];
-        if reply.send(chosen).is_err() {
-            continue;
-        }
-        if !last.contains_key(&scope) {
-            if last.len() == MAX_CURSORS
-                && let Some(old) = order.pop_front()
-            {
-                last.remove(&old);
-            }
-            order.push_back(scope);
-        }
-        last.insert(scope, chosen);
+pub(super) fn group_query(
+    service_id: Uuid,
+    group_id: Uuid,
+    workload: bool,
+    caps: &[serde_json::Value; 2],
+) -> ServiceOwnerQuery<'_> {
+    ServiceOwnerQuery {
+        service_id,
+        group_id: Some(group_id),
+        service_type: crate::HTTP_FORWARD_SERVICE_TYPE,
+        operation: crate::HTTP_FORWARD_OPERATION,
+        capabilities: &caps[usize::from(workload)..],
     }
+}
+
+pub(super) fn group_capabilities(group: Uuid) -> [serde_json::Value; 2] {
+    let plain = serde_json::json!({
+        "operations": [crate::HTTP_FORWARD_OPERATION],
+        (super::forward::HTTP_FORWARD_PROFILE_CAPABILITY): tunnel_http_forward::proxy::PROFILE_ID,
+        (crate::provisioning::EXIT_NODE_GROUP_ID_CAPABILITY): group.to_string(),
+    });
+    let mut forwarding = plain.clone();
+    forwarding[crate::provisioning::FORWARD_AUTHORIZATION_CAPABILITY] = true.into();
+    [plain, forwarding]
 }
 
 fn is_member(device: &DeviceSummary, scope: Scope) -> bool {
@@ -127,6 +174,7 @@ async fn availability(
     state: &HttpState,
     scope: Scope,
     device: Uuid,
+    local_owner: Option<tunnel_catalog::OwnerClaim>,
 ) -> Result<HttpGroupAvailability, Response> {
     let owner = if let Some(peer) = &state.peer {
         // A cached route can survive a handover. A group request always
@@ -159,12 +207,7 @@ async fn availability(
             Ok(OwnerRoute::Local { owner }) => owner,
         }
     } else {
-        let catalog = state.catalog.as_ref().ok_or_else(unavailable)?;
-        let Some(owner) = catalog
-            .current_owner(scope.tenant, device, Utc::now())
-            .await
-            .map_err(catalog_error)?
-        else {
+        let Some(owner) = local_owner else {
             return Ok(HttpGroupAvailability::Offline);
         };
         owner
@@ -240,17 +283,25 @@ async fn select(
     state: &HttpState,
     consumer: &AuthenticatedConsumer,
     scope: Scope,
-) -> Result<Uuid, Response> {
+    prefetched: Option<ServiceCandidates>,
+) -> Result<Selection, Response> {
     let catalog = state.catalog.as_ref().ok_or_else(unavailable)?;
-    let filter = DeviceListFilter {
-        service_id: Some(scope.service),
-        ..Default::default()
+    // Peer routes and catalogs without a combined lookup retain their
+    // fresh candidate lookup. Every record still passes is_member in Rust.
+    let started = Utc::now();
+    let candidates = if let Some(snapshot) = prefetched {
+        snapshot
+    } else {
+        ServiceCandidates::listed(
+            catalog
+                .exit_group_candidates(consumer, scope.service, scope.group, started)
+                .await
+                .map_err(catalog_error)?,
+        )
     };
-    let visible = catalog
-        .list_devices_filtered(consumer, &filter, Utc::now())
-        .await
-        .map_err(catalog_error)?;
-    let mut members: Vec<_> = visible
+    let checked = candidates.authorized.as_ref();
+    let mut members: Vec<_> = candidates
+        .visible
         .iter()
         .filter(|device| is_member(device, scope))
         .map(|device| device.device_id)
@@ -266,23 +317,37 @@ async fn select(
         // consulting presence, then repeat the ordinary exact service check
         // on the selected device before any stream can be opened.
         let started = Utc::now();
-        let Some(grant) = catalog
-            .authorize(consumer, device, scope.service, started, Utc::now())
-            .await
-            .map_err(catalog_error)?
-        else {
+        let permission = crate::HTTP_FORWARD_OPERATION;
+        if let Some(authorized) = checked {
+            let Some((grant, owner)) = authorized.get(&device) else {
+                return Ok(None);
+            };
+            if !grant.permits(consumer, device, scope.service, permission, started) {
+                return Ok(None);
+            }
+            return availability(state, scope, device, owner.clone())
+                .await
+                .map(Some);
+        }
+        let candidate = if state.peer.is_some() {
+            catalog
+                .authorize(consumer, device, scope.service, started, Utc::now())
+                .await
+                .map_err(catalog_error)?
+                .map(|grant| (grant, None))
+        } else {
+            catalog
+                .authorized_owner(consumer, device, scope.service, permission, started)
+                .await
+                .map_err(catalog_error)?
+        };
+        let Some((grant, owner)) = candidate else {
             return Ok(None);
         };
-        if grant.tenant_id != scope.tenant
-            || grant.principal_id != scope.principal
-            || grant.device_id != device
-            || grant.service_id != scope.service
-            || !grant.permissions.allows(crate::HTTP_FORWARD_OPERATION)
-            || grant.valid_until <= Utc::now()
-        {
+        if !grant.permits(consumer, device, scope.service, permission, Utc::now()) {
             return Ok(None);
         }
-        availability(state, scope, device).await.map(Some)
+        availability(state, scope, device, owner).await.map(Some)
     };
     let Some(candidates) = Candidates::inspect(&members, inspect).await? else {
         return Err(error_response(
@@ -292,15 +357,33 @@ async fn select(
             "not_dispatched",
         ));
     };
-    let ready = candidates.preferred();
-    if ready.is_empty() {
-        return Err(failure_outcome("DEVICE_OFFLINE", "not_dispatched"));
-    }
     state
-        .group_turns
-        .choose(scope, ready)
+        .scoped_admission
+        .reserve_member(scope, candidates.preferred())
         .await
-        .ok_or_else(unavailable)
+}
+
+/// One deadline covers all group work, including a listing that Redis
+/// supplies alongside the authenticated caller. Both lookups and
+/// reservations can wait on bounded queues.
+#[derive(Clone, Copy)]
+pub(super) struct SelectionBudget(tokio::time::Instant);
+
+impl SelectionBudget {
+    pub(super) fn new(limit: std::time::Duration) -> Self {
+        Self(tokio::time::Instant::now() + limit)
+    }
+
+    pub(super) async fn run<T>(self, work: impl Future<Output = T>) -> Result<T, Response> {
+        // timeout_at can poll an immediately ready operation once even
+        // after its deadline. Never start a late reservation.
+        if tokio::time::Instant::now() >= self.0 {
+            return Err(unavailable());
+        }
+        tokio::time::timeout_at(self.0, work)
+            .await
+            .map_err(|_| unavailable())
+    }
 }
 
 pub(super) async fn select_device(
@@ -309,7 +392,12 @@ pub(super) async fn select_device(
     group: Uuid,
     service: Uuid,
     workload: bool,
-) -> Result<Uuid, Response> {
+    prefetched: Option<(SelectionBudget, ServiceCandidates)>,
+) -> Result<Selection, Response> {
+    let (budget, candidates) = match prefetched {
+        Some((budget, snapshot)) => (budget, Some(snapshot)),
+        None => (SelectionBudget::new(state.limits.operation_timeout), None),
+    };
     let scope = Scope {
         tenant: consumer.tenant_id,
         principal: consumer.principal_id,
@@ -317,17 +405,44 @@ pub(super) async fn select_device(
         service,
         workload,
     };
-    timeout(
-        state.limits.operation_timeout,
-        select(state, consumer, scope),
-    )
-    .await
-    .map_err(|_| unavailable())?
+    budget
+        .run(select(state, consumer, scope, candidates))
+        .await?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn combined_read_and_member_reservation_share_one_selection_deadline() {
+        use std::time::Duration;
+        use tokio::time::{Instant, sleep};
+        let tick = Duration::from_millis(1);
+        let started = Instant::now();
+        let budget = SelectionBudget::new(10 * tick);
+        budget.run(sleep(7 * tick)).await.unwrap();
+        // The next step fits a new timeout but not the remaining three ms.
+        let refused = budget.run(sleep(6 * tick)).await.unwrap_err();
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(Instant::now().duration_since(started) < 13 * tick);
+        let mut polled = false;
+        assert!(
+            budget
+                .run(async {
+                    polled = true;
+                })
+                .await
+                .is_err()
+        );
+        assert!(!polled);
+        // An identity read can also exhaust the entire budget.
+        let budget = SelectionBudget::new(10 * tick);
+        assert!(budget.run(std::future::pending::<()>()).await.is_err());
+        let next = SelectionBudget::new(10 * tick);
+        next.run(sleep(2 * tick)).await.unwrap();
+        next.run(sleep(2 * tick)).await.unwrap();
+    }
 
     fn id(n: u128) -> Uuid {
         Uuid::from_u128(n)
@@ -417,9 +532,88 @@ mod tests {
         }
     }
 
+    impl ScopedAdmission {
+        async fn choose(&self, scope: Scope, ready: Vec<Uuid>) -> Option<Uuid> {
+            self.reserve_member(scope, ready)
+                .await
+                .ok()
+                .map(|s| s.device)
+        }
+    }
+
+    #[tokio::test]
+    async fn turns_skip_a_full_scope_and_charge_only_the_winner() {
+        let registry = ScopedAdmission::new(1, 128);
+        let group = scope();
+        let [a, b, c] = [id(11), id(12), id(13)];
+        let owner = |device| OwnerScope::new(group.tenant, device);
+        let pinned = registry.try_acquire(owner(a)).await.unwrap();
+        for expected in [b, c, b, c] {
+            let selected = registry.reserve_member(group, vec![a, b, c]).await.unwrap();
+            assert_eq!(selected.device, expected);
+            assert_eq!(registry.in_flight(owner(a)).await, 1);
+            assert_eq!(
+                registry.in_flight(owner(b)).await,
+                usize::from(expected == b)
+            );
+            assert_eq!(
+                registry.in_flight(owner(c)).await,
+                usize::from(expected == c)
+            );
+            assert!(registry.try_acquire(owner(expected)).await.is_none());
+        }
+        // A different tenant can use the same UUID. A second principal in
+        // this tenant cannot multiply the occupied owner's allowance.
+        let other = Scope {
+            tenant: id(21),
+            ..group
+        };
+        assert_eq!(registry.choose(other, vec![a]).await, Some(a));
+        let sibling = Scope {
+            principal: id(22),
+            ..group
+        };
+        let Err(refused) = registry.reserve_member(sibling, vec![a]).await else {
+            panic!("busy owner admitted another principal");
+        };
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        drop(pinned);
+        assert_eq!(registry.choose(group, vec![a, b, c]).await, Some(a));
+        assert_eq!(registry.tracked_scopes().await, 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_and_full_turns_do_not_leak_capacity_or_advance_the_cursor() {
+        let registry = ScopedAdmission::new(1, 128);
+        let group = scope();
+        let devices = || vec![id(11), id(12)];
+        let selected = registry.reserve_member(group, devices()).await.unwrap();
+        assert_eq!(selected.device, id(11));
+        let pinned = registry
+            .try_acquire(OwnerScope::new(group.tenant, id(12)))
+            .await
+            .unwrap();
+        assert!(registry.reserve_member(group, devices()).await.is_err());
+        drop((pinned, selected));
+        let (reply, answer) = oneshot::channel();
+        drop(answer);
+        registry
+            .requests()
+            .send(ScopedAdmissionRequest::Group(Turn {
+                scope: group,
+                ready: devices(),
+                reply,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(registry.tracked_scopes().await, 0);
+        assert_eq!(registry.choose(group, devices()).await, Some(id(12)));
+        assert_eq!(registry.tracked_scopes().await, 0);
+    }
+
     #[tokio::test]
     async fn rotates_only_ready_members_even_as_the_set_changes() {
-        let turns = Turns::default();
+        let turns = ScopedAdmission::new(128, 128);
         let key = scope();
         for (members, expected) in [
             (vec![1, 2, 3], 1),
@@ -466,7 +660,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_requests_share_one_turn_order_and_history_is_bounded() {
-        let turns = Turns::default();
+        let turns = ScopedAdmission::new(128, 128);
         let choices = futures_util::future::join_all(
             (0..128).map(|_| turns.choose(scope(), vec![id(1), id(2)])),
         )

@@ -102,6 +102,17 @@ fn fixture_values() -> (CatalogFixture, Uuid, Uuid, Uuid, Uuid, GrantSpec) {
 }
 
 async fn fixture() -> Fixture {
+    let (records, tenant, user, device, service, _grant) = fixture_values();
+    fixture_from_records(records, tenant, user, device, service).await
+}
+
+async fn fixture_from_records(
+    records: CatalogFixture,
+    tenant: Uuid,
+    user: Uuid,
+    device: Uuid,
+    service: Uuid,
+) -> Fixture {
     let url = std::env::var("TUNNEL_CATALOG_REDIS_URL")
         .expect("M7 recovery tests require TUNNEL_CATALOG_REDIS_URL");
     let namespace = format!("test-recovery-{}", Uuid::new_v4());
@@ -112,7 +123,6 @@ async fn fixture() -> Fixture {
         .activate_deployment_incarnation()
         .await
         .expect("activate initial incarnation");
-    let (records, tenant, user, device, service, _grant) = fixture_values();
     catalog
         .seed_fixture(&records)
         .await
@@ -126,6 +136,52 @@ async fn fixture() -> Fixture {
         device,
         service,
     }
+}
+
+async fn grouped_fixture(group: Uuid) -> Fixture {
+    let (mut records, tenant, user, device, service, grant) = fixture_values();
+    let capabilities = serde_json::json!({
+        "operations": ["echo:invoke"],
+        "exit_node_group_id": group.to_string(),
+    });
+    records.services[0].capabilities = capabilities.clone();
+
+    let second_device = Uuid::new_v4();
+    let now = Utc::now();
+    records.devices.push(FixtureDevice {
+        tenant_id: tenant,
+        device_id: second_device,
+        owner_user_id: user,
+        display_name: "recovery second device".to_owned(),
+        active: true,
+        last_seen_at: Some(now),
+    });
+    records.credentials.push(CredentialRecord {
+        tenant_id: tenant,
+        device_id: second_device,
+        credential_id: Uuid::new_v4(),
+        spki_fingerprint: format!("{:064x}", second_device.as_u128()),
+        serial: Some("recovery-second-credential".to_owned()),
+        not_before: now - Duration::seconds(1),
+        expires_at: now + Duration::hours(1),
+        revoked_at: None,
+        active: true,
+    });
+    records.services.push(tunnel_catalog::ServiceSpec {
+        tenant_id: tenant,
+        device_id: second_device,
+        service_id: service,
+        service_type: "echo".to_owned(),
+        display_name: "recovery second echo".to_owned(),
+        capabilities,
+        version: 1,
+        active: true,
+    });
+    records.grants.push(GrantSpec {
+        device_id: second_device,
+        ..grant
+    });
+    fixture_from_records(records, tenant, user, device, service).await
 }
 
 async fn cleanup(fixture: &Fixture) {
@@ -160,6 +216,14 @@ async fn raw_unit(url: &str, command: &mut redis::Cmd) {
         .query_async::<()>(&mut connection)
         .await
         .expect("raw Redis command");
+}
+
+async fn raw_connection(url: &str) -> redis::aio::MultiplexedConnection {
+    let client = redis::Client::open(url).expect("open raw Redis client");
+    client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("connect raw Redis client")
 }
 
 fn signed_approval(
@@ -209,6 +273,305 @@ fn assert_catalog_schema_error(error: tunnel_catalog::CatalogError, expected: &s
         tunnel_catalog::CatalogError::Serialization(message) => assert_eq!(message, expected),
         other => panic!("expected recovery schema cause {expected:?}, got {other:?}"),
     }
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn recovery_fleet_profile_preserves_digest_and_accepts_ordinary_approval() {
+    let fixture = fixture().await;
+    let ordinary = fixture
+        .catalog
+        .observe_durable_catalog()
+        .await
+        .expect("observe ordinary catalog");
+    let fleet = fixture
+        .catalog
+        .clone()
+        .with_fleet_recovery()
+        .observe_durable_catalog()
+        .await
+        .expect("observe fleet catalog");
+    assert_eq!(fleet.catalog_digest(), ordinary.catalog_digest());
+    assert_eq!(fleet.key_count(), ordinary.key_count());
+    assert_eq!(fleet.byte_count(), ordinary.byte_count());
+
+    let approval = signed_approval(
+        &fixture,
+        ordinary.catalog_digest(),
+        ordinary.redis_run_id(),
+        "fleet-equivalent-incarnation",
+        Utc::now(),
+        100,
+    );
+    let recovered = RedisCatalog::connect_for_recovery(
+        &fixture.url,
+        &fixture.namespace,
+        "fleet-equivalent-incarnation",
+    )
+    .await
+    .expect("connect fleet-equivalent recovery")
+    .with_fleet_recovery();
+    recovered
+        .activate_deployment_incarnation_with_approval(&approval)
+        .await
+        .expect("ordinary approval activates equivalent fleet profile");
+    assert_eq!(
+        active_incarnation(&fixture.url, &fixture.namespace).await,
+        "fleet-equivalent-incarnation"
+    );
+    cleanup(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn recovery_unpublished_partial_index_activates_then_rebuilds_before_strict_verify() {
+    let group = Uuid::new_v4();
+    let fixture = grouped_fixture(group).await;
+    let mut connection = raw_connection(&fixture.url).await;
+    let generation_key = format!(
+        "tunnel-catalog:{}:meta:catalog_generation",
+        fixture.namespace
+    );
+    let marker_key = format!(
+        "tunnel-catalog:{}:meta:exit_node_group_index",
+        fixture.namespace
+    );
+    let group_key = format!(
+        "tunnel-catalog:{}:idx:exit_node_group:{}:{}:{}",
+        fixture.namespace, fixture.tenant, fixture.service, group
+    );
+    let before_generation: String = connection
+        .get(&generation_key)
+        .await
+        .expect("read initial generation");
+    let before_marker: String = connection
+        .get(&marker_key)
+        .await
+        .expect("read initial group marker");
+    assert_eq!(before_marker, before_generation);
+
+    connection
+        .srem::<_, _, usize>(&group_key, fixture.device.to_string())
+        .await
+        .expect("remove one published group edge");
+    let stale_generation: i64 = connection
+        .incr(&generation_key, 1_i64)
+        .await
+        .expect("advance catalog generation");
+    assert_eq!(
+        connection
+            .get::<_, String>(&marker_key)
+            .await
+            .expect("read stale marker"),
+        before_marker
+    );
+    assert_ne!(stale_generation.to_string(), before_marker);
+    let partial: Vec<String> = connection
+        .smembers(&group_key)
+        .await
+        .expect("read partial group index");
+    assert_eq!(partial.len(), 1, "one of two valid edges remains");
+    assert!(!partial.contains(&fixture.device.to_string()));
+
+    let strict_error = fixture
+        .catalog
+        .observe_durable_catalog()
+        .await
+        .expect_err("ordinary recovery must reject unpublished partial index");
+    assert_catalog_schema_error(strict_error, "invalid catalog relationship");
+    assert_eq!(
+        active_incarnation(&fixture.url, &fixture.namespace).await,
+        INITIAL_INCARC
+    );
+
+    let unpublished = fixture
+        .catalog
+        .clone()
+        .with_unpublished_group_index()
+        .observe_durable_catalog()
+        .await
+        .expect("observe unpublished partial index");
+    let approval = signed_approval(
+        &fixture,
+        unpublished.catalog_digest(),
+        unpublished.redis_run_id(),
+        "unpublished-partial-incarnation",
+        Utc::now(),
+        101,
+    );
+
+    let strict_recovered = RedisCatalog::connect_for_recovery(
+        &fixture.url,
+        &fixture.namespace,
+        "unpublished-partial-incarnation",
+    )
+    .await
+    .expect("connect strict recovery");
+    let strict_activation_error = strict_recovered
+        .activate_deployment_incarnation_with_approval(&approval)
+        .await
+        .expect_err("strict activation must reject partial index without writing");
+    assert_catalog_schema_error(strict_activation_error, "invalid catalog relationship");
+    assert_eq!(
+        active_incarnation(&fixture.url, &fixture.namespace).await,
+        INITIAL_INCARC
+    );
+
+    let recovered = RedisCatalog::connect_for_recovery(
+        &fixture.url,
+        &fixture.namespace,
+        "unpublished-partial-incarnation",
+    )
+    .await
+    .expect("connect unpublished recovery")
+    .with_unpublished_group_index();
+    recovered
+        .activate_deployment_incarnation_with_approval(&approval)
+        .await
+        .expect("activate signed unpublished partial catalog");
+    assert_eq!(
+        active_incarnation(&fixture.url, &fixture.namespace).await,
+        "unpublished-partial-incarnation"
+    );
+
+    let rebuilt = recovered
+        .rebuild_exit_node_group_index()
+        .await
+        .expect("rebuild group index after activation");
+    assert_eq!(rebuilt, 2, "both valid group edges are rebuilt");
+    let rebuilt_marker: String = connection
+        .get(&marker_key)
+        .await
+        .expect("read rebuilt group marker");
+    let rebuilt_generation: String = connection
+        .get(&generation_key)
+        .await
+        .expect("read rebuilt generation");
+    assert_eq!(rebuilt_marker, rebuilt_generation);
+    let rebuilt_members: BTreeSet<String> = connection
+        .smembers(&group_key)
+        .await
+        .expect("read rebuilt group members");
+    assert_eq!(rebuilt_members.len(), 2);
+    assert!(rebuilt_members.contains(&fixture.device.to_string()));
+
+    let fresh = RedisCatalog::connect_for_recovery(
+        &fixture.url,
+        &fixture.namespace,
+        "unpublished-partial-incarnation",
+    )
+    .await
+    .expect("connect fresh strict observer");
+    let fresh_observation = fresh
+        .observe_durable_catalog()
+        .await
+        .expect("strict observation after offline rebuild");
+    assert_eq!(fresh_observation.key_count(), unpublished.key_count());
+    assert!(fresh_observation.byte_count() > unpublished.byte_count());
+    cleanup(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn recovery_unpublished_digest_cannot_cross_strict_activation_boundary() {
+    let group = Uuid::new_v4();
+    let fixture = grouped_fixture(group).await;
+    let ordinary = fixture
+        .catalog
+        .observe_durable_catalog()
+        .await
+        .expect("observe strict complete catalog");
+    let mut connection = raw_connection(&fixture.url).await;
+    let generation_key = format!(
+        "tunnel-catalog:{}:meta:catalog_generation",
+        fixture.namespace
+    );
+    let marker_key = format!(
+        "tunnel-catalog:{}:meta:exit_node_group_index",
+        fixture.namespace
+    );
+    let stale_generation: i64 = connection
+        .incr(&generation_key, 1_i64)
+        .await
+        .expect("advance generation for unpublished observation");
+    let unpublished = fixture
+        .catalog
+        .clone()
+        .with_unpublished_group_index()
+        .observe_durable_catalog()
+        .await
+        .expect("observe stale unpublished catalog");
+    assert_ne!(ordinary.catalog_digest(), unpublished.catalog_digest());
+
+    connection
+        .set::<_, _, ()>(&marker_key, stale_generation.to_string())
+        .await
+        .expect("restore current marker");
+    let unpublished_approval = signed_approval(
+        &fixture,
+        unpublished.catalog_digest(),
+        unpublished.redis_run_id(),
+        "cross-mode-strict-incarnation",
+        Utc::now(),
+        102,
+    );
+    let strict_recovered = RedisCatalog::connect_for_recovery(
+        &fixture.url,
+        &fixture.namespace,
+        "cross-mode-strict-incarnation",
+    )
+    .await
+    .expect("connect strict cross-mode recovery");
+    let strict_error = strict_recovered
+        .activate_deployment_incarnation_with_approval(&unpublished_approval)
+        .await
+        .expect_err("unpublished approval must not activate strict mode");
+    assert!(matches!(
+        strict_error,
+        tunnel_catalog::CatalogError::Conflict("recovery approval catalog digest")
+    ));
+    assert_eq!(
+        active_incarnation(&fixture.url, &fixture.namespace).await,
+        INITIAL_INCARC
+    );
+
+    let second_stale_generation: i64 = connection
+        .incr(&generation_key, 1_i64)
+        .await
+        .expect("advance generation for reverse cross-mode check");
+    assert_ne!(
+        second_stale_generation.to_string(),
+        stale_generation.to_string()
+    );
+    let ordinary_approval = signed_approval(
+        &fixture,
+        ordinary.catalog_digest(),
+        ordinary.redis_run_id(),
+        "cross-mode-unpublished-incarnation",
+        Utc::now(),
+        103,
+    );
+    let unpublished_recovered = RedisCatalog::connect_for_recovery(
+        &fixture.url,
+        &fixture.namespace,
+        "cross-mode-unpublished-incarnation",
+    )
+    .await
+    .expect("connect unpublished cross-mode recovery")
+    .with_unpublished_group_index();
+    let unpublished_error = unpublished_recovered
+        .activate_deployment_incarnation_with_approval(&ordinary_approval)
+        .await
+        .expect_err("ordinary approval must not activate unpublished mode");
+    assert!(matches!(
+        unpublished_error,
+        tunnel_catalog::CatalogError::Conflict("recovery approval catalog digest")
+    ));
+    assert_eq!(
+        active_incarnation(&fixture.url, &fixture.namespace).await,
+        INITIAL_INCARC
+    );
+    cleanup(&fixture).await;
 }
 
 #[tokio::test]

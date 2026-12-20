@@ -868,6 +868,11 @@ impl TwoRelays {
                 self.forward_answer(device_id(), invented, &granted).await,
             ),
             (
+                "http-forward, granted echo service",
+                self.forward_answer(device_id(), service_id(), &granted)
+                    .await,
+            ),
+            (
                 "stream, invented service",
                 self.stream_answer(device_id(), invented, &granted).await,
             ),
@@ -978,5 +983,11 @@ async fn m6c147_an_unauthorized_caller_cannot_tell_an_offline_device_from_an_onl
         by_label("http-forward, no grant"),
         by_label("http-forward, no grant, invented service")
     );
+    // A valid grant for another service type still cannot reach routing
+    // through the combined HTTP visibility and grant lookup.
+    let wrong_type = by_label("http-forward, granted echo service");
+    assert_eq!(wrong_type.0, 404);
+    assert_eq!(wrong_type.2["code"], "SERVICE_NOT_FOUND");
+    assert_eq!(wrong_type.2["execution"], "not_dispatched");
     relays.shutdown().await;
 }

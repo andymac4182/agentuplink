@@ -6,7 +6,15 @@ const {randomUUID} = require('node:crypto');
 const https = require('node:https');
 const http2 = require('node:http2');
 const metrics = require('./http-load-metrics.cjs');
-const {validate, classify, runStep} = require('./http-load.cjs');
+const {validate, sessionsReady, classify, runStep} = require('./http-load.cjs');
+
+const {localPayload} = require('./http-load-origin.cjs');
+
+function replyParts(corruptEnd = false) {
+  const payload = localPayload(4194304, 0x7a);
+  if (corruptEnd) payload[payload.length - 1] ^= 1;
+  return Array.from({length:64}, (_, i) => payload.subarray(65536 * i, 65536 * (i + 1)));
+}
 
 const local = {
   target:'local', selector:'group', service:randomUUID(), id:randomUUID(), bearer:'synthetic-only',
@@ -14,6 +22,24 @@ const local = {
   profile:'small', connection:'reuse', concurrency:1, warmup:0, requests:2, seconds:0, rate:0,
 };
 const shared = {...local, target:'aws', port:undefined, metricsPort:undefined, ca:undefined, rate:8};
+
+test('require the expected live count, two steady sockets, and no uncertain owners', () => {
+  const plan = {...local, expectedSessions:20000, pathTiming:true, connection:'h2', requests:0, seconds:335};
+  const sampled = {ready:{min:1},deviceSessions:{min:20000,max:20000},deviceSockets:{min:40000,max:40007},
+    sessionsOwnerWriteUnknown:{max:0}};
+  assert.doesNotThrow(() => validate(plan));
+  assert.equal(sessionsReady(plan, {sampled}), true);
+  assert.equal(sessionsReady(plan, {sampled:{...sampled,deviceSockets:{min:40000,max:40008}}}), true);
+  for (const change of [{deviceSessions:{min:19999,max:20000}}, {deviceSessions:{min:20000,max:20001}},
+    {deviceSockets:{min:39999,max:40000}}, {deviceSockets:{min:40000,max:60001}},
+    {deviceSockets:{min:40000,max:40009}}, {deviceSockets:{min:40002,max:40001}},
+    {sessionsOwnerWriteUnknown:{max:1}}, {ready:{min:0}}]) {
+    assert.equal(sessionsReady(plan, {sampled:{...sampled,...change}}), false);
+  }
+  assert.equal(sessionsReady(local, {sampled}), false);
+  assert.throws(() => validate({...shared,expectedSessions:20000}));
+  for (const expectedSessions of [2,25001,'20000',true,null]) assert.throws(() => validate({...plan,expectedSessions}));
+});
 
 test('closed plans and upload/download bounds', () => {
   for (const [profile, uploadBytes, downloadBytes] of [
@@ -132,7 +158,7 @@ test('large h2 uploads wait for drain between bounded writes without replaying t
     for (const chunks of calls) {
       assert.equal(chunks.length, concurrency === 4 ? 1 : 16);
       assert.ok(chunks.every(chunk => chunk.length === (concurrency === 4 ? 1048576 : 65536)));
-      assert.ok(Buffer.concat(chunks).equals(Buffer.alloc(1048576,0x78)));
+      assert.ok(Buffer.concat(chunks).equals(localPayload(1048576,0x78)));
     }
   }
 });
@@ -140,6 +166,10 @@ test('large h2 uploads wait for drain between bounded writes without replaying t
 test('preserves unknown execution, explicit refusals and authentication errors without text', () => {
   for (const [status, detail, code] of [
     [403, {}, 'AUTH'], [503,{code:'CONNECTION_LIMIT',execution:'not_dispatched'},'CONNECTION_LIMIT'],
+    [429,{code:'STREAM_LIMIT',execution:'not_dispatched'},'STREAM_LIMIT'],
+    [429,{error:{code:'ADMISSION_LIMIT',execution:'not_dispatched'}},'ADMISSION_LIMIT'],
+    [429,{code:'STREAM_LIMIT',execution:'unknown'},'HTTP_429'],
+    [503,{code:'ADMISSION_LIMIT'},'HTTP_5XX_UNKNOWN'],
     [403,{code:'FORBIDDEN',execution:'not_dispatched'},'FORBIDDEN'],
     [403,{error:{code:'PEER_UNAVAILABLE',execution:'not_dispatched'}},'NOT_DISPATCHED'],
     [502,{code:'HTTP_STREAM_INTERRUPTED', execution:'unknown'},'HTTP_STREAM_INTERRUPTED'],
@@ -249,7 +279,7 @@ test('does not call a structured not-dispatched POST unknown', async t => {
 
 test('validates a fragmented 4 MiB response without retaining response chunks', async t => {
   const calls = fixture(t,(req,res) => {
-    const body = Array.from({length:64}, () => Buffer.alloc(65536,0x7a));
+    const body = replyParts();
     data(req,res,['a',':0:0\n',...body]);
   });
   const step = await runStep({...local, selector:'a', profile:'download', requests:1});
@@ -262,11 +292,34 @@ test('validates a fragmented 4 MiB response without retaining response chunks', 
   assert.ok(Buffer.byteLength(JSON.stringify(step)) < 512 * 1024);
 });
 
+test('counts only measured local mismatches and excludes the marker from offsets', async t => {
+  const replies = ['a:50:0\nzzx', 'a:0:0\nzzx', 'a:0:0\nzzx'];
+  fixture(t,(req,res) => data(req,res,[replies.shift()]));
+  const warm = await runStep({...local, warmup:1});
+  assert.ok(warm.failures.includes('INVALID_BODY'));
+  assert.equal(warm.bodyMismatches, undefined);
+  const live = await runStep({...shared, requests:1});
+  assert.deepEqual(live.errors, {INVALID_BODY:1});
+  assert.equal(live.bodyMismatches, undefined);
+  const step = await runStep({...local, requests:1});
+  assert.deepEqual(step.bodyMismatches, {minOffset:2, maxOffset:2, unconfirmed:0});
+});
+
+test('a failed comparison stays fatal even if a second scan finds no bad byte', async t => {
+  fixture(t,(req,res) => data(req,res,['a:0:0\n',Buffer.alloc(256,0x7a)]));
+  const original = Buffer.prototype.equals;
+  t.mock.method(Buffer.prototype, 'equals', function (other) {
+    return this.length === 256 ? false : original.call(this, other);
+  });
+  const step = await runStep({...local, requests:1});
+  assert.equal(step.ok,0);
+  assert.deepEqual(step.errors,{INVALID_BODY:1});
+  assert.deepEqual(step.bodyMismatches, {minOffset:null, maxOffset:null, unconfirmed:1});
+});
+
 test('rejects a final-byte corruption after fragmented 4 MiB response data', async t => {
   const calls = fixture(t,(req,res) => {
-    const body = Array.from({length:64}, (_, index) => index === 63
-      ? Buffer.concat([Buffer.alloc(65535,0x7a),Buffer.from('y')])
-      : Buffer.alloc(65536,0x7a));
+    const body = replyParts(true);
     data(req,res,['a',':0:0\n',...body]);
   });
   const step = await runStep({...local, selector:'a', profile:'download', requests:1});
@@ -278,10 +331,12 @@ test('rejects a final-byte corruption after fragmented 4 MiB response data', asy
 
 for (const [label,parts,expected] of [
   ['wrong label',['b:0:0\n',Buffer.alloc(256,0x7a)],'WRONG_EXIT'],
-  ['wrong sequence',['a:0:1\n',Buffer.alloc(256,0x7a)],'INVALID_BODY'],
+  ['wrong sequence',['a:0:1\n',Buffer.alloc(256,0x7a)],'INVALID_PREFIX'],
+  ['longer sequence across chunks',['a:0',':1','0\n',Buffer.alloc(256,0x7a)],'INVALID_PREFIX'],
+  ['truncated marker',['a:0:'],'SHORT_BODY'],
   ['wrong last byte',['a:0:0\n',Buffer.alloc(255,0x7a),'y'],'INVALID_BODY'],
-  ['short',['a:0:0\nz'],'INVALID_BODY'],
-  ['extra byte',['a:0:0\n',Buffer.alloc(257,0x7a)],'INVALID_BODY'],
+  ['short',['a:0:0\nz'],'SHORT_BODY'],
+  ['extra byte',['a:0:0\n',Buffer.alloc(257,0x7a)],'EXTRA_BODY'],
 ]) test('stops on '+label, async t => {
   const calls = fixture(t,(req,res)=>data(req,res,parts));
   const step = await runStep({...local, selector:'a'});

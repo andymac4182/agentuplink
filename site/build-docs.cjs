@@ -189,6 +189,9 @@ const pages = [
     <h2>Acceptance before deployment</h2><p>A downloaded build is not a replacement for deployment-specific Redis/socket and capability acceptance. Cluster support and applicable adapter gates remain private-alpha requirements. Use dedicated disposable desktop VMs for computer-use tests. Developer build instructions are separate on the <a href="/docs/downloads">downloads page</a>.</p>`, ['examples/m1-client.toml','examples/m1-relay.toml','crates/tunnel-exit-node/src/main.rs','docs/operator.md','docs/runtime.md','docs/deploy-fly.md','deploy/fly/','docs/tasks.md']],
   ['architecture', 'Architecture', 'How the tunnel works', `
     ${requestPath.render()}
+    <h2 id="fleet">One busy exit among thousands</h2>
+    <p>A tenant can mix individual exits and small active-active groups. Send <code>X-Service-ID</code> with <code>X-Exit-Node-ID</code> to reach a particular desktop or server. With <code>X-Exit-Node-Group-ID</code>, the relay checks that group’s registered members and picks one eligible online exit. It checks the chosen member’s grant again before opening the stream.</p>
+    <p>Each exit keeps its control and data connections open even when idle. The relay renews ownership in Redis and staggers data socket replacement. A registered exit without a live owner cannot take a call. <a href="/docs/production#fleet">Model 20,000 connected exits and try losing a group member</a>.</p>
     <h2 id="relay-topology">Inside a relay cluster</h2>
     <p>Choose a relay, interrupt a peer, or step through an embedded deployment. A private HTTP/3 connection carries traffic between relays when another relay owns the selected exit node. <a href="/docs/tenant-routing">Inspect tenant and owner checks</a>.</p>
     ${architecture.render()}

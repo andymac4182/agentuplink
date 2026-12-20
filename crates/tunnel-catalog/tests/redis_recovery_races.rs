@@ -46,8 +46,9 @@ struct ProxyControl {
     watch_seen: Arc<Notify>,
     release_watch: Arc<Notify>,
     hold_exec: Arc<AtomicBool>,
-    exec_seen: Arc<Notify>,
-    release_exec: Arc<Notify>,
+    hold_publication: Arc<AtomicBool>,
+    commit_seen: Arc<Notify>,
+    release_commit: Arc<Notify>,
 }
 
 impl ProxyControl {
@@ -57,8 +58,9 @@ impl ProxyControl {
             watch_seen: Arc::new(Notify::new()),
             release_watch: Arc::new(Notify::new()),
             hold_exec: Arc::new(AtomicBool::new(false)),
-            exec_seen: Arc::new(Notify::new()),
-            release_exec: Arc::new(Notify::new()),
+            hold_publication: Arc::new(AtomicBool::new(false)),
+            commit_seen: Arc::new(Notify::new()),
+            release_commit: Arc::new(Notify::new()),
         }
     }
 
@@ -81,15 +83,15 @@ impl ProxyControl {
         self.hold_exec.store(true, Ordering::Release);
     }
 
-    async fn wait_exec(&self) -> Result<(), &'static str> {
-        timeout(Duration::from_secs(5), self.exec_seen.notified())
+    async fn wait_commit(&self) -> Result<(), &'static str> {
+        timeout(Duration::from_secs(5), self.commit_seen.notified())
             .await
             .map(|_| ())
-            .map_err(|_| "proxy did not observe activation EXEC")
+            .map_err(|_| "proxy did not observe the armed commit")
     }
 
-    fn release_exec(&self) {
-        self.release_exec.notify_one();
+    fn release_commit(&self) {
+        self.release_commit.notify_one();
     }
 }
 
@@ -198,9 +200,17 @@ async fn proxy_connection(mut client: TcpStream, upstream: String, control: Prox
         let command = command_name(&request);
         let hold_exec =
             command.as_deref() == Some("EXEC") && control.hold_exec.swap(false, Ordering::AcqRel);
-        if hold_exec {
-            control.exec_seen.notify_one();
-            control.release_exec.notified().await;
+        // The derived group index publishes its marker in a single EVAL.
+        // Pause *before* that script so an independent writer can advance
+        // the generation after all source scans have already succeeded.
+        const PUBLISH: &[u8] = b"redis.call('SET', KEYS[5], ARGV[3])";
+        let hold_publication = command.as_deref() == Some("EVAL")
+            && control.hold_publication.load(Ordering::Acquire)
+            && request.windows(PUBLISH.len()).any(|bytes| bytes == PUBLISH)
+            && control.hold_publication.swap(false, Ordering::AcqRel);
+        if hold_exec || hold_publication {
+            control.commit_seen.notify_one();
+            control.release_commit.notified().await;
         }
         if server.write_all(&request).await.is_err() {
             return;
@@ -686,6 +696,83 @@ async fn cancelled_recovery_watch_does_not_contaminate_ordinary_catalog_transact
 #[tokio::test]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn durable_key_and_generation_phantom_before_exec_refuse_activation() {
+    refuse_stale_activation(RaceWrite::OrphanAndGeneration).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn fleet_checks_unwatched_records_and_namespace_membership_inside_exec() {
+    for write in [RaceWrite::ChangedField, RaceWrite::UnindexedUser] {
+        refuse_stale_activation(write).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn concurrent_generation_change_fences_group_index_publication() {
+    let url = std::env::var("TUNNEL_CATALOG_REDIS_URL").expect("rebuild race Redis URL");
+    let proxy = LoopbackProxy::start(&url).await;
+    let fixture = fixture(&url, &proxy.url).await;
+    let mut connection = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let marker = format!(
+        "tunnel-catalog:{}:meta:exit_node_group_index",
+        fixture.namespace
+    );
+    let generation = format!(
+        "tunnel-catalog:{}:meta:catalog_generation",
+        fixture.namespace
+    );
+    let catalog = fixture.catalog.clone();
+    proxy
+        .control
+        .hold_publication
+        .store(true, Ordering::Release);
+    let mut rebuild = tokio::spawn(async move { catalog.rebuild_exit_node_group_index().await });
+    if let Err(message) = proxy.control.wait_commit().await {
+        rebuild.abort();
+        let _ = rebuild.await;
+        panic!("{message}");
+    }
+    let absent: Option<String> = connection.get(&marker).await.unwrap();
+    assert_eq!(absent, None, "the index is unpublished during a rebuild");
+    bump_generation(&url, &fixture.namespace).await;
+    proxy.control.release_commit();
+    let result = timeout(Duration::from_secs(5), &mut rebuild)
+        .await
+        .expect("stale rebuild stopped")
+        .expect("rebuild joined");
+    assert!(matches!(
+        result,
+        Err(tunnel_catalog::CatalogError::Conflict(
+            "exit-node group rebuild catalog changed"
+        ))
+    ));
+    let stale: Option<String> = connection.get(&marker).await.unwrap();
+    assert_eq!(stale, None, "the stale rebuild cannot publish");
+    fixture
+        .catalog
+        .rebuild_exit_node_group_index()
+        .await
+        .expect("fresh offline rebuild");
+    let published: String = connection.get(&marker).await.unwrap();
+    let current: String = connection.get(&generation).await.unwrap();
+    assert_eq!(published, current);
+    cleanup(&fixture).await;
+    proxy.shutdown().await;
+}
+
+#[derive(Clone, Copy)]
+enum RaceWrite {
+    OrphanAndGeneration,
+    ChangedField,
+    UnindexedUser,
+}
+
+async fn refuse_stale_activation(write: RaceWrite) {
     let upstream_url = std::env::var("TUNNEL_CATALOG_REDIS_URL").expect("recovery race Redis URL");
     let proxy = LoopbackProxy::start(&upstream_url).await;
     let fixture = fixture(&upstream_url, &proxy.url).await;
@@ -703,6 +790,13 @@ async fn durable_key_and_generation_phantom_before_exec_refuse_activation() {
     .await
     .expect("connect recovery activation catalog");
 
+    // An ordinary observation has exactly the same signed format. In
+    // fleet mode a raw change to a non-root hash does not trip WATCH.
+    let recovery = match write {
+        RaceWrite::OrphanAndGeneration => recovery,
+        _ => recovery.with_fleet_recovery(),
+    };
+
     proxy.control.arm_exec();
     let activation_catalog = recovery.clone();
     let activation = tokio::spawn(async move {
@@ -710,21 +804,46 @@ async fn durable_key_and_generation_phantom_before_exec_refuse_activation() {
             .activate_deployment_incarnation_with_approval(&approval)
             .await
     });
-    if let Err(message) = proxy.control.wait_exec().await {
+    if let Err(message) = proxy.control.wait_commit().await {
         activation.abort();
         let _ = activation.await;
         panic!("{message}");
     }
 
-    // MULTI/EVAL has been queued, but EXEC is held before Redis receives it.
-    // The direct mutation creates a new durable-looking user hash without
-    // touching an existing index. It changes only the generation root among
-    // keys watched by the first attempt, so the retry must rescan and reject
-    // the orphan rather than commit the stale approval.
-    let inserted_user =
-        insert_unindexed_user_and_bump_generation(&fixture.upstream_url, &fixture.namespace).await;
-    assert_ne!(inserted_user, fixture.user);
-    proxy.control.release_exec();
+    // MULTI/EVAL has been queued but EXEC has not reached Redis. In
+    // the last two cases no watched root or generation is modified.
+    match write {
+        RaceWrite::OrphanAndGeneration => {
+            let inserted = insert_unindexed_user_and_bump_generation(
+                &fixture.upstream_url,
+                &fixture.namespace,
+            )
+            .await;
+            assert_ne!(inserted, fixture.user);
+        }
+        RaceWrite::ChangedField | RaceWrite::UnindexedUser => {
+            let mut direct = redis::Client::open(fixture.upstream_url.as_str())
+                .unwrap()
+                .get_multiplexed_async_connection()
+                .await
+                .unwrap();
+            let user = if matches!(write, RaceWrite::ChangedField) {
+                fixture.user
+            } else {
+                Uuid::new_v4()
+            };
+            let _: usize = redis::cmd("HSET")
+                .arg(format!("tunnel-catalog:{}:user:{user}", fixture.namespace))
+                .arg("user_id")
+                .arg(user.to_string())
+                .arg("display_name")
+                .arg("changed before execution")
+                .query_async(&mut direct)
+                .await
+                .unwrap();
+        }
+    }
+    proxy.control.release_commit();
 
     let mut activation = activation;
     let result = match timeout(Duration::from_secs(15), &mut activation).await {
@@ -735,23 +854,19 @@ async fn durable_key_and_generation_phantom_before_exec_refuse_activation() {
             panic!("bounded activation retry deadline");
         }
     };
-    // Named rather than asserted with a bare `matches!`.  This case failed
-    // three times inside the full gate survey and passed every standalone run,
-    // and the bare assertion said only "assertion failed", which made those
-    // failures unexplainable.  The distinction that matters is whether the
-    // activation was refused for some other reason, which is noise, or
-    // committed, which would be this safety property failing open under load.
-    match &result {
-        Err(tunnel_catalog::CatalogError::Serialization(message))
-            if message == "orphan Redis index or direct lookup" => {}
-        Ok(()) => panic!(
-            "activation committed a stale approval over an orphan durable key; \
-             this safety property failed open"
-        ),
-        other => panic!(
-            "activation was refused, but not as the orphan rejection this case \
-             requires: {other:?}"
-        ),
+    // Distinguish a retry that actually sees the edit from a refusal
+    // caused by an unrelated database or proxy error.
+    match (write, &result) {
+        (
+            RaceWrite::ChangedField,
+            Err(tunnel_catalog::CatalogError::Conflict("recovery approval catalog digest")),
+        ) => {}
+        (
+            RaceWrite::OrphanAndGeneration | RaceWrite::UnindexedUser,
+            Err(tunnel_catalog::CatalogError::Serialization(message)),
+        ) if message == "orphan Redis index or direct lookup" => {}
+        (_, Ok(())) => panic!("activation committed a stale approval"),
+        (_, other) => panic!("activation did not reject the competing catalog write: {other:?}"),
     }
     assert_eq!(
         active_incarnation(&fixture.upstream_url, &fixture.namespace).await,

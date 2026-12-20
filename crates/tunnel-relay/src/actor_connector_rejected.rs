@@ -660,6 +660,7 @@ mod actor_tests {
                 .expect("admitted session");
             session.profile = RuntimeProfile::M2;
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: CarrierContext::new(
                     key.session_id.clone(),
                     key.epoch,

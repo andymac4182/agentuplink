@@ -15,6 +15,8 @@ on:
           - path
           - capacity
           - caller
+          - http-windows
+          - concurrency
           - sockets
           - replay
         default: all
@@ -58,6 +60,23 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends redis-server
           rustup toolchain install 1.100.1 --profile minimal
+      - name: Record the HTTP test environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          {
+            printf '### HTTP test environment\n\n```text\n'
+            printf 'Runner image %s (%s)\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+            uname -rm
+            lscpu | awk -F ': *' '/^Model name:/ {print $2}'
+            printf 'Available logical CPUs %s\n' "$(nproc)"
+            redis-server --version
+            rustc --version
+            python3 --version
+            node --version
+            printf '```\n\n'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Build the locked release binaries
         if: ${{ inputs.suite != 'sockets' && inputs.suite != 'replay' && inputs.suite != 'caller' }}
         run: cargo build --locked --release --bins -p tunnel-relay -p tunnel-exit-node
@@ -69,8 +88,36 @@ jobs:
           export LD_LIBRARY_PATH="$RUNNER_TEMP/agent-uplink-openssl/3.5.10/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           python3 -IB scripts/http-load-replay.py "$RUNNER_TEMP/http-load/replay"
           cat "$RUNNER_TEMP/http-load/replay/comparison.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Compare HTTP credit or concurrency with simulated tunnel delays
+        if: ${{ inputs.suite == 'http-windows' || inputs.suite == 'concurrency' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/agent-uplink-openssl/3.5.10/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          reports="$RUNNER_TEMP/http-load/windows"
+          options=()
+          if [[ $SUITE == concurrency ]]; then
+            reports="$RUNNER_TEMP/http-load/concurrency"
+            options=(--concurrency)
+          fi
+          summary="$RUNNER_TEMP/http-load-windows.md"
+          python3 -I -B scripts/http-load-windows.py "$reports" "${options[@]}" > "$summary"
+          python3 -I -B scripts/http-load-windows.py "$reports" "${options[@]}" --summary-only | cmp - "$summary"
+          cp "$summary" "$reports/comparison.md"
+          cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+      - name: Compare warm calls at different caller, tunnel and Redis delays
+        if: ${{ inputs.suite == 'latency' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/agent-uplink-openssl/3.5.10/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          reports="$RUNNER_TEMP/http-load/round-trips"
+          python3 -I -B scripts/http-load-round-trips.py "$reports" > "$RUNNER_TEMP/round-trips.md"
+          python3 -I -B scripts/http-load-round-trips.py --summary-only "$reports" | cmp - "$RUNNER_TEMP/round-trips.md"
+          cp "$RUNNER_TEMP/round-trips.md" "$reports/comparison.md"
+          cat "$reports/comparison.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Measure validated requests and reconcile origin receipts
-        if: ${{ inputs.suite != 'sockets' && inputs.suite != 'replay' && inputs.suite != 'caller' }}
+        if: ${{ inputs.suite != 'sockets' && inputs.suite != 'replay' && inputs.suite != 'caller' && inputs.suite != 'http-windows' && inputs.suite != 'concurrency' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -169,6 +216,15 @@ jobs:
           path: |
             ${{ runner.temp }}/http-load/*/report.json
             ${{ runner.temp }}/http-load/*/report.html
+            ${{ runner.temp }}/http-load/windows/comparison.md
+            ${{ runner.temp }}/http-load/windows/grants-flow-*/report.json
+            ${{ runner.temp }}/http-load/windows/grants-flow-*/report.html
+            ${{ runner.temp }}/http-load/concurrency/comparison.md
+            ${{ runner.temp }}/http-load/concurrency/concurrency-*/report.json
+            ${{ runner.temp }}/http-load/concurrency/concurrency-*/report.html
+            ${{ runner.temp }}/http-load/round-trips/comparison.md
+            ${{ runner.temp }}/http-load/round-trips/serial-*/report.json
+            ${{ runner.temp }}/http-load/round-trips/serial-*/report.html
             ${{ runner.temp }}/http-load/caller/direct.jsonl
             ${{ runner.temp }}/http-load/sockets/transport.txt
             ${{ runner.temp }}/http-load/sockets/depth.txt

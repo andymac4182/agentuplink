@@ -45,12 +45,12 @@ base="${0:A:h}"
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 load="$base/app/http-load/scripts/http-load.py"
 case "${1:-}" in
-  local|capacity|profile)
+  local|capacity|profile|recovery)
     binaries="$base/app/target/debug"
     exec python3 -I -B "$load" "$@" --bin-dir "$binaries" ;;
   aws|laptop) exec python3 -I -B "$load" "$@" --bundle "$base" ;;
   ""|-h|--help) exec python3 -I -B "$load" --help ;;
-  *) echo 'Choose capacity, profile, local, aws or laptop. Run agentuplink-load --help for options.' >&2; exit 2 ;;
+  *) echo 'Choose capacity, profile, recovery, local, aws or laptop. Run agentuplink-load --help for options.' >&2; exit 2 ;;
 esac
 """
 

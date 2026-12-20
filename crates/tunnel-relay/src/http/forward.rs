@@ -585,8 +585,6 @@ impl CarrierReader for ActorReader {
                     .unwrap_or(HttpRead::Closed);
                 self.pending = None;
                 match read {
-                    // An empty chunk only wakes a parked reader.
-                    HttpRead::Data(data) if data.is_empty() => {}
                     HttpRead::Data(data) => return CarrierEvent::Data(Bytes::from(data)),
                     HttpRead::Fin => return CarrierEvent::Fin,
                     HttpRead::Reset(reason) => self.pending_reset = Some(reason),
@@ -2381,15 +2379,64 @@ async fn http_forward_route_inner(
         );
     };
     let headers = request.headers();
-    let validated = match oidc
-        .authenticate_for_scope(
-            &**catalog,
-            bearer(headers),
-            None,
-            crate::HTTP_FORWARD_OPERATION,
-        )
-        .await
-    {
+    // Parse the selector once. Keep malformed-target errors behind the
+    // bearer challenge. Only a scoped and verified proxy request on a
+    // local-only relay can combine the identity and selection reads.
+    let proxy = if proxy_only {
+        validate_proxy_credentials(headers)
+            .ok()
+            .and_then(|workload| {
+                parse_http_proxy_target(request.method(), request.version(), request.uri(), headers)
+                    .ok()
+                    .map(|target| (target, workload))
+            })
+    } else {
+        None
+    };
+    let mut group_budget = None;
+    let authentication = match &proxy {
+        Some((target, workload)) if state.peer.is_none() => {
+            let caps;
+            let query = match target.selector {
+                HttpProxySelector::ExitNode(device_id) => tunnel_catalog::ServiceQuery::Device {
+                    device_id,
+                    service_id: target.service_id,
+                    operation: crate::HTTP_FORWARD_OPERATION,
+                },
+                HttpProxySelector::Group(group) => {
+                    group_budget = Some(super::exit_node_group::SelectionBudget::new(
+                        state.limits.operation_timeout,
+                    ));
+                    caps = super::exit_node_group::group_capabilities(group);
+                    tunnel_catalog::ServiceQuery::Group(super::exit_node_group::group_query(
+                        target.service_id,
+                        group,
+                        *workload,
+                        &caps,
+                    ))
+                }
+            };
+            let verify = oidc.authenticate_for_service(&**catalog, bearer(headers), None, query);
+            if let Some(budget) = group_budget {
+                match budget.run(verify).await {
+                    Ok(auth) => auth,
+                    Err(response) => return response,
+                }
+            } else {
+                verify.await
+            }
+        }
+        _ => oidc
+            .authenticate_for_scope(
+                &**catalog,
+                bearer(headers),
+                None,
+                crate::HTTP_FORWARD_OPERATION,
+            )
+            .await
+            .map(|v| (v, None)),
+    };
+    let (validated, read) = match authentication {
         Ok(value) => value,
         Err(error) => {
             // M3-11: a refused credential names the protected-resource
@@ -2410,17 +2457,23 @@ async fn http_forward_route_inner(
             return response;
         }
     };
+    let (pinned, candidates) = match (proxy.as_ref().map(|(t, _)| t.selector), group_budget, read) {
+        (_, _, None) => (None, None),
+        (
+            Some(HttpProxySelector::Group(_)),
+            Some(budget),
+            Some(tunnel_catalog::ServiceRead::Group(snapshot)),
+        ) => (None, Some((budget, snapshot))),
+        (
+            Some(HttpProxySelector::ExitNode(_)),
+            None,
+            Some(tunnel_catalog::ServiceRead::Device(snapshot)),
+        ) => (Some(snapshot), None),
+        _ => return failure_outcome("AUTHORIZATION_UNAVAILABLE", "not_dispatched"),
+    };
     let identity_us = proxy_stage_us(&mut stage_start);
     let bearer_token = forwarded_bearer_token(headers).to_owned();
-    let workload = if proxy_only {
-        let Ok(workload) = validate_proxy_credentials(headers) else {
-            return proxy_target_error();
-        };
-        workload
-    } else {
-        false
-    };
-    let (device_id, service, proxy_path, group) = match target {
+    let (device_id, service, proxy_path, group, workload) = match target {
         PublicForwardTarget::ServicePath { device, service } => {
             let Ok(id) = parse_uuid(&device) else {
                 return error_response(
@@ -2430,15 +2483,10 @@ async fn http_forward_route_inner(
                     "not_dispatched",
                 );
             };
-            (id, service, None, None)
+            (id, service, None, None, false)
         }
         PublicForwardTarget::HttpProxy => {
-            let Ok(target) = parse_http_proxy_target(
-                request.method(),
-                request.version(),
-                request.uri(),
-                headers,
-            ) else {
+            let Some((target, workload)) = proxy else {
                 return proxy_target_error();
             };
             let (device_id, group) = match target.selector {
@@ -2449,10 +2497,11 @@ async fn http_forward_route_inner(
                     group_id,
                     target.service_id,
                     workload,
+                    candidates,
                 )
                 .await
                 {
-                    Ok(id) => (id, Some(group_id)),
+                    Ok(selection) => (selection.device, Some((group_id, selection.permit))),
                     Err(response) => return response,
                 },
             };
@@ -2461,23 +2510,28 @@ async fn http_forward_route_inner(
                 target.service_id.to_string(),
                 Some(target.path_and_query),
                 group,
+                workload,
             )
         }
     };
     let selection_us = proxy_stage_us(&mut stage_start);
-    let (service_id, mut grant, capabilities) = match service_and_grant_of_type(
+    let (service_id, mut grant, capabilities) = match service_and_grant_from_read(
         &state,
         &validated.consumer,
         device_id,
         &service,
         crate::HTTP_FORWARD_SERVICE_TYPE,
+        pinned,
     )
     .await
     {
         Ok(value) => value,
         Err(response) => return response,
     };
-    if group.is_some_and(|id| !proxy_group_capability_matches(&capabilities, id)) {
+    if group
+        .as_ref()
+        .is_some_and(|(id, _)| !proxy_group_capability_matches(&capabilities, *id))
+    {
         return error_response(
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
@@ -2486,9 +2540,13 @@ async fn http_forward_route_inner(
         );
     }
     let now = Utc::now();
-    if !grant.permissions.allows(crate::HTTP_FORWARD_OPERATION)
-        || (workload && !forwards_workload(&capabilities))
-        || grant.valid_until <= now
+    if !grant.permits(
+        &validated.consumer,
+        device_id,
+        service_id,
+        crate::HTTP_FORWARD_OPERATION,
+        now,
+    ) || (workload && !forwards_workload(&capabilities))
         || validated.expires_at <= now
     {
         crate::http::log_consumer_grant_refusal(
@@ -2521,12 +2579,18 @@ async fn http_forward_route_inner(
         );
     };
     let grant_us = proxy_stage_us(&mut stage_start);
-    let Some(scope_permit) = state
-        .scoped_admission
-        .try_acquire(OwnerScope::new(grant.tenant_id, device_id))
-        .await
-    else {
-        return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
+    let scope_permit = match group {
+        Some((_, permit)) => permit,
+        None => {
+            let Some(permit) = state
+                .scoped_admission
+                .try_acquire(OwnerScope::new(grant.tenant_id, device_id))
+                .await
+            else {
+                return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
+            };
+            permit
+        }
     };
 
     // Verified: remove the public credentials and map the public target onto

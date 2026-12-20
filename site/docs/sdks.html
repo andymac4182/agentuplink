@@ -48,6 +48,17 @@ async fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
     Ok(())
 }</code></pre>
   <p><code>Caller::call</code> adds <code>X-Exit-Node-ID</code> or <code>X-Exit-Node-Group-ID</code> and <code>X-Service-ID</code>; the group target is only for the dedicated <code>http-proxy-v1</code> listener. Protocol routes such as MCP and files are device-specific. <code>Trust::CustomPem</code> supplies the private relay CA and does not disable certificate verification. <code>require_hybrid: true</code> is strict direct-profile mode: only TLS 1.3 <code>X25519MLKEM768</code> is offered. The default <code>false</code> retains classical groups while AWS-LC prefers hybrid. This controls key exchange independently of ML-DSA-65 certificate public keys and chain signatures. The caller never retries an uncertain transport failure.</p>
+  <h3 id="reuse">Reuse an HTTP/2 connection</h3>
+  <p><code>Caller::call</code> opens a fresh HTTPS connection each time. For repeated requests to one relay, open a session once and share it within one tenant. Every request still supplies its own caller token and routing headers.</p>
+  <pre><code>let session = caller.connect_http2().await?;
+for path in [&quot;/status&quot;, &quot;/status?detail=1&quot;] {
+    let request = CallRequest::get(path)?
+        .with_bearer_token(&amp;std::env::var(&quot;AGENT_UPLINK_TOKEN&quot;)?)?;
+    let response = session.call(target, service_id, request).await?;
+    println!(&quot;status={}&quot;, response.status());
+}</code></pre>
+  <p>For concurrent large uploads or downloads, try <code>caller.connect_http2_pool(3).await?</code> at startup. Each connection has its own flow control. All connections and clones share 16 call slots. The exit keeps its usual control and data sockets. Compare the <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#how-many-http2-connections-should-a-caller-open">measured latency and throughput</a> before increasing the pool size.</p>
+  <p><code>Http2CallError::Busy</code> means the SDK declined the request before sending it. A timeout after dispatch can leave the outcome unknown. The SDK never replays a request. Read about <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/sdks.md#reuse-a-connection-for-repeated-http-requests">connection lifetime, flow control and recovery</a>.</p>
   <p>Check the HTTP exit node and CloudFront relay templates without connecting to a relay or Redis. Replace the example IDs, certificate paths and hostnames before serving traffic.</p>
   <pre><code>cargo run --locked -p tunnel-exit-node -- config check --config examples/http-proxy-client.toml
 cargo run --locked -p tunnel-relay -- check-serve-config \
@@ -128,6 +139,24 @@ const response = await relay.call({
 })</code></pre>
   <p>Use <code>exitNodeGroupId</code> instead of <code>exitNodeId</code> only for active-active routing through this dedicated standalone <code>http-proxy-v1</code> listener; never send both. Optional <code>workloadToken</code> is a separate <code>X-Authorization: Bearer ...</code> credential and requires the service capability and caller opt-in. A transport error may be <code>uncertain</code>; let the application decide whether a new side-effecting call is safe. The same client is available from <code>@agentuplink/sdk/client</code>; run <code>npm test</code> from <code>packages/sdk</code> before adopting this local package.</p>
   <p>The package declares Node 22 or later, but the current ML-DSA-65 and strict hybrid path is tested with Node 26 and OpenSSL 3.5 or newer. <code>requireHybrid: true</code> offers only <code>X25519MLKEM768</code>; the default <code>false</code> uses Node's TLS 1.3 groups and retains classical interoperability. This controls key exchange independently of the relay certificate's public key and chain signature, so an ML-DSA-65 certificate does not by itself prove that the session used hybrid exchange.</p>
+  <h3 id="node-pool">Reuse Node HTTPS connections</h3>
+  <p>For repeated HTTP proxy calls, keep one pool for the lifetime of an application and trust context. Use the <code>relay</code> client above. Each valid call asks for a current token and keeps the same TLS checks. Set a timeout inside the token provider because the HTTP deadline starts after it returns.</p>
+  <pre><code>const { createRelayCallPool } = require('@agentuplink/sdk')
+const pool = createRelayCallPool(relay, 3)
+const target = {
+  exitNodeGroupId: '77777777-7777-4777-8777-777777777777',
+  serviceId: '88888888-8888-4888-8888-888888888888',
+}
+
+try {
+  for (const path of ['/status', '/status?detail=1']) {
+    const response = await pool.call({ ...target, path })
+    console.log(response.status)
+  }
+} finally {
+  pool.close()
+}</code></pre>
+  <p>Choose 1–16 concurrent calls. The limit includes calls waiting for a token and caps HTTP/1.1 sockets. <code>POOL_BUSY</code> and <code>POOL_CLOSED</code> reject work before token acquisition or dispatch. <code>close()</code> drains admitted calls. A disconnect never triggers a retry. Plain <code>relay.call()</code> and scoped requests keep using fresh connections. Exit-node tunnel sockets stay unchanged.</p>
   <h3>Verified package artifact</h3>
   <p>The reproducible packaging check is <a href="https://github.com/andymac4182/agentuplink/blob/main/scripts/sdk-pack-verify.sh"><code>scripts/sdk-pack-verify.sh</code></a>. It runs the tests, packs with scripts disabled, installs into a fresh consumer, type-checks all four export paths, loads the exports and writes <code>SHA256SUMS</code>:</p>
   <pre><code>(cd packages/client &amp;&amp; npm ci --ignore-scripts)

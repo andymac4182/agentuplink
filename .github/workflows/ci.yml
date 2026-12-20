@@ -347,8 +347,8 @@ jobs:
         run: rustup toolchain install 1.100.1 --profile minimal
       - name: Build runnable workspace binaries
         run: cargo +1.100.1 build --workspace --bins --locked
-      - name: Test authoritative Redis catalog
-        run: cargo +1.100.1 test -p tunnel-catalog --test redis_catalog --locked -- --ignored
+      - name: Test authoritative Redis catalog and disposable fleet loader
+        run: cargo +1.100.1 test -p tunnel-catalog --features fleet-fixture --test redis_catalog --locked -- --ignored
       - name: Verify concurrent credential replacement and the shipped CLI handoff
         shell: bash
         env:

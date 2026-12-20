@@ -20,6 +20,16 @@ Parameters:
     Description: Choose the approved Graviton size for this isolated test. The larger host costs more.
     Default: c8g.4xlarge
     AllowedValues: [c8g.4xlarge, c8g.16xlarge]
+  RootVolumeGiB:
+    Type: Number
+    Description: Choose 32 GiB for a local source build and disposable fleet credentials.
+    Default: 16
+    AllowedValues: [16, 32]
+  ShutdownMinutes:
+    Type: Number
+    Description: Choose 165 only for a separately budgeted three-hour fleet test.
+    Default: 51
+    AllowedValues: [51, 165]
   ImageId:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id
@@ -98,6 +108,7 @@ Resources:
           - Use only synthetic fixtures. No public benchmark service, SSH key or shared state.
           - Check cost and vCPU quota before choosing the 64-core host.
           - Check shutdown on boot and delete the stack within the approved testing window.
+          - Use one new stack per run. The timer starts at boot and cannot extend an existing run.
     Properties:
       ImageId: !Ref ImageId
       InstanceType: !Ref InstanceType
@@ -114,16 +125,16 @@ Resources:
       BlockDeviceMappings:
         - DeviceName: /dev/sda1
           Ebs:
-            VolumeSize: 16
+            VolumeSize: !Ref RootVolumeGiB
             VolumeType: gp3
             Encrypted: true
             DeleteOnTermination: true
       UserData:
-        Fn::Base64: |
+        Fn::Base64: !Sub |
           #!/bin/bash
           set -eu
           # Backstop only. The operator also verifies termination and stack deletion.
-          shutdown -P +51 || { poweroff; exit 1; }
+          shutdown -P +${ShutdownMinutes} || { poweroff; exit 1; }
           systemctl disable --now ssh.socket ssh.service || true
           touch /run/agentuplink-shutdown-scheduled
       Tags:

@@ -23,6 +23,9 @@ pub const HTTP_WINDOW_CAPS: [(&str, usize); 4] = [
     ("http-window-max-64k-v1", 64 * 1024),
 ];
 
+pub mod http_window;
+pub use http_window::HttpWindow;
+
 /// The canonical 64 lowercase hex digits of a wire digest or proof nonce.
 /// Write straight into the final string without formatting each byte into
 /// a separate allocation.
@@ -43,6 +46,7 @@ pub mod device_proof;
 pub mod frame;
 pub mod open_refusal;
 pub mod owner_fencing;
+pub mod replay;
 pub mod rotation;
 mod rotation_attempt;
 pub mod rotation_control;
@@ -76,6 +80,6 @@ pub use rotation_control::{
     RotateRetired, StreamForget, combined_closure_digest,
 };
 pub use sequence::{
-    Direction, DirectionSnapshot, DirectionState, ReceiveDisposition, RecoveryPlan, SequenceError,
-    SequenceLimits, SequenceRange, StreamSnapshot, StreamState, Terminal,
+    Direction, DirectionSnapshot, DirectionState, ReceiveDisposition, RecoveryPlan, RecoveryRanges,
+    SequenceError, SequenceLimits, SequenceRange, StreamSnapshot, StreamState, Terminal,
 };

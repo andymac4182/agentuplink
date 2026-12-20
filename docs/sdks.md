@@ -123,6 +123,63 @@ only; it does not require an ML-DSA-65 certificate or certificate signature.
 Certificate public-key and chain-signature policy is a separate identity and
 trust decision. Check the negotiated group and certificate signature separately.
 
+#### Reuse a connection for repeated HTTP requests
+
+`Caller::call` opens a fresh HTTPS connection for each HTTP/1.1 request.
+For a service making many requests to one relay, start with a single
+HTTP/2 connection. Share clones within the same application and trust
+scope. Keep separate callers for separate tenants. Given the `caller`,
+`target` and `service_id` above, the repeated-call path looks like this.
+
+```rust
+let session = caller.connect_http2().await?;
+for path in ["/status", "/status?detail=1"] {
+    let request = CallRequest::get(path)?
+        .with_bearer_token(&std::env::var("AGENT_UPLINK_TOKEN")?)?;
+    let response = session.call(target, service_id, request).await?;
+    println!("status={}", response.status());
+}
+```
+
+Each call supplies its own token, optional workload credential, exit or
+group, and service. The relay still checks the caller and grant on every
+request. One session can carry different requests at the same time.
+This changes only the caller-to-relay leg. The exit still keeps one
+control socket and one data socket in steady state.
+
+For overlapping bulk transfers, replace the setup line with
+`let session = caller.connect_http2_pool(3).await?;` and share its
+clones among workers. A pool can have 1–16 connections. Try one, three
+and six with the same application concurrency. Each connection has its
+own HTTP/2 flow control and consumes a slot on the relay listener.
+[Compare the measured trade-offs](production-readiness.md#how-many-http2-connections-should-a-caller-open)
+before increasing the count. A larger pool does not change the relay's
+per-stream authorization, exit selection, tunnel credit or replay bounds.
+When downloads slow interactive work, [test one connection reserved
+for small calls](production-readiness.md#should-small-requests-share-connections-with-large-transfers).
+Use a separate pool for transfers and bound total admission in your
+application. The same split reduced upload throughput in some tests.
+
+* **Capacity.** All connections and clones share 16 call slots in total.
+  `Http2CallError::Busy` means
+  the SDK declined the call before dispatch. Bound application concurrency
+  and leave room for the request and collected response of every active
+  call. The HTTP/2 receive windows are 5 MiB per stream and 16 MiB per
+  connection. They control flow separately from the configured body limits
+  and [tunnel credit](http-load.md#measure-larger-http-windows).
+* **Connection lifetime.** The HTTPS listener must negotiate `h2` through
+  ALPN. All connections open in parallel under one `CallerConfig::timeout`.
+  If any attempt fails, setup releases the rest. Each subsequent call has
+  its own deadline. The caller rotates through connections, skipping
+  known closures before dispatch. There is no fallback or automatic
+  reconnect. Use `session.active_connections()` to monitor the remaining
+  count. Open a replacement pool for future calls after a disconnect or
+  a trust change. Let existing calls finish and drop all old clones.
+* **Uncertain outcomes.** A timeout, disconnect or dropped future after
+  dispatch can leave the service outcome unknown. Check the operation at
+  the destination before deciding whether to submit it again. The SDK
+  never replays a request.
+
 ### One exit node per identity
 
 Give each exit-node host its own device UUID, certificate and private key.
@@ -326,6 +383,44 @@ headers, fixes the origin to HTTPS, bounds request and response bodies, follows
 no redirects and never retries. A transport error marked `uncertain` means the
 origin may have applied a side effect; the application must decide whether a
 new call is safe.
+
+### Reuse Node HTTPS connections
+
+For repeated calls to a standalone HTTP proxy, keep one pool per
+application and trust context. The example uses the `relay` client above.
+
+```js
+const { createRelayCallPool } = require('@agentuplink/sdk')
+const pool = createRelayCallPool(relay, 3)
+const target = {
+  exitNodeGroupId: '77777777-7777-4777-8777-777777777777',
+  serviceId: '88888888-8888-4888-8888-888888888888',
+}
+
+try {
+  for (const path of ['/status', '/status?detail=1']) {
+    const response = await pool.call({ ...target, path })
+    console.log(response.status)
+  }
+} finally {
+  pool.close()
+}
+```
+
+The limit of 1–16 covers concurrent calls, including token acquisition,
+and caps HTTP/1.1 sockets. Connections open as needed. The pool asks for
+a current token on every valid call and keeps the client's origin, CA,
+TLS settings, deadline and body limits. Set a timeout in the token
+provider itself. The HTTP deadline starts after it returns.
+
+`POOL_BUSY` and `POOL_CLOSED` reject a call before token acquisition
+or dispatch. `close()` stops admission immediately and releases sockets
+when admitted calls finish. The pool never replays a request, including
+after a disconnect. Treat `uncertain` errors as potentially applied.
+Plain `relay.call()` and scoped protocol requests still open fresh
+connections. This pool affects only the caller-to-relay leg.
+See the [paired HTTP/1.1 measurements](production-readiness.md#how-much-does-node-keep-alive-save)
+for the effect on serial and concurrent traffic.
 
 The package declares Node 22 or later, but the current ML-DSA-65 and strict
 hybrid verification path is tested with Node 26 and an OpenSSL 3.5-or-newer

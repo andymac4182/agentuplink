@@ -7,6 +7,10 @@ rust-version = "1.100"
 license = "MIT"
 publish = false
 
+[features]
+# Only the disposable local fleet test uses the page loader.
+fleet-fixture = []
+
 [dependencies]
 tunnel-authority-core = { path = "../tunnel-authority-core" }
 async-trait = "0.1.92"

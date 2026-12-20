@@ -490,6 +490,7 @@ impl Harness {
             acp_services,
             fs_services,
             device_send_buffer_bytes: None,
+            http_window_kib: tunnel_relay::HttpWindow::Standard,
         })
     }
 }
@@ -527,6 +528,8 @@ pub struct RunningHarness {
     /// socket of production cluster relays started from this harness. `None`
     /// keeps the operating-system default, as production does.
     pub(crate) device_send_buffer_bytes: Option<u32>,
+    /// The production cluster only raises HTTP credit in explicit opt-in tests.
+    pub(crate) http_window_kib: tunnel_relay::HttpWindow,
 }
 
 /// One seeded filesystem service and the grant operations it carries.

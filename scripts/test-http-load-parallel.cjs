@@ -8,6 +8,7 @@ if (process.env.HTTP_LOAD_PARALLEL_FIXTURE === '1') {
   const http2 = require('node:http2');
   const metrics = require(require('node:path').join(__dirname, 'http-load-metrics.cjs'));
   const direct = process.env.HTTP_LOAD_DIRECT_FIXTURE === '1';
+  const shortBody = process.env.HTTP_LOAD_SHORT_BODY === '1';
   const responseDelayMs = direct ? 20 : 600;
 
   http2.connect = () => {
@@ -45,8 +46,9 @@ if (process.env.HTTP_LOAD_PARALLEL_FIXTURE === '1') {
           request.emit('response', {':status':200});
           const label = direct || !(index % 2) ? 'a' : 'b';
           request.emit('data', Buffer.from(`${label}:${phase}:${index}\n`));
-          const byte = process.env.HTTP_LOAD_INVALID_BODY === '1' ? 0 : 0x7a;
-          request.emit('data', Buffer.alloc(256, byte));
+          const body = Buffer.alloc(shortBody ? 128 : 256, 0x7a);
+          if (process.env.HTTP_LOAD_INVALID_BODY === '1') body[index % 2 ? 255 : 0] = 0;
+          request.emit('data', body);
           request.emit('end');
         }, responseDelayMs);
       };
@@ -110,8 +112,38 @@ if (process.env.HTTP_LOAD_PARALLEL_FIXTURE === '1') {
     assert.ok(result.attempted > 0);
     assert.equal(result.failed, result.attempted);
     assert.equal(result.errors.INVALID_BODY, result.attempted);
+    assert.deepEqual(result.bodyMismatches, {minOffset:0, maxOffset:255, unconfirmed:0});
+    assert.equal(result.errors.SHORT_BODY, undefined);
     const last = result.intervals.at(-1).second;
     assert.equal(Math.floor(result.elapsedMs / 1000), last);
+    assert.ok(result.elapsedMs < plan.seconds * 1000);
+  });
+
+  test('missing path timing is a parallel fatal halt followed by an outstanding-call drain', () => {
+    const plan = {...config, pathTiming:true, seconds:30, warmup:0};
+    const result = runFixture(plan);
+    assert.ok(result.failures.includes('INCOMPLETE_RUN'));
+    assert.ok(result.failures.includes('INVALID_TIMING_HEADER'));
+    assert.ok(result.failures.includes('REQUEST_ERRORS'));
+    assert.ok(result.attempted > 0 && result.attempted <= config.concurrency);
+    assert.equal(result.ok, 0);
+    assert.equal(result.failed, result.attempted);
+    assert.equal(result.errors.INVALID_TIMING_HEADER, result.attempted);
+    assert.equal(result.pathTiming.count, 0);
+    assert.ok(result.elapsedMs < plan.seconds * 1000);
+  });
+
+  test('a short parallel body is fatal as SHORT_BODY and drains outstanding calls', () => {
+    const plan = {...config, seconds:30, warmup:0};
+    const result = runFixture(plan, {HTTP_LOAD_SHORT_BODY:'1'});
+    assert.ok(result.failures.includes('INCOMPLETE_RUN'));
+    assert.ok(result.failures.includes('SHORT_BODY'));
+    assert.ok(result.failures.includes('REQUEST_ERRORS'));
+    assert.ok(result.attempted > 0 && result.attempted <= config.concurrency);
+    assert.equal(result.ok, 0);
+    assert.equal(result.failed, result.attempted);
+    assert.equal(result.errors.SHORT_BODY, result.attempted);
+    assert.equal(result.errors.INVALID_BODY, undefined);
     assert.ok(result.elapsedMs < plan.seconds * 1000);
   });
 

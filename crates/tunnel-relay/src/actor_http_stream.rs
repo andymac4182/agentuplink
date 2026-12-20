@@ -30,7 +30,7 @@
 use tokio::sync::watch;
 use tunnel_http_bridge::{PauseController, PauseSignal};
 use tunnel_http_forward::{RecordTracker, TrackerSnapshot};
-use tunnel_protocol::{ResultDetail, reset_reason};
+use tunnel_protocol::{HttpWindow, ResultDetail, reset_reason};
 
 #[path = "actor_http_stream_state.rs"]
 mod half_close;
@@ -106,18 +106,6 @@ pub(crate) enum HttpRead {
     Closed,
 }
 
-/// What the actor does with one read request, decided from stream state
-/// alone.
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) enum ReadStep {
-    /// Answer immediately.
-    Reply(HttpRead),
-    /// Deliver this chunk; its bytes are now owed as receive credit.
-    Chunk(Vec<u8>),
-    /// Nothing to deliver yet: park the reader.
-    Park,
-}
-
 /// The owner's record position and holdings when it froze its writer for a
 /// scheduled rotation.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -136,7 +124,7 @@ pub(crate) struct HttpFreezeCapture {
 /// The filesystem adapter shares the carrier but has no such status.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum StatusGrace {
-    Ineligible,
+    Filesystem,
     Eligible,
     Until(tokio::time::Instant),
 }
@@ -256,6 +244,13 @@ pub(super) enum HttpWindows {
         request: usize,
         response_pool: tunnel_http_bridge::stream::ResponseBudget,
     },
+    /// An explicitly matched M2 profile.  The response pool is deliberately
+    /// separate from the ordinary v1/split pool: large credits are opt-in,
+    /// symmetric, and remain reserved until the stream is forgotten.
+    Large {
+        selected: HttpWindow,
+        response_pool: tunnel_http_bridge::stream::ResponseBudget,
+    },
 }
 
 impl HttpWindows {
@@ -308,12 +303,38 @@ impl HttpWindows {
         }
     }
 
+    /// Negotiate the relay's explicit M2 HTTP profile after the protocol
+    /// HELLO/WELCOME capability selection.  Keeping this alongside the
+    /// legacy method is intentional: old split-v1 exits retain their exact
+    /// admission and reservation behavior, while the new profile cannot be
+    /// selected accidentally by a Standard relay.
+    pub(super) fn negotiate_configured(
+        budget: &QueueBudget,
+        features: &[String],
+        selected: HttpWindow,
+    ) -> Self {
+        if !selected.is_standard() && selected.select(features) == selected {
+            return Self::Large {
+                selected,
+                response_pool: tunnel_http_bridge::stream::ResponseBudget::extended(),
+            };
+        }
+        Self::negotiate(budget, features)
+    }
+
+    /// Whether this session has selected the opt-in symmetric profile.
+    pub(super) const fn is_extended(self) -> bool {
+        matches!(self, Self::Large { .. })
+    }
+
     pub(super) fn reserve(&mut self, http: &HttpStreamState) {
         match self {
             // A single transfer can use the full window. Once a reader
             // is active, only promise one whole record to each newcomer.
             Self::Legacy { response, .. } => *response = tunnel_http_forward::MAX_RECORD_LEN,
-            Self::Split { response_pool, .. } => response_pool.reserve(http.receive_window),
+            Self::Split { response_pool, .. } | Self::Large { response_pool, .. } => {
+                response_pool.reserve(http.receive_window)
+            }
         }
     }
 
@@ -358,6 +379,13 @@ impl HttpWindows {
                 request,
                 response_pool,
             } => (request, response_pool.grant(request)),
+            Self::Large {
+                selected,
+                response_pool,
+            } => {
+                let grant = response_pool.grant(selected.bytes());
+                (grant, grant)
+            }
         }
     }
 }
@@ -557,7 +585,10 @@ pub(crate) struct HttpMaintenance {
     pub(super) status_wakes: deadline_wake::DeadlineWakes,
     /// Sessions whose required HTTP `CANCEL` could not be queued, collected
     /// where the send was refused and fenced after the command.
-    pub(crate) cancel_undeliverable: Vec<SessionKey>,
+    cancel_undeliverable: Vec<(SessionKey, CancelRefusal)>,
+    /// Required CANCELs that could not reach the control writer. Preserve
+    /// the cause at the refusal, before session cleanup releases capacity.
+    pub(super) cancel_refusals: [u64; 4],
     /// How many sessions had their HTTP streams visited to re-publish a
     /// freeze transition (a local counter for regression tests).
     pub(crate) freeze_stream_scans: u64,
@@ -574,9 +605,43 @@ pub(crate) struct HttpMaintenance {
     /// writer still full, so re-parked it.  The retry checks the writer's
     /// room before popping, so this stays near zero; it is kept to show that.
     pub(crate) writer_reparks_total: u64,
+    /// One bucket per HTTP OPEN queued for the first time. A queued OPEN
+    /// alone says nothing about authorization or a side effect at the exit.
+    pub(super) initial_response_windows: [u64; 4],
+    /// Only previously unadvertised bytes on HTTP and 9P streams. Each
+    /// increase counts once, when the writer first accepts the new limit.
+    pub(super) delayed_credit_on_read: u64,
+    pub(super) delayed_credit_on_command: u64,
+    pub(super) delayed_credit_on_sweep: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CancelRefusal {
+    Encoding,
+    Budget,
+    Full,
+    Closed,
+}
+
+impl CancelRefusal {
+    const fn label(self) -> &'static str {
+        crate::runtime::HTTP_CANCEL_REFUSALS[self as usize]
+    }
 }
 
 impl HttpMaintenance {
+    pub(super) fn note_initial_response_window(&mut self, window: u64) {
+        let index = match window {
+            ..=131_072 => 0,
+            262_144 => 1,
+            524_288 => 2,
+            1_048_576 => 3,
+            _ => return,
+        };
+        let count = &mut self.initial_response_windows[index];
+        *count = count.saturating_add(1);
+    }
+
     pub(crate) fn note_writer_held(&mut self, key: &SessionKey, stream_id: u64) {
         if let Some(streams) = self.writer_held.get_mut(key) {
             streams.insert(stream_id);
@@ -609,10 +674,11 @@ impl HttpMaintenance {
     }
 }
 
-/// A temporarily full carrier returns the exact unsequenced body for
-/// the ordered HTTP retry queue. All other refusals end the write.
+/// Return the unsequenced body if a writer slot was unavailable. The
+/// actor can park it on a full queue or a confirmed recovery handoff.
 pub(super) enum HttpQueueError {
     WriterFull(Vec<u8>),
+    WriterClosed(Vec<u8>),
     Refused(&'static str),
 }
 
@@ -665,7 +731,9 @@ pub(super) fn enqueue_http_chunk(
             budget.pressure().record_data_refusal();
             return Err(match error {
                 mpsc::error::TrySendError::Full(()) => WriterFull(frame.payload),
-                mpsc::error::TrySendError::Closed(()) => Refused("REVERSE_CHANNEL_UNAVAILABLE"),
+                mpsc::error::TrySendError::Closed(()) => {
+                    HttpQueueError::WriterClosed(frame.payload)
+                }
             });
         }
     };
@@ -703,6 +771,13 @@ pub(super) fn enqueue_http_chunk(
 }
 
 impl HttpStreamState {
+    /// The shared raw-stream state is also used by filesystem 9P.  Large
+    /// HTTP reservations must include retained HTTP streams, but never make
+    /// a filesystem stream consume the HTTP response pool.
+    pub(crate) fn is_http_forward(&self) -> bool {
+        !matches!(self.status_grace, StatusGrace::Filesystem)
+    }
+
     pub(crate) fn new(
         frozen: bool,
         receive_window: usize,
@@ -732,7 +807,7 @@ impl HttpStreamState {
                 status_grace: if operation == HTTP_FORWARD_STREAM_OPERATION {
                     StatusGrace::Eligible
                 } else {
-                    StatusGrace::Ineligible
+                    StatusGrace::Filesystem
                 },
                 freeze_tx,
                 recorded: OnceLatch::default(),
@@ -870,15 +945,15 @@ impl HttpStreamState {
         self.buffered = buffered;
         self.buffered_high_water = self.buffered_high_water.max(buffered);
         self.chunks.push_back(payload);
-        self.wake_reader();
         true
     }
 
-    fn wake_reader(&mut self) {
-        // Data is served on the next explicit read so the credit release and
-        // WINDOW_UPDATE happen on the actor's read path; a parked reader is
-        // only woken here and immediately re-reads.
-        if let Some(reader) = self.reader.take() {
+    /// Wake only after applying the whole ordered batch. The reader must
+    /// come back through the actor to release bytes and advertise credit.
+    pub(super) fn wake_reader(&mut self) {
+        if (!self.chunks.is_empty() || self.receive.fin_received())
+            && let Some(reader) = self.reader.take()
+        {
             let _ = reader.send(HttpRead::Data(Vec::new()));
         }
     }
@@ -886,7 +961,6 @@ impl HttpStreamState {
     pub(crate) fn accept_fin(&mut self) {
         // A repeated FIN is refused by the machine and changes nothing.
         self.receive.apply(ReceiveEvent::Fin);
-        self.wake_reader();
     }
 
     /// Publish why the owner actor is tearing this stream down, so an ingress
@@ -977,35 +1051,41 @@ impl HttpStreamState {
         })
     }
 
-    /// Decide one read.  A delivered chunk moves its bytes from the buffer
-    /// to the owed receive credit; the caller advertises that credit and
-    /// calls [`Self::settle_credit`] once the WINDOW_UPDATE is queued.
-    pub(crate) fn next_read(&mut self, stream_terminal: bool) -> ReadStep {
+    /// Return only the bytes the reader's channel accepted. Cancellation
+    /// can race the actor's initial is_closed check. Keep rejected DATA
+    /// charged and first in line, and a rejected FIN available exactly once.
+    fn serve_read(&mut self, stream_terminal: bool, response: oneshot::Sender<HttpRead>) -> usize {
         if let Some(reason) = self.receive.reset() {
-            return ReadStep::Reply(HttpRead::Reset(reason));
-        }
-        if self.send.reset_requested().is_some() {
-            return ReadStep::Reply(HttpRead::Closed);
-        }
-        if let Some(chunk) = self.chunks.pop_front() {
+            let _ = response.send(HttpRead::Reset(reason));
+        } else if self.send.reset_requested().is_some() {
+            let _ = response.send(HttpRead::Closed);
+        } else if let Some(chunk) = self.chunks.pop_front() {
             let len = chunk.len();
+            if let Err(HttpRead::Data(chunk)) = response.send(HttpRead::Data(chunk)) {
+                self.chunks.push_front(chunk);
+                return 0;
+            }
             self.buffered = self.buffered.saturating_sub(len);
             self.delivered_bytes = self.delivered_bytes.saturating_add(len as u64);
             self.credit_owed = self.credit_owed.saturating_add(len as u64);
-            return ReadStep::Chunk(chunk);
+            return len;
+        } else if let Ok(next) = self.receive.on_event(ReceiveEvent::DeliverFin) {
+            if response.send(HttpRead::Fin).is_ok() {
+                self.receive = next;
+            }
+        } else if stream_terminal {
+            let _ = response.send(HttpRead::Closed);
+        } else {
+            self.park_reader(response);
         }
-        // Legal only with a FIN buffered and not yet delivered.
-        if self.receive.apply(ReceiveEvent::DeliverFin) {
-            return ReadStep::Reply(HttpRead::Fin);
-        }
-        if stream_terminal {
-            return ReadStep::Reply(HttpRead::Closed);
-        }
-        ReadStep::Park
+        0
     }
 
     /// Park a reader; a reader it replaces learns the stream closed.
     pub(crate) fn park_reader(&mut self, reader: oneshot::Sender<HttpRead>) {
+        if reader.is_closed() {
+            return;
+        }
         if let Some(previous) = self.reader.replace(reader) {
             let _ = previous.send(HttpRead::Closed);
         }
@@ -1102,63 +1182,139 @@ impl RelayActor {
         operation_id: &str,
         response: oneshot::Sender<HttpRead>,
     ) {
+        if response.is_closed() {
+            return;
+        }
         let Some(session) = self.session_mut(key) else {
             let _ = response.send(HttpRead::Closed);
             return;
         };
-        let data_tx = session.data_tx().cloned();
-        let queue_budget = session.queue_budget.clone();
-        let generation = session.generation;
-        let epoch = session.key.epoch;
-        let Some(stream) = session.streams.get_mut(&stream_id) else {
+        let Some(stream) = session
+            .streams
+            .get_mut(&stream_id)
+            .filter(|s| s.operation_id == operation_id)
+        else {
             let _ = response.send(HttpRead::Closed);
             return;
         };
-        if stream.operation_id != operation_id {
-            let _ = response.send(HttpRead::Closed);
-            return;
-        }
-        // A released stream (its `closed` fired: a refused OPEN, M6-C210, or
-        // a consumer close of a pending OPEN) delivers nothing more, even
-        // while its roster entry waits for its FORGET.
-        let terminal = stream.terminal || stream.closed.is_cancelled();
         let Some(http) = stream.http.as_mut() else {
             let _ = response.send(HttpRead::Closed);
             return;
         };
-        match http.next_read(terminal) {
-            ReadStep::Reply(read) => {
-                let _ = response.send(read);
-            }
-            ReadStep::Park => http.park_reader(response),
-            ReadStep::Chunk(chunk) => {
-                let len = chunk.len();
-                release_m2_bytes(&queue_budget, stream, len);
-                stream.receive_bytes = stream.receive_bytes.saturating_add(len);
-                // Advertise the released credit.  The update is applied to
-                // the sequence only once it is queued, so a refused queue
-                // slot -- or no active carrier at all -- keeps the debt
-                // instead of recording credit the connector never learns
-                // about.  `redrive_owed_http_credit` pays that debt when a
-                // carrier is writable again (M4-29).
-                if let Some(data_tx) = data_tx {
-                    Self::advertise_owed_http_credit(
-                        stream,
-                        stream_id,
-                        &data_tx,
-                        &queue_budget,
-                        epoch,
-                        generation,
-                    );
+        let terminal = stream.terminal || stream.closed.is_cancelled();
+        let len = http.serve_read(terminal, response);
+        if len == 0 {
+            return;
+        }
+        release_m2_bytes(&session.queue_budget, stream, len);
+        stream.receive_bytes = stream.receive_bytes.saturating_add(len);
+        // Advertise the released credit.  The update is applied to
+        // the sequence only once it is queued, so a refused queue
+        // slot -- or no active carrier at all -- keeps the debt
+        // instead of recording credit the connector never learns
+        // about. Track a refused update once, even when the reader
+        // consumes several more chunks while the writer is full.
+        // With no carrier the activation path reissues credit.
+        if let Some(carrier) = &session.active_carrier {
+            let reissue = stream.credit_reissue_pending;
+            // A slot may have opened after an earlier refusal. Leave
+            // ACKs and deferred terminals first use of it this turn.
+            let published = if session.owed_acks.is_empty()
+                && !session.terminal_fin_failure_deadline.is_armed()
+            {
+                Self::advertise_owed_http_credit(
+                    stream,
+                    stream_id,
+                    &carrier.tx,
+                    &session.queue_budget,
+                    session.key.epoch,
+                    session.generation,
+                )
+            } else {
+                None
+            };
+            match published {
+                Some(total) if reissue || total > len as u64 => {
+                    session.http_credit_waiting.retain(|&id| id != stream_id);
+                    let counter = &mut self.http_maintenance.delayed_credit_on_read;
+                    *counter = counter.saturating_add(total.saturating_sub(len as u64));
                 }
-                let _ = response.send(HttpRead::Data(chunk));
+                None if !session.http_credit_waiting.contains(&stream_id) => {
+                    session.http_credit_waiting.push_back(stream_id);
+                }
+                _ => {}
             }
         }
     }
 
+    /// A full writer can leave the exit waiting for a WINDOW_UPDATE while
+    /// the reader waits for that very stream to send more DATA. Use traffic
+    /// on the same session to notice space before the 500 ms fallback tick.
+    /// Preserve ACK priority. Send a deferred request FIN or RESET first so
+    /// an exit that already sent its reply can release its stream slot.
+    fn retry_http_writer_controls(&mut self, scope: &DeviceScope) {
+        let Some(session) = self.sessions.get(scope) else {
+            return;
+        };
+        let terminals = session.terminal_fin_failure_deadline.is_armed();
+        if Self::rotation_frozen(session)
+            || session
+                .data_tx()
+                .is_none_or(|tx| tx.is_closed() || tx.capacity() == 0)
+            || session
+                .queue_budget
+                .limit()
+                .saturating_sub(session.queue_budget.used())
+                < tunnel_protocol::HEADER_LEN
+        {
+            return;
+        }
+        if !session.owed_acks.is_empty() {
+            self.retry_owed_acks(&session.key.clone());
+            return;
+        }
+        if terminals {
+            self.retry_failed_terminals(&session.key.clone());
+        }
+        let Some(session) = self.sessions.get_mut(scope) else {
+            return;
+        };
+        let Some(carrier) = &session.active_carrier else {
+            return;
+        };
+        let tx = &carrier.tx;
+        // Bound both retries and checks for credit already paid by another
+        // read, rotation or tick. FORGET removes the ID with the stream.
+        const MAX_UPDATES_PER_TURN: usize = 8;
+        let limit = tx.capacity().min(MAX_UPDATES_PER_TURN);
+        for _ in 0..limit {
+            let Some(&id) = session.http_credit_waiting.front() else {
+                break;
+            };
+            if let Some(stream) = session.streams.get_mut(&id)
+                && !stream.terminal
+            {
+                let Some(paid) = Self::advertise_owed_http_credit(
+                    stream,
+                    id,
+                    tx,
+                    &session.queue_budget,
+                    session.key.epoch,
+                    session.generation,
+                ) else {
+                    // A full queue leaves the oldest stream first in line.
+                    break;
+                };
+                let counter = &mut self.http_maintenance.delayed_credit_on_command;
+                *counter = counter.saturating_add(paid);
+            }
+            session.http_credit_waiting.pop_front();
+        }
+    }
+
     /// Queue one WINDOW_UPDATE carrying every byte of receive credit this
-    /// stream's reads have released and not yet advertised.  Returns whether
-    /// nothing is owed any more.
+    /// stream's reads have released and not yet advertised. Returns the
+    /// newly published byte count, or `None` if the update is still owed.
     ///
     /// The debt is settled only once the update is queued; the sequence's
     /// advertised credit moves in the same step, so a refusal leaves both the
@@ -1170,10 +1326,10 @@ impl RelayActor {
         queue_budget: &QueueBudget,
         epoch: u64,
         generation: u64,
-    ) -> bool {
+    ) -> Option<u64> {
         let owed = stream.http.as_ref().map_or(0, HttpStreamState::credit_owed);
-        if owed == 0 {
-            return true;
+        if owed == 0 && !stream.credit_reissue_pending {
+            return Some(0);
         }
         Self::advertise_receive_credit(
             stream,
@@ -1184,6 +1340,7 @@ impl RelayActor {
             epoch,
             generation,
         )
+        .then_some(owed)
     }
 
     /// Queue one WINDOW_UPDATE carrying the stream's whole advertised
@@ -1232,8 +1389,8 @@ impl RelayActor {
     /// at activation, and a 65,536-byte `Rread` parked five bytes short.
     ///
     /// Each debt is cleared only when its update is queued. A refusal stops
-    /// this pass and leaves every unpaid debt for the next call, so the actor
-    /// tick retries until the successor's queue has room (review of M4-52:
+    /// publication and indexes the remaining HTTP and 9P streams for early
+    /// retry. The tick also retries until the successor has room (M4-52:
     /// the first pass after activation competes with the re-driven held
     /// frames for the same bounded channel). Echo and filesystem streams are
     /// covered alike. A no-op without an active carrier.
@@ -1247,6 +1404,8 @@ impl RelayActor {
         let queue_budget = session.queue_budget.clone();
         let generation = session.generation;
         let epoch = session.key.epoch;
+        let mut paid = 0_u64;
+        let mut blocked = false;
         for (&stream_id, stream) in &mut session.streams {
             if stream.terminal {
                 stream.credit_reissue_pending = false;
@@ -1256,18 +1415,37 @@ impl RelayActor {
             if owed == 0 && !stream.credit_reissue_pending {
                 continue;
             }
-            if !Self::advertise_receive_credit(
-                stream,
-                stream_id,
-                owed,
-                &data_tx,
-                &queue_budget,
-                epoch,
-                generation,
-            ) {
-                break;
+            if blocked
+                || !Self::advertise_receive_credit(
+                    stream,
+                    stream_id,
+                    owed,
+                    &data_tx,
+                    &queue_budget,
+                    epoch,
+                    generation,
+                )
+            {
+                blocked = true;
+                if stream.http.is_some() && !session.http_credit_waiting.contains(&stream_id) {
+                    session.http_credit_waiting.push_back(stream_id);
+                }
+                continue;
             }
+            paid = paid.saturating_add(owed);
         }
+        // A sweep can settle a previous refusal before the next command.
+        // A new refusal must go to the back, even for that same stream.
+        session.http_credit_waiting.retain(|id| {
+            session.streams.get(id).is_some_and(|stream| {
+                !stream.terminal
+                    && stream.http.as_ref().is_some_and(|http| {
+                        stream.credit_reissue_pending || http.credit_owed() != 0
+                    })
+            })
+        });
+        let counter = &mut self.http_maintenance.delayed_credit_on_sweep;
+        *counter = counter.saturating_add(paid);
     }
 
     /// Mark every live stream's whole connector-to-relay receive credit for
@@ -1338,32 +1516,41 @@ impl RelayActor {
                 // expired and a burst of consumer load ended the whole device
                 // session with `TERMINAL_FIN_TIMEOUT`.
                 stream.pending_terminal.get_or_insert(Terminal::Fin);
-                stream.terminal_fin_failure = true;
+                // The ordered FIN is already retained for the successor.
+                // Reporting failure here would abort the ingress pump.
+                if session.active_disconnect_pending() {
+                    return true;
+                }
             }
             queued
         };
         if !queued {
-            self.arm_terminal_fin_failure_deadline(key);
+            self.mark_terminal_fin_failure(key, stream_id);
         }
         queued
     }
 
     /// Queue a scoped control `CANCEL` for an HTTP stream whose local
-    /// cancellation cannot reach the device in order yet.  Returns whether
-    /// it entered the bounded control queue.
-    pub(super) fn send_http_cancel(session: &mut DeviceSession, stream_id: u64) -> bool {
+    /// cancellation cannot reach the device in order yet. Record a send
+    /// only after the control writer accepts the message.
+    fn send_http_cancel(session: &mut DeviceSession, stream_id: u64) -> Result<(), CancelRefusal> {
         let Some(stream) = session.streams.get(&stream_id) else {
-            return true;
+            return Ok(());
         };
-        let Ok(message) = wire::encode_control_message(&wire::cancel(
+        let message = wire::encode_control_message(&wire::cancel(
             &session.key.session_id,
             session.key.epoch,
             stream_id,
             &stream.operation_id,
-        )) else {
-            return false;
-        };
-        let delivered = queue_control(&session.control_tx, &session.queue_budget, message).is_ok();
+        ))
+        .map_err(|_| CancelRefusal::Encoding)?;
+        queue_control(&session.control_tx, &session.queue_budget, message).map_err(|reason| {
+            match reason {
+                QueueRefusal::Budget => CancelRefusal::Budget,
+                QueueRefusal::Full => CancelRefusal::Full,
+                QueueRefusal::Closed => CancelRefusal::Closed,
+            }
+        })?;
         if let Some(http) = session
             .streams
             .get_mut(&stream_id)
@@ -1371,23 +1558,26 @@ impl RelayActor {
         {
             http.note_cancel();
         }
-        delivered
+        Ok(())
     }
 
     /// Send the scoped `CANCEL` a local cancellation needs, when it needs
     /// one, and remember the session for fencing if it could not be queued.
     pub(super) fn cancel_http_if_needed(&mut self, key: &SessionKey, stream_id: u64, reason: u16) {
-        let undeliverable = self.session_mut(key).is_some_and(|session| {
-            let needed = reason == reset_reason::CANCELLED
-                && session
-                    .streams
-                    .get(&stream_id)
-                    .and_then(|stream| stream.http.as_ref())
-                    .is_some_and(HttpStreamState::cancel_needed);
-            needed && !Self::send_http_cancel(session, stream_id)
-        });
-        if undeliverable {
-            self.http_maintenance.cancel_undeliverable.push(key.clone());
+        if reason == reset_reason::CANCELLED
+            && let Some(session) = self.session_mut(key)
+            && session
+                .streams
+                .get(&stream_id)
+                .and_then(|stream| stream.http.as_ref())
+                .is_some_and(HttpStreamState::cancel_needed)
+            && let Err(cause) = Self::send_http_cancel(session, stream_id)
+        {
+            let count = &mut self.http_maintenance.cancel_refusals[cause as usize];
+            *count = count.saturating_add(1);
+            self.http_maintenance
+                .cancel_undeliverable
+                .push((key.clone(), cause));
         }
     }
 
@@ -1449,34 +1639,31 @@ impl RelayActor {
             if matches!(sent_terminal, Some(Terminal::Reset(_))) {
                 return outcome;
             }
-            if frozen {
-                // A FIN that was only pending was never sequenced, so the
-                // RESET replaces it.
-                stream.pending_terminal = Some(Terminal::Reset(reason));
-                if let Some(http) = stream.http.as_mut() {
-                    http.note_reset_deferred();
-                }
-                true
-            } else {
-                stream.pending_terminal = None;
-                let queued = Self::queue_stream_terminal_frame_mode(
+            // Replace a FIN that has not been sequenced. A frozen or
+            // disappearing writer retains the RESET for the successor.
+            stream.pending_terminal = None;
+            if !frozen
+                && Self::queue_stream_terminal_frame_mode(
                     session,
                     stream_id,
                     Terminal::Reset(reason),
                     true,
-                );
-                if !queued && let Some(stream) = session.streams.get_mut(&stream_id) {
-                    // Keep the RESET for an ordered retry (every tick while
-                    // the failure deadline runs, and on ACK/WINDOW_UPDATE):
-                    // a refused writer queue must not strand the device.
+                )
+            {
+                true
+            } else {
+                let deferred = frozen || session.active_disconnect_pending();
+                if let Some(stream) = session.streams.get_mut(&stream_id) {
                     stream.pending_terminal = Some(Terminal::Reset(reason));
-                    stream.terminal_fin_failure = true;
+                    if deferred && let Some(http) = stream.http.as_mut() {
+                        http.note_reset_deferred();
+                    }
                 }
-                queued
+                deferred
             }
         };
         if !queued {
-            self.arm_terminal_fin_failure_deadline(key);
+            self.mark_terminal_fin_failure(key, stream_id);
         }
         // The device must learn of a cancellation that is not on the wire
         // yet — deferred behind a freeze or refused by the writer queue — so
@@ -1491,26 +1678,36 @@ impl RelayActor {
         outcome
     }
 
-    /// Retry the ordered terminals a refused writer queue left pending on a
-    /// session whose terminal-failure deadline is running.
+    /// The first-refusal map already holds the affected IDs in stream
+    /// order. Avoid walking and sorting the whole roster on a busy tunnel.
+    /// `flush_pending_terminal` removes each paid ID and leaves the other
+    /// streams' original deadlines intact.
     pub(super) fn retry_failed_terminals(&mut self, key: &SessionKey) {
-        let stream_ids = self
-            .session_for(key)
-            .filter(|session| session.terminal_fin_failure_deadline.is_armed())
-            .map(|session| {
-                let mut ids = session
-                    .streams
-                    .iter()
-                    .filter(|(_, stream)| {
-                        stream.terminal_fin_failure && stream.pending_terminal.is_some()
-                    })
-                    .map(|(stream_id, _)| *stream_id)
-                    .collect::<Vec<_>>();
-                ids.sort_unstable();
-                ids
+        let Some(session) = self.session_for(key) else {
+            return;
+        };
+        if !session.terminal_fin_failure_deadline.is_armed() || Self::rotation_frozen(session) {
+            return;
+        }
+        let Some(tx) = session.data_tx().cloned() else {
+            return;
+        };
+        let ids = session
+            .terminal_fin_failed_at
+            .keys()
+            .copied()
+            .filter(|id| {
+                session.streams.get(id).is_some_and(|stream| {
+                    stream.terminal_fin_failure
+                        && stream.pending_terminal.is_some()
+                        && stream.pending_records.is_empty()
+                })
             })
-            .unwrap_or_default();
-        for stream_id in stream_ids {
+            .collect::<Vec<_>>();
+        for stream_id in ids {
+            if tx.capacity() == 0 || tx.is_closed() {
+                break;
+            }
             self.flush_pending_terminal(key, stream_id);
         }
     }
@@ -1582,18 +1779,60 @@ impl RelayActor {
         true
     }
 
-    /// After one command: re-publish the writer-freeze state of the sessions
-    /// that command could have changed (streams are visited only on an actual
-    /// freeze transition), and fence any session whose required HTTP
-    /// cancellation could not be queued.  Per-frame traffic names its
-    /// session, so this is O(1) for it rather than O(devices × streams).
+    pub(super) fn refresh_tick_http_freezes(&mut self, keys: &[SessionKey]) {
+        let mut visited = 0_u64;
+        for key in keys {
+            if self
+                .session_mut(key)
+                .is_some_and(Self::refresh_session_http_freeze)
+            {
+                visited += 1;
+            }
+        }
+        self.http_maintenance.freeze_stream_scans = self
+            .http_maintenance
+            .freeze_stream_scans
+            .saturating_add(visited);
+    }
+
     pub(super) async fn after_command_http_maintenance(&mut self, scope: HttpMaintenanceScope) {
+        // Retry only the session named by a scoped command. A sibling's
+        // parked write waits for its own command or the next tick, so it
+        // cannot take the current session's slot from an ACK, pending
+        // terminal, or older credit update. Each stream's own queued DATA
+        // still precedes its FIN.
+        let retry_scope = match &scope {
+            HttpMaintenanceScope::Session(scope) => Some(scope.clone()),
+            // A Tick retries each parked session at its existing per-session
+            // point in the maintenance pass. Shutdown/surrender either skip
+            // this hook or remove the sessions, so a second fleet scan here
+            // would be redundant and could reintroduce O(N^2) work.
+            HttpMaintenanceScope::All | HttpMaintenanceScope::None => None,
+        };
+        self.refresh_http_session_state(scope).await;
+        if let Some(scope) = retry_scope {
+            self.retry_writer_held_http_for_scope(&scope);
+        }
+    }
+
+    /// Publish changes in writer freeze, retry refused controls and fence
+    /// undeliverable cancellations. Ordinary per-frame traffic looks up only
+    /// its own session and skips retries when there is no outstanding work.
+    pub(super) async fn refresh_http_session_state(&mut self, scope: HttpMaintenanceScope) {
         let visited = match scope {
             HttpMaintenanceScope::None => 0,
             HttpMaintenanceScope::Session(scope) => {
-                self.sessions.get_mut(&scope).map_or(0, |session| {
-                    usize::from(Self::refresh_session_http_freeze(session))
-                })
+                if let Some(session) = self.sessions.get_mut(&scope) {
+                    let scanned = Self::refresh_session_http_freeze(session);
+                    if !session.http_credit_waiting.is_empty()
+                        || session.terminal_fin_failure_deadline.is_armed()
+                    {
+                        self.retry_http_writer_controls(&scope);
+                    }
+                    usize::from(scanned)
+                } else {
+                    0
+                }
             }
             HttpMaintenanceScope::All => self
                 .sessions
@@ -1609,15 +1848,16 @@ impl RelayActor {
             return;
         }
         let mut undeliverable = std::mem::take(&mut self.http_maintenance.cancel_undeliverable);
-        undeliverable.sort_by(|left, right| left.session_id.cmp(&right.session_id));
-        undeliverable.dedup();
-        for key in undeliverable {
+        undeliverable.sort_by(|(left, _), (right, _)| left.session_id.cmp(&right.session_id));
+        undeliverable.dedup_by(|(left, _), (right, _)| left == right);
+        for (key, cause) in undeliverable {
             tracing::warn!(
                 device_id = %key.device_id,
                 session_id = %key.session_id,
                 epoch = key.epoch,
                 phase = "http_cancel_undeliverable",
-                "HTTP CANCEL could not enter the control queue; fencing the session"
+                reason = cause.label(),
+                "Fencing the session after a refused HTTP CANCEL"
             );
             self.close_session(&key, CANCEL_UNDELIVERABLE).await;
         }
@@ -1858,6 +2098,69 @@ mod tests {
         HttpStreamState::new(false, WINDOW, HTTP_FORWARD_STREAM_OPERATION)
     }
 
+    fn read_now(http: &mut HttpStreamState, terminal: bool) -> Option<HttpRead> {
+        let (tx, mut rx) = oneshot::channel();
+        let released = http.serve_read(terminal, tx);
+        let read = rx.try_recv().ok();
+        assert_eq!(
+            released,
+            match &read {
+                Some(HttpRead::Data(bytes)) => bytes.len(),
+                _ => 0,
+            }
+        );
+        read
+    }
+
+    #[test]
+    fn refused_data_and_fin_stay_in_order_without_releasing_credit() {
+        // Call the handoff directly to reproduce cancellation after the
+        // fast-path is_closed check, without racing an executor.
+        let (mut http, _) = state();
+        let first = vec![1; 32];
+        let allocation = first.as_ptr();
+        assert!(http.accept_data(first));
+        assert!(http.accept_data(vec![2; 16]));
+        http.accept_fin();
+
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        assert_eq!(http.serve_read(false, tx), 0);
+        assert_eq!(http.buffered(), 48);
+        assert_eq!(http.delivered_bytes, 0);
+        assert_eq!(http.credit_owed(), 0);
+        let Some(HttpRead::Data(first)) = read_now(&mut http, false) else {
+            panic!("first chunk was lost");
+        };
+        assert_eq!(first.as_ptr(), allocation);
+        assert_eq!(first, vec![1; 32]);
+        assert_eq!(
+            read_now(&mut http, false),
+            Some(HttpRead::Data(vec![2; 16]))
+        );
+        assert_eq!(http.buffered(), 0);
+
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        assert_eq!(http.serve_read(true, tx), 0);
+        assert_eq!(read_now(&mut http, true), Some(HttpRead::Fin));
+        assert_eq!(read_now(&mut http, true), Some(HttpRead::Closed));
+        assert_eq!(http.delivered_bytes, 48);
+        assert_eq!(http.credit_owed(), 48);
+    }
+
+    #[test]
+    fn response_window_counts_are_disjoint_and_saturating() {
+        let mut counters = HttpMaintenance::default();
+        for kib in [8, 16, 32, 64, 128, 256, 512, 1024] {
+            counters.note_initial_response_window(kib * 1024);
+        }
+        assert_eq!(counters.initial_response_windows, [5, 1, 1, 1]);
+        counters.initial_response_windows[2] = u64::MAX;
+        counters.note_initial_response_window(512 * 1024);
+        assert_eq!(counters.initial_response_windows, [5, 1, u64::MAX, 1]);
+    }
+
     #[test]
     fn caller_window_is_shared_only_when_requests_are_smaller_than_a_legacy_record() {
         use tunnel_transport::Http2RequestWindow::{Full, Shared};
@@ -2000,13 +2303,75 @@ mod tests {
     }
 
     #[test]
+    fn extended_http_windows_require_a_matching_split_and_peer_cap() {
+        let split = tunnel_protocol::HTTP_WINDOW_SPLIT_FEATURE.to_owned();
+        let budget = QueueBudget::new(tunnel_protocol::HttpWindow::RELAY_QUEUE_BYTES);
+
+        let features = vec![split.clone(), "http-window-max-1024k-v2".to_owned()];
+        let selected = tunnel_protocol::HttpWindow::KiB512.select(&features);
+        let policy = HttpWindows::negotiate_configured(&budget, &features, selected);
+        assert_eq!(selected, tunnel_protocol::HttpWindow::KiB512);
+        assert!(policy.is_extended());
+        assert_eq!(policy.for_open(), (512 * 1024, 512 * 1024));
+
+        let features = vec![split, "http-window-max-512k-v2".to_owned()];
+        let selected = tunnel_protocol::HttpWindow::MiB1.select(&features);
+        let policy = HttpWindows::negotiate_configured(&budget, &features, selected);
+        assert_eq!(selected, tunnel_protocol::HttpWindow::KiB512);
+        assert_eq!(policy.for_open(), (512 * 1024, 512 * 1024));
+
+        let features = vec!["http-window-max-512k-v2".to_owned()];
+        let selected = tunnel_protocol::HttpWindow::MiB1.select(&features);
+        let policy = HttpWindows::negotiate_configured(&budget, &features, selected);
+        assert!(selected.is_standard());
+        assert!(!policy.is_extended());
+        assert_eq!(policy.for_open(), (WINDOW, WINDOW));
+    }
+
+    #[test]
+    fn extended_http_grants_are_fair_and_retained_until_forget() {
+        let features = vec![
+            tunnel_protocol::HTTP_WINDOW_SPLIT_FEATURE.to_owned(),
+            "http-window-max-512k-v2".to_owned(),
+        ];
+        let budget = QueueBudget::new(tunnel_protocol::HttpWindow::RELAY_QUEUE_BYTES);
+        let selected = tunnel_protocol::HttpWindow::KiB512.select(&features);
+        let mut policy = HttpWindows::negotiate_configured(&budget, &features, selected);
+        let requested = selected.bytes();
+        assert_eq!(policy.for_open(), (requested, requested));
+
+        let mut grants = Vec::new();
+        for _ in 0..64 {
+            let (request, response) = policy.for_open();
+            assert_eq!(request, response, "extended grants stay symmetric");
+            assert!(request > 0 && request <= requested);
+            grants.push(request);
+            let (state, _) = HttpStreamState::new(false, response, HTTP_FORWARD_STREAM_OPERATION);
+            policy.reserve(&state);
+        }
+        assert!(grants.windows(2).all(|pair| pair[1] <= pair[0]));
+        assert!(
+            grants.iter().sum::<usize>()
+                <= tunnel_http_bridge::stream::ResponseBudget::EXTENDED_POOL_BYTES
+        );
+        assert!(policy.for_open().0 < requested);
+
+        // The actor rebuilds this pool from the retained stream table after
+        // FORGET, so no reservation survives when the table is empty.
+        let fresh = HttpWindows::negotiate_configured(&budget, &features, selected);
+        assert_eq!(fresh.for_open(), (requested, requested));
+    }
+
+    #[test]
     fn reads_cannot_grow_a_smaller_response_window() {
         let (mut http, _watchers) =
             HttpStreamState::new(false, 8_192, HTTP_FORWARD_STREAM_OPERATION);
         for _ in 0..3 {
             assert!(http.accept_data(vec![1; 8_192]));
             assert!(!http.accept_data(vec![2]));
-            assert!(matches!(http.next_read(false), ReadStep::Chunk(data) if data.len() == 8_192));
+            assert!(
+                matches!(read_now(&mut http, false), Some(HttpRead::Data(data)) if data.len() == 8_192)
+            );
         }
         assert_eq!(http.buffered_high_water, 8_192);
     }
@@ -2073,36 +2438,36 @@ mod tests {
         assert!(!http.accept_data(vec![3; 1]));
         assert_eq!(http.buffered(), WINDOW);
         assert_eq!(http.credit_owed(), 0, "receipt never releases credit");
-        let ReadStep::Chunk(chunk) = http.next_read(false) else {
+        let Some(HttpRead::Data(chunk)) = read_now(&mut http, false) else {
             panic!("expected a chunk");
         };
         assert_eq!(chunk.len(), 100_000);
         assert_eq!(http.buffered(), 31_072);
         assert_eq!(http.credit_owed(), 100_000);
         // A refused WINDOW_UPDATE keeps the debt; the next read adds to it.
-        let ReadStep::Chunk(_) = http.next_read(false) else {
+        let Some(HttpRead::Data(_)) = read_now(&mut http, false) else {
             panic!("expected a chunk");
         };
         assert_eq!(http.credit_owed(), WINDOW as u64);
         http.settle_credit();
         assert_eq!(http.credit_owed(), 0);
-        assert_eq!(http.next_read(false), ReadStep::Park);
+        assert_eq!(read_now(&mut http, false), None);
     }
 
     #[test]
     fn response_fin_is_a_half_close_delivered_after_buffered_bytes() {
         let (mut http, _) = state();
-        let (reader, mut parked) = oneshot::channel();
-        http.park_reader(reader);
         assert!(http.accept_data(b"abc".to_vec()));
-        assert_eq!(parked.try_recv(), Ok(HttpRead::Data(Vec::new())), "woken");
         http.accept_fin();
         assert!(!http.completed(), "the owner has not finished its side");
-        assert!(matches!(http.next_read(false), ReadStep::Chunk(_)));
-        assert_eq!(http.next_read(false), ReadStep::Reply(HttpRead::Fin));
+        assert!(matches!(
+            read_now(&mut http, false),
+            Some(HttpRead::Data(_))
+        ));
+        assert_eq!(read_now(&mut http, false), Some(HttpRead::Fin));
         // FIN is delivered once; a released stream then reads as closed.
-        assert_eq!(http.next_read(false), ReadStep::Park);
-        assert_eq!(http.next_read(true), ReadStep::Reply(HttpRead::Closed));
+        assert_eq!(read_now(&mut http, false), None);
+        assert_eq!(read_now(&mut http, true), Some(HttpRead::Closed));
         // Rebuilt through the transition (was a direct `local_fin` write).
         assert!(http.mark_local_fin());
         assert!(http.completed());
@@ -2128,8 +2493,8 @@ mod tests {
             Some(reset_reason::CANCELLED)
         );
         assert_eq!(
-            http.next_read(false),
-            ReadStep::Reply(HttpRead::Reset(reset_reason::CANCELLED))
+            read_now(&mut http, false),
+            Some(HttpRead::Reset(reset_reason::CANCELLED))
         );
         assert!(!http.cancel_needed(), "the device already reset");
     }
@@ -2165,7 +2530,7 @@ mod tests {
                 "response" => assert!(http.accept_data(vec![1])),
                 "consumed" => {
                     assert!(http.accept_data(vec![1]));
-                    assert_eq!(http.next_read(false), ReadStep::Chunk(vec![1]));
+                    assert_eq!(read_now(&mut http, false), Some(HttpRead::Data(vec![1])));
                 }
                 "response-fin" => http.accept_fin(),
                 "reset" => assert!(http.mark_local_reset(reset_reason::CANCELLED)),
@@ -2193,6 +2558,13 @@ mod tests {
         let (mut http, _) = state();
         let (first, mut first_rx) = oneshot::channel();
         http.park_reader(first);
+        let (cancelled, gone) = oneshot::channel();
+        drop(gone);
+        http.park_reader(cancelled);
+        assert!(matches!(
+            first_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
         let (second, mut second_rx) = oneshot::channel();
         http.park_reader(second);
         assert_eq!(first_rx.try_recv(), Ok(HttpRead::Closed), "replaced");
@@ -2217,7 +2589,7 @@ mod tests {
         http.mark_local_reset(reset_reason::CANCELLED);
         http.mark_local_reset(reset_reason::ADAPTER_FAILURE);
         assert_eq!(http.send.reset_requested(), Some(reset_reason::CANCELLED));
-        assert_eq!(http.next_read(false), ReadStep::Reply(HttpRead::Closed));
+        assert_eq!(read_now(&mut http, false), Some(HttpRead::Closed));
         http.accept_status(ResultDetail {
             code: "HTTP_CANCELLED".into(),
             execution: "dispatched".into(),

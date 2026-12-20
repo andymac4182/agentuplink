@@ -17,7 +17,10 @@ use futures_util::{SinkExt, StreamExt};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     mem::size_of,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 use tokio::{
@@ -31,6 +34,7 @@ use tunnel_protocol::control_journal::{
     ControlJournal, MAX_JOURNAL_BYTES, MAX_JOURNAL_ENTRIES, Observation as JournalObservation,
 };
 use tunnel_protocol::open_refusal::{self, OpenRefusal};
+use tunnel_protocol::replay::{REPLAY_BATCH, ReplayCursor};
 use tunnel_protocol::rotation::{
     ClosureEvidence, RecoveryReason, RotationConfig, RotationPhase, RotationSide, RotationState,
     ValidatedRecovery,
@@ -41,7 +45,7 @@ use tunnel_protocol::rotation_control::{
     combined_closure_digest,
 };
 use tunnel_protocol::sequence::{
-    DirectionSnapshot, HeldFrame, RecoveryPlan, SequenceLimits, StreamSnapshot, StreamState,
+    DirectionSnapshot, HeldFrame, SequenceLimits, StreamSnapshot, StreamState,
 };
 use tunnel_protocol::{
     AuthorizationChallenge, AuthorizationConfirmed, AuthorizationInvalidated, Cancel,
@@ -139,8 +143,10 @@ const M2_CARRIER_QUEUE_FRAMES: usize = 128;
 // Keep a small part of the existing carrier queue available for cumulative
 // control and terminal frames while bulk DATA is backpressured.  This is a
 // reservation inside the fixed queue, not additional capacity.
-const M2_CARRIER_RESERVED_FRAMES: usize = 4;
+const M2_CARRIER_RESERVED_FRAMES: usize = tunnel_protocol::replay::CARRIER_FEEDBACK_SLOTS;
 const M2_CARRIER_RESERVED_BYTES: usize = 256 * 1024;
+/// Give cancellation, deadlines and incoming traffic a turn between batches.
+const OUTPUT_PROGRESS_BATCH: usize = 8;
 const M2_MAX_RECORD_BYTES: usize = 64 * 1024;
 const M2_MAX_CANARY_BYTES: usize = 256;
 const M2_RECORD_HEADER_BYTES: usize = 4;
@@ -181,11 +187,27 @@ const M2_PENDING_OPEN_MAX_ESTIMATE: usize = 2 * MAX_CONTROL_MESSAGE_BYTES
     + 64 * M2_PENDING_OPEN_METADATA_NODE_BYTES
     + 138 * M2_PENDING_OPEN_STRING_HEADROOM_BYTES
     + M2_PENDING_OPEN_CONTAINER_HEADROOM_BYTES;
-/// Refresh stream authorization before its five-second confirmation window
-/// expires.  The relay still validates every new challenge against its live
-/// grant and device identity; this margin only prevents a long-lived stream
-/// from dispatching at the exact expiry boundary.
+/// Lead time for renewing a confirmed grant. The relay still checks each
+/// challenge against the live grant, owner and device identity.
 const M2_AUTH_REFRESH_MARGIN: Duration = Duration::from_millis(1_500);
+
+/// Spread HTTP renewals over five maintenance ticks so simultaneous opens
+/// do not all compete for the same 16 control slots. For the usual two-
+/// second grant, start 500–900 ms after the challenge was created. Leave
+/// at least a second before expiry and keep the usual lead for short grants.
+/// This affects scheduling only. The two expiry clocks never move.
+fn refresh_lead(stream_id: u64, operation: &str, deadline: DualDeadline) -> Duration {
+    let span = deadline
+        .monotonic
+        .saturating_duration_since(deadline.started);
+    if operation != HTTP_FORWARD_OPERATION || span < Duration::from_millis(1_900) {
+        return M2_AUTH_REFRESH_MARGIN;
+    }
+    let slot = (stream_id % 5) as u32;
+    let target = Duration::from_millis(500) + slot * M2_DEADLINE_POLL;
+    span.saturating_sub(target).min(M2_AUTH_REFRESH_MARGIN)
+}
+
 const M2_RESET_AUTH_EXPIRED: u16 = tunnel_protocol::reset_reason::AUTHORIZATION_EXPIRED;
 const M2_RESET_PROTOCOL: u16 = tunnel_protocol::reset_reason::PROTOCOL;
 const M2_RESET_RECORD_LIMIT: u16 = tunnel_protocol::reset_reason::RECORD_LIMIT;
@@ -356,6 +378,11 @@ pub(super) async fn connect_m2(
             "relay did not negotiate ordered-rotation-v1".to_owned(),
         ));
     }
+    // Pin the HTTP window mode from this WELCOME before opening the data
+    // socket.  A relay that does not list the configured positive capability
+    // deliberately falls back to the documented standard mode; an invalid or
+    // larger selection is a protocol error and must not start a data session.
+    accepted_http_window(&options.config, &welcome)?;
     let owner_id = welcome
         .owner_id
         .clone()
@@ -471,6 +498,12 @@ fn m2_hello(config: &RuntimeConfig) -> ControlMessage {
     {
         features.push((*feature).to_owned());
     }
+    // Larger HTTP windows are an explicit opt-in.  Standard exits do not
+    // advertise a positive capability, so an older relay and an unconfigured
+    // exit retain the legacy 128 KiB behavior.
+    if let Some(feature) = config.limits.http_window_kib.feature() {
+        features.push(feature.to_owned());
+    }
     // E1-41/E1-51: this connector can report a lost rotation candidate.  It
     // does so only on a session whose WELCOME lists the feature back.
     features.push(tunnel_protocol::ROTATE_CANDIDATE_FAILED_FEATURE.to_owned());
@@ -491,6 +524,19 @@ fn m2_hello(config: &RuntimeConfig) -> ControlMessage {
         )),
     };
     ControlMessage::Hello(hello)
+}
+
+fn accepted_http_window(
+    config: &RuntimeConfig,
+    welcome: &tunnel_protocol::Welcome,
+) -> Result<tunnel_protocol::HttpWindow, ClientError> {
+    config
+        .limits
+        .http_window_kib
+        .accepted(&welcome.supported_features)
+        .ok_or_else(|| {
+            ClientError::Protocol("relay selected an invalid HTTP window capability".to_owned())
+        })
 }
 
 fn owner_fencing_selected(welcome: &tunnel_protocol::Welcome) -> bool {
@@ -773,6 +819,9 @@ impl std::fmt::Debug for QueuedCarrierFrame {
 impl Drop for QueuedCarrierFrame {
     fn drop(&mut self) {
         self.budget.release(self.bytes_len);
+        // The actor is the only waiter. One permit covers any number of
+        // completed writes, including one before the next select is polled.
+        self.budget.carrier_drained.notify_one();
     }
 }
 
@@ -816,10 +865,83 @@ struct Carrier {
     key: CarrierKey,
     local_addr: Option<std::net::SocketAddr>,
     tx: mpsc::Sender<CarrierCommand>,
+    /// Published before this writer closes its receiver and enqueues the
+    /// ordered WriterFailed event.  Reservations must stop as soon as this
+    /// flag is visible, even during the small event-queue handoff window.
+    writer_failure_announced: Arc<AtomicBool>,
     pending_controls: BTreeMap<u64, PendingCarrierControl>,
     reader_cancel: CancellationToken,
     reader: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
+}
+
+/// Exactly one reason to wake a retained writer. A successful wake is
+/// advisory: the actor checks the FIFO and both budgets again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WriterWait {
+    Idle,
+    Slots(usize),
+    Bytes(usize),
+}
+
+impl WriterWait {
+    fn after_byte_refusal(queued: usize) -> Self {
+        // With no encoded bytes outstanding, only an actor event (e.g.
+        // an ACK releasing replay) can change the retained byte total.
+        if queued == 0 {
+            Self::Idle
+        } else {
+            Self::Bytes(queued)
+        }
+    }
+
+    async fn changed(self, carrier: &Carrier, budget: &QueueBudget) {
+        match self {
+            Self::Idle => std::future::pending().await,
+            Self::Slots(count) => carrier.wait_for_capacity(count).await,
+            Self::Bytes(queued) => {
+                // The actor is the only producer. No charge can be added
+                // while it waits. Always recheck, including after a stale
+                // wake from an earlier batch or a cancelled select.
+                while budget.current() >= queued {
+                    budget.carrier_drained.notified().await;
+                }
+            }
+        }
+    }
+}
+
+enum WriterReservation {
+    Ready(mpsc::OwnedPermit<CarrierCommand>),
+    Deferred,
+    Closed,
+}
+
+impl Carrier {
+    /// The actor is the only producer. Release even a successful reservation
+    /// before dispatch so the ordinary frame and byte checks still decide.
+    /// Closing the channel also wakes the actor. Its ordered writer event
+    /// remains responsible for handling that loss.
+    async fn wait_for_capacity(&self, slots: usize) {
+        drop(self.tx.reserve_many(slots).await);
+    }
+
+    /// A send failure is already on the way to the actor through the
+    /// ordered event queue. Defer earlier work just as for a full writer
+    /// until the actor can freeze the stream and account for the loss.
+    /// This never queues a frame or completes an outstanding barrier.
+    fn reserve_writer(&self) -> WriterReservation {
+        let reservation = self.tx.clone().try_reserve_owned();
+        if self.writer_failure_announced.load(Ordering::Acquire) {
+            drop(reservation);
+            return WriterReservation::Deferred;
+        }
+        match reservation {
+            Ok(permit) => WriterReservation::Ready(permit),
+            Err(mpsc::error::TrySendError::Full(_)) => WriterReservation::Deferred,
+            Err(mpsc::error::TrySendError::Closed(_)) => WriterReservation::Closed,
+        }
+    }
 }
 
 /// How this connector lost a rotation candidate it has already closed.
@@ -1055,8 +1177,9 @@ struct RecoveryRuntime {
     /// snapshots above remain immutable recovery obligations and are never
     /// re-used as mutable ACK state after replay starts.
     remote_ready_snapshots: [BTreeMap<u64, ResumeDirectionState>; 2],
-    local_plans: BTreeMap<u64, RecoveryPlan>,
-    peer_snapshots: BTreeMap<u64, StreamSnapshot>,
+    local_plans: BTreeMap<u64, ValidatedRecovery>,
+    /// Created once from the immutable SNAPSHOT pair, never from a retry.
+    replay: Option<ReplayCursor>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1649,8 +1772,12 @@ struct PendingAuthorizationRefresh {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct PendingCarrierControl {
+    /// Only an actual refusal arms the early wake. Unattempted ACKs
+    /// continue to coalesce until a terminal, read or maintenance turn.
+    retry_on_capacity: bool,
     acknowledged: Option<u64>,
-    released_window_bytes: usize,
+    /// An absolute limit, including bytes released since the last send.
+    /// Two carriers can owe the same update across a socket change.
     window_limit: Option<u64>,
 }
 
@@ -1739,6 +1866,7 @@ const RECOVERY_PLACEHOLDER_CONNECTION_ID: &str = "recovery-placeholder";
 /// row M4-50).
 fn recovery_placeholder(pending_controls: BTreeMap<u64, PendingCarrierControl>) -> Carrier {
     Carrier {
+        writer_failure_announced: Default::default(),
         key: CarrierKey::new(0, RECOVERY_PLACEHOLDER_CONNECTION_ID),
         local_addr: None,
         tx: mpsc::channel(1).0,
@@ -1755,15 +1883,13 @@ fn is_recovery_placeholder(key: &CarrierKey) -> bool {
 
 impl PendingCarrierControl {
     /// Fold another carrier's outstanding receive controls into this one.
-    fn absorb(&mut self, other: Self) -> Result<(), ClientError> {
+    fn absorb(&mut self, other: Self) {
         if let Some(acknowledged) = other.acknowledged {
             self.record_ack(acknowledged);
         }
-        self.record_window(other.released_window_bytes)?;
         if let Some(limit) = other.window_limit {
             self.record_window_limit(limit);
         }
-        Ok(())
     }
 
     fn record_ack(&mut self, acknowledged: u64) {
@@ -1773,11 +1899,17 @@ impl PendingCarrierControl {
         );
     }
 
-    fn record_window(&mut self, released_bytes: usize) -> Result<(), ClientError> {
-        self.released_window_bytes = self
-            .released_window_bytes
-            .checked_add(released_bytes)
-            .ok_or_else(|| ClientError::Protocol("receive byte counter exhausted".to_owned()))?;
+    fn record_window(&mut self, current: u64, released_bytes: usize) -> Result<(), ClientError> {
+        if released_bytes == 0 {
+            return Ok(());
+        }
+        let released = u64::try_from(released_bytes)
+            .map_err(|_| ClientError::Protocol("receive byte counter exhausted".to_owned()))?;
+        let base = self.window_limit.unwrap_or(current).max(current);
+        self.window_limit = Some(
+            base.checked_add(released)
+                .ok_or_else(|| ClientError::Protocol("receive credit exhausted".to_owned()))?,
+        );
         Ok(())
     }
 
@@ -1789,9 +1921,7 @@ impl PendingCarrierControl {
     }
 
     const fn is_empty(self) -> bool {
-        self.acknowledged.is_none()
-            && self.released_window_bytes == 0
-            && self.window_limit.is_none()
+        self.acknowledged.is_none() && self.window_limit.is_none()
     }
 }
 
@@ -1907,6 +2037,13 @@ fn parse_echo_records(
 }
 
 impl M2Stream {
+    fn can_refresh_authorization(&self) -> bool {
+        matches!(
+            self.operation.as_str(),
+            "echo_stream" | HTTP_FORWARD_OPERATION | FS_STREAM_OPERATION
+        ) && self.auth.is_current()
+    }
+
     fn is_streaming(&self) -> bool {
         self.operation == "echo_stream"
     }
@@ -1979,6 +2116,8 @@ enum ActorEvent {
 
 struct M2Actor {
     config: RuntimeConfig,
+    /// Immutable HTTP window mode accepted from this session's WELCOME.
+    http_window: tunnel_protocol::HttpWindow,
     session: SessionInfo,
     owner_id: String,
     owner_fence: Option<OwnerFenceState>,
@@ -2048,10 +2187,9 @@ struct M2Actor {
     // The head is retried atomically; later OPENs retain their receive-time
     // operation deadlines in FIFO order and are bounded by max_streams.
     pending_open_queue: VecDeque<PendingOpen>,
-    // At most one prepared refresh exists per admitted stream, so this map is
-    // bounded by the configured stream cap and cannot retain an unbounded
-    // control burst.
-    pending_authorization_refreshes: BTreeMap<u64, PendingAuthorizationRefresh>,
+    // Keep only the first challenge blocked by the writer. Other streams
+    // keep their existing deadlines and get a nonce when space returns.
+    pending_authorization_refresh: Option<PendingAuthorizationRefresh>,
     admission: Admission,
     /// Streams ended because their operation authorization lapsed.
     auth_expired_streams: u64,
@@ -2104,6 +2242,7 @@ struct M2Actor {
     peer_fence_message_id: Option<String>,
     rotation_started: Instant,
     rotations_completed: u64,
+    recoveries_completed: u64,
     /// Sockets this session declared dead by the receive deadline.
     socket_receive_timeouts: u64,
     /// Late DATA_READY messages ignored because they named the rotation
@@ -2153,6 +2292,10 @@ async fn run_m2_session(
     test_writer_gate: Option<super::WriterTestGate>,
     http_handlers: HttpHandlers,
 ) -> Result<(), ClientError> {
+    // WELCOME is the only negotiation point for this session.  Keep the
+    // accepted mode on the actor rather than consulting the mutable-looking
+    // configuration again when later streams arrive or carriers rotate.
+    let http_window = accepted_http_window(&config, &welcome)?;
     let (events_tx, mut events_rx) = mpsc::channel(M2_EVENT_CAPACITY);
     // Each HTTP exchange task holds at most one outstanding request.
     let (http_requests_tx, mut http_requests_rx) =
@@ -2177,10 +2320,7 @@ async fn run_m2_session(
         cancellation.clone(),
         test_writer_gate,
     ));
-    let data_budget = Arc::new(QueueBudget {
-        bytes: std::sync::atomic::AtomicUsize::new(0),
-        maximum: config.limits.max_queue_bytes,
-    });
+    let data_budget = Arc::new(QueueBudget::new(config.limits.max_queue_bytes));
     let active_key = CarrierKey::new(session.generation, welcome.connection_id.clone());
     let active = spawn_carrier(
         active_key,
@@ -2204,12 +2344,13 @@ async fn run_m2_session(
         retained_stream_limit(config.limits.max_streams).max(1),
         config.limits.max_queue_bytes.min(MAX_JOURNAL_BYTES),
     );
-    let pending_open_budget = Arc::new(QueueBudget {
-        bytes: std::sync::atomic::AtomicUsize::new(0),
-        maximum: pending_open_budget_max(config.limits.max_streams, config.limits.max_queue_bytes),
-    });
+    let pending_open_budget = Arc::new(QueueBudget::new(pending_open_budget_max(
+        config.limits.max_streams,
+        config.limits.max_queue_bytes,
+    )));
     let mut actor = M2Actor {
         config,
+        http_window,
         session,
         owner_id,
         owner_fence,
@@ -2255,7 +2396,7 @@ async fn run_m2_session(
         pending_open_budget,
         pending_open: None,
         pending_open_queue: VecDeque::new(),
-        pending_authorization_refreshes: BTreeMap::new(),
+        pending_authorization_refresh: None,
         admission: Admission::Open,
         auth_expired_streams: 0,
         open_refusals_sent: crate::OpenRefusalCounts::default(),
@@ -2282,6 +2423,7 @@ async fn run_m2_session(
         peer_fence_message_id: None,
         rotation_started: Instant::now(),
         rotations_completed: 0,
+        recoveries_completed: 0,
         socket_receive_timeouts: 0,
         late_candidate_readiness_ignored: 0,
         fs_counters: crate::FsCounters::default(),
@@ -2298,10 +2440,19 @@ async fn run_m2_session(
     );
     deadline_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut control_watch = Watched::new(&mut control_stream);
+    let mut writer_wait = WriterWait::Idle;
+    // The initial status above covers a quiet start. After any activity take
+    // one final sample with empty queues before disarming the fallback tick.
+    // The socket watchdogs, writer failure and cancellation stay independent.
+    let mut sampled_idle = true;
     let result = loop {
         // The same gate the control branch below is guarded by: note a pause
         // or a resume for the M7-C95 give-up clock (task row M6-C148).
         actor.observe_control_read_gate_at(Instant::now());
+        let poll_deadlines = !sampled_idle || !actor.maintenance_idle();
+        #[cfg(test)]
+        let poll_deadlines = poll_deadlines || forget_tick_hook.is_some();
+        sampled_idle = false;
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => break Ok(()),
@@ -2312,7 +2463,10 @@ async fn run_m2_session(
                 },
                 detail: "writer stopped".to_owned(),
             }),
-            _ = deadline_timer.tick() => {
+            _ = deadline_timer.tick(), if poll_deadlines => {
+                // Test *before* maintenance. If this pass clears the last
+                // stream, barrier or carrier, sample its result next tick.
+                sampled_idle = actor.maintenance_idle();
                 if let Err(error) = actor.flush_pending_open() {
                     break Err(error);
                 }
@@ -2322,10 +2476,7 @@ async fn run_m2_session(
                 if let Err(error) = actor.flush_pending_carrier_controls() {
                     break Err(error);
                 }
-                if let Err(error) = actor.flush_pending_outputs().await {
-                    break Err(error);
-                }
-                if let Err(error) = actor.retry_all_http_parked().await {
+                if let Err(error) = actor.flush_maintenance_outputs().await {
                     break Err(error);
                 }
                 if let Err(error) = actor.apply_pending_quiesce() {
@@ -2355,6 +2506,12 @@ async fn run_m2_session(
                     break Err(error);
                 }
                 if let Err(error) = actor.handle_rotation_deadline().await {
+                    break Err(error);
+                }
+                // Covers a writer draining without another incoming ACK.
+                if actor.recovery.is_some()
+                    && let Err(error) = actor.maybe_finish_recovery().await
+                {
                     break Err(error);
                 }
                 if let Err(error) = actor.check_open_retention_exhaustion() {
@@ -2394,10 +2551,19 @@ async fn run_m2_session(
                     break Err(error);
                 }
             }
+            // Last in the biased select. Activity on any other branch also
+            // retries the queue below and cancels this capacity reservation.
+            () = writer_wait.changed(&actor.active, &actor.data_budget), if writer_wait != WriterWait::Idle => {}
         }
-        // HTTP exchanges' progress clocks pause for exactly the writer
-        // freeze this event may have started or ended.
-        actor.publish_http_freeze();
+        writer_wait =
+            if actor.pending_outputs.is_empty() && actor.active.pending_controls.is_empty() {
+                WriterWait::Idle
+            } else {
+                match actor.progress_pending_outputs().await {
+                    Ok(wait) => wait,
+                    Err(error) => break Err(error),
+                }
+            };
         #[cfg(test)]
         tests::c240_actor_loop::observe(&actor, None);
     };
@@ -2408,6 +2574,9 @@ async fn run_m2_session(
     #[cfg(test)]
     tests::c240_actor_loop::phase("stopping");
     cancellation.cancel();
+    // Keep the last HTTP progress and socket identity even if shutdown
+    // overtakes the next sample. Publish Closed only after both joins.
+    let final_status = actor.connection_status();
     actor.close_all_carriers().await;
     {
         // Preserve the original result-drop boundary before Closed publication.
@@ -2423,7 +2592,7 @@ async fn run_m2_session(
         Err(ClientError::Cancelled) => "cancelled".to_owned(),
         Err(error) => error.safe_message(),
     };
-    actor.publish_closed(reason.clone());
+    actor.publish_closed(final_status, &reason);
     readiness.send(Readiness::Closed { reason }).ok();
     #[cfg(test)]
     tests::c240_actor_loop::phase("closed");
@@ -2471,6 +2640,8 @@ fn spawn_carrier(
     let writer_key = key.clone();
     let writer_events = events;
     let writer_cancel = cancellation;
+    let writer_failure_announced = Arc::new(AtomicBool::new(false));
+    let announced = Arc::clone(&writer_failure_announced);
     let writer = tokio::spawn(async move {
         carrier_writer_loop(
             writer_key,
@@ -2478,11 +2649,13 @@ fn spawn_carrier(
             receiver,
             writer_events,
             writer_cancel,
+            announced,
         )
         .await;
     });
     let _ = budget;
     Carrier {
+        writer_failure_announced,
         key,
         local_addr,
         tx,
@@ -2502,6 +2675,31 @@ async fn send_carrier_event(
         _ = cancellation.cancelled() => false,
         result = events.send(event) => result.is_ok(),
     }
+}
+
+/// Publish a data-writer failure before waiting for the actor's ordered event
+/// queue.  Closing and dropping the command receiver makes the failure
+/// visible to reservations immediately; the event still follows every event
+/// already queued for the actor.
+async fn send_writer_failure(
+    key: CarrierKey,
+    mut receiver: mpsc::Receiver<CarrierCommand>,
+    events: mpsc::Sender<ActorEvent>,
+    cancellation: CancellationToken,
+    writer_failure_announced: Arc<AtomicBool>,
+) {
+    writer_failure_announced.store(true, Ordering::Release);
+    receiver.close();
+    drop(receiver);
+    let _ = send_carrier_event(
+        &events,
+        ActorEvent::Data(CarrierEvent::WriterFailed {
+            key,
+            detail: "data writer stopped",
+        }),
+        &cancellation,
+    )
+    .await;
 }
 
 async fn carrier_reader_loop(
@@ -2567,6 +2765,7 @@ async fn carrier_writer_loop(
     mut receiver: mpsc::Receiver<CarrierCommand>,
     events: mpsc::Sender<ActorEvent>,
     cancellation: CancellationToken,
+    writer_failure_announced: Arc<AtomicBool>,
 ) {
     let mut explicit_close = false;
     loop {
@@ -2593,13 +2792,14 @@ async fn carrier_writer_loop(
                 match result {
                     Ok(Ok(())) => {}
                     _ => {
-                        let _ = tokio::select! {
-                            _ = cancellation.cancelled() => false,
-                            result = events.send(ActorEvent::Data(CarrierEvent::WriterFailed {
-                                key: key.clone(),
-                                detail: "data writer stopped",
-                            })) => result.is_ok(),
-                        };
+                        send_writer_failure(
+                            key,
+                            receiver,
+                            events,
+                            cancellation,
+                            writer_failure_announced,
+                        )
+                        .await;
                         return;
                     }
                 }
@@ -2631,6 +2831,21 @@ async fn carrier_writer_loop(
 }
 
 impl M2Actor {
+    /// Signal each actual freeze edge, including a thaw within the same
+    /// actor turn. Ordinary DATA and ACKs need no per-exchange watch update.
+    fn apply_admission(&mut self, event: AdmissionEvent) {
+        let before = self.admission.writes_frozen();
+        self.admission.apply(event);
+        let frozen = self.admission.writes_frozen();
+        if before != frozen {
+            for stream in self.streams.values() {
+                if let Some(http) = stream.http.as_ref() {
+                    http.publish_freeze(frozen);
+                }
+            }
+        }
+    }
+
     fn now_ms(&self) -> u64 {
         self.rotation_started
             .elapsed()
@@ -2779,6 +2994,34 @@ impl M2Actor {
         Ok(())
     }
 
+    /// Every timed obligation in the deadline branch must be absent. The
+    /// writer can release budget without another actor event, so sample once
+    /// after it drains too. Completed journals are consulted on inbound
+    /// messages and have no timer-driven work.
+    fn maintenance_idle(&self) -> bool {
+        self.streams.is_empty()
+            && self.pending_open.is_none()
+            && self.pending_open_queue.is_empty()
+            && self.pending_authorization_refresh.is_none()
+            && self.open_retention_exhausted_since.is_none()
+            && self.open_retention_paused_at.is_none()
+            && self.pending_critical_controls.is_empty()
+            && self.active.pending_controls.is_empty()
+            && self.pending_outputs.is_empty()
+            && self.pending_forgets.is_empty()
+            && self.data_budget.current() == 0
+            && self.rotation.phase() == RotationPhase::Active
+            && self.admission == Admission::Open
+            && !self.recovery_requested
+            && self.recovery.is_none()
+            && self.candidate.is_none()
+            && self.retiring.is_none()
+            && self.pending_candidate.is_none()
+            && self.pending_candidate_close.is_none()
+            && self.pending_retire.is_none()
+            && matches!(self.quiesce, QuiesceStep::Idle)
+    }
+
     async fn handle_rotation_deadline(&mut self) -> Result<(), ClientError> {
         let now = self.now_ms();
         if self
@@ -2811,7 +3054,7 @@ impl M2Actor {
                 // The owner still decides whether the known-uncommitted
                 // attempt is aborted.  Freeze old writes until that decision
                 // arrives; the overlap deadline must never revive them.
-                self.admission.apply(AdmissionEvent::Freeze);
+                self.apply_admission(AdmissionEvent::Freeze);
                 self.publish_status();
             }
             RotationPhase::Recovering
@@ -2860,7 +3103,29 @@ impl M2Actor {
         Ok(())
     }
 
-    fn publish_status(&self) {
+    /// Ordinary HTTP counters are sampled on the maintenance tick by
+    /// flush_maintenance_outputs, even if no new frames arrive. Keep control,
+    /// terminals, and the entire handover immediately visible.
+    fn publish_frame_status(&self, id: u64, kind: FrameKind) {
+        if matches!(
+            kind,
+            FrameKind::Data | FrameKind::Ack | FrameKind::WindowUpdate
+        ) && self.rotation.phase() == RotationPhase::Active
+            && self.recovery.is_none()
+            && self.streams.get(&id).is_some_and(|s| {
+                s.operation == HTTP_FORWARD_OPERATION
+                    && s.is_http()
+                    && !s.terminal()
+                    && s.auth.is_current()
+                    && !s.input.reset()
+            })
+        {
+            return;
+        }
+        self.publish_status();
+    }
+
+    fn connection_status(&self) -> ConnectionStatus {
         let rotation_status = self.rotation.status();
         let mut emitted = 0_u64;
         let mut received = 0_u64;
@@ -2988,7 +3253,7 @@ impl M2Actor {
                 }
             }
         }
-        let status = ConnectionStatus {
+        ConnectionStatus {
             phase: phase.to_owned(),
             session_id: Some(self.session.session_id.clone()),
             epoch: Some(self.session.epoch),
@@ -3045,6 +3310,7 @@ impl M2Actor {
             queue_frames: self.pending_outputs.len(),
             queue_bytes: self.aggregate_retained_bytes(),
             rotations_completed: self.rotations_completed,
+            recoveries_completed: self.recoveries_completed,
             socket_receive_timeouts: self.socket_receive_timeouts,
             late_candidate_readiness_ignored: self.late_candidate_readiness_ignored,
             fs: self.fs_counters,
@@ -3070,14 +3336,17 @@ impl M2Actor {
             control_local_addr: self.control_local_addr,
             active_local_addr: self.active.local_addr,
             candidate_local_addr,
-        };
+        }
+    }
+
+    fn publish_status(&self) {
+        let status = self.connection_status();
         #[cfg(test)]
         let _ = self.published_statuses.0.send(status.clone());
         let _ = self.status.send(status);
     }
 
-    fn publish_closed(&self, reason: String) {
-        let mut status = self.status.borrow().clone();
+    fn publish_closed(&self, mut status: ConnectionStatus, reason: &str) {
         status.phase = if reason == "stopped" || reason == "cancelled" {
             "closed".to_owned()
         } else {
@@ -3874,24 +4143,17 @@ impl M2Actor {
     fn complete_recovery_message(
         &mut self,
         request_id: &str,
-        response: Option<&ControlMessage>,
+        encoded: &[u8],
     ) -> Result<(), ClientError> {
-        let encoded = match response {
-            Some(response) => encode_control(response)
-                .map_err(|error| ClientError::Protocol(error.to_string()))?,
-            None => Vec::new(),
-        };
         let now = self.now_ms();
         let Some(journal) = self.control_journal.as_mut() else {
             return Err(ClientError::Protocol(
                 "recovery response was not journaled".to_owned(),
             ));
         };
-        journal
-            .complete(request_id, &encoded, now)
-            .map_err(|error| {
-                ClientError::Protocol(format!("control journal completion failed: {error}"))
-            })
+        journal.complete(request_id, encoded, now).map_err(|error| {
+            ClientError::Protocol(format!("control journal completion failed: {error}"))
+        })
     }
 
     fn recovery_rotation_scope(
@@ -4010,7 +4272,7 @@ impl M2Actor {
         }
         let request_id = message.message_id().to_owned();
         self.handle_control_unjournaled(message).await?;
-        self.complete_recovery_message(&request_id, None)
+        self.complete_recovery_message(&request_id, &[])
     }
 
     fn resend_recovery_reply(&mut self, message: &ControlMessage) -> Result<(), ClientError> {
@@ -4147,7 +4409,7 @@ impl M2Actor {
                 if goaway.session_id == self.session.session_id
                     && goaway.epoch == self.session.epoch
                 {
-                    self.admission.apply(AdmissionEvent::GoAway);
+                    self.apply_admission(AdmissionEvent::GoAway);
                 }
                 Ok(())
             }
@@ -4418,7 +4680,7 @@ impl M2Actor {
             remote_snapshots: [BTreeMap::new(), BTreeMap::new()],
             remote_ready_snapshots: [BTreeMap::new(), BTreeMap::new()],
             local_plans: BTreeMap::new(),
-            peer_snapshots: BTreeMap::new(),
+            replay: None,
             attempt_deadline_ms: None,
         };
         self.closed_for_recovery = closed;
@@ -4427,10 +4689,8 @@ impl M2Actor {
         }
         self.recovery = Some(recovery);
         self.recovery_requested = false;
-        self.admission.apply(AdmissionEvent::Freeze);
-        let response = ControlMessage::RecoveryClosed(local_closed);
-        self.send_critical_control(response.clone(), None)?;
-        self.complete_recovery_message(&begin.message_id, Some(&response))?;
+        self.apply_admission(AdmissionEvent::Freeze);
+        self.queue_recovery_response(ControlMessage::RecoveryClosed(local_closed))?;
         self.publish_status();
         Ok(())
     }
@@ -4566,7 +4826,7 @@ impl M2Actor {
                 .map_err(|illegal| ClientError::Protocol(illegal.detail()))?;
             message_id
         };
-        self.complete_recovery_message(&closed_message_id, None)?;
+        self.complete_recovery_message(&closed_message_id, &[])?;
         self.publish_status();
         Ok(())
     }
@@ -4707,6 +4967,41 @@ impl M2Actor {
             .values()
             .filter(|stream| !stream.terminal())
             .count()
+    }
+
+    fn is_registered_http_open(&self, open: &Open) -> bool {
+        self.config
+            .exports
+            .get(&open.service_id)
+            .is_some_and(|export| {
+                export.kind == super::ExportKind::HttpForward
+                    && open.operation == HTTP_FORWARD_OPERATION
+                    && self.http_handlers.export(&open.service_id).is_some()
+            })
+    }
+
+    /// Check the immutable, negotiated HTTP policy before a handler or an
+    /// OPENED/challenge pair is enqueued.  Standard-sized fallback siblings
+    /// remain admissible even when elevated grants occupy the reservation.
+    fn http_open_within_window_policy(&self, open: &Open) -> bool {
+        if !self
+            .http_window
+            .allows_open(open.initial_send_window, open.initial_receive_window)
+        {
+            return false;
+        }
+        if self.http_window.is_standard() {
+            return true;
+        }
+        let mut budget = tunnel_http_bridge::stream::ResponseBudget::extended();
+        for window in self
+            .streams
+            .values()
+            .filter_map(M2Stream::active_http_receive_window)
+        {
+            budget.reserve(window);
+        }
+        budget.can_reserve(usize::try_from(open.initial_receive_window).unwrap_or(usize::MAX))
     }
 
     fn note_open_retention_exhausted(&mut self) {
@@ -4877,6 +5172,16 @@ impl M2Actor {
             OpenJournalObservation::New => {}
         }
 
+        // Refuse a locally served HTTP OPEN before it enters the pending OPEN
+        // queue.  `try_admit_open` repeats the check because a previously
+        // queued OPEN can race a change in active elevated reservations.
+        if open.operation == HTTP_FORWARD_OPERATION
+            && !self.http_open_within_window_policy(&open)
+            && self.is_registered_http_open(&open)
+        {
+            return self.send_open_rejected_journaled(&open, open_refusal::OPEN_ADMISSION_FULL);
+        }
+
         let reservation = match self.reserve_pending_open(&open) {
             Ok(reservation) => reservation,
             Err(ClientError::QueueLimit) => {
@@ -5036,6 +5341,13 @@ impl M2Actor {
             return self
                 .send_open_rejected_journaled(open, open_refusal::STREAM_ACTIVE_OR_FORGOTTEN);
         }
+        // Do not create the bridge task, reserve an OPENED/challenge pair, or
+        // consume an elevated receive-window share for an HTTP OPEN the
+        // negotiated mode cannot safely support.  Keep the refusal scoped to
+        // this OPEN through the existing bounded admission category.
+        if http_export.is_some() && !self.http_open_within_window_policy(open) {
+            return self.send_open_rejected_journaled(open, open_refusal::OPEN_ADMISSION_FULL);
+        }
         if pending.operation_deadline.expired() {
             return self
                 .send_open_rejected_journaled(open, open_refusal::AUTHORIZATION_WINDOW_EXPIRED);
@@ -5169,7 +5481,15 @@ impl M2Actor {
         // history bounded when several streams are active concurrently; a
         // per-stream default must never multiply the configured memory cap.
         let stream_slots = self.config.limits.max_streams.max(1);
-        let replay_bytes = (self.config.limits.max_queue_bytes / stream_slots).max(1);
+        // A larger HTTP queue must leave echo and filesystem baselines
+        // unchanged. Only the negotiated per-stream floor can raise them.
+        let replay_bytes = (self
+            .config
+            .limits
+            .max_queue_bytes
+            .min(crate::config::DEFAULT_QUEUE_BYTES)
+            / stream_slots)
+            .max(1);
         let replay_frames = (self.config.limits.max_queue_frames / stream_slots).max(1);
         // An HTTP response is written independently of the request, so its
         // replay and reorder capacity must cover the whole window (the owner
@@ -5438,13 +5758,13 @@ impl M2Actor {
         // connector's RETIRED is lost.
         // Admission and the writer resume together, here: nothing between the
         // phase check above and this point reads either.
-        self.admission.apply(if resumed {
+        self.apply_admission(if resumed {
             AdmissionEvent::Resume
         } else {
             AdmissionEvent::Freeze
         });
         if resumed {
-            self.flush_pending_outputs().await?;
+            self.resume_pending_outputs().await?;
         }
         self.publish_status();
         Ok(())
@@ -5460,6 +5780,16 @@ impl M2Actor {
         &mut self,
         confirmed: AuthorizationConfirmed,
     ) -> Result<(), ClientError> {
+        self.handle_authorization_confirmed_at(confirmed, Instant::now(), SystemTime::now())
+            .await
+    }
+
+    async fn handle_authorization_confirmed_at(
+        &mut self,
+        confirmed: AuthorizationConfirmed,
+        now: Instant,
+        wall_now: SystemTime,
+    ) -> Result<(), ClientError> {
         if confirmed.session_id != self.session.session_id || confirmed.epoch != self.session.epoch
         {
             return Err(ClientError::Protocol(
@@ -5467,6 +5797,7 @@ impl M2Actor {
             ));
         }
         let stream_id = confirmed.stream_id;
+        let mut refresh_before_poll = false;
         let (pending, pending_bytes) = {
             let Some(stream) = self.streams.get_mut(&stream_id) else {
                 return Ok(());
@@ -5476,8 +5807,6 @@ impl M2Actor {
             if stream.auth.invalidated() || stream.auth.is_current() {
                 return Ok(());
             }
-            let now = Instant::now();
-            let wall_now = SystemTime::now();
             let valid = stream.auth.challenge_id == confirmed.challenge_id
                 && stream.auth.nonce == confirmed.nonce
                 && stream.auth.permission_digest == confirmed.permission_digest
@@ -5506,6 +5835,14 @@ impl M2Actor {
                         if !deadline.expired_at(now, wall_now)
                             && stream.auth.transition(AuthEvent::Confirm).is_ok() =>
                     {
+                        // A delayed positive reply can expire before the next
+                        // maintenance tick. Only expedite a slow round trip.
+                        // A short grant on a fast link must never cause a
+                        // tight loop of fresh challenges.
+                        refresh_before_poll = stream.operation == HTTP_FORWARD_OPERATION
+                            && now.saturating_duration_since(deadline.started)
+                                >= M2_AUTH_REFRESH_MARGIN
+                            && deadline.remaining(now) <= M2_DEADLINE_POLL;
                         stream.auth.deadline = deadline;
                         stream.auth.nonce.clear();
                         // The provider reads this before every host call, so a
@@ -5544,17 +5881,22 @@ impl M2Actor {
                 BufferedInput::Fin => self.dispatch_fin(stream_id).await?,
             }
         }
+        if refresh_before_poll && self.pending_authorization_refresh.is_none() {
+            // The original challenge may release held input exactly once.
+            // Recheck both clocks after that work, before issuing a new nonce.
+            self.start_authorization_refresh(stream_id, Instant::now(), SystemTime::now())?;
+        }
         Ok(())
     }
 
-    /// Keep long-lived echo streams authorized without extending either the
+    /// Keep long-lived streams authorized without extending either the
     /// operation deadline or a prior authorization confirmation. Each refresh
     /// gets a fresh challenge and nonce, and dispatch remains buffered while
     /// the bounded confirmation window is in flight.
     async fn refresh_authorizations(&mut self) -> Result<(), ClientError> {
         let now = Instant::now();
         let wall_now = SystemTime::now();
-        self.flush_pending_authorization_refreshes(now, wall_now)
+        self.flush_pending_authorization_refresh(now, wall_now)
             .await?;
         // A stream `expire_stream` already invalidated is not selected again
         // (task row M6-C88): before this, every tick re-ran the expiry for
@@ -5587,163 +5929,134 @@ impl M2Actor {
         for stream_id in overdue_closes {
             self.reset_stream_awaiting_peer_close(stream_id).await?;
         }
-        let refresh_ids: Vec<(u64, String, String, u64)> = self
+        // A full writer keeps at most one prepared challenge. A later
+        // attempt must retry that nonce before selecting another stream.
+        if self.pending_authorization_refresh.is_some() {
+            return Ok(());
+        }
+        // Several replies delayed by the same catalog stall can become
+        // due together. Use the next bounded writer slots for the grants
+        // that expire first. Ties stay in stream order. A previously
+        // prepared challenge above always keeps its nonce and priority.
+        let mut refreshes: Vec<_> = self
             .streams
             .iter()
             .filter_map(|(&stream_id, stream)| {
-                if !matches!(
-                    stream.operation.as_str(),
-                    "echo_stream" | HTTP_FORWARD_OPERATION | FS_STREAM_OPERATION
-                ) || !stream.auth.is_current()
-                    || self.http_stream_settled(stream_id)
-                    || self
-                        .pending_authorization_refreshes
-                        .contains_key(&stream_id)
-                    || stream.auth.operation_deadline.expired_at(now, wall_now)
-                    || stream.auth.deadline.remaining(now) > M2_AUTH_REFRESH_MARGIN
-                {
+                if !stream.can_refresh_authorization() {
                     return None;
                 }
-                Some((
-                    stream_id,
-                    stream.service_id.clone(),
-                    stream.auth.permission_digest.clone(),
-                    stream.auth.grant_revision,
-                ))
+                let deadline = stream.auth.deadline;
+                let remaining = deadline
+                    .remaining(now)
+                    .min(deadline.wall.duration_since(wall_now).unwrap_or_default());
+                (remaining <= refresh_lead(stream_id, &stream.operation, deadline))
+                    .then_some((remaining, stream_id))
             })
             .collect();
+        refreshes.sort_unstable();
 
-        for (stream_id, service_id, permission_digest, grant_revision) in refresh_ids {
-            let Some(auth_deadline) = DualDeadline::new(
-                now,
-                wall_now,
-                Duration::from_millis(self.config.limits.grant_timeout_ms),
-            ) else {
-                return Err(ClientError::Protocol(
-                    "authorization refresh deadline overflow".to_owned(),
-                ));
-            };
-            let challenge_id = message_id();
-            let nonce = message_id();
-            let challenge = AuthorizationChallenge::new(
-                message_id(),
-                self.session.session_id.clone(),
-                self.session.epoch,
-                stream_id,
-                challenge_id.clone(),
-                nonce.clone(),
-                service_id,
-                permission_digest,
-                grant_revision,
-            );
-            let Some(stream) = self.streams.get(&stream_id) else {
-                continue;
-            };
-            // This must name exactly the operations the selection above
-            // names.  A stream selected for refresh and then dropped here has
-            // its challenge built and discarded on every tick, so its grant
-            // is never renewed and it expires mid-use (docs/tasks.md M4-22).
-            if !matches!(
-                stream.operation.as_str(),
-                "echo_stream" | HTTP_FORWARD_OPERATION | FS_STREAM_OPERATION
-            ) || !stream.auth.is_current()
-            {
-                continue;
-            }
-            match self.send_control(
-                ControlMessage::AuthorizationChallenge(challenge.clone()),
-                Some(auth_deadline),
-            ) {
-                Ok(()) => {
-                    let Some(stream) = self.streams.get_mut(&stream_id) else {
-                        continue;
-                    };
-                    // The stream was checked current just above, the one
-                    // state a refresh starts from.
-                    if stream.auth.transition(AuthEvent::Refresh).is_ok() {
-                        stream.auth.challenge_id = challenge_id;
-                        stream.auth.nonce = nonce;
-                        stream.auth.deadline = auth_deadline;
-                    }
-                }
-                Err(ClientError::QueueLimit) => {
-                    self.pending_authorization_refreshes.insert(
-                        stream_id,
-                        PendingAuthorizationRefresh {
-                            challenge,
-                            auth_deadline,
-                        },
-                    );
-                    break;
-                }
-                Err(error) => return Err(error),
+        for (_, stream_id) in refreshes {
+            self.start_authorization_refresh(stream_id, now, wall_now)?;
+            if self.pending_authorization_refresh.is_some() {
+                break;
             }
         }
         Ok(())
     }
 
-    /// Retry prepared refreshes in stream order after the writer has drained.
-    /// A refresh remains confirmed until its challenge is actually queued, so
-    /// queue pressure cannot create a phantom in-flight authorization.
-    async fn flush_pending_authorization_refreshes(
+    fn start_authorization_refresh(
+        &mut self,
+        stream_id: u64,
+        now: Instant,
+        wall_now: SystemTime,
+    ) -> Result<(), ClientError> {
+        let Some(stream) = self.streams.get(&stream_id) else {
+            return Ok(());
+        };
+        if !stream.can_refresh_authorization()
+            || stream.auth.deadline.expired_at(now, wall_now)
+            || stream.auth.operation_deadline.expired_at(now, wall_now)
+            || self.http_stream_settled(stream_id)
+        {
+            return Ok(());
+        }
+        let Some(auth_deadline) = DualDeadline::new(
+            now,
+            wall_now,
+            Duration::from_millis(self.config.limits.grant_timeout_ms),
+        ) else {
+            return Err(ClientError::Protocol(
+                "authorization refresh deadline overflow".to_owned(),
+            ));
+        };
+        let challenge = AuthorizationChallenge::new(
+            message_id(),
+            self.session.session_id.clone(),
+            self.session.epoch,
+            stream_id,
+            message_id(),
+            message_id(),
+            stream.service_id.clone(),
+            stream.auth.permission_digest.clone(),
+            stream.auth.grant_revision,
+        );
+        self.admit_authorization_refresh(PendingAuthorizationRefresh {
+            challenge,
+            auth_deadline,
+        })
+    }
+
+    /// Queue pressure must not change a confirmed stream to refreshing
+    /// before its challenge has actually entered the writer queue.
+    fn admit_authorization_refresh(
+        &mut self,
+        pending: PendingAuthorizationRefresh,
+    ) -> Result<(), ClientError> {
+        let stream_id = pending.challenge.stream_id;
+        match self.send_control(
+            ControlMessage::AuthorizationChallenge(pending.challenge.clone()),
+            Some(pending.auth_deadline),
+        ) {
+            Ok(()) => {
+                if let Some(stream) = self.streams.get_mut(&stream_id)
+                    && stream.auth.transition(AuthEvent::Refresh).is_ok()
+                {
+                    stream.auth.challenge_id = pending.challenge.challenge_id;
+                    stream.auth.nonce = pending.challenge.nonce;
+                    stream.auth.deadline = pending.auth_deadline;
+                }
+            }
+            Err(ClientError::QueueLimit) => {
+                self.pending_authorization_refresh = Some(pending);
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    /// Retry the original challenge without changing the nonce or deadline.
+    async fn flush_pending_authorization_refresh(
         &mut self,
         now: Instant,
         wall_now: SystemTime,
     ) -> Result<(), ClientError> {
-        let stream_ids = self
-            .pending_authorization_refreshes
-            .keys()
-            .copied()
-            .collect::<Vec<_>>();
-        for stream_id in stream_ids {
-            let Some(pending) = self.pending_authorization_refreshes.remove(&stream_id) else {
-                continue;
-            };
-            let Some(stream) = self.streams.get(&stream_id) else {
-                continue;
-            };
-            // Same closed operation list as the selection and re-validation
-            // in `refresh_authorizations`: a deferred filesystem refresh that
-            // is dropped here never reaches the relay (docs/tasks.md M4-22).
-            if !matches!(
-                stream.operation.as_str(),
-                "echo_stream" | HTTP_FORWARD_OPERATION | FS_STREAM_OPERATION
-            ) || !stream.auth.is_current()
-            {
-                continue;
-            }
-            if stream.auth.deadline.expired_at(now, wall_now)
-                || stream.auth.operation_deadline.expired_at(now, wall_now)
-                || pending.auth_deadline.expired_at(now, wall_now)
-            {
-                self.expire_stream(stream_id).await?;
-                continue;
-            }
-            match self.send_control(
-                ControlMessage::AuthorizationChallenge(pending.challenge.clone()),
-                Some(pending.auth_deadline),
-            ) {
-                Ok(()) => {
-                    let Some(stream) = self.streams.get_mut(&stream_id) else {
-                        continue;
-                    };
-                    // The stream was checked current just above, the one
-                    // state a refresh starts from.
-                    if stream.auth.transition(AuthEvent::Refresh).is_ok() {
-                        stream.auth.challenge_id = pending.challenge.challenge_id;
-                        stream.auth.nonce = pending.challenge.nonce;
-                        stream.auth.deadline = pending.auth_deadline;
-                    }
-                }
-                Err(ClientError::QueueLimit) => {
-                    self.pending_authorization_refreshes
-                        .insert(stream_id, pending);
-                    break;
-                }
-                Err(error) => return Err(error),
-            }
+        let Some(pending) = self.pending_authorization_refresh.take() else {
+            return Ok(());
+        };
+        let stream_id = pending.challenge.stream_id;
+        let Some(stream) = self.streams.get(&stream_id) else {
+            return Ok(());
+        };
+        if !stream.can_refresh_authorization() || self.http_stream_settled(stream_id) {
+            return Ok(());
         }
-        Ok(())
+        if stream.auth.deadline.expired_at(now, wall_now)
+            || stream.auth.operation_deadline.expired_at(now, wall_now)
+            || pending.auth_deadline.expired_at(now, wall_now)
+        {
+            return self.expire_stream(stream_id).await;
+        }
+        self.admit_authorization_refresh(pending)
     }
 
     async fn handle_authorization_invalidated(
@@ -6789,16 +7102,16 @@ impl M2Actor {
                 if key == self.active.key && self.quiesce.barrier_queued() {
                     continue;
                 }
-                let Some(tx) = self.carrier_for_key(&key).map(|carrier| carrier.tx.clone()) else {
+                let Some(carrier) = self.carrier_for_key(&key) else {
                     return Err(ClientError::Transport {
                         scope: "stream forget barrier",
                         detail: "carrier disappeared before barrier completion".to_owned(),
                     });
                 };
-                let permit = match tx.try_reserve_owned() {
-                    Ok(permit) => permit,
-                    Err(mpsc::error::TrySendError::Full(_)) => continue,
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                let permit = match carrier.reserve_writer() {
+                    WriterReservation::Ready(permit) => permit,
+                    WriterReservation::Deferred => continue,
+                    WriterReservation::Closed => {
                         return Err(ClientError::Transport {
                             scope: "stream forget barrier",
                             detail: "data writer stopped before barrier completion".to_owned(),
@@ -7203,6 +7516,7 @@ impl M2Actor {
         let frame = held.frame();
         let stream_id = frame.stream_id;
         let frame_kind = frame.kind;
+        let mut status_kind = frame_kind;
         let payload_bytes = frame.payload.len();
         // Once terminal cursor evidence has started STREAM_FORGET cleanup,
         // late duplicate frames must not create fresh ACK/WINDOW debt or
@@ -7340,6 +7654,10 @@ impl M2Actor {
                     .and_then(|stream| stream.sequence.take_next_ready(Direction::RelayToConnector))
             {
                 let kind = ready_frame.kind;
+                // A gap-closing DATA frame can also deliver an earlier terminal.
+                if matches!(kind, FrameKind::Fin | FrameKind::Reset) {
+                    status_kind = kind;
+                }
                 let payload = ready_frame.payload;
                 if kind == FrameKind::Data && !http_stream {
                     released_receive_bytes = released_receive_bytes
@@ -7420,7 +7738,21 @@ impl M2Actor {
             // M6-C159, M6-C149).  Feedback never overtakes this stream's own
             // retained output on the carrier, so while that FIFO holds frames
             // the ACK still waits for it.
-            if matches!(frame_kind, FrameKind::Fin | FrameKind::Reset)
+            //
+            // During recovery the owner also waits for the last replay ACK
+            // before issuing READY. Flush at the contiguous snapshot fence
+            // even if there is no FIN. Ordinary DATA still coalesces.
+            let replay_fence = frame_kind == FrameKind::Data
+                && disposition == tunnel_protocol::ReceiveDisposition::Accepted
+                && self.recovery.as_ref().is_some_and(|recovery| {
+                    self.candidate
+                        .as_ref()
+                        .is_some_and(|candidate| candidate.key == key)
+                        && recovery.remote_snapshots[direction_index(Direction::RelayToConnector)]
+                            .get(&stream_id)
+                            .is_some_and(|peer| peer.last_emitted == received_cursor)
+                });
+            if (replay_fence || matches!(frame_kind, FrameKind::Fin | FrameKind::Reset))
                 && !has_pending_output_for_stream(&self.pending_outputs, stream_id)
             {
                 self.flush_pending_carrier_controls_matching(&key, Some(stream_id))?;
@@ -7444,7 +7776,7 @@ impl M2Actor {
         // FORGET's journal entry that long and caps one device near 128
         // entries per tick (task row M6-C159, measured on hosted Linux).
         self.refresh_pending_forget_proofs()?;
-        self.publish_status();
+        self.publish_frame_status(stream_id, status_kind);
         Ok(())
     }
 
@@ -7516,10 +7848,36 @@ impl M2Actor {
         stream_id: u64,
         released_bytes: usize,
     ) -> Result<(), ClientError> {
-        if !self.streams.contains_key(&stream_id) {
+        let Some(stream) = self.streams.get(&stream_id) else {
             return Err(ClientError::Protocol(
                 "window update for unknown stream".to_owned(),
             ));
+        };
+        let mut current = stream
+            .sequence
+            .direction(Direction::RelayToConnector)
+            .receive_credit();
+        // A replacement can still owe the previous limit. Add each fresh
+        // release once to the largest outstanding limit, never to a stale
+        // copy of the last advertised credit (M6-C561).
+        if self.candidate.is_some() || self.retiring.is_some() {
+            for other in [
+                Some(&self.active),
+                self.candidate.as_ref(),
+                self.retiring.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if other.key != *key
+                    && let Some(limit) = other
+                        .pending_controls
+                        .get(&stream_id)
+                        .and_then(|pending| pending.window_limit)
+                {
+                    current = current.max(limit);
+                }
+            }
         }
         let carrier = self
             .carrier_for_key_mut(key)
@@ -7528,7 +7886,7 @@ impl M2Actor {
             .pending_controls
             .entry(stream_id)
             .or_default()
-            .record_window(released_bytes)
+            .record_window(current, released_bytes)
     }
 
     /// Capture the absolute receive state that must survive a carrier
@@ -7537,9 +7895,7 @@ impl M2Actor {
     /// writer can still fail before putting that frame on the socket.  The
     /// new carrier therefore receives the current cumulative ACK and credit
     /// again; both are monotonic and idempotent on the wire.
-    fn snapshot_receive_controls(
-        &self,
-    ) -> Result<BTreeMap<u64, PendingCarrierControl>, ClientError> {
+    fn snapshot_receive_controls(&self) -> BTreeMap<u64, PendingCarrierControl> {
         let mut snapshot = BTreeMap::new();
         for (&stream_id, stream) in &self.streams {
             if self
@@ -7568,30 +7924,13 @@ impl M2Actor {
                 let Some(pending) = carrier.pending_controls.get(&stream_id) else {
                     continue;
                 };
-                if let Some(acknowledged) = pending.acknowledged {
-                    control.record_ack(acknowledged);
-                }
-                let released = u64::try_from(pending.released_window_bytes).map_err(|_| {
-                    ClientError::Protocol("receive byte counter exhausted".to_owned())
-                })?;
-                let current = direction.receive_credit();
-                let released_limit = current
-                    .checked_add(released)
-                    .ok_or_else(|| ClientError::Protocol("receive credit exhausted".to_owned()))?;
-                if pending.window_limit.is_some() || released > 0 {
-                    control.record_window_limit(
-                        pending
-                            .window_limit
-                            .unwrap_or(released_limit)
-                            .max(released_limit),
-                    );
-                }
+                control.absorb(*pending);
             }
             if !control.is_empty() {
                 snapshot.insert(stream_id, control);
             }
         }
-        Ok(snapshot)
+        snapshot
     }
 
     /// Make a recovery candidate the active carrier and return the carrier
@@ -7600,36 +7939,34 @@ impl M2Actor {
     /// successor here so the `reissue_active_receive_controls` that follows
     /// activation sends them, or the relay never learns of that credit (task
     /// row M4-50, the connector's half of M4-29).
-    fn install_recovery_successor(&mut self, successor: Carrier) -> Result<Carrier, ClientError> {
+    fn install_recovery_successor(&mut self, successor: Carrier) -> Carrier {
         let mut old = std::mem::replace(&mut self.active, successor);
         for (stream_id, control) in std::mem::take(&mut old.pending_controls) {
             self.active
                 .pending_controls
                 .entry(stream_id)
                 .or_default()
-                .absorb(control)?;
+                .absorb(control);
         }
-        Ok(old)
+        old
     }
 
     fn reissue_active_receive_controls(&mut self) -> Result<(), ClientError> {
-        let snapshot = self.snapshot_receive_controls()?;
+        let snapshot = self.snapshot_receive_controls();
         let stream_ids = snapshot.keys().copied().collect::<Vec<_>>();
         for (stream_id, pending) in snapshot {
-            let control = self.active.pending_controls.entry(stream_id).or_default();
-            if let Some(acknowledged) = pending.acknowledged {
-                control.record_ack(acknowledged);
-            }
-            if let Some(limit) = pending.window_limit {
-                control.record_window_limit(limit);
-            }
+            self.active
+                .pending_controls
+                .entry(stream_id)
+                .or_default()
+                .absorb(pending);
         }
         let active_key = self.active.key.clone();
         self.flush_pending_carrier_controls_for_key(&active_key)?;
         // Retiring debt is cleared per stream and per control kind.  A
         // bounded active queue may accept stream A's cumulative ACK while
-        // retaining stream B's controls; waiting for the entire active map to
-        // empty would replay A's relative window delta on every timer tick.
+        // retaining stream B's controls. Retry either carrier with the same
+        // cumulative limit even if the other writer made progress first.
         for stream_id in stream_ids {
             let active_pending = self
                 .active
@@ -7643,10 +7980,7 @@ impl M2Actor {
                 if active_pending.acknowledged.is_none() {
                     control.acknowledged = None;
                 }
-                if active_pending.released_window_bytes == 0
-                    && active_pending.window_limit.is_none()
-                {
-                    control.released_window_bytes = 0;
+                if active_pending.window_limit.is_none() {
                     control.window_limit = None;
                 }
                 let control_empty = control.is_empty();
@@ -7696,24 +8030,23 @@ impl M2Actor {
         if is_recovery_placeholder(key) {
             return Ok(());
         }
-        let stream_ids = self
-            .carrier_for_key(key)
-            .map(|carrier| {
-                carrier
-                    .pending_controls
-                    .keys()
-                    .copied()
-                    .filter(|stream_id| only.is_none_or(|only| only == *stream_id))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        for stream_id in stream_ids {
+        // Most early retries target one stream. Avoid allocating and
+        // walking the entire map in that case.
+        let stream_ids = match (only, self.carrier_for_key(key)) {
+            (None, Some(carrier)) => carrier.pending_controls.keys().copied().collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        for stream_id in only.into_iter().chain(stream_ids) {
             let Some(pending) = self
-                .carrier_for_key(key)
-                .and_then(|carrier| carrier.pending_controls.get(&stream_id).copied())
+                .carrier_for_key_mut(key)
+                .and_then(|carrier| carrier.pending_controls.get_mut(&stream_id))
             else {
                 continue;
             };
+            // On success the entry is removed. A rejected ACK or window
+            // stays on its original carrier for the next available slot.
+            pending.retry_on_capacity = true;
+            let pending = *pending;
             if !self.streams.contains_key(&stream_id) {
                 if let Some(carrier) = self.carrier_for_key_mut(key) {
                     carrier.pending_controls.remove(&stream_id);
@@ -7740,11 +8073,7 @@ impl M2Actor {
                 }
             }
 
-            if pending.released_window_bytes > 0 || pending.window_limit.is_some() {
-                let released_bytes =
-                    u64::try_from(pending.released_window_bytes).map_err(|_| {
-                        ClientError::Protocol("receive byte counter exhausted".to_owned())
-                    })?;
+            if let Some(limit) = pending.window_limit {
                 let current_credit = self
                     .streams
                     .get(&stream_id)
@@ -7754,13 +8083,7 @@ impl M2Actor {
                     .sequence
                     .direction(Direction::RelayToConnector)
                     .receive_credit();
-                let released_limit = current_credit
-                    .checked_add(released_bytes)
-                    .ok_or_else(|| ClientError::Protocol("receive credit exhausted".to_owned()))?;
-                let limit = pending
-                    .window_limit
-                    .unwrap_or(current_credit)
-                    .max(released_limit);
+                let limit = limit.max(current_credit);
                 let frame =
                     Frame::window_update(self.session.epoch, key.generation, stream_id, limit);
                 let encoded = frame
@@ -7796,12 +8119,9 @@ impl M2Actor {
                 }));
                 if let Some(carrier) = self.carrier_for_key_mut(key)
                     && let Some(control) = carrier.pending_controls.get_mut(&stream_id)
-                    && control.released_window_bytes == pending.released_window_bytes
+                    && control.window_limit == pending.window_limit
                 {
-                    control.released_window_bytes = 0;
-                    if control.window_limit == pending.window_limit {
-                        control.window_limit = None;
-                    }
+                    control.window_limit = None;
                 }
             }
 
@@ -7862,17 +8182,16 @@ impl M2Actor {
         if preserve_reserved_slots && carrier.tx.capacity() <= M2_CARRIER_RESERVED_FRAMES {
             return Err(ClientError::QueueLimit);
         }
-        let permit = carrier
-            .tx
-            .clone()
-            .try_reserve_owned()
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => ClientError::QueueLimit,
-                mpsc::error::TrySendError::Closed(_) => ClientError::Transport {
+        let permit = match carrier.reserve_writer() {
+            WriterReservation::Ready(permit) => permit,
+            WriterReservation::Deferred => return Err(ClientError::QueueLimit),
+            WriterReservation::Closed => {
+                return Err(ClientError::Transport {
                     scope: "data writer",
                     detail: "data writer stopped".to_owned(),
-                },
-            })?;
+                });
+            }
+        };
         if let Err(error) = self.reserve_carrier_budget(bytes_len, preserve_reserved_slots) {
             drop(permit);
             return Err(error);
@@ -8405,7 +8724,7 @@ impl M2Actor {
             bytes_len: encoded_len,
             budget,
         }));
-        self.publish_status();
+        self.publish_frame_status(output.stream_id, output.kind);
         Ok(())
     }
 
@@ -8724,7 +9043,6 @@ impl M2Actor {
             // this data socket, then flush the snapshot replies it was
             // waiting to back with a real carrier.
             self.maybe_prepare_recovery_plans(true)?;
-            self.send_recovery_snapshot_replies()?;
         } else {
             self.apply_pending_quiesce()?;
         }
@@ -8789,7 +9107,7 @@ impl M2Actor {
             // open (`defer_candidate_abort`); no QUIESCE can name it, since
             // the owner never saw its DATA_READY.  Should one arrive anyway,
             // restore the frozen state this branch relies on.
-            self.admission.apply(AdmissionEvent::Freeze);
+            self.apply_admission(AdmissionEvent::Freeze);
             return Ok(());
         }
         if !pending_attempt_matches && !candidate_attempt_matches {
@@ -8797,7 +9115,7 @@ impl M2Actor {
                 "ROTATE_QUIESCE candidate identity mismatch".to_owned(),
             ));
         }
-        self.admission.apply(AdmissionEvent::Freeze);
+        self.apply_admission(AdmissionEvent::Freeze);
         self.quiesce_step(QuiesceEvent::Received(quiesce.clone()))?;
         self.apply_pending_quiesce()?;
         self.publish_status();
@@ -8851,13 +9169,16 @@ impl M2Actor {
                     ClientError::Protocol(format!("rotation quiesce rejected: {error}"))
                 })?;
         }
-        if self.quiesce.barrier_queued() {
+        // A tick can follow the joined writer loss before RECOVERY_BEGIN.
+        // The stand-in has no queue to fence. Leave the proof pending for
+        // the owner to supersede, with the existing attempt deadline.
+        if self.quiesce.barrier_queued() || is_recovery_placeholder(&self.active.key) {
             return Ok(());
         }
-        let permit = match self.active.tx.clone().try_reserve_owned() {
-            Ok(permit) => permit,
-            Err(mpsc::error::TrySendError::Full(_)) => return Ok(()),
-            Err(mpsc::error::TrySendError::Closed(_)) => {
+        let permit = match self.active.reserve_writer() {
+            WriterReservation::Ready(permit) => permit,
+            WriterReservation::Deferred => return Ok(()),
+            WriterReservation::Closed => {
                 return Err(ClientError::Transport {
                     scope: "active data writer",
                     detail: "unable to schedule immutable fence barrier: writer stopped".to_owned(),
@@ -9313,10 +9634,10 @@ impl M2Actor {
         self.clear_quiesce_step();
         self.pending_retire = None;
         self.phase_ids.clear();
-        self.admission.apply(AdmissionEvent::Resume);
+        self.apply_admission(AdmissionEvent::Resume);
         self.rotations_completed = self.rotations_completed.saturating_add(1);
         self.complete_ready_stream_forgets()?;
-        self.flush_pending_outputs().await?;
+        self.resume_pending_outputs().await?;
         self.publish_status();
         Ok(())
     }
@@ -9355,7 +9676,7 @@ impl M2Actor {
                 .map_err(|error| ClientError::Protocol(format!("abort rejected: {error}")))?;
         }
         self.phase_ids.peer_abort = Some(abort.message_id.clone());
-        self.admission.apply(AdmissionEvent::Freeze);
+        self.apply_admission(AdmissionEvent::Freeze);
         let closure = if let Some((closed_attempt, evidence)) = self.pending_candidate_close.take()
         {
             if closed_attempt != abort.attempt {
@@ -9406,7 +9727,7 @@ impl M2Actor {
         // connector acknowledgement and its own candidate closure.  Keep
         // admission and old writes frozen until that owner-side evidence is
         // received and RotationState reaches Active.
-        self.admission.apply(AdmissionEvent::Freeze);
+        self.apply_admission(AdmissionEvent::Freeze);
         self.publish_status();
         Ok(())
     }
@@ -9446,9 +9767,9 @@ impl M2Actor {
             ));
         }
         self.phase_ids.pending_abort_reply = None;
-        self.admission.apply(AdmissionEvent::Resume);
+        self.apply_admission(AdmissionEvent::Resume);
         self.complete_ready_stream_forgets()?;
-        self.flush_pending_outputs().await?;
+        self.resume_pending_outputs().await?;
         self.publish_status();
         Ok(())
     }
@@ -9597,7 +9918,6 @@ impl M2Actor {
                     return Ok(());
                 }
                 self.maybe_prepare_recovery_plans(true)?;
-                self.send_recovery_snapshot_replies()?;
             }
             ResumeStage::Ready => {
                 let duplicate = {
@@ -9653,78 +9973,136 @@ impl M2Actor {
     }
 
     fn maybe_prepare_recovery_plans(&mut self, queue_replay: bool) -> Result<(), ClientError> {
-        let (attempt, stream_ids, use_ready_snapshots) = {
-            let Some(recovery) = self.recovery.as_ref() else {
-                return Ok(());
-            };
-            if recovery.remote_snapshots.iter().any(BTreeMap::is_empty)
-                && !recovery.begin.roster.stream_ids.is_empty()
+        let Some(recovery) = self.recovery.as_ref() else {
+            return Ok(());
+        };
+        // A zero-entry roster still needs both authenticated SNAPSHOT
+        // requests. Control can also overtake installation of this candidate.
+        if queue_replay {
+            let attempt = &recovery.begin.attempt;
+            if !self.candidate.as_ref().is_some_and(|carrier| {
+                carrier
+                    .key
+                    .matches(attempt.new_generation, &attempt.new_connection_id)
+            }) || (0..2).any(|i| recovery.progress.snapshot_request_id(i).is_none())
             {
                 return Ok(());
             }
-            (
-                recovery.begin.attempt.clone(),
-                recovery.begin.roster.stream_ids.clone(),
-                !queue_replay && recovery.progress.both_ready_received(),
-            )
-        };
-        if queue_replay && self.candidate.is_none() {
-            // Control RESUME can win the select against the candidate data
-            // socket's own handshake completion, so snapshots can arrive
-            // before this actor has installed the candidate carrier that
-            // must carry the replay frames.  Defer replay queuing and the
-            // snapshot replies rather than failing the session: the install
-            // path (`maybe_install_candidate`) re-drives this, and if the
-            // candidate never attaches the episode's candidate deadline
-            // converts the stall into a clean candidate loss and retry.
-            return Ok(());
+            if recovery.replay.is_some() {
+                return self.drive_recovery_replay();
+            }
         }
-        let peer_snapshots = self.recovery_peer_snapshots(use_ready_snapshots)?;
+        let fresh = !queue_replay && recovery.progress.both_ready_received();
+        let peer_snapshots = self.recovery_peer_snapshots(fresh)?;
         let mut plans = BTreeMap::new();
-        for stream_id in stream_ids {
-            let peer = peer_snapshots.get(&stream_id).ok_or_else(|| {
-                ClientError::Protocol(format!("recovery peer snapshot omitted stream {stream_id}"))
-            })?;
-            let stream = self.streams.get_mut(&stream_id).ok_or_else(|| {
+        for (&stream_id, peer) in &peer_snapshots {
+            let stream = self.streams.get(&stream_id).ok_or_else(|| {
                 ClientError::Protocol(format!(
                     "recovery roster contains unknown stream {stream_id}"
                 ))
             })?;
-            let plan = stream
+            let ranges = stream
                 .sequence
-                .reconcile_for_carrier(peer, self.session.epoch, attempt.new_generation)
+                .reconcile_ranges(peer)
                 .map_err(|error| ClientError::Protocol(error.to_string()))?;
-            // Advance only the immutable peer ACK cursor.  Logical sequence
-            // counters and terminal state remain owned by StreamState.
-            stream
-                .sequence
-                .reconcile_and_apply(peer)
+            let verdict = ValidatedRecovery::from_sequence_ranges(&ranges)
                 .map_err(|error| ClientError::Protocol(error.to_string()))?;
-            plans.insert(stream_id, plan);
+            plans.insert(stream_id, verdict);
         }
-        if queue_replay {
-            let candidate_key = self
-                .candidate
-                .as_ref()
-                .map(|candidate| candidate.key.clone())
-                .ok_or_else(|| {
-                    ClientError::Protocol(
-                        "recovery snapshots arrived before candidate carrier".to_owned(),
-                    )
-                })?;
-            for plan in plans.values() {
-                for frame in plan.replay(Direction::ConnectorToRelay) {
-                    let encoded = frame
-                        .encode()
-                        .map_err(|error| ClientError::Protocol(error.to_string()))?;
-                    self.ensure_bulk_retained_capacity(encoded.len())?;
-                    self.queue_carrier_bytes(&candidate_key, encoded)?;
-                }
+        let cursor = queue_replay
+            .then(|| ReplayCursor::new(&plans, Direction::ConnectorToRelay))
+            .transpose()
+            .map_err(|error| ClientError::Protocol(error.to_string()))?;
+        // Every entry and replay range is valid. A rejected later stream
+        // must never prune an earlier stream's retained prefix.
+        for (stream_id, peer) in peer_snapshots {
+            let stream = self.streams.get_mut(&stream_id).expect("validated roster");
+            for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
+                stream
+                    .sequence
+                    .apply_ack(direction, peer.direction(direction).recv_contiguous)
+                    .map_err(|error| ClientError::Protocol(error.to_string()))?;
             }
         }
-        if let Some(recovery) = self.recovery.as_mut() {
-            recovery.peer_snapshots = peer_snapshots;
-            recovery.local_plans = plans;
+        let recovery = self.recovery.as_mut().expect("recovery checked above");
+        recovery.local_plans = plans;
+        if let Some(cursor) = cursor {
+            recovery.replay = Some(cursor);
+            self.drive_recovery_replay()?;
+        }
+        Ok(())
+    }
+
+    /// A refused reservation leaves the logical replay untouched. New
+    /// candidate traffic and the deadline tick resume at the next sequence.
+    fn drive_recovery_replay(&mut self) -> Result<(), ClientError> {
+        let (Some(recovery), Some(candidate)) = (&self.recovery, &self.candidate) else {
+            return Ok(());
+        };
+        let attempt = &recovery.begin.attempt;
+        let now = self.now_ms();
+        if !candidate
+            .key
+            .matches(attempt.new_generation, &attempt.new_connection_id)
+            || now >= recovery.deadline_ms
+            || recovery
+                .attempt_deadline_ms
+                .is_some_and(|deadline| now >= deadline)
+        {
+            return Ok(());
+        }
+        if recovery.replay.is_none() {
+            return Ok(());
+        }
+        // This turn may come from a timer or a candidate socket. Reserve
+        // the same two-message headroom as the inbound control read gate.
+        // Announce the immutable ranges before releasing any replay prefix.
+        if (0..2).any(|i| !recovery.progress.snapshot_replied(i)) {
+            if !self.control_read_ready() {
+                return Ok(());
+            }
+            self.send_recovery_snapshot_replies()?;
+        }
+        let candidate = self.candidate.as_ref().expect("candidate checked above");
+        for _ in 0..REPLAY_BATCH {
+            let Some((id, sequence)) = self
+                .recovery
+                .as_ref()
+                .and_then(|r| r.replay.as_ref())
+                .and_then(ReplayCursor::pending)
+            else {
+                break;
+            };
+            let stream = self.streams.get(&id).ok_or_else(|| {
+                ClientError::Protocol("retained replay stream disappeared".to_owned())
+            })?;
+            let frame = stream
+                .sequence
+                .direction(Direction::ConnectorToRelay)
+                .retained_frame(sequence)
+                .map_err(|error| ClientError::Protocol(error.to_string()))?;
+            if let Some(frame) = frame {
+                if candidate.tx.capacity() <= M2_CARRIER_RESERVED_FRAMES
+                    || self
+                        .ensure_bulk_retained_capacity(frame.encoded_len())
+                        .is_err()
+                {
+                    break;
+                }
+                let encoded = frame
+                    .encode_for_carrier(self.session.epoch, candidate.key.generation)
+                    .map_err(|error| ClientError::Protocol(error.to_string()))?;
+                match self.queue_carrier_bytes(&candidate.key, encoded) {
+                    Ok(()) => {}
+                    Err(ClientError::QueueLimit) => break,
+                    Err(error) => return Err(error),
+                }
+            }
+            self.recovery
+                .as_mut()
+                .and_then(|r| r.replay.as_mut())
+                .expect("cursor supplied this sequence")
+                .advance();
         }
         Ok(())
     }
@@ -9772,100 +10150,71 @@ impl M2Actor {
         Ok(snapshots)
     }
 
-    fn send_recovery_snapshot_replies(&mut self) -> Result<(), ClientError> {
-        // A snapshot reply commits to the replay ranges this connector will
-        // push over the candidate carrier, so it must not be sent until that
-        // carrier is installed.  When control RESUME raced ahead of the data
-        // socket, the reply is deferred here and re-driven once the candidate
-        // installs; an unattached candidate therefore produces a clean
-        // candidate-deadline loss instead of a premature, unbacked reply.
-        if self.candidate.is_none() {
+    /// Journal the same encoding the writer will use. A refused journal
+    /// entry must not publish a new attestation. Only advance the phase
+    /// when the control queue or its bounded spill has accepted the reply.
+    fn queue_recovery_response(&mut self, message: ControlMessage) -> Result<(), ClientError> {
+        let request_id = message
+            .reply_to()
+            .ok_or_else(|| ClientError::Protocol("missing recovery request id".to_owned()))?;
+        let encoded = Self::encode_control_message(&message)?;
+        self.complete_recovery_message(request_id, &encoded.clone().into_data())?;
+        self.send_critical_message(encoded, None)?;
+        let ControlMessage::Resumed(reply) = message else {
+            // RECOVERY_CLOSED has no direction or snapshot phase.
             return Ok(());
-        }
-        let outbound = {
-            let Some(recovery) = self.recovery.as_mut() else {
-                return Ok(());
-            };
-            if recovery
-                .remote_snapshots
-                .iter()
-                .any(|entries| entries.len() != recovery.begin.roster.stream_ids.len())
-            {
-                return Ok(());
-            }
-            let attempt = recovery.begin.attempt.clone();
-            let snapshot_id = recovery.begin.roster.snapshot_id.clone();
-            let mut outbound = Vec::new();
-            for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
-                let index = direction_index(direction);
-                if recovery.progress.snapshot_replied(index) {
-                    continue;
-                }
-                let Some(reply_to) = recovery
-                    .progress
-                    .snapshot_request_id(index)
-                    .map(str::to_owned)
-                else {
-                    continue;
-                };
-                let request_id = reply_to.clone();
-                let entries = recovery.local_snapshots[index]
-                    .values()
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let replay = recovery
-                    .local_plans
-                    .values()
-                    .map(|plan| {
-                        ValidatedRecovery::from_sequence_plan(plan)
-                            .map(|verdict| {
-                                verdict
-                                    .replay_ranges()
-                                    .iter()
-                                    .filter(|range| range.direction == direction)
-                                    .map(|range| tunnel_protocol::rotation_control::ReplayRange {
-                                        stream_id: range.stream_id,
-                                        direction: range.direction,
-                                        from: range.first_sequence,
-                                        through: range.last_sequence,
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
-                            .map_err(|error| ClientError::Protocol(error.to_string()))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>();
-                let message_id_value = message_id();
-                let message = ControlMessage::Resumed(Resumed {
-                    message_id: message_id_value.clone(),
-                    reply_to,
-                    attempt: attempt.clone(),
-                    snapshot_id: snapshot_id.clone(),
-                    stage: ResumeStage::Snapshot,
-                    direction,
-                    entries,
-                    replay,
-                });
-                if let ControlMessage::Resumed(resumed) = &message {
-                    recovery
-                        .progress
-                        .transition(RecoveryEvent::SnapshotReplied {
-                            index,
-                            reply_id: message_id_value,
-                            reply: resumed.clone(),
-                        })
-                        .map_err(|illegal| ClientError::Protocol(illegal.detail()))?;
-                }
-                outbound.push((message, request_id));
-            }
-            outbound
         };
-        for (message, request_id) in outbound {
-            let response = message.clone();
-            self.send_critical_control(message, None)?;
-            self.complete_recovery_message(&request_id, Some(&response))?;
+        let index = direction_index(reply.direction);
+        let event = match reply.stage {
+            ResumeStage::Snapshot => RecoveryEvent::SnapshotReplied {
+                index,
+                reply_id: reply.message_id.clone(),
+                reply,
+            },
+            ResumeStage::Ready => RecoveryEvent::ReadyReplied { index, reply },
+        };
+        self.recovery
+            .as_mut()
+            .expect("active recovery")
+            .progress
+            .transition(event)
+            .map_err(|illegal| ClientError::Protocol(illegal.detail()))
+    }
+
+    fn send_recovery_snapshot_replies(&mut self) -> Result<(), ClientError> {
+        for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
+            let index = direction_index(direction);
+            let recovery = self.recovery.as_ref().expect("replay prepared");
+            if recovery.progress.snapshot_replied(index) {
+                continue;
+            }
+            let reply_to = recovery
+                .progress
+                .snapshot_request_id(index)
+                .ok_or_else(|| ClientError::Protocol("recovery SNAPSHOT missing".to_owned()))?;
+            let replay = recovery
+                .local_plans
+                .values()
+                .flat_map(ValidatedRecovery::replay_ranges)
+                .filter(|range| range.direction == direction)
+                .map(|range| tunnel_protocol::rotation_control::ReplayRange {
+                    stream_id: range.stream_id,
+                    direction,
+                    from: range.first_sequence,
+                    through: range.last_sequence,
+                })
+                .collect();
+            let reply = Resumed {
+                message_id: message_id(),
+                reply_to: reply_to.to_owned(),
+                attempt: recovery.begin.attempt.clone(),
+                snapshot_id: recovery.begin.roster.snapshot_id.clone(),
+                stage: ResumeStage::Snapshot,
+                direction,
+                entries: recovery.local_snapshots[index].values().cloned().collect(),
+                replay,
+            };
+            self.queue_recovery_response(ControlMessage::Resumed(reply))?;
         }
         Ok(())
     }
@@ -9911,14 +10260,23 @@ impl M2Actor {
                 detail: self.retained_recovery_detail("recovery candidate phase deadline expired"),
             });
         }
+        self.drive_recovery_replay()?;
         let ready_to_finish = self.recovery.as_ref().is_some_and(|recovery| {
             recovery.progress.both_ready_received()
+                && recovery
+                    .replay
+                    .as_ref()
+                    .and_then(ReplayCursor::pending)
+                    .is_none()
                 && recovery.local_plans.len() == recovery.begin.roster.stream_ids.len()
         });
         if !ready_to_finish || self.candidate.is_none() {
             return Ok(());
         }
-        if !self.recovery_obligations_satisfied() {
+        // Final ACKs can arrive while the control read gate is closed.
+        // Keep the same candidate, proofs and deadline until both READY
+        // replies can fit. Installation below consumes the candidate.
+        if !self.recovery_obligations_satisfied() || !self.control_read_ready() {
             return Ok(());
         }
         let needs_fresh_reconcile = self
@@ -9960,12 +10318,10 @@ impl M2Actor {
                 let plan = recovery.local_plans.get(stream_id).ok_or_else(|| {
                     ClientError::Protocol(format!("missing recovery plan for stream {stream_id}"))
                 })?;
-                let verdict = ValidatedRecovery::from_sequence_plan(plan)
-                    .map_err(|error| ClientError::Protocol(error.to_string()))?;
-                if !verdict.is_ready() {
+                if !plan.is_ready() {
                     return Ok(());
                 }
-                verdicts.push(verdict);
+                verdicts.push(plan.clone());
             }
             verdicts
         };
@@ -9987,7 +10343,7 @@ impl M2Actor {
                 "recovery candidate identity mismatch".to_owned(),
             ));
         }
-        let old = self.install_recovery_successor(candidate)?;
+        let old = self.install_recovery_successor(candidate);
         if old.reader.is_some() || old.writer.is_some() {
             let evidence = close_carrier(old).await;
             if !evidence.is_complete() {
@@ -10012,7 +10368,6 @@ impl M2Actor {
             .map_err(|error| {
                 ClientError::Protocol(format!("recovery activation rejected: {error}"))
             })?;
-        let mut ready_messages = Vec::new();
         for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
             let index = direction_index(direction);
             if already_ready[index] {
@@ -10021,7 +10376,7 @@ impl M2Actor {
             let Some(reply_to) = remote_ready_message_ids[index].clone() else {
                 continue;
             };
-            let message = ControlMessage::Resumed(Resumed {
+            self.queue_recovery_response(ControlMessage::Resumed(Resumed {
                 message_id: message_id(),
                 reply_to,
                 attempt: attempt.clone(),
@@ -10030,28 +10385,7 @@ impl M2Actor {
                 direction,
                 entries: frozen_snapshots[index].values().cloned().collect(),
                 replay: Vec::new(),
-            });
-            let request_id = match &message {
-                ControlMessage::Resumed(resumed) => resumed.reply_to.clone(),
-                _ => unreachable!("recovery ready response is RESUMED"),
-            };
-            if let ControlMessage::Resumed(resumed) = &message
-                && let Some(recovery) = self.recovery.as_mut()
-            {
-                recovery
-                    .progress
-                    .transition(RecoveryEvent::ReadyReplied {
-                        index,
-                        reply: resumed.clone(),
-                    })
-                    .map_err(|illegal| ClientError::Protocol(illegal.detail()))?;
-            }
-            ready_messages.push((message, request_id));
-        }
-        for (message, request_id) in &ready_messages {
-            let response = message.clone();
-            self.send_critical_control(response.clone(), None)?;
-            self.complete_recovery_message(request_id, Some(&response))?;
+            }))?;
         }
         if let Some(completed) = self.recovery.take() {
             self.completed_recovery = Some(completed);
@@ -10065,10 +10399,13 @@ impl M2Actor {
         self.first_recovery_trigger = None;
         self.pending_candidate = None;
         self.recovery_requested = false;
-        self.admission.apply(AdmissionEvent::Resume);
+        self.apply_admission(AdmissionEvent::Resume);
+        // Publish both counters together. Flushing output below can itself
+        // publish a snapshot before the episode's reset marker is installed.
         self.rotations_completed = self.rotations_completed.saturating_add(1);
+        self.recoveries_completed = self.recoveries_completed.saturating_add(1);
         self.complete_ready_stream_forgets()?;
-        self.flush_pending_outputs().await?;
+        self.resume_pending_outputs().await?;
         // Only this path has completed sequence reconciliation, candidate
         // identity validation, old-carrier closure, and both READY replies.
         // Record the reset after the final flush so a failed activation cannot
@@ -10137,27 +10474,150 @@ impl M2Actor {
         .await
     }
 
-    async fn flush_pending_outputs(&mut self) -> Result<(), ClientError> {
-        while !self.admission.writes_frozen() {
-            let Some(output) = self.pending_outputs.pop_front() else {
-                break;
-            };
-            let output_bytes = output.payload.len();
-            self.pending_output_bytes = self.pending_output_bytes.saturating_sub(output_bytes);
-            let mut output = output;
-            match self.emit_output_now(&mut output) {
-                Ok(()) => {}
-                Err(ClientError::QueueLimit) => {
-                    self.pending_output_bytes =
-                        self.pending_output_bytes.saturating_add(output_bytes);
-                    self.pending_outputs.push_front(output);
-                    break;
-                }
-                Err(error) => return Err(error),
-            }
-        }
+    async fn resume_pending_outputs(&mut self) -> Result<(), ClientError> {
+        self.flush_pending_outputs().await?;
+        // HTTP and 9P park writes and FINs in the stream itself. A drained
+        // stream may have credit but no more ACKs or updates to wake it.
+        self.retry_all_http_parked().await
+    }
+
+    async fn flush_maintenance_outputs(&mut self) -> Result<(), ClientError> {
+        self.resume_pending_outputs().await?;
+        // Include writes unblocked by the retry in this tick's snapshot.
         self.publish_status();
         Ok(())
+    }
+
+    /// Number of writer slots needed to make progress without spending the
+    /// feedback reserve on DATA. Never request an impossible reservation.
+    fn pending_writer_slots(&self) -> Option<usize> {
+        let first = self.pending_outputs.front()?;
+        let slots = if first.kind == FrameKind::Data {
+            M2_CARRIER_RESERVED_FRAMES + 1
+        } else {
+            1
+        };
+        (slots <= self.active.tx.max_capacity() && !self.active.tx.is_closed()).then_some(slots)
+    }
+
+    /// Retry only controls actually refused by this writer. Ordinary DATA
+    /// ACKs can still coalesce. Do not pass a retained same-stream prefix.
+    fn next_control_retry(&self) -> Option<u64> {
+        self.active
+            .pending_controls
+            .iter()
+            .find_map(|(&id, control)| {
+                (control.retry_on_capacity
+                    && !has_pending_output_for_stream(&self.pending_outputs, id))
+                .then_some(id)
+            })
+    }
+
+    /// One slot can advance an ACK even when DATA needs five. A partial
+    /// turn (ACK sent, window refused) gets another chance on the next slot.
+    fn progress_pending_controls(&mut self) -> Result<WriterWait, ClientError> {
+        for _ in 0..OUTPUT_PROGRESS_BATCH {
+            let Some(id) = self.next_control_retry() else {
+                return Ok(WriterWait::Idle);
+            };
+            if self.active.tx.capacity() == 0 {
+                return Ok(WriterWait::Slots(1));
+            }
+            let before = self.data_budget.current();
+            let had_ack = self.active.pending_controls[&id].acknowledged.is_some();
+            let key = self.active.key.clone();
+            self.flush_pending_carrier_controls_matching(&key, Some(id))?;
+            if let Some(left) = self.active.pending_controls.get(&id) {
+                if had_ack && left.acknowledged.is_none() {
+                    return Ok(WriterWait::Slots(1));
+                }
+                // A slot was free, so another slot wake could spin.
+                return Ok(WriterWait::after_byte_refusal(before));
+            }
+        }
+        Ok(if self.next_control_retry().is_some() {
+            WriterWait::Slots(1)
+        } else {
+            WriterWait::Idle
+        })
+    }
+
+    /// A frame can be ready for the writer without another ACK due on
+    /// that stream. Give the retained FIFO a bounded turn as space opens.
+    /// The maintenance tick and activation still service the entire queue.
+    async fn progress_pending_outputs(&mut self) -> Result<WriterWait, ClientError> {
+        if self.admission.writes_frozen() || self.recovery.is_some() || self.active.tx.is_closed() {
+            return Ok(WriterWait::Idle);
+        }
+        if !self.active.pending_controls.is_empty() {
+            let wait = self.progress_pending_controls()?;
+            if wait != WriterWait::Idle {
+                return Ok(wait);
+            }
+        }
+        let turns = self.pending_outputs.len().min(OUTPUT_PROGRESS_BATCH);
+        for _ in 0..turns {
+            let Some(slots) = self.pending_writer_slots() else {
+                return Ok(WriterWait::Idle);
+            };
+            if self.active.tx.capacity() < slots {
+                return Ok(WriterWait::Slots(slots));
+            }
+            let before = self.data_budget.current();
+            let Some(id) = self.flush_one_pending_output()? else {
+                return Ok(WriterWait::after_byte_refusal(before));
+            };
+            if self
+                .streams
+                .get(&id)
+                .and_then(|stream| stream.http.as_ref())
+                .is_some_and(DeviceHttpState::ready_for_writer_retry)
+                && !has_pending_output_for_stream(&self.pending_outputs, id)
+            {
+                self.retry_http_parked(id).await?;
+            }
+            // Finishing a prefix may have made its feedback eligible.
+            if self
+                .active
+                .pending_controls
+                .get(&id)
+                .is_some_and(|control| control.retry_on_capacity)
+                && !has_pending_output_for_stream(&self.pending_outputs, id)
+            {
+                return Ok(WriterWait::Slots(1));
+            }
+        }
+        Ok(self
+            .pending_writer_slots()
+            .map_or(WriterWait::Idle, WriterWait::Slots))
+    }
+
+    async fn flush_pending_outputs(&mut self) -> Result<(), ClientError> {
+        while !self.admission.writes_frozen() {
+            if self.flush_one_pending_output()?.is_none() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove the pending charge before checking the frame's replay and
+    /// encoded charges. A refusal retains the original payload at the head.
+    fn flush_one_pending_output(&mut self) -> Result<Option<u64>, ClientError> {
+        let Some(mut output) = self.pending_outputs.pop_front() else {
+            return Ok(None);
+        };
+        let bytes = output.payload.len();
+        self.pending_output_bytes = self.pending_output_bytes.saturating_sub(bytes);
+        match self.emit_output_now(&mut output) {
+            Ok(()) => Ok(Some(output.stream_id)),
+            Err(ClientError::QueueLimit) => {
+                self.pending_output_bytes = self.pending_output_bytes.saturating_add(bytes);
+                self.pending_outputs.push_front(output);
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn expire_pending_candidate(&mut self) -> Result<(), ClientError> {
@@ -10463,7 +10923,7 @@ impl M2Actor {
         // The old carrier remains authoritative, but no new sequenced frame
         // may pass while the owner decides ABORT.  Bounded adapter output is
         // retained in the existing queue and control/auth traffic continues.
-        self.admission.apply(AdmissionEvent::Freeze);
+        self.apply_admission(AdmissionEvent::Freeze);
         self.publish_status();
         Ok(())
     }
@@ -10519,7 +10979,7 @@ impl M2Actor {
                 let _ = close_unattached_socket(*socket, attempt.new_connection_id).await;
             }
         }
-        self.admission.apply(AdmissionEvent::Freeze);
+        self.apply_admission(AdmissionEvent::Freeze);
         self.publish_status();
         Ok(())
     }
@@ -10579,10 +11039,9 @@ impl M2Actor {
             // Likewise nothing can carry a sequenced write: since M7-C98 the
             // writer runs in `Retiring` too, so freeze it in every phase
             // rather than let an output reach the placeholder.
-            self.admission.apply(AdmissionEvent::Freeze);
+            self.apply_admission(AdmissionEvent::Freeze);
             if !self.recovery_requested && self.rotation.phase() == RotationPhase::Active {
                 self.recovery_requested = true;
-                self.admission.apply(AdmissionEvent::Freeze);
                 let request = ControlMessage::RotateRequest(RotateRequest {
                     message_id: message_id(),
                     reply_to: String::new(),
@@ -10612,6 +11071,7 @@ impl M2Actor {
         let active = std::mem::replace(
             &mut self.active,
             Carrier {
+                writer_failure_announced: Default::default(),
                 key: CarrierKey::new(0, "shutdown"),
                 local_addr: None,
                 tx: mpsc::channel(1).0,
@@ -10813,10 +11273,14 @@ mod tests {
     mod e1_31_forget_behind_refresh;
     #[cfg(unix)]
     mod fs_report_retirement;
+    mod http_authorization;
+    mod output_progress;
+    mod replay_pressure;
     mod retained_output_accounting;
+    mod writer_loss;
     use crate::test_hooks;
     use futures_util::{SinkExt, StreamExt};
-    use std::sync::{Arc, atomic::AtomicBool};
+    use std::sync::Arc;
     use tokio::{
         net::{TcpListener, TcpStream},
         sync::{Notify, watch},
@@ -10907,6 +11371,7 @@ mod tests {
         let active_key = CarrierKey::new(session.generation, "active");
         let (tx, receiver) = mpsc::channel(capacity);
         let active = Carrier {
+            writer_failure_announced: Default::default(),
             key: active_key.clone(),
             local_addr: None,
             tx,
@@ -10929,25 +11394,20 @@ mod tests {
             M2_CONTROL_QUEUE_BYTES,
             cancellation.clone(),
         );
-        let data_budget = Arc::new(QueueBudget {
-            bytes: std::sync::atomic::AtomicUsize::new(0),
-            maximum: config.limits.max_queue_bytes,
-        });
+        let data_budget = Arc::new(QueueBudget::new(config.limits.max_queue_bytes));
         let (status, _status_receiver) = watch::channel(ConnectionStatus::default());
         let (events, _event_receiver) = mpsc::channel(M2_EVENT_CAPACITY);
         let open_journal = OpenJournal::new(
             retained_stream_limit(config.limits.max_streams).max(1),
             config.limits.max_queue_bytes.min(MAX_JOURNAL_BYTES),
         );
-        let pending_open_budget = Arc::new(QueueBudget {
-            bytes: std::sync::atomic::AtomicUsize::new(0),
-            maximum: pending_open_budget_max(
-                config.limits.max_streams,
-                config.limits.max_queue_bytes,
-            ),
-        });
+        let pending_open_budget = Arc::new(QueueBudget::new(pending_open_budget_max(
+            config.limits.max_streams,
+            config.limits.max_queue_bytes,
+        )));
         let actor = M2Actor {
             config,
+            http_window: tunnel_protocol::HttpWindow::Standard,
             session,
             owner_id,
             owner_fence: None,
@@ -10990,7 +11450,7 @@ mod tests {
             pending_open_budget,
             pending_open: None,
             pending_open_queue: VecDeque::new(),
-            pending_authorization_refreshes: BTreeMap::new(),
+            pending_authorization_refresh: None,
             admission: Admission::Open,
             auth_expired_streams: 0,
             open_refusals_sent: crate::OpenRefusalCounts::default(),
@@ -11016,6 +11476,7 @@ mod tests {
             peer_fence_message_id: None,
             rotation_started: Instant::now(),
             rotations_completed: 0,
+            recoveries_completed: 0,
             socket_receive_timeouts: 0,
             late_candidate_readiness_ignored: 0,
             fs_counters: crate::FsCounters::default(),
@@ -11032,6 +11493,21 @@ mod tests {
             actor.published_history.push(status);
         }
         &mut actor.published_history
+    }
+
+    #[test]
+    fn idle_maintenance_stays_armed_for_deadlines_and_writer_bytes_without_streams() {
+        let (mut actor, _, _carrier, _control) = test_actor_with_carrier(8);
+        assert!(actor.maintenance_idle());
+        actor.open_retention_exhausted_since = Some(Instant::now());
+        assert!(!actor.maintenance_idle());
+        actor.open_retention_exhausted_since = None;
+        actor.data_budget.reserve(13).unwrap();
+        assert!(!actor.maintenance_idle());
+        actor.data_budget.release(13);
+        assert!(actor.maintenance_idle());
+        actor.recovery_requested = true;
+        assert!(!actor.maintenance_idle());
     }
 
     /// The candidate lifecycle's whole transition table: every legal
@@ -11809,13 +12285,24 @@ mod tests {
         );
         assert_eq!(actor.streams.len(), 20);
         assert_eq!(control_receiver.len(), 16);
-        assert_eq!(actor.pending_authorization_refreshes.len(), 1);
-        let first_pending_deadline = actor
-            .pending_authorization_refreshes
-            .get(&17)
-            .expect("the first deferred refresh should belong to stream 17")
-            .auth_deadline
-            .monotonic;
+        let pending = actor
+            .pending_authorization_refresh
+            .as_ref()
+            .expect("deferred refresh");
+        assert_eq!(pending.challenge.stream_id, 17);
+        let first_pending_deadline = pending.auth_deadline.monotonic;
+        let first_pending_nonce = pending.challenge.nonce.clone();
+        actor
+            .refresh_authorizations()
+            .await
+            .expect("writer still full");
+        let retry = actor
+            .pending_authorization_refresh
+            .as_ref()
+            .expect("still deferred");
+        assert_eq!(retry.challenge.stream_id, 17);
+        assert_eq!(retry.challenge.nonce, first_pending_nonce);
+        assert_eq!(retry.auth_deadline.monotonic, first_pending_deadline);
 
         let mut queued_refresh_ids = BTreeSet::new();
         for _ in 0..4 {
@@ -11834,7 +12321,6 @@ mod tests {
                 .refresh_authorizations()
                 .await
                 .expect("a drained control slot should release one refresh");
-            assert!(actor.pending_authorization_refreshes.len() <= 1);
         }
         while let Ok(item) = control_receiver.try_recv() {
             let Message::Text(text) = &item.message else {
@@ -11847,7 +12333,7 @@ mod tests {
             }
         }
         assert!(
-            actor.pending_authorization_refreshes.is_empty(),
+            actor.pending_authorization_refresh.is_none(),
             "all prepared refreshes should drain without extending their deadlines"
         );
         assert_eq!(queued_refresh_ids.len(), 20);
@@ -12016,16 +12502,7 @@ mod tests {
         );
     }
 
-    /// M4-71 through the real admission path: an `http-forward/1` OPEN
-    /// admitted by `handle_control` carries the backstop, not the
-    /// single-request timeout, as its operation deadline.  Deleting the
-    /// assignment of the backstop in `try_admit_open` leaves the 50 ms
-    /// timeout on the stream, and this fails.
-    #[tokio::test]
-    async fn an_admitted_http_open_takes_the_backstop_as_its_operation_deadline() {
-        let (mut actor, _active_key, _carrier_receiver, _control_receiver) =
-            test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
-        actor.config.limits.operation_timeout_ms = 50;
+    fn register_http_test_export(actor: &mut M2Actor) {
         actor.config.exports.insert(
             "http-svc".to_owned(),
             crate::ExportConfig {
@@ -12054,17 +12531,77 @@ mod tests {
                 handler: std::sync::Arc::new(handler),
             },
         );
-        let open = Open::new(
-            "open-message-1",
-            "session",
-            1,
-            1,
-            "operation-1",
-            "http-svc",
-            HTTP_FORWARD_OPERATION,
-            1_024,
-            1_024,
-        );
+    }
+
+    fn http_open(stream_id: u64, window: u64) -> Open {
+        let mut open = test_open(stream_id);
+        open.service_id = "http-svc".to_owned();
+        open.operation = HTTP_FORWARD_OPERATION.to_owned();
+        open.initial_receive_window = window;
+        open.initial_send_window = window;
+        open
+    }
+
+    #[tokio::test]
+    async fn enlarged_http_open_needs_a_matching_selection_before_any_handler_or_challenge() {
+        use tunnel_protocol::HttpWindow::{KiB512, MiB1, Standard};
+        for (mode, bad, good) in [(Standard, 256, 128), (KiB512, 1024, 512), (MiB1, 768, 1024)] {
+            let (mut actor, _key, _carrier, mut control) =
+                test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+            register_http_test_export(&mut actor);
+            actor.http_window = mode;
+            let refused = http_open(1, bad * 1024);
+            // An identical retry is answered by the OPEN journal. It must
+            // not emit OPENED, start a handler or take a pending slot.
+            let mut previous = None;
+            for _ in 0..2 {
+                actor
+                    .handle_control(ControlMessage::Open(refused.clone()))
+                    .await
+                    .expect("bounded refusal");
+                let replies = drain_control_messages(&mut control);
+                let [ControlMessage::Rejected(rejected)] = replies.as_slice() else {
+                    panic!("expected precisely one REJECTED");
+                };
+                assert_eq!(rejected.reply_to, refused.message_id);
+                assert_eq!(rejected.code, open_refusal::OPEN_ADMISSION_FULL.code());
+                if let Some(earlier) = previous.replace(rejected.message_id.clone()) {
+                    assert_eq!(earlier, rejected.message_id);
+                }
+                assert!(actor.streams.is_empty());
+                assert!(actor.pending_open.is_none() && actor.pending_open_queue.is_empty());
+            }
+            actor
+                .handle_control(ControlMessage::Open(http_open(2, good * 1024)))
+                .await
+                .expect("sibling");
+            let stream = actor.streams.get(&2).expect("valid HTTP OPEN admitted");
+            assert_eq!(
+                stream.active_http_receive_window(),
+                Some((good * 1024) as usize)
+            );
+            assert!(matches!(
+                drain_control_messages(&mut control).as_slice(),
+                [
+                    ControlMessage::Opened(_),
+                    ControlMessage::AuthorizationChallenge(_)
+                ]
+            ));
+        }
+    }
+
+    /// M4-71 through the real admission path: an `http-forward/1` OPEN
+    /// admitted by `handle_control` carries the backstop, not the
+    /// single-request timeout, as its operation deadline.  Deleting the
+    /// assignment of the backstop in `try_admit_open` leaves the 50 ms
+    /// timeout on the stream, and this fails.
+    #[tokio::test]
+    async fn an_admitted_http_open_takes_the_backstop_as_its_operation_deadline() {
+        let (mut actor, _active_key, _carrier_receiver, _control_receiver) =
+            test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+        actor.config.limits.operation_timeout_ms = 50;
+        register_http_test_export(&mut actor);
+        let open = http_open(1, 1024);
         actor
             .handle_control(ControlMessage::Open(open))
             .await
@@ -12163,7 +12700,8 @@ mod tests {
             .flush_pending_carrier_controls()
             .expect("nor is the timer's flush of every carrier");
         assert_eq!(
-            actor.active.pending_controls[&1].released_window_bytes, 64,
+            actor.active.pending_controls[&1].window_limit,
+            Some(1_088),
             "the debt waits on the stand-in"
         );
     }
@@ -12181,7 +12719,7 @@ mod tests {
         actor.streams.insert(1, stream);
         let mut debts = BTreeMap::new();
         let mut debt = PendingCarrierControl::default();
-        debt.record_window(64).expect("bounded");
+        debt.record_window(1_024, 64).expect("bounded");
         debts.insert(1, debt);
         drop(std::mem::replace(
             &mut actor.active,
@@ -12190,6 +12728,7 @@ mod tests {
 
         let (successor_tx, mut successor_rx) = mpsc::channel(M2_CARRIER_QUEUE_FRAMES);
         let successor = Carrier {
+            writer_failure_announced: Default::default(),
             key: CarrierKey::new(2, "recovery-successor"),
             local_addr: None,
             tx: successor_tx,
@@ -12198,9 +12737,7 @@ mod tests {
             reader: None,
             writer: None,
         };
-        let stand_in = actor
-            .install_recovery_successor(successor)
-            .expect("the successor installs");
+        let stand_in = actor.install_recovery_successor(successor);
         assert!(is_recovery_placeholder(&stand_in.key));
         actor
             .reissue_active_receive_controls()
@@ -12223,7 +12760,7 @@ mod tests {
 
     /// The deferred half of the same rule: a filesystem refresh that hit
     /// bounded control-queue pressure must still be sent once a slot frees.
-    /// `flush_pending_authorization_refreshes` re-validates the operation the
+    /// `flush_pending_authorization_refresh` re-validates the operation the
     /// same way, and omitted the filesystem operation for the same reason.
     /// Also docs/tasks.md row **M4-22**.
     #[tokio::test]
@@ -12254,16 +12791,13 @@ mod tests {
             "permission".to_owned(),
             1,
         );
-        actor.pending_authorization_refreshes.insert(
-            1,
-            PendingAuthorizationRefresh {
-                challenge,
-                auth_deadline,
-            },
-        );
+        actor.pending_authorization_refresh = Some(PendingAuthorizationRefresh {
+            challenge,
+            auth_deadline,
+        });
 
         actor
-            .flush_pending_authorization_refreshes(Instant::now(), SystemTime::now())
+            .flush_pending_authorization_refresh(Instant::now(), SystemTime::now())
             .await
             .expect("flushing a deferred filesystem refresh must not fail");
 
@@ -12283,7 +12817,7 @@ mod tests {
             "a deferred filesystem refresh must be queued once control capacity frees"
         );
         assert!(
-            actor.pending_authorization_refreshes.is_empty(),
+            actor.pending_authorization_refresh.is_none(),
             "the deferred filesystem refresh must not be left pending forever"
         );
     }
@@ -12302,11 +12836,11 @@ mod tests {
         for acknowledged in 0..1_024 {
             pending.record_ack(acknowledged);
             pending
-                .record_window(1)
+                .record_window(0, 1)
                 .expect("bounded test counter cannot overflow");
         }
         assert_eq!(pending.acknowledged, Some(1_023));
-        assert_eq!(pending.released_window_bytes, 1_024);
+        assert_eq!(pending.window_limit, Some(1_024));
 
         // Critical control messages can still make progress from the reserved
         // part of the fixed carrier queue while bulk work remains saturated.
@@ -13115,6 +13649,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn output_progress_wait_returns_partial_and_complete_reservations() {
+        use futures_util::FutureExt as _;
+        let slots = M2_CARRIER_RESERVED_FRAMES + 1;
+        let (actor, _, mut receiver, _control) = test_actor_with_carrier(slots);
+        let writer = &actor.active;
+        let held = writer.tx.try_reserve().expect("one busy slot");
+
+        // A control or deadline branch can win after the capacity wait
+        // acquired only the reserved feedback slots. Cancellation gives
+        // those slots back before that branch handles its message.
+        assert!(writer.wait_for_capacity(slots).now_or_never().is_none());
+        assert_eq!(writer.tx.capacity(), M2_CARRIER_RESERVED_FRAMES);
+
+        let mut waiting = std::pin::pin!(writer.wait_for_capacity(slots));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        drop(held);
+        assert!(waiting.as_mut().now_or_never().is_some());
+        assert_eq!(writer.tx.capacity(), slots);
+        assert_eq!(actor.data_budget.current(), 0);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn output_progress_wait_on_closed_carrier_leaves_loss_to_the_ordered_event() {
+        use futures_util::FutureExt as _;
+        let (actor, _, receiver, _control) = test_actor_with_carrier(1);
+        let writer = &actor.active;
+        let held = writer.tx.try_reserve().expect("busy terminal slot");
+        let mut waiting = std::pin::pin!(writer.wait_for_capacity(1));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        drop(receiver);
+        assert!(waiting.as_mut().now_or_never().is_some());
+        drop(held);
+        assert!(writer.tx.is_closed());
+        assert_eq!(actor.data_budget.current(), 0);
+        assert!(actor.recovery.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn writer_progress_keeps_coalesced_ack_behind_its_retained_prefix() {
+        let (mut actor, key, mut rx, _control) =
+            test_actor_with_carrier(M2_CARRIER_RESERVED_FRAMES + 1);
+        let mut stream = test_stream();
+        stream.auth.transition(AuthEvent::Confirm).expect("confirm");
+        actor.streams.insert(1, stream);
+        let tx = actor.active.tx.clone();
+        let held = tx.try_reserve().expect("keep bulk writer full");
+        actor
+            .handle_frame(key.clone(), Frame::data(1, 1, 1, 1, 0, record(b"echo")))
+            .await
+            .expect("defer echo DATA");
+        assert_eq!(actor.pending_outputs.len(), 1);
+        assert!(!actor.active.pending_controls[&1].retry_on_capacity);
+        assert_eq!(
+            actor.progress_pending_outputs().await.unwrap(),
+            WriterWait::Slots(M2_CARRIER_RESERVED_FRAMES + 1)
+        );
+        assert!(rx.try_recv().is_err());
+
+        // The maintenance path can also try, and fail, to post feedback
+        // before this stream's pending DATA has been sequenced.
+        let rest = tx.try_reserve_many(M2_CARRIER_RESERVED_FRAMES).unwrap();
+        actor.flush_pending_carrier_controls_for_key(&key).unwrap();
+        assert!(actor.active.pending_controls[&1].retry_on_capacity);
+        drop(rest);
+        assert_eq!(
+            actor.progress_pending_outputs().await.unwrap(),
+            WriterWait::Slots(M2_CARRIER_RESERVED_FRAMES + 1)
+        );
+        assert!(rx.try_recv().is_err());
+        drop(held);
+        assert_eq!(
+            actor.progress_pending_outputs().await.unwrap(),
+            WriterWait::Slots(1)
+        );
+        assert_eq!(
+            actor.progress_pending_outputs().await.unwrap(),
+            WriterWait::Idle
+        );
+        let mut frames = Vec::new();
+        while let Ok(CarrierCommand::Frame(frame)) = rx.try_recv() {
+            frames.push(Frame::decode(&frame.bytes).unwrap().kind);
+        }
+        assert_eq!(
+            frames,
+            [FrameKind::Data, FrameKind::Ack, FrameKind::WindowUpdate]
+        );
+        assert!(actor.active.pending_controls.is_empty());
+    }
+
+    #[tokio::test]
     async fn saturated_carrier_preserves_data_fifo_and_reserved_feedback() {
         let (mut actor, key, mut receiver, _control_receiver) =
             test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
@@ -13166,8 +13794,8 @@ mod tests {
             .expect("inbound DATA/FIN should retain feedback for the full carrier");
         assert_eq!(pending_control.acknowledged, Some(3));
         assert_eq!(
-            pending_control.released_window_bytes,
-            first.len() + second.len()
+            pending_control.window_limit,
+            Some(1_024 + (first.len() + second.len()) as u64)
         );
 
         while receiver.try_recv().is_ok() {}
@@ -13320,6 +13948,190 @@ mod tests {
                 .iter()
                 .any(|feature| feature == tunnel_protocol::HTTP_WINDOW_SPLIT_FEATURE)
         );
+    }
+
+    #[test]
+    fn m2_hello_advertises_only_an_explicit_positive_http_window() {
+        let mut config = RuntimeConfig::default();
+        let ControlMessage::Hello(standard) = m2_hello(&config) else {
+            panic!("M2 hello must be HELLO");
+        };
+        for mode in [
+            tunnel_protocol::HttpWindow::KiB512,
+            tunnel_protocol::HttpWindow::MiB1,
+        ] {
+            if let Some(feature) = mode.feature() {
+                assert!(!standard.features.iter().any(|value| value == feature));
+            }
+        }
+
+        config.limits.http_window_kib = tunnel_protocol::HttpWindow::KiB512;
+        let ControlMessage::Hello(explicit) = m2_hello(&config) else {
+            panic!("M2 hello must be HELLO");
+        };
+        assert!(
+            explicit
+                .features
+                .iter()
+                .any(|feature| feature == tunnel_protocol::HttpWindow::KiB512.feature().unwrap())
+        );
+        assert!(
+            explicit
+                .features
+                .iter()
+                .all(|feature| feature != tunnel_protocol::HttpWindow::MiB1.feature().unwrap())
+        );
+    }
+
+    #[test]
+    fn accepted_http_window_falls_back_but_rejects_invalid_or_larger_welcome() {
+        let mut config = RuntimeConfig::default();
+        config.limits.http_window_kib = tunnel_protocol::HttpWindow::KiB512;
+        let legacy = owner_fence_welcome();
+        assert_eq!(
+            accepted_http_window(&config, &legacy).expect("legacy fallback"),
+            tunnel_protocol::HttpWindow::Standard
+        );
+
+        let mut selected = owner_fence_welcome();
+        selected.supported_features = vec![
+            tunnel_protocol::HTTP_WINDOW_SPLIT_FEATURE.to_owned(),
+            tunnel_protocol::HttpWindow::KiB512
+                .feature()
+                .unwrap()
+                .to_owned(),
+        ];
+        assert_eq!(
+            accepted_http_window(&config, &selected).expect("selected profile"),
+            tunnel_protocol::HttpWindow::KiB512
+        );
+
+        let mut above_local = selected.clone();
+        above_local.supported_features = vec![
+            tunnel_protocol::HTTP_WINDOW_SPLIT_FEATURE.to_owned(),
+            tunnel_protocol::HttpWindow::MiB1
+                .feature()
+                .unwrap()
+                .to_owned(),
+        ];
+        assert!(accepted_http_window(&config, &above_local).is_err());
+
+        let mut invalid = selected;
+        invalid.supported_features = vec![
+            tunnel_protocol::HTTP_WINDOW_SPLIT_FEATURE.to_owned(),
+            "http-window-max-2048k-v2".to_owned(),
+        ];
+        assert!(accepted_http_window(&config, &invalid).is_err());
+    }
+
+    #[test]
+    fn elevated_http_admission_counts_only_live_receive_window_excess() {
+        let (mut actor, ..) = test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        actor.http_window = tunnel_protocol::HttpWindow::KiB512;
+
+        for stream_id in 1..=32 {
+            actor.streams.insert(
+                stream_id,
+                http_stream_awaiting_response(stream_id, 512 * 1024),
+            );
+        }
+
+        let mut elevated = test_open(100);
+        elevated.initial_send_window = 512 * 1024;
+        elevated.initial_receive_window = 512 * 1024;
+        assert!(
+            !actor.http_open_within_window_policy(&elevated),
+            "the 12 MiB excess reservation is full"
+        );
+
+        let mut standard = test_open(101);
+        standard.initial_send_window = 128 * 1024;
+        standard.initial_receive_window = 128 * 1024;
+        assert!(
+            actor.http_open_within_window_policy(&standard),
+            "a standard fallback sibling is not charged to elevated capacity"
+        );
+
+        actor
+            .streams
+            .get_mut(&1)
+            .expect("first HTTP stream")
+            .output
+            .transition(OutputEvent::FinSequenced)
+            .expect("terminal stream");
+        assert!(
+            actor.http_open_within_window_policy(&elevated),
+            "a terminal stream retained behind its barrier is not active"
+        );
+
+        // A FIN on the response direction does not free the initial
+        // receive window if request DATA can still arrive.
+        let mut early = http_stream_awaiting_response(33, 512 * 1024);
+        early.sequence = StreamState::new(33, 512 * 1024).expect("upload open");
+        early
+            .output
+            .transition(OutputEvent::FinSequenced)
+            .expect("early reply");
+        actor.streams.insert(33, early);
+        assert!(!actor.http_open_within_window_policy(&elevated));
+        actor.streams.remove(&33);
+
+        let mut filesystem = http_stream_awaiting_response(200, 1024 * 1024);
+        filesystem.operation = FS_STREAM_OPERATION.to_owned();
+        actor.streams.insert(200, filesystem);
+        assert!(
+            actor.http_open_within_window_policy(&elevated),
+            "filesystem windows do not consume elevated HTTP admission"
+        );
+
+        let mut oversized = test_open(201);
+        oversized.initial_send_window = 1024 * 1024;
+        oversized.initial_receive_window = 1024 * 1024;
+        assert!(!actor.http_open_within_window_policy(&oversized));
+    }
+
+    #[test]
+    fn asymmetric_http_fallback_counts_early_reply_until_the_request_reset_is_ordered() {
+        let (mut actor, ..) = test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        actor.http_window = tunnel_protocol::HttpWindow::MiB1;
+        for stream_id in 1..=63 {
+            actor.streams.insert(
+                stream_id,
+                http_stream_awaiting_response(stream_id, 128 * 1024),
+            );
+        }
+        for (send, receive) in [(16 * 1024, 128 * 1024), (128 * 1024, 16 * 1024)] {
+            let mut fallback = test_open(64);
+            fallback.initial_send_window = send;
+            fallback.initial_receive_window = receive;
+            assert!(actor.http_open_within_window_policy(&fallback));
+            let mut early = http_stream_awaiting_response(64, receive);
+            early.sequence = StreamState::with_credits(64, send, receive).expect("request open");
+            early
+                .output
+                .transition(OutputEvent::FinSequenced)
+                .expect("early reply");
+            let incoming = Direction::RelayToConnector;
+            let reset = Frame::reset(1, 1, 64, 2, 0, tunnel_protocol::reset_reason::CANCELLED);
+            early
+                .sequence
+                .receive_frame(incoming, &reset)
+                .expect("buffer reset");
+            assert_eq!(early.active_http_receive_window(), Some(receive as usize));
+            actor.streams.insert(64, early);
+            let mut sibling = test_open(65);
+            sibling.initial_send_window = 128 * 1024;
+            sibling.initial_receive_window = 128 * 1024;
+            assert!(!actor.http_open_within_window_policy(&sibling));
+            let stream = actor.streams.get_mut(&64).expect("early reply");
+            stream
+                .sequence
+                .receive_frame(incoming, &Frame::data(1, 1, 64, 1, 0, vec![9; 512]))
+                .expect("ordered prefix promotes the reset");
+            assert_eq!(stream.active_http_receive_window(), None);
+            assert!(actor.http_open_within_window_policy(&sibling));
+            actor.streams.remove(&64);
+        }
     }
 
     #[test]
@@ -13952,14 +14764,18 @@ mod tests {
 
     /// An HTTP stream whose request FIN was received in order.
     fn http_stream_with_request_fin(stream_id: u64) -> M2Stream {
+        http_stream_awaiting_response(stream_id, 1024)
+    }
+
+    fn http_stream_awaiting_response(stream_id: u64, window: u64) -> M2Stream {
         let (notifier, _signal) = tunnel_http_bridge::reset_signal_pair();
         let mut stream = test_stream();
         stream.operation = HTTP_FORWARD_OPERATION.to_owned();
         stream.operation_id = format!("http-operation-{stream_id}");
-        stream.sequence = StreamState::new(stream_id, 1024).expect("test sequence");
+        stream.sequence = StreamState::new(stream_id, window).expect("test sequence");
         stream.http = Some(m2_http::DeviceHttpState::new(
             notifier,
-            1024,
+            window,
             tunnel_http_bridge::PauseController::new(false),
             None,
         ));
@@ -14934,6 +15750,7 @@ mod tests {
         let candidate_key = CarrierKey::new(2, "candidate");
         let (candidate_tx, mut candidate_receiver) = mpsc::channel(M2_CARRIER_QUEUE_FRAMES);
         actor.candidate = Some(Carrier {
+            writer_failure_announced: Default::default(),
             key: candidate_key.clone(),
             local_addr: None,
             tx: candidate_tx,
@@ -15284,6 +16101,7 @@ mod tests {
         let candidate_key = CarrierKey::new(2, "candidate");
         let (candidate_tx, mut candidate_receiver) = mpsc::channel(M2_CARRIER_QUEUE_FRAMES);
         actor.candidate = Some(Carrier {
+            writer_failure_announced: Default::default(),
             key: candidate_key.clone(),
             local_addr: None,
             tx: candidate_tx,
@@ -15336,6 +16154,7 @@ mod tests {
         let candidate_key = CarrierKey::new(2, "candidate");
         let (candidate_tx, mut candidate_receiver) = mpsc::channel(M2_CARRIER_QUEUE_FRAMES);
         actor.candidate = Some(Carrier {
+            writer_failure_announced: Default::default(),
             key: candidate_key.clone(),
             local_addr: None,
             tx: candidate_tx,
@@ -15424,12 +16243,13 @@ mod tests {
             .pending_controls
             .entry(1)
             .or_default()
-            .record_window(64)
+            .record_window(1_024, 64)
             .expect("test credit remains bounded");
 
         let new_key = CarrierKey::new(2, "candidate");
         let (new_tx, mut new_receiver) = mpsc::channel(M2_CARRIER_QUEUE_FRAMES);
         let new_carrier = Carrier {
+            writer_failure_announced: Default::default(),
             key: new_key,
             local_addr: None,
             tx: new_tx,
@@ -15476,13 +16296,14 @@ mod tests {
             let pending = actor.active.pending_controls.entry(stream_id).or_default();
             pending.record_ack(1);
             pending
-                .record_window(64)
+                .record_window(1_024, 64)
                 .expect("test credit remains bounded");
         }
 
         let new_key = CarrierKey::new(2, "candidate");
         let (new_tx, mut new_receiver) = mpsc::channel(1);
         let new_carrier = Carrier {
+            writer_failure_announced: Default::default(),
             key: new_key,
             local_addr: None,
             tx: new_tx,
@@ -15516,7 +16337,7 @@ mod tests {
             .get(&1)
             .expect("stream one window remains until accepted");
         assert!(stream_one.acknowledged.is_none());
-        assert!(stream_one.released_window_bytes > 0);
+        assert_eq!(stream_one.window_limit, Some(1_088));
         assert!(
             retiring
                 .pending_controls
@@ -15573,6 +16394,7 @@ mod tests {
         let candidate_key = CarrierKey::new(2, "candidate");
         let (candidate_tx, mut candidate_receiver) = mpsc::channel(M2_CARRIER_QUEUE_FRAMES);
         actor.candidate = Some(Carrier {
+            writer_failure_announced: Default::default(),
             key: candidate_key.clone(),
             local_addr: None,
             tx: candidate_tx,
@@ -15857,7 +16679,7 @@ mod tests {
             remote_snapshots: [BTreeMap::new(), BTreeMap::new()],
             remote_ready_snapshots: [BTreeMap::new(), BTreeMap::new()],
             local_plans: BTreeMap::new(),
-            peer_snapshots: BTreeMap::new(),
+            replay: None,
         });
         actor.closed_for_recovery.insert(
             closed_candidate.to_owned(),
@@ -16223,6 +17045,7 @@ mod tests {
         let candidate_key = CarrierKey::new(active_key.generation + 1, "candidate");
         let (candidate_tx, _candidate_receiver) = mpsc::channel(M2_CARRIER_QUEUE_FRAMES);
         actor.candidate = Some(Carrier {
+            writer_failure_announced: Default::default(),
             key: candidate_key.clone(),
             local_addr: None,
             tx: candidate_tx,
@@ -16278,7 +17101,7 @@ mod tests {
             remote_snapshots: [BTreeMap::new(), BTreeMap::new()],
             remote_ready_snapshots: [BTreeMap::new(), BTreeMap::new()],
             local_plans: BTreeMap::new(),
-            peer_snapshots: BTreeMap::new(),
+            replay: None,
         });
 
         let error = actor
@@ -16313,6 +17136,7 @@ mod tests {
             test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
         let (candidate_tx, _candidate_receiver) = mpsc::channel(M2_CARRIER_QUEUE_FRAMES);
         actor.candidate = Some(Carrier {
+            writer_failure_announced: Default::default(),
             key: CarrierKey::new(active_key.generation + 1, "candidate"),
             local_addr: None,
             tx: candidate_tx,
@@ -16398,42 +17222,42 @@ mod tests {
             remote_snapshots: [BTreeMap::new(), BTreeMap::new()],
             remote_ready_snapshots: [BTreeMap::new(), BTreeMap::new()],
             local_plans: BTreeMap::new(),
-            peer_snapshots: BTreeMap::new(),
+            replay: None,
         });
 
         // The relay sampled 1,001 ms before its bounded control queue delay;
         // the connector still has a live 1,000 ms local deadline.  Accepting
         // this exact identity/roster message must not move that local cap.
-        actor
-            .handle_resume(Resume {
-                message_id: "resume-stale-request".to_owned(),
-                reply_to: "resume-stale-prepare".to_owned(),
-                attempt,
-                snapshot_id: roster.snapshot_id,
-                stage: ResumeStage::Snapshot,
-                direction: Direction::RelayToConnector,
-                reconnect_credential: None,
-                entries: Vec::new(),
-                remaining_ms: 1_001,
-            })
-            .await
-            .expect("bounded sender queue staleness must not extend or fail the local deadline");
-        assert_eq!(
+        for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
+            let index = direction_index(direction);
+            let id = format!("resume-stale-request-{index}");
             actor
-                .recovery
-                .as_ref()
-                .expect("recovery remains active")
-                .deadline_ms,
-            local_deadline
-        );
-        assert!(
-            actor
-                .recovery
-                .as_ref()
-                .expect("recovery remains active")
-                .progress
-                .snapshot_replied(0)
-        );
+                .handle_resume(Resume {
+                    message_id: id.clone(),
+                    reply_to: "resume-stale-prepare".to_owned(),
+                    attempt: attempt.clone(),
+                    snapshot_id: roster.snapshot_id.clone(),
+                    stage: ResumeStage::Snapshot,
+                    direction,
+                    reconnect_credential: None,
+                    entries: Vec::new(),
+                    remaining_ms: 1_001,
+                })
+                .await
+                .expect(
+                    "bounded sender queue staleness must not extend or fail the local deadline",
+                );
+            let recovery = actor.recovery.as_ref().expect("recovery remains active");
+            assert_eq!(recovery.deadline_ms, local_deadline);
+            assert_eq!(
+                recovery.progress.snapshot_request_id(index),
+                Some(id.as_str())
+            );
+            // Even an empty roster needs the complete snapshot pair.
+            for leg in 0..2 {
+                assert_eq!(recovery.progress.snapshot_replied(leg), index == 1);
+            }
+        }
     }
 
     #[tokio::test]
@@ -16443,6 +17267,7 @@ mod tests {
         let candidate_key = CarrierKey::new(active_key.generation + 1, "candidate-expired");
         let (candidate_tx, _candidate_receiver) = mpsc::channel(M2_CARRIER_QUEUE_FRAMES);
         actor.candidate = Some(Carrier {
+            writer_failure_announced: Default::default(),
             key: candidate_key.clone(),
             local_addr: None,
             tx: candidate_tx,
@@ -16536,7 +17361,7 @@ mod tests {
             remote_snapshots: [BTreeMap::new(), BTreeMap::new()],
             remote_ready_snapshots: [BTreeMap::new(), BTreeMap::new()],
             local_plans: BTreeMap::new(),
-            peer_snapshots: BTreeMap::new(),
+            replay: None,
         });
 
         let error = actor
@@ -16637,7 +17462,7 @@ mod tests {
             remote_snapshots: [BTreeMap::new(), BTreeMap::new()],
             remote_ready_snapshots: [BTreeMap::new(), BTreeMap::new()],
             local_plans: BTreeMap::new(),
-            peer_snapshots: BTreeMap::new(),
+            replay: None,
         });
 
         let error = actor
@@ -17111,6 +17936,7 @@ mod tests {
         let candidate_key = CarrierKey::new(2, "candidate");
         let (candidate_tx, _candidate_receiver) = mpsc::channel(M2_CARRIER_QUEUE_FRAMES);
         actor.candidate = Some(Carrier {
+            writer_failure_announced: Default::default(),
             key: candidate_key.clone(),
             local_addr: None,
             tx: candidate_tx,
@@ -17192,7 +18018,7 @@ mod tests {
             remote_snapshots: [BTreeMap::new(), BTreeMap::new()],
             remote_ready_snapshots: [BTreeMap::new(), BTreeMap::new()],
             local_plans: BTreeMap::new(),
-            peer_snapshots: BTreeMap::new(),
+            replay: None,
         });
         published_statuses(&mut actor).clear();
 
@@ -17254,6 +18080,7 @@ mod tests {
         let candidate_key = CarrierKey::new(2, "candidate");
         let (candidate_tx, candidate_receiver) = mpsc::channel(M2_CARRIER_QUEUE_FRAMES);
         actor.candidate = Some(Carrier {
+            writer_failure_announced: Default::default(),
             key: candidate_key.clone(),
             local_addr: None,
             tx: candidate_tx,
@@ -17341,7 +18168,7 @@ mod tests {
             remote_snapshots: [BTreeMap::new(), BTreeMap::new()],
             remote_ready_snapshots: [BTreeMap::new(), BTreeMap::new()],
             local_plans: BTreeMap::new(),
-            peer_snapshots: BTreeMap::new(),
+            replay: None,
         });
 
         actor
@@ -20400,6 +21227,7 @@ mod tests {
         });
         exited.notified().await;
         let carrier = Carrier {
+            writer_failure_announced: Default::default(),
             key: CarrierKey::new(1, "connection"),
             local_addr: None,
             tx,
@@ -21526,14 +22354,14 @@ mod tests {
         mpsc::Receiver<CarrierCommand>,
         mpsc::Receiver<crate::QueuedMessage>,
     ) {
-        retiring_connector_actor_with(None).await
+        retiring_connector_actor_with(async |_| {}).await
     }
 
     /// [`retiring_connector_actor`] with the writer frozen since QUIESCE, as
-    /// it is in production, and optionally one adapter output that was held
-    /// behind that freeze (task row M7-C98).
+    /// it is in production. Exercise the different pending output queues
+    /// just before COMMIT (M7-C98, M6-C444).
     async fn retiring_connector_actor_with(
-        held_output: Option<PendingOutput>,
+        while_frozen: impl AsyncFnOnce(&mut M2Actor),
     ) -> (
         M2Actor,
         RotationAttemptIdentity,
@@ -21563,6 +22391,7 @@ mod tests {
         let candidate_key = CarrierKey::new(2, "candidate");
         let (candidate_tx, candidate_receiver) = mpsc::channel(M2_CARRIER_QUEUE_FRAMES);
         actor.candidate = Some(Carrier {
+            writer_failure_announced: Default::default(),
             key: candidate_key.clone(),
             local_addr: None,
             tx: candidate_tx,
@@ -21687,12 +22516,7 @@ mod tests {
             .observe_rotation_message(&ControlMessage::RotateCommit(commit.clone()), scope)
             .expect("commit is journaled");
         actor.admission.apply(AdmissionEvent::Freeze);
-        if let Some(output) = held_output {
-            actor.pending_output_bytes = actor
-                .pending_output_bytes
-                .saturating_add(output.payload.len());
-            actor.pending_outputs.push_back(output);
-        }
+        while_frozen(&mut actor).await;
         actor
             .handle_rotate_commit(commit)
             .await
@@ -21801,12 +22625,18 @@ mod tests {
             _old_carrier_task,
             mut candidate_receiver,
             mut control_receiver,
-        ) = retiring_connector_actor_with(Some(PendingOutput {
-            stream_id: 1,
-            kind: FrameKind::Data,
-            payload: b"held-behind-the-freeze".to_vec(),
-            reset_reason: None,
-        }))
+        ) = retiring_connector_actor_with(async |actor| {
+            actor
+                .emit_or_defer(PendingOutput {
+                    stream_id: 1,
+                    kind: FrameKind::Data,
+                    payload: b"held-behind-the-freeze".to_vec(),
+                    reset_reason: None,
+                })
+                .await
+                .expect("hold adapter output");
+            assert_eq!(actor.pending_outputs.len(), 1);
+        })
         .await;
         assert_eq!(actor.rotation.phase(), RotationPhase::Retiring);
         assert!(
@@ -21848,6 +22678,86 @@ mod tests {
             .map(|carrier| carrier.tx.max_capacity() - carrier.tx.capacity())
             .unwrap_or(0);
         assert_eq!(old_frames, 0, "nothing is queued on the retiring carrier");
+    }
+
+    /// No clock tick or inbound feedback between COMMIT and the inspection.
+    /// Only credit already available on this stream can be used.
+    #[tokio::test]
+    async fn scheduled_commit_retries_the_parked_writer_before_the_next_poll() {
+        for operation in [HTTP_FORWARD_OPERATION, FS_STREAM_OPERATION] {
+            for len in [1024, 1025] {
+                let (write, mut written) = oneshot::channel();
+                let (finish, mut finished) = oneshot::channel();
+                let (mut actor, _, key, _, old, mut data, mut controls) =
+                    retiring_connector_actor_with(async |actor| {
+                        let stream = actor.streams.get_mut(&1).expect("roster stream");
+                        stream
+                            .auth
+                            .transition(AuthEvent::Confirm)
+                            .expect("confirmed");
+                        stream.operation = operation.to_owned();
+                        let (notifier, _signal) = tunnel_http_bridge::reset_signal_pair();
+                        stream.http = Some(m2_http::DeviceHttpState::new(
+                            notifier,
+                            1024,
+                            tunnel_http_bridge::PauseController::new(true),
+                            None,
+                        ));
+                        actor
+                            .handle_http_request(HttpActorRequest::Write {
+                                stream_id: 1,
+                                data: vec![3; len],
+                                reply: write,
+                            })
+                            .await
+                            .expect("park during freeze");
+                        actor
+                            .handle_http_request(HttpActorRequest::Finish {
+                                stream_id: 1,
+                                reply: finish,
+                            })
+                            .await
+                            .expect("defer FIN");
+                        assert!(written.try_recv().is_err() && finished.try_recv().is_err());
+                        assert!(actor.pending_outputs.is_empty());
+                    })
+                    .await;
+                assert!(
+                    drain_control_messages(&mut controls)
+                        .iter()
+                        .any(|message| matches!(message, ControlMessage::RotateCommitted(_)))
+                );
+                let mut frames = Vec::new();
+                while let Ok(command) = data.try_recv() {
+                    if let CarrierCommand::Frame(item) = command {
+                        let frame = Frame::decode(&item.bytes).expect("valid frame");
+                        if matches!(frame.kind, FrameKind::Data | FrameKind::Fin) {
+                            assert_eq!(frame.generation, key.generation);
+                            frames.push((frame.kind, frame.sequence, frame.payload.len()));
+                        }
+                    }
+                }
+                if len == 1024 {
+                    assert_eq!(frames, [(FrameKind::Data, 1, len), (FrameKind::Fin, 2, 0)]);
+                    assert_eq!(written.try_recv(), Ok(true));
+                    assert_eq!(finished.try_recv(), Ok(true));
+                } else {
+                    assert!(frames.is_empty());
+                    assert_eq!(written.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+                    assert_eq!(
+                        finished.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    );
+                }
+                actor.retry_all_http_parked().await.expect("retry");
+                assert!(data.is_empty(), "no duplicate output or unearned credit");
+                drop(actor);
+                tokio::time::timeout(Duration::from_secs(1), old)
+                    .await
+                    .expect("old writer stopped")
+                    .expect("old writer joined");
+            }
+        }
     }
 
     /// Review S2 of M7-C97: once the active (new) carrier is lost while
@@ -21988,6 +22898,7 @@ mod tests {
         assert_eq!(actor.rotation.phase(), RotationPhase::Active);
         assert_eq!(actor.active.key, candidate_key);
         assert_eq!(actor.rotations_completed, 1);
+        assert_eq!(actor.recoveries_completed, 0);
         assert!(
             actor.rotation.status().deadline_forced_retirement,
             "the forced retirement stays visible in diagnostics"
@@ -22109,6 +23020,7 @@ mod tests {
         // joined at once and the local closure is evidenced.
         let (candidate_tx, _) = mpsc::channel(M2_CARRIER_QUEUE_FRAMES);
         actor.candidate = Some(Carrier {
+            writer_failure_announced: Default::default(),
             key: candidate_key.clone(),
             local_addr: None,
             tx: candidate_tx,
@@ -22829,6 +23741,7 @@ mod tests {
         let candidate_key = CarrierKey::new(2, "candidate");
         let (candidate_tx, candidate_receiver) = mpsc::channel(M2_CARRIER_QUEUE_FRAMES);
         actor.candidate = Some(Carrier {
+            writer_failure_announced: Default::default(),
             key: candidate_key.clone(),
             local_addr: None,
             tx: candidate_tx,
@@ -23088,6 +24001,7 @@ mod tests {
         let (tx, receiver) = mpsc::channel(M2_CARRIER_QUEUE_FRAMES);
         (
             Carrier {
+                writer_failure_announced: Default::default(),
                 key: key.clone(),
                 local_addr: None,
                 tx,
@@ -23256,6 +24170,7 @@ mod tests {
         while active_receiver.try_recv().is_ok() {}
         let old_key = actor.active.key.clone();
         let completed_before = actor.rotations_completed;
+        let recovered_before = actor.recoveries_completed;
         let (attempt, candidate_key, candidate_receiver) =
             c274_prepare_rotation(actor, "fresh").await;
         if matches!(order, C274QuiesceOrder::CandidateInstalledFirst) {
@@ -23389,6 +24304,7 @@ mod tests {
         assert_eq!(actor.rotation.phase(), RotationPhase::Active);
         assert_eq!(actor.active.key, candidate_key);
         assert_eq!(actor.rotations_completed, completed_before + 1);
+        assert_eq!(actor.recoveries_completed, recovered_before);
         assert!(actor.retiring.is_none());
         assert!(actor.candidate.is_none());
         candidate_receiver
@@ -23798,6 +24714,7 @@ mod tests {
         )
         .await;
         let second_receiver = c274_finish_recovery(&mut actor, &second_successor).await;
+        assert_eq!(actor.recoveries_completed, 2);
         let _activated = c274_complete_a_fresh_rotation(
             &mut actor,
             second_receiver,

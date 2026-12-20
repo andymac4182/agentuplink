@@ -207,15 +207,6 @@ impl Drop for DeviceHttpState {
     }
 }
 
-/// What the actor does with one read request, decided from stream state.
-#[derive(Debug)]
-pub(super) enum DeviceReadStep {
-    Reply(DeviceRead),
-    /// Deliver this chunk; the caller releases its receive credit.
-    Chunk(Vec<u8>),
-    Park,
-}
-
 /// The capacity facts one parked-write decision depends on.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct WriteRoom {
@@ -310,6 +301,11 @@ impl DeviceHttpState {
         if self.first_confirmation_ms.is_none() {
             self.first_confirmation_ms = Some(self.age_ms());
         }
+        // A reader can be waiting on authorization for input that arrived
+        // before the challenge. There need not be another DATA or FIN.
+        if !self.chunks.is_empty() || self.request.fin_received() && !self.request.fin_delivered() {
+            self.wake_reader();
+        }
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
@@ -371,25 +367,43 @@ impl DeviceHttpState {
         self.wake_reader();
     }
 
-    /// Decide one read (authorization checks are the actor's).
-    fn next_read(&mut self) -> DeviceReadStep {
-        if let Some(reason) = self.request.reset_reason() {
-            return DeviceReadStep::Reply(DeviceRead::Reset(reason));
-        }
-        if let Some(chunk) = self.chunks.pop_front() {
-            self.buffered = self.buffered.saturating_sub(chunk.len());
-            return DeviceReadStep::Chunk(chunk);
-        }
-        if self.request.transition(RequestEvent::DeliverFin).is_ok() {
-            return DeviceReadStep::Reply(DeviceRead::Fin);
-        }
-        DeviceReadStep::Park
-    }
-
     fn park_reader(&mut self, reply: oneshot::Sender<DeviceRead>) {
+        // A cancelled request can race the actor's initial `is_closed` check.
+        // Do not evict a live reader merely because this late one-shot was
+        // already refused by its consumer.
+        if reply.is_closed() {
+            return;
+        }
         if let Some(previous) = self.reader.replace(reply) {
             let _ = previous.send(DeviceRead::Closed);
         }
+    }
+
+    /// Only a successful handoff releases credit. A cancelled reader can
+    /// refuse a chunk even after is_closed returned false. Restore that
+    /// allocation at the head or leave the undelivered FIN in place.
+    fn serve_read(&mut self, reply: oneshot::Sender<DeviceRead>) -> usize {
+        if let Some(reason) = self.request.reset_reason() {
+            let _ = reply.send(DeviceRead::Reset(reason));
+        } else if let Some(chunk) = self.chunks.pop_front() {
+            let len = chunk.len();
+            if let Err(DeviceRead::Data(chunk)) = reply.send(DeviceRead::Data(chunk)) {
+                self.chunks.push_front(chunk);
+                return 0;
+            }
+            self.buffered = self.buffered.saturating_sub(len);
+            return len;
+        } else {
+            let mut next = self.request;
+            if next.transition(RequestEvent::DeliverFin).is_ok() {
+                if reply.send(DeviceRead::Fin).is_ok() {
+                    self.request = next;
+                }
+            } else {
+                self.park_reader(reply);
+            }
+        }
+        0
     }
 
     /// Whether a new write may be accepted at all: nothing is parked ahead
@@ -462,6 +476,12 @@ impl DeviceHttpState {
         !self.writer.is_idle() || self.held_reset.is_some()
     }
 
+    /// A single HTTP or 9P handoff can release one DATA and a trailing
+    /// terminal. Leave larger multi-frame retries to ACKs and maintenance.
+    pub(super) fn ready_for_writer_retry(&self) -> bool {
+        self.awaits_retry() && self.parked_len().is_none_or(|len| len <= MAX_PAYLOAD_LEN)
+    }
+
     /// Publish this connector's writer-freeze state to the exchange task.
     pub(super) fn publish_freeze(&self, frozen: bool) {
         self.freeze.set(frozen);
@@ -469,6 +489,22 @@ impl DeviceHttpState {
 }
 
 impl M2Stream {
+    /// A response FIN alone can precede the last upload bytes. Keep the
+    /// request grant charged until the ordered input also ends or the
+    /// exchange is reset. FS shares this state but uses separate credit.
+    pub(super) fn active_http_receive_window(&self) -> Option<usize> {
+        if self.operation != HTTP_FORWARD_OPERATION || self.output.reset() {
+            return None;
+        }
+        if self.output.fin() {
+            let incoming = self.sequence.direction(Direction::RelayToConnector);
+            if incoming.receive_terminal_sequence() == Some(incoming.recv_contiguous()) {
+                return None;
+            }
+        }
+        Some(usize::try_from(self.http.as_ref()?.receive_window).unwrap_or(usize::MAX))
+    }
+
     pub(super) fn is_http(&self) -> bool {
         self.http.is_some()
     }
@@ -537,13 +573,25 @@ impl M2Actor {
         let max = self.config.limits.max_queue_bytes;
         let bulk = max.saturating_sub(critical_reserved_bytes(max));
         let headroom = (bulk / 2).min(M2_CARRIER_RESERVED_BYTES);
-        let mut budget = tunnel_http_bridge::stream::ResponseBudget::new((bulk - headroom) / 3);
+        let mut budget = if self.http_window.is_standard() {
+            tunnel_http_bridge::stream::ResponseBudget::new((bulk - headroom) / 3)
+        } else {
+            // The negotiated high-window profile has an independent bounded
+            // replay pool.  SequenceLimits and the session queue still apply
+            // below this local bridge budget.
+            tunnel_http_bridge::stream::ResponseBudget::extended()
+        };
         for stream in self.streams.values().filter(|stream| !stream.terminal()) {
             if let Some(limit) = stream.http.as_ref().and_then(|http| http.response_limit) {
                 budget.reserve(limit);
             }
         }
-        budget.local_replay_limit(usize::try_from(send_window).unwrap_or(usize::MAX))
+        // Do not let a legacy or malicious owner enlarge the local replay
+        // charge beyond the immutable profile selected for this session.
+        let negotiated = usize::try_from(send_window)
+            .unwrap_or(usize::MAX)
+            .min(self.http_window.bytes());
+        budget.local_replay_limit(negotiated)
     }
 
     /// Build the HTTP state for an admitted stream and start its exchange
@@ -589,7 +637,7 @@ impl M2Actor {
         // absolute deadline.
         let config = export.config;
         let profile = export.profile;
-        let freeze = PauseController::new(self.admission.writes_frozen());
+        let freeze = self.exchange_freeze();
         let pause = freeze.signal();
         let task = tokio::spawn(async move {
             let serving = serve_paused(
@@ -664,7 +712,7 @@ impl M2Actor {
             sink: sink.clone(),
             stream_id,
         };
-        let freeze = PauseController::new(self.admission.writes_frozen());
+        let freeze = self.exchange_freeze();
         let (report_tx, report_rx) = oneshot::channel();
         let accounted = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let report_accounted = Arc::clone(&accounted);
@@ -727,14 +775,10 @@ impl M2Actor {
         }
     }
 
-    /// Publish the writer freeze to every HTTP exchange; called after each
-    /// actor event, so a progress clock pauses for exactly the freeze.
-    pub(super) fn publish_http_freeze(&self) {
-        for stream in self.streams.values() {
-            if let Some(http) = stream.http.as_ref() {
-                http.publish_freeze(self.admission.writes_frozen());
-            }
-        }
+    /// An exchange created between freeze edges starts with the current
+    /// state, even when the next admission event leaves it unchanged.
+    fn exchange_freeze(&self) -> PauseController {
+        PauseController::new(self.admission.writes_frozen())
     }
 
     pub(super) async fn handle_http_request(
@@ -828,7 +872,9 @@ impl M2Actor {
             "pending_outputs": self.pending_outputs.len(),
             "pending_output_for_stream":
                 has_pending_output_for_stream(&self.pending_outputs, stream_id),
-            "refresh_queued": self.pending_authorization_refreshes.contains_key(&stream_id),
+            "refresh_queued": self.pending_authorization_refresh.as_ref().is_some_and(|pending| {
+                pending.challenge.stream_id == stream_id
+            }),
         });
         if let Some(stream) = self.streams.get(&stream_id) {
             let direction = stream.sequence.direction(Direction::ConnectorToRelay);
@@ -886,7 +932,6 @@ impl M2Actor {
         stream_id: u64,
         reply: oneshot::Sender<DeviceRead>,
     ) -> Result<(), ClientError> {
-        let active_key = self.active.key.clone();
         let Some(stream) = self.streams.get_mut(&stream_id) else {
             let _ = reply.send(DeviceRead::Closed);
             return Ok(());
@@ -917,18 +962,21 @@ impl M2Actor {
             let _ = reply.send(DeviceRead::Reset(M2_RESET_PROTOCOL));
             return Ok(());
         }
-        match http.next_read() {
-            DeviceReadStep::Reply(read) => {
-                let _ = reply.send(read);
-            }
-            DeviceReadStep::Park => http.park_reader(reply),
-            DeviceReadStep::Chunk(chunk) => {
-                let len = chunk.len();
-                let _ = reply.send(DeviceRead::Data(chunk));
-                self.defer_window_update(&active_key, stream_id, len)?;
-                self.flush_pending_carrier_controls_for_key(&active_key)?;
-                self.publish_status();
-            }
+        if reply.is_closed() {
+            return Ok(());
+        }
+        if stream.auth.refresh_in_flight() {
+            // Keep the bytes and their receive credit until the new grant
+            // permits delivery. A RESET still wakes this reader immediately.
+            http.park_reader(reply);
+            return Ok(());
+        }
+        let released = http.serve_read(reply);
+        if released > 0 {
+            let active_key = self.active.key.clone();
+            self.defer_window_update(&active_key, stream_id, released)?;
+            self.flush_pending_carrier_controls_for_key(&active_key)?;
+            self.publish_frame_status(stream_id, FrameKind::Data);
         }
         Ok(())
     }
@@ -1027,7 +1075,7 @@ impl M2Actor {
                 let _ = reply.send(false);
             }
         }
-        self.publish_status();
+        self.publish_frame_status(stream_id, FrameKind::Data);
         Ok(())
     }
 
@@ -1159,7 +1207,7 @@ impl M2Actor {
                             let _ = reply.send(false);
                         }
                     }
-                    self.publish_status();
+                    self.publish_frame_status(stream_id, FrameKind::Data);
                     return Ok(());
                 }
                 Err(error) => {
@@ -1207,8 +1255,7 @@ impl M2Actor {
         }
     }
 
-    /// Retry every parked HTTP write and held FIN; called from the actor
-    /// tick.
+    /// Retry parked writes, held FINs and resets when admission resumes and on the tick.
     pub(super) async fn retry_all_http_parked(&mut self) -> Result<(), ClientError> {
         let parked = self
             .streams
@@ -1743,6 +1790,20 @@ mod tests {
         );
     }
 
+    fn read_now(http: &mut DeviceHttpState) -> Option<DeviceRead> {
+        let (reply, mut receiver) = oneshot::channel();
+        let released = http.serve_read(reply);
+        let read = receiver.try_recv().ok();
+        assert_eq!(
+            released,
+            match &read {
+                Some(DeviceRead::Data(bytes)) => bytes.len(),
+                _ => 0,
+            }
+        );
+        read
+    }
+
     #[test]
     fn the_request_fin_is_a_half_close_delivered_after_buffered_chunks() {
         let (mut http, _, _) = state();
@@ -1751,14 +1812,134 @@ mod tests {
         http.accept_payload(b"head".to_vec());
         assert!(matches!(woken.try_recv(), Ok(DeviceRead::Data(data)) if data.is_empty()));
         http.accept_fin();
-        assert!(matches!(http.next_read(), DeviceReadStep::Chunk(chunk) if chunk == b"head"));
-        assert!(matches!(
-            http.next_read(),
-            DeviceReadStep::Reply(DeviceRead::Fin)
-        ));
-        assert!(matches!(http.next_read(), DeviceReadStep::Park));
+        assert!(matches!(read_now(&mut http), Some(DeviceRead::Data(chunk)) if chunk == b"head"));
+        assert!(matches!(read_now(&mut http), Some(DeviceRead::Fin)));
+        assert!(read_now(&mut http).is_none());
         // The response direction is untouched: a write is still accepted.
         assert!(http.accepts_write());
+    }
+
+    #[test]
+    fn refused_data_and_fin_keep_their_order_and_byte_charge() {
+        let (mut http, _, _) = state();
+        let first = vec![1; 32];
+        let allocation = first.as_ptr();
+        http.accept_payload(first);
+        http.accept_payload(vec![2; 16]);
+        http.accept_fin();
+
+        let (reply, receiver) = oneshot::channel();
+        drop(receiver);
+        assert_eq!(http.serve_read(reply), 0);
+        assert_eq!(http.buffered, 48);
+        assert_eq!(http.retained_bytes(), 48);
+        assert!(!http.request.fin_delivered());
+
+        let (reply, mut receiver) = oneshot::channel();
+        assert_eq!(http.serve_read(reply), 32);
+        let Some(DeviceRead::Data(first)) = receiver.try_recv().ok() else {
+            panic!("the refused DATA was lost");
+        };
+        assert_eq!(first.as_ptr(), allocation);
+        assert_eq!(first, vec![1; 32]);
+        assert_eq!(http.buffered, 16);
+        assert_eq!(http.retained_bytes(), 16);
+
+        let (reply, mut receiver) = oneshot::channel();
+        assert_eq!(http.serve_read(reply), 16);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(DeviceRead::Data(data)) if data == vec![2; 16]
+        ));
+        assert_eq!(http.buffered, 0);
+
+        let (reply, receiver) = oneshot::channel();
+        drop(receiver);
+        assert_eq!(http.serve_read(reply), 0);
+        assert!(!http.request.fin_delivered());
+        assert!(matches!(read_now(&mut http), Some(DeviceRead::Fin)));
+        assert!(http.request.fin_delivered());
+        assert!(read_now(&mut http).is_none());
+        assert_eq!(http.retained_bytes(), 0);
+    }
+
+    #[test]
+    fn cancelled_reader_does_not_replace_a_fresh_parked_reader() {
+        let (mut http, _, _) = state();
+        let (fresh, mut fresh_receiver) = oneshot::channel();
+        http.park_reader(fresh);
+        let (cancelled, cancelled_receiver) = oneshot::channel();
+        drop(cancelled_receiver);
+        http.park_reader(cancelled);
+
+        http.accept_payload(vec![7]);
+        assert!(matches!(
+            fresh_receiver.try_recv(),
+            Ok(DeviceRead::Data(data)) if data.is_empty()
+        ));
+        let (reply, mut receiver) = oneshot::channel();
+        assert_eq!(http.serve_read(reply), 1);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(DeviceRead::Data(data)) if data == vec![7]
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancelled_http_read_does_not_invent_window_credit() {
+        let (mut actor, key, mut carrier, _control) =
+            super::super::tests::test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let mut stream = http_stream(Some(state().0));
+        let deadline =
+            DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(60))
+                .expect("live deadline");
+        stream.auth.deadline = deadline;
+        stream.auth.operation_deadline = deadline;
+        actor.streams.insert(1, stream);
+        actor
+            .handle_frame(key, Frame::data(1, 1, 1, 1, 0, vec![7; 16]))
+            .await
+            .expect("buffer request");
+        let initial = actor.streams[&1]
+            .sequence
+            .direction(Direction::RelayToConnector)
+            .receive_credit();
+
+        let (reply, receiver) = oneshot::channel();
+        drop(receiver);
+        actor
+            .http_read(1, reply)
+            .await
+            .expect("cancelled read is ignored");
+        assert_eq!(actor.streams[&1].http.as_ref().expect("HTTP").buffered, 16);
+        assert_eq!(
+            actor.streams[&1]
+                .sequence
+                .direction(Direction::RelayToConnector)
+                .receive_credit(),
+            initial
+        );
+        let (reply, mut rx) = oneshot::channel();
+        actor.http_read(1, reply).await.expect("second reader");
+        assert!(matches!(rx.try_recv(),Ok(DeviceRead::Data(bytes)) if bytes==[7;16]));
+        assert_eq!(actor.streams[&1].http.as_ref().unwrap().buffered, 0);
+        assert_eq!(
+            actor.streams[&1]
+                .sequence
+                .direction(Direction::RelayToConnector)
+                .receive_credit(),
+            initial + 16
+        );
+        let mut windows = Vec::new();
+        while let Ok(CarrierCommand::Frame(item)) = carrier.try_recv() {
+            let frame = Frame::decode(&item.bytes).unwrap();
+            match frame.kind {
+                FrameKind::WindowUpdate => windows.push(frame.window),
+                FrameKind::Ack => assert_eq!(frame.ack, 1),
+                _ => panic!("unexpected response"),
+            }
+        }
+        assert_eq!(windows, [initial + 16]);
     }
 
     #[test]
@@ -1779,8 +1960,8 @@ mod tests {
         ));
         assert_eq!(http.retained_bytes(), 0, "terminal discard releases bytes");
         assert!(matches!(
-            http.next_read(),
-            DeviceReadStep::Reply(DeviceRead::Reset(reset_reason::CANCELLED))
+            read_now(&mut http),
+            Some(DeviceRead::Reset(reset_reason::CANCELLED))
         ));
         // A second RESET keeps the first signal.
         http.abort(reset_reason::ADAPTER_FAILURE, false);
@@ -1885,6 +2066,269 @@ mod tests {
             fs_authority: None,
             peer_close_awaited: false,
             peer_reset_discarded_record: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn admission_freeze_edges_reach_existing_and_new_exchange_clocks() {
+        let (mut actor, _, _carrier, _control) =
+            super::super::tests::test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let mut clocks = Vec::new();
+        for (id, operation) in [(1, HTTP_FORWARD_OPERATION), (3, FS_STREAM_OPERATION)] {
+            let freeze = actor.exchange_freeze();
+            clocks.push(freeze.signal());
+            let (notifier, _) = reset_signal_pair();
+            let mut stream = http_stream(Some(DeviceHttpState::new(notifier, 1, freeze, None)));
+            stream.operation = operation.to_owned();
+            stream.sequence = StreamState::new(id, 1024).expect("stream sequence");
+            actor.streams.insert(id, stream);
+
+            if id == 1 {
+                assert!(!clocks[0].is_paused());
+                actor.apply_admission(AdmissionEvent::GoAway);
+                assert!(!clocks[0].is_paused());
+            }
+            actor.apply_admission(AdmissionEvent::Freeze);
+            assert!(clocks.iter().all(|clock| clock.is_paused()));
+        }
+        actor.apply_admission(AdmissionEvent::GoAway);
+        assert!(clocks.iter().all(|clock| clock.is_paused()));
+        actor.apply_admission(AdmissionEvent::Resume);
+        assert!(clocks.iter().all(|clock| !clock.is_paused()));
+        actor.apply_admission(AdmissionEvent::Freeze);
+        actor.apply_admission(AdmissionEvent::Resume);
+        assert!(clocks.iter().all(|clock| !clock.is_paused()));
+    }
+
+    #[tokio::test]
+    async fn active_http_progress_is_sampled_but_a_completed_batch_is_immediate() {
+        let (mut actor, key, _carrier, _control) =
+            super::super::tests::test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let mut updates = actor.status.subscribe();
+        actor.streams.insert(1, http_stream(Some(state().0)));
+        actor.publish_status();
+        assert_eq!(updates.borrow_and_update().streams, 1);
+
+        actor
+            .handle_frame(key.clone(), Frame::data(1, 1, 1, 1, 0, vec![7; 16]))
+            .await
+            .expect("request data");
+        let (tx, mut rx) = oneshot::channel();
+        actor.http_read(1, tx).await.unwrap();
+        assert!(matches!(rx.try_recv(), Ok(DeviceRead::Data(bytes)) if bytes == [7; 16]));
+        let (tx, mut rx) = oneshot::channel();
+        actor.http_write(1, vec![9; 8], tx).await.unwrap();
+        assert_eq!(rx.try_recv(), Ok(true));
+        assert!(!updates.has_changed().unwrap());
+
+        // The ordinary 100 ms tick publishes even with no queued output
+        // and no further carrier or adapter activity.
+        actor.flush_maintenance_outputs().await.unwrap();
+        assert!(updates.has_changed().unwrap());
+        {
+            let snapshot = updates.borrow_and_update();
+            assert_eq!(snapshot.emitted_sequences, 1);
+            assert_eq!(snapshot.received_sequences, 1);
+            assert_eq!(snapshot.replay_frames, 1);
+            assert_eq!(snapshot.replay_bytes, 8);
+        }
+        for frame in [Frame::ack(1, 1, 1, 1), Frame::window_update(1, 1, 1, 2048)] {
+            actor.handle_frame(key.clone(), frame).await.unwrap();
+        }
+        assert!(!updates.has_changed().unwrap());
+        actor
+            .handle_frame(key.clone(), Frame::fin(1, 1, 1, 3, 1))
+            .await
+            .unwrap();
+        assert!(updates.has_changed().unwrap());
+        assert_eq!(updates.borrow_and_update().received_sequences, 1);
+        // A gap-closing DATA can make an already buffered FIN ready.
+        actor
+            .handle_frame(key, Frame::data(1, 1, 1, 2, 1, vec![8; 16]))
+            .await
+            .unwrap();
+        assert!(updates.has_changed().unwrap());
+        let snapshot = updates.borrow_and_update();
+        assert_eq!(snapshot.received_sequences, 3);
+        assert_eq!(snapshot.replay_frames, 0);
+    }
+
+    #[tokio::test]
+    async fn status_sampling_is_limited_to_steady_authorized_http() {
+        let (mut actor, _key, _carrier, _control) =
+            super::super::tests::test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let mut updates = actor.status.subscribe();
+        let mut stream = http_stream(Some(state().0));
+        stream.operation = FS_STREAM_OPERATION.to_owned();
+        actor.streams.insert(1, stream);
+        actor.publish_frame_status(1, FrameKind::Data);
+        assert!(
+            updates.has_changed().unwrap(),
+            "filesystem uses the same adapter"
+        );
+        updates.mark_unchanged();
+
+        let stream = actor.streams.get_mut(&1).unwrap();
+        stream.operation = HTTP_FORWARD_OPERATION.to_owned();
+        stream.auth.transition(AuthEvent::Refresh).unwrap();
+        actor.publish_frame_status(1, FrameKind::WindowUpdate);
+        assert!(updates.has_changed().unwrap(), "refresh must stay visible");
+        updates.mark_unchanged();
+
+        actor
+            .streams
+            .get_mut(&1)
+            .unwrap()
+            .auth
+            .transition(AuthEvent::Confirm)
+            .unwrap();
+        actor.publish_frame_status(1, FrameKind::Ack);
+        assert!(!updates.has_changed().unwrap());
+        actor.publish_frame_status(1, FrameKind::Reset);
+        assert!(updates.has_changed().unwrap(), "reset is immediate");
+        updates.mark_unchanged();
+        actor
+            .streams
+            .get_mut(&1)
+            .unwrap()
+            .auth
+            .transition(AuthEvent::Invalidate)
+            .unwrap();
+        actor.publish_frame_status(1, FrameKind::Ack);
+        assert!(
+            updates.has_changed().unwrap(),
+            "invalidated after confirmation"
+        );
+    }
+
+    #[tokio::test]
+    async fn maintenance_publishes_a_parked_write_unblocked_in_the_same_tick() {
+        let (mut actor, _key, _carrier, _control) =
+            super::super::tests::test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        actor.streams.insert(1, http_stream(Some(state().0)));
+        let (reply, mut result) = oneshot::channel();
+        actor.http_write(1, vec![7; 2000], reply).await.unwrap();
+        assert!(matches!(
+            result.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        let mut updates = actor.status.subscribe();
+        actor
+            .streams
+            .get_mut(&1)
+            .unwrap()
+            .sequence
+            .apply_window_update(Direction::ConnectorToRelay, 65_536)
+            .unwrap();
+        actor.flush_maintenance_outputs().await.unwrap();
+        assert_eq!(result.try_recv(), Ok(true));
+        assert!(updates.has_changed().unwrap());
+        let snapshot = updates.borrow_and_update();
+        assert_eq!(snapshot.emitted_sequences, 1);
+        assert_eq!(snapshot.replay_bytes, 2000);
+    }
+
+    #[tokio::test]
+    async fn closed_status_includes_the_last_http_progress_before_carrier_teardown() {
+        let (mut actor, key, _carrier, _control) =
+            super::super::tests::test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let mut updates = actor.status.subscribe();
+        actor.streams.insert(1, http_stream(Some(state().0)));
+        actor.publish_status();
+        let predecessor = updates.borrow_and_update().active_connection_id.clone();
+        actor
+            .handle_frame(key, Frame::data(1, 1, 1, 1, 0, vec![8; 16]))
+            .await
+            .unwrap();
+        let (write, mut reply) = oneshot::channel();
+        actor.http_write(1, vec![9; 8], write).await.unwrap();
+        assert_eq!(reply.try_recv(), Ok(true));
+        assert!(!updates.has_changed().unwrap());
+        let retained = actor.aggregate_retained_bytes();
+        let status = actor.connection_status();
+        actor.active.key = CarrierKey::new(0, "shutdown");
+        actor.publish_closed(status, "stopped");
+        let snapshot = updates.borrow_and_update();
+        assert_eq!(snapshot.phase, "closed");
+        assert_eq!(snapshot.active_connection_id, predecessor);
+        assert_eq!(snapshot.received_sequences, 1);
+        assert_eq!(snapshot.emitted_sequences, 1);
+        assert_eq!(snapshot.replay_bytes, 8);
+        assert_eq!(snapshot.queue_bytes, retained);
+    }
+
+    #[tokio::test]
+    async fn refresh_holds_buffered_http_input_until_a_new_confirmation() {
+        for (payload, reset) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (mut actor, key, _carrier, _control) =
+                super::super::tests::test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+            let mut stream = http_stream(Some(state().0));
+            let long =
+                DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(60))
+                    .expect("live deadline");
+            stream.auth.deadline = long;
+            stream.auth.operation_deadline = long;
+            actor.streams.insert(1, stream);
+            let frame = if payload {
+                Frame::data(1, 1, 1, 1, 0, vec![7; 16])
+            } else {
+                Frame::fin(1, 1, 1, 1, 0)
+            };
+            actor
+                .handle_frame(key, frame)
+                .await
+                .expect("buffer request");
+            actor
+                .streams
+                .get_mut(&1)
+                .expect("live stream")
+                .auth
+                .transition(AuthEvent::Refresh)
+                .expect("start renewal");
+            let (tx, mut rx) = oneshot::channel();
+            actor.http_read(1, tx).await.expect("park read");
+            assert!(
+                matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+                "reader must wait for a current grant"
+            );
+            let http = actor.streams[&1].http.as_ref().expect("HTTP");
+            assert_eq!(http.buffered, if payload { 16 } else { 0 });
+            assert!(!http.request.fin_delivered());
+
+            if reset {
+                let reason = tunnel_protocol::reset_reason::AUTHORIZATION_STALE;
+                actor.http_abort(1, reason);
+                assert!(matches!(rx.try_recv(), Ok(DeviceRead::Reset(code)) if code == reason));
+                let http = actor.streams[&1].http.as_ref().expect("HTTP");
+                assert_eq!(http.buffered, 0);
+                assert!(http.reader.is_none());
+                continue;
+            }
+
+            actor
+                .handle_authorization_confirmed(AuthorizationConfirmed::new(
+                    "reply",
+                    "request",
+                    actor.session.session_id.clone(),
+                    actor.session.epoch,
+                    1,
+                    "challenge",
+                    "nonce",
+                    "permission",
+                    1,
+                    2_000,
+                ))
+                .await
+                .expect("renew");
+            assert!(matches!(rx.try_recv(), Ok(DeviceRead::Data(bytes)) if bytes.is_empty()));
+            let (tx, mut rx) = oneshot::channel();
+            actor.http_read(1, tx).await.expect("read after renewal");
+            let read = rx.try_recv().expect("released immediately");
+            if payload {
+                assert!(matches!(read, DeviceRead::Data(bytes) if bytes == [7; 16]));
+            } else {
+                assert!(matches!(read, DeviceRead::Fin));
+            }
         }
     }
 
@@ -3115,6 +3559,21 @@ mod tests {
             actor.streams.clear();
             assert_eq!(actor.response_limit(8_192), 8_192);
         }
+    }
+
+    #[test]
+    fn negotiated_extended_response_budget_stays_inside_the_selected_profile() {
+        let (mut actor, ..) = super::super::tests::test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        actor.http_window = tunnel_protocol::HttpWindow::KiB512;
+        assert_eq!(actor.response_limit(512 * 1024), 512 * 1024);
+        assert_eq!(
+            actor.response_limit(1024 * 1024),
+            512 * 1024,
+            "a larger sender claim cannot enlarge local replay"
+        );
+
+        actor.http_window = tunnel_protocol::HttpWindow::MiB1;
+        assert_eq!(actor.response_limit(1024 * 1024), 1024 * 1024);
     }
 
     #[tokio::test]

@@ -976,6 +976,20 @@ impl DirectionState {
     /// need replay. Every still-required sequence must be retained or this
     /// method returns [`SequenceError::MissingHistory`].
     pub fn retained_replay(&self, from: u64, through: u64) -> Result<Vec<Frame>, SequenceError> {
+        let mut replay = Vec::new();
+        self.visit_retained_range(from, through, |frame| replay.push(frame.clone()))?;
+        Ok(replay)
+    }
+
+    fn visit_retained_range<F>(
+        &self,
+        from: u64,
+        through: u64,
+        mut visit: F,
+    ) -> Result<(), SequenceError>
+    where
+        F: FnMut(&Frame),
+    {
         if from == 0 || through == 0 || from > through {
             return Err(SequenceError::InvalidReplayRange { from, through });
         }
@@ -986,15 +1000,14 @@ impl DirectionState {
             });
         }
         let Some(start) = self.peer_acked.checked_add(1) else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         let start = from.max(start);
         if start > through {
-            return Ok(Vec::new());
+            return Ok(());
         }
 
         let mut expected = start;
-        let mut replay = Vec::new();
         for (&sequence, frame) in self.replay.range(start..=through) {
             if sequence != expected {
                 return Err(SequenceError::MissingHistory {
@@ -1002,9 +1015,9 @@ impl DirectionState {
                     through: sequence.saturating_sub(1),
                 });
             }
-            replay.push(frame.clone());
+            visit(frame);
             if sequence == through {
-                return Ok(replay);
+                return Ok(());
             }
             expected = expected
                 .checked_add(1)
@@ -1016,6 +1029,35 @@ impl DirectionState {
             from: expected,
             through,
         })
+    }
+
+    /// Return one retained frame without cloning its payload. A frame that is
+    /// already covered by the cumulative peer ACK is no longer retained and
+    /// returns `Ok(None)`; every other valid emitted sequence must still have
+    /// bounded replay history.
+    pub fn retained_frame(&self, sequence: u64) -> Result<Option<&Frame>, SequenceError> {
+        if sequence == 0 {
+            return Err(SequenceError::InvalidReplayRange {
+                from: sequence,
+                through: sequence,
+            });
+        }
+        if sequence > self.last_emitted {
+            return Err(SequenceError::ReplayBeyondEmitted {
+                requested: sequence,
+                last_emitted: self.last_emitted,
+            });
+        }
+        if sequence <= self.peer_acked {
+            return Ok(None);
+        }
+        self.replay
+            .get(&sequence)
+            .map(Some)
+            .ok_or(SequenceError::MissingHistory {
+                from: sequence,
+                through: sequence,
+            })
     }
 
     /// Return retained frames with the carrier epoch and generation replaced
@@ -1111,6 +1153,36 @@ impl StreamSnapshot {
     #[must_use]
     pub const fn direction(&self, direction: Direction) -> &DirectionSnapshot {
         &self.directions[direction.index()]
+    }
+}
+
+/// Payload-free result of retained-state reconciliation. `replay` contains
+/// the ranges this endpoint must resend; `peer_missing` contains ranges the
+/// peer must resend to this endpoint. Every sequence in a replay range has
+/// been checked against this endpoint's retained history.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecoveryRanges {
+    stream_id: u64,
+    replay: [Option<SequenceRange>; 2],
+    peer_missing: [Option<SequenceRange>; 2],
+}
+
+impl RecoveryRanges {
+    #[must_use]
+    pub const fn stream_id(&self) -> u64 {
+        self.stream_id
+    }
+
+    /// Range this endpoint must replay in one direction, if any.
+    #[must_use]
+    pub const fn replay(&self, direction: Direction) -> Option<SequenceRange> {
+        self.replay[direction.index()]
+    }
+
+    /// Range the peer must replay in one direction, if any.
+    #[must_use]
+    pub const fn peer_missing(&self, direction: Direction) -> Option<SequenceRange> {
+        self.peer_missing[direction.index()]
     }
 }
 
@@ -1466,49 +1538,25 @@ impl StreamState {
         }
     }
 
+    /// Reconcile a peer snapshot into payload-free replay ranges without
+    /// cloning retained frame payloads. Every sequence in a local replay range
+    /// is checked against the bounded retained history before this succeeds.
+    pub fn reconcile_ranges(&self, peer: &StreamSnapshot) -> Result<RecoveryRanges, SequenceError> {
+        self.reconcile_ranges_with(peer, |_, _| {})
+    }
+
     /// Reconcile a peer snapshot without mutating this stream. The result
     /// contains only missing retained ranges; it never recharges replay.
     pub fn reconcile(&self, peer: &StreamSnapshot) -> Result<RecoveryPlan, SequenceError> {
-        if peer.stream_id != self.stream_id {
-            return Err(SequenceError::WrongStream {
-                expected: self.stream_id,
-                actual: peer.stream_id,
-            });
-        }
-
         let mut replay: [Vec<Frame>; 2] = [Vec::new(), Vec::new()];
-        let mut peer_missing = [None, None];
-        for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
-            let index = direction.index();
-            let local = &self.directions[index];
-            let remote = &peer.directions[index];
-            Self::validate_recovery_pair(direction, local, remote)?;
-
-            if remote.recv_contiguous < local.last_emitted {
-                let from = remote.recv_contiguous.checked_add(1).ok_or(
-                    SequenceError::CounterExhausted {
-                        counter: "recovery_cursor",
-                    },
-                )?;
-                replay[index] = local.retained_replay(from, local.last_emitted)?;
-            }
-            if local.recv_contiguous < remote.last_emitted {
-                let from = local.recv_contiguous.checked_add(1).ok_or(
-                    SequenceError::CounterExhausted {
-                        counter: "recovery_cursor",
-                    },
-                )?;
-                peer_missing[index] = Some(SequenceRange {
-                    from,
-                    through: remote.last_emitted,
-                });
-            }
-        }
+        let ranges = self.reconcile_ranges_with(peer, |direction, frame| {
+            replay[direction.index()].push(frame.clone());
+        })?;
 
         Ok(RecoveryPlan {
-            stream_id: self.stream_id,
+            stream_id: ranges.stream_id,
             replay,
-            peer_missing,
+            peer_missing: ranges.peer_missing,
         })
     }
 
@@ -1539,11 +1587,79 @@ impl StreamState {
         peer: &StreamSnapshot,
     ) -> Result<RecoveryPlan, SequenceError> {
         let plan = self.reconcile(peer)?;
+        self.apply_reconciled_peer_acks(peer)?;
+        Ok(plan)
+    }
+
+    /// Reconcile a peer snapshot and advance local peer ACK cursors without
+    /// cloning retained frame payloads.
+    pub fn reconcile_ranges_and_apply(
+        &mut self,
+        peer: &StreamSnapshot,
+    ) -> Result<RecoveryRanges, SequenceError> {
+        let ranges = self.reconcile_ranges(peer)?;
+        self.apply_reconciled_peer_acks(peer)?;
+        Ok(ranges)
+    }
+
+    fn apply_reconciled_peer_acks(&mut self, peer: &StreamSnapshot) -> Result<(), SequenceError> {
         for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
             self.directions[direction.index()]
                 .apply_ack(peer.directions[direction.index()].recv_contiguous)?;
         }
-        Ok(plan)
+        Ok(())
+    }
+
+    fn reconcile_ranges_with<F>(
+        &self,
+        peer: &StreamSnapshot,
+        mut on_replay: F,
+    ) -> Result<RecoveryRanges, SequenceError>
+    where
+        F: FnMut(Direction, &Frame),
+    {
+        if peer.stream_id != self.stream_id {
+            return Err(SequenceError::WrongStream {
+                expected: self.stream_id,
+                actual: peer.stream_id,
+            });
+        }
+
+        let mut replay = [None, None];
+        let mut peer_missing = [None, None];
+        for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
+            let index = direction.index();
+            let local = &self.directions[index];
+            let remote = &peer.directions[index];
+            Self::validate_recovery_pair(direction, local, remote)?;
+
+            if remote.recv_contiguous < local.last_emitted {
+                let from = remote.recv_contiguous.checked_add(1).ok_or(
+                    SequenceError::CounterExhausted {
+                        counter: "recovery_cursor",
+                    },
+                )?;
+                let range = SequenceRange::new(from, local.last_emitted)?;
+                local.visit_retained_range(range.from(), range.through(), |frame| {
+                    on_replay(direction, frame);
+                })?;
+                replay[index] = Some(range);
+            }
+            if local.recv_contiguous < remote.last_emitted {
+                let from = local.recv_contiguous.checked_add(1).ok_or(
+                    SequenceError::CounterExhausted {
+                        counter: "recovery_cursor",
+                    },
+                )?;
+                peer_missing[index] = Some(SequenceRange::new(from, remote.last_emitted)?);
+            }
+        }
+
+        Ok(RecoveryRanges {
+            stream_id: self.stream_id,
+            replay,
+            peer_missing,
+        })
     }
 
     fn validate_recovery_pair(
@@ -2908,6 +3024,212 @@ mod tests {
                 .expect("peer replay range"),
             SequenceRange::new(1, 2).expect("range")
         );
+    }
+
+    #[test]
+    fn recovery_ranges_match_payload_plan_and_apply_ack_without_frames() {
+        let mut local = StreamState::with_limits(7, 16, SequenceLimits::new(8, 128, 8, 128))
+            .expect("valid stream");
+        for sequence in 1..=3 {
+            local
+                .send_frame(
+                    Direction::RelayToConnector,
+                    &Frame::data(EPOCH, GENERATION, 7, sequence, 0, vec![sequence as u8; 3]),
+                )
+                .expect("retained frame");
+        }
+        let mut peer = local.snapshot();
+        let remote = &mut peer.directions[Direction::RelayToConnector.index()];
+        remote.recv_contiguous = 1;
+        remote.delivered_contiguous = 1;
+
+        let ranges = local.reconcile_ranges(&peer).expect("payload-free ranges");
+        assert_eq!(ranges.stream_id(), 7);
+        assert_eq!(
+            ranges.replay(Direction::RelayToConnector),
+            Some(SequenceRange::new(2, 3).expect("range"))
+        );
+        assert_eq!(
+            ranges.peer_missing(Direction::RelayToConnector),
+            Some(SequenceRange::new(1, 3).expect("peer range"))
+        );
+
+        let plan = local.reconcile(&peer).expect("frame plan");
+        assert_eq!(
+            plan.replay(Direction::RelayToConnector)
+                .iter()
+                .map(|frame| frame.sequence)
+                .collect::<Vec<_>>(),
+            [2, 3]
+        );
+
+        let applied = local
+            .reconcile_ranges_and_apply(&peer)
+            .expect("apply payload-free ranges");
+        assert_eq!(applied, ranges);
+        assert_eq!(local.direction(Direction::RelayToConnector).peer_acked(), 1);
+    }
+
+    #[test]
+    fn recovery_ranges_reject_a_hole_in_retained_history() {
+        let mut local = StreamState::with_limits(7, 16, SequenceLimits::new(8, 128, 8, 128))
+            .expect("valid stream");
+        for sequence in 1..=3 {
+            local
+                .send_frame(
+                    Direction::RelayToConnector,
+                    &Frame::data(EPOCH, GENERATION, 7, sequence, 0, vec![sequence as u8]),
+                )
+                .expect("retained frame");
+        }
+        let removed = local.directions[Direction::RelayToConnector.index()]
+            .replay
+            .remove(&2)
+            .expect("history entry");
+        local.directions[Direction::RelayToConnector.index()].replay_bytes -= removed.payload.len();
+        let mut peer = local.snapshot();
+        peer.directions[Direction::RelayToConnector.index()].recv_contiguous = 0;
+        peer.directions[Direction::RelayToConnector.index()].delivered_contiguous = 0;
+
+        assert_eq!(
+            local.reconcile_ranges(&peer),
+            Err(SequenceError::MissingHistory {
+                from: 2,
+                through: 2
+            })
+        );
+    }
+
+    #[test]
+    fn retained_range_reports_a_contiguous_multi_frame_hole() {
+        let mut local = StreamState::new(7, 16).expect("valid stream");
+        for sequence in 1..=4 {
+            local
+                .send_frame(Direction::RelayToConnector, &data(sequence, sequence as u8))
+                .expect("retained frame");
+        }
+        let direction = Direction::RelayToConnector.index();
+        for sequence in [2, 3] {
+            let removed = local.directions[direction]
+                .replay
+                .remove(&sequence)
+                .expect("history entry");
+            local.directions[direction].replay_bytes -= removed.payload.len();
+        }
+
+        assert_eq!(
+            local.retained_replay(Direction::RelayToConnector, 1, 4),
+            Err(SequenceError::MissingHistory {
+                from: 2,
+                through: 3
+            })
+        );
+        let mut peer = local.snapshot();
+        peer.directions[direction].recv_contiguous = 0;
+        peer.directions[direction].delivered_contiguous = 0;
+        assert_eq!(
+            local.reconcile_ranges(&peer),
+            Err(SequenceError::MissingHistory {
+                from: 2,
+                through: 3
+            })
+        );
+    }
+
+    #[test]
+    fn recovery_ranges_report_peer_missing_and_validate_terminal_state() {
+        let local = StreamState::new(7, 16).expect("valid stream");
+        let mut peer = local.clone();
+        peer.send_frame(Direction::RelayToConnector, &data(1, 1))
+            .expect("peer first");
+        peer.send_frame(Direction::RelayToConnector, &data(2, 2))
+            .expect("peer second");
+        let peer_snapshot = peer.snapshot();
+        let ranges = local
+            .reconcile_ranges(&peer_snapshot)
+            .expect("peer missing range");
+        assert_eq!(
+            ranges.peer_missing(Direction::RelayToConnector),
+            Some(SequenceRange::new(1, 2).expect("range"))
+        );
+
+        let mut sender = StreamState::new(7, 16).expect("valid stream");
+        sender
+            .send_frame(
+                Direction::RelayToConnector,
+                &Frame::fin(EPOCH, GENERATION, 7, 1, 0),
+            )
+            .expect("FIN");
+        let mut behind = sender.snapshot();
+        let receive = &mut behind.directions[Direction::RelayToConnector.index()];
+        receive.recv_contiguous = 0;
+        receive.delivered_contiguous = 0;
+        receive.receive_terminal = None;
+        receive.receive_terminal_sequence = None;
+        assert_eq!(
+            sender
+                .reconcile_ranges(&behind)
+                .expect("terminal replay")
+                .replay(Direction::RelayToConnector),
+            Some(SequenceRange::new(1, 1).expect("terminal range"))
+        );
+    }
+
+    #[test]
+    fn recovery_ranges_reject_invalid_pairs_and_retained_frame_handles_ack_prune() {
+        let mut state = StreamState::new(7, 16).expect("valid stream");
+        state
+            .send_frame(Direction::RelayToConnector, &data(1, 1))
+            .expect("first");
+        state
+            .send_frame(Direction::RelayToConnector, &data(2, 2))
+            .expect("second");
+        state
+            .apply_ack(Direction::RelayToConnector, 1)
+            .expect("ack first");
+        assert_eq!(
+            state
+                .direction(Direction::RelayToConnector)
+                .retained_frame(1)
+                .expect("acknowledged frame"),
+            None
+        );
+        assert_eq!(
+            state
+                .direction(Direction::RelayToConnector)
+                .retained_frame(2)
+                .expect("retained frame")
+                .map(|frame| frame.sequence),
+            Some(2)
+        );
+        assert_eq!(
+            state
+                .direction(Direction::RelayToConnector)
+                .retained_frame(0),
+            Err(SequenceError::InvalidReplayRange {
+                from: 0,
+                through: 0
+            })
+        );
+        assert_eq!(
+            state
+                .direction(Direction::RelayToConnector)
+                .retained_frame(3),
+            Err(SequenceError::ReplayBeyondEmitted {
+                requested: 3,
+                last_emitted: 2
+            })
+        );
+
+        let mut invalid = state.snapshot();
+        invalid.directions[Direction::RelayToConnector.index()].replay_floor = None;
+        assert!(matches!(
+            state.reconcile_ranges(&invalid),
+            Err(SequenceError::InvalidRecoverySnapshot {
+                direction: Direction::RelayToConnector,
+                field: "replay_floor"
+            })
+        ));
     }
 
     /// M4-50 review follow-up: a WINDOW_UPDATE the peer issued after its

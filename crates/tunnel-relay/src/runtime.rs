@@ -540,6 +540,10 @@ pub(crate) fn terminal_close_reason(reason: &str) -> &'static str {
         .unwrap_or("OTHER")
 }
 
+/// Fixed order of the refusal counters on the private diagnostics surface.
+pub(crate) const HTTP_CANCEL_REFUSALS: [&str; 4] =
+    ["encoding", "byte_budget", "writer_full", "writer_closed"];
+
 /// Redacted relay diagnostic payload returned only through the typed handle.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct RelaySnapshot {
@@ -572,6 +576,15 @@ pub struct RelaySnapshot {
     /// Monotonic count of retries that found the writer still full after
     /// popping a parked chunk and parked it again (M6-C190 review).
     pub http_writer_reparks: u64,
+    /// Required HTTP CANCELs refused by encoding, byte budget, a full
+    /// writer or a closed writer, in that order. Each forces a session fence.
+    pub http_cancel_refusals: [u64; 4],
+    /// HTTP OPENs by initial response credit, in disjoint KiB buckets
+    /// of up to 128, 256, 512 and 1,024. Excludes filesystem streams.
+    pub http_initial_response_windows: [u64; 4],
+    /// Delayed HTTP and 9P response credit first published on a later
+    /// read, an early command retry, or a maintenance or activation sweep.
+    pub http_delayed_credit_bytes: [u64; 3],
     /// Bounded public consumer response-write timeout diagnostics.  The
     /// scope contains only device/service identifiers and ingress kind.
     pub consumer_write_diagnostics: ConsumerWriteDiagnosticSnapshot,
@@ -673,7 +686,7 @@ pub struct RotationFreezeHoldSnapshot {
 
 /// Convert the protocol phase to a stable diagnostics string without exposing
 /// internal enum layout to consumers.
-pub(crate) fn phase_name(phase: RotationPhase) -> String {
+pub(crate) const fn phase_name(phase: RotationPhase) -> &'static str {
     match phase {
         RotationPhase::Active => "active",
         RotationPhase::Preparing => "preparing",
@@ -685,7 +698,6 @@ pub(crate) fn phase_name(phase: RotationPhase) -> String {
         RotationPhase::Recovering => "recovering",
         RotationPhase::Closed => "closed",
     }
-    .to_owned()
 }
 
 /// Map the protocol's closed recovery enum to a bounded diagnostic label.

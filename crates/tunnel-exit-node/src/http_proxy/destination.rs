@@ -136,6 +136,32 @@ pub(super) async fn approve(
     Ok(ApprovedAddresses(addresses))
 }
 
+// The tunnel bounds application credit, but a loopback server can fill
+// a much larger kernel receive queue on every concurrent HTTP connection.
+// Set an explicit read-ahead hint before the handshake on macOS, where
+// concurrent replies competed for buffers with tunnel writes (M6-C483).
+// Darwin can still resize SO_RCVBUF during connect and as data arrives.
+#[cfg(target_os = "macos")]
+fn tune_loopback_origin(socket: &tokio::net::TcpSocket) -> std::io::Result<()> {
+    socket.set_recv_buffer_size(128 * 1024)
+}
+
+async fn connect_origin(address: SocketAddr) -> std::io::Result<TcpStream> {
+    #[cfg(target_os = "macos")]
+    if address.ip().is_loopback() {
+        use tokio::net::TcpSocket;
+
+        let socket = if address.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        };
+        tune_loopback_origin(&socket)?;
+        return socket.connect(address).await;
+    }
+    TcpStream::connect(address).await
+}
+
 impl ApprovedAddresses {
     pub(super) fn contains(&self, address: SocketAddr) -> bool {
         self.0.contains(&address)
@@ -149,7 +175,7 @@ impl ApprovedAddresses {
             if Instant::now() >= deadline {
                 break;
             }
-            if let Ok(Ok(stream)) = timeout_at(deadline, TcpStream::connect(address)).await {
+            if let Ok(Ok(stream)) = timeout_at(deadline, connect_origin(address)).await {
                 stream
                     .set_nodelay(true)
                     .map_err(|_| crate::http_forward::HttpHandlerError)?;
@@ -698,6 +724,46 @@ mod tests {
         assert!(validate_resolved(&[ipv4, ipv6], true).is_ok());
         assert!(validate_resolved(&[ipv4, private], true).is_err());
         assert!(validate_resolved(&[ipv4, ipv6, private], true).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn loopback_origin_limits_initial_read_ahead_and_preserves_the_approved_address() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Check the hint before connect. A connected socket reports an
+        // OS-selected size which varies with the interface and timing.
+        let probe = tokio::net::TcpSocket::new_v4().expect("probe");
+        probe
+            .set_recv_buffer_size(256 * 1024)
+            .expect("larger default");
+        tune_loopback_origin(&probe).expect("receive buffer hint");
+        assert_eq!(probe.recv_buffer_size().expect("SO_RCVBUF"), 128 * 1024);
+
+        for local in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = tokio::net::TcpListener::bind(local)
+                .await
+                .expect("loopback");
+            let address = listener.local_addr().expect("bound address");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let (mut socket, chosen) = ApprovedAddresses(vec![address])
+                .dial(deadline)
+                .await
+                .expect("dial local origin");
+            assert_eq!(chosen, address);
+            assert_eq!(socket.peer_addr().expect("peer"), address);
+            assert!(socket.nodelay().expect("TCP_NODELAY"));
+            let (mut origin, _) = listener.accept().await.expect("accept");
+            let bytes = vec![0x5a; 512 * 1024];
+            let mut read = vec![0; bytes.len()];
+            timeout_at(deadline, async {
+                tokio::try_join!(origin.write_all(&bytes), socket.read_exact(&mut read))
+                    .expect("transfer over the receive window");
+            })
+            .await
+            .expect("bounded transfer time");
+            assert!(bytes == read, "the local response must arrive intact");
+        }
     }
 
     #[tokio::test]

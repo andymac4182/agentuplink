@@ -183,7 +183,12 @@ pub struct SessionStatus {
     pub candidate_generation: Option<u64>,
     pub candidate_connection_id: Option<String>,
     pub rotation_id: Option<String>,
+    /// Includes ordinary rotation and recovery of a lost socket.
     pub rotations_completed: u64,
+    /// Absent on older supervisors, which cannot prove how many socket
+    /// replacements were scheduled rotations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recoveries_completed: Option<u64>,
     /// Sockets of this session ended by the client's receive deadline.
     /// Added within schema version 1; an older supervisor omits it.
     #[serde(default)]
@@ -274,6 +279,7 @@ impl From<&crate::ConnectionStatus> for SessionStatus {
             candidate_connection_id: status.candidate_connection_id.clone(),
             rotation_id: status.rotation_id.clone(),
             rotations_completed: status.rotations_completed,
+            recoveries_completed: Some(status.recoveries_completed),
             socket_receive_timeouts: status.socket_receive_timeouts,
             late_candidate_readiness_ignored: status.late_candidate_readiness_ignored,
             streams: status.streams,
@@ -1319,9 +1325,18 @@ mod m7c168_tests {
         let session = value["result"]["session"]
             .as_object_mut()
             .expect("session object");
+        assert_eq!(
+            session.remove("recoveries_completed"),
+            Some(serde_json::json!(0))
+        );
         session.remove("open_refusals_sent");
         let older: IpcResponse = serde_json::from_value(value.clone()).expect("older parses");
         let older = serde_json::to_value(&older).expect("value");
+        assert!(
+            older["result"]["session"]
+                .get("recoveries_completed")
+                .is_none()
+        );
         // Absent stays absent: an older supervisor's silence must not be
         // re-printed as eight zeros, which would read as "no refusals".
         assert!(

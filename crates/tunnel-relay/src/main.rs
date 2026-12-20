@@ -29,7 +29,7 @@ use tunnel_relay::{
     peer_rekey::{ConfiguredPeerRekey, ConfiguredPeerRekeyError, PeerRekey},
     recovery::{
         QuiescenceAcknowledgement, RecoverRequest, RecoveryApprovalVersionStore,
-        RecoveryFenceIdentity, RecoveryWorkflowConfig,
+        RecoveryFenceIdentity, RecoveryProfile, RecoveryWorkflowConfig,
     },
     redis_connection::RedisTlsMaterialPaths,
     startup::{self, ClusterListeners, ClusterRelay},
@@ -368,6 +368,14 @@ async fn run() -> Result<(), Box<dyn Error>> {
             .await?;
             println!("{line}");
         }
+        [command, rest @ ..] if command == OsStr::new("rebuild-exit-node-group-index") => {
+            let line = run_to_completion(
+                "rebuild-exit-node-group-index",
+                tunnel_relay::catalog_changes::rebuild_exit_node_group_index(rest),
+            )
+            .await?;
+            println!("{line}");
+        }
         [command, rest @ ..] if command == OsStr::new("provision-catalog") => {
             let line = run_to_completion(
                 "provision-catalog",
@@ -449,7 +457,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         }
         _ => {
             return Err(
-                "usage: tunnel-relay [--help | check-config [PATH] | check-serve-config --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH | recover --config PATH --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH]".into(),
+                "usage: tunnel-relay [--help | check-config [PATH] | check-serve-config --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH]".into(),
             );
         }
     }
@@ -552,19 +560,28 @@ async fn initialize(path: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoveryCommand {
+    Initialize,
+    Observe,
+    Recover,
+}
+
 #[derive(Default)]
 struct RecoveryCliArguments {
+    profile: RecoveryProfile,
     config_path: Option<PathBuf>,
     approval_path: Option<PathBuf>,
     expected_nonce: Option<String>,
     acknowledgement_id: Option<String>,
     old_primary_fenced: bool,
     old_relays_fenced: bool,
+    unpublished_group_index: bool,
 }
 
 fn parse_recovery_arguments(
     args: &[OsString],
-    require_recovery_request: bool,
+    command: RecoveryCommand,
 ) -> Result<RecoveryCliArguments, Box<dyn Error>> {
     let mut parsed = RecoveryCliArguments::default();
     let mut index = 0;
@@ -619,15 +636,38 @@ fn parse_recovery_arguments(
                 }
                 parsed.old_relays_fenced = true;
             }
+            "--fleet" if command != RecoveryCommand::Initialize => {
+                if parsed.profile == RecoveryProfile::Fleet {
+                    return Err("duplicate --fleet argument".into());
+                }
+                parsed.profile = RecoveryProfile::Fleet;
+            }
+            "--unpublished-group-index" if command != RecoveryCommand::Initialize => {
+                if parsed.unpublished_group_index {
+                    return Err("duplicate --unpublished-group-index argument".into());
+                }
+                parsed.unpublished_group_index = true;
+            }
             _ => return Err(format!("unknown recovery argument: {argument}").into()),
         }
         index += 1;
     }
 
+    if parsed.unpublished_group_index {
+        parsed.profile = match parsed.profile {
+            RecoveryProfile::Standard => RecoveryProfile::StandardUnpublishedGroupIndex,
+            RecoveryProfile::Fleet => RecoveryProfile::FleetUnpublishedGroupIndex,
+            RecoveryProfile::StandardUnpublishedGroupIndex
+            | RecoveryProfile::FleetUnpublishedGroupIndex => {
+                return Err("duplicate --unpublished-group-index argument".into());
+            }
+        };
+    }
+
     if parsed.config_path.is_none() {
         return Err("recovery commands require --config PATH".into());
     }
-    if require_recovery_request {
+    if command == RecoveryCommand::Recover {
         if parsed.approval_path.is_none()
             || parsed.expected_nonce.is_none()
             || parsed.acknowledgement_id.is_none()
@@ -714,7 +754,7 @@ fn checked_recovery_config(config: &ServeConfig) -> Result<RecoveryWorkflowConfi
 }
 
 async fn recovery_initialize(args: &[OsString]) -> Result<(), Box<dyn Error>> {
-    let parsed = parse_recovery_arguments(args, false)?;
+    let parsed = parse_recovery_arguments(args, RecoveryCommand::Initialize)?;
     let config_path = parsed.config_path.expect("validated recovery config path");
     let config = ServeConfig::parse(&fs::read_to_string(&config_path)?)?;
     let workflow = checked_recovery_config(&config)?;
@@ -736,17 +776,18 @@ async fn recovery_initialize(args: &[OsString]) -> Result<(), Box<dyn Error>> {
 }
 
 async fn recovery_observe(args: &[OsString]) -> Result<(), Box<dyn Error>> {
-    let parsed = parse_recovery_arguments(args, false)?;
+    let parsed = parse_recovery_arguments(args, RecoveryCommand::Observe)?;
     let config_path = parsed.config_path.expect("validated recovery config path");
     let config = ServeConfig::parse(&fs::read_to_string(&config_path)?)?;
     let workflow = checked_recovery_config(&config)?;
-    let observation = tunnel_relay::recovery::recovery_observe(&workflow).await?;
+    let observation =
+        tunnel_relay::recovery::recovery_observe_with_profile(&workflow, parsed.profile).await?;
     println!("{}", serde_json::to_string(&observation)?);
     Ok(())
 }
 
 async fn recover(args: &[OsString]) -> Result<(), Box<dyn Error>> {
-    let parsed = parse_recovery_arguments(args, true)?;
+    let parsed = parse_recovery_arguments(args, RecoveryCommand::Recover)?;
     let config_path = parsed.config_path.expect("validated recovery config path");
     let config = ServeConfig::parse(&fs::read_to_string(&config_path)?)?;
     let workflow = checked_recovery_config(&config)?;
@@ -761,7 +802,8 @@ async fn recover(args: &[OsString]) -> Result<(), Box<dyn Error>> {
             parsed.old_relays_fenced,
         )?,
     };
-    let outcome = tunnel_relay::recovery::recover(&workflow, &request).await?;
+    let outcome =
+        tunnel_relay::recovery::recover_with_profile(&workflow, &request, parsed.profile).await?;
     println!("{}", serde_json::to_string(&outcome)?);
     Ok(())
 }
@@ -1167,7 +1209,7 @@ impl ClusterServing {
 }
 
 /// Every subcommand `run` dispatches, for the subcommand `--help` arm.
-const RELAY_SUBCOMMANDS: [&str; 19] = [
+const RELAY_SUBCOMMANDS: [&str; 20] = [
     "demo-enrollment",
     "check-config",
     "check-serve-config",
@@ -1175,6 +1217,7 @@ const RELAY_SUBCOMMANDS: [&str; 19] = [
     "initialize",
     "activate-first-incarnation",
     "rebind-redis-run",
+    "rebuild-exit-node-group-index",
     "provision-catalog",
     "add-user",
     "add-device",
@@ -1192,7 +1235,7 @@ const RELAY_SUBCOMMANDS: [&str; 19] = [
 fn print_help() {
     println!(
         "tunnel-relay — authenticated multi-user Agent Tunnel relay\n\n\
-         Usage: tunnel-relay [--help | check-config [PATH] | check-serve-config --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH | recover --config PATH --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH]\n\n\
+         Usage: tunnel-relay [--help | check-config [PATH] | check-serve-config --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH]\n\n\
          check-config [PATH]       Validate legacy relay TOML without opening listeners.\n\
          demo-enrollment --settings PATH\n\
                                   Handle one HTTP demo approval over the private service socket.\n\
@@ -1203,9 +1246,9 @@ fn print_help() {
          initialize --config PATH Create the empty cluster membership fence explicitly.\n\
          recovery-initialize --config PATH\n\
                                   Create the empty recovery approval fence explicitly.\n\
-         recovery-observe --config PATH\n\
+         recovery-observe --config PATH [--fleet] [--unpublished-group-index]\n\
                                   Read a bounded durable-catalog observation.\n\
-         recover --config PATH --approval PATH --expected-nonce NONCE\n\
+         recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE\n\
            --acknowledgement-id ID --old-primary-fenced --old-relays-fenced\n\
                                   Consume one approval and activate the candidate.\n\
          activate-first-incarnation --config PATH\n\
@@ -1213,6 +1256,8 @@ fn print_help() {
          rebind-redis-run --config PATH --redis-restarted-in-place\n\
                                   After Redis restarted from its own persistence, bind\n\
                                   the namespace to the new Redis run (single relay).\n\
+         rebuild-exit-node-group-index --config PATH --writers-stopped\n\
+                                  Rebuild group membership with relays and writers stopped.\n\
          provision-catalog --config PATH --records PATH [--dry-run]\n\
                                   Write one tenant, user, device, credential, service\n\
                                   and grant into a newly activated namespace.\n\
@@ -1275,6 +1320,94 @@ mod tests {
     const RSA_2048_MODULUS: &str = "wpzxK4YhVbeIGQkBFuC8Lwc5iX4NpKHeWN6c1zg6xBCJ2oDK-KD_Q19VR-_OeOcQvzeWHPnHM1c6Mg2vrBm-6obc5R4gNQd-CZz9H4QS6SUQ-S2rjWVzCWpx0SWIzS4Uw7_yu_qHsoUWQVBVZIBQ49AUBNLg6pCr-r6dwkxcr67-m5Jjw1-E9-Vq54tgGMzRocZWU79N75jXzLRzDOLbOJex-CrCcek2owQ-Cv5f61-5gacszQjnu8kjt2Zsmnr0PVzNcaBwvbt66qJLAnXLZghu6JmWEGoeGYpG7XjX9S_A8n_9pA58xDnrsxSNnlRTy3LQMUtlDcDCd0jLvBLw3w";
     /// JWK `n` of a throwaway 1024-bit RSA key: too small to approve.
     const RSA_1024_MODULUS: &str = "0bud3ILQKZXasKMJB10Q-QJZ1O9Ru63NITg3Zt2opp9wK5I985oc65LYKTCmIKPkFGNSa7CZyTbUbqyKoaz8E0nGY0ZoZj8G301LpcSbCV3wE9bE_dVjqvdUqapSDIxzsiCFKojsDnDai1YQnxGnMGeQ8yaJhadKAC9QpMFRaxE";
+
+    #[test]
+    fn fleet_budget_is_explicit_for_recovery_reads_and_activation() {
+        use super::{RecoveryCommand::*, RecoveryProfile, parse_recovery_arguments};
+        let mut args: Vec<_> = ["--config", "relay.toml"]
+            .map(std::ffi::OsString::from)
+            .into();
+        assert_eq!(
+            parse_recovery_arguments(&args, Observe).unwrap().profile,
+            RecoveryProfile::Standard
+        );
+        args.push("--fleet".into());
+        assert_eq!(
+            parse_recovery_arguments(&args, Observe).unwrap().profile,
+            RecoveryProfile::Fleet
+        );
+        assert!(parse_recovery_arguments(&args, Initialize).is_err());
+        assert!(parse_recovery_arguments(&args, Recover).is_err());
+        args.push("--fleet".into());
+        assert!(parse_recovery_arguments(&args, Observe).is_err());
+        args.pop();
+        args.extend(
+            [
+                "--approval",
+                "proof",
+                "--expected-nonce",
+                "nonce",
+                "--acknowledgement-id",
+                "id",
+                "--old-relays-fenced",
+                "--old-primary-fenced",
+            ]
+            .map(std::ffi::OsString::from),
+        );
+        assert_eq!(
+            parse_recovery_arguments(&args, Recover).unwrap().profile,
+            RecoveryProfile::Fleet
+        );
+        assert!(parse_recovery_arguments(&args, Observe).is_err());
+    }
+
+    #[test]
+    fn unpublished_group_index_is_opt_in_and_composes_with_fleet() {
+        use super::{RecoveryCommand::*, RecoveryProfile, parse_recovery_arguments};
+        let mut args: Vec<_> = ["--config", "relay.toml", "--unpublished-group-index"]
+            .map(std::ffi::OsString::from)
+            .into();
+        assert_eq!(
+            parse_recovery_arguments(&args, Observe).unwrap().profile,
+            RecoveryProfile::StandardUnpublishedGroupIndex
+        );
+        args.push("--fleet".into());
+        assert_eq!(
+            parse_recovery_arguments(&args, Observe).unwrap().profile,
+            RecoveryProfile::FleetUnpublishedGroupIndex
+        );
+        args.push("--unpublished-group-index".into());
+        assert!(parse_recovery_arguments(&args, Observe).is_err());
+        let recover_args: Vec<_> = [
+            "--config",
+            "relay.toml",
+            "--unpublished-group-index",
+            "--approval",
+            "proof",
+            "--expected-nonce",
+            "nonce",
+            "--acknowledgement-id",
+            "id",
+            "--old-primary-fenced",
+            "--old-relays-fenced",
+        ]
+        .map(std::ffi::OsString::from)
+        .into();
+        assert_eq!(
+            parse_recovery_arguments(&recover_args, Recover)
+                .unwrap()
+                .profile,
+            RecoveryProfile::StandardUnpublishedGroupIndex
+        );
+        assert!(
+            parse_recovery_arguments(
+                &["--config", "relay.toml", "--unpublished-group-index"]
+                    .map(std::ffi::OsString::from),
+                Initialize,
+            )
+            .is_err()
+        );
+    }
 
     fn jwks(keys: &[Value]) -> Vec<u8> {
         serde_json::to_vec(&json!({ "keys": keys })).expect("JWKS document")

@@ -515,6 +515,7 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 struct Relay {
     address: SocketAddr,
+    mtls_admission: Arc<Semaphore>,
     /// The actor behind the router, for a test that puts a second set of
     /// device routes in front of the same owner.
     handle: RelayHandle,
@@ -631,15 +632,18 @@ async fn start_with(key_proof: bool, tls_identity: bool, limits: RelayLimits) ->
         .await
         .expect("seed catalog");
     let handle = RelayHandle::spawn(RelayOptions::new(oidc()), catalog.clone());
-    let mut router = crate::http::device_router_with_key_proof(
+    if key_proof {
+        crate::http::require_key_proof_control_limit(&limits)
+            .expect("the test limits can read a key proof");
+    }
+    let (mut router, state) = crate::http::device_routes_and_state(
         handle.clone(),
         None,
         limits,
         None,
         None,
         key_proof.then(|| authority.config()),
-    )
-    .expect("the test limits can read a key proof");
+    );
     if tls_identity {
         router = router.layer(Extension(
             tunnel_transport::leaf_identity_from_der(device.der.as_ref()).expect("leaf identity"),
@@ -654,6 +658,7 @@ async fn start_with(key_proof: bool, tls_identity: bool, limits: RelayLimits) ->
     });
     Relay {
         address,
+        mtls_admission: state.admission,
         handle,
         catalog,
         authority,
@@ -882,6 +887,11 @@ async fn registered_rotation_as(
     let proof_id = proof.message_id.clone();
     send_proof(&mut socket, proof).await;
     accepted(&mut socket, &proof_id).await;
+    let welcome = rotation_hello(&mut socket, device).await;
+    (socket, welcome)
+}
+
+async fn rotation_hello(socket: &mut Socket, device: &Device) -> tunnel_protocol::Welcome {
     let mut hello = Hello::new("hello-rotation", device.connector_id(), MAJOR, 0);
     hello.features = vec![
         "echo".to_owned(),
@@ -893,8 +903,7 @@ async fn registered_rotation_as(
         .send(ClientMessage::Text(text.into()))
         .await
         .expect("send rotation HELLO");
-    let welcome = welcome(&mut socket).await;
-    (socket, welcome)
+    welcome(socket).await
 }
 
 /// Ask the owner to start one real rotation and return its opaque candidate
@@ -1995,7 +2004,55 @@ async fn a_proven_device_over_capacity_gets_the_typed_non_terminal_close() {
     assert!(reattached.is_ok(), "device capacity never returned");
 }
 
-/// The mTLS profile is untouched: its permit is taken before the upgrade,
+/// At a full ingress the owner can still prepare a replacement. The
+/// candidate shares the bounded data reserve and cannot admit a control.
+#[tokio::test]
+async fn full_mtls_ingress_allows_a_rotation_candidate_but_no_extra_control() {
+    let relay = start_with(false, true, one_device()).await;
+    let mut control = open(&relay, "/v1/tunnel/control", CONTROL_SUBPROTOCOL, None)
+        .await
+        .expect("control");
+    let registered = rotation_hello(&mut control, &relay.device).await;
+    let _old = open(
+        &relay,
+        "/v1/tunnel/data",
+        DATA_SUBPROTOCOL,
+        Some(&registered.attachment_ticket),
+    )
+    .await
+    .expect("steady data");
+    data_ready(&mut control).await;
+    assert_eq!(
+        relay.mtls_admission.available_permits(),
+        MAX_ROTATION_SOCKET_OVERLAP
+    );
+    let prepare = request_rotation(&mut control, &registered).await;
+    assert_eq!(
+        prepare.attachment_purpose,
+        DataAttachmentPurpose::RotationCandidate
+    );
+    let _candidate = open(
+        &relay,
+        "/v1/tunnel/data",
+        DATA_SUBPROTOCOL,
+        Some(&prepare.attachment_ticket),
+    )
+    .await
+    .expect("candidate data");
+    data_ready(&mut control).await;
+    assert_eq!(
+        relay.mtls_admission.available_permits(),
+        MAX_ROTATION_SOCKET_OVERLAP - 1
+    );
+    let denied = open(&relay, "/v1/tunnel/control", CONTROL_SUBPROTOCOL, None)
+        .await
+        .expect_err("data headroom cannot admit a control");
+    let (status, body) = refused_status(denied);
+    assert_eq!(status, 429);
+    assert!(body.contains("SOCKET_LIMIT"), "{body}");
+}
+
+/// The mTLS permit is taken before the upgrade,
 /// and a socket over capacity is refused `429 SOCKET_LIMIT` there.
 #[tokio::test]
 async fn the_mtls_profile_still_takes_its_permit_before_the_upgrade() {
@@ -2074,10 +2131,13 @@ async fn data_ready(control: &mut Socket) {
 async fn a_data_dial_refused_429_leaves_its_ticket_unredeemed() {
     let relay = start_with(true, true, one_device()).await;
     let (mut control, ticket) = mtls_registered(&relay).await;
-    // The relay's second and last device socket permit.
-    let holder = open(&relay, "/v1/tunnel/control", CONTROL_SUBPROTOCOL, None)
-        .await
-        .expect("the second permit");
+    // Keep the last steady permit and all simultaneous data overlap
+    // permits occupied for both refusals. No fake ticket reaches the owner.
+    let holder = relay
+        .mtls_admission
+        .clone()
+        .try_acquire_many_owned(u32::try_from(MAX_ROTATION_SOCKET_OVERLAP + 1).unwrap())
+        .expect("all remaining steady and rotation permits");
 
     for dial in 1..=2 {
         let error = open(&relay, "/v1/tunnel/data", DATA_SUBPROTOCOL, Some(&ticket))

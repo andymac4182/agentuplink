@@ -279,17 +279,23 @@ async fn run_connected_flow(
 
     let before = format!("cloudfront-before:{device_id}").into_bytes();
     stream.round_trip(&before, canary.as_bytes()).await?;
-    let initial_generation = handle.status_snapshot().active_generation.ok_or_else(|| {
+    let initial = handle.status_snapshot();
+    let initial_generation = initial.active_generation.ok_or_else(|| {
         HarnessError::Process("CloudFront device had no active generation".to_owned())
     })?;
-    let deadline = Instant::now() + ROTATION_TIMEOUT;
-    loop {
-        let status = handle.status_snapshot();
-        if status.rotations_completed >= 1
+    // A retained recovery advances the generation on this same session too.
+    // This clean-path check requires a rotation after the first round trip.
+    let rotated = |status: &tunnel_exit_node::ConnectionStatus| {
+        status.rotations_completed > initial.rotations_completed
+            && status.recoveries_completed == initial.recoveries_completed
             && status
                 .active_generation
                 .is_some_and(|generation| generation > initial_generation)
-        {
+    };
+    let deadline = Instant::now() + ROTATION_TIMEOUT;
+    loop {
+        let status = handle.status_snapshot();
+        if rotated(&status) {
             break;
         }
         if Instant::now() >= deadline {
@@ -305,20 +311,14 @@ async fn run_connected_flow(
     let settle_deadline = Instant::now() + ROTATION_TIMEOUT;
     let status = loop {
         let status = handle.status_snapshot();
-        let generation_advanced = status
-            .active_generation
-            .is_some_and(|generation| generation > initial_generation);
-        if status.rotations_completed >= 1
-            && generation_advanced
-            && status.replay_frames == 0
-            && status.replay_bytes == 0
-        {
+        if rotated(&status) && status.replay_frames == 0 && status.replay_bytes == 0 {
             break status;
         }
         if Instant::now() >= settle_deadline {
             return Err(HarnessError::Process(format!(
-                "CloudFront rotation evidence was incomplete: rotations_completed={} active_generation={:?} initial_generation={} replay_frames={} replay_bytes={} queue_frames={} queue_bytes={} drain_fences={} drain_acks={}",
+                "CloudFront rotation evidence was incomplete: rotations_completed={} recoveries_completed={} active_generation={:?} initial_generation={} replay_frames={} replay_bytes={} queue_frames={} queue_bytes={} drain_fences={} drain_acks={}",
                 status.rotations_completed,
+                status.recoveries_completed,
                 status.active_generation,
                 initial_generation,
                 status.replay_frames,

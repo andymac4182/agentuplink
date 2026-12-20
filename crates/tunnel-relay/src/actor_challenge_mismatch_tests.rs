@@ -170,6 +170,7 @@ fn m2_actor(fixture: &Fixture) -> M2Fixture {
         .expect("test session");
     session.profile = super::RuntimeProfile::M2;
     session.active_carrier = Some(DataCarrier {
+        disconnecting: Default::default(),
         context: CarrierContext::new(
             fixture.key.session_id.clone(),
             fixture.key.epoch,

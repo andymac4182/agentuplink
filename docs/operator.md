@@ -300,7 +300,7 @@ $ export PATH="$PWD/bin:$PATH"
 $ tunnel-exit-node --version
 tunnel-exit-node 0.1.0
 $ tunnel-relay --help
-Usage: tunnel-relay [--help | check-config [PATH] | check-serve-config --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH | recover --config PATH ...| serve --config PATH | demo-enrollment --settings PATH]
+Usage: tunnel-relay [--help | check-config [PATH] | check-serve-config --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH ... | rebuild-exit-node-group-index --config PATH --writers-stopped | serve --config PATH | demo-enrollment --settings PATH]
 ```
 
 `tunnel-relay` has no `--version`; use `PROVENANCE.txt`.
@@ -1914,6 +1914,11 @@ Redis restarted in place, so the flag is your declaration, as `recover`'s
 fencing flags are. After a restore, re-binding would bring back whatever the
 backup had, such as a revoked credential or grant; use recovery or a new
 namespace instead.
+
+For a large tenant, size [sessions and descriptors](exit-fleets.md#plan-the-relay-budget)
+and see the [group index upgrade](exit-fleets.md#upgrade-an-existing-namespace)
+before restarting the relay. The [fleet recovery options](recovery-cli.md#large-catalogs-and-unpublished-group-indexes)
+control snapshot limits and the separately signed unpublished-index case.
 
 **Recovery** is three commands, specified in [recovery-cli.md](recovery-cli.md).
 `recovery-initialize` is shown in section 3.3. The other two need a live Redis,

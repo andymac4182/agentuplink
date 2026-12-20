@@ -23,16 +23,27 @@ Caller ──HTTPS──▶ Relay ──private HTTP/3 when needed──▶ Owni
 one relay, CloudFront mTLS, a group of exit nodes and optional Envoy.
 The public demo has synthetic services and a shared host.
 
+**Planning a large fleet?** The [exit fleet guide](docs/exit-fleets.md)
+covers one tenant with many independent IDs and small active-active groups,
+descriptor sizing, the Redis index upgrade and a reproducible load test.
+
 **Measuring performance?** The [HTTP load guide](docs/http-load.md)
 covers a disposable two-exit stack, the hosted AWS group and a tunnel back
-to the operator laptop. Compare small requests, 1 MiB uploads and 4 MiB
-downloads with HTML and JSON reports. Run
+to the operator laptop. Use the [latency breakdown](docs/http-load.md#decide-where-to-optimize)
+to choose between tuning the caller, catalog, tunnel or service.
+The [round-trip comparison](docs/http-load.md#measure-the-cost-of-each-round-trip)
+measures the cost of caller, tunnel and Redis delays on a warm connection.
+For 1 MiB uploads and 4 MiB replies, [compare concurrency levels](docs/http-load.md#how-many-requests-should-run-at-once)
+to see when additional requests raise p95 without improving throughput.
+The tests save HTML and JSON reports. Run
 `python3 -I -B scripts/http-load.py capacity` after a release build to
 check for an average of 1,000 validated requests per second **on each
 exit for each payload size**. Every profile runs for 335 seconds,
 including a data-socket rotation.
 The [traffic calculator](https://agentuplink.dev/docs/production#load)
 estimates how much bandwidth and failover capacity to test.
+The [HTTP design review](docs/http-tunnel-design.md) explains which waits
+can overlap and how a faster protocol would preserve replay and revocation.
 
 **Upgrade notice.** The former `tunnel-client` binary and crate are now
 `tunnel-exit-node` and `tunnel_exit_node` in Rust code. On the dedicated

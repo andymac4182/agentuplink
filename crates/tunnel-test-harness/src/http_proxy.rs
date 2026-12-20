@@ -47,6 +47,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const BACKEND_BODY_LIMIT: usize = 2 * 1024 * 1024;
 const RESPONSE_BODY_LIMIT: usize = 4 * 1024 * 1024;
 const LARGE_TARGET: &str = "/large-round-trip";
+const HELD_TARGET: &str = "/hold-owner-permit";
 const PROXY_PROFILE: &str = "http-proxy-v1";
 const REQUEST_TARGET: &str = "/status?foo=bar&repeat=one&repeat=two";
 const REQUEST_BODY: &[u8] = b"http-proxy-request-body-8c3f2d91";
@@ -136,6 +137,8 @@ async fn run_scenario(harness: &RunningHarness) -> Result<()> {
             // encoded copy exceed the data lane by one frame header.
             tunnel_relay::RelayLimits {
                 max_queue_bytes: 256 * 1024,
+                // Make the scoped limit observable with one held response.
+                max_pending_operations_per_owner: 1,
                 ..Default::default()
             },
         )
@@ -821,6 +824,15 @@ async fn exercise_group_proxy(
         .await?;
     assert_observed(&observed_a, "proxy-a", "GET", REQUEST_TARGET, &[])?;
     assert_observed(&observed_b, "proxy-b", "GET", REQUEST_TARGET, &[])?;
+    exercise_group_capacity(
+        harness,
+        resources,
+        services,
+        consumer_addr,
+        &authorized.name,
+        [devices[0].id, devices[1].id],
+    )
+    .await?;
     if resources
         .backend_a
         .as_mut()
@@ -923,6 +935,65 @@ async fn exercise_group_proxy(
         ));
     }
 
+    // Keep both members visible and online. The second member has a live
+    // grant but no permission to invoke this service. Neither turn may
+    // dispatch to it. An explicit selection must also be refused.
+    let catalog = harness.production_catalog()?;
+    let mut member_b = GrantSpec {
+        tenant_id: devices[1].tenant_id,
+        principal_id: authorized.id,
+        device_id: devices[1].id,
+        service_id: services.group_service_id,
+        permissions: PermissionSet {
+            operations: BTreeSet::new(),
+        },
+        constraints: serde_json::json!({}),
+        expires_at: None,
+        active: true,
+    };
+    catalog
+        .upsert_grant(&member_b)
+        .await
+        .map_err(|error| HarnessError::Redis(format!("limiting second member: {error}")))?;
+    let denied = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest::get(member_b.device_id, member_b.service_id, REQUEST_TARGET),
+    )
+    .await?;
+    require_refusal(&denied, StatusCode::FORBIDDEN, "FORBIDDEN")?;
+    for _ in 0..2 {
+        let permitted = request_once(
+            harness,
+            consumer_addr,
+            &authorized.name,
+            ProxyRequest::group_get(services.group_id, member_b.service_id, REQUEST_TARGET),
+        )
+        .await?;
+        require_status(&permitted, StatusCode::OK, "group permission change")?;
+        if permitted.body.as_slice() != RESPONSE_A {
+            return Err(HarnessError::Http(
+                "group selected an unauthorized member".to_owned(),
+            ));
+        }
+        let observed = resources
+            .backend_a
+            .as_mut()
+            .ok_or_else(|| HarnessError::Process("missing first member".to_owned()))?
+            .next()
+            .await?;
+        assert_observed(&observed, "proxy-a", "GET", REQUEST_TARGET, &[])?;
+    }
+    member_b
+        .permissions
+        .operations
+        .insert("http:invoke".to_owned());
+    catalog
+        .upsert_grant(&member_b)
+        .await
+        .map_err(|error| HarnessError::Redis(format!("restoring second member: {error}")))?;
+
     // Stop the second device through its normal connection handle. The first
     // member remains eligible and must serve the group alone.
     let disconnected = resources
@@ -962,9 +1033,8 @@ async fn exercise_group_proxy(
         ));
     }
 
-    // Revoking the remaining member leaves an empty group. A subsequent group
-    // request must fail before opening either configured backend.
-    let catalog = harness.production_catalog()?;
+    // The authorized but disconnected second member still belongs to the
+    // group. Distinguish an offline group from one with no visible grants.
     catalog
         .revoke_grant(
             devices[0].tenant_id,
@@ -977,6 +1047,24 @@ async fn exercise_group_proxy(
         .map_err(|error| {
             HarnessError::Redis(format!("revoking HTTP proxy group grant: {error}"))
         })?;
+    let offline = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest::group_get(services.group_id, services.group_service_id, REQUEST_TARGET),
+    )
+    .await?;
+    require_refusal(&offline, StatusCode::SERVICE_UNAVAILABLE, "DEVICE_OFFLINE")?;
+    catalog
+        .revoke_grant(
+            member_b.tenant_id,
+            member_b.principal_id,
+            member_b.device_id,
+            member_b.service_id,
+            Utc::now(),
+        )
+        .await
+        .map_err(|error| HarnessError::Redis(format!("revoking offline member: {error}")))?;
     let empty = request_once(
         harness,
         consumer_addr,
@@ -984,7 +1072,7 @@ async fn exercise_group_proxy(
         ProxyRequest::group_get(services.group_id, services.group_service_id, REQUEST_TARGET),
     )
     .await?;
-    require_not_success(&empty, "empty client group")?;
+    require_refusal(&empty, StatusCode::NOT_FOUND, "NOT_FOUND")?;
     if resources
         .backend_a
         .as_mut()
@@ -999,6 +1087,83 @@ async fn exercise_group_proxy(
         return Err(HarnessError::Http(
             "empty client group reached a backend".to_owned(),
         ));
+    }
+    Ok(())
+}
+
+/// Wait for the origin to acknowledge each held request. No timer decides
+/// whether an owner is full. Its response cannot finish until we release it.
+async fn exercise_group_capacity(
+    harness: &RunningHarness,
+    resources: &mut ProxyResources,
+    services: ProxyServices,
+    consumer_addr: SocketAddr,
+    subject: &str,
+    [a, b]: [Uuid; 2],
+) -> Result<()> {
+    let service = services.group_service_id;
+    let (Some(origin_a), Some(origin_b)) = (&mut resources.backend_a, &mut resources.backend_b)
+    else {
+        return Err(HarnessError::Process("missing group backend".to_owned()));
+    };
+    let request = |target| request_once(harness, consumer_addr, subject, target);
+    let hold = |device| async move {
+        let response = request(ProxyRequest::get(device, service, HELD_TARGET)).await?;
+        require_status(&response, StatusCode::OK, "held response")?;
+        require_group_body(&response)
+    };
+    let post = || ProxyRequest {
+        method: Method::POST,
+        body: REQUEST_BODY,
+        ..ProxyRequest::group_get(services.group_id, service, REQUEST_TARGET)
+    };
+
+    tokio::try_join!(hold(a), async {
+        let release_a = origin_a.held_response("proxy-a").await?;
+        let pinned = request(ProxyRequest::get(a, service, REQUEST_TARGET)).await?;
+        require_admission_limit(&pinned)?;
+        // Either device may be first in UUID order. Two turns force an
+        // ordinary round robin to pick A at least once.
+        for _ in 0..2 {
+            let response = request(post()).await?;
+            require_status(&response, StatusCode::OK, "group with one busy owner")?;
+            if response.body != RESPONSE_B {
+                return Err(HarnessError::Http(
+                    "unexpected group destination".to_owned(),
+                ));
+            }
+            assert_observed(
+                &origin_b.next().await?,
+                "proxy-b",
+                "POST",
+                REQUEST_TARGET,
+                REQUEST_BODY,
+            )?;
+        }
+        tokio::try_join!(hold(b), async {
+            let release_b = origin_b.held_response("proxy-b").await?;
+            require_admission_limit(&request(post()).await?)?;
+            release_b
+                .send(())
+                .map_err(|()| HarnessError::Http("held B response lost".to_owned()))
+        })?;
+        release_a
+            .send(())
+            .map_err(|()| HarnessError::Http("held A response lost".to_owned()))
+    })?;
+    Ok(())
+}
+
+fn require_admission_limit(response: &ConsumerResponse) -> Result<()> {
+    require_refusal(response, StatusCode::TOO_MANY_REQUESTS, "ADMISSION_LIMIT")
+}
+
+fn require_refusal(response: &ConsumerResponse, status: StatusCode, code: &str) -> Result<()> {
+    require_status(response, status, code)?;
+    let body = serde_json::from_slice::<serde_json::Value>(&response.body)
+        .map_err(|_| HarnessError::Http(format!("missing {code} refusal")))?;
+    if body["code"] != code || body["execution"] != "not_dispatched" {
+        return Err(HarnessError::Http(format!("unexpected {code} outcome")));
     }
     Ok(())
 }
@@ -1440,7 +1605,7 @@ impl ConnectedDevice {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct ObservedRequest {
     backend: &'static str,
     method: String,
@@ -1449,6 +1614,7 @@ struct ObservedRequest {
     authorization: AuthorizationObservation,
     host: Option<String>,
     forbidden_headers: bool,
+    release: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1502,6 +1668,14 @@ impl Backend {
             .ok_or_else(|| {
                 HarnessError::Http("HTTP proxy backend stopped before request".to_owned())
             })
+    }
+
+    async fn held_response(&mut self, backend: &str) -> Result<tokio::sync::oneshot::Sender<()>> {
+        let observed = self.next().await?;
+        assert_observed(&observed, backend, "GET", HELD_TARGET, &[])?;
+        observed
+            .release
+            .ok_or_else(|| HarnessError::Http("missing response gate".to_owned()))
     }
 
     fn has_pending(&mut self) -> bool {
@@ -1632,6 +1806,9 @@ async fn serve_backend_connection(
                 "/redirect" => (StatusCode::FOUND, Bytes::from_static(REDIRECT_BODY)),
                 _ => (StatusCode::OK, Bytes::from_static(response_body)),
             };
+            let (release, wait) = (target == HELD_TARGET)
+                .then(tokio::sync::oneshot::channel)
+                .unzip();
             let _ = observations
                 .send(ObservedRequest {
                     backend,
@@ -1641,8 +1818,12 @@ async fn serve_backend_connection(
                     authorization,
                     host,
                     forbidden_headers,
+                    release,
                 })
                 .await;
+            if let Some(wait) = wait {
+                let _ = timeout(IO_TIMEOUT, wait).await;
+            }
             let mut response = Response::new(Full::new(bytes));
             *response.status_mut() = status;
             response.headers_mut().insert(

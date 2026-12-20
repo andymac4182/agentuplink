@@ -1151,8 +1151,60 @@ impl Error for RecoveryWorkflowError {}
 pub async fn recovery_observe(
     config: &RecoveryWorkflowConfig,
 ) -> Result<RecoveryObservation, RecoveryWorkflowError> {
+    recovery_observe_with_profile(config, RecoveryProfile::Standard).await
+}
+
+/// Explicit resource budget for the same recovery schema and approval checks.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RecoveryProfile {
+    #[default]
+    Standard,
+    /// More keys, more members and a longer deadline for large catalogs.
+    Fleet,
+    /// Standard bounds with an explicitly approved unpublished group index.
+    StandardUnpublishedGroupIndex,
+    /// Fleet bounds with an explicitly approved unpublished group index.
+    FleetUnpublishedGroupIndex,
+}
+
+impl RecoveryProfile {
+    fn is_fleet(self) -> bool {
+        matches!(self, Self::Fleet | Self::FleetUnpublishedGroupIndex)
+    }
+
+    fn allows_unpublished_group_index(self) -> bool {
+        matches!(
+            self,
+            Self::StandardUnpublishedGroupIndex | Self::FleetUnpublishedGroupIndex
+        )
+    }
+
+    async fn connect(
+        self,
+        config: &RecoveryWorkflowConfig,
+    ) -> Result<RedisCatalog, RecoveryWorkflowError> {
+        let catalog = connect_for_recovery(config).await?;
+        let catalog = if self.is_fleet() {
+            catalog.with_fleet_recovery()
+        } else {
+            catalog
+        };
+        Ok(if self.allows_unpublished_group_index() {
+            catalog.with_unpublished_group_index()
+        } else {
+            catalog
+        })
+    }
+}
+
+/// Observe under the selected budget. The unpublished-index profile uses a
+/// separate digest domain so approvals cannot cross recovery modes.
+pub async fn recovery_observe_with_profile(
+    config: &RecoveryWorkflowConfig,
+    profile: RecoveryProfile,
+) -> Result<RecoveryObservation, RecoveryWorkflowError> {
     config.validate()?;
-    let catalog = connect_for_recovery(config).await?;
+    let catalog = profile.connect(config).await?;
     let observation = catalog
         .observe_durable_catalog()
         .await
@@ -1262,6 +1314,15 @@ pub async fn recover(
     config: &RecoveryWorkflowConfig,
     request: &RecoverRequest,
 ) -> Result<RecoveryOutcome, RecoveryWorkflowError> {
+    recover_with_profile(config, request, RecoveryProfile::Standard).await
+}
+
+/// Apply the same resource budget to initial observation and atomic activation.
+pub async fn recover_with_profile(
+    config: &RecoveryWorkflowConfig,
+    request: &RecoverRequest,
+    profile: RecoveryProfile,
+) -> Result<RecoveryOutcome, RecoveryWorkflowError> {
     config.validate()?;
     request.validate()?;
 
@@ -1274,7 +1335,7 @@ pub async fn recover(
         approval_bytes,
         trusted_keys,
     } = prepare_recovery(config, request).await?;
-    let catalog = connect_for_recovery(config).await?;
+    let catalog = profile.connect(config).await?;
     let observation = catalog
         .observe_durable_catalog()
         .await

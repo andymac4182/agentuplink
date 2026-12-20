@@ -2696,6 +2696,7 @@ fn should_emit_connect_status(
             || previous.candidate_connection_id != current.candidate_connection_id
             || previous.phase != current.phase
             || previous.rotations_completed != current.rotations_completed
+            || previous.recoveries_completed != current.recoveries_completed
             || previous.late_candidate_readiness_ignored
                 != current.late_candidate_readiness_ignored
             || previous.recovery_attempt != current.recovery_attempt

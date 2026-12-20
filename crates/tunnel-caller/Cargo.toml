@@ -11,11 +11,11 @@ publish.workspace = true
 bytes = "1.12.2"
 http = "1.6.0"
 http-body-util = "0.1.5"
-hyper = { version = "1.13.1", features = ["client", "http1"] }
+hyper = { version = "1.13.1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
 rustls.workspace = true
 thiserror = "2.0.21"
-tokio = { version = "1.54.2", features = ["net", "time"] }
+tokio = { version = "1.54.2", features = ["net", "sync", "time"] }
 tokio-rustls.workspace = true
 tokio-util = { version = "0.7.20", features = ["rt"] }
 tunnel-http-forward = { path = "../tunnel-http-forward" }

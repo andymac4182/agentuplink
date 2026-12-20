@@ -98,8 +98,15 @@ class TerminalShortcuts(unittest.TestCase):
         help_text = subprocess.check_output([sys.executable, "-IB", str(script), "--help"], text=True)
         self.assertIn("local,aws,laptop", help_text)
         self.assertIn("capacity", help_text)
+        self.assertIn("recovery --help", help_text)
+        command = [sys.executable, "-IB", str(script)]
         if Path("/bin/zsh").exists():
             subprocess.run(["/bin/zsh", "-n", str(self.bin / "agentuplink-load")], check=True)
+            if sys.platform == "darwin":
+                command = [str(self.bin / "agentuplink-load")]
+        recovery = subprocess.check_output([*command, "recovery", "--help"], text=True)
+        self.assertIn("--after-kib", recovery)
+        self.assertIn("--http-window-kib", recovery)
 
     def test_local_release_pair_is_separate_verified_and_switches_together(self):
         args = (self.bundle, demo.LOAD_DOMAIN, "77777777-7777-4777-8777-777777777777",

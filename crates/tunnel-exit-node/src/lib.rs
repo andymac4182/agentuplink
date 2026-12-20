@@ -88,6 +88,7 @@ pub use config::{
 };
 pub use credentials::{CsrOutput, ImportedCredential};
 pub use device_liveness::DEVICE_SOCKET_RECEIVE_TIMEOUT;
+pub use tunnel_protocol::HttpWindow;
 
 /// The most data sockets the connector dials for one rotation or recovery
 /// attempt whose dial budget is `attempt_budget` (task row E1-34): for a
@@ -522,6 +523,12 @@ pub const OPEN_JOURNAL_STREAM_IDS_REPORTED: usize = 8;
 /// A bounded, payload-free status snapshot owned by the connector actor.
 /// Identifiers are useful for diagnosing a handover; credentials and frame
 /// bodies are deliberately absent.
+///
+/// During steady HTTP transfers, ordinary byte, sequence, and replay counts
+/// refresh on the next published event or maintenance tick (scheduled every
+/// 100 ms). This sampling does not defer terminal frames, authorization
+/// checks or carrier handovers. Subscribers can skip intermediate snapshots.
+/// A status snapshot cannot confirm an application side effect.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConnectionStatus {
     pub phase: String,
@@ -570,7 +577,11 @@ pub struct ConnectionStatus {
     pub replay_bytes: usize,
     pub queue_frames: usize,
     pub queue_bytes: usize,
+    /// All completed data socket replacements, including retained recoveries.
     pub rotations_completed: u64,
+    /// The subset of replacements that recovered a lost data socket.
+    /// Subtract this from `rotations_completed` to count ordinary rotations.
+    pub recoveries_completed: u64,
     /// Device sockets of this session, control or data, that the client
     /// itself declared dead because nothing arrived on them for
     /// [`DEVICE_SOCKET_RECEIVE_TIMEOUT`] (docs/runtime.md, "Receive
@@ -785,6 +796,7 @@ impl Default for ConnectionStatus {
             queue_frames: 0,
             queue_bytes: 0,
             rotations_completed: 0,
+            recoveries_completed: 0,
             socket_receive_timeouts: 0,
             late_candidate_readiness_ignored: 0,
             recovery_attempt: None,
@@ -866,13 +878,13 @@ impl ConnectionHandle {
         self.readiness.clone()
     }
 
-    /// Subscribe to the actor-owned bounded status snapshot.
+    /// Subscribe to the actor-owned [status snapshot](ConnectionStatus).
     #[must_use]
     pub fn status(&self) -> watch::Receiver<ConnectionStatus> {
         self.status.clone()
     }
 
-    /// Return the most recent redacted status snapshot.
+    /// Return the latest published [status snapshot](ConnectionStatus).
     #[must_use]
     pub fn status_snapshot(&self) -> ConnectionStatus {
         self.status.borrow().clone()
@@ -1609,9 +1621,18 @@ fn data_url_for(control: &Url) -> Url {
 struct QueueBudget {
     bytes: AtomicUsize,
     maximum: usize,
+    carrier_drained: tokio::sync::Notify,
 }
 
 impl QueueBudget {
+    fn new(maximum: usize) -> Self {
+        Self {
+            bytes: AtomicUsize::new(0),
+            maximum,
+            carrier_drained: tokio::sync::Notify::new(),
+        }
+    }
+
     fn current(&self) -> usize {
         self.bytes.load(Ordering::Acquire)
     }
@@ -1675,10 +1696,7 @@ impl OutboundQueue {
         (
             Self {
                 sender,
-                budget: Arc::new(QueueBudget {
-                    bytes: AtomicUsize::new(0),
-                    maximum: maximum_bytes,
-                }),
+                budget: Arc::new(QueueBudget::new(maximum_bytes)),
                 cancellation,
             },
             receiver,
@@ -4273,10 +4291,7 @@ mod tests {
 
     #[test]
     fn queue_budget_rejects_over_limit_without_wrapping() {
-        let budget = Arc::new(QueueBudget {
-            bytes: AtomicUsize::new(0),
-            maximum: 4,
-        });
+        let budget = Arc::new(QueueBudget::new(4));
         assert!(budget.reserve(5).is_err());
         assert_eq!(budget.bytes.load(Ordering::Acquire), 0);
         budget.reserve(4).expect("exact limit");

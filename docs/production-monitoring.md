@@ -229,6 +229,15 @@ tunnel_relay_consumer_refusals_total{route="http-forward",stage="verifier_config
 tunnel_relay_consumer_refusals_total{route="http-forward",stage="rotation_freeze"}
 ```
 
+Check the change in `identity_lookup_unavailable` when many requests
+stop before dispatch. The relay could not finish an authoritative
+lookup. On a single relay, this may include reading exit candidates
+or the pinned service and its grant with the caller's identity.
+The `identity` refusal counts unknown callers separately.
+A later grant failure can also return `AUTHORIZATION_UNAVAILABLE`.
+Compare [the timed Redis interruption](production-readiness.md#when-authorization-stalls)
+with the corresponding [local load counters](http-load.md#read-the-evidence).
+
 `grant` refusals are normally authorization policy and should be investigated
 with the catalog and caller identity, not turned into a generic outage page.
 The relay does not expose per-service, per-exit-node or per-group labels;
@@ -246,11 +255,17 @@ rate(tunnel_relay_http_proxy_local_stage_microseconds_total[5m])
   / 1000
 ```
 
-The six `stage` values are `identity` (caller authentication), `selection`
-(including group membership and presence), `grant` (exact service checks),
-`admission` (preparation and owner lookup), `open` (stream registration)
-and `head` (waiting for response headers). A long `head` can include
-an upload and time in Envoy or the origin. Only exchanges with an origin
+The six `stage` values are `identity` (caller authentication and any
+combined catalog read), `selection` (choosing a member), `grant`
+(resolving the exact service and checking permission), `admission`
+(preparation and owner lookup), `open` (stream registration) and
+`head` (waiting for response headers). Compare **identity + selection
++ grant** across releases. A local relay can now read group candidates
+or a pinned device and its grant during identity resolution. The group
+still reads the selected service after reserving a slot. A lower
+selection or grant time alone can mean the work moved.
+
+A long `head` can include an upload and time in Envoy or the origin. Only exchanges with an origin
 response head count, including application errors. Check refusals and
 timeouts separately. To measure a download after headers, use the
 [local caller and origin timing test](http-load.md#follow-a-call-from-the-generator-to-the-origin-and-back).
@@ -263,6 +278,55 @@ Keep CloudFront distribution health, edge/origin status, viewer certificate
 validation failures, origin mTLS and ACM certificate lifetime in the external
 checks below. A CloudFront handshake is a separate compatibility profile; do
 not infer direct device TLS or private peer HTTP/3 health from it.
+
+Check the response credit actually offered by the owner with
+
+```promql
+sum by (window_kib) (rate(tunnel_relay_http_initial_response_windows_total[5m]))
+```
+
+Each HTTP OPEN queued by the owner increments one counter. The
+`le128` label includes the standard 128 KiB grant and anything smaller.
+The remaining labels are exact grants of 256, 512 and 1,024 KiB.
+These counts are disjoint and exclude filesystem streams. Under load,
+[configured ceilings](http-forwarding.md#larger-http-windows) can be
+higher than the grants. A queued OPEN does not establish execution,
+authorization or a completed request.
+
+To see how much [response credit](http-forwarding.md#how-an-exit-gets-permission-to-send-the-next-bytes)
+had to wait, graph the newly published bytes per second by trigger.
+
+```promql
+sum by (trigger) (rate(tunnel_relay_http_delayed_credit_bytes_total[5m]))
+```
+
+The owner counts a delayed byte once, when it can queue the increase.
+`command` means an early retry on the same session. `read` means a
+later read carried the outstanding increase. `sweep` covers the 500 ms
+maintenance pass and activation of a replacement socket. These counters
+include HTTP and 9P, exclude immediately granted credit and ignore repeats
+of an existing limit. They measure bytes, so use request latency and
+gaps between body chunks to measure the wait. A stuck writer can show
+zero until it accepts an update. Check queue pressure and active sessions
+alongside these rates. The [relay credit timings](production-readiness.md#where-did-response-credit-wait-inside-the-relay)
+separate the wait for queue space from time an accepted update spends
+waiting for the socket task. These counters alone cannot separate them.
+
+If several calls on one exit end together, check whether the relay
+had to close that session because a required cancellation failed.
+
+```promql
+sum by (reason) (increase(tunnel_relay_http_cancel_refusals_total[5m]))
+```
+
+The relay records the reason before closing the session with
+`CANCEL_UNDELIVERABLE`. A full control channel (`writer_full`) and a
+depleted session byte allowance (`byte_budget`) indicate separate kinds
+of pressure. A stopped receiver produces `writer_closed`. Investigate
+`encoding` as a protocol error. A refusal identifies where cancellation
+failed. It cannot establish why the caller disconnected or whether
+the service applied the request. Check the operation at the service
+before repeating a request with side effects.
 
 For an optional Envoy hop, the relay metrics stop at the exit's bounded
 HTTP-forward handoff. Monitor Envoy's own listener, ext_authz, route, upstream
@@ -300,6 +364,48 @@ boundary is uncertain.
 3. For a fenced node, stop the duplicate/newer process only through the
    deployment procedure and keep the surviving process's identity and fence
    intact.
+
+### Fleet maintenance
+
+Check the [fleet sizing guide](exit-fleets.md) and graph each relay
+instance separately. Compare these gauges with Redis latency and
+persistence events during the same interval.
+
+```promql
+tunnel_relay_actor_maintenance_oldest_confirmed_lease_age_milliseconds
+tunnel_relay_actor_maintenance_queued
+tunnel_relay_actor_maintenance_in_flight
+```
+
+A rising queue and older leases together suggest the relay is falling
+behind. Compare policy ticks with due owner checks and identity rechecks.
+The oldest confirmed lease gauge excludes uncertain writes. Monitor both.
+
+| Counter under `tunnel_relay_actor_maintenance_` | Meaning |
+| --- | --- |
+| `due_dispatches_total` | Work dispatched from the priority queue, including owner reconciliation |
+| `identity_rechecks_total` | Background checks dispatched from the identity queue |
+| `identity_lookup_errors_total` | Errors looking up a credential during maintenance |
+| `identity_timeouts_total` | Timeouts included in identity lookup errors |
+| `renew_errors_total` | Renewal errors with a definite result |
+| `unknown_owner_writes_total` | Renewals whose result could not be confirmed |
+| `unknown_owner_readbacks_total` | Exact, live owner claims confirmed after an uncertain renewal |
+| `authority_session_closures_total` | Live sessions closed on a maintenance authority result |
+
+Graph each counter's increase separately. A readback in one interval
+can reconcile a write from an earlier one. Check
+`tunnel_relay_sessions_owner_write_unknown` for the current count.
+A confirmed credential denial can close a session without a lookup
+error. Use the redacted relay event and its reason to distinguish a
+revocation from a failed lookup.
+
+A short lookup timeout can leave an idle exit connected and temporarily
+unavailable during [one bounded read](cluster.md#idle-identity-confirmation).
+A successful confirmation still leaves the original timeout in the error
+count. A second failed identity lookup is another error. Neither lookup
+is an uncertain owner write. Compare the closure counter with the live
+session count and look for `idle_identity_recheck_failed` when a
+confirmation fails.
 
 ### Connection or ownership symptoms
 

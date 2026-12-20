@@ -167,6 +167,7 @@ impl PendingOpenFixture {
         session.profile = RuntimeProfile::M2;
         session.connection_id = carrier.connection_id.clone();
         session.active_carrier = Some(DataCarrier {
+            disconnecting: Default::default(),
             context: carrier.context(),
             tx: data_tx,
         });
@@ -850,6 +851,7 @@ impl CandidateFixture {
                 super::OwnerFencing::fenced_for_test(&session.key, &session.owner);
             session.connection_id = attempt.old_connection_id.clone();
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: CarrierContext::new(
                     key.session_id.clone(),
                     key.epoch,
@@ -1134,6 +1136,58 @@ impl CandidateFixture {
         );
         stream_id
     }
+}
+
+#[tokio::test]
+async fn pending_identity_confirmation_fences_ticket_consumption_and_installation() {
+    // Inject a blocked session at both sides of the catalog await, even
+    // though ordinary rechecks already exclude a live rotation attempt.
+    let mut fixture = CandidateFixture::new("identity-attach").await;
+    let ticket = fixture.ticket.clone();
+    let device = fixture.device.clone();
+    let spki = fixture.spki.clone();
+    let pending = super::LeaseMaintenance::RecheckingIdentity {
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(2),
+    };
+    fixture
+        .actor
+        .session_mut(&fixture.key)
+        .unwrap()
+        .lease_maintenance = pending;
+    let refused = fixture.present(device.clone(), &spki, &ticket);
+    assert!(matches!(
+        refused.await.unwrap(),
+        Err(RelayError::Unauthorized)
+    ));
+    assert!(!fixture.ticket_entry().is_consuming());
+
+    fixture
+        .actor
+        .session_mut(&fixture.key)
+        .unwrap()
+        .lease_maintenance = super::LeaseMaintenance::Idle;
+    let request = fixture.present(device, &spki, &ticket);
+    assert!(fixture.ticket_entry().is_consuming());
+    fixture
+        .actor
+        .session_mut(&fixture.key)
+        .unwrap()
+        .lease_maintenance = pending;
+    fixture.apply_next_attach_result().await;
+    assert!(matches!(
+        request.await.unwrap(),
+        Err(RelayError::Unauthorized)
+    ));
+    assert!(
+        fixture
+            .session()
+            .rotation
+            .as_ref()
+            .unwrap()
+            .candidate
+            .is_none()
+    );
+    assert!(drain_control(&mut fixture.control.rx).is_empty());
 }
 
 #[tokio::test]

@@ -2,6 +2,7 @@
 // The parent site verifier supplies a Playwright page and owns the local
 // static-site server. This module makes no network calls beyond that page.
 const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
 
 const SERVICE_KINDS = ['http', 'mcp', 'acp', 'cua', 'files', 'echo'];
 const TEST_IDS = {
@@ -83,7 +84,43 @@ async function verifyServices(page) {
       assert.equal(await page.locator(`#cfg-add-${kind}`).count(), 1, `missing add control for ${kind}`);
       assert.equal(await page.locator(`#cfg-template-${kind}`).count(), 1, `missing template for ${kind}`);
     }
+    const windowSize = page.locator('#cfg-http-window-kib');
+    const exitToml = page.locator('#cfg-client-output');
+    const relayToml = page.locator('#cfg-relay-http-window-output');
+    assert.equal(await windowSize.isVisible(), false);
+    assert.equal(await windowSize.isDisabled(), true);
+    assert.equal(await relayToml.count(), 0);
     await page.locator('#cfg-demo').uncheck();
+    assert.equal(await windowSize.inputValue(), '128');
+    assert.equal(await windowSize.isVisible(), true);
+    assert.doesNotMatch(await exitToml.textContent(), /http_window_kib|max_queue_bytes/);
+    for (const kib of ['512', '1024']) {
+      await windowSize.selectOption(kib);
+      const output = await exitToml.textContent();
+      assert.equal((output.match(/^\[limits\]$/gm) || []).length, 1);
+      assert(output.includes(`[limits]\nmax_queue_bytes = 134217728\nhttp_window_kib = ${kib}\n`));
+      const relay = `max_queue_bytes = 67108864\nhttp_window_kib = ${kib}\n`;
+      assert.equal(await relayToml.textContent(), relay);
+      assert.doesNotMatch(await page.locator('#cfg-owner-output').textContent(), /http_window_kib|max_queue_bytes/);
+      const [download] = await Promise.all([
+        page.waitForEvent('download'),
+        page.locator('[data-download="relay-http-window"]').click(),
+      ]);
+      assert.equal(download.suggestedFilename(), 'relay-http-window.toml');
+      assert.equal(await fs.readFile(await download.path(), 'utf8'), relay);
+      await assertFits(page, width);
+    }
+    await page.locator('#cfg-http-enabled').uncheck();
+    assert.equal(await windowSize.isVisible(), false);
+    assert.equal(await relayToml.count(), 0);
+    await page.locator('#cfg-http-enabled').check();
+    assert.equal(await windowSize.inputValue(), '128');
+    await windowSize.selectOption('512');
+    await page.locator('#cfg-demo').check();
+    assert.equal(await relayToml.count(), 0);
+    assert.doesNotMatch(await exitToml.textContent(), /http_window_kib|max_queue_bytes/);
+    await page.locator('#cfg-demo').uncheck();
+    assert.equal(await windowSize.inputValue(), '128');
 
     // Two HTTP and two MCP entries exercise repeated kinds and stable output
     // naming. The remaining four kinds each get one independent entry.

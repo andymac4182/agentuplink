@@ -72,15 +72,20 @@ use crate::actor::MAX_SCHEDULED_ROTATIONS_PREPARING;
 /// attached or mTLS device anything, and it cannot hold device capacity.
 pub const MAX_PENDING_DEVICE_PROOFS: usize = 32;
 
-/// Extra data-socket headroom in the key-proof aggregate while an authenticated
+/// Extra data-socket headroom per ingress pool while an authenticated
 /// replacement drains. The actor admits at most one candidate per session;
 /// this relay-wide headroom uses the existing eight-preparation bound so a
 /// skewed ingress cannot turn the per-device third-socket allowance into an
 /// unbounded process-wide exception. Initial data may consume the same
 /// headroom because HTTP sees only an opaque ticket; the actor remains the
-/// authority for ticket kind, session pairing and candidate state. The mTLS
-/// path keeps its separate `2 * max_devices` semaphore unchanged.
+/// authority for ticket kind, session pairing and candidate state.
 pub(crate) const MAX_ROTATION_SOCKET_OVERLAP: usize = MAX_SCHEDULED_ROTATIONS_PREPARING;
+
+pub(super) fn device_socket_pool(steady_capacity: usize) -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(
+        steady_capacity.saturating_add(MAX_ROTATION_SOCKET_OVERLAP),
+    ))
+}
 
 /// Largest number of relay hostnames a key-proof configuration may name.
 pub const MAX_KEY_PROOF_HOSTNAMES: usize = 16;
@@ -116,9 +121,7 @@ impl DeviceKeyProof {
         Self {
             config,
             pending: Arc::new(Semaphore::new(MAX_PENDING_DEVICE_PROOFS)),
-            admission: Arc::new(Semaphore::new(
-                steady_capacity.saturating_add(MAX_ROTATION_SOCKET_OVERLAP),
-            )),
+            admission: device_socket_pool(steady_capacity),
         }
     }
 
@@ -547,13 +550,13 @@ async fn prove_device(
     }
 }
 
-/// Take a key-proof device permit from the aggregate socket pool. Data can
+/// Take an authenticated device permit from one aggregate socket pool. Data can
 /// consume the eight extra permits; controls must atomically acquire nine and
 /// split one, so they stop at the steady `2 * max_devices` ceiling while the
-/// data headroom remains available. The proof and actor paths call this only
-/// after key proof succeeds; the actor then rejects an ordinary duplicate or
-/// unauthorized ticket before it can become a steady carrier.
-fn try_device_socket_permit(
+/// data headroom remains available. The mTLS path calls this before upgrade,
+/// the embedded path after a successful key proof. Only the actor can redeem
+/// the ticket or admit a replacement for the live data socket.
+pub(super) fn try_device_socket_permit(
     admission: &Arc<Semaphore>,
     role: DeviceProofRole,
 ) -> Option<OwnedSemaphorePermit> {

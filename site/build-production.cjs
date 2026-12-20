@@ -68,6 +68,112 @@ function timeSeries(heading, labels, values) {
   return `<div><p>${heading} <strong>${total.toFixed(3)} ms</strong></p><dl>${rows.join('')}</dl></div>`;
 }
 
+const nextChecks = {
+  small: ['Time exit selection', 'Compare a group with one pinned exit at the same load. Keep Redis close to the relay. A warm request still needs <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#how-many-round-trips-does-a-small-reply-need">two tunnel round trips</a> to open the stream, confirm access and return the reply.'],
+  medium: ['Check the path to the origin', 'Compare time to origin with time to transfer each body. Check relay authentication, selection and grant times before increasing the tunnel window.'],
+  upload: ['Time the upload', 'If one upload is fast but several slow down together, <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#how-many-http2-connections-should-a-caller-open">compare one, three and six caller connections</a> at the same concurrency. Each has its own upload credit. Then vary the tunnel window at a fixed delay.'],
+  download: ['Check response credit', 'Check <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#which-caller-receive-window-matters">both HTTP/2 receive windows</a> on the caller first. Then compare tunnel grants and gaps between chunks at a fixed tunnel delay. If a larger window stops helping, check CPU and bandwidth.'],
+};
+
+// One caller, two real routes on 17 December. Each p95 is independent.
+// Keep these separate from both the Graviton means and the capacity model.
+const demoLatency = {
+  small: [32, [295, 0.745, 295], [666, 1.328, 666]],
+  medium: [8, [325, 30, 342], [759, 477, 1236]],
+  upload: [4, [947, 0.134, 947], [4633, 0.517, 4633]],
+  download: [4, [410, 1084, 1419], [802, 9282, 10035]],
+};
+
+function demoRoutes(id) {
+  const [calls, hosted, laptop] = demoLatency[id];
+  const labels = ['Until headers', 'Read and check body', 'Whole request'];
+  function route(name, times) {
+    return `<div><strong>${name}</strong><dl>${times.map((ms, index) =>
+      `<div><dt>${labels[index]}</dt><dd>${ms.toLocaleString('en-US')} ms</dd></div>`).join('')}</dl></div>`;
+  }
+  return `<details class="route-times">
+    <summary>Compare the two CloudFront routes</summary>
+    <p>The same Mac called the AWS relay on 17 December 2026. Both routes used existing tunnels through CloudFront. One used two hosted exits, the other one exit on the Mac.</p>
+    <div class="route-pair">${route('Hosted group · p95', hosted)}${route('Mac exit · p95', laptop)}</div>
+    <p>Each route had ${calls} verified calls at up to four in flight. ${calls === 4 ? 'With four calls, p95 describes the slowest one. ' : ''}Different calls can set each p95. Read each row separately.</p>
+    <p>These <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#where-the-two-cloudfront-routes-waited">demo measurements</a> predate larger tunnel windows. Both the network and the exit count changed, so they cannot tell us how much time CloudFront added.</p>
+  </details>`;
+}
+
+// Controlled laptop tests. Left column contains independent whole-call
+// percentiles. Right column uses the *same slow calls* for all stage means.
+const injectedDelays = {
+  small: [[26.06, 13.89, 25.31, 13.97, 15.65, 26.49, 25.86, 25.67], [22.77, 0.02, 0, 7.22, 0.23, 30.03]],
+  medium: [[24.77, 18.5, 27.5, 97.98, 16.91, 30.75, 29.73, 41.5], [30.66, 0.76, 0, 12.76, 1.69, 46.23]],
+  upload: [[56.11, 34.49, 61.65, 67.45, 66.97, 159.17, 54.72, 75.18], [24.52, 156.34, 0.01, 7.29, 0.17, 188.37]],
+  download: [[108.32, 87.1, 102.5, 6178.82, 138.3, 484.99, 136.83, 157.82], [21.7, 0.03, 0, 6.38, 479.09, 507.06]],
+};
+
+function timingColumn(title, labels, values, digits = 2) {
+  const precision = {minimumFractionDigits: digits, maximumFractionDigits: digits};
+  return `<div><strong>${title}</strong><dl>${labels.map((label, i) =>
+    `<div><dt>${label}</dt><dd>${values[i].toLocaleString('en-US', precision)} ms</dd></div>`
+  ).join('')}</dl></div>`;
+}
+
+function delayComparison(id) {
+  const [thresholds, slow] = injectedDelays[id];
+  return `<details class="delay-times">
+    <summary>Where did the slowest calls wait?</summary>
+    <p>On one Mac, we added a delay to one part of the path at a time. Each test used two exits and 12 calls in flight. These figures are the middle values from four runs, independent of the AWS results above.</p>
+    <div class="delay-pair">
+      ${timingColumn('Whole request · p95', [
+        'No added delay', 'Service +10 ms', 'Redis +2 ms',
+        'Caller +10 ms · Node defaults', 'Caller +10 ms · tuned',
+        'Tunnel +10 ms · 128 KiB', 'Tunnel +10 ms · 512 KiB', 'Tunnel +10 ms · 1 MiB',
+      ], thresholds)}
+      ${timingColumn('Slowest 5% · mean stage times', [
+        'Start to origin', 'Upload and check', 'Service work', 'Return headers', 'Read and check reply', 'Whole request',
+      ], slow)}
+    </div>
+    <p>The stage times use the slowest 5% of calls in the <strong>10 ms tunnel test with 128 KiB credit</strong>. The p95 is the threshold for the slowest calls. Their mean can be higher.</p>
+    <p>The tuned caller uses 5 MiB per HTTP/2 stream and up to 16 MiB per connection. Larger tunnel windows also had larger queues. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#which-delay-changes-the-slowest-requests">See the setup and limits</a>.</p>
+  </details>`;
+}
+
+// Local relay only. Values are medians of per-run means per sent credit update.
+function relayCreditTime() {
+  const labels = ['Until queued', 'In writer queue', 'Local send', 'Total inside relay'];
+  return `<details class="credit-times">
+    <summary>How long did the relay take to return credit?</summary>
+    <p>When the relay passes data to its HTTP reader, it can tell the exit to send more. We timed each credit update from that handoff until the relay finished its local WebSocket send.</p>
+    <div class="credit-pair">
+      ${timingColumn('12 calls in flight', labels, [0, 0.781, 0.009, 0.789], 3)}
+      ${timingColumn('96 calls in flight', labels, [0.661, 3.512, 0.011, 4.183], 3)}
+    </div>
+    <p>Each value is the median of four run averages. The same Mac ran two direct mTLS exits with 4 MiB replies, a 512 KiB ceiling and no added network delay. These timings exclude delivery to the exit. Updates overlap, so their times cannot be added to get request latency. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#where-did-response-credit-wait-inside-the-relay">See the full comparison</a>.</p>
+  </details>`;
+}
+
+// Six passes on the two-exit group at 10 ms of added tunnel RTT. The two
+// limits are the first to reach 90% of peak median rate and the highest tested.
+const bulkTraffic = {
+  upload: [[48, 256.59, 139.62, 100], [96, 149.15, 462.21, 1.7]],
+  download: [[48, 78.06, 387.07, 100], [96, 60.55, 1338.37, 6.6]],
+};
+
+function concurrentCalls(id) {
+  if (!bulkTraffic[id]) return '';
+  const columns = bulkTraffic[id].map(([calls, rate, p95, full]) =>
+    `<div><strong>${calls} in flight</strong><dl>
+      <div><dt>Slower exit</dt><dd>${rate.toFixed(2)} req/s</dd></div>
+      <div><dt>Whole request p95</dt><dd>${p95.toFixed(2)} ms</dd></div>
+      <div><dt>Full reply grants</dt><dd>${full.toFixed(1)}%</dd></div>
+    </dl></div>`);
+  return `<details class="ramp-times">
+    <summary>Would fewer concurrent requests help?</summary>
+    <p>Compare the smallest limit that kept at least 90% of the best measured rate with the highest limit tested. Check the time to finish a request as well as the rate.</p>
+    <div class="credit-pair">${columns.join('')}</div>
+    <p>These are <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#when-should-i-stop-adding-concurrent-calls">six-pass medians</a> on one Mac with two direct mTLS exits and 10 ms of added tunnel delay. A full grant lets the exit start with 512 KiB of reply credit. The caller limit covers both exits.</p>
+    <p>Two earlier attempts stopped after <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#what-did-the-caller-reject-at-96-downloads">17 downloads failed the byte check</a>. The cause remains open. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#how-many-requests-should-run-at-once">Run the comparison on your own hardware</a>.</p>
+  </details>`;
+}
+
 function requestBreakdown() {
   const stages = ['Start to origin', 'Upload and check', 'Origin work', 'Return headers', 'Reply and check'];
   const processes = ['Relay', 'Both exits', 'Redis', 'Caller', 'Both origins'];
@@ -79,7 +185,55 @@ function requestBreakdown() {
         ${timeSeries('CPU time', processes, cpu)}
       </div>
       ${profileFinding(id, elapsed)}
+      <div class="profile-check" data-profile-check>
+        <strong>${nextChecks[id][0]}</strong>
+        <p>${nextChecks[id][1]}</p>
+        <p>At 1,000 requests/s per exit with 12 requests in flight across two exits, the mean time budget is <strong>6 ms</strong> per call.
+          ${elapsed.at(-1) > 6 ? 'This profile exceeded it by ' + (elapsed.at(-1) - 6).toFixed(3) + ' ms.' : 'This profile stayed within that budget on average.'}</p>
+      </div>
+      ${[delayComparison(id), id === 'download' && relayCreditTime(), concurrentCalls(id), demoRoutes(id)]
+        .filter(Boolean).join('\n      ')}
     </figure>`).join('');
+}
+
+function fleetPlanner() {
+  return `<h2 id="fleet">Size a fleet of exit nodes</h2>
+    <p>Plan for every connection, then measure the exits that carry traffic. For example, 20,000 connected exits on one relay keep 40,000 WebSockets open even when only one exit handles requests.</p>
+    <section class="traffic-plan" data-fleet hidden aria-labelledby="fleet-title">
+      <h3 id="fleet-title">Route requests to one service</h3>
+      <div class="traffic-controls">
+        <label>Online exits on this relay<input data-online type="number" min="1" max="25000" value="20000" required inputmode="numeric"></label>
+        <label>Exit limit per owner<input data-owner-limit type="number" min="1" max="64" value="16" required inputmode="numeric"></label>
+        <label>Total requests/s for the service<input data-service-rate type="number" min="1" max="100000" value="1000" required inputmode="numeric"></label>
+        <label>Route for new calls<select data-route>
+          <option value="id">Pin exit A by ID</option>
+          <option value="pair">Active pair · A and B</option>
+          <option value="survivor">Pair with A offline</option>
+        </select></label>
+      </div>
+      <div aria-live="polite" aria-atomic="true">
+        <p data-fleet-invalid hidden></p>
+        <div data-fleet-result>
+          <dl>
+            <div><dt>Steady WebSockets</dt><dd data-steady></dd></div>
+            <div><dt>Data rotations/s</dt><dd data-rotations></dd></div>
+            <div><dt>Lease renewals/s</dt><dd data-renewals></dd></div>
+          </dl>
+          <div class="fleet-split">
+            <label>Exit A<meter data-fleet-a min="0" max="1000"></meter><span data-load-a></span></label>
+            <label>Exit B<meter data-fleet-b min="0" max="1000"></meter><span data-load-b></span></label>
+          </div>
+          <p data-outcome></p>
+          <p><span data-owners></span> The relay setting <code>max_devices_per_user</code> defaults to 16.</p>
+          <p>With scheduled data replacements, these exits can use up to <strong data-overlap></strong> simultaneous WebSockets. Allow extra connections for handshakes and callers.</p>
+          <p>Every 500 ms the relay can schedule up to <strong data-rechecks></strong> identity checks in Redis, plus checks during lease renewal. It runs up to 64 maintenance operations at once.</p>
+        </div>
+      </div>
+      <p class="traffic-note">For 1,000 requests/s on each member, enter 2,000 and select the active pair. Switch to the offline case to plan for one survivor. Estimates assume an even split, five-minute rotations and 30-second leases renewed every ten seconds. The online count excludes disconnected exits.</p>
+    </section>
+    <p data-fleet-measured><strong>What we measured on a laptop.</strong> With 25,000 exits registered and 1,024 online, every connected exit rotated its data socket. One exit served 1,145.06 requests/s with 256 B replies and 130.97/s with 4 MiB replies. All 399,084 responses matched across four sizes. Only the smallest averaged over 1,000/s. It reached that rate in 260 of 335 full seconds. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/exit-fleets.md#one-busy-exit-among-1024-online">Repeat the direct loopback test</a>.</p>
+    <p><strong>A connected exit can be unavailable.</strong> If an idle exit’s identity lookup times out, the relay blocks requests to it while it checks the credential and owner again. Both reads share two seconds. A group can use a healthy sibling. A pinned request cannot switch exits. If Redis stays unavailable, both exits can lose their sessions.</p>
+    <p>Set <code>max_devices</code> above the expected simultaneous sessions. Its default is 1,024 per relay. Allow eight additional sockets for staggered replacement on the device listener, plus headroom for handshakes, callers and monitoring. Use the <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/exit-fleets.md">fleet test and upgrade guide</a> to check the catalog, leases and rotations with real connections.</p>`;
 }
 
 function render() {
@@ -100,11 +254,12 @@ function render() {
     </div>
     <p>Before upgrading, check the <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/redis-tls.md">catalog permissions</a>. Relays that reuse Redis scripts need both <code>EVAL</code> and <code>EVALSHA</code>. Each call still checks current grants and ownership.</p>
     <aside class="note">The shared demo uses synthetic identities on one host. Use your own issuer, keys, durable catalog, monitoring and recovery procedure for production.</aside>
+    ${fleetPlanner()}
     <h2 id="load">Plan and measure traffic</h2>
     <section class="traffic-plan" data-traffic hidden aria-labelledby="traffic-title">
       <h3 id="traffic-title">Estimate your tunnel traffic</h3>
       <div class="traffic-controls">
-        <label>Online exits<input data-exits type="number" min="1" max="32" value="2" required inputmode="numeric"></label>
+        <label>Busy exits in one group<input data-exits type="number" min="1" max="32" value="2" required inputmode="numeric"></label>
         <label>Requests/s per exit<input data-rps type="number" min="1" max="100000" value="1000" required inputmode="numeric"></label>
         <label>Tunnel round trip (ms)<input data-rtt type="number" min="1" max="2000" value="50" required inputmode="numeric"></label>
         <label>Payload per call<select data-profile>
@@ -115,7 +270,7 @@ function render() {
         </select></label>
       </div>
       <div aria-live="polite" aria-atomic="true">
-        <p data-invalid hidden>Enter 1 to 32 exits, 1 to 100,000 requests per second per exit and a 1 to 2,000 ms round trip. Use whole numbers.</p>
+        <p data-invalid hidden>Enter 1 to 32 busy exits, 1 to 100,000 requests per second per exit and a 1 to 2,000 ms round trip. Use whole numbers.</p>
         <div data-estimate>
           <dl>
             <div><dt>Relay total</dt><dd data-total></dd></div>
@@ -123,12 +278,61 @@ function render() {
             <div><dt>From each exit</dt><dd data-down></dd></div>
           </dl>
           <p data-flight></p>
+          <p data-crossings></p>
+          <p data-stream-limit hidden></p>
+          <p data-time-budget></p>
+          <p data-grants hidden></p>
           <p data-credit hidden></p>
+          <p data-larger-credit hidden></p>
+          <details class="credit-model" data-window-model>
+            <summary>How does one HTTP stream use credit?</summary>
+            <p data-window-direction></p>
+            <p>The first block can go immediately. Each later block needs the receiver to free more space. The times show the earliest the sender could start its last block if it could send a full window instantly on each round trip.</p>
+            ${[128, 512, 1024].map(kib => `<div class="credit-case" data-window-kib="${kib}">
+              <div><strong>${kib === 1024 ? '1 MiB' : kib + ' KiB'}</strong><span data-window-count></span><span data-window-time></span></div>
+              <div class="credit-track" aria-hidden="true"></div>
+            </div>`).join('')}
+            <p class="traffic-note">This model counts body bytes only. Actual updates slide forward as the reader consumes data. Headers, other streams and a slow reader can add delay. The relay may grant less than the selected ceiling.</p>
+            <p><a href="/docs/configure">Generate matching settings</a> for a self-hosted relay and exit node.</p>
+          </details>
           <p data-replay></p>
           <p data-failover></p>
         </div>
       </div>
-      <p class="traffic-note">Estimates assume an even split and count HTTP bodies only. Allow room for headers, TLS, tunnel framing and retransmissions. This calculator runs in your browser and sends no traffic. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#size-the-group-and-its-failover-path">See the calculation</a> or <a href="#replay-cost">learn why the receiver hashes each chunk</a>.</p>
+      <details id="round-trips" class="credit-model trip-model" data-trip-model>
+        <summary>How much time could a different design save?</summary>
+        <p>Use the tunnel delay set above and choose a round trip to Redis. Each row adds up the network waits for one small call on warm connections. The group has two eligible exits on one relay. Pinning an exit gives up automatic selection of a healthy sibling.</p>
+        <label class="trip-input">Round trip to Redis
+          <select data-catalog-delay>
+            <option value="0.25">0.25 ms</option>
+            <option value="0.5">0.5 ms</option>
+            <option value="1">1 ms</option>
+            <option value="2" selected>2 ms</option>
+            <option value="5">5 ms</option>
+            <option value="10">10 ms</option>
+          </select>
+        </label>
+        <div class="trip-results" data-trip-results>
+          <p class="trip-key" aria-hidden="true"><span>Tunnel</span><span>Redis</span></p>
+          ${[
+            ['Earlier group · Separate reads', 2, 5],
+            ['Experiment · One-second hint, cache miss', 2, 4],
+            ['Two-exit group · Fresh lookup', 2, 3],
+            ['Pinned exit · Fresh lookup', 2, 2],
+            ['Proposal · Group with early opening', 1, 3],
+          ].map(([label, tunnel, catalog]) => `<div class="trip-case" data-tunnel-trips="${tunnel}" data-catalog-trips="${catalog}">
+            <div><strong>${label}</strong><span data-trip-time></span></div>
+            <svg width="100%" height="12" viewBox="0 0 100 12" preserveAspectRatio="none" aria-hidden="true">
+              <rect height="12" data-trip-tunnel></rect><rect height="12" data-trip-redis></rect>
+            </svg>
+            <span data-trip-count></span>
+          </div>`).join('')}
+          <p data-trip-summary role="status"></p>
+        </div>
+        <p class="traffic-note">The group now needs three Redis reads even on the first call. A hit on the experimental cache also needed three. A miss needed four. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#does-caching-the-caller-help">Compare the cache tests</a>.</p>
+        <p class="traffic-note">This model excludes the caller, service, queues, processing and body transfer. The proposed opening would need an unused reservation from the exit and a fresh grant, owner and certificate check. It is not a configuration option. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-tunnel-design.md">Review the design and its failure cases</a>.</p>
+      </details>
+      <p class="traffic-note">The relay opens a stream, the exit challenges it, the relay confirms the grant, then the exit can return a service reply. The <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#how-many-round-trips-does-a-small-reply-need">timing estimate</a> assumes equal one-way delays and an even split. Add caller, Redis, service and queue time. Bandwidth counts HTTP bodies only. This calculator runs in your browser and sends no traffic. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#size-the-group-and-its-failover-path">See the calculation</a> or <a href="#replay-cost">learn why the receiver hashes each chunk</a>.</p>
     </section>
     <section class="load-results" aria-labelledby="aws-results">
       <h3 id="aws-results">What two exits delivered on AWS</h3>
@@ -146,7 +350,7 @@ function render() {
       <p>The averages hide a brief slowdown. In the second when both exits rotated, small replies fell to 742 per exit and the 64 KiB workload fell to 740. Both returned above target the next second.</p>
       <p>In a <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#reducing-the-pause-during-data-rotation">separate laptop test</a>, the writer woke the relay as soon as it finished sending queued data. At 250 requests/s across the group, the median number of small replies in the eight seconds around rotation rose from 1,885 to 1,991. The AWS results above predate this change.</p>
       <p>CloudFront, Envoy and internet transit were outside this test. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#isolated-aws-host">Review the measurements</a>.</p>
-      <h3>Where a request spent time</h3>
+      <h3 id="latency">Where a request spent time</h3>
       <p>We profiled the same two exits in separate 20-second runs. Elapsed time follows the request from the caller to the origin and back. CPU time adds work across seven processes, some running in parallel. Each bar shows a share of its column total.</p>
       <div class="load-breakdown" aria-live="polite">${requestBreakdown()}</div>
       <p>The <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#how-much-cpu-work-was-hashing">CPU samples</a> exclude waiting and kernel time. During a large reply, an exit can spend much of the request <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#waiting-for-http-credit-on-one-data-socket">waiting for the relay</a> to consume data and allow more bytes through.</p>
@@ -177,7 +381,12 @@ python3 -I -B scripts/http-load-summary.py "$profiles" --cpu-path</code></pre>
     <p>In <strong>Serialized work</strong>, compare each <strong>ms/s</strong> estimate with 1,000. The relay command loop and Redis run in parallel, each with its own time budget. In the <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#relay-work-and-memory-in-the-64-core-profiles">Graviton example</a>, serving 2,000 large replies per second at the measured cost would take about 910 ms of relay command time and 313 ms of Redis script time each second.</p>
     <p>For a lighter <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#follow-a-call-from-the-generator-to-the-origin-and-back">request timing test</a>, compare the group with a single exit. Add <code>--redis-rtt-ms 2</code> to simulate two extra milliseconds per round trip to the catalog. The tests use local TLS connections and synthetic data.</p>
     <pre><code>python3 -I -B scripts/http-load.py local --selector group --connection h2 --profiles small,download --steps 1,12 --requests 64 --path-timing
-python3 -I -B scripts/http-load.py local --selector a --connection h2 --profiles small,download --steps 1,12 --requests 64 --path-timing</code></pre>
+python3 -I -B scripts/http-load.py local --selector a --connection h2 --profiles small,download --steps 1,12 --requests 64 --path-timing
+python3 -I -B scripts/http-load-round-trips.py target/http-round-trips</code></pre>
+    <p>In <strong>Where requests spend time</strong>, compare all verified calls with the slowest 5%. Both bars use the same scale. Each stage in the second bar measures the same slow calls, even if one caller worker handled all of them. Use <strong>Change from mean</strong> to find the largest increase. Stage p95s can refer to different requests.</p>
+    <p><strong>Slow before the origin?</strong> Compare the time spent identifying the caller, selecting an exit and checking the grant with time spent inside Redis. In a <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#does-caching-the-caller-help">two-exit laptop test</a> at 5 ms added Redis delay, combining current reads cut six Redis calls to three. Median latency for 256 B replies fell from 33.4 to 20.9 ms. The one-second identity hint took 21.2 ms. Every stream still requires a fresh grant, owner and credential check.</p>
+    <p>The <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#measure-the-cost-of-each-round-trip">last command</a> compares 6,912 small calls on warm HTTP/2 connections. It delays one link at a time. Across four laptop runs, each extra millisecond of round-trip time added 1.03 ms to median group latency at the caller, 2.02 ms on the tunnel and 3.70 ms at Redis. A pinned exit measured 2.60 ms at Redis. These timings include scheduling and forwarding delays.</p>
+    <p>Check <strong>Whole host</strong> against the estimated share used by the seven test processes. If other applications could be affecting the result, repeat on a quiet host. Then <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#isolate-one-delay-at-a-time">vary one delay at a time</a> to test your explanation.</p>
     <p>The profiler starts a separate local relay and exit nodes. Linux samples CPU with <code>perf</code>. On macOS, <code>sample</code> includes time spent waiting, so compare the stacks with the CPU and resident memory table under <strong>Optional local diagnostics</strong>. Use the unprofiled runs to judge throughput.</p>
     <p>Open <strong>Inside TLS and cryptography</strong> to see where samples landed. The relay decrypts tunnel traffic and encrypts the HTTPS response. Check the connection count before attributing time to mTLS handshakes.</p>
     <details class="replay-cost">
@@ -193,7 +402,15 @@ python3 -I -B scripts/http-load.py local --selector a --connection h2 --profiles
       <p>In <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#sha-256-and-blake3-over-http">327,303 verified HTTP calls</a>, BLAKE3 increased throughput for 4 MiB replies by 5.3% on Linux x86-64 and reduced it by 4.7% on the M1 Pro. It improved 1 MiB upload throughput on both machines. Receiver CPU use fell on Linux and rose on the Mac. Test on the CPU you plan to deploy.</p>
     </details>
     <p>On macOS, replace <code>cpu</code> with <code>alloc-relay</code> or <code>alloc-exit</code> to measure bytes allocated per successful call. That total includes memory freed during the run. Timed runs also report the highest resident memory observed at roughly one-second intervals.</p>
-    <p>Each HTTP stream gets a limit on how much data it can send before the receiver frees space. With the default 4 MiB relay queue and 8 MiB exit queue, a request starts with 128 KiB. The relay gives new responses smaller windows as more streams open. With the minimum 256 KiB relay queue, each direction starts at up to 8 KiB. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-forwarding.md#http-windows-on-smaller-relays">Check how credit works</a>.</p>
+    <p>Each HTTP stream can send up to its credit limit. For a download, the relay acknowledges received frames with <code>ACK</code>. As its reader consumes data, the relay raises the byte limit with <code>WINDOW_UPDATE</code>. The exit can keep sending until it reaches that limit.</p>
+    <p>With the default 4 MiB relay queue and 8 MiB exit queue, a request starts with 128 KiB. The relay gives new responses smaller windows as more streams open. With the minimum 256 KiB relay queue, each direction starts at up to 8 KiB. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-forwarding.md#http-windows-on-smaller-relays">Check how credit works</a>.</p>
+    <p>For long round trips, <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#measure-larger-http-windows">compare larger windows</a> with the defaults. To try 512 KiB or 1 MiB per stream, the relay and exit both need to opt in. They select the lower ceiling and share up to 20 MiB per direction across that exit’s streams. The <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-forwarding.md#larger-http-windows">settings</a> require 64 MiB of relay queue per exit and a 128 MiB exit queue. Keep the fields out of the older pinned build.</p>
+    <p>In a <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#how-the-negotiated-window-changes-the-wait">local test with 10 ms of added round-trip time</a>, two exits shared 12 concurrent requests for 4 MiB replies. Raising the window from 128 KiB to 512 KiB cut the time an exit spent waiting to write from 414 ms to 116 ms per reply. At 1 MiB it fell to 71 ms. The test used direct mTLS on one laptop. Check the actual grants, p95 latency and peak memory on your own path.</p>
+    <p><a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#which-window-should-i-test-first">Start with 512 KiB if a delayed tunnel runs out of credit.</a> With queue sizes fixed, p95 for 12 concurrent 4 MiB downloads fell from 472 ms to 143 ms at 10 ms of added tunnel delay. At 1 MiB it fell to 119 ms, but 1 MiB uploads took longer than at 512 KiB. On local links, larger windows sometimes increased latency.</p>
+    <p data-mixed-windows><strong>Do small requests share this exit?</strong> Check their latency during downloads. In <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#what-happens-when-small-calls-share-a-busy-exit">a laptop test with 10 ms of added tunnel delay</a>, moving from 128 to 512 KiB with matching queue limits raised 4 MiB throughput from 25.31 to 86.24 replies/s. Small-request p95 rose from 27.14 to 31.29 ms. At 1 MiB it reached 39.52 ms. Keep the 128 KiB default if small requests take priority.</p>
+    <p><strong>Only a few downloads stall?</strong> Check the <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#when-the-exit-data-writer-is-full">exit writer queue</a>. The exit now resumes queued writes when space opens. In a separate <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#did-the-exit-use-the-space-as-soon-as-it-opened">test on busy exits</a>, the writer freed space in under 0.5 ms. The wait from there to the successful retry fell from 62.04 ms to 0.39 ms. These are medians of 12 run averages per policy. With 48 simultaneous 4 MiB downloads on one Mac and a 512 KiB ceiling, the p95 gap between chunks fell from 84.25 ms to 26.22 ms. Whole-request p95 fell from 490.75 ms to 373.50 ms. These are medians across <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#what-reached-the-caller-under-sustained-load">six pairs of release runs</a>. With the default window, p95 rose in the first comparison and fell slightly in a longer repeat. Check for <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#reducing-buffer-pressure-on-a-mac">lost replies</a> before trusting a rate.</p>
+    <p>This example uses a temporary stack. Run it again without <code>--http-window-kib 512</code> for the default case.</p>
+    <pre><code>python3 -I -B scripts/http-load.py local --selector group --connection h2 --profiles upload,download --generator-workers 3 --steps 12,24 --seconds 15 --warmup 12 --rate 2950 --path-timing --tunnel-rtt-ms 10 --http-window-kib 512</code></pre>
     <p>Start the updated relay first, then connect exits on the same build. An older relay can <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#mixed-versions">interrupt concurrent uploads to an exit with a small queue</a>. Check with the destination before repeating an interrupted POST.</p>
     <div class="guide-links">
       <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md">Run the load tests <span>Check prerequisites, compare HTTP/1.1 with HTTP/2 and set latency limits.</span></a>

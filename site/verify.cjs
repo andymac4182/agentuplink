@@ -427,6 +427,9 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert.match(await profileCommands.innerText(), /profile --mode cpu-path --payload "\$size"/);
         assert.match(await profileCommands.innerText(), /http-load-summary\.py "\$profiles" --cpu-path/);
         const pathCommands = await page.locator('h3#profile ~ pre').nth(1).innerText();
+        assert.match(pathCommands, /http-load-round-trips\.py target\/http-round-trips/);
+        const delayGuide = page.locator('a[href="' + repository + 'http-load.md#measure-the-cost-of-each-round-trip"]');
+        assert.match(await delayGuide.locator('..').innerText(), /6,912.*four laptop runs.*1\.03 ms.*2\.02 ms.*3\.70 ms.*2\.60 ms/);
         for (const route of ['group', 'a']) {
           assert(pathCommands.split('\n').some(line =>
             line.includes(`--selector ${route} `) && line.endsWith('--path-timing')));
@@ -439,6 +442,46 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         await replayCost.locator('summary').click();
         assert(await replayLink.isVisible());
         const source = await fs.readFile(path.join(__dirname, '..', 'docs', 'production-readiness.md'), 'utf8');
+        const creditLink = page.locator('a[href="' + repository + 'production-readiness.md#how-the-negotiated-window-changes-the-wait"]');
+        const creditText = await creditLink.locator('..').innerText();
+        const comparison = source.split('##### How the negotiated window changes the wait')[1].split('#####')[0];
+        for (const size of ['128 KiB', '512 KiB', '1 MiB']) {
+          const row = comparison.split('\n').find(line => line.startsWith('| ' + size + ' |'));
+          const blocked = Math.round(parseFloat(row.split('|')[3]));
+          assert(creditText.includes(size) && creditText.includes(blocked + ' ms'), size);
+        }
+        assert(creditText.includes('10 ms') && creditText.includes('direct mTLS on one laptop'));
+        const fixedQueue = page.locator('a[href="' + repository +
+          'production-readiness.md#which-window-should-i-test-first"]');
+        const fixedText = await fixedQueue.locator('..').innerText();
+        const fixedSource = source.split('##### Which window should I test first?')[1].split('#####')[0];
+        const fixedRow = fixedSource.split('\n').find(line => line.startsWith('| 10 ms | 4 MiB reply | 12 |'));
+        for (const p95 of fixedRow.split('|').slice(4, 7)) {
+          assert(fixedText.includes(Math.round(Number(p95)) + ' ms'));
+        }
+        const writerLink = page.locator('a[href="' + repository +
+          'production-readiness.md#when-the-exit-data-writer-is-full"]');
+        const writerText = await writerLink.locator('..').innerText();
+        const writerData = source.split('##### What reached the caller under sustained load?')[1].split('#####')[0];
+        const busyExit = writerData.split('\n').find(line => line.startsWith('| 48 on one exit | 512 KiB |'));
+        const busyCells = busyExit.split('|').map(cell => cell.trim());
+        for (const pair of [busyCells[3], busyCells[5]]) {
+          const values = pair.replace(/ ms$/, '').split(' → ');
+          assert.equal(values.length, 2);
+          for (const value of values) assert(writerText.includes(value + ' ms'), value);
+        }
+        assert(writerText.includes('gap between chunks') && writerText.includes('lost replies'));
+        assert(writerText.includes('default window') && writerText.includes('longer repeat'));
+        const retrySource = source.split('##### Did the exit use the space as soon as it opened?')[1].split('#####')[0];
+        const retryLink = writerLink.locator('..').locator('a[href="' + repository +
+          'production-readiness.md#did-the-exit-use-the-space-as-soon-as-it-opened"]');
+        assert.equal(await retryLink.count(), 1);
+        for (const policy of ['Stream events and maintenance', 'Also wake when the writer has room']) {
+          const row = retrySource.split('\n').find(line => line.startsWith('| ' + policy + ' |'));
+          const [, , , untilSpace, afterSpace] = row.split('|');
+          assert(parseFloat(untilSpace) < 0.5);
+          assert(writerText.includes(parseFloat(afterSpace).toFixed(2) + ' ms'));
+        }
         const skipHashLink = replayCost.locator('a[href="' + repository +
           'production-readiness.md#does-skipping-the-replay-hash-make-http-faster"]');
         const skipHashSource = source.split('##### Does skipping the replay hash make HTTP faster?')[1].split('#####')[0];
@@ -531,6 +574,32 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         const plan = page.locator('[data-traffic]');
         assert(await plan.isVisible());
         const traffic = key => plan.locator(`[data-${key}]`);
+        const tripComparison = traffic('trip-model');
+        await tripComparison.locator('summary').press('Enter');
+        const tripTotals = () => traffic('trip-time').allInnerTexts();
+        assert.deepEqual(await tripTotals(), ['110 ms', '108 ms', '106 ms', '104 ms', '56 ms']);
+        await traffic('catalog-delay').selectOption('5');
+        await traffic('rtt').fill('10');
+        assert.deepEqual(await tripTotals(), ['45 ms', '40 ms', '35 ms', '30 ms', '25 ms']);
+        assert.match(await traffic('trip-summary').innerText(), /saves 10 ms.*another 10 ms/);
+        for (const bar of await tripComparison.locator('[data-tunnel-trips]').all()) {
+          const tunnel = Number(await bar.getAttribute('data-tunnel-trips')) * 10;
+          const redis = Number(await bar.getAttribute('data-catalog-trips')) * 5;
+          const left = bar.locator('[data-trip-tunnel]');
+          const right = bar.locator('[data-trip-redis]');
+          const percent = (part, total = 45) => 100 * part / total;
+          assert.equal(Number(await left.getAttribute('width')), percent(tunnel));
+          assert.equal(Number(await right.getAttribute('x')), percent(tunnel));
+          assert.equal(Number(await right.getAttribute('width')), percent(redis));
+        }
+        await traffic('rtt').fill('0');
+        assert(await traffic('trip-results').isHidden());
+        await traffic('rtt').fill('50');
+        await traffic('catalog-delay').selectOption('0.25');
+        assert.deepEqual(await tripTotals(), ['101.25 ms', '101 ms', '100.75 ms', '100.5 ms', '50.75 ms']);
+        assert(await fits(page), 'Tunnel timing model overflow at ' + width);
+        await traffic('catalog-delay').selectOption('2');
+        await tripComparison.locator('summary').press('Enter');
         const results = page.locator('.load-results');
         assert(await results.locator('[data-select-hint]').isVisible());
         const measured = results.locator('[data-result]');
@@ -539,6 +608,16 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         const profileCount = sampleRows.reduce((sum, row) => sum + count(row[1]), 0);
         assert((await results.innerText()).includes(profileCount.toLocaleString('en-US') + ' requests'));
         const selectedProfile = results.locator('[data-breakdown]:visible');
+        const routeRows = source.split('#### Where the two CloudFront routes waited')[1].split('### Shared capacity')[0]
+          .split('\n').filter(line => /^\| \d/.test(line));
+        assert.equal(routeRows.length, 4);
+        const delayed = source.split('##### Which delay changes the slowest requests?')[1].split('#####')[0]
+          .split('\n').filter(line => /^\| \d/.test(line))
+          .map(line => line.split('|').slice(1, -1).map(cell => cell.trim()));
+        assert.equal(delayed.length, 8);
+        assert.equal(await results.locator('#latency').innerText(), 'Where a request spent time');
+        assert.equal(await page.locator('a[href="' + repository + 'http-load.md#isolate-one-delay-at-a-time"]').count(), 1);
+        assert((await page.locator('main').innerText()).includes('slowest 5%'));
         const combined = source.split('##### How much CPU work was hashing?')[1].split('#####')[0];
         for (const row of await measured.all()) {
           const id = await row.getAttribute('data-result');
@@ -549,6 +628,68 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
           assert.equal(await traffic('profile').inputValue(), id);
           assert.equal(await selectedProfile.getAttribute('data-breakdown'), id);
           assert((await selectedProfile.innerText()).includes(label));
+          const delayReport = selectedProfile.locator('.delay-times');
+          const samples = delayed.filter(cells => cells[0] === label);
+          assert.deepEqual(samples.map(cells => cells.length), [9, 7]);
+          await delayReport.locator('summary').press('Enter');
+          assert(await delayReport.locator('.delay-pair').isVisible());
+          for (const [i, values] of samples.entries()) {
+            assert.deepEqual(await delayReport.locator('dl').nth(i).locator('dd').allInnerTexts(),
+              values.slice(1).map(value => value + ' ms'));
+          }
+          assert((await delayReport.innerText()).includes('10 ms tunnel test with 128 KiB credit'));
+          assert(await fits(page), 'Slow call comparison overflow at ' + width);
+          await delayReport.locator('summary').press('Enter');
+          const relayTiming = selectedProfile.locator('.credit-times');
+          assert.equal(await relayTiming.count(), id === 'download' ? 1 : 0);
+          if (id === 'download') {
+            const times = source.split('##### Where did response credit wait inside the relay?')[1].split('#####')[0];
+            await relayTiming.locator('summary').press('Enter');
+            assert(await relayTiming.locator('.credit-pair').isVisible());
+            for (const [column, requests] of [12, 96].entries()) {
+              const row = times.split('\n').find(line => line.startsWith(`| Group | ${requests} | 512 | 0 |`));
+              const expected = row.split('|').slice(7, 11).map(cell => cell.trim() + ' ms');
+              const info = relayTiming.locator('.credit-pair > div').nth(column);
+              assert.equal(await info.locator('strong').innerText(), requests + ' calls in flight');
+              assert.deepEqual(await info.locator('dd').allInnerTexts(), expected);
+            }
+            assert(await fits(page), 'Credit timing overflow at ' + width);
+            await relayTiming.locator('summary').press('Enter');
+          }
+          const ramp = selectedProfile.locator('.ramp-times');
+          const bulk = id === 'upload' || id === 'download';
+          assert.equal(await ramp.count(), bulk ? 1 : 0);
+          if (bulk) {
+            const rows = source.split('##### When should I stop adding concurrent calls?')[1].split('#####')[0]
+              .split('\n').filter(line => line.startsWith(`| Group | ${label} | 10 ms |`));
+            assert.equal(rows.length, 1);
+            const [limits, rates, p95, grants] = rows[0].split('|').slice(4, 8).map(cell => cell.trim().split(' → '));
+            await ramp.locator('summary').press('Enter');
+            for (const i of [0, 1]) {
+              const col = ramp.locator('.credit-pair > div').nth(i);
+              assert.equal(await col.locator('strong').innerText(), limits[i] + ' in flight');
+              assert.deepEqual(await col.locator('dd').allInnerTexts(),
+                [rates[i].replaceAll(',', '') + ' req/s', p95[i].replaceAll(',', '') + ' ms', grants[i]]);
+            }
+            assert((await ramp.innerText()).includes('17 downloads failed the byte check'));
+            assert(await fits(page), 'Concurrency comparison overflow at ' + width);
+            await ramp.locator('summary').press('Enter');
+          }
+          const routeReport = selectedProfile.locator('.route-times');
+          const matches = routeRows.filter(line => line.startsWith(`| ${label} |`));
+          assert.equal(matches.length, 1);
+          const [, , calls, ...phases] = matches[0].split('|').slice(0, -1).map(cell => cell.trim());
+          await routeReport.locator('summary').press('Enter');
+          assert(await routeReport.locator('.route-pair').isVisible());
+          assert((await routeReport.innerText()).includes(calls + ' verified calls'));
+          const routeValues = phases.map(cell => cell.replace(/ ms$/, '').split(' / '));
+          assert.equal(routeValues.length, 3);
+          for (const index of [0, 1]) {
+            assert.deepEqual(await routeReport.locator('dl').nth(index).locator('dd').allInnerTexts(),
+              routeValues.map(pair => pair[index] + ' ms'));
+          }
+          assert(await fits(page), 'Hosted latency comparison overflow at ' + width);
+          await routeReport.locator('summary').press('Enter');
           const profileData = profiles.split('\n').filter(line => line.startsWith(`| ${label} |`));
           assert.equal(profileData.length, 3, label);
           const pooled = combined.split('\n').find(line => line.startsWith(`| ${label} |`))
@@ -557,6 +698,14 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
           assert((await note.innerText()).includes(pooled[0] + ' user-space CPU samples'));
           const stages = profileData[0].split('|').slice(2, 8).map(Number);
           const elapsed = 100 * Math.max(...stages.slice(0, 5)) / stages[5];
+          const check = selectedProfile.locator('[data-profile-check]');
+          assert.equal(await check.locator(':scope > strong').innerText(), {
+            small:'Time exit selection', medium:'Check the path to the origin',
+            upload:'Time the upload', download:'Check response credit',
+          }[id]);
+          assert((await check.innerText()).includes(stages[5] > 6
+            ? 'exceeded it by ' + (stages[5] - 6).toFixed(3) + ' ms'
+            : 'within that budget on average'));
           assert.deepEqual(await note.locator('strong').allInnerTexts(), [
             elapsed.toFixed(1) + '% of elapsed time',
             ...pooled.slice(1).map(cell => (100 * count(cell.split(' ')[0]) / count(pooled[0])).toFixed(2) + '%'),
@@ -604,6 +753,100 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         const trafficRequests = [];
         const onTrafficRequest = request => trafficRequests.push(request.resourceType());
         page.on('request', onTrafficRequest);
+        const fleetPlan = page.locator('[data-fleet]');
+        assert(await fleetPlan.isVisible());
+        assert.equal(await page.locator('a[href="' + repository + 'exit-fleets.md"]').count(), 1);
+        const guide = await fs.readFile(path.join(__dirname, '..', 'docs', 'exit-fleets.md'), 'utf8');
+        const sample = guide.split('### One busy exit among 1,024 online')[1].split('###')[0];
+        const fleetRows = sample.split('\n').filter(line => /^\| \d/.test(line))
+          .map(line => line.split('|').slice(1, -1).map(cell => cell.trim()));
+        assert.equal(fleetRows.length, 4);
+        const mixedEvidence = page.locator('[data-mixed-windows]');
+        const mixedText = await mixedEvidence.innerText();
+        const mixedSource = await fs.readFile(path.join(__dirname, '..', 'docs', 'production-readiness.md'), 'utf8');
+        const mixedCase = mixedSource.split('##### What happens when small calls share a busy exit?')[1]
+          .split('#####')[0].split('\n').find(line => line.startsWith('| 10 ms | 4 MiB replies |'));
+        const [mixedBase, mixed512, mixed1024] = mixedCase.split('|').slice(4, 7)
+          .map(cell => cell.trim().split(' / '));
+        assert(mixedText.includes(mixedBase[1] + ' to ' + mixed512[1] + ' replies/s'));
+        assert(mixedText.includes(mixedBase[0] + ' to ' + mixed512[0] + ' ms'));
+        assert(mixedText.includes('1 MiB it reached ' + mixed1024[0] + ' ms'));
+        assert.equal(await mixedEvidence.locator('a').getAttribute('href'),
+          repository + 'production-readiness.md#what-happens-when-small-calls-share-a-busy-exit');
+        const fleetEvidence = page.locator('[data-fleet-measured]');
+        const laptopRates = await fleetEvidence.innerText();
+        assert(laptopRates.includes('25,000 exits registered and 1,024 online'));
+        assert(laptopRates.includes(fleetRows[0][3] + ' requests/s with 256 B replies'));
+        assert(laptopRates.includes(fleetRows[3][3] + '/s with 4 MiB replies'));
+        assert(laptopRates.includes('260 of 335 full seconds'));
+        assert(sample.replace(/\s+/g, ' ').includes('260 of 335 full seconds'));
+        const good = fleetRows.reduce((sum, row) => sum + count(row[2]), 0);
+        assert(laptopRates.includes(good.toLocaleString('en-US') + ' responses matched'));
+        assert.deepEqual(fleetRows.map(row => count(row[3]) >= 1000), [true, false, false, false]);
+        assert.equal(await fleetEvidence.locator('a').getAttribute('href'),
+          repository + 'exit-fleets.md#one-busy-exit-among-1024-online');
+        const model = name => fleetPlan.locator('[data-' + name + ']');
+        assert.equal(await model('steady').innerText(), '40,000');
+        assert.equal(await model('rotations').innerText(), '66.67');
+        assert.equal(await model('renewals').innerText(), '2,000');
+        assert.equal(await model('rechecks').innerText(), '5,000');
+        assert.match(await model('owners').innerText(), /1,250 owners/);
+        const loadSplit = async (route, a, b, idle) => {
+          await model('route').selectOption(route);
+          assert.equal(await model('fleet-a').evaluate(el => el.value), a);
+          assert.equal(await model('fleet-b').evaluate(el => el.value), b);
+          assert((await model('outcome').innerText()).includes(idle));
+          assert(await fits(page), 'Fleet layout overflow at ' + width);
+        };
+        await loadSplit('id', 1000, 0, '19,999');
+        await loadSplit('pair', 500, 500, '19,998');
+        assert.equal(await model('overlap').innerText(), '40,008');
+        await model('service-rate').fill('2000');
+        await loadSplit('pair', 1000, 1000, '19,998');
+        assert.equal(await model('load-a').innerText(), '1,000 req/s');
+        assert.equal(await model('fleet-a').evaluate(el => el.max), 2000);
+        await fleetPlan.screenshot({path:path.join(shots, 'agentuplink-fleet-' + width + '.png')});
+        await loadSplit('survivor', 0, 2000, '19,999');
+        assert.equal(await model('load-b').innerText(), '2,000 req/s');
+        await model('service-rate').fill('3');
+        await loadSplit('pair', 1.5, 1.5, '19,998');
+        assert.equal(await model('fleet-b').evaluate(el => el.max), 3);
+        for (const field of ['service-rate', 'owner-limit']) {
+          for (const value of ['', '0', '1.5', field === 'service-rate' ? '100001' : '65']) {
+            await model(field).fill(value);
+            assert(await model('fleet-invalid').isVisible());
+            assert(await model('fleet-result').isHidden());
+          }
+          await model(field).fill(field === 'service-rate' ? '100000' : '64');
+          assert(await model('fleet-result').isVisible());
+        }
+        await loadSplit('id', 100000, 0, '19,999');
+        assert.match(await model('owners').innerText(), /313 owners/);
+        await model('owner-limit').fill('1');
+        assert.match(await model('owners').innerText(), /20,000 owners/);
+        await model('owner-limit').fill('16');
+        await model('service-rate').fill('1000');
+        await loadSplit('pair', 500, 500, '19,998');
+        await model('online').fill('1');
+        assert(await model('fleet-invalid').isVisible());
+        assert(await model('fleet-result').isHidden());
+        await loadSplit('survivor', 0, 1000, 'total 0.');
+        assert.match(await model('owners').innerText(), /1 owner in this tenant/);
+        assert.equal(await model('overlap').innerText(), '3');
+        assert.equal(await model('rechecks').innerText(), '1');
+        for (const [count, checks] of [[63, '63'], [65, '64'], [257, '65']]) {
+          await model('online').fill(String(count));
+          assert.equal(await model('rechecks').innerText(), checks);
+        }
+        await model('online').fill('25000');
+        assert.equal(await model('steady').innerText(), '50,000');
+        assert.equal(await model('overlap').innerText(), '50,008');
+        assert.equal(await model('rechecks').innerText(), '6,250');
+        assert.match(await model('owners').innerText(), /1,563 owners/);
+        await model('online').fill('25001');
+        assert(await model('fleet-invalid').isVisible());
+        await model('online').fill('20000');
+        await loadSplit('id', 1000, 0, '19,999');
         assert.equal(await traffic('total').innerText(), '2,000 req/s');
         assert.match(await traffic('failover').innerText(), /2,000 req\/s/);
         const perRoundTrip = {
@@ -621,8 +864,36 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
           assert.equal(await traffic('up').innerText(), up);
           assert.equal(await traffic('down').innerText(), down);
           assert((await traffic('flight').innerText()).includes(flight));
-          assert((await traffic('flight').innerText()).includes('50 requests in flight'));
+          const crossings = await traffic('crossings').innerText();
+          assert(crossings.includes('100 ms across two equal round trips'));
+          assert(crossings.includes('100 requests in flight'));
+          assert((await traffic('stream-limit').innerText()).includes('640 requests/s per exit'));
+          const timeBudget = await traffic('time-budget').innerText();
+          assert(timeBudget.includes('allows 6 ms per call'));
+          assert(timeBudget.includes('at most 60 requests/s per exit'));
+          const model = traffic('window-model');
+          assert.equal(await model.isVisible(), profile === 'upload' || profile === 'download');
+          if (await model.isVisible()) {
+            if (!(await model.evaluate(element => element.open))) await model.locator('summary').click();
+            const upload = profile === 'upload';
+            assert((await traffic('window-direction').innerText()).includes(upload ? 'relay to exit' : 'exit to relay'));
+            assert.deepEqual(await traffic('window-count').allInnerTexts(), upload
+              ? ['8 blocks', '2 blocks', '1 block'] : ['32 blocks', '8 blocks', '4 blocks']);
+            assert.deepEqual(await traffic('window-time').allInnerTexts(), upload
+              ? ['350 ms', '50 ms', '0 ms'] : ['1,550 ms', '350 ms', '150 ms']);
+            assert.deepEqual(await model.locator('.credit-track').evaluateAll(rows => rows.map(r => r.childElementCount)),
+              upload ? [8, 2, 1] : [32, 8, 4]);
+            assert.equal(await model.locator('a[href="/docs/configure"]').count(), 1);
+          }
           assert.equal(await traffic('credit').isVisible(), Boolean(credit));
+          const larger = {medium:'1,280 replies/s', upload:'400 uploads/s', download:'100 replies/s'}[profile];
+          assert.equal(await traffic('larger-credit').isVisible(), Boolean(larger));
+          if (larger) {
+            const message = await traffic('larger-credit').innerText();
+            assert(message.includes('20 MiB shared per direction'));
+            assert(message.includes(larger + ' per exit'));
+            assert.equal(message.includes('64 active streams can carry only 4 MiB'), profile === 'medium');
+          }
           if (credit) {
             const message = await traffic('credit').innerText();
             assert(message.includes(credit));
@@ -640,12 +911,23 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert(await traffic('invalid').isVisible());
         await traffic('rtt').fill('2001');
         assert(await traffic('estimate').isHidden());
+        await traffic('rtt').fill('2');
+        assert((await traffic('time-budget').innerText()).includes('leaves up to 2 ms'));
+        await traffic('rtt').fill('3');
+        assert((await traffic('time-budget').innerText()).includes('use the entire budget'));
         await traffic('rtt').fill('5');
+        assert((await traffic('time-budget').innerText()).includes('at most 600 requests/s per exit'));
+        assert.deepEqual(await traffic('window-time').allInnerTexts(), ['155 ms', '35 ms', '15 ms']);
         await traffic('rps').fill('125');
+        assert((await traffic('time-budget').innerText()).includes('leaves up to 38 ms'));
         assert((await traffic('replay').innerText()).includes('1,000 MiB/s of replies'));
         assert((await traffic('flight').innerText()).includes('send 2.5 MiB in replies'));
-        assert((await traffic('flight').innerText()).includes('1 request in flight'));
+        assert((await traffic('crossings').innerText()).includes('2 requests in flight'));
+        await traffic('rps').fill('100');
+        assert((await traffic('crossings').innerText()).includes('1 request in flight'));
+        await traffic('rps').fill('125');
         assert(await traffic('credit').isHidden());
+        assert(await traffic('larger-credit').isHidden());
         await traffic('rps').fill('126');
         assert(await traffic('credit').isVisible());
         assert((await traffic('credit').innerText()).includes('125 replies/s per exit'));
@@ -655,15 +937,62 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert(await traffic('credit').isHidden());
         await traffic('rps').fill('161');
         assert((await traffic('credit').innerText()).includes('160 uploads/s per exit'));
+        await traffic('rps').fill('100000');
+        await traffic('rtt').fill('2000');
+        assert((await traffic('credit').innerText()).includes('4 uploads/s per exit'));
+        assert((await traffic('larger-credit').innerText()).includes('10 uploads/s per exit'));
+        await traffic('profile').selectOption('small');
+        assert(!(await traffic('credit').innerText()).includes('2.5 MiB'));
+        assert(await traffic('larger-credit').isHidden());
+        assert(await traffic('grants').isHidden());
+        await traffic('profile').selectOption('medium');
+        await traffic('rps').fill('1000');
+        await traffic('rtt').fill('25');
+        // 25 calls' worth of bytes move each RTT but 50 grants overlap.
+        assert((await traffic('flight').innerText()).includes('send 1.56 MiB'));
+        assert(await traffic('credit').isHidden());
+        assert(await traffic('grants').isVisible());
+        const reserved = await traffic('grants').innerText();
+        assert(reserved.includes('Each active stream reserves credit'));
+        assert(reserved.includes('50 streams open'));
+        assert(reserved.includes('16 KiB of reply credit'));
+        assert(reserved.includes('3.13 MiB against a 2.5 MiB pool'));
+        assert(reserved.includes('128 KiB each way'));
+        await traffic('rtt').fill('5');
+        await traffic('rps').fill('1300');
+        assert(await traffic('grants').isHidden());
+        for (const [rate, ordinary, extended] of [
+          [1301, 64, 512], [1401, 32, 256], [1600, 32, 256], [1601, 16, 128],
+        ]) {
+          await traffic('rps').fill(String(rate));
+          const grants = await traffic('grants').innerText();
+          assert(grants.includes(ordinary + ' KiB of reply credit'));
+          assert(grants.includes(extended + ' KiB each way'));
+        }
+        await traffic('profile').selectOption('upload');
+        assert((await traffic('grants').innerText()).includes('128 KiB of upload credit'));
+        await traffic('profile').selectOption('medium');
+        await traffic('rtt').fill('50');
+        await traffic('rps').fill('800');
+        assert(await traffic('credit').isHidden());
+        assert(await traffic('larger-credit').isHidden());
+        await traffic('rps').fill('801');
+        assert((await traffic('larger-credit').innerText()).includes('1,280 replies/s per exit'));
+        await traffic('rps').fill('1281');
+        assert((await traffic('stream-limit').innerText()).includes('64 active streams'));
+        assert((await traffic('grants').innerText()).includes('64 streams open'));
+        assert((await traffic('larger-credit').innerText()).includes('1,280 replies/s per exit'));
         await traffic('profile').selectOption('small');
         await traffic('rps').fill('1000');
-        await traffic('rtt').fill('64');
+        await traffic('rtt').fill('32');
+        assert(await traffic('stream-limit').isHidden());
+        await traffic('rtt').fill('33');
+        assert((await traffic('stream-limit').innerText()).includes('64 active streams'));
         assert(await traffic('credit').isHidden());
-        await traffic('rtt').fill('65');
-        assert((await traffic('credit').innerText()).includes('64 active streams'));
         await traffic('profile').selectOption('download');
         await traffic('rtt').fill('30');
         assert((await traffic('credit').innerText()).includes('20.83 replies/s per exit'));
+        assert((await traffic('larger-credit').innerText()).includes('166.67 replies/s per exit'));
         await traffic('rtt').fill('50');
         await traffic('exits').fill('1');
         assert.match(await traffic('failover').innerText(), /no remaining route/);
@@ -671,6 +1000,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         await traffic('rps').fill('2000');
         assert.equal(await traffic('total').innerText(), '8,000 req/s');
         assert((await traffic('credit').innerText()).includes('12.5 replies/s per exit'));
+        assert((await traffic('larger-credit').innerText()).includes('100 replies/s per exit'));
         assert.match(await traffic('failover').innerText(), /2,667 req\/s/);
         await traffic('exits').fill('33');
         assert(await traffic('invalid').isVisible());
@@ -680,7 +1010,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         await traffic('rtt').fill('2000');
         assert((await traffic('flight').innerText()).includes('send 781.25 GiB in replies'));
         assert((await traffic('credit').innerText()).includes('0.31 replies/s per exit'));
-        assert((await traffic('flight').innerText()).includes('200,000 requests in flight'));
+        assert((await traffic('crossings').innerText()).includes('400,000 requests in flight'));
         assert.equal(await traffic('total').innerText(), '3,200,000 req/s');
         assert.deepEqual(await measured.allInnerTexts(), original);
         await results.screenshot({ path: path.join(shots, 'agentuplink-results-' + width + '.png') });
@@ -763,9 +1093,25 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
       await page.goto(url('/docs/production#replay-cost'), { waitUntil: 'networkidle' });
       assert(await page.locator('.replay-cost p').first().isVisible(), 'Shared link opens the explanation without JavaScript');
       assert(await page.locator('[data-traffic]').isHidden());
+      assert(await page.locator('[data-fleet]').isHidden());
+      assert.match(await page.locator('h2#fleet + p').innerText(), /40,000 WebSockets/);
       assert.equal(await page.locator('.load-results [data-result]:visible').count(), 4);
       assert.equal(await page.locator('.load-results [data-breakdown]:visible').count(), 4);
       assert.equal(await page.locator('.load-results [data-sample-breakdown]:visible').count(), 4);
+      const routeSummaries = page.locator('.load-results .route-times summary');
+      assert.equal(await routeSummaries.count(), 4);
+      for (const summary of await routeSummaries.all()) await summary.press('Enter');
+      assert.equal(await page.locator('.load-results .route-pair:visible').count(), 4);
+      const delaySummaries = page.locator('.load-results .delay-times summary');
+      assert.equal(await delaySummaries.count(), 4);
+      for (const summary of await delaySummaries.all()) await summary.press('Enter');
+      assert.equal(await page.locator('.load-results .delay-pair:visible').count(), 4);
+      await page.locator('.load-results .credit-times summary').press('Enter');
+      assert(await page.locator('.load-results .credit-times .credit-pair').isVisible());
+      const rampSummaries = page.locator('.load-results .ramp-times summary');
+      assert.equal(await rampSummaries.count(), 2);
+      for (const summary of await rampSummaries.all()) await summary.press('Enter');
+      assert.equal(await page.locator('.load-results .ramp-times .credit-pair:visible').count(), 2);
       assert(await page.locator('[data-select-hint]').isHidden());
       assert(await fits(page), 'AWS measurements without JavaScript overflow');
       assert.deepEqual(failures, []);
@@ -838,6 +1184,17 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
           } else {
             assert.match(caller, /--data-binary hello/);
           }
+        }
+        if (slug === 'sdks') {
+          const sdk = await fs.readFile(path.join(__dirname, '..', 'docs', 'sdks.md'), 'utf8');
+          const snippet = sdk.split('#### Reuse a connection for repeated HTTP requests')[1].split('```rust\n')[1].split('\n```')[0];
+          assert.equal(await page.locator('#reuse + p + pre code').textContent(), snippet);
+          assert((await page.locator('#reuse + p + pre + p').innerText()).includes('caller.connect_http2_pool(3).await?'));
+          assert((await page.locator('#reuse + p + pre + p + p').innerText()).includes('Http2CallError::Busy'));
+          const example = sdk.split('### Reuse Node HTTPS connections')[1].split('```js\n')[1].split('\n```')[0];
+          assert.equal(await page.locator('#node-pool + p + pre code').textContent(), example);
+          const errors = await page.locator('#node-pool + p + pre + p').innerText();
+          assert(errors.includes('POOL_BUSY') && errors.includes('POOL_CLOSED'));
         }
         if (slug === 'setup') {
           const renewal = await page.locator('#renew + ol').innerText();

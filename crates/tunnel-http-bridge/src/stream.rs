@@ -39,6 +39,8 @@ impl ResponseBudget {
 
     /// Ceiling shared by split-window and whole-record HTTP exits.
     pub const MAX_POOL_BYTES: usize = 2_560 * 1024;
+    /// Fixed pool for the explicitly matched extended-window profile.
+    pub const EXTENDED_POOL_BYTES: usize = 20 * 1024 * 1024;
 
     /// Leave a minimum grant available for every possible slot. Charge
     /// that minimum even for a smaller request, so replacing that stream
@@ -47,7 +49,17 @@ impl ResponseBudget {
     pub fn new(pool: usize) -> Self {
         // The default exit may retain replay, an encoded copy and one
         // waiting write. Leave additional space for inbound requests.
-        let pool = pool.min(Self::MAX_POOL_BYTES);
+        Self::from_pool(pool.min(Self::MAX_POOL_BYTES))
+    }
+
+    /// Build the matched extended profile without changing the ordinary pool
+    /// ceiling used by legacy and split-v1 exchanges.
+    #[must_use]
+    pub fn extended() -> Self {
+        Self::from_pool(Self::EXTENDED_POOL_BYTES)
+    }
+
+    fn from_pool(pool: usize) -> Self {
         let floor = 1_usize << (pool / (2 * Self::SLOTS)).max(1).ilog2();
         Self {
             pool,
@@ -63,6 +75,16 @@ impl ResponseBudget {
         self.remaining = self
             .remaining
             .saturating_sub(window.saturating_sub(self.floor));
+    }
+
+    /// Check an offered window against the remaining slots and bytes.
+    /// The receiver enforces the pool independently of the owner's choice
+    /// of fair share. Their views of closed streams can differ in flight.
+    #[must_use]
+    pub fn can_reserve(self, window: usize) -> bool {
+        self.active < Self::SLOTS
+            && window > 0
+            && window <= self.pool.min(self.remaining + self.floor)
     }
 
     /// Cap new grants at a fair share as streams turn over. Round down to
@@ -691,6 +713,77 @@ mod tests {
             assert_eq!(window, expected);
             budget.reserve(window);
         }
+    }
+
+    #[test]
+    fn extended_offer_cannot_borrow_an_occupied_slot_or_a_siblings_floor() {
+        let mut budget = ResponseBudget::extended();
+        for _ in 0..32 {
+            assert!(budget.can_reserve(512 * 1024));
+            budget.reserve(512 * 1024);
+        }
+        assert!(!budget.can_reserve(128 * 1024 + 1));
+        for _ in 0..32 {
+            assert!(budget.can_reserve(128 * 1024));
+            budget.reserve(128 * 1024);
+        }
+        assert!(!budget.can_reserve(1));
+    }
+
+    #[test]
+    fn extended_pool_keeps_both_window_modes_bounded_through_turnover() {
+        const REPLAY_CEILING: usize = 1024 * 1024;
+        for window in [
+            tunnel_protocol::HttpWindow::KiB512,
+            tunnel_protocol::HttpWindow::MiB1,
+        ] {
+            let requested = window.bytes();
+            let alternate = if window == tunnel_protocol::HttpWindow::KiB512 {
+                tunnel_protocol::HttpWindow::MiB1.bytes()
+            } else {
+                tunnel_protocol::HttpWindow::KiB512.bytes()
+            };
+            let mut active = Vec::new();
+            for index in 0..1_024 {
+                if active.len() == 64 || (!active.is_empty() && index % 7 == 0) {
+                    active.swap_remove((index * 17) % active.len());
+                }
+                let mut budget = ResponseBudget::extended();
+                let reserved: usize = active.iter().sum();
+                for grant in &active {
+                    budget.reserve(*grant);
+                }
+                let request = if index % 2 == 0 { requested } else { alternate };
+                let grant = budget.grant(request);
+                let replay = budget.local_replay_limit(request);
+                for candidate in [grant, replay] {
+                    assert!((1..=request).contains(&candidate));
+                    assert!(candidate <= REPLAY_CEILING);
+                    assert!(reserved + candidate <= ResponseBudget::EXTENDED_POOL_BYTES);
+                }
+                assert!(replay <= grant);
+                active.push(replay);
+            }
+            assert_eq!(active.len(), 64);
+            let mut full = ResponseBudget::extended();
+            for grant in &active {
+                full.reserve(*grant);
+            }
+            let grant = full.grant(requested);
+            let replay = full.local_replay_limit(requested);
+            assert!((128 * 1024..=requested).contains(&grant));
+            assert!((128 * 1024..=REPLAY_CEILING).contains(&replay));
+            assert!(replay <= grant);
+        }
+    }
+
+    #[test]
+    fn extended_pool_is_independent_of_the_ordinary_pool_ceiling() {
+        let extended = ResponseBudget::extended();
+        let ordinary = ResponseBudget::new(ResponseBudget::EXTENDED_POOL_BYTES);
+        assert_eq!(extended.grant(4 * 1024 * 1024), 4 * 1024 * 1024);
+        assert_eq!(ordinary.grant(4 * 1024 * 1024), 1024 * 1024);
+        assert_eq!(extended.local_replay_limit(1024 * 1024), 1024 * 1024);
     }
 
     fn reset() -> Frame {

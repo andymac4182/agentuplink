@@ -114,6 +114,7 @@ impl LateFixture {
         session.generation = GENERATION;
         session.connection_id = carrier.connection_id.clone();
         session.active_carrier = Some(DataCarrier {
+            disconnecting: Default::default(),
             context: carrier.context(),
             tx: data_tx,
         });
@@ -546,6 +547,7 @@ async fn refused_records_never_advance_the_relay_sequence_or_leak_budget() {
             .expect("fixture session");
         let original = session.data_tx().cloned().expect("active writer");
         session.active_carrier = Some(DataCarrier {
+            disconnecting: Default::default(),
             context: fixture.carrier.context(),
             tx: full_tx,
         });
@@ -587,6 +589,7 @@ async fn refused_records_never_advance_the_relay_sequence_or_leak_budget() {
             .get_mut(&fixture.key.scope())
             .expect("fixture session");
         session.active_carrier = Some(DataCarrier {
+            disconnecting: Default::default(),
             context: fixture.carrier.context(),
             tx: original_tx,
         });

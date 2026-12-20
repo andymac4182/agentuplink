@@ -30,6 +30,8 @@ gate() {
 gate "build locked workspace binaries" \
   cargo build --locked --workspace --bins
 
+gate "Redis collection limits and bounded seed rollback" \
+  cargo test -p tunnel-catalog --lib --locked -- --ignored --test-threads=1
 gate "Redis catalog integration tests" \
   cargo test -p tunnel-catalog --test redis_catalog --locked -- --ignored --test-threads=1
 gate "opaque identity byte bounds and Redis key isolation" \

@@ -182,6 +182,7 @@ impl HttpFixture {
         session.generation = GENERATION;
         session.connection_id = carrier.connection_id.clone();
         session.active_carrier = Some(DataCarrier {
+            disconnecting: Default::default(),
             context: carrier.context(),
             tx: data_tx,
         });
@@ -203,6 +204,30 @@ impl HttpFixture {
             fixture.send_request(stream_id).await;
             assert_eq!(fixture.session_budget().0, 0, "request ACK releases replay");
         }
+        fixture
+    }
+
+    async fn with_extended_window(window: tunnel_protocol::HttpWindow) -> Self {
+        let mut fixture = Self::with_features(0, &[]).await;
+        fixture.actor.options.limits.max_queue_bytes =
+            tunnel_protocol::HttpWindow::RELAY_QUEUE_BYTES;
+        fixture.actor.options.limits.http_window_kib = window;
+        let features = vec![
+            tunnel_protocol::HTTP_WINDOW_SPLIT_FEATURE.to_owned(),
+            window.feature().expect("extended window").to_owned(),
+        ];
+        let session = fixture
+            .actor
+            .sessions
+            .get_mut(&fixture.key.scope())
+            .expect("fixture session");
+        session.queue_budget =
+            super::QueueBudget::new(tunnel_protocol::HttpWindow::RELAY_QUEUE_BYTES);
+        session.http_windows = super::http_stream::HttpWindows::negotiate_configured(
+            &session.queue_budget,
+            &features,
+            window,
+        );
         fixture
     }
 
@@ -442,6 +467,21 @@ impl HttpFixture {
         messages
     }
 
+    fn fill_data_writer(&self) {
+        let session = &self.actor.sessions[&self.key.scope()];
+        let sender = session.data_tx().expect("data socket");
+        // Uncharged placeholders fill the mailbox independently of the byte budget.
+        for _ in 0..sender.capacity() {
+            sender.try_send(DataOutbound::Close).expect("fill mailbox");
+        }
+    }
+
+    async fn maintain_http(&mut self) {
+        self.actor
+            .after_command_http_maintenance(super::HttpMaintenanceScope::Session(self.key.scope()))
+            .await;
+    }
+
     fn drain_data(&mut self) -> Vec<Frame> {
         let mut frames = Vec::new();
         while let Ok(item) = self.data_rx.try_recv() {
@@ -465,7 +505,7 @@ impl HttpFixture {
             .await;
     }
 
-    async fn response_data(&mut self, stream_id: u64, sequence: u64, payload: &[u8]) -> Vec<Frame> {
+    async fn send_response_chunk(&mut self, stream_id: u64, sequence: u64, payload: &[u8]) {
         assert!(
             self.stream(stream_id)
                 .authorized_until
@@ -489,6 +529,10 @@ impl HttpFixture {
             .receive_frame(direction, &frame)
             .expect("receiver accepts before charging");
         self.inbound(frame).await;
+    }
+
+    async fn response_data(&mut self, stream_id: u64, sequence: u64, payload: &[u8]) -> Vec<Frame> {
+        self.send_response_chunk(stream_id, sequence, payload).await;
         let replies = self.drain_data();
         for reply in &replies {
             assert_eq!(
@@ -502,23 +546,32 @@ impl HttpFixture {
         replies
     }
 
-    async fn read_chunk(&mut self, stream_id: u64) -> Vec<u8> {
+    fn read(&mut self, stream_id: u64) -> oneshot::Receiver<HttpRead> {
         let operation_id = self.registration(stream_id).base.operation_id.clone();
-        let prior = self
-            .stream(stream_id)
-            .sequence
-            .direction(Direction::ConnectorToRelay)
-            .receive_credit();
         let (tx, rx) = oneshot::channel();
         self.actor
             .read_http_stream(&self.key, stream_id, &operation_id, tx);
-        let read = tokio::time::timeout(StdDuration::from_secs(2), rx)
+        rx
+    }
+
+    async fn take_chunk(&mut self, stream_id: u64) -> Vec<u8> {
+        let read = tokio::time::timeout(StdDuration::from_secs(2), self.read(stream_id))
             .await
             .expect("reader blocked")
             .expect("HTTP read reply");
         let HttpRead::Data(bytes) = read else {
             panic!("expected a buffered HTTP chunk");
         };
+        bytes
+    }
+
+    async fn read_chunk(&mut self, stream_id: u64) -> Vec<u8> {
+        let prior = self
+            .stream(stream_id)
+            .sequence
+            .direction(Direction::ConnectorToRelay)
+            .receive_credit();
+        let bytes = self.take_chunk(stream_id).await;
         let updates = self.drain_data();
         assert_eq!(updates.len(), 1, "one read emits one WINDOW_UPDATE");
         assert_eq!(updates[0].kind, FrameKind::WindowUpdate);
@@ -530,13 +583,13 @@ impl HttpFixture {
         bytes
     }
 
-    async fn send_request(&mut self, stream_id: u64) {
+    async fn write_request(&mut self, stream_id: u64) {
         let operation_id = self.registration(stream_id).base.operation_id.clone();
         let (tx, rx) = oneshot::channel();
         self.actor.write_echo_stream(
             self.key.clone(),
             stream_id,
-            operation_id.clone(),
+            operation_id,
             request_bytes(),
             tx,
         );
@@ -547,6 +600,11 @@ impl HttpFixture {
                 .expect("HTTP write reply")
                 .is_ok()
         );
+    }
+
+    async fn send_request(&mut self, stream_id: u64) {
+        self.write_request(stream_id).await;
+        let operation_id = self.registration(stream_id).base.operation_id.clone();
         assert!(
             self.actor
                 .finish_http_stream(&self.key, stream_id, &operation_id,)
@@ -1137,6 +1195,726 @@ async fn split_http_windows_keep_request_credit_and_bound_all_unread_responses()
             .direction(direction)
             .receive_credit(),
         WINDOW as u64
+    );
+}
+
+/// Keep all 64 responses in flight while both the writer mailbox and then
+/// the byte budget refuse ACKs and credit updates (M6-C455).
+#[tokio::test]
+async fn synchronized_http_responses_repay_credit_once_after_queue_pressure() {
+    use tunnel_protocol::{HttpWindow, MAX_PAYLOAD_LEN};
+
+    for window in [HttpWindow::Standard, HttpWindow::KiB512, HttpWindow::MiB1] {
+        let mut fixture = if window.is_standard() {
+            HttpFixture::with_features(0, &[tunnel_protocol::HTTP_WINDOW_SPLIT_FEATURE.to_owned()])
+                .await
+        } else {
+            HttpFixture::with_extended_window(window).await
+        };
+        let mut grants = Vec::new();
+        let direction = Direction::ConnectorToRelay;
+        for index in 0..64 {
+            let registration = fixture.admit_http(index).await;
+            let id = registration.base.stream_id;
+            fixture.registrations.push(registration);
+            fixture.send_request(id).await;
+            let grant = fixture.connectors[index].direction(direction).send_credit() as usize;
+            grants.push((id, grant));
+        }
+        assert_eq!(grants[0].1, window.bytes());
+        assert!(grants[63].1 < window.bytes());
+        let scope = fixture.key.scope();
+        let session = &fixture.actor.sessions[&scope];
+        let budget = session.queue_budget.clone();
+        fixture.fill_data_writer();
+        let mut response = response_bytes();
+        encode_body(&vec![0x5a; window.bytes()], &mut response);
+        for &(id, grant) in &grants {
+            for (i, bytes) in response[..grant].chunks(MAX_PAYLOAD_LEN).enumerate() {
+                fixture.send_response_chunk(id, i as u64 + 1, bytes).await;
+            }
+        }
+        assert_eq!(
+            budget.used(),
+            grants.iter().map(|(_, bytes)| bytes).sum::<usize>()
+        );
+        for &(id, grant) in &grants {
+            for chunk in response[..grant].chunks(MAX_PAYLOAD_LEN) {
+                assert!(fixture.take_chunk(id).await == chunk);
+            }
+        }
+        assert_eq!(budget.used(), 0);
+        assert!(fixture.drain_data().is_empty());
+        assert!(budget.reserve_control(budget.limit()));
+        fixture.actor.retry_owed_acks(&fixture.key);
+        fixture.actor.redrive_owed_http_credit(&fixture.key);
+        assert!(fixture.drain_data().is_empty());
+        assert_eq!(fixture.actor.sessions[&scope].owed_acks.len(), grants.len());
+        for &(id, grant) in &grants {
+            let http = fixture.stream(id).http.as_ref().expect("HTTP stream");
+            assert_eq!(http.credit_owed(), grant as u64);
+        }
+
+        budget.release(budget.limit());
+        fixture.actor.retry_owed_acks(&fixture.key);
+        fixture.actor.redrive_owed_http_credit(&fixture.key);
+        let frames = fixture.drain_data();
+        assert_eq!(frames.len(), grants.len() * 2);
+        for frame in frames {
+            fixture.connectors[frame.stream_id as usize - 1]
+                .receive_frame(Direction::RelayToConnector, &frame)
+                .expect("apply cumulative ACK or credit");
+        }
+        for (id, grant) in grants {
+            let sender = fixture.connectors[id as usize - 1].direction(direction);
+            assert_eq!(sender.replay_len(), 0);
+            assert_eq!(sender.send_credit(), 2 * grant as u64);
+            assert_eq!(
+                fixture
+                    .stream(id)
+                    .http
+                    .as_ref()
+                    .expect("HTTP stream")
+                    .credit_owed(),
+                0
+            );
+        }
+        assert!(fixture.actor.sessions[&scope].owed_acks.is_empty());
+        assert_eq!(budget.used(), 0);
+    }
+}
+
+#[tokio::test]
+async fn parked_http_read_wakes_before_consumption_and_returns_credit_only_on_read() {
+    let mut f = HttpFixture::new(1).await;
+    let mut read = f.read(1);
+    let (tx, mut unrelated) = oneshot::channel();
+    f.actor.read_http_stream(&f.key, 1, "wrong-operation", tx);
+    assert_eq!(unrelated.try_recv(), Ok(HttpRead::Closed));
+    let response = response_bytes();
+    let (first, second) = response.split_at(tunnel_protocol::MAX_PAYLOAD_LEN);
+    let controls = f.response_data(1, 1, first).await;
+    assert_eq!(read.try_recv(), Ok(HttpRead::Data(Vec::new())));
+    assert!(matches!(controls.as_slice(), [frame] if frame.kind == FrameKind::Ack));
+    assert_eq!(f.session_budget().0, first.len());
+    assert_eq!(f.read_chunk(1).await, first);
+    assert_eq!(f.session_budget().0, 0);
+
+    let controls = f.response_data(1, 2, second).await;
+    assert!(matches!(controls.as_slice(),[frame] if frame.kind == FrameKind::Ack));
+    assert_eq!(f.session_budget().0, second.len());
+    assert_eq!(f.read_chunk(1).await, second);
+
+    let mut fin = f.read(1);
+    f.inbound(Frame::fin(EPOCH, GENERATION, 1, 3, 2)).await;
+    assert_eq!(fin.try_recv(), Ok(HttpRead::Data(Vec::new())));
+    assert_eq!(f.read(1).try_recv(), Ok(HttpRead::Fin));
+    assert!(
+        f.drain_data()
+            .iter()
+            .all(|frame| frame.kind == FrameKind::Ack)
+    );
+    assert_eq!(f.session_budget().0, 0);
+}
+
+#[tokio::test]
+async fn parked_http_read_cancellation_keeps_the_chunk_charged_until_consumed() {
+    let mut f = HttpFixture::new(1).await;
+    drop(f.read(1));
+    let chunk = &response_bytes()[..tunnel_protocol::MAX_PAYLOAD_LEN];
+    let controls = f.response_data(1, 1, chunk).await;
+    assert!(matches!(controls.as_slice(),[frame] if frame.kind == FrameKind::Ack));
+    assert_eq!(f.session_budget().0, chunk.len());
+    assert_eq!(f.read_chunk(1).await, chunk);
+    assert_eq!(f.session_budget().0, 0);
+}
+
+#[tokio::test]
+async fn parked_http_read_waits_for_a_gap_and_a_reset_in_the_batch_wins() {
+    for first in [
+        Frame::data(EPOCH, GENERATION, 1, 1, 2, vec![5; 32]),
+        Frame::fin(EPOCH, GENERATION, 1, 1, 2),
+    ] {
+        let mut f = HttpFixture::new(1).await;
+        let mut read = f.read(1);
+        let reason = reset_reason::ADAPTER_FAILURE;
+        f.inbound(Frame::reset(EPOCH, GENERATION, 1, 2, 2, reason))
+            .await;
+        assert!(matches!(
+            read.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        f.inbound(first).await;
+        assert_eq!(read.try_recv(), Ok(HttpRead::Reset(reason)));
+        assert!(
+            !f.drain_data()
+                .iter()
+                .any(|frame| frame.kind == FrameKind::WindowUpdate)
+        );
+        assert!(f.drain_control().iter().any(|message| {
+            matches!(message, ControlMessage::StreamForget(forget) if forget.stream_id == 1)
+        }));
+        assert!(!f.actor.sessions[&f.key.scope()].streams.contains_key(&1));
+        assert_eq!(f.session_budget().0, 0);
+    }
+}
+
+#[tokio::test]
+async fn parked_http_read_owes_credit_behind_a_full_writer_ack() {
+    let mut f = HttpFixture::new(1).await;
+    let mut read = f.read(1);
+    f.fill_data_writer();
+    let chunk = &response_bytes()[..tunnel_protocol::MAX_PAYLOAD_LEN];
+    f.send_response_chunk(1, 1, chunk).await;
+    assert_eq!(read.try_recv(), Ok(HttpRead::Data(Vec::new())));
+    assert_eq!(f.take_chunk(1).await, chunk);
+    assert_eq!(
+        f.stream(1).http.as_ref().unwrap().credit_owed(),
+        chunk.len() as u64
+    );
+    assert!(f.drain_data().is_empty());
+    f.maintain_http().await;
+    f.maintain_http().await;
+    assert_eq!(
+        f.drain_data()
+            .iter()
+            .map(|frame| frame.kind)
+            .collect::<Vec<_>>(),
+        [FrameKind::Ack, FrameKind::WindowUpdate]
+    );
+    assert_eq!(f.stream(1).http.as_ref().unwrap().credit_owed(), 0);
+    assert_eq!(f.session_budget().0, 0);
+}
+
+#[tokio::test]
+async fn a_fresh_read_leaves_the_only_writer_slot_for_an_owed_ack() {
+    let mut f = HttpFixture::new(1).await;
+    let chunk = &response_bytes()[..tunnel_protocol::MAX_PAYLOAD_LEN];
+    f.fill_data_writer();
+    f.send_response_chunk(1, 1, chunk).await;
+    assert!(!f.actor.sessions[&f.key.scope()].owed_acks.is_empty());
+    assert!(matches!(f.data_rx.try_recv(), Ok(DataOutbound::Close)));
+    assert_eq!(f.take_chunk(1).await, chunk);
+    f.maintain_http().await;
+    assert!(matches!(f.drain_data().as_slice(), [frame] if frame.kind == FrameKind::Ack));
+    assert_eq!(
+        f.stream(1).http.as_ref().unwrap().credit_owed(),
+        chunk.len() as u64
+    );
+    f.maintain_http().await;
+    assert!(
+        matches!(f.drain_data().as_slice(), [frame] if frame.kind == FrameKind::WindowUpdate && frame.window == (WINDOW+chunk.len()) as u64)
+    );
+    assert_eq!(f.session_budget().0, 0);
+}
+
+#[tokio::test]
+async fn deferred_http_credit_is_cumulative_and_resumes_before_the_tick() {
+    let mut fixture = HttpFixture::new(1).await;
+    let response = response_bytes();
+    let direction = Direction::ConnectorToRelay;
+    let initial = fixture.connectors[0].direction(direction).send_credit();
+    assert_eq!(initial, response.len() as u64);
+    for (index, chunk) in response
+        .chunks(tunnel_protocol::MAX_PAYLOAD_LEN)
+        .enumerate()
+    {
+        fixture.response_data(1, index as u64 + 1, chunk).await;
+    }
+    fixture.fill_data_writer();
+    for chunk in response.chunks(tunnel_protocol::MAX_PAYLOAD_LEN) {
+        assert_eq!(fixture.take_chunk(1).await, chunk);
+    }
+    assert!(fixture.drain_data().is_empty());
+    let budget = fixture.actor.sessions[&fixture.key.scope()]
+        .queue_budget
+        .clone();
+    assert!(budget.reserve_control(budget.limit()));
+    fixture.maintain_http().await;
+    assert!(fixture.drain_data().is_empty());
+    assert_eq!(
+        fixture.stream(1).http.as_ref().unwrap().credit_owed(),
+        initial
+    );
+    assert_eq!(
+        fixture.actor.sessions[&fixture.key.scope()].http_credit_waiting,
+        [1]
+    );
+    assert_eq!(fixture.actor.snapshot().http_delayed_credit_bytes, [0; 3]);
+    budget.release(budget.limit());
+
+    // No new response byte can arrive until the exit gets this credit.
+    fixture.maintain_http().await;
+    let frames = fixture.drain_data();
+    assert_eq!(
+        frames.len(),
+        1,
+        "repay both reads without a maintenance tick"
+    );
+    assert_eq!(frames[0].kind, FrameKind::WindowUpdate);
+    assert_eq!(frames[0].window, 2 * initial);
+    fixture.connectors[0]
+        .receive_frame(Direction::RelayToConnector, &frames[0])
+        .expect("the peer accepts exactly the consumed bytes");
+    fixture.maintain_http().await;
+    fixture.actor.redrive_owed_http_credit(&fixture.key);
+    assert!(fixture.drain_data().is_empty());
+    assert_eq!(budget.used(), 0);
+    assert_eq!(
+        fixture.actor.snapshot().http_delayed_credit_bytes,
+        [0, initial, 0]
+    );
+}
+
+#[tokio::test]
+async fn deferred_http_credit_counts_only_the_delayed_part_of_a_later_read() {
+    let mut fixture = HttpFixture::new(1).await;
+    let response = response_bytes();
+    let (first, second) = response.split_at(tunnel_protocol::MAX_PAYLOAD_LEN);
+    fixture.response_data(1, 1, first).await;
+    fixture.response_data(1, 2, second).await;
+    fixture.fill_data_writer();
+    assert_eq!(fixture.take_chunk(1).await, first);
+    assert!(fixture.drain_data().is_empty());
+    assert_eq!(fixture.take_chunk(1).await, second);
+    let frames = fixture.drain_data();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].window, 2 * response.len() as u64);
+    fixture.maintain_http().await;
+    assert!(fixture.drain_data().is_empty());
+    fixture
+        .actor
+        .reissue_receive_credit_after_recovery(&fixture.key);
+    let repeated = fixture.drain_data();
+    assert_eq!(repeated.len(), 1);
+    assert_eq!(repeated[0].window, frames[0].window);
+    assert_eq!(
+        fixture.actor.snapshot().http_delayed_credit_bytes,
+        [first.len() as u64, 0, 0]
+    );
+    assert_eq!(fixture.session_budget().0, 0);
+}
+
+#[tokio::test]
+async fn deferred_http_credit_cannot_take_the_slot_for_an_ack_or_request_fin() {
+    for early_read in [true, false] {
+        let mut fixture =
+            HttpFixture::with_extended_window(tunnel_protocol::HttpWindow::MiB1).await;
+        for index in 0..2 {
+            let registration = fixture.admit_http(index).await;
+            fixture.registrations.push(registration);
+        }
+        fixture.send_request(1).await;
+        fixture.write_request(2).await;
+        let data = fixture.drain_data();
+        assert_eq!(data.len(), 1);
+        let direction = Direction::RelayToConnector;
+        fixture.connectors[1]
+            .receive_frame(direction, &data[0])
+            .unwrap();
+        let operation = fixture.registration(2).base.operation_id.clone();
+
+        fixture.fill_data_writer();
+        let response = response_bytes();
+        let chunk = &response[..tunnel_protocol::MAX_PAYLOAD_LEN];
+        fixture.send_response_chunk(1, 1, chunk).await;
+        if early_read {
+            assert_eq!(fixture.take_chunk(1).await, chunk);
+        }
+        assert!(
+            !fixture
+                .actor
+                .finish_http_stream(&fixture.key, 2, &operation)
+        );
+        // Two different streams compete for each newly available slot. Delaying
+        // the request FIN keeps a reservation even after the exit finishes.
+        for opportunity in 0..2 {
+            assert!(matches!(
+                fixture.data_rx.try_recv(),
+                Ok(DataOutbound::Close)
+            ));
+            if !early_read && opportunity == 1 {
+                // The caller can consume another chunk in the turn where
+                // the outstanding terminal first has room on the writer.
+                assert_eq!(fixture.take_chunk(1).await, chunk);
+            }
+            fixture.maintain_http().await;
+        }
+        let frames = fixture.drain_data();
+        assert_eq!(
+            frames
+                .iter()
+                .map(|f| (f.stream_id, f.kind))
+                .collect::<Vec<_>>(),
+            [(1, FrameKind::Ack), (2, FrameKind::Fin)]
+        );
+        for frame in &frames {
+            fixture.connectors[frame.stream_id as usize - 1]
+                .receive_frame(direction, frame)
+                .unwrap();
+        }
+        assert!(!fixture.stream(2).terminal_fin_failure);
+        fixture.maintain_http().await;
+        let frames = fixture.drain_data();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].kind, FrameKind::WindowUpdate);
+        assert_eq!(frames[0].stream_id, 1);
+        assert_eq!(frames[0].window, 1024 * 1024 + chunk.len() as u64);
+        fixture.connectors[0]
+            .receive_frame(direction, &frames[0])
+            .unwrap();
+        fixture.inbound(Frame::ack(EPOCH, GENERATION, 2, 2)).await;
+        fixture.maintain_http().await;
+        assert!(fixture.drain_data().is_empty());
+        assert_eq!(fixture.session_budget().0, 0);
+    }
+}
+
+#[tokio::test]
+async fn deferred_http_credit_follows_refusal_order_across_bounded_turns() {
+    let mut fixture = HttpFixture::new(12).await;
+    let response = response_bytes();
+    let chunk = &response[..tunnel_protocol::MAX_PAYLOAD_LEN];
+    let order = [7, 4, 3, 9, 1, 10, 11, 2, 12, 5, 6, 8];
+    for &id in &order {
+        fixture.response_data(id, 1, chunk).await;
+    }
+    fixture.fill_data_writer();
+    for &id in &order {
+        assert_eq!(fixture.take_chunk(id).await, chunk);
+    }
+    assert!(fixture.drain_data().is_empty());
+    let mut other = fixture.key.scope();
+    other.tenant_id = Uuid::from_u128(0x4_4799);
+    fixture
+        .actor
+        .after_command_http_maintenance(super::HttpMaintenanceScope::Session(other))
+        .await;
+    assert!(fixture.drain_data().is_empty());
+
+    // Even though the mailbox now has room for all 12, a turn has a limit.
+    for batch in order.chunks(8) {
+        fixture.maintain_http().await;
+        let frames = fixture.drain_data();
+        assert_eq!(
+            frames
+                .iter()
+                .map(|frame| frame.stream_id)
+                .collect::<Vec<_>>(),
+            batch
+        );
+        for frame in &frames {
+            assert_eq!(frame.kind, FrameKind::WindowUpdate);
+            // Additional streams on a legacy exit have a smaller OPEN grant.
+            let peer = &mut fixture.connectors[frame.stream_id as usize - 1];
+            let grant = peer.direction(Direction::ConnectorToRelay).send_credit();
+            assert_eq!(frame.window, grant + chunk.len() as u64);
+            peer.receive_frame(Direction::RelayToConnector, frame)
+                .unwrap();
+        }
+    }
+    fixture.maintain_http().await;
+    fixture.actor.redrive_owed_http_credit(&fixture.key);
+    assert!(fixture.drain_data().is_empty());
+    assert_eq!(fixture.session_budget().0, 0);
+}
+
+#[tokio::test]
+async fn deferred_http_credit_stays_frozen_and_skips_forgotten_or_already_paid_streams() {
+    use tunnel_protocol::{rotation::RecoveryReason, rotation_control::RotationAttemptIdentity};
+
+    let mut fixture = HttpFixture::new(2).await;
+    let scope = fixture.key.scope();
+    let response = response_bytes();
+    let chunk = &response[..tunnel_protocol::MAX_PAYLOAD_LEN];
+    for id in 1..=2 {
+        fixture.response_data(id, 1, chunk).await;
+    }
+    fixture.fill_data_writer();
+    for id in 1..=2 {
+        assert_eq!(fixture.take_chunk(id).await, chunk);
+    }
+    assert!(fixture.drain_data().is_empty());
+    fixture.reset_and_forget(1, 2).await;
+    assert_eq!(fixture.actor.sessions[&scope].http_credit_waiting, [2]);
+
+    let attempt = RotationAttemptIdentity::new(
+        fixture.key.session_id.clone(),
+        fixture.key.epoch,
+        "credit-test-owner",
+        "credit-test-recovery",
+        GENERATION,
+        GENERATION + 1,
+        fixture.carrier.connection_id.clone(),
+        "credit-test-successor",
+    );
+    let mut rotation = super::stream_identity_tests::test_rotation_runtime(0, attempt.clone(), 100);
+    rotation
+        .state
+        .transport_lost(&attempt, 1, RecoveryReason::ControlLost)
+        .expect("enter recovery");
+    fixture.actor.sessions.get_mut(&scope).unwrap().rotation = Some(rotation);
+    fixture.maintain_http().await;
+    assert!(fixture.drain_data().is_empty());
+    assert_eq!(
+        fixture.stream(2).http.as_ref().unwrap().credit_owed(),
+        chunk.len() as u64
+    );
+
+    // The ordinary retry can settle the cumulative limit before this queue runs.
+    fixture.actor.sessions.get_mut(&scope).unwrap().rotation = None;
+    fixture.actor.redrive_owed_http_credit(&fixture.key);
+    let frames = fixture.drain_data();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(
+        (frames[0].stream_id, frames[0].kind),
+        (2, FrameKind::WindowUpdate)
+    );
+    fixture.maintain_http().await;
+    assert!(fixture.drain_data().is_empty());
+    assert!(
+        fixture.actor.sessions[&scope]
+            .http_credit_waiting
+            .is_empty()
+    );
+    assert_eq!(
+        fixture.actor.snapshot().http_delayed_credit_bytes,
+        [0, 0, chunk.len() as u64]
+    );
+    assert_eq!(fixture.session_budget().0, 0);
+}
+
+#[tokio::test]
+async fn deferred_http_credit_later_read_returns_to_the_back_on_a_new_refusal() {
+    let mut fixture = HttpFixture::with_extended_window(tunnel_protocol::HttpWindow::MiB1).await;
+    for index in 0..2 {
+        let registration = fixture.admit_http(index).await;
+        fixture.registrations.push(registration);
+        fixture.send_request(index as u64 + 1).await;
+    }
+    let response = response_bytes();
+    let chunk = &response[..tunnel_protocol::MAX_PAYLOAD_LEN];
+    for seq in 1..=3 {
+        fixture.response_data(1, seq, chunk).await;
+    }
+    fixture.response_data(2, 1, chunk).await;
+    fixture.fill_data_writer();
+    for id in 1..=2 {
+        assert_eq!(fixture.take_chunk(id).await, chunk);
+    }
+    assert!(fixture.drain_data().is_empty());
+    // A later read pays stream 1 before the early retry runs. Its next
+    // refusal is newer than stream 2's still-outstanding update.
+    assert_eq!(fixture.take_chunk(1).await, chunk);
+    assert_eq!(fixture.drain_data().len(), 1);
+    fixture.fill_data_writer();
+    assert_eq!(fixture.take_chunk(1).await, chunk);
+    assert!(fixture.drain_data().is_empty());
+    fixture.maintain_http().await;
+    let frames = fixture.drain_data();
+    assert_eq!(
+        frames.iter().map(|f| f.stream_id).collect::<Vec<_>>(),
+        [2, 1]
+    );
+    assert_eq!(frames[0].window, 1024 * 1024 + chunk.len() as u64);
+    assert_eq!(frames[1].window, 1024 * 1024 + 3 * chunk.len() as u64);
+    assert_eq!(fixture.session_budget().0, 0);
+}
+
+#[tokio::test]
+async fn deferred_http_credit_reissues_an_unchanged_limit_before_the_next_tick() {
+    let mut fixture = HttpFixture::new(2).await;
+    fixture.fill_data_writer();
+    fixture
+        .actor
+        .reissue_receive_credit_after_recovery(&fixture.key);
+    assert!(fixture.drain_data().is_empty());
+    fixture.maintain_http().await;
+    let frames = fixture.drain_data();
+    assert_eq!(frames.len(), 2);
+    for frame in &frames {
+        let peer = &mut fixture.connectors[frame.stream_id as usize - 1];
+        assert_eq!(frame.kind, FrameKind::WindowUpdate);
+        assert_eq!(
+            frame.window,
+            peer.direction(Direction::ConnectorToRelay).send_credit()
+        );
+        peer.receive_frame(Direction::RelayToConnector, frame)
+            .unwrap();
+        assert!(!fixture.stream(frame.stream_id).credit_reissue_pending);
+    }
+    fixture.actor.redrive_owed_http_credit(&fixture.key);
+    assert!(fixture.drain_data().is_empty());
+    assert_eq!(fixture.actor.snapshot().http_delayed_credit_bytes, [0; 3]);
+    assert_eq!(fixture.session_budget().0, 0);
+}
+
+#[tokio::test]
+async fn deferred_http_credit_orders_ack_and_terminal_before_a_sibling_parked_write() {
+    let mut fixture = HttpFixture::with_extended_window(tunnel_protocol::HttpWindow::MiB1).await;
+    for index in 0..3 {
+        let registration = fixture.admit_http(index).await;
+        fixture.registrations.push(registration);
+    }
+    fixture.send_request(1).await;
+    fixture.write_request(2).await;
+    let request = fixture.drain_data();
+    assert_eq!(request.len(), 1);
+    fixture.connectors[1]
+        .receive_frame(Direction::RelayToConnector, &request[0])
+        .unwrap();
+    fixture.fill_data_writer();
+    let response = response_bytes();
+    let chunk = &response[..tunnel_protocol::MAX_PAYLOAD_LEN];
+    fixture.send_response_chunk(1, 1, chunk).await;
+    assert_eq!(fixture.take_chunk(1).await, chunk);
+    let operation = fixture.registration(2).base.operation_id.clone();
+    assert!(
+        !fixture
+            .actor
+            .finish_http_stream(&fixture.key, 2, &operation)
+    );
+    let (tx, mut reply) = oneshot::channel();
+    let sibling = fixture.registration(3).base.operation_id.clone();
+    fixture
+        .actor
+        .write_echo_stream(fixture.key.clone(), 3, sibling.clone(), request_bytes(), tx);
+    assert!(fixture.actor.finish_http_stream(&fixture.key, 3, &sibling));
+    for _ in 0..3 {
+        assert!(matches!(
+            fixture.data_rx.try_recv(),
+            Ok(DataOutbound::Close)
+        ));
+        fixture.maintain_http().await;
+        assert!(matches!(
+            reply.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+    let frames = fixture.drain_data();
+    assert_eq!(
+        frames
+            .iter()
+            .map(|f| (f.stream_id, f.kind))
+            .collect::<Vec<_>>(),
+        [
+            (1, FrameKind::Ack),
+            (2, FrameKind::Fin),
+            (1, FrameKind::WindowUpdate)
+        ]
+    );
+    fixture.maintain_http().await;
+    assert!(reply.try_recv().unwrap().is_ok());
+    let frames = fixture.drain_data();
+    assert_eq!(
+        frames
+            .iter()
+            .map(|f| (f.stream_id, f.kind))
+            .collect::<Vec<_>>(),
+        [(3, FrameKind::Data), (3, FrameKind::Fin)]
+    );
+    for id in [2, 3] {
+        fixture.inbound(Frame::ack(EPOCH, GENERATION, id, 2)).await;
+    }
+    assert_eq!(fixture.session_budget().0, 0);
+}
+
+#[tokio::test]
+async fn extended_http_actor_admission_is_symmetric_and_raises_reorder_floor() {
+    let mut fixture = HttpFixture::with_extended_window(tunnel_protocol::HttpWindow::KiB512).await;
+    let registration = fixture.admit_http(0).await;
+    let stream_id = registration.base.stream_id;
+    fixture.registrations.push(registration);
+    let stream = fixture.stream(stream_id);
+    let selected = 512 * 1024_u64;
+    let expected_frames = (selected as usize).div_ceil(tunnel_protocol::MAX_PAYLOAD_LEN) + 2;
+    for direction in [Direction::ConnectorToRelay, Direction::RelayToConnector] {
+        let state = stream.sequence.direction(direction);
+        assert_eq!(state.send_credit(), selected);
+        assert_eq!(state.receive_credit(), selected);
+        assert!(state.limits().max_reorder_frames >= expected_frames);
+        assert!(state.limits().max_reorder_bytes >= selected as usize);
+    }
+    assert_eq!(
+        fixture.actor.snapshot().http_initial_response_windows,
+        [0, 0, 1, 0]
+    );
+}
+
+#[tokio::test]
+async fn extended_http_keeps_excess_reserved_after_peer_reset_until_the_last_ack() {
+    let mut fixture = HttpFixture::with_extended_window(tunnel_protocol::HttpWindow::KiB512).await;
+    // At 512 KiB the first 32 streams consume exactly the 12 MiB
+    // above the reserved floors. Hold back the ACK of our RESET.
+    for i in 0..32 {
+        let registration = fixture.admit_http(i).await;
+        fixture.registrations.push(registration);
+    }
+    fixture.send_request(1).await;
+    let operation = fixture.registration(1).base.operation_id.clone();
+    assert!(
+        fixture
+            .actor
+            .reset_http_stream(&fixture.key, 1, &operation, reset_reason::ADAPTER_FAILURE,)
+            .accepted
+    );
+    let frames = fixture.drain_data();
+    let reset = frames
+        .iter()
+        .find(|f| f.kind == FrameKind::Reset)
+        .expect("local RESET");
+    assert_eq!(reset.sequence, 3);
+    fixture
+        .inbound(Frame::reset(
+            EPOCH,
+            GENERATION,
+            1,
+            1,
+            2,
+            reset_reason::ADAPTER_FAILURE,
+        ))
+        .await;
+    assert!(!RelayActor::occupies_connector_stream_slot(
+        fixture.stream(1)
+    ));
+    assert!(
+        fixture
+            .drain_data()
+            .iter()
+            .any(|f| f.kind == FrameKind::Ack)
+    );
+    assert!(
+        fixture
+            .drain_control()
+            .iter()
+            .all(|c| !matches!(c, ControlMessage::StreamForget(_)))
+    );
+    let reserved = fixture.admit_http(32).await;
+    assert_eq!(
+        fixture
+            .stream(reserved.base.stream_id)
+            .sequence
+            .direction(Direction::ConnectorToRelay)
+            .receive_credit(),
+        128 * 1024
+    );
+    fixture.registrations.push(reserved);
+    fixture.inbound(Frame::ack(EPOCH, GENERATION, 1, 3)).await;
+    assert!(fixture.drain_control().iter().any(|c| matches!(c,
+        ControlMessage::StreamForget(forget) if forget.stream_id == 1)));
+
+    let released = fixture.admit_http(33).await;
+    assert_eq!(
+        fixture
+            .stream(released.base.stream_id)
+            .sequence
+            .direction(Direction::ConnectorToRelay)
+            .receive_credit(),
+        512 * 1024
+    );
+    assert_eq!(
+        fixture.actor.snapshot().http_initial_response_windows,
+        [1, 0, 33, 0]
     );
 }
 

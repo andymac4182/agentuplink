@@ -55,7 +55,7 @@ use uuid::Uuid;
 
 use super::{finish_consumer_task, finish_control_task, finish_data_task, wire};
 use crate::{
-    actor::{CarrierKey, RelayHandle, SessionKey},
+    actor::{DataRegistration, RelayHandle, SessionKey},
     config::RelayOptions,
     peer_fault_diagnostics::{
         TaskClosureCause, TaskClosureEventSnapshot, TaskClosureScope, TaskClosureStage,
@@ -167,9 +167,8 @@ struct Stage {
     handle: RelayHandle,
     catalog: Arc<MemoryCatalog>,
     key: SessionKey,
-    carrier: CarrierKey,
     _control_rx: tokio::sync::mpsc::Receiver<crate::actor::ControlOutbound>,
-    _data_rx: tokio::sync::mpsc::Receiver<crate::actor::DataOutbound>,
+    data: DataRegistration,
 }
 
 impl Stage {
@@ -216,15 +215,13 @@ impl Stage {
             .attach_forwarded_data(data_device, DEVICE_SPKI.to_owned(), ticket)
             .await
             .expect("attach data carrier");
-        let carrier = data_registration.carrier.clone();
 
         Self {
             handle,
             catalog,
             key,
-            carrier,
             _control_rx: registration.rx,
-            _data_rx: data_registration.rx,
+            data: data_registration,
         }
     }
 
@@ -361,16 +358,15 @@ async fn control_task_closure_is_recorded_before_the_session_unregister() {
 
 #[tokio::test]
 async fn data_task_closure_is_recorded_before_the_data_carrier_unregister() {
-    let stage = Stage::start("data-closure").await;
+    let mut stage = Stage::start("data-closure").await;
     let key = stage.key.clone();
-    let carrier = stage.carrier.clone();
-    let mut cleanup = stage.handle.data_cleanup_guard(carrier.clone());
+    let mut cleanup = stage.handle.data_cleanup_guard(stage.data.carrier.clone());
 
     // The production exit of `handle_data`.  `disconnect_data` drops the
     // active carrier, stamped as `OwnerUnregisterKind::DataCarrier`.
     finish_data_task(
         &stage.handle,
-        carrier,
+        &mut stage.data,
         TaskClosureCause::ServerClose,
         &mut cleanup,
     )

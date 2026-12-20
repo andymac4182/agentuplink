@@ -172,14 +172,16 @@ The decisions, and what each rests on:
 
 ### Redis: our own, not a managed Redis
 
-The relay needs, from Redis: `EVAL` of Lua scripts that call `SCAN`, `TIME`,
+The relay uses `EVAL` and `EVALSHA` for scripts that call `SCAN`, `TIME`,
 `GET`, `SET`, `HGET`, `HMGET`, `HSET`, `HGETALL`, `HLEN`, `EXISTS`, `EXPIRE`,
 `PEXPIREAT`, `SADD`, `SMEMBERS`, `SISMEMBER`, `SCARD`, `DEL`, `INCR`, `STRLEN`, `ZADD`,
 `ZRANGE`, `ZREM`, `ZREMRANGEBYSCORE` and `ZCARD`, including keys the script
 finds by `SCAN MATCH` rather than receives in `KEYS`; `MULTI`/`EXEC`
 pipelines; `WATCH`/`UNWATCH`; `SCAN`, `TYPE`, `SETNX`, `HSETNX`, `PTTL`, `PING`;
 and `INFO server` with a `run_id` line, which the relay binds each namespace to
-(counted from `crates/tunnel-catalog/src/redis.rs` and `redis/*.rs`). It also
+(counted from `crates/tunnel-catalog/src/redis.rs` and `redis/*.rs`).
+Offline recovery of large collections also uses `HSCAN` and `SSCAN`.
+The offline group index rebuild uses `SSCAN` and `SISMEMBER`. Redis also
 needs `appendfsync always`, `aof-load-truncated no` and
 `maxmemory-policy noeviction` ([cluster.md](cluster.md#redis-durability-backup-and-recovery)),
 and `rediss://`: `serve` refuses a plaintext Redis URL (measured with this

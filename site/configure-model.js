@@ -17,6 +17,9 @@
   const CUA_READ_OPERATIONS = ['describe', 'capture', 'screen_info', 'cursor_position'];
   const FS_CAPABILITIES = ['read', 'write', 'list', 'delete'];
   const FS_FEATURES = ['atomicRename', 'exclusiveCreate', 'symlinks', 'hardLinks'];
+  const HTTP_WINDOW_KIB = [128, 512, 1024];
+  const RELAY_HTTP_QUEUE_BYTES = 67108864;
+  const EXIT_HTTP_QUEUE_BYTES = 134217728;
 
   const DEFAULTS = {
     serverHost: 'relay.example.test',
@@ -30,6 +33,7 @@
     transport: 'websocket',
     deviceAuth: 'mtls',
     keyPolicy: 'software',
+    httpWindowKib: 128,
     demo: true,
     services: {
       http: {
@@ -337,6 +341,19 @@
     if (!validText(entry.canary, 128) || !String(entry.canary ?? '').trim()) errors.push('Echo canary must be a short single-line value.');
   }
 
+  function parseHttpWindowKib(value) {
+    return HTTP_WINDOW_KIB.find(kib => value === kib || value === String(kib)) ?? null;
+  }
+
+  function enabledHttpProfile(state) {
+    return state.entries.some(entry => entry.kind === 'http' && entry.enabled);
+  }
+
+  function selfHostedHttpWindow(state) {
+    if (state.demo || !enabledHttpProfile(state)) return 128;
+    return parseHttpWindowKib(state.httpWindowKib) || 128;
+  }
+
   // Mirrors RuntimeConfig::is_cloudfront_compatibility_profile. TLS port
   // 443 is normalized away when the generated wss URL is parsed in Rust.
   function cloudfrontProfile(state) {
@@ -390,6 +407,11 @@
     if (new Set(ids).size !== ids.length) errors.push('Every export entry must have a distinct service UUID.');
     if (!enabled.length) errors.push('Enable at least one service export.');
 
+    const hasHttp = enabledHttpProfile(state);
+    const httpWindow = parseHttpWindowKib(state.httpWindowKib);
+    if (hasHttp && httpWindow === null) errors.push('HTTP window must be exactly 128, 512 or 1024 KiB.');
+    if (state.demo && hasHttp && httpWindow !== null && httpWindow !== 128) errors.push('Larger HTTP windows are available only for self-hosted HTTP profiles.');
+
     if (state.demo) {
       const http = entries.find(entry => entry.kind === 'http');
       if (!http || !http.enabled) errors.push('The CloudFront demo preset requires the fixed HTTP service.');
@@ -428,6 +450,10 @@
       `server_ca = ${tomlString(state.serverCa.trim())}`,
     ];
     if (state.keyPolicy !== 'software') lines.push(`key_policy = ${tomlString(state.keyPolicy)}`);
+    const httpWindow = selfHostedHttpWindow(state);
+    if (httpWindow !== 128) {
+      lines.push('', '[limits]', `max_queue_bytes = ${EXIT_HTTP_QUEUE_BYTES}`, `http_window_kib = ${httpWindow}`);
+    }
     for (const entry of enabledServices(state)) {
       const id = entry.id.trim().toLowerCase();
       lines.push('', `[exports.${tomlString(id)}]`);
@@ -545,6 +571,13 @@
   function serviceRecords(input) { return provisioningSnippets(input).map(snippet => snippet.service); }
   function grantRecords(input) { return provisioningSnippets(input).map(snippet => snippet.grant); }
 
+  function relayHttpWindowToml(input) {
+    const state = requireValid(input);
+    const httpWindow = selfHostedHttpWindow(state);
+    if (httpWindow === 128) return '';
+    return `max_queue_bytes = ${RELAY_HTTP_QUEUE_BYTES}\nhttp_window_kib = ${httpWindow}\n`;
+  }
+
   return {
     DEMO_UPSTREAM,
     ENTRY_KINDS,
@@ -554,6 +587,9 @@
     CUA_READ_OPERATIONS,
     FS_CAPABILITIES,
     FS_FEATURES,
+    HTTP_WINDOW_KIB,
+    RELAY_HTTP_QUEUE_BYTES,
+    EXIT_HTTP_QUEUE_BYTES,
     DEFAULTS,
     canonicalUuid,
     newEntry,
@@ -567,6 +603,7 @@
     provisioningSnippets,
     serviceRecords,
     grantRecords,
+    relayHttpWindowToml,
     serviceRecordForEntry,
     grantRecordForEntry,
   };

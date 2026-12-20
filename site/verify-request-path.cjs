@@ -68,6 +68,11 @@ module.exports = async function verifyRequestPath(page) {
   assert((await root.locator('[data-rp-wire="active-b"].is-active').count()) > 0, 'failover route is highlighted');
   await diagram.locator('[data-rp-node="service"]').click();
   assert.equal(await root.locator('[data-rp-step-count]').innerText(), 'Step 5 of 8', 'server-rack click selects dispatch');
+  await next.click();
+  assert.equal(await root.locator('[data-rp-step-count]').innerText(), 'Step 6 of 8');
+  assert.match(await root.locator('[data-rp-caption-summary]').innerText(), /WINDOW_UPDATE lets the exit send more/);
+  assert.match(await root.locator('[data-rp-inspector-proof]').innerText(), /ACK confirms receipt/);
+  assert((await root.locator('[data-rp-wire="response"].is-active').count()) > 0);
   await root.locator('[data-rp-step="6"] .rp-step-button').click();
   assert.equal(await root.locator('[data-rp-step-count]').innerText(), 'Step 7 of 8', 'rotation step remains clickable');
   assert((await root.locator('[data-rp-wire="rotation"].is-active').count()) > 0, 'rotation wire is highlighted');

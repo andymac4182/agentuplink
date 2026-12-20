@@ -11,6 +11,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{OidcVerifier, validate_redis_namespace};
 use tunnel_core::{ConfigError as CoreConfigError, RotationConfig};
+use tunnel_protocol::HttpWindow;
 
 use crate::redis_connection::RedisTlsMaterialPaths;
 
@@ -56,6 +57,8 @@ pub struct RelayLimits {
     pub max_devices_per_user: usize,
     pub max_queue_messages: usize,
     pub max_queue_bytes: usize,
+    /// Per-stream ceiling, negotiated independently with each exit.
+    pub http_window_kib: HttpWindow,
     pub operation_timeout: Duration,
 }
 
@@ -71,6 +74,7 @@ impl Default for RelayLimits {
             max_devices_per_user: 16,
             max_queue_messages: 128,
             max_queue_bytes: 4 * 1024 * 1024,
+            http_window_kib: HttpWindow::default(),
             operation_timeout: Duration::from_secs(30),
         }
     }
@@ -113,6 +117,14 @@ impl RelayLimits {
         if self.max_queue_bytes < 256 * 1024 || self.max_queue_bytes > 64 * 1024 * 1024 {
             return Err(ConfigError::Invalid(
                 "max_queue_bytes must be 256KiB..=64MiB",
+            ));
+        }
+        if !self.http_window_kib.is_standard()
+            && (self.max_queue_bytes != HttpWindow::RELAY_QUEUE_BYTES
+                || self.max_queue_messages < 128)
+        {
+            return Err(ConfigError::Invalid(
+                "http_window_kib above 128 requires max_queue_bytes = 67108864 and max_queue_messages >= 128",
             ));
         }
         if self.operation_timeout.is_zero() || self.operation_timeout > Duration::from_secs(300) {
@@ -785,6 +797,12 @@ pub struct ServeConfig {
     pub boot_id: String,
     #[serde(default)]
     pub deployment_incarnation: String,
+    /// Maximum number of connected device sessions this relay admits.  Each
+    /// session owns one control and one data WebSocket in steady state; the
+    /// bounded rotation overlap is accounted for separately by the
+    /// descriptor projection below.
+    #[serde(default = "default_max_devices")]
+    pub max_devices: usize,
     #[serde(default = "default_max_devices_per_user")]
     pub max_devices_per_user: usize,
     /// Per-`(tenant, device)` consumer admission permits, layered under the
@@ -794,6 +812,9 @@ pub struct ServeConfig {
     pub max_pending_operations_per_owner: usize,
     #[serde(default = "default_max_queue_bytes")]
     pub max_queue_bytes: usize,
+    /// Optional per-stream HTTP ceiling in KiB. Standard is 128.
+    #[serde(default)]
+    pub http_window_kib: HttpWindow,
     #[serde(default)]
     pub rotation: RotationConfig,
     /// M7 is opt-in.  Absence preserves the existing M1/M2 configuration
@@ -1218,6 +1239,14 @@ impl std::fmt::Debug for ServeConfig {
 }
 
 impl ServeConfig {
+    fn apply_limits(&self, limits: &mut RelayLimits) {
+        limits.max_devices = self.max_devices;
+        limits.max_devices_per_user = self.max_devices_per_user;
+        limits.max_pending_operations_per_owner = self.max_pending_operations_per_owner;
+        limits.max_queue_bytes = self.max_queue_bytes;
+        limits.http_window_kib = self.http_window_kib;
+    }
+
     /// Resolve the authoritative endpoint only when opening a connection.
     /// Offline config checks never open the URL file.
     ///
@@ -1353,21 +1382,9 @@ impl ServeConfig {
                 }
             }
         }
-        if self.max_devices_per_user == 0 || self.max_devices_per_user > 64 {
-            return Err(ConfigError::Invalid("max_devices_per_user must be 1..=64"));
-        }
-        if self.max_pending_operations_per_owner == 0
-            || self.max_pending_operations_per_owner > MAX_PENDING_OPERATIONS_PER_OWNER_CEILING
-        {
-            return Err(ConfigError::Invalid(
-                "max_pending_operations_per_owner must be 1..=128",
-            ));
-        }
-        if self.max_queue_bytes < 256 * 1024 || self.max_queue_bytes > 64 * 1024 * 1024 {
-            return Err(ConfigError::Invalid(
-                "max_queue_bytes must be 256KiB..=64MiB",
-            ));
-        }
+        let mut limits = RelayLimits::default();
+        self.apply_limits(&mut limits);
+        limits.validate()?;
         self.rotation.validate().map_err(ConfigError::Rotation)?;
         if let Some(cluster) = &self.cluster {
             cluster.validate_for_serve(
@@ -1466,16 +1483,25 @@ impl ServeConfig {
         Ok(())
     }
 
-    /// Descriptor floor for the public listeners (M6-C155). Each TCP
-    /// listener has a serving pool and refusal margin. MASQUE needs one
-    /// shared QUIC socket plus a loopback UDP pair for each H2 or H3 offer,
-    /// including offers awaiting application admission. Redis, peer and
-    /// metrics connections need additional descriptors.
+    /// Descriptor floor for the public listeners and upgraded device sockets
+    /// (M6-C155/M6-C601). Each TCP listener has a serving pool and refusal
+    /// margin. MASQUE needs one shared QUIC socket plus a loopback UDP pair for
+    /// each H2 or H3 offer, including offers awaiting application admission.
+    /// Every admitted device holds one control and one data WebSocket, and
+    /// scheduled rotation can hold a bounded extra data socket. Redis, peer
+    /// and metrics connections need additional descriptors.
+    pub fn upgraded_device_descriptor_demand(&self) -> u64 {
+        let steady = self.max_devices.saturating_mul(2) as u64;
+        let rotation = crate::actor::MAX_SCHEDULED_ROTATIONS_PREPARING as u64;
+        steady.saturating_add(rotation)
+    }
+
     pub fn listener_descriptor_demand(&self) -> u64 {
         let limit = self.listener_max_connections as u64;
         let tcp = 2 * (limit + self.listener_refusal_margin as u64);
         let udp = if self.device_masque { 1 + 4 * limit } else { 0 };
-        tcp + udp
+        tcp.saturating_add(udp)
+            .saturating_add(self.upgraded_device_descriptor_demand())
     }
 
     /// The startup warning for a soft `RLIMIT_NOFILE` (`None`: unlimited)
@@ -1492,10 +1518,15 @@ impl ServeConfig {
             };
             format!(
                 "tunnel-relay warning: open-file soft limit {soft} is below the {demand} descriptors \
-                 the public listeners can hold (2 x (listener_max_connections {} + \
-                 listener_refusal_margin {}){extra}). Accept will fail with EMFILE under load. \
-                 Raise it (ulimit -n, LimitNOFILE=) or lower listener_max_connections.",
-                self.listener_max_connections, self.listener_refusal_margin
+                 the public listeners and upgraded device WebSockets can hold (2 x \
+                 (listener_max_connections {} + listener_refusal_margin {}){extra} + \
+                 2 x max_devices {} + {} transient rotation data sockets). Accept will fail \
+                 with EMFILE under load. Raise it (ulimit -n, LimitNOFILE=), lower \
+                 listener_max_connections, or lower max_devices.",
+                self.listener_max_connections,
+                self.listener_refusal_margin,
+                self.max_devices,
+                crate::actor::MAX_SCHEDULED_ROTATIONS_PREPARING,
             )
         })
     }
@@ -1595,9 +1626,7 @@ impl ServeConfig {
         if !self.deployment_incarnation.is_empty() {
             options.deployment_incarnation = self.deployment_incarnation.clone();
         }
-        options.limits.max_devices_per_user = self.max_devices_per_user;
-        options.limits.max_pending_operations_per_owner = self.max_pending_operations_per_owner;
-        options.limits.max_queue_bytes = self.max_queue_bytes;
+        self.apply_limits(&mut options.limits);
         options.rotation = self.rotation.clone();
         let listener_options = self
             .listener_options()
@@ -1688,9 +1717,7 @@ impl ServeConfig {
         if !self.deployment_incarnation.is_empty() {
             options.deployment_incarnation = self.deployment_incarnation.clone();
         }
-        options.limits.max_devices_per_user = self.max_devices_per_user;
-        options.limits.max_pending_operations_per_owner = self.max_pending_operations_per_owner;
-        options.limits.max_queue_bytes = self.max_queue_bytes;
+        self.apply_limits(&mut options.limits);
         options.rotation = self.rotation.clone();
         options.cluster = self.cluster.clone();
         crate::Relay::start_with_peer_and_listener_options(
@@ -1752,9 +1779,7 @@ impl ServeConfig {
         if !self.deployment_incarnation.is_empty() {
             options.deployment_incarnation = self.deployment_incarnation.clone();
         }
-        options.limits.max_devices_per_user = self.max_devices_per_user;
-        options.limits.max_pending_operations_per_owner = self.max_pending_operations_per_owner;
-        options.limits.max_queue_bytes = self.max_queue_bytes;
+        self.apply_limits(&mut options.limits);
         options.rotation = self.rotation.clone();
         options.cluster = self.cluster.clone();
         crate::Relay::start_embedded(
@@ -1781,6 +1806,10 @@ fn default_consumer_bind() -> SocketAddr {
 
 fn default_device_bind() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 9443))
+}
+
+fn default_max_devices() -> usize {
+    RelayLimits::default().max_devices
 }
 
 fn default_max_devices_per_user() -> usize {
@@ -2514,21 +2543,22 @@ consumer_tls_private_key = "consumer-key.pem"
         )
     }
 
-    /// M6-C155: the startup check warns when the soft descriptor limit is
-    /// below what the two listeners can hold, and never when it fits or is
-    /// unlimited.
+    /// M6-C155/M6-C601: the startup check warns when the soft descriptor
+    /// limit is below what the two listeners and upgraded device sockets can
+    /// hold, and never when it fits or is unlimited.
     #[test]
     fn descriptor_limit_warning_follows_listener_capacity() {
         let config = ServeConfig::parse(valid_toml()).expect("valid");
-        assert_eq!(config.listener_descriptor_demand(), 160);
+        assert_eq!(config.upgraded_device_descriptor_demand(), 2_056);
+        assert_eq!(config.listener_descriptor_demand(), 2_216);
         assert!(config.descriptor_limit_warning(None).is_none());
-        assert!(config.descriptor_limit_warning(Some(160)).is_none());
+        assert!(config.descriptor_limit_warning(Some(2_216)).is_none());
         assert!(config.descriptor_limit_warning(Some(1_048_576)).is_none());
         let warning = config
-            .descriptor_limit_warning(Some(159))
+            .descriptor_limit_warning(Some(2_215))
             .expect("a limit below demand warns");
         assert!(
-            warning.contains("159") && warning.contains("160"),
+            warning.contains("2215") && warning.contains("2216"),
             "{warning}"
         );
         let large = ServeConfig::parse(&format!(
@@ -2536,21 +2566,26 @@ consumer_tls_private_key = "consumer-key.pem"
             valid_toml()
         ))
         .expect("large");
-        assert_eq!(large.listener_descriptor_demand(), 8_224);
+        assert_eq!(large.listener_descriptor_demand(), 10_280);
         assert!(large.descriptor_limit_warning(Some(256)).is_some());
+
+        let fleet = ServeConfig::parse(&format!("max_devices = 25000\n{}", valid_toml()))
+            .expect("fleet-sized device limit");
+        assert_eq!(fleet.upgraded_device_descriptor_demand(), 50_008);
+        assert_eq!(fleet.listener_descriptor_demand(), 50_168);
 
         let mut masque = config;
         masque.device_masque = true;
-        assert_eq!(masque.listener_descriptor_demand(), 417);
+        assert_eq!(masque.listener_descriptor_demand(), 2_473);
         let warning = masque
-            .descriptor_limit_warning(Some(416))
+            .descriptor_limit_warning(Some(2_472))
             .expect("UDP descriptors counted");
-        assert!(warning.contains("417") && warning.contains("MASQUE"));
-        assert!(masque.descriptor_limit_warning(Some(417)).is_none());
+        assert!(warning.contains("2472") && warning.contains("2473") && warning.contains("MASQUE"));
+        assert!(masque.descriptor_limit_warning(Some(2_473)).is_none());
         assert!(masque.descriptor_limit_warning(None).is_none());
         masque.listener_max_connections = 1;
         masque.listener_refusal_margin = 0;
-        assert_eq!(masque.listener_descriptor_demand(), 7);
+        assert_eq!(masque.listener_descriptor_demand(), 2_063);
     }
 
     /// M6-C153: the listener limit and refusal margin are configurable,
@@ -2804,6 +2839,44 @@ profiles = ["http-proxy-v1"]
     }
 
     #[test]
+    fn max_devices_is_configurable_for_standalone_and_embedded_relays() {
+        let default = ServeConfig::parse(valid_toml()).expect("valid serve configuration");
+        assert_eq!(default.max_devices, 1_024);
+        assert_eq!(default.max_devices_per_user, 16);
+
+        let configured = ServeConfig::parse(&format!("max_devices = 25000\n{}", valid_toml()))
+            .expect("fleet-sized device limit parses");
+        assert_eq!(configured.max_devices, 25_000);
+        let mut limits = RelayLimits::default();
+        configured.apply_limits(&mut limits);
+        assert_eq!(limits.max_devices, 25_000);
+        assert_eq!(limits.max_devices_per_user, 16);
+        limits.validate().expect("fleet-sized limits validate");
+
+        let embedded = ServeConfig::parse(&format!(
+            "max_devices = 25000\n{}",
+            embedded_toml("relay_hostnames = [\"relay.example.test\"]")
+        ))
+        .expect("embedded fleet-sized device limit parses");
+        let mut embedded_limits = RelayLimits::default();
+        embedded.apply_limits(&mut embedded_limits);
+        assert_eq!(embedded_limits.max_devices, 25_000);
+        assert_eq!(embedded_limits.max_devices_per_user, 16);
+
+        for value in ["0", "1000001", "-1", "1000001.0", "true", "\"25000\""] {
+            let error = ServeConfig::parse(&format!("max_devices = {value}\n{}", valid_toml()))
+                .expect_err(&format!("accepted invalid max_devices {value}"));
+            if value == "0" || value == "1000001" {
+                assert_eq!(
+                    error.to_string(),
+                    "max_devices must be 1..=1000000",
+                    "unexpected bound error for {value}: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn per_owner_admission_bound_rejects_zero_and_above_the_ceiling() {
         let limits = |max_pending_operations_per_owner| RelayLimits {
             max_pending_operations_per_owner,
@@ -2832,6 +2905,43 @@ profiles = ["http-proxy-v1"]
         limits(1)
             .validate()
             .expect("a deliberate lower bound validates");
+    }
+
+    #[test]
+    fn extended_http_credit_requires_explicit_queue_space_on_every_start_path() {
+        let standard = ServeConfig::parse(valid_toml()).expect("ordinary relay");
+        assert_eq!(standard.http_window_kib, HttpWindow::Standard);
+        let explicit = format!("max_queue_bytes = 67108864\n{}", valid_toml());
+        assert!(
+            ServeConfig::parse(&explicit)
+                .expect("large queue")
+                .http_window_kib
+                .is_standard()
+        );
+        for (kib, mode) in [(512, HttpWindow::KiB512), (1024, HttpWindow::MiB1)] {
+            let field = format!("http_window_kib = {kib}\n");
+            let input = format!("{field}{}", valid_toml());
+            assert!(ServeConfig::parse(&input).is_err());
+            assert!(ServeConfig::parse(&format!("max_queue_bytes = 67108863\n{input}")).is_err());
+            let config =
+                ServeConfig::parse(&format!("{field}{explicit}")).expect("matching limits");
+            let mut limits = RelayLimits::default();
+            config.apply_limits(&mut limits);
+            assert_eq!(limits.http_window_kib, mode);
+            assert_eq!(limits.max_queue_bytes, 64 * 1024 * 1024);
+            limits.validate().expect("valid SDK limits");
+            limits.max_queue_messages = 127;
+            assert!(limits.validate().is_err());
+            limits.max_queue_messages = 128;
+            limits.max_queue_bytes -= 1;
+            assert!(limits.validate().is_err());
+        }
+        for value in ["0", "256", "513", "2048", "-1", "512.0", "true", "'512'"] {
+            assert!(
+                ServeConfig::parse(&format!("http_window_kib = {value}\n{explicit}")).is_err(),
+                "{value}"
+            );
+        }
     }
 
     #[test]

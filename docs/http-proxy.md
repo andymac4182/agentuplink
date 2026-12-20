@@ -119,6 +119,10 @@ The token needs the configured tenant OIDC issuer and audience and the `http:inv
 
 ## Active-active client groups
 
+For a large tenant, read [how Redis narrows a group lookup](exit-fleets.md#how-redis-narrows-a-group-lookup)
+and the [offline index upgrade](exit-fleets.md#upgrade-an-existing-namespace)
+before changing an existing installation.
+
 Give A and B separate [device identities](device-certificate-lifecycle.md).
 For the same logical service, each device exports the same service UUID.
 The two exports can point to different instances of the same application.
@@ -191,6 +195,13 @@ in-flight response.
   The order in which replies arrive cannot change the round-robin order.
   A failed lookup or timeout stops dispatch, even if a sibling is ready.
   The relay also refuses larger groups before dispatch.
+- Before reading the body, the ingress relay reserves one request slot on
+  the next eligible exit in turn. If A has reached its per-owner limit on
+  this relay, a new group request can go to B. When every exit in the
+  preferred set is full, the relay returns HTTP 429 with `ADMISSION_LIMIT`
+  and `not_dispatched`. A full relay can also reject the request at its
+  global limit. Each relay tracks its own slots. This check cannot predict
+  a later refusal at a remote owner, on the stream or at the destination.
 - Each relay keeps up to 1,024 independent round-robin positions. A restart
   or eviction resets the position. Sessions, grants and bearer tokens are
   never cached in that table.

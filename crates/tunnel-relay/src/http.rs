@@ -66,6 +66,10 @@ const STREAM_RECORD_LIMIT: ConsumerRecordLimit = ConsumerRecordLimit::new(MAX_BO
 // Includes the record prefix and the largest unmasked WebSocket frame header.
 const MAX_ECHO_WRITE_BYTES: usize = MAX_BODY_BYTES + MAX_ECHO_CANARY_BYTES + 4 + 10;
 
+// Idle exits keep a control WebSocket even without HTTP traffic. This
+// sets the initial read size only. Message and frame limits stay unchanged.
+const DEVICE_CONTROL_READ_BYTES: usize = 4 * 1024;
+
 /// The phase of a one-shot fixture barrier.  Every barrier below is the same
 /// machine: idle -> armed -> held -> released, with a release from armed for
 /// a barrier nothing ever reached.  A barrier is never reusable.
@@ -504,8 +508,8 @@ use tunnel_cluster::{
 
 use crate::{
     actor::{
-        CarrierKey, ConsumerStreamRegistration, EchoOutcome, RelayError, RelayHandle, SessionKey,
-        TerminalCleanupGuard,
+        ConsumerStreamRegistration, DataRegistration, EchoOutcome, RelayError, RelayHandle,
+        SessionKey, TerminalCleanupGuard,
     },
     config::RelayLimits,
     consumer_framing::{ConsumerRecordAssembler, ConsumerRecordCursor, ConsumerRecordLimit},
@@ -579,6 +583,7 @@ pub(crate) struct ScopedAdmission {
 const SCOPED_ADMISSION_QUEUE: usize = 64;
 
 enum ScopedAdmissionRequest {
+    Group(exit_node_group::Turn),
     Acquire {
         scope: OwnerScope,
         reply: oneshot::Sender<Option<ScopedAdmissionPermit>>,
@@ -589,7 +594,9 @@ enum ScopedAdmissionRequest {
         reply: oneshot::Sender<usize>,
     },
     #[cfg(test)]
-    TrackedScopes { reply: oneshot::Sender<usize> },
+    TrackedScopes {
+        reply: oneshot::Sender<usize>,
+    },
 }
 
 impl ScopedAdmission {
@@ -668,6 +675,7 @@ async fn run_scoped_admission(
     permits: usize,
     released: Arc<AtomicBool>,
 ) {
+    let mut turns = exit_node_group::Turns::default();
     let mut scopes: HashMap<OwnerScope, Arc<Semaphore>> = HashMap::new();
     while let Some(request) = requests.recv().await {
         // Drop idle entries.  Only this task acquires, so an entry with its
@@ -677,21 +685,20 @@ async fn run_scoped_admission(
         if released.swap(false, Ordering::AcqRel) {
             scopes.retain(|_, semaphore| semaphore.available_permits() < permits);
         }
+        let mut acquire = |scope| {
+            let semaphore = scopes
+                .entry(scope)
+                .or_insert_with(|| Arc::new(Semaphore::new(permits)));
+            let permit = Arc::clone(semaphore).try_acquire_owned().ok()?;
+            Some(ScopedAdmissionPermit {
+                released: Arc::clone(&released),
+                permit: Some(permit),
+            })
+        };
         match request {
+            ScopedAdmissionRequest::Group(turn) => turns.reserve(turn, acquire),
             ScopedAdmissionRequest::Acquire { scope, reply } => {
-                let semaphore = Arc::clone(
-                    scopes
-                        .entry(scope)
-                        .or_insert_with(|| Arc::new(Semaphore::new(permits))),
-                );
-                let permit =
-                    semaphore
-                        .try_acquire_owned()
-                        .ok()
-                        .map(|permit| ScopedAdmissionPermit {
-                            released: Arc::clone(&released),
-                            permit: Some(permit),
-                        });
+                let permit = acquire(scope);
                 // A caller that left drops the permit with the reply, which
                 // releases it and marks its entry for reclaim.
                 let _ = reply.send(permit);
@@ -749,9 +756,6 @@ pub(crate) struct HttpState {
     /// contradicts the multi-user isolation requirement in AGENTS.md and the
     /// tenant-scoped invariants in docs/cluster.md.
     pub(crate) scoped_admission: Arc<ScopedAdmission>,
-    /// Per-ingress scheduling hints only. Membership and grants are read on
-    /// every request from the authenticated tenant's catalog.
-    group_turns: Arc<exit_node_group::Turns>,
     /// Optional cluster forwarding context.  `None` preserves the local M1/M2
     /// listener behavior for single-relay deployments and existing tests.
     pub(crate) peer: Option<Arc<PeerRuntime>>,
@@ -872,7 +876,6 @@ pub(crate) fn consumer_router_with_peer_and_barriers(
         catalog: Some(catalog),
         oidc: Some(oidc),
         admission: Arc::new(Semaphore::new(limits.max_pending_operations)),
-        group_turns: Arc::default(),
         scoped_admission: ScopedAdmission::new(
             limits.max_pending_operations_per_owner,
             limits.max_pending_operations,
@@ -1093,7 +1096,9 @@ fn device_routes_and_state(
         }));
     }
     let steady_device_capacity = limits.max_devices.saturating_mul(2);
-    let admission = Arc::new(Semaphore::new(steady_device_capacity));
+    // Data sockets need headroom even when all steady pairs are live. A
+    // control cannot spend it. The actor still validates every opaque ticket.
+    let admission = device_proof::device_socket_pool(steady_device_capacity);
     let device_key_proof = device_key_proof
         .map(|config| device_proof::DeviceKeyProof::new(config, steady_device_capacity));
     let state = HttpState {
@@ -1101,7 +1106,6 @@ fn device_routes_and_state(
         catalog,
         oidc: None,
         admission,
-        group_turns: Arc::default(),
         // Device sockets authenticate with their own mTLS identity and are
         // already bounded per device by the actor; the consumer-side per-owner
         // bound is carried here only so both routers share one state type.
@@ -2801,6 +2805,20 @@ pub(crate) async fn service_and_grant_of_type(
     service: &str,
     service_type: &str,
 ) -> Result<(Uuid, tunnel_catalog::GrantSnapshot, serde_json::Value), Response> {
+    service_and_grant_from_read(state, consumer, device_id, service, service_type, None).await
+}
+
+// Only the pinned HTTP proxy has a device before authenticating the
+// consumer. It may carry this request's indexed read across that boundary.
+// Group selection always calls with None, after taking the owner permit.
+async fn service_and_grant_from_read(
+    state: &HttpState,
+    consumer: &tunnel_catalog::AuthenticatedConsumer,
+    device_id: Uuid,
+    service: &str,
+    service_type: &str,
+    read: Option<Box<tunnel_catalog::DeviceService>>,
+) -> Result<(Uuid, tunnel_catalog::GrantSnapshot, serde_json::Value), Response> {
     let Some(catalog) = state.catalog.as_ref() else {
         return Err(error_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2809,51 +2827,78 @@ pub(crate) async fn service_and_grant_of_type(
             "not_dispatched",
         ));
     };
-    // Re-read the selected device even after group selection. The complete
-    // visible service list is needed to reject ambiguous labels.
-    let device = catalog
-        .visible_device(consumer, device_id, Utc::now())
-        .await
-        .map_err(catalog_error)?
-        .filter(|device| device.tenant_id == consumer.tenant_id && device.device_id == device_id)
-        .ok_or_else(|| {
-            error_response(
-                StatusCode::NOT_FOUND,
-                "DEVICE_NOT_FOUND",
-                "not found",
-                "not_dispatched",
-            )
-        })?;
-    // The shared resolver decides identifier-versus-label, existence and
-    // ambiguity for every path; this route only maps its typed outcome onto
-    // the public response and never selects a first match itself.
-    let service_id = crate::routing::resolve_service(
-        &device.services,
-        ServiceTarget::parse(service),
-        service_type,
-    )
-    .map_err(service_resolution_response)?;
-    let capabilities = device
-        .services
-        .iter()
-        .find(|candidate| candidate.service_id == service_id)
-        .map_or(serde_json::Value::Null, |candidate| {
-            candidate.capabilities.clone()
-        });
-    let read_started = Utc::now();
-    let grant = catalog
-        .authorize(consumer, device_id, service_id, read_started, Utc::now())
-        .await
-        .map_err(catalog_error)?
-        .ok_or_else(|| {
-            log_consumer_grant_refusal(service_type, consumer, device_id, Some(service_id));
-            error_response(
-                StatusCode::FORBIDDEN,
-                "FORBIDDEN",
-                "service is not authorized",
-                "not_dispatched",
-            )
-        })?;
+    let target = ServiceTarget::parse(service);
+    // Re-read the selected device even after group selection. The full
+    // visible service list is necessary to reject ambiguous labels.
+    let resolve = |device: Option<tunnel_catalog::DeviceSummary>| {
+        let device = device
+            .filter(|device| {
+                device.tenant_id == consumer.tenant_id && device.device_id == device_id
+            })
+            .ok_or_else(|| {
+                error_response(
+                    StatusCode::NOT_FOUND,
+                    "DEVICE_NOT_FOUND",
+                    "not found",
+                    "not_dispatched",
+                )
+            })?;
+        // The shared resolver decides identifier-versus-label, existence and
+        // ambiguity for every path; this route only maps its typed outcome onto
+        // the public response and never selects a first match itself.
+        let service_id = crate::routing::resolve_service(&device.services, target, service_type)
+            .map_err(service_resolution_response)?;
+        let capabilities = device
+            .services
+            .iter()
+            .find(|candidate| candidate.service_id == service_id)
+            .map_or(serde_json::Value::Null, |candidate| {
+                candidate.capabilities.clone()
+            });
+        Ok::<_, Response>((service_id, capabilities))
+    };
+    let ((service_id, capabilities), grant) = match target {
+        ServiceTarget::Id(id) if service_type == crate::HTTP_FORWARD_SERVICE_TYPE => {
+            let (device, grant) = match read {
+                Some(snapshot) if snapshot.device_id == device_id && snapshot.service_id == id => {
+                    (snapshot.device, snapshot.grant)
+                }
+                Some(_) => {
+                    return Err(failure_outcome(
+                        "AUTHORIZATION_UNAVAILABLE",
+                        "not_dispatched",
+                    ));
+                }
+                None => catalog
+                    .visible_device_and_grant(consumer, device_id, id, Utc::now())
+                    .await
+                    .map_err(catalog_error)?,
+            };
+            (resolve(device)?, grant)
+        }
+        _ => {
+            let device = catalog
+                .visible_device(consumer, device_id, Utc::now())
+                .await
+                .map_err(catalog_error)?;
+            let found = resolve(device)?;
+            let read_started = Utc::now();
+            let grant = catalog
+                .authorize(consumer, device_id, found.0, read_started, Utc::now())
+                .await
+                .map_err(catalog_error)?;
+            (found, grant)
+        }
+    };
+    let grant = grant.ok_or_else(|| {
+        log_consumer_grant_refusal(service_type, consumer, device_id, Some(service_id));
+        error_response(
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN",
+            "service is not authorized",
+            "not_dispatched",
+        )
+    })?;
     Ok((service_id, grant, capabilities))
 }
 
@@ -3109,12 +3154,14 @@ async fn control(
         Ok(authentication) => authentication,
         Err(response) => return *response,
     };
-    let admission = match DeviceSocketAdmission::reserve(&state, authentication) {
-        Ok(admission) => admission,
-        Err(response) => return *response,
-    };
+    let admission =
+        match DeviceSocketAdmission::reserve(&state, authentication, DeviceProofRole::Control) {
+            Ok(admission) => admission,
+            Err(response) => return *response,
+        };
     upgrade
         .protocols([accepted_subprotocol])
+        .read_buffer_size(DEVICE_CONTROL_READ_BYTES)
         .max_message_size(state.limits.max_control_bytes)
         .max_frame_size(state.limits.max_control_bytes)
         .write_buffer_size(0)
@@ -3189,10 +3236,11 @@ async fn data(
     }
     // `429 SOCKET_LIMIT`: the ticket has been parsed from the header above
     // and not redeemed (see the note at the top of this handler).
-    let admission = match DeviceSocketAdmission::reserve(&state, authentication) {
-        Ok(admission) => admission,
-        Err(response) => return *response,
-    };
+    let admission =
+        match DeviceSocketAdmission::reserve(&state, authentication, DeviceProofRole::Data) {
+            Ok(admission) => admission,
+            Err(response) => return *response,
+        };
     upgrade
         .protocols([accepted_subprotocol])
         .max_message_size(tunnel_protocol::MAX_FRAME_LEN)
@@ -3246,15 +3294,14 @@ impl DeviceSocketAdmission {
     fn reserve(
         state: &HttpState,
         authentication: DeviceAuthentication,
+        role: DeviceProofRole,
     ) -> Result<Self, Box<Response>> {
         let reserved = match authentication {
-            DeviceAuthentication::Tls(identity) => state
-                .admission
-                .clone()
-                .try_acquire_owned()
-                .ok()
-                .map(|permit| Self::Tls(identity, permit))
-                .ok_or("device socket capacity exhausted"),
+            DeviceAuthentication::Tls(identity) => {
+                device_proof::try_device_socket_permit(&state.admission, role)
+                    .map(|permit| Self::Tls(identity, permit))
+                    .ok_or("device socket capacity exhausted")
+            }
             DeviceAuthentication::KeyProof(key_proof) => key_proof
                 .try_begin()
                 .map(Self::KeyProof)
@@ -3274,7 +3321,7 @@ impl DeviceSocketAdmission {
     /// proof where one is owed.  Key-proof sockets use their own aggregate
     /// pool: data may consume its bounded overlap headroom, while controls
     /// stop at the steady ceiling and leave that headroom available.  The
-    /// mTLS path retains the base pool and its pre-upgrade behavior. `None`:
+    /// mTLS path enforces the same rule before upgrade in a separate pool. `None`:
     /// the socket was answered with its typed close and the caller drops it;
     /// no permit is held.
     async fn authenticate(
@@ -4507,7 +4554,7 @@ async fn handle_peer_device_data(
     // owner then sees those carriers vanish and closes their sessions with
     // `RECOVERY_START_FAILED`.  One refused attachment must never cost another
     // device its session.
-    let registration = match handle.attach_forwarded_data(device, spki, ticket).await {
+    let mut registration = match handle.attach_forwarded_data(device, spki, ticket).await {
         Ok(registration) => registration,
         Err(_) => {
             // Forbidden, not unavailable: the ticket was refused on its merits
@@ -4518,7 +4565,7 @@ async fn handle_peer_device_data(
         }
     };
     let carrier = registration.carrier.clone();
-    let mut outbound = registration.rx;
+    let outbound = &mut registration.rx;
     let mut cleanup = handle.data_cleanup_guard(carrier.clone());
     let peer_idle_timeout = recv.idle_timeout();
     let mut last_peer_inbound = tokio::time::Instant::now();
@@ -4623,14 +4670,13 @@ async fn handle_peer_device_data(
         Ok(())
     }
     .await;
-    outbound.close();
-    while outbound.try_recv().is_ok() {}
     if let Err(error) = &result {
         // Recorded before the forwarded data carrier is disconnected.
         handle.record_peer_fault(fault, error);
         send.cancel();
         recv.cancel();
     }
+    registration.close_for_disconnect();
     if matches!(
         timeout(Duration::from_secs(5), handle.disconnect_data(carrier)).await,
         Ok(true)
@@ -5355,13 +5401,13 @@ async fn handle_data(
     ticket: String,
     handle: RelayHandle,
 ) {
-    let registration = match handle.attach_data(identity, ticket).await {
+    let mut registration = match handle.attach_data(identity, ticket).await {
         Ok(value) => value,
         Err(_) => return,
     };
     let carrier = registration.carrier.clone();
     let mut cleanup = handle.data_cleanup_guard(carrier.clone());
-    let mut rx = registration.rx;
+    let rx = &mut registration.rx;
     // EC-061: see `handle_control`.  Every break below sets this first.
     // Deliberately uninitialised: every exit from the loop below assigns a
     // cause before it breaks, and leaving this without a default makes the
@@ -5406,9 +5452,7 @@ async fn handle_data(
             }
         }
     }
-    rx.close();
-    while rx.try_recv().is_ok() {}
-    finish_data_task(&handle, carrier, closure_cause, &mut cleanup).await;
+    finish_data_task(&handle, &mut registration, closure_cause, &mut cleanup).await;
 }
 
 /// EC-061: the single exit of the owner-local data carrier task.
@@ -5418,10 +5462,11 @@ async fn handle_data(
 /// in `disconnect_data_at` when it drops `data_tx` and `active_carrier`.
 async fn finish_data_task(
     handle: &RelayHandle,
-    carrier: CarrierKey,
+    registration: &mut DataRegistration,
     cause: TaskClosureCause,
     cleanup: &mut TerminalCleanupGuard,
 ) {
+    let carrier = registration.carrier.clone();
     handle.record_task_closure(
         &TaskClosureScope {
             tenant_id: carrier.session.tenant_id,
@@ -5433,6 +5478,7 @@ async fn finish_data_task(
         TaskClosureStage::Data,
         cause,
     );
+    registration.close_for_disconnect();
     if matches!(
         timeout(Duration::from_secs(5), handle.disconnect_data(carrier)).await,
         Ok(true)

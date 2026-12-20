@@ -54,6 +54,191 @@ function report(overrides = {}) {
   }
 }
 
+test('fleet reports require live owners, steady session samples and scheduled rotation proof', () => {
+  const status = {ready:19998, connected:19998, not_ready:0, rotatedSinceVerification:19998,
+    session_changes:0, recoveries_sum:0, socket_timeouts:0, establishedDeviceSockets:40000,
+    leases:{verified:19998, minRemainingMs:5110}}
+  const fleet = {connected:20000, registered:25000, idle:19998, initial:status, before:status,
+    activeRotationsBefore:{a:1,b:0}, activeRotationsTotal:{a:2,b:1},
+    routesBefore:{individual:4,members:2,groupCalls:3},routesAfter:{individual:4,members:2,groupCalls:2},
+    after:status, stopMs:43, extra:'opaque', recovery:{keys:220005, elapsedMs:11390}}
+  const sampled = {deviceSessions:{min:20000,max:20000}, deviceSockets:{min:40000,max:40006},
+    sessionsOwnerWriteUnknown:{max:0}, ready:{min:1}}
+  const valid = step({attempted:4,ok:4,failed:0,failures:[],errors:{},exits:{a:4,b:0,l:0},
+    metrics:{sampleCount:3,sampled}, phase:0, rotations:{a:1,b:1}, recoveries:{a:0,b:0}})
+  const view = (changes = {}, overrides = {}) => render(report({selector:'a', connection:'h2', requireRotation:true,
+    fleet:{...fleet, ...changes}, requestedSteps:1, plan:[{phase:0,profile:'small'}], steps:[valid], ...overrides}))
+  assert.match(view(), /class="pass">Pass/)
+  assert.match(view(), /25,000 registered in one tenant/)
+  const setup = {registrationPages:1563, provisionMs:31000, registrationRedisScripts:{calls:1566},
+    registrationRedisPeakMs:{fsync:178,write:2,command:3}}
+  assert.match(view(setup), /1,563 owner pages in 31,000 ms/)
+  assert.match(view(setup), /Peak file sync 178 ms/)
+  assert.match(view({...setup,registrationPages:1}), /class="fail">Fail/)
+  assert.match(view({...setup,registrationRedisScripts:{calls:10}}), /class="fail">Fail/)
+  const failure = {failure:'opaque', failureClass:'write_unknown_timeout', registrationFloor:6000}
+  assert.match(view(failure), /Registration stopped after at least 6,000 additional exits/)
+  assert.match(view(failure), /Write outcome unknown/)
+  assert.match(view(failure), /class="fail">Fail/)
+  assert.doesNotMatch(view({...failure, failureClass:'opaque'}), /opaque/)
+  const ramp = {sampleCount:101,durationMs:100000,peakQueue:80,queueCapacity:128,peakDevicePressure:1,
+    uncertainOwners:0,deviceRefusals:0,registrationConflicts:0,peakSessions:20000,peakSockets:40004,
+    actorBusyMicroseconds:50000000,extra:'opaque'}
+  assert.match(view({ramp}), /peak queue 80 of 128/)
+  const rampProcesses = {relay:{peakSampledRssKiB:67890}, idleSdk:{peakSampledRssKiB:98765}}
+  assert.match(view({ramp,rampProcesses}), /Peak sampled memory during connection ramp/)
+  assert.match(view({ramp}), /actor busy at least 50/)
+  assert.doesNotMatch(view({ramp}), /opaque/)
+  assert.match(view({ramp,activeRotationsTotal:{a:1,b:1}}), /class="fail">Fail/)
+  assert.match(view({ramp}), /SDK routing checks before and after traffic/)
+  const partial = (registered, members) => {
+    const pair = {...status, ready:2, connected:2, rotatedSinceVerification:2, establishedDeviceSockets:8,
+      leases:{verified:2, minRemainingMs:6110}}
+    const probe = {individual:2, members, groupCalls:members}
+    const counters = {...sampled, deviceSessions:{min:4, max:4}, deviceSockets:{min:8, max:8}}
+    return view({connected:4, registered, idle:2, initial:pair, before:pair, after:pair, routesBefore:probe,
+      routesAfter:probe, ramp:{...ramp, peakSessions:4, peakSockets:8}},
+      {steps:[{...valid, metrics:{...valid.metrics, sampled:counters}}]})
+  }
+  assert.match(partial(4, 0), /members reached through an additional group 0/)
+  assert.match(partial(5, 1), /members reached through an additional group 1/)
+  assert.match(partial(4, 1), /class="fail">Fail/)
+  assert.match(partial(5, 0), /class="fail">Fail/)
+  for (const bad of [null,{individual:4,members:1,groupCalls:4},{individual:4,members:2,groupCalls:1}]) {
+    assert.match(view({ramp,routesBefore:bad}), /class="fail">Fail/)
+  }
+  for (const changes of [{peakSockets:40009}, {peakSessions:19999}, {deviceRefusals:1},
+    {uncertainOwners:1}, {peakQueue:129}, {sampleCount:1}]) {
+    assert.match(view({ramp:{...ramp,...changes}}), /class="fail">Fail/)
+  }
+  const excess = {...sampled, deviceSockets:{min:40000,max:40009}}
+  assert.match(view({}, {steps:[{...valid, metrics:{sampled:excess}}]}), /class="fail">Fail/)
+  const observation = view({recoveryProcesses:{worker:{peakSampledRssKiB:1024},redis:{peakSampledRssKiB:1500}},
+    recoveryRedisPeakMs:{command:900}})
+  assert.match(observation, /Peak sampled memory during recovery observation/)
+  assert.match(observation, /Longest recorded Redis command during observation 900 ms/)
+  assert.match(view(), /40,000/)
+  assert.doesNotMatch(view(), /opaque/)
+  const plan = ['small', 'medium', 'upload', 'download'].map((profile, phase) => ({profile, phase}))
+  const steps = plan.map(stage => ({...valid, ...stage, rotations:stage.phase ? {a:0,b:0} : valid.rotations}))
+  const suite = {plan, steps, requestedSteps:4}
+  assert.match(view({}, suite), /class="pass">Pass/)
+  const maintenance = {ticks:103, tickMicroseconds:103000, maxTickMicroseconds:5420, dueDispatches:990,
+    identityRechecks:70000, oldestLeaseAgeMs:{max:10432}, queued:{max:3456}, inFlight:{max:64}, note:'opaque',
+    identityLookupErrors:0, identityTimeouts:0, renewErrors:0,
+    unknownOwnerWrites:0, unknownOwnerReadbacks:0, authoritySessionClosures:0}
+  const measured = steps.map(s => ({...s, metrics:{...s.metrics, optional:{maintenance}}}))
+  const html = view({}, {...suite, steps:measured})
+  assert.match(html, /class="pass">Pass/)
+  assert.match(html, /Relay maintenance during traffic/)
+  const stageChecks = {small:status, medium:status, upload:status}
+  const checked = {...suite, steps:measured}
+  assert.match(view({...setup,stageChecks}, checked), /After upload/)
+  assert.match(view({...setup,stageChecks}, checked), /class="pass">Pass/)
+  assert.match(view(setup, checked), /class="fail">Fail/)
+  for (const bad of [null, {...status,rotatedSinceVerification:19997}, {...status,session_changes:1},
+    {...status,leases:{verified:19997,minRemainingMs:5000}}, {...status,establishedDeviceSockets:40009},
+    {...status,establishedSocketScans:[40000,40001]}, {...status,establishedSocketScans:[40001,40001,40001,40000]}]) {
+    assert.match(view({...setup,stageChecks:{...stageChecks,medium:bad}}, checked), /class="fail">Fail/)
+  }
+  assert.match(view({...setup,stageChecks}, {...checked,
+    plan:plan.map(stage=>({...stage,seconds:30}))}), /class="fail">Fail/)
+  assert.match(html, /70,000/)
+  assert.match(html, /5.42 ms/)
+  assert.doesNotMatch(html, /opaque/)
+  assert.match(view({}, {...suite, steps:measured.with(3, steps[3])}), /class="fail">Fail/)
+  maintenance.identityLookupErrors = 4
+  maintenance.identityTimeouts = 3
+  const loss = view({...setup,stageChecks}, checked)
+  assert.match(loss, /class="fail">Fail/)
+  assert.match(loss, /Authority events during timed traffic/)
+  assert.doesNotMatch(loss, /opaque/)
+  maintenance.identityLookupErrors = 0
+  maintenance.identityTimeouts = 0
+  maintenance.inFlight.max = 65
+  assert.match(view({}, {...suite, steps:measured}), /class="fail">Fail/)
+  for (const overrides of [{steps:steps.slice(0, 1)}, {steps:steps.toReversed()}, {requestedSteps:1},
+    {steps:steps.with(2, {...steps[2], metrics:{}})}, {steps:steps.with(3, {...steps[3], profile:'small'})},
+    {steps:steps.with(0, {...steps[0], recoveries:{a:1,b:0}})}, {plan:plan.slice(1)}]) {
+    assert.match(view({}, {...suite, ...overrides}), /class="fail">Fail/)
+  }
+  for (const changes of [{after:{...status,rotatedSinceVerification:19997}}, {before:null},
+    {initial:{...status,establishedDeviceSockets:39999}}, {connected:'20000'}, {failure:'opaque'}]) {
+    assert.match(view(changes), /class="fail">Fail/)
+    assert.doesNotMatch(view(changes), /opaque/)
+  }
+})
+
+test('recovery reports require the observed data cut and one retained replacement', () => {
+  const burst = step({
+    profile: 'download', attempted: 4, ok: 4, failed: 0, failures: [], errors: {},
+    exits: {a: 4, b: 0, l: 0}, tunnelConnectionsA: 3, dataInterruptions: 1,
+    rotations: {a: 1, b: 0}, recoveries: {a: 1, b: 0},
+  })
+  const scenario = (changes = {}) => render(report({
+    selector: 'a', connection: 'h2', interruptAfterKiB: 512, steps: [{...burst, ...changes}],
+  }))
+  assert.match(scenario(), /Recovery test · interrupt exit A after 512 KiB/)
+  assert.match(scenario(), /Observed data cuts · 1 · Total connections on A · 3/)
+  assert.doesNotMatch(scenario(), /expected one data socket cut|expected exactly one retained recovery/)
+  assert.match(scenario({recoveries: {a: 0, b: 0}}), /expected exactly one retained recovery/)
+  assert.match(scenario({tunnelConnectionsA: 4}), /expected one data socket cut/)
+  assert.doesNotMatch(scenario({dataInterruptions: 'opaque'}), /opaque/)
+})
+
+test('recovery reports render only a valid timing prefix with fixed labels', () => {
+  const burst = step({
+    profile: 'download', attempted: 4, ok: 4, failed: 0, failures: [], errors: {},
+    exits: {a: 4, b: 0, l: 0}, tunnelConnectionsA: 3, dataInterruptions: 1,
+    rotations: {a: 1, b: 0}, recoveries: {a: 1, b: 0},
+    recoveryTimingMs: {
+      replacementTcp: 12.5,
+      first64KiB: 34.25,
+      first1MiB: 567.75,
+      ignoredField: '<script>alert(1)</script>',
+    },
+  })
+  const scenario = (changes = {}) => render(report({
+    selector: 'a', connection: 'h2', interruptAfterKiB: 512, steps: [{...burst, ...changes}],
+  }))
+  const html = scenario()
+  assert.match(html, /Cut to replacement TCP[\s\S]{0,80}12\.5 ms/)
+  assert.match(html, /Cut to 64 KiB[\s\S]{0,80}34\.25 ms/)
+  assert.match(html, /Cut to 1 MiB[\s\S]{0,80}567\.75 ms/)
+  assert.doesNotMatch(html, /ignoredField|<script>|alert\(1\)/)
+
+  const partial = scenario({ recoveryTimingMs: { replacementTcp: 12.5, first64KiB: 34.25 } })
+  assert.match(partial, /Cut to replacement TCP[\s\S]{0,80}12\.5 ms/)
+  assert.match(partial, /Cut to 64 KiB[\s\S]{0,80}34\.25 ms/)
+  assert.doesNotMatch(partial, /Cut to 1 MiB|567\.75 ms/)
+})
+
+test('recovery timing labels are suppressed unless the evidence and prefix are valid', () => {
+  const base = {
+    profile: 'download', attempted: 4, ok: 4, failed: 0, failures: [], errors: {},
+    exits: {a: 4, b: 0, l: 0}, tunnelConnectionsA: 3, dataInterruptions: 1,
+    rotations: {a: 1, b: 0}, recoveries: {a: 1, b: 0},
+  }
+  const view = (timing, changes = {}) => render(report({
+    selector: 'a', connection: 'h2', interruptAfterKiB: 512,
+    steps: [step({...base, recoveryTimingMs: timing, ...changes})],
+  }))
+  const labels = /Cut to replacement TCP|Cut to 64 KiB|Cut to 1 MiB/
+  for (const timing of [
+    undefined,
+    {replacementTcp: Infinity, first64KiB: 2, first1MiB: 3},
+    {replacementTcp: 86_400_001, first64KiB: 2, first1MiB: 3},
+    {replacementTcp: 20, first64KiB: 10, first1MiB: 30},
+    {replacementTcp: '10', first64KiB: 20, first1MiB: 30},
+    {replacementTcp: 10, first1MiB: 30},
+  ]) assert.doesNotMatch(view(timing), labels)
+  assert.doesNotMatch(view({replacementTcp: 1, first64KiB: 2, first1MiB: 3}, {tunnelConnectionsA: 4}), labels)
+  assert.doesNotMatch(view({replacementTcp: 1, first64KiB: 2, first1MiB: 3}, {dataInterruptions: 2}), labels)
+  assert.doesNotMatch(render(report({
+    recoveryTimingMs: {replacementTcp: 1, first64KiB: 2, first1MiB: 3},
+  })), labels)
+})
+
 test('renders an accessible standalone report with scope, charts and step tables', () => {
   const html = render(report())
   assert.match(html, /^<!doctype html>/)
@@ -73,6 +258,44 @@ test('renders an accessible standalone report with scope, charts and step tables
   assert.match(html, /prefers-color-scheme:dark/)
   assert.match(html, /prefers-contrast:more/)
 })
+test('distinguishes admission pressure from the selected exit stream limit', () => {
+  const html = render(report({ steps: [step({ errors: { ADMISSION_LIMIT: 1, STREAM_LIMIT: 1 } })] }))
+  assert.match(html, /Admission limit/)
+  assert.match(html, /Stream limit/)
+  assert.doesNotMatch(html, /Other benchmark errors/)
+})
+
+test('renders fixed labels for timing, prefix and response-body validation errors', () => {
+  const labels = [
+    ['INVALID_TIMING_HEADER', 'Missing or malformed timing header'],
+    ['INVALID_TIMING_RANGE', 'Timing outside request bounds'],
+    ['INVALID_PREFIX', 'Wrong request marker'],
+    ['SHORT_BODY', 'Short response body'],
+    ['EXTRA_BODY', 'Excess response bytes'],
+    ['INVALID_BODY', 'Invalid body'],
+  ]
+  const codes = Object.fromEntries(labels.map(([code]) => [code, 1]))
+  const html = render(report({ steps: [step({ errors: codes, failures: labels.map(([code]) => code) })] }))
+  for (const [, label] of labels) assert.match(html, new RegExp(label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+})
+
+test('shows only bounded local offsets from failed payload checks', () => {
+  const valid = {minOffset:0, maxOffset:255, unconfirmed:0}
+  const sample = (bodyMismatches, target = 'local') => render(report({target, steps:[
+    step({downloadBytes:256, errors:{INVALID_BODY:2}, bodyMismatches}),
+  ]}))
+  assert.match(sample(valid), /First differing payload byte \(zero-based\) · 0 to 255 · unconfirmed comparisons 0/)
+  assert.match(sample({minOffset:null, maxOffset:null, unconfirmed:2}), /none · unconfirmed comparisons 2/)
+  assert.match(sample({minOffset:7, maxOffset:7, unconfirmed:1}), /7 · unconfirmed comparisons 1/)
+  assert.doesNotMatch(sample(valid, 'aws'), /First differing/)
+  for (const bad of [undefined, {}, {...valid, maxOffset:256}, {...valid, minOffset:-1},
+    {...valid, minOffset:3, maxOffset:2}, {...valid, minOffset:'opaque'},
+    {...valid, unconfirmed:1}, {...valid, unconfirmed:3}]) {
+    assert.doesNotMatch(sample(bad), /First differing|opaque/)
+    assert.match(sample(bad), /Invalid body/)
+  }
+})
+
 test('escapes hostile values and omits unallowlisted report data', () => {
   const html = render(report({
     startedAt: '<script>alert(1)</script>',
@@ -186,6 +409,115 @@ test('queue overrides are bounded and apply only to the disposable stack', () =>
   assert.doesNotMatch(render(report({target:'laptop', exitQueueKiB:256})), /Exit queue ·/)
 })
 
+test('renders only canonical local requested HTTP window ceilings', () => {
+  for (const httpWindowKiB of [128, 512, 1024]) {
+    const html = render(report({httpWindowKiB, relayQueueKiB:65536, exitQueueKiB:131072}))
+    assert.equal(html.includes('Queue control · 128 KiB relay, 1,024 KiB exits'), httpWindowKiB === 128)
+    assert(html.includes(`Requested tunnel ceiling · ${httpWindowKiB.toLocaleString('en-US')} KiB/stream`))
+    assert.match(html, /Relay queue · 65,536 KiB per exit/)
+    assert.match(html, /Exit queue · 131,072 KiB per exit/)
+    assert.doesNotMatch(html, /negotiated/i)
+  }
+  for (const overrides of [
+    {target:'aws', httpWindowKiB:512, relayQueueKiB:65536, exitQueueKiB:131072},
+    {httpWindowKiB:513, relayQueueKiB:65536, exitQueueKiB:131072},
+    {httpWindowKiB:'512', relayQueueKiB:65536, exitQueueKiB:131072},
+    {httpWindowKiB:512, relayQueueKiB:65535, exitQueueKiB:131072},
+    {httpWindowKiB:512, relayQueueKiB:65536, exitQueueKiB:8192},
+    {httpWindowKiB:512, relayQueueKiB:65536, exitQueueKiB:131072.5},
+  ]) {
+    assert.doesNotMatch(render(report(overrides)), /Requested tunnel ceiling/)
+  }
+})
+
+test('renders bounded noncumulative HTTP OPEN window counts beside the requested ceiling', () => {
+  const metrics = {
+    ...step().metrics,
+    httpInitialResponseWindows: {le128:3, '256':4, '512':11, '1024':0},
+  }
+  const html = render(report({
+    httpWindowKiB:512, relayQueueKiB:65536, exitQueueKiB:131072,
+    steps:[step({metrics})],
+  }))
+  assert.match(html, /Initial response credit · requested ceiling 512 KiB/)
+  assert.match(html, /Each queued HTTP OPEN counts once in its measured step/)
+  assert.match(html, /≤128 KiB/)
+  assert.match(html, /256 KiB/)
+  assert.match(html, /512 KiB/)
+  assert.match(html, /1,024 KiB/)
+  assert.match(html, /≤128 KiB<[^>]*>\s*<td[^>]*>3</)
+  assert.match(html, /256 KiB<[^>]*>\s*<td[^>]*>4</)
+  assert.match(html, /512 KiB<[^>]*>\s*<td[^>]*>11</)
+  assert.match(html, /grant less credit than requested/)
+  for (const invalid of [
+    {le128:'secret', '256':4, '512':11, '1024':0},
+    {le128:3, '256':4, '512':11, '1024':1},
+    {le128:3, '256':4, '512':11},
+  ]) {
+    const badMetrics = {...step().metrics, httpInitialResponseWindows:invalid}
+    const bad = render(report({httpWindowKiB:512, relayQueueKiB:65536, exitQueueKiB:131072,
+      steps:[step({metrics:badMetrics})]}))
+    assert.doesNotMatch(bad, /Initial response credit · requested ceiling/)
+    assert.doesNotMatch(bad, /secret/)
+  }
+  assert.doesNotMatch(render(report({httpWindowKiB:undefined, steps:[step({metrics})]})),
+    /Initial response credit · requested ceiling/)
+})
+
+test('shows only complete, local delayed credit counts and formats bytes separately from rates', () => {
+  const credit = {command:1048576, read:2048, sweep:512}
+  const page = (values, target = 'local') => render(report({target, steps:[
+    step({metrics:{...step().metrics, httpDelayedCreditBytes:values}}),
+  ]}))
+  const html = page(credit)
+  assert.match(html, /Delayed response credit/)
+  assert.match(html, /Early retry<[^>]*>\s*<td[^>]*>1 MiB</)
+  assert.match(html, /Later read<[^>]*>\s*<td[^>]*>2 KiB</)
+  assert.match(html, /Maintenance or activation<[^>]*>\s*<td[^>]*>512 B</)
+  for (const target of ['aws', 'laptop']) assert.doesNotMatch(page(credit, target), /Delayed response credit/)
+  for (const invalid of [undefined, {read:3}, {...credit, sweep:-1}, {...credit, command:'secret'},
+    {...credit, read:0.25}, {...credit, extra:2}]) {
+    assert.doesNotMatch(page(invalid), /Delayed response credit|secret/)
+  }
+})
+
+test('identifies catalog lookup refusals on failed local steps with complete metrics', () => {
+  const page = (value, target = 'local', failures = ['REQUEST_ERRORS']) => render(report({
+    target, steps:[step({failures, errors:{AUTHORIZATION_UNAVAILABLE:2}, metrics:{
+      ...step().metrics, counters:{requestRefusalsByStage:{
+        identity_lookup_unavailable:value, identity:17, grant:5, extra:'secret',
+      }},
+    }})],
+  }))
+  const html = page(2)
+  assert.match(html, /Caller identity lookup unavailable<[^>]*>\s*<td[^>]*>2</)
+  assert.match(html, /Check Redis latency/)
+  assert.match(html, /class="fail"/)
+  assert.doesNotMatch(html, /secret/)
+  const diagnostic = /Caller identity lookup unavailable|Check Redis latency|secret/
+  for (const invalid of [0, undefined, -1, 2.5, 'secret', Number.MAX_SAFE_INTEGER]) {
+    assert.doesNotMatch(page(invalid), diagnostic)
+  }
+  for (const target of ['aws', 'laptop']) assert.doesNotMatch(page(2, target), diagnostic)
+  assert.doesNotMatch(page(2, 'local', ['METRICS_UNAVAILABLE', 'REQUEST_ERRORS']), diagnostic)
+})
+
+test('shows refused cancellations only on complete local samples with at least one refusal', () => {
+  const causes = {encoding:0, byte_budget:0, writer_full:0, writer_closed:0}
+  const page = (values, target = 'local') => render(report({target, steps:[
+    step({metrics:{...step().metrics, httpCancelRefusals:values}}),
+  ]}))
+  const refused = {...causes, writer_full:5}
+  const html = page(refused)
+  assert.match(html, /Refused HTTP cancellations/)
+  assert.match(html, /Control writer full<[^>]*>\s*<td[^>]*>5</)
+  for (const target of ['aws', 'laptop']) assert.doesNotMatch(page(refused, target), /Refused HTTP cancellations/)
+  for (const other of [undefined, causes, {writer_full:3}, {...refused, encoding:-1},
+    {...refused, extra:'secret'}, {...refused, writer_closed:'secret'}]) {
+    assert.doesNotMatch(page(other), /Refused HTTP cancellations|secret/)
+  }
+})
+
 test('a partial run or invalid step cannot display a passing report', () => {
   const good = step({ attempted:18, ok:18, failed:0, exits:{a:9,b:9,l:0}, errors:{}, failures:[] })
   const full = report({ connection:'h2', h2WindowKiB:5120, requestedSteps:1, steps:[good] })
@@ -273,16 +605,27 @@ test('shows an isolated spike after five minutes and exposes the rotation eviden
     second, ok: 10, failed: 0, p95Ms: second === 300 ? 488.19 : 4.1,
   }))
   const html = render(report({ connection: 'h2', steps: [step({
-    intervals, rotations: { a: 1, b: 1 }, originConnections: 3350,
+    intervals, rotations: { a: 2, b: 1 }, recoveries: { a: 1, b: 0 }, originConnections: 3350,
     failures: ['ABOVE_INTERVAL_P95'], metrics: { counters: { rotation: { freezeHoldHeld: 15 } } },
   })] }))
   assert.match(html, /488.19 ms at 300 s/)
   assert.match(html, /HTTP\/2/)
-  assert.match(html, /A rotations/)
+  assert.match(html, /A replacements/)
+  assert.match(html, /B recoveries/)
+  assert.match(html, /Replacements include rotations and recoveries/)
   assert.match(html, /New origin TCP/)
   assert.match(html, /Requests held during rotation/)
   assert.match(html, /one-second p95 threshold exceeded/)
   assert.match(html, /class="fail"/)
+})
+
+test('explains unavailable rotation evidence and only displays numeric recovery counts', () => {
+  const html = render(report({ target: 'laptop', steps: [step({
+    rotations: { l: 1 }, recoveries: { l: 'private-value' }, failures: ['ROTATION_UNCLASSIFIED'],
+  })] }))
+  assert.match(html, /Laptop recoveries/)
+  assert.match(html, /could not distinguish rotations from recoveries/)
+  assert.doesNotMatch(html, /private-value/)
 })
 
 test('compares each selected exit with the common-wall-time target', () => {
@@ -493,6 +836,66 @@ function measuredStep(overrides = {}) {
   })
 }
 
+test('compares all seven test processes with the whole host on their own sample intervals', () => {
+  const timed = measuredStep({hostBusyPercent:97, cpuWindowMs:1000, elapsedMs:900})
+  for (const process of Object.values(timed.processes)) process.sampleElapsedMs = 2000
+  const view = (value, cpus = 4) => render(report({host:{cpus}, steps:[value]}))
+  // 100 ms in 1 s plus 900 ms in 2 s across four cores is 13.75%.
+  assert.match(view(timed), /CPU busy[\s\S]*97%[\s\S]*Test processes · estimate[\s\S]*13\.8%/)
+  assert.match(view(timed), /exclude warm-up[\s\S]*collection of worker results/)
+  assert.match(view({...timed, cpuWindowMs:undefined}), /overstate server cost per call/)
+  for (const cpus of [null, false, 0, -1, 3.5, 'external-text', 1e12]) {
+    assert.doesNotMatch(view(timed, cpus), /Test processes · estimate|external-text/)
+  }
+  for (const bad of [measuredStep({hostBusyPercent:97}),
+      {...timed, cpuWindowMs:undefined}, {...timed, cpuWindowMs:1},
+      {...timed, cpuWindowMs:'external-text'}, {...timed, cpuWindowMs:Infinity},
+      {...timed, generatorCpuMs:'external-text'}, {...timed, hostBusyPercent:null},
+      {...timed, failed:1}, {...timed, generatorCpuMs:10_000},
+      {...timed, processes:{...timed.processes, originA:{sampleElapsedMs:0, cpuMs:12}}}]) {
+    assert.doesNotMatch(view(bad), /Test processes · estimate|external-text/)
+  }
+  assert.doesNotMatch(render(report({target:'aws',host:{cpus:4},steps:[timed]})), /Whole host|Test processes · estimate/)
+})
+
+test('uses a common duration scale and the same slow calls for every measured stage', () => {
+  const stats = (mean, max) => ({mean, p50:mean, p95:max, p99:max, max})
+  const pathTiming = {
+    count:200, toOriginMs:stats(4, 8), uploadMs:stats(0, 0), originMs:stats(1, 10),
+    toHeadersMs:stats(2, 6), receiveMs:stats(33, 102), totalMs:stats(40, 110),
+  }
+  const means = {toOriginMs:3, uploadMs:0, originMs:1, toHeadersMs:4, receiveMs:92, totalMs:100}
+  const slowest = {count:10, cutoffMs:90, means}
+  const view = group => render(report({pathTiming:true,
+    steps:[measuredStep({pathTiming:{...pathTiming, slowest:group}})]}))
+  const html = view(slowest)
+  assert.match(html, /Where requests spend time/)
+  assert.match(html, /Slowest 10 of 200/)
+  assert.match(html, /82.5%/)
+  assert.match(html, /response body<\/strong>, up 59 ms/)
+  assert.match(html, /credit actually granted/)
+  assert.match(html, /larger queues than the default profile/)
+  assert.doesNotMatch(html, /slow-call comparison is unavailable/)
+  assert.match(html, /at least 90 ms/)
+  assert.match(html, /Slow calls mean/)
+  assert.doesNotMatch(html, /NaN|Infinity/)
+  const slowHeaders = view({...slowest, cutoffMs:43,
+    means:{...means, toHeadersMs:6, receiveMs:33, totalMs:43}})
+  assert.match(slowHeaders, /returning headers<\/strong>, up 4 ms/)
+  const slowStart = view({...slowest, cutoffMs:44,
+    means:{...means, toOriginMs:8, toHeadersMs:2, receiveMs:33, totalMs:44}})
+  assert.match(slowStart, /caller event-loop delay, stream scheduling, connection reuse and TLS setup/)
+  assert.match(slowStart, /selection and authorization against Redis round trips/)
+  for (const bad of [undefined, null, [], {...slowest, count:11}, {...slowest, cutoffMs:101},
+      {...slowest, cutoffMs:-1}, {...slowest, means:{...means, receiveMs:'hostile-string'}},
+      {...slowest, means:{...means, receiveMs:NaN}}, {...slowest, means:{...means, totalMs:91}}]) {
+    const legacy = view(bad)
+    assert.match(legacy, /Validated request path timing/)
+    assert.match(legacy, /slow-call comparison is unavailable/)
+    assert.doesNotMatch(legacy, /Slowest 10 of 200|Where requests spend time|hostile-string|NaN/)
+  }
+})
+
 test('renders validated path timing with fixed stages, mean shares and all requested distributions', () => {
   const stats = (mean, p50, p95, p99, max) => ({mean, p50, p95, p99, max})
   const html = render(report({
@@ -585,6 +988,23 @@ test('local stages use matching measured heads while Redis counters include warm
   assert.doesNotMatch(fixture('local', proxy, {failed:1, attempted:201}), cost)
   assert.doesNotMatch(fixture('aws', proxy), cost)
   assert.doesNotMatch(fixture('local', proxy, {warmupExits:null}), /Redis work per call/)
+})
+
+test('local Redis latency peaks survive a failed step without accepting arbitrary event labels', () => {
+  const valid = {fsync:420, write:0, command:17, other:5}
+  const view = (redisPeakMs, target = 'local') => render(report({target, pathTiming:true,
+    steps:[measuredStep({redisPeakMs, failures:['REQUEST_ERRORS'], failed:1, attempted:201})]}))
+  const html = view(valid)
+  assert.match(html, /Redis pauses during the step/)
+  assert.match(html, /Append-only file sync<\/th><td>420 ms<\/td>/)
+  assert.match(html, /Append-only file write<\/th><td>None recorded<\/td>/)
+  assert.match(html, /Command execution<\/th><td>17 ms<\/td>/)
+  assert.doesNotMatch(html, /Redis work per call/)
+  for (const value of [undefined, null, {fsync:10}, {...valid, unsafeLabel:12},
+    ...[true, 1, 'unsafeLabel', 5.5, 86400001, -1].map(command => ({...valid, command}))]) {
+    assert.doesNotMatch(view(value), /Redis pauses during the step|unsafeLabel/)
+  }
+  for (const target of ['aws', 'laptop']) assert.doesNotMatch(view(valid, target), /Redis pauses during the step/)
 })
 
 test('uses bounded legacy CPU-percent fields only when explicit cpuMs is absent', () => {

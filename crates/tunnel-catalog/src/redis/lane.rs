@@ -1568,6 +1568,350 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn device_challenge_uses_one_bound_script_and_only_retries_noscript() {
+        use crate::{AuthenticatedConsumer, Catalog};
+        use uuid::Uuid;
+
+        let mut server = FakeAuthority::start("lane-run-a").await;
+        let catalog = super::super::RedisCatalog::connect_for_recovery(
+            &server.url(),
+            "test-challenge",
+            "test-incarnation",
+        )
+        .await
+        .expect("fake catalog");
+        let principal = AuthenticatedConsumer {
+            tenant_id: Uuid::from_u128(1),
+            principal_id: Uuid::from_u128(2),
+        };
+        let fingerprint = format!("{:064x}", 5);
+        let now = chrono::Utc::now();
+        let challenge = || {
+            catalog.authorize_device_challenge(
+                &principal,
+                Uuid::from_u128(3),
+                Uuid::from_u128(4),
+                &fingerprint,
+                now,
+                now,
+            )
+        };
+        let script = &*super::super::DEVICE_CHALLENGE_SCRIPT;
+        server.script_noscript_once();
+        assert!(challenge().await.expect("cold challenge").is_some());
+        let first = server.next_script_command().await;
+        let second = server.next_script_command().await;
+        assert_eq!(first.name, "EVALSHA");
+        assert_eq!(first.args[0].as_slice(), script.hash.as_bytes());
+        assert_eq!(first.args[1].as_slice(), b"9");
+        assert_eq!(first.args[16].as_slice(), b"lane-run-a");
+        assert_eq!(second.name, "EVAL");
+        assert!(second.args[0].as_slice() == script.source.as_bytes());
+        assert!(first.args[1..] == second.args[1..]);
+        assert!(server.script_commands.try_recv().is_err());
+
+        assert!(challenge().await.expect("warm challenge").is_some());
+        let warm = server.next_script_command().await;
+        assert_eq!(warm.name, "EVALSHA");
+        assert!(warm.args == first.args);
+        assert!(server.script_commands.try_recv().is_err());
+
+        server.script_noperm();
+        assert!(matches!(challenge().await, Err(CatalogError::Database(_))));
+        assert_eq!(server.next_script_command().await.name, "EVALSHA");
+        assert!(server.script_commands.try_recv().is_err());
+        drop(catalog);
+        server.shutdown().await;
+    }
+
+    // A real nested service reply is decoded on both EVALSHA and the
+    // definite NOSCRIPT fallback. Keep the grant and identity distinct
+    // from the device and service IDs so a swapped field fails the test.
+    fn service_reply(group: bool) -> Vec<u8> {
+        use uuid::Uuid;
+        let [service, tenant, device, principal] = [1, 2, 3, 4].map(Uuid::from_u128);
+        let caps = r#"{"operations":["http:invoke"]}"#;
+        let identity = format!("*1\r\n*3\r\n+ok\r\n+{tenant}\r\n+{principal}\r\n");
+        let devices = format!(
+            concat!(
+                "*16\r\n+ok\r\n+1\r\n+{}\r\n+{}\r\n+{}\r\n+device\r\n+1\r\n+\r\n+2\r\n+1\r\n",
+                "+{}\r\n+http-forward\r\n+service\r\n+{}\r\n+1\r\n+1\r\n"
+            ),
+            tenant, device, principal, service, caps
+        );
+        let grant = format!("*5\r\n+ok\r\n+2\r\n+{caps}\r\n+{{}}\r\n+4102444800000000\r\n");
+        if group {
+            format!(
+                "*3\r\n{identity}*1\r\n{devices}*3\r\n*1\r\n+{device}\r\n{grant}*1\r\n+none\r\n"
+            )
+        } else {
+            format!("*2\r\n{identity}*2\r\n{devices}{grant}")
+        }
+        .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn only_a_verified_caller_with_all_scopes_can_read_service_data() {
+        use super::super::{
+            RESOLVE_CONSUMER_SCRIPT,
+            service_owners::{DEVICE_SCRIPT, GROUP_SCRIPT},
+        };
+        use crate::{OidcError, ServiceOwnerQuery, ServiceQuery};
+        use uuid::Uuid;
+        let mut server = FakeAuthority::start("lane-run-a").await;
+        let catalog = super::super::RedisCatalog::connect_for_recovery(
+            &server.url(),
+            "test-read-scopes",
+            "test-incarnation",
+        )
+        .await
+        .unwrap();
+        let (oidc, token) = crate::oidc::service_verifier();
+        let service_id = Uuid::from_u128(1);
+        let operation = "http:invoke";
+        let caps = [serde_json::json!({"operations":[operation]})];
+        let group = ServiceQuery::Group(ServiceOwnerQuery {
+            group_id: None,
+            service_id,
+            service_type: "http-forward",
+            operation,
+            capabilities: &caps,
+        });
+        let device = ServiceQuery::Device {
+            device_id: Uuid::from_u128(3),
+            service_id,
+            operation,
+        };
+        let read = async |authorization: &str, query| {
+            oidc.authenticate_for_service(&catalog, authorization, None, query)
+                .await
+        };
+        assert!(matches!(
+            read("", group).await,
+            Err(OidcError::MissingBearer)
+        ));
+        let (_, untrusted) = crate::oidc::service_verifier();
+        assert!(matches!(
+            read(&untrusted("http:invoke devices:read"), device).await,
+            Err(OidcError::InvalidToken)
+        ));
+        assert!(server.script_commands.try_recv().is_err());
+        // Reject each lookup. No command can silently fall through to a
+        // second path or use an earlier caller.
+        server.script_noperm();
+        for (query, script) in [(group, &*GROUP_SCRIPT), (device, &*DEVICE_SCRIPT)] {
+            for scope in [
+                "",
+                "devices:read",
+                "http:invoke",
+                "devices:read http:invoke",
+            ] {
+                assert!(matches!(
+                    read(&token(scope), query).await,
+                    Err(OidcError::Catalog(CatalogError::Database(_)))
+                ));
+                let expected = if scope == "devices:read http:invoke" {
+                    script
+                } else {
+                    &*RESOLVE_CONSUMER_SCRIPT
+                };
+                let cmd = server.next_script_command().await;
+                assert_eq!(cmd.name, "EVALSHA");
+                assert_eq!(cmd.args[0], expected.hash.as_bytes());
+                assert!(server.script_commands.try_recv().is_err());
+            }
+        }
+        drop(catalog);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn first_service_lookup_preserves_tenant_and_read_start_on_noscript() {
+        use crate::{Catalog, ServiceOwnerQuery, ServiceQuery};
+        use uuid::Uuid;
+        let mut server = FakeAuthority::start("lane-run-a").await;
+        let catalog = super::super::RedisCatalog::connect_for_recovery(
+            &server.url(),
+            "test-first-read",
+            "test-incarnation",
+        )
+        .await
+        .expect("fake catalog");
+        let service_id = Uuid::from_u128(1);
+        let tenant = Uuid::from_u128(2);
+        let device_id = Uuid::from_u128(3);
+        let operation = "http:invoke";
+        let caps = [serde_json::json!({"operations":[operation]})];
+        let group = ServiceQuery::Group(ServiceOwnerQuery {
+            group_id: None,
+            service_id,
+            service_type: "http-forward",
+            operation,
+            capabilities: &caps,
+        });
+        let device = ServiceQuery::Device {
+            device_id,
+            service_id,
+            operation,
+        };
+        let started = chrono::Utc::now();
+        let read = |tenant, query| {
+            catalog.resolve_consumer_for_service(
+                "https://issuer.example",
+                "subject",
+                tenant,
+                query,
+                started,
+            )
+        };
+        let check = |result: Option<(crate::AuthenticatedConsumer, Option<crate::ServiceRead>)>,
+                     group: bool| {
+            let (principal, Some(snapshot)) = result.unwrap() else {
+                panic!("missing service reply")
+            };
+            assert_eq!(principal.tenant_id, tenant);
+            assert_eq!(principal.principal_id, Uuid::from_u128(4));
+            let grant = match snapshot {
+                crate::ServiceRead::Device(pin) => {
+                    assert!(!group);
+                    assert_eq!(pin.device.unwrap().device_id, device_id);
+                    pin.grant.unwrap()
+                }
+                crate::ServiceRead::Group(members) => {
+                    assert!(group);
+                    assert_eq!(members.visible[0].device_id, device_id);
+                    let (grant, owner) = members.authorized.unwrap().remove(&device_id).unwrap();
+                    assert!(owner.is_none());
+                    grant
+                }
+            };
+            assert_eq!(grant.revision, 2);
+            assert_eq!(grant.read_started_at, started);
+            assert!(grant.permits(
+                &principal,
+                device_id,
+                service_id,
+                operation,
+                chrono::Utc::now()
+            ));
+        };
+        for (query, script, keys) in [
+            (group, &*super::super::service_owners::GROUP_SCRIPT, 3_usize),
+            (
+                device,
+                &*super::super::service_owners::DEVICE_SCRIPT,
+                1_usize,
+            ),
+        ] {
+            server.script_noscript_once();
+            check(read(Some(tenant), query).await.unwrap(), keys == 3);
+            let first = server.next_script_command().await;
+            let retry = server.next_script_command().await;
+            assert_eq!(first.name, "EVALSHA");
+            assert_eq!(first.args[0], script.hash.as_bytes());
+            assert_eq!(first.args[1], keys.to_string().as_bytes());
+            assert_eq!(retry.name, "EVAL");
+            assert!(retry.args[0].as_slice() == script.source.as_bytes());
+            assert!(first.args[1..] == retry.args[1..]);
+            let args = &first.args[2 + keys..];
+            assert_eq!(args[1], tenant.to_string().as_bytes());
+            assert!(args[2].is_empty());
+            let read_start = started.timestamp_micros().to_string();
+            if keys == 3 {
+                assert_eq!(args[3], service_id.to_string().as_bytes());
+                assert_eq!(args[12], read_start.as_bytes());
+                assert_eq!(args[14], b"lane-run-a");
+                assert_eq!(args[16], operation.as_bytes());
+            } else {
+                assert_eq!(args[11], device_id.to_string().as_bytes());
+                assert_eq!(args[13], read_start.as_bytes());
+                assert_eq!(args[16], service_id.to_string().as_bytes());
+            }
+            assert!(server.script_commands.try_recv().is_err());
+            check(read(None, query).await.unwrap(), keys == 3);
+            let warm = server.next_script_command().await;
+            assert_eq!(warm.name, "EVALSHA");
+            assert_eq!(warm.args[0], script.hash.as_bytes());
+            assert!(warm.args[3 + keys].is_empty());
+            assert!(server.script_commands.try_recv().is_err());
+        }
+        // A catalog error is terminal for this request. Do not retry
+        // identity or selection independently after an uncertain read.
+        server.script_noperm();
+        for query in [device, group] {
+            assert!(matches!(
+                read(None, query).await,
+                Err(CatalogError::Database(_))
+            ));
+            assert_eq!(server.next_script_command().await.name, "EVALSHA");
+            assert!(server.script_commands.try_recv().is_err());
+        }
+        drop(catalog);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn service_reads_preserve_scope_and_deadlines_on_noscript() {
+        use crate::{AuthenticatedConsumer, Catalog};
+        use uuid::Uuid;
+        let mut server = FakeAuthority::start("lane-run-a").await;
+        let catalog = super::super::RedisCatalog::connect_for_recovery(
+            &server.url(),
+            "test-service",
+            "test-incarnation",
+        )
+        .await
+        .expect("fake catalog");
+        let principal = AuthenticatedConsumer {
+            tenant_id: Uuid::from_u128(1),
+            principal_id: Uuid::from_u128(2),
+        };
+        let device = Uuid::from_u128(3);
+        let service = Uuid::from_u128(4);
+        let read_at = chrono::Utc::now();
+        let assert_retry =
+            async |server: &mut FakeAuthority, script: &CachedReadOnlyScript, keys: &[u8]| {
+                let first = server.next_script_command().await;
+                let second = server.next_script_command().await;
+                assert_eq!(first.name, "EVALSHA");
+                assert_eq!(first.args[0].as_slice(), script.hash.as_bytes());
+                assert_eq!(first.args[1].as_slice(), keys);
+                assert_eq!(second.name, "EVAL");
+                assert!(second.args[0].as_slice() == script.source.as_bytes());
+                assert!(first.args[1..] == second.args[1..]);
+                assert!(server.script_commands.try_recv().is_err());
+                first
+            };
+        server.script_noscript_once();
+        assert_eq!(
+            catalog
+                .visible_device_and_grant(&principal, device, service, read_at)
+                .await
+                .expect("lookup"),
+            (None, None)
+        );
+        let first = assert_retry(&mut server, &super::super::VISIBLE_GRANT_SCRIPT, b"6").await;
+        assert_eq!(
+            first.args.last().unwrap().as_slice(),
+            service.to_string().as_bytes()
+        );
+
+        server.script_noscript_once();
+        assert!(
+            catalog
+                .authorized_owner(&principal, device, service, "http:invoke", read_at)
+                .await
+                .expect("lookup")
+                .is_none()
+        );
+        let first = assert_retry(&mut server, &super::super::AUTHORIZED_OWNER_SCRIPT, b"8").await;
+        assert_eq!(first.args[15].as_slice(), b"lane-run-a");
+        assert_eq!(first.args[16].as_slice(), b"http:invoke");
+        drop(catalog);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn evalsha_cache_miss_falls_back_once_then_hits_with_identical_bound_inputs() {
         let mut server = FakeAuthority::start("lane-run-a").await;
         let client = redis::Client::open(server.url()).expect("fake authority URL");
@@ -1940,19 +2284,34 @@ mod tests {
                                     format!("# Server\r\nrun_id:{}\r\n", *replies.run_id.borrow());
                                 format!("${}\r\n{body}\r\n", body.len()).into_bytes()
                             }
-                            "EVALSHA" => {
+                            "EVALSHA" | "EVAL" => {
+                                let cached = command.name == "EVALSHA";
+                                let matches_script = |script: &CachedReadOnlyScript| command.args.first().is_some_and(|arg| {
+                                    arg.as_slice() == script.hash.as_bytes()
+                                        || arg.as_slice() == script.source.as_bytes()
+                                });
+                                let challenge = matches_script(&super::super::DEVICE_CHALLENGE_SCRIPT);
+                                let visible_service = matches_script(&super::super::VISIBLE_GRANT_SCRIPT);
+                                let member_owner = matches_script(&super::super::AUTHORIZED_OWNER_SCRIPT);
+                                let device = matches_script(&super::super::service_owners::DEVICE_SCRIPT);
+                                let group = matches_script(&super::super::service_owners::GROUP_SCRIPT);
                                 let _ = replies.script_requests.try_send(command);
-                                if replies.script_noperm.load(Ordering::Acquire) {
+                                if cached && replies.script_noperm.load(Ordering::Acquire) {
                                     b"-NOPERM script command denied\r\n".to_vec()
-                                } else if replies.script_noscript_once.swap(false, Ordering::AcqRel) {
+                                } else if cached && replies.script_noscript_once.swap(false, Ordering::AcqRel) {
                                     b"-NOSCRIPT script not cached\r\n".to_vec()
+                                } else if group||device {
+                                    service_reply(group)
+                                } else if visible_service {
+                                    b"*2\r\n*1\r\n+none\r\n*1\r\n+none\r\n".to_vec()
+                                } else if member_owner {
+                                    b"*1\r\n*1\r\n+none\r\n".to_vec()
+                                } else if challenge {
+                                    // A grant with no current owner or matching credential.
+                                    b"*3\r\n*5\r\n+ok\r\n+42\r\n+{\"operations\":[]}\r\n+{}\r\n+4102444800000000\r\n*1\r\n+none\r\n*1\r\n+none\r\n".to_vec()
                                 } else {
                                     b"+OK\r\n".to_vec()
                                 }
-                            }
-                            "EVAL" => {
-                                let _ = replies.script_requests.try_send(command);
-                                b"+OK\r\n".to_vec()
                             }
                             _ => b"-ERR unsupported fake authority command\r\n".to_vec(),
                         };

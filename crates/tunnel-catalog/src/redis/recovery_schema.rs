@@ -7,7 +7,7 @@
 //! that are bound to a recovery approval.  Ephemeral leases, tickets and
 //! membership caches are checked for shape and excluded from those bytes.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use uuid::Uuid;
@@ -34,6 +34,51 @@ const MAX_IDENTITY_SUBJECT_BYTES: usize = 1_024;
 const MAX_SAFE_REDIS_TIME_US: i64 = 9_000_000_000_000_000;
 const MAX_OPERATOR_DIRECTORY_RECORDS: usize = 4_096;
 const CANONICAL_PREFIX: &[u8] = b"tunnel-catalog-recovery\0";
+
+/// Bounds used by the pure recovery schema validator. The ordinary profile
+/// remains intentionally small; the fleet profile is selected only by the
+/// explicit operator recovery opt-in in RedisCatalog.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct SnapshotLimits {
+    pub(super) max_keys: usize,
+    pub(super) max_set_members: usize,
+    pub(super) max_value_bytes: usize,
+    pub(super) max_total_bytes: usize,
+    pub(super) max_canonical_bytes: usize,
+    pub(super) max_set_bytes: usize,
+    pub(super) max_root_device_set_bytes: usize,
+}
+
+pub(super) const DEFAULT_SNAPSHOT_LIMITS: SnapshotLimits = SnapshotLimits {
+    max_keys: MAX_RECOVERY_SNAPSHOT_KEYS,
+    max_set_members: MAX_RECOVERY_SNAPSHOT_MEMBERS,
+    max_value_bytes: MAX_RECOVERY_SNAPSHOT_VALUE_BYTES,
+    max_total_bytes: MAX_RECOVERY_SNAPSHOT_BYTES,
+    max_canonical_bytes: MAX_RECOVERY_SNAPSHOT_BYTES,
+    max_set_bytes: MAX_RECOVERY_SNAPSHOT_BYTES,
+    max_root_device_set_bytes: MAX_RECOVERY_SNAPSHOT_BYTES,
+};
+
+pub(super) const FLEET_SNAPSHOT_LIMITS: SnapshotLimits = SnapshotLimits {
+    max_keys: 327_680,
+    max_set_members: 32_768,
+    max_value_bytes: MAX_RECOVERY_SNAPSHOT_VALUE_BYTES,
+    max_total_bytes: 256 * 1024 * 1024,
+    max_canonical_bytes: 256 * 1024 * 1024,
+    max_set_bytes: 256 * 1024 * 1024,
+    max_root_device_set_bytes: 2 * 1024 * 1024,
+};
+
+impl SnapshotLimits {
+    pub(super) fn set_bytes_for(self, namespace_prefix: &str, key: &str) -> usize {
+        let root_prefix = format!("{namespace_prefix}idx:devices:");
+        if key.starts_with(&root_prefix) {
+            self.max_root_device_set_bytes
+        } else {
+            self.max_set_bytes
+        }
+    }
+}
 
 /// Redis data types that can occur in a complete namespace scan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,10 +145,10 @@ impl ObservedRedisKey {
 
 /// A canonical entry included in the approval-bound durable observation.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CanonicalEntry {
+struct CanonicalEntry<'a> {
     kind: CanonicalKind,
-    key: String,
-    fields: Vec<(String, String)>,
+    key: &'a str,
+    fields: Vec<(&'a str, &'a str)>,
 }
 
 /// Canonical Redis value kind.  ZSET and ephemeral entries never appear here.
@@ -119,7 +164,6 @@ pub enum CanonicalKind {
 /// is intentionally absent from `canonical_bytes`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidatedCatalogSnapshot {
-    canonical_entries: Vec<CanonicalEntry>,
     canonical_bytes: Vec<u8>,
     durable_key_count: usize,
     catalog_generation: Option<u64>,
@@ -131,23 +175,12 @@ impl ValidatedCatalogSnapshot {
         self.durable_key_count
     }
 
-    /// Number of entries in the canonical byte stream.
-    #[cfg(test)]
-    pub fn canonical_entry_count(&self) -> usize {
-        self.canonical_entries.len()
-    }
-
     pub fn canonical_byte_count(&self) -> usize {
         self.canonical_bytes.len()
     }
 
     pub fn canonical_bytes(&self) -> &[u8] {
         &self.canonical_bytes
-    }
-
-    #[cfg(test)]
-    pub fn canonical_entries(&self) -> &[CanonicalEntry] {
-        &self.canonical_entries
     }
 
     /// The live mutation generation, when the namespace has created it.  It
@@ -245,12 +278,32 @@ enum DurableSetClass {
     Tenants,
     Users,
     Identities,
-    Memberships { tenant: String },
-    UserTenants { user: String },
-    Devices { tenant: String },
-    Credentials { tenant: String, device: String },
-    Services { tenant: String, device: String },
-    GrantsDevice { tenant: String, device: String },
+    Memberships {
+        tenant: String,
+    },
+    UserTenants {
+        user: String,
+    },
+    Devices {
+        tenant: String,
+    },
+    Credentials {
+        tenant: String,
+        device: String,
+    },
+    Services {
+        tenant: String,
+        device: String,
+    },
+    GrantsDevice {
+        tenant: String,
+        device: String,
+    },
+    ExitNodeGroup {
+        tenant: String,
+        service: String,
+        group: String,
+    },
 }
 
 /// The identifier bound of a relay boot identifier (the beacon's value).
@@ -308,6 +361,8 @@ enum MetadataClass {
     /// A single relay's restart continuity token (M6-C65).
     Continuity,
     CatalogGeneration,
+    /// The generation at which the optional exit-node group index was built.
+    ExitNodeGroupIndex,
     FixtureSeeded,
 }
 
@@ -376,10 +431,24 @@ struct CatalogFacts {
     services: HashSet<(String, String, String)>,
     grants: HashSet<(String, String, String, String)>,
     grant_keys: HashSet<String>,
+    /// Expected members derived from the raw service capabilities.  This is
+    /// deliberately independent of service/device active flags and of the
+    /// service type: recovery validates the durable index against the catalog
+    /// records, not against today's routing policy.
+    exit_node_group_members: HashMap<(String, String, String), HashSet<String>>,
+    exit_node_group_index_keys: HashSet<String>,
     indexes: HashMap<String, HashSet<String>>,
     fingerprint_indexes: HashMap<String, String>,
     epochs: HashMap<(String, String), u64>,
     ticket_indexes: HashMap<String, HashSet<String>>,
+}
+
+#[cfg(test)]
+fn validate_observed_catalog(
+    namespace_prefix: &str,
+    keys: &[ObservedRedisKey],
+) -> Result<ValidatedCatalogSnapshot, SnapshotSchemaError> {
+    validate_observed_catalog_with_limits(namespace_prefix, keys, &DEFAULT_SNAPSHOT_LIMITS, false)
 }
 
 /// Validate one complete observed namespace and return its canonical durable
@@ -389,12 +458,14 @@ struct CatalogFacts {
 /// canonical digest.  If an ephemeral key disappears while collecting, the
 /// reader should retry/abort under its owner-quiescence policy instead of
 /// fabricating a durable value.
-pub fn validate_observed_catalog(
+pub(super) fn validate_observed_catalog_with_limits(
     namespace_prefix: &str,
     keys: &[ObservedRedisKey],
+    limits: &SnapshotLimits,
+    allow_unpublished_group_index: bool,
 ) -> Result<ValidatedCatalogSnapshot, SnapshotSchemaError> {
     validate_prefix(namespace_prefix)?;
-    if keys.len() > MAX_RECOVERY_SNAPSHOT_KEYS {
+    if keys.len() > limits.max_keys {
         return Err(SnapshotSchemaError::InputBound);
     }
 
@@ -402,10 +473,8 @@ pub fn validate_observed_catalog(
     let mut seen = HashSet::with_capacity(keys.len());
     let mut input_bytes = 0_usize;
     for observed in keys {
-        if observed.key.len() > MAX_RECOVERY_SNAPSHOT_VALUE_BYTES
-            || !seen.insert(observed.key.as_str())
-        {
-            return Err(if observed.key.len() > MAX_RECOVERY_SNAPSHOT_VALUE_BYTES {
+        if observed.key.len() > limits.max_value_bytes || !seen.insert(observed.key.as_str()) {
+            return Err(if observed.key.len() > limits.max_value_bytes {
                 SnapshotSchemaError::ValueBound
             } else {
                 SnapshotSchemaError::DuplicateKey
@@ -414,7 +483,7 @@ pub fn validate_observed_catalog(
         input_bytes = input_bytes
             .checked_add(observed.key.len())
             .ok_or(SnapshotSchemaError::InputBytesBound)?;
-        validate_value_shape(observed, &mut input_bytes)?;
+        validate_value_shape(observed, &mut input_bytes, namespace_prefix, limits)?;
 
         let class = classify_key(namespace_prefix, &observed.key)?;
         if observed.redis_type != class.expected_type() {
@@ -427,15 +496,18 @@ pub fn validate_observed_catalog(
         } else if observed.ttl_ms != -1 {
             return Err(SnapshotSchemaError::TtlMismatch);
         }
-        validate_class_value(&class, observed)?;
-        if input_bytes > MAX_RECOVERY_SNAPSHOT_BYTES {
+        validate_class_value(&class, observed, limits)?;
+        if input_bytes > limits.max_total_bytes {
             return Err(SnapshotSchemaError::InputBytesBound);
         }
         parsed.push(ParsedObserved { observed, class });
     }
 
+    drop(seen);
     let mut facts = CatalogFacts::default();
     let mut catalog_generation = None;
+    let mut catalog_generation_text = None;
+    let mut exit_node_group_index_generation = None;
     for parsed_key in &parsed {
         let key = &parsed_key.observed.key;
         match &parsed_key.class {
@@ -448,13 +520,16 @@ pub fn validate_observed_catalog(
                     &mut facts,
                 )?;
             }
-            ParsedClass::DurableSet(_) => {
+            ParsedClass::DurableSet(class) => {
                 let members = set_value(parsed_key.observed)?;
                 let mut set = HashSet::with_capacity(members.len());
                 for member in members {
                     if !set.insert(member.clone()) {
                         return Err(SnapshotSchemaError::FieldShape);
                     }
+                }
+                if matches!(class, DurableSetClass::ExitNodeGroup { .. }) {
+                    facts.exit_node_group_index_keys.insert(key.clone());
                 }
                 facts.indexes.insert(key.clone(), set);
             }
@@ -497,7 +572,13 @@ pub fn validate_observed_catalog(
                 facts.ticket_indexes.insert(key.clone(), set);
             }
             ParsedClass::Metadata(MetadataClass::CatalogGeneration) => {
-                catalog_generation = Some(parse_u64(string_value(parsed_key.observed)?)?);
+                let value = string_value(parsed_key.observed)?;
+                catalog_generation = Some(parse_u64(value)?);
+                catalog_generation_text = Some(value.to_owned());
+            }
+            ParsedClass::Metadata(MetadataClass::ExitNodeGroupIndex) => {
+                exit_node_group_index_generation =
+                    Some(string_value(parsed_key.observed)?.to_owned());
             }
             ParsedClass::Metadata(_)
             | ParsedClass::OperatorCurrent
@@ -517,18 +598,14 @@ pub fn validate_observed_catalog(
     }
 
     validate_catalog_relationships(namespace_prefix, &parsed, &facts)?;
+    validate_exit_node_group_index(
+        namespace_prefix,
+        &facts,
+        catalog_generation_text.as_deref(),
+        exit_node_group_index_generation.as_deref(),
+        allow_unpublished_group_index,
+    )?;
     validate_ephemeral_relationships(namespace_prefix, &parsed, &facts)?;
-
-    let mut entries = BTreeMap::new();
-    for parsed_key in &parsed {
-        if !parsed_key.class.is_durable() {
-            continue;
-        }
-        let entry = canonical_entry(parsed_key.observed)?;
-        if entries.insert(entry.key.clone(), entry).is_some() {
-            return Err(SnapshotSchemaError::DuplicateKey);
-        }
-    }
 
     for (tenant, device) in &facts.devices {
         if !facts.epochs.contains_key(&(tenant.clone(), device.clone())) {
@@ -536,12 +613,21 @@ pub fn validate_observed_catalog(
         }
     }
 
-    let canonical_entries: Vec<_> = entries.into_values().collect();
-    let canonical_bytes = encode_canonical(&canonical_entries)?;
+    // Duplicate keys were rejected on input. Sort references in the same
+    // lexical order as the v1 encoding, then sort one record at a time.
+    // Avoid retaining a second copy of every key and field during recovery.
+    drop(facts);
+    let mut durable: Vec<_> = parsed
+        .into_iter()
+        .filter(|item| item.class.is_durable())
+        .map(|item| item.observed)
+        .collect();
+    durable.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+    let canonical_bytes =
+        encode_canonical(&durable, limits.max_canonical_bytes, limits.max_value_bytes)?;
     Ok(ValidatedCatalogSnapshot {
-        canonical_entries,
         canonical_bytes,
-        durable_key_count: parsed.iter().filter(|item| item.class.is_durable()).count(),
+        durable_key_count: durable.len(),
         catalog_generation,
     })
 }
@@ -560,12 +646,14 @@ fn validate_prefix(prefix: &str) -> Result<(), SnapshotSchemaError> {
 fn validate_value_shape(
     observed: &ObservedRedisKey,
     input_bytes: &mut usize,
+    namespace_prefix: &str,
+    limits: &SnapshotLimits,
 ) -> Result<(), SnapshotSchemaError> {
     let mut add = |length: usize| {
         *input_bytes = (*input_bytes)
             .checked_add(length)
             .ok_or(SnapshotSchemaError::InputBytesBound)?;
-        if length > MAX_RECOVERY_SNAPSHOT_VALUE_BYTES {
+        if length > limits.max_value_bytes {
             Err(SnapshotSchemaError::ValueBound)
         } else {
             Ok(())
@@ -582,11 +670,18 @@ fn validate_value_shape(
             }
         }
         (ObservedRedisType::Set, ObservedRedisValue::Set(members)) => {
-            if members.len() > MAX_RECOVERY_SNAPSHOT_MEMBERS {
+            if members.len() > limits.max_set_members {
                 return Err(SnapshotSchemaError::ValueBound);
             }
+            let mut set_bytes = 0_usize;
             for member in members {
                 add(member.len())?;
+                set_bytes = set_bytes
+                    .checked_add(member.len())
+                    .ok_or(SnapshotSchemaError::InputBytesBound)?;
+                if set_bytes > limits.set_bytes_for(namespace_prefix, &observed.key) {
+                    return Err(SnapshotSchemaError::InputBytesBound);
+                }
             }
         }
         (ObservedRedisType::String, ObservedRedisValue::String(value)) => add(value.len())?,
@@ -616,6 +711,9 @@ fn classify_key(prefix: &str, key: &str) -> Result<ParsedClass, SnapshotSchemaEr
         "meta:continuity" => return Ok(ParsedClass::Metadata(MetadataClass::Continuity)),
         "meta:catalog_generation" => {
             return Ok(ParsedClass::Metadata(MetadataClass::CatalogGeneration));
+        }
+        "meta:exit_node_group_index" => {
+            return Ok(ParsedClass::Metadata(MetadataClass::ExitNodeGroupIndex));
         }
         "meta:fixture_seeded" => return Ok(ParsedClass::Metadata(MetadataClass::FixtureSeeded)),
         "membership:operator:current" => return Ok(ParsedClass::OperatorCurrent),
@@ -714,6 +812,14 @@ fn classify_key(prefix: &str, key: &str) -> Result<ParsedClass, SnapshotSchemaEr
         return Ok(ParsedClass::DurableSet(DurableSetClass::GrantsDevice {
             tenant: uuid_component(&parts[0])?,
             device: uuid_component(&parts[1])?,
+        }));
+    }
+    if let Some(tail) = rest.strip_prefix("idx:exit_node_group:") {
+        let parts = exact_parts(tail, 3)?;
+        return Ok(ParsedClass::DurableSet(DurableSetClass::ExitNodeGroup {
+            tenant: non_nil_uuid_component(&parts[0])?,
+            service: non_nil_uuid_component(&parts[1])?,
+            group: non_nil_uuid_component(&parts[2])?,
         }));
     }
     if let Some(tail) = rest.strip_prefix("idx:fingerprint:") {
@@ -829,6 +935,17 @@ fn uuid_component(value: &str) -> Result<String, SnapshotSchemaError> {
     Ok(canonical)
 }
 
+fn non_nil_uuid_component(value: &str) -> Result<String, SnapshotSchemaError> {
+    let canonical = uuid_component(value)?;
+    if Uuid::parse_str(&canonical)
+        .map_err(|_| SnapshotSchemaError::MalformedKey)?
+        .is_nil()
+    {
+        return Err(SnapshotSchemaError::MalformedKey);
+    }
+    Ok(canonical)
+}
+
 fn key_component(value: &str) -> Result<String, SnapshotSchemaError> {
     let decoded = decode_key_component(value)?;
     if decoded.is_empty() || decoded.len() > MAX_RECOVERY_SNAPSHOT_VALUE_BYTES {
@@ -931,12 +1048,15 @@ fn zset_value(observed: &ObservedRedisKey) -> Result<&[(String, String)], Snapsh
 fn validate_class_value(
     class: &ParsedClass,
     observed: &ObservedRedisKey,
+    limits: &SnapshotLimits,
 ) -> Result<(), SnapshotSchemaError> {
     match class {
-        ParsedClass::DurableHash(hash) => validate_durable_hash_fields(hash, hash_value(observed)?),
+        ParsedClass::DurableHash(hash) => {
+            validate_durable_hash_fields(hash, hash_value(observed)?, limits)
+        }
         ParsedClass::DurableString(DurableStringClass::Fingerprint { .. }) => {
             let value = string_value(observed)?;
-            if value.len() > MAX_RECOVERY_SNAPSHOT_VALUE_BYTES || value.is_empty() {
+            if value.len() > limits.max_value_bytes || value.is_empty() {
                 Err(SnapshotSchemaError::InvalidValue)
             } else {
                 Ok(())
@@ -948,7 +1068,7 @@ fn validate_class_value(
         }
         ParsedClass::DurableSet(_) => {
             let members = set_value(observed)?;
-            if members.len() > MAX_RECOVERY_SNAPSHOT_MEMBERS {
+            if members.len() > limits.max_set_members {
                 return Err(SnapshotSchemaError::ValueBound);
             }
             Ok(())
@@ -995,6 +1115,7 @@ fn validate_class_value(
 fn validate_durable_hash_fields(
     class: &DurableHashClass,
     fields: &[(String, String)],
+    limits: &SnapshotLimits,
 ) -> Result<(), SnapshotSchemaError> {
     match class {
         DurableHashClass::Tenant { .. } => {
@@ -1092,7 +1213,7 @@ fn validate_durable_hash_fields(
             uuid_field(fields, "tenant_id")?;
             uuid_field(fields, "device_id")?;
             uuid_field(fields, "service_id")?;
-            identifier_field(fields, "service_type", MAX_RECOVERY_SNAPSHOT_VALUE_BYTES)?;
+            identifier_field(fields, "service_type", limits.max_value_bytes)?;
             json_field(fields, "capabilities")?;
             parse_u64(field(fields, "version")?)?;
             bool_field(fields, "active")?;
@@ -1222,6 +1343,26 @@ fn collect_durable_hash_facts(
             {
                 return Err(SnapshotSchemaError::DuplicateKey);
             }
+            let capabilities =
+                serde_json::from_str::<serde_json::Value>(field(fields, "capabilities")?)
+                    .map_err(|_| SnapshotSchemaError::InvalidValue)?;
+            if let Some(group) = super::indexed_group_id(&capabilities) {
+                // A grouped service is indexed by tenant/service/group and
+                // contains device IDs.  The helper has already enforced the
+                // group's canonical, non-nil UUID shape; reject malformed
+                // catalog identity components before deriving an index key.
+                if [tenant, device, service]
+                    .iter()
+                    .any(|value| Uuid::parse_str(value).is_ok_and(|uuid| uuid.is_nil()))
+                {
+                    return Err(SnapshotSchemaError::InvalidRelationship);
+                }
+                facts
+                    .exit_node_group_members
+                    .entry((tenant.clone(), service.clone(), group.to_string()))
+                    .or_default()
+                    .insert(device.clone());
+            }
         }
         DurableHashClass::Grant {
             tenant,
@@ -1346,8 +1487,7 @@ fn validate_index_members(
                 let service = uuid_component(member)?;
                 if !facts
                     .services
-                    .iter()
-                    .any(|(t, d, s)| t == tenant && d == device && s == &service)
+                    .contains(&(tenant.clone(), device.clone(), service))
                 {
                     return Err(SnapshotSchemaError::Orphan);
                 }
@@ -1368,6 +1508,27 @@ fn validate_index_members(
                         ..
                     }) if grant_tenant == *tenant && grant_device == *device => {}
                     _ => return Err(SnapshotSchemaError::Orphan),
+                }
+            }
+        }
+        DurableSetClass::ExitNodeGroup {
+            tenant,
+            service,
+            group,
+        } => {
+            if !facts.tenants.contains(tenant) {
+                return Err(SnapshotSchemaError::Orphan);
+            }
+            let expected = facts
+                .exit_node_group_members
+                .get(&(tenant.clone(), service.clone(), group.clone()))
+                .ok_or(SnapshotSchemaError::Orphan)?;
+            for member in members {
+                let device = non_nil_uuid_component(member)?;
+                if !facts.devices.contains(&(tenant.clone(), device.clone()))
+                    || !expected.contains(&device)
+                {
+                    return Err(SnapshotSchemaError::Orphan);
                 }
             }
         }
@@ -1480,6 +1641,65 @@ fn validate_catalog_relationships(
             return Err(SnapshotSchemaError::Orphan);
         }
     }
+    Ok(())
+}
+
+/// Validate the optional durable exit-node group index. A catalog that has
+/// no marker and no group-index sets remains the legacy profile, even if
+/// service capabilities contain a group hint. The ordinary profile requires
+/// the marker and every bidirectional relationship. The explicit unpublished
+/// profile still requires every forward relationship, but permits only a
+/// stale marker or a marker-less nonempty subset while an operator-approved
+/// activation leaves the index unpublished.
+fn validate_exit_node_group_index(
+    prefix: &str,
+    facts: &CatalogFacts,
+    catalog_generation: Option<&str>,
+    marker_generation: Option<&str>,
+    allow_unpublished_group_index: bool,
+) -> Result<(), SnapshotSchemaError> {
+    if allow_unpublished_group_index {
+        let Some(catalog_generation) = catalog_generation else {
+            return Err(SnapshotSchemaError::InvalidRelationship);
+        };
+        let catalog_generation = parse_u64(catalog_generation)?;
+        match marker_generation {
+            Some(marker_generation) => {
+                let marker_generation = parse_u64(marker_generation)?;
+                if marker_generation >= catalog_generation {
+                    return Err(SnapshotSchemaError::InvalidRelationship);
+                }
+            }
+            None if facts.exit_node_group_index_keys.is_empty() => {
+                return Err(SnapshotSchemaError::InvalidRelationship);
+            }
+            None => {}
+        }
+        // The forward subset checks in `validate_index_members` above remain
+        // mandatory.  Only reverse completeness is intentionally omitted for
+        // this explicitly approved unpublished-index observation.
+        return Ok(());
+    }
+
+    let Some(marker_generation) = marker_generation else {
+        if !facts.exit_node_group_index_keys.is_empty() {
+            return Err(SnapshotSchemaError::InvalidRelationship);
+        }
+        return Ok(());
+    };
+
+    if catalog_generation != Some(marker_generation) {
+        return Err(SnapshotSchemaError::InvalidRelationship);
+    }
+
+    for ((tenant, service, group), expected) in &facts.exit_node_group_members {
+        let key = format!("{prefix}idx:exit_node_group:{tenant}:{service}:{group}");
+        let actual = facts.indexes.get(&key).ok_or(SnapshotSchemaError::Orphan)?;
+        if actual != expected {
+            return Err(SnapshotSchemaError::InvalidRelationship);
+        }
+    }
+
     Ok(())
 }
 
@@ -1643,6 +1863,12 @@ fn validate_metadata(class: &MetadataClass, value: &str) -> Result<(), SnapshotS
         MetadataClass::CatalogGeneration => {
             parse_u64(value)?;
         }
+        MetadataClass::ExitNodeGroupIndex => {
+            let generation = parse_u64(value)?;
+            if value != generation.to_string() {
+                return Err(SnapshotSchemaError::InvalidValue);
+            }
+        }
         MetadataClass::FixtureSeeded => {
             if value != "1" {
                 return Err(SnapshotSchemaError::InvalidValue);
@@ -1772,60 +1998,73 @@ fn require_member(
         .ok_or(SnapshotSchemaError::Orphan)
 }
 
-fn canonical_entry(observed: &ObservedRedisKey) -> Result<CanonicalEntry, SnapshotSchemaError> {
+fn canonical_entry(observed: &ObservedRedisKey) -> Result<CanonicalEntry<'_>, SnapshotSchemaError> {
     let (kind, mut fields) = match &observed.value {
-        ObservedRedisValue::Hash(fields) => (CanonicalKind::Hash, fields.clone()),
+        ObservedRedisValue::Hash(fields) => (
+            CanonicalKind::Hash,
+            fields
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect(),
+        ),
         ObservedRedisValue::Set(members) => (
             CanonicalKind::Set,
             members
                 .iter()
-                .cloned()
-                .map(|member| ("member".to_owned(), member))
+                .map(|member| ("member", member.as_str()))
                 .collect(),
         ),
-        ObservedRedisValue::String(value) => (
-            CanonicalKind::String,
-            vec![("value".to_owned(), value.clone())],
-        ),
+        ObservedRedisValue::String(value) => {
+            (CanonicalKind::String, vec![("value", value.as_str())])
+        }
         ObservedRedisValue::Zset(_) => return Err(SnapshotSchemaError::TypeMismatch),
     };
-    fields.sort();
+    fields.sort_unstable();
     Ok(CanonicalEntry {
         kind,
-        key: observed.key.clone(),
+        key: &observed.key,
         fields,
     })
 }
 
-fn encode_canonical(entries: &[CanonicalEntry]) -> Result<Vec<u8>, SnapshotSchemaError> {
+fn encode_canonical(
+    entries: &[&ObservedRedisKey],
+    max_bytes: usize,
+    max_value_bytes: usize,
+) -> Result<Vec<u8>, SnapshotSchemaError> {
     let count = u32::try_from(entries.len()).map_err(|_| SnapshotSchemaError::CanonicalBound)?;
     let mut bytes = Vec::new();
     bytes.extend_from_slice(CANONICAL_PREFIX);
     bytes.extend_from_slice(&RECOVERY_SNAPSHOT_SCHEMA_VERSION.to_be_bytes());
     bytes.extend_from_slice(&count.to_be_bytes());
-    for entry in entries {
+    for observed in entries {
+        let entry = canonical_entry(observed)?;
         bytes.push(match entry.kind {
             CanonicalKind::Hash => 1,
             CanonicalKind::Set => 2,
             CanonicalKind::String => 3,
         });
-        append_component(&mut bytes, entry.key.as_bytes())?;
+        append_component(&mut bytes, entry.key.as_bytes(), max_value_bytes)?;
         let field_count =
             u32::try_from(entry.fields.len()).map_err(|_| SnapshotSchemaError::CanonicalBound)?;
         bytes.extend_from_slice(&field_count.to_be_bytes());
         for (field_name, value) in &entry.fields {
-            append_component(&mut bytes, field_name.as_bytes())?;
-            append_component(&mut bytes, value.as_bytes())?;
+            append_component(&mut bytes, field_name.as_bytes(), max_value_bytes)?;
+            append_component(&mut bytes, value.as_bytes(), max_value_bytes)?;
         }
-        if bytes.len() > MAX_RECOVERY_SNAPSHOT_BYTES {
+        if bytes.len() > max_bytes {
             return Err(SnapshotSchemaError::CanonicalBound);
         }
     }
     Ok(bytes)
 }
 
-fn append_component(bytes: &mut Vec<u8>, value: &[u8]) -> Result<(), SnapshotSchemaError> {
-    if value.len() > MAX_RECOVERY_SNAPSHOT_VALUE_BYTES {
+fn append_component(
+    bytes: &mut Vec<u8>,
+    value: &[u8],
+    max_value_bytes: usize,
+) -> Result<(), SnapshotSchemaError> {
+    if value.len() > max_value_bytes {
         return Err(SnapshotSchemaError::CanonicalBound);
     }
     let length = u32::try_from(value.len()).map_err(|_| SnapshotSchemaError::CanonicalBound)?;
@@ -1844,6 +2083,14 @@ mod tests {
     const USER_A: &str = "00000000-0000-4000-8000-000000000011";
     const USER_B: &str = "00000000-0000-4000-8000-000000000012";
     const DEVICE: &str = "00000000-0000-4000-8000-000000000021";
+    const SERVICE: &str = "00000000-0000-4000-8000-000000000031";
+    const GROUP: &str = "00000000-0000-4000-8000-000000000041";
+
+    fn validate_unpublished_group_index(
+        keys: &[ObservedRedisKey],
+    ) -> Result<ValidatedCatalogSnapshot, SnapshotSchemaError> {
+        validate_observed_catalog_with_limits(PREFIX, keys, &DEFAULT_SNAPSHOT_LIMITS, true)
+    }
 
     fn hash(key: &str, fields: &[(&str, &str)]) -> ObservedRedisKey {
         ObservedRedisKey::hash(
@@ -1946,6 +2193,54 @@ mod tests {
         ]
     }
 
+    fn service_catalog(
+        capabilities: &str,
+        active: &str,
+        service_type: &str,
+    ) -> Vec<ObservedRedisKey> {
+        let mut keys = base_catalog();
+        keys.push(hash(
+            &format!("service:{TENANT_A}:{DEVICE}:{SERVICE}"),
+            &[
+                ("tenant_id", TENANT_A),
+                ("device_id", DEVICE),
+                ("service_id", SERVICE),
+                ("service_type", service_type),
+                ("display_name", "grouped service"),
+                ("capabilities", capabilities),
+                ("version", "1"),
+                ("active", active),
+            ],
+        ));
+        keys.push(set(
+            &format!("idx:services:{TENANT_A}:{DEVICE}"),
+            &[SERVICE],
+        ));
+        keys
+    }
+
+    fn generation(mut keys: Vec<ObservedRedisKey>, value: &str) -> Vec<ObservedRedisKey> {
+        keys.push(ObservedRedisKey::string(
+            format!("{PREFIX}meta:catalog_generation"),
+            -1,
+            value,
+        ));
+        keys
+    }
+
+    fn grouped_index(mut keys: Vec<ObservedRedisKey>, generation: &str) -> Vec<ObservedRedisKey> {
+        keys.push(ObservedRedisKey::string(
+            format!("{PREFIX}meta:exit_node_group_index"),
+            -1,
+            generation,
+        ));
+        keys.push(set(
+            &format!("idx:exit_node_group:{TENANT_A}:{SERVICE}:{GROUP}"),
+            &[DEVICE],
+        ));
+        keys
+    }
+
     #[test]
     fn same_device_uuid_is_scoped_by_tenant_and_epoch_is_durable() {
         let snapshot = validate_observed_catalog(PREFIX, &base_catalog()).expect("valid catalog");
@@ -1957,10 +2252,23 @@ mod tests {
         let first = base_catalog();
         let mut second = first.clone();
         second.reverse();
+        for key in &mut second {
+            match &mut key.value {
+                ObservedRedisValue::Hash(fields) => fields.reverse(),
+                ObservedRedisValue::Set(members) => members.reverse(),
+                _ => {}
+            }
+        }
         let one = validate_observed_catalog(PREFIX, &first).expect("first");
         let two = validate_observed_catalog(PREFIX, &second).expect("second");
         assert_eq!(one.canonical_bytes(), two.canonical_bytes());
-        assert_eq!(one.canonical_entry_count(), one.canonical_entries().len());
+        let header = CANONICAL_PREFIX.len() + size_of::<u16>();
+        let count = u32::from_be_bytes(
+            one.canonical_bytes()[header..header + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(count as usize, one.durable_key_count());
         assert_eq!(one.canonical_byte_count(), one.canonical_bytes().len());
     }
 
@@ -2150,6 +2458,279 @@ mod tests {
         assert_eq!(
             validate_observed_catalog(PREFIX, &missing),
             Err(SnapshotSchemaError::MissingEpoch)
+        );
+    }
+
+    #[test]
+    fn group_index_marker_is_generation_fenced_but_excluded_from_digest() {
+        let without_index = generation(base_catalog(), "7");
+        let mut with_marker = without_index.clone();
+        with_marker.push(ObservedRedisKey::string(
+            format!("{PREFIX}meta:exit_node_group_index"),
+            -1,
+            "7",
+        ));
+        let baseline = validate_observed_catalog(PREFIX, &without_index).expect("baseline");
+        let marked = validate_observed_catalog(PREFIX, &with_marker).expect("marked");
+        assert_eq!(marked.canonical_bytes(), baseline.canonical_bytes());
+        assert_eq!(marked.durable_key_count(), baseline.durable_key_count());
+
+        let mut stale = grouped_index(
+            generation(
+                service_catalog(
+                    &format!(r#"{{"exit_node_group_id":"{GROUP}"}}"#),
+                    "0",
+                    "opaque",
+                ),
+                "7",
+            ),
+            "6",
+        );
+        assert_eq!(
+            validate_observed_catalog(PREFIX, &stale),
+            Err(SnapshotSchemaError::InvalidRelationship)
+        );
+        stale.retain(|key| !key.key.ends_with("meta:catalog_generation"));
+        assert_eq!(
+            validate_observed_catalog(PREFIX, &stale),
+            Err(SnapshotSchemaError::InvalidRelationship)
+        );
+        let noncanonical = grouped_index(
+            generation(
+                service_catalog(
+                    &format!(r#"{{"exit_node_group_id":"{GROUP}"}}"#),
+                    "0",
+                    "opaque",
+                ),
+                "7",
+            ),
+            "07",
+        );
+        assert_eq!(
+            validate_observed_catalog(PREFIX, &noncanonical),
+            Err(SnapshotSchemaError::InvalidValue)
+        );
+    }
+
+    #[test]
+    fn group_index_requires_exact_bidirectional_membership() {
+        let grouped = grouped_index(
+            generation(
+                service_catalog(
+                    &format!(r#"{{"exit_node_group_id":"{GROUP}"}}"#),
+                    "0",
+                    "opaque",
+                ),
+                "7",
+            ),
+            "7",
+        );
+        let snapshot = validate_observed_catalog(PREFIX, &grouped).expect("group index");
+        assert_eq!(snapshot.durable_key_count(), 22);
+
+        let mut missing_set = grouped.clone();
+        missing_set.retain(|key| {
+            !key.key
+                .starts_with(&format!("{PREFIX}idx:exit_node_group:"))
+        });
+        assert_eq!(
+            validate_observed_catalog(PREFIX, &missing_set),
+            Err(SnapshotSchemaError::Orphan)
+        );
+
+        let mut extra_member = grouped.clone();
+        let group_key = format!("{PREFIX}idx:exit_node_group:{TENANT_A}:{SERVICE}:{GROUP}");
+        let group = extra_member
+            .iter_mut()
+            .find(|key| key.key == group_key)
+            .expect("group index");
+        group.value = ObservedRedisValue::Set(vec![
+            DEVICE.to_owned(),
+            "00000000-0000-4000-8000-000000000099".to_owned(),
+        ]);
+        assert_eq!(
+            validate_observed_catalog(PREFIX, &extra_member),
+            Err(SnapshotSchemaError::Orphan)
+        );
+
+        let mut duplicate_member = grouped;
+        let group = duplicate_member
+            .iter_mut()
+            .find(|key| key.key == group_key)
+            .expect("group index");
+        group.value = ObservedRedisValue::Set(vec![DEVICE.to_owned(), DEVICE.to_owned()]);
+        assert_eq!(
+            validate_observed_catalog(PREFIX, &duplicate_member),
+            Err(SnapshotSchemaError::FieldShape)
+        );
+    }
+
+    #[test]
+    fn legacy_group_capability_is_valid_but_group_set_requires_marker() {
+        let legacy = validate_observed_catalog(PREFIX, &base_catalog()).expect("legacy");
+        assert_eq!(legacy.durable_key_count(), 19);
+
+        let grouped_without_marker = generation(
+            service_catalog(
+                &format!(r#"{{"exit_node_group_id":"{GROUP}"}}"#),
+                "0",
+                "opaque",
+            ),
+            "7",
+        );
+        validate_observed_catalog(PREFIX, &grouped_without_marker)
+            .expect("legacy group capability without an index");
+
+        let with_set_without_marker = grouped_index(
+            generation(
+                service_catalog(
+                    &format!(r#"{{"exit_node_group_id":"{GROUP}"}}"#),
+                    "0",
+                    "opaque",
+                ),
+                "7",
+            ),
+            "7",
+        );
+        let mut without_marker = with_set_without_marker;
+        without_marker.retain(|key| !key.key.ends_with("meta:exit_node_group_index"));
+        assert_eq!(
+            validate_observed_catalog(PREFIX, &without_marker),
+            Err(SnapshotSchemaError::InvalidRelationship)
+        );
+    }
+
+    #[test]
+    fn unpublished_group_index_allows_only_stale_or_partial_forward_edges() {
+        let stale = grouped_index(
+            generation(
+                service_catalog(
+                    &format!(r#"{{"exit_node_group_id":"{GROUP}"}}"#),
+                    "0",
+                    "opaque",
+                ),
+                "7",
+            ),
+            "6",
+        );
+        assert!(validate_unpublished_group_index(&stale).is_ok());
+
+        let mut wrong_forward_edge = stale.clone();
+        let group_key = format!("{PREFIX}idx:exit_node_group:{TENANT_A}:{SERVICE}:{GROUP}");
+        let group = wrong_forward_edge
+            .iter_mut()
+            .find(|key| key.key == group_key)
+            .expect("group index");
+        group.value =
+            ObservedRedisValue::Set(vec!["00000000-0000-4000-8000-000000000099".to_owned()]);
+        assert_eq!(
+            validate_unpublished_group_index(&wrong_forward_edge),
+            Err(SnapshotSchemaError::Orphan)
+        );
+
+        let mut partial = grouped_index(
+            generation(
+                service_catalog(
+                    &format!(r#"{{"exit_node_group_id":"{GROUP}"}}"#),
+                    "0",
+                    "opaque",
+                ),
+                "7",
+            ),
+            "7",
+        );
+        partial.retain(|key| !key.key.ends_with("meta:exit_node_group_index"));
+        let group = partial
+            .iter_mut()
+            .find(|key| key.key == group_key)
+            .expect("group index");
+        group.value = ObservedRedisValue::Set(Vec::new());
+        assert!(validate_unpublished_group_index(&partial).is_ok());
+
+        let current = grouped_index(
+            generation(
+                service_catalog(
+                    &format!(r#"{{"exit_node_group_id":"{GROUP}"}}"#),
+                    "0",
+                    "opaque",
+                ),
+                "7",
+            ),
+            "7",
+        );
+        assert_eq!(
+            validate_unpublished_group_index(&current),
+            Err(SnapshotSchemaError::InvalidRelationship)
+        );
+
+        let future = grouped_index(
+            generation(
+                service_catalog(
+                    &format!(r#"{{"exit_node_group_id":"{GROUP}"}}"#),
+                    "0",
+                    "opaque",
+                ),
+                "7",
+            ),
+            "8",
+        );
+        assert_eq!(
+            validate_unpublished_group_index(&future),
+            Err(SnapshotSchemaError::InvalidRelationship)
+        );
+
+        let mut missing_generation = partial;
+        missing_generation.retain(|key| !key.key.ends_with("meta:catalog_generation"));
+        assert_eq!(
+            validate_unpublished_group_index(&missing_generation),
+            Err(SnapshotSchemaError::InvalidRelationship)
+        );
+
+        let legacy = generation(base_catalog(), "7");
+        assert!(validate_observed_catalog(PREFIX, &legacy).is_ok());
+        assert_eq!(
+            validate_unpublished_group_index(&legacy),
+            Err(SnapshotSchemaError::InvalidRelationship)
+        );
+    }
+
+    #[test]
+    fn fleet_limits_expand_only_set_members_and_keep_root_bytes_bounded() {
+        let members = (1..=8_193_u128)
+            .map(|value| Uuid::from_u128(value).to_string())
+            .collect::<Vec<_>>();
+        let observed =
+            ObservedRedisKey::set(format!("{PREFIX}idx:devices:{TENANT_A}"), -1, members);
+        let mut input_bytes = 0;
+        assert_eq!(
+            validate_value_shape(
+                &observed,
+                &mut input_bytes,
+                PREFIX,
+                &DEFAULT_SNAPSHOT_LIMITS,
+            ),
+            Err(SnapshotSchemaError::ValueBound)
+        );
+        let mut fleet_input_bytes = 0;
+        validate_value_shape(
+            &observed,
+            &mut fleet_input_bytes,
+            PREFIX,
+            &FLEET_SNAPSHOT_LIMITS,
+        )
+        .expect("fleet set member bound");
+
+        let too_many = ObservedRedisKey::set(
+            format!("{PREFIX}idx:devices:{TENANT_A}"),
+            -1,
+            (1..=32_769_u128)
+                .map(|value| Uuid::from_u128(value).to_string())
+                .collect(),
+        );
+        let mut input_bytes = 0;
+        assert_eq!(
+            validate_value_shape(&too_many, &mut input_bytes, PREFIX, &FLEET_SNAPSHOT_LIMITS,),
+            Err(SnapshotSchemaError::ValueBound)
         );
     }
 }

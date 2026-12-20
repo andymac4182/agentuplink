@@ -1,5 +1,6 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    cmp::Reverse,
+    collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque},
     future::Future,
     panic::AssertUnwindSafe,
     sync::{
@@ -27,6 +28,7 @@ use tunnel_catalog::{
 use tunnel_protocol::control_journal::{
     ControlJournal, JournalError, Observation as JournalObservation,
 };
+use tunnel_protocol::replay::{CARRIER_FEEDBACK_SLOTS, REPLAY_BATCH, ReplayCursor};
 use tunnel_protocol::rotation::{
     ClosureEvidence, RecoveryReason, RotationPhase, RotationSide, RotationState, RotationStatus,
     ValidatedRecovery, recovery_retry_delay_ms,
@@ -38,8 +40,7 @@ use tunnel_protocol::rotation_control::{
 use tunnel_protocol::sequence::HeldFrame;
 use tunnel_protocol::{
     AuthorizationChallenge, ControlMessage, Direction, Frame, FrameKind, Hello, OwnerFence,
-    OwnerFenced, ReceiveDisposition, RecoveryClosed, RecoveryPlan, StreamSnapshot, StreamState,
-    Terminal,
+    OwnerFenced, ReceiveDisposition, RecoveryClosed, StreamSnapshot, StreamState, Terminal,
 };
 use tunnel_transport::{
     CertificateRole, PeerServer, PeerServerDiagnostics, PeerTransportError, PeerTransportLimits,
@@ -79,8 +80,12 @@ mod candidate_failure;
 pub use candidate_failure::CandidateFailureReports;
 #[path = "actor_deadline_wake.rs"]
 mod deadline_wake;
+#[path = "actor_fleet_rotation.rs"]
+mod fleet_rotation;
 #[path = "actor_freeze_hold.rs"]
 mod freeze_hold;
+#[path = "actor_idle_identity.rs"]
+mod idle_identity;
 use freeze_hold::sleep_until_hold_deadline;
 pub(crate) use freeze_hold::{ROTATION_FREEZE_ECHO_CODE, ROTATION_FREEZE_RETRY_AFTER_MS};
 
@@ -166,6 +171,79 @@ pub(crate) const OWNER_LEASE_SAFETY_MARGIN: Duration =
     tunnel_catalog::clock::MAX_CLUSTER_CLOCK_SKEW.saturating_add(Duration::from_secs(4));
 /// The relay maintenance tick, which renews owner leases.
 pub(crate) const MAINTENANCE_TICK: Duration = Duration::from_millis(500);
+
+/// Only the ticker can enqueue a policy tick. Keep its place in the
+/// bounded command queue under load and skip intervals while the actor is
+/// still processing the previous tick. A cancelled reservation has no effect.
+async fn queue_maintenance_tick(tx: &mpsc::Sender<Command>, pending: &AtomicBool) -> bool {
+    if pending.load(Ordering::Acquire) {
+        return true;
+    }
+    let Ok(permit) = tx.reserve().await else {
+        return false;
+    };
+    pending.store(true, Ordering::Release);
+    permit.send(Command::Tick);
+    true
+}
+
+#[cfg(test)]
+mod maintenance_tick_tests {
+    use super::{Command, queue_maintenance_tick};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::{mpsc, oneshot};
+
+    #[tokio::test]
+    async fn maintenance_ticks_coalesce_until_the_actor_finishes_one() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let pending = AtomicBool::new(false);
+
+        assert!(queue_maintenance_tick(&tx, &pending).await);
+        assert!(pending.load(Ordering::Acquire));
+        assert!(matches!(rx.try_recv(), Ok(Command::Tick)));
+
+        // The actor has dequeued the tick but has not finished it yet.  A
+        // timer wake must not queue a second tick beside the first one.
+        assert!(queue_maintenance_tick(&tx, &pending).await);
+        assert!(rx.try_recv().is_err());
+
+        // This is the actor's completion edge.  The next interval wake may
+        // now enqueue exactly one replacement tick.
+        pending.store(false, Ordering::Release);
+        assert!(queue_maintenance_tick(&tx, &pending).await);
+        assert!(matches!(rx.try_recv(), Ok(Command::Tick)));
+    }
+
+    #[tokio::test]
+    async fn a_full_command_queue_does_not_stick_the_tick_pending_bit() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let (shutdown, _done) = oneshot::channel();
+        assert!(tx.try_send(Command::Shutdown(shutdown)).is_ok());
+        let pending = AtomicBool::new(false);
+
+        // Waiting for one bounded permit preserves FIFO progress when
+        // ordinary commands keep the queue full across timer intervals.
+        let wait = queue_maintenance_tick(&tx, &pending);
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        assert!(!pending.load(Ordering::Acquire));
+        assert!(matches!(rx.try_recv(), Ok(Command::Shutdown(_))));
+        assert!(wait.await);
+        assert!(pending.load(Ordering::Acquire));
+        assert!(matches!(rx.try_recv(), Ok(Command::Tick)));
+    }
+
+    #[tokio::test]
+    async fn a_closed_actor_channel_stops_the_ticker_without_leaving_state() {
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let pending = AtomicBool::new(false);
+
+        assert!(!queue_maintenance_tick(&tx, &pending).await);
+        assert!(!pending.load(Ordering::Acquire));
+    }
+}
+
 /// [`OWNER_LEASE_SAFETY_MARGIN`] as a wall-clock delta.
 #[allow(clippy::cast_possible_wrap)]
 const OWNER_LEASE_SAFETY_MARGIN_WALL: ChronoDuration =
@@ -277,16 +355,11 @@ const CANCEL_UNDELIVERABLE: &str = "CANCEL_UNDELIVERABLE";
 const CONNECTION_HISTORY_EXHAUSTED: &str = "CONNECTION_HISTORY_EXHAUSTED";
 
 /// Upper bound on sessions whose maintenance authority work (owner renewal
-/// and device identity re-check) is in flight at once.  Each tick starts at
-/// most this many minus the work still outstanding, so the catalog's
-/// maintenance lanes never see an unbounded per-tick fan-out and a slow
-/// authority cannot pile up one command per session.  Renewals that are due
-/// are started before identity re-checks, oldest lease first; identity
-/// re-checks rotate through the remaining sessions so every session is
-/// visited within `ceil(sessions / bound)` ticks.  With the 500 ms tick and
-/// a 30 s lease renewed after 10 s, renewals stay ahead of the lease's
-/// remaining 20 s up to roughly `bound * 20` sessions, well beyond the
-/// default `max_devices`.
+/// and device identity re-check) is in flight at once.  Each 500 ms epoch
+/// contributes due work and a bounded round-robin recheck backlog; result
+/// callbacks refill this cap immediately without rescanning the session map.
+/// Renewals that are due are dispatched before identity re-checks, oldest
+/// lease first, while the cursor advances only when a recheck is dispatched.
 const MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -343,18 +416,173 @@ impl MaintenanceAuthorityCategory {
     }
 }
 
-/// One session eligible for maintenance authority work on this tick.  Only
-/// the identifiers the background task needs leave the actor; the session
-/// itself is re-validated by key when the result returns.
-#[derive(Clone)]
-struct MaintenanceCandidate {
-    key: SessionKey,
-    spki_fingerprint: String,
-    owner: OwnerToken,
+/// This snapshot lives only inside one actor turn. Copy the full session
+/// key only when actually queueing it. Queued work always carries both the
+/// session identity and epoch, and dispatch checks those again.
+struct MaintenanceEpochKey {
+    scope: DeviceScope,
     last_lease_renewal: Instant,
     /// The session's last renewal has an unknown outcome: this round reads
     /// the authoritative owner instead of renewing again.
     owner_write_unknown: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MaintenanceQueueOrigin {
+    Due,
+    IdentityRecheck,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MaintenanceBacklogEntry {
+    origin: MaintenanceQueueOrigin,
+    priority: bool,
+}
+
+/// Bounded actor-owned maintenance work.  A recheck promoted because its
+/// lease became due can have one stale entry in the recheck queue while its
+/// priority entry is serviced; the entry map makes that duplicate harmless and
+/// bounds the retained key set by the configured session ceiling plus the
+/// in-flight allowance.
+#[derive(Default)]
+struct MaintenanceBacklog {
+    // A delayed completion can make an older lease eligible in a later
+    // tick. Order across epochs, with the exact key breaking timestamp ties.
+    due: BinaryHeap<Reverse<(Instant, SessionKey)>>,
+    rechecks: VecDeque<SessionKey>,
+    entries: HashMap<SessionKey, MaintenanceBacklogEntry>,
+    promoted: bool,
+}
+
+impl MaintenanceBacklog {
+    fn enqueue_due(&mut self, key: SessionKey, last_renewal: Instant, capacity: usize) -> bool {
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if !entry.priority {
+                entry.priority = true;
+                self.promoted = true;
+                self.due.push(Reverse((last_renewal, key)));
+            }
+            return false;
+        }
+        if self.entries.len() >= capacity {
+            return false;
+        }
+        self.entries.insert(
+            key.clone(),
+            MaintenanceBacklogEntry {
+                origin: MaintenanceQueueOrigin::Due,
+                priority: true,
+            },
+        );
+        self.due.push(Reverse((last_renewal, key)));
+        true
+    }
+
+    fn enqueue_recheck(&mut self, key: SessionKey, capacity: usize) -> bool {
+        if self.entries.contains_key(&key) || self.entries.len() >= capacity {
+            return false;
+        }
+        self.entries.insert(
+            key.clone(),
+            MaintenanceBacklogEntry {
+                origin: MaintenanceQueueOrigin::IdentityRecheck,
+                priority: false,
+            },
+        );
+        self.rechecks.push_back(key);
+        true
+    }
+
+    fn pop_next(&mut self) -> Option<(SessionKey, MaintenanceQueueOrigin)> {
+        if std::mem::take(&mut self.promoted) {
+            // Compact once per promotion batch, before any entry can be
+            // reused. The due queue can stay busy for many epochs. Leaving
+            // old recheck copies in the other queue would grow memory and break FIFO.
+            self.rechecks
+                .retain(|key| self.entries.get(key).is_some_and(|entry| !entry.priority));
+        }
+        while let Some(Reverse((_, key))) = self.due.pop() {
+            let Some(entry) = self.entries.get(&key).copied() else {
+                continue;
+            };
+            if !entry.priority {
+                continue;
+            }
+            self.entries.remove(&key);
+            return Some((key, entry.origin));
+        }
+        while let Some(key) = self.rechecks.pop_front() {
+            let Some(entry) = self.entries.get(&key).copied() else {
+                continue;
+            };
+            if entry.priority || entry.origin != MaintenanceQueueOrigin::IdentityRecheck {
+                continue;
+            }
+            self.entries.remove(&key);
+            return Some((key, entry.origin));
+        }
+        None
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn contains(&self, key: &SessionKey) -> bool {
+        self.entries.contains_key(key)
+    }
+}
+
+fn maintenance_recheck_target(eligible: usize, rechecks: usize) -> usize {
+    rechecks.min(MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT.max(eligible.div_ceil(4)))
+}
+
+/// Iterate sorted identity candidates after the last *dispatched* scope and
+/// wrap once. The caller advances the cursor only for work it actually starts.
+fn maintenance_recheck_order<'a>(
+    rechecks: &'a [MaintenanceEpochKey],
+    cursor: Option<&DeviceScope>,
+) -> impl Iterator<Item = &'a MaintenanceEpochKey> + use<'a> {
+    let resume_at = cursor.map_or(0, |cursor| {
+        rechecks.partition_point(|candidate| candidate.scope <= *cursor)
+    });
+    rechecks[resume_at..]
+        .iter()
+        .chain(rechecks[..resume_at].iter())
+}
+
+/// Select the next circular prefix without sorting the whole candidate set.
+/// The caller filters known queued work and resumes a full sorted walk if
+/// stale or duplicate scopes leave this prefix short of the requested count.
+fn select_maintenance_rechecks<'a>(
+    rechecks: &'a mut [MaintenanceEpochKey],
+    cursor: Option<&DeviceScope>,
+    target: usize,
+) -> &'a [MaintenanceEpochKey] {
+    let target = target.min(rechecks.len());
+    if target == 0 {
+        return &rechecks[..0];
+    }
+    let compare = |left: &MaintenanceEpochKey, right: &MaintenanceEpochKey| {
+        let Some(cursor) = cursor else {
+            return left.scope.cmp(&right.scope);
+        };
+        let left_after = left.scope > *cursor;
+        let right_after = right.scope > *cursor;
+        if left_after != right_after {
+            return right_after.cmp(&left_after);
+        }
+        left.scope.cmp(&right.scope)
+    };
+    if target < rechecks.len() {
+        rechecks.select_nth_unstable_by(target - 1, compare);
+    }
+    rechecks[..target].sort_unstable_by(compare);
+    &rechecks[..target]
 }
 
 /// A lease renewal for one session was dispatched but its reply was lost.
@@ -2691,13 +2919,32 @@ impl DeviceScope {
     }
 }
 
+/// The bounded admission-accounting key for one tenant's owner user.
+///
+/// A user UUID is only unique inside a tenant.  Keep the tenant in the key so
+/// one tenant cannot consume another tenant's per-user session allowance.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct UserSessionScope {
+    tenant_id: Uuid,
+    owner_user_id: Uuid,
+}
+
+impl UserSessionScope {
+    fn from_identity(identity: &DeviceIdentity) -> Self {
+        Self {
+            tenant_id: identity.tenant_id,
+            owner_user_id: identity.owner_user_id,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct PendingRegistrationKey {
     device_id: Uuid,
     spki: String,
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct SessionKey {
     pub(crate) tenant_id: Uuid,
     pub(crate) device_id: Uuid,
@@ -2867,6 +3114,18 @@ pub(crate) struct ControlRegistration {
 pub(crate) struct DataRegistration {
     pub(crate) carrier: CarrierKey,
     pub(crate) rx: mpsc::Receiver<DataOutbound>,
+    disconnecting: Arc<AtomicBool>,
+}
+
+impl DataRegistration {
+    /// The task no longer has a transport. Publish the reason the writer
+    /// is closing before closing admission. Dropping the queue releases its
+    /// byte charges and never completes a writer barrier.
+    pub(crate) fn close_for_disconnect(&mut self) {
+        self.disconnecting.store(true, Ordering::Release);
+        self.rx.close();
+        while self.rx.try_recv().is_ok() {}
+    }
 }
 
 /// Bounded payload-free pressure counters for one device session's outbound
@@ -3413,6 +3672,34 @@ struct DeviceChallenge {
     lifetime: Duration,
 }
 
+/// The relay starts its admission timer after verification. The exit
+/// starts its timer before it even queues the challenge. Only the time
+/// spent inside the relay is known to have elapsed on both clocks.
+#[derive(Debug, PartialEq, Eq)]
+struct ConfirmationBudget {
+    relay_ms: u64,
+    exit_ms: u64,
+}
+
+impl ConfirmationBudget {
+    fn new(lifetime: Duration, elapsed: Duration, authority_left: Duration) -> Self {
+        let limit = lifetime.min(authority_left).min(AUTHORIZATION_LIFETIME);
+        let relay_ms = lifetime.saturating_sub(elapsed).min(limit).as_millis() as u64;
+        // Round down at the relay first. Even with zero transit time the
+        // exit deadline cannot exceed the relay's. Never restore time to an
+        // earlier grant, token, lease, or credential expiry.
+        let exit_ms = if relay_ms == 0 {
+            0
+        } else {
+            Duration::from_millis(relay_ms)
+                .saturating_add(elapsed)
+                .min(limit)
+                .as_millis() as u64
+        };
+        Self { relay_ms, exit_ms }
+    }
+}
+
 enum ResponseFrameUpdate {
     Accepted,
     Complete(Vec<u8>, oneshot::Sender<EchoOutcome>),
@@ -3753,9 +4040,75 @@ impl OwnerFencing {
 struct DataCarrier {
     context: CarrierContext,
     tx: mpsc::Sender<DataOutbound>,
+    /// One marker per physical registration. Never reused by a successor.
+    disconnecting: Arc<AtomicBool>,
+}
+
+impl DataCarrier {
+    /// Stop admitting work as soon as this socket announces its exit.
+    /// Existing streams still use closing_for_disconnect to order a real
+    /// writer refusal against the matching disconnect command.
+    fn accepts_open(&self) -> bool {
+        !self.disconnecting.load(Ordering::Acquire) && !self.tx.is_closed()
+    }
+
+    fn accepts_open_for(&self, session: &DeviceSession) -> bool {
+        self.accepts_open()
+            && self.context.session_id == session.key.session_id
+            && self.context.epoch == session.key.epoch
+            && self.context.generation == session.generation
+            && self.context.connection_id == session.connection_id
+    }
+
+    fn closing_for_disconnect(&self) -> bool {
+        self.tx.is_closed() && self.disconnecting.load(Ordering::Acquire)
+    }
 }
 
 impl DeviceSession {
+    /// For a settled, empty session only authority work can be due. A
+    /// preparing rotation, unflushed frame, open handshake, armed deadline
+    /// or uncertain owner always takes the full ordered path below.
+    fn only_authority_due(&self, now: Instant) -> bool {
+        !self.closed
+            && !self.http_freeze_published
+            && self.owner_fencing.is_settled()
+            && !self.lease_maintenance.is_outcome_unknown()
+            && self.streams.is_empty()
+            && self.pending.is_empty()
+            && self.unary_tombstones.is_empty()
+            && self.owed_acks.is_empty()
+            && self.http_credit_waiting.is_empty()
+            && self.terminal_fin_failed_at.is_empty()
+            && !self.owner_forget_deadline.is_armed()
+            && !self.flow_control_owed_deadline.is_armed()
+            && !self.terminal_fin_failure_deadline.is_armed()
+            && self.rotation_deferred_since.is_none()
+            && self.rotation_unready_since.is_none()
+            && self.rotation.as_ref().is_none_or(|rotation| {
+                rotation.state.phase() == RotationPhase::Active
+                    && rotation.attempt.is_none()
+                    && rotation.pending_ticket.is_none()
+                    && rotation.barrier_rx.is_none()
+                    && rotation.recovery.is_none()
+                    && rotation.candidate.is_none()
+                    && now.saturating_duration_since(self.last_rotation)
+                        < Duration::from_millis(rotation.state.config().rotation_interval_ms)
+            })
+    }
+
+    fn supports_data_recovery(&self) -> bool {
+        self.profile.supports_rotation() && self.rotation.is_some()
+    }
+
+    fn active_disconnect_pending(&self) -> bool {
+        self.supports_data_recovery()
+            && self
+                .active_carrier
+                .as_ref()
+                .is_some_and(DataCarrier::closing_for_disconnect)
+    }
+
     /// The active data socket's writer, present exactly while the session
     /// has an active carrier.
     fn data_tx(&self) -> Option<&mpsc::Sender<DataOutbound>> {
@@ -3767,6 +4120,7 @@ impl DeviceSession {
     #[cfg(test)]
     fn attach_data_for_test(&mut self, tx: mpsc::Sender<DataOutbound>) {
         self.active_carrier = Some(DataCarrier {
+            disconnecting: Default::default(),
             context: CarrierContext::new(
                 self.key.session_id.clone(),
                 self.key.epoch,
@@ -4300,7 +4654,8 @@ struct RecoveryRuntime {
     ready_message_ids: [Option<String>; 2],
     remote_snapshots: [HashMap<u64, ResumeDirectionState>; 2],
     ready_remote_snapshots: [HashMap<u64, ResumeDirectionState>; 2],
-    local_plans: HashMap<u64, RecoveryPlan>,
+    /// One cursor per authenticated snapshot pair, discarded with this attempt.
+    replay: Option<ReplayCursor>,
     /// Post-snapshot traffic held until activation. Both queues share
     /// one frame limit. When the DATA budget is full only bounded identity
     /// and credit metadata survive to be classified against the fence.
@@ -4359,6 +4714,8 @@ struct DeviceSession {
     /// cleared when nothing is owed.  A carrier that takes no owed ACK for
     /// the whole window closes the session `FLOW_CONTROL_UNDELIVERABLE`.
     flow_control_owed_deadline: FailClosedDeadline,
+    /// Read credit waiting for sender space, once per retained stream in refusal order.
+    http_credit_waiting: VecDeque<u64>,
     /// When each stream now marked `terminal_fin_failure` was first refused
     /// (review of #199).  The session's `terminal_fin_failure_deadline` is
     /// the earliest of these plus the window, so one stream's progress never
@@ -4574,6 +4931,11 @@ enum Command {
         renewed: Option<Result<bool, MaintenanceAuthorityFailure>>,
         identity: Result<Option<DeviceIdentity>, MaintenanceAuthorityFailure>,
     },
+    IdentityRechecked {
+        key: SessionKey,
+        deadline: Instant,
+        read: Box<idle_identity::ReadResult>,
+    },
     /// The authoritative owner read issued for a session whose renewal has
     /// an unknown outcome.
     OwnerWriteReconciled {
@@ -4653,6 +5015,9 @@ enum Command {
         owner: OwnerToken,
         response: oneshot::Sender<HttpGroupAvailability>,
     },
+    MetricsSnapshot {
+        response: oneshot::Sender<crate::metrics::ActorMetrics>,
+    },
     Snapshot {
         response: oneshot::Sender<RelaySnapshot>,
     },
@@ -4676,9 +5041,9 @@ enum Command {
 pub(crate) enum HttpMaintenanceScope {
     /// Only this device session (the command names it).
     Session(DeviceScope),
-    /// Possibly any session (ticks, registrations and other unkeyed work).
+    /// Possibly any session (ticks or fleet-wide shutdown).
     All,
-    /// No rotation state can change (read-only commands).
+    /// No rotation state can change, including work handed to the authority.
     None,
 }
 
@@ -4694,6 +5059,7 @@ impl Command {
             | Self::CatalogTicketResolved { key, .. }
             | Self::ChallengeAuthorized { key, .. }
             | Self::MaintenanceResult { key, .. }
+            | Self::IdentityRechecked { key, .. }
             | Self::OwnerWriteReconciled { key, .. }
             | Self::WriteEchoStream { key, .. }
             | Self::CloseEchoStream { key, .. }
@@ -4709,23 +5075,50 @@ impl Command {
                 HttpMaintenanceScope::Session(carrier.session.scope())
             }
             Self::Snapshot { .. }
+            | Self::MetricsSnapshot { .. }
             | Self::RecordConsumerResponseTimeout { .. }
             | Self::HttpGroupMemberAvailability { .. } => HttpMaintenanceScope::None,
             #[cfg(test)]
             Self::TestMutate(_) => HttpMaintenanceScope::None,
+            Self::DispatchEcho {
+                consumer,
+                device_id,
+                ..
+            }
+            | Self::OpenEchoStream {
+                consumer,
+                device_id,
+                ..
+            }
+            | Self::OpenHttpStream {
+                consumer,
+                device_id,
+                ..
+            }
+            | Self::OpenFsStream {
+                consumer,
+                device_id,
+                ..
+            } => HttpMaintenanceScope::Session(DeviceScope::new(consumer.tenant_id, *device_id)),
+            // Admission checks start async work. Only the resolved command
+            // can install a session or advance its carrier state.
             Self::RegisterControl { .. }
-            | Self::AttachData { .. }
-            | Self::DispatchEcho { .. }
-            | Self::Tick
-            | Self::Shutdown(_)
-            | Self::RegisterResolved { .. }
             | Self::RegisterForwardedControl { .. }
-            | Self::AttachResolved { .. }
-            | Self::AttachForwardedData { .. }
-            | Self::OpenEchoStream { .. }
-            | Self::OpenHttpStream { .. }
-            | Self::OpenFsStream { .. }
-            | Self::SurrenderOwnership { .. } => HttpMaintenanceScope::All,
+            | Self::AttachData { .. }
+            | Self::AttachForwardedData { .. } => HttpMaintenanceScope::None,
+            Self::RegisterResolved {
+                result, device_id, ..
+            } => match result.as_ref() {
+                Ok((device, _, _)) => {
+                    HttpMaintenanceScope::Session(DeviceScope::new(device.tenant_id, *device_id))
+                }
+                Err(_) => HttpMaintenanceScope::None,
+            },
+            Self::AttachResolved { ticket, .. } => HttpMaintenanceScope::Session(ticket.scope()),
+            // The tick itself refreshes every session whose freeze can
+            // change. The common hook still drains refused cancellations.
+            Self::Tick => HttpMaintenanceScope::None,
+            Self::Shutdown(_) | Self::SurrenderOwnership { .. } => HttpMaintenanceScope::All,
         }
     }
 }
@@ -4786,6 +5179,20 @@ impl ConsumerStreamRegistration {
 pub(crate) struct ActorLoad {
     commands: AtomicU64,
     busy_nanos: AtomicU64,
+    policy_ticks: AtomicU64,
+    policy_tick_nanos: AtomicU64,
+    policy_tick_max_nanos: AtomicU64,
+    maintenance_due_dispatches: AtomicU64,
+    maintenance_identity_rechecks: AtomicU64,
+    maintenance_identity_lookup_errors: AtomicU64,
+    maintenance_identity_timeouts: AtomicU64,
+    maintenance_renew_errors: AtomicU64,
+    maintenance_unknown_owner_writes: AtomicU64,
+    maintenance_unknown_owner_readbacks: AtomicU64,
+    maintenance_authority_session_closures: AtomicU64,
+    maintenance_oldest_confirmed_lease_age_millis: AtomicU64,
+    maintenance_queued: AtomicU64,
+    maintenance_in_flight: AtomicU64,
 }
 
 impl ActorLoad {
@@ -4793,6 +5200,69 @@ impl ActorLoad {
         self.commands.fetch_add(1, Ordering::Relaxed);
         self.busy_nanos.fetch_add(
             u64::try_from(busy.as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn record_policy_tick(&self, elapsed: Duration) {
+        let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        self.policy_ticks.fetch_add(1, Ordering::Relaxed);
+        self.policy_tick_nanos.fetch_add(nanos, Ordering::Relaxed);
+        self.policy_tick_max_nanos
+            .fetch_max(nanos, Ordering::Relaxed);
+    }
+
+    fn record_maintenance_due_dispatch(&self) {
+        self.maintenance_due_dispatches
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_maintenance_identity_recheck(&self) {
+        self.maintenance_identity_rechecks
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_maintenance_identity_lookup_error(&self, timeout: bool) {
+        self.maintenance_identity_lookup_errors
+            .fetch_add(1, Ordering::Relaxed);
+        if timeout {
+            self.maintenance_identity_timeouts
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn record_maintenance_renew_error(&self) {
+        self.maintenance_renew_errors
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_maintenance_unknown_owner_write(&self) {
+        self.maintenance_unknown_owner_writes
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_maintenance_unknown_owner_readback(&self) {
+        self.maintenance_unknown_owner_readbacks
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_maintenance_authority_session_closure(&self) {
+        self.maintenance_authority_session_closures
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_oldest_confirmed_lease_age(&self, age: Duration) {
+        self.maintenance_oldest_confirmed_lease_age_millis.store(
+            u64::try_from(age.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn record_maintenance_state(&self, queued: usize, in_flight: usize) {
+        self.maintenance_queued
+            .store(u64::try_from(queued).unwrap_or(u64::MAX), Ordering::Relaxed);
+        self.maintenance_in_flight.store(
+            u64::try_from(in_flight).unwrap_or(u64::MAX),
             Ordering::Relaxed,
         );
     }
@@ -4807,6 +5277,26 @@ pub(crate) struct ActorLoadSnapshot {
     pub(crate) busy_nanos: u64,
     pub(crate) queue_depth: u64,
     pub(crate) queue_capacity: u64,
+    /// Completed 500 ms policy/maintenance ticks.
+    pub(crate) policy_ticks: u64,
+    /// Total policy-tick wall time in nanoseconds.
+    pub(crate) policy_tick_nanos: u64,
+    /// Maximum completed policy-tick wall time in nanoseconds.
+    pub(crate) policy_tick_max_nanos: u64,
+    /// Authority rounds dispatched from due and identity-recheck batches.
+    pub(crate) maintenance_due_dispatches: u64,
+    pub(crate) maintenance_identity_rechecks: u64,
+    pub(crate) maintenance_identity_lookup_errors: u64,
+    pub(crate) maintenance_identity_timeouts: u64,
+    pub(crate) maintenance_renew_errors: u64,
+    pub(crate) maintenance_unknown_owner_writes: u64,
+    pub(crate) maintenance_unknown_owner_readbacks: u64,
+    pub(crate) maintenance_authority_session_closures: u64,
+    /// Maximum confirmed lease age observed during the last policy tick.
+    pub(crate) maintenance_oldest_confirmed_lease_age_millis: u64,
+    /// Current actor-owned maintenance backlog and authority in-flight count.
+    pub(crate) maintenance_queued: u64,
+    pub(crate) maintenance_in_flight: u64,
 }
 
 /// A read-only hint. Only normal stream admission can reserve a slot.
@@ -5006,6 +5496,7 @@ impl RelayHandle {
         let stranded_claims =
             StrandedClaimRelease::new(cleanup_bequest, &owner_backlog, catalog.clone());
         let actor_load = Arc::new(ActorLoad::default());
+        let maintenance_tick_pending = Arc::new(AtomicBool::new(false));
         let actor_completion_on_drop = CompletionOnDrop::actor(actor_completion.clone());
         let maintenance_completion_on_drop =
             CompletionOnDrop::maintenance(maintenance_completion.clone());
@@ -5045,6 +5536,7 @@ impl RelayHandle {
             terminal_cleanup_overflowed: terminal_cleanup.overflowed.clone(),
             terminal_cleanup_notify: terminal_cleanup.notify.clone(),
             sessions: HashMap::new(),
+            active_sessions_by_user: HashMap::new(),
             connector_rejected_tenants: Default::default(),
             registering: HashSet::new(),
             pending_registering: HashSet::new(),
@@ -5053,6 +5545,8 @@ impl RelayHandle {
             principal_watches: HashMap::new(),
             lifetime_application_dispatches: 0,
             control_registration_conflicts: 0,
+            maintenance_backlog: MaintenanceBacklog::default(),
+            maintenance_in_flight: 0,
             maintenance_cursor: None,
             rotation_deadline_events: VecDeque::new(),
             owner_unregister_events: VecDeque::new(),
@@ -5073,9 +5567,11 @@ impl RelayHandle {
             background_tasks: JoinSet::new(),
             background_failure,
             owner_release_complete,
+            maintenance_tick_pending: maintenance_tick_pending.clone(),
             lifecycle: ActorLifecycle::Running,
             freeze_hold: freeze_hold::FreezeHold::default(),
             deadline_wakes: deadline_wake::DeadlineWakes::default(),
+            scheduled_rotation_refill: fleet_rotation::ScheduledRotationRefill::default(),
             candidate_attach_readiness: handle.candidate_attach_readiness.clone(),
             node_fence,
             scheduled_rotations_deferred: 0,
@@ -5119,22 +5615,23 @@ impl RelayHandle {
         // The ticker sends on a clone taken before the tasks are recorded,
         // so it holds no reference to either task.
         let ticker_tx = handle.tx.clone();
+        let ticker_tick_pending = maintenance_tick_pending;
         let maintenance_shared_cancel = maintenance_cancel.clone();
         handle.maintenance_task = Some(SupervisedTask::spawn(async move {
             let completion = maintenance_completion_on_drop;
             let failed = AssertUnwindSafe(async move {
                 let mut interval = tokio::time::interval(MAINTENANCE_TICK);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tokio::select! {
                         _ = maintenance_cancel.cancelled() => break,
-                        _ = interval.tick() => {
-                            tokio::select! {
-                                _ = maintenance_cancel.cancelled() => break,
-                                result = ticker_tx.send(Command::Tick) => {
-                                    if result.is_err() {
-                                        break;
-                                    }
-                                }
+                        _ = interval.tick() => {}
+                    }
+                    tokio::select! {
+                        _ = maintenance_cancel.cancelled() => break,
+                        running = queue_maintenance_tick(&ticker_tx, &ticker_tick_pending) => {
+                            if !running {
+                                break;
                             }
                         }
                     }
@@ -5824,6 +6321,17 @@ impl RelayHandle {
         self.reply(receiver).await.ok_or(RelayError::Shutdown)
     }
 
+    pub(crate) async fn metrics_snapshot(
+        &self,
+    ) -> Result<crate::metrics::ActorMetrics, RelayError> {
+        let (response, receiver) = oneshot::channel();
+        self.tx
+            .send(Command::MetricsSnapshot { response })
+            .await
+            .map_err(|_| RelayError::Shutdown)?;
+        self.reply(receiver).await.ok_or(RelayError::Shutdown)
+    }
+
     /// Read whether `owner` still names a locally usable M2 HTTP session.
     /// This is only a group-selection hint; the eventual HTTP admission
     /// repeats the complete authorization and stream checks on the actor.
@@ -5849,6 +6357,53 @@ impl RelayHandle {
             queue_depth: u64::try_from(capacity.saturating_sub(self.tx.capacity()))
                 .unwrap_or(u64::MAX),
             queue_capacity: u64::try_from(capacity).unwrap_or(u64::MAX),
+            policy_ticks: self.actor_load.policy_ticks.load(Ordering::Relaxed),
+            policy_tick_nanos: self.actor_load.policy_tick_nanos.load(Ordering::Relaxed),
+            policy_tick_max_nanos: self
+                .actor_load
+                .policy_tick_max_nanos
+                .load(Ordering::Relaxed),
+            maintenance_due_dispatches: self
+                .actor_load
+                .maintenance_due_dispatches
+                .load(Ordering::Relaxed),
+            maintenance_identity_rechecks: self
+                .actor_load
+                .maintenance_identity_rechecks
+                .load(Ordering::Relaxed),
+            maintenance_identity_lookup_errors: self
+                .actor_load
+                .maintenance_identity_lookup_errors
+                .load(Ordering::Relaxed),
+            maintenance_identity_timeouts: self
+                .actor_load
+                .maintenance_identity_timeouts
+                .load(Ordering::Relaxed),
+            maintenance_renew_errors: self
+                .actor_load
+                .maintenance_renew_errors
+                .load(Ordering::Relaxed),
+            maintenance_unknown_owner_writes: self
+                .actor_load
+                .maintenance_unknown_owner_writes
+                .load(Ordering::Relaxed),
+            maintenance_unknown_owner_readbacks: self
+                .actor_load
+                .maintenance_unknown_owner_readbacks
+                .load(Ordering::Relaxed),
+            maintenance_authority_session_closures: self
+                .actor_load
+                .maintenance_authority_session_closures
+                .load(Ordering::Relaxed),
+            maintenance_oldest_confirmed_lease_age_millis: self
+                .actor_load
+                .maintenance_oldest_confirmed_lease_age_millis
+                .load(Ordering::Relaxed),
+            maintenance_queued: self.actor_load.maintenance_queued.load(Ordering::Relaxed),
+            maintenance_in_flight: self
+                .actor_load
+                .maintenance_in_flight
+                .load(Ordering::Relaxed),
         }
     }
 
@@ -6179,6 +6734,10 @@ struct RelayActor {
     terminal_cleanup_overflowed: Arc<AtomicBool>,
     terminal_cleanup_notify: Arc<Notify>,
     sessions: HashMap<DeviceScope, DeviceSession>,
+    /// Exact active-session counts keyed by tenant and device owner user.
+    /// This is actor-owned admission state; it avoids scanning `sessions` for
+    /// every registration while preserving the existing per-user limit.
+    active_sessions_by_user: HashMap<UserSessionScope, usize>,
     /// M7-C160: each tenant's budget of `connector rejected` lines.
     connector_rejected_tenants: connector_rejected::TenantRejectedLogs,
     /// Registrations that have already resolved a catalog tenant and are
@@ -6211,6 +6770,14 @@ struct RelayActor {
     /// bounded maintenance tick; the next tick resumes after it so identity
     /// re-checks rotate fairly when sessions exceed the per-tick bound.
     maintenance_cursor: Option<DeviceScope>,
+    /// Exact keys waiting for a maintenance round.  The entry set is bounded
+    /// by the configured session ceiling and contains no payload or authority
+    /// strings; those are cloned only at dispatch time.
+    maintenance_backlog: MaintenanceBacklog,
+    /// Authority rounds occupying the global 64-slot maintenance budget.  It
+    /// includes a round whose session was closed or replaced before its stale
+    /// result arrives, so the hard cap cannot be exceeded during churn.
+    maintenance_in_flight: usize,
     /// Bounded relay-local latches for rotation deadlines that caused a
     /// fail-closed session removal.  These survive owner/session cleanup so a
     /// diagnostic reader cannot confuse an absent session with an unobserved
@@ -6264,6 +6831,10 @@ struct RelayActor {
     /// cleanup worker that leaves an error or timeout unsettled marks the
     /// shutdown as failed before this flag can be set.
     owner_release_complete: Arc<AtomicBool>,
+    /// Set while the maintenance ticker's one coalesced Tick is queued or
+    /// being handled. The actor clears it after the command's maintenance
+    /// work, so a slow tick does not accumulate catch-up ticks.
+    maintenance_tick_pending: Arc<AtomicBool>,
     /// Changed only by [`RelayActor::lifecycle_event`].
     lifecycle: ActorLifecycle,
     /// New OPENs held across a data-rotation freeze (task row M3-15).
@@ -6271,6 +6842,9 @@ struct RelayActor {
     /// Rotation attempt deadlines polled when they pass, not at the next
     /// maintenance tick; see [`deadline_wake`].
     deadline_wakes: deadline_wake::DeadlineWakes,
+    /// Temporary, paced refill of scheduled rotation slots released before
+    /// the next 500 ms policy tick. The backlog is replaced on each tick.
+    scheduled_rotation_refill: fleet_rotation::ScheduledRotationRefill,
     /// E1-34: whether this relay's own device data route admits a rotation
     /// candidate.  `None` (no peer runtime) is always ready.
     candidate_attach_readiness: watch::Sender<Option<CandidateAttachReadiness>>,
@@ -6342,21 +6916,31 @@ impl RelayActor {
                 {
                     self.service_http_status_wakes(tokio::time::Instant::now());
                 }
+                () = fleet_rotation::sleep_until_refill_deadline(
+                    self.scheduled_rotation_refill.next_deadline()
+                ),
+                    if self.scheduled_rotation_refill.next_deadline().is_some() =>
+                {
+                    self.refill_scheduled_rotations().await;
+                }
                 command = self.rx.recv() => {
                     let Some(command) = command else {
                         self.stop(StopCause::CommandChannelClosed);
                         break;
                     };
                     let shutdown = matches!(command, Command::Shutdown(_));
+                    let maintenance_tick = matches!(&command, Command::Tick);
                     let scope = command.http_maintenance_scope();
                     let started = Instant::now();
                     self.handle(command).await;
                     if !shutdown {
-                        self.retry_writer_held_http();
                         self.after_command_http_maintenance(scope).await;
                         // A command can end a freeze, end a session or pass a
                         // hold deadline; settle held OPENs against it.
                         self.service_held_opens(tokio::time::Instant::now());
+                    }
+                    if maintenance_tick {
+                        self.maintenance_tick_pending.store(false, Ordering::Release);
                     }
                     self.actor_load.record(started.elapsed());
                     if shutdown || !self.lifecycle.is_running() {
@@ -6658,6 +7242,14 @@ impl RelayActor {
             } => {
                 self.finish_maintenance(key, renewed, identity).await;
             }
+            Command::IdentityRechecked {
+                key,
+                deadline,
+                read,
+            } => {
+                self.finish_idle_identity_recheck(key, deadline, *read)
+                    .await;
+            }
             Command::OwnerWriteReconciled { key, read } => {
                 self.finish_owner_write_reconciliation(key, read).await;
             }
@@ -6795,6 +7387,9 @@ impl RelayActor {
             Command::HttpGroupMemberAvailability { owner, response } => {
                 let _ = response.send(self.http_group_availability(&owner));
             }
+            Command::MetricsSnapshot { response } => {
+                let _ = response.send(self.metrics_snapshot());
+            }
             Command::Snapshot { response } => {
                 let _ = response.send(self.snapshot());
             }
@@ -6827,6 +7422,62 @@ impl RelayActor {
             );
         }
         fenced
+    }
+
+    fn active_sessions_for_user(&self, identity: &DeviceIdentity) -> usize {
+        self.active_sessions_by_user
+            .get(&UserSessionScope::from_identity(identity))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn remove_active_session_for_user(&mut self, identity: &DeviceIdentity) {
+        let scope = UserSessionScope::from_identity(identity);
+        let Some(count) = self.active_sessions_by_user.get_mut(&scope) else {
+            // Test fixtures can construct an actor with a manually inserted
+            // session.  Such a session was never admitted through this
+            // accounting path, so its teardown must not underflow a count.
+            return;
+        };
+        let remove = if *count <= 1 {
+            true
+        } else {
+            *count -= 1;
+            false
+        };
+        if remove {
+            self.active_sessions_by_user.remove(&scope);
+        }
+    }
+
+    fn insert_session(&mut self, scope: DeviceScope, session: DeviceSession) {
+        let new_user_scope = UserSessionScope::from_identity(&session.identity);
+        let new_session_is_active = !session.closed;
+        if let Some(previous) = self.sessions.insert(scope, session) {
+            // A replacement cannot inherit a parked writer entry from the
+            // fenced predecessor.  The full SessionKey check would make it
+            // harmless, but retaining it would keep a stale fleet-map entry
+            // after the keyed retry path stopped doing global scans.
+            self.http_maintenance.writer_held.remove(&previous.key);
+            if !previous.closed {
+                self.remove_active_session_for_user(&previous.identity);
+            }
+        }
+        if new_session_is_active {
+            let count = self
+                .active_sessions_by_user
+                .entry(new_user_scope)
+                .or_default();
+            *count += 1;
+        }
+    }
+
+    fn remove_session(&mut self, scope: &DeviceScope) -> Option<DeviceSession> {
+        let session = self.sessions.remove(scope)?;
+        if !session.closed {
+            self.remove_active_session_for_user(&session.identity);
+        }
+        Some(session)
     }
 
     /// M6-C40: a fenced relay owns nothing.  End every session with
@@ -7306,14 +7957,7 @@ impl RelayActor {
             let _ = response.send(Err(RelayError::OwnerBusy));
             return;
         }
-        let user_sessions = self
-            .sessions
-            .values()
-            .filter(|session| {
-                session.identity.tenant_id == device_identity.tenant_id
-                    && session.identity.owner_user_id == device_identity.owner_user_id
-            })
-            .count();
+        let user_sessions = self.active_sessions_for_user(&device_identity);
         if user_sessions >= self.options.limits.max_devices_per_user {
             let token = claim.token;
             if let Some(cleanup) = owner_cleanup.as_mut() {
@@ -7378,6 +8022,14 @@ impl RelayActor {
             RuntimeProfile::M2
         } else {
             RuntimeProfile::M1
+        };
+        // The larger HTTP profile is an M2-only, two-sided opt-in.  In
+        // particular, an M1 HELLO can never make the relay advertise an
+        // extended capability even when the local deployment enables it.
+        let selected_http_window = if profile.supports_rotation() {
+            self.options.limits.http_window_kib.select(&hello.features)
+        } else {
+            tunnel_protocol::HttpWindow::Standard
         };
         let relay_interval_ms = self.options.rotation.interval_seconds.saturating_mul(1_000);
         let relay_handshake_ms = self
@@ -7482,6 +8134,7 @@ impl RelayActor {
                 overlap_timeout_ms,
                 owner_fencing: cluster_profile,
                 candidate_failure_reports: advertises_candidate_failure,
+                http_window_feature: selected_http_window.feature(),
             }),
         };
         let welcome = match wire::encode_control_message(&welcome) {
@@ -7615,7 +8268,7 @@ impl RelayActor {
         } else {
             None
         };
-        self.sessions.insert(
+        self.insert_session(
             scope,
             DeviceSession {
                 identity: device_identity,
@@ -7638,6 +8291,7 @@ impl RelayActor {
                 owed_acks: Default::default(),
                 terminal_fin_failed_at: Default::default(),
                 flow_control_owed_deadline: crate::actor::FailClosedDeadline::Idle,
+                http_credit_waiting: VecDeque::new(),
                 http_freeze_published: false,
                 rotation,
                 last_rotation: Instant::now(),
@@ -7652,7 +8306,11 @@ impl RelayActor {
                 lease_maintenance: crate::actor::LeaseMaintenance::Idle,
                 closed: false,
                 principal_sessions_end: advertises_principal_sessions_end,
-                http_windows: http_stream::HttpWindows::negotiate(&queue_budget, &hello.features),
+                http_windows: http_stream::HttpWindows::negotiate_configured(
+                    &queue_budget,
+                    &hello.features,
+                    selected_http_window,
+                ),
                 // Only the M2 WELCOME lists the feature back.
                 candidate_failure_reports: advertises_candidate_failure
                     && matches!(profile, RuntimeProfile::M2),
@@ -7673,6 +8331,25 @@ impl RelayActor {
         );
         let registration = ControlRegistration { key, welcome, rx };
         self.send_control_registration(response, registration).await;
+    }
+
+    /// Never begin consuming an attachment ticket while an idle identity
+    /// check blocks that exact session. Recheck at installation too, as
+    /// the catalog response can cross a maintenance result.
+    fn attachment_ready(&self, ticket: &Ticket) -> bool {
+        let session = self.sessions.get(&ticket.scope()).filter(|session| {
+            session.key.session_id == ticket.session_id && session.key.epoch == ticket.epoch
+        });
+        if session.is_some_and(|session| {
+            session
+                .lease_maintenance
+                .identity_recheck_deadline()
+                .is_some()
+        }) {
+            return false;
+        }
+        !ticket.is_catalog_backed()
+            || session.is_some_and(|session| session.owner_fencing.is_settled())
     }
 
     fn begin_attach_data(
@@ -7706,16 +8383,7 @@ impl RelayActor {
             let _ = response.send(Err(RelayError::Unauthorized));
             return;
         }
-        if existing_ticket.is_catalog_backed()
-            && !self
-                .sessions
-                .get(&existing_ticket.scope())
-                .is_some_and(|session| {
-                    session.key.session_id == existing_ticket.session_id
-                        && session.key.epoch == existing_ticket.epoch
-                        && session.owner_fencing.is_settled()
-                })
-        {
+        if !self.attachment_ready(&existing_ticket) {
             let _ = response.send(Err(RelayError::Unauthorized));
             return;
         }
@@ -7818,16 +8486,7 @@ impl RelayActor {
             let _ = response.send(Err(RelayError::Unauthorized));
             return;
         }
-        if existing_ticket.is_catalog_backed()
-            && !self
-                .sessions
-                .get(&existing_ticket.scope())
-                .is_some_and(|session| {
-                    session.key.session_id == existing_ticket.session_id
-                        && session.key.epoch == existing_ticket.epoch
-                        && session.owner_fencing.is_settled()
-                })
-        {
+        if !self.attachment_ready(&existing_ticket) {
             let _ = response.send(Err(RelayError::Unauthorized));
             return;
         }
@@ -8018,6 +8677,10 @@ impl RelayActor {
             .ok_or(RelayError::Conflict("control connection is not active"))?;
         if session.key.session_id != ticket.session_id
             || session.key.epoch != ticket.epoch
+            || session
+                .lease_maintenance
+                .identity_recheck_deadline()
+                .is_some()
             || (ticket.is_candidate() && !session.profile.supports_rotation())
         {
             return Err(RelayError::Unauthorized);
@@ -8115,15 +8778,18 @@ impl RelayActor {
         .map_err(|error| RelayError::Protocol(error.to_string()))?;
         queue_control(&session.control_tx, &session.queue_budget, ready)
             .map_err(|_| RelayError::Overloaded("control queue is full"))?;
+        let disconnecting = Arc::new(AtomicBool::new(false));
+        let registered = DataCarrier {
+            context,
+            tx: data_tx,
+            disconnecting: Arc::clone(&disconnecting),
+        };
         if ticket.is_candidate() {
             let rotation = session
                 .rotation
                 .as_mut()
                 .ok_or(RelayError::Conflict("rotation candidate is not expected"))?;
-            rotation.candidate = Some(DataCarrier {
-                context,
-                tx: data_tx.clone(),
-            });
+            rotation.candidate = Some(registered);
             if matches!(
                 ticket.kind.candidate_purpose(),
                 Some(DataAttachmentPurpose::Recovery { .. })
@@ -8135,10 +8801,7 @@ impl RelayActor {
                 let _ = recovery.progress.on_event(RecoveryEvent::CandidateAttached);
             }
         } else {
-            session.active_carrier = Some(DataCarrier {
-                context,
-                tx: data_tx.clone(),
-            });
+            session.active_carrier = Some(registered);
         }
         tracing::info!(
             tenant_id = %session.identity.tenant_id,
@@ -8147,7 +8810,11 @@ impl RelayActor {
             epoch = session.key.epoch,
             phase = "data_attached",
         );
-        Ok(DataRegistration { carrier, rx })
+        Ok(DataRegistration {
+            carrier,
+            rx,
+            disconnecting,
+        })
     }
 
     async fn dispatch_echo(&mut self, request: DispatchRequest) {
@@ -8197,7 +8864,12 @@ impl RelayActor {
             });
             return freeze_hold::Admission::Refused;
         };
-        if session.identity.tenant_id != consumer.tenant_id || session.data_tx().is_none() {
+        if session.identity.tenant_id != consumer.tenant_id
+            || !session
+                .active_carrier
+                .as_ref()
+                .is_some_and(DataCarrier::accepts_open)
+        {
             let _ = response.send(EchoOutcome::Failure {
                 code: "DEVICE_OFFLINE",
                 execution: "not_dispatched",
@@ -8211,12 +8883,15 @@ impl RelayActor {
             });
             return freeze_hold::Admission::Refused;
         }
-        if session.lease_maintenance.is_outcome_unknown() {
-            // The last lease renewal may or may not have committed.  Until
-            // the authority is re-read the owner is unready: nothing new is
-            // dispatched under a lease this relay cannot vouch for.
+        if session.lease_maintenance.blocks_admission() {
+            // An uncertain write and a timed-out identity read both block
+            // admission. Only the former has an unresolved write outcome.
             let _ = response.send(EchoOutcome::Failure {
-                code: "OWNER_AUTHORITY_UNKNOWN",
+                code: if session.lease_maintenance.is_outcome_unknown() {
+                    "OWNER_AUTHORITY_UNKNOWN"
+                } else {
+                    AUTHORITY_UNAVAILABLE
+                },
                 execution: "not_dispatched",
             });
             return freeze_hold::Admission::Refused;
@@ -8517,9 +9192,12 @@ impl RelayActor {
             let _ = response.send(Err(RelayError::Forbidden));
             return freeze_hold::Admission::Refused;
         }
-        if session.active_carrier.is_none()
+        if !session
+            .active_carrier
+            .as_ref()
+            .is_some_and(DataCarrier::accepts_open)
             || session.owner_fencing.is_awaiting_ack()
-            || session.lease_maintenance.is_outcome_unknown()
+            || session.lease_maintenance.blocks_admission()
         {
             let _ = response.send(Err(RelayError::OwnerNotReady));
             return freeze_hold::Admission::Refused;
@@ -8573,16 +9251,23 @@ impl RelayActor {
                 fs_handshake,
             );
         }
+        let large_http = http && !fs && session.http_windows.is_extended();
         let mut windows = session.http_windows;
         let mut active_streams = 0;
-        for stream in session
-            .streams
-            .values()
-            .filter(|stream| Self::occupies_connector_stream_slot(stream))
-        {
-            active_streams += 1;
-            if let Some(http) = &stream.http {
-                windows.reserve(http);
+        for stream in session.streams.values() {
+            let active = Self::occupies_connector_stream_slot(stream);
+            active_streams += usize::from(active);
+            let Some(state) = &stream.http else { continue };
+            // Extended HTTP retains the excess above each reserved floor
+            // through FORGET. A terminal stream may still hold replay.
+            // Legacy and split-v1 continue to account only active slots.
+            let reserve = if large_http {
+                state.is_http_forward()
+            } else {
+                active
+            };
+            if reserve {
+                windows.reserve(state);
             }
         }
         let retained_stream_limit = self
@@ -8665,6 +9350,10 @@ impl RelayActor {
             let _ = response.send(Err(RelayError::Overloaded("control queue is full")));
             return freeze_hold::Admission::Refused;
         }
+        if operation == HTTP_FORWARD_STREAM_OPERATION {
+            self.http_maintenance
+                .note_initial_response_window(receive_window);
+        }
         let stream_slots = self.options.limits.max_streams_per_device.max(1);
         // Keep enough retained capacity for one legal response record even
         // when the fair-share value is smaller.  The actual aggregate budget
@@ -8684,9 +9373,22 @@ impl RelayActor {
         } else {
             minimum_record_bytes
         };
-        let per_stream_queue =
-            (self.options.limits.max_queue_bytes / stream_slots).max(minimum_record_bytes);
-        let per_stream_frames = (self.options.limits.max_queue_messages / stream_slots).max(1);
+        // The selected ceiling may exceed this stream's symmetric grant.
+        let actual_http_window = if large_http {
+            receive_window as usize
+        } else {
+            0
+        };
+        let per_stream_queue = (self.options.limits.max_queue_bytes / stream_slots)
+            .max(minimum_record_bytes)
+            .max(actual_http_window);
+        let frame_floor = if large_http {
+            actual_http_window.div_ceil(tunnel_protocol::MAX_PAYLOAD_LEN) + 2
+        } else {
+            1
+        };
+        let per_stream_frames =
+            (self.options.limits.max_queue_messages / stream_slots).max(frame_floor);
         let limits = tunnel_protocol::sequence::SequenceLimits::new(
             tunnel_protocol::sequence::DEFAULT_MAX_REPLAY_FRAMES,
             tunnel_protocol::sequence::DEFAULT_MAX_REPLAY_BYTES.min(per_stream_queue),
@@ -9080,36 +9782,57 @@ impl RelayActor {
     /// failure. This debt is deliberately separate from owner FORGET queue
     /// debt: an unrelated FORGET may complete and clear its own deadline
     /// while the failed-FIN tombstone remains impossible to compact.
-    fn arm_terminal_fin_failure_deadline(&mut self, key: &SessionKey) {
+    /// Record the exact stream together with its deadline. A carrier can
+    /// disappear between the last DATA and the close command, before the
+    /// session knows it needs recovery. Retries keep the first timestamp.
+    fn mark_terminal_fin_failure(&mut self, key: &SessionKey, stream_id: u64) {
         let Some(session) = self.session_mut(key) else {
             return;
         };
-        let now = Instant::now();
-        let failing = session
-            .streams
-            .iter()
-            .filter(|(_, stream)| stream.terminal_fin_failure)
-            .map(|(stream_id, _)| *stream_id)
-            .collect::<Vec<_>>();
-        for stream_id in failing {
-            session
-                .terminal_fin_failed_at
-                .entry(stream_id)
-                .or_insert(now);
-        }
-        let earliest = Self::earliest_terminal_fin_deadline(session);
+        let Some(stream) = session.streams.get_mut(&stream_id) else {
+            return;
+        };
+        stream.terminal_fin_failure = true;
+        let first = *session
+            .terminal_fin_failed_at
+            .entry(stream_id)
+            .or_insert_with(Instant::now);
         session
             .terminal_fin_failure_deadline
-            .arm_once(|| earliest.unwrap_or(now + OWNER_FORGET_FAILURE_TIMEOUT));
+            .arm_once(|| first + OWNER_FORGET_FAILURE_TIMEOUT);
     }
 
-    /// The earliest per-stream terminal-failure window still running.
-    fn earliest_terminal_fin_deadline(session: &DeviceSession) -> Option<Instant> {
-        session
-            .terminal_fin_failed_at
-            .values()
-            .min()
-            .map(|first| *first + OWNER_FORGET_FAILURE_TIMEOUT)
+    /// A successful terminal or a FORGET ends only that stream's wait.
+    /// Keep every remaining deadline anchored to its own first refusal.
+    fn retire_terminal_fin_failure(session: &mut DeviceSession, stream_id: u64) {
+        if session.terminal_fin_failed_at.remove(&stream_id).is_some() {
+            let next = session
+                .terminal_fin_failed_at
+                .values()
+                .min()
+                .map(|first| *first + OWNER_FORGET_FAILURE_TIMEOUT);
+            session.terminal_fin_failure_deadline.set(next);
+        }
+    }
+
+    /// The socket reader and the actor use a FIFO. A final inbound frame
+    /// can be ahead of its DisconnectData even though the writer has already
+    /// stopped. Only a retained stream on this precise active writer can
+    /// defer its receive controls to recovery. Neither a vanished receiver
+    /// nor an old or candidate registration is evidence of that handoff.
+    fn disconnect_pending(
+        &self,
+        key: &SessionKey,
+        stream_id: u64,
+        tx: &mpsc::Sender<DataOutbound>,
+    ) -> bool {
+        self.session_for(key).is_some_and(|session| {
+            session.active_disconnect_pending()
+                && session.streams.contains_key(&stream_id)
+                && session
+                    .data_tx()
+                    .is_some_and(|active| active.same_channel(tx))
+        })
     }
 
     /// Queue a relay ACK on the carrier the acknowledged frame arrived on, or
@@ -9123,8 +9846,9 @@ impl RelayActor {
     /// user of the device offline.  An ACK is cumulative, so owing it is
     /// latency, not loss: it is retried before the next ACK and on every
     /// tick, and the session is fenced only if the carrier takes none of the
-    /// owed ACKs for `OWNER_FORGET_FAILURE_TIMEOUT`.  Only a carrier whose
-    /// receiver is gone is refused here, and the caller fences it as before.
+    /// owed ACKs for `OWNER_FORGET_FAILURE_TIMEOUT`. A disconnecting M2
+    /// writer can no longer deliver the ACK. Recovery uses the retained
+    /// receive cursor. An unexplained writer loss still fences the session.
     #[allow(clippy::too_many_arguments)]
     fn queue_ack_or_owe(
         &mut self,
@@ -9154,8 +9878,10 @@ impl RelayActor {
                 }
                 Ok(())
             }
-            Err(QueueRefusal::Closed) => Err(QueueRefusal::Closed.flow_control_close_reason()),
-            Err(QueueRefusal::Budget | QueueRefusal::Full) => {
+            Err(QueueRefusal::Closed) if !self.disconnect_pending(key, stream_id, data_tx) => {
+                Err(QueueRefusal::Closed.flow_control_close_reason())
+            }
+            Err(QueueRefusal::Budget | QueueRefusal::Full | QueueRefusal::Closed) => {
                 let limit = self.owed_ack_limit();
                 let Some(session) = self.session_mut(key) else {
                     return Ok(());
@@ -9341,22 +10067,6 @@ impl RelayActor {
             session
                 .flow_control_owed_deadline
                 .set(Some(Instant::now() + OWNER_FORGET_FAILURE_TIMEOUT));
-        }
-    }
-
-    /// Clear terminal-FIN debt only after every stream carrying that marker
-    /// has been physically removed. Successful unrelated FORGETs must never
-    /// clear this latch while the failed stream remains retained.
-    fn clear_terminal_fin_failure_deadline_if_clear(&mut self, key: &SessionKey) {
-        let clear = self.session_for(key).is_none_or(|session| {
-            !session
-                .streams
-                .values()
-                .any(|stream| stream.terminal_fin_failure)
-        });
-        if clear && let Some(session) = self.session_mut(key) {
-            session.terminal_fin_failure_deadline.clear();
-            session.terminal_fin_failed_at.clear();
         }
     }
 
@@ -9559,6 +10269,8 @@ impl RelayActor {
                     Self::record_http_owner_stream(&mut stream, &http_diagnostics);
                     Self::record_http_forget(&stream, &http_diagnostics);
                     Self::release_echo_stream_state(&mut stream, &session.queue_budget, true);
+                    Self::retire_terminal_fin_failure(session, stream_id);
+                    session.http_credit_waiting.retain(|&id| id != stream_id);
                     session.owed_acks.remove(&stream_id);
                     session.forgotten_stream_through =
                         session.forgotten_stream_through.max(stream_id);
@@ -9574,7 +10286,6 @@ impl RelayActor {
                 self.arm_owner_forget_deadline(key);
                 return false;
             }
-            self.clear_terminal_fin_failure_deadline_if_clear(key);
             let pending_empty = self.owner_forgets.get_mut(key).is_some_and(|pending| {
                 pending.remove(&stream_id);
                 pending.is_empty()
@@ -9684,7 +10395,7 @@ impl RelayActor {
             || !session.owner.eq(owner)
             || !session.profile.supports_rotation()
             || !session.owner_fencing.is_settled()
-            || session.lease_maintenance.is_outcome_unknown()
+            || session.lease_maintenance.blocks_admission()
             || session.last_lease_renewal.elapsed() >= self.options.owner_lease
             || session.control_tx.is_closed()
         {
@@ -9693,12 +10404,7 @@ impl RelayActor {
         let Some(carrier) = session.active_carrier.as_ref() else {
             return HttpGroupAvailability::Offline;
         };
-        if carrier.tx.is_closed()
-            || carrier.context.session_id != session.key.session_id
-            || carrier.context.epoch != session.key.epoch
-            || carrier.context.generation != session.generation
-            || carrier.context.connection_id != session.connection_id
-        {
+        if !carrier.accepts_open_for(session) {
             return HttpGroupAvailability::Offline;
         }
         // A retained recovery freezes admission until a successor carrier is
@@ -9878,7 +10584,10 @@ impl RelayActor {
     /// terminal keeps its place at the tail of the stream's sequence space.
     fn flush_pending_terminal(&mut self, key: &SessionKey, stream_id: u64) {
         let terminal = self.session_for(key).and_then(|session| {
-            if Self::rotation_frozen(session) || session.data_tx().is_none() {
+            if Self::rotation_frozen(session)
+                || session.data_tx().is_none()
+                || session.active_disconnect_pending()
+            {
                 return None;
             }
             let stream = session.streams.get(&stream_id)?;
@@ -9906,24 +10615,15 @@ impl RelayActor {
             {
                 stream.pending_terminal = None;
                 stream.terminal_fin_failure = false;
+                Self::retire_terminal_fin_failure(session, stream_id);
             }
-            // This stream's terminal reached the wire, so its own window
-            // ends; the session deadline is re-derived from the streams still
-            // refused, each from its own first refusal (task row M6-C160,
-            // review of #199).  Another stream's progress never extends it.
-            if let Some(session) = self.session_mut(key) {
-                session.terminal_fin_failed_at.remove(&stream_id);
-                if session.terminal_fin_failure_deadline.is_armed() {
-                    let earliest = Self::earliest_terminal_fin_deadline(session);
-                    session.terminal_fin_failure_deadline.set(earliest);
-                }
-            }
-            self.clear_terminal_fin_failure_deadline_if_clear(key);
-        } else {
+        } else if !self
+            .session_for(key)
+            .is_some_and(DeviceSession::active_disconnect_pending)
+        {
             if let Some(session) = self.session_mut(key)
                 && let Some(stream) = session.streams.get_mut(&stream_id)
             {
-                stream.terminal_fin_failure = true;
                 // E1-27: a FIN held behind a rotation freeze was offered at
                 // the close; now that the carrier refused it, it is an
                 // unpublished FIN.  A refresh confirmed here would have the
@@ -9932,7 +10632,7 @@ impl RelayActor {
                 // retry later publishes the FIN.
                 stream.clean_close.apply(CleanCloseEvent::EndedOtherwise);
             }
-            self.arm_terminal_fin_failure_deadline(key);
+            self.mark_terminal_fin_failure(key, stream_id);
         }
     }
 
@@ -9976,7 +10676,9 @@ impl RelayActor {
             }));
             return;
         };
-        let data_tx = session.data_tx().cloned();
+        let can_recover = session.supports_data_recovery();
+        let carrier = session.active_carrier.as_ref();
+        let data_tx = carrier.map(|active| &active.tx);
         let recovering = session
             .rotation
             .as_ref()
@@ -10044,7 +10746,7 @@ impl RelayActor {
         if !from_pending_credit
             && raw
             && stream.pending_records.is_empty()
-            && data_tx.as_ref().is_none_or(|tx| !tx.is_closed())
+            && data_tx.is_none_or(|tx| !tx.is_closed())
             && http_stream::temporarily_full(&queue_budget, body.len(), 0)
             && let StreamWriteReply::Http(reply) = response
         {
@@ -10195,7 +10897,7 @@ impl RelayActor {
                 stream,
                 key.epoch,
                 generation,
-                &data_tx,
+                data_tx,
                 &queue_budget,
                 body,
             ) {
@@ -10205,6 +10907,22 @@ impl RelayActor {
                     self.record_application_dispatch();
                     return;
                 }
+                Err(http_stream::HttpQueueError::WriterFull(body)) => body,
+                // The physical registration publishes its loss before closing
+                // the receiver. Check after try_reserve so a concurrent close
+                // cannot turn an unsequenced POST chunk into a failed write.
+                Err(http_stream::HttpQueueError::WriterClosed(body))
+                    if can_recover && carrier.is_some_and(DataCarrier::closing_for_disconnect) =>
+                {
+                    body
+                }
+                Err(http_stream::HttpQueueError::WriterClosed(_)) => {
+                    let _ = response.send(Err(EchoOutcome::Failure {
+                        code: REVERSE_CHANNEL_UNAVAILABLE_REASON,
+                        execution: "not_dispatched",
+                    }));
+                    return;
+                }
                 Err(http_stream::HttpQueueError::Refused(code)) => {
                     let _ = response.send(Err(EchoOutcome::Failure {
                         code,
@@ -10212,7 +10930,6 @@ impl RelayActor {
                     }));
                     return;
                 }
-                Err(http_stream::HttpQueueError::WriterFull(body)) => body,
             };
             // M6-C190: before this, a chunk refused by a momentarily full
             // writer queue failed the write, the ingress's outbound pump
@@ -10354,7 +11071,7 @@ impl RelayActor {
                             )));
                             pressure.record_data_enqueue();
                         }
-                        pressure.latch_data_depth(data_occupancy(&data_tx).depth);
+                        pressure.latch_data_depth(data_occupancy(data_tx).depth);
                     }
                     Err(_) => {
                         queue_budget.release(total_queued_bytes);
@@ -10412,7 +11129,8 @@ impl RelayActor {
                 })
                 .and_then(|(session, stream)| {
                     let writer = session.data_tx()?;
-                    if stream.pending_records.is_empty()
+                    if session.active_disconnect_pending()
+                        || stream.pending_records.is_empty()
                         || stream.terminal
                         || stream.authorization_in_flight
                         || stream
@@ -10501,7 +11219,9 @@ impl RelayActor {
 
     /// Retry every HTTP stream whose head record a full writer queue parked
     /// (M6-C190), data first and then any terminal waiting behind it.  A
-    /// no-op when nothing is parked.
+    /// no-op when nothing is parked.  This is the explicit fleet-wide pass;
+    /// ordinary command and tick paths use [`Self::retry_writer_held_http_for`]
+    /// so a parked session is not rescanned once per sibling session.
     ///
     /// Cost (M6-C190 review): a session whose writer has no free slot is
     /// skipped with one comparison, and within a session each stream's head
@@ -10517,53 +11237,78 @@ impl RelayActor {
     /// by a consumer or relay RESET, which discards the parked records, and
     /// by the session's own writer fences (a writer that accepts nothing for
     /// the flow-control or terminal-FIN window closes the session).
+    #[cfg(test)]
     pub(super) fn retry_writer_held_http(&mut self) {
         if self.http_maintenance.writer_held.is_empty() {
             return;
         }
         let keys: Vec<SessionKey> = self.http_maintenance.writer_held.keys().cloned().collect();
         for key in keys {
-            // Owed ACKs first (M6-C190 review): they are flow control, and
-            // the session is fenced if the carrier takes none of them for
-            // `OWNER_FORGET_FAILURE_TIMEOUT`.  Parked data retried ahead of
-            // them on a slowly draining writer would take every freed slot
-            // and trip that fence although the writer is making progress.
-            self.retry_owed_acks(&key);
-            let room = self.session_for(&key).map(|session| {
-                (
-                    !Self::rotation_frozen(session) && session.owed_acks.is_empty(),
-                    session.data_tx().map_or(0, mpsc::Sender::capacity),
-                )
-            });
-            match room {
-                // The session is gone: nothing of it can be sent.
-                None => {
-                    self.http_maintenance.writer_held.remove(&key);
-                    continue;
-                }
-                // Frozen (`flush_frozen_writes` sends its records after
-                // activation), still owing ACKs, or still full: skip the
-                // whole session.
-                Some((false, _) | (_, 0)) => continue,
-                Some(_) => {}
+            self.retry_writer_held_http_for(&key);
+        }
+    }
+
+    /// Retry parked HTTP records for one exact authenticated session key.
+    /// Keeping this unit of work keyed is what lets the maintenance tick visit
+    /// each parked session once instead of scanning the whole parked map from
+    /// inside every session's tick work.  BTreeSet stream IDs retain the
+    /// existing per-session FIFO/fairness rule.
+    pub(super) fn retry_writer_held_http_for(&mut self, key: &SessionKey) {
+        if !self.http_maintenance.is_writer_held_session(key) {
+            return;
+        }
+        // Owed ACKs first (M6-C190 review): they are flow control, and the
+        // session is fenced if the carrier takes none of them for
+        // `OWNER_FORGET_FAILURE_TIMEOUT`. Parked data retried ahead of them
+        // on a slowly draining writer would take every freed slot and trip
+        // that fence although the writer is making progress.
+        self.retry_owed_acks(key);
+        let room = self.session_for(key).map(|session| {
+            (
+                !Self::rotation_frozen(session)
+                    && !session.active_disconnect_pending()
+                    && session.owed_acks.is_empty(),
+                session.data_tx().map_or(0, mpsc::Sender::capacity),
+            )
+        });
+        match room {
+            // The session is gone: nothing of it can be sent.
+            None => {
+                self.http_maintenance.writer_held.remove(key);
+                return;
             }
-            let stream_ids: Vec<u64> = self
-                .http_maintenance
-                .writer_held
-                .get(&key)
-                .map(|streams| streams.iter().copied().collect())
-                .unwrap_or_default();
-            for stream_id in stream_ids {
-                self.http_maintenance.clear_writer_held(&key, stream_id);
-                self.retry_pending_echo_records(&key, stream_id);
-                self.flush_pending_terminal(&key, stream_id);
-                if self.http_maintenance.is_writer_held(&key, stream_id) {
-                    // This stream's head still does not fit, and later
-                    // streams wait behind it in stream order.
-                    break;
-                }
+            // Frozen (`flush_frozen_writes` sends its records after
+            // activation), still owing ACKs, or still full: skip the whole
+            // session.
+            Some((false, _) | (_, 0)) => return,
+            Some(_) => {}
+        }
+        let stream_ids: Vec<u64> = self
+            .http_maintenance
+            .writer_held
+            .get(key)
+            .map(|streams| streams.iter().copied().collect())
+            .unwrap_or_default();
+        for stream_id in stream_ids {
+            self.http_maintenance.clear_writer_held(key, stream_id);
+            self.retry_pending_echo_records(key, stream_id);
+            self.flush_pending_terminal(key, stream_id);
+            if self.http_maintenance.is_writer_held(key, stream_id) {
+                // This stream's head still does not fit, and later streams
+                // wait behind it in stream order.
+                break;
             }
         }
+    }
+
+    /// Resolve the current full session identity for a device scope before a
+    /// scoped command retry. Session replacement and close remove parked
+    /// entries, so an absent current session has nothing to retry.
+    pub(super) fn retry_writer_held_http_for_scope(&mut self, scope: &DeviceScope) {
+        let Some(key) = self.sessions.get(scope).map(|session| session.key.clone()) else {
+            return;
+        };
+        self.retry_writer_held_http_for(&key);
     }
 
     fn close_echo_stream(&mut self, key: &SessionKey, stream_id: u64, operation_id: &str) -> bool {
@@ -10663,8 +11408,13 @@ impl RelayActor {
             // The relay->connector writer is frozen at its immutable rotation
             // fence from QUIESCE until the candidate is activated (or the old
             // carrier resumes after a coordinated ABORTED); recovery freezes it
-            // the same way.  docs/protocol.md "Freeze each writer".
-            let writer_frozen = Self::rotation_frozen(session);
+            // the same way. An announced physical loss is the same deferred
+            // writer state until DisconnectData enters recovery: the closed
+            // sender is not a publication refusal, and its terminal must stay
+            // ordered for the successor carrier.
+            // docs/protocol.md "Freeze each writer".
+            let writer_deferred =
+                Self::rotation_frozen(session) || session.active_disconnect_pending();
             {
                 let Some(stream) = session.streams.get_mut(&stream_id) else {
                     return true;
@@ -10711,30 +11461,32 @@ impl RelayActor {
                     close_terminal = Terminal::Reset(tunnel_protocol::reset_reason::CANCELLED);
                     http.mark_local_reset(tunnel_protocol::reset_reason::CANCELLED);
                 }
-                if writer_frozen {
-                    // Hold the terminal behind any deferred application
-                    // records; it is emitted after activation with the
-                    // continuing sequence, never on the frozen carrier.  This
-                    // is bounded backpressure, not a publication failure.
-                    if matches!(close_terminal, Terminal::Reset(_)) {
-                        stream.pending_terminal = Some(close_terminal);
-                        if let Some(http) = stream.http.as_mut() {
-                            http.note_reset_deferred();
-                        }
-                    } else {
-                        stream.pending_terminal.get_or_insert(Terminal::Fin);
-                    }
-                }
             }
-            if writer_frozen {
-                TerminalDisposition::Deferred
-            } else if Self::queue_stream_terminal_frame_mode(
-                session,
-                stream_id,
-                close_terminal,
-                matches!(close_terminal, Terminal::Reset(_)),
-            ) {
+            if !writer_deferred
+                && Self::queue_stream_terminal_frame_mode(
+                    session,
+                    stream_id,
+                    close_terminal,
+                    matches!(close_terminal, Terminal::Reset(_)),
+                )
+            {
                 TerminalDisposition::Emitted
+            } else if writer_deferred || session.active_disconnect_pending() {
+                // Closure can race the queue attempt. Keep the terminal
+                // behind earlier DATA until the successor is active.
+                let stream = session
+                    .streams
+                    .get_mut(&stream_id)
+                    .expect("stream checked above");
+                if matches!(close_terminal, Terminal::Reset(_)) {
+                    stream.pending_terminal = Some(close_terminal);
+                    if let Some(http) = stream.http.as_mut() {
+                        http.note_reset_deferred();
+                    }
+                } else {
+                    stream.pending_terminal.get_or_insert(Terminal::Fin);
+                }
+                TerminalDisposition::Deferred
             } else {
                 // Sampled at the refusal itself, not reconstructed later: a
                 // *live* carrier whose bounded writer slots or data-lane byte
@@ -10767,7 +11519,7 @@ impl RelayActor {
             // writer cannot retain the session indefinitely. The transactional
             // sequence above remains unchanged; no phantom FIN is published.
             // A *deferred* terminal is not a failure and arms no deadline.
-            self.arm_terminal_fin_failure_deadline(key);
+            self.mark_terminal_fin_failure(key, stream_id);
             // An HTTP stream keeps its refused terminal for an ordered retry
             // while that deadline runs.  So does any stream whose terminal
             // was refused because the carrier is gone (E1-33): the close can
@@ -10832,9 +11584,6 @@ impl RelayActor {
                 }
                 stream.terminal = true;
                 credit_held = stream.credit_held && !stream.pending_records.is_empty();
-                if !fin_queued {
-                    stream.terminal_fin_failure = true;
-                }
                 // E1-27: only a record stream ended by the relay's own FIN --
                 // on the wire, or held behind a rotation freeze -- whose
                 // authorization was confirmed at least once and has no
@@ -10927,30 +11676,24 @@ impl RelayActor {
             let Some(session) = self.session_mut(key) else {
                 return true;
             };
-            // While the relay writer is frozen at its rotation fence, the
-            // reply to a peer FIN/RESET is held (behind any deferred records)
-            // and emitted after activation with the continuing sequence, never
-            // on the frozen carrier.  docs/protocol.md "Freeze each writer".
-            if Self::rotation_frozen(session) {
-                if let Some(stream) = session.streams.get_mut(&stream_id) {
-                    stream.pending_terminal.get_or_insert(terminal);
-                }
+            // While the relay writer is frozen at its rotation fence, or its
+            // active carrier has announced physical loss, the reply to a peer
+            // FIN/RESET is held (behind any deferred records) and emitted
+            // after activation with the continuing sequence. Do not classify
+            // the announced closed sender as a publication refusal before
+            // DisconnectData enters recovery. docs/protocol.md "Freeze each
+            // writer".
+            let frozen = Self::rotation_frozen(session);
+            if !frozen && Self::queue_stream_terminal_frame(session, stream_id, terminal) {
                 return true;
             }
-            let queued = Self::queue_stream_terminal_frame(session, stream_id, terminal);
-            if !queued && let Some(stream) = session.streams.get_mut(&stream_id) {
-                // Retained for the ordered retry `retry_failed_terminals`
-                // makes on every tick while the failure deadline runs
-                // (M6-C151): a reply refused by a full writer queue with
-                // nothing pending could never be published, so the deadline
-                // was certain to end the session.
+            if let Some(stream) = session.streams.get_mut(&stream_id) {
                 stream.pending_terminal.get_or_insert(terminal);
-                stream.terminal_fin_failure = true;
             }
-            queued
+            frozen || session.active_disconnect_pending()
         };
         if !queued {
-            self.arm_terminal_fin_failure_deadline(key);
+            self.mark_terminal_fin_failure(key, stream_id);
         }
         queued
     }
@@ -11029,27 +11772,39 @@ impl RelayActor {
     fn start_scheduled_rotations(
         &mut self,
         mut due: Vec<(Instant, SessionKey)>,
+        tick_keys: &[SessionKey],
     ) -> Vec<(SessionKey, &'static str)> {
         let mut failed = Vec::new();
         if due.is_empty() {
+            self.scheduled_rotation_refill.begin_tick(
+                [],
+                Vec::new(),
+                MAX_SCHEDULED_ROTATIONS_PREPARING,
+            );
             return failed;
         }
-        due.sort_by(|(left_at, left), (right_at, right)| {
-            left_at
-                .cmp(right_at)
-                .then_with(|| left.tenant_id.cmp(&right.tenant_id))
-                .then_with(|| left.device_id.cmp(&right.device_id))
-                .then_with(|| left.session_id.cmp(&right.session_id))
-                .then_with(|| left.epoch.cmp(&right.epoch))
-        });
-        let mut preparing = self.rotations_preparing();
-        for (_, key) in due {
+        let preparing_keys = self.rotations_preparing(tick_keys);
+        self.scheduled_rotation_refill.begin_tick(
+            preparing_keys,
+            Vec::new(),
+            MAX_SCHEDULED_ROTATIONS_PREPARING,
+        );
+        let mut due: Vec<_> = due
+            .drain(..)
+            .map(|(due_at, key)| fleet_rotation::DeferredRotation { due_at, key })
+            .collect();
+        fleet_rotation::sort_longest_due_first(&mut due);
+        let mut preparing = self.scheduled_rotation_refill.preparing_len();
+        let mut deferred = Vec::new();
+        for entry in due {
+            let key = entry.key.clone();
             // A later check of the same tick may have closed the session.
             if self.session_for(&key).is_none() {
                 continue;
             }
             if preparing >= MAX_SCHEDULED_ROTATIONS_PREPARING {
                 self.note_scheduled_rotation_deferred(&key);
+                deferred.push(entry);
                 continue;
             }
             if let Some(session) = self.session_mut(&key) {
@@ -11064,26 +11819,85 @@ impl RelayActor {
                 RotationStart::Rejected => {}
             }
         }
+        self.scheduled_rotation_refill
+            .replace_backlog(deferred, MAX_SCHEDULED_ROTATIONS_PREPARING);
         failed
     }
 
     /// Sessions whose rotation is `Preparing`, scheduled or
     /// connector-requested: PREPARE is out, or its ticket is being issued,
-    /// and no candidate has attached.  One pass over every session.
-    fn rotations_preparing(&mut self) -> usize {
+    /// and no candidate has attached. A session in this phase always fails
+    /// only_authority_due and so appears in the tick's working set. Inspect
+    /// it after progressing rotations. Refill wakes reuse the bounded set.
+    fn rotations_preparing(&mut self, tick_keys: &[SessionKey]) -> HashSet<SessionKey> {
         #[cfg(test)]
         {
-            self.preparing_scan_sessions += self.sessions.len();
+            self.preparing_scan_sessions += tick_keys.len();
         }
-        self.sessions
-            .values()
-            .filter(|session| {
-                session
-                    .rotation
-                    .as_ref()
+        tick_keys
+            .iter()
+            .filter(|key| {
+                self.session_for(key)
+                    .and_then(|session| session.rotation.as_ref())
                     .is_some_and(|rotation| rotation.state.phase() == RotationPhase::Preparing)
             })
-            .count()
+            .cloned()
+            .collect()
+    }
+
+    /// Reuse a scheduled candidate slot as soon as the previous attempt has
+    /// left `Preparing`. The candidate's key is revalidated against the live
+    /// session and current due instant before it is started; no full session
+    /// scan occurs on this path.
+    async fn refill_scheduled_rotations(&mut self) {
+        self.scheduled_rotation_refill.take_wake();
+        let now = Instant::now();
+        let mut failed = Vec::new();
+        while let Some(entry) = self
+            .scheduled_rotation_refill
+            .pop_if_slot(MAX_SCHEDULED_ROTATIONS_PREPARING)
+        {
+            let Some(session) = self.session_for(&entry.key) else {
+                continue;
+            };
+            let Some(rotation) = session.rotation.as_ref() else {
+                continue;
+            };
+            let interval = Duration::from_millis(rotation.state.config().rotation_interval_ms);
+            let Some(current_due_at) = session.last_rotation.checked_add(interval) else {
+                continue;
+            };
+            if session.key != entry.key
+                || !session.profile.supports_rotation()
+                || session.data_tx().is_none()
+                || rotation.state.phase() != RotationPhase::Active
+                || current_due_at != entry.due_at
+                || now < current_due_at
+            {
+                continue;
+            }
+            // Readiness can change between the 500 ms tick and this paced
+            // wake. Stop this episode rather than repeatedly counting the
+            // same unready deferral or spinning every 25 ms.
+            if !self.candidate_attach_admitted(&entry.key) {
+                self.scheduled_rotation_refill.stop_episode();
+                break;
+            }
+            if let Some(session) = self.session_mut(&entry.key) {
+                session.rotation_deferred_since = None;
+                session.rotation_unready_since = None;
+            }
+            match self.start_rotation(&entry.key, None, "policy_timer", None) {
+                RotationStart::Started(_) | RotationStart::Pending => {}
+                RotationStart::Failed(close_reason) => failed.push((entry.key, close_reason)),
+                RotationStart::Rejected => {}
+            }
+        }
+        for (key, close_reason) in failed {
+            self.close_session(&key, close_reason).await;
+        }
+        self.scheduled_rotation_refill
+            .finish(MAX_SCHEDULED_ROTATIONS_PREPARING);
     }
 
     /// Whether a rotation candidate dialled now would pass this relay's own
@@ -11111,6 +11925,16 @@ impl RelayActor {
         reason: &str,
         request: Option<ControlMessage>,
     ) -> RotationStart {
+        // An idle identity recheck cannot issue an attachment ticket or
+        // turn into a rotation attempt while fresh authority is pending.
+        if self.session_for(key).is_some_and(|session| {
+            session
+                .lease_maintenance
+                .identity_recheck_deadline()
+                .is_some()
+        }) {
+            return RotationStart::Failed(AUTHORITY_UNAVAILABLE);
+        }
         let started = if self
             .session_for(key)
             .is_some_and(|session| session.owner_fencing.is_cluster())
@@ -11120,6 +11944,15 @@ impl RelayActor {
             self.start_rotation_local(key, reply_to, reason)
         };
         if matches!(started, RotationStart::Started(_) | RotationStart::Pending) {
+            if reason == "policy_timer" {
+                self.scheduled_rotation_refill
+                    .record_scheduled_start(key, MAX_SCHEDULED_ROTATIONS_PREPARING);
+            } else {
+                // A connector-requested start is not part of the temporary
+                // scheduler snapshot. Invalidate the refill conservatively;
+                // the next policy tick will rescan and account for it.
+                self.scheduled_rotation_refill.invalidate();
+            }
             self.arm_handshake_deadline_wake(key);
         }
         started
@@ -11189,10 +12022,10 @@ impl RelayActor {
                 self.close_session(key, reason).await;
             }
         }
-        self.retry_writer_held_http();
         for key in &due {
-            self.after_command_http_maintenance(HttpMaintenanceScope::Session(key.scope()))
+            self.refresh_http_session_state(HttpMaintenanceScope::Session(key.scope()))
                 .await;
+            self.retry_writer_held_http_for(key);
         }
         self.service_held_opens(now);
     }
@@ -11935,7 +12768,7 @@ impl RelayActor {
                 ready_message_ids: [None, None],
                 remote_snapshots: [HashMap::new(), HashMap::new()],
                 ready_remote_snapshots: [HashMap::new(), HashMap::new()],
-                local_plans: HashMap::new(),
+                replay: None,
                 deferred_frames: VecDeque::new(),
                 deferred_bytes: 0,
                 unclassified_frames: VecDeque::new(),
@@ -11959,6 +12792,10 @@ impl RelayActor {
         let Some((control_tx, budget, begin, closed, canceled_attempt)) = prepared else {
             return false;
         };
+        // A data loss can coalesce a Preparing rotation into retained
+        // recovery. That transition releases the scheduled PREPARING slot.
+        self.scheduled_rotation_refill
+            .remove_preparing(key, MAX_SCHEDULED_ROTATIONS_PREPARING);
         if let Some(canceled_attempt) = canceled_attempt {
             self.tickets.retain(|_, ticket| {
                 !(ticket.tenant_id == key.tenant_id
@@ -12314,7 +13151,7 @@ impl RelayActor {
                 ready_message_ids: [None, None],
                 remote_snapshots: [HashMap::new(), HashMap::new()],
                 ready_remote_snapshots: [HashMap::new(), HashMap::new()],
-                local_plans: HashMap::new(),
+                replay: None,
                 deferred_frames: VecDeque::new(),
                 deferred_bytes: 0,
                 unclassified_frames: VecDeque::new(),
@@ -12572,6 +13409,8 @@ impl RelayActor {
         // The writer is frozen from here: what each HTTP stream sequenced so
         // far is exactly what lies below its fence.
         Self::capture_http_freeze(session);
+        self.scheduled_rotation_refill
+            .remove_preparing(key, MAX_SCHEDULED_ROTATIONS_PREPARING);
     }
 
     /// Ignore wakes from an earlier physical connection, including a
@@ -13399,7 +14238,7 @@ impl RelayActor {
         // held while the writer was frozen, each with the continuing sequence.
         self.flush_frozen_writes(key);
         // Give held frames their usual priority. A full writer leaves the
-        // absolute limit and any outstanding read debt for the next tick.
+        // absolute limit and outstanding read debt for a later command or tick.
         self.redrive_owed_http_credit(key);
         // Then admit the OPENs held across the freeze, in arrival order.
         self.service_held_scope(&key.scope(), tokio::time::Instant::now());
@@ -13931,8 +14770,30 @@ impl RelayActor {
             Ok::<(), tunnel_protocol::rotation::RotationError>(())
         });
         if result.is_err() {
+            let still_preparing = self.session_for(key).is_some_and(|session| {
+                session
+                    .rotation
+                    .as_ref()
+                    .is_some_and(|rotation| rotation.state.phase() == RotationPhase::Preparing)
+            });
+            self.scheduled_rotation_refill.reconcile_preparing(
+                key,
+                still_preparing,
+                MAX_SCHEDULED_ROTATIONS_PREPARING,
+            );
             return false;
         }
+        let still_preparing = self.session_for(key).is_some_and(|session| {
+            session
+                .rotation
+                .as_ref()
+                .is_some_and(|rotation| rotation.state.phase() == RotationPhase::Preparing)
+        });
+        self.scheduled_rotation_refill.reconcile_preparing(
+            key,
+            still_preparing,
+            MAX_SCHEDULED_ROTATIONS_PREPARING,
+        );
         if retired_unpublished {
             tracing::info!(
                 device_id = %key.device_id,
@@ -14136,6 +14997,11 @@ impl RelayActor {
     /// empty reply target is intentional: a timeout is an owner-generated
     /// decision and must not overwrite a cached FROZEN/DRAINED journal reply.
     fn emit_rotation_abort(&mut self, key: &SessionKey, reason: &str) {
+        // The pure state has already moved out of Preparing before this
+        // message is emitted. Free the scheduler slot immediately, even if
+        // the abort itself has to wait on the bounded control queue.
+        self.scheduled_rotation_refill
+            .remove_preparing(key, MAX_SCHEDULED_ROTATIONS_PREPARING);
         let Some((attempt, remaining_ms, control_tx, budget)) =
             self.session_for(key).and_then(|session| {
                 let rotation = session.rotation.as_ref()?;
@@ -14630,7 +15496,7 @@ impl RelayActor {
             recovery.ready_message_ids = [None, None];
             recovery.remote_snapshots = [HashMap::new(), HashMap::new()];
             recovery.ready_remote_snapshots = [HashMap::new(), HashMap::new()];
-            recovery.local_plans.clear();
+            recovery.replay = None;
             // Restart the READY exchange.  The guard above required an
             // attached candidate, and an activated attempt has given its
             // candidate up, so this is never refused.
@@ -14680,6 +15546,10 @@ impl RelayActor {
         &mut self,
         key: &SessionKey,
     ) -> Result<RecoveryReadyProgress, RelayError> {
+        let session = self.session_mut(key).ok_or(RelayError::NotFound)?;
+        if !Self::drive_recovery_replay(session)? {
+            return Ok(RecoveryReadyProgress::Pending);
+        }
         let prepared = {
             let Some(session) = self.session_for(key) else {
                 return Err(RelayError::NotFound);
@@ -14908,7 +15778,7 @@ impl RelayActor {
                 if !ready_pair {
                     return;
                 }
-                let plans = {
+                let verdicts = {
                     let Some(session) = self.session_for(key) else {
                         return;
                     };
@@ -14918,7 +15788,7 @@ impl RelayActor {
                     let Some(recovery) = rotation.recovery.as_ref() else {
                         return;
                     };
-                    let mut plans = HashMap::with_capacity(recovery.roster.stream_ids.len());
+                    let mut verdicts = Vec::with_capacity(recovery.roster.stream_ids.len());
                     let mut failed = false;
                     for stream_id in &recovery.roster.stream_ids {
                         let Some(stream) = session.streams.get(stream_id) else {
@@ -14943,7 +15813,7 @@ impl RelayActor {
                                 direction_snapshot_from_resume(connector_entry),
                             ],
                         };
-                        let Ok(plan) = stream.sequence.reconcile(&peer) else {
+                        let Ok(plan) = stream.sequence.reconcile_ranges(&peer) else {
                             failed = true;
                             break;
                         };
@@ -14954,164 +15824,163 @@ impl RelayActor {
                             failed = true;
                             break;
                         }
-                        plans.insert(*stream_id, plan);
+                        let Ok(verdict) = ValidatedRecovery::from_sequence_ranges(&plan) else {
+                            failed = true;
+                            break;
+                        };
+                        verdicts.push(verdict);
                     }
-                    (!failed).then_some(plans)
+                    (!failed).then_some(verdicts)
                 };
-                let Some(plans) = plans else {
+                let Some(verdicts) = verdicts else {
                     self.close_session(key, "RECOVERY_READY_CONFLICT").await;
                     return;
                 };
-                if let Some(session) = self.session_mut(key)
-                    && let Some(rotation) = session.rotation.as_mut()
-                    && let Some(recovery) = rotation.recovery.as_mut()
-                {
-                    recovery.local_plans = plans;
-                }
-                self.activate_recovery(key).await;
+                self.activate_recovery(key, verdicts).await;
             }
         }
     }
 
-    /// Reconcile both directions against the immutable connector snapshots,
-    /// queue only retained relay-to-connector frames, and issue both READY
-    /// decisions.  All work is actor-local and bounded; no application waiter
-    /// or socket writer is awaited here.
-    async fn prepare_recovery_plans(&mut self, key: &SessionKey) {
-        let prepared = {
-            let Some(session) = self.session_for(key) else {
-                return;
-            };
-            let Some(rotation) = session.rotation.as_ref() else {
-                return;
-            };
-            let Some(recovery) = rotation.recovery.as_ref() else {
-                return;
-            };
-            if recovery.remote_snapshots.iter().any(HashMap::is_empty)
-                && !recovery.roster.stream_ids.is_empty()
-            {
-                return;
-            }
-            if recovery.progress.ready_sent() {
-                return;
-            }
-            let mut plans = HashMap::with_capacity(recovery.roster.stream_ids.len());
-            for stream_id in &recovery.roster.stream_ids {
-                let Some(stream) = session.streams.get(stream_id) else {
-                    return;
-                };
-                let Some(relay_entry) = recovery.remote_snapshots[0].get(stream_id) else {
-                    return;
-                };
-                let Some(connector_entry) = recovery.remote_snapshots[1].get(stream_id) else {
-                    return;
-                };
-                let peer = StreamSnapshot {
-                    stream_id: *stream_id,
-                    directions: [
-                        direction_snapshot_from_resume(relay_entry),
-                        direction_snapshot_from_resume(connector_entry),
-                    ],
-                };
-                let Ok(plan) = stream.sequence.reconcile(&peer) else {
-                    return;
-                };
-                plans.insert(*stream_id, plan);
-            }
-            let Some(candidate) = rotation.candidate.as_ref() else {
-                return;
-            };
-            let Some(attempt) = rotation.attempt.clone() else {
-                return;
-            };
-            Some((
-                plans,
-                candidate.tx.clone(),
-                session.queue_budget.clone(),
-                session.key.epoch,
-                attempt,
-            ))
+    /// Validate the whole pair before moving any cursor. An ACK may arrive
+    /// while the candidate writer is full, so never reconcile the original
+    /// snapshots a second time to rediscover the unsent suffix.
+    fn begin_recovery_replay(session: &mut DeviceSession) -> Result<(), RelayError> {
+        let Some(rotation) = session.rotation.as_mut() else {
+            return Ok(());
         };
-        let Some((plans, candidate_tx, budget, epoch, attempt)) = prepared else {
-            return;
+        let Some(recovery) = rotation.recovery.as_mut() else {
+            return Ok(());
         };
-        let mut replayed = 0_u64;
-        for plan in plans.values() {
-            for frame in plan.replay(Direction::RelayToConnector) {
-                let mut frame = frame.clone();
-                frame.epoch = epoch;
-                frame.generation = attempt.new_generation;
-                let Ok(encoded) = frame.encode() else {
-                    return;
-                };
-                if queue_data(&candidate_tx, &budget, encoded).is_err() {
-                    return;
-                }
-                replayed = replayed.saturating_add(1);
+        if recovery.replay.is_some()
+            || !recovery.progress.is_resuming()
+            || recovery.snapshot_reply_ids.iter().any(Option::is_none)
+            || rotation.candidate.is_none()
+        {
+            return Ok(());
+        }
+        let mut plans = BTreeMap::new();
+        for id in &recovery.roster.stream_ids {
+            let (Some(stream), Some(relay), Some(exit)) = (
+                session.streams.get(id),
+                recovery.remote_snapshots[0].get(id),
+                recovery.remote_snapshots[1].get(id),
+            ) else {
+                return Err(RelayError::Conflict("recovery snapshot omitted stream"));
+            };
+            let peer = StreamSnapshot {
+                stream_id: *id,
+                directions: [
+                    direction_snapshot_from_resume(relay),
+                    direction_snapshot_from_resume(exit),
+                ],
+            };
+            let ranges = stream
+                .sequence
+                .reconcile_ranges(&peer)
+                .map_err(|error| RelayError::Protocol(error.to_string()))?;
+            let verdict = ValidatedRecovery::from_sequence_ranges(&ranges)
+                .map_err(|error| RelayError::Protocol(error.to_string()))?;
+            plans.insert(*id, verdict);
+        }
+        let cursor = ReplayCursor::new(&plans, Direction::RelayToConnector)
+            .map_err(|error| RelayError::Protocol(error.to_string()))?;
+        // A final ACK may have died on the lost socket (M6-C163).
+        // The authenticated receive cursors above cover exactly that prefix.
+        for id in &recovery.roster.stream_ids {
+            let stream = session.streams.get_mut(id).expect("validated roster");
+            let before = stream
+                .sequence
+                .direction(Direction::RelayToConnector)
+                .replay_bytes();
+            for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
+                let entry = &recovery.remote_snapshots[direction_index(direction)][id];
+                stream
+                    .sequence
+                    .apply_ack(direction, entry.recv_contiguous)
+                    .map_err(|error| RelayError::Protocol(error.to_string()))?;
+            }
+            let after = stream
+                .sequence
+                .direction(Direction::RelayToConnector)
+                .replay_bytes();
+            if before > after {
+                release_m2_bytes(&session.queue_budget, stream, before - after);
             }
         }
+        recovery.replay = Some(cursor);
+        Ok(())
+    }
+
+    /// Return true only after every retained frame has been accepted by
+    /// this candidate or covered by a cumulative ACK. No waits in the actor.
+    fn drive_recovery_replay(session: &mut DeviceSession) -> Result<bool, RelayError> {
+        let Some(rotation) = session.rotation.as_mut() else {
+            return Ok(false);
+        };
+        let now = monotonic_millis();
+        if rotation.state.phase() != RotationPhase::Recovering
+            || Self::recovery_remaining_ms(rotation, now) == 0
         {
-            let Some(session) = self.session_mut(key) else {
-                return;
+            return Ok(false);
+        }
+        let (Some(recovery), Some(candidate), Some(attempt)) = (
+            rotation.recovery.as_mut(),
+            rotation.candidate.as_ref(),
+            rotation.attempt.as_ref(),
+        ) else {
+            return Ok(false);
+        };
+        if !recovery.progress.is_resuming()
+            || now >= recovery.episode_deadline_ms
+            || candidate.context.generation != attempt.new_generation
+            || candidate.context.connection_id != attempt.new_connection_id
+        {
+            return Ok(false);
+        }
+        let Some(cursor) = recovery.replay.as_mut() else {
+            return Ok(false);
+        };
+        // Peers may replay in both directions at once. Keep room for feedback
+        // without preventing the smallest writer from sending one frame.
+        let reserve = CARRIER_FEEDBACK_SLOTS.min(candidate.tx.max_capacity().saturating_sub(1));
+        for _ in 0..REPLAY_BATCH {
+            let Some((id, sequence)) = cursor.pending() else {
+                break;
             };
-            let Some(rotation) = session.rotation.as_mut() else {
-                return;
-            };
-            if rotation.recovery.is_none() {
-                return;
-            }
-            // M6-C163: advance this relay's peer-ACK cursors from the
-            // connector's authenticated SNAPSHOT pair, as the connector does
-            // with the relay's pair once its own reconcile has succeeded
-            // (`reconcile_for_carrier`, then `reconcile_and_apply`, in
-            // tunnel-exit-node's m2_runtime).  The pair reconciled above, so
-            // every cursor is at most what this relay emitted.  A frame the
-            // connector received on the failed carrier had its ACK die with
-            // that carrier; nothing is replayed for it and the connector's
-            // writes stay frozen until READY, so without this no ACK frame
-            // would ever arrive and `send_recovery_ready`, which needs the
-            // emitted fence acknowledged, would wait out the deadline.
-            // Monotonic: a later ACK frame only raises the cursor.
-            let budget = session.queue_budget.clone();
-            if let Some(recovery) = rotation.recovery.as_ref() {
-                for stream_id in plans.keys() {
-                    let (Some(relay_entry), Some(connector_entry), Some(stream)) = (
-                        recovery.remote_snapshots[0].get(stream_id),
-                        recovery.remote_snapshots[1].get(stream_id),
-                        session.streams.get_mut(stream_id),
-                    ) else {
-                        continue;
-                    };
-                    let peer = StreamSnapshot {
-                        stream_id: *stream_id,
-                        directions: [
-                            direction_snapshot_from_resume(relay_entry),
-                            direction_snapshot_from_resume(connector_entry),
-                        ],
-                    };
-                    let before = stream
-                        .sequence
-                        .direction(Direction::RelayToConnector)
-                        .replay_bytes();
-                    if stream.sequence.reconcile_and_apply(&peer).is_ok() {
-                        let after = stream
-                            .sequence
-                            .direction(Direction::RelayToConnector)
-                            .replay_bytes();
-                        if before > after {
-                            release_m2_bytes(&budget, stream, before - after);
-                        }
-                    }
+            let stream = session
+                .streams
+                .get(&id)
+                .ok_or(RelayError::Conflict("retained replay stream disappeared"))?;
+            let frame = stream
+                .sequence
+                .direction(Direction::RelayToConnector)
+                .retained_frame(sequence)
+                .map_err(|error| RelayError::Protocol(error.to_string()))?;
+            if let Some(frame) = frame {
+                if candidate.tx.capacity() <= reserve {
+                    break;
                 }
+                let encoded = frame
+                    .encode_for_carrier(session.key.epoch, attempt.new_generation)
+                    .map_err(|error| RelayError::Protocol(error.to_string()))?;
+                if queue_data(&candidate.tx, &session.queue_budget, encoded).is_err() {
+                    break;
+                }
+                rotation.replayed_frames = rotation.replayed_frames.saturating_add(1);
+                session.total_replayed_frames = session.total_replayed_frames.saturating_add(1);
             }
-            rotation
-                .recovery
-                .as_mut()
-                .expect("recovery checked above")
-                .local_plans = plans;
-            rotation.replayed_frames = rotation.replayed_frames.saturating_add(replayed);
-            session.total_replayed_frames = session.total_replayed_frames.saturating_add(replayed);
+            cursor.advance();
+        }
+        Ok(cursor.pending().is_none())
+    }
+
+    async fn prepare_recovery_plans(&mut self, key: &SessionKey) {
+        let Some(session) = self.session_mut(key) else {
+            return;
+        };
+        if Self::begin_recovery_replay(session).is_err() {
+            self.close_session(key, "RECOVERY_STATE_LOST").await;
+            return;
         }
         if let Err(error) = self.send_recovery_ready(key) {
             tracing::warn!(
@@ -15128,27 +15997,7 @@ impl RelayActor {
     /// Activate a recovered candidate only after both READY acknowledgements.
     /// Deferred candidate frames are released into sequence state afterwards,
     /// preserving the immutable snapshot verdicts used by the rotation model.
-    async fn activate_recovery(&mut self, key: &SessionKey) {
-        let verdicts = {
-            let Some(session) = self.session_for(key) else {
-                return;
-            };
-            let Some(rotation) = session.rotation.as_ref() else {
-                return;
-            };
-            let Some(recovery) = rotation.recovery.as_ref() else {
-                return;
-            };
-            recovery
-                .local_plans
-                .values()
-                .map(ValidatedRecovery::from_sequence_plan)
-                .collect::<Result<Vec<_>, _>>()
-        };
-        let Ok(verdicts) = verdicts else {
-            self.close_session(key, "RECOVERY_STATE_LOST").await;
-            return;
-        };
+    async fn activate_recovery(&mut self, key: &SessionKey, verdicts: Vec<ValidatedRecovery>) {
         let Some((attempt, peer_snapshots)) = self.session_for(key).and_then(|session| {
             let rotation = session.rotation.as_ref()?;
             let recovery = rotation.recovery.as_ref()?;
@@ -15197,7 +16046,7 @@ impl RelayActor {
                         direction_snapshot_from_resume(connector_entry),
                     ],
                 };
-                if stream.sequence.reconcile_and_apply(&peer).is_err() {
+                if stream.sequence.reconcile_ranges_and_apply(&peer).is_err() {
                     sequence_state_lost = true;
                     break;
                 }
@@ -15255,7 +16104,9 @@ impl RelayActor {
             }
             self.inbound_m2_held_frame(carrier, frame, false).await;
         }
-        self.flush_recovered_records(key);
+        // Use the same charged FIFO as a planned rotation. Only pop an
+        // authorized head, transfer its charge once and keep FIN behind it.
+        self.flush_frozen_writes(key);
         // A consumer read taken while no carrier was active could not
         // advertise the credit it released (M4-29), and an update queued on
         // the carrier that died was lost with it (M4-52): reissue each live
@@ -15304,35 +16155,6 @@ impl RelayActor {
             if still_candidate {
                 self.inbound_m2_held_frame(carrier, frame, true).await;
             }
-        }
-    }
-
-    fn flush_recovered_records(&mut self, key: &SessionKey) {
-        let mut queued = Vec::new();
-        if let Some(session) = self.session_mut(key) {
-            for (stream_id, stream) in &mut session.streams {
-                queued.extend(
-                    stream
-                        .authorized_until
-                        .filter(|deadline| *deadline > Instant::now())
-                        .map(|_| {
-                            std::mem::take(&mut stream.pending_records)
-                                .into_iter()
-                                .map(|(body, waiter)| (*stream_id, body, waiter))
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default(),
-                );
-                stream.pending_record_bytes = 0;
-            }
-        }
-        for (stream_id, body, waiter) in queued {
-            let operation_id = self
-                .session_for(key)
-                .and_then(|session| session.streams.get(&stream_id))
-                .map(|stream| stream.operation_id.clone())
-                .unwrap_or_default();
-            self.write_echo_stream(key.clone(), stream_id, operation_id, body, waiter);
         }
     }
 
@@ -16220,9 +17042,9 @@ impl RelayActor {
         self.spawn_challenge_read(key, challenge, consumer, service_id, read_started_at, spki);
     }
 
-    /// Read the catalog for one device challenge: the grant from
-    /// `read_started_at`, the owner claim and the device identity.  The
-    /// result returns to the actor as `Command::ChallengeAuthorized`.
+    /// Read the grant, owner and identity for one challenge. Redis takes
+    /// one snapshot, anchored at the original read start even on a cold
+    /// script cache. The actor still checks all three before confirming.
     fn spawn_challenge_read(
         &mut self,
         key: SessionKey,
@@ -16237,35 +17059,40 @@ impl RelayActor {
         let cancel = self.options.shutdown.clone();
         self.spawn_background(async move {
             let result = async {
-                let current = catalog
-                    .authorize(
+                let started = Instant::now();
+                let at = Utc::now();
+                let snapshot = catalog
+                    .authorize_device_challenge(
                         &consumer,
                         key.device_id,
                         service_id,
+                        &spki,
                         read_started_at,
-                        Utc::now(),
+                        at,
                     )
                     .await
                     .map_err(|error| error.to_string())?;
-                let Some(current) = current else {
+                let Some(snapshot) = snapshot else {
                     return Ok((None, None, None, None));
                 };
-                let owner = catalog
-                    .current_owner(current.tenant_id, key.device_id, Utc::now())
-                    .await
-                    .map_err(|error| error.to_string())?;
-                let owner_deadline = owner.as_ref().and_then(|claim| {
-                    (claim.lease_expires_at - Utc::now())
-                        .to_std()
-                        .ok()
-                        .and_then(|remaining| remaining.checked_sub(OWNER_LEASE_SAFETY_MARGIN))
-                        .map(|remaining| Instant::now() + remaining)
+                let owner_deadline = snapshot.owner.as_ref().and_then(|claim| {
+                    // Neither queueing nor a wall clock adjustment during
+                    // the read may extend the owner's usable lease.
+                    let deadline = |anchor: Instant, wall: chrono::DateTime<Utc>| {
+                        (claim.lease_expires_at - wall)
+                            .to_std()
+                            .ok()?
+                            .checked_sub(OWNER_LEASE_SAFETY_MARGIN)
+                            .and_then(|remaining| anchor.checked_add(remaining))
+                    };
+                    Some(deadline(started, at)?.min(deadline(Instant::now(), Utc::now())?))
                 });
-                let identity = catalog
-                    .resolve_device(&spki, Utc::now())
-                    .await
-                    .map_err(|error| error.to_string())?;
-                Ok((Some(current), owner, identity, owner_deadline))
+                Ok((
+                    Some(snapshot.grant),
+                    snapshot.owner,
+                    snapshot.identity,
+                    owner_deadline,
+                ))
             }
             .await;
             send_background_command(
@@ -16397,6 +17224,7 @@ impl RelayActor {
             );
             return;
         };
+        let confirmed_at = Instant::now();
         let now_wall = Utc::now();
         let Some(session) = self.session_for(&key) else {
             return;
@@ -16426,10 +17254,8 @@ impl RelayActor {
             );
             return;
         }
-        let challenge_remaining = challenge
-            .lifetime
-            .checked_sub(challenge.received_at.elapsed())
-            .unwrap_or_default();
+        let challenge_age = confirmed_at.saturating_duration_since(challenge.received_at);
+        let challenge_remaining = challenge.lifetime.saturating_sub(challenge_age);
         let snapshot_remaining = (current.valid_until - now_wall)
             .to_std()
             .unwrap_or_default();
@@ -16442,13 +17268,15 @@ impl RelayActor {
         let credential_remaining = (identity.expires_at - now_wall)
             .to_std()
             .unwrap_or_default();
-        let remaining = challenge_remaining
-            .min(snapshot_remaining)
-            .min(token_remaining)
-            .min(owner_remaining)
-            .min(credential_remaining);
-        let remaining_ms = remaining.as_millis().min(5_000) as u64;
-        if remaining_ms == 0 {
+        let budget = ConfirmationBudget::new(
+            challenge.lifetime,
+            challenge_age,
+            snapshot_remaining
+                .min(token_remaining)
+                .min(owner_remaining)
+                .min(credential_remaining),
+        );
+        if budget.relay_ms == 0 {
             // The challenge can no longer be confirmed; nothing was
             // dispatched.  Which bound lapsed decides the answer
             // ([`lapsed_challenge_code`], task rows M6-C207, M6-C211 and
@@ -16475,7 +17303,7 @@ impl RelayActor {
             );
             return;
         }
-        let dispatch_deadline = Instant::now() + Duration::from_millis(remaining_ms);
+        let dispatch_deadline = confirmed_at + Duration::from_millis(budget.relay_ms);
         #[cfg(test)]
         if let Some(delay) = self.dispatch_race_delay {
             std::thread::sleep(delay);
@@ -16553,7 +17381,7 @@ impl RelayActor {
             nonce: &challenge.nonce,
             permission_digest: &challenge.permission_digest,
             grant_revision: challenge.grant_revision,
-            remaining_ms,
+            remaining_ms: budget.exit_ms,
         });
         let Ok(confirmed) = wire::encode_control_message(&confirmed) else {
             self.fail_pending(&key, challenge.stream_id, "CONTROL_LIMIT", "not_dispatched");
@@ -16804,10 +17632,8 @@ impl RelayActor {
             self.refuse_stream_challenge(&key, &challenge, cleanly_closed, "authorization changed");
             return;
         }
-        let challenge_remaining = challenge
-            .lifetime
-            .checked_sub(challenge.received_at.elapsed())
-            .unwrap_or_default();
+        let challenge_age = confirmed_at.saturating_duration_since(challenge.received_at);
+        let challenge_remaining = challenge.lifetime.saturating_sub(challenge_age);
         let snapshot_remaining = (current.valid_until - now_wall)
             .to_std()
             .unwrap_or_default();
@@ -16820,14 +17646,15 @@ impl RelayActor {
         let credential_remaining = (identity.expires_at - now_wall)
             .to_std()
             .unwrap_or_default();
-        let remaining_ms = challenge_remaining
-            .min(snapshot_remaining)
-            .min(token_remaining)
-            .min(owner_remaining)
-            .min(credential_remaining)
-            .as_millis()
-            .min(5_000) as u64;
-        if remaining_ms == 0 {
+        let budget = ConfirmationBudget::new(
+            challenge.lifetime,
+            challenge_age,
+            snapshot_remaining
+                .min(token_remaining)
+                .min(owner_remaining)
+                .min(credential_remaining),
+        );
+        if budget.relay_ms == 0 {
             // Apply the unary path's precedence: actual authority expiry wins
             // over owner liveness, which wins over a stale challenge window.
             // A sub-millisecond bound cannot authorize a millisecond wire lease.
@@ -16855,7 +17682,7 @@ impl RelayActor {
             nonce: &challenge.nonce,
             permission_digest: &challenge.permission_digest,
             grant_revision: challenge.grant_revision,
-            remaining_ms,
+            remaining_ms: budget.exit_ms,
         });
         if self.send_control(&key, confirmation).is_err() {
             self.refuse_stream_challenge(&key, &challenge, cleanly_closed, "control unavailable");
@@ -16886,9 +17713,9 @@ impl RelayActor {
             if let Some(http) = stream.http.as_mut() {
                 http.trace.note_confirmation();
             }
-            let authorized_until = confirmed_at + Duration::from_millis(remaining_ms);
+            let authorized_until = confirmed_at + Duration::from_millis(budget.relay_ms);
             stream.authorization_admission_deadline_ms =
-                Some(runtime::monotonic_millis_at(confirmed_at).saturating_add(remaining_ms));
+                Some(runtime::monotonic_millis_at(confirmed_at).saturating_add(budget.relay_ms));
             stream.authorized_until = Some(authorized_until);
             stream.challenge_id = Some(challenge.challenge_id);
             stream.grant = current;
@@ -17031,12 +17858,14 @@ impl RelayActor {
     /// Start one bounded catalog re-read for every watch that is due.
     fn check_principal_watches(&mut self) {
         let now = Instant::now();
-        let live: HashSet<SessionKey> = self
-            .sessions
-            .values()
-            .map(|session| session.key.clone())
-            .collect();
-        self.principal_watches.retain(|key, _| live.contains(key));
+        if self.principal_watches.is_empty() {
+            return;
+        }
+        self.principal_watches.retain(|key, _| {
+            self.sessions
+                .get(&key.scope())
+                .is_some_and(|session| session.key == *key)
+        });
         let in_flight = self
             .principal_watches
             .values()
@@ -17202,7 +18031,6 @@ impl RelayActor {
             stream.authorized_until = None;
             transitioned = !stream.terminal;
             stream.terminal = true;
-            stream.terminal_fin_failure = true;
             stream.clean_close.apply(CleanCloseEvent::EndedOtherwise);
             let pending_bytes = stream.pending_record_bytes;
             stream.pending_record_bytes = 0;
@@ -17267,7 +18095,7 @@ impl RelayActor {
             self.retain_stream_terminal_event(event);
         }
         if invalidated_stream {
-            self.arm_terminal_fin_failure_deadline(key);
+            self.mark_terminal_fin_failure(key, challenge.stream_id);
         }
     }
 
@@ -18306,6 +19134,12 @@ impl RelayActor {
                     invalid = true;
                 }
             }
+            // A RESET behind a gap can supersede DATA or FIN in this
+            // batch. Wake once the final state is known. The next read
+            // can only run after this command has handled its ACK.
+            if !invalid && let Some(http) = stream.http.as_mut() {
+                http.wake_reader();
+            }
         }
         if status_grace_started {
             self.refresh_http_status_wake(&key, tokio::time::Instant::now());
@@ -18378,9 +19212,9 @@ impl RelayActor {
             session.total_replayed_frames = session.total_replayed_frames.saturating_add(1);
         }
         // ACK, WINDOW_UPDATE and the answering RESET are flow control: they
-        // draw on the reserved capacity (M4-37).  A carrier whose receiver is
-        // gone is fenced as `REVERSE_CHANNEL_UNAVAILABLE`.  Backpressure from a
-        // live carrier is latency, never a session end (task row M6-C160):
+        // draw on the reserved capacity (M4-37). Unannounced loss still
+        // fences. Keep a final frame ahead of its physical disconnect in
+        // FIFO order, using the same deferred state as a full live writer:
         // the ACK is owed and retried, the WINDOW_UPDATE's absolute credit is
         // reissued by the tick's credit redrive, and a refused RESET reply
         // falls through to `queue_peer_terminal_reply`, which keeps it as the
@@ -18403,12 +19237,14 @@ impl RelayActor {
         if let Some((data_tx, budget, bytes)) = window_queue {
             match queue_flow_control(&data_tx, &budget, bytes) {
                 Ok(()) => {}
-                Err(QueueRefusal::Closed) => {
+                Err(QueueRefusal::Closed)
+                    if !self.disconnect_pending(&key, received_stream_id, &data_tx) =>
+                {
                     self.protocol_failure(&key, QueueRefusal::Closed.flow_control_close_reason())
                         .await;
                     return;
                 }
-                Err(QueueRefusal::Budget | QueueRefusal::Full) => {
+                Err(QueueRefusal::Budget | QueueRefusal::Full | QueueRefusal::Closed) => {
                     if let Some(session) = self.session_mut(&key)
                         && let Some(stream) = session.streams.get_mut(&received_stream_id)
                     {
@@ -18420,7 +19256,9 @@ impl RelayActor {
         if let Some((data_tx, budget, bytes)) = reset_queue {
             match queue_flow_control(&data_tx, &budget, bytes) {
                 Ok(()) => {}
-                Err(QueueRefusal::Closed) => {
+                Err(QueueRefusal::Closed)
+                    if !self.disconnect_pending(&key, received_stream_id, &data_tx) =>
+                {
                     self.protocol_failure(&key, QueueRefusal::Closed.flow_control_close_reason())
                         .await;
                     return;
@@ -18428,7 +19266,7 @@ impl RelayActor {
                 // The RESET was not sequenced: leave the stream's send side
                 // untouched so the peer-terminal path below sequences and
                 // retries it.
-                Err(QueueRefusal::Budget | QueueRefusal::Full) => {
+                Err(QueueRefusal::Budget | QueueRefusal::Full | QueueRefusal::Closed) => {
                     reset_sequence = None;
                 }
             }
@@ -18554,27 +19392,63 @@ impl RelayActor {
     }
 
     async fn tick(&mut self) {
+        let tick_started = Instant::now();
         self.close_sessions_when_node_fenced().await;
         let now = Instant::now();
-        let keys: Vec<_> = self
-            .sessions
-            .values()
-            .map(|session| session.key.clone())
-            .collect();
-        let mut maintenance_candidates = Vec::with_capacity(keys.len());
+        let mut keys = Vec::new();
+        let mut maintenance_epoch = Vec::with_capacity(self.sessions.len());
+        let mut oldest_confirmed_lease_age = Duration::ZERO;
+        for session in self.sessions.values() {
+            if !session.lease_maintenance.is_outcome_unknown() {
+                let age = now.saturating_duration_since(session.last_lease_renewal);
+                if age > oldest_confirmed_lease_age {
+                    oldest_confirmed_lease_age = age;
+                }
+            }
+            if session
+                .lease_maintenance
+                .identity_recheck_deadline()
+                .is_none()
+                && session.only_authority_due(now)
+                && !self.owner_forgets.contains_key(&session.key)
+                && !self.http_maintenance.is_writer_held_session(&session.key)
+            {
+                if !session.lease_maintenance.is_in_flight() {
+                    maintenance_epoch.push(MaintenanceEpochKey {
+                        scope: session.key.scope(),
+                        last_lease_renewal: session.last_lease_renewal,
+                        owner_write_unknown: false,
+                    });
+                }
+            } else {
+                keys.push(session.key.clone());
+            }
+        }
         // E1-34: the due scheduled rotations this relay's readiness lets
         // start, with when each became due; started under the cap, longest
         // due first, once every session has been visited.
         let mut due_rotations: Vec<(Instant, SessionKey)> = Vec::new();
-        for key in keys {
-            let owner_fence_expired = self
-                .session_for(&key)
-                .is_some_and(|session| session.owner_fencing.handshake_expired(now));
-            if owner_fence_expired {
-                self.close_session(&key, "OWNER_FENCE_TIMEOUT").await;
+        for key in &keys {
+            if let Some(deadline) = self
+                .session_for(key)
+                .and_then(|session| session.lease_maintenance.identity_recheck_deadline())
+            {
+                // Reserve no rotation or maintenance work until the bounded
+                // lookup finishes. A late result cannot reopen the session.
+                if now >= deadline {
+                    self.close_idle_identity_recheck(key, AUTHORITY_UNAVAILABLE)
+                        .await;
+                }
                 continue;
             }
-            let detached_open_expired = self.session_for(&key).is_some_and(|session| {
+            let owner_fence_expired = self
+                .session_for(key)
+                .is_some_and(|session| session.owner_fencing.handshake_expired(now));
+            if owner_fence_expired {
+                self.close_session(key, "OWNER_FENCE_TIMEOUT").await;
+                continue;
+            }
+            let detached_open_expired = self.session_for(key).is_some_and(|session| {
                 session.streams.values().any(|stream| {
                     stream.admission.registration_dropped()
                         && stream.admission.open_pending()
@@ -18586,13 +19460,13 @@ impl RelayActor {
                 // owner proves OPENED or REJECTED. If neither arrives by the
                 // admission deadline, close the fenced session instead of
                 // inventing a no-stream terminal proof.
-                self.close_session(&key, "OPEN_ADMISSION_TIMEOUT").await;
+                self.close_session(key, "OPEN_ADMISSION_TIMEOUT").await;
                 continue;
             }
-            self.expire_unclaimed_echo_streams(&key, now);
-            let owner_forgets_ready = self.flush_owner_stream_forgets(&key);
+            self.expire_unclaimed_echo_streams(key, now);
+            let owner_forgets_ready = self.flush_owner_stream_forgets(key);
             let retry_quiesce = owner_forgets_ready
-                && self.session_for(&key).is_some_and(|session| {
+                && self.session_for(key).is_some_and(|session| {
                     session.rotation.as_ref().is_some_and(|rotation| {
                         rotation.state.phase() == RotationPhase::Preparing
                             && rotation.state.status().candidate_ready
@@ -18604,29 +19478,40 @@ impl RelayActor {
                 // queue was full of an earlier terminal item. Retry the
                 // single PREPARING attempt from the actor tick; the phase and
                 // message IDs make this idempotent once QUIESCE is queued.
-                self.begin_rotation_quiesce(&key);
+                self.begin_rotation_quiesce(key);
             }
             // Parked DATA before the terminals that wait behind it (M6-C190).
-            if self.http_maintenance.is_writer_held_session(&key) {
-                self.retry_writer_held_http();
+            if self.http_maintenance.is_writer_held_session(key) {
+                self.retry_writer_held_http_for(key);
             }
-            self.retry_failed_terminals(&key);
-            // Credit a refused WINDOW_UPDATE left owed is otherwise paid only
-            // by the next consumer read, which may never come (M4-29).
-            self.redrive_owed_http_credit(&key);
+            self.retry_failed_terminals(key);
+            // Quiet sessions may see neither another read nor a session
+            // command to retry a refused WINDOW_UPDATE (M4-29, M6-C474).
+            self.redrive_owed_http_credit(key);
             // ACKs a full carrier refused are owed, not dropped; a carrier
             // that takes none of them for the whole window is fenced under
             // the typed backpressure reason (task row M6-C160).  ACKs for
             // streams the session no longer retains are dropped first.
-            if let Some(session) = self.session_mut(&key) {
+            if let Some(session) = self.session_mut(key) {
                 Self::prune_owed_acks(session);
             }
-            self.retry_owed_acks(&key);
+            self.retry_owed_acks(key);
+            // A full candidate may drain without new inbound traffic.
+            if self
+                .session_for(key)
+                .and_then(|s| s.rotation.as_ref())
+                .and_then(|r| r.recovery.as_ref())
+                .and_then(|r| r.replay.as_ref())
+                .and_then(ReplayCursor::pending)
+                .is_some()
+            {
+                self.prepare_recovery_plans(key).await;
+            }
             let flow_control_owed_expired = self
-                .session_for(&key)
+                .session_for(key)
                 .is_some_and(|session| session.flow_control_owed_deadline.expired(now));
             if flow_control_owed_expired {
-                self.close_session(&key, FLOW_CONTROL_UNDELIVERABLE).await;
+                self.close_session(key, FLOW_CONTROL_UNDELIVERABLE).await;
                 continue;
             }
             // A terminal retained for the successor carrier waits for a
@@ -18638,35 +19523,35 @@ impl RelayActor {
             // closes the session as before (E1-33).  A failed episode closes
             // the session itself, and the wait is bounded absolutely; see
             // `terminal_fin_window_waits_for_recovery`.
-            let terminal_fin_failure_expired = self.session_for(&key).is_some_and(|session| {
+            let terminal_fin_failure_expired = self.session_for(key).is_some_and(|session| {
                 session.terminal_fin_failure_deadline.expired(now)
                     && !Self::terminal_fin_window_waits_for_recovery(session, now)
             });
             if terminal_fin_failure_expired {
-                self.close_session(&key, "TERMINAL_FIN_TIMEOUT").await;
+                self.close_session(key, "TERMINAL_FIN_TIMEOUT").await;
                 continue;
             }
             let owner_forget_expired = self
-                .session_for(&key)
+                .session_for(key)
                 .is_some_and(|session| session.owner_forget_deadline.expired(now));
             if owner_forget_expired {
-                self.close_session(&key, "OWNER_FORGET_TIMEOUT").await;
+                self.close_session(key, "OWNER_FORGET_TIMEOUT").await;
                 continue;
             }
             if let Some(reason) =
-                self.poll_recovery_and_rotation_deadline_at(&key, monotonic_millis())
+                self.poll_recovery_and_rotation_deadline_at(key, monotonic_millis())
             {
-                self.close_session(&key, reason).await;
+                self.close_session(key, reason).await;
                 continue;
             }
-            self.poll_rotation_barrier(&key);
-            if let Err(error) = self.progress_rotation_drain(&key) {
+            self.poll_rotation_barrier(key);
+            if let Err(error) = self.progress_rotation_drain(key) {
                 tracing::warn!(
                     device_id = %key.device_id,
                     session_id = %key.session_id,
                     epoch = key.epoch,
                     phase = ?self
-                        .session_for(&key)
+                        .session_for(key)
                         .and_then(|session| session.rotation.as_ref())
                         .map(|rotation| rotation.state.phase()),
                     stage = "drain_progress_tick",
@@ -18677,8 +19562,8 @@ impl RelayActor {
             // carrier is writable again, flush any that a transiently full
             // writer queue (or a recovery reactivation) could not emit at the
             // activation/abort callback.  A no-op while still frozen.
-            self.flush_frozen_writes(&key);
-            let rotation_due_at = self.session_for(&key).and_then(|session| {
+            self.flush_frozen_writes(key);
+            let rotation_due_at = self.session_for(key).and_then(|session| {
                 if !session.profile.supports_rotation() || session.data_tx().is_none() {
                     return None;
                 }
@@ -18694,16 +19579,16 @@ impl RelayActor {
             // its own candidate, or while enough rotations are still
             // preparing.  The session stays due, so a later tick starts it;
             // nothing is skipped.
-            if let Some(due_at) = self.scheduled_rotation_candidate(&key, rotation_due_at) {
+            if let Some(due_at) = self.scheduled_rotation_candidate(key, rotation_due_at) {
                 due_rotations.push((due_at, key.clone()));
             }
-            self.expire_pending_echoes(&key);
+            self.expire_pending_echoes(key);
             // An abandoned unary echo is retained only while its terminal
             // proofs can still arrive (task row M7-C94).  The connector ends
             // an admitted stream by its own deadlines, so one still waiting
             // past this bound belongs to a peer that stopped making
             // progress: close the session rather than retain it.
-            let abandon_overdue = self.session_for(&key).is_some_and(|session| {
+            let abandon_overdue = self.session_for(key).is_some_and(|session| {
                 let bound = self.unary_abandon_bound(session);
                 session.pending.values().any(|pending| {
                     pending
@@ -18713,116 +19598,230 @@ impl RelayActor {
                 })
             });
             if abandon_overdue {
-                self.close_session(&key, UNARY_ABANDON_TIMEOUT_REASON).await;
+                self.close_session(key, UNARY_ABANDON_TIMEOUT_REASON).await;
                 continue;
             }
             // An unknown renewal outcome never extends the local lease
             // clock.  If the authority could not be re-read before the last
             // confirmed lease ran out, the owner may already be fenced:
             // close explicitly instead of dispatching under it.
-            let unknown_lease_expired = self.session_for(&key).is_some_and(|session| {
+            let unknown_lease_expired = self.session_for(key).is_some_and(|session| {
                 session.lease_maintenance.is_outcome_unknown()
                     && session.last_lease_renewal.elapsed() >= self.options.owner_lease
             });
             if unknown_lease_expired {
-                self.close_session(&key, AUTHORITY_UNAVAILABLE).await;
+                self.close_session(key, AUTHORITY_UNAVAILABLE).await;
                 continue;
             }
-            let Some(candidate) = self.session_for(&key).and_then(|session| {
-                (!session.lease_maintenance.is_in_flight()).then(|| MaintenanceCandidate {
-                    key: key.clone(),
-                    spki_fingerprint: session.identity.spki_fingerprint.clone(),
-                    owner: session.owner.clone(),
-                    last_lease_renewal: session.last_lease_renewal,
-                    owner_write_unknown: session.lease_maintenance.is_outcome_unknown(),
-                })
-            }) else {
+            let Some(session) = self.session_for(key) else {
                 continue;
             };
-            maintenance_candidates.push(candidate);
+            if session.lease_maintenance.is_in_flight() {
+                continue;
+            }
+            maintenance_epoch.push(MaintenanceEpochKey {
+                scope: key.scope(),
+                last_lease_renewal: session.last_lease_renewal,
+                owner_write_unknown: session.lease_maintenance.is_outcome_unknown(),
+            });
         }
-        for (key, close_reason) in self.start_scheduled_rotations(due_rotations) {
-            maintenance_candidates.retain(|candidate| candidate.key != key);
+        for (key, close_reason) in self.start_scheduled_rotations(due_rotations, &keys) {
+            maintenance_epoch.retain(|candidate| candidate.scope != key.scope());
             self.close_session(&key, close_reason).await;
         }
-        self.start_bounded_maintenance(maintenance_candidates);
+        self.start_maintenance_epoch(maintenance_epoch);
+        // Sessions omitted by only_authority_due have no streams, an
+        // inactive freeze and no rotation work. Recheck every other exact
+        // key after rotation and closure, including in-flight lease reads.
+        self.refresh_tick_http_freezes(&keys);
         let wall_now = Utc::now();
         self.tickets.retain(|_, ticket| {
             ticket.expires_at > now
                 && wall_now >= ticket.issued_at_wall
                 && wall_now < ticket.expires_at_wall
         });
+        self.actor_load
+            .record_oldest_confirmed_lease_age(oldest_confirmed_lease_age);
+        self.actor_load.record_policy_tick(tick_started.elapsed());
     }
 
-    /// Start maintenance authority work for at most
-    /// `MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT - in_flight` of the candidate
-    /// sessions.  Renewals that are due go first (oldest lease first) so a
-    /// large session count delays identity re-checks before it delays lease
-    /// safety; identity re-checks resume after `maintenance_cursor` and wrap,
-    /// so every session is visited within `ceil(sessions / bound)` ticks.
-    fn start_bounded_maintenance(&mut self, mut candidates: Vec<MaintenanceCandidate>) {
-        if candidates.is_empty() {
+    /// One maintenance epoch contributes due work and at least a quarter of
+    /// the currently eligible identity rechecks (with a floor of 64, bounded
+    /// by the live population).  Only exact keys enter the bounded backlog;
+    /// result callbacks refill the 64 authority slots without another session
+    /// scan.
+    fn start_maintenance_epoch(&mut self, mut epoch: Vec<MaintenanceEpochKey>) {
+        if epoch.is_empty() {
+            self.pump_maintenance();
             return;
         }
-        let in_flight = self
-            .sessions
-            .values()
-            .filter(|session| session.lease_maintenance.is_in_flight())
-            .count();
-        let budget = MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT.saturating_sub(in_flight);
-        if budget == 0 {
-            return;
-        }
+        let eligible = epoch.len();
         let owner_lease = self.options.owner_lease;
-        // A reconciling owner read is as urgent as a due renewal: the
-        // session is unready until it completes.
-        let renewal_due = |candidate: &MaintenanceCandidate| {
-            candidate.owner_write_unknown
-                || candidate.last_lease_renewal.elapsed() >= owner_lease / 3
-        };
-        candidates.sort_by_key(|candidate| candidate.key.scope());
-        let (mut renewals, rechecks): (Vec<_>, Vec<_>) =
-            candidates.into_iter().partition(renewal_due);
-        renewals.sort_by_key(|candidate| candidate.last_lease_renewal);
-        let cursor = self.maintenance_cursor.clone();
-        let resume_at = cursor.as_ref().map_or(0, |cursor| {
-            rechecks.partition_point(|candidate| candidate.key.scope() <= *cursor)
-        });
-        let rotated = rechecks[resume_at..]
-            .iter()
-            .chain(rechecks[..resume_at].iter())
-            .cloned();
-        let selected: Vec<(MaintenanceCandidate, bool)> = renewals
-            .into_iter()
-            .map(|candidate| (candidate, true))
-            .chain(rotated.map(|candidate| (candidate, false)))
-            .take(budget)
+        let backlog_capacity = self.maintenance_backlog_capacity();
+        let now = Instant::now();
+        // Most idle sessions only need a recheck. Keep their original
+        // allocation and extract just the less frequent lease work.
+        let mut renewals: Vec<_> = epoch
+            .extract_if(.., |candidate| {
+                candidate.owner_write_unknown
+                    || now.saturating_duration_since(candidate.last_lease_renewal)
+                        >= owner_lease / 3
+            })
             .collect();
-        if let Some(last_recheck) = selected
-            .iter()
-            .rev()
-            .find(|(_, renew)| !renew)
-            .map(|(candidate, _)| candidate.key.scope())
-        {
-            self.maintenance_cursor = Some(last_recheck);
+        let mut rechecks = epoch;
+        // A single epoch partitions distinct session scopes. Its own
+        // renewals cannot overlap the rechecks. Only a previous backlog
+        // can preempt the prefix under normal operation.
+        let had_backlog = !self.maintenance_backlog.is_empty();
+        // The heap orders dispatched work. When space is scarce, admit
+        // the earliest renewals first too. Promoting a recheck is free.
+        if renewals.len() > backlog_capacity.saturating_sub(self.maintenance_backlog.len()) {
+            renewals.sort_unstable_by_key(|candidate| candidate.last_lease_renewal);
         }
-        for (candidate, renew) in selected {
-            // Candidates are sessions with no round in flight, so the start
-            // is never refused.
-            if let Some(session) = self.session_mut(&candidate.key) {
-                let _ = session.lease_maintenance.on_event(LeaseEvent::RoundStarted);
+        for candidate in renewals {
+            if let Some(session) = self.sessions.get(&candidate.scope) {
+                self.maintenance_backlog.enqueue_due(
+                    session.key.clone(),
+                    candidate.last_lease_renewal,
+                    backlog_capacity,
+                );
+            }
+        }
+
+        let available = backlog_capacity.saturating_sub(self.maintenance_backlog.len());
+        let target = maintenance_recheck_target(eligible, rechecks.len()).min(available);
+        if target > 0 {
+            let cursor = self.maintenance_cursor.clone();
+            if had_backlog {
+                // Check the current full key, including its session epoch.
+                // A queued predecessor must never hide a replacement.
+                self.retain_unqueued_maintenance_rechecks(&mut rechecks);
+            }
+            let candidate_count = rechecks.len();
+            let selected = select_maintenance_rechecks(&mut rechecks, cursor.as_ref(), target);
+            let needed =
+                self.enqueue_maintenance_rechecks(selected.iter(), target, backlog_capacity);
+            if needed > 0 && selected.len() < candidate_count {
+                // Keep walking past already queued, stale or duplicate
+                // scopes. An incomplete prefix cannot hide eligible work.
+                rechecks.sort_unstable_by(|a, b| a.scope.cmp(&b.scope));
+                self.enqueue_maintenance_rechecks(
+                    maintenance_recheck_order(&rechecks, cursor.as_ref()),
+                    needed,
+                    backlog_capacity,
+                );
+            }
+        }
+        self.pump_maintenance();
+    }
+
+    fn retain_unqueued_maintenance_rechecks(&self, rechecks: &mut Vec<MaintenanceEpochKey>) {
+        rechecks.retain(|candidate| {
+            self.sessions
+                .get(&candidate.scope)
+                .is_some_and(|session| !self.maintenance_backlog.contains(&session.key))
+        });
+    }
+
+    /// Return the number of slots that could not be filled.
+    fn enqueue_maintenance_rechecks<'a>(
+        &mut self,
+        candidates: impl Iterator<Item = &'a MaintenanceEpochKey>,
+        mut needed: usize,
+        capacity: usize,
+    ) -> usize {
+        for candidate in candidates {
+            if let Some(session) = self.sessions.get(&candidate.scope)
+                && self
+                    .maintenance_backlog
+                    .enqueue_recheck(session.key.clone(), capacity)
+            {
+                needed -= 1;
+                if needed == 0 {
+                    break;
+                }
+            }
+        }
+        needed
+    }
+
+    fn maintenance_backlog_capacity(&self) -> usize {
+        self.options
+            .limits
+            .max_devices
+            .saturating_add(MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT)
+    }
+
+    /// Refill every free authority slot from due work first, then from the
+    /// round-robin identity backlog.  Stale keys are discarded without ever
+    /// dispatching a command; a replacement session with the same device is
+    /// protected by the complete SessionKey equality check.
+    fn pump_maintenance(&mut self) {
+        while self.maintenance_in_flight < MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT {
+            let Some((key, origin)) = self.maintenance_backlog.pop_next() else {
+                break;
+            };
+            let Some((owner_write_unknown, renew, spki, owner)) =
+                self.sessions.get(&key.scope()).and_then(|session| {
+                    if session.closed
+                        || session.key != key
+                        || session.lease_maintenance.is_in_flight()
+                    {
+                        return None;
+                    }
+                    let owner_write_unknown = session.lease_maintenance.is_outcome_unknown();
+                    let renew = owner_write_unknown
+                        || session.last_lease_renewal.elapsed() >= self.options.owner_lease / 3;
+                    Some((
+                        owner_write_unknown,
+                        renew,
+                        (!owner_write_unknown).then(|| session.identity.spki_fingerprint.clone()),
+                        renew.then(|| session.owner.clone()),
+                    ))
+                })
+            else {
+                continue;
+            };
+            let Some(session) = self.sessions.get_mut(&key.scope()) else {
+                continue;
+            };
+            if session.key != key
+                || session.closed
+                || session
+                    .lease_maintenance
+                    .on_event(LeaseEvent::RoundStarted)
+                    .is_err()
+            {
+                continue;
+            }
+            self.maintenance_in_flight += 1;
+            match origin {
+                MaintenanceQueueOrigin::Due => {
+                    self.actor_load.record_maintenance_due_dispatch();
+                }
+                MaintenanceQueueOrigin::IdentityRecheck if !owner_write_unknown => {
+                    self.actor_load.record_maintenance_identity_recheck();
+                }
+                MaintenanceQueueOrigin::IdentityRecheck => {}
+            }
+            if matches!(origin, MaintenanceQueueOrigin::IdentityRecheck) && !owner_write_unknown {
+                // The cursor records dispatched identity work, never merely
+                // queued work.  A lost/unknown renewal is an owner read and
+                // does not consume a recheck turn.
+                self.maintenance_cursor = Some(key.scope());
             }
             let catalog = self.catalog.clone();
             let command_tx = self.command_tx.clone();
             let cancel = self.options.shutdown.clone();
             let node_fence = Arc::clone(&self.node_fence);
+            let owner_lease = self.options.owner_lease;
             self.spawn_background(async move {
-                if candidate.owner_write_unknown {
+                if owner_write_unknown {
                     // Never replay the renewal whose reply was lost; read
                     // the exact owner back from the authority instead.
                     let started = Instant::now();
                     let read = catalog
-                        .current_owner(candidate.key.tenant_id, candidate.key.device_id, Utc::now())
+                        .current_owner(key.tenant_id, key.device_id, Utc::now())
                         .await
                         .map_err(|error| {
                             MaintenanceAuthorityFailure::from_catalog(
@@ -18834,22 +19833,20 @@ impl RelayActor {
                     send_background_command(
                         &cancel,
                         &command_tx,
-                        Command::OwnerWriteReconciled {
-                            key: candidate.key,
-                            read,
-                        },
+                        Command::OwnerWriteReconciled { key, read },
                     )
                     .await;
                     return;
                 }
                 let renewed = if renew {
+                    let owner = owner.expect("ordinary maintenance has an owner token");
                     let lease_expires_at = Utc::now()
                         + ChronoDuration::from_std(owner_lease)
                             .unwrap_or_else(|_| ChronoDuration::seconds(30));
                     let started = Instant::now();
                     Some(
                         catalog
-                            .renew_owner(&candidate.owner, lease_expires_at)
+                            .renew_owner(&owner, lease_expires_at)
                             .await
                             // M6-C40: a fenced boot's renewal is a definite
                             // refusal; the session is no longer this
@@ -18875,9 +19872,10 @@ impl RelayActor {
                 } else {
                     None
                 };
+                let spki = spki.expect("ordinary maintenance has an SPKI fingerprint");
                 let started = Instant::now();
                 let identity = catalog
-                    .resolve_device(&candidate.spki_fingerprint, Utc::now())
+                    .resolve_device(&spki, Utc::now())
                     .await
                     .map_err(|error| {
                         MaintenanceAuthorityFailure::from_catalog(
@@ -18890,7 +19888,7 @@ impl RelayActor {
                     &cancel,
                     &command_tx,
                     Command::MaintenanceResult {
-                        key: candidate.key,
+                        key,
                         renewed,
                         identity,
                     },
@@ -18898,6 +19896,14 @@ impl RelayActor {
                 .await;
             });
         }
+        self.actor_load
+            .record_maintenance_state(self.maintenance_backlog.len(), self.maintenance_in_flight);
+    }
+
+    fn maintenance_round_returned(&mut self) {
+        self.maintenance_in_flight = self.maintenance_in_flight.saturating_sub(1);
+        self.actor_load
+            .record_maintenance_state(self.maintenance_backlog.len(), self.maintenance_in_flight);
     }
 
     /// Resolve an unknown renewal outcome from the authoritative owner read.
@@ -18914,57 +19920,67 @@ impl RelayActor {
         key: SessionKey,
         read: Result<Option<OwnerClaim>, MaintenanceAuthorityFailure>,
     ) {
+        self.maintenance_round_returned();
         let owner_lease = self.options.owner_lease;
         let mut close_reason = None;
         let mut authority_failure = None;
-        if let Some(session) = self.sessions.get_mut(&key.scope()) {
-            if session.key != key {
-                return;
-            }
+        let mut successful_readback = false;
+        if let Some(session) = self.session_mut(&key) {
             let _ = session
                 .lease_maintenance
                 .on_event(LeaseEvent::OwnerReadReturned);
-            let Some(unknown) = session.lease_maintenance.unknown() else {
-                return;
-            };
-            match read {
-                Ok(Some(claim)) if claim.token == session.owner => {
-                    let remaining = (claim.lease_expires_at - Utc::now())
-                        .to_std()
-                        .unwrap_or_default();
-                    if remaining.is_zero() {
-                        close_reason = Some("OWNER_FENCED");
-                    } else {
-                        let consumed = owner_lease.saturating_sub(remaining);
-                        session.last_lease_renewal = Instant::now()
-                            .checked_sub(consumed)
-                            .unwrap_or_else(Instant::now);
-                        let _ = session
-                            .lease_maintenance
-                            .on_event(LeaseEvent::OwnerConfirmed);
-                        tracing::info!(
-                            device_id = %key.device_id,
-                            session_id = %key.session_id,
-                            epoch = key.epoch,
-                            phase = "owner_write_reconciled",
-                            unknown_cause = unknown.cause_str(),
-                            unknown_for_ms = u64::try_from(unknown.since.elapsed().as_millis())
-                                .unwrap_or(u64::MAX),
-                            lease_remaining_ms = u64::try_from(remaining.as_millis())
-                                .unwrap_or(u64::MAX),
-                        );
+            if let Some(unknown) = session.lease_maintenance.unknown() {
+                match read {
+                    Ok(Some(claim)) if claim.token == session.owner => {
+                        let remaining = (claim.lease_expires_at - Utc::now())
+                            .to_std()
+                            .unwrap_or_default();
+                        if remaining.is_zero() {
+                            close_reason = Some("OWNER_FENCED");
+                        } else {
+                            successful_readback = true;
+                            let consumed = owner_lease.saturating_sub(remaining);
+                            session.last_lease_renewal = Instant::now()
+                                .checked_sub(consumed)
+                                .unwrap_or_else(Instant::now);
+                            let _ = session
+                                .lease_maintenance
+                                .on_event(LeaseEvent::OwnerConfirmed);
+                            tracing::info!(
+                                device_id = %key.device_id,
+                                session_id = %key.session_id,
+                                epoch = key.epoch,
+                                phase = "owner_write_reconciled",
+                                unknown_cause = unknown.cause_str(),
+                                unknown_for_ms = u64::try_from(unknown.since.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX),
+                                lease_remaining_ms = u64::try_from(remaining.as_millis())
+                                    .unwrap_or(u64::MAX),
+                            );
+                        }
                     }
-                }
-                Ok(_) => close_reason = Some("OWNER_FENCED"),
-                Err(error) => {
-                    authority_failure = Some(error);
-                    if session.last_lease_renewal.elapsed() >= owner_lease {
-                        close_reason = Some(AUTHORITY_UNAVAILABLE);
+                    Ok(_) => close_reason = Some("OWNER_FENCED"),
+                    Err(error) => {
+                        authority_failure = Some(error);
+                        if session.last_lease_renewal.elapsed() >= owner_lease {
+                            close_reason = Some(AUTHORITY_UNAVAILABLE);
+                        }
                     }
                 }
             }
         }
+        if successful_readback {
+            self.actor_load.record_maintenance_unknown_owner_readback();
+        }
         if let Some(reason) = close_reason {
+            if reason != crate::node_fence::NODE_FENCED
+                && self
+                    .session_for(&key)
+                    .is_some_and(|session| !session.closed)
+            {
+                self.actor_load
+                    .record_maintenance_authority_session_closure();
+            }
             tracing::warn!(
                 device_id = %key.device_id,
                 session_id = %key.session_id,
@@ -18989,6 +20005,7 @@ impl RelayActor {
                 authority_elapsed_ms = failure.elapsed_ms,
             );
         }
+        self.pump_maintenance();
     }
 
     fn expire_unclaimed_echo_streams(&mut self, key: &SessionKey, now: Instant) {
@@ -19026,19 +20043,28 @@ impl RelayActor {
         renewed: Option<Result<bool, MaintenanceAuthorityFailure>>,
         identity: Result<Option<DeviceIdentity>, MaintenanceAuthorityFailure>,
     ) {
+        if renewed.is_none()
+            && let Err(error) = &identity
+            && self.start_idle_identity_recheck(&key, *error)
+        {
+            return;
+        }
+        self.maintenance_round_returned();
         let mut close_reason = None;
         let mut authority_failure = None;
+        let mut identity_lookup_timeout = None;
+        let mut renew_error = false;
+        let mut unknown_owner_write = false;
         let node_fenced = self.node_fence.is_fenced();
-        if let Some(session) = self.sessions.get_mut(&key.scope()) {
-            if session.key != key {
-                return;
-            }
+        if let Some(session) = self.session_mut(&key) {
             // The round is settled here; only a renewal whose reply was lost
             // leaves the unknown-outcome state behind.
             let lost_reply = match &renewed {
                 Some(Err(error))
                     if error.category == MaintenanceAuthorityCategory::OutcomeUnknown =>
                 {
+                    unknown_owner_write =
+                        error.operation == MaintenanceAuthorityOperation::RenewOwner;
                     Some(UnknownOwnerWrite {
                         since: Instant::now(),
                         cause: error.unknown_cause,
@@ -19078,6 +20104,8 @@ impl RelayActor {
                         );
                     }
                     Err(error) => {
+                        renew_error = error.operation == MaintenanceAuthorityOperation::RenewOwner
+                            && error.category != MaintenanceAuthorityCategory::OutcomeUnknown;
                         authority_failure = Some(error);
                         close_reason = Some(AUTHORITY_UNAVAILABLE);
                     }
@@ -19107,6 +20135,10 @@ impl RelayActor {
                     close_reason = Some("AUTHORIZATION_REVOKED");
                 }
                 Err(error) => {
+                    if error.operation == MaintenanceAuthorityOperation::ResolveDevice {
+                        identity_lookup_timeout =
+                            Some(error.category == MaintenanceAuthorityCategory::Timeout);
+                    }
                     authority_failure.get_or_insert(error);
                     if close_reason.is_none() {
                         close_reason = Some(AUTHORITY_UNAVAILABLE);
@@ -19114,7 +20146,25 @@ impl RelayActor {
                 }
             };
         }
+        if let Some(timeout) = identity_lookup_timeout {
+            self.actor_load
+                .record_maintenance_identity_lookup_error(timeout);
+        }
+        if renew_error {
+            self.actor_load.record_maintenance_renew_error();
+        }
+        if unknown_owner_write {
+            self.actor_load.record_maintenance_unknown_owner_write();
+        }
         if let Some(reason) = close_reason {
+            if reason != crate::node_fence::NODE_FENCED
+                && self
+                    .session_for(&key)
+                    .is_some_and(|session| !session.closed)
+            {
+                self.actor_load
+                    .record_maintenance_authority_session_closure();
+            }
             tracing::warn!(
                 device_id = %key.device_id,
                 session_id = %key.session_id,
@@ -19129,6 +20179,7 @@ impl RelayActor {
             );
             self.close_session(&key, reason).await;
         }
+        self.pump_maintenance();
     }
 
     async fn disconnect_control(&mut self, key: SessionKey) {
@@ -19331,6 +20382,20 @@ impl RelayActor {
         for event in unregisters {
             self.retain_owner_unregister_event(event);
         }
+        if active_lost
+            && self.session_for(&key).is_some_and(|session| {
+                session
+                    .lease_maintenance
+                    .identity_recheck_deadline()
+                    .is_some()
+            })
+        {
+            // There was no stream to recover. Starting recovery now would
+            // attach a new data socket under an unconfirmed identity.
+            self.close_idle_identity_recheck(&key, AUTHORITY_UNAVAILABLE)
+                .await;
+            return;
+        }
         if candidate_lost_after_deadline {
             // Mirror the maintenance tick exactly: latch the typed deadline
             // event, then end the attempt with the deadline reason.  The
@@ -19476,6 +20541,8 @@ impl RelayActor {
         {
             return;
         }
+        self.scheduled_rotation_refill
+            .remove_preparing(key, MAX_SCHEDULED_ROTATIONS_PREPARING);
         // Capture the terminal path while the authenticated session and its
         // current rotation attempt are still available. This remains purely
         // diagnostic: the event does not retain the session or alter the
@@ -19500,11 +20567,12 @@ impl RelayActor {
                 OwnerUnregisterKind::Session,
             )
         });
-        let Some(mut session) = self.sessions.remove(&key.scope()) else {
+        let Some(mut session) = self.remove_session(&key.scope()) else {
             return;
         };
         self.deadline_wakes.remove(key);
         self.http_maintenance.status_wakes.remove(key);
+        self.http_maintenance.writer_held.remove(key);
         if let Some(event) = unregister {
             self.retain_owner_unregister_event(event);
         }
@@ -20013,6 +21081,55 @@ impl RelayActor {
         })
     }
 
+    fn metrics_snapshot(&self) -> crate::metrics::ActorMetrics {
+        let mut sessions = crate::metrics::SessionTotals::default();
+        for session in self.sessions.values() {
+            let (phase, sockets) = if let Some(rotation) = &session.rotation {
+                (
+                    runtime::phase_name(rotation.state.phase()),
+                    rotation.state.socket_count(),
+                )
+            } else {
+                ("active", if session.data_tx().is_some() { 2 } else { 1 })
+            };
+            let replay = session.streams.values().fold(0usize, |sum, stream| {
+                sum.saturating_add(
+                    stream
+                        .sequence
+                        .direction(Direction::RelayToConnector)
+                        .replay_bytes(),
+                )
+            });
+            sessions.record(
+                phase,
+                sockets,
+                session.pending.len() + session.streams.len(),
+                session.lease_maintenance.is_outcome_unknown(),
+                session.queue_budget.used(),
+                replay,
+            );
+        }
+        let faults = self.peer_fault_diagnostics.snapshot();
+        crate::metrics::ActorMetrics {
+            sessions,
+            lifetime_application_dispatches: self.lifetime_application_dispatches,
+            control_registration_conflicts: self.control_registration_conflicts,
+            consumer_write_timeouts: self.consumer_write_diagnostics.snapshot().timeout_count,
+            http_writer_parks: self.http_maintenance.writer_parks_total,
+            http_writer_reparks: self.http_maintenance.writer_reparks_total,
+            http_cancel_refusals: self.http_maintenance.cancel_refusals,
+            http_initial_response_windows: self.http_maintenance.initial_response_windows,
+            http_delayed_credit_bytes: [
+                self.http_maintenance.delayed_credit_on_read,
+                self.http_maintenance.delayed_credit_on_command,
+                self.http_maintenance.delayed_credit_on_sweep,
+            ],
+            rotation_freeze_hold: self.freeze_hold.snapshot(),
+            stage_counts: faults.stage_counts,
+            cause_counts: faults.cause_counts,
+        }
+    }
+
     fn snapshot(&self) -> RelaySnapshot {
         let mut sessions = Vec::with_capacity(self.sessions.len());
         for session in self.sessions.values() {
@@ -20022,7 +21139,7 @@ impl RelayActor {
                 .map(|rotation| rotation.state.status());
             let phase = status
                 .as_ref()
-                .map(|status| runtime::phase_name(status.phase))
+                .map(|status| runtime::phase_name(status.phase).to_owned())
                 .unwrap_or_else(|| "active".to_owned());
             let active_generation = status
                 .as_ref()
@@ -20236,6 +21353,13 @@ impl RelayActor {
             candidate_failure_reports: self.candidate_failure_reports,
             http_writer_parks: self.http_maintenance.writer_parks_total,
             http_writer_reparks: self.http_maintenance.writer_reparks_total,
+            http_cancel_refusals: self.http_maintenance.cancel_refusals,
+            http_initial_response_windows: self.http_maintenance.initial_response_windows,
+            http_delayed_credit_bytes: [
+                self.http_maintenance.delayed_credit_on_read,
+                self.http_maintenance.delayed_credit_on_command,
+                self.http_maintenance.delayed_credit_on_sweep,
+            ],
             consumer_write_diagnostics: self.consumer_write_diagnostics.snapshot(),
             peer_transport_diagnostics: self.peer_transport_diagnostics.snapshot(),
             peer_consumer_diagnostics: self.peer_consumer_diagnostics.snapshot(),
@@ -20796,18 +21920,20 @@ fn queue_control(
     sender: &mpsc::Sender<ControlOutbound>,
     budget: &QueueBudget,
     text: String,
-) -> Result<(), ()> {
+) -> Result<(), QueueRefusal> {
     let bytes = text.len();
     if !budget.reserve_control(bytes) {
         budget.pressure().record_control_refusal();
-        return Err(());
+        return Err(QueueRefusal::Budget);
     }
-    if sender
-        .try_send(ControlOutbound::Text(QueuedText::new(text, budget.clone())))
-        .is_err()
+    if let Err(error) =
+        sender.try_send(ControlOutbound::Text(QueuedText::new(text, budget.clone())))
     {
         budget.pressure().record_control_refusal();
-        return Err(());
+        return Err(match error {
+            mpsc::error::TrySendError::Full(_) => QueueRefusal::Full,
+            mpsc::error::TrySendError::Closed(_) => QueueRefusal::Closed,
+        });
     }
     let pressure = budget.pressure();
     pressure.record_control_enqueue();
@@ -20815,7 +21941,7 @@ fn queue_control(
     Ok(())
 }
 
-/// Why a frame could not be put on a data carrier's bounded queue.
+/// Why a frame could not be put on a carrier's bounded queue.
 ///
 /// Three different events, and only one of them is the device going away
 /// (task row M4-37).  Before this they were one bare `Err(())`, and every
@@ -20831,7 +21957,7 @@ enum QueueRefusal {
     /// Also backpressure; the carrier may be perfectly healthy.
     Full,
     /// The carrier's receiver is gone: the socket task that owned it has
-    /// finished, so the device's data transport is provably gone.
+    /// finished, so this transport is gone.
     Closed,
 }
 
@@ -22415,10 +23541,11 @@ mod stream_identity_tests {
         ControlRegistration, DataCarrier, DataOutbound, DataRegistration, DeviceChallenge,
         DeviceScope, DeviceSession, DispatchRequest, M2Stream, MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT,
         MAX_OWNER_UNREGISTER_EVENTS, MAX_ROTATION_TOMBSTONES, MaintenanceAuthorityCategory,
-        MaintenanceAuthorityFailure, MaintenanceAuthorityOperation, OwnerUnregisterKind,
-        PeerFaultCause, QueueBudget, RecoveryRuntime, RelayActor, RelayError, RelayHandle,
-        RotationJournalDecision, RotationRuntime, SessionKey, TerminalCleanupDispatcher,
-        allocate_stream_id, maintenance_authority_category,
+        MaintenanceAuthorityFailure, MaintenanceAuthorityOperation, MaintenanceBacklog,
+        OwnerUnregisterKind, PeerFaultCause, QueueBudget, RecoveryRuntime, RelayActor, RelayError,
+        RelayHandle, RotationJournalDecision, RotationRuntime, SessionKey,
+        TerminalCleanupDispatcher, UserSessionScope, allocate_stream_id,
+        maintenance_authority_category,
     };
     use chrono::{Duration, Utc};
     use tokio::sync::{mpsc, oneshot};
@@ -22514,6 +23641,7 @@ mod stream_identity_tests {
             let session = actor.sessions.get_mut(&key.scope()).expect("test session");
             session.profile = super::RuntimeProfile::M2;
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: carrier.context(),
                 tx: data_tx,
             });
@@ -22671,6 +23799,7 @@ mod stream_identity_tests {
             let session = actor.sessions.get_mut(&key.scope()).expect("test session");
             session.profile = super::RuntimeProfile::M2;
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: carrier.context(),
                 tx: data_tx,
             });
@@ -23025,6 +24154,7 @@ mod stream_identity_tests {
         {
             let session = actor.sessions.get_mut(&key.scope()).expect("test session");
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: carrier.context(),
                 tx: data_tx,
             });
@@ -23299,6 +24429,7 @@ mod stream_identity_tests {
             owed_acks: Default::default(),
             terminal_fin_failed_at: Default::default(),
             flow_control_owed_deadline: crate::actor::FailClosedDeadline::Idle,
+            http_credit_waiting: VecDeque::new(),
             http_freeze_published: false,
             rotation: None,
             last_rotation: std::time::Instant::now(),
@@ -23324,6 +24455,13 @@ mod stream_identity_tests {
         let dispatcher = TerminalCleanupDispatcher::new(terminal_tx);
         let mut sessions = HashMap::new();
         sessions.insert(key.scope(), session);
+        let mut active_sessions_by_user = HashMap::new();
+        for session in sessions.values().filter(|session| !session.closed) {
+            let count = active_sessions_by_user
+                .entry(UserSessionScope::from_identity(&session.identity))
+                .or_default();
+            *count += 1;
+        }
         let (owner_backlog, owner_backlog_drain) =
             super::OwnerBacklog::new(super::CLEANUP_QUEUE_CAPACITY);
         let actor = RelayActor {
@@ -23337,6 +24475,7 @@ mod stream_identity_tests {
             terminal_cleanup_overflowed: dispatcher.overflowed.clone(),
             terminal_cleanup_notify: dispatcher.notify.clone(),
             sessions,
+            active_sessions_by_user,
             connector_rejected_tenants: Default::default(),
             registering: Default::default(),
             pending_registering: Default::default(),
@@ -23345,6 +24484,8 @@ mod stream_identity_tests {
             principal_watches: Default::default(),
             lifetime_application_dispatches: 0,
             control_registration_conflicts: 0,
+            maintenance_backlog: MaintenanceBacklog::default(),
+            maintenance_in_flight: 0,
             maintenance_cursor: None,
             rotation_deadline_events: VecDeque::new(),
             owner_unregister_events: VecDeque::new(),
@@ -23368,9 +24509,11 @@ mod stream_identity_tests {
             background_tasks: tokio::task::JoinSet::new(),
             background_failure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             owner_release_complete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            maintenance_tick_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lifecycle: super::ActorLifecycle::Running,
             freeze_hold: super::freeze_hold::FreezeHold::default(),
             deadline_wakes: super::deadline_wake::DeadlineWakes::default(),
+            scheduled_rotation_refill: super::fleet_rotation::ScheduledRotationRefill::default(),
             candidate_attach_readiness: tokio::sync::watch::channel(None).0,
             node_fence: crate::node_fence::NodeFence::new("test", "test", "test"),
             preparing_scan_sessions: 0,
@@ -23531,6 +24674,7 @@ mod stream_identity_tests {
             session.generation = carrier.generation;
             session.connection_id = carrier.connection_id.clone();
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: carrier.context(),
                 tx: data_tx,
             });
@@ -24063,6 +25207,7 @@ mod stream_identity_tests {
             session.generation = carrier.generation;
             session.connection_id = carrier.connection_id.clone();
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: carrier.context(),
                 tx: data_tx,
             });
@@ -24314,6 +25459,7 @@ mod stream_identity_tests {
             session.generation = carrier.generation;
             session.connection_id = carrier.connection_id.clone();
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: carrier.context(),
                 tx: data_tx,
             });
@@ -24563,6 +25709,7 @@ mod stream_identity_tests {
         if let Some(session) = actor.sessions.get_mut(&carrier.session.scope()) {
             session.profile = super::RuntimeProfile::M2;
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: carrier.context(),
                 tx: data_tx,
             });
@@ -24862,6 +26009,7 @@ mod stream_identity_tests {
             session.owner_fencing =
                 super::OwnerFencing::awaiting_ack_for_test(&session.key, &session.owner);
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: CarrierKey {
                     session: key.clone(),
                     generation: 1,
@@ -24919,6 +26067,7 @@ mod stream_identity_tests {
         if let Some(session) = actor.sessions.get_mut(&key.scope()) {
             session.profile = super::RuntimeProfile::M2;
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: CarrierContext::new(
                     key.session_id.clone(),
                     key.epoch,
@@ -25403,6 +26552,7 @@ mod stream_identity_tests {
                     owed_acks: Default::default(),
                     terminal_fin_failed_at: Default::default(),
                     flow_control_owed_deadline: crate::actor::FailClosedDeadline::Idle,
+                    http_credit_waiting: VecDeque::new(),
                     http_freeze_published: false,
                     rotation: None,
                     last_rotation: std::time::Instant::now(),
@@ -25445,6 +26595,7 @@ mod stream_identity_tests {
         };
         if let Some(session) = data_actor.sessions.get_mut(&stale_key.scope()) {
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: CarrierContext::new(
                     stale_key.session_id.clone(),
                     stale_key.epoch,
@@ -25457,6 +26608,7 @@ mod stream_identity_tests {
         let (data_response, data_receiver) = oneshot::channel();
         drop(data_receiver);
         let data_registration = DataRegistration {
+            disconnecting: Default::default(),
             carrier: carrier.clone(),
             rx: data_rx,
         };
@@ -25480,11 +26632,11 @@ mod stream_identity_tests {
         if let Some(session) = echo_actor.sessions.get_mut(&stale_key.scope()) {
             session.profile = super::RuntimeProfile::M2;
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: carrier.context(),
                 tx: echo_data_tx,
             });
         }
-        drop(echo_data_rx);
         let now = Utc::now();
         let consumer = AuthenticatedConsumer {
             tenant_id,
@@ -25649,6 +26801,9 @@ mod stream_identity_tests {
             panic!("second echo OPEN was queued");
         };
         second_open.release();
+        // Lose the writer after OPEN enters control. A writer already
+        // closed at admission would refuse this stream before the race.
+        drop(echo_data_rx);
         let (opened_drop_response, opened_drop_receiver) = oneshot::channel();
         drop(opened_drop_receiver);
         echo_actor.send_echo_registration(opened_drop_response, opened_registration);
@@ -25756,6 +26911,7 @@ mod stream_identity_tests {
             let session = actor.sessions.get_mut(&key.scope()).expect("test session");
             session.profile = super::RuntimeProfile::M2;
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: CarrierContext::new(
                     key.session_id.clone(),
                     key.epoch,
@@ -25879,6 +27035,7 @@ mod stream_identity_tests {
         let session = actor.sessions.get_mut(&key.scope()).expect("test session");
         session.profile = super::RuntimeProfile::M2;
         session.active_carrier = Some(DataCarrier {
+            disconnecting: Default::default(),
             context: CarrierContext::new(
                 key.session_id.clone(),
                 key.epoch,
@@ -26041,6 +27198,7 @@ mod stream_identity_tests {
         let session = actor.sessions.get_mut(&key.scope()).expect("test session");
         session.profile = super::RuntimeProfile::M2;
         session.active_carrier = Some(DataCarrier {
+            disconnecting: Default::default(),
             context: CarrierContext::new(
                 key.session_id.clone(),
                 key.epoch,
@@ -26212,6 +27370,7 @@ mod stream_identity_tests {
         let session = actor.sessions.get_mut(&key.scope()).expect("test session");
         session.profile = super::RuntimeProfile::M2;
         session.active_carrier = Some(DataCarrier {
+            disconnecting: Default::default(),
             context: CarrierContext::new(
                 key.session_id.clone(),
                 key.epoch,
@@ -26377,6 +27536,7 @@ mod stream_identity_tests {
             let session = actor.sessions.get_mut(&key.scope()).expect("test session");
             session.profile = super::RuntimeProfile::M2;
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: CarrierContext::new(
                     key.session_id.clone(),
                     key.epoch,
@@ -26521,6 +27681,7 @@ mod stream_identity_tests {
         let session = actor.sessions.get_mut(&key.scope()).expect("test session");
         session.profile = super::RuntimeProfile::M2;
         session.active_carrier = Some(DataCarrier {
+            disconnecting: Default::default(),
             context: CarrierContext::new(
                 key.session_id.clone(),
                 key.epoch,
@@ -26671,6 +27832,7 @@ mod stream_identity_tests {
         let session = actor.sessions.get_mut(&key.scope()).expect("test session");
         session.profile = super::RuntimeProfile::M2;
         session.active_carrier = Some(DataCarrier {
+            disconnecting: Default::default(),
             context: CarrierContext::new(
                 key.session_id.clone(),
                 key.epoch,
@@ -26756,6 +27918,7 @@ mod stream_identity_tests {
         {
             let session = actor.sessions.get_mut(&key.scope()).expect("test session");
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: CarrierContext::new(
                     key.session_id.clone(),
                     key.epoch,
@@ -26961,20 +28124,25 @@ mod stream_identity_tests {
         // because the connector never saw a terminal for it and still counts
         // it against its own active limit (task row M7-C109).
         actor.options.limits.max_streams_per_device = 2;
-        let (carrier_tx, carrier_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
+        // Keep the writer live but full so a failed FIN and an independent
+        // OPEN can coexist. The closed-writer case below checks fencing.
+        let (carrier_tx, mut carrier_rx) = mpsc::channel(1);
+        carrier_tx
+            .try_send(DataOutbound::Close)
+            .expect("fill queue");
         if let Some(session) = actor.sessions.get_mut(&key.scope()) {
             session.profile = super::RuntimeProfile::M2;
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: CarrierContext::new(
                     key.session_id.clone(),
                     key.epoch,
                     1,
-                    "missing-writer".to_owned(),
+                    "full-writer".to_owned(),
                 ),
                 tx: carrier_tx,
             });
         }
-        drop(carrier_rx);
         let (open_tx, open_rx) = oneshot::channel();
         actor.open_echo_stream(
             consumer.clone(),
@@ -27010,7 +28178,7 @@ mod stream_identity_tests {
             .inbound_control(
                 key.clone(),
                 ControlMessage::Opened(tunnel_protocol::Opened::new(
-                    "writer-missing-opened",
+                    "full-writer-opened",
                     admitted_open_message_id,
                     key.session_id.clone(),
                     key.epoch,
@@ -27173,18 +28341,17 @@ mod stream_identity_tests {
             2,
             "the two streams still holding connector slots must reject without evicting either identity"
         );
+        assert!(matches!(carrier_rx.try_recv(), Ok(DataOutbound::Close)));
         drop(retained);
         drop(next);
         drop(registration);
 
         let (mut actor, mut registration) = admitted_control_actor(identity, key.clone());
-        let (data_tx, mut data_rx) = mpsc::channel(1);
-        data_tx
-            .try_send(DataOutbound::Close)
-            .expect("fill the data writer queue");
+        let (data_tx, data_rx) = mpsc::channel(1);
         if let Some(session) = actor.sessions.get_mut(&key.scope()) {
             session.profile = super::RuntimeProfile::M2;
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: CarrierContext::new(
                     key.session_id.clone(),
                     key.epoch,
@@ -27196,10 +28363,10 @@ mod stream_identity_tests {
         }
         let (open_tx, open_rx) = oneshot::channel();
         actor.open_echo_stream(
-            consumer,
+            consumer.clone(),
             device_id,
             service_id,
-            grant,
+            grant.clone(),
             now + Duration::minutes(1),
             open_tx,
         );
@@ -27238,6 +28405,21 @@ mod stream_identity_tests {
                 )),
             )
             .await;
+        drop(data_rx);
+        let (rejected_tx, rejected_rx) = oneshot::channel();
+        actor.open_echo_stream(
+            consumer,
+            device_id,
+            service_id,
+            grant,
+            now + Duration::minutes(1),
+            rejected_tx,
+        );
+        assert!(matches!(
+            rejected_rx.await.expect("closed writer admission response"),
+            Err(RelayError::OwnerNotReady)
+        ));
+        assert_eq!(actor.sessions[&key.scope()].streams.len(), 1);
         assert!(actor.close_echo_stream(&key, admitted.stream_id, &admitted.operation_id));
         assert!(actor.sessions.get(&key.scope()).is_some_and(|session| {
             session
@@ -27271,9 +28453,8 @@ mod stream_identity_tests {
                 .get(&key.scope())
                 .and_then(|session| session.terminal_fin_failure_deadline.deadline())
                 .is_some(),
-            "a full terminal writer queue must start a bounded fail-closed fence"
+            "a closed writer must start a bounded fail-closed fence"
         );
-        assert!(matches!(data_rx.try_recv(), Ok(DataOutbound::Close)));
         if let Some(session) = actor.sessions.get_mut(&key.scope()) {
             session.terminal_fin_failure_deadline.set(Some(
                 std::time::Instant::now() - std::time::Duration::from_secs(1),
@@ -27342,6 +28523,7 @@ mod stream_identity_tests {
         if let Some(session) = actor.sessions.get_mut(&key.scope()) {
             session.profile = super::RuntimeProfile::M2;
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: carrier.context(),
                 tx: data_tx,
             });
@@ -27497,6 +28679,7 @@ mod stream_identity_tests {
             .candidate_ready(&attempt, now_ms)
             .expect("candidate is ready");
         rotation.candidate = Some(DataCarrier {
+            disconnecting: Default::default(),
             context: carrier.context(),
             tx: actor
                 .sessions
@@ -27674,6 +28857,7 @@ mod stream_identity_tests {
         if let Some(session) = actor.sessions.get_mut(&key.scope()) {
             session.profile = super::RuntimeProfile::M2;
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: carrier.context(),
                 tx: data_tx,
             });
@@ -27767,7 +28951,7 @@ mod stream_identity_tests {
     /// An M2 echo stream opened on a live data carrier, for the M4-37 cases.
     /// Returns the actor, its control registration, the carrier's receiver,
     /// the carrier, the session key and the registration.
-    async fn m4_37_opened_echo_stream(
+    pub(super) async fn m4_37_opened_echo_stream(
         seed: u128,
         label: &str,
     ) -> (
@@ -27831,6 +29015,7 @@ mod stream_identity_tests {
         if let Some(session) = actor.sessions.get_mut(&key.scope()) {
             session.profile = super::RuntimeProfile::M2;
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: carrier.context(),
                 tx: data_tx,
             });
@@ -27956,7 +29141,7 @@ mod stream_identity_tests {
     }
 
     /// The typed close reason a torn-down session sent its device, if any.
-    fn m4_37_session_close_code(control: &mut ControlRegistration) -> Option<String> {
+    pub(super) fn m4_37_session_close_code(control: &mut ControlRegistration) -> Option<String> {
         let mut code = None;
         while let Ok(outbound) = control.rx.try_recv() {
             if let ControlOutbound::Text(mut text) = outbound {
@@ -28103,7 +29288,7 @@ mod stream_identity_tests {
 
     /// Drain a carrier's channel, returning the kinds of the frames on it
     /// (filler items that are not frames are skipped).
-    fn m6c160_drain_kinds(data_rx: &mut mpsc::Receiver<DataOutbound>) -> Vec<FrameKind> {
+    pub(super) fn m6c160_drain_kinds(data_rx: &mut mpsc::Receiver<DataOutbound>) -> Vec<FrameKind> {
         let mut kinds = Vec::new();
         while let Ok(outbound) = data_rx.try_recv() {
             if let DataOutbound::Binary(mut bytes) = outbound {
@@ -28667,6 +29852,7 @@ mod stream_identity_tests {
             };
             let data_tx = session.data_tx().cloned().expect("active data writer");
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: active.context(),
                 tx: data_tx,
             });
@@ -28936,6 +30122,7 @@ mod stream_identity_tests {
             );
             rotation.recovery = Some(test_recovery_runtime(now, stream_id));
             rotation.candidate = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: candidate.context(),
                 tx,
             });
@@ -29034,43 +30221,40 @@ mod stream_identity_tests {
         drop(registration);
     }
 
-    /// Review of M6-C163: a connector snapshot claiming to have received one
-    /// frame more than the relay emitted is not an acknowledgement.  It must
-    /// move neither the peer-ACK cursor nor the retained replay, and READY is
-    /// not sent.  (Reconciliation refuses the pair, and the attempt then runs
-    /// to its recovery deadline; that refusal path predates M6-C163.)
+    /// The peer claimed a cursor beyond the emitted fence. The planner
+    /// test checks replay before teardown. Here the control exchange must
+    /// fail closed without ever advertising READY.
     #[tokio::test]
     async fn a_snapshot_cursor_beyond_the_emitted_fence_acknowledges_nothing() {
-        let (actor, mut control, key, stream_id, _emitted, replay_before, registration) =
+        let (actor, mut control, key, _, _, replay_before, registration) =
             m6_c163_snapshot_pair_after_lost_ack(4_551, "m6-c163-beyond-fence", 1).await;
-        let close = m4_37_session_close_code(&mut control);
-        let session = actor
-            .sessions
-            .get(&key.scope())
-            .unwrap_or_else(|| panic!("the refused pair closed the session ({close:?})"));
-        let r2c = session.streams[&stream_id]
-            .sequence
-            .direction(Direction::RelayToConnector)
-            .snapshot();
-        assert!(
-            replay_before > 0,
-            "precondition: the fence frame is retained"
-        );
-        assert_eq!(
-            (r2c.peer_acked, r2c.replay_bytes),
-            (r2c.last_emitted - 1, replay_before),
-            "a cursor beyond the fence must not acknowledge or prune anything"
-        );
-        assert_eq!(
-            session
-                .rotation
-                .as_ref()
-                .and_then(|rotation| rotation.recovery.as_ref())
-                .map(|recovery| recovery.progress.ready_sent()),
-            Some(false),
-            "READY is not sent on an unreconciled pair"
-        );
-        drop(registration);
+        assert!(replay_before > 0);
+        assert!(!actor.sessions.contains_key(&key.scope()));
+        assert!(registration.closed.is_cancelled());
+        let mut snapshots = 0;
+        let mut refused = false;
+        while let Ok(outbound) = control.rx.try_recv() {
+            if let ControlOutbound::Text(mut text) = outbound {
+                let message = super::wire::parse_control(text.as_bytes()).expect("control message");
+                text.release();
+                match message {
+                    ControlMessage::Resume(resume) => {
+                        assert_eq!(
+                            resume.stage,
+                            tunnel_protocol::rotation_control::ResumeStage::Snapshot
+                        );
+                        snapshots += 1;
+                    }
+                    ControlMessage::Rejected(rejected) => {
+                        assert_eq!(rejected.code, "RECOVERY_STATE_LOST");
+                        refused = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(snapshots, 2);
+        assert!(refused);
     }
 
     /// Task row M4-48 (M4-29's mode A), measured before it was fixed: the
@@ -29106,6 +30290,7 @@ mod stream_identity_tests {
             );
             rotation.recovery = Some(test_recovery_runtime(now_ms, stream_id));
             rotation.candidate = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: candidate.context(),
                 tx: candidate_tx,
             });
@@ -29314,6 +30499,7 @@ mod stream_identity_tests {
         if let Some(session) = actor.sessions.get_mut(&key.scope()) {
             session.profile = super::RuntimeProfile::M2;
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: carrier.context(),
                 tx: data_tx,
             });
@@ -29384,6 +30570,7 @@ mod stream_identity_tests {
         let (peer_tx, mut peer_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
         if let Some(session) = actor.sessions.get_mut(&key.scope()) {
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: carrier.context(),
                 tx: peer_tx,
             });
@@ -29647,6 +30834,7 @@ mod stream_identity_tests {
             owed_acks: Default::default(),
             terminal_fin_failed_at: Default::default(),
             flow_control_owed_deadline: crate::actor::FailClosedDeadline::Idle,
+            http_credit_waiting: VecDeque::new(),
             http_freeze_published: false,
             rotation: None,
             last_rotation: std::time::Instant::now(),
@@ -29747,6 +30935,10 @@ mod stream_identity_tests {
                     .on_event(crate::actor::LeaseEvent::RoundFinished { lost_reply: None })
                     .expect("a finished round is always accepted");
             }
+            // This fixture settles rounds directly rather than delivering the
+            // result commands that normally decrement the actor-owned pump
+            // counter.
+            actor.maintenance_in_flight = 0;
         };
 
         actor.tick().await;
@@ -29959,7 +31151,7 @@ mod stream_identity_tests {
             ready_message_ids: [None, None],
             remote_snapshots: [HashMap::new(), HashMap::new()],
             ready_remote_snapshots: [HashMap::new(), HashMap::new()],
-            local_plans: HashMap::new(),
+            replay: None,
             deferred_frames: VecDeque::new(),
             deferred_bytes: 0,
             unclassified_frames: VecDeque::new(),
@@ -29991,6 +31183,7 @@ mod stream_identity_tests {
             attempt.new_connection_id.clone(),
         );
         rotation.candidate = Some(DataCarrier {
+            disconnecting: Default::default(),
             context,
             tx: candidate_tx,
         });
@@ -30046,6 +31239,7 @@ mod stream_identity_tests {
                 super::OwnerFencing::fenced_for_test(&session.key, &session.owner);
             session.connection_id = old_connection_id.clone();
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: CarrierContext::new(
                     key.session_id.clone(),
                     key.epoch,
@@ -30199,6 +31393,7 @@ mod stream_identity_tests {
                 super::OwnerFencing::fenced_for_test(&session.key, &session.owner);
             session.connection_id = old_connection_id.clone();
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: CarrierContext::new(
                     key.session_id.clone(),
                     key.epoch,
@@ -30327,6 +31522,7 @@ mod stream_identity_tests {
                 super::OwnerFencing::fenced_for_test(&session.key, &session.owner);
             session.connection_id = old_connection_id.clone();
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: CarrierContext::new(
                     key.session_id.clone(),
                     key.epoch,
@@ -30448,6 +31644,7 @@ mod stream_identity_tests {
                 super::OwnerFencing::fenced_for_test(&session.key, &session.owner);
             session.connection_id = old_connection_id.clone();
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: CarrierContext::new(
                     key.session_id.clone(),
                     key.epoch,
@@ -30554,6 +31751,7 @@ mod stream_identity_tests {
                 super::OwnerFencing::fenced_for_test(&session.key, &session.owner);
             session.connection_id = old_connection_id.clone();
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: CarrierContext::new(
                     key.session_id.clone(),
                     key.epoch,
@@ -30690,6 +31888,7 @@ mod stream_identity_tests {
                     super::OwnerFencing::fenced_for_test(&session.key, &session.owner);
                 session.connection_id = old_connection_id.clone();
                 session.active_carrier = Some(DataCarrier {
+                    disconnecting: Default::default(),
                     context: CarrierContext::new(
                         key.session_id.clone(),
                         key.epoch,
@@ -30821,6 +32020,7 @@ mod stream_identity_tests {
             session.profile = super::RuntimeProfile::M2;
             session.connection_id = old_connection_id.clone();
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: CarrierContext::new(
                     key.session_id.clone(),
                     key.epoch,
@@ -30972,6 +32172,7 @@ mod stream_identity_tests {
             session.profile = super::RuntimeProfile::M2;
             session.connection_id = old_connection_id.clone();
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: CarrierContext::new(
                     key.session_id.clone(),
                     key.epoch,
@@ -31297,6 +32498,7 @@ mod stream_identity_tests {
             session.profile = super::RuntimeProfile::M2;
             session.connection_id = old_connection_id.clone();
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: CarrierContext::new(
                     key.session_id.clone(),
                     key.epoch,
@@ -31562,6 +32764,7 @@ mod stream_identity_tests {
             session.profile = super::RuntimeProfile::M2;
             session.connection_id = old_connection_id.clone();
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: CarrierContext::new(
                     key.session_id.clone(),
                     key.epoch,
@@ -32088,6 +33291,7 @@ mod stream_identity_tests {
         session.generation = 1;
         session.connection_id = old_connection_id.to_owned();
         session.active_carrier = Some(DataCarrier {
+            disconnecting: Default::default(),
             context: CarrierContext::new(
                 key.session_id.clone(),
                 key.epoch,
@@ -32744,6 +33948,65 @@ mod stream_identity_tests {
         assert_eq!(actor.sessions.len(), DUE - cap);
     }
 
+    /// E1-34 fleet refill: once each eight-slot batch leaves `Preparing`, the
+    /// next batch starts on the 25 ms paced wake instead of waiting for the
+    /// next 500 ms policy tick. The direct slot release below is the same
+    /// actor-owned edge used by candidate attach/quiesce and closure paths.
+    #[tokio::test(start_paused = true)]
+    async fn e134_scheduled_rotation_refill_reuses_slots_before_next_tick() {
+        let (mut actor, identity, tenant_id) = e134_empty_actor("e134-refill-seed").await;
+        const DUE: usize = 32;
+        let mut held = Vec::new();
+        for index in 0..DUE {
+            held.push(add_rotation_due_session(
+                &mut actor, &identity, tenant_id, index,
+            ));
+        }
+        let cap = super::MAX_SCHEDULED_ROTATIONS_PREPARING;
+
+        actor.tick().await;
+        assert_eq!(preparing(&actor), cap, "the policy tick fills eight slots");
+
+        let started_at = tokio::time::Instant::now();
+        let mut released = 0;
+        for batch in 0..(DUE / cap) {
+            let preparing: Vec<_> = actor
+                .sessions
+                .values()
+                .filter(|session| {
+                    session
+                        .rotation
+                        .as_ref()
+                        .is_some_and(|rotation| rotation.state.phase() == RotationPhase::Preparing)
+                })
+                .map(|session| session.key.clone())
+                .collect();
+            assert_eq!(preparing.len(), cap);
+            assert_eq!(
+                actor.metrics_snapshot(),
+                crate::metrics::ActorMetrics::from(&actor.snapshot()),
+                "the aggregate metrics match detailed snapshots with mixed phases"
+            );
+            if batch == DUE / cap - 1 {
+                break;
+            }
+            for key in preparing {
+                actor.sessions.remove(&key.scope());
+                actor.scheduled_rotation_refill.remove_preparing(&key, cap);
+                released += 1;
+            }
+            tokio::time::advance(super::fleet_rotation::SCHEDULED_ROTATION_REFILL_INTERVAL).await;
+            actor.refill_scheduled_rotations().await;
+        }
+        assert_eq!(released, DUE - cap);
+        assert_eq!(preparing(&actor), cap);
+        assert!(
+            tokio::time::Instant::now() < started_at + std::time::Duration::from_millis(500),
+            "the paced path is bounded below one policy interval"
+        );
+        drop(held);
+    }
+
     /// Task row E1-34 (second review, L2).  The cap's count of preparing
     /// sessions is taken once a tick.  It was taken once for every due
     /// session, a pass over every session each time, so a tick with many
@@ -32768,7 +34031,8 @@ mod stream_identity_tests {
         };
         let (mut actor, _seed_registration) =
             admitted_control_actor(identity.clone(), seed.clone());
-        actor.sessions.remove(&seed.scope());
+        // Keep the settled seed as an idle bystander.
+        assert!(actor.sessions[&seed.scope()].only_authority_due(std::time::Instant::now()));
         const DUE: usize = 300;
         let mut held = Vec::new();
         for index in 0..DUE {
@@ -32781,7 +34045,7 @@ mod stream_identity_tests {
         actor.tick().await;
         assert_eq!(
             actor.preparing_scan_sessions, DUE,
-            "one pass over the sessions for the whole tick"
+            "one pass over the due sessions and no revisit of the idle seed"
         );
         assert_eq!(
             preparing(&actor),
@@ -32793,6 +34057,7 @@ mod stream_identity_tests {
             (DUE - cap) as u64
         );
 
+        assert!(actor.sessions.remove(&seed.scope()).is_some());
         // A tick with nothing due does not count at all.
         let scope = actor
             .sessions
@@ -33281,6 +34546,14 @@ mod stream_identity_tests {
 }
 
 #[cfg(test)]
+#[path = "actor_fleet_users_tests.rs"]
+mod fleet_users_tests;
+
+#[cfg(test)]
+#[path = "actor_fleet_maintenance_tests.rs"]
+mod fleet_maintenance_tests;
+
+#[cfg(test)]
 #[path = "actor_lifecycle_tests.rs"]
 mod lifecycle_tests;
 
@@ -33323,6 +34596,10 @@ mod candidate_failure_tests;
 #[cfg(test)]
 #[path = "actor_ticket_abort_tests.rs"]
 mod ticket_abort_tests;
+
+#[cfg(test)]
+#[path = "actor_ordered_loss_tests.rs"]
+mod ordered_loss_tests;
 
 #[cfg(test)]
 #[path = "actor_late_frame_tests.rs"]

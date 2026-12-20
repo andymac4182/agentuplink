@@ -3,6 +3,7 @@
 'use strict';
 const https = require('node:https');
 const http2 = require('node:http2');
+const fs = require('node:fs');
 const os = require('node:os');
 const {Worker, isMainThread, parentPort} = require('node:worker_threads');
 const { performance, createHistogram, monitorEventLoopDelay } = require('node:perf_hooks');
@@ -19,6 +20,13 @@ const maxLocalCalls = 1000000;
 const maxIntervals = 700;
 const maxMetricSamples = 700;
 const maxGeneratorWorkers = 8;
+// A single bad receipt or timing sample invalidates the step. Stop scheduling
+// new work in both generator modes, but still account for outstanding calls.
+const fatalRequestErrors = new Set([
+  'LOCAL_PORT', 'AUTH', 'HTTP_4XX', 'OVERSIZE_ERROR', 'UNEXPECTED_STATUS',
+  'WRONG_EXIT', 'INVALID_PREFIX', 'SHORT_BODY', 'EXTRA_BODY', 'INVALID_BODY',
+  'INVALID_TIMING_HEADER', 'INVALID_TIMING_RANGE',
+]);
 const pathTimingFields = ['toOriginMs', 'uploadMs', 'originMs', 'toHeadersMs', 'receiveMs', 'totalMs'];
 const pathTimingEtag = /^"((?:0|[1-9][0-9]{0,19})):((?:0|[1-9][0-9]{0,19})):((?:0|[1-9][0-9]{0,19}))"$/;
 // Histogram records are microseconds (see record()), so this is a fixed 60 s
@@ -26,6 +34,16 @@ const pathTimingEtag = /^"((?:0|[1-9][0-9]{0,19})):((?:0|[1-9][0-9]{0,19})):((?:
 const pathTimingHistogramHighest = 60_000_000;
 const pathTimingMaxDurationNs = BigInt(pathTimingHistogramHighest) * 1000n;
 const limit = (n, min, max) => Number.isSafeInteger(n) && min <= n && n <= max;
+
+function sessionsReady(plan, { sampled }) {
+  if (sampled.ready.min !== 1) return false;
+  if (plan.expectedSessions === undefined) return sampled.deviceSessions.min === 2;
+  const expected = plan.expectedSessions;
+  return sampled.deviceSessions.min === expected && sampled.deviceSessions.max === expected &&
+    limit(sampled.deviceSockets.min, 2 * expected, 3 * expected) &&
+    limit(sampled.deviceSockets.max, sampled.deviceSockets.min, 2 * expected + Math.min(expected, 8)) &&
+    sampled.sessionsOwnerWriteUnknown.max === 0;
+}
 
 function validate(c) {
   const local = c.target === 'local';
@@ -39,6 +57,8 @@ function validate(c) {
       !uuid.test(c.id) || !uuid.test(c.service) || !/^[A-Za-z0-9._-]{1,8192}$/.test(c.bearer) ||
       (c.pathTiming !== undefined && typeof c.pathTiming !== 'boolean') ||
       (c.pathTiming === true && !local) ||
+      (c.expectedSessions !== undefined && !(local && c.connection === 'h2' && c.seconds > 0 &&
+        c.pathTiming === true && limit(c.expectedSessions, 3, 25000))) ||
       !limit(c.phase, 0, 47) || !limit(c.concurrency, 1, local ? 128 : 4) ||
       !limit(generatorWorkers, 1, maxGeneratorWorkers) || generatorWorkers > c.concurrency ||
       !limit(c.warmup, 0, local ? 256 : 4) || !limit(c.seconds, 0, local ? 600 : 360) ||
@@ -64,6 +84,7 @@ function validate(c) {
 // Preserve refusal vs uncertain execution. Only a closed vocabulary can
 // reach the reporter, even if an upstream emits arbitrary error text.
 const refusalCodes = new Set(['ROTATION_FREEZE', 'CONNECTION_LIMIT', 'RESOURCE_EXHAUSTED',
+  'ADMISSION_LIMIT', 'STREAM_LIMIT',
   'OWNER_NOT_READY', 'DEVICE_OFFLINE', 'AUTHORIZATION_UNAVAILABLE', 'FORBIDDEN', 'DEVICE_REJECTED']);
 function executionDetail(status, raw) {
   let error;
@@ -159,9 +180,107 @@ function pathTimingHistogram() {
   return createHistogram({highest:pathTimingHistogramHighest, figures:3});
 }
 
-function newPathTimingAggregate() {
+// The slowest 5% of complete calls, never the sum of unrelated stage p95s.
+// Workers can finish very uneven shares of the traffic. Keep up to the
+// global limit on each worker so the slowest calls can all come from one.
+// A min-heap of consecutive stage durations in ns costs at most 2.4 MB per
+// collector. No request IDs, timestamps or payloads enter it.
+const slowCount = count => Math.ceil(count / 20);
+const parallelCeiling = c => c.rate ? Math.min(maxLocalCalls, c.rate * c.seconds) : maxLocalCalls;
+const stride = pathTimingFields.length;
+const totalIndex = stride - 1;
+const maxStageNs = Number(pathTimingMaxDurationNs);
+
+class SlowestPaths {
+  #rows;
+  #capacity;
+  #size = 0;
+
+  constructor(maxCalls = maxLocalCalls) {
+    if (!limit(maxCalls, 1, maxLocalCalls)) throw Error('invalid timing bound');
+    this.#capacity = slowCount(maxCalls);
+    this.#rows = new Float64Array(this.#capacity * stride);
+  }
+
+  // Each integer duration is at most 60 billion ns. Even the sum over
+  // 50,000 retained calls fits in a safe integer.
+  record(durations) {
+    const total = Number(durations.totalMs);
+    if (this.#size === this.#capacity && total <= this.#rows[totalIndex]) return;
+    this.#insert(pathTimingFields.map(key => Number(durations[key])), 0, total);
+  }
+
+  #insert(row, offset, total) {
+    const data = this.#rows;
+    let i = this.#size;
+    if (i < this.#capacity) {
+      ++this.#size;
+      while (i > 0) {
+        const parent = (i - 1) >>> 1;
+        if (data[parent * stride + totalIndex] <= total) break;
+        data.copyWithin(i * stride, parent * stride, (parent + 1) * stride);
+        i = parent;
+      }
+    } else {
+      if (total <= data[totalIndex]) return;
+      i = 0;
+      while (2 * i + 1 < this.#size) {
+        let child = 2 * i + 1;
+        if (child + 1 < this.#size &&
+            data[(child + 1) * stride + totalIndex] < data[child * stride + totalIndex]) ++child;
+        if (data[child * stride + totalIndex] >= total) break;
+        data.copyWithin(i * stride, child * stride, (child + 1) * stride);
+        i = child;
+      }
+    }
+    for (let j = 0; j < stride; ++j) data[i * stride + j] = row[offset + j];
+  }
+
+  // Only the coordinator sees these durations. The final report contains
+  // the count, threshold and stage means for the selected requests.
+  pack() {
+    return this.#rows.slice(0, this.#size * stride);
+  }
+
+  merge(samples, count) {
+    if (!(samples instanceof Float64Array) || samples.length !== Math.min(this.#capacity, count) * stride) {
+      throw Error('invalid worker timing samples');
+    }
+    for (let i = 0; i < samples.length; i += stride) {
+      let total = 0;
+      for (let j = 0; j < totalIndex; ++j) {
+        const ns = samples[i+j];
+        if (!limit(ns, 0, maxStageNs)) throw Error('invalid worker timing sample');
+        total += ns;
+      }
+      if (total !== samples[i+totalIndex] || total > maxStageNs) throw Error('invalid worker timing sum');
+      this.#insert(samples, i, total);
+    }
+  }
+
+  summary(verified) {
+    if (this.#size !== Math.min(this.#capacity, verified) || slowCount(verified) > this.#capacity) {
+      throw Error('incomplete slow path timings');
+    }
+    if (!verified) return null;
+    const count = slowCount(verified);
+    const indices = Array.from({length:this.#size}, (_, i) => i * stride);
+    const data = this.#rows;
+    indices.sort((a, b) => data[b + totalIndex] - data[a + totalIndex]);
+    const means = {};
+    for (let j = 0; j < stride; ++j) {
+      let ns = 0;
+      for (let i = 0; i < count; ++i) ns += data[indices[i] + j];
+      means[pathTimingFields[j]] = round(ns / 1e6 / count);
+    }
+    return {count, cutoffMs:round(data[indices[count - 1] + totalIndex] / 1e6), means};
+  }
+}
+
+function newPathTimingAggregate(maxCalls) {
   return {
     count:0,
+    slowest:new SlowestPaths(maxCalls),
     sums:Object.fromEntries(pathTimingFields.map(field => [field, 0n])),
     histograms:Object.fromEntries(pathTimingFields.map(field => [field, pathTimingHistogram()])),
   };
@@ -194,6 +313,7 @@ function addPathTiming(aggregate, durations) {
     aggregate.sums[field] += value;
     record(aggregate.histograms[field], Number(value) / 1e6);
   }
+  aggregate.slowest.record(durations);
   ++aggregate.count;
 }
 
@@ -215,12 +335,14 @@ function pathTimingStats(aggregate) {
       p99:percentile(values.p99), max:percentile(values.max),
     };
   }
+  output.slowest = aggregate.slowest.summary(aggregate.count);
   return output;
 }
 
 function pathTimingWire(aggregate) {
   if (!aggregate) return undefined;
-  return {count:aggregate.count, sums:aggregate.sums, histograms:aggregate.histograms};
+  return {count:aggregate.count, sums:aggregate.sums, histograms:aggregate.histograms,
+    slowest:aggregate.slowest.pack()};
 }
 
 function mergePathTiming(target, source, expectedCount) {
@@ -245,7 +367,25 @@ function mergePathTiming(target, source, expectedCount) {
     target.sums[field] += sum;
     addHistogram(target.histograms[field], histogram);
   }
+  target.slowest.merge(source.slowest, source.count);
   target.count = expected;
+}
+
+// Zero-based offsets within the synthetic payload, excluding the receipt.
+// Recheck only a chunk that already failed. Even a non-reproducible comparison
+// is still a failed request. Never retain the chunk, its value or a request ID.
+function mergeBodyMismatches(target, {minOffset, maxOffset, unconfirmed}) {
+  const range = target.bodyMismatches ??= {minOffset:null, maxOffset:null, unconfirmed:0};
+  range.unconfirmed += unconfirmed;
+  if (minOffset === null) return;
+  range.minOffset = Math.min(range.minOffset ?? minOffset, minOffset);
+  range.maxOffset = Math.max(range.maxOffset ?? maxOffset, maxOffset);
+}
+
+function noteBodyMismatch(target, bytes, start, expected) {
+  const i = bytes.findIndex((value, index) => value !== expected[start + index]);
+  const offset = i < 0 ? null : start + i;
+  mergeBodyMismatches(target, {minOffset:offset, maxOffset:offset, unconfirmed:i < 0 ? 1 : 0});
 }
 
 function requester(c, sizes) {
@@ -253,8 +393,10 @@ function requester(c, sizes) {
   const local = c.target === 'local';
   const pathTimingEnabled = local && c.pathTiming === true;
   const allowed = c.selector === 'group' ? ['a', 'b'] : [c.selector];
-  const upload = Buffer.alloc(uploadBytes, 0x78);
-  const expected = Buffer.alloc(downloadBytes, 0x7a);
+  const payload = local ? require('./http-load-origin.cjs').localPayload : Buffer.alloc;
+  const upload = payload(uploadBytes, 0x78);
+  const expected = payload(downloadBytes, 0x7a);
+  const diagnostics = {};
   const agent = c.connection === 'reuse' && new https.Agent({
     keepAlive:true, maxSockets:c.concurrency, maxFreeSockets:c.concurrency, maxTotalSockets:c.concurrency,
   });
@@ -291,7 +433,7 @@ function requester(c, sizes) {
       if (!error && pathTimingEnabled) {
         measuredTiming = pathTimingDurations(originTiming, startedNs, headersNs, process.hrtime.bigint());
         if (!measuredTiming) {
-          error = 'INVALID_BODY';
+          error = 'INVALID_TIMING_RANGE';
           exit = undefined;
           execution = undefined;
         }
@@ -314,15 +456,19 @@ function requester(c, sizes) {
       last = performance.now();
       ttfb = last - started;
       let message = '';
-      let invalidPathTiming = false;
+      let timingError;
       if (status === 200 && pathTimingEnabled) {
         headersNs = receivedNs;
-        originTiming = parsePathTiming(timingHeader(responseHeaders), startedNs, headersNs);
-        invalidPathTiming = !originTiming;
+        const tag = timingHeader(responseHeaders);
+        originTiming = parsePathTiming(tag, startedNs, headersNs);
+        if (!originTiming) {
+          timingError = typeof tag === 'string' && pathTimingEtag.test(tag)
+            ? 'INVALID_TIMING_RANGE' : 'INVALID_TIMING_HEADER';
+        }
       }
       res.on('error', () => finish('INCOMPLETE'));
       res.on('aborted', () => finish('INCOMPLETE'));
-      if (invalidPathTiming) return finish('INVALID_BODY');
+      if (timingError) return finish(timingError);
       res.on('data', chunk => {
         if (done) return;
         const now = performance.now();
@@ -335,10 +481,17 @@ function requester(c, sizes) {
           return;
         }
         const n = Math.min(chunk.length, Math.max(0, prefix.length - read));
-        if (n) chunk.copy(prefix, read, 0, n);
+        if (n) {
+          chunk.copy(prefix, read, 0, n);
+          if (read + n === prefix.length && prefix.toString('latin1', 1) !== suffix) {
+            return finish('INVALID_PREFIX');
+          }
+        }
         const start = Math.max(0, read - prefix.length);
-        if (read + chunk.length > prefix.length + expected.length ||
-            !expected.subarray(start, start + chunk.length - n).equals(chunk.subarray(n))) {
+        if (read + chunk.length > prefix.length + expected.length) return finish('EXTRA_BODY');
+        const bytes = chunk.subarray(n);
+        if (!expected.subarray(start, start + bytes.length).equals(bytes)) {
+          if (local && phase === c.phase) noteBodyMismatch(diagnostics, bytes, start, expected);
           return finish('INVALID_BODY');
         }
         read += chunk.length;
@@ -349,9 +502,7 @@ function requester(c, sizes) {
           const detail = executionDetail(status, message);
           return finish(detail.code, undefined, detail.execution);
         }
-        if (read !== prefix.length + expected.length || prefix.toString('latin1', 1) !== suffix) {
-          return finish('INVALID_BODY');
-        }
+        if (read !== prefix.length + expected.length) return finish('SHORT_BODY');
         const label = String.fromCharCode(prefix[0]);
         if (!allowed.includes(label)) return finish('WRONG_EXIT');
         finish(null, label);
@@ -418,23 +569,23 @@ function requester(c, sizes) {
     }
     writeMore();
   });
-  return {send, close() {
+  return {send, diagnostics, close() {
     if (agent) agent.destroy();
     for (const s of sessions) s.destroy();
   }};
 }
 
-async function runSingleStep(c) {
+async function runSingleStep(c, resources) {
   const sizes = validate(c);
   const local = c.target === 'local';
   const metrics = local ? require('./http-load-metrics.cjs') : null;
-  const {send, close} = requester(c, sizes);
+  const {send, diagnostics, close} = requester(c, sizes);
   const zeroExits = () => ({a:0, b:0, l:0});
   const samples = [], errors = {}, exits = zeroExits(), warmupExits = zeroExits(), intervals = [];
   const latency = createHistogram(), first = createHistogram(), tls = createHistogram();
   const transfer = createHistogram(), readGap = createHistogram();
   const window = createHistogram();
-  const pathTimingAggregate = c.pathTiming ? newPathTimingAggregate() : null;
+  const pathTimingAggregate = c.pathTiming ? newPathTimingAggregate(c.requests || maxLocalCalls) : null;
   const rollWindow = () => {
     if (intervals.length) intervals.at(-1).p95Ms = stats(window).p95;
     window.reset();
@@ -522,6 +673,7 @@ async function runSingleStep(c) {
     }));
     if (metrics) await sample();
     nextStart = undefined;
+    resources?.begin();
     const started = performance.now();
     const ceiling = c.requests || (local ? maxLocalCalls : c.rate * c.seconds);
     const cpu = process.cpuUsage();
@@ -551,7 +703,7 @@ async function runSingleStep(c) {
           uncertainPost(result);
           ++bucket.failed;
           errors[result.error] = (errors[result.error] || 0) + 1;
-          if (!local || ++consecutive >= 24 || ['LOCAL_PORT','AUTH','WRONG_EXIT','INVALID_BODY','HTTP_4XX','OVERSIZE_ERROR','UNEXPECTED_STATUS'].includes(result.error)) active = false;
+          if (!local || ++consecutive >= 24 || fatalRequestErrors.has(result.error)) active = false;
         } else {
           consecutive = 0;
           if (pathTimingAggregate) addPathTiming(pathTimingAggregate, result.pathTiming);
@@ -573,6 +725,7 @@ async function runSingleStep(c) {
     const spent = process.cpuUsage(cpu);
     rollWindow();
     eventLoop.disable();
+    resources?.end();
     if (polling) await polling;
     if (metrics) {
       if (samples.length && Date.now() <= samples.at(-1).at) await delay(2);
@@ -582,7 +735,7 @@ async function runSingleStep(c) {
     if (metrics && samples.length >= 2) {
       try {
         summary = metrics.summarize(samples);
-        if (summary.sampled.ready.min !== 1 || summary.sampled.deviceSessions.min !== 2) failures.add('EXIT_NOT_READY');
+        if (!sessionsReady(c, summary)) failures.add('EXIT_NOT_READY');
       } catch { failures.add('METRICS_INVALID'); }
     }
     // The fixed-size receipt ledger bounds the number of local requests.
@@ -597,7 +750,7 @@ async function runSingleStep(c) {
     const exitRps = Object.fromEntries(Object.entries(exits).map(([key, count]) => [key, round(count / seconds)]));
     return {
       profile:c.profile, phase:c.phase, ...sizes, concurrency:c.concurrency, peakInFlight,
-      elapsedMs, attempted:next, ok, failed:next-ok, errors,
+      elapsedMs, attempted:next, ok, failed:next-ok, errors, ...diagnostics,
       rps:round(ok / seconds), bytesPerSecond:round(ok * (sizes.uploadBytes + sizes.downloadBytes) / seconds),
       latencyMs:stats(latency), ttfbMs:stats(first), tlsConnectMs:stats(tls), connections, reused, exits,
       exitRps, warmupExits, unknownPosts,
@@ -626,11 +779,6 @@ const PARALLEL_STOP_REASON = 5;
 // The first six 32-bit counters precede one aligned nanosecond timestamp.
 const PARALLEL_CLOCK_OFFSET = 6 * Int32Array.BYTES_PER_ELEMENT;
 const PARALLEL_SHARED_BYTES = PARALLEL_CLOCK_OFFSET + BigInt64Array.BYTES_PER_ELEMENT;
-const parallelFatalErrors = new Set([
-  'LOCAL_PORT', 'AUTH', 'WRONG_EXIT', 'INVALID_BODY', 'HTTP_4XX', 'OVERSIZE_ERROR',
-  'UNEXPECTED_STATUS',
-]);
-
 function parallelZeroExits() { return {a:0, b:0, l:0}; }
 
 // The receiver only reads completed histograms from worker messages.
@@ -639,13 +787,13 @@ function parallelZeroExits() { return {a:0, b:0, l:0}; }
 function intervalHistogram() {
   return createHistogram({highest: 1_000_000_000, figures: 2});
 }
-function parallelHistograms(pathTiming = false) {
+function parallelHistograms(pathTiming = false, maxCalls) {
   const histograms = {
     latency:createHistogram(), first:createHistogram(), tls:createHistogram(),
     transfer:createHistogram(), readGap:createHistogram(),
     byExit:{a:createHistogram(), b:createHistogram(), l:createHistogram()},
   };
-  if (pathTiming) histograms.pathTiming = newPathTimingAggregate();
+  if (pathTiming) histograms.pathTiming = newPathTimingAggregate(maxCalls);
   return histograms;
 }
 
@@ -756,7 +904,7 @@ function mergeParallelError(errors, code, amount = 1) {
 }
 
 async function performWorkerMeasurement(workerId, c, sizes, state, request, command) {
-  const histograms = parallelHistograms(c.pathTiming === true);
+  const histograms = parallelHistograms(c.pathTiming === true, command.ceiling);
   const exits = parallelZeroExits();
   const errors = {};
   const failures = new Set();
@@ -833,7 +981,7 @@ async function performWorkerMeasurement(workerId, c, sizes, state, request, comm
       ++attempted;
       recordCompletion(result, finishedNs);
       if (result.error) {
-        if (!local || ++consecutive >= 24 || parallelFatalErrors.has(result.error)) {
+        if (!local || ++consecutive >= 24 || fatalRequestErrors.has(result.error)) {
           failures.add(result.error);
           stopParallel(state);
         }
@@ -853,6 +1001,7 @@ async function performWorkerMeasurement(workerId, c, sizes, state, request, comm
   flushInterval();
   return {
     type:'done', workerId, phase:c.phase, attempted, ok, failed:attempted - ok, errors, exits,
+    ...request.diagnostics,
     warmupExits:parallelZeroExits(), unknownPosts, connections, reused, lastCompletionNs,
     intervalsSent, eventLoopP99Ms:eventLoop.count ? round(eventLoop.percentile(99) / 1e6) : null,
     histograms, ...(c.pathTiming ? {pathTiming:pathTimingWire(histograms.pathTiming)} : {}),
@@ -897,7 +1046,7 @@ async function workerThreadMain() {
   }
 }
 
-async function runParallelStep(c, sizes, callerOnly) {
+async function runParallelStep(c, sizes, callerOnly, resources) {
   const metrics = callerOnly ? null : require('./http-load-metrics.cjs');
   const local = c.target === 'local';
   const workerCount = c.generatorWorkers;
@@ -911,7 +1060,7 @@ async function runParallelStep(c, sizes, callerOnly) {
     lastIntervalByWorker:new Map(), intervalMessagesByWorker:new Map(), completedWorkers:0,
     lastCompletionNs:0n, eventLoopP99Ms:null,
   };
-  if (c.pathTiming) aggregate.pathTiming = newPathTimingAggregate();
+  if (c.pathTiming) aggregate.pathTiming = newPathTimingAggregate(parallelCeiling(c));
   const workerConcurrency = Array.from({length:workerCount}, (_, id) =>
     Math.floor(c.concurrency / workerCount) + (id < c.concurrency % workerCount ? 1 : 0));
   let phaseType = null, phaseCount = 0, phaseResolve, phaseReject, phaseTimer;
@@ -1005,6 +1154,7 @@ async function runParallelStep(c, sizes, callerOnly) {
           }
         }
         if (c.pathTiming) mergePathTiming(aggregate.pathTiming, message.pathTiming, message.ok);
+        if (message.bodyMismatches) mergeBodyMismatches(aggregate, message.bodyMismatches);
         ++aggregate.completedWorkers;
         aggregate.attempted += message.attempted;
         aggregate.ok += message.ok;
@@ -1091,6 +1241,7 @@ async function runParallelStep(c, sizes, callerOnly) {
       stopParallel(state);
     } else {
       await sample();
+      resources?.begin();
       startNs = process.hrtime.bigint() + 100_000_000n;
       deadlineNs = startNs + BigInt(c.seconds) * 1_000_000_000n;
       Atomics.store(sharedClock(state), 0, startNs);
@@ -1098,7 +1249,7 @@ async function runParallelStep(c, sizes, callerOnly) {
       // The shared allocator is the one receipt ceiling for all workers. A
       // paced plan may have more nominal slots than the local safety cap, but
       // it must never claim beyond that cap.
-      const ceiling = c.rate ? Math.min(maxLocalCalls, c.rate * c.seconds) : maxLocalCalls;
+      const ceiling = parallelCeiling(c);
       if (metrics) sampler = setInterval(() => {
         if (!polling) polling = sample().finally(() => { polling = null; });
       }, 1000);
@@ -1107,15 +1258,24 @@ async function runParallelStep(c, sizes, callerOnly) {
         type:'measure', startNs, deadlineNs, ceiling, workerConcurrency:workerConcurrency[workers.indexOf(worker)], abort:false,
       });
       await done;
+      // At two starts/s the last slot can finish nearly half a second
+      // early. The successful rate includes that remainder. Bracket the
+      // same full plan with CPU readings, without padding stopped runs.
+      if (resources && c.rate && ceiling === c.rate * c.seconds &&
+          !Atomics.load(state, PARALLEL_STOP_REASON)) {
+        const remaining = Number(deadlineNs - process.hrtime.bigint()) / 1e6;
+        if (remaining > 0) await delay(Math.ceil(remaining));
+      }
       clearInterval(sampler);
       sampler = undefined;
+      resources?.end();
       if (polling) await polling;
       if (samples.length && Date.now() <= samples.at(-1).at) await delay(2);
       await sample();
       if (samples.length >= 2) {
         try {
           summary = metrics.summarize(samples);
-          if (summary.sampled.ready.min !== 1 || summary.sampled.deviceSessions.min !== 2) {
+          if (!sessionsReady(c, summary)) {
             aggregate.failures.add('EXIT_NOT_READY');
           }
         } catch { aggregate.failures.add('METRICS_INVALID'); }
@@ -1171,6 +1331,7 @@ async function runParallelStep(c, sizes, callerOnly) {
     peakInFlight:Atomics.load(state, PARALLEL_PEAK), elapsedMs,
     attempted:aggregate.attempted, ok:aggregate.ok, failed:aggregate.attempted - aggregate.ok,
     errors:aggregate.errors, rps:round(aggregate.ok / seconds),
+    ...(aggregate.bodyMismatches ? {bodyMismatches:aggregate.bodyMismatches} : {}),
     bytesPerSecond:round(aggregate.ok * (sizes.uploadBytes + sizes.downloadBytes) / seconds),
     latencyMs:stats(aggregate.histograms.latency), ttfbMs:stats(aggregate.histograms.first),
     tlsConnectMs:stats(aggregate.histograms.tls), connections:aggregate.connections, reused:aggregate.reused,
@@ -1186,8 +1347,7 @@ async function runParallelStep(c, sizes, callerOnly) {
   return result;
 }
 
-// Two whole-host readings bracket the step, including warm-up. Record only
-// aggregate utilization so contention is visible without listing processes.
+// Record only aggregate utilization so contention is visible without listing processes.
 function hostTicks() {
   const cpus = os.cpus();
   let idle = 0, busy = 0;
@@ -1198,12 +1358,47 @@ function hostTicks() {
   return {cores:cpus.length, idle, busy};
 }
 
-async function timedStep(c, callerOnly) {
+// Only the parent driver passes a private socket. Take two snapshots, after
+// warm-up and before teardown. These barriers sit outside request timing.
+function resourceWindow(c, fd) {
+  if (c.target !== 'local' || c.pathTiming !== true || !Number.isSafeInteger(fd) ||
+      fd < 3 || !fs.fstatSync(fd).isSocket()) throw Error('resource window');
+  const reply = Buffer.alloc(1);
+  function signal(letter) {
+    if (fs.writeSync(fd, letter) !== 1 || fs.readSync(fd, reply, 0, 1, null) !== 1 ||
+        reply[0] !== letter.charCodeAt(0)) throw Error('resource signal');
+  }
+  let started, cpu;
+  return {
+    begin() {
+      signal('B');
+      this.before = hostTicks();
+      started = performance.now();
+      cpu = process.cpuUsage();
+    },
+    end() {
+      const spent = process.cpuUsage(cpu);
+      this.cpuWindowMs = round(performance.now() - started);
+      this.generatorCpuMs = round((spent.user + spent.system) / 1000);
+      this.after = hostTicks();
+      signal('E');
+    },
+  };
+}
+
+async function timedStep(c, callerOnly, timingFd) {
   const sizes = validate(c);
-  const before = c.target === 'local' ? hostTicks() : null;
-  const step = (c.generatorWorkers ?? 1) > 1 ? await runParallelStep(c, sizes, callerOnly) : await runSingleStep(c);
+  const resources = timingFd === undefined ? null : resourceWindow(c, timingFd);
+  const initial = c.target === 'local' && !resources ? hostTicks() : null;
+  const step = (c.generatorWorkers ?? 1) > 1
+    ? await runParallelStep(c, sizes, callerOnly, resources) : await runSingleStep(c, resources);
+  const before = resources?.before ?? initial;
+  if (resources?.after) {
+    step.generatorCpuMs = resources.generatorCpuMs;
+    step.cpuWindowMs = resources.cpuWindowMs;
+  }
   if (before) {
-    const after = hostTicks();
+    const after = resources?.after ?? hostTicks();
     const busy = after.busy - before.busy;
     const idle = after.idle - before.idle;
     if (before.cores === after.cores && busy >= 0 && idle >= 0 && busy + idle > 0) {
@@ -1232,7 +1427,7 @@ async function callerControl(c) {
     callerCpuMs:s.generatorCpuMs, hostBusyPercent:s.hostBusyPercent};
 }
 
-module.exports = {validate, classify, stats, parsePathTiming, pathTimingStats, runStep};
+module.exports = {validate, sessionsReady, classify, stats, parsePathTiming, pathTimingStats, runStep, SlowestPaths};
 if (!isMainThread) {
   // The parent sends all configuration over this private message channel. In
   // particular, credentials are never placed in workerData, argv or env.
@@ -1247,7 +1442,9 @@ if (!isMainThread) {
       if (raw.length > 65536) throw Error('configuration');
     }
     const plan = JSON.parse(raw);
-    const step = process.argv[2] === '--caller-control' ? await callerControl(plan) : await runStep(plan);
+    const step = process.argv[2] === '--caller-control' ? await callerControl(plan)
+      : process.argv[2] === '--resource-window' ? await timedStep(plan, false, Number(process.argv[3]))
+      : await runStep(plan);
     process.stdout.write(JSON.stringify(step) + '\n');
   })().catch(() => {
     console.error('Load step setup, warm-up or metrics failed. Check the fixture and hybrid TLS.');

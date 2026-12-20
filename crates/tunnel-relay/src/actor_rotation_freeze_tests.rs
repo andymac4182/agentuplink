@@ -266,6 +266,7 @@ impl FreezeFixture {
             .candidate_ready(&attempt, now_ms)
             .expect("fixture candidate is ready");
         rotation.candidate = Some(DataCarrier {
+            disconnecting: Default::default(),
             context: candidate_carrier.context(),
             tx: candidate_tx,
         });
@@ -297,6 +298,7 @@ impl FreezeFixture {
         session.generation = attempt.old_generation;
         session.connection_id = attempt.old_connection_id.clone();
         session.active_carrier = Some(DataCarrier {
+            disconnecting: Default::default(),
             context: old_carrier.context(),
             tx: old_tx,
         });
@@ -884,6 +886,7 @@ async fn recovery_candidate_fixture(
         .progress
         .attach_candidate_for_test();
     rotation.candidate = Some(DataCarrier {
+        disconnecting: Default::default(),
         context: candidate.context(),
         tx: candidate_tx,
     });
@@ -1712,6 +1715,13 @@ async fn lost_carrier_fin_episode(successor: bool) {
         "the refused FIN is retained for the successor carrier"
     );
     assert!(fixture.session().terminal_fin_failure_deadline.is_armed());
+    assert!(
+        fixture
+            .session()
+            .terminal_fin_failed_at
+            .contains_key(&STREAM_ID),
+        "the close itself records which stream the successor must finish"
+    );
     assert_eq!(fixture.relay_last_emitted(), 1, "no phantom FIN sequence");
 
     // Now the loss is processed and the recovery episode begins.
@@ -1787,6 +1797,7 @@ async fn lost_carrier_fin_episode(successor: bool) {
         );
         assert!(fixture.stream().pending_terminal.is_none());
         assert!(!fixture.stream().terminal_fin_failure);
+        assert!(fixture.session().terminal_fin_failed_at.is_empty());
         assert!(fixture.session().terminal_fin_failure_deadline.is_idle());
         fixture.actor.tick().await;
         assert!(fixture.session_alive());
@@ -3617,6 +3628,82 @@ async fn http_freeze_is_republished_only_on_its_own_sessions_transition() {
     );
 }
 
+#[tokio::test]
+async fn tick_updates_http_freeze_once_without_a_post_command_fleet_pass() {
+    let mut fixture = FreezeFixture::new("http-maintenance-tick", false);
+    let watchers = attach_http(&mut fixture);
+    assert!(!watchers.freeze.is_paused());
+
+    fixture.quiesce();
+    fixture.actor.tick().await;
+    assert!(watchers.freeze.is_paused());
+    assert_eq!(fixture.actor.http_maintenance.freeze_stream_scans, 1);
+    fixture.actor.tick().await;
+    assert!(watchers.freeze.is_paused());
+    assert_eq!(fixture.actor.http_maintenance.freeze_stream_scans, 1);
+}
+
+/// Capture why an out-of-band CANCEL failed before the session is
+/// removed and the writer releases its reservations.
+#[tokio::test]
+async fn refused_http_cancel_records_the_cause_and_fences_the_session() {
+    for (cause, expected) in [
+        (super::QueueRefusal::Budget, [0, 1, 0, 0]),
+        (super::QueueRefusal::Full, [0, 0, 1, 0]),
+        (super::QueueRefusal::Closed, [0, 0, 0, 1]),
+    ] {
+        let mut fixture = FreezeFixture::new("http-cancel-refused", false);
+        let _watchers = attach_http(&mut fixture);
+        let key = fixture.key.clone();
+        let tx = fixture.session().data_tx().unwrap().clone();
+        while tx.try_send(super::DataOutbound::Close).is_ok() {}
+        let budget = fixture.session().queue_budget.clone();
+        let remaining = budget.limit() - budget.used();
+        match cause {
+            super::QueueRefusal::Budget => assert!(budget.reserve_control(remaining)),
+            super::QueueRefusal::Full => {
+                while fixture
+                    .session()
+                    .control_tx
+                    .try_send(ControlOutbound::Close)
+                    .is_ok()
+                {}
+            }
+            super::QueueRefusal::Closed => fixture.control_rx.close(),
+        }
+        let outcome = fixture.actor.reset_http_stream(
+            &key,
+            STREAM_ID,
+            OPERATION_ID,
+            tunnel_protocol::reset_reason::CANCELLED,
+        );
+        assert!(outcome.accepted);
+        if cause == super::QueueRefusal::Budget {
+            budget.release(remaining);
+        }
+        assert!(fixture.stream().http.as_ref().unwrap().cancel_needed());
+        assert_eq!(
+            fixture.actor.snapshot().http_cancel_refusals,
+            expected,
+            "{cause:?}"
+        );
+        fixture
+            .actor
+            .after_command_http_maintenance(super::HttpMaintenanceScope::Session(key.scope()))
+            .await;
+        assert!(!fixture.session_alive());
+        assert_eq!(
+            fixture
+                .actor
+                .session_terminal_events
+                .back()
+                .map(|event| event.reason),
+            Some(super::CANCEL_UNDELIVERABLE)
+        );
+        assert_eq!(fixture.actor.snapshot().http_cancel_refusals, expected);
+    }
+}
+
 /// Gate-4 review item 4: a RESET the writer queue refuses outside a freeze
 /// is kept for an ordered retry, and the device learns of the cancellation
 /// out of band meanwhile.
@@ -3651,6 +3738,8 @@ async fn refused_http_reset_is_retried_in_order_and_cancels_out_of_band() {
             .any(|message| matches!(message, ControlMessage::Cancel(cancel) if cancel.stream_id == STREAM_ID)),
         "the device is cancelled out of band"
     );
+    assert!(!fixture.stream().http.as_ref().unwrap().cancel_needed());
+    assert_eq!(fixture.actor.snapshot().http_cancel_refusals, [0; 4]);
 
     // The writer drains; the next tick retries the RESET in order.
     let _ = drain_data(&mut fixture.old_rx);
@@ -3953,7 +4042,7 @@ async fn http_single_frame_commit_reserves_both_charges_and_rolls_back_refusals(
     drop(rx);
     assert!(matches!(
         enqueue_http_chunk(stream, epoch, generation, &tx, &budget, vec![1]),
-        Err(HttpQueueError::Refused("REVERSE_CHANNEL_UNAVAILABLE"))
+        Err(HttpQueueError::WriterClosed(body)) if body == [1]
     ));
     assert_eq!(budget.used(), payload);
     assert_eq!(stream.sequence.snapshot(), committed);
@@ -5656,10 +5745,9 @@ fn m6c160_refuse_fin(fixture: &mut FreezeFixture, stream_id: u64) {
         .and_then(|session| session.streams.get_mut(&stream_id))
     {
         stream.pending_terminal = Some(Terminal::Fin);
-        stream.terminal_fin_failure = true;
     }
     let key = fixture.key.clone();
-    fixture.actor.arm_terminal_fin_failure_deadline(&key);
+    fixture.actor.mark_terminal_fin_failure(&key, stream_id);
 }
 
 /// Back-date `stream_id`'s first refusal, and the session window with it,
@@ -5690,6 +5778,12 @@ async fn m6c160_another_streams_progress_does_not_extend_a_fin_window() {
     m6c160_refuse_fin(&mut fixture, other);
     let expired = m6c160_backdate_fin_failure(&mut fixture, STREAM_ID);
 
+    // A second refusal must not restart the oldest stream's clock.
+    m6c160_refuse_fin(&mut fixture, STREAM_ID);
+    assert_eq!(
+        fixture.session().terminal_fin_failed_at[&STREAM_ID] + super::OWNER_FORGET_FAILURE_TIMEOUT,
+        expired,
+    );
     let key = fixture.key.clone();
     fixture.actor.flush_pending_terminal(&key, other);
     assert_eq!(
@@ -5949,6 +6043,7 @@ impl RelayActor {
             .candidate_ready(&attempt, now_ms)
             .expect("route-test candidate is ready");
         rotation.candidate = Some(DataCarrier {
+            disconnecting: Default::default(),
             context: candidate_carrier.context(),
             tx: candidate_tx,
         });

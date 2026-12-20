@@ -10,6 +10,10 @@ Redis holds shared authorization and ownership state. The [original M1
 baseline](m1-harness.md) used logically expiring fields on a device hash.
 The cluster separates durable catalog data from incarnation-scoped leases.
 
+For the HTTP proxy, [trace the latency of a call](http-tunnel-design.md)
+and compare the current protocol with proposed changes to authorization,
+flow control and parallel data sockets.
+
 ## Product boundary
 
 An agent runs wherever its owner chooses, including the cloud. Each enrolled computer connects outbound to a relay using [WebSocket or MASQUE](device-transports.md). Consumers address an explicit device and service; no inbound port forwarding is required on the computer. The relay is a capability gateway, not the agent's memory, scheduler, model runtime, or conversation store.

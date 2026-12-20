@@ -149,6 +149,8 @@ ID. This updates only the test files and launcher.
 python3 -I -B deploy/aws/operator.py --load-only --terminal-shortcuts \
   --domain demo.agentuplink.dev --bundle "$B" --group "$GROUP_ID" --service "$SERVICE_ID" \
   --bin /path/to/verified/release/binaries
+agentuplink-load recovery --payload upload
+agentuplink-load recovery --payload download --concurrency 48 --after-kib 8192 --http-window-kib 1024
 agentuplink-load capacity
 agentuplink-check
 agentuplink-load local
@@ -156,6 +158,10 @@ agentuplink-load aws
 agentuplink-load laptop
 agentuplink-check
 ```
+
+The [recovery test](../../docs/http-load.md#interrupt-one-data-socket-during-a-transfer)
+cuts one local exit's data connection during a transfer. The control
+connection stays up. Both recovery and capacity run entirely on the Mac.
 
 Close the interactive laptop demo before the last load test. The driver
 checks the laptop profile and starts and stops its own loopback origin
@@ -469,7 +475,7 @@ private bundle and bearer tokens on the operator side.
 | `agentuplink-enroll` | Enroll a new client.command |
 | `agentuplink-start` | Start local client.command |
 | `agentuplink-local-test` | Test two clients locally.command |
-| `agentuplink-load` | Test HTTP load.command (pass `local`, `aws` or `laptop` in Terminal) |
+| `agentuplink-load` | Test HTTP load.command (pass `local`, `recovery`, `capacity`, `profile`, `aws` or `laptop` in Terminal) |
 
 The operator setup writes the launchers and a random enrollment password into the private bundle.
 Transfer **only** `enrollment-verifier.json` from that bundle to the
@@ -586,6 +592,11 @@ node deploy/aws/verify-enrollment.cjs
   with `--apply --writers-stopped`. The migration does not rewrite devices,
   services, grants or leases. Reconcile any ambiguous marker before retrying,
   and use its documented `--rollback` only as a planned inverse migration.
+  Applying a rename advances the catalog generation. Keep all writers
+  stopped, let owner leases drain and run the new relay's
+  [offline index rebuild](../../docs/exit-fleets.md#upgrade-an-existing-namespace)
+  with the active authority binding. Verify membership before restarting.
+  After rollback, reconcile the index appropriate to the restored version.
   A pre-upgrade Redis instance with classical TLS is likewise a migration
   case only. Keep it isolated from a fresh ML-DSA-65 demo and never replace
   the system OpenSSL in place.

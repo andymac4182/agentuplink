@@ -1,0 +1,841 @@
+//! Focused coverage for the continuous, bounded lease-maintenance pump.
+
+use std::{collections::HashSet, sync::atomic::Ordering, time::Instant};
+
+use chrono::{Duration, Utc};
+use tunnel_catalog::{DeviceIdentity, OwnerClaim};
+use uuid::Uuid;
+
+use super::stream_identity_tests::admitted_control_actor;
+use super::{
+    DeviceScope, LeaseMaintenance, MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT,
+    MaintenanceAuthorityCategory, MaintenanceAuthorityFailure, MaintenanceAuthorityOperation,
+    MaintenanceBacklog, MaintenanceEpochKey, MaintenanceQueueOrigin, RelayActor, SessionKey,
+    UnknownOwnerWrite, maintenance_recheck_order, maintenance_recheck_target,
+    select_maintenance_rechecks,
+};
+
+pub(super) fn key(index: usize) -> SessionKey {
+    SessionKey {
+        tenant_id: Uuid::from_u128(0xF100),
+        device_id: Uuid::from_u128(0xF200 + index as u128),
+        session_id: format!("fleet-maintenance-{index}"),
+        epoch: 1,
+    }
+}
+
+fn epoch_key(index: usize) -> MaintenanceEpochKey {
+    MaintenanceEpochKey {
+        scope: key(index).scope(),
+        last_lease_renewal: Instant::now(),
+        owner_write_unknown: false,
+    }
+}
+
+fn reference_recheck_selection(
+    indexes: &[usize],
+    cursor: Option<&DeviceScope>,
+    target: usize,
+) -> Vec<DeviceScope> {
+    let mut rechecks: Vec<_> = indexes.iter().copied().map(epoch_key).collect();
+    rechecks.sort_unstable_by(|left, right| left.scope.cmp(&right.scope));
+    maintenance_recheck_order(&rechecks, cursor)
+        .take(target)
+        .map(|candidate| candidate.scope.clone())
+        .collect()
+}
+
+fn reference_available_rechecks(
+    actor: &RelayActor,
+    indexes: &[usize],
+    cursor: Option<&DeviceScope>,
+    target: usize,
+) -> Vec<SessionKey> {
+    let mut rechecks: Vec<_> = indexes.iter().copied().map(epoch_key).collect();
+    rechecks.sort_unstable_by(|left, right| left.scope.cmp(&right.scope));
+    let mut selected = Vec::with_capacity(target);
+    for candidate in maintenance_recheck_order(&rechecks, cursor) {
+        let Some(session) = actor.sessions.get(&candidate.scope) else {
+            continue;
+        };
+        if actor.maintenance_backlog.entries.contains_key(&session.key)
+            || selected.contains(&session.key)
+        {
+            continue;
+        }
+        selected.push(session.key.clone());
+        if selected.len() >= target {
+            break;
+        }
+    }
+    selected
+}
+
+pub(super) fn identity(key: &SessionKey, index: usize) -> DeviceIdentity {
+    let now = Utc::now();
+    DeviceIdentity {
+        tenant_id: key.tenant_id,
+        device_id: key.device_id,
+        owner_user_id: Uuid::from_u128(0xF300 + (index % 7) as u128),
+        credential_id: Uuid::from_u128(0xF400 + index as u128),
+        spki_fingerprint: format!("fleet-maintenance-spki-{index}"),
+        credential_not_before: now - Duration::minutes(1),
+        expires_at: now + Duration::minutes(1),
+        credential_revoked_at: None,
+        device_active: true,
+        credential_active: true,
+        device_version: 1,
+        owner_epoch: 1,
+        last_seen_at: Some(now),
+    }
+}
+
+fn actor_with_sessions(count: usize) -> RelayActor {
+    let first_key = key(0);
+    let (mut actor, _registration) =
+        admitted_control_actor(identity(&first_key, 0), first_key.clone());
+    drop(actor.sessions.remove(&first_key.scope()));
+    for index in 0..count {
+        let session_key = key(index);
+        let (mut donor, _registration) =
+            admitted_control_actor(identity(&session_key, index), session_key.clone());
+        let session = donor
+            .sessions
+            .remove(&session_key.scope())
+            .expect("donor has the synthetic session");
+        assert!(
+            actor
+                .sessions
+                .insert(session_key.scope(), session)
+                .is_none()
+        );
+    }
+    actor
+}
+
+#[test]
+fn promotions_cannot_keep_unbounded_stale_rechecks_behind_a_busy_due_queue() {
+    let mut backlog = MaintenanceBacklog::default();
+    let early = key(1);
+    let late = key(2);
+    for _ in 0..1_000 {
+        assert!(backlog.enqueue_recheck(early.clone(), 2));
+        assert!(!backlog.enqueue_due(early.clone(), Instant::now(), 2));
+        assert!(backlog.pop_next().is_some());
+        assert!(backlog.rechecks.is_empty());
+    }
+    assert!(backlog.enqueue_recheck(late.clone(), 2));
+    assert!(backlog.enqueue_recheck(early, 2));
+    assert_eq!(backlog.pop_next().unwrap().0, late);
+}
+
+#[test]
+fn http_open_and_dispatch_only_refresh_the_selected_tenant_and_exit() {
+    use super::{Command, HttpMaintenanceScope};
+    use tunnel_catalog::{AuthenticatedConsumer, GrantSnapshot, PermissionSet};
+    let session = key(1);
+    let tenant_id = session.tenant_id;
+    let device_id = session.device_id;
+    let service_id = Uuid::from_u128(8);
+    let principal_id = Uuid::from_u128(7);
+    let consumer = AuthenticatedConsumer {
+        tenant_id,
+        principal_id,
+    };
+    let now = Utc::now();
+    let grant = GrantSnapshot {
+        tenant_id,
+        principal_id,
+        device_id,
+        service_id,
+        revision: 1,
+        permissions: PermissionSet {
+            operations: ["http:invoke".to_owned()].into(),
+        },
+        constraints: serde_json::json!({}),
+        read_started_at: now,
+        valid_until: now + Duration::minutes(1),
+    };
+    for expected in [None, Some(Box::new(session.clone()))] {
+        let open = Command::OpenHttpStream {
+            consumer: consumer.clone(),
+            device_id,
+            service_id,
+            grant: grant.clone(),
+            consumer_expires_at: grant.valid_until,
+            expected,
+            request_id: None,
+            response: tokio::sync::oneshot::channel().0,
+        };
+        assert_eq!(
+            open.http_maintenance_scope(),
+            HttpMaintenanceScope::Session(session.scope())
+        );
+    }
+    let dispatch = Command::DispatchEcho {
+        consumer,
+        device_id,
+        service_id,
+        body: vec![],
+        consumer_expires_at: grant.valid_until,
+        grant,
+        response: tokio::sync::oneshot::channel().0,
+    };
+    assert_eq!(
+        dispatch.http_maintenance_scope(),
+        HttpMaintenanceScope::Session(session.scope())
+    );
+    assert_eq!(
+        Command::Tick.http_maintenance_scope(),
+        HttpMaintenanceScope::None
+    );
+}
+
+#[test]
+fn backlog_prioritizes_due_work_and_deduplicates_promoted_rechecks() {
+    let mut backlog = MaintenanceBacklog::default();
+    let first = key(1);
+    let second = key(2);
+    let third = key(3);
+
+    assert!(backlog.enqueue_recheck(first.clone(), 8));
+    assert!(backlog.enqueue_recheck(second.clone(), 8));
+    assert!(!backlog.enqueue_recheck(first.clone(), 8));
+    assert!(!backlog.enqueue_due(first.clone(), Instant::now(), 8));
+
+    assert_eq!(
+        backlog.pop_next(),
+        Some((first, MaintenanceQueueOrigin::IdentityRecheck))
+    );
+    assert_eq!(
+        backlog.pop_next(),
+        Some((second, MaintenanceQueueOrigin::IdentityRecheck))
+    );
+
+    assert!(backlog.enqueue_due(third.clone(), Instant::now(), 8));
+    assert_eq!(
+        backlog.pop_next(),
+        Some((third, MaintenanceQueueOrigin::Due))
+    );
+    assert_eq!(backlog.pop_next(), None);
+}
+
+#[test]
+fn later_epoch_can_preempt_queued_newer_leases_and_promote_exactly_once() {
+    let mut actor = actor_with_sessions(5);
+    actor.maintenance_in_flight = MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT;
+    let base = Instant::now();
+    let renewal = |index, age| MaintenanceEpochKey {
+        last_lease_renewal: base - std::time::Duration::from_secs(age),
+        ..epoch_key(index)
+    };
+    // Exhausted slots keep the first epoch queued. The oldest renewal
+    // returns from an earlier in-flight check in the following epoch.
+    actor.start_maintenance_epoch(vec![
+        renewal(0, 12),
+        renewal(1, 11),
+        epoch_key(2),
+        epoch_key(3),
+    ]);
+    let promoted = renewal(2, 14);
+    actor.start_maintenance_epoch(vec![promoted, renewal(4, 17)]);
+    actor.start_maintenance_epoch(vec![renewal(2, 14), renewal(4, 17)]);
+    let queue = &mut actor.maintenance_backlog;
+    assert_eq!(queue.len(), 5);
+    assert_eq!(queue.due.len(), 4);
+    for (index, origin) in [
+        (4, MaintenanceQueueOrigin::Due),
+        (2, MaintenanceQueueOrigin::IdentityRecheck),
+        (0, MaintenanceQueueOrigin::Due),
+        (1, MaintenanceQueueOrigin::Due),
+        (3, MaintenanceQueueOrigin::IdentityRecheck),
+    ] {
+        assert_eq!(queue.pop_next(), Some((key(index), origin)));
+    }
+    assert_eq!(queue.pop_next(), None);
+    assert!(queue.is_empty());
+}
+
+#[test]
+fn optimized_recheck_selection_matches_reference_across_wrap_and_churn() {
+    let base_indexes = [7, 1, 5, 0, 6, 2, 4, 3];
+    let cursors = [
+        None,
+        Some(key(0).scope()),
+        Some(key(3).scope()),
+        Some(key(7).scope()),
+        Some(key(99).scope()),
+    ];
+
+    for cursor in cursors.iter() {
+        for target in [0, 1, 3, base_indexes.len(), base_indexes.len() + 4] {
+            let mut rechecks: Vec<_> = base_indexes.iter().copied().map(epoch_key).collect();
+            let expected = reference_recheck_selection(&base_indexes, cursor.as_ref(), target);
+            let actual = select_maintenance_rechecks(&mut rechecks, cursor.as_ref(), target)
+                .iter()
+                .map(|candidate| candidate.scope.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "cursor={cursor:?}, target={target}");
+        }
+    }
+
+    // Churn leaves missing candidates and changes the input order each round;
+    // the selection must still equal the sorted circular reference.
+    for round in 0..16 {
+        let indexes: Vec<_> = (0..32)
+            .filter(|index| (index + round) % 5 != 0)
+            .map(|index| (index * 7 + round) % 32)
+            .collect();
+        let cursor = key((round * 11) % 40).scope();
+        let target = round % 9;
+        let mut rechecks: Vec<_> = indexes.iter().copied().map(epoch_key).collect();
+        let expected = reference_recheck_selection(&indexes, Some(&cursor), target);
+        let actual = select_maintenance_rechecks(&mut rechecks, Some(&cursor), target)
+            .iter()
+            .map(|candidate| candidate.scope.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected, "round={round}");
+    }
+
+    // Check the circular reference order after skipping a queued entry.
+    let mut backlog = MaintenanceBacklog::default();
+    assert!(backlog.enqueue_recheck(key(3), 16));
+    assert!(!backlog.is_empty());
+    let indexes = [7, 1, 5, 0, 6, 2, 4, 3];
+    let mut rechecks: Vec<_> = indexes.iter().copied().map(epoch_key).collect();
+    rechecks.sort_unstable_by(|left, right| left.scope.cmp(&right.scope));
+    let cursor = key(2).scope();
+    let expected = reference_recheck_selection(&indexes, Some(&cursor), indexes.len());
+    let actual = maintenance_recheck_order(&rechecks, Some(&cursor))
+        .filter(|candidate| candidate.scope != key(3).scope())
+        .map(|candidate| candidate.scope.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actual,
+        expected
+            .into_iter()
+            .filter(|scope| *scope != key(3).scope())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn start_maintenance_epoch_skips_stale_and_queued_keys_in_circular_order() {
+    let mut actor = actor_with_sessions(8);
+    actor.maintenance_in_flight = MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT;
+    actor.maintenance_cursor = Some(key(3).scope());
+    actor.start_maintenance_epoch((0..8).rev().map(epoch_key).collect());
+    let actual = actor
+        .maintenance_backlog
+        .rechecks
+        .iter()
+        .map(SessionKey::scope)
+        .collect::<Vec<_>>();
+    let expected =
+        reference_recheck_selection(&(0..8).collect::<Vec<_>>(), Some(&key(3).scope()), 8);
+    assert_eq!(actual, expected);
+
+    let mut actor = actor_with_sessions(8);
+    actor.maintenance_in_flight = MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT;
+    actor.maintenance_cursor = Some(key(3).scope());
+    let mut epoch: Vec<_> = (0..8).rev().map(epoch_key).collect();
+    epoch.push(epoch_key(99));
+    actor.start_maintenance_epoch(epoch);
+    let actual = actor
+        .maintenance_backlog
+        .rechecks
+        .iter()
+        .map(SessionKey::scope)
+        .collect::<Vec<_>>();
+    let expected = reference_recheck_selection(
+        &(0..8).chain([99]).collect::<Vec<_>>(),
+        Some(&key(3).scope()),
+        9,
+    )
+    .into_iter()
+    .filter(|scope| *scope != key(99).scope())
+    .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+
+    let mut actor = actor_with_sessions(8);
+    actor.maintenance_in_flight = MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT;
+    actor.maintenance_cursor = Some(key(3).scope());
+    let capacity = actor.maintenance_backlog_capacity();
+    assert!(actor.maintenance_backlog.enqueue_recheck(key(0), capacity));
+    actor.start_maintenance_epoch((0..8).rev().map(epoch_key).collect());
+    let actual = actor
+        .maintenance_backlog
+        .rechecks
+        .iter()
+        .map(SessionKey::scope)
+        .collect::<Vec<_>>();
+    let expected = std::iter::once(key(0).scope())
+        .chain(
+            reference_recheck_selection(&(0..8).collect::<Vec<_>>(), Some(&key(3).scope()), 8)
+                .into_iter()
+                .filter(|scope| *scope != key(0).scope()),
+        )
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn recheck_prefix_fills_past_missing_and_duplicate_keys_and_preserves_due_priority() {
+    let mut actor = actor_with_sessions(80);
+    actor.maintenance_in_flight = MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT;
+    let mut due = epoch_key(2);
+    due.owner_write_unknown = true;
+    let mut epoch = (0..80)
+        .rev()
+        .filter(|i| *i != 2 && *i != 4)
+        .map(epoch_key)
+        .collect::<Vec<_>>();
+    // Scope 4 disappeared, scope 0 occurs twice. Drop 4 from the actor
+    // before selection so a sorted prefix of 64 cannot fill 64 slots.
+    actor.sessions.remove(&key(4).scope());
+    epoch.extend([due, epoch_key(0), epoch_key(4)]);
+    actor.start_maintenance_epoch(epoch);
+    assert_eq!(
+        actor.maintenance_backlog.pop_next(),
+        Some((key(2), MaintenanceQueueOrigin::Due))
+    );
+    assert_eq!(
+        actor
+            .maintenance_backlog
+            .rechecks
+            .iter()
+            .map(SessionKey::scope)
+            .collect::<Vec<_>>(),
+        (0..80)
+            .filter(|i| *i != 2 && *i != 4)
+            .take(64)
+            .map(|i| key(i).scope())
+            .collect::<Vec<_>>(),
+    );
+}
+
+#[test]
+fn dense_backlog_selection_matches_sorted_oracle_across_epochs() {
+    const SESSIONS: usize = 256;
+    const INITIAL_BACKLOG: usize = 128;
+    let mut actor = actor_with_sessions(SESSIONS);
+    actor.maintenance_in_flight = MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT;
+    let capacity = actor.maintenance_backlog_capacity();
+    for index in 0..INITIAL_BACKLOG {
+        assert!(
+            actor
+                .maintenance_backlog
+                .enqueue_recheck(key(index), capacity)
+        );
+    }
+    // Keep a promoted recheck in the dense queue; the due heap must retain
+    // priority without changing the identity-recheck oracle.
+    assert!(
+        !actor
+            .maintenance_backlog
+            .enqueue_due(key(7), Instant::now(), capacity)
+    );
+
+    actor.maintenance_cursor = Some(key(31).scope());
+    let mut first_indexes: Vec<_> = (0..SESSIONS).rev().collect();
+    first_indexes.extend([64, 129]);
+    let first_epoch: Vec<_> = first_indexes.iter().copied().map(epoch_key).collect();
+    let first_target = maintenance_recheck_target(first_epoch.len(), first_epoch.len())
+        .min(capacity.saturating_sub(actor.maintenance_backlog.len()));
+    let before = actor
+        .maintenance_backlog
+        .rechecks
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    let expected = reference_available_rechecks(
+        &actor,
+        &first_indexes,
+        actor.maintenance_cursor.as_ref(),
+        first_target,
+    );
+    actor.start_maintenance_epoch(first_epoch);
+    let mut expected_queue = before;
+    expected_queue.extend(expected);
+    assert_eq!(
+        actor
+            .maintenance_backlog
+            .rechecks
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        expected_queue
+    );
+
+    // A later epoch sees the accumulated queue, one superseded scope, and a
+    // changed cursor. It must still match the full sorted circular oracle.
+    actor.sessions.remove(&key(220).scope());
+    actor.maintenance_cursor = Some(key(160).scope());
+    let mut second_indexes: Vec<_> = (0..SESSIONS).rev().collect();
+    second_indexes.extend([129, 220, 255]);
+    let second_epoch: Vec<_> = second_indexes.iter().copied().map(epoch_key).collect();
+    let second_target = maintenance_recheck_target(second_epoch.len(), second_epoch.len())
+        .min(capacity.saturating_sub(actor.maintenance_backlog.len()));
+    let before = actor
+        .maintenance_backlog
+        .rechecks
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    let expected = reference_available_rechecks(
+        &actor,
+        &second_indexes,
+        actor.maintenance_cursor.as_ref(),
+        second_target,
+    );
+    actor.start_maintenance_epoch(second_epoch);
+    let mut expected_queue = before;
+    expected_queue.extend(expected);
+    assert_eq!(
+        actor
+            .maintenance_backlog
+            .rechecks
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        expected_queue
+    );
+}
+
+#[test]
+fn recheck_target_is_a_bounded_quarter_and_round_robin_covers_25k_keys() {
+    const SESSIONS: usize = 25_000;
+    let mut rechecks: Vec<_> = (0..SESSIONS).rev().map(epoch_key).collect();
+    assert_eq!(maintenance_recheck_target(SESSIONS, SESSIONS), 6_250);
+    assert_eq!(maintenance_recheck_target(100, 100), 64);
+    assert_eq!(maintenance_recheck_target(257, 257), 65);
+    assert_eq!(maintenance_recheck_target(63, 63), 63);
+
+    let mut cursor = None;
+    let mut visited = HashSet::with_capacity(SESSIONS);
+    for _ in 0..4 {
+        let target = maintenance_recheck_target(SESSIONS, rechecks.len());
+        for candidate in select_maintenance_rechecks(&mut rechecks, cursor.as_ref(), target) {
+            assert!(visited.insert(candidate.scope.clone()));
+            cursor = Some(candidate.scope.clone());
+        }
+    }
+    assert_eq!(visited.len(), SESSIONS);
+}
+
+#[tokio::test]
+async fn idle_exits_still_check_authority_and_cannot_skip_pending_work() {
+    let original = key(0);
+    let (mut actor, _registration) =
+        admitted_control_actor(identity(&original, 0), original.clone());
+    let now = Instant::now();
+    let session = actor.sessions.get_mut(&original.scope()).unwrap();
+    assert!(session.only_authority_due(now));
+    session.terminal_fin_failure_deadline.set(Some(now));
+    assert!(!session.only_authority_due(now));
+    session.terminal_fin_failure_deadline.clear();
+    session.owner_forget_deadline.set(Some(now));
+    assert!(!session.only_authority_due(now));
+    session.owner_forget_deadline.clear();
+    session.http_credit_waiting.push_back(1);
+    assert!(!session.only_authority_due(now));
+    session.http_credit_waiting.clear();
+    session.rotation_deferred_since = Some(now);
+    assert!(!session.only_authority_due(now));
+    session.rotation_deferred_since = None;
+    session.http_freeze_published = true;
+    assert!(!session.only_authority_due(now));
+    actor.tick().await;
+    assert!(!actor.sessions[&original.scope()].http_freeze_published);
+    assert_eq!(actor.http_maintenance.freeze_stream_scans, 1);
+    assert!(
+        actor.sessions[&original.scope()]
+            .lease_maintenance
+            .is_in_flight()
+    );
+    let session = actor.sessions.get_mut(&original.scope()).unwrap();
+    session.flow_control_owed_deadline.set(Some(now));
+    assert!(!session.only_authority_due(now));
+    actor.tick().await;
+    // The slow path prunes a stale deadline when there are no owed ACKs.
+    assert!(
+        actor.sessions[&original.scope()]
+            .flow_control_owed_deadline
+            .is_idle()
+    );
+}
+
+#[tokio::test]
+async fn result_callbacks_refill_the_cap_without_waiting_for_a_tick() {
+    let mut actor = actor_with_sessions(MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT + 1);
+    let keys: Vec<_> = actor
+        .sessions
+        .values()
+        .map(|session| session.key.clone())
+        .collect();
+    let capacity = actor.maintenance_backlog_capacity();
+    for session_key in keys {
+        assert!(
+            actor
+                .maintenance_backlog
+                .enqueue_recheck(session_key, capacity)
+        );
+    }
+
+    actor.pump_maintenance();
+    assert_eq!(
+        actor.maintenance_in_flight,
+        MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT
+    );
+    assert_eq!(
+        actor
+            .sessions
+            .values()
+            .filter(|session| session.lease_maintenance.is_in_flight())
+            .count(),
+        MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT
+    );
+
+    let completed_key = actor
+        .sessions
+        .values()
+        .find(|session| session.lease_maintenance.is_in_flight())
+        .expect("the pump dispatched one session")
+        .key
+        .clone();
+    let completed_identity = actor
+        .sessions
+        .get(&completed_key.scope())
+        .expect("completed session")
+        .identity
+        .clone();
+    actor
+        .finish_maintenance(completed_key, None, Ok(Some(completed_identity)))
+        .await;
+
+    assert_eq!(
+        actor.maintenance_in_flight, MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT,
+        "a result immediately refills the freed authority slot"
+    );
+    assert_eq!(
+        actor
+            .sessions
+            .values()
+            .filter(|session| session.lease_maintenance.is_in_flight())
+            .count(),
+        MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT
+    );
+    assert_eq!(actor.maintenance_backlog.len(), 0);
+}
+
+#[tokio::test]
+async fn stale_keys_are_discarded_without_dispatching_replaced_sessions() {
+    let old_key = key(1);
+    let (mut actor, _registration) = admitted_control_actor(identity(&old_key, 1), old_key.clone());
+    let old_session = actor
+        .sessions
+        .remove(&old_key.scope())
+        .expect("old synthetic session");
+    let replacement_key = SessionKey {
+        session_id: "fleet-maintenance-replacement".to_owned(),
+        ..old_key.clone()
+    };
+    let (mut donor, _registration) =
+        admitted_control_actor(identity(&replacement_key, 2), replacement_key.clone());
+    let replacement = donor
+        .sessions
+        .remove(&replacement_key.scope())
+        .expect("replacement synthetic session");
+    drop(old_session);
+    assert!(
+        actor
+            .sessions
+            .insert(replacement_key.scope(), replacement)
+            .is_none()
+    );
+
+    let capacity = actor.maintenance_backlog_capacity();
+    assert!(actor.maintenance_backlog.enqueue_recheck(old_key, capacity));
+    actor.pump_maintenance();
+    assert_eq!(actor.maintenance_in_flight, 0);
+    assert_eq!(actor.maintenance_backlog.len(), 0);
+    assert!(matches!(
+        actor
+            .sessions
+            .get(&replacement_key.scope())
+            .expect("replacement remains")
+            .lease_maintenance,
+        LeaseMaintenance::Idle
+    ));
+}
+
+#[tokio::test]
+async fn maintenance_outcome_counters_require_a_live_exact_session() {
+    let renew_key = key(1);
+    let key = key(0);
+    let (mut actor, _registration) = admitted_control_actor(identity(&key, 0), key.clone());
+    let owner = actor
+        .sessions
+        .get(&key.scope())
+        .expect("session")
+        .owner
+        .clone();
+    actor
+        .sessions
+        .get_mut(&key.scope())
+        .expect("session")
+        .lease_maintenance = LeaseMaintenance::OutcomeUnknown(UnknownOwnerWrite {
+        since: Instant::now(),
+        cause: None,
+    });
+    actor
+        .finish_owner_write_reconciliation(
+            key.clone(),
+            Ok(Some(OwnerClaim {
+                token: owner,
+                lease_expires_at: Utc::now() + Duration::seconds(10),
+            })),
+        )
+        .await;
+    assert_eq!(
+        actor
+            .actor_load
+            .maintenance_unknown_owner_readbacks
+            .load(Ordering::Relaxed),
+        1
+    );
+    assert!(actor.sessions.contains_key(&key.scope()));
+
+    let timeout = MaintenanceAuthorityFailure {
+        operation: MaintenanceAuthorityOperation::ResolveDevice,
+        category: MaintenanceAuthorityCategory::Timeout,
+        elapsed_ms: 1,
+        unknown_cause: None,
+    };
+    let unknown = MaintenanceAuthorityFailure {
+        operation: MaintenanceAuthorityOperation::RenewOwner,
+        category: MaintenanceAuthorityCategory::OutcomeUnknown,
+        elapsed_ms: 1,
+        unknown_cause: None,
+    };
+    actor
+        .finish_maintenance(key.clone(), Some(Err(unknown)), Err(timeout))
+        .await;
+    assert_eq!(
+        actor
+            .actor_load
+            .maintenance_identity_lookup_errors
+            .load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        actor
+            .actor_load
+            .maintenance_identity_timeouts
+            .load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        actor
+            .actor_load
+            .maintenance_unknown_owner_writes
+            .load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        actor
+            .actor_load
+            .maintenance_renew_errors
+            .load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        actor
+            .actor_load
+            .maintenance_authority_session_closures
+            .load(Ordering::Relaxed),
+        1
+    );
+    assert!(!actor.sessions.contains_key(&key.scope()));
+
+    // A delayed result for the removed exact key is ignored by every outcome
+    // counter, even when the replacement callback carries authority errors.
+    let renew_error = MaintenanceAuthorityFailure {
+        operation: MaintenanceAuthorityOperation::RenewOwner,
+        category: MaintenanceAuthorityCategory::RedisIo,
+        elapsed_ms: 1,
+        unknown_cause: None,
+    };
+    actor
+        .finish_maintenance(key.clone(), Some(Err(renew_error)), Err(timeout))
+        .await;
+    assert_eq!(
+        actor
+            .actor_load
+            .maintenance_identity_lookup_errors
+            .load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        actor
+            .actor_load
+            .maintenance_renew_errors
+            .load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        actor
+            .actor_load
+            .maintenance_authority_session_closures
+            .load(Ordering::Relaxed),
+        1
+    );
+
+    let renew_identity = identity(&renew_key, 1);
+    let (mut renew_actor, _registration) =
+        admitted_control_actor(renew_identity.clone(), renew_key.clone());
+    renew_actor
+        .finish_maintenance(
+            renew_key.clone(),
+            Some(Err(renew_error)),
+            Ok(Some(renew_identity)),
+        )
+        .await;
+    assert_eq!(
+        renew_actor
+            .actor_load
+            .maintenance_renew_errors
+            .load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        renew_actor
+            .actor_load
+            .maintenance_authority_session_closures
+            .load(Ordering::Relaxed),
+        1
+    );
+}
+
+#[test]
+fn twenty_five_thousand_synthetic_keys_remain_bounded_and_deduplicated() {
+    const SESSIONS: usize = 25_000;
+    let mut backlog = MaintenanceBacklog::default();
+    let capacity = SESSIONS * 2;
+    for index in 0..SESSIONS {
+        assert!(backlog.enqueue_recheck(key(index), capacity));
+    }
+    assert_eq!(backlog.len(), SESSIONS);
+
+    for index in 0..SESSIONS {
+        assert!(!backlog.enqueue_recheck(key(index), capacity));
+    }
+    assert_eq!(backlog.len(), SESSIONS);
+
+    let mut popped = 0;
+    while backlog.pop_next().is_some() {
+        popped += 1;
+    }
+    assert_eq!(popped, SESSIONS);
+    assert_eq!(backlog.len(), 0);
+}

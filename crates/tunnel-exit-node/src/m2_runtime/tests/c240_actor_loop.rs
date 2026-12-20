@@ -1456,6 +1456,41 @@ async fn authorization_case(frozen: bool, invalidate: bool) -> Proof {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_maintenance_sleeps_and_resumes_on_real_control_traffic() {
+    let mut fixture = Fixture::new(false).await.expect("live session");
+    let result = async {
+        for pass in 0..2 {
+            timeout(SCENARIO, fixture.status.changed())
+                .await
+                .map_err(|_| "missing active sample")?
+                .map_err(|_| "status closed")?;
+            require!(fixture.status.borrow().phase == "active", "not active");
+            require!(
+                timeout(M2_DEADLINE_POLL * 4, fixture.status.changed())
+                    .await
+                    .is_err(),
+                "idle status was republished"
+            );
+            if pass == 0 {
+                // WebSocket PING bypasses explicit status publication. The
+                // resumed maintenance pass must supply the final sample.
+                fixture.control.barrier(b"wake-idle").await?;
+            }
+        }
+        fixture.open(1).await?;
+        require!(
+            fixture.status.wait_for(|s| s.streams == 1).await.is_ok(),
+            "no stream after idle"
+        );
+        Ok(())
+    };
+    let check = timeout(SCENARIO * 2, result)
+        .await
+        .unwrap_or_else(|_| Err("idle scenario timeout".to_owned()));
+    combine(check, fixture.finish().await).expect("idle loop and cleanup");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn c240_actor_live_quota_closes_and_joins_without_authorization_reset() {
     quota_case(false, true)
         .await

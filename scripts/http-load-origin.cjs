@@ -4,13 +4,45 @@
 const http = require('node:http');
 const {setTimeout: delay} = require('node:timers/promises');
 
-const SHARED = new Set(['0:256', '65536:65536', '1048576:256', '0:4194304']);
+const FLEET = ['0:256', '65536:65536', '1048576:256', '0:4194304'];
+const SHARED = new Set(FLEET);
 const NAMES = {a:'aws-demo', b:'aws-demo-replica', l:'local-demo'};
 const MAX_COUNTER = 1_000_000;
 const SENSITIVE = new Set(['authorization', 'proxy-authorization', 'cookie', 'set-cookie',
   'x-authorization', 'x-service-id', 'x-destination-host', 'x-destination-scheme']);
 const TRAFFIC = /^\/load\/(0|[1-9]\d?)\/(0|[1-9]\d{0,5})\?upload=(0|[1-9]\d{0,6})&download=(0|[1-9]\d{0,6})$/;
 const inRange = (n, max) => Number.isSafeInteger(n) && n >= 0 && n <= max;
+
+// Use the same bytes for a single profile and a slice of the fleet fixture.
+// Keep the small probe compatible. Beyond it each complete word depends on
+// its position so that replacing a block with an earlier copy fails validation.
+function localPayload(size, fill) {
+  const body = Buffer.alloc(size, fill);
+  const seed = fill * 0x01010101;
+  for (let offset = 256; offset + 4 <= size; offset += 4) {
+    // Multiplication by an odd number gives distinct words modulo 2^32.
+    const word = Math.imul(offset >>> 2, 0x9e3779b1) ^ seed;
+    body.writeUInt32LE(word >>> 0, offset);
+  }
+  return body;
+}
+
+// A single 4 MiB write can queue the full reply on every busy socket.
+// Stop on backpressure and never submit the same slice twice.
+function sendBody(res, body) {
+  const block = 64 * 1024;
+  if (body.length <= block) return res.end(body);
+  let offset = 0;
+  function next() {
+    if (res.destroyed || res.writableEnded) return;
+    const part = body.subarray(offset, offset + block);
+    offset += part.length;
+    if (offset === body.length) return res.end(part);
+    if (res.write(part)) setImmediate(next);
+    else res.once('drain', next);
+  }
+  next();
+}
 
 function validFraming(headers, size) {
   // Hyper can stream the request to the configured service without a length.
@@ -34,17 +66,22 @@ async function validBody(request, expected) {
   return read === expected.length ? 'accepted' : (request.aborted || !request.complete ? 'aborted' : 'rejected');
 }
 
-function createOrigin({label, uploadBytes, downloadBytes, delayMs, close = false, pathTiming = false}) {
-  const shared = uploadBytes === undefined && downloadBytes === undefined;
+function createOrigin({label, uploadBytes, downloadBytes, delayMs, close = false, pathTiming = false,
+  allProfiles = false}) {
+  const shared = !allProfiles && uploadBytes === undefined && downloadBytes === undefined;
+  const allPair = allProfiles && ((uploadBytes === undefined && downloadBytes === undefined) ||
+    (uploadBytes === 0 && downloadBytes === 0));
   if (typeof close !== 'boolean' || typeof pathTiming !== 'boolean' ||
-      pathTiming && shared || !Object.hasOwn(NAMES, label) || !inRange(delayMs, 2000) ||
-      (!shared && (!inRange(uploadBytes, 1048576) || !inRange(downloadBytes, 8388608)))) {
+      typeof allProfiles !== 'boolean' || pathTiming && shared || !Object.hasOwn(NAMES, label) ||
+      !inRange(delayMs, 2000) || allProfiles && !allPair ||
+      (!shared && !allProfiles && (!inRange(uploadBytes, 1048576) || !inRange(downloadBytes, 8388608)))) {
     throw Error('Invalid synthetic origin');
   }
   const name = shared || label === 'l' ? NAMES[label] : 'local-demo-' + label;
   // One reusable buffer per direction, never one allocation per large transfer.
-  const upload = Buffer.alloc(shared ? 1048576 : uploadBytes, 0x78);
-  const download = Buffer.alloc(shared ? 4194304 : downloadBytes, 0x7a);
+  const payload = shared ? Buffer.alloc : localPayload;
+  const upload = payload(shared || allProfiles ? 1048576 : uploadBytes, 0x78);
+  const download = payload(shared || allProfiles ? 4194304 : downloadBytes, 0x7a);
   const phases = {}, receipts = {};
   const seenSockets = new WeakSet();
   // `invalid` remains the legacy 400 counter; rejected also includes bounded
@@ -92,17 +129,29 @@ function createOrigin({label, uploadBytes, downloadBytes, delayMs, close = false
     }
     res.setHeader('cache-control', 'no-store');
     if (shared || close) res.setHeader('connection', 'close');
+    // Only synthetic SDK status probes can use these fixed virtual hosts.
+    // An accidental timed dispatch to an idle SDK must never count as an A
+    // receipt, even though the two destinations share this loopback port.
+    let statusName = name;
+    if (!shared && req.headers.host?.startsWith('fleet-')) {
+      const witness = /^(fleet-[0-3])\.invalid$/.exec(req.headers.host);
+      if (!witness || label !== 'a' || req.url !== '/status?detail=1') return reject();
+      statusName = witness[1];
+    }
     if (['/', '/status', '/status?detail=1'].includes(req.url)) {
       if (!['HEAD','GET'].includes(req.method) || !validFraming(req.headers, 0)) return reject();
       const detail = req.url === '/status?detail=1' ? ', "path": "/status", "detail": 1' : '';
-      const body = '{"status": "ok", "client": "' + name + '"' + detail + '}\n';
+      const body = '{"status": "ok", "client": "' + statusName + '"' + detail + '}\n';
       res.writeHead(200, {'content-type':'application/json', 'content-length':body.length});
       return res.end(body);
     }
     const match = TRAFFIC.exec(req.url);
     if (!match) return reject();
     const [, phase, index, up, down] = match.map(Number);
-    if (shared ? !SHARED.has(up + ':' + down) : up !== uploadBytes || down !== downloadBytes) return reject();
+    if (allProfiles) {
+      // Warm-up uses phase + 50. Reject payload swaps even for other valid sizes.
+      if (FLEET[phase >= 50 ? phase - 50 : phase] !== up + ':' + down) return reject();
+    } else if (shared ? !SHARED.has(up + ':' + down) : up !== uploadBytes || down !== downloadBytes) return reject();
     if (req.method !== (up ? 'POST' : 'GET') || !validFraming(req.headers, up)) return reject();
     if (active >= (shared ? 8 : 128)) return reject(429);
 
@@ -127,7 +176,7 @@ function createOrigin({label, uploadBytes, downloadBytes, delayMs, close = false
     }
     res.writeHead(200, responseHeaders);
     res.write(prefix);
-    res.end(download.subarray(0, down));
+    sendBody(res, download.subarray(0, down));
   }
 
   const server = http.createServer({maxHeaderSize:8192, headersTimeout:5000, requestTimeout:5000},
@@ -154,7 +203,7 @@ async function main(argv) {
   const [port, label, upload, download, wait, ...flags] = argv;
   const options = new Set();
   for (const flag of flags) {
-    if (!['--close', '--path-timing'].includes(flag) || options.has(flag)) {
+    if (!['--all', '--close', '--path-timing'].includes(flag) || options.has(flag)) {
       throw Error('Invalid origin arguments');
     }
     options.add(flag);
@@ -162,7 +211,8 @@ async function main(argv) {
   if (![port,upload,download,wait].every(n => /^(0|[1-9]\d*)$/.test(n)) ||
       !inRange(+port, 65535) || !+port || !['a','b'].includes(label)) throw Error('Invalid origin arguments');
   const {server, summary} = createOrigin({label, uploadBytes:+upload, downloadBytes:+download,
-    delayMs:+wait, close:options.has('--close'), pathTiming:options.has('--path-timing')});
+    delayMs:+wait, allProfiles:options.has('--all'), close:options.has('--close'),
+    pathTiming:options.has('--path-timing')});
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(+port, '127.0.0.1', resolve);
@@ -214,7 +264,7 @@ async function main(argv) {
   }
 }
 
-module.exports = {createOrigin};
+module.exports = {createOrigin, localPayload};
 if (require.main === module) {
   main(process.argv.slice(2)).catch(() => {
     console.error('Synthetic loopback origin unavailable.');

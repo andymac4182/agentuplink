@@ -181,6 +181,9 @@ without combining writes.
 
 ### HTTP windows on smaller relays
 
+These are the default limits. For bulk transfers on high-latency links,
+see [larger windows](#larger-http-windows) and budget memory at both ends.
+
 An exit advertising `http-window-split-v1` in `HELLO` can split a
 response record across small writes. The relay picks the two directions
 independently when it sends `OPEN`. The exit sends responses using
@@ -222,6 +225,12 @@ finishes, its replacement gets 4 KiB. As the original responses finish,
 four concurrent replacements can each use 4 KiB. Existing streams keep
 their limits until they finish. Use the [queue checks](http-load.md#compare-small-and-large-requests)
 to measure both throughput and slow requests when reducing memory.
+
+Keep the default 8 MiB exit queue for bulk services unless you have measured
+the smaller queue at the expected latency. At 512 B of local replay, a
+4 MiB reply needs at least 8,192 rounds of credit or acknowledgement.
+At 5 ms per round that is about 41 seconds, beyond the load tool's 30-second
+timeout. A larger window on a sibling cannot lend memory to this stream.
 
 An older exit needs credit for a whole 64 KiB response record. A lone
 request gets at least that much response credit, up to 128 KiB. While
@@ -277,6 +286,113 @@ tracks sequence numbers through the terminal and preserves sibling
 streams. A changed duplicate or a credit violation remains a protocol
 error. Do not replay a POST automatically. See the [queue boundary tests](m4-47-data-boundary.md).
 
+### How an exit gets permission to send the next bytes
+
+An exit can send response data up to the byte limit in `OPEN`. Two
+messages from the relay let a large response keep moving.
+
+* An `ACK` tells the exit which frames it can drop from replay memory.
+* A `WINDOW_UPDATE` raises the limit by the bytes the relay's HTTP reader
+  consumed. With a 128 KiB grant, reading two 64 KiB chunks allows the
+  relay to raise the limit to **256 KiB total**. The exit can then send
+  another 128 KiB if it has room for replay.
+
+If the relay's data writer is full, the relay remembers how much credit
+the reader released. Another command for the same session gives it an
+early chance to send the update. It retries acknowledgements and pending
+request endings first. An exit that has already sent a response may
+still need the request `FIN` to release a slot for the next call.
+The relay combines outstanding credit for a stream into one absolute
+limit. It checks up to eight waiting streams in order of refusal before
+retrying parked writes. A request's own data always precedes its FIN.
+The [regular retry](protocol.md#returning-http-response-credit) still
+runs every 500 ms when the tunnel is quiet.
+
+### Local HTTP services on macOS
+
+On macOS, the exit sets a 128 KiB receive buffer hint before connecting
+to an approved loopback origin. This reduces how much of a large reply
+the kernel reads ahead while the tunnel waits for more credit. The OS
+can still resize the buffer. This setting applies only to the origin
+connection. The tunnel's advertised credit and the caller's receive
+window are independent.
+
+### Larger HTTP windows
+
+For large transfers over a delayed tunnel, the sender may spend much
+of a request [waiting for credit](production-readiness.md#waiting-for-http-credit-on-one-data-socket).
+To let it send more bytes before pausing, choose a per-stream ceiling
+of 512 or 1,024 KiB. Keep the defaults for ordinary traffic. A larger
+window ties up more memory, particularly if a caller stops reading.
+It can also increase tail latency when many streams are active. Compare
+[one pinned call](production-readiness.md#how-quickly-can-one-pinned-request-finish)
+with [concurrent calls](production-readiness.md#when-should-i-stop-adding-concurrent-calls).
+
+Upgrade both binaries with the old settings first. Enable this only on
+a build that supports the new fields. For example, place these keys at
+the top level of the relay TOML, before its first table.
+
+```toml
+max_queue_bytes = 67108864
+http_window_kib = 512
+```
+
+Set both keys in the existing `[limits]` table of each participating
+exit's TOML, or create the table once if absent.
+
+```toml
+[limits]
+max_queue_bytes = 134217728
+http_window_kib = 512
+```
+
+The [profile generator](https://agentuplink.dev/docs/configure) produces
+both files. Switch off the hosted demo, enable an HTTP service and
+choose the HTTP performance window. Save the exit profile and merge
+the separate relay settings into the existing relay configuration.
+All HTTP services on that exit share the selected ceiling.
+
+Use `1024` on both sides to try 1 MiB. The relay needs a 64 MiB session
+queue and the exit a 128 MiB queue for either size. Both require at
+least 128 queue slots, the default. These settings bound the bytes
+charged to queues. Actual process memory can be higher. Allow for every simultaneous exit
+on the relay, TLS, the caller, service buffers and runtime overhead.
+Measure resident memory with slow readers before rolling out.
+
+The [session handshake](protocol.md#flow-control-and-fairness) selects
+the lower supported ceiling. If either side stays at the default of
+128 KiB or lacks the capability, the normal window rules apply. Queue
+settings still apply locally. Roll back by removing both settings on
+each side and restoring any previous queue values before starting an
+older binary. A normal socket rotation keeps the negotiated session.
+Changing settings requires a new session.
+
+The relay assigns each new HTTP stream the same starting credit in
+both directions. Each direction has a 20 MiB allowance, including
+128 KiB reserved for each of 64 possible slots. The relay shares the
+remaining 12 MiB among streams and keeps the grants of existing streams
+fixed. With a 1 MiB ceiling, the first 13 simultaneous streams can
+receive 1 MiB each. Later arrivals may get 512, 256 or 128 KiB. The exit
+independently limits response replay and checks incoming grants before
+starting a handler. The physical queue still bounds queued data, replay
+and retained bytes after a stream closes. Acknowledgements and reads
+release different reservations, as in the default profile.
+
+The setting leaves frame size, caller HTTP/2 windows, the private HTTP/3
+hop, authorization and rotation fences unchanged. There is still one
+control and one data socket per exit in steady state. Compare the
+[same workload with and without the setting](http-load.md#measure-larger-http-windows)
+and use the smaller setting that meets your latency and memory budgets.
+Measure [small calls sharing the exit](production-readiness.md#what-happens-when-small-calls-share-a-busy-exit)
+as well. A larger window can let a bulk transfer finish sooner while
+increasing the wait for a short reply.
+
+Rust applications using struct literals for `ServeConfig`, `RelayLimits`
+or `LimitsConfig` need `http_window_kib: HttpWindow::Standard` for the
+existing behavior. Both relay and exit libraries export `HttpWindow`.
+Use `HttpWindow::KiB512` or `HttpWindow::MiB1` with the matching
+`HttpWindow::RELAY_QUEUE_BYTES` or `HttpWindow::EXIT_QUEUE_BYTES`.
+
 ### Response-head bound and long-lived streams (M4-71)
 
 A long-lived SSE GET keeps its stream: an MCP standalone GET and an ACP connection-scoped stream are exchanges whose response never ends on its own. Before task row M4-71 the connector gave every `http-forward/1` exchange its single-request `limits.operation_timeout_ms` (30 s by default) as the actor's operation deadline and clamped the device bridge's absolute deadline to it, so such a stream was reset 30 s after its OPEN however live it was. The rule now (decided 2026-09-28 by the fix-m4-71 worker under the owner's delegation of trade-offs):
@@ -284,7 +400,7 @@ A long-lived SSE GET keeps its stream: an MCP standalone GET and an ACP connecti
 - **Until a response head exists, the single-request timeout applies.** `BridgeConfig::with_response_head_deadline` bounds how long an exchange may run with no response head: on the device from the exchange's start until the handler returns its response, on the owner until the device's `RESPONSE_HEAD` is decoded. The connector sets it to what remains of `limits.operation_timeout_ms` measured from the OPEN's receipt, so a handler that never answers, or answers a unary request too late, fails `HTTP_DEADLINE_EXCEEDED` exactly when it did before (see M4-73 for the code a non-owner ingress reports). The bound never pauses, like the absolute deadline.
 - **Once the head exists, the export's absolute deadline and the transport progress budgets bound the exchange.** `BridgeConfig::deadline()` (default 300 s, at most 24 h) is the documented application deadline; the credit-stall, record and FIN-after-END budgets still bound a stalled transport. The bridges and the connector add no idle bound between events, because an SSE connection is not killed merely because it has no current event. That holds on the device path and on an owner-local ingress. **Through a non-owner ingress the transport no longer closes a quiet hop, but the SSE case itself has not been re-measured:** since E1-23 the peer HTTP/3 connection sends a QUIC keep-alive every 5 s from both ends and its QUIC idle timeout (15 s) is connection liveness only, so a healthy peer connection is not closed however quiet its streams are (`tunnel-transport/src/peer.rs`, `quic_transport_config`; `crates/tunnel-transport/tests/e1_peer_liveness.rs` holds a silent stream on an otherwise idle connection for more than two liveness timeouts, and goes red with the keep-alive removed). Before E1-23 the QUIC idle timeout was `cluster.peer_idle_timeout_seconds` (default 60 s) with no keep-alive, and an SSE silent for longer than that on an otherwise idle peer connection was expected to lose its hop; one probe did not reproduce that (an SSE with two 16 s silences through relay-c survived the fixture's 10 s peer idle timeout, with the fixture's membership re-signer running). The end-to-end acceptance of task row M4-74 -- a silent SSE through a non-owner ingress on a genuinely idle peer connection -- has not been run against the keep-alive. Separately, a proxy or load balancer in front of the relay (Fly's edge, for example) may impose its own idle limit on the consumer's connection, which no setting here extends.
 - **The connector actor's operation deadline is a backstop** behind the bridge's own terminal bound (the deadline plus discard grace, plus 5 s), so it never races the bridge's correctly coded failure with an `AUTHORIZATION_EXPIRED` reset.
-- **Authorization is unchanged.** The refresh tick still re-confirms the stream every grant window and still expires it the moment a confirmation lapses; revocation, epoch change and queue bounds do not depend on the operation deadline.
+- **Authorization has a separate deadline.** The exit [staggers HTTP renewals](protocol.md#authorization-deadlines-during-transfer) and holds buffered request bytes and FIN during a refresh. The handler receives those bytes only under a current grant. The exit returns their receive credit when the handler reads them. A lapse, revocation or epoch change can end the stream before its operation deadline.
 - **The relay side needed no change.** The relay claims an HTTP stream's admission lease as soon as it is registered, so its `limits.operation_timeout` bounds only OPEN admission; the ingress and owner bridges are bounded by the configured `[http_forward] deadline_seconds` and the consumer token's remaining lifetime. The relay sets no response-head bound: an operator may raise a connector's `operation_timeout_ms` for a slow unary tool, and a relay-side bound would override that.
 
 **Why a head bound rather than the 24-hour outer bound or an idle bound.** Giving `http-forward/1` the long-lived outer bound, as a filesystem session has (M4-55), would have widened a unary request that never answers from 30 s to the bridge's 300 s absolute deadline, a tenfold change to the single-request contract for no benefit to streaming. An idle or progress bound on the response body would kill exactly the silent SSE connection this section promises to keep. The response head is the one event that separates a request still being worked on from a stream that has begun; it is observable at both ends, and after it every existing bound still applies.
@@ -310,6 +426,13 @@ Before public response headers are committed, a failure attributable to the cons
 Outer ACK, receipt of HEAD, HTTP 200/202, response END, and child/tool completion are distinct facts. The bridge records admission, dispatch, and HTTP completion separately from application outcome. No retry may reopen an HTTP exchange after forwarding could have reached the device. In particular, a GET may allocate an ACP subscriber or trigger application behavior; this codec does not infer retry safety from the method name. Only explicit adapter semantics plus proved `not_dispatched` permit an admission retry. Never replay an ambiguous prompt, tool call, write, or click under a fresh operation ID.
 
 ## Rotation and recovery
+
+If the data socket drops while control stays connected, each side
+checks the peer's receive cursors and sends only the missing sequences
+on the replacement. A full replacement writer pauses replay at the
+first unqueued frame. Replay keeps the original stream and sequence
+numbers. The exit continues the same HTTP exchange at the origin.
+See [how to test a loss during upload or download](http-load.md#interrupt-one-data-socket-during-a-transfer).
 
 During scheduled handover, freeze old-generation DATA/FIN/RESET assignment, retain partial codec state and bounded pending bytes, drain through the immutable per-stream fences, commit the replacement, and resume the same stream/counters. HEAD does not repeat. BODY may resume partway through a record. END, FIN, and RESET queued during quiescence wait behind their preceding sequences and are sent only on activation or an explicit coordinated abort. Local cancellation and bounded control CANCEL/RESULT_STATUS remain available during freeze; closing the old physical socket has no HTTP completion meaning.
 
@@ -424,7 +547,7 @@ If the proof is unavailable, the reader keeps the conservative
 Gate 4 runs the gate-3 path through scheduled rotations and faults, and closes gate-3 review findings A–F. Items are local unless marked peer-observable.
 
 - **Progress budgets (finding A).** `tunnel_http_bridge::ProgressBudgets` holds first HEAD (10 s), record completion (10 s), credit stall (30 s) and FIN after END (10 s), each finite and at most `MAX_PROGRESS_BUDGET` = 600 s. `serve_paused` (device) arms first HEAD, record and FIN-after-END clocks on its request pump; `forward_paused` (ingress) arms record and FIN-after-END clocks on its response pump; every carrier write arms the credit-stall clock, which restarts after each completed send. A clock counts only time spent waiting on the carrier: it stops while the endpoint's `PauseSignal` reports a rotation freeze, and time blocked on its own downstream (withheld credit) is not measured. Trickled bytes of one record do not restart the record clock. An expiry fails the exchange with `HTTP_DEADLINE_EXCEEDED` and is reported as `progress_expired` (`first_head`, `record`, `credit_stall`, `fin_after_end`) in `ExchangeReport` and in the relay and device diagnostics. The owner relay itself arms no progress budget; it is bounded by the exchange deadline and by the budgets of the two endpoints around it.
-- **Freeze signals.** The owner actor publishes each HTTP stream's writer freeze to its exchange task. It does this after a command only for the session that command names (every data frame, control message and HTTP stream command names one; ticks and registrations consider every session), and it visits that session's streams only when the session's freeze state actually changed since the last publication. The connector actor publishes after every loop iteration. **Peer-observable:** the peer hop gains record tag `5` PAUSE (one byte, `1` frozen, `0` thawed). The owner relays its freeze over the hop, and the remote ingress's clocks pause for exactly that freeze. A PAUSE carries no credit and is not a DATA record.
+- **Freeze signals.** The owner actor publishes each HTTP stream's writer freeze to its exchange task. It does this after a command only for the session that command names (every data frame, control message and HTTP stream command names one; ticks and registrations consider every session), and it visits that session's streams only when the session's freeze state actually changed since the last publication. The exit starts each HTTP or 9P exchange clock in the current state. It notifies existing clocks when the writer freezes or thaws, even if both changes happen during the same actor turn. Ordinary DATA and ACKs skip that walk through the streams. **Peer-observable:** the peer hop gains record tag `5` PAUSE (one byte, `1` frozen, `0` thawed). The owner relays its freeze over the hop, and the remote ingress's clocks pause for exactly that freeze. A PAUSE carries no credit and is not a DATA record.
 - **Deployment caveat: PAUSE has no version negotiation.** The hop carries no feature or version exchange. A peer built before gate 4 treats tag `5` as an unknown record and closes the hop, so during a mixed-version rollout any HTTP exchange crossing an old and a new relay is interrupted (`HTTP_STREAM_INTERRUPTED`). Roll all relays of a deployment together, or keep HTTP exports disabled until every relay serves gate 4.
 - **Refused OPEN across the hop (task row M6-C213).** The owner answers the hop `200` before its connector admits the OPEN, so a refusal can only follow. **Peer-observable:** the hop gains record tag `6` REFUSED (one byte indexing `ROTATION_FREEZE`, `RESOURCE_EXHAUSTED`, `DEVICE_REJECTED`, the codes the owner's actor publishes for a refused OPEN). The owner sends it immediately before the RESET that ends its direction, and only for a stream whose OPEN its connector refused; the ingress accepts it only before any DATA (after DATA it is a protocol violation and the hop is lost) and then answers its consumer as the owner's local route does (`503 ROTATION_FREEZE` or `RESOURCE_EXHAUSTED` with a retry hint, or `503 DEVICE_REJECTED`, all `not_dispatched`) instead of the bridge's `502 HTTP_STREAM_INTERRUPTED` `unknown`. It carries no credit and is not a DATA record. Unlike PAUSE it needs no coordinated rollout: an ingress built before M6-C213 treats tag `6` as an unknown record and closes the hop, which answers the consumer `HTTP_STREAM_INTERRUPTED` `unknown`, the answer it gave a refused stream anyway; an index outside the table does not decode.
 - **Owner re-validation (finding B).** The owner relay parses both directions with its own copy of the export profile (`RequestReader`, and `ResponseReader` keyed by the validated request method) before it forwards a chunk. A violation forwards nothing more, resets both directions and records the error on the `owner_peer` exchange record. A request head rejected at the owner was never forwarded, so it reports `not_dispatched`. A forged `x-agent-tunnel-*` head injected past the ingress is rejected with nothing forwarded.
@@ -433,11 +556,11 @@ Gate 4 runs the gate-3 path through scheduled rotations and faults, and closes g
 - **Ingress validation before admission (finding E).** The public route runs `normalize::request_head` against the export profile directly after verification and credential removal, before owner routing, peer streams or tunnel streams. A rejected head is answered 400/413/417/501 and counted in `ingress_rejected_before_admission`. The gate proves that counter rises by one while ingress exchanges, owner streams, owner exchanges and handler invocations do not change.
 - **Control CANCEL (finding F).** A local `RESET(CANCELLED)` that is not on the wire yet gets a scoped control `CANCEL` too, provided the device has neither finished nor reset its direction. This covers two cases:
   - The RESET is deferred behind the freeze (unsequenced, `reset_deferred_by_freeze`).
-  - The data writer queue refused the RESET outside a freeze. The RESET is then kept as the stream's pending terminal and retried in order on every 500 ms actor tick while the terminal-failure deadline runs, and sooner on an ACK that releases a parked HTTP chunk or a WINDOW_UPDATE that releases parked stream writes. If the deadline expires first, the session closes with `TERMINAL_FIN_TIMEOUT`.
+  - The data writer queue refused the RESET outside a freeze. The relay retains the RESET and retries it in order after activity on that session and on each 500 ms actor tick. The original deadline still applies. If it expires first, the session closes with `TERMINAL_FIN_TIMEOUT`.
 
   The connector's `handle_cancel` stops the HTTP exchange out of band at once. The bridge then emits the stream's own ordered `RESET(CANCELLED)` and `RESULT_STATUS`. The connector emits the RESET itself only for an exchange that already ended and is not settled (below). A CANCEL refused by the bounded control queue is recorded where it was refused, and the session is closed with `CANCEL_UNDELIVERABLE` after the command. When the RESET was queued normally, no CANCEL is sent, because the ordered RESET is not delayed.
 - **Full writer queue (M6-C190, M6-C191).** A raw HTTP (or `fs_9p`) chunk the relay's bounded data writer queue refuses only because it is momentarily full is backpressure, not a failure. The chunk parks at the head of the stream's bounded FIFO, charged to the same per-stream and session budgets as a credit-held record; a later chunk and the owner's FIN wait behind it. Nothing is sequenced for it until then, so there is no sequence gap and nothing to replay. A record parked before the owner's FIN (for credit, replay room or the writer) is still sequenced ahead of that FIN.
-  - **Retry.** Parked streams are tracked per session. After every actor command and on the 500 ms tick, a session whose writer has no free slot, or which still owes ACKs, is skipped with one comparison; otherwise its owed ACKs are retried first (they are flow control, and the session is fenced if the carrier takes none of them for 5 s), then its parked streams in stream-ID order, each head record checked against the writer's free slots before it is popped. A WINDOW_UPDATE or ACK that retries a stream's held records makes the same check. A retry against a still-full writer therefore copies and encodes nothing.
+  - **Retry.** The relay tracks parked streams per session. After a command for a session it gives owed ACKs, eligible FINs and RESETs, then [waiting credit updates](protocol.md#returning-http-response-credit) priority over the general retry of parked writes. The general retry checks for owed ACKs and free slots after each command and on the 500 ms tick. The relay fences the session if the carrier accepts none of its owed ACKs for 5 s. It retries parked streams in stream-ID order and checks capacity before popping a record. An incoming WINDOW_UPDATE or ACK that releases held records makes the same capacity check. A full writer therefore requires no copying or encoding on retry.
   - **Bound.** A drained writer is noticed at the next command or within 500 ms. New writes run before the retry and can take freed slots first, so a parked chunk has no priority over them. How long a chunk can stay parked is bounded by the device's own budgets (10 s first HEAD or record; the response-head bound, 30 s by default, before a response head, and the export's absolute deadline after it), after which the device resets the stream; by a consumer or relay RESET, which discards the parked records; and by the session's writer fences (a writer that takes none of the owed ACKs or terminal frames for their 5 s window closes the session).
   - **Counters.** `tunnel_relay_http_writer_parks_total` counts each parked chunk once; `tunnel_relay_http_writer_reparks_total` counts retries that popped a parked chunk and had to park it again (expected to stay at zero).
   - **A write the owner actor still refuses** (a closed carrier, an exhausted budget, a stream that is gone) makes an `http-forward/1` actor carrier reset the stream before it reports the carrier closed, so the device stops at once and the consumer is answered promptly with an explicit `HTTP_STREAM_INTERRUPTED` (execution `unknown` once any of the request may have reached the device); nothing is retried. A filesystem (`fs_9p`) carrier does not reset: its consumer close code is the device's RESET reason (`AUTHORIZATION_EXPIRED` is 1008) or the grant timer, and a relay RESET would end its reader with no code first.

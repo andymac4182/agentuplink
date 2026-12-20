@@ -1,34 +1,37 @@
 //! Bounded durable-catalog observation and approval-gated activation.
 //!
 //! Each recovery operation owns one physical Redis connection and uses
-//! optimistic transactions.
-//! The fixed root indexes are watched before any nested index is enumerated;
-//! every discovered index and record key is then watched before its value is
-//! read.  The final `EXEC` either atomically changes the active incarnation or
-//! aborts when a watched catalog key changed.  Redis errors are returned
-//! directly: the bounded retry loop only retries a watch conflict and never
-//! reconnects or retries after a connection failure.
+//! optimistic transactions. Fixed indexes and generation are watched before
+//! enumeration. The standard profile also watches each discovered key. The
+//! larger profile instead watches expiring keys and checks persistent data in
+//! the final atomic script. Only definite conflicts permit a bounded retry.
+//! A lost response never causes an automatic activation replay.
 
 use std::time::Duration;
 
 use chrono::Utc;
 use redis::{FromRedisValue, aio::MultiplexedConnection};
+use sha2::{Digest, Sha256};
 
 use crate::{
     CatalogError,
     recovery::{VerifiedRecoveryApproval, durable_catalog_digest},
 };
 
-use super::recovery_scanner;
+use super::recovery_schema::{
+    DEFAULT_SNAPSHOT_LIMITS, FLEET_SNAPSHOT_LIMITS, SnapshotLimits, ValidatedCatalogSnapshot,
+};
 use super::{
     REDIS_OPERATION_TIMEOUT, RedisCatalog, datetime_micros, parse_redis_run_id, redis_timeout,
 };
+use super::{recovery_fleet, recovery_scanner};
 
 const MAX_RECOVERY_ATTEMPTS: usize = 3;
 const MAX_RECOVERY_OPERATION_DURATION: Duration = Duration::from_secs(10);
-pub(super) const MAX_RECOVERY_KEYS: usize = 16_384;
-pub(super) const MAX_RECOVERY_INDEX_MEMBERS: usize = 8_192;
-pub(super) const MAX_RECOVERY_VALUE_BYTES: usize = 256 * 1024;
+const FLEET_RECOVERY_OPERATION_DURATION: Duration = Duration::from_secs(180);
+const MAX_WATCH_KEYS_PER_COMMAND: usize = 512;
+const UNPUBLISHED_GROUP_INDEX_DIGEST_DOMAIN: &[u8] =
+    b"agent-uplink/recovery/unpublished-group-index/v1\0";
 
 const SCRIPT_ACTIVATE_RECOVERY: &str = r#"
 local current = redis.call('GET', KEYS[1])
@@ -104,13 +107,29 @@ impl DurableCatalogObservation {
 }
 
 impl RedisCatalog {
+    pub(super) fn recovery_snapshot_limits(&self) -> SnapshotLimits {
+        if self.fleet_recovery {
+            FLEET_SNAPSHOT_LIMITS
+        } else {
+            DEFAULT_SNAPSHOT_LIMITS
+        }
+    }
+
+    fn recovery_operation_duration(&self) -> Duration {
+        if self.fleet_recovery {
+            FLEET_RECOVERY_OPERATION_DURATION
+        } else {
+            MAX_RECOVERY_OPERATION_DURATION
+        }
+    }
+
     /// Read a bounded, live durable-catalog digest without activating an
     /// incarnation.  A concurrent mutation causes a bounded retry; a stable
     /// observation is returned only after the same connection's `EXEC` probe
     /// confirms that watched keys did not change.
     pub async fn observe_durable_catalog(&self) -> Result<DurableCatalogObservation, CatalogError> {
         let mut connection = open_recovery_connection(self).await?;
-        let result = tokio::time::timeout(MAX_RECOVERY_OPERATION_DURATION, async {
+        let result = tokio::time::timeout(self.recovery_operation_duration(), async {
             for _attempt in 0..MAX_RECOVERY_ATTEMPTS {
                 let result = collect_observation(self, &mut connection).await;
                 match result {
@@ -156,7 +175,7 @@ impl RedisCatalog {
 
         let mut connection = open_recovery_connection(self).await?;
         let mut exec_in_flight = false;
-        let result = tokio::time::timeout(MAX_RECOVERY_OPERATION_DURATION, async {
+        let result = tokio::time::timeout(self.recovery_operation_duration(), async {
             for _attempt in 0..MAX_RECOVERY_ATTEMPTS {
                 match activate_once(
                     self,
@@ -215,14 +234,17 @@ enum ActivationResult {
 async fn open_recovery_connection(
     catalog: &RedisCatalog,
 ) -> Result<MultiplexedConnection, CatalogError> {
-    // Same explicit connect budget as every catalog connection (M6-C73).
+    // Only the final offline transaction gets the longer response deadline.
+    // Earlier commands remain bounded by query_command and query_pipeline.
+    let mut options = super::connection_config(super::REDIS_CONNECT_TIMEOUT);
+    if catalog.fleet_recovery {
+        options = options.set_response_timeout(Some(recovery_fleet::FINAL_CHECK_TIMEOUT));
+    }
     tokio::time::timeout(
         super::REDIS_CONNECT_TIMEOUT,
         catalog
             .client
-            .get_multiplexed_async_connection_with_config(&super::connection_config(
-                super::REDIS_CONNECT_TIMEOUT,
-            )),
+            .get_multiplexed_async_connection_with_config(&options),
     )
     .await
     .map_err(|_| redis_timeout())?
@@ -233,12 +255,17 @@ async fn collect_observation(
     catalog: &RedisCatalog,
     connection: &mut MultiplexedConnection,
 ) -> Result<Option<DurableCatalogObservation>, CatalogError> {
-    let Some(observation) =
-        recovery_scanner::collect_full_observation(catalog, connection, true).await?
+    let Some(observation) = recovery_scanner::collect_full_observation(
+        catalog,
+        connection,
+        true,
+        catalog.recovery_snapshot_limits(),
+    )
+    .await?
     else {
         return Ok(None);
     };
-    Ok(Some(observation_from_snapshot(observation)))
+    Ok(Some(observation.summary))
 }
 
 async fn activate_once(
@@ -254,18 +281,26 @@ async fn activate_once(
     }
     check_approval_window(approval)?;
 
-    let Some(observation) =
-        recovery_scanner::collect_full_observation(catalog, connection, false).await?
+    let Some(observation) = recovery_scanner::collect_full_observation(
+        catalog,
+        connection,
+        false,
+        catalog.recovery_snapshot_limits(),
+    )
+    .await?
     else {
         return Ok(ActivationResult::WatchConflict);
     };
-    let observed = durable_catalog_digest(observation.snapshot.canonical_bytes());
-    if observed != approval.catalog_digest() {
+    let recovery_scanner::FullObservation {
+        summary,
+        fleet_check,
+    } = observation;
+    if summary.catalog_digest() != approval.catalog_digest() {
         unwatch_best_effort(connection).await;
         return Err(CatalogError::Conflict("recovery approval catalog digest"));
     }
 
-    if observation.redis_run_id != run_id || observation.redis_run_id != approval.redis_run_id() {
+    if summary.redis_run_id() != run_id || summary.redis_run_id() != approval.redis_run_id() {
         unwatch_best_effort(connection).await;
         return Err(CatalogError::Conflict("recovery approval Redis run id"));
     }
@@ -273,24 +308,45 @@ async fn activate_once(
 
     let not_before = datetime_micros(approval.not_before())?;
     let expires_at = datetime_micros(approval.expires_at())?;
-    let mut pipeline = redis::pipe();
-    pipeline
-        .atomic()
-        .cmd("EVAL")
-        .arg(SCRIPT_ACTIVATE_RECOVERY)
-        .arg(4_i64)
+    let mut command = redis::cmd("EVAL");
+    if let Some(check) = &fleet_check {
+        command
+            .arg(format!(
+                "{}\nif not fleet_unchanged(4, 6) then return {{'generation_mismatch'}} end\n{}",
+                recovery_fleet::check_script(),
+                SCRIPT_ACTIVATE_RECOVERY
+            ))
+            .arg(4 + check.len());
+    } else {
+        command.arg(SCRIPT_ACTIVATE_RECOVERY).arg(4_i64);
+    }
+    command
         .arg(catalog.active_incarnation_key())
         .arg(catalog.tenants_index())
         .arg(catalog.redis_run_id_key())
-        .arg(catalog.catalog_generation_key())
-        .arg(catalog.prefix.clone())
+        .arg(catalog.catalog_generation_key());
+    if let Some(check) = &fleet_check {
+        check.keys(&mut command);
+    }
+    command
+        .arg(&catalog.prefix)
         .arg(incarnation)
-        .arg(observation.redis_run_id.clone())
+        .arg(summary.redis_run_id())
         .arg(not_before.to_string())
         .arg(expires_at.to_string())
-        .arg(observation.catalog_generation.clone());
+        .arg(summary.catalog_generation());
+    let large = fleet_check.is_some();
+    if let Some(check) = fleet_check {
+        check.values(&mut command);
+    }
+    let mut pipeline = redis::pipe();
+    pipeline.atomic().add_command(command);
     *exec_in_flight = true;
-    let pipeline_result = query_pipeline(connection, pipeline).await;
+    let pipeline_result = if large {
+        recovery_fleet::final_transaction(connection, pipeline).await
+    } else {
+        query_pipeline(connection, pipeline).await
+    };
     *exec_in_flight = false;
     let response: Option<Vec<Vec<String>>> = match pipeline_result {
         Ok(response) => response,
@@ -345,6 +401,7 @@ pub(super) fn recovery_root_keys(catalog: &RedisCatalog) -> Vec<String> {
         catalog.active_incarnation_key(),
         catalog.redis_run_id_key(),
         catalog.catalog_generation_key(),
+        format!("{}meta:exit_node_group_index", catalog.prefix),
         catalog.tenants_index(),
         catalog.users_index(),
         catalog.identities_index(),
@@ -354,17 +411,40 @@ pub(super) fn recovery_root_keys(catalog: &RedisCatalog) -> Vec<String> {
     keys
 }
 
-fn observation_from_snapshot(
-    observation: recovery_scanner::FullObservation,
+pub(super) fn observation_from_snapshot(
+    snapshot: ValidatedCatalogSnapshot,
+    redis_run_id: String,
+    catalog_generation: String,
+    unpublished_group_index: bool,
 ) -> DurableCatalogObservation {
-    let snapshot = observation.snapshot;
     DurableCatalogObservation {
-        catalog_digest: durable_catalog_digest(snapshot.canonical_bytes()),
-        redis_run_id: observation.redis_run_id,
-        catalog_generation: observation.catalog_generation,
+        catalog_digest: catalog_digest_for_mode(
+            snapshot.canonical_bytes(),
+            unpublished_group_index,
+        ),
+        redis_run_id,
+        catalog_generation,
         key_count: snapshot.durable_key_count(),
         byte_count: snapshot.canonical_byte_count(),
     }
+}
+
+fn catalog_digest_for_mode(canonical_bytes: &[u8], unpublished_group_index: bool) -> String {
+    if !unpublished_group_index {
+        return durable_catalog_digest(canonical_bytes);
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(UNPUBLISHED_GROUP_INDEX_DIGEST_DOMAIN);
+    hasher.update(canonical_bytes);
+    let digest = hasher.finalize();
+    let hex = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(digest.len() * 2);
+    for &byte in digest.iter() {
+        encoded.push(hex[(byte >> 4) as usize] as char);
+        encoded.push(hex[(byte & 0x0f) as usize] as char);
+    }
+    encoded
 }
 
 pub(super) async fn watch_keys(
@@ -374,9 +454,12 @@ pub(super) async fn watch_keys(
     if keys.is_empty() {
         return Err(CatalogError::Conflict("recovery catalog watch roots"));
     }
-    let mut command = redis::cmd("WATCH");
-    command.arg(keys);
-    query_command(connection, command).await
+    for batch in keys.chunks(MAX_WATCH_KEYS_PER_COMMAND) {
+        let mut command = redis::cmd("WATCH");
+        command.arg(batch);
+        query_command::<()>(connection, command).await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn live_redis_run_id(
@@ -425,4 +508,23 @@ pub(super) async fn query_pipeline<T: FromRedisValue>(
         .await
         .map_err(|_| redis_timeout())?
         .map_err(CatalogError::Database)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpublished_digest_domain_rejects_ordinary_approval_digest() {
+        let canonical = b"bounded canonical catalog";
+        let ordinary = catalog_digest_for_mode(canonical, false);
+        let unpublished = catalog_digest_for_mode(canonical, true);
+
+        assert_eq!(ordinary, durable_catalog_digest(canonical));
+        assert_ne!(ordinary, unpublished);
+        assert_ne!(
+            catalog_digest_for_mode(canonical, false),
+            catalog_digest_for_mode(canonical, true)
+        );
+    }
 }

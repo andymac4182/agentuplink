@@ -8,6 +8,7 @@ const { spawn } = require('node:child_process');
 const test = require('node:test');
 
 const SCRIPT = path.join(__dirname, 'http-load-origin.cjs');
+const {localPayload} = require('./http-load-origin.cjs');
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -74,8 +75,8 @@ function abortedUpload(port) {
   });
 }
 
-function startCli(t, port, label, uploadBytes, downloadBytes, delayMs) {
-  const child = spawn(process.execPath, [SCRIPT, String(port), label, String(uploadBytes), String(downloadBytes), String(delayMs)], {
+function startCli(t, port, label, uploadBytes, downloadBytes, delayMs, flags = []) {
+  const child = spawn(process.execPath, [SCRIPT, String(port), label, String(uploadBytes), String(downloadBytes), String(delayMs), ...flags], {
     cwd: path.join(__dirname, '..'),
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -188,6 +189,40 @@ test('CLI status and fixed GET profile are exact and aggregate only', async (t) 
   assert.equal(stopped.stderr, '');
 });
 
+test('SDK probes use a fixed virtual host and cannot create CLI load receipts', async (t) => {
+  const port = await freePort();
+  const running = await startCli(t, port, 'a', 0, 4, 0);
+  for (const label of ['fleet-0','fleet-1','fleet-2','fleet-3']) {
+    const r = await request(port, {path:'/status?detail=1',headers:{host:label+'.invalid'}});
+    assert.equal(r.statusCode, 200);
+    assert.equal(JSON.parse(r.body).client, label);
+  }
+  for (const host of ['fleet-idle.invalid','fleet-0.invalid','fleet-99.invalid']) {
+    const r = await request(port, {path:'/load/0/1?upload=0&download=4',headers:{host}});
+    assert.equal(r.statusCode, 400);
+  }
+  const {summary} = await stopCli(running);
+  assert.equal(summary.rejected, 3);
+  assert.deepEqual(summary.phases, {});
+});
+
+test('a repeated upload block fails before a receipt even with the correct length', async t => {
+  const port = await freePort();
+  const size = 1048576;
+  const running = await startCli(t, port, 'a', size, 256, 0);
+  const body = localPayload(size, 0x78);
+  assert.ok(!body.subarray(65536, 131072).equals(body.subarray(131072, 196608)));
+  body.copyWithin(131072, 65536, 131072);
+  const invalid = await request(port, {
+    method:'POST', path:'/load/2/7?upload=1048576&download=256', headers:{'content-length':String(size)},
+  }, body);
+  assert.equal(invalid.statusCode, 400);
+  const stopped = await stopCli(running);
+  assert.equal(stopped.code, 0);
+  assert.equal(stopped.summary.rejected, 1);
+  assert.deepEqual(stopped.summary.phases, {});
+});
+
 test('CLI fixed POST profile verifies bounded upload and rejects wrong fill', async (t) => {
   const port = await freePort();
   const running = await startCli(t, port, 'b', 4, 5, 0);
@@ -262,6 +297,37 @@ test('shared factory supports guest probes, four profiles, and an eight-request 
   assert.equal(summary.phases['4'].received, 8);
   assert.equal(summary.phases['4'].unique, 0);
   assert.equal(summary.phases['4'].duplicates, 0);
+});
+
+test('all-profile CLI accepts only the four exact sizes and keeps duplicate receipts', async (t) => {
+  const port = await freePort();
+  const running = await startCli(t, port, 'a', 0, 0, 0, ['--all']);
+  const profiles = [[0, 256], [65536, 65536], [1048576, 256], [0, 4194304]];
+  for (const [index, [uploadBytes, downloadBytes]] of profiles.entries()) {
+    const response = await request(port, {
+      method: uploadBytes === 0 ? 'GET' : 'POST',
+      path: `/load/${index}/0?upload=${uploadBytes}&download=${downloadBytes}`,
+      headers: uploadBytes === 0 ? {} : {'content-length': String(uploadBytes)},
+    }, uploadBytes === 0 ? undefined : localPayload(uploadBytes, 0x78));
+    assert.equal(response.statusCode, 200);
+    const prefix = Buffer.from(`a:${index}:0\n`);
+    assert.deepEqual(response.body.subarray(0, prefix.length), prefix);
+    assert.ok(response.body.subarray(prefix.length).equals(localPayload(downloadBytes, 0x7a)));
+  }
+  const warm = await request(port, {path: '/load/50/0?upload=0&download=256'});
+  assert.equal(warm.statusCode, 200);
+  const duplicate = await request(port, {path: '/load/0/0?upload=0&download=256'});
+  assert.equal(duplicate.statusCode, 200);
+  for (const [phase, size] of [[0, 257], [3, 256], [51, 256], [4, 256]]) {
+    const invalid = await request(port, {path: `/load/${phase}/4?upload=0&download=${size}`});
+    assert.equal(invalid.statusCode, 400);
+  }
+  const stopped = await stopCli(running);
+  assert.equal(stopped.code, 0);
+  assert.equal(stopped.summary.invalid, 4);
+  assert.equal(stopped.summary.rejected, 4);
+  assert.deepEqual(stopped.summary.phases['0'], {received: 2, unique: 1, duplicates: 1, connections: 2});
+  assert.deepEqual(Object.keys(stopped.summary.phases), ['0', '1', '2', '3', '50']);
 });
 
 test('CLI EOF performs bounded cleanup and prints one aggregate line', async (t) => {

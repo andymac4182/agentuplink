@@ -55,7 +55,8 @@ use tunnel_relay::http_forward_diagnostics::{
     HttpExchangeRecord, HttpOwnerStreamRecord, HttpRotationObservation, RelayHttpStreamSnapshot,
 };
 use tunnel_relay::{
-    HttpForwardExport, HttpForwardExports, HttpRelayHoldPoint, RelaySessionSnapshot, RelaySnapshot,
+    HttpForwardExport, HttpForwardExports, HttpRelayHoldPoint, HttpWindow, RelaySessionSnapshot,
+    RelaySnapshot,
 };
 
 use crate::http_relay_hold::HttpRelayHold;
@@ -814,6 +815,7 @@ async fn read_all(body: hyper::body::Incoming) -> Option<Vec<u8>> {
 
 struct Gate<'a> {
     cluster: &'a mut ProductionCluster,
+    window: HttpWindow,
     state: Arc<GateHandlerState>,
     device_diagnostics: DeviceHttpDiagnostics,
     hold: HttpRelayHold,
@@ -1423,7 +1425,7 @@ impl Gate<'_> {
         let stream_id = self.wait_new_stream().await?;
         // Do not read: the owner withholds credit once its buffer fills.
         self.wait_live(stream_id, "owner receive buffer filled", |http| {
-            http.receive_buffered_bytes > STREAM_WINDOW_BYTES / 2
+            http.receive_buffered_bytes > self.window.bytes() / 2
         })
         .await?;
         let after = self.rotations_completed().await?;
@@ -2106,6 +2108,10 @@ impl Gate<'_> {
 /// # Errors
 /// Any setup, scenario, validation or cleanup failure.
 pub async fn verify() -> Result<HttpForwardRotationEvidence> {
+    verify_with_window(HttpWindow::Standard).await
+}
+
+async fn verify_with_window(window: HttpWindow) -> Result<HttpForwardRotationEvidence> {
     // M0-09: the effect body and the leading slice of the synthetic upload
     // and download (binary, matched raw).
     crate::c11_capture::record_payload_sentinel(EFFECT_REQUEST_BODY)?;
@@ -2135,6 +2141,7 @@ pub async fn verify() -> Result<HttpForwardRotationEvidence> {
         }
     };
     harness.http_forward = Some(exports);
+    harness.http_window_kib = window;
     let mut cluster = match ProductionCluster::start(&mut harness).await {
         Ok(cluster) => cluster,
         Err(error) => {
@@ -2225,6 +2232,10 @@ async fn run(
         &harness.pki.server_ca.certificate_pem,
     )?;
     device_profile.config.rotation = GATE_ROTATION;
+    if !harness.http_window_kib.is_standard() {
+        device_profile.config.limits.max_queue_bytes = HttpWindow::EXIT_QUEUE_BYTES;
+        device_profile.config.limits.http_window_kib = harness.http_window_kib;
+    }
     device_profile.config.exports.insert(
         http_service.to_string(),
         LocalExport {
@@ -2302,6 +2313,7 @@ async fn run(
         )?;
         let mut gate = Gate {
             cluster,
+            window: harness.http_window_kib,
             state: Arc::clone(&state),
             device_diagnostics: device_diagnostics.clone(),
             hold,
@@ -2434,6 +2446,27 @@ async fn run(
 mod tests {
     use super::*;
     use tunnel_relay::http_forward_diagnostics::HttpRecordPosition;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires TEST_REDIS_URL and real three-relay rotation and fault injection"]
+    async fn negotiated_http_window_survives_rotation_withheld_credit_and_lost_ack() {
+        let window = HttpWindow::MiB1;
+        let evidence = verify_with_window(window)
+            .await
+            .expect("all rotation, cancellation, owner loss and ambiguous outcome rules");
+        let stalled = case(&evidence, "credit-stall").expect("credit stall");
+        let freeze = stalled.observations.first().expect("freeze observation");
+        // More than half of 1 MiB precludes a silent fallback to any
+        // lower cap. Response credit is still withheld across the freeze.
+        assert!(freeze.receive_buffered_bytes > window.bytes() / 2);
+        assert!(freeze.receive_buffered_bytes <= window.bytes());
+        eprintln!(
+            "1 MiB window, {} bytes withheld at freeze, {} rotations, {} peak sockets",
+            freeze.receive_buffered_bytes,
+            evidence.rotations_completed,
+            evidence.device_socket_peak,
+        );
+    }
 
     fn position(heads: u32, ends: u32, position: &'static str) -> HttpRecordPosition {
         HttpRecordPosition {

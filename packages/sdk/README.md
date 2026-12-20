@@ -63,6 +63,42 @@ request may have `uncertain: true`, meaning the origin may have applied a side
 effect. The SDK never retries such an error. Callers decide whether a fresh
 attempt is safe.
 
+### Reuse Node HTTPS connections
+
+For repeated calls to a standalone HTTP proxy, keep one pool per
+application and trust context. The example uses the `relay` client above.
+
+```js
+const { createRelayCallPool } = require('@agentuplink/sdk')
+const pool = createRelayCallPool(relay, 3)
+const target = {
+  exitNodeGroupId: '77777777-7777-4777-8777-777777777777',
+  serviceId: '88888888-8888-4888-8888-888888888888',
+}
+
+try {
+  for (const path of ['/status', '/status?detail=1']) {
+    const response = await pool.call({ ...target, path })
+    console.log(response.status)
+  }
+} finally {
+  pool.close()
+}
+```
+
+The limit of 1–16 covers concurrent calls, including token acquisition,
+and caps HTTP/1.1 sockets. Connections open as needed. The pool asks for
+a current token on every valid call and keeps the client's origin, CA,
+TLS settings, deadline and body limits. Set a timeout in the token
+provider itself. The HTTP deadline starts after it returns.
+
+`POOL_BUSY` and `POOL_CLOSED` reject a call before token acquisition
+or dispatch. `close()` stops admission immediately and releases sockets
+when admitted calls finish. The pool never replays a request, including
+after a disconnect. Treat `uncertain` errors as potentially applied.
+Plain `relay.call()` and scoped protocol requests still open fresh
+connections. This pool affects only the caller-to-relay leg.
+
 ## Scoped protocol transports
 
 The SDK does not implement ACP, MCP, or 9P. It exposes typed, fixed-origin

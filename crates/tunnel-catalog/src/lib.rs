@@ -35,14 +35,15 @@ pub use redis::{
 pub use types::{
     AttachmentPurpose, AttachmentTicket, AttachmentTicketBinding, AttachmentTicketConsumeRequest,
     AttachmentTicketIssueRequest, AttachmentTicketLocator, AuthenticatedConsumer, CatalogFixture,
-    ConsumedAttachmentTicket, CredentialId, CredentialRecord, DeviceId, DeviceIdentity,
-    DeviceListFilter, DeviceSummary, FixtureDevice, GrantConstraints, GrantRevision, GrantSnapshot,
-    GrantSpec, MAX_ATTACHMENT_TICKETS_PER_DEVICE, MAX_NODE_FENCE_TTL, MAX_RELAY_BEACON_TTL,
-    MAX_SIGNED_MEMBERSHIP_BYTES, MAX_SIGNED_MEMBERSHIP_RECORDS, MIN_NODE_FENCE_TTL,
-    MIN_RELAY_BEACON_TTL, MembershipRecord, MembershipRole, NodeFenceState, OwnerClaim,
-    OwnerClaimRequest, OwnerToken, PermissionSet, PrincipalIdentity, RelayBeacon, RelayPresence,
-    ServiceId, ServiceRecord, ServiceSpec, SignedMembershipRecord, TenantId, TenantRecord, UserId,
-    UserRecord,
+    ConsumedAttachmentTicket, CredentialId, CredentialRecord, DeviceChallengeSnapshot, DeviceId,
+    DeviceIdentity, DeviceListFilter, DeviceService, DeviceSummary, FixtureDevice,
+    GrantConstraints, GrantRevision, GrantSnapshot, GrantSpec, MAX_ATTACHMENT_TICKETS_PER_DEVICE,
+    MAX_NODE_FENCE_TTL, MAX_RELAY_BEACON_TTL, MAX_SIGNED_MEMBERSHIP_BYTES,
+    MAX_SIGNED_MEMBERSHIP_RECORDS, MIN_NODE_FENCE_TTL, MIN_RELAY_BEACON_TTL, MembershipRecord,
+    MembershipRole, NodeFenceState, OwnerClaim, OwnerClaimRequest, OwnerToken, PermissionSet,
+    PrincipalIdentity, RelayBeacon, RelayPresence, ServiceCandidates, ServiceId, ServiceOwnerQuery,
+    ServiceQuery, ServiceRead, ServiceRecord, ServiceSpec, SignedMembershipRecord, TenantId,
+    TenantRecord, UserId, UserRecord,
 };
 
 use async_trait::async_trait;
@@ -91,6 +92,23 @@ pub trait Catalog: Send + Sync {
         tenant_id: Option<Uuid>,
     ) -> Result<Option<AuthenticatedConsumer>, CatalogError>;
 
+    /// Resolve the actual caller before looking at a service. A catalog may
+    /// also return a fresh selection snapshot in the same operation. The
+    /// service must never disambiguate the caller or authorize dispatch.
+    async fn resolve_consumer_for_service(
+        &self,
+        issuer: &str,
+        subject: &str,
+        tenant_id: Option<Uuid>,
+        _query: ServiceQuery<'_>,
+        _read_started_at: DateTime<Utc>,
+    ) -> Result<Option<(AuthenticatedConsumer, Option<ServiceRead>)>, CatalogError> {
+        Ok(self
+            .resolve_consumer(issuer, subject, tenant_id)
+            .await?
+            .map(|consumer| (consumer, None)))
+    }
+
     /// Compatibility spelling for the consumer-authentication boundary.
     async fn authenticate_consumer(
         &self,
@@ -113,6 +131,72 @@ pub trait Catalog: Send + Sync {
         at: DateTime<Utc>,
     ) -> Result<Option<GrantSnapshot>, CatalogError>;
 
+    /// Check invocation permission before consulting this device's presence.
+    /// A missing outer result means denied. An authorized device with no
+    /// current owner is offline. This snapshot is for selection only.
+    async fn authorized_owner(
+        &self,
+        principal: &AuthenticatedConsumer,
+        device_id: Uuid,
+        service_id: Uuid,
+        operation: &str,
+        read_started_at: DateTime<Utc>,
+    ) -> Result<Option<(GrantSnapshot, Option<OwnerClaim>)>, CatalogError> {
+        let Some(grant) = self
+            .authorize(
+                principal,
+                device_id,
+                service_id,
+                read_started_at,
+                Utc::now(),
+            )
+            .await?
+            .filter(|g| g.permits(principal, device_id, service_id, operation, Utc::now()))
+        else {
+            return Ok(None);
+        };
+        let owner = self
+            .current_owner(principal.tenant_id, device_id, Utc::now())
+            .await?;
+        Ok(Some((grant, owner)))
+    }
+
+    /// Resolve one device challenge without reusing an earlier decision.
+    /// Missing grants, missing owners and unusable credentials have distinct
+    /// refusal paths. Backends with an atomic read can override this sequence.
+    async fn authorize_device_challenge(
+        &self,
+        principal: &AuthenticatedConsumer,
+        device_id: Uuid,
+        service_id: Uuid,
+        spki_fingerprint: &str,
+        read_started_at: DateTime<Utc>,
+        at: DateTime<Utc>,
+    ) -> Result<Option<DeviceChallengeSnapshot>, CatalogError> {
+        let Some(grant) = self
+            .authorize(principal, device_id, service_id, read_started_at, at)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let owner = self
+            .current_owner(principal.tenant_id, device_id, Utc::now())
+            .await?;
+        let identity = self
+            .resolve_device(spki_fingerprint, Utc::now())
+            .await?
+            .filter(|identity| {
+                identity.tenant_id == principal.tenant_id
+                    && identity.device_id == device_id
+                    && identity.spki_fingerprint == spki_fingerprint
+            });
+        Ok(Some(DeviceChallengeSnapshot {
+            grant,
+            owner,
+            identity,
+        }))
+    }
+
     /// List only devices visible to the authenticated principal.  The
     /// implementation must not use a caller-supplied tenant field; tenant is
     /// derived from `principal` and repeated in every join predicate.
@@ -122,6 +206,27 @@ pub trait Catalog: Send + Sync {
         filter: &DeviceListFilter,
         at: DateTime<Utc>,
     ) -> Result<Vec<DeviceSummary>, CatalogError>;
+
+    /// List visible candidates for one service and exit group. An adapter
+    /// without an index can return a superset. The relay always validates the
+    /// exact group, service profile, invoke permission and live owner.
+    async fn exit_group_candidates(
+        &self,
+        principal: &AuthenticatedConsumer,
+        service_id: Uuid,
+        _group_id: Uuid,
+        at: DateTime<Utc>,
+    ) -> Result<Vec<DeviceSummary>, CatalogError> {
+        self.list_devices_filtered(
+            principal,
+            &DeviceListFilter {
+                service_id: Some(service_id),
+                ..DeviceListFilter::default()
+            },
+            at,
+        )
+        .await
+    }
 
     /// Read one device from the same principal-filtered visible set as the
     /// default device list. Implementations with a targeted authoritative
@@ -138,6 +243,38 @@ pub trait Catalog: Send + Sync {
             .await?
             .into_iter()
             .find(|s| s.tenant_id == principal.tenant_id && s.device_id == device_id))
+    }
+
+    /// Read visibility and the exact service grant for a UUID lookup. Keep
+    /// visibility separate from permission to invoke a service. An invisible
+    /// device or service never returns a grant. Catalogs can evaluate both
+    /// records together, still bounded from the start of this read.
+    async fn visible_device_and_grant(
+        &self,
+        principal: &AuthenticatedConsumer,
+        device_id: Uuid,
+        service_id: Uuid,
+        read_started_at: DateTime<Utc>,
+    ) -> Result<(Option<DeviceSummary>, Option<GrantSnapshot>), CatalogError> {
+        let device = self
+            .visible_device(principal, device_id, read_started_at)
+            .await?;
+        let grant = if device
+            .as_ref()
+            .is_some_and(|d| d.lists_service(principal.tenant_id, device_id, service_id))
+        {
+            self.authorize(
+                principal,
+                device_id,
+                service_id,
+                read_started_at,
+                Utc::now(),
+            )
+            .await?
+        } else {
+            None
+        };
+        Ok((device, grant))
     }
 
     /// Compatibility spelling for route handlers that already apply a
@@ -750,6 +887,142 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(seen().await, Some(renewed));
+    }
+
+    #[tokio::test]
+    async fn default_visibility_and_grant_keep_the_selected_service_and_read_start() {
+        let catalog = MemoryCatalog::new();
+        let records = fixture();
+        catalog.seed_fixture(&records).await.unwrap();
+        let grant = &records.grants[0];
+        let principal = AuthenticatedConsumer {
+            tenant_id: grant.tenant_id,
+            principal_id: grant.principal_id,
+        };
+        let started = Utc::now() - Duration::seconds(2);
+        let lookup = |service| {
+            catalog.visible_device_and_grant(&principal, grant.device_id, service, started)
+        };
+        let (visible, authorized) = lookup(grant.service_id).await.unwrap();
+        let authorized = authorized.expect("active grant");
+        assert_eq!(authorized.read_started_at, started);
+        assert!(authorized.valid_until <= started + Duration::seconds(5));
+        assert_eq!(authorized.tenant_id, grant.tenant_id);
+        assert_eq!(authorized.service_id, grant.service_id);
+        assert_eq!(authorized.principal_id, grant.principal_id);
+        assert_eq!(lookup(Uuid::nil()).await.unwrap(), (visible, None));
+        catalog
+            .revoke_grant(
+                grant.tenant_id,
+                grant.principal_id,
+                grant.device_id,
+                grant.service_id,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lookup(grant.service_id).await.unwrap(), (None, None));
+    }
+
+    #[tokio::test]
+    async fn default_owner_lookup_requires_a_current_grant_for_the_same_scope() {
+        let catalog = MemoryCatalog::new();
+        let records = fixture();
+        catalog.seed_fixture(&records).await.unwrap();
+        let spec = &records.grants[0];
+        let principal = AuthenticatedConsumer {
+            tenant_id: spec.tenant_id,
+            principal_id: spec.principal_id,
+        };
+        let device = spec.device_id;
+        let service = spec.service_id;
+        let lookup = |operation| {
+            catalog.authorized_owner(&principal, device, service, operation, Utc::now())
+        };
+        let op = "echo:invoke";
+        let (grant, owner) = lookup(op).await.unwrap().expect("authorized but offline");
+        assert!(owner.is_none());
+        let now = Utc::now();
+        assert!(grant.permits(&principal, device, service, op, now));
+        assert!(!grant.permits(&principal, Uuid::nil(), service, op, now));
+        assert!(!grant.permits(&principal, device, Uuid::nil(), op, now));
+        assert!(!grant.permits(&principal, device, service, op, grant.valid_until));
+        for (tenant_id, principal_id) in [
+            (Uuid::nil(), spec.principal_id),
+            (spec.tenant_id, Uuid::nil()),
+        ] {
+            let wrong = AuthenticatedConsumer {
+                tenant_id,
+                principal_id,
+            };
+            assert!(!grant.permits(&wrong, device, service, op, now));
+        }
+        let claim = catalog
+            .claim_owner(&OwnerClaimRequest {
+                deployment_incarnation: "inc-1".into(),
+                tenant_id: spec.tenant_id,
+                device_id: device,
+                node_id: "node-a".into(),
+                boot_id: "boot-a".into(),
+                session_id: "session-a".into(),
+                lease_expires_at: now + Duration::seconds(10),
+            })
+            .await
+            .unwrap();
+        assert_eq!(lookup(op).await.unwrap().unwrap().1, Some(claim));
+        assert!(lookup("http:invoke").await.unwrap().is_none());
+        catalog
+            .revoke_grant(spec.tenant_id, spec.principal_id, device, service, now)
+            .await
+            .unwrap();
+        assert!(lookup(op).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn default_device_challenge_denies_missing_grant_and_keeps_absent_credential_unusable() {
+        let catalog = MemoryCatalog::new();
+        let records = fixture();
+        catalog.seed_fixture(&records).await.unwrap();
+        let grant = &records.grants[0];
+        let principal = AuthenticatedConsumer {
+            tenant_id: grant.tenant_id,
+            principal_id: grant.principal_id,
+        };
+        let fingerprint = format!("{:064x}", u128::MAX);
+        let now = Utc::now();
+
+        assert!(
+            catalog
+                .authorize_device_challenge(
+                    &principal,
+                    grant.device_id,
+                    Uuid::nil(),
+                    &fingerprint,
+                    now,
+                    now,
+                )
+                .await
+                .unwrap()
+                .is_none(),
+            "a missing grant must stop the default challenge sequence"
+        );
+
+        let snapshot = catalog
+            .authorize_device_challenge(
+                &principal,
+                grant.device_id,
+                grant.service_id,
+                &fingerprint,
+                now,
+                now,
+            )
+            .await
+            .unwrap()
+            .expect("the grant remains usable without this credential");
+        assert!(
+            snapshot.identity.is_none(),
+            "an absent credential must never produce a usable identity"
+        );
     }
 
     #[tokio::test]

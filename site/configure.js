@@ -10,6 +10,7 @@
   const status = byId('cfg-status');
   const demo = byId('cfg-demo');
   const ownerOutput = byId('cfg-owner-output');
+  const relayOutput = byId('cfg-relay-output');
   const clientOutput = byId('cfg-client-output');
   let latest = null;
   let statusTimer;
@@ -61,6 +62,7 @@
       transport: 'websocket',
       deviceAuth: 'mtls',
       keyPolicy: value('cfg-key-policy'),
+      httpWindowKib: value('cfg-http-window-kib'),
       demo: demo.checked,
       entries,
     });
@@ -118,12 +120,56 @@
     syncEntryControls();
   }
 
+  function syncHttpPerformance() {
+    const panel = byId('cfg-http-performance');
+    const control = byId('cfg-http-window-kib');
+    if (!panel || !control) return;
+    const hasHttp = [...entriesHost.querySelectorAll('[data-entry][data-kind="http"]')]
+      .some(card => cardField(card, 'enabled')?.checked);
+    const available = !demo.checked && hasHttp;
+    panel.hidden = !available;
+    control.disabled = !available;
+    if (!available) control.value = String(model.DEFAULTS.httpWindowKib);
+  }
+
   function setActionState(enabled) {
     for (const button of root.querySelectorAll('[data-copy], [data-download]')) button.disabled = !enabled;
   }
 
   function kindLabel(kind) {
     return ({ http: 'HTTP', mcp: 'MCP', acp: 'ACP', cua: 'Computer-use', files: 'Files', echo: 'Echo' })[kind] || kind;
+  }
+
+  function outputBlock(token, filename, name, help, content) {
+    const article = document.createElement('article');
+    article.className = 'cfg-output';
+    article.dataset.output = token;
+    article.dataset.file = filename;
+    const header = document.createElement('header');
+    const heading = document.createElement('div');
+    const title = document.createElement('h3');
+    title.textContent = name;
+    const description = document.createElement('p');
+    description.textContent = help;
+    heading.append(title, description);
+    const actions = document.createElement('div');
+    actions.className = 'cfg-actions';
+    for (const [attribute, text] of [['data-copy', 'Copy'], ['data-download', 'Download']]) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.setAttribute(attribute, token);
+      button.textContent = text;
+      actions.append(button);
+    }
+    header.append(heading, actions);
+    const pre = document.createElement('pre');
+    const code = document.createElement('code');
+    code.id = `cfg-${token}-output`;
+    code.dataset.generatedOutput = token;
+    code.textContent = content;
+    pre.append(code);
+    article.append(header, pre);
+    return article;
   }
 
   function renderOwnerBlocks(state) {
@@ -143,41 +189,31 @@
         ['grant', snippet.grant, 'set-grant', `${snippet.key}-grant.toml`],
       ]) {
         const token = `${kind}-${snippet.key}`;
-        const article = document.createElement('article');
-        article.className = 'cfg-output';
-        article.dataset.output = token;
-        article.dataset.file = filename;
-        const header = document.createElement('header');
-        const heading = document.createElement('div');
-        const title = document.createElement('h3');
-        title.textContent = `${label} ${kind}.toml`;
-        const description = document.createElement('p');
-        description.textContent = `Separate ${command} record for ${snippet.entry.name}.`;
-        heading.append(title, description);
-        const actions = document.createElement('div');
-        actions.className = 'cfg-actions';
-        for (const [attribute, text] of [['data-copy', 'Copy'], ['data-download', 'Download']]) {
-          const button = document.createElement('button');
-          button.type = 'button';
-          button.setAttribute(attribute, token);
-          button.textContent = text;
-          actions.append(button);
-        }
-        header.append(heading, actions);
-        const pre = document.createElement('pre');
-        const code = document.createElement('code');
-        code.id = `cfg-${token}-output`;
-        code.dataset.generatedOutput = token;
-        code.textContent = content;
-        pre.append(code);
-        article.append(header, pre);
-        ownerOutput.append(article);
+        ownerOutput.append(outputBlock(
+          token, filename, `${label} ${kind}.toml`,
+          `Separate ${command} record for ${snippet.entry.name}.`, content,
+        ));
       }
     }
   }
 
+  function renderRelayBlock(state) {
+    if (!relayOutput) return;
+    relayOutput.replaceChildren();
+    const content = model.relayHttpWindowToml(state);
+    relayOutput.hidden = !content;
+    if (!content) return;
+    const article = outputBlock(
+      'relay-http-window', 'relay-http-window.toml', 'Relay HTTP settings',
+      'Set these keys once at the top of relay.toml, before the first table. Replace any existing values.', content,
+    );
+    article.classList.add('cfg-relay-output');
+    relayOutput.append(article);
+  }
+
   function render() {
     syncDemo();
+    syncHttpPerformance();
     const state = readState();
     byId('cfg-key-policy-help').textContent = model.cloudfrontProfile(state)
       ? 'CloudFront compatibility uses a P-256 client certificate. Prefer hardware tries Secure Enclave or a TPM first. Require hardware stops enrollment when the provider is unavailable. The issuer cannot infer hardware use from the CSR.'
@@ -191,6 +227,10 @@
       status.dataset.state = 'invalid';
       clientOutput.textContent = 'Correct the highlighted profile fields to generate client.toml.';
       ownerOutput.replaceChildren();
+      if (relayOutput) {
+        relayOutput.hidden = true;
+        relayOutput.replaceChildren();
+      }
       const empty = document.createElement('p');
       empty.className = 'cfg-empty';
       empty.textContent = 'Correct the profile fields to generate separate owner files.';
@@ -199,6 +239,7 @@
     }
     clientOutput.textContent = model.serializeClientToml(state);
     renderOwnerBlocks(state);
+    renderRelayBlock(state);
     status.textContent = `Valid local preview. ${model.provisioningSnippets(state).length} service and grant file pair(s) ready.`;
     status.dataset.state = 'valid';
   }

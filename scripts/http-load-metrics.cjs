@@ -6,13 +6,46 @@ const TIMEOUT = 2_000;
 const MAX_BODY = 256 * 1024;
 const LISTENERS = ['consumer', 'device'];
 const ROUTES = ['devices', 'services', 'echo', 'stream', 'http-forward', 'fs', 'other'];
-const STAGES = ['bearer', 'token', 'algorithm', 'kid', 'claims', 'identity', 'verifier_configuration', 'scope', 'grant', 'rotation_freeze', 'other'];
+const STAGES = [
+  'bearer', 'token', 'algorithm', 'kid', 'claims', 'identity', 'identity_lookup_unavailable',
+  'verifier_configuration', 'scope', 'grant', 'rotation_freeze', 'other',
+];
 const PHASES = ['active', 'preparing', 'quiescing', 'draining', 'committing', 'retiring', 'aborting', 'recovering', 'closed'];
 const OUTCOMES = ['commit', 'abort', 'recovery', 'session_loss'];
 const REASONS = ['after_bound', 'hold_full', 'revocation'];
 const LOCAL_STAGES = ['identity', 'selection', 'grant', 'admission', 'open', 'head'];
 const LOCAL_HEADS = 'tunnel_relay_http_proxy_local_heads_total';
 const LOCAL_TIMES = 'tunnel_relay_http_proxy_local_stage_microseconds_total';
+// Each optional family can be absent on older builds. When present it
+// must include its complete set of labels throughout a measurement.
+const HTTP_COUNTERS = new Map([
+  ['tunnel_relay_http_initial_response_windows_total',
+    {path:'httpInitialResponseWindows', label:'window_kib', keys:['le128', '256', '512', '1024']}],
+  ['tunnel_relay_http_delayed_credit_bytes_total',
+    {path:'httpDelayedCreditBytes', label:'trigger', keys:['read', 'command', 'sweep']}],
+  ['tunnel_relay_http_cancel_refusals_total',
+    {path:'httpCancelRefusals', label:'reason', keys:['encoding', 'byte_budget', 'writer_full', 'writer_closed']}],
+]);
+const MAINTENANCE = new Map([
+  ['tunnel_relay_actor_policy_ticks_total', 'ticks'],
+  ['tunnel_relay_actor_policy_tick_microseconds_total', 'tickMicroseconds'],
+  ['tunnel_relay_actor_policy_tick_max_microseconds', 'maxTickMicroseconds'],
+  ['tunnel_relay_actor_maintenance_due_dispatches_total', 'dueDispatches'],
+  ['tunnel_relay_actor_maintenance_identity_rechecks_total', 'identityRechecks'],
+  ['tunnel_relay_actor_maintenance_identity_lookup_errors_total', 'identityLookupErrors'],
+  ['tunnel_relay_actor_maintenance_identity_timeouts_total', 'identityTimeouts'],
+  ['tunnel_relay_actor_maintenance_renew_errors_total', 'renewErrors'],
+  ['tunnel_relay_actor_maintenance_unknown_owner_writes_total', 'unknownOwnerWrites'],
+  ['tunnel_relay_actor_maintenance_unknown_owner_readbacks_total', 'unknownOwnerReadbacks'],
+  ['tunnel_relay_actor_maintenance_authority_session_closures_total', 'authoritySessionClosures'],
+  ['tunnel_relay_actor_maintenance_oldest_confirmed_lease_age_milliseconds', 'oldestLeaseAgeMs'],
+  ['tunnel_relay_actor_maintenance_queued', 'queued'],
+  ['tunnel_relay_actor_maintenance_in_flight', 'inFlight'],
+]);
+const MAINTENANCE_COUNTERS = ['ticks', 'tickMicroseconds', 'dueDispatches', 'identityRechecks',
+  'identityLookupErrors', 'identityTimeouts', 'renewErrors',
+  'unknownOwnerWrites', 'unknownOwnerReadbacks', 'authoritySessionClosures'];
+const MAINTENANCE_GAUGES = ['oldestLeaseAgeMs', 'queued', 'inFlight'];
 const SERIES = [
   ['tunnel_relay_queue_bytes', 'queueBytes', 'g', null, null, 'queueBytes'],
   ['tunnel_relay_replay_bytes', 'replayBytes', 'g', null, null, 'replayBytes'],
@@ -22,7 +55,7 @@ const SERIES = [
   ['tunnel_relay_device_sockets', 'deviceSockets', 'g', null, null, 'deviceSockets:n'],
   ['tunnel_relay_device_sessions', 'deviceSessions', 'g', null, null, 'deviceSessions:n'],
   ['tunnel_relay_sessions_rotating', 'sessionsRotating', 'g', null, null, 'sessionsRotating'],
-  ['tunnel_relay_sessions_owner_write_unknown', 'sessionsOwnerWriteUnknown', 'g'],
+  ['tunnel_relay_sessions_owner_write_unknown', 'sessionsOwnerWriteUnknown', 'g', null, null, 'sessionsOwnerWriteUnknown:n'],
   ['tunnel_relay_ready', 'ready', 'g', null, null, 'ready:n'],
   ['tunnel_relay_actor_commands_total', 'actorCommands', 'c', null, null, null, 'actorCommands'],
   ['tunnel_relay_actor_busy_microseconds_total', 'actorBusyMicroseconds', 'c', null, null, null, 'actorBusyMicroseconds'],
@@ -106,8 +139,16 @@ function parse(text) {
     if (line.includes('\r')) throw bad();
     if (!line.trim() || line.startsWith('#')) continue;
     const sample = parseLine(line);
-    // Historical relay builds predate this pair of metrics. Once any
+    // Historical relay builds predate this fixed optional metric set. Once any
     // member appears, the entire fixed set must be present exactly once.
+    if (MAINTENANCE.has(sample.name)) {
+      exactLabels(sample.labels, {});
+      const key = MAINTENANCE.get(sample.name);
+      const values = metrics.maintenance ??= {};
+      if (own(values, key)) throw bad();
+      values[key] = integer(sample.value);
+      continue;
+    }
     if (sample.name === LOCAL_HEADS || sample.name === LOCAL_TIMES) {
       const heads = sample.name === LOCAL_HEADS;
       exactLabels(sample.labels, heads ? {} : {stage:LOCAL_STAGES});
@@ -115,6 +156,15 @@ function parse(text) {
       const key = heads ? 'heads' : sample.labels.stage;
       if (own(local, key)) throw bad();
       local[key] = integer(sample.value);
+      continue;
+    }
+    const family = HTTP_COUNTERS.get(sample.name);
+    if (family) {
+      exactLabels(sample.labels, {[family.label]:family.keys});
+      const values = metrics[family.path] ??= {};
+      const key = sample.labels[family.label];
+      if (own(values, key)) throw bad();
+      values[key] = integer(sample.value);
       continue;
     }
     const rows = BY_METRIC.get(sample.name);
@@ -140,6 +190,7 @@ function parse(text) {
       }
     }
   }
+  validateHttpCounters(metrics);
   for (const row of REQUIRED) {
     if (row.labels && row.by) {
       const required = row.labels[row.by];
@@ -148,6 +199,7 @@ function parse(text) {
   }
   if (metrics.actorQueueDepth > metrics.actorQueueCapacity) throw bad();
   if (metrics.localProxy) validateLocalProxy(metrics.localProxy);
+  validateMaintenance(metrics.maintenance);
   return metrics;
 }
 function body(chunks, length) { try { return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, length)); } catch { throw bad(); } }
@@ -200,6 +252,20 @@ function validateLocalProxy(proxy) {
   safe(proxy.heads);
   for (const stage of LOCAL_STAGES) safe(proxy[stage]);
 }
+function validateMaintenance(values) {
+  if (values === undefined) return;
+  if (!plain(values) || Object.keys(values).length !== MAINTENANCE.size) throw bad();
+  for (const key of MAINTENANCE.values()) safe(values[key]);
+}
+function validateHttpCounters(metrics) {
+  for (const {path, keys} of HTTP_COUNTERS.values()) {
+    const values = metrics[path];
+    if (values === undefined) continue;
+    if (!plain(values) || Object.keys(values).length !== keys.length ||
+        keys.some(key => !own(values, key))) throw bad();
+    for (const key of keys) safe(values[key]);
+  }
+}
 function validate(metrics) {
   if (!plain(metrics)) throw bad();
   for (const row of REQUIRED) {
@@ -209,6 +275,7 @@ function validate(metrics) {
     } else safe(get(metrics, row.path));
   }
   for (const key of LISTENERS) if (get(metrics, 'pressure')?.[key] !== 0 && get(metrics, 'pressure')?.[key] !== 1) throw bad();
+  validateHttpCounters(metrics);
   if (metrics.actorQueueDepth > metrics.actorQueueCapacity) throw bad();
   return metrics;
 }
@@ -233,6 +300,20 @@ function summarize(samples) {
   for (let i = 0; i < samples.length; i += 1) {
     if (!plain(samples[i]) || !Number.isSafeInteger(samples[i].at) || (i && samples[i].at <= samples[i - 1].at)) throw bad();
     validate(samples[i].metrics);
+    const currentMaintenance = samples[i].metrics.maintenance;
+    validateMaintenance(currentMaintenance);
+    if (i) {
+      const previous = samples[i - 1].metrics.maintenance;
+      if ((currentMaintenance === undefined) !== (previous === undefined)) throw bad();
+      if (previous && (currentMaintenance.maxTickMicroseconds < previous.maxTickMicroseconds ||
+          MAINTENANCE_COUNTERS.some(key => currentMaintenance[key] < previous[key]))) throw bad();
+      for (const {path, keys} of HTTP_COUNTERS.values()) {
+        const current = samples[i].metrics[path];
+        const previous = samples[i - 1].metrics[path];
+        if ((current === undefined) !== (previous === undefined)) throw bad();
+        if (current && keys.some(key => current[key] < previous[key])) throw bad();
+      }
+    }
     const proxy = samples[i].metrics.localProxy;
     if ((proxy !== undefined) !== local) throw bad();
     if (local) {
@@ -280,13 +361,69 @@ function summarize(samples) {
   for (const row of SERIES.filter((item) => item.range && item.range !== 'pressure')) sampled[row.range] = ranges(samples, row.path, !row.noPeak);
   sampled.pressurePeak = Object.fromEntries(LISTENERS.map((key) => [key, ranges(samples, `pressure.${key}`, false).max]));
   const optional = {};
+  if (samples[0].metrics.maintenance) {
+    optional.maintenance = {
+      ...mapDelta(samples, 'maintenance', MAINTENANCE_COUNTERS),
+      // Lifetime high water, as distinct from an interval maximum.
+      maxTickMicroseconds: samples.at(-1).metrics.maintenance.maxTickMicroseconds,
+      ...Object.fromEntries(MAINTENANCE_GAUGES.map(key => [key, ranges(samples, 'maintenance.' + key, false)])),
+    };
+  }
+  const httpCounters = {};
+  for (const {path, keys} of HTTP_COUNTERS.values()) {
+    if (samples[0].metrics[path] !== undefined) httpCounters[path] = mapDelta(samples, path, keys);
+  }
   if (local) {
     optional.localProxy = {
       heads: delta(samples, 'localProxy', 'heads'),
       stageMicroseconds: mapDelta(samples, 'localProxy', LOCAL_STAGES),
     };
   }
-  return { sampleCount: samples.length, durationMs, sampled, actorBusyFractionLowerBound: busy / durationUs, counters, optional };
+  return { sampleCount: samples.length, durationMs, sampled, actorBusyFractionLowerBound: busy / durationUs,
+    counters, optional, ...httpCounters };
 }
 
-module.exports = { sample, summarize };
+// The local fleet controller opens stdin for the connection ramp, then
+// closes it before measuring steady traffic. Keep the same strict metric
+// parser and deadline. Retain only counters, never the raw exposition.
+function rampSummary(samples) {
+  const {sampleCount, durationMs, sampled, counters} = summarize(samples);
+  return {
+    sampleCount, durationMs, peakSessions: sampled.deviceSessions.max, peakSockets: sampled.deviceSockets.max,
+    peakQueue: sampled.actorQueueDepth.max, queueCapacity: sampled.actorQueueCapacity.max,
+    peakDevicePressure: sampled.pressurePeak.device, uncertainOwners: sampled.sessionsOwnerWriteUnknown.max,
+    deviceRefusals: counters.listener.capacityRefusals.device,
+    registrationConflicts: counters.failures.controlRegistrationConflicts,
+    actorBusyMicroseconds: counters.actorBusyMicroseconds,
+  };
+}
+
+async function ramp(port) {
+  const {setTimeout: delay} = require('node:timers/promises');
+  const stop = new AbortController();
+  process.stdin.once('end', () => stop.abort());
+  process.stdin.resume();
+  const samples = [await sample(port)];
+  process.stdout.write('{"phase":"watching","counters":{}}\n');
+  while (!stop.signal.aborted) {
+    try {
+      await delay(1000, null, {signal:stop.signal});
+    } catch (error) {
+      if (error.name !== 'AbortError') throw error;
+      break;
+    }
+    if (samples.length >= 902) throw bad();
+    samples.push(await sample(port));
+  }
+  // Keep the two endpoints distinct even for a one-exit SDK fixture.
+  await delay(50);
+  samples.push(await sample(port));
+  process.stdout.write(JSON.stringify({phase:'ramp', counters:rampSummary(samples)}) + '\n');
+}
+
+if (require.main === module) {
+  if (process.argv[2] !== '--ramp' || process.argv.length !== 4) process.exitCode = 2;
+  else ramp(process.argv[3]).catch(() => { process.stdin.pause(); process.exitCode = 1; });
+}
+
+module.exports = { sample, summarize, rampSummary };

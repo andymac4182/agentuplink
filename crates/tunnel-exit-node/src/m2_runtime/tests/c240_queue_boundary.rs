@@ -26,10 +26,7 @@ impl Fixture {
             .validate()
             .expect("valid minimum queue profile");
         assert_eq!(actor.aggregate_retained_bytes(), 0);
-        actor.data_budget = Arc::new(QueueBudget {
-            bytes: std::sync::atomic::AtomicUsize::new(0),
-            maximum: LIMIT,
-        });
+        actor.data_budget = Arc::new(QueueBudget::new(LIMIT));
         assert_eq!(LIMIT - critical_reserved_bytes(LIMIT), BULK);
         let mut stream = test_stream();
         stream.sequence = StreamState::new(STREAM, LIMIT as u64).expect("receiver sequence");

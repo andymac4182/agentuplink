@@ -42,6 +42,11 @@ PROFILES = {
 }
 LIVE_DOMAIN = "demo.agentuplink.dev"
 MIB = 1024 * 1024
+HTTP_WINDOW_KIB = (512, 1024)
+HTTP_WINDOW_CONTROL_KIB = 128
+HTTP_WINDOW_RELAY_QUEUE_KIB = 65536
+HTTP_WINDOW_EXIT_QUEUE_KIB = 131072
+HTTP_INITIAL_WINDOW_BUCKETS = (('le128', 128), ('256', 256), ('512', 512), ('1024', 1024))
 
 
 class LoadError(Exception):
@@ -55,9 +60,10 @@ def require(ok, message):
 
 def cli():
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
-          epilog="Use capacity [--selector a|b|group] for 1,000 validated requests/s per exit on every profile. "
-                 "Use profile --help to diagnose CPU or allocations on disposable local processes.")
-    p.set_defaults(observer=None)
+          epilog="Use fleet --help to exercise one busy exit among connected idle exits. "
+                 "Use capacity [--selector a|b|group] for 1,000 validated requests/s per exit on every profile. "
+                 "Use profile --help for CPU or allocations, recovery --help to interrupt one local transfer.")
+    p.set_defaults(observer=None, interrupt_kib=None, fleet=None)
     p.add_argument("target", choices=["local", "aws", "laptop"],
                    help="local stack, AWS group or AWS relay to the prepared Mac")
     p.add_argument("--profiles", default=",".join(PROFILES), help="comma-separated small,medium,upload,download")
@@ -80,6 +86,12 @@ def cli():
                    help="queue budget per exit session on the temporary local relay, 256 to 65536 KiB")
     p.add_argument("--exit-queue-kib", type=int,
                    help="queue budget on each temporary local exit, 256 to 8192 KiB")
+    window = p.add_mutually_exclusive_group()
+    window.add_argument("--http-window-kib", type=int, choices=HTTP_WINDOW_KIB,
+                        help="set the local relay and exits to the same larger HTTP window and queue budgets")
+    window.add_argument("--match-http-queues", action="store_const", const=HTTP_WINDOW_CONTROL_KIB,
+                        dest="http_window_kib",
+                        help="keep the standard 128 KiB tunnel ceiling with the same larger queues (local control)")
     p.add_argument("--origin-close", action="store_true", help="have the local HTTP origin initiate TCP close")
     p.add_argument("--selector", choices=["group", "a", "b"], help="local only, default group")
     p.add_argument("--delay-ms", type=int, default=0, help="local origin delay, 0 to 2000")
@@ -103,6 +115,33 @@ def parse_command(argv):
     """Keep the capacity contract fixed, independent of the smoke-test defaults."""
     argv = sys.argv[1:] if argv is None else argv
     parser = cli()
+    if argv and argv[0] == "fleet":
+        sys.path.insert(0, str(HERE))
+        import http_load_fleet
+        return http_load_fleet.parse(parser, argv[1:])
+    if argv and argv[0] == "recovery":
+        check = argparse.ArgumentParser(prog=f"{parser.prog} recovery", allow_abbrev=False,
+            description="Drop exit A's data socket once during a local HTTP/2 burst. Verify retained recovery.")
+        check.add_argument("--payload", choices=["upload", "download"], required=True)
+        check.add_argument("--concurrency", type=int, default=12, help="one request per worker, 1 to 48")
+        check.add_argument("--after-kib", type=int, default=512,
+                           help="interrupt after 128 to 16384 KiB of encrypted traffic in the payload direction")
+        check.add_argument("--http-window-kib", type=int, choices=HTTP_WINDOW_KIB)
+        check.add_argument("--bin-dir", type=Path)
+        check.add_argument("--out", type=Path)
+        opt = check.parse_args(argv[1:])
+        if not 1 <= opt.concurrency <= 48:
+            check.error("Use 1 to 48 concurrent requests.")
+        max_kib = min(16384, max(PROFILES[opt.payload][:2]) * opt.concurrency // 2048)
+        if not 128 <= opt.after_kib <= max_kib:
+            check.error(f"Use --after-kib 128 to {max_kib} to interrupt within the first half of the burst.")
+        args = parser.parse_args(["local", "--connection", "h2", "--profiles", opt.payload,
+                                  "--selector", "a", "--warmup", "0", "--path-timing",
+                                  "--steps", str(opt.concurrency), "--requests", str(opt.concurrency),
+                                  "--delay-ms", "250" if opt.payload == "download" else "0"])
+        args.interrupt_kib, args.http_window_kib = opt.after_kib, opt.http_window_kib
+        args.bin_dir, args.out = opt.bin_dir, opt.out
+        return args
     if argv and argv[0] == "profile":
         profile = argparse.ArgumentParser(prog=f"{parser.prog} profile", allow_abbrev=False,
             description="Instrument new loopback processes only. Timings include profiling overhead.")
@@ -151,6 +190,9 @@ def plan(args):
             "Use --relay-queue-kib only on a local stack, with 256 to 65536 KiB.")
     require(args.exit_queue_kib is None or local and 256 <= args.exit_queue_kib <= 8192,
             "Use --exit-queue-kib only on a local stack, with 256 to 8192 KiB.")
+    require(args.http_window_kib is None or
+            local and args.relay_queue_kib is None and args.exit_queue_kib is None,
+            "Use --http-window-kib or --match-http-queues only on a local run without queue overrides.")
     require(args.h2_window_kib is None or args.connection == "h2" and
             (args.h2_window_kib == 0 or 64 <= args.h2_window_kib <= 8192),
             "Use --h2-window-kib with --connection h2. Set 64 to 8192 KiB or 0 for Node defaults.")
@@ -197,6 +239,7 @@ def plan(args):
         require(limit is None or math.isfinite(limit) and limit > 0, "Thresholds must be positive and finite.")
     stages = []
     total, volume = 0, 0
+    fleet_all = args.fleet is not None and args.fleet.payload == "all"
     for profile in profiles:
         upload, download, default, live = PROFILES[profile]
         for concurrency in levels:
@@ -207,8 +250,11 @@ def plan(args):
                 require(concurrency <= count <= 1000000, "Set at least one request per worker, up to 1,000,000 per step.")
             total += count + args.warmup
             volume += (count + args.warmup) * (upload + download)
+            seconds = args.seconds or 0
+            if fleet_all and stages:
+                seconds = args.fleet.followup_seconds
             stages.append(dict(phase=len(stages), profile=profile, concurrency=concurrency, warmup=args.warmup,
-                               requests=0 if args.seconds else count, seconds=args.seconds or 0,
+                               requests=0 if seconds else count, seconds=seconds,
                                rate=args.rate or (0 if local else 8)))
     require(local or total <= 256 and volume <= 128 * MIB,
             "The shared demo allows 256 calls and 128 MiB of synthetic data per run, including warm-up.")
@@ -243,11 +289,8 @@ async def delayed_direction(reader, writer, one_way):
 
 
 @contextmanager
-def delayed_port(destination, rtt_ms, maximum):
-    """Delay both directions between loopback endpoints without terminating TLS."""
-    if not rtt_ms:
-        yield destination
-        return
+def loopback_port(destination, maximum, transfer):
+    """Forward a bounded number of local TCP streams without terminating TLS."""
     active = 0
 
     async def connect(reader, writer):
@@ -259,9 +302,7 @@ def delayed_port(destination, rtt_ms, maximum):
         outbound = None
         try:
             back, outbound = await asyncio.open_connection("127.0.0.1", destination)
-            async with asyncio.TaskGroup() as directions:
-                directions.create_task(delayed_direction(reader, outbound, rtt_ms / 2000))
-                directions.create_task(delayed_direction(back, writer, rtt_ms / 2000))
+            await transfer(reader, outbound, back, writer)
         except* (OSError, RuntimeError):
             pass  # A closed leg closes the other. The clients own reconnects.
         finally:
@@ -285,6 +326,100 @@ def delayed_port(destination, rtt_ms, maximum):
         finally:
             stop.set()
             future.result(timeout=5)
+
+
+def delayed_port(destination, rtt_ms, maximum):
+    if not rtt_ms:
+        return nullcontext(destination)
+
+    async def transfer(reader, outbound, back, writer):
+        async with asyncio.TaskGroup() as directions:
+            directions.create_task(delayed_direction(reader, outbound, rtt_ms / 2000))
+            directions.create_task(delayed_direction(back, writer, rtt_ms / 2000))
+
+    return loopback_port(destination, maximum, transfer)
+
+
+class RecoveryCounters:
+    def __init__(self):
+        self.connections = 0
+        self.interruptions = 0
+        self.cut_ns = None
+        self.replacement_ns = None
+        self.first_64k_ns = None
+        self.first_mib_ns = None
+        self.replacement_bytes = 0
+
+    def observe_bytes(self, length):
+        # Count encrypted traffic in the interrupted direction on the
+        # replacement only. Take timestamps just at the two crossings.
+        before = self.replacement_bytes
+        self.replacement_bytes = min(MIB, before + length)
+        if before < 64 * 1024 <= self.replacement_bytes:
+            self.first_64k_ns = time.monotonic_ns()
+        if self.replacement_bytes == MIB and self.first_mib_ns is None:
+            self.first_mib_ns = time.monotonic_ns()
+
+    def timing_ms(self):
+        if self.interruptions != 1 or self.connections != 3 or self.cut_ns is None:
+            return {}
+        result = {}
+        for name, stamp in (("replacementTcp", self.replacement_ns),
+                            ("first64KiB", self.first_64k_ns), ("first1MiB", self.first_mib_ns)):
+            if stamp is None:
+                break
+            result[name] = round((stamp - self.cut_ns) / 1_000_000, 3)
+        return result
+
+
+@contextmanager
+def interrupt_data_socket(layout, profile, after_kib):
+    """Interrupt only A's initial data socket. Control attaches first."""
+    if profile not in ("upload", "download") or type(after_kib) is not int or not 1 <= after_kib <= 16384:
+        raise ValueError("Invalid local interruption profile or threshold.")
+    counters = RecoveryCounters()
+
+    async def transfer(reader, outbound, back, writer):
+        counters.connections += 1
+        initial_data = counters.connections == 2
+        replacement = counters.connections == 3 and counters.interruptions == 1
+        if replacement:
+            counters.replacement_ns = time.monotonic_ns()
+
+        async def copy(source, sink, direction):
+            remaining = after_kib * 1024 if initial_data and profile == direction else None
+            measure = replacement and profile == direction
+            while block := await source.read(65536):
+                if measure:
+                    counters.observe_bytes(len(block))
+                    measure = counters.replacement_bytes < MIB
+                sink.write(block[:remaining])
+                await sink.drain()
+                if remaining is not None:
+                    remaining -= len(block)
+                    if remaining <= 0:
+                        counters.interruptions += 1
+                        counters.cut_ns = time.monotonic_ns()
+                        outbound.transport.abort()
+                        writer.transport.abort()
+                        return
+            sink.write_eof()
+
+        async with asyncio.TaskGroup() as directions:
+            directions.create_task(copy(reader, outbound, "download"))
+            directions.create_task(copy(back, writer, "upload"))
+
+    path = layout.client_a_config
+    source = path.read_text()
+    original = f"wss://127.0.0.1:{layout.device_port}/v1/tunnel/control"
+    require(source.count(original) == 1, "Unexpected local tunnel configuration.")
+    with loopback_port(layout.device_port, 3, transfer) as port:
+        try:
+            replacement = f"wss://127.0.0.1:{port}/v1/tunnel/control"
+            demo.prepare._write(path, source.replace(original, replacement))
+            yield counters
+        finally:
+            demo.prepare._write(path, source)
 
 
 @contextmanager
@@ -322,9 +457,13 @@ def delayed_catalog(layout, rtt_ms):
 
 
 class Origin:
-    def __init__(self, port, name, upload, download, delay, close, path_timing=False):
+    def __init__(self, port, name, upload, download, delay, close, path_timing=False, *, all_profiles=False):
+        require(not all_profiles or upload is None and download is None,
+                "The all-profile origin must not have a fixed payload pair.")
+        upload_arg, download_arg = (0, 0) if all_profiles else (upload, download)
         self.child = demo.Child("load origin", subprocess.Popen(
-            ["node", str(HERE / "http-load-origin.cjs"), str(port), name, str(upload), str(download), str(delay),
+            ["node", str(HERE / "http-load-origin.cjs"), str(port), name, str(upload_arg), str(download_arg), str(delay),
+             *(["--all"] if all_profiles else []),
              *(["--close"] if close else []), *(["--path-timing"] if path_timing else [])],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True))
         self.finished = False
@@ -413,8 +552,10 @@ class LoadStack(demo.LocalDemo):
     def __init__(self, layout, profile, delay, close=False, observer=None, path_timing=False, *, start_gap=None):
         super().__init__(layout)
         self.start_gap = start_gap
+        self.fleet = None
         self.observer = observer
-        self.sizes = PROFILES[profile][:2]
+        self.all_profiles = profile == "all"
+        self.sizes = None if self.all_profiles else PROFILES[profile][:2]
         self.delay = delay
         self.close = close
         self.path_timing = path_timing
@@ -422,6 +563,18 @@ class LoadStack(demo.LocalDemo):
                                        layout.status_a_port, layout.status_b_port})
         config = layout.root / "relay/relay.toml"
         demo.prepare._write(config, f'metrics_bind = "127.0.0.1:{self.metrics}"\n' + config.read_text())
+
+    def _provision_catalog(self):
+        super()._provision_catalog()
+        if self.fleet is not None:
+            self.fleet.provision()
+
+    def cleanup(self):
+        try:
+            if self.fleet is not None:
+                self.fleet.stop()
+        finally:
+            super().cleanup()
 
     def child_environment(self, role):
         return self.observer.environment(role) if self.observer else {}
@@ -436,7 +589,11 @@ class LoadStack(demo.LocalDemo):
 
     def _start_status(self):
         for name, port in (("a", self.layout.status_a_port), ("b", self.layout.status_b_port)):
-            self.status[name] = Origin(port, name, *self.sizes, self.delay, self.close, self.path_timing)
+            if self.all_profiles:
+                self.status[name] = Origin(port, name, None, None, self.delay, self.close, self.path_timing,
+                                           all_profiles=True)
+            else:
+                self.status[name] = Origin(port, name, *self.sizes, self.delay, self.close, self.path_timing)
 
     def snapshots(self):
         return {"a": session_snapshot(self.layout.client_binary, self.layout.client_a_config),
@@ -452,7 +609,12 @@ def session_snapshot(binary, path):
     session = status["session"]
     require(status["state"] == "ready" and session and session["session_id"],
             "The exit-node supervisor could not confirm a ready session.")
-    return session["session_id"], session["epoch"], session["rotations_completed"]
+    total = session["rotations_completed"]
+    recovered = session.get("recoveries_completed")
+    require(type(total) is int and 0 <= total < 2**64 and
+            ("recoveries_completed" not in session or type(recovered) is int and 0 <= recovered <= total),
+            "The exit-node supervisor returned inconsistent replacement counts.")
+    return session["session_id"], session["epoch"], total, recovered
 
 
 def mark(step, failure):
@@ -460,16 +622,56 @@ def mark(step, failure):
         step["failures"].append(failure)
 
 
+def same_sessions(step, before, after):
+    def continuous(start, end):
+        if start[:2] != end[:2] or end[2] < start[2]:
+            return False
+        if start[3] is None or end[3] is None:
+            return start[3] is end[3]
+        return 0 <= end[3] - start[3] <= end[2] - start[2]
+
+    if not before or before.keys() != after.keys() or any(
+            not continuous(before[name], after[name]) for name in before):
+        mark(step, "SESSION_CHANGED")
+        return False
+    return True
+
+
+def check_postflight_sessions(step, previous, snapshot):
+    # Probes may pass after a reconnect. Preserve the rotations measured
+    # during the step, even if the same session rotated during the probes.
+    if previous is not None:
+        try:
+            same_sessions(step, previous, snapshot())
+        except Exception:
+            mark(step, "SESSION_SNAPSHOT_UNAVAILABLE")
+
+
 def check_sessions(step, before, after, require_rotation):
-    rotations = {}
-    for name in before:
-        if before[name][:2] != after[name][:2] or before[name][2] > after[name][2]:
-            step["failures"].append("SESSION_CHANGED")
-            return
-        rotations[name] = after[name][2] - before[name][2]
-    step["rotations"] = rotations
-    if require_rotation and min(rotations.values()) < 1:
-        step["failures"].append("ROTATION_MISSING")
+    if not same_sessions(step, before, after):
+        return
+    # Preserve the original report field, which includes retained recoveries.
+    replacements = {name: after[name][2] - before[name][2] for name in before}
+    step["rotations"] = replacements
+    if any(entry[3] is None for entry in before.values()):
+        if require_rotation:
+            mark(step, "ROTATION_UNCLASSIFIED")
+        return
+    recoveries = {name: after[name][3] - before[name][3] for name in before}
+    step["recoveries"] = recoveries
+    if require_rotation and any(replacements[name] <= recoveries[name] for name in before):
+        mark(step, "ROTATION_MISSING")
+
+
+def check_interruption(step, connections, interruptions):
+    """Both the physical cut and the same-session replacement must be observed."""
+    step["tunnelConnectionsA"] = connections
+    step["dataInterruptions"] = interruptions
+    if connections != 3 or interruptions != 1:
+        mark(step, "INTERRUPTION_MISMATCH")
+    expected = {"a": 1, "b": 0}
+    if step.get("rotations") != expected or step.get("recoveries") != expected:
+        mark(step, "RECOVERY_MISMATCH")
 
 
 def reconcile(steps, origins, warmup, deltas=None):
@@ -561,10 +763,11 @@ def report_step(args, stage, step=None):
 
     error_names = {
         "H2_CALM", "H2_REFUSED", "H2_INTERNAL", "H2_CANCEL", "H2_RESET", "H2_GOAWAY", "H2_SESSION",
-        "CONNECTION_RESET",
+        "CONNECTION_RESET", "ADMISSION_LIMIT", "STREAM_LIMIT",
         "AUTH", "AUTHORIZATION_UNAVAILABLE", "DEVICE_REJECTED", "CONNECTION", "LOCAL_PORT",
         "HTTP_STREAM_INTERRUPTED", "CONNECTION_LIMIT", "DEVICE_OFFLINE", "FORBIDDEN", "HTTP_4XX",
         "HTTP_5XX_UNKNOWN", "HTTP_429", "INCOMPLETE", "INVALID_BODY", "NOT_DISPATCHED",
+        "INVALID_TIMING_HEADER", "INVALID_TIMING_RANGE", "INVALID_PREFIX", "SHORT_BODY", "EXTRA_BODY",
         "OWNER_NOT_READY", "OVERSIZE_ERROR", "RESOURCE_EXHAUSTED", "ROTATION_FREEZE", "TIMEOUT",
         "UNEXPECTED_STATUS", "WRONG_EXIT",
     }
@@ -575,8 +778,10 @@ def report_step(args, stage, step=None):
         "METRICS_INVALID", "ABOVE_MAX_P95", "BELOW_MIN_RPS", "BELOW_MIN_EXIT_RPS",
         "DUPLICATE_RECEIPT", "INCOMPLETE_RUN", "METRICS_UNAVAILABLE", "MISSING_EXIT",
         "RECEIPT_MISMATCH", "REQUEST_ERRORS", "HEALTH_SNAPSHOT_UNAVAILABLE", "SESSION_SNAPSHOT_UNAVAILABLE",
+        "FLEET_MAINTENANCE_FAILED", "FLEET_CHECKPOINT_FAILED",
         "RECEIPT_SNAPSHOT_UNAVAILABLE", "RECEIPT_FINALIZATION_UNAVAILABLE",
         "RECEIPT_RECONCILIATION_FAILED", "POSTFLIGHT_FAILED", "CLEANUP_FAILED",
+        "INTERRUPTION_MISMATCH", "RECOVERY_MISMATCH", "REDIS_COUNTERS_UNAVAILABLE",
     }
 
     def integer(value):
@@ -627,6 +832,42 @@ def report_step(args, stage, step=None):
           f"{attempted if attempted is not None else '?'} valid  {rate}  p95={p95_text}  "
           f"payload={payload_text}  exitRps={exit_text}  errors={codes(step.get('errors'), error_names)}  "
           f"failures={codes(step.get('failures'), failure_names)}", flush=True)
+    peaks = step.get("redisPeakMs")
+    labels = {"fsync": "file sync", "write": "file write", "command": "command", "other": "other"}
+    if (target == "local" and isinstance(peaks, dict) and peaks.keys() == labels.keys()
+            and all(type(ms) is int and (ms == 0 or 5 <= ms <= 86_400_000) for ms in peaks.values())):
+        recorded = [f"{label} {peaks[key]} ms" for key, label in labels.items() if peaks[key]]
+        if recorded:
+            print("  Redis peaks including warm-up · " + " · ".join(recorded), flush=True)
+    if target == "local" and profile in PROFILES and "bodyMismatches" in step:
+        try:
+            check_body_mismatches(step, PROFILES[profile][1])
+        except LoadError:
+            return
+        data = step["bodyMismatches"]
+        low, high = data["minOffset"], data["maxOffset"]
+        offsets = "none" if low is None else str(low) if low == high else f"{low} to {high}"
+        print(f"  First differing payload byte (zero-based) · {offsets}  ·  "
+              f"unconfirmed comparisons {data['unconfirmed']}", flush=True)
+    if target == "local" and ok and "pathTiming" in step:
+        timing = step["pathTiming"]
+        try:
+            check_path_timing(timing, ok)
+        except LoadError:
+            return
+        stages = {"toOriginMs": "start to origin", "uploadMs": "request body", "originMs": "origin work",
+                  "toHeadersMs": "returning headers", "receiveMs": "response body"}
+        slow = timing.get("slowest")
+        main = max(stages, key=lambda k: timing[k]["mean"])
+        summary = (f"  Largest mean stage · {stages[main]} {timing[main]['mean']:.3f} ms "
+                   f"of {timing['totalMs']['mean']:.3f} ms")
+        if slow and slow["count"] < ok:
+            extra = {k: slow["means"][k] - timing[k]["mean"] for k in stages}
+            change = max(extra, key=extra.get)
+            if extra[change] > 0.001:
+                summary += (f"  ·  slowest {slow['count']} of {ok} verified calls · "
+                            f"largest increase in {stages[change]} (+{extra[change]:.3f} ms)")
+        print(summary, flush=True)
 
 
 def h2_window(args):
@@ -635,11 +876,17 @@ def h2_window(args):
     return 5120 if args.h2_window_kib is None else args.h2_window_kib
 
 
-def measure(args, stage, config, token, caller_observer=None):
+def measure(args, stage, config, token, caller_observer=None, timing_fd=None):
     request = {**stage, **config, "target": args.target, "connection": args.connection,
                "generatorWorkers": args.generator_workers, "h2WindowKiB": h2_window(args), "bearer": token.decode("ascii")}
-    with subprocess.Popen(["node", str(HERE / "http-load.cjs")], stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+    command = ["node", str(HERE / "http-load.cjs")]
+    options = {}
+    if timing_fd is not None:
+        require(args.path_timing and args.target == "local", "Resource timing requires a local path test.")
+        command.extend(["--resource-window", str(timing_fd)])
+        options["pass_fds"] = (timing_fd,)
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, **options) as process:
         try:
             if caller_observer:
                 caller_observer.start_caller(process)
@@ -659,7 +906,8 @@ def check_path_timing(timing, ok):
     stages = ("toOriginMs", "uploadMs", "originMs", "toHeadersMs", "receiveMs")
     fields = ("mean", "p50", "p95", "p99", "max")
     error = "Invalid or incomplete local path timings."
-    require(isinstance(timing, dict) and set(timing) == {"count", *stages, "totalMs"}
+    required = {"count", *stages, "totalMs"}
+    require(isinstance(timing, dict) and set(timing) in (required, required | {"slowest"})
             and type(timing["count"]) is int and timing["count"] == ok, error)
     for name in (*stages, "totalMs"):
         stats = timing[name]
@@ -676,6 +924,62 @@ def check_path_timing(timing, ok):
     if ok:
         # Each of the five stages and the total is rounded to 0.001 ms.
         require(abs(sum(timing[k]["mean"] for k in stages) - timing["totalMs"]["mean"]) <= 0.003001, error)
+    if "slowest" not in timing:  # Older aggregate reports have no same-call subset.
+        return
+    slow = timing["slowest"]
+    if not ok:
+        require(slow is None, error)
+        return
+    require(isinstance(slow, dict) and set(slow) == {"count", "cutoffMs", "means"}
+            and type(slow["count"]) is int and slow["count"] == (ok + 19) // 20
+            and isinstance(slow["means"], dict) and set(slow["means"]) == {*stages, "totalMs"}, error)
+    means = slow["means"]
+    require(all(type(value) in (int, float) and 0 <= value <= 60_000
+                for value in (*means.values(), slow["cutoffMs"])), error)
+    # A component of the subset cannot exceed the whole sample's maximum
+    # or consume more than the total time in that stage (allow rounding).
+    require(slow["cutoffMs"] <= means["totalMs"] and means["totalMs"] >= timing["totalMs"]["mean"]
+            and abs(sum(means[k] for k in stages) - means["totalMs"]) <= 0.003001
+            and all(v <= timing[k]["max"] and
+                    (v - 0.000501) * slow["count"] <= (timing[k]["mean"] + 0.000501) * ok
+                    for k, v in means.items()), error)
+
+
+def check_http_initial_response_windows(args, step):
+    """Reconcile opt-in relay OPEN grants without requiring the requested cap."""
+    if args.http_window_kib is None or step["ok"] == 0:
+        return
+    error = "Invalid local HTTP initial response window counters."
+    metrics = step.get("metrics")
+    counters = metrics.get("httpInitialResponseWindows") if isinstance(metrics, dict) else None
+    require(isinstance(counters, dict) and
+            set(counters) == {key for key, _ in HTTP_INITIAL_WINDOW_BUCKETS} and
+            all(type(counters[key]) is int and 0 <= counters[key] <= 1_000_000
+                for key, _ in HTTP_INITIAL_WINDOW_BUCKETS), error)
+    total = sum(counters.values())
+    require(step["ok"] <= total <= step["attempted"], error)
+    require(all(counters[key] == 0 or ceiling <= args.http_window_kib
+                for key, ceiling in HTTP_INITIAL_WINDOW_BUCKETS), error)
+
+
+def check_body_mismatches(step, download):
+    """Check offsets of the first differing byte, never the bytes themselves."""
+    error = "Invalid synthetic response mismatch counters."
+    errors = step.get("errors")
+    count = errors.get("INVALID_BODY", 0) if isinstance(errors, dict) else 0
+    if not count:
+        require("bodyMismatches" not in step, error)
+        return
+    data = step.get("bodyMismatches")
+    require(type(count) is int and 0 < count <= 1_000_000 and isinstance(data, dict)
+            and set(data) == {"minOffset", "maxOffset", "unconfirmed"}, error)
+    low, high, unknown = data["minOffset"], data["maxOffset"], data["unconfirmed"]
+    require(type(unknown) is int and 0 <= unknown <= count, error)
+    if unknown == count:
+        require(low is None and high is None, error)
+    else:
+        require(type(low) is int and type(high) is int and 0 <= low <= high < download
+                and (low == high or count - unknown >= 2), error)
 
 
 def check_result(args, stage, step):
@@ -717,8 +1021,17 @@ def check_result(args, stage, step):
             and (step["ok"] or "REQUEST_ERRORS" in step["failures"])
             and sum(step["errors"].values()) == step["failed"], "Inconsistent load result.")
     require(("pathTiming" in step) == args.path_timing, "Unexpected or missing local path timings.")
+    if "cpuWindowMs" in step:
+        value = step["cpuWindowMs"]
+        require(args.path_timing and args.target == "local" and type(value) in (int, float)
+                and 0 < value <= 750_000, "Invalid local resource interval.")
     if args.path_timing:
         check_path_timing(step["pathTiming"], step["ok"])
+    check_http_initial_response_windows(args, step)
+    if args.target == "local":
+        check_body_mismatches(step, sizes[1])
+    else:
+        require("bodyMismatches" not in step, "Unexpected local body diagnostics.")
     if args.min_rps is not None and step["ok"] * 1000 < args.min_rps * step["elapsedMs"]:
         step["failures"].append("BELOW_MIN_RPS")
     # Compare independent receipt counts over the *same* time, including
@@ -740,11 +1053,20 @@ def fingerprint(binary):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+FIXTURE_PROCESSES = frozenset(("relay", "redis", "exitA", "exitB", "originA", "originB"))
+
+
 def process_snapshot(stack):
     """Only ask for the worker PIDs we just started. CPU time in seconds and RSS in KiB."""
     children = {"relay": stack.relay, "redis": stack.redis,
                 "exitA": stack.clients["a"], "exitB": stack.clients["b"],
                 "originA": stack.status["a"].child, "originB": stack.status["b"].child}
+    if getattr(stack, "fleet", None) is not None:
+        children["idleSdk"] = stack.fleet.child
+    return child_snapshot(children)
+
+
+def child_snapshot(children):
     names = {child.process.pid: key for key, child in children.items() if child.process.poll() is None}
     now = time.monotonic()
     values = {}
@@ -768,8 +1090,67 @@ def process_snapshot(stack):
     return now, values
 
 
+def endpoint_snapshot(stack):
+    """Retry one incomplete resource sample outside timed traffic, without mixing timestamps."""
+    first = process_snapshot(stack)
+    expected = FIXTURE_PROCESSES | {"idleSdk"} if getattr(stack, "fleet", None) is not None else FIXTURE_PROCESSES
+    if first[1].keys() == expected:
+        return first
+    second = process_snapshot(stack)
+    return second if len(second[1]) >= len(first[1]) else first
+
+
+def record_process_usage(step, before, after, samples, observer):
+    usage = process_usage(before, after, samples)
+    step["processes"] = usage
+    if observer == "cpu-path":
+        # The full profile always drives both exits and origins. Match the
+        # offline CPU summary, which requires a positive delta for each role.
+        values = [step.get("generatorCpuMs"), *(proc["cpuMs"] for proc in usage.values())]
+        if usage.keys() != FIXTURE_PROCESSES or not all(
+                type(ms) in (int, float) and 0 < ms <= 100_000_000_000_000 for ms in values):
+            mark(step, "HEALTH_SNAPSHOT_UNAVAILABLE")
+
+
 @contextmanager
+def measurement_boundaries(stack, enabled):
+    """Bracket the measured calls, outside warm-up and final summary work.
+
+    A private socketpair exchanges just two single-byte barriers with the
+    caller. Neither the request path nor worker threads send any signals.
+    """
+    if not enabled or os.name != "posix":
+        yield None, []
+        return
+    snapshots = []
+    parent, child = socket.socketpair()
+
+    def observe():
+        with parent:
+            for expected in (b"B", b"E"):
+                request = parent.recv(1)
+                if not request:  # The child failed or stopped during warm-up.
+                    break
+                require(request == expected, "Unexpected resource timing signal.")
+                snapshots.append(endpoint_snapshot(stack))
+                parent.sendall(expected)
+
+    with child, ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(observe)
+        try:
+            yield child.fileno(), snapshots
+        finally:
+            # Release our duplicate before joining, even if Popen failed.
+            child.close()
+            pending.result()
+
+
 def sample_processes(stack, enabled):
+    return sample_resources(lambda: process_snapshot(stack), enabled, interval=1, limit=700)
+
+
+@contextmanager
+def sample_resources(snapshot, enabled, *, interval, limit):
     # Keep sampler work off the request path. Only this disposable stack's
     # known children are included, and a failed step always joins the worker.
     samples = []
@@ -779,8 +1160,8 @@ def sample_processes(stack, enabled):
     stop = Event()
 
     def poll():
-        while len(samples) < 700 and not stop.wait(1):
-            samples.append(process_snapshot(stack))
+        while len(samples) < limit and not stop.wait(interval):
+            samples.append(snapshot())
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(poll)
@@ -814,15 +1195,60 @@ def process_usage(before, after, samples=()):
     return usage
 
 
-def redis_scripts(layout):
-    """Read only aggregate script counters on the local fixture's private Redis."""
+def redis_sample(layout, *, start):
+    """Observe only the disposable mTLS Redis created for this local profile."""
     directory = layout.root / "relay/redis"
     context = ssl.create_default_context(cafile=str(directory / "redis-ca.pem"))
     context.load_cert_chain(str(directory / "redis-client-cert.pem"), str(directory / "redis-client-key.pem"))
     with socket.create_connection(("127.0.0.1", layout.redis_port), timeout=2) as conn:
         with context.wrap_socket(conn, server_hostname="127.0.0.1") as tls, tls.makefile("rb") as reader:
-            tls.sendall(b"*2\r\n$4\r\nINFO\r\n$12\r\ncommandstats\r\n")
-            return parse_script_counts(reader)
+            # Reuse the commandstats round trip. Clear only the fixture's
+            # diagnostic history so provisioning and earlier steps don't
+            # contribute peaks. Never change persistence or script counters.
+            action = b"$5\r\nRESET" if start else b"$6\r\nLATEST"
+            tls.sendall(b"*2\r\n$4\r\nINFO\r\n$12\r\ncommandstats\r\n"
+                        b"*2\r\n$7\r\nLATENCY\r\n" + action + b"\r\n")
+            scripts = parse_script_counts(reader)
+            if start:
+                require(re.fullmatch(rb":[0-9]{1,6}\r\n", reader.readline(16)),
+                        "Redis latency monitor could not start a fresh sample.")
+                return scripts, None
+            return scripts, parse_redis_peaks(reader)
+
+
+def parse_redis_peaks(reader):
+    """LATENCY LATEST returns [event, unix time, latest ms, maximum ms] per event."""
+    error = "Missing or malformed Redis latency sample."
+
+    def integer(prefix):
+        line = reader.readline(24)
+        require(line.startswith(prefix) and line.endswith(b"\r\n") and line[1:-2].isdigit(), error)
+        return int(line[1:-2])
+
+    peaks = dict(fsync=0, write=0, command=0, other=0)
+    seen = set()
+    count = integer(b"*")
+    require(count <= 128, error)
+    for _ in range(count):
+        require(integer(b"*") == 4, error)
+        size = integer(b"$")
+        require(1 <= size <= 128, error)
+        name = reader.read(size)
+        require(len(name) == size and reader.read(2) == b"\r\n" and name not in seen, error)
+        seen.add(name)
+        integer(b":")  # Discard timestamps and event names.
+        latest, peak = integer(b":"), integer(b":")
+        require(5 <= latest <= peak <= 86_400_000, error)
+        if name == b"aof-fsync-always":
+            key = "fsync"
+        elif name in (b"aof-write", b"aof-write-alone", b"aof-write-active-child", b"aof-write-pending-fsync"):
+            key = "write"
+        elif name in (b"command", b"fast-command"):
+            key = "command"
+        else:
+            key = "other"
+        peaks[key] = max(peaks[key], peak)
+    return peaks
 
 
 def parse_script_counts(reader):
@@ -854,6 +1280,51 @@ def script_delta(before, after):
     return dict(calls=calls, microseconds=micros)
 
 
+def _apply_http_window_config(path, values, *, section, label):
+    """Add the opt-in HTTP window settings without replacing existing keys."""
+    source = path.read_text(encoding="utf-8")
+    try:
+        parsed = tomllib.loads(source)
+    except tomllib.TOMLDecodeError:
+        raise LoadError(f"Cannot safely apply HTTP window settings to the {label} config.") from None
+    target = parsed if section is None else parsed.get(section, {})
+    require(isinstance(target, dict) and not any(key in target for key in values),
+            f"The {label} config already defines an HTTP window setting.")
+    lines = "\n".join(f"{key} = {value}" for key, value in values.items())
+    if section is None:
+        updated = lines + "\n" + source
+    elif section not in parsed:
+        updated = "\n".join(f"{section}.{key} = {value}" for key, value in values.items()) + "\n" + source
+    else:
+        header = re.search(rf"(?m)^[ \t]*\[{re.escape(section)}\][ \t]*(?:#.*)?$", source)
+        require(header is not None, f"The {label} config has an incompatible existing [{section}] section.")
+        updated = source[:header.end()] + "\n" + lines + source[header.end():]
+    # A line that looks like a table header could be inside a multiline
+    # string. Verify the intended fields and the rest of the fixture.
+    expected = {**parsed, **values} if section is None else {**parsed, section: {**target, **values}}
+    error = f"Cannot safely apply HTTP window settings to the {label} config."
+    try:
+        require(tomllib.loads(updated) == expected, error)
+    except tomllib.TOMLDecodeError:
+        raise LoadError(error) from None
+    demo.prepare._write(path, updated)
+
+
+def _configure_http_windows(layout, ceiling):
+    # Standard exits cannot reserve 128 MiB. In the queue control the
+    # relay caps the negotiation at 128 KiB while exits offer 1 MiB.
+    exit_ceiling = 1024 if ceiling == HTTP_WINDOW_CONTROL_KIB else ceiling
+    _apply_http_window_config(
+        layout.root / "relay/relay.toml",
+        {"max_queue_bytes": HTTP_WINDOW_RELAY_QUEUE_KIB * 1024, "http_window_kib": ceiling},
+        section=None, label="relay")
+    for config in (layout.client_a_config, layout.client_b_config):
+        _apply_http_window_config(
+            config,
+            {"max_queue_bytes": HTTP_WINDOW_EXIT_QUEUE_KIB * 1024, "http_window_kib": exit_ceiling},
+            section="limits", label="exit")
+
+
 def local(args, stages, report):
     binary_dir = (args.bin_dir or ROOT / "target/release").resolve()
     if args.caller_rtt_ms:
@@ -864,10 +1335,16 @@ def local(args, stages, report):
         require((binary_dir / name).is_file() and os.access(binary_dir / name, os.X_OK),
                 f"Build {name} with cargo build --release --locked or specify --bin-dir.")
     report["binarySha256"] = {name: fingerprint(binary_dir / name) for name in ("tunnel-relay", "tunnel-exit-node")}
-    for profile in args.profiles.split(","):
+    profiles = ["all"] if args.fleet is not None and args.fleet.payload == "all" else args.profiles.split(",")
+    for profile in profiles:
         with tempfile.TemporaryDirectory(prefix="au-http-load-", dir="/tmp") as temp:
             layout = demo._build_layout(Path(temp), bin_dir=binary_dir, consumer_algorithm=demo.prepare.ML_DSA_65)
-            if args.relay_queue_kib is not None:
+            if args.path_timing:
+                with (layout.root / "relay/redis/redis.conf").open("a", encoding="utf-8") as config:
+                    config.write("\nlatency-monitor-threshold 5\n")
+            if args.http_window_kib is not None:
+                _configure_http_windows(layout, args.http_window_kib)
+            elif args.relay_queue_kib is not None:
                 config = layout.root / "relay/relay.toml"
                 demo.prepare._write(config, f"max_queue_bytes = {args.relay_queue_kib * 1024}\n" + config.read_text())
                 report["relayQueueKiB"] = args.relay_queue_kib
@@ -876,6 +1353,15 @@ def local(args, stages, report):
                     demo.prepare._write(config, f"limits.max_queue_bytes = {args.exit_queue_kib * 1024}\n" +
                                         config.read_text())
                 report["exitQueueKiB"] = args.exit_queue_kib
+            if args.interrupt_kib is not None:
+                with interrupt_data_socket(layout, profile, args.interrupt_kib) as cut:
+                    local_profile(args, stages, report, profile, layout)
+                if report["steps"]:
+                    step = report["steps"][0]
+                    check_interruption(step, cut.connections, cut.interruptions)
+                    if timing := cut.timing_ms():
+                        step["recoveryTimingMs"] = timing
+                return
             with delayed_tunnel(layout, args.tunnel_rtt_ms), delayed_catalog(layout, args.redis_rtt_ms):
                 if not local_profile(args, stages, report, profile, layout):
                     break
@@ -889,12 +1375,17 @@ def local_profile(args, stages, report, profile, layout):
         observer = Profile(args.observer, layout.root)
     stack = LoadStack(layout, profile, args.delay_ms, args.origin_close, observer, args.path_timing,
                       start_gap=args.exit_start_gap_seconds)
+    if args.fleet is not None:
+        import http_load_fleet
+        stack.fleet = http_load_fleet.Fleet(args.fleet, stack, report, sys.modules[__name__])
     if args.exit_start_gap_seconds is not None:
         report["exitStartGapSeconds"] = args.exit_start_gap_seconds
     selector = report["selector"]
     config = dict(port=layout.consumer_port, metricsPort=stack.metrics, ca=layout.consumer_ca.read_text(),
                   id={"group":layout.group_id, "a":layout.client_a_id, "b":layout.client_b_id}[selector],
                   selector=selector, service=layout.service_id)
+    if args.fleet is not None:
+        config["expectedSessions"] = args.fleet.connected
     if args.path_timing:
         report["pathTiming"] = config["pathTiming"] = True
     current = []
@@ -923,14 +1414,20 @@ def local_profile(args, stages, report, profile, layout):
                 mark(step, "RECEIPT_RECONCILIATION_FAILED")
 
     postflight_ok = True
+    previous = None
     try:
         stack.start()
+        if stack.fleet is not None:
+            stack.fleet.connect()
+        all_profiles = profile == "all"
         for stage in stages:
-            if stage["profile"] == profile:
+            if all_profiles or stage["profile"] == profile:
                 report_step(args, stage)
                 token = demo.fresh_token(layout.root, ttl=780)
                 try:
                     before = stack.snapshots()
+                    if previous is not None and not same_sessions(current[-1], previous, before):
+                        break
                 except Exception:
                     if current:
                         mark(current[-1], "SESSION_SNAPSHOT_UNAVAILABLE")
@@ -940,23 +1437,36 @@ def local_profile(args, stages, report, profile, layout):
                     observer.start(stack)
                 # Keep Redis queries outside the measured traffic. This
                 # window includes warm-up and background authority work.
-                scripts_before = redis_scripts(layout) if args.path_timing else None
-                processes = process_snapshot(stack)
+                scripts_before = redis_sample(layout, start=True)[0] if args.path_timing else None
                 # One HTTP/2 connection per caller thread. Keep probes and
                 # metrics direct, and close all delayed links between stages.
                 with delayed_port(layout.consumer_port, args.caller_rtt_ms, args.generator_workers) as port:
-                    with sample_processes(stack, stage.get("seconds", 0) > 0) as samples:
+                    with sample_processes(stack, stage.get("seconds", 0) > 0) as samples, \
+                            measurement_boundaries(stack, args.path_timing) as (fd, boundaries):
+                        if fd is None:
+                            boundaries.append(endpoint_snapshot(stack))
                         step = measure(args, stage, dict(config, port=port), token,
-                                       observer if args.observer == "cpu-path" else None)
+                                       observer if args.observer == "cpu-path" else None, fd)
+                        if fd is None:
+                            boundaries.append(endpoint_snapshot(stack))
                 report["steps"].append(step)
                 current.append(step)
                 try:
-                    step["processes"] = process_usage(processes, process_snapshot(stack), samples)
+                    require((fd is not None) == ("cpuWindowMs" in step) and len(boundaries) == 2,
+                            "Missing resource timing signals.")
+                    cpu_start, cpu_end = boundaries
+                    samples = [s for s in samples if cpu_start[0] < s[0] < cpu_end[0]]
+                    record_process_usage(step, cpu_start, cpu_end, samples, args.observer)
+                    if stack.fleet is not None:
+                        require(step["processes"].keys() == FIXTURE_PROCESSES | {"idleSdk"},
+                                "Incomplete fleet CPU and memory samples.")
                 except Exception:
                     mark(step, "HEALTH_SNAPSHOT_UNAVAILABLE")
                 if scripts_before is not None:
                     try:
-                        step["redisScripts"] = script_delta(scripts_before, redis_scripts(layout))
+                        scripts_after, peaks = redis_sample(layout, start=False)
+                        step["redisScripts"] = script_delta(scripts_before, scripts_after)
+                        step["redisPeakMs"] = peaks
                     except (LoadError, OSError, ValueError):
                         mark(step, "REDIS_COUNTERS_UNAVAILABLE")
                 if observer:
@@ -964,13 +1474,29 @@ def local_profile(args, stages, report, profile, layout):
                     if step["diagnostics"]["status"] != "ok":
                         mark(step, "PROFILE_UNAVAILABLE")
                 try:
-                    check_sessions(step, before, stack.snapshots(), args.require_rotation)
+                    previous = stack.snapshots()
+                    rotation_required = args.require_rotation and (not all_profiles or len(current) == 1)
+                    check_sessions(step, before, previous, rotation_required)
                 except Exception:
                     mark(step, "SESSION_SNAPSHOT_UNAVAILABLE")
                 collect_receipts()
+                if stack.fleet is not None:
+                    try:
+                        http_load_fleet.check_maintenance(step["metrics"], args.fleet.connected,
+                                                          stage["seconds"], require)
+                    except (LoadError, KeyError, TypeError):
+                        mark(step, "FLEET_MAINTENANCE_FAILED")
                 report_step(args, stage, step)
                 if any(failure_stops_load(existing) for existing in current):
                     break
+                if stack.fleet is not None and all_profiles and len(current) < len(stages):
+                    # The owner scan runs after collection and before the
+                    # next warm-up. It cannot reset the rotation baseline.
+                    try:
+                        stack.fleet.snapshot(stage["profile"], checkpoint=True, rotation=args.require_rotation)
+                    except (LoadError, OSError, ValueError, KeyError):
+                        mark(step, "FLEET_CHECKPOINT_FAILED")
+                        break
         try:
             require(all(child.process.poll() is None for child in [stack.redis, stack.relay, *stack.clients.values()]),
                     "A fixture process exited under load.")
@@ -979,6 +1505,9 @@ def local_profile(args, stages, report, profile, layout):
                            timeout=45, message="An exit did not recover after load.")
             if current:
                 current[-1]["postCheckMs"] = round(1000 * (time.monotonic() - recovery))
+                check_postflight_sessions(current[-1], previous, stack.snapshots)
+            if stack.fleet is not None:
+                stack.fleet.finish()
         except Exception:
             if current:
                 mark(current[-1], "POSTFLIGHT_FAILED")
@@ -1082,6 +1611,11 @@ def live(args, stages, report):
     bundle = args.bundle.resolve()
     config = live_config(bundle, args.target)
     on_laptop = args.target == "laptop"
+    previous = None
+
+    def laptop_snapshot():
+        return {"l": session_snapshot(bundle / "app/target/debug/tunnel-exit-node", bundle / "device/client.toml")}
+
     with laptop(bundle) if on_laptop else nullcontext() as client:
         token = demo.fresh_token(bundle)
         # The laptop opens two outbound CloudFront sockets at startup.
@@ -1095,10 +1629,11 @@ def live(args, stages, report):
             time.sleep(1)
         for stage in stages:
             ttl = step_ttl(stage)
-            laptop_args = (bundle / "app/target/debug/tunnel-exit-node", bundle / "device/client.toml")
             report_step(args, stage)
             try:
-                before = session_snapshot(*laptop_args) if on_laptop else None
+                before = laptop_snapshot() if on_laptop else None
+                if previous is not None and not same_sessions(report["steps"][-1], previous, before):
+                    break
             except Exception:
                 if report["steps"]:
                     mark(report["steps"][-1], "SESSION_SNAPSHOT_UNAVAILABLE")
@@ -1108,7 +1643,8 @@ def live(args, stages, report):
             report["steps"].append(step)
             if on_laptop:
                 try:
-                    check_sessions(step, {"l": before}, {"l": session_snapshot(*laptop_args)}, args.require_rotation)
+                    previous = laptop_snapshot()
+                    check_sessions(step, before, previous, args.require_rotation)
                 except Exception:
                     mark(step, "SESSION_SNAPSHOT_UNAVAILABLE")
             report_step(args, stage, step)
@@ -1120,6 +1656,8 @@ def live(args, stages, report):
         try:
             require(not client or client.process.poll() is None, "The laptop exit stopped during the test.")
             require(ready(config, demo.fresh_token(bundle)), "The chosen exit failed its final status check.")
+            if on_laptop and report["steps"]:
+                check_postflight_sessions(report["steps"][-1], previous, laptop_snapshot)
         except Exception:
             if report["steps"]:
                 mark(report["steps"][-1], "POSTFLIGHT_FAILED")
@@ -1196,6 +1734,12 @@ def main(argv=None):
                   warmup=args.warmup, requestedSteps=len(stages), plan=stages, requireRotation=args.require_rotation,
                   maxP95Ms=args.max_p95_ms, maxIntervalP95Ms=args.max_interval_p95_ms,
                   minRps=args.min_rps, minExitRps=args.min_exit_rps, steps=[])
+    if args.interrupt_kib is not None:
+        report["interruptAfterKiB"] = args.interrupt_kib
+    if args.http_window_kib is not None:
+        report.update(httpWindowKiB=args.http_window_kib,
+                      relayQueueKiB=HTTP_WINDOW_RELAY_QUEUE_KIB,
+                      exitQueueKiB=HTTP_WINDOW_EXIT_QUEUE_KIB)
     try:
         (local if args.target == "local" else live)(args, stages, report)
         if len(report["steps"]) == len(stages) and not any(x["failures"] for x in report["steps"]):

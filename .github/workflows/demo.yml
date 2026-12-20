@@ -23,7 +23,7 @@ on:
       - 'site/docs/*.html'
       - 'scripts/http-production-check.py'
       - 'scripts/http-load*'
-      - 'scripts/http_load_profile.py'
+      - 'scripts/http_load*.py'
       - 'scripts/test-http-load*'
       - 'scripts/test_http_load*.py'
       - '.github/workflows/http-load.yml'
@@ -36,6 +36,8 @@ on:
       - 'crates/tunnel-exit-node/**'
       - 'crates/tunnel-relay/**'
       - 'crates/tunnel-catalog/**'
+      - 'crates/tunnel-test-harness/examples/http_fleet*'
+      - 'crates/tunnel-test-harness/examples/http_fleet/**'
       - 'Cargo.lock'
       - 'scripts/adapters-demo.sh'
       - 'scripts/ci/setup-openssl-35.sh'
@@ -67,7 +69,7 @@ on:
       - 'site/docs/*.html'
       - 'scripts/http-production-check.py'
       - 'scripts/http-load*'
-      - 'scripts/http_load_profile.py'
+      - 'scripts/http_load*.py'
       - 'scripts/test-http-load*'
       - 'scripts/test_http_load*.py'
       - '.github/workflows/http-load.yml'
@@ -80,6 +82,8 @@ on:
       - 'crates/tunnel-exit-node/**'
       - 'crates/tunnel-relay/**'
       - 'crates/tunnel-catalog/**'
+      - 'crates/tunnel-test-harness/examples/http_fleet*'
+      - 'crates/tunnel-test-harness/examples/http_fleet/**'
       - 'Cargo.lock'
       - 'scripts/adapters-demo.sh'
       - 'scripts/ci/setup-openssl-35.sh'
@@ -139,6 +143,8 @@ jobs:
           python3 -I -B scripts/test_http_load_delay.py
           python3 -I -B scripts/test_http_load_receipts.py
           python3 -I -B scripts/test_http_load_profile.py
+          python3 -I -B scripts/test_http_load_recovery.py
+          python3 -I -B scripts/test_http_load_fleet.py
           python3 -I -B scripts/test_http_load_summary.py
           python3 -I -B scripts/test_http_load_sockets.py
           python3 -I -B scripts/test_http_load_replay.py
@@ -170,6 +176,48 @@ jobs:
           sudo apt-get install -y --no-install-recommends redis-server
           rustup toolchain install 1.100.1 --profile minimal
           cargo build --locked --bins -p tunnel-relay -p tunnel-exit-node
+          cargo build --locked -p tunnel-test-harness --example http_fleet
+      - name: Verify independent idle exits, busy group and large recovery profile
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/agent-uplink-openssl/3.5.10/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          ulimit -Sn 8192
+          python3 -I -B scripts/http-load.py fleet --bin-dir target/debug --selector group \
+            --registered 32 --connected 12 --connect-rate 20 --connect-concurrency 4 --observe --rebuild-index \
+            --idle-seconds 1 --payload all --seconds 3 --followup-seconds 2 --concurrency 4 \
+            --rate 16 --min-rps 1 --min-exit-rps 1 --out "$RUNNER_TEMP/http-fleet"
+          python3 -I -B - "$RUNNER_TEMP/http-fleet/report.json" <<'PY'
+          from pathlib import Path
+          import json, sys
+          report = json.loads(Path(sys.argv[1]).read_bytes())
+          assert report["status"] == "pass" and report["selector"] == "group"
+          assert [step["profile"] for step in report["steps"]] == ["small", "medium", "upload", "download"]
+          for step in report["steps"]:
+              assert step["attempted"] == step["ok"] and step["failures"] == []
+              assert all(step["exits"][key] > 0 for key in ("a", "b"))
+              assert step["metrics"]["optional"]["maintenance"]["inFlight"]["max"] <= 64
+          fleet = report["fleet"]
+          assert report["minExitRps"] == 1 and fleet["registrationPages"] == 2
+          assert fleet["registrationRedisScripts"]["calls"] >= fleet["registrationPages"] + 2
+          assert set(fleet["registrationRedisPeakMs"]) == {"fsync", "command", "write", "other"}
+          assert fleet["registered"] == 32 and fleet["recovery"]["keys"] > 32
+          assert fleet["connected"] == 12 and fleet["idle"] == 10
+          assert fleet["recoveryRedisScripts"]["calls"] > 0
+          assert set(fleet["recoveryProcesses"]) == {"worker", "redis"}
+          assert all("idleSdk" in s["processes"] for s in report["steps"])
+          assert fleet["rebuild"]["edges"] == 16
+          for phase in ("routesBefore", "routesAfter"):
+              assert fleet[phase]["individual"] == 4 and fleet[phase]["members"] == 2
+              assert 2 <= fleet[phase]["groupCalls"] <= 8
+          assert fleet["after"]["leases"]["verified"] == fleet["before"]["ready"] == 10
+          assert fleet["after"]["establishedDeviceSockets"] == 24
+          assert set(fleet["stageChecks"]) == {"small", "medium", "upload"}
+          for sample in fleet["stageChecks"].values():
+              assert sample["leases"]["verified"] == sample["ready"] == 10
+              assert sample["establishedDeviceSockets"] == 24
+              assert sample["session_changes"] == sample["recoveries_sum"] == 0
+          assert "idleSdk" in fleet["idleProcesses"]
+          PY
       - name: Verify small and large HTTP transfers through two real exits
         run: |
           set -euo pipefail
@@ -211,6 +259,23 @@ jobs:
           assert step["peakInFlight"] == 2 and step["elapsedMs"] >= 1100
           assert step["latencyMs"]["p95"] >= 1000
           assert step["exitRps"]["b"] == step["rps"] < 2
+          PY
+          # Only exit A's initial data connection is interrupted. No caller retries.
+          for payload in upload download; do
+            python3 -I -B scripts/http-load.py recovery --bin-dir target/debug --payload "$payload" \
+              --concurrency 4 --after-kib 512 --out "$RUNNER_TEMP/http-recovery-$payload"
+          done
+          # A matched pair should advertise the full ceiling at low concurrency.
+          python3 -I -B scripts/http-load.py local --bin-dir target/debug --connection h2 \
+            --profiles upload,download --steps 2 --requests 6 --warmup 2 --http-window-kib 512 \
+            --out "$RUNNER_TEMP/http-window"
+          python3 -I -B - "$RUNNER_TEMP/http-window/report.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          report = json.loads(Path(sys.argv[1]).read_bytes())
+          assert report["status"] == "pass" and len(report["steps"]) == 2
+          for step in report["steps"]:
+              assert step["metrics"]["httpInitialResponseWindows"] == {"le128": 0, "256": 0, "512": 6, "1024": 0}
           PY
       - name: Check published HTTP commands and generated service profiles
         run: |

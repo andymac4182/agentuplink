@@ -198,8 +198,21 @@ async function runOfflineChecks() {
     const state = clientState(exportEntries);
     const validation = model.validate(state);
     assert.equal(validation.ok, true, validation.errors.join('; '));
-    fs.writeFileSync(path.join(directory, 'client.toml'), model.serializeClientToml(state));
-    parseJsonResult(run(EXIT_BIN, ['config', 'check', '--config', path.join(directory, 'client.toml'), '--json'], directory), 'tunnel-exit-node config check');
+    const http = exportEntries.find(entry => entry.kind === 'http');
+    for (const httpWindowKib of model.HTTP_WINDOW_KIB) {
+      const profile = { ...state, httpWindowKib };
+      const exitPath = path.join(directory, 'client.toml');
+      fs.writeFileSync(exitPath, model.serializeClientToml(profile));
+      parseJsonResult(run(EXIT_BIN, ['config', 'check', '--config', exitPath, '--json'], directory), 'tunnel-exit-node config check');
+      const settings = model.relayHttpWindowToml(profile);
+      if (!settings) continue;
+      const relayPath = path.join(directory, 'relay.toml');
+      const recordsPath = path.join(directory, 'records.toml');
+      fs.writeFileSync(relayPath, settings + relayConfig(directory, relayProfile(http)));
+      fs.writeFileSync(recordsPath, catalogRecords(http));
+      const check = run(RELAY_BIN, ['provision-catalog', '--config', relayPath, '--records', recordsPath, '--dry-run'], directory);
+      assert.equal(check.status, 0, `relay refused ${httpWindowKib} KiB settings\n${check.stderr}`);
+    }
 
     for (const entry of exportEntries) {
       const relay = path.join(directory, `${entry.kind}-${entry.id.slice(0, 8)}-relay.toml`);

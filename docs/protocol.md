@@ -108,8 +108,11 @@ permits because the ingress cannot tell an initial opaque ticket from a
 replacement. The owner still checks the ticket, identity, epoch and session,
 admits only one candidate, and drains the per-stream fences before cutover.
 The eight slots are shared across the ingress. They do not change the
-steady state of two sockets per device. The dedicated mTLS listener keeps
-its own `2 × max_devices` limit.
+steady state of two sockets per device. The dedicated mTLS listener uses
+a separate pool with the same `2 × max_devices + 8` limit. WebSocket and
+MASQUE share that pool. A control must leave the eight data slots available.
+Capacity refusal still precedes upgrade or CONNECT acceptance and leaves
+the attachment ticket unused.
 
 **Pending-proof budget.** A key-proof socket has no identity until its proof verifies, so it does not take a device socket permit at the upgrade as an mTLS socket does. It takes one of 32 pending-proof slots per relay (`MAX_PENDING_DEVICE_PROOFS`), holds it only for the exchange (at most the 10 s proof deadline plus the bounded sends around it), and takes its device socket permit after the proof verifies. A `+keyproof` upgrade that finds no free slot is refused `429 SOCKET_LIMIT` before the upgrade, without touching device capacity. Sockets that offer the profile and then stay silent can therefore never make a relay refuse attached or mTLS devices, and hold at most 32 sockets of unauthenticated state; they are each closed `DEVICE_PROOF_INCOMPLETE` at the deadline. The budget is a fixed number, not a share of `max_devices`, because what it bounds is unauthenticated state: an honest proof occupies a slot for one round trip, so 32 slots admit hundreds of proofs per second, and a device refused for want of a slot retries with backoff. **Known limit:** the budget cannot tell honest sockets from hostile ones. Whoever keeps all 32 slots occupied delays new key-proof upgrades until the deadline frees slots; limiting connections per source belongs to the TLS terminator or host server, which is the only party that sees the source.
 
@@ -494,6 +497,45 @@ A `FIN` consumes a sequence number and half-closes its direction after all prece
 
 The shared RESET registry is `tunnel_protocol::reset_reason`: 4001 `AUTHORIZATION_EXPIRED`, 4002 `PROTOCOL`, 4003 `RECORD_LIMIT`, 4004 `ADAPTER_FAILURE`, 4005 `CANCELLED`, and 4006 `AUTHORIZATION_STALE`. A local deadline or challenge-window lapse without a revocation verdict uses 4006. Explicit authorization invalidation and an expired consumer token, grant snapshot or credential retain 4001. A filesystem consumer receives retryable 1011 `SESSION_LOST` for 4006 and terminal 1008 `AUTH_EXPIRED` for 4001. Both end the stream immediately; reconnecting requires full admission again and never automatically replays a mutation with an unknown outcome. Owner-liveness or catalog unavailability keeps its existing retryable session-loss behavior.
 
+Local reset stops adapter work immediately, retains a tombstone and accounts for any pre-reset in-flight peer frames in sequence as terminal discard. Receipt of peer RESET initiates local RESET if none has been emitted/queued; this closes both sequence directions without an endless reset exchange. Local cancellation may stop work before its queued RESET is transmitted. Terminal state and receive cursors remain until both directions' outstanding frames are accounted for. Only the owner initiates reclamation using `STREAM_FORGET`, carrying final cursor/terminal evidence. The connector retains even zero-frame REJECTED tombstones until that ordered message; it validates the evidence before releasing state. The owner serializes FORGET with QUIESCE and excludes an entry from a snapshot only when its FORGET precedes QUIESCE. An active drain/replay reference prohibits reclamation.
+
+`WINDOW_UPDATE` advertises an absolute cumulative DATA payload byte limit, scoped to stream and direction. Only increases extend credit; duplicate and delayed updates are harmless. A sender counts newly sequenced DATA bytes against that limit across all generations, while replay consumes no additional credit and terminal frames use the reserved capacity above. The receiver grants additional credit when adapter consumption releases buffer capacity, within the session-wide budget. Initial limits are exchanged during stream admission. Counters never wrap; exhausting their range closes the stream explicitly.
+
+Application encodings are negotiated by adapter capability. MCP, filesystem and computer-use operations keep their own schemas; large objects use bounded data frames. The filesystem WebSocket profile carries ordered 9P2000.L bytes. ACP's HTTP binding uses [http-forward/1](http-forwarding.md) and the application bridge defined in [acp.md](acp.md), preserving its request bodies and response streams without making application JSON-RPC IDs into tunnel sequence IDs. WebSocket frame boundaries do not imply application message boundaries. Every adapter defines bounded reassembly, request/response correspondence and terminal results.
+
+### Returning HTTP response credit
+
+An ACK confirms the receive cursor. The relay returns credit for a chunk
+only when the reader channel accepts that chunk. If the reader goes
+away first, the chunk stays at the head of the queue with its original
+byte charge. The next reader can still take it. The same rule keeps an
+undelivered FIN available. A RESET ordered after a FIN in the same
+batch takes precedence and discards unread bytes without granting
+more credit. The handoff does not prove the caller saw the response.
+
+The notification that wakes a waiting reader carries no credit. The
+actor first applies the ordered batch, then the reader requests the
+next chunk or FIN. The exit uses the same acceptance rule for request
+bytes. An interrupted upload read leaves the original bytes in order
+and charged, even if the reader went away during the handoff.
+
+If the writer is full or an earlier ACK or terminal needs its next
+slot, the owner keeps the increase on the stream. The advertised limit
+advances only when the writer accepts the update. The owner queues at
+most one retry per retained stream, in order of refusal. After a command
+for that session, it checks the active writer for room. The early retry
+skips frozen sessions. It services owed ACKs first. On a turn with no
+ACK debt, it retries refused FINs and RESETs whose own DATA is already
+sequenced, then checks at most eight credit updates before retrying
+parked writes. Another read or the regular 500 ms retry can settle
+the credit first. That removes the stream from the queue, so a later
+refusal starts at the back. `STREAM_FORGET` removes the retry with the
+stream. Rotation and recovery reissue the cumulative limit on the
+successor. A refused reissue also qualifies for an early retry, even
+if the limit has not increased since the socket changed.
+
+### Authorization deadlines during transfer
+
 For both an initial grant and a refresh, the exit measures
 `AUTHORIZATION_CONFIRMED.remaining_ms` from the start of its
 [challenge](cluster.md). A shorter grant can already have expired
@@ -502,15 +544,40 @@ shortened deadline on both clocks before confirming any adapter or
 releasing held input. A lapse on either clock discards that input
 and resets the stream with `AUTHORIZATION_STALE`, including when
 only a FIN is waiting or no DATA has arrived.
+
+The relay and exit start their timers at different points. The exit
+starts before queueing the challenge. The relay has only the time left
+on its own challenge clock when it decides to confirm. For a two-second
+window and 1.2 seconds inside the relay, the relay has at most 800 ms
+left. The exit measures the original span of at most two seconds from
+challenge creation, including the time already spent in the relay.
+Rounding is downward. The relay caps both intervals by the current
+remaining lifetime of the grant, caller token, safe owner lease and
+device credential. If any bound has less than a millisecond left, it
+refuses the challenge. A delayed answer cannot restart either timer.
+
+For HTTP, the exit spreads refreshes over five 100 ms maintenance ticks.
+With a two-second grant, the stream ID selects a target age of 500, 600,
+700, 800 or 900 ms. Grants shorter than 1,900 ms keep the usual 1,500 ms
+lead. An unusually slow confirmation can arrive with no full tick left.
+If it took at least 1,500 ms and is still valid, the exit can immediately
+request a fresh check. A short grant on a fast link waits for the usual
+poll to avoid a renewal loop.
+
+Delayed replies can leave many streams due on the same tick. The exit
+orders due renewals by the smaller of the time remaining on each grant's
+monotonic and wall clocks. The lower stream ID wins a tie. When the
+control writer is full, the exit retains one prepared challenge with
+its original nonce and deadline. It retries that challenge first if
+it is still eligible. The stream enters the refreshing state only
+when the writer accepts that challenge. Until a matching reply,
+the HTTP reader holds queued bytes, their receive credit and any FIN.
+Confirmation wakes a waiting reader even if no more frames arrive. A
+reset discards the queue and wakes the reader with the reset reason.
+
 An [HTTP exit](http-forwarding.md#pinned-in-code-gate-3) can report
 `not_dispatched` separately when the **first** grant lapses before
 dispatch. A 4006 reset on its own gives no execution guarantee.
-
-Local reset stops adapter work immediately, retains a tombstone and accounts for any pre-reset in-flight peer frames in sequence as terminal discard. Receipt of peer RESET initiates local RESET if none has been emitted/queued; this closes both sequence directions without an endless reset exchange. Local cancellation may stop work before its queued RESET is transmitted. Terminal state and receive cursors remain until both directions' outstanding frames are accounted for. Only the owner initiates reclamation using `STREAM_FORGET`, carrying final cursor/terminal evidence. The connector retains even zero-frame REJECTED tombstones until that ordered message; it validates the evidence before releasing state. The owner serializes FORGET with QUIESCE and excludes an entry from a snapshot only when its FORGET precedes QUIESCE. An active drain/replay reference prohibits reclamation.
-
-`WINDOW_UPDATE` advertises an absolute cumulative DATA payload byte limit, scoped to stream and direction. Only increases extend credit; duplicate and delayed updates are harmless. A sender counts newly sequenced DATA bytes against that limit across all generations, while replay consumes no additional credit and terminal frames use the reserved capacity above. The receiver grants additional credit when adapter consumption releases buffer capacity, within the session-wide budget. Initial limits are exchanged during stream admission. Counters never wrap; exhausting their range closes the stream explicitly.
-
-Application encodings are negotiated by adapter capability. MCP, filesystem and computer-use operations keep their own schemas; large objects use bounded data frames. The filesystem WebSocket profile carries ordered 9P2000.L bytes. ACP's HTTP binding uses [http-forward/1](http-forwarding.md) and the application bridge defined in [acp.md](acp.md), preserving its request bodies and response streams without making application JSON-RPC IDs into tunnel sequence IDs. WebSocket frame boundaries do not imply application message boundaries. Every adapter defines bounded reassembly, request/response correspondence and terminal results.
 
 ### Filesystem profile: 9P2000.L over WebSocket
 
@@ -611,6 +678,30 @@ apply.
    releases no extra replay space, adds no credit and consumes no
    sequence number. The sender needs both replay space and credit for
    its next chunk (M6-C443, M6-C445).
+   After queuing `ROTATE_COMMITTED`, the exit flushes pending output
+   and retries any HTTP or 9P write parked behind the freeze. A write
+   that still lacks credit or space stays parked with its FIN in order.
+   During normal service the exit retries previously refused feedback
+   on the active writer before serving unrelated output. It checks up to
+   eight streams per turn. An ACK goes before the same stream's window
+   update. ACKs deliberately held for coalescing stay held, and the early
+   retry never passes a queued prefix on the same stream. The receive
+   limit advances only when the writer accepts the update.
+   During a socket change, both writers can owe the same receive limit.
+   Each keeps an absolute byte offset. A fresh release extends the
+   largest outstanding or advertised limit for the stream. Merging
+   snapshots takes the maximum. If the replacement advertises the
+   increase first, the retiring writer cannot add it again (M6-C561).
+   The exit retries up to eight queued output frames in FIFO order per
+   actor turn. DATA leaves four slots for feedback. If the writer is full,
+   freeing enough slots wakes the actor. If the frame cannot fit in the
+   byte budget, a fall in the encoded bytes charged to the writer also
+   wakes it. With only replay or other retained state in the way, the
+   actor waits for events such as a peer ACK. Every wake rechecks both
+   limits. It grants no credit or replay space. Wakes have lower priority
+   than control and carrier events and stop during a freeze or recovery.
+   The 100 ms maintenance poll remains a fallback (M6-C444, M6-C547,
+   M6-C557, M6-C558).
 6. **Retire.** The owner sends `ROTATE_RETIRE`. Both sides close the old WebSocket and send `ROTATE_RETIRED` identifying its connection ID only when their old transport is closed. WebSocket Close/Close acknowledgement maps to transport retirement, never to stream FIN or operation completion. `ROTATE_COMPLETE` ends the attempt after retirement evidence; deadline-forced closure is recorded distinctly. Retirement evidence is the connector's own `ROTATE_RETIRED`, which the owner never fabricates, or, only after the absolute overlap deadline has force-closed the old transport, the owner's forced closure itself. The owner waits at most one further handshake budget after that deadline for the connector's attestation; if it has still not arrived, the attempt completes on the forced closure alone with `ROTATE_COMPLETE` marked `forced`, an empty `reply_to`, a distinct missing-retirement reason and a distinct diagnostic record, and any later `ROTATE_RETIRED` for that attempt is stale and ignored. That grace bounds only the wait for a control message, never the old transport's lifetime, and it does not extend any budget. Long-lived streams, fids, HTTP responses and operations continue on `n` without reopening their adapters. No next candidate is admitted while old transport resources remain; after a forced completion the owner's old transport resources are already released, and a connector that still holds its half is required by its own deadline to force-close it before the next attempt.
 
 All stream entries, including cancelled/reset tombstones, stay in the drain roster until that attempt completes. Cancellation can stop adapter delivery while the transport still receives and accounts for old bytes in order. A stream's FIN or cancellation must not remove an unacknowledged prefix from the snapshot. Final-state reclamation requires both directions' outstanding frames to be accounted for and no drain/replay reference; admission stops when the negotiated tracked-entry cap is full. Roster and fence messages must fit both the entry cap and the control-message byte cap. There is no unbounded snapshot pagination.
@@ -642,6 +733,21 @@ When a non-owner relay terminates the data carrier, the physical close reaches
 the owner through a peer hop and the request can arrive first (task row
 M7-C178). A close observed after the request names a carrier the owner already
 released and changes nothing.
+
+A final inbound frame can reach the session actor before the message that
+reports the same socket's loss. The relay marks that exact data writer
+before closing its queue, on both local and peer ingress. For a retained
+stream on the active rotating connection, the relay can then owe a cumulative
+ACK, reissue unused window credit or keep an unsent terminal in order.
+The exit writer marks its carrier failed and closes its command queue
+before waiting to post the ordered failure event (M6-C556). The actor
+stops admitting frames and barriers to that writer as soon as it observes
+the mark. Earlier events still run first. Until the actor handles the
+failure, the existing queue limits and deadlines still apply. An unsent
+terminal consumes no sequence. Dropping a writer queue proves neither a QUIESCE nor a
+`STREAM_FORGET` barrier. An unannounced writer loss still fails closed.
+Recovery uses retained stream state and never repeats an HTTP request at
+the origin.
 
 1. The relay sends RECOVERY_BEGIN with a fresh attempt, a fixed `episode_id`,
    attempt number 1..3, exact stream roster and remaining budget. One absolute
@@ -677,17 +783,36 @@ released and changes nothing.
    new application traffic.
 4. The relay sends two RESUME messages with stage `SNAPSHOT`, one per logical
    direction. The connector returns matching RESUMED messages after validating
-   the complete pair and exact roster. Both endpoints retain the initial
+   the complete pair and exact roster, even when the roster is empty.
+   The exit checks the candidate generation and connection ID before
+   preparing replay. It checks room in the bounded control queue and
+   spill for both replies before sending any replay frames. A full spill
+   pauses this step and the final READY exchange under their original
+   deadlines. The exit records the exact encoded reply in its journal
+   before sending it. A repeated request gets the same reply.
+   Both endpoints retain the initial
    emitted fences and derive replay from their sequence state. The candidate
    admits only those retained replay ranges and housekeeping while this round
    runs. Replay never allocates a new operation or new logical credit.
+   Each side verifies continuous retained history before recording a
+   payload-free range per stream and direction. The exit can announce
+   those ranges as soon as the exact candidate is installed. A range
+   declaration proves neither delivery nor readiness. Both writers
+   send up to 16 retained frames per actor turn, taking one sequence per
+   stream in round-robin order. A stream advances only on successful queue
+   admission or a cumulative peer ACK. A pressured writer preserves the
+   current stream and sequence. Replay leaves up to four writer slots for
+   feedback, with room for at least one replay frame on a small writer.
+   Inbound candidate frames and the maintenance tick resume replay without
+   extending either deadline.
+   A new attempt starts with a new pair of snapshots.
    Initial snapshots establish immutable obligations: each local receive
    cursor must cover the peer's emitted fence, and each local emitted fence
    must be acknowledged. The peer's SNAPSHOT receive cursor is itself that
    acknowledgement. Each endpoint applies it as a cumulative ACK once the
-   complete SNAPSHOT pair has reconciled, never before and never for a pair
-   that fails reconciliation: the connector when it queues its replay, the
-   relay when it prepares its replay plans, before READY. An ACK for a frame
+   complete SNAPSHOT pair and all replay ranges have reconciled, before
+   READY. A conflict on one stream leaves every other stream’s retained
+   prefix intact. An ACK for a frame
    received on the failed carrier can die with that carrier, and a peer with
    nothing to replay and frozen writes sends no later frame to carry another
    (M6-C163). Track progress against those fences; do not compare
@@ -706,14 +831,27 @@ released and changes nothing.
    conflict, and reconciliation accepts it without adopting the lower figure.
    A peer claiming **more** send credit than this side granted is still refused. Final reconciliation uses the fresh
    READY pair and verifies its terminal, credit and cursor evidence.
+   During replay, the relay waits for an ACK covering the final
+   sequence it emitted on each stream. If the exit's contiguous cursor
+   reaches that stream's initial SNAPSHOT fence on DATA, the exit tries
+   to send the cumulative ACK immediately on the recovery candidate.
+   This avoids waiting for a terminal frame that cannot arrive until
+   admission resumes. A gap, a duplicate or an earlier queued output
+   on that stream cannot trigger this shortcut. A full writer retains
+   the ACK for retry. HTTP receive credit still follows service reads.
+   An ACK alone cannot activate the socket or establish an application
+   outcome.
 5. After its replay and received prefixes are accounted for, the relay sends
    both RESUME messages with stage `READY`. This is the coordinator's decision
    to accept normal candidate reception; it enables reception before sending
    them so data cannot race ahead of control acknowledgements. The connector
    waits for the complete pair and its own reconciled state, enables reception,
-   and queues both RESUMED `READY` responses before resuming its writer. The
-   relay resumes its writer only after both responses. READY carries no replay;
-   emitted fences and sender terminal state cannot change from SNAPSHOT.
+   and queues both RESUMED `READY` responses before resuming its writer.
+   At activation the connector retries parked HTTP and 9P writes using
+   existing credit. A stream with no further ACK or WINDOW_UPDATE can
+   therefore make progress before the next maintenance tick. The relay
+   resumes its writer only after both responses. READY carries no replay.
+   Emitted fences and sender terminal state cannot change from SNAPSHOT.
    Receiver terminal state may advance only consistently with replayed peer
    terminal frames. Message IDs, reply IDs, direction, stage and roster all
    remain bound to the same attempt. Uncertain readiness never permits a return
@@ -826,6 +964,29 @@ with `http-window-split-v1`. The smallest recognized cap can only reduce
 initial credit in either direction. A relay without support may ignore
 these identifiers.
 
+**Opt-in HTTP credit on rotating sessions.** For [larger HTTP windows](http-forwarding.md#larger-http-windows),
+the exit includes `http-window-split-v1` and exactly one of
+`http-window-max-512k-v2` or `http-window-max-1024k-v2` in HELLO.
+An opted-in owner selects the lower of its ceiling and the offered
+ceiling. It sends the split feature and the **selected** maximum in
+WELCOME. For example, a 512 KiB owner can select 512 KiB when the
+exit offers 1,024 KiB. An absent offer, duplicate or conflicting
+ceilings, a v1 small cap or missing split support keeps the owner on
+the existing policy. An exit accepts a WELCOME without a v2 selection
+at the standard limit. It rejects a conflicting selection, selection
+without split support or a maximum above its own ceiling.
+
+The selection lasts for the session. It never increases existing OPEN
+credit. Only `http-forward` can use a larger grant. Above 128 KiB,
+the two initial windows must be equal and each must be 256, 512 or
+1,024 KiB within the selected maximum. The owner reserves at most
+20 MiB in each direction across active HTTP grants and accounts for
+retained state when sizing new grants. The exit independently checks
+the limit above the 64 reserved floors. A 256 KiB grant is a possible
+share under pressure, not a configuration value. DATA framing,
+duplicate checks, control reservations, ACK, WINDOW_UPDATE and
+rotation or recovery fences are unchanged.
+
 If an exit cannot retain valid request DATA, it keeps the original wire
 length and SHA-256 fingerprint for the normal sequence checks. A matching
 duplicate consumes no additional credit. New, valid DATA that cannot be
@@ -846,6 +1007,15 @@ of its configured data lane limit and 4 MiB. No carrier, rotation
 candidate or stream gets another queue. The session's admitted records,
 including frozen writes, stay charged to the shared queue. A parked FIFO
 head remains charged and ahead of FIN until the encoding also fits.
+
+When the active socket announces a disconnect, group selection and
+new OPEN admission stop using it. On a recoverable ordered stream the
+relay can retain an unsequenced HTTP chunk, FIN or RESET for the
+successor. A closed writer with no matching signal still fails closed.
+After the handover, a retained upload uses the same queue and byte
+charge, and must pass the same authorization checks. The relay keeps
+a pending FIN behind the data. Cancellation still uses a scoped
+control CANCEL when the RESET cannot yet travel on the data socket.
 
 A release signals that the bridge may try admission again. It grants
 no credit or authorization. The actor rechecks the stream and operation,

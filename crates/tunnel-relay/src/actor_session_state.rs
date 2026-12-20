@@ -19,28 +19,32 @@ use super::UnknownOwnerWrite;
 /// At most one maintenance authority round is in flight per session.  A
 /// round is either the ordinary one (an identity re-check, preceded by a
 /// lease renewal when one is due) or, while the last renewal's outcome is
-/// unknown, the authoritative owner read that reconciles it.
+/// unknown, the authoritative owner read that reconciles it. After an
+/// identity lookup times out, one fresh check may use the same slot
+/// while the session is idle and blocked for dispatch.
 ///
 /// | state            | event                         | next state                  |
 /// |------------------|-------------------------------|-----------------------------|
 /// | `Idle`           | `RoundStarted`                | `RoundInFlight`             |
 /// | `OutcomeUnknown` | `RoundStarted`                | `Reconciling`               |
 /// | in flight        | `RoundStarted`                | refused                     |
+/// | `RoundInFlight`  | `RecheckIdentity{deadline}`   | `RecheckingIdentity{deadline}` |
 /// | `RoundInFlight`  | `RoundFinished{None}`         | `Idle`                      |
 /// | `RoundInFlight`  | `RoundFinished{Some(lost)}`   | `OutcomeUnknown(lost)`      |
 /// | `Idle`           | `RoundFinished{..}`           | as `RoundInFlight`          |
 /// | unknown states   | `RoundFinished{..}`           | `OutcomeUnknown` (first kept) |
 /// | `Reconciling`    | `OwnerReadReturned`           | `OutcomeUnknown`            |
 /// | `RoundInFlight`  | `OwnerReadReturned`           | `Idle`                      |
+/// | `RecheckingIdentity` | `IdentityConfirmed`        | `Idle`                      |
 /// | not in flight    | `OwnerReadReturned`           | unchanged                   |
 /// | `OutcomeUnknown` | `OwnerConfirmed`              | `Idle`                      |
 /// | any other        | `OwnerConfirmed`              | refused                     |
 ///
-/// A result is matched to its session by key, never by this state, so the
-/// two "result returned" events are total: a result that finds no round in
-/// flight settles nothing and still records a lost reply.  The first unknown
-/// outcome is the one retained; the renewal is never replayed while one is
-/// recorded.
+/// The actor matches results by exact session key. An ordinary late
+/// result can still record a lost reply. The first unknown outcome is
+/// retained and the renewal is never replayed. The idle identity check
+/// instead matches its deadline as well, and only a positive confirmation
+/// can return it to idle. A refusal ends the session.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum LeaseMaintenance {
     /// No round in flight; the last renewal's outcome is known.
@@ -52,6 +56,11 @@ pub(super) enum LeaseMaintenance {
     OutcomeUnknown(UnknownOwnerWrite),
     /// As `OutcomeUnknown`, with the reconciling owner read in flight.
     Reconciling(UnknownOwnerWrite),
+    /// A single read-only identity confirmation is in flight after the
+    /// ordinary round could not complete its identity read.  The parent actor
+    /// owns and enforces the absolute deadline; this state only blocks
+    /// admission until the read is positively confirmed.
+    RecheckingIdentity { deadline: Instant },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -67,6 +76,11 @@ pub(super) enum LeaseEvent {
     OwnerReadReturned,
     /// That read named this session's exact owner with lease remaining.
     OwnerConfirmed,
+    /// The ordinary round's renewal succeeded, but its identity read timed
+    /// out; the parent actor dispatched one bounded confirmation read.
+    RecheckIdentity { deadline: Instant },
+    /// The bounded identity confirmation read positively matched the session.
+    IdentityConfirmed,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -83,6 +97,9 @@ impl LeaseMaintenance {
         let next = match (*self, event) {
             (Self::Idle, LeaseEvent::RoundStarted) => Self::RoundInFlight,
             (Self::OutcomeUnknown(unknown), LeaseEvent::RoundStarted) => Self::Reconciling(unknown),
+            (Self::RoundInFlight, LeaseEvent::RecheckIdentity { deadline }) => {
+                Self::RecheckingIdentity { deadline }
+            }
             (Self::Idle | Self::RoundInFlight, LeaseEvent::RoundFinished { lost_reply }) => {
                 lost_reply.map_or(Self::Idle, Self::OutcomeUnknown)
             }
@@ -92,6 +109,7 @@ impl LeaseMaintenance {
             ) => Self::OutcomeUnknown(unknown),
             (Self::Idle | Self::RoundInFlight, LeaseEvent::OwnerReadReturned) => Self::Idle,
             (Self::OutcomeUnknown(_), LeaseEvent::OwnerConfirmed) => Self::Idle,
+            (Self::RecheckingIdentity { .. }, LeaseEvent::IdentityConfirmed) => Self::Idle,
             (state, event) => return Err(IllegalLeaseTransition { state, event }),
         };
         *self = next;
@@ -100,20 +118,41 @@ impl LeaseMaintenance {
 
     /// A maintenance round for this session is in flight.
     pub(super) fn is_in_flight(&self) -> bool {
-        matches!(self, Self::RoundInFlight | Self::Reconciling(_))
+        matches!(
+            self,
+            Self::RoundInFlight | Self::Reconciling(_) | Self::RecheckingIdentity { .. }
+        )
     }
 
     /// The unknown renewal outcome, while one is recorded.
     pub(super) fn unknown(&self) -> Option<UnknownOwnerWrite> {
         match self {
             Self::OutcomeUnknown(unknown) | Self::Reconciling(unknown) => Some(*unknown),
-            Self::Idle | Self::RoundInFlight => None,
+            Self::Idle | Self::RoundInFlight | Self::RecheckingIdentity { .. } => None,
         }
     }
 
     /// The last renewal's outcome is unknown: the session is unready.
     pub(super) fn is_outcome_unknown(&self) -> bool {
         self.unknown().is_some()
+    }
+
+    /// Admission is blocked while an unknown write or one bounded identity
+    /// confirmation is unresolved.  A normal maintenance round remains
+    /// compatible with existing admitted work.
+    pub(super) fn blocks_admission(&self) -> bool {
+        self.is_outcome_unknown() || matches!(self, Self::RecheckingIdentity { .. })
+    }
+
+    /// The absolute deadline for the one-shot identity confirmation, if one
+    /// is in flight.  The parent actor is responsible for enforcing it.
+    pub(super) fn identity_recheck_deadline(&self) -> Option<Instant> {
+        match self {
+            Self::RecheckingIdentity { deadline } => Some(*deadline),
+            Self::Idle | Self::RoundInFlight | Self::OutcomeUnknown(_) | Self::Reconciling(_) => {
+                None
+            }
+        }
     }
 }
 
@@ -312,6 +351,82 @@ mod tests {
         ] {
             assert!(refused(state, LeaseEvent::OwnerConfirmed));
         }
+    }
+
+    #[test]
+    fn identity_recheck_has_one_entry_and_one_exit() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert!(matches!(
+            after(
+                LeaseMaintenance::RoundInFlight,
+                LeaseEvent::RecheckIdentity { deadline }
+            ),
+            LeaseMaintenance::RecheckingIdentity { deadline: actual }
+                if actual == deadline
+        ));
+
+        for state in [
+            LeaseMaintenance::Idle,
+            LeaseMaintenance::OutcomeUnknown(unknown()),
+            LeaseMaintenance::Reconciling(unknown()),
+            LeaseMaintenance::RecheckingIdentity { deadline },
+        ] {
+            assert!(refused(
+                state,
+                LeaseEvent::RecheckIdentity {
+                    deadline: deadline + Duration::from_secs(1),
+                }
+            ));
+        }
+
+        let rechecking = LeaseMaintenance::RecheckingIdentity { deadline };
+        for event in [
+            LeaseEvent::RoundStarted,
+            LeaseEvent::RoundFinished { lost_reply: None },
+            LeaseEvent::RoundFinished {
+                lost_reply: Some(unknown()),
+            },
+            LeaseEvent::OwnerReadReturned,
+            LeaseEvent::OwnerConfirmed,
+            LeaseEvent::RecheckIdentity { deadline },
+        ] {
+            assert!(refused(rechecking, event));
+        }
+
+        for state in [
+            LeaseMaintenance::Idle,
+            LeaseMaintenance::RoundInFlight,
+            LeaseMaintenance::OutcomeUnknown(unknown()),
+            LeaseMaintenance::Reconciling(unknown()),
+        ] {
+            assert!(refused(state, LeaseEvent::IdentityConfirmed));
+        }
+        assert!(matches!(
+            after(rechecking, LeaseEvent::IdentityConfirmed),
+            LeaseMaintenance::Idle
+        ));
+    }
+
+    #[test]
+    fn identity_recheck_blocks_admission_without_becoming_unknown() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        for state in [
+            LeaseMaintenance::OutcomeUnknown(unknown()),
+            LeaseMaintenance::Reconciling(unknown()),
+            LeaseMaintenance::RecheckingIdentity { deadline },
+        ] {
+            assert!(state.blocks_admission());
+        }
+        for state in [LeaseMaintenance::Idle, LeaseMaintenance::RoundInFlight] {
+            assert!(!state.blocks_admission());
+        }
+
+        let state = LeaseMaintenance::RecheckingIdentity { deadline };
+        assert!(state.is_in_flight());
+        assert!(!state.is_outcome_unknown());
+        assert!(state.unknown().is_none());
+        assert_eq!(state.identity_recheck_deadline(), Some(deadline));
+        assert_eq!(LeaseMaintenance::Idle.identity_recheck_deadline(), None);
     }
 
     #[test]

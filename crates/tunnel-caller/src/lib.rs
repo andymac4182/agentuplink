@@ -2,8 +2,12 @@
 #![deny(missing_docs)]
 //! A small, direct HTTPS SDK for granted Agent Uplink services.
 //!
-//! [`Caller`] owns one validated HTTPS origin. Each call opens one direct
-//! HTTP/1.1 connection, authenticates the consumer with `Authorization`, and
+//! [`Caller`] owns one validated HTTPS origin. [`Caller::call`] opens a
+//! fresh HTTP/1.1 connection. For repeated proxy requests,
+//! [`Caller::connect_http2`] opens one bounded, reusable HTTP/2 connection.
+//! [`Caller::connect_http2_pool`] shares the same call limit across several
+//! connections for workloads with overlapping large transfers.
+//! Each request authenticates the consumer with `Authorization` and
 //! selects an HTTP proxy service with `x-service-id` plus either
 //! `x-exit-node-id` or `x-exit-node-group-id`. The selector and service
 //! headers are consumed by the relay and never reach a device.
@@ -20,10 +24,10 @@
 //! `X25519MLKEM768`; a classical-only relay then fails during TLS before any
 //! HTTP request is sent.
 
-use std::{fmt, io, sync::Arc, time::Duration};
+use std::{fmt, future::Future, io, sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version, header};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::{Request, body::Incoming, client::conn::http1};
 use hyper_util::rt::TokioIo;
@@ -39,6 +43,10 @@ use tunnel_http_forward::proxy::{
 };
 use tunnel_http_forward::{MAX_HEADER_VALUE_LEN, MAX_PATH_LEN, MAX_QUERY_LEN, validate_query};
 use uuid::Uuid;
+
+mod http2;
+
+pub use http2::{HTTP2_MAX_IN_FLIGHT, Http2CallError, Http2Caller};
 
 /// The largest request body accepted by the caller configuration.
 pub const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
@@ -552,34 +560,7 @@ impl Caller {
         service_id: Uuid,
         request: CallRequest,
     ) -> Result<CallResponse, CallerError> {
-        if service_id.is_nil() {
-            return Err(CallerError::InvalidRequest);
-        }
-        let mut target_headers = HeaderMap::new();
-        match target {
-            Target::ExitNode(id) if !id.is_nil() => {
-                target_headers.insert(
-                    HeaderName::from_static(EXIT_NODE_ID),
-                    HeaderValue::from_str(&id.to_string())
-                        .map_err(|_| CallerError::InvalidRequest)?,
-                );
-            }
-            Target::Group(id) if !id.is_nil() => {
-                target_headers.insert(
-                    HeaderName::from_static(EXIT_NODE_GROUP_ID),
-                    HeaderValue::from_str(&id.to_string())
-                        .map_err(|_| CallerError::InvalidRequest)?,
-                );
-            }
-            _ => return Err(CallerError::InvalidRequest),
-        }
-        target_headers.insert(
-            HeaderName::from_static(SERVICE_ID),
-            HeaderValue::from_str(&service_id.to_string())
-                .map_err(|_| CallerError::InvalidRequest)?,
-        );
-        self.send(request.path_and_query.clone(), target_headers, request)
-            .await
+        self.send(request.for_proxy(target, service_id)?).await
     }
 
     /// Call a fixed-device HTTP-forward path whose profile is selected by the
@@ -594,9 +575,12 @@ impl Caller {
         if device_id.is_nil() || service_id.is_nil() {
             return Err(CallerError::InvalidRequest);
         }
-        let path = request.path_and_query.clone();
-        let target = format!("/v1/devices/{device_id}/services/{service_id}/http{path}");
-        self.send(target, HeaderMap::new(), request).await
+        let mut request = request;
+        request.path_and_query = format!(
+            "/v1/devices/{device_id}/services/{service_id}/http{}",
+            request.path_and_query
+        );
+        self.send(request).await
     }
 
     /// Call the fixed-device unary echo route with a bounded body.
@@ -612,77 +596,22 @@ impl Caller {
         if request.method != Method::POST {
             return Err(CallerError::InvalidRequest);
         }
-        let target = format!("/v1/devices/{device_id}/services/{service_id}/echo");
-        self.send(target, HeaderMap::new(), request).await
+        let mut request = request;
+        request.path_and_query = format!("/v1/devices/{device_id}/services/{service_id}/echo");
+        self.send(request).await
     }
 
-    async fn send(
-        &self,
-        target: String,
-        target_headers: HeaderMap,
-        request: CallRequest,
-    ) -> Result<CallResponse, CallerError> {
-        if request.body.len() > self.config.request_body_bytes {
-            return Err(CallerError::RequestTooLarge);
-        }
-        let request_uri = target
-            .parse::<Uri>()
-            .map_err(|_| CallerError::InvalidRequest)?;
-        if request_uri.scheme().is_some() || request_uri.authority().is_some() {
-            return Err(CallerError::InvalidRequest);
-        }
-        let mut headers = request.headers;
-        headers.extend(target_headers);
-        let host = HeaderValue::try_from(self.origin.authority())
-            .map_err(|_| CallerError::InvalidRequest)?;
-        headers.insert(header::HOST, host);
-        if let Some(value) = request.authorization {
-            let mut value =
-                HeaderValue::try_from(value).map_err(|_| CallerError::InvalidRequest)?;
-            value.set_sensitive(true);
-            headers.insert(header::AUTHORIZATION, value);
-        }
-        if let Some(value) = request.workload_authorization {
-            let mut value =
-                HeaderValue::try_from(value).map_err(|_| CallerError::InvalidRequest)?;
-            value.set_sensitive(true);
-            headers.insert(HeaderName::from_static(WORKLOAD_AUTHORIZATION), value);
-        }
-        headers.insert(
-            header::CONTENT_LENGTH,
-            HeaderValue::try_from(request.body.len().to_string())
-                .map_err(|_| CallerError::InvalidRequest)?,
-        );
-        headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
-        let body = Full::new(request.body);
-        let outbound = Request::builder()
-            .method(request.method)
-            .uri(request_uri)
-            .version(http::Version::HTTP_11)
-            .body(body)
-            .map_err(|_| CallerError::InvalidRequest)?;
-        let mut outbound = outbound;
-        *outbound.headers_mut() = headers;
-        tokio::time::timeout(self.config.timeout, self.send_inner(outbound))
-            .await
-            .map_err(|_| CallerError::Timeout)?
+    async fn send(&self, request: CallRequest) -> Result<CallResponse, CallerError> {
+        let outbound = request.prepare(
+            &self.origin,
+            self.config.request_body_bytes,
+            Version::HTTP_11,
+        )?;
+        with_timeout(self.config.timeout, self.send_inner(outbound)).await
     }
 
     async fn send_inner(&self, request: Request<Full<Bytes>>) -> Result<CallResponse, CallerError> {
-        let tcp = TcpStream::connect((self.origin.host(), self.origin.port()))
-            .await
-            .map_err(|_| CallerError::Transport)?;
-        tcp.set_nodelay(true).map_err(|_| CallerError::Transport)?;
-        let server_name = if let Ok(ip) = self.origin.host().parse::<std::net::IpAddr>() {
-            ServerName::IpAddress(ip.into())
-        } else {
-            ServerName::try_from(self.origin.host().to_owned())
-                .map_err(|_| CallerError::InvalidOrigin)?
-        };
-        let tls = TlsConnector::from(Arc::clone(&self.tls))
-            .connect(server_name, tcp)
-            .await
-            .map_err(|_| CallerError::Transport)?;
+        let tls = connect_tls(&self.origin, Arc::clone(&self.tls)).await?;
         let (mut sender, connection) = http1::handshake(TokioIo::new(tls))
             .await
             .map_err(|_| CallerError::Transport)?;
@@ -695,6 +624,108 @@ impl Caller {
             .map_err(|_| CallerError::Transport)?;
         collect_response(response, self.config.response_body_bytes).await
     }
+}
+
+impl CallRequest {
+    fn for_proxy(mut self, target: Target, service_id: Uuid) -> Result<Self, CallerError> {
+        let (selector, id) = match target {
+            Target::ExitNode(id) => (EXIT_NODE_ID, id),
+            Target::Group(id) => (EXIT_NODE_GROUP_ID, id),
+        };
+        for (name, id) in [(selector, id), (SERVICE_ID, service_id)] {
+            if id.is_nil() {
+                return Err(CallerError::InvalidRequest);
+            }
+            let mut buf = Uuid::encode_buffer();
+            let value = HeaderValue::from_str(id.hyphenated().encode_lower(&mut buf))
+                .map_err(|_| CallerError::InvalidRequest)?;
+            self.headers.insert(HeaderName::from_static(name), value);
+        }
+        Ok(self)
+    }
+
+    /// Build the same authenticated request for either transport. Only
+    /// the authority and connection headers depend on the wire version.
+    fn prepare(
+        mut self,
+        origin: &Origin,
+        request_limit: usize,
+        version: Version,
+    ) -> Result<Request<Full<Bytes>>, CallerError> {
+        if self.body.len() > request_limit {
+            return Err(CallerError::RequestTooLarge);
+        }
+        let mut uri = Uri::builder();
+        match version {
+            Version::HTTP_11 => {
+                let host = HeaderValue::try_from(origin.authority())
+                    .map_err(|_| CallerError::InvalidRequest)?;
+                self.headers.insert(header::HOST, host);
+                self.headers
+                    .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            }
+            Version::HTTP_2 => {
+                uri = uri.scheme("https").authority(origin.authority());
+            }
+            _ => return Err(CallerError::InvalidRequest),
+        }
+        let uri = uri
+            .path_and_query(self.path_and_query)
+            .build()
+            .map_err(|_| CallerError::InvalidRequest)?;
+        for (name, credential) in [
+            (header::AUTHORIZATION, self.authorization),
+            (
+                HeaderName::from_static(WORKLOAD_AUTHORIZATION),
+                self.workload_authorization,
+            ),
+        ] {
+            if let Some(value) = credential {
+                let mut value =
+                    HeaderValue::try_from(value).map_err(|_| CallerError::InvalidRequest)?;
+                value.set_sensitive(true);
+                self.headers.insert(name, value);
+            }
+        }
+        self.headers
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(self.body.len()));
+        let mut outbound = Request::new(Full::new(self.body));
+        *outbound.version_mut() = version;
+        *outbound.method_mut() = self.method;
+        *outbound.uri_mut() = uri;
+        *outbound.headers_mut() = self.headers;
+        Ok(outbound)
+    }
+}
+
+/// Open one TCP/TLS connection with the supplied already-validated config.
+async fn connect_tls(
+    origin: &Origin,
+    tls: Arc<ClientConfig>,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, CallerError> {
+    let tcp = TcpStream::connect((origin.host(), origin.port()))
+        .await
+        .map_err(|_| CallerError::Transport)?;
+    tcp.set_nodelay(true).map_err(|_| CallerError::Transport)?;
+    let server_name = if let Ok(ip) = origin.host().parse::<std::net::IpAddr>() {
+        ServerName::IpAddress(ip.into())
+    } else {
+        ServerName::try_from(origin.host().to_owned()).map_err(|_| CallerError::InvalidOrigin)?
+    };
+    TlsConnector::from(tls)
+        .connect(server_name, tcp)
+        .await
+        .map_err(|_| CallerError::Transport)
+}
+
+/// Apply one complete caller deadline to a bounded operation.
+async fn with_timeout<T, F>(duration: Duration, operation: F) -> Result<T, CallerError>
+where
+    F: Future<Output = Result<T, CallerError>>,
+{
+    tokio::time::timeout(duration, operation)
+        .await
+        .map_err(|_| CallerError::Timeout)?
 }
 
 fn client_config(trust: &Trust, require_hybrid: bool) -> Result<Arc<ClientConfig>, CallerError> {

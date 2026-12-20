@@ -49,7 +49,7 @@ const stages = [
   {
     label: 'Selector',
     title: 'Direct and group selectors have different reach',
-    body: 'A direct selector names one exact <code>device_id</code> and never fails over to a sibling. A group selector matches active service records carrying the same <code>exit_node_group_id</code>. The relay lists only records visible to this principal, checks each exact grant, sorts eligible IDs and keeps a bounded round-robin position for this tenant, principal, group and service.',
+    body: 'A direct selector names one exact <code>device_id</code> and never fails over to a sibling. A group selector matches active service records carrying the same <code>exit_node_group_id</code>. The relay lists only records visible to this principal, checks each exact grant, sorts eligible IDs and keeps a bounded round-robin position for this tenant, principal, group and service. It reserves one slot on the next eligible exit with room on this relay. If all preferred members are full, it returns HTTP 429 before dispatch.',
     source: link('crates/tunnel-relay/src/http/forward.rs', 'HTTP selector parsing') + ' and ' + link('crates/tunnel-relay/src/http/exit_node_group.rs', 'group selection'),
   },
   {

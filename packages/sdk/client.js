@@ -335,7 +335,7 @@ function cloneResponseHeaders(headers) {
   return result
 }
 
-function exchange(config, request, route) {
+function exchange(config, request, route, slot) {
   return new Promise((resolve, reject) => {
     let settled = false
     let dispatched = false
@@ -355,9 +355,18 @@ function exchange(config, request, route) {
       finish(new RelayClientError(code, message, { uncertain }))
     }
 
+    // Destruction may synchronously emit 'aborted' on an incoming body.
+    // Settle with the original cause before any transport cleanup.
     const abort = () => {
-      if (requestObject) requestObject.destroy()
+      if (settled) return
       finish(aborted(dispatched))
+      requestObject?.destroy()
+    }
+
+    const timeout = () => {
+      if (settled) return
+      fail('TIMEOUT', 'the relay request exceeded its deadline')
+      requestObject?.destroy()
     }
 
     const options = {
@@ -367,7 +376,7 @@ function exchange(config, request, route) {
       method: request.method,
       path: request.path,
       headers: requestHeaders(request, route),
-      agent: false,
+      agent: slot?.agent ?? false,
       rejectUnauthorized: true,
       minVersion: 'TLSv1.3',
       ...(config.requireHybrid ? { ecdhCurve: 'X25519MLKEM768' } : {}),
@@ -379,9 +388,8 @@ function exchange(config, request, route) {
       requestObject = https.request(options, (response) => {
         const declared = response.headers['content-length']
         if (declared !== undefined && /^\d+$/.test(String(declared)) && Number(declared) > MAX_RESPONSE_BODY_BYTES) {
-          response.resume()
-          response.destroy()
           fail('RESPONSE_TOO_LARGE', 'the relay response exceeded the bounded response limit', true)
+          response.destroy()
           return
         }
         const chunks = []
@@ -390,24 +398,24 @@ function exchange(config, request, route) {
           if (settled) return
           length += chunk.length
           if (length > MAX_RESPONSE_BODY_BYTES) {
-            response.destroy()
             fail('RESPONSE_TOO_LARGE', 'the relay response exceeded the bounded response limit', true)
+            response.destroy()
             return
           }
-          chunks.push(Buffer.from(chunk))
+          // Keep a whole incoming buffer only until final assembly. Copy
+          // slices so a small piece cannot pin a much larger allocation.
+          chunks.push(chunk.length === chunk.buffer.byteLength ? chunk : Buffer.from(chunk))
         })
         response.on('aborted', () => fail('NETWORK_ERROR', 'the relay response ended unexpectedly', true))
         response.on('error', () => fail('NETWORK_ERROR', 'the relay response ended unexpectedly', true))
         response.on('end', () => {
           if (settled) return
-          resolveResponse(response, chunks, finish)
+          resolveResponse(response, chunks, length, finish)
         })
       })
+      if (slot) slot.request = requestObject
       requestObject.on('error', () => fail('NETWORK_ERROR', 'the relay request failed'))
-      requestObject.setTimeout(config.timeoutMs, () => {
-        requestObject.destroy()
-        fail('TIMEOUT', 'the relay request exceeded its deadline')
-      })
+      requestObject.setTimeout(config.timeoutMs, timeout)
       if (request.signal) {
         if (request.signal.aborted) {
           abort()
@@ -415,27 +423,25 @@ function exchange(config, request, route) {
         }
         request.signal.addEventListener('abort', abort, { once: true })
       }
-      timer = setTimeout(() => {
-        if (requestObject) requestObject.destroy()
-        fail('TIMEOUT', 'the relay request exceeded its deadline')
-      }, config.timeoutMs)
+      timer = setTimeout(timeout, config.timeoutMs)
       dispatched = true
       requestObject.end(request.body || undefined)
     } catch {
       fail('NETWORK_ERROR', 'the relay request failed', dispatched)
+      requestObject?.destroy()
     }
   })
 }
 
-function resolveResponse(response, chunks, finish) {
+function resolveResponse(response, chunks, length, finish) {
   finish(null, {
     status: response.statusCode || 0,
     headers: cloneResponseHeaders(response.headers),
-    body: Buffer.concat(chunks),
+    body: Buffer.concat(chunks, length),
   })
 }
 
-async function callProxy(config, input) {
+async function callProxy(config, input, slot) {
   const request = normalizeProxyRequest(input)
   const token = await accessToken(config.provider, request.signal)
   return exchange(config, request, {
@@ -443,7 +449,7 @@ async function callProxy(config, input) {
     exitNodeId: request.exitNodeId,
     exitNodeGroupId: request.exitNodeGroupId,
     token,
-  })
+  }, slot)
 }
 
 async function callService(config, scope, input, fixedPath) {
@@ -456,6 +462,54 @@ function clientConfig(client) {
   const config = CLIENT_CONFIG.get(client)
   if (!config) throw new TypeError('client must be created by createRelayClient')
   return config
+}
+
+// A separate agent per pool keeps sockets scoped to one fixed origin and trust
+// configuration. Only the connection is reused. Every call authenticates afresh.
+function createRelayCallPool(client, maxConnections) {
+  const config = clientConfig(client)
+  if (!Number.isInteger(maxConnections) || maxConnections < 1 || maxConnections > 16) {
+    throw invalidConfig('maxConnections must be an integer from 1 to 16')
+  }
+  const agent = new https.Agent({
+    keepAlive: true,
+    maxSockets: maxConnections,
+    maxTotalSockets: maxConnections,
+    maxFreeSockets: maxConnections,
+    maxCachedSessions: 0,
+    timeout: config.timeoutMs,
+  })
+  let active = 0
+  let closed = false
+
+  function release() {
+    active--
+    if (closed && active === 0) agent.destroy()
+  }
+
+  async function call(input) {
+    if (closed) throw new RelayClientError('POOL_CLOSED', 'the relay call pool is closed')
+    if (active >= maxConnections) throw new RelayClientError('POOL_BUSY', 'the relay call pool is full')
+    active++
+    const slot = { agent }
+    try {
+      return await callProxy(config, input, slot)
+    } finally {
+      // A cancelled request can still be waiting for the agent to assign a
+      // socket. Keep it charged until Node removes it from the pending queue.
+      const request = slot.request
+      if (request && !request.socket && !request.closed) request.once('close', release)
+      else release()
+    }
+  }
+
+  function close() {
+    if (closed) return
+    closed = true
+    if (active === 0) agent.destroy()
+  }
+
+  return Object.freeze({ call, close })
 }
 
 function exactEndpointUrl(config, path) {
@@ -591,6 +645,7 @@ module.exports = {
   MAX_RESPONSE_BODY_BYTES,
   RelayClientError,
   createRelayClient,
+  createRelayCallPool,
   createAcpEndpoint,
   createComputerEndpoint,
   createMcpEndpoint,

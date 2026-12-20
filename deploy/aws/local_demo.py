@@ -71,31 +71,6 @@ def _free_port(used: set[int]) -> int:
     _fail("could not allocate isolated loopback ports")
 
 
-def _run_silent(
-    args: list[str],
-    *,
-    cwd: Path,
-    timeout: float = 60,
-) -> None:
-    try:
-        result = subprocess.run(
-            args,
-            cwd=cwd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-            timeout=timeout,
-        )
-    except FileNotFoundError as error:
-        _fail(f"required executable is unavailable: {args[0]}")
-        raise AssertionError from error
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise DemoError(f"local demo command failed: {Path(args[0]).name}") from error
-    if result.returncode != 0:
-        _fail(f"local demo command failed: {Path(args[0]).name}")
-
-
 def _spawn(name: str, args: list[str], *, cwd: Path, extra_env: dict[str, str] | None = None) -> "Child":
     environment = os.environ.copy()
     if extra_env:
@@ -632,7 +607,36 @@ class LocalDemo:
             args.extend(["--records", str(records.relative_to(self.layout.root))])
         if dry_run:
             args.append("--dry-run")
-        _run_silent(args, cwd=self.layout.root, timeout=60)
+        # Only fixed command names may reach logs. Arguments, paths and
+        # subprocess output can contain private fixture configuration.
+        known = {
+            "check-serve-config", "activate-first-incarnation", "provision-catalog",
+            "add-user", "add-device", "add-service", "set-grant",
+        }
+        stage = command if command in known else "an unknown step"
+        if dry_run:
+            stage += " (dry run)"
+        failure = f"Local relay setup failed at {stage}"
+        try:
+            result = subprocess.run(
+                args,
+                cwd=self.layout.root,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=60,
+            )
+        except FileNotFoundError:
+            raise DemoError(f"{failure} because the executable is missing.") from None
+        except subprocess.TimeoutExpired:
+            raise DemoError(f"{failure} after a timeout.") from None
+        except OSError:
+            raise DemoError(f"{failure} because the executable could not run.") from None
+        if result.returncode < 0:
+            _fail(f"{failure} on signal {-result.returncode}.")
+        if result.returncode:
+            _fail(f"{failure} with exit status {result.returncode}.")
 
     def _provision_catalog(self) -> None:
         self._relay_command("check-serve-config")

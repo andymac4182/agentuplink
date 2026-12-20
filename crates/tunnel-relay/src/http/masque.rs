@@ -136,14 +136,21 @@ async fn handle_incoming(incoming: tunnel_masque::Incoming, state: HttpState) {
     // This is deliberately a non-waiting reservation.  A saturated device
     // budget is refused before `accept`, just like the WebSocket route's 429;
     // no ticket has reached the actor at this point.
-    let admission =
-        match DeviceSocketAdmission::reserve(&state, DeviceAuthentication::Tls(identity.clone())) {
-            Ok(admission) => admission,
-            Err(_) => {
-                let _ = incoming.reject(429).await;
-                return;
-            }
-        };
+    let socket_role = match role {
+        tunnel_masque::Role::Control => super::DeviceProofRole::Control,
+        tunnel_masque::Role::Data => super::DeviceProofRole::Data,
+    };
+    let admission = match DeviceSocketAdmission::reserve(
+        &state,
+        DeviceAuthentication::Tls(identity.clone()),
+        socket_role,
+    ) {
+        Ok(admission) => admission,
+        Err(_) => {
+            let _ = incoming.reject(429).await;
+            return;
+        }
+    };
 
     let socket = match incoming.accept(max_message).await {
         Ok(socket) => socket,

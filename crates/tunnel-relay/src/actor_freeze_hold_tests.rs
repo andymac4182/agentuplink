@@ -583,6 +583,42 @@ fn echo_waiting(receiver: &mut oneshot::Receiver<EchoOutcome>, label: &str) {
 }
 
 #[tokio::test]
+async fn announced_data_loss_refuses_new_open_even_before_the_writer_closes() {
+    let mut fixture = FreezeFixture::new("admit-closing", false);
+    let session = &fixture.actor.sessions[&fixture.key.scope()];
+    let next = session.next_stream_id;
+    let charge = session.queue_budget.used();
+    let writer = session.active_carrier.as_ref().expect("active");
+    writer
+        .disconnecting
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert!(!writer.tx.is_closed());
+    for closed in [false, true] {
+        if closed {
+            fixture.old_rx.close();
+        }
+        let mut unary = fixture.echo(b"new call").await;
+        let mut stream = fixture.open();
+        assert!(matches!(
+            unary.try_recv(),
+            Ok(EchoOutcome::Failure {
+                code: "DEVICE_OFFLINE",
+                execution: "not_dispatched"
+            })
+        ));
+        assert!(matches!(
+            refused(&mut stream, "closing"),
+            RelayError::OwnerNotReady
+        ));
+        assert_eq!(fixture.opens_sent(), 0);
+        let session = &fixture.actor.sessions[&fixture.key.scope()];
+        assert_eq!(session.next_stream_id, next);
+        assert_eq!(session.queue_budget.used(), charge);
+        assert_eq!(fixture.hold(), RotationFreezeHoldSnapshot::default());
+    }
+}
+
+#[tokio::test]
 async fn a_unary_echo_during_a_freeze_is_held_then_dispatched_after_commit() {
     let mut fixture = FreezeFixture::new("hold-echo-commit", false);
     fixture.quiesce();

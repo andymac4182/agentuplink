@@ -7,9 +7,9 @@ use crate::types::valid_principal_identity;
 use crate::{
     AttachmentTicket, AttachmentTicketConsumeRequest, AttachmentTicketIssueRequest,
     AuthenticatedConsumer, Catalog, CatalogError, CatalogFixture, ConsumedAttachmentTicket,
-    CredentialRecord, DeviceIdentity, DeviceListFilter, DeviceSummary, FixtureDevice,
-    GrantSnapshot, GrantSpec, MAX_SIGNED_MEMBERSHIP_RECORDS, MembershipRecord, OwnerClaim,
-    OwnerClaimRequest, OwnerToken, PrincipalIdentity, ServiceRecord, ServiceSpec,
+    CredentialRecord, DeviceChallengeSnapshot, DeviceIdentity, DeviceListFilter, DeviceSummary,
+    FixtureDevice, GrantSnapshot, GrantSpec, MAX_SIGNED_MEMBERSHIP_RECORDS, MembershipRecord,
+    OwnerClaim, OwnerClaimRequest, OwnerToken, PrincipalIdentity, ServiceRecord, ServiceSpec,
     SignedMembershipRecord, UserRecord,
 };
 use async_trait::async_trait;
@@ -26,10 +26,15 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(feature = "fleet-fixture")]
+mod fleet_fixture;
+mod group_rebuild;
 mod lane;
 mod recovery;
+mod recovery_fleet;
 mod recovery_scanner;
 mod recovery_schema;
+mod service_owners;
 use lane::{AuthorityLane, LaneGroup, RebindScope};
 pub(crate) use lane::{
     CONTINUITY_MISMATCH, NAMESPACE_UNBOUND, PERSISTENCE_UNSOUND, RUN_BINDING_CHANGED,
@@ -52,6 +57,16 @@ pub(crate) const NAMESPACE_UNPROVISIONED: &str =
 
 const MAX_SAFE_REDIS_TIME: i64 = 9_000_000_000_000_000;
 const MAX_FIXTURE_RECORDS: usize = 4_096;
+
+/// Only canonical group identifiers can match a group selector at the
+/// relay. The index is a superset: capabilities, active status and grants
+/// are still checked from their authoritative records on each request.
+fn indexed_group_id(capabilities: &serde_json::Value) -> Option<Uuid> {
+    let raw = capabilities.get("exit_node_group_id")?.as_str()?;
+    let id = Uuid::parse_str(raw).ok()?;
+    (!id.is_nil() && id.to_string() == raw).then_some(id)
+}
+
 const MAX_CLEANUP_KEYS: usize = 100_000;
 const MAX_SEED_SCAN_KEYS: usize = 100_000;
 const DEFAULT_MAX_LIST_ITEMS: usize = 1_024;
@@ -93,6 +108,8 @@ impl CachedReadOnlyScript {
     }
 }
 
+static RESOLVE_DEVICE_SCRIPT: LazyLock<CachedReadOnlyScript> =
+    LazyLock::new(|| CachedReadOnlyScript::new(SCRIPT_RESOLVE_DEVICE));
 static RESOLVE_CONSUMER_SCRIPT: LazyLock<CachedReadOnlyScript> =
     LazyLock::new(|| CachedReadOnlyScript::new(SCRIPT_RESOLVE_CONSUMER));
 static AUTHORIZE_SCRIPT: LazyLock<CachedReadOnlyScript> =
@@ -101,6 +118,90 @@ static LIST_DEVICES_SCRIPT: LazyLock<CachedReadOnlyScript> =
     LazyLock::new(|| CachedReadOnlyScript::new(SCRIPT_LIST_DEVICES));
 static CURRENT_OWNER_SCRIPT: LazyLock<CachedReadOnlyScript> =
     LazyLock::new(|| CachedReadOnlyScript::new(SCRIPT_CURRENT_OWNER));
+
+// An exact lookup keeps the full indexed device read and a fresh grant.
+// KEYS[1..5] address the grant, KEYS[6] the device service index.
+// ARGV[1..12] hold the complete visibility query, ARGV[13..16] the grant
+// query and ARGV[17] the selected service. Never query an orphaned grant.
+static VISIBLE_GRANT_SOURCE: LazyLock<String> = LazyLock::new(|| {
+    [
+        "local function visible(KEYS, ARGV)\n",
+        SCRIPT_LIST_DEVICES,
+        "end\nlocal function authorize(KEYS, ARGV)\n",
+        SCRIPT_AUTHORIZE,
+        r#"
+end
+local devices = visible({KEYS[3], KEYS[2]}, ARGV)
+if devices[1] ~= 'ok' or devices[2] == '0'
+   or redis.call('SISMEMBER', KEYS[6], ARGV[17]) == 0 then
+  return {devices, {'none'}}
+end
+return {devices, authorize(KEYS, {ARGV[13], ARGV[14], ARGV[15], ARGV[16]})}
+"#,
+    ]
+    .concat()
+});
+static VISIBLE_GRANT_SCRIPT: LazyLock<CachedReadOnlyScript> =
+    LazyLock::new(|| CachedReadOnlyScript::new(&VISIBLE_GRANT_SOURCE));
+
+// Look up presence only for a member that permits this operation. Rust
+// independently decodes the grant and validates it before using the owner.
+// The membership and grant scripts retain the ordinary clock checks.
+static AUTHORIZED_OWNER_SOURCE: LazyLock<String> = LazyLock::new(|| {
+    [
+        "local function authorize(KEYS, ARGV)\n",
+        SCRIPT_AUTHORIZE,
+        "end\nlocal function owner(KEYS, ARGV)\n",
+        SCRIPT_CURRENT_OWNER,
+        r#"
+end
+local grant = authorize(KEYS, ARGV)
+if grant[1] ~= 'ok' then return {grant} end
+-- Leave malformed permissions to the same typed Rust decoder as an
+-- ordinary grant. Presence stays unread until the operation matches.
+local ok, permissions = pcall(cjson.decode, grant[3])
+if not ok or type(permissions) ~= 'table'
+   or type(permissions.operations) ~= 'table' then return {grant} end
+for _, operation in ipairs(permissions.operations) do
+  if operation == ARGV[7] then
+    return {grant, owner({KEYS[6], KEYS[4], KEYS[7], KEYS[8]}, {ARGV[5], ARGV[6]})}
+  end
+end
+return {grant}
+"#,
+    ]
+    .concat()
+});
+static AUTHORIZED_OWNER_SCRIPT: LazyLock<CachedReadOnlyScript> =
+    LazyLock::new(|| CachedReadOnlyScript::new(&AUTHORIZED_OWNER_SOURCE));
+
+// The three read-only bodies are also used individually. Give each exactly
+// the same KEYS/ARGV layout in the combined script. Returning nested arrays
+// keeps denials and authority errors distinguishable from missing records.
+static DEVICE_CHALLENGE_SOURCE: LazyLock<String> = LazyLock::new(|| {
+    [
+        "local function authorize(KEYS, ARGV)\n",
+        SCRIPT_AUTHORIZE,
+        "end\nlocal function owner(KEYS, ARGV)\n",
+        SCRIPT_CURRENT_OWNER,
+        "end\nlocal function resolve(KEYS, ARGV)\n",
+        SCRIPT_RESOLVE_DEVICE,
+        r#"
+end
+local grant = authorize(KEYS, ARGV)
+if grant[1] ~= 'ok' then return {grant} end
+local claim = owner({KEYS[6], KEYS[4], KEYS[7], KEYS[8]}, {ARGV[5], ARGV[6]})
+if claim[1] == 'authority' or ARGV[7] == '' then return {grant, claim, {'none'}} end
+local identity = resolve({KEYS[9]}, {ARGV[7], ARGV[1], ARGV[8], ARGV[3], ARGV[4]})
+if identity[1] == 'ok' and (identity[2] ~= ARGV[9] or identity[3] ~= ARGV[10] or identity[6] ~= ARGV[7]) then
+  identity = {'none'}
+end
+return {grant, claim, identity}
+"#,
+    ].concat()
+});
+static DEVICE_CHALLENGE_SCRIPT: LazyLock<CachedReadOnlyScript> =
+    LazyLock::new(|| CachedReadOnlyScript::new(&DEVICE_CHALLENGE_SOURCE));
 
 /// The budget for opening one authority connection: DNS resolution, TCP
 /// connect, the TLS handshake and redis-rs's setup exchange (`AUTH`,
@@ -224,6 +325,8 @@ pub struct RedisCatalog {
     lane_group: Arc<LaneGroup>,
     deployment_incarnation: Option<String>,
     max_list_items: usize,
+    fleet_recovery: bool,
+    unpublished_group_index: bool,
 }
 
 /// Explicit TLS material for a Redis authority connection.
@@ -584,6 +687,8 @@ impl RedisCatalog {
             lane_group: connection_group,
             deployment_incarnation: None,
             max_list_items: DEFAULT_MAX_LIST_ITEMS,
+            fleet_recovery: false,
+            unpublished_group_index: false,
         })
     }
 
@@ -1110,40 +1215,53 @@ impl RedisCatalog {
         identity: &PrincipalIdentity,
         membership: &MembershipRecord,
     ) -> Result<(), CatalogError> {
-        validate_user_addition(user, identity, membership)?;
-        let incarnation = self.configured_incarnation()?;
-        let identity_key = self.identity_key(&identity.issuer, &identity.subject);
+        let (keys, args) = self.add_user_call(user, identity, membership)?;
         let reply: Vec<String> = self
             .eval(
                 &format!("{LUA_DECIMAL_HELPERS}{LUA_DAY2_PRECONDITIONS}{SCRIPT_ADD_USER_BODY}"),
-                &[
-                    self.fixture_seed_guard_key(),
-                    self.active_incarnation_key(),
-                    self.redis_run_id_key(),
-                    self.catalog_generation_key(),
-                    self.tenant_key(membership.tenant_id),
-                    self.user_key(user.user_id),
-                    identity_key.clone(),
-                    self.membership_key(membership.tenant_id, user.user_id),
-                    self.users_index(),
-                    self.identities_index(),
-                    self.memberships_index(membership.tenant_id),
-                    self.user_tenants_index(user.user_id),
-                ],
-                &[
-                    incarnation.to_owned(),
-                    bound_run_id().to_owned(),
-                    membership.tenant_id.to_string(),
-                    user.user_id.to_string(),
-                    user.display_name.clone(),
-                    identity.issuer.clone(),
-                    identity.subject.clone(),
-                    membership.role.as_str().to_owned(),
-                    identity_key,
-                ],
+                &keys,
+                &args,
             )
             .await?;
         day2_reply(&reply)
+    }
+
+    fn add_user_call(
+        &self,
+        user: &UserRecord,
+        identity: &PrincipalIdentity,
+        membership: &MembershipRecord,
+    ) -> Result<([String; 12], [String; 9]), CatalogError> {
+        validate_user_addition(user, identity, membership)?;
+        let incarnation = self.configured_incarnation()?;
+        let identity_key = self.identity_key(&identity.issuer, &identity.subject);
+        Ok((
+            [
+                self.fixture_seed_guard_key(),
+                self.active_incarnation_key(),
+                self.redis_run_id_key(),
+                self.catalog_generation_key(),
+                self.tenant_key(membership.tenant_id),
+                self.user_key(user.user_id),
+                identity_key.clone(),
+                self.membership_key(membership.tenant_id, user.user_id),
+                self.users_index(),
+                self.identities_index(),
+                self.memberships_index(membership.tenant_id),
+                self.user_tenants_index(user.user_id),
+            ],
+            [
+                incarnation.to_owned(),
+                bound_run_id().to_owned(),
+                membership.tenant_id.to_string(),
+                user.user_id.to_string(),
+                user.display_name.clone(),
+                identity.issuer.clone(),
+                identity.subject.clone(),
+                membership.role.as_str().to_owned(),
+                identity_key,
+            ],
+        ))
     }
 
     /// Day-2 catalog change (M6-C31): add one device, owned by an existing
@@ -1160,6 +1278,22 @@ impl RedisCatalog {
         device: &FixtureDevice,
         credential: &CredentialRecord,
     ) -> Result<(), CatalogError> {
+        let (keys, args) = self.add_device_call(device, credential)?;
+        let reply: Vec<String> = self
+            .eval(
+                &format!("{LUA_DECIMAL_HELPERS}{LUA_DAY2_PRECONDITIONS}{SCRIPT_ADD_DEVICE_BODY}"),
+                &keys,
+                &args,
+            )
+            .await?;
+        day2_reply(&reply)
+    }
+
+    fn add_device_call(
+        &self,
+        device: &FixtureDevice,
+        credential: &CredentialRecord,
+    ) -> Result<([String; 12], [String; 12]), CatalogError> {
         validate_device_addition(device, credential)?;
         let incarnation = self.configured_incarnation()?;
         let credential_key = self.credential_key(
@@ -1167,40 +1301,36 @@ impl RedisCatalog {
             credential.device_id,
             credential.credential_id,
         );
-        let reply: Vec<String> = self
-            .eval(
-                &format!("{LUA_DECIMAL_HELPERS}{LUA_DAY2_PRECONDITIONS}{SCRIPT_ADD_DEVICE_BODY}"),
-                &[
-                    self.fixture_seed_guard_key(),
-                    self.active_incarnation_key(),
-                    self.redis_run_id_key(),
-                    self.catalog_generation_key(),
-                    self.tenant_key(device.tenant_id),
-                    self.membership_key(device.tenant_id, device.owner_user_id),
-                    self.device_key(device.tenant_id, device.device_id),
-                    self.devices_index(device.tenant_id),
-                    self.owner_epoch_key(device.tenant_id, device.device_id),
-                    credential_key.clone(),
-                    self.fingerprint_index(&credential.spki_fingerprint),
-                    self.credentials_index(device.tenant_id, device.device_id),
-                ],
-                &[
-                    incarnation.to_owned(),
-                    bound_run_id().to_owned(),
-                    device.tenant_id.to_string(),
-                    device.device_id.to_string(),
-                    device.owner_user_id.to_string(),
-                    device.display_name.clone(),
-                    credential.credential_id.to_string(),
-                    credential.spki_fingerprint.clone(),
-                    credential.serial.clone().unwrap_or_default(),
-                    datetime_micros(credential.not_before)?.to_string(),
-                    datetime_micros(credential.expires_at)?.to_string(),
-                    credential_key,
-                ],
-            )
-            .await?;
-        day2_reply(&reply)
+        Ok((
+            [
+                self.fixture_seed_guard_key(),
+                self.active_incarnation_key(),
+                self.redis_run_id_key(),
+                self.catalog_generation_key(),
+                self.tenant_key(device.tenant_id),
+                self.membership_key(device.tenant_id, device.owner_user_id),
+                self.device_key(device.tenant_id, device.device_id),
+                self.devices_index(device.tenant_id),
+                self.owner_epoch_key(device.tenant_id, device.device_id),
+                credential_key.clone(),
+                self.fingerprint_index(&credential.spki_fingerprint),
+                self.credentials_index(device.tenant_id, device.device_id),
+            ],
+            [
+                incarnation.to_owned(),
+                bound_run_id().to_owned(),
+                device.tenant_id.to_string(),
+                device.device_id.to_string(),
+                device.owner_user_id.to_string(),
+                device.display_name.clone(),
+                credential.credential_id.to_string(),
+                credential.spki_fingerprint.clone(),
+                credential.serial.clone().unwrap_or_default(),
+                datetime_micros(credential.not_before)?.to_string(),
+                datetime_micros(credential.expires_at)?.to_string(),
+                credential_key,
+            ],
+        ))
     }
 
     /// Day-2 catalog change for same-device credential renewal (M6-C56,
@@ -1275,34 +1405,49 @@ impl RedisCatalog {
     /// device, with the preconditions of [`Self::add_user`].  The service
     /// must be new; its record is the seed's layout at version 1.
     pub async fn add_service(&self, service: &ServiceSpec) -> Result<(), CatalogError> {
-        validate_service_addition(service)?;
-        let incarnation = self.configured_incarnation()?;
+        let (keys, args) = self.add_service_call(service)?;
         let reply: Vec<String> = self
             .eval(
                 &format!("{LUA_DECIMAL_HELPERS}{LUA_DAY2_PRECONDITIONS}{SCRIPT_ADD_SERVICE_BODY}"),
-                &[
-                    self.fixture_seed_guard_key(),
-                    self.active_incarnation_key(),
-                    self.redis_run_id_key(),
-                    self.catalog_generation_key(),
-                    self.tenant_key(service.tenant_id),
-                    self.device_key(service.tenant_id, service.device_id),
-                    self.service_key(service.tenant_id, service.device_id, service.service_id),
-                    self.services_index(service.tenant_id, service.device_id),
-                ],
-                &[
-                    incarnation.to_owned(),
-                    bound_run_id().to_owned(),
-                    service.tenant_id.to_string(),
-                    service.device_id.to_string(),
-                    service.service_id.to_string(),
-                    service.service_type.clone(),
-                    service.display_name.clone(),
-                    serde_json::to_string(&service.capabilities)?,
-                ],
+                &keys,
+                &args,
             )
             .await?;
         day2_reply(&reply)
+    }
+
+    fn add_service_call(
+        &self,
+        service: &ServiceSpec,
+    ) -> Result<(Vec<String>, [String; 8]), CatalogError> {
+        validate_service_addition(service)?;
+        let incarnation = self.configured_incarnation()?;
+        let mut keys = vec![
+            self.fixture_seed_guard_key(),
+            self.active_incarnation_key(),
+            self.redis_run_id_key(),
+            self.catalog_generation_key(),
+            self.tenant_key(service.tenant_id),
+            self.device_key(service.tenant_id, service.device_id),
+            self.service_key(service.tenant_id, service.device_id, service.service_id),
+            self.services_index(service.tenant_id, service.device_id),
+        ];
+        if let Some(group) = indexed_group_id(&service.capabilities) {
+            keys.push(self.exit_node_group_key(service.tenant_id, service.service_id, group));
+        }
+        Ok((
+            keys,
+            [
+                incarnation.to_owned(),
+                bound_run_id().to_owned(),
+                service.tenant_id.to_string(),
+                service.device_id.to_string(),
+                service.service_id.to_string(),
+                service.service_type.clone(),
+                service.display_name.clone(),
+                serde_json::to_string(&service.capabilities)?,
+            ],
+        ))
     }
 
     /// Whether a device record exists and is active (M6-C31): `None` when it
@@ -1500,6 +1645,27 @@ impl RedisCatalog {
         self.deployment_incarnation.as_deref()
     }
 
+    /// Select larger, finite limits for offline recovery of a fleet catalog.
+    /// This does not alter request, seed, list, or live connection limits.
+    #[must_use]
+    pub fn with_fleet_recovery(mut self) -> Self {
+        self.fleet_recovery = true;
+        self
+    }
+
+    /// Allow recovery to activate an explicitly approved catalog whose exit
+    /// node group index is known to be unpublished or incomplete. This only
+    /// changes recovery observation validation and never enables live writes.
+    #[must_use]
+    pub fn with_unpublished_group_index(mut self) -> Self {
+        self.unpublished_group_index = true;
+        self
+    }
+
+    pub(super) fn recovery_allows_unpublished_group_index(&self) -> bool {
+        self.unpublished_group_index
+    }
+
     pub fn with_max_list_items(mut self, max_items: usize) -> Result<Self, CatalogError> {
         if !(1..=MAX_CLEANUP_KEYS).contains(&max_items) {
             return Err(CatalogError::InvalidInput("Redis list bound"));
@@ -1523,17 +1689,21 @@ impl RedisCatalog {
         self.eval_on(&self.connection, script, keys, args).await
     }
 
-    /// Run one maintenance script (`resolve_device`, `renew_owner`) on the
-    /// next maintenance lane, round-robin.
+    /// Distribute periodic identity reads and lease work over the same
+    /// bounded maintenance lanes, independently of foreground authorization.
+    fn maintenance_lane(&self) -> &AuthorityLane {
+        let lane = self.maintenance_next.fetch_add(1, Ordering::Relaxed)
+            % self.maintenance_connections.len();
+        &self.maintenance_connections[lane]
+    }
+
     async fn eval_maintenance<T: FromRedisValue>(
         &self,
         script: &str,
         keys: &[String],
         args: &[String],
     ) -> Result<T, CatalogError> {
-        let lane = self.maintenance_next.fetch_add(1, Ordering::Relaxed)
-            % self.maintenance_connections.len();
-        self.eval_on(&self.maintenance_connections[lane], script, keys, args)
+        self.eval_on(self.maintenance_lane(), script, keys, args)
             .await
     }
 
@@ -1581,9 +1751,7 @@ impl RedisCatalog {
         keys: &[String],
         args: &[String],
     ) -> Result<T, CatalogError> {
-        let lane = self.maintenance_next.fetch_add(1, Ordering::Relaxed)
-            % self.maintenance_connections.len();
-        self.maintenance_connections[lane]
+        self.maintenance_lane()
             .query_eval(script, keys, args, true)
             .await
     }
@@ -1839,6 +2007,13 @@ impl RedisCatalog {
                 &self.services_index(service.tenant_id, service.device_id),
                 &service.service_id.to_string(),
             ]);
+            if let Some(group) = indexed_group_id(&service.capabilities) {
+                ops.command(&[
+                    "SADD",
+                    &self.exit_node_group_key(service.tenant_id, service.service_id, group),
+                    &service.device_id.to_string(),
+                ]);
+            }
         }
         ops.push("gen", &[], &[]);
         for credential in &fixture.credentials {
@@ -1998,6 +2173,13 @@ impl RedisCatalog {
         format!("{}idx:credentials:{tenant}:{device}", self.prefix)
     }
 
+    fn exit_node_group_key(&self, tenant: Uuid, service: Uuid, group: Uuid) -> String {
+        format!(
+            "{}idx:exit_node_group:{tenant}:{service}:{group}",
+            self.prefix
+        )
+    }
+
     fn services_index(&self, tenant: Uuid, device: Uuid) -> String {
         format!("{}idx:services:{tenant}:{device}", self.prefix)
     }
@@ -2022,9 +2204,8 @@ impl RedisCatalog {
         format!("{}meta:continuity", self.prefix)
     }
 
-    /// Durable catalog mutation generation used only as a live concurrency
-    /// fence while recovery observes the namespace.  It is deliberately not
-    /// an external checkpoint or rollback authority.
+    /// Live concurrency fence for recovery and group index completeness.
+    /// This is never an external checkpoint or rollback authority.
     fn catalog_generation_key(&self) -> String {
         format!("{}meta:catalog_generation", self.prefix)
     }
@@ -2123,18 +2304,32 @@ impl RedisCatalog {
         ))
     }
 
-    async fn read_visible_devices(
+    fn visibility_args(
         &self,
         principal: &AuthenticatedConsumer,
         filter: &DeviceListFilter,
         at: DateTime<Utc>,
         requested_device: Option<Uuid>,
-    ) -> Result<Vec<DeviceSummary>, CatalogError> {
+    ) -> Result<[String; 12], CatalogError> {
+        let mut args = self.visibility_filter_args(filter, at, requested_device)?;
+        args[1] = principal.tenant_id.to_string();
+        args[2] = principal.principal_id.to_string();
+        Ok(args)
+    }
+
+    // Selection can fill the tenant and principal from a Redis lookup
+    // performed in the same script as visibility.
+    fn visibility_filter_args(
+        &self,
+        filter: &DeviceListFilter,
+        at: DateTime<Utc>,
+        requested_device: Option<Uuid>,
+    ) -> Result<[String; 12], CatalogError> {
         let at_us = datetime_micros(at)?;
-        let args = [
+        Ok([
             self.prefix.clone(),
-            principal.tenant_id.to_string(),
-            principal.principal_id.to_string(),
+            String::new(),
+            String::new(),
             filter
                 .service_id
                 .map_or_else(String::new, |id| id.to_string()),
@@ -2148,27 +2343,45 @@ impl RedisCatalog {
             MAX_AUTHORITY_CLOCK_SKEW_US.to_string(),
             MAX_AUTHORITY_CALLER_LAG_US.to_string(),
             requested_device.map_or_else(String::new, |id| id.to_string()),
+        ])
+    }
+
+    async fn read_visible_devices(
+        &self,
+        principal: &AuthenticatedConsumer,
+        filter: &DeviceListFilter,
+        at: DateTime<Utc>,
+        requested_device: Option<Uuid>,
+        group: Option<Uuid>,
+    ) -> Result<Vec<DeviceSummary>, CatalogError> {
+        let args = self.visibility_args(principal, filter, at, requested_device)?;
+        let mut keys = vec![
+            self.tenant_key(principal.tenant_id),
+            self.membership_key(principal.tenant_id, principal.principal_id),
         ];
+        if let (Some(service), Some(group)) = (filter.service_id, group) {
+            keys.push(self.exit_node_group_key(principal.tenant_id, service, group));
+        }
         let reply: Vec<String> = self
             .connection
-            .query_evalsha(
-                &LIST_DEVICES_SCRIPT,
-                &[
-                    self.tenant_key(principal.tenant_id),
-                    self.membership_key(principal.tenant_id, principal.principal_id),
-                ],
-                &args,
-            )
+            .query_evalsha(&LIST_DEVICES_SCRIPT, &keys, &args)
             .await?;
-        match reply.first().map(String::as_str) {
-            Some("none") => Ok(Vec::new()),
-            Some("clock_skew") => Err(CatalogError::Conflict("authority clock skew")),
-            Some("bound") => Err(CatalogError::Conflict("Redis catalog list bound")),
-            Some("ok") => parse_device_summaries(&reply),
-            _ => Err(CatalogError::Serialization(
-                "invalid Redis device list reply".into(),
-            )),
-        }
+        parse_visibility_reply(&reply)
+    }
+}
+
+fn parse_visibility_reply(reply: &[String]) -> Result<Vec<DeviceSummary>, CatalogError> {
+    match reply.first().map(String::as_str) {
+        Some("none") => Ok(Vec::new()),
+        Some("clock_skew") => Err(CatalogError::Conflict("authority clock skew")),
+        Some("bound") => Err(CatalogError::Conflict("Redis catalog list bound")),
+        Some("index_required") => Err(CatalogError::Conflict(
+            "exit node group index requires a rebuild",
+        )),
+        Some("ok") => parse_device_summaries(reply),
+        _ => Err(CatalogError::Serialization(
+            "invalid Redis device list reply".into(),
+        )),
     }
 }
 
@@ -2194,6 +2407,229 @@ impl SeedOperations {
     }
 }
 
+struct GrantQuery {
+    keys: [String; 5],
+    args: [String; 4],
+}
+
+impl RedisCatalog {
+    fn authorization_lane(&self) -> &AuthorityLane {
+        let lane = self.authorization_next.fetch_add(1, Ordering::Relaxed)
+            % self.authorization_connections.len();
+        &self.authorization_connections[lane]
+    }
+
+    fn grant_query(
+        &self,
+        principal: &AuthenticatedConsumer,
+        device_id: Uuid,
+        service_id: Uuid,
+        read_started_at: DateTime<Utc>,
+        at: DateTime<Utc>,
+    ) -> Result<GrantQuery, CatalogError> {
+        let tenant_id = principal.tenant_id;
+        Ok(GrantQuery {
+            keys: [
+                self.grant_key(tenant_id, principal.principal_id, device_id, service_id),
+                self.membership_key(tenant_id, principal.principal_id),
+                self.tenant_key(tenant_id),
+                self.device_key(tenant_id, device_id),
+                self.service_key(tenant_id, device_id, service_id),
+            ],
+            args: grant_args(read_started_at, at)?,
+        })
+    }
+}
+
+fn grant_args(
+    read_started_at: DateTime<Utc>,
+    at: DateTime<Utc>,
+) -> Result<[String; 4], CatalogError> {
+    if read_started_at > at {
+        return Err(CatalogError::InvalidInput("authorization read start"));
+    }
+    Ok([
+        datetime_micros(at)?.to_string(),
+        datetime_micros(read_started_at)?.to_string(),
+        MAX_AUTHORITY_CLOCK_SKEW_US.to_string(),
+        MAX_AUTHORITY_CALLER_LAG_US.to_string(),
+    ])
+}
+
+fn parse_visible_grant(
+    reply: &[Vec<String>],
+    principal: &AuthenticatedConsumer,
+    device_id: Uuid,
+    service_id: Uuid,
+    read_started_at: DateTime<Utc>,
+) -> Result<(Option<DeviceSummary>, Option<GrantSnapshot>), CatalogError> {
+    let [listed, authorized] = reply else {
+        return Err(CatalogError::Serialization(
+            "invalid Redis service reply".into(),
+        ));
+    };
+    let device = only_visible_device(parse_visibility_reply(listed)?, principal, device_id)?;
+    // An orphaned service hash can still have an active grant. The
+    // authoritative indices must include the device and service too.
+    let grant = if device
+        .as_ref()
+        .is_some_and(|d| d.lists_service(principal.tenant_id, device_id, service_id))
+    {
+        parse_grant_reply(
+            authorized,
+            principal,
+            device_id,
+            service_id,
+            read_started_at,
+        )?
+    } else {
+        None
+    };
+    Ok((device, grant))
+}
+
+fn only_visible_device(
+    mut devices: Vec<DeviceSummary>,
+    principal: &AuthenticatedConsumer,
+    device_id: Uuid,
+) -> Result<Option<DeviceSummary>, CatalogError> {
+    let device = devices.pop();
+    if !devices.is_empty()
+        || device.as_ref().is_some_and(|d| {
+            d.device_id != device_id || d.tenant_id != principal.tenant_id || !d.active
+        })
+    {
+        return Err(CatalogError::Serialization(
+            "invalid Redis device visibility reply".into(),
+        ));
+    }
+    Ok(device)
+}
+
+fn parse_grant_reply(
+    reply: &[String],
+    principal: &AuthenticatedConsumer,
+    device_id: Uuid,
+    service_id: Uuid,
+    read_started_at: DateTime<Utc>,
+) -> Result<Option<GrantSnapshot>, CatalogError> {
+    match reply.first().map(String::as_str) {
+        Some("none") => Ok(None),
+        Some("clock_skew") => Err(CatalogError::Conflict("authority clock skew")),
+        Some("ok") if reply.len() == 5 => Ok(Some(GrantSnapshot {
+            tenant_id: principal.tenant_id,
+            principal_id: principal.principal_id,
+            device_id,
+            service_id,
+            revision: parse_u64_decimal(&reply[1])?,
+            permissions: serde_json::from_str(&reply[2])?,
+            constraints: serde_json::from_str(&reply[3])?,
+            valid_until: parse_datetime_micros(&reply[4])?,
+            read_started_at,
+        })),
+        _ => Err(CatalogError::Serialization(
+            "invalid Redis authorization reply".into(),
+        )),
+    }
+}
+
+fn parse_authorized_owner(
+    reply: &[Vec<String>],
+    principal: &AuthenticatedConsumer,
+    device_id: Uuid,
+    service_id: Uuid,
+    operation: &str,
+    read_started_at: DateTime<Utc>,
+    incarnation: &str,
+) -> Result<Option<(GrantSnapshot, Option<OwnerClaim>)>, CatalogError> {
+    let tenant_id = principal.tenant_id;
+    let invalid = || CatalogError::Serialization("invalid Redis authorized owner reply".into());
+    let Some(grant) = parse_grant_reply(
+        reply.first().ok_or_else(invalid)?,
+        principal,
+        device_id,
+        service_id,
+        read_started_at,
+    )?
+    else {
+        return if reply.len() == 1 {
+            Ok(None)
+        } else {
+            Err(invalid())
+        };
+    };
+    if !grant.permissions.allows(operation) {
+        return if reply.len() == 1 {
+            Ok(None)
+        } else {
+            Err(invalid())
+        };
+    }
+    if !grant.permits(principal, device_id, service_id, operation, Utc::now()) {
+        return Ok(None);
+    }
+    let [_, owner] = reply else {
+        return Err(invalid());
+    };
+    let owner = parse_owner_reply(owner, incarnation, tenant_id, device_id)?;
+    Ok(Some((grant, owner)))
+}
+
+fn parse_owner_reply(
+    reply: &[String],
+    incarnation: &str,
+    tenant_id: Uuid,
+    device_id: Uuid,
+) -> Result<Option<OwnerClaim>, CatalogError> {
+    match reply.first().map(String::as_str) {
+        Some("none") | Some("incarnation") => Ok(None),
+        Some("authority") => Err(CatalogError::Conflict("Redis authority run")),
+        Some("ok") if reply.len() == 6 => Ok(Some(OwnerClaim {
+            token: OwnerToken {
+                deployment_incarnation: incarnation.to_owned(),
+                tenant_id,
+                device_id,
+                node_id: reply[1].clone(),
+                boot_id: reply[2].clone(),
+                session_id: reply[3].clone(),
+                epoch: parse_u64_decimal(&reply[4])?,
+            },
+            lease_expires_at: parse_datetime_micros(&reply[5])?,
+        })),
+        _ => Err(CatalogError::Serialization(
+            "invalid Redis current owner reply".into(),
+        )),
+    }
+}
+
+fn parse_consumer_reply(reply: &[String]) -> Result<Option<AuthenticatedConsumer>, CatalogError> {
+    match reply.first().map(String::as_str) {
+        Some("none") if reply.len() == 1 => Ok(None),
+        Some("conflict") if reply.len() == 1 => Err(CatalogError::Conflict(
+            "consumer requires an explicit tenant selection",
+        )),
+        Some("ok") if reply.len() == 3 => Ok(Some(AuthenticatedConsumer {
+            tenant_id: parse_uuid(&reply[1])?,
+            principal_id: parse_uuid(&reply[2])?,
+        })),
+        _ => Err(CatalogError::Serialization(
+            "invalid Redis consumer reply".into(),
+        )),
+    }
+}
+
+fn parse_identity_reply(reply: &[String]) -> Result<Option<DeviceIdentity>, CatalogError> {
+    match reply.first().map(String::as_str) {
+        Some("none") => Ok(None),
+        Some("clock_skew") => Err(CatalogError::Conflict("authority clock skew")),
+        Some("not_yet_valid") => Err(CatalogError::Conflict(crate::RESOLVE_NOT_YET_VALID)),
+        Some("ok") => parse_device_reply(reply),
+        _ => Err(CatalogError::Serialization(
+            "invalid Redis device reply".into(),
+        )),
+    }
+}
+
 #[async_trait]
 impl Catalog for RedisCatalog {
     async fn resolve_device(
@@ -2206,8 +2642,9 @@ impl Catalog for RedisCatalog {
         }
         let at = datetime_micros(at)?;
         let reply: Vec<String> = self
-            .eval_maintenance(
-                SCRIPT_RESOLVE_DEVICE,
+            .maintenance_lane()
+            .query_evalsha(
+                &RESOLVE_DEVICE_SCRIPT,
                 &[self.fingerprint_index(spki_fingerprint)],
                 &[
                     spki_fingerprint.to_owned(),
@@ -2218,15 +2655,7 @@ impl Catalog for RedisCatalog {
                 ],
             )
             .await?;
-        match reply.first().map(String::as_str) {
-            Some("none") => Ok(None),
-            Some("clock_skew") => Err(CatalogError::Conflict("authority clock skew")),
-            Some("not_yet_valid") => Err(CatalogError::Conflict(crate::RESOLVE_NOT_YET_VALID)),
-            Some("ok") => parse_device_reply(&reply),
-            _ => Err(CatalogError::Serialization(
-                "invalid Redis device reply".into(),
-            )),
-        }
+        parse_identity_reply(&reply)
     }
 
     async fn resolve_consumer(
@@ -2249,19 +2678,7 @@ impl Catalog for RedisCatalog {
                 ],
             )
             .await?;
-        match reply.first().map(String::as_str) {
-            Some("none") => Ok(None),
-            Some("conflict") => Err(CatalogError::Conflict(
-                "consumer requires an explicit tenant selection",
-            )),
-            Some("ok") if reply.len() == 3 => Ok(Some(AuthenticatedConsumer {
-                tenant_id: parse_uuid(&reply[1])?,
-                principal_id: parse_uuid(&reply[2])?,
-            })),
-            _ => Err(CatalogError::Serialization(
-                "invalid Redis consumer reply".into(),
-            )),
-        }
+        parse_consumer_reply(&reply)
     }
 
     async fn authorize(
@@ -2272,54 +2689,184 @@ impl Catalog for RedisCatalog {
         read_started_at: DateTime<Utc>,
         at: DateTime<Utc>,
     ) -> Result<Option<GrantSnapshot>, CatalogError> {
-        if read_started_at > at {
-            return Err(CatalogError::InvalidInput("authorization read start"));
+        let query = self.grant_query(principal, device_id, service_id, read_started_at, at)?;
+        let reply: Vec<String> = self
+            .authorization_lane()
+            .query_evalsha(&AUTHORIZE_SCRIPT, &query.keys, &query.args)
+            .await?;
+        parse_grant_reply(&reply, principal, device_id, service_id, read_started_at)
+    }
+
+    async fn resolve_consumer_for_service(
+        &self,
+        issuer: &str,
+        subject: &str,
+        tenant_id: Option<Uuid>,
+        query: crate::ServiceQuery<'_>,
+        read_started_at: DateTime<Utc>,
+    ) -> Result<Option<(AuthenticatedConsumer, Option<crate::ServiceRead>)>, CatalogError> {
+        if !valid_principal_identity(issuer, subject) {
+            return Ok(None);
         }
-        let read_started_us = datetime_micros(read_started_at)?;
-        let at_us = datetime_micros(at)?;
-        let lane = self.authorization_next.fetch_add(1, Ordering::Relaxed)
-            % self.authorization_connections.len();
-        let reply: Vec<String> = self.authorization_connections[lane]
+        match query {
+            crate::ServiceQuery::Device {
+                device_id,
+                service_id,
+                ..
+            } => {
+                self.read_consumer_device(
+                    issuer,
+                    subject,
+                    tenant_id,
+                    device_id,
+                    service_id,
+                    read_started_at,
+                )
+                .await
+            }
+            crate::ServiceQuery::Group(group) => {
+                self.read_consumer_candidates(issuer, subject, tenant_id, group, read_started_at)
+                    .await
+            }
+        }
+    }
+
+    async fn authorized_owner(
+        &self,
+        principal: &AuthenticatedConsumer,
+        device_id: Uuid,
+        service_id: Uuid,
+        operation: &str,
+        read_started_at: DateTime<Utc>,
+    ) -> Result<Option<(GrantSnapshot, Option<OwnerClaim>)>, CatalogError> {
+        let query = self.grant_query(
+            principal,
+            device_id,
+            service_id,
+            read_started_at,
+            Utc::now(),
+        )?;
+        let incarnation = self.configured_incarnation()?;
+        let tenant_id = principal.tenant_id;
+        let [grant, member, tenant, device, service] = query.keys;
+        let [checked, started, skew, lag] = query.args;
+        let reply: Vec<Vec<String>> = self
+            .authorization_lane()
             .query_evalsha(
-                &AUTHORIZE_SCRIPT,
+                &AUTHORIZED_OWNER_SCRIPT,
                 &[
-                    self.grant_key(
-                        principal.tenant_id,
-                        principal.principal_id,
-                        device_id,
-                        service_id,
-                    ),
-                    self.membership_key(principal.tenant_id, principal.principal_id),
-                    self.tenant_key(principal.tenant_id),
-                    self.device_key(principal.tenant_id, device_id),
-                    self.service_key(principal.tenant_id, device_id, service_id),
+                    grant,
+                    member,
+                    tenant,
+                    device,
+                    service,
+                    self.owner_key(incarnation, tenant_id, device_id),
+                    self.active_incarnation_key(),
+                    self.redis_run_id_key(),
                 ],
                 &[
-                    at_us.to_string(),
-                    read_started_us.to_string(),
-                    MAX_AUTHORITY_CLOCK_SKEW_US.to_string(),
-                    MAX_AUTHORITY_CALLER_LAG_US.to_string(),
+                    checked,
+                    started,
+                    skew,
+                    lag,
+                    incarnation.to_owned(),
+                    bound_run_id().to_owned(),
+                    operation.to_owned(),
                 ],
             )
             .await?;
-        match reply.first().map(String::as_str) {
-            Some("none") => Ok(None),
-            Some("clock_skew") => Err(CatalogError::Conflict("authority clock skew")),
-            Some("ok") if reply.len() == 5 => Ok(Some(GrantSnapshot {
-                tenant_id: principal.tenant_id,
-                principal_id: principal.principal_id,
-                device_id,
-                service_id,
-                revision: parse_u64_decimal(&reply[1])?,
-                permissions: serde_json::from_str(&reply[2])?,
-                constraints: serde_json::from_str(&reply[3])?,
-                valid_until: parse_datetime_micros(&reply[4])?,
-                read_started_at,
-            })),
-            _ => Err(CatalogError::Serialization(
-                "invalid Redis authorization reply".into(),
-            )),
-        }
+        parse_authorized_owner(
+            &reply,
+            principal,
+            device_id,
+            service_id,
+            operation,
+            read_started_at,
+            incarnation,
+        )
+    }
+
+    async fn authorize_device_challenge(
+        &self,
+        principal: &AuthenticatedConsumer,
+        device_id: Uuid,
+        service_id: Uuid,
+        spki_fingerprint: &str,
+        read_started_at: DateTime<Utc>,
+        at: DateTime<Utc>,
+    ) -> Result<Option<DeviceChallengeSnapshot>, CatalogError> {
+        // Match resolve_device for an unusable fingerprint. Never build a
+        // catalog key from malformed input, even on this refusal path.
+        let spki_fingerprint = if valid_fingerprint(spki_fingerprint) {
+            spki_fingerprint
+        } else {
+            ""
+        };
+        let query = self.grant_query(principal, device_id, service_id, read_started_at, at)?;
+        let incarnation = self.configured_incarnation()?;
+        let tenant_id = principal.tenant_id;
+        // KEYS[1..5] and ARGV[1..4] belong to the ordinary grant read.
+        // KEYS[4] is the same tenant/device record for the owner fence.
+        let [grant, member, tenant, device, service] = query.keys;
+        let [checked, started, skew, lag] = query.args;
+        let reply: Vec<Vec<String>> = self
+            .authorization_lane()
+            .query_evalsha(
+                &DEVICE_CHALLENGE_SCRIPT,
+                &[
+                    grant,
+                    member,
+                    tenant,
+                    device,
+                    service,
+                    self.owner_key(incarnation, tenant_id, device_id),
+                    self.active_incarnation_key(),
+                    self.redis_run_id_key(),
+                    self.fingerprint_index(spki_fingerprint),
+                ],
+                &[
+                    checked,
+                    started,
+                    skew,
+                    lag,
+                    incarnation.to_owned(),
+                    bound_run_id().to_owned(),
+                    spki_fingerprint.to_owned(),
+                    self.prefix.clone(),
+                    tenant_id.to_string(),
+                    device_id.to_string(),
+                ],
+            )
+            .await?;
+        let invalid = || CatalogError::Serialization("invalid Redis challenge reply".into());
+        let Some(grant) = parse_grant_reply(
+            reply.first().ok_or_else(invalid)?,
+            principal,
+            device_id,
+            service_id,
+            read_started_at,
+        )?
+        else {
+            return if reply.len() == 1 {
+                Ok(None)
+            } else {
+                Err(invalid())
+            };
+        };
+        let [_, owner, identity] = reply.as_slice() else {
+            return Err(invalid());
+        };
+        let owner = parse_owner_reply(owner, incarnation, tenant_id, device_id)?;
+        let identity = parse_identity_reply(identity)?.filter(|identity| {
+            identity.tenant_id == tenant_id
+                && identity.device_id == device_id
+                && identity.spki_fingerprint == spki_fingerprint
+        });
+        Ok(Some(DeviceChallengeSnapshot {
+            grant,
+            owner,
+            identity,
+        }))
     }
 
     async fn list_devices_filtered(
@@ -2328,7 +2875,23 @@ impl Catalog for RedisCatalog {
         filter: &DeviceListFilter,
         at: DateTime<Utc>,
     ) -> Result<Vec<DeviceSummary>, CatalogError> {
-        self.read_visible_devices(principal, filter, at, None).await
+        self.read_visible_devices(principal, filter, at, None, None)
+            .await
+    }
+
+    async fn exit_group_candidates(
+        &self,
+        principal: &AuthenticatedConsumer,
+        service_id: Uuid,
+        group_id: Uuid,
+        at: DateTime<Utc>,
+    ) -> Result<Vec<DeviceSummary>, CatalogError> {
+        let filter = DeviceListFilter {
+            service_id: Some(service_id),
+            ..DeviceListFilter::default()
+        };
+        self.read_visible_devices(principal, &filter, at, None, Some(group_id))
+            .await
     }
 
     async fn visible_device(
@@ -2337,20 +2900,50 @@ impl Catalog for RedisCatalog {
         device_id: Uuid,
         at: DateTime<Utc>,
     ) -> Result<Option<DeviceSummary>, CatalogError> {
-        let mut devices = self
-            .read_visible_devices(principal, &DeviceListFilter::default(), at, Some(device_id))
+        let devices = self
+            .read_visible_devices(
+                principal,
+                &DeviceListFilter::default(),
+                at,
+                Some(device_id),
+                None,
+            )
             .await?;
-        let device = devices.pop();
-        if !devices.is_empty()
-            || device.as_ref().is_some_and(|d| {
-                d.device_id != device_id || d.tenant_id != principal.tenant_id || !d.active
-            })
-        {
-            return Err(CatalogError::Serialization(
-                "invalid Redis device visibility reply".into(),
-            ));
-        }
-        Ok(device)
+        only_visible_device(devices, principal, device_id)
+    }
+
+    async fn visible_device_and_grant(
+        &self,
+        principal: &AuthenticatedConsumer,
+        device_id: Uuid,
+        service_id: Uuid,
+        read_started_at: DateTime<Utc>,
+    ) -> Result<(Option<DeviceSummary>, Option<GrantSnapshot>), CatalogError> {
+        let at = Utc::now();
+        let query = self.grant_query(principal, device_id, service_id, read_started_at, at)?;
+        let mut args = Vec::with_capacity(17);
+        args.extend(self.visibility_args(
+            principal,
+            &DeviceListFilter::default(),
+            at,
+            Some(device_id),
+        )?);
+        args.extend(query.args);
+        args.push(service_id.to_string());
+        let [grant, member, tenant, device, service] = query.keys;
+        let keys = [
+            grant,
+            member,
+            tenant,
+            device,
+            service,
+            self.services_index(principal.tenant_id, device_id),
+        ];
+        let reply: Vec<Vec<String>> = self
+            .authorization_lane()
+            .query_evalsha(&VISIBLE_GRANT_SCRIPT, &keys, &args)
+            .await?;
+        parse_visible_grant(&reply, principal, device_id, service_id, read_started_at)
     }
 
     async fn upsert_grant(&self, spec: &GrantSpec) -> Result<GrantSnapshot, CatalogError> {
@@ -2676,25 +3269,7 @@ impl Catalog for RedisCatalog {
                 &[incarnation.to_owned(), bound_run_id().to_owned()],
             )
             .await?;
-        match reply.first().map(String::as_str) {
-            Some("none") | Some("incarnation") => Ok(None),
-            Some("authority") => Err(CatalogError::Conflict("Redis authority run")),
-            Some("ok") if reply.len() == 6 => Ok(Some(OwnerClaim {
-                token: OwnerToken {
-                    deployment_incarnation: incarnation.to_owned(),
-                    tenant_id,
-                    device_id,
-                    node_id: reply[1].clone(),
-                    boot_id: reply[2].clone(),
-                    session_id: reply[3].clone(),
-                    epoch: parse_u64_decimal(&reply[4])?,
-                },
-                lease_expires_at: parse_datetime_micros(&reply[5])?,
-            })),
-            _ => Err(CatalogError::Serialization(
-                "invalid Redis current owner reply".into(),
-            )),
-        }
+        parse_owner_reply(&reply, incarnation, tenant_id, device_id)
     }
 
     async fn issue_attachment_ticket(
@@ -3907,9 +4482,9 @@ local ok, err = pcall(function()
     if kind == 'cmd' then
       redis.call(unpack(args))
     elseif kind == 'gen' then
-      local next_generation = decimal_increment(redis.call('GET', KEYS[5]))
+      local next_generation, group_index = advance_generation(KEYS[5])
       if not next_generation then refusal = {'refused', 'generation', 'overflow'}; return end
-      redis.call('SET', KEYS[5], next_generation)
+      commit_generation(KEYS[5], next_generation, group_index)
     elseif kind == 'credential' then
       local reply = seed_credential(keys, args)
       if reply[1] ~= 'ok' then refusal = {'refused', 'credential', reply[1]}; return end
@@ -3921,6 +4496,8 @@ local ok, err = pcall(function()
       return
     end
   end
+  -- Publish only after the entire seed (including grants) succeeded.
+  redis.call('SET', ARGV[1] .. 'meta:exit_node_group_index', redis.call('GET', KEYS[5]))
 end)
 if ok and not refusal then
   redis.call('SET', KEYS[1], '1')
@@ -4025,12 +4602,10 @@ return {'ok'}
 const SCRIPT_RESOLVE_DEVICE: &str = r#"
 local credential_key = redis.call('GET', KEYS[1])
 if not credential_key then return {'none'} end
-local function h(key, field)
-  return redis.call('HGET', key, field) or ''
-end
-local credential_id = h(credential_key, 'credential_id')
-local device_id = h(credential_key, 'device_id')
-local tenant_id = h(credential_key, 'tenant_id')
+local credential = redis.call('HMGET', credential_key,
+  'credential_id', 'device_id', 'tenant_id', 'active', 'not_before_us',
+  'expires_at_us', 'revoked_at_us', 'spki_fingerprint')
+local credential_id, device_id, tenant_id = credential[1] or '', credential[2] or '', credential[3] or ''
 if credential_id == '' or device_id == '' or tenant_id == '' then return {'none'} end
 local device_key = ARGV[3] .. 'device:' .. tenant_id .. ':' .. device_id
 local caller_at = tonumber(ARGV[2])
@@ -4040,11 +4615,12 @@ if not caller_at or caller_at - now > tonumber(ARGV[4])
    or now - caller_at > tonumber(ARGV[5]) then return {'clock_skew'} end
 local at = math.max(caller_at, now)
 local translation = math.max(0, now - caller_at)
-local active = h(credential_key, 'active')
-local device_active = h(device_key, 'active')
-local not_before = tonumber(h(credential_key, 'not_before_us'))
-local expires = tonumber(h(credential_key, 'expires_at_us'))
-if active ~= '1' or device_active ~= '1' or h(credential_key, 'revoked_at_us') ~= '' then return {'none'} end
+local device = redis.call('HMGET', device_key,
+  'active', 'owner_user_id', 'device_version', 'owner_epoch', 'last_seen_at_us')
+local active, device_active = credential[4], device[1]
+local not_before, expires = tonumber(credential[5] or ''), tonumber(credential[6] or '')
+local revoked_at = credential[7] or ''
+if active ~= '1' or device_active ~= '1' or revoked_at ~= '' then return {'none'} end
 if not not_before or not expires or expires <= at then return {'none'} end
 -- M6-C32 review: a credential that is not valid *yet* is not an unknown or
 -- refused identity.  A relay clock a few seconds behind the issuer's reaches
@@ -4052,12 +4628,12 @@ if not not_before or not expires or expires <= at then return {'none'} end
 -- expired or unknown credential, which a device is told never to retry.
 if not_before > at then return {'not_yet_valid'} end
 return {
-  'ok', tenant_id, device_id, h(device_key, 'owner_user_id'), credential_id,
-  h(credential_key, 'spki_fingerprint'), string.format('%.0f', not_before - translation),
-  string.format('%.0f', expires - translation), h(credential_key, 'revoked_at_us'),
-  device_active, active, h(device_key, 'device_version'),
-  redis.call('GET', ARGV[3] .. 'coord:epoch:' .. tenant_id .. ':' .. device_id) or h(device_key, 'owner_epoch'),
-  h(device_key, 'last_seen_at_us')
+  'ok', tenant_id, device_id, device[2] or '', credential_id,
+  credential[8] or '', string.format('%.0f', not_before - translation),
+  string.format('%.0f', expires - translation), revoked_at,
+  device_active, active, device[3] or '',
+  redis.call('GET', ARGV[3] .. 'coord:epoch:' .. tenant_id .. ':' .. device_id) or device[4] or '',
+  device[5] or ''
 }
 "#;
 
@@ -4148,7 +4724,28 @@ local function members(key, requested)
   if redis.call('SISMEMBER', key, requested) == 1 then return {requested} end
   return {}
 end
-for _, device_id in ipairs(members(prefix .. 'idx:devices:' .. tenant, requested_device)) do
+local devices_key = prefix .. 'idx:devices:' .. tenant
+local candidates
+-- KEYS[3] is an optional tenant/service/group reverse set. This script
+-- also serves pins and plain listings, which never supply the third key.
+-- No partial list can participate in round robin. Check the bound before
+-- fetching a group, even when a malformed index contains unrelated UUIDs.
+if KEYS[3] and requested_device == '' and requested_service ~= '' then
+  local marker = redis.call('GET', prefix .. 'meta:exit_node_group_index')
+  if marker and marker == redis.call('GET', prefix .. 'meta:catalog_generation') then
+    if redis.call('SCARD', KEYS[3]) > max_devices then return {'bound'} end
+    candidates = {}
+    for _, id in ipairs(redis.call('SMEMBERS', KEYS[3])) do
+      if redis.call('SISMEMBER', devices_key, id) == 1 then candidates[#candidates + 1] = id end
+    end
+  elseif redis.call('SCARD', devices_key) > max_devices then
+    -- A legacy namespace must be indexed before serving fleet traffic.
+    -- A wrong or absent group must not trigger an unbounded tenant scan.
+    return {'index_required'}
+  end
+end
+if not candidates then candidates = members(devices_key, requested_device) end
+for _, device_id in ipairs(candidates) do
   local device_key = prefix .. 'device:' .. tenant .. ':' .. device_id
   local device_values = redis.call('HMGET', device_key, 'active', 'owner_user_id', 'display_name', 'last_seen_at_us')
   local device_active = device_values[1] or ''
@@ -4226,6 +4823,22 @@ local function decimal_increment(value)
   if carry == 1 then table.insert(chars, 1, '1') end
   return table.concat(chars)
 end
+
+-- A pre-index writer advances the catalog generation alone. Once a
+-- generation was skipped, subsequent writers must never promote an
+-- incomplete index. A fenced rebuild or a fresh seed can make it current.
+local function advance_generation(key, current)
+  current = current or redis.call('GET', key)
+  local next_generation = decimal_increment(current)
+  if not current then return next_generation, nil end
+  local index = string.sub(key, 1, -1 - #'meta:catalog_generation') .. 'meta:exit_node_group_index'
+  if redis.call('GET', index) ~= current then return next_generation, nil end
+  return next_generation, index
+end
+local function commit_generation(key, generation, index)
+  redis.call('SET', key, generation)
+  if index then redis.call('SET', index, generation) end
+end
 "#;
 
 const SCRIPT_UPSERT_GRANT_BODY: &str = r#"
@@ -4242,11 +4855,11 @@ if old ~= '' then
   revision = decimal_increment(old)
   if not revision then return {'overflow'} end
 end
-local next_generation = decimal_increment(redis.call('GET', KEYS[7]))
+local next_generation, group_index = advance_generation(KEYS[7])
 if not next_generation then return {'overflow'} end
 redis.call('HSET', KEYS[1], 'tenant_id', h(KEYS[3], 'tenant_id'), 'principal_id', h(KEYS[2], 'user_id'), 'device_id', h(KEYS[4], 'device_id'), 'service_id', h(KEYS[5], 'service_id'), 'revision', revision, 'permissions', ARGV[2], 'constraints', ARGV[3], 'expires_at_us', ARGV[4], 'active', ARGV[5], 'revoked_at_us', '')
 redis.call('SADD', KEYS[6], KEYS[1])
-redis.call('SET', KEYS[7], next_generation)
+commit_generation(KEYS[7], next_generation, group_index)
 return {'ok', revision}
 "#;
 
@@ -4255,10 +4868,10 @@ local revision = redis.call('HGET', KEYS[1], 'revision')
 if not revision then return {'none'} end
 local next_revision = decimal_increment(revision)
 if not next_revision then return {'overflow'} end
-local next_generation = decimal_increment(redis.call('GET', KEYS[2]))
+local next_generation, group_index = advance_generation(KEYS[2])
 if not next_generation then return {'overflow'} end
 redis.call('HSET', KEYS[1], 'revision', next_revision, 'active', '0', 'revoked_at_us', ARGV[1])
-redis.call('SET', KEYS[2], next_generation)
+commit_generation(KEYS[2], next_generation, group_index)
 return {'ok', next_revision}
 "#;
 
@@ -4269,7 +4882,7 @@ end
 if h(KEYS[1], 'device_id') == '' then return {'none'} end
 local device_version = decimal_increment(h(KEYS[1], 'device_version'))
 local owner_epoch = decimal_increment(redis.call('GET', KEYS[5]) or h(KEYS[1], 'owner_epoch'))
-local next_generation = decimal_increment(redis.call('GET', KEYS[6]))
+local next_generation, group_index = advance_generation(KEYS[6])
 if not device_version or not owner_epoch or not next_generation then return {'overflow'} end
 local grants = redis.call('SMEMBERS', KEYS[3])
 local next_revisions = {}
@@ -4280,7 +4893,7 @@ for _, grant_key in ipairs(grants) do
 end
 redis.call('HSET', KEYS[1], 'active', '0', 'device_version', device_version)
 redis.call('SET', KEYS[5], owner_epoch)
-redis.call('SET', KEYS[6], next_generation)
+commit_generation(KEYS[6], next_generation, group_index)
 redis.call('DEL', KEYS[4])
 for _, credential_id in ipairs(redis.call('SMEMBERS', KEYS[2])) do
   local credential_key = ARGV[1] .. 'credential:' .. ARGV[2] .. ':' .. ARGV[3] .. ':' .. credential_id
@@ -4298,11 +4911,11 @@ if active ~= '1' then return {'none'} end
 local revision = redis.call('HGET', KEYS[1], 'device_version') or '0'
 local next_revision = decimal_increment(revision)
 if not next_revision then return {'overflow'} end
-local next_generation = decimal_increment(redis.call('GET', KEYS[3]))
+local next_generation, group_index = advance_generation(KEYS[3])
 if not next_generation then return {'overflow'} end
 redis.call('HSET', KEYS[2], 'active', '0', 'revoked_at_us', ARGV[1])
 redis.call('HSET', KEYS[1], 'device_version', next_revision)
-redis.call('SET', KEYS[3], next_generation)
+commit_generation(KEYS[3], next_generation, group_index)
 return {'ok', next_revision}
 "#;
 
@@ -4351,7 +4964,7 @@ local epoch = redis.call('GET', KEYS[2])
 if not epoch then epoch = h(KEYS[3], 'owner_epoch') end
 if not epoch or epoch == '' then return {'missing_epoch'} end
 epoch = decimal_increment(epoch)
-local next_generation = decimal_increment(redis.call('GET', KEYS[6]))
+local next_generation, group_index = advance_generation(KEYS[6])
 if not epoch or not next_generation then return {'overflow'} end
 redis.call('SET', KEYS[2], epoch)
 redis.call('HSET', KEYS[1],
@@ -4359,7 +4972,7 @@ redis.call('HSET', KEYS[1],
   'deployment_incarnation', ARGV[1], 'node_id', ARGV[3], 'boot_id', ARGV[4],
   'session_id', ARGV[5], 'owner_epoch', epoch, 'lease_expires_at_us', ARGV[6])
 redis.call('PEXPIREAT', KEYS[1], math.floor(lease / 1000))
-redis.call('SET', KEYS[6], next_generation)
+commit_generation(KEYS[6], next_generation, group_index)
 -- Task row M6-C63: an admitted owner is a device seen now.  Written in the
 -- same script as the claim, on the Redis clock, and only on success.
 redis.call('HSET', KEYS[3], 'last_seen_at_us', string.format('%.0f', now))
@@ -4697,7 +5310,7 @@ if redis.call('EXISTS', KEYS[1]) ~= 1 then return {'unprovisioned'} end
 if redis.call('GET', KEYS[2]) ~= ARGV[1] or redis.call('GET', KEYS[3]) ~= ARGV[2] then
   return {'incarnation'}
 end
-local next_generation = decimal_increment(redis.call('GET', KEYS[4]))
+local next_generation, group_index = advance_generation(KEYS[4])
 if not next_generation then return {'overflow'} end
 "#;
 
@@ -4717,7 +5330,7 @@ redis.call('SADD', KEYS[10], ARGV[9])
 redis.call('HSET', KEYS[8], 'tenant_id', ARGV[3], 'user_id', ARGV[4], 'role', ARGV[8], 'active', '1')
 redis.call('SADD', KEYS[11], ARGV[4])
 redis.call('SADD', KEYS[12], ARGV[3])
-redis.call('SET', KEYS[4], next_generation)
+commit_generation(KEYS[4], next_generation, group_index)
 return {'ok'}
 "#;
 
@@ -4738,7 +5351,7 @@ redis.call('SADD', KEYS[8], ARGV[4])
 redis.call('HSET', KEYS[10], 'tenant_id', ARGV[3], 'device_id', ARGV[4], 'credential_id', ARGV[7], 'spki_fingerprint', ARGV[8], 'serial', ARGV[9], 'not_before_us', ARGV[10], 'expires_at_us', ARGV[11], 'revoked_at_us', '', 'active', '1')
 redis.call('SET', KEYS[11], ARGV[12])
 redis.call('SADD', KEYS[12], ARGV[7])
-redis.call('SET', KEYS[4], next_generation)
+commit_generation(KEYS[4], next_generation, group_index)
 return {'ok'}
 "#;
 
@@ -4808,7 +5421,7 @@ if redis.call('GET', KEYS[2]) ~= ARGV[1]
 end
 local generation = redis.call('GET', KEYS[4])
 if not valid_decimal(generation) then return {'corrupt'} end
-local next_generation = decimal_increment(generation)
+local next_generation, group_index = advance_generation(KEYS[4], generation)
 if not next_generation then return {'overflow'} end
 
 if redis.call('HLEN', KEYS[5]) ~= 3
@@ -4897,20 +5510,24 @@ redis.call('HSET', KEYS[9],
 redis.call('SET', KEYS[10], KEYS[9])
 redis.call('SADD', KEYS[11], ARGV[7])
 redis.call('HSET', KEYS[8], 'expires_at_us', ARGV[12])
-redis.call('SET', KEYS[4], next_generation)
+commit_generation(KEYS[4], next_generation, group_index)
 return {'ok'}
 "#;
 
-/// KEYS[5] tenant, [6] device, [7] service, [8] device services index.
+/// KEYS[5] tenant, [6] device, [7] service, [8] device services index,
+/// [9] optional exit group index.
 /// ARGV[3] tenant, [4] device, [5] service, [6] type, [7] display name,
 /// [8] capabilities JSON.
 const SCRIPT_ADD_SERVICE_BODY: &str = r#"
 if h(KEYS[5], 'active') ~= '1' then return {'tenant'} end
 if h(KEYS[6], 'active') ~= '1' then return {'device'} end
 if redis.call('EXISTS', KEYS[7]) == 1 then return {'service_exists'} end
+-- Redis does not roll back earlier writes when a command fails. Insert
+-- the hint first: a stray hint can never expose an unindexed service.
+if group_index and KEYS[9] then redis.call('SADD', KEYS[9], ARGV[4]) end
 redis.call('HSET', KEYS[7], 'tenant_id', ARGV[3], 'device_id', ARGV[4], 'service_id', ARGV[5], 'service_type', ARGV[6], 'display_name', ARGV[7], 'capabilities', ARGV[8], 'version', '1', 'active', '1')
 redis.call('SADD', KEYS[8], ARGV[5])
-redis.call('SET', KEYS[4], next_generation)
+commit_generation(KEYS[4], next_generation, group_index)
 return {'ok'}
 "#;
 
@@ -5075,12 +5692,12 @@ fn credential_rotation_reply(reply: &[String]) -> Result<(), CatalogError> {
 const SCRIPT_SEED_CREDENTIAL: &str = r#"
 local existing = redis.call('GET', KEYS[2])
 if existing and existing ~= KEYS[1] then return {'conflict'} end
-local next_generation = decimal_increment(redis.call('GET', KEYS[4]))
+local next_generation, group_index = advance_generation(KEYS[4])
 if not next_generation then return {'overflow'} end
 redis.call('HSET', KEYS[1], 'tenant_id', ARGV[1], 'device_id', ARGV[2], 'credential_id', ARGV[3], 'spki_fingerprint', ARGV[4], 'serial', ARGV[5], 'not_before_us', ARGV[6], 'expires_at_us', ARGV[7], 'revoked_at_us', ARGV[8], 'active', ARGV[9])
 redis.call('SET', KEYS[2], KEYS[1])
 redis.call('SADD', KEYS[3], ARGV[3])
-redis.call('SET', KEYS[4], next_generation)
+commit_generation(KEYS[4], next_generation, group_index)
 return {'ok'}
 "#;
 
@@ -5127,7 +5744,28 @@ mod tests {
                 &*super::RESOLVE_CONSUMER_SCRIPT,
                 super::SCRIPT_RESOLVE_CONSUMER,
             ),
+            (&*super::RESOLVE_DEVICE_SCRIPT, super::SCRIPT_RESOLVE_DEVICE),
             (&*super::AUTHORIZE_SCRIPT, super::SCRIPT_AUTHORIZE),
+            (
+                &*super::DEVICE_CHALLENGE_SCRIPT,
+                super::DEVICE_CHALLENGE_SOURCE.as_str(),
+            ),
+            (
+                &*super::VISIBLE_GRANT_SCRIPT,
+                super::VISIBLE_GRANT_SOURCE.as_str(),
+            ),
+            (
+                &*super::AUTHORIZED_OWNER_SCRIPT,
+                super::AUTHORIZED_OWNER_SOURCE.as_str(),
+            ),
+            (
+                &*super::service_owners::GROUP_SCRIPT,
+                super::service_owners::GROUP_SOURCE.as_str(),
+            ),
+            (
+                &*super::service_owners::DEVICE_SCRIPT,
+                super::service_owners::DEVICE_SOURCE.as_str(),
+            ),
             (&*super::LIST_DEVICES_SCRIPT, super::SCRIPT_LIST_DEVICES),
             (&*super::CURRENT_OWNER_SCRIPT, super::SCRIPT_CURRENT_OWNER),
         ];
@@ -5141,7 +5779,7 @@ mod tests {
                 assert!(matches!(
                     command,
                     Some((
-                        "GET" | "HGET" | "HMGET" | "SMEMBERS" | "SISMEMBER" | "TIME",
+                        "GET" | "HGET" | "HMGET" | "SCARD" | "SMEMBERS" | "SISMEMBER" | "TIME",
                         _
                     ))
                 ));

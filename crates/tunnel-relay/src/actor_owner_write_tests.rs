@@ -652,6 +652,367 @@ async fn owner_read_without_the_exact_token_fences_the_session() {
     assert_eq!(fixture.catalog.renew_calls.load(Ordering::Acquire), 1);
 }
 
+// ---- M6-C640: a settled idle session gets one bounded identity/owner
+// confirmation after a short ResolveDevice timeout.  This is distinct from
+// an uncertain owner renewal: no owner write is replayed and admission stays
+// blocked until the exact owner token and identity have both been confirmed.
+
+fn authority_failure(
+    operation: MaintenanceAuthorityOperation,
+    category: MaintenanceAuthorityCategory,
+) -> MaintenanceAuthorityFailure {
+    MaintenanceAuthorityFailure {
+        operation,
+        category,
+        elapsed_ms: 1,
+        unknown_cause: None,
+    }
+}
+
+/// Put a fixture in the exact state of an ordinary maintenance round just
+/// after its lease was confirmed.  The test owns the in-flight slot because
+/// it injects the ordinary round's typed result directly.
+fn eligible_identity_round(fixture: &mut Fixture) -> (Instant, DeviceIdentity) {
+    let anchor = Instant::now();
+    let identity = fixture
+        .actor
+        .sessions
+        .get(&fixture.key.scope())
+        .expect("identity-round session")
+        .identity
+        .clone();
+    let session = fixture
+        .actor
+        .sessions
+        .get_mut(&fixture.key.scope())
+        .expect("identity-round session");
+    session.last_lease_renewal = anchor;
+    session
+        .lease_maintenance
+        .on_event(super::LeaseEvent::RoundStarted)
+        .expect("ordinary maintenance round starts");
+    fixture.actor.maintenance_in_flight = 1;
+    (anchor, identity)
+}
+
+async fn identity_recheck_command(actor: &mut RelayActor, key: &SessionKey) -> super::Command {
+    let command = tokio::time::timeout(Duration::from_secs(5), actor.rx.recv())
+        .await
+        .expect("identity recheck must report within its bound")
+        .expect("command channel remains open");
+    assert!(matches!(
+        &command,
+        super::Command::IdentityRechecked {
+            key: command_key,
+            ..
+        } if command_key == key
+    ));
+    command
+}
+
+#[tokio::test]
+async fn identity_timeout_blocks_admission_and_rechecks_exact_owner_without_extending_lease() {
+    let mut fixture = owned_session_fixture("identity-recheck-success").await;
+    let key = fixture.key.clone();
+    let (anchor, identity) = eligible_identity_round(&mut fixture);
+
+    fixture
+        .actor
+        .finish_maintenance(
+            key.clone(),
+            None,
+            Err(authority_failure(
+                MaintenanceAuthorityOperation::ResolveDevice,
+                MaintenanceAuthorityCategory::Timeout,
+            )),
+        )
+        .await;
+
+    let session = fixture
+        .actor
+        .sessions
+        .get(&key.scope())
+        .expect("a short identity timeout does not close a settled session");
+    assert!(!session.closed);
+    assert!(matches!(
+        session.lease_maintenance,
+        super::LeaseMaintenance::RecheckingIdentity { .. }
+    ));
+    assert!(session.lease_maintenance.blocks_admission());
+    assert_eq!(session.owner, fixture.claim.token);
+    assert_eq!(session.last_lease_renewal, anchor);
+    assert_eq!(fixture.actor.maintenance_in_flight, 1);
+    assert!(matches!(
+        dispatch_outcome(&mut fixture).await,
+        Some(EchoOutcome::Failure {
+            code: super::AUTHORITY_UNAVAILABLE,
+            execution: "not_dispatched",
+            ..
+        })
+    ));
+    assert_eq!(fixture.catalog.renew_calls.load(Ordering::Acquire), 0);
+    assert_eq!(fixture.catalog.release_calls.load(Ordering::Acquire), 0);
+
+    let command = identity_recheck_command(&mut fixture.actor, &key).await;
+    assert_eq!(fixture.actor.maintenance_in_flight, 1);
+    fixture.actor.handle(command).await;
+
+    let session = fixture
+        .actor
+        .sessions
+        .get(&key.scope())
+        .expect("the exact owner and identity keep the session");
+    assert!(!session.closed);
+    assert!(matches!(
+        session.lease_maintenance,
+        super::LeaseMaintenance::Idle
+    ));
+    assert_eq!(
+        session.owner, fixture.claim.token,
+        "the owner token is exact"
+    );
+    assert_eq!(session.identity, identity, "the identity is exact");
+    assert!(
+        session.last_lease_renewal <= anchor,
+        "the fresh owner read may shorten but never extend the local lease anchor"
+    );
+    assert_eq!(fixture.actor.maintenance_in_flight, 0);
+    assert_eq!(fixture.catalog.renew_calls.load(Ordering::Acquire), 0);
+    assert_eq!(fixture.catalog.release_calls.load(Ordering::Acquire), 0);
+    assert!(fixture.actor.session_terminal_events.is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_or_absent_identity_recheck_owner_read_closes_without_retry() {
+    for (label, mode, expected_reason) in [
+        (
+            "identity-recheck-read-fail",
+            OwnerReadMode::Fail,
+            AUTHORITY_UNAVAILABLE,
+        ),
+        (
+            "identity-recheck-owner-absent",
+            OwnerReadMode::Absent,
+            "OWNER_FENCED",
+        ),
+    ] {
+        let mut fixture = owned_session_fixture(label).await;
+        let key = fixture.key.clone();
+        eligible_identity_round(&mut fixture);
+        fixture.catalog.set_owner_read(mode);
+        fixture
+            .actor
+            .finish_maintenance(
+                key.clone(),
+                None,
+                Err(authority_failure(
+                    MaintenanceAuthorityOperation::ResolveDevice,
+                    MaintenanceAuthorityCategory::Timeout,
+                )),
+            )
+            .await;
+
+        let command = identity_recheck_command(&mut fixture.actor, &key).await;
+        fixture.actor.handle(command).await;
+        assert!(
+            !fixture.actor.sessions.contains_key(&key.scope()),
+            "a failed or absent exact-owner read must close the session"
+        );
+        assert_eq!(
+            fixture
+                .actor
+                .session_terminal_events
+                .back()
+                .map(|event| event.reason),
+            Some(expected_reason)
+        );
+        assert_eq!(
+            fixture.catalog.current_owner_calls.load(Ordering::Acquire),
+            1
+        );
+        assert_eq!(fixture.catalog.renew_calls.load(Ordering::Acquire), 0);
+        assert_eq!(
+            fixture.catalog.release_calls.load(Ordering::Acquire),
+            1,
+            "only the terminal compare-release runs"
+        );
+        assert_eq!(fixture.actor.maintenance_in_flight, 0);
+        assert!(fixture.actor.rx.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn transport_or_coupled_renewal_result_closes_without_an_identity_retry() {
+    let cases = [
+        (
+            "identity-recheck-transport",
+            None,
+            MaintenanceAuthorityCategory::RedisIo,
+        ),
+        (
+            "identity-recheck-renewed",
+            Some(Ok(true)),
+            MaintenanceAuthorityCategory::Timeout,
+        ),
+        (
+            "identity-recheck-fenced",
+            Some(Ok(false)),
+            MaintenanceAuthorityCategory::Timeout,
+        ),
+        (
+            "identity-recheck-renew-error",
+            Some(Err(authority_failure(
+                MaintenanceAuthorityOperation::RenewOwner,
+                MaintenanceAuthorityCategory::RedisIo,
+            ))),
+            MaintenanceAuthorityCategory::Timeout,
+        ),
+        (
+            "identity-recheck-unknown-renewal",
+            Some(Err(authority_failure(
+                MaintenanceAuthorityOperation::RenewOwner,
+                MaintenanceAuthorityCategory::OutcomeUnknown,
+            ))),
+            MaintenanceAuthorityCategory::Timeout,
+        ),
+    ];
+
+    for (label, renewed, identity_category) in cases {
+        let mut fixture = owned_session_fixture(label).await;
+        let key = fixture.key.clone();
+        eligible_identity_round(&mut fixture);
+        fixture
+            .actor
+            .finish_maintenance(
+                key.clone(),
+                renewed,
+                Err(authority_failure(
+                    MaintenanceAuthorityOperation::ResolveDevice,
+                    identity_category,
+                )),
+            )
+            .await;
+        assert!(
+            !fixture.actor.sessions.contains_key(&key.scope()),
+            "{label}: authority failure must close the session"
+        );
+        assert_eq!(fixture.actor.maintenance_in_flight, 0);
+        assert_eq!(fixture.catalog.renew_calls.load(Ordering::Acquire), 0);
+        assert_eq!(
+            fixture.catalog.release_calls.load(Ordering::Acquire),
+            1,
+            "only the terminal compare-release runs"
+        );
+        assert!(fixture.actor.rx.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn an_admitted_echo_is_not_retried_after_an_identity_timeout() {
+    let mut fixture = owned_session_fixture("identity-recheck-active-work").await;
+    assert!(
+        dispatch_outcome(&mut fixture).await.is_none(),
+        "the echo is admitted and remains outstanding"
+    );
+    let key = fixture.key.clone();
+    eligible_identity_round(&mut fixture);
+    fixture
+        .actor
+        .finish_maintenance(
+            key.clone(),
+            None,
+            Err(authority_failure(
+                MaintenanceAuthorityOperation::ResolveDevice,
+                MaintenanceAuthorityCategory::Timeout,
+            )),
+        )
+        .await;
+    assert!(
+        !fixture.actor.sessions.contains_key(&key.scope()),
+        "active application work makes the identity timeout fail closed"
+    );
+    assert_eq!(fixture.catalog.renew_calls.load(Ordering::Acquire), 0);
+    assert_eq!(
+        fixture.catalog.release_calls.load(Ordering::Acquire),
+        1,
+        "only the terminal compare-release runs"
+    );
+    assert!(fixture.actor.rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn an_identity_recheck_result_cannot_touch_a_replacement_session() {
+    let mut fixture = owned_session_fixture("identity-recheck-stale").await;
+    let key = fixture.key.clone();
+    let (_anchor, identity) = eligible_identity_round(&mut fixture);
+    fixture
+        .actor
+        .finish_maintenance(
+            key.clone(),
+            None,
+            Err(authority_failure(
+                MaintenanceAuthorityOperation::ResolveDevice,
+                MaintenanceAuthorityCategory::Timeout,
+            )),
+        )
+        .await;
+    let command = identity_recheck_command(&mut fixture.actor, &key).await;
+
+    let replacement_key = SessionKey {
+        session_id: "identity-recheck-successor".to_owned(),
+        ..key.clone()
+    };
+    let (mut donor, _registration) =
+        admitted_control_actor(identity.clone(), replacement_key.clone());
+    let replacement = donor
+        .sessions
+        .remove(&replacement_key.scope())
+        .expect("replacement session");
+    assert!(
+        fixture
+            .actor
+            .sessions
+            .insert(replacement_key.scope(), replacement)
+            .is_some(),
+        "replacement takes the old session's scope"
+    );
+    let (replacement_before_identity, replacement_before_owner, replacement_before_anchor) =
+        fixture
+            .actor
+            .sessions
+            .get(&replacement_key.scope())
+            .map(|session| {
+                (
+                    session.identity.clone(),
+                    session.owner.clone(),
+                    session.last_lease_renewal,
+                )
+            })
+            .expect("replacement session");
+    fixture.actor.handle(command).await;
+
+    let replacement_after = fixture
+        .actor
+        .sessions
+        .get(&replacement_key.scope())
+        .expect("stale result leaves replacement session");
+    assert_eq!(replacement_after.key, replacement_key);
+    assert_eq!(replacement_after.identity, replacement_before_identity);
+    assert_eq!(replacement_after.owner, replacement_before_owner);
+    assert_eq!(
+        replacement_after.last_lease_renewal,
+        replacement_before_anchor
+    );
+    assert!(matches!(
+        replacement_after.lease_maintenance,
+        super::LeaseMaintenance::Idle
+    ));
+    assert_eq!(fixture.actor.maintenance_in_flight, 0);
+    assert_eq!(fixture.catalog.renew_calls.load(Ordering::Acquire), 0);
+    assert_eq!(fixture.catalog.release_calls.load(Ordering::Acquire), 0);
+    assert!(fixture.actor.session_terminal_events.is_empty());
+}
+
 // ---- M6-C302 / M6-C40 option (d): a release the authority could not take
 // is tried again by the cleanup worker, fenced and bounded.
 

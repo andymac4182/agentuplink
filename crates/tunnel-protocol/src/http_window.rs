@@ -1,0 +1,353 @@
+//! Negotiated HTTP forwarding windows.
+//!
+//! The standard value deliberately remains the v1 128 KiB grant.  Larger
+//! values are selected only when both the existing split-window capability and
+//! one unambiguous v2 capability are present.
+
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::{HTTP_WINDOW_CAPS, HTTP_WINDOW_SPLIT_FEATURE};
+
+const MAX_512K_FEATURE: &str = "http-window-max-512k-v2";
+const MAX_1024K_FEATURE: &str = "http-window-max-1024k-v2";
+
+/// One of the bounded HTTP forwarding window profiles.
+///
+/// The enum order is the wire-size order, so `Ord` can safely be used when a
+/// local ceiling and a peer ceiling are combined.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub enum HttpWindow {
+    /// The backwards-compatible v1 window.
+    #[default]
+    Standard,
+    /// A 512 KiB extended window.
+    KiB512,
+    /// A 1 MiB extended window.
+    MiB1,
+}
+
+impl HttpWindow {
+    /// The queue size used by the matched relay profile.
+    pub const RELAY_QUEUE_BYTES: usize = 64 * 1024 * 1024;
+    /// The queue size used by the matched exit profile.
+    pub const EXIT_QUEUE_BYTES: usize = 128 * 1024 * 1024;
+
+    const STANDARD_BYTES: usize = 128 * 1024;
+    const KIB512_BYTES: usize = 512 * 1024;
+    const MIB1_BYTES: usize = 1024 * 1024;
+
+    /// Whether this is the backwards-compatible profile.
+    #[must_use]
+    pub fn is_standard(&self) -> bool {
+        matches!(self, Self::Standard)
+    }
+
+    /// The initial byte credit represented by this profile.
+    #[must_use]
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::Standard => Self::STANDARD_BYTES,
+            Self::KiB512 => Self::KIB512_BYTES,
+            Self::MiB1 => Self::MIB1_BYTES,
+        }
+    }
+
+    /// The v2 HELLO/WELCOME capability for an extended profile.
+    #[must_use]
+    pub const fn feature(self) -> Option<&'static str> {
+        match self {
+            Self::Standard => None,
+            Self::KiB512 => Some(MAX_512K_FEATURE),
+            Self::MiB1 => Some(MAX_1024K_FEATURE),
+        }
+    }
+
+    /// Select the largest profile permitted by this relay and one peer HELLO.
+    ///
+    /// `http-window-split-v1` remains mandatory.  Existing v1 small caps are
+    /// deliberately incompatible with the v2 profile, as are duplicate or
+    /// conflicting v2 ceilings.  Any of those cases falls back to Standard.
+    #[must_use]
+    pub fn select(self, hello: &[String]) -> Self {
+        if self.is_standard()
+            || !hello
+                .iter()
+                .any(|feature| feature == HTTP_WINDOW_SPLIT_FEATURE)
+            || has_small_cap(hello)
+        {
+            return Self::Standard;
+        }
+        let Ok(Some(peer)) = one_high_cap(hello) else {
+            return Self::Standard;
+        };
+        self.min(peer)
+    }
+
+    /// Accept a profile named by a peer WELCOME under this exit's local cap.
+    ///
+    /// A WELCOME without an extended capability is the old peer and therefore
+    /// means Standard.  An extended capability above the local ceiling, or an
+    /// ambiguous/conflicting capability set, is rejected so the caller cannot
+    /// accidentally run with mismatched sequence limits.
+    #[must_use]
+    pub fn accepted(self, welcome: &[String]) -> Option<Self> {
+        let peer = match one_high_cap(welcome) {
+            Ok(Some(peer)) => peer,
+            Ok(None) => return Some(Self::Standard),
+            Err(()) => return None,
+        };
+        // A v1 cap may be used by an old peer, but cannot be combined with a
+        // v2 profile.  A positive v2 profile also requires the existing split
+        // capability; legacy WELCOMEs normally omit it and stay Standard.
+        if has_small_cap(welcome)
+            || !welcome
+                .iter()
+                .any(|feature| feature == HTTP_WINDOW_SPLIT_FEATURE)
+        {
+            return None;
+        }
+        (peer <= self).then_some(peer)
+    }
+
+    /// Whether an OPEN's two initial credits fit this selected profile.
+    ///
+    /// Standard (and the low-credit fallback of an extended profile) accepts
+    /// any positive pair no larger than 128 KiB.  Extended grants above that
+    /// boundary must be symmetric and one of the protocol's discrete sizes.
+    #[must_use]
+    pub fn allows_open(self, send: u64, receive: u64) -> bool {
+        const STANDARD: u64 = 128 * 1024;
+        if send == 0 || receive == 0 {
+            return false;
+        }
+        if send <= STANDARD && receive <= STANDARD {
+            return true;
+        }
+        if self.is_standard() || send != receive {
+            return false;
+        }
+        send.is_power_of_two() && send <= self.bytes() as u64
+    }
+
+    const fn from_kib(kib: u16) -> Option<Self> {
+        match kib {
+            128 => Some(Self::Standard),
+            512 => Some(Self::KiB512),
+            1024 => Some(Self::MiB1),
+            _ => None,
+        }
+    }
+
+    fn as_kib(self) -> u16 {
+        u16::try_from(self.bytes() / 1024).expect("HTTP window sizes fit in u16 KiB")
+    }
+}
+
+impl Serialize for HttpWindow {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_u16(self.as_kib())
+    }
+}
+
+impl<'de> Deserialize<'de> for HttpWindow {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let kib = u16::deserialize(deserializer)?;
+        Self::from_kib(kib)
+            .ok_or_else(|| D::Error::custom(format!("unsupported HTTP window: {kib} KiB")))
+    }
+}
+
+fn has_small_cap(features: &[String]) -> bool {
+    features.iter().any(|feature| {
+        HTTP_WINDOW_CAPS
+            .iter()
+            .any(|(capability, _)| feature == capability)
+    })
+}
+
+fn one_high_cap(features: &[String]) -> Result<Option<HttpWindow>, ()> {
+    let mut selected = None;
+    for feature in features {
+        let candidate = if feature == MAX_512K_FEATURE {
+            Some(HttpWindow::KiB512)
+        } else if feature == MAX_1024K_FEATURE {
+            Some(HttpWindow::MiB1)
+        } else if feature.starts_with("http-window-max-") && feature.ends_with("-v2") {
+            // Unknown future positive ceilings must not accidentally enable a
+            // profile whose byte limit this crate does not know.
+            return Err(());
+        } else {
+            None
+        };
+        let Some(candidate) = candidate else {
+            continue;
+        };
+        if selected.replace(candidate).is_some() {
+            return Err(());
+        }
+    }
+    Ok(selected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn features(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn profiles_are_ordered_by_wire_size_and_serialize_as_kib() {
+        assert!(HttpWindow::Standard < HttpWindow::KiB512);
+        assert!(HttpWindow::KiB512 < HttpWindow::MiB1);
+        assert_eq!(HttpWindow::default(), HttpWindow::Standard);
+        assert_eq!(HttpWindow::Standard.bytes(), 128 * 1024);
+        assert_eq!(HttpWindow::KiB512.bytes(), 512 * 1024);
+        assert_eq!(HttpWindow::MiB1.bytes(), 1024 * 1024);
+        assert_eq!(HttpWindow::RELAY_QUEUE_BYTES, 64 * 1024 * 1024);
+        assert_eq!(HttpWindow::EXIT_QUEUE_BYTES, 128 * 1024 * 1024);
+        assert_eq!(HttpWindow::Standard.feature(), None);
+        assert_eq!(
+            HttpWindow::KiB512.feature(),
+            Some("http-window-max-512k-v2")
+        );
+        assert_eq!(HttpWindow::MiB1.feature(), Some("http-window-max-1024k-v2"));
+        assert_eq!(serde_json::to_string(&HttpWindow::Standard).unwrap(), "128");
+        assert_eq!(serde_json::to_string(&HttpWindow::KiB512).unwrap(), "512");
+        assert_eq!(serde_json::to_string(&HttpWindow::MiB1).unwrap(), "1024");
+        assert_eq!(
+            serde_json::from_str::<HttpWindow>("128").unwrap(),
+            HttpWindow::Standard
+        );
+        for value in [128, 512, 1024] {
+            let encoded = value.to_string();
+            assert_eq!(
+                serde_json::from_str::<HttpWindow>(&encoded)
+                    .unwrap()
+                    .as_kib() as u32,
+                value
+            );
+        }
+        for value in [0, 256, 2048, 65_536] {
+            assert!(serde_json::from_str::<HttpWindow>(&value.to_string()).is_err());
+        }
+    }
+
+    #[test]
+    fn select_requires_split_and_one_positive_v2_cap() {
+        let split = HTTP_WINDOW_SPLIT_FEATURE;
+        assert_eq!(
+            HttpWindow::MiB1.select(&features(&[split, "http-window-max-512k-v2"])),
+            HttpWindow::KiB512
+        );
+        assert_eq!(
+            HttpWindow::KiB512.select(&features(&[split, "http-window-max-1024k-v2"])),
+            HttpWindow::KiB512
+        );
+        assert_eq!(
+            HttpWindow::MiB1.select(&features(&["http-window-max-1024k-v2"])),
+            HttpWindow::Standard
+        );
+        assert_eq!(
+            HttpWindow::MiB1.select(&features(&[
+                split,
+                "http-window-max-64k-v1",
+                "http-window-max-512k-v2",
+            ])),
+            HttpWindow::Standard
+        );
+        for items in [
+            vec![split, "http-window-max-512k-v2", "http-window-max-512k-v2"],
+            vec![split, "http-window-max-512k-v2", "http-window-max-1024k-v2"],
+            vec![split, "http-window-max-2048k-v2"],
+            vec![split],
+        ] {
+            assert_eq!(
+                HttpWindow::MiB1.select(&features(&items)),
+                HttpWindow::Standard
+            );
+        }
+    }
+
+    #[test]
+    fn accepted_is_backward_compatible_but_rejects_above_local_and_conflicts() {
+        assert_eq!(HttpWindow::MiB1.accepted(&[]), Some(HttpWindow::Standard));
+        assert_eq!(
+            HttpWindow::MiB1.accepted(&features(&[
+                HTTP_WINDOW_SPLIT_FEATURE,
+                "http-window-max-512k-v2",
+            ])),
+            Some(HttpWindow::KiB512)
+        );
+        assert_eq!(
+            HttpWindow::MiB1.accepted(&features(&["http-window-max-512k-v2"])),
+            None
+        );
+        assert_eq!(
+            HttpWindow::KiB512.accepted(&features(&[
+                HTTP_WINDOW_SPLIT_FEATURE,
+                "http-window-max-1024k-v2",
+            ])),
+            None
+        );
+        assert_eq!(
+            HttpWindow::Standard.accepted(&features(&[
+                HTTP_WINDOW_SPLIT_FEATURE,
+                "http-window-max-512k-v2",
+            ])),
+            None
+        );
+        assert_eq!(
+            HttpWindow::MiB1.accepted(&features(&[
+                HTTP_WINDOW_SPLIT_FEATURE,
+                "http-window-max-512k-v2",
+                "http-window-max-1024k-v2",
+            ])),
+            None
+        );
+        assert_eq!(
+            HttpWindow::MiB1.accepted(&features(&[
+                HTTP_WINDOW_SPLIT_FEATURE,
+                "http-window-max-64k-v1",
+                "http-window-max-512k-v2",
+            ])),
+            None
+        );
+        assert_eq!(
+            HttpWindow::MiB1.accepted(&features(&[
+                HTTP_WINDOW_SPLIT_FEATURE,
+                "http-window-max-2048k-v2",
+            ])),
+            None
+        );
+    }
+
+    #[test]
+    fn open_validation_preserves_low_credit_fallback_and_requires_symmetric_high_credit() {
+        let low = 128 * 1024;
+        assert!(HttpWindow::Standard.allows_open(1, 1));
+        assert!(HttpWindow::Standard.allows_open(low, low / 2));
+        assert!(!HttpWindow::Standard.allows_open(0, low));
+        assert!(!HttpWindow::Standard.allows_open(low + 1, low));
+
+        assert!(HttpWindow::KiB512.allows_open(low, low / 2));
+        assert!(HttpWindow::KiB512.allows_open(256 * 1024, 256 * 1024));
+        assert!(HttpWindow::KiB512.allows_open(512 * 1024, 512 * 1024));
+        assert!(!HttpWindow::KiB512.allows_open(1024 * 1024, 1024 * 1024));
+        assert!(!HttpWindow::KiB512.allows_open(512 * 1024, 256 * 1024));
+
+        for size in [128 * 1024, 256 * 1024, 512 * 1024, 1024 * 1024] {
+            assert!(HttpWindow::MiB1.allows_open(size, size));
+        }
+        assert!(!HttpWindow::MiB1.allows_open(1024 * 1024, 512 * 1024));
+        assert!(!HttpWindow::MiB1.allows_open(2 * 1024 * 1024, 2 * 1024 * 1024));
+    }
+}

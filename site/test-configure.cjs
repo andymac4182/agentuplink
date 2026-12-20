@@ -28,6 +28,10 @@ assert.match(page, /forward_authorization = true/);
 assert.match(page, /calling client Authorization authenticates to the relay/);
 assert.match(page, /X-Authorization/);
 assert.match(page, /exit node checks all DNS results/);
+assert.match(page, /cfg-http-window-kib/);
+assert.match(page, /compatible builds/);
+assert.match(page, /lower ceiling/);
+assert.match(page, /leaves the hosted demo unchanged/);
 assert.match(page, /employee desktop or a shared organization server/);
 assert.match(page, /never contain wildcard grants/);
 assert.match(page, /tunnel-exit-node connect --config client\.toml/);
@@ -50,6 +54,7 @@ assert.equal(model.relayUrl(defaults), 'wss://relay.example.test:443/v1/tunnel/c
 assert.equal(defaults.services.http.hostHeader, '');
 assert.equal(defaults.services.http.forwardAuthorization, false);
 assert.equal(defaults.services.http.upstreamSecondary, '');
+assert.equal(defaults.httpWindowKib, 128);
 
 const demo = model.serializeClientToml(defaults);
 assert.match(demo, /transport = "websocket"/);
@@ -61,6 +66,8 @@ assert.doesNotMatch(demo, /key_policy/);
 assert.doesNotMatch(demo, /exit_node_group_id/);
 assert.doesNotMatch(demo, /host_header|forward_authorization/);
 assert.doesNotMatch(demo, /Authorization|Bearer|BEGIN [A-Z ]+ KEY|password|invite/i);
+assert.doesNotMatch(demo, /\[limits\]|http_window_kib|max_queue_bytes/);
+assert.equal(model.relayHttpWindowToml(defaults), '');
 
 const demoSnippets = model.provisioningSnippets(defaults);
 assert.deepEqual(demoSnippets.map(snippet => snippet.key), ['http']);
@@ -101,6 +108,29 @@ assert.match(generalToml, /upstreams = \["https:\/\/api\.example\.test", "https:
 assert.doesNotMatch(generalToml, /^upstream = /m);
 assert.match(generalToml, /host_header = "orders\.demo\.internal:8080"/);
 assert.match(generalToml, /forward_authorization = true/);
+
+for (const [window, queue] of [[512, 67108864], [1024, 67108864]]) {
+  const tuned = model.normalize({ demo: false, httpWindowKib: window });
+  assert.equal(model.validate(tuned).ok, true);
+  const tunedToml = model.serializeClientToml(tuned);
+  assert.equal((tunedToml.match(/^\[limits\]$/gm) || []).length, 1);
+  assert.match(tunedToml, new RegExp(`max_queue_bytes = ${134217728}`));
+  assert.match(tunedToml, new RegExp(`http_window_kib = ${window}`));
+  assert.equal(model.relayHttpWindowToml(tuned), `max_queue_bytes = ${queue}\nhttp_window_kib = ${window}\n`);
+  assert.doesNotMatch(model.serviceRecord(tuned, 'http'), /max_queue_bytes|http_window_kib|\[limits\]/);
+  assert.doesNotMatch(model.grantRecord(tuned, 'http'), /max_queue_bytes|http_window_kib|\[limits\]/);
+}
+for (const invalidWindow of [0, 127, 256, 513, 2048, '512.0', '512 KiB', ' 512 ', null, [512], {}, true]) {
+  const invalidWindowState = model.normalize({ demo: false, httpWindowKib: invalidWindow });
+  assert.equal(model.validate(invalidWindowState).ok, false, String(invalidWindow));
+}
+assert.equal(model.validate(model.normalize({ httpWindowKib: 512 })).ok, false);
+assert.equal(model.relayHttpWindowToml({ demo: false, services: { http: { httpWindowKib: 512 } } }), '');
+assert.equal(model.relayHttpWindowToml({ demo: false, httpWindowKib: '512' }), model.relayHttpWindowToml({ demo: false, httpWindowKib: 512 }));
+const noHttpWindow = model.normalize({ demo: false, httpWindowKib: 1024, entries: [model.newEntry('echo')] });
+assert.equal(model.validate(noHttpWindow).ok, true);
+assert.doesNotMatch(model.serializeClientToml(noHttpWindow), /\[limits\]|http_window_kib|max_queue_bytes/);
+assert.equal(model.relayHttpWindowToml(noHttpWindow), '');
 const generalSnippets = model.provisioningSnippets(general);
 assert.deepEqual(generalSnippets.map(snippet => snippet.key), ['http', 'echo']);
 assert.match(generalSnippets[0].service, /exit_node_group_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"/);

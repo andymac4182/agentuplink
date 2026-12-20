@@ -188,6 +188,36 @@ pub struct GrantSnapshot {
     pub read_started_at: DateTime<Utc>,
 }
 
+impl GrantSnapshot {
+    /// Check scope, operation and deadline before inspecting presence.
+    #[must_use]
+    pub fn permits(
+        &self,
+        principal: &AuthenticatedConsumer,
+        device_id: DeviceId,
+        service_id: ServiceId,
+        operation: &str,
+        at: DateTime<Utc>,
+    ) -> bool {
+        self.tenant_id == principal.tenant_id
+            && self.principal_id == principal.principal_id
+            && self.device_id == device_id
+            && self.service_id == service_id
+            && self.permissions.allows(operation)
+            && self.valid_until > at
+    }
+}
+
+/// Authority records for one challenge on an already identified tunnel.
+/// The relay must still compare the frozen scope, owner token, device version,
+/// credential and every deadline before sending a confirmation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceChallengeSnapshot {
+    pub grant: GrantSnapshot,
+    pub owner: Option<OwnerClaim>,
+    pub identity: Option<DeviceIdentity>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceListFilter {
     pub service_id: Option<ServiceId>,
@@ -207,6 +237,97 @@ pub struct DeviceSummary {
     pub last_seen_at: Option<DateTime<Utc>>,
     pub services: Vec<ServiceRecord>,
     pub grant_revision: GrantRevision,
+}
+
+impl DeviceSummary {
+    pub(crate) fn lists_service(
+        &self,
+        tenant: TenantId,
+        device: DeviceId,
+        service: ServiceId,
+    ) -> bool {
+        self.active
+            && self.tenant_id == tenant
+            && self.device_id == device
+            && self.services.iter().any(|s| {
+                s.active
+                    && s.tenant_id == tenant
+                    && s.device_id == device
+                    && s.service_id == service
+            })
+    }
+}
+
+/// Optional work that can share a fresh consumer lookup. Only the exact
+/// device case can return its grant. A group still requires a fresh
+/// authorization after the relay reserves its chosen device.
+#[derive(Clone, Copy, Debug)]
+pub enum ServiceQuery<'a> {
+    Device {
+        device_id: DeviceId,
+        service_id: ServiceId,
+        operation: &'a str,
+    },
+    Group(ServiceOwnerQuery<'a>),
+}
+
+impl<'a> ServiceQuery<'a> {
+    pub(crate) fn operation(self) -> &'a str {
+        match self {
+            Self::Device { operation, .. } => operation,
+            Self::Group(group) => group.operation,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ServiceRead {
+    Device(Box<DeviceService>),
+    Group(ServiceCandidates),
+}
+
+/// An indexed device and its grant read in the same operation as the
+/// consumer. They retain the ordinary visibility and grant semantics.
+#[derive(Debug)]
+pub struct DeviceService {
+    pub device_id: DeviceId,
+    pub service_id: ServiceId,
+    pub device: Option<DeviceSummary>,
+    pub grant: Option<GrantSnapshot>,
+}
+
+/// A hint for combining a service listing with checks on a small group.
+/// The registered capabilities must match an entire entry. A different
+/// representation always leaves selection to the ordinary per-device path.
+#[derive(Clone, Copy, Debug)]
+pub struct ServiceOwnerQuery<'a> {
+    pub service_id: ServiceId,
+    /// Limit candidate discovery to the specified exit group when an
+    /// authoritative index is available. Always check returned capabilities.
+    pub group_id: Option<Uuid>,
+    pub service_type: &'a str,
+    pub operation: &'a str,
+    pub capabilities: &'a [serde_json::Value],
+}
+
+/// Selection never authorizes a stream. With no batch the caller checks
+/// each matching member separately. With a batch, an absent grant means
+/// denied and an absent owner for a granted member means offline.
+#[derive(Debug)]
+pub struct ServiceCandidates {
+    pub visible: Vec<DeviceSummary>,
+    pub authorized:
+        Option<std::collections::BTreeMap<DeviceId, (GrantSnapshot, Option<OwnerClaim>)>>,
+}
+
+impl ServiceCandidates {
+    #[must_use]
+    pub fn listed(visible: Vec<DeviceSummary>) -> Self {
+        Self {
+            visible,
+            authorized: None,
+        }
+    }
 }
 
 pub use tunnel_authority_core::OwnerToken;

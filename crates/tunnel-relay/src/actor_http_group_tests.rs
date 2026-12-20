@@ -66,6 +66,7 @@ impl ActorFixture {
                 .expect("fixture session");
             session.profile = RuntimeProfile::M2;
             session.active_carrier = Some(DataCarrier {
+                disconnecting: Default::default(),
                 context: CarrierKey {
                     session: key.clone(),
                     generation: session.generation,
@@ -100,6 +101,7 @@ impl ActorFixture {
             .get_mut(&key.scope())
             .expect("fixture session");
         session.active_carrier = Some(DataCarrier {
+            disconnecting: Default::default(),
             context: CarrierKey {
                 session: key,
                 generation: session.generation,
@@ -260,6 +262,26 @@ fn readiness_fails_closed_for_each_live_session_exclusion() {
         "a session without a data carrier is not usable"
     );
     fixture.restore_carrier();
+
+    assert!(fixture.ready());
+    fixture.actor.sessions[&fixture.key.scope()]
+        .active_carrier
+        .as_ref()
+        .expect("carrier")
+        .disconnecting
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert!(
+        !fixture.ready(),
+        "the data task announced closure before dropping the receiver"
+    );
+    fixture
+        .actor
+        .sessions
+        .get_mut(&fixture.key.scope())
+        .expect("session")
+        .active_carrier = None;
+    fixture.restore_carrier();
+    assert!(fixture.ready());
 
     let (closed_tx, closed_rx) = mpsc::channel(1);
     drop(closed_rx);

@@ -141,6 +141,9 @@ pub(crate) struct WelcomeM2Params<'a> {
     /// feature is listed back only then, so a connector that does not know
     /// it gets the WELCOME it always got.
     pub candidate_failure_reports: bool,
+    /// The selected opt-in extended HTTP window, if M2 negotiation found a
+    /// compatible capability on both sides. Standard and M1 leave it absent.
+    pub http_window_feature: Option<&'a str>,
 }
 
 pub fn welcome_m2(params: WelcomeM2Params<'_>) -> ControlMessage {
@@ -169,6 +172,12 @@ pub fn welcome_m2(params: WelcomeM2Params<'_>) -> ControlMessage {
         welcome
             .supported_features
             .push(tunnel_protocol::ROTATE_CANDIDATE_FAILED_FEATURE.to_owned());
+    }
+    if let Some(feature) = params.http_window_feature {
+        welcome
+            .supported_features
+            .push(tunnel_protocol::HTTP_WINDOW_SPLIT_FEATURE.to_owned());
+        welcome.supported_features.push(feature.to_owned());
     }
     welcome.owner_id = Some(owner_id(params.owner));
     welcome.rotation_interval_ms = Some(params.rotation_interval_ms);

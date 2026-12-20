@@ -45,6 +45,8 @@ export interface RelayClientErrorShape extends Error {
     | 'INVALID_CONFIG'
     | 'INVALID_REQUEST'
     | 'TOKEN_PROVIDER_FAILED'
+    | 'POOL_BUSY'
+    | 'POOL_CLOSED'
     | 'ABORTED'
     | 'TIMEOUT'
     | 'NETWORK_ERROR'
@@ -122,10 +124,20 @@ export interface RelayClient {
   filesystem(scope: DeviceServiceScope): FilesystemEndpoint
 }
 
+/** Bounded HTTP/1.1 keep-alive for a single client's proxy requests. */
+export interface RelayCallPool {
+  /** Rejects before acquiring a token on POOL_BUSY or POOL_CLOSED. Never retries. */
+  call(input: RelayCall): Promise<RelayResponse>
+  /** Stop admission and release sockets when all admitted calls have finished. */
+  close(): void
+}
+
 export const MAX_REQUEST_BODY_BYTES: number
 export const MAX_RESPONSE_BODY_BYTES: number
 
 export function createRelayClient(options: RelayClientOptions): RelayClient
+/** Limit concurrent calls, including token acquisition, and sockets to 1–16. */
+export function createRelayCallPool(client: RelayClient, maxConnections: number): RelayCallPool
 export function createAcpEndpoint(client: RelayClient, scope: DeviceServiceScope): AcpEndpoint
 export function createComputerEndpoint(client: RelayClient, scope: DeviceServiceScope): ComputerEndpoint
 export function createMcpEndpoint(client: RelayClient, scope: DeviceServiceScope & { path: string }): McpEndpoint

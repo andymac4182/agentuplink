@@ -3,10 +3,12 @@
 // The parallel fixture is loaded as a preload in the coordinator and every
 // worker. It keeps this test entirely local and gives each successful response
 // a valid synthetic path-timing ETag.
-if (process.env.HTTP_LOAD_PATH_PARALLEL_FIXTURE === '1') {
+if (process.env.HTTP_LOAD_PATH_PARALLEL_FIXTURE === '1' ||
+    process.env.HTTP_LOAD_PATH_PARALLEL_TAIL_FIXTURE === '1') {
   const {EventEmitter} = require('node:events');
   const http2 = require('node:http2');
   const metrics = require('./http-load-metrics.cjs');
+  const tailFixture = process.env.HTTP_LOAD_PATH_PARALLEL_TAIL_FIXTURE === '1';
 
   http2.connect = () => {
     const connection = new EventEmitter();
@@ -41,9 +43,16 @@ if (process.env.HTTP_LOAD_PATH_PARALLEL_FIXTURE === '1') {
           request.rstCode = 0;
           const etag = `"${stamp}:${stamp}:${stamp}"`;
           request.emit('response', {':status':200, etag}, 0, [':status', '200', 'etag', etag]);
-          request.emit('data', Buffer.from(`a:${phase}:${index}\n`));
-          request.emit('data', Buffer.alloc(256, 0x7a));
-          request.emit('end');
+          const finish = () => {
+            if (request.destroyed) return;
+            request.emit('data', Buffer.from(`a:${phase}:${index}\n`));
+            request.emit('data', Buffer.alloc(256, 0x7a));
+            request.emit('end');
+          };
+          // Use the first indexes so even a busy host that misses the final
+          // pacing slots still issues all three delayed calls.
+          if (tailFixture && Number(index) < 3) setTimeout(finish, 500);
+          else finish();
         }, 10);
       };
       return request;
@@ -62,7 +71,88 @@ if (process.env.HTTP_LOAD_PATH_PARALLEL_FIXTURE === '1') {
   const test = require('node:test');
   const metrics = require('./http-load-metrics.cjs');
   const {createOrigin} = require('./http-load-origin.cjs');
-  const {parsePathTiming, runStep, validate} = require('./http-load.cjs');
+  const {parsePathTiming, runStep, validate, SlowestPaths} = require('./http-load.cjs');
+
+  function phases(outbound, inbound) {
+    return {
+      toOriginMs:outbound, uploadMs:0n, originMs:0n,
+      toHeadersMs:0n, receiveMs:inbound, totalMs:outbound + inbound,
+    };
+  }
+
+  test('selects complete slow requests globally, even if one worker holds the entire tail', () => {
+    const many = new SlowestPaths();
+    for (let i = 0; i < 38; ++i) many.record(phases(1_000_000n, 0n));
+    const few = new SlowestPaths();
+    few.record(phases(2_000_000n, 18_000_000n));
+    few.record(phases(10_000_000n, 0n));
+    const merged = new SlowestPaths();
+    assert.equal(merged.summary(0), null);
+    merged.merge(many.pack(), 38);
+    merged.merge(few.pack(), 2);
+    assert.deepEqual(merged.summary(40), {
+      count:2, cutoffMs:10,
+      means:{toOriginMs:6, uploadMs:0, originMs:0, toHeadersMs:0, receiveMs:9, totalMs:15},
+    });
+    merged.record(phases(0n, 6_000_000n));
+    assert.equal(merged.summary(41).count, 3);
+    assert.equal(merged.summary(41).means.totalMs, 12);
+    assert.throws(() => merged.summary(42), /incomplete/);
+  });
+
+  test('retains bounded exact tail durations across heap replacements and worker merges', () => {
+    const left = new SlowestPaths();
+    const right = new SlowestPaths();
+    const all = new SlowestPaths();
+    // The maximum is 50,000 stored samples, even at a million calls.
+    for (let i = 0; i < 55_000; ++i) {
+      left.record(phases(0n, BigInt(i) * 1000n));
+      right.record(phases(BigInt(110_000 - i) * 1000n, 0n));
+    }
+    const packed = left.pack();
+    assert.equal(packed.byteLength, 2_400_000);
+    all.merge(packed, 55_000);
+    all.merge(right.pack(), 55_000);
+    const slow = all.summary(110_000);
+    assert.equal(slow.count, 5500);
+    assert.equal(slow.cutoffMs, 104.501);
+    assert.equal(slow.means.totalMs, 107.251);
+    assert.equal(slow.means.toOriginMs, slow.means.totalMs);
+    assert.equal(slow.means.receiveMs, 0);
+  });
+
+  test('merging uneven workers matches sorting every call by total duration', () => {
+    const limit = 1003;
+    const workers = [0, 1, 2].map(() => new SlowestPaths(limit));
+    const counts = [0, 0, 0];
+    const rows = [];
+    // A reproducible permutation with unique totals and an uneven worker split.
+    for (let i = 0; i < limit; ++i) {
+      const total = (i * 313) % limit + 1;
+      const outbound = (i * 17) % total;
+      const worker = i % 5 === 0 ? 2 : i % 2;
+      workers[worker].record(phases(BigInt(outbound) * 1_000_000n, BigInt(total - outbound) * 1_000_000n));
+      counts[worker]++;
+      rows.push({total, outbound});
+    }
+    const expected = rows.sort((a,b) => b.total - a.total).slice(0, 51);
+    const all = new SlowestPaths(limit);
+    for (const i of [2, 0, 1]) all.merge(workers[i].pack(), counts[i]);
+    const slow = all.summary(limit);
+    assert.equal(slow.count, 51);
+    assert.equal(slow.cutoffMs, expected.at(-1).total);
+    assert.equal(slow.means.toOriginMs, Number((expected.reduce((n, r) => n + r.outbound, 0) / 51).toFixed(3)));
+    assert.equal(slow.means.totalMs, 978);
+    assert.throws(() => all.summary(1021), /incomplete/);
+  });
+
+  test('invalid worker duration rows cannot contribute to the slow path', () => {
+    for (const samples of [null, [], new Float64Array(7), Float64Array.of(-1,0,0,0,0,-1),
+        Float64Array.of(1,2,3,4,5,16), Float64Array.of(1,NaN,0,0,0,1),
+        Float64Array.of(60e9,1,0,0,0,60e9+1)]) {
+      assert.throws(() => new SlowestPaths().merge(samples, 1), /invalid worker timing/);
+    }
+  });
 
   const local = {
     target:'local', selector:'a', service:'11111111-1111-4111-8111-111111111111',
@@ -71,7 +161,7 @@ if (process.env.HTTP_LOAD_PATH_PARALLEL_FIXTURE === '1') {
     profile:'small', connection:'reuse', concurrency:1, warmup:0, requests:2, seconds:0, rate:0,
   };
 
-  function responseParts(request, response, etagFactory) {
+  function responseParts(request, response, etagFactory, bodyByte = 0x7a) {
     const pathMatch = /\/load\/(\d+)\/(\d+)\?/.exec(request.options.path);
     const phase = pathMatch[1];
     const index = pathMatch[2];
@@ -82,11 +172,11 @@ if (process.env.HTTP_LOAD_PATH_PARALLEL_FIXTURE === '1') {
       Array.isArray(etag) ? etag : ['ETag', etag];
     request.emit('response', response);
     response.emit('data', Buffer.from(`a:${phase}:${index}\n`));
-    response.emit('data', Buffer.alloc(256, 0x7a));
+    response.emit('data', Buffer.alloc(256, bodyByte));
     response.emit('end');
   }
 
-  function fixture(t, etagFactory) {
+  function fixture(t, etagFactory, bodyByte = 0x7a) {
     t.mock.method(metrics, 'sample', async () => ({}));
     t.mock.method(metrics, 'summarize', () => ({sampled:{ready:{min:1}, deviceSessions:{min:2}}}));
     t.mock.method(https, 'request', options => {
@@ -98,7 +188,7 @@ if (process.env.HTTP_LOAD_PATH_PARALLEL_FIXTURE === '1') {
         const response = new EventEmitter();
         response.statusCode = 200;
         response.complete = true;
-        responseParts(request, response, etagFactory);
+        responseParts(request, response, etagFactory, bodyByte);
       });
       return request;
     });
@@ -124,8 +214,9 @@ if (process.env.HTTP_LOAD_PATH_PARALLEL_FIXTURE === '1') {
     fixture(t);
     const result = await runStep({...local, pathTiming:true, requests:1});
     assert.equal(result.ok, 0);
-    assert.deepEqual(result.errors, {INVALID_BODY:1});
+    assert.deepEqual(result.errors, {INVALID_TIMING_HEADER:1});
     assert.equal(result.pathTiming.count, 0);
+    assert.equal(result.pathTiming.slowest, null);
     for (const field of ['toOriginMs','uploadMs','originMs','toHeadersMs','receiveMs','totalMs']) {
       assert.deepEqual(result.pathTiming[field], {mean:null, p50:null, p95:null, p99:null, max:null});
     }
@@ -138,6 +229,47 @@ if (process.env.HTTP_LOAD_PATH_PARALLEL_FIXTURE === '1') {
       const tag = `"${stamp}:${stamp}:${stamp}"`;
       return ['ETag', tag, 'etag', tag];
     });
+    const result = await runStep({...local, pathTiming:true, requests:1});
+    assert.equal(result.ok, 0);
+    assert.deepEqual(result.errors, {INVALID_TIMING_HEADER:1});
+    assert.equal(result.pathTiming.count, 0);
+  });
+
+  test('malformed timing ETags fail as INVALID_TIMING_HEADER without exposing the value', async t => {
+    const malformed = '"timing-secret"';
+    fixture(t, () => malformed);
+    const result = await runStep({...local, pathTiming:true, requests:1});
+    assert.equal(result.ok, 0);
+    assert.deepEqual(result.errors, {INVALID_TIMING_HEADER:1});
+    assert.equal(result.pathTiming.count, 0);
+    assert.doesNotMatch(JSON.stringify(result), /timing-secret/);
+  });
+
+  test('decimal timing stamps outside request bounds fail as INVALID_TIMING_RANGE', async t => {
+    const invalid = '"1:2:3"';
+    fixture(t, () => invalid);
+    const result = await runStep({...local, pathTiming:true, requests:1});
+    assert.equal(result.ok, 0);
+    assert.deepEqual(result.errors, {INVALID_TIMING_RANGE:1});
+    assert.equal(result.pathTiming.count, 0);
+    assert.doesNotMatch(JSON.stringify(result), /1:2:3/);
+  });
+
+  test('unordered decimal timing stamps fail as INVALID_TIMING_RANGE', async t => {
+    const invalid = '"100:90:110"';
+    fixture(t, () => invalid);
+    const result = await runStep({...local, pathTiming:true, requests:1});
+    assert.equal(result.ok, 0);
+    assert.deepEqual(result.errors, {INVALID_TIMING_RANGE:1});
+    assert.equal(result.pathTiming.count, 0);
+    assert.doesNotMatch(JSON.stringify(result), /100:90:110/);
+  });
+
+  test('ordinary response byte mismatches remain INVALID_BODY', async t => {
+    fixture(t, () => {
+      const stamp = process.hrtime.bigint();
+      return `"${stamp}:${stamp}:${stamp}"`;
+    }, 0x78);
     const result = await runStep({...local, pathTiming:true, requests:1});
     assert.equal(result.ok, 0);
     assert.deepEqual(result.errors, {INVALID_BODY:1});
@@ -164,8 +296,10 @@ if (process.env.HTTP_LOAD_PATH_PARALLEL_FIXTURE === '1') {
     assert.equal(result.ok, 2);
     assert.equal(result.pathTiming.count, result.ok);
     assert.deepEqual(Object.keys(result.pathTiming).sort(), [
-      'count','originMs','receiveMs','toHeadersMs','toOriginMs','totalMs','uploadMs',
+      'count','originMs','receiveMs','slowest','toHeadersMs','toOriginMs','totalMs','uploadMs',
     ]);
+    assert.equal(result.pathTiming.slowest.count, 1);
+    assert.equal(result.pathTiming.slowest.cutoffMs, result.pathTiming.slowest.means.totalMs);
     for (const field of ['toOriginMs','uploadMs','originMs','toHeadersMs','receiveMs','totalMs']) {
       assert.ok(Number.isFinite(result.pathTiming[field].mean));
       assert.ok(result.pathTiming[field].mean >= 0);
@@ -188,10 +322,36 @@ if (process.env.HTTP_LOAD_PATH_PARALLEL_FIXTURE === '1') {
     assert.equal(result.ok, 2);
     assert.equal(result.pathTiming.count, result.ok);
     assert.equal(result.warmupExits.a, 2);
+    assert.equal(result.pathTiming.slowest.count, 1);
+    assert.ok(result.pathTiming.slowest.means.totalMs >= result.pathTiming.totalMs.mean);
     assert.deepEqual(result.failures, []);
     for (const field of ['toOriginMs','uploadMs','originMs','toHeadersMs','receiveMs','totalMs']) {
       assert.ok(Number.isFinite(result.pathTiming[field].p95));
     }
+  });
+
+  test('parallel workers select the global slow tail instead of averaging worker tails', () => {
+    const calls = 60;
+    const plan = {
+      ...local, connection:'h2', selector:'a', concurrency:16, generatorWorkers:2,
+      warmup:0, requests:0, seconds:1, rate:calls, pathTiming:true,
+    };
+    const output = execFileSync(process.execPath, ['--require', __filename, path.join(__dirname, 'http-load.cjs')], {
+      env:{...process.env, HTTP_LOAD_PATH_PARALLEL_TAIL_FIXTURE:'1'},
+      input:JSON.stringify(plan), encoding:'utf8', timeout:15_000, maxBuffer:512 * 1024,
+    });
+    const result = JSON.parse(output);
+    assert.ok(result.ok > 40 && result.ok <= calls);
+    assert.equal(result.pathTiming.count, result.ok);
+    assert.deepEqual(result.failures, []);
+    const slow = result.pathTiming.slowest;
+    assert.equal(slow.count, 3);
+    // The three indexed tail calls each wait 500 ms after response headers.
+    // Each worker retains three rows, so averaging worker-local tails would
+    // dilute those three calls with three ordinary rows. A global top-three
+    // merge keeps the receive mean at least as large as the injected delay,
+    // allowing some timer rounding. There is no scheduling upper bound.
+    assert.ok(slow.means.receiveMs >= 480);
   });
 
   test('shared synthetic origins refuse path timing without leaving a server', () => {

@@ -367,6 +367,18 @@ impl Frame {
     /// Encode this frame in network byte order.
     pub fn encode(&self) -> Result<Vec<u8>, FrameError> {
         self.validate()?;
+        self.encode_validated(self.epoch, self.generation)
+    }
+
+    /// Encode this validated frame for a replacement carrier. Logical stream
+    /// and sequence fields remain unchanged; only the authenticated carrier
+    /// epoch and generation are substituted in the wire header.
+    pub fn encode_for_carrier(&self, epoch: u64, generation: u64) -> Result<Vec<u8>, FrameError> {
+        self.validate()?;
+        self.encode_validated(epoch, generation)
+    }
+
+    fn encode_validated(&self, epoch: u64, generation: u64) -> Result<Vec<u8>, FrameError> {
         let payload_len =
             u32::try_from(self.payload.len()).map_err(|_| FrameError::PayloadTooLarge {
                 length: self.payload.len(),
@@ -382,8 +394,8 @@ impl Frame {
         encoded[6..8].copy_from_slice(&self.flags.to_be_bytes());
         encoded[8..10].copy_from_slice(&(HEADER_LEN as u16).to_be_bytes());
         // Bytes 10..12 are reserved and remain zero.
-        encoded[12..20].copy_from_slice(&self.epoch.to_be_bytes());
-        encoded[20..28].copy_from_slice(&self.generation.to_be_bytes());
+        encoded[12..20].copy_from_slice(&epoch.to_be_bytes());
+        encoded[20..28].copy_from_slice(&generation.to_be_bytes());
         encoded[28..36].copy_from_slice(&self.stream_id.to_be_bytes());
         encoded[36..44].copy_from_slice(&self.sequence.to_be_bytes());
         encoded[44..52].copy_from_slice(&self.ack.to_be_bytes());
@@ -697,6 +709,35 @@ mod tests {
         assert!(matches!(
             ack.validate(),
             Err(FrameError::UnexpectedSequence { .. })
+        ));
+    }
+
+    #[test]
+    fn encode_for_carrier_replaces_only_epoch_and_generation() {
+        let frame = sample_data(vec![1, 2, 3]);
+        let encoded = frame
+            .encode_for_carrier(19, 23)
+            .expect("replacement carrier encoding");
+        let decoded = Frame::decode(&encoded).expect("replacement carrier round trip");
+        assert_eq!(decoded.epoch, 19);
+        assert_eq!(decoded.generation, 23);
+        assert_eq!(decoded.version, frame.version);
+        assert_eq!(decoded.kind, frame.kind);
+        assert_eq!(decoded.flags, frame.flags);
+        assert_eq!(decoded.stream_id, frame.stream_id);
+        assert_eq!(decoded.sequence, frame.sequence);
+        assert_eq!(decoded.ack, frame.ack);
+        assert_eq!(decoded.window, frame.window);
+        assert_eq!(decoded.payload, frame.payload);
+        assert_eq!(frame, sample_data(vec![1, 2, 3]));
+
+        let mut invalid = frame.clone();
+        invalid.sequence = 0;
+        assert!(matches!(
+            invalid.encode_for_carrier(19, 23),
+            Err(FrameError::ZeroSequence {
+                kind: FrameKind::Data
+            })
         ));
     }
 }

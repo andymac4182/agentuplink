@@ -368,6 +368,44 @@ impl ValidatedRecovery {
         })
     }
 
+    /// Convert a payload-free sequence-agent range result into the same
+    /// immutable recovery verdict as [`Self::from_sequence_plan`]. The
+    /// sequence module has already validated every retained sequence; this
+    /// adapter only preserves the bounded range shape.
+    pub fn from_sequence_ranges(
+        ranges: &crate::sequence::RecoveryRanges,
+    ) -> Result<Self, RotationError> {
+        let stream_id = ranges.stream_id();
+        if stream_id == 0 {
+            return Err(RotationError::InvalidStreamId);
+        }
+        let mut replay = Vec::new();
+        for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
+            let Some(range) = ranges.replay(direction) else {
+                continue;
+            };
+            if range.from() == 0 || range.from() > range.through() {
+                return Err(RotationError::InvalidRecoveryVerdict);
+            }
+            replay.push(ReplayRange {
+                stream_id,
+                direction,
+                first_sequence: range.from(),
+                last_sequence: range.through(),
+            });
+        }
+        let peer_replay_pending = [Direction::RelayToConnector, Direction::ConnectorToRelay]
+            .into_iter()
+            .any(|direction| ranges.peer_missing(direction).is_some());
+        let ready = replay.is_empty() && !peer_replay_pending;
+        Ok(Self {
+            stream_id,
+            replay,
+            failures: Vec::new(),
+            ready,
+        })
+    }
+
     /// Stream ID covered by this validated verdict.
     #[must_use]
     pub const fn stream_id(&self) -> u64 {
@@ -2570,6 +2608,27 @@ mod tests {
             failures: Vec::new(),
             ready: true,
         }
+    }
+
+    #[test]
+    fn sequence_ranges_make_the_same_recovery_verdict_as_frame_plan() {
+        let mut stream = crate::sequence::StreamState::new(7, 16).expect("stream");
+        stream
+            .send_frame(
+                Direction::RelayToConnector,
+                &crate::Frame::data(1, 2, 7, 1, 0, vec![0xaa]),
+            )
+            .expect("retained frame");
+        let peer = crate::sequence::StreamState::new(7, 16)
+            .expect("peer")
+            .snapshot();
+
+        let plan = stream.reconcile(&peer).expect("frame plan");
+        let ranges = stream.reconcile_ranges(&peer).expect("range plan");
+        assert_eq!(
+            ValidatedRecovery::from_sequence_ranges(&ranges).expect("range verdict"),
+            ValidatedRecovery::from_sequence_plan(&plan).expect("frame verdict")
+        );
     }
 
     fn drain_to_committing(machine: &mut RotationState, identity: &RotationAttemptIdentity) {

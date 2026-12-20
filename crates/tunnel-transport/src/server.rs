@@ -24,6 +24,9 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(any(target_os = "macos", all(unix, test)))]
+mod loopback;
+
 use crate::tls::{
     SpkiSha256, TlsIdentity, TlsIdentityError, parse_leaf_identity, spki_sha256_from_der,
 };
@@ -381,7 +384,11 @@ pub struct AcceptedSocketOptions {
     /// Optional bounded sample of the actual accepted-socket buffer size.
     pub diagnostics: Option<AcceptedSocketDiagnostics>,
     /// A fixed name for this listener (`consumer`, `device`) carried by its
-    /// TLS refusal log lines (M6-C52); `None` logs `unnamed`.
+    /// TLS refusal log lines (M6-C52). `None` logs `unnamed`. On macOS the
+    /// consumer listener requests a fixed loopback send buffer unless
+    /// `send_buffer_bytes` is configured. For direct loopback consumers
+    /// without an HTTP/2 callback, raw TCP writes also pause briefly on
+    /// `ENOBUFS` before giving up (M6-C554).
     pub listener: Option<&'static str>,
     /// The connection limit and its over-capacity refusal (M6-C153).
     pub capacity: ListenerCapacity,
@@ -810,7 +817,7 @@ async fn serve_with_listener_options_and_mode(
                 tasks.spawn(async move {
                     let _permit = permit;
                     if let Err(error) = serve_connection(
-                        stream,
+                        (stream, remote_addr),
                         acceptor,
                         AuthenticatedRoutes { router, route_mode },
                         connection_cancel,
@@ -850,7 +857,7 @@ async fn serve_with_listener_options_and_mode(
                                 crate::fairness::ConnectionTurnover::new(policy, pressure);
                             let _permit = permit;
                             if let Err(error) = serve_connection(
-                                stream,
+                                (stream, remote_addr),
                                 acceptor,
                                 AuthenticatedRoutes { router, route_mode },
                                 connection_cancel,
@@ -1134,12 +1141,27 @@ fn set_accepted_nodelay(
     }
 }
 
+// A multiplexed local HTTP caller can grow a multi-MiB write queue.
+// On macOS it competes with the exit's connections to local origins
+// for network buffers. Limit data queued for the caller
+// without changing HTTP/2 flow control or the tunnel budget (M6-C515).
+#[cfg(target_os = "macos")]
+const LOOPBACK_CALLER_SEND_BYTES: usize = 256 * 1024;
+
 fn configure_accepted_socket(
     stream: &TcpStream,
     options: &AcceptedSocketOptions,
     remote_addr: std::net::SocketAddr,
 ) -> Result<(), TransportError> {
     set_accepted_nodelay(stream, options.diagnostics.as_ref(), remote_addr);
+    #[cfg(target_os = "macos")]
+    if options.send_buffer_bytes.is_none()
+        && loopback::is_consumer(options.listener.unwrap_or("unnamed"), remote_addr)
+        && let Err(error) = SockRef::from(stream).set_send_buffer_size(LOOPBACK_CALLER_SEND_BYTES)
+    {
+        // This is a hint. A refused option must never stop the listener.
+        tracing::debug!(%error, "loopback caller send buffer hint was declined");
+    }
     if options.send_buffer_bytes.is_none() && options.diagnostics.is_none() {
         return Ok(());
     }
@@ -1258,22 +1280,22 @@ struct AuthenticatedRoutes {
     route_mode: ListenerRouteMode,
 }
 
-async fn serve_connection(
-    stream: TcpStream,
+async fn accept_tls<IO>(
+    stream: IO,
     acceptor: TlsAcceptor,
-    routes: AuthenticatedRoutes,
-    cancel: CancellationToken,
+    cancel: &CancellationToken,
     timeouts: ListenerTimeouts,
     listener: &'static str,
-    turnover: Option<Arc<crate::fairness::ConnectionTurnover>>,
-) -> Result<(), TransportError> {
-    let AuthenticatedRoutes { router, route_mode } = routes;
+) -> Option<TlsStream<IO>>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let handshake = timeout(timeouts.handshake_timeout, acceptor.accept(stream));
-    let tls_stream = match tokio::select! {
-        _ = cancel.cancelled() => return Ok(()),
+    match tokio::select! {
+        _ = cancel.cancelled() => return None,
         result = handshake => result,
     } {
-        Ok(Ok(stream)) => stream,
+        Ok(Ok(stream)) => Some(stream),
         Ok(Err(error)) => {
             // Certificate failures, protocol mismatches, and missing client
             // certificates are expected per-connection authentication failures.
@@ -1284,12 +1306,49 @@ async fn serve_connection(
             // Any peer that can reach the listener can trigger it, so the
             // line is rate limited per label (review of M6-C52).
             log_handshake_failure(&TLS_REFUSAL_LOG, listener, &error);
-            return Ok(());
+            None
         }
         Err(_) => {
             tracing::debug!("TLS handshake timed out");
-            return Ok(());
+            None
         }
+    }
+}
+
+async fn serve_connection(
+    socket: (TcpStream, std::net::SocketAddr),
+    acceptor: TlsAcceptor,
+    routes: AuthenticatedRoutes,
+    cancel: CancellationToken,
+    timeouts: ListenerTimeouts,
+    listener: &'static str,
+    turnover: Option<Arc<crate::fairness::ConnectionTurnover>>,
+) -> Result<(), TransportError> {
+    let AuthenticatedRoutes { router, route_mode } = routes;
+    // Keep the authenticated H2 callback's concrete TcpStream and the
+    // pinned origin path intact. Use the peer from accept, never a header.
+    #[cfg(target_os = "macos")]
+    if let ListenerRouteMode::Direct(None, window) = &route_mode
+        && loopback::is_consumer(listener, socket.1)
+    {
+        let stream = loopback::Loopback::new(socket.0);
+        let Some(tls) = accept_tls(stream, acceptor, &cancel, timeouts, listener).await else {
+            return Ok(());
+        };
+        let identity = verified_identity(&tls)?;
+        return serve_authenticated_io(
+            tls,
+            router,
+            HttpPeer::Direct(identity, *window),
+            cancel,
+            timeouts,
+            turnover,
+            ServeIoOptions::default(),
+        )
+        .await;
+    }
+    let Some(tls_stream) = accept_tls(socket.0, acceptor, &cancel, timeouts, listener).await else {
+        return Ok(());
     };
 
     match route_mode {
@@ -2307,6 +2366,52 @@ mod tests {
             connection.is_err(),
             "listener remained reachable after timeout validation failure"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn loopback_send_hint_preserves_other_listeners_and_explicit_options() {
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = TcpListener::bind(bind).await.expect("bind");
+            let caller = TcpStream::connect(listener.local_addr().expect("address"))
+                .await
+                .expect("connect");
+            let (socket, peer) = listener.accept().await.expect("accept");
+            let tcp = SockRef::from(&socket);
+            let explicit = 192 * 1024;
+            let remote = "192.0.2.1:443".parse().expect("documentation address");
+            for (role, addr, bytes, expected) in [
+                (None, peer, None, explicit),
+                (Some("device"), peer, None, explicit),
+                (Some("consumer"), remote, None, explicit),
+                (Some("consumer"), peer, None, LOOPBACK_CALLER_SEND_BYTES),
+                (Some("consumer"), peer, Some(96 * 1024), 96 * 1024),
+            ] {
+                tcp.set_send_buffer_size(explicit)
+                    .expect("initial send buffer");
+                let diagnostics = AcceptedSocketDiagnostics::new();
+                let options = AcceptedSocketOptions {
+                    listener: role,
+                    send_buffer_bytes: bytes,
+                    diagnostics: Some(diagnostics.clone()),
+                    ..Default::default()
+                };
+                configure_accepted_socket(&socket, &options, addr).expect("accepted socket");
+                assert_eq!(tcp.send_buffer_size().expect("SO_SNDBUF"), expected);
+                assert_eq!(diagnostics.last_send_buffer_bytes(), Some(expected));
+            }
+            // No diagnostics on the normal HTTP fast path.
+            let options = AcceptedSocketOptions {
+                listener: Some("consumer"),
+                ..Default::default()
+            };
+            configure_accepted_socket(&socket, &options, peer).expect("no diagnostics");
+            assert_eq!(
+                tcp.send_buffer_size().expect("send buffer"),
+                LOOPBACK_CALLER_SEND_BYTES
+            );
+            drop(caller);
+        }
     }
 
     #[tokio::test]

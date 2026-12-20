@@ -13,6 +13,9 @@ use tunnel_catalog::{
 };
 use uuid::Uuid;
 
+#[path = "redis_catalog/exit_groups.rs"]
+mod exit_groups;
+
 fn fixture() -> CatalogFixture {
     let tenant = Uuid::new_v4();
     let user = Uuid::new_v4();
@@ -102,6 +105,26 @@ fn add_second_tenant(records: &mut CatalogFixture) -> (AuthenticatedConsumer, Uu
     (principal, device_id)
 }
 
+async fn challenge_at(
+    catalog: &RedisCatalog,
+    fixture: &CatalogFixture,
+    at: chrono::DateTime<Utc>,
+) -> Result<Option<tunnel_catalog::DeviceChallengeSnapshot>, tunnel_catalog::CatalogError> {
+    catalog
+        .authorize_device_challenge(
+            &AuthenticatedConsumer {
+                tenant_id: fixture.tenants[0].tenant_id,
+                principal_id: fixture.users[0].user_id,
+            },
+            fixture.devices[0].device_id,
+            fixture.services[0].service_id,
+            &fixture.credentials[0].spki_fingerprint,
+            at,
+            at,
+        )
+        .await
+}
+
 #[tokio::test]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn redis_visible_device_matches_default_list_and_preserves_filters() {
@@ -164,6 +187,42 @@ async fn redis_visible_device_matches_default_list_and_preserves_filters() {
         visible, listed[0],
         "targeted and default list results stay equal"
     );
+    for service_id in [records.services[0].service_id, duplicate_service] {
+        let started = Utc::now();
+        let (summary, grant) = catalog
+            .visible_device_and_grant(&principal_a, device_a, service_id, started)
+            .await
+            .expect("exact service lookup");
+        assert_eq!(summary.as_ref(), Some(&visible));
+        let grant = grant.expect("matching indexed service");
+        assert_eq!(grant.tenant_id, tenant_a);
+        assert_eq!(grant.principal_id, user_a);
+        assert_eq!(grant.service_id, service_id);
+        assert_eq!(grant.device_id, device_a);
+        assert_eq!(grant.read_started_at, started);
+        assert!(grant.valid_until <= started + Duration::seconds(5));
+        assert!(grant.permissions.allows("echo:invoke"));
+    }
+    for (principal, device) in [(&principal_b, device_a), (&principal_a, device_b)] {
+        assert_eq!(
+            catalog
+                .visible_device_and_grant(principal, device, duplicate_service, Utc::now())
+                .await
+                .expect("foreign device"),
+            (None, None)
+        );
+    }
+    let (summary, grant) = catalog
+        .visible_device_and_grant(
+            &principal_a,
+            device_a,
+            duplicate_service,
+            Utc::now() - Duration::seconds(6),
+        )
+        .await
+        .expect("elapsed read");
+    assert_eq!(summary.as_ref(), Some(&visible));
+    assert!(grant.is_none());
 
     let filtered = catalog
         .list_devices_filtered(
@@ -252,6 +311,30 @@ async fn redis_visible_device_matches_default_list_and_preserves_filters() {
         selected.services[0].service_id,
         records.services[0].service_id
     );
+    assert_eq!(
+        catalog
+            .visible_device_and_grant(&principal_a, device_a, duplicate_service, Utc::now())
+            .await
+            .expect("an unindexed service cannot expose its surviving grant"),
+        (Some(selected.clone()), None)
+    );
+    // A stale unindexed record may have a completely different shape.
+    // The exact lookup should never read that key.
+    redis::cmd("SET")
+        .arg(format!(
+            "tunnel-catalog:{namespace}:grant:{tenant_a}:{user_a}:{device_a}:{duplicate_service}"
+        ))
+        .arg("unreadable")
+        .query_async::<()>(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog
+            .visible_device_and_grant(&principal_a, device_a, duplicate_service, Utc::now())
+            .await
+            .expect("unindexed record is not consulted"),
+        (Some(selected), None)
+    );
 
     assert_eq!(
         redis::cmd("SREM")
@@ -268,6 +351,18 @@ async fn redis_visible_device_matches_default_list_and_preserves_filters() {
             .await
             .expect("targeted lookup after device index removal")
             .is_none()
+    );
+    assert_eq!(
+        catalog
+            .visible_device_and_grant(
+                &principal_a,
+                device_a,
+                records.services[0].service_id,
+                Utc::now()
+            )
+            .await
+            .expect("device index is authoritative"),
+        (None, None)
     );
 
     catalog
@@ -307,6 +402,18 @@ async fn redis_visible_device_hides_a_deactivated_device() {
             .await
             .expect("targeted lookup after deactivation")
             .is_none()
+    );
+    assert_eq!(
+        catalog
+            .visible_device_and_grant(
+                &principal,
+                device_id,
+                records.services[0].service_id,
+                Utc::now()
+            )
+            .await
+            .expect("deactivated device"),
+        (None, None)
     );
     assert!(
         catalog
@@ -367,6 +474,13 @@ async fn redis_visible_device_hides_an_expired_grant() {
             .await
             .expect("targeted lookup after grant expiry")
             .is_none()
+    );
+    assert_eq!(
+        catalog
+            .visible_device_and_grant(&principal, device_id, service_id, Utc::now())
+            .await
+            .expect("expired grant"),
+        (None, None)
     );
     assert!(
         catalog
@@ -527,6 +641,301 @@ async fn redis_catalog_enforces_authorization_and_owner_fencing() {
         .expect("cleanup fixture namespace");
 }
 
+/// M6-C464: the challenge read returns the grant, current owner and matching
+/// credential from one authoritative Redis operation.  This is intentionally
+/// opt-in: the shared Redis authority is never flushed by the test.
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn redis_authorize_device_challenge_covers_warm_scope_and_revocation() {
+    let url = std::env::var("TUNNEL_CATALOG_REDIS_URL")
+        .expect("M6-C464 requires TUNNEL_CATALOG_REDIS_URL");
+    let namespace = format!("test-device-challenge-{}", Uuid::new_v4());
+    let catalog = RedisCatalog::connect_for_recovery(&url, &namespace, "fixture-incarnation")
+        .await
+        .expect("connect Redis catalog");
+    catalog
+        .activate_deployment_incarnation()
+        .await
+        .expect("activate explicit fixture incarnation");
+
+    let mut records = fixture();
+    let principal_a = AuthenticatedConsumer {
+        tenant_id: records.tenants[0].tenant_id,
+        principal_id: records.users[0].user_id,
+    };
+    let device_a = records.devices[0].device_id;
+    let service_a = records.services[0].service_id;
+    let credential_a = records.credentials[0].clone();
+    let (principal_b, device_b) = add_second_tenant(&mut records);
+    let service_b = records.services[1].service_id;
+    let credential_b = records.credentials[1].clone();
+    catalog.seed_fixture(&records).await.expect("seed fixture");
+
+    let lookup = async |principal: &AuthenticatedConsumer, device, service, fingerprint: &str| {
+        let now = Utc::now();
+        catalog
+            .authorize_device_challenge(principal, device, service, fingerprint, now, now)
+            .await
+            .expect("challenge lookup")
+    };
+    let read_a = async |fingerprint: &str| {
+        lookup(&principal_a, device_a, service_a, fingerprint)
+            .await
+            .expect("live grant")
+    };
+    let spki = &credential_a.spki_fingerprint;
+    let cold = read_a(spki).await;
+    let presence = async |operation: &str| {
+        catalog
+            .authorized_owner(&principal_a, device_a, service_a, operation, Utc::now())
+            .await
+            .expect("selection grant")
+    };
+    let (grant, owner) = presence("echo:invoke")
+        .await
+        .expect("authorized offline member");
+    assert_eq!(grant.revision, cold.grant.revision);
+    assert!(owner.is_none());
+    assert!(presence("fs:write").await.is_none());
+    assert!(
+        catalog
+            .authorized_owner(&principal_b, device_a, service_a, "echo:invoke", Utc::now())
+            .await
+            .expect("foreign principal")
+            .is_none()
+    );
+    assert!(cold.owner.is_none());
+    assert_eq!(cold.grant.device_id, device_a);
+    assert_eq!(cold.grant.service_id, service_a);
+    assert!(cold.grant.permissions.allows("echo:invoke"));
+    assert_eq!(
+        cold.identity.as_ref().expect("credential").device_id,
+        device_a
+    );
+    let warm = read_a(spki).await;
+    assert_eq!(warm.grant.revision, cold.grant.revision);
+    assert_eq!(warm.grant.permissions, cold.grant.permissions);
+    assert_eq!(warm.grant.constraints, cold.grant.constraints);
+    // Redis translates validity times to the caller clock on every read.
+    // The interval remains fixed and the translated expiry can only shorten.
+    for identity in [cold.identity, warm.identity] {
+        let identity = identity.expect("credential");
+        assert_eq!(identity.credential_id, credential_a.credential_id);
+        assert_eq!(identity.spki_fingerprint, *spki);
+        assert!(identity.expires_at <= credential_a.expires_at);
+        assert_eq!(
+            identity.expires_at - identity.credential_not_before,
+            credential_a.expires_at - credential_a.not_before
+        );
+    }
+
+    let claim = async |name: &str| {
+        catalog
+            .claim_owner(&OwnerClaimRequest {
+                deployment_incarnation: "fixture-incarnation".into(),
+                tenant_id: principal_a.tenant_id,
+                device_id: device_a,
+                node_id: format!("node-{name}"),
+                boot_id: format!("boot-{name}"),
+                session_id: format!("session-{name}"),
+                lease_expires_at: Utc::now() + Duration::seconds(30),
+            })
+            .await
+            .expect("claim owner")
+    };
+    let first = claim("a").await;
+    assert_eq!(read_a(spki).await.owner.as_ref(), Some(&first));
+    assert_eq!(
+        presence("echo:invoke").await.unwrap().1.as_ref(),
+        Some(&first)
+    );
+    assert!(
+        catalog
+            .release_owner(&first.token)
+            .await
+            .expect("release owner")
+    );
+    assert!(read_a(spki).await.owner.is_none());
+    assert!(presence("echo:invoke").await.unwrap().1.is_none());
+    let second = claim("b").await;
+    assert!(second.token.epoch > first.token.epoch);
+    let current = read_a(spki).await;
+    assert_eq!(
+        current.identity.expect("current credential").owner_epoch,
+        second.token.epoch
+    );
+    assert_eq!(
+        presence("echo:invoke").await.unwrap().1.as_ref(),
+        Some(&second)
+    );
+    assert_eq!(current.owner, Some(second));
+
+    let foreign = &credential_b.spki_fingerprint;
+    assert!(
+        lookup(&principal_b, device_b, service_b, foreign)
+            .await
+            .expect("grant B")
+            .identity
+            .is_some()
+    );
+    assert!(read_a(foreign).await.identity.is_none());
+    assert!(read_a("invalid").await.identity.is_none());
+    assert!(
+        read_a(&format!("{:064x}", u128::MAX))
+            .await
+            .identity
+            .is_none()
+    );
+    assert!(
+        lookup(&principal_a, device_b, service_b, foreign)
+            .await
+            .is_none()
+    );
+    assert!(
+        lookup(&principal_a, device_a, Uuid::new_v4(), spki)
+            .await
+            .is_none()
+    );
+
+    // A cached script identifier must not restart a stale read or cache a decision.
+    let now = Utc::now();
+    assert!(
+        catalog
+            .authorized_owner(
+                &principal_a,
+                device_a,
+                service_a,
+                "echo:invoke",
+                now - Duration::seconds(6)
+            )
+            .await
+            .expect("elapsed read")
+            .is_none()
+    );
+    assert!(
+        catalog
+            .authorize_device_challenge(
+                &principal_a,
+                device_a,
+                service_a,
+                spki,
+                now - Duration::seconds(6),
+                now
+            )
+            .await
+            .expect("elapsed read")
+            .is_none()
+    );
+    catalog
+        .revoke_credential(
+            principal_a.tenant_id,
+            device_a,
+            credential_a.credential_id,
+            Utc::now(),
+        )
+        .await
+        .expect("revoke credential");
+    assert!(read_a(spki).await.identity.is_none());
+    catalog
+        .revoke_grant(
+            principal_b.tenant_id,
+            principal_b.principal_id,
+            device_b,
+            service_b,
+            Utc::now(),
+        )
+        .await
+        .expect("revoke second grant");
+    assert!(
+        catalog
+            .authorized_owner(&principal_b, device_b, service_b, "echo:invoke", Utc::now())
+            .await
+            .expect("revoked grant")
+            .is_none()
+    );
+    assert!(
+        lookup(&principal_b, device_b, service_b, foreign)
+            .await
+            .is_none()
+    );
+
+    // Presence is deliberately unreadable in this isolated fixture. A
+    // denied operation must not touch the owner, even on a warm script.
+    let mut connection = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let owner_key = format!(
+        "tunnel-catalog:{namespace}:coord:owner:fixture-incarnation:{}:{device_a}",
+        principal_a.tenant_id
+    );
+    redis::cmd("SET")
+        .arg(&owner_key)
+        .arg("unreadable")
+        .query_async::<()>(&mut connection)
+        .await
+        .unwrap();
+    assert!(presence("fs:write").await.is_none());
+    assert!(
+        catalog
+            .authorized_owner(&principal_a, device_a, service_a, "echo:invoke", Utc::now())
+            .await
+            .is_err()
+    );
+    let grant_key = format!(
+        "tunnel-catalog:{namespace}:grant:{}:{}:{device_a}:{service_a}",
+        principal_a.tenant_id, principal_a.principal_id
+    );
+    for malformed in ["bad", r#"{"operations":"echo:invoke"}"#] {
+        redis::cmd("HSET")
+            .arg(&grant_key)
+            .arg("permissions")
+            .arg(malformed)
+            .query_async::<u64>(&mut connection)
+            .await
+            .unwrap();
+        // A database error here would mean we read the wrong-type owner
+        // before noticing that the operation list was unreadable.
+        assert!(matches!(
+            catalog
+                .authorized_owner(&principal_a, device_a, service_a, "echo:invoke", Utc::now())
+                .await,
+            Err(tunnel_catalog::CatalogError::Serialization(_))
+        ));
+    }
+
+    // The combined challenge path must fail closed when another grant field
+    // is malformed too. Leave the owner absent so this specifically covers
+    // grant decoding rather than depending on an owner error's ordering.
+    redis::cmd("DEL")
+        .arg(&owner_key)
+        .query_async::<u64>(&mut connection)
+        .await
+        .unwrap();
+    redis::cmd("HSET")
+        .arg(&grant_key)
+        .arg("permissions")
+        .arg(r#"{"operations":["echo:invoke"]}"#)
+        .arg("constraints")
+        .arg("not-json")
+        .query_async::<u64>(&mut connection)
+        .await
+        .unwrap();
+    let now = Utc::now();
+    assert!(
+        catalog
+            .authorize_device_challenge(&principal_a, device_a, service_a, spki, now, now)
+            .await
+            .is_err(),
+        "a malformed grant must not produce a challenge decision"
+    );
+    catalog
+        .cleanup_fixture_namespace()
+        .await
+        .expect("cleanup device challenge namespace");
+}
+
 #[tokio::test]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn redis_normal_startup_rejects_missing_or_partial_incarnation_metadata() {
@@ -549,8 +958,9 @@ async fn redis_normal_startup_rejects_missing_or_partial_incarnation_metadata() 
 
     // A partial restore can leave durable authorization records while losing
     // both authority markers. Existing records must never trigger bootstrap.
+    let records = fixture();
     catalog
-        .seed_fixture(&fixture())
+        .seed_fixture(&records)
         .await
         .expect("seed isolated catalog");
     assert!(matches!(
@@ -593,6 +1003,12 @@ async fn redis_normal_startup_rejects_missing_or_partial_incarnation_metadata() 
     let recovery = RedisCatalog::connect_for_recovery(&url, &namespace, "partial-incarnation")
         .await
         .expect("connect recovery catalog");
+    assert!(matches!(
+        challenge_at(&recovery, &records, Utc::now()).await,
+        Err(tunnel_catalog::CatalogError::Conflict(
+            "Redis authority run"
+        ))
+    ));
     let error = recovery
         .activate_deployment_incarnation()
         .await
@@ -734,6 +1150,12 @@ async fn redis_authority_clock_bounds_expiry_checks() {
     // Thirty seconds is far beyond both and is immune to the sub-second
     // drift between the host clock and the containerised authority.
     let too_old = Utc::now() - Duration::seconds(30);
+    assert!(matches!(
+        challenge_at(&catalog, &fixture, too_old).await,
+        Err(tunnel_catalog::CatalogError::Conflict(
+            "authority clock skew"
+        ))
+    ));
     let skewed = catalog
         .resolve_device(&fixture.credentials[0].spki_fingerprint, too_old)
         .await;
@@ -797,6 +1219,11 @@ async fn redis_authority_clock_bounds_expiry_checks() {
     let translated_deadline = snapshot.valid_until;
     assert!(translated_deadline > stale_but_bounded);
     assert!(translated_deadline <= stale_but_bounded + Duration::milliseconds(1500));
+    let combined = challenge_at(&catalog, &fixture, stale_but_bounded)
+        .await
+        .expect("combined authorization")
+        .expect("grant");
+    assert!(combined.grant.valid_until <= translated_deadline);
 
     let already_expired = (base_now - Duration::milliseconds(100))
         .timestamp_micros()
@@ -811,6 +1238,12 @@ async fn redis_authority_clock_bounds_expiry_checks() {
         .query_async::<()>(&mut connection)
         .await
         .expect("expire credential in Redis");
+    assert!(
+        challenge_at(&catalog, &fixture, stale_but_bounded)
+            .await
+            .expect("expired credential lookup")
+            .is_none_or(|state| state.identity.is_none())
+    );
     redis::cmd("HSET")
         .arg(format!(
             "tunnel-catalog:{namespace}:grant:{}:{}:{}:{}",
@@ -821,6 +1254,12 @@ async fn redis_authority_clock_bounds_expiry_checks() {
         .query_async::<()>(&mut connection)
         .await
         .expect("expire grant in Redis");
+    assert!(
+        challenge_at(&catalog, &fixture, stale_but_bounded)
+            .await
+            .expect("expired grant lookup")
+            .is_none()
+    );
     assert!(
         catalog
             .resolve_device(&fixture.credentials[0].spki_fingerprint, stale_but_bounded)
@@ -1079,6 +1518,12 @@ async fn redis_resolve_reports_a_not_yet_valid_credential_as_a_conflict() {
     let mut fixture = fixture();
     fixture.credentials[0].not_before = now + Duration::minutes(10);
     catalog.seed_fixture(&fixture).await.expect("seed fixture");
+    assert!(matches!(
+        challenge_at(&catalog, &fixture, Utc::now()).await,
+        Err(tunnel_catalog::CatalogError::Conflict(
+            RESOLVE_NOT_YET_VALID
+        ))
+    ));
     let resolved = catalog
         .resolve_device(&fixture.credentials[0].spki_fingerprint, Utc::now())
         .await;
@@ -1118,4 +1563,770 @@ async fn redis_authority_time_is_the_server_clock() {
     let midpoint = before + (after - before) / 2;
     let offset = (midpoint - server).num_milliseconds().abs();
     assert!(offset < 1_000, "Redis TIME is {offset} ms from this host");
+}
+
+/// Add a visible device sharing the same service ID and grant scope.
+fn sibling(records: &mut CatalogFixture) -> Uuid {
+    let device_id = Uuid::new_v4();
+    records.devices.push(FixtureDevice {
+        device_id,
+        ..records.devices[0].clone()
+    });
+    records.services.push(ServiceSpec {
+        device_id,
+        ..records.services[0].clone()
+    });
+    records.grants.push(GrantSpec {
+        device_id,
+        ..records.grants[0].clone()
+    });
+    device_id
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn redis_service_candidates_keep_visibility_and_owner_checks_atomic() {
+    use tunnel_catalog::ServiceOwnerQuery;
+    let url = std::env::var("TUNNEL_CATALOG_REDIS_URL").unwrap();
+    let namespace = format!("test-selection-{}", Uuid::new_v4());
+    let catalog = RedisCatalog::connect_for_recovery(&url, &namespace, "fixture-incarnation")
+        .await
+        .unwrap();
+    catalog.activate_deployment_incarnation().await.unwrap();
+    let mut records = fixture();
+    let principal = AuthenticatedConsumer {
+        tenant_id: records.tenants[0].tenant_id,
+        principal_id: records.users[0].user_id,
+    };
+    let a = records.devices[0].device_id;
+    let b = sibling(&mut records);
+    let c = sibling(&mut records);
+    let service = records.services[0].service_id;
+    let (other, _) = add_second_tenant(&mut records);
+    // The same UUID pair is legal across tenants. Never inherit ownership.
+    records.devices.last_mut().unwrap().device_id = a;
+    records.credentials.last_mut().unwrap().device_id = a;
+    let foreign_service = records.services.last_mut().unwrap();
+    foreign_service.device_id = a;
+    foreign_service.service_id = service;
+    let foreign_grant = records.grants.last_mut().unwrap();
+    foreign_grant.device_id = a;
+    foreign_grant.service_id = service;
+    catalog.seed_fixture(&records).await.unwrap();
+    let caps = [
+        records.services[0].capabilities.clone(),
+        serde_json::json!({"custom":true}),
+    ];
+    let query = ServiceOwnerQuery {
+        group_id: None,
+        service_id: service,
+        service_type: "echo",
+        operation: "echo:invoke",
+        capabilities: &caps,
+    };
+    let lookup = async |who: &AuthenticatedConsumer, q: ServiceOwnerQuery<'_>, at| {
+        let identity = records
+            .identities
+            .iter()
+            .find(|id| id.user_id == who.principal_id)
+            .unwrap();
+        let resolved = catalog
+            .resolve_consumer_for_service(
+                &identity.issuer,
+                &identity.subject,
+                Some(who.tenant_id),
+                tunnel_catalog::ServiceQuery::Group(q),
+                at,
+            )
+            .await?;
+        Ok::<_, tunnel_catalog::CatalogError>(resolved.map(|(principal, snapshot)| {
+            assert_eq!(principal, *who);
+            let Some(tunnel_catalog::ServiceRead::Group(group)) = snapshot else {
+                panic!("expected group selection")
+            };
+            group
+        }))
+    };
+    let check = async |who: &AuthenticatedConsumer, q: ServiceOwnerQuery<'_>| {
+        lookup(who, q, Utc::now()).await.unwrap().unwrap()
+    };
+    // Over the pair bound the caller must receive all three visible members.
+    let listing = check(&principal, query).await;
+    assert_eq!(listing.visible.len(), 3);
+    assert!(listing.authorized.is_none());
+    catalog
+        .revoke_grant(
+            principal.tenant_id,
+            principal.principal_id,
+            c,
+            service,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    let started = Utc::now();
+    let result = lookup(&principal, query, started).await.unwrap().unwrap();
+    assert_eq!(result.visible.len(), 2);
+    let offline = result.authorized.unwrap();
+    assert_eq!(offline.len(), 2);
+    for id in [a, b] {
+        let (grant, owner) = &offline[&id];
+        assert!(owner.is_none());
+        assert!(grant.permits(&principal, id, service, query.operation, Utc::now()));
+        assert_eq!(grant.read_started_at, started);
+        assert!(grant.valid_until <= started + Duration::seconds(5));
+    }
+    let claim = async |name: &str| {
+        catalog
+            .claim_owner(&OwnerClaimRequest {
+                deployment_incarnation: "fixture-incarnation".into(),
+                tenant_id: principal.tenant_id,
+                device_id: a,
+                node_id: format!("node-{name}"),
+                boot_id: format!("boot-{name}"),
+                session_id: format!("session-{name}"),
+                lease_expires_at: Utc::now() + Duration::seconds(30),
+            })
+            .await
+            .unwrap()
+    };
+    let first = claim("first").await;
+    let live = check(&principal, query).await.authorized.unwrap();
+    assert_eq!(live[&a].1.as_ref(), Some(&first));
+    assert!(live[&b].1.is_none());
+    let foreign = check(&other, query).await.authorized.unwrap();
+    assert_eq!(foreign.len(), 1);
+    assert_eq!(foreign[&a].0.tenant_id, other.tenant_id);
+    assert!(foreign[&a].1.is_none());
+    let wrong = AuthenticatedConsumer {
+        tenant_id: other.tenant_id,
+        principal_id: principal.principal_id,
+    };
+    assert!(lookup(&wrong, query, Utc::now()).await.unwrap().is_none());
+    assert!(catalog.release_owner(&first.token).await.unwrap());
+    let replacement = claim("second").await;
+    assert!(replacement.token.epoch > first.token.epoch);
+    assert_eq!(
+        check(&principal, query).await.authorized.unwrap()[&a]
+            .1
+            .as_ref(),
+        Some(&replacement)
+    );
+    let old = Utc::now() - Duration::seconds(6);
+    assert!(
+        lookup(&principal, query, old)
+            .await
+            .unwrap()
+            .unwrap()
+            .authorized
+            .unwrap()
+            .is_empty()
+    );
+    // Make one owner unreadable. A malformed reply or failed read must
+    // never permit a partial selection from the remaining visible members.
+    let mut connection = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let owner_key = format!(
+        "tunnel-catalog:{namespace}:coord:owner:fixture-incarnation:{}:{a}",
+        principal.tenant_id
+    );
+    redis::cmd("SET")
+        .arg(&owner_key)
+        .arg("unreadable")
+        .query_async::<()>(&mut connection)
+        .await
+        .unwrap();
+    let denied = ServiceOwnerQuery {
+        operation: "other",
+        ..query
+    };
+    assert!(
+        check(&principal, denied)
+            .await
+            .authorized
+            .unwrap()
+            .is_empty()
+    );
+    // Unknown service metadata does not consult presence or lose visibility.
+    for unmatched in [
+        ServiceOwnerQuery {
+            service_type: "other",
+            ..query
+        },
+        ServiceOwnerQuery {
+            capabilities: &caps[1..],
+            ..query
+        },
+    ] {
+        let actual = check(&principal, unmatched).await;
+        assert!(actual.authorized.is_none());
+        assert_eq!(actual.visible.len(), 2);
+    }
+    // B now differs even though A still matches. Looking up A alone
+    // would fail on the unreadable owner above and lose the full list.
+    let service_b = format!(
+        "tunnel-catalog:{namespace}:service:{}:{b}:{service}",
+        principal.tenant_id
+    );
+    let change_b = async |capabilities: &serde_json::Value| {
+        let mut connection = connection.clone();
+        redis::cmd("HSET")
+            .arg(&service_b)
+            .arg("capabilities")
+            .arg(capabilities.to_string())
+            .query_async::<()>(&mut connection)
+            .await
+            .unwrap();
+    };
+    change_b(&caps[1]).await;
+    let mixed = check(
+        &principal,
+        ServiceOwnerQuery {
+            capabilities: &caps[..1],
+            ..query
+        },
+    )
+    .await;
+    assert!(mixed.authorized.is_none());
+    assert_eq!(mixed.visible.len(), 2);
+    for member in &mixed.visible {
+        let expected = if member.device_id == a {
+            &caps[0]
+        } else {
+            assert_eq!(member.device_id, b);
+            &caps[1]
+        };
+        assert_eq!(&member.services[0].capabilities, expected);
+    }
+    change_b(&caps[0]).await;
+
+    // Unsupported queries resolve just the consumer. They must not
+    // inspect current presence on another path or guess an incarnation.
+    let unbound = RedisCatalog::connect(&url, &namespace).await.unwrap();
+    let three = [caps[0].clone(), caps[1].clone(), serde_json::json!({})];
+    let large = [serde_json::json!({"other":"x".repeat(2048)})];
+    let identity = &records.identities[0];
+    for (authority, profiles) in [
+        (&unbound, &caps[..]),
+        (&catalog, &caps[..0]),
+        (&catalog, &three[..]),
+        (&catalog, &large[..]),
+    ] {
+        let q = ServiceOwnerQuery {
+            capabilities: profiles,
+            ..query
+        };
+        let (consumer, snapshot) = authority
+            .resolve_consumer_for_service(
+                &identity.issuer,
+                &identity.subject,
+                None,
+                tunnel_catalog::ServiceQuery::Group(q),
+                Utc::now(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(consumer, principal);
+        assert!(snapshot.is_none());
+    }
+    assert!(lookup(&principal, query, Utc::now()).await.is_err());
+    catalog
+        .revoke_grant(
+            principal.tenant_id,
+            principal.principal_id,
+            a,
+            service,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    let still_allowed = check(&principal, query).await;
+    assert_eq!(still_allowed.visible.len(), 1);
+    assert_eq!(
+        still_allowed
+            .authorized
+            .unwrap()
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        [b]
+    );
+    // The earlier read never authorizes the already selected service.
+    let (listed, grant) = catalog
+        .visible_device_and_grant(&principal, a, service, Utc::now())
+        .await
+        .unwrap();
+    assert!(listed.is_none() && grant.is_none());
+    catalog.cleanup_fixture_namespace().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn redis_service_resolution_follows_membership_changes_and_never_reuses_authority() {
+    use tunnel_catalog::{CatalogError, ServiceOwnerQuery};
+    let url = std::env::var("TUNNEL_CATALOG_REDIS_URL").unwrap();
+    let namespace = format!("test-service-membership-{}", Uuid::new_v4());
+    let catalog = RedisCatalog::connect_for_recovery(&url, &namespace, "fixture-incarnation")
+        .await
+        .unwrap();
+    catalog.activate_deployment_incarnation().await.unwrap();
+    let mut records = fixture();
+    let (other, _) = add_second_tenant(&mut records);
+    let tenant = records.tenants[0].tenant_id;
+    let principal = records.users[0].user_id;
+    let device = records.devices[0].device_id;
+    let service = records.services[0].service_id;
+    records.memberships.push(MembershipRecord {
+        tenant_id: other.tenant_id,
+        user_id: principal,
+        role: MembershipRole::Member,
+        active: false,
+    });
+    catalog.seed_fixture(&records).await.unwrap();
+    let identity = &records.identities[0];
+    let caps = [records.services[0].capabilities.clone()];
+    let query = ServiceOwnerQuery {
+        group_id: None,
+        service_id: service,
+        service_type: "echo",
+        operation: "echo:invoke",
+        capabilities: &caps,
+    };
+    let query = tunnel_catalog::ServiceQuery::Group(query);
+    let resolve = async |requested: Option<Uuid>| {
+        catalog
+            .resolve_consumer_for_service(
+                &identity.issuer,
+                &identity.subject,
+                requested,
+                query,
+                Utc::now(),
+            )
+            .await
+    };
+    let current = async |requested: Option<Uuid>| {
+        let (who, snapshot) = resolve(requested).await.unwrap().unwrap();
+        let Some(tunnel_catalog::ServiceRead::Group(actual)) = snapshot else {
+            panic!("missing group snapshot")
+        };
+        (who, actual)
+    };
+    assert!(
+        catalog
+            .resolve_consumer_for_service(
+                &identity.issuer,
+                "unknown",
+                Some(tenant),
+                query,
+                Utc::now()
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(resolve(Some(other.tenant_id)).await.unwrap().is_none());
+    let (caller, initial) = current(None).await;
+    assert_eq!(
+        caller,
+        AuthenticatedConsumer {
+            tenant_id: tenant,
+            principal_id: principal
+        }
+    );
+    assert_eq!(initial.visible.len(), 1);
+    assert!(initial.authorized.unwrap()[&device].1.is_none());
+    assert!(resolve(None).await.unwrap().unwrap().1.is_some());
+    let claim = async |name: &str| {
+        catalog
+            .claim_owner(&OwnerClaimRequest {
+                deployment_incarnation: "fixture-incarnation".into(),
+                tenant_id: tenant,
+                device_id: device,
+                node_id: format!("node-{name}"),
+                boot_id: format!("boot-{name}"),
+                session_id: format!("session-{name}"),
+                lease_expires_at: Utc::now() + Duration::seconds(30),
+            })
+            .await
+            .unwrap()
+    };
+    let first = claim("a").await;
+    assert_eq!(
+        current(None).await.1.authorized.unwrap()[&device]
+            .1
+            .as_ref(),
+        Some(&first)
+    );
+    assert!(catalog.release_owner(&first.token).await.unwrap());
+    let second = claim("b").await;
+    assert_ne!(first.token, second.token);
+    assert_eq!(
+        current(None).await.1.authorized.unwrap()[&device]
+            .1
+            .as_ref(),
+        Some(&second)
+    );
+
+    let mut connection = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let base = format!("tunnel-catalog:{namespace}:");
+    // This caller can now see two tenants. Neither the service nor a
+    // previous successful request can resolve that ambiguity.
+    let active = async |tenant_id: Uuid, enabled: bool| {
+        let mut connection = connection.clone();
+        redis::cmd("HSET")
+            .arg(format!("{base}membership:{tenant_id}:{principal}"))
+            .arg("active")
+            .arg(u8::from(enabled))
+            .query_async::<()>(&mut connection)
+            .await
+            .unwrap();
+    };
+    active(other.tenant_id, true).await;
+    assert!(matches!(
+        resolve(None).await,
+        Err(CatalogError::Conflict(
+            "consumer requires an explicit tenant selection"
+        ))
+    ));
+    assert_eq!(current(Some(tenant)).await.0, caller);
+    let (foreign, selection) = current(Some(other.tenant_id)).await;
+    assert_eq!(foreign.tenant_id, other.tenant_id);
+    assert_eq!(foreign.principal_id, principal);
+    assert!(selection.visible.is_empty());
+    active(tenant, false).await;
+    assert!(resolve(Some(tenant)).await.unwrap().is_none());
+    let (changed, selection) = current(None).await;
+    assert_eq!(changed, foreign);
+    assert!(selection.visible.is_empty());
+    active(other.tenant_id, false).await;
+    assert!(resolve(None).await.unwrap().is_none());
+    active(tenant, true).await;
+    assert_eq!(current(None).await.0, caller);
+
+    // A changed run is an authority error. An old incarnation must
+    // never supply a current owner, even while its lease is live.
+    let replace = async |field: &str, value: &str| {
+        let mut connection = connection.clone();
+        redis::cmd("GETSET")
+            .arg(format!("{base}meta:{field}"))
+            .arg(value)
+            .query_async::<String>(&mut connection)
+            .await
+            .unwrap()
+    };
+    let old = replace("redis_run_id", "fixture-replaced").await;
+    assert!(matches!(
+        resolve(None).await,
+        Err(CatalogError::Conflict("Redis authority run"))
+    ));
+    replace("redis_run_id", &old).await;
+    let old = replace("active_incarnation", "other-incarnation").await;
+    assert!(
+        current(None).await.1.authorized.unwrap()[&device]
+            .1
+            .is_none()
+    );
+    replace("active_incarnation", &old).await;
+    assert!(
+        current(None).await.1.authorized.unwrap()[&device]
+            .1
+            .is_some()
+    );
+    let elapsed = Utc::now() - Duration::seconds(6);
+    let (_, selection) = catalog
+        .resolve_consumer_for_service(&identity.issuer, &identity.subject, None, query, elapsed)
+        .await
+        .unwrap()
+        .unwrap();
+    let Some(tunnel_catalog::ServiceRead::Group(snapshot)) = selection else {
+        panic!("missing stale snapshot")
+    };
+    assert!(snapshot.authorized.unwrap().is_empty());
+    let grant = format!("{base}grant:{tenant}:{principal}:{device}:{service}");
+    redis::cmd("HSET")
+        .arg(&grant)
+        .arg("expires_at_us")
+        .arg((Utc::now() - Duration::seconds(1)).timestamp_micros())
+        .query_async::<()>(&mut connection)
+        .await
+        .unwrap();
+    assert!(current(None).await.1.visible.is_empty());
+    catalog.upsert_grant(&records.grants[0]).await.unwrap();
+    assert!(
+        current(None).await.1.authorized.unwrap()[&device]
+            .1
+            .is_some()
+    );
+    catalog
+        .revoke_grant(tenant, principal, device, service, Utc::now())
+        .await
+        .unwrap();
+    assert!(current(None).await.1.visible.is_empty());
+    catalog.cleanup_fixture_namespace().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn redis_pinned_service_lookup_preserves_indices_grant_and_tenant() {
+    use tunnel_catalog::{ServiceQuery, ServiceRead};
+    let url = std::env::var("TUNNEL_CATALOG_REDIS_URL").unwrap();
+    let namespace = format!("test-consumer-pin-{}", Uuid::new_v4());
+    let catalog = RedisCatalog::connect_for_recovery(&url, &namespace, "fixture-incarnation")
+        .await
+        .unwrap();
+    catalog.activate_deployment_incarnation().await.unwrap();
+    let mut records = fixture();
+    let tenant = records.tenants[0].tenant_id;
+    let id = records.identities[0].clone();
+    let device = records.devices[0].device_id;
+    let service = records.services[0].service_id;
+    let other_service = Uuid::new_v4();
+    records.services.push(ServiceSpec {
+        service_id: other_service,
+        ..records.services[0].clone()
+    });
+    records.grants.push(GrantSpec {
+        service_id: other_service,
+        ..records.grants[0].clone()
+    });
+    catalog.seed_fixture(&records).await.unwrap();
+    let lookup = async |requested, device_id, service_id, started| {
+        catalog
+            .resolve_consumer_for_service(
+                &id.issuer,
+                &id.subject,
+                requested,
+                ServiceQuery::Device {
+                    device_id,
+                    service_id,
+                    operation: "echo:invoke",
+                },
+                started,
+            )
+            .await
+    };
+    let read = async |device_id, service_id, started| {
+        let (who, Some(ServiceRead::Device(exact))) = lookup(None, device_id, service_id, started)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("missing pinned snapshot")
+        };
+        assert_eq!(who.tenant_id, tenant);
+        assert_eq!(who.principal_id, id.user_id);
+        assert_eq!(exact.device_id, device_id);
+        assert_eq!(exact.service_id, service_id);
+        exact
+    };
+    assert!(
+        lookup(Some(Uuid::new_v4()), device, service, Utc::now())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let started = Utc::now();
+    let pin = read(device, service, started).await;
+    assert_eq!(pin.device.unwrap().services.len(), 2);
+    let grant = pin.grant.unwrap();
+    assert_eq!(
+        (
+            grant.tenant_id,
+            grant.principal_id,
+            grant.device_id,
+            grant.service_id
+        ),
+        (tenant, id.user_id, device, service)
+    );
+    assert_eq!(grant.read_started_at, started);
+    assert!(grant.valid_until <= started + Duration::seconds(5));
+    let stale = read(device, service, Utc::now() - Duration::seconds(6)).await;
+    assert!(stale.device.is_some() && stale.grant.is_none());
+    let foreign = read(Uuid::new_v4(), service, Utc::now()).await;
+    assert!(foreign.device.is_none() && foreign.grant.is_none());
+
+    // Do not authorize service or device hashes missing from the indices.
+    let mut connection = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let prefix = format!("tunnel-catalog:{namespace}:idx:");
+    let remove = async |index: String, value: Uuid| {
+        let mut connection = connection.clone();
+        assert_eq!(
+            redis::cmd("SREM")
+                .arg(index)
+                .arg(value.to_string())
+                .query_async::<u32>(&mut connection)
+                .await
+                .unwrap(),
+            1
+        );
+    };
+    remove(format!("{prefix}services:{tenant}:{device}"), service).await;
+    let orphan = read(device, service, Utc::now()).await;
+    assert_eq!(orphan.device.unwrap().services.len(), 1);
+    assert!(orphan.grant.is_none());
+    assert!(
+        read(device, other_service, Utc::now())
+            .await
+            .grant
+            .is_some()
+    );
+    remove(format!("{prefix}devices:{tenant}"), device).await;
+    let absent = read(device, other_service, Utc::now()).await;
+    assert!(absent.device.is_none() && absent.grant.is_none());
+    // Restore fixture indices for ordinary cleanup.
+    redis::pipe()
+        .cmd("SADD")
+        .arg(format!("{prefix}devices:{tenant}"))
+        .arg(device.to_string())
+        .ignore()
+        .cmd("SADD")
+        .arg(format!("{prefix}services:{tenant}:{device}"))
+        .arg(service.to_string())
+        .ignore()
+        .query_async::<()>(&mut connection)
+        .await
+        .unwrap();
+    catalog
+        .revoke_grant(tenant, id.user_id, device, service, Utc::now())
+        .await
+        .unwrap();
+    let revoked = read(device, service, Utc::now()).await;
+    assert!(revoked.device.is_some() && revoked.grant.is_none());
+    catalog.cleanup_fixture_namespace().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn redis_pinned_service_observes_current_memberships_and_device_revocation() {
+    use tunnel_catalog::{CatalogError, ServiceQuery, ServiceRead};
+    let url = std::env::var("TUNNEL_CATALOG_REDIS_URL").unwrap();
+    let namespace = format!("test-pin-current-{}", Uuid::new_v4());
+    let catalog = RedisCatalog::connect_for_recovery(&url, &namespace, "fixture-incarnation")
+        .await
+        .unwrap();
+    catalog.activate_deployment_incarnation().await.unwrap();
+    let mut records = fixture();
+    let (other, _) = add_second_tenant(&mut records);
+    let tenant = records.tenants[0].tenant_id;
+    let id = &records.identities[0];
+    let device_id = records.devices[0].device_id;
+    let service_id = records.services[0].service_id;
+    records.memberships.push(MembershipRecord {
+        tenant_id: other.tenant_id,
+        user_id: id.user_id,
+        role: MembershipRole::Member,
+        active: false,
+    });
+    catalog.seed_fixture(&records).await.unwrap();
+    let lookup = async |requested| {
+        catalog
+            .resolve_consumer_for_service(
+                &id.issuer,
+                &id.subject,
+                requested,
+                ServiceQuery::Device {
+                    device_id,
+                    service_id,
+                    operation: "echo:invoke",
+                },
+                Utc::now(),
+            )
+            .await
+    };
+    let pin = async |requested, expected| {
+        let (who, Some(ServiceRead::Device(snapshot))) = lookup(requested).await.unwrap().unwrap()
+        else {
+            panic!("missing pinned snapshot")
+        };
+        assert_eq!(who.tenant_id, expected);
+        assert_eq!(who.principal_id, id.user_id);
+        snapshot
+    };
+    let connection = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let toggle = async |key: &str, enabled: bool| {
+        let mut connection = connection.clone();
+        redis::cmd("HSET")
+            .arg(format!("tunnel-catalog:{namespace}:{key}"))
+            .arg("active")
+            .arg(u8::from(enabled))
+            .query_async::<()>(&mut connection)
+            .await
+            .unwrap();
+    };
+    let member = format!("membership:{tenant}:{}", id.user_id);
+    let foreign = format!("membership:{}:{}", other.tenant_id, id.user_id);
+    assert!(pin(None, tenant).await.grant.is_some());
+    toggle(&foreign, true).await;
+    assert!(matches!(
+        lookup(None).await,
+        Err(CatalogError::Conflict(
+            "consumer requires an explicit tenant selection"
+        ))
+    ));
+    assert!(pin(Some(tenant), tenant).await.grant.is_some());
+    toggle(&member, false).await;
+    assert!(lookup(Some(tenant)).await.unwrap().is_none());
+    let changed = pin(None, other.tenant_id).await;
+    assert!(changed.device.is_none() && changed.grant.is_none());
+    toggle(&foreign, false).await;
+    assert!(lookup(None).await.unwrap().is_none());
+    toggle(&member, true).await;
+
+    let service = format!("service:{tenant}:{device_id}:{service_id}");
+    toggle(&service, false).await;
+    let disabled = pin(None, tenant).await;
+    assert!(disabled.device.is_none() && disabled.grant.is_none());
+    toggle(&service, true).await;
+    let before = pin(None, tenant).await;
+    assert!(before.grant.is_some());
+    assert!(
+        challenge_at(&catalog, &records, Utc::now())
+            .await
+            .unwrap()
+            .unwrap()
+            .identity
+            .is_some()
+    );
+    // A service grant obtained before revocation is never sufficient to
+    // answer the independent device challenge.
+    catalog
+        .revoke_credential(
+            tenant,
+            device_id,
+            records.credentials[0].credential_id,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        challenge_at(&catalog, &records, Utc::now())
+            .await
+            .unwrap()
+            .unwrap()
+            .identity
+            .is_none()
+    );
+    catalog
+        .revoke_device(tenant, device_id, Utc::now())
+        .await
+        .unwrap();
+    let revoked = pin(None, tenant).await;
+    assert!(revoked.device.is_none() && revoked.grant.is_none());
+    catalog.cleanup_fixture_namespace().await.unwrap();
 }

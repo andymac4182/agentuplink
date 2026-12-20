@@ -1,5 +1,11 @@
 # Relay clustering, identity, and owner routing
 
+For many independent exits and small groups in one tenant, use the
+[fleet sizing and migration guide](exit-fleets.md). Size for surviving
+relays after failover. Group membership is a derived index in the durable
+catalog. It cannot replace a current owner lease, node fence or signed
+peer binding. See the [large-catalog recovery checks](recovery-cli.md#large-catalogs-and-unpublished-group-indexes).
+
 Status note (historical): M7 implementation was in progress on 2026-09-10.
 Component and synthetic three-relay tests did not then prove the complete
 production routing gate; this document does not imply current hosted
@@ -99,6 +105,16 @@ device enforces its own admission checks.
 
 ### Device authorization confirmation
 
+Redis answers each device challenge with one atomic read of the tenant
+grant, the current owner and the exit credential. The read uses the same
+grant, owner and identity checks as their individual lookups. A missing
+grant stops the read before it examines the owner or credential. The
+owner key is scoped to the deployment incarnation and fenced by the Redis
+run identifier. The relay still compares the snapshot with the live
+session and the frozen stream context before confirming. A script cache
+miss keeps the original read start and deadline. Embedded catalogs that
+implement the individual reads can use the sequential trait default.
+
 The device enforces this five-second authorization deadline independently of the longer ownership confirmation. A grant revision alone is insufficient. Each admitted logical stream has one frozen authorization context containing its principal, tenant/device/service, mount or capability scope, effective permission digest, and authorization revision. The initial `OPEN` may allocate a bounded pending context, but the device cannot dispatch an adapter request until that context receives the following confirmation.
 
 1. The device creates `AUTHORIZATION_CHALLENGE` with the current owner token, context ID, frozen permission digest/revision, and a fresh 128-bit nonce. Record local monotonic `challenge_started_at` when creating the challenge, before any control queue wait. Keep at most one outstanding nonce per context; replacement retires the previous nonce permanently.
@@ -107,7 +123,15 @@ The device enforces this five-second authorization deadline independently of the
 4. The device accepts only its latest outstanding nonce for that still-live context and current owner. Compute `authorization_deadline = challenge_started_at + min(remaining_ms, 5000) milliseconds`. Discard a confirmation arriving at or after this deadline; retire the nonce on acceptance so duplicates cannot extend it. Anchoring at challenge creation conservatively includes request/response transit and queue delay, including when the catalog snapshot predates the challenge.
 5. Check both authorization and ownership deadlines immediately before each local adapter dispatch, after every await/queue wait, and after any process suspension. This includes every decoded 9P request waiting in a buffer and each subsequent privileged step of a long-running adapter. At authorization expiry, mark the context stale, stop further dispatch, reset the affected stream with `AUTHORIZATION_STALE`, and discard buffered undispatched work. Already executing work is cancelled best effort and keeps an explicit known/unknown outcome. A late confirmation cannot revive the closed stream; reopening requires fresh authorization.
 
-Refresh active contexts every two seconds with a bounded, staggered scheduler; a challenge times out after two seconds and its nonce is retired. An unanswered challenge never extends an earlier confirmation. Normal renewal is independent of data rotation and cannot broaden permissions or change frozen scope/revision. Any such change closes the stream and requires a newly authorized `OPEN`. Local policy removal invalidates the context immediately even if the relay's snapshot remains valid.
+The default relay challenge budget is two seconds. Renew active contexts
+before expiry. The exit [staggers HTTP challenges](protocol.md#authorization-deadlines-during-transfer) so streams
+opened in a burst can use different maintenance ticks. A positive answer
+that is nearly exhausted can trigger an immediate new challenge, with a
+new nonce. An unanswered challenge never extends an earlier confirmation.
+Renewal runs independently of data rotation and cannot broaden permissions
+or change the frozen scope or revision. Any such change closes the stream
+and requires a newly authorized `OPEN`. Local policy removal invalidates
+the context immediately even if the relay's snapshot remains valid.
 
 **A refresh for a stream the owner has already ended.** The challenge travels on the control socket and the owner's terminal frame on the data socket, so a device can be holding frames behind a challenge for a stream the owner has already made terminal. The device holds every frame that arrives during a refresh round trip behind the outstanding challenge, in order, and dispatches nothing until the answer.
 
@@ -364,6 +388,34 @@ Nothing enforces the second requirement at startup. The signed membership record
 The retained M2 carrier-recovery path is narrower than owner or session reconnect. While the authenticated control socket and the same owner/connector actors remain live, it closes failed data carriers, keeps their connection IDs in the retained fence/history, and admits fresh generations under one immutable episode deadline. The first recovery attempt is immediate after its closure barrier; later attempts use the shared 100 ms and 200 ms gaps, with no more than three physical attempts. When the owner's private peer path is cut, a candidate dialled through a non-owner ingress is refused at that ingress and never reaches the owner; the owner replaces such an unattached candidate after one window of `recovery_timeout / 3` (10 s by default) measured from the `ROTATE_PREPARE` it sent for that attempt, never while that candidate's ticket is mid-consume, and provided another attempt fits inside the same episode deadline, instead of closing the session at that attempt's deadline (E1-33). A cut held past the whole episode still ends the session, after three attempts, with the connector's retryable exit. Each `RECOVERY_CLOSED` roster is the newly released per-attempt delta after the preceding authenticated closure pair, so historical IDs are not repeated on the wire even though they remain fenced.
 
 Owner change is a different event: fresh ownership fencing and fresh sessions, with interruption/unknown outcomes as appropriate. Control-socket replacement, connector or relay process restart, owner migration, and recovery after retained-state expiry are also fresh-session boundaries; this in-session carrier path does not implement them. Do not claim that scheduled WebSocket drain or carrier recovery proves live migration of filesystem fids, ACP subprocesses, replay buffers, or other owner state to a new relay. Future migration would require an explicit adapter and ownership protocol.
+
+### Idle identity confirmation
+
+A timeout on a background `resolve_device` lookup with no owner write
+can set a settled, empty session to `RecheckingIdentity`. Both current
+sockets must be live. No stream, opening request, recovery, scheduled
+rotation, pending writer or owner fence may require service during the
+check. The current credential and the safe part of the confirmed owner
+lease must cover the entire check. The actor blocks echo, stream and
+HTTP admission, group selection, attachment and rotation for this
+session. A request already addressed to it can fail before dispatch.
+
+The same maintenance slot reads the device again and then the owner,
+in order, under one two-second absolute deadline. The actor checks the
+full session key and deadline again on receipt. A timely answer must
+confirm the original credential, its validity duration, active device
+and identity, owner user, device version, epoch and exact owner token.
+Redis projects both credential timestamps onto the reader’s clock on
+each lookup. The new projection must be valid now with more than two
+seconds remaining. The timestamps can differ between reads.
+The returned lease must still be outside the safety margin. The local
+lease can only shorten. Traffic still requires normal per-request
+authorization. A failed confirmation ends the session, and a late
+result cannot unblock a successor.
+
+Only an identity read gets this extra check. It never repeats a renewal
+or replays an application request. A lost renewal reply uses the
+separate owner reconciliation path below.
 
 ## Atomic leases and device fencing
 

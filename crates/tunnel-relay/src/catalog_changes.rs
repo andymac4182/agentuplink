@@ -798,6 +798,35 @@ const REVOKE_DEVICE_USAGE: &str =
 const REVOKE_CREDENTIAL_USAGE: &str = "revoke-credential requires --config PATH --tenant UUID \
      --device UUID --credential UUID [--dry-run]";
 
+/// Rebuild a derived index only during an explicit maintenance window.
+/// Stop relays and catalog writers first, including older versions.
+pub async fn rebuild_exit_node_group_index(args: &[OsString]) -> Result<String, Box<dyn Error>> {
+    const USAGE: &str = "rebuild-exit-node-group-index requires --config PATH --writers-stopped";
+    let path = match args {
+        [flag, path, ack]
+            if flag == "--config" && ack == "--writers-stopped" && !path.is_empty() =>
+        {
+            path
+        }
+        [ack, flag, path]
+            if flag == "--config" && ack == "--writers-stopped" && !path.is_empty() =>
+        {
+            path
+        }
+        _ => return Err(ProvisioningError::Usage(USAGE).into()),
+    };
+    let config = load_config(Path::new(path))?;
+    let catalog = connect(&config).await?;
+    let count = catalog
+        .rebuild_exit_node_group_index()
+        .await
+        .map_err(|error| refused("rebuild-exit-node-group-index", "group index", error))?;
+    Ok(format!(
+        "Rebuilt {count} exit group memberships in namespace {}.",
+        config.redis_namespace
+    ))
+}
+
 /// `tunnel-relay add-user`.  Returns the line to print.
 pub async fn add_user(args: &[OsString]) -> Result<String, Box<dyn Error>> {
     let arguments = parse_arguments(args, ADD_USER_USAGE, true, &[])?;

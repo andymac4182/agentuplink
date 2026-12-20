@@ -5,6 +5,10 @@ traffic that can tolerate a restart. Use the [launch checklist](https://agentupl
 to record the results for **your** host. A passing demo does not approve a
 different account, identity provider, network or workload.
 
+For thousands of persistent exits, plan [file descriptors, ownership and
+rotation throughput](exit-fleets.md) separately. A small demo host is a
+functional example and cannot establish capacity for that deployment.
+
 **Just looking for the demo?** Open the [live tester](https://demo.agentuplink.dev/)
 or share the [one-page guest guide](../site/agent-uplink-demo.pdf). It uses
 synthetic services. The operator approves an eight-digit code and the guest
@@ -292,6 +296,11 @@ dips, tail latency, rotation and CPU observations with the binary digests.
 Budget for the real tunnel RTT, service time, transfer sizes and any
 Envoy authorization exchange separately. Do not direct the capacity
 workload at the shared CloudFront demo.
+
+For large bodies over a delayed tunnel, test [larger windows](http-load.md#measure-larger-http-windows)
+on isolated, matching builds first. The pinned build above predates
+this option. Leave the new fields out of that bundle. Even a 20 MiB
+allowance covers only 5 ms of 4 MiB replies at 1,000/s per exit.
 
 For an active-active rollout, start one exit and verify a pinned call
 before starting its sibling. [Test both simultaneous and staggered

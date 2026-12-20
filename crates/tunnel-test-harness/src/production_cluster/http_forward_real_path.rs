@@ -46,7 +46,8 @@ use tunnel_http_forward::{
 };
 use tunnel_relay::http_forward_diagnostics::{HttpExchangeRecord, HttpOwnerStreamRecord};
 use tunnel_relay::{
-    HttpForwardExport, HttpForwardExports, PEER_HOP_WINDOW_BYTES, PEER_HOP_WINDOW_RECORDS,
+    HttpForwardExport, HttpForwardExports, HttpWindow, PEER_HOP_WINDOW_BYTES,
+    PEER_HOP_WINDOW_RECORDS,
 };
 
 use super::append_log::AppendLog;
@@ -56,7 +57,7 @@ use super::{
 };
 use crate::acceptance::helpers::write_device_profile;
 use crate::oidc::OidcTokenOptions;
-use crate::{Harness, HarnessError, HarnessOptions, Result};
+use crate::{Harness, HarnessError, HarnessOptions, ProxyConfig, ProxyHandle, Result, TcpProxy};
 
 /// The saturated upload, echoed back byte for byte.
 /// It is larger than every socket and tunnel buffer on the path combined, so
@@ -254,6 +255,13 @@ pub struct HttpForwardRealPathEvidence {
 pub fn validate_http_forward_real_path_evidence(
     evidence: &HttpForwardRealPathEvidence,
 ) -> Result<()> {
+    validate_with_window(evidence, STREAM_WINDOW_BYTES)
+}
+
+// Pin both endpoints to an independently expected size. Never use a
+// self-reported window to weaken a gate or mask a silent downgrade.
+#[allow(clippy::too_many_lines)]
+fn validate_with_window(evidence: &HttpForwardRealPathEvidence, expected: usize) -> Result<()> {
     let body_queue_bound = BODY_QUEUE_CHUNKS * MAX_BODY_PAYLOAD_LEN;
     let checks: [(&str, bool); 58] = [
         (
@@ -361,17 +369,14 @@ pub fn validate_http_forward_real_path_evidence(
         ),
         (
             "owner receive buffer bound",
-            evidence.owner_receive_window == STREAM_WINDOW_BYTES
+            evidence.owner_receive_window == expected
                 && evidence.max_owner_receive_buffer <= evidence.owner_receive_window,
         ),
         (
             "owner parked bound",
             evidence.max_owner_parked <= HANDOFF_CAPACITY,
         ),
-        (
-            "owner replay bound",
-            evidence.max_owner_replay <= STREAM_WINDOW_BYTES,
-        ),
+        ("owner replay bound", evidence.max_owner_replay <= expected),
         (
             "owner session data budget bound",
             evidence.owner_data_bytes_limit > 0
@@ -379,8 +384,8 @@ pub fn validate_http_forward_real_path_evidence(
         ),
         (
             "device receive buffer bound",
-            evidence.device_receive_window == STREAM_WINDOW_BYTES as u64
-                && evidence.max_device_receive_buffer <= STREAM_WINDOW_BYTES,
+            evidence.device_receive_window == expected as u64
+                && evidence.max_device_receive_buffer <= expected,
         ),
         (
             "device parked bound",
@@ -405,11 +410,11 @@ pub fn validate_http_forward_real_path_evidence(
         ),
         (
             "saturation reached the owner receive window",
-            evidence.echo_owner_receive_buffer > STREAM_WINDOW_BYTES / 2,
+            evidence.echo_owner_receive_buffer > expected / 2,
         ),
         (
             "saturation reached the device receive window",
-            evidence.echo_device_receive_buffer > STREAM_WINDOW_BYTES / 2,
+            evidence.echo_device_receive_buffer > expected / 2,
         ),
         (
             "handler saw no credential, internal or forwarding header",
@@ -833,6 +838,14 @@ where
 /// # Errors
 /// Any setup, scenario, validation or cleanup failure.
 pub async fn verify() -> Result<HttpForwardRealPathEvidence> {
+    verify_with_windows(HttpWindow::Standard, HttpWindow::Standard, false).await
+}
+
+async fn verify_with_windows(
+    relay_window: HttpWindow,
+    exit_window: HttpWindow,
+    cut_data: bool,
+) -> Result<HttpForwardRealPathEvidence> {
     let options = HarnessOptions::from_env()?.http_forward_service(true);
     let mut harness = timeout(STARTUP_TIMEOUT, Harness::start(options))
         .await
@@ -862,6 +875,7 @@ pub async fn verify() -> Result<HttpForwardRealPathEvidence> {
         }
     };
     harness.http_forward = Some(exports);
+    harness.http_window_kib = relay_window;
     let mut cluster = match ProductionCluster::start(&mut harness).await {
         Ok(cluster) => cluster,
         Err(error) => {
@@ -871,12 +885,20 @@ pub async fn verify() -> Result<HttpForwardRealPathEvidence> {
     };
     let scenario = match timeout(
         SCENARIO_TIMEOUT,
-        run(&mut cluster, &harness, profile, config),
+        run(
+            &mut cluster,
+            &harness,
+            profile,
+            config,
+            exit_window,
+            cut_data,
+        ),
     )
     .await
     {
         Ok(result) => result.and_then(|evidence| {
-            if let Err(error) = validate_http_forward_real_path_evidence(&evidence) {
+            let expected = relay_window.bytes().min(exit_window.bytes());
+            if let Err(error) = validate_with_window(&evidence, expected) {
                 // The rule name alone does not say by how much it failed
                 // (M3-31: a hosted run broke the journal-peak bound with no
                 // figure printed).  The evidence is counts, flags, node names
@@ -910,6 +932,8 @@ async fn run(
     harness: &RunningHarness,
     profile: Arc<Profile>,
     config: BridgeConfig,
+    exit_window: HttpWindow,
+    cut_data: bool,
 ) -> Result<HttpForwardRealPathEvidence> {
     let mut evidence = HttpForwardRealPathEvidence {
         relay_count: cluster.relays.len(),
@@ -929,24 +953,36 @@ async fn run(
         .http_forward_service
         .ok_or_else(|| HarnessError::InvalidInput("http-forward service was not seeded".into()))?;
 
-    // The device attaches directly to relay-a, which becomes the owner.
+    // Relay-a is the owner. Only the retained recovery test inserts a
+    // transparent TCP proxy to cut the data carrier without touching control.
     let owner_relay = cluster.relay("relay-a")?;
     let owner_device_addr = owner_relay
         .running
         .as_ref()
         .map(|running| running.device_addr)
         .ok_or_else(|| HarnessError::Process("relay-a is not running".into()))?;
+    let proxy = if cut_data {
+        Some(TcpProxy::bind(owner_device_addr, ProxyConfig::default()).await?)
+    } else {
+        None
+    };
     let directory = tempfile::tempdir().map_err(HarnessError::Io)?;
     let mut device_profile = write_device_profile(
         directory.path(),
         device.id,
         echo_service,
         "m3-http-forward-canary",
-        owner_device_addr,
+        proxy
+            .as_ref()
+            .map_or(owner_device_addr, ProxyHandle::local_addr),
         &device.certificate.certificate_pem,
         &device.certificate.private_key_pem,
         &harness.pki.server_ca.certificate_pem,
     )?;
+    if !exit_window.is_standard() {
+        device_profile.config.limits.max_queue_bytes = HttpWindow::EXIT_QUEUE_BYTES;
+        device_profile.config.limits.http_window_kib = exit_window;
+    }
     device_profile.config.exports.insert(
         http_service.to_string(),
         LocalExport {
@@ -994,6 +1030,7 @@ async fn run(
             &state,
             &device_diagnostics,
             &client,
+            proxy.as_ref(),
             device.tenant_id,
             device.id,
             http_service,
@@ -1014,6 +1051,14 @@ async fn run(
         );
     }
     let stop = timeout(CLEANUP_TIMEOUT, client.stop()).await;
+    let mut cleanup_errors = Vec::new();
+    if let Some(proxy) = proxy {
+        push_cleanup_error(
+            &mut cleanup_errors,
+            "device proxy cleanup",
+            proxy.shutdown().await,
+        );
+    }
     if scenario.is_err() {
         // Payload-free: identifiers, labels and byte counts only.
         eprintln!("http-forward partial evidence: {evidence:?}");
@@ -1028,11 +1073,81 @@ async fn run(
             }
         }
     }
-    scenario?;
-    match stop {
-        Ok(Ok(())) => Ok(evidence),
-        Ok(Err(error)) => Err(HarnessError::Process(format!("device stop: {error}"))),
-        Err(_) => Err(HarnessError::Timeout("device stop timed out".into())),
+    let stopped = stop
+        .map_err(|_| HarnessError::Timeout("device stop timed out".into()))
+        .and_then(|result| {
+            result.map_err(|error| HarnessError::Process(format!("device stop: {error}")))
+        });
+    push_cleanup_error(&mut cleanup_errors, "device cleanup", stopped);
+    finish_scenario_with_cleanup(scenario.map(|()| evidence), cleanup_errors)
+}
+
+/// Drop only the live data socket. A clean reconnect would discard the
+/// in-flight echo, negotiated credit and replay state and must fail this test.
+async fn recover_data(
+    proxy: &ProxyHandle,
+    client: &tunnel_exit_node::ConnectionHandle,
+    session_id: &str,
+) -> Result<()> {
+    let before = client.status_snapshot();
+    let open = proxy.connections();
+    if before.phase != "active"
+        || before.candidate_generation.is_some()
+        || before.session_id.as_deref() != Some(session_id)
+        || before.epoch.is_none()
+        || before.streams == 0
+        || before.active_generation.is_none()
+        || before.active_connection_id.is_none()
+        || open.len() != 2
+    {
+        return Err(HarnessError::Process(
+            "expected a live HTTP stream on two settled carriers".into(),
+        ));
+    }
+    let control = open
+        .iter()
+        .find(|c| Some(c.source_addr) == before.control_local_addr)
+        .ok_or_else(|| HarnessError::Process("missing HTTP control socket".into()))?;
+    let data = open
+        .iter()
+        .find(|c| c.id != control.id && Some(c.source_addr) == before.active_local_addr)
+        .ok_or_else(|| HarnessError::Process("missing HTTP data socket".into()))?;
+    proxy.close(data.id).await?;
+    let deadline = Instant::now() + DIAGNOSTIC_WAIT;
+    loop {
+        let after = client.status_snapshot();
+        let sockets = proxy.connections();
+        if after.phase == "active"
+            && after.candidate_generation.is_none()
+            && after.session_id == before.session_id
+            && after.epoch == before.epoch
+            && after.streams != 0
+            && after.control_local_addr == before.control_local_addr
+            && after.recovery_attempt.is_some()
+            && after.recovery_old_generation == before.active_generation
+            && after.recovery_old_connection_id == before.active_connection_id
+            && after.active_generation > before.active_generation
+            && after.recovery_successor_generation == after.active_generation
+            && after.active_connection_id.is_some()
+            && after.active_connection_id != before.active_connection_id
+            && after.recovery_successor_connection_id == after.active_connection_id
+            && sockets.len() == 2
+            && sockets.iter().any(|c| c.id == control.id)
+            && sockets.iter().any(|c| {
+                c.id != data.id
+                    && c.id != control.id
+                    && Some(c.source_addr) == after.active_local_addr
+            })
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(HarnessError::Timeout(format!(
+                "HTTP data recovery did not retain the session and control socket: phase={} generation={:?} attempt={:?}",
+                after.phase, after.active_generation, after.recovery_attempt,
+            )));
+        }
+        sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -1043,6 +1158,7 @@ async fn exercise(
     state: &Arc<HandlerState>,
     device_diagnostics: &tunnel_exit_node::http_forward::DeviceHttpDiagnostics,
     client: &tunnel_exit_node::ConnectionHandle,
+    proxy: Option<&ProxyHandle>,
     tenant_id: uuid::Uuid,
     device_id: uuid::Uuid,
     service_id: uuid::Uuid,
@@ -1201,6 +1317,14 @@ async fn exercise(
     sleep(Duration::from_millis(300)).await;
     evidence.saturated_when_probed =
         sent.load(Ordering::SeqCst) == stalled_at && stalled_at < UPLOAD_BYTES as u64;
+    if let Some(proxy) = proxy {
+        if !evidence.saturated_when_probed || stalled_at == 0 {
+            return Err(HarnessError::Process(
+                "HTTP echo did not stall before the data cut".into(),
+            ));
+        }
+        recover_data(proxy, client, session_id).await?;
+    }
 
     // (a)+(e) Cancel /events by disconnecting while /echo is saturated.
     {
@@ -1830,6 +1954,55 @@ async fn sequential_streams(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires TEST_REDIS_URL and the real three-relay HTTP forwarding path"]
+    async fn negotiated_http_window_saturates_both_directions_at_the_lower_cap() {
+        use HttpWindow::{KiB512, MiB1, Standard};
+        for (relay, exit, kib) in [
+            (MiB1, Standard, 128),
+            (Standard, MiB1, 128),
+            (KiB512, MiB1, 512),
+            (MiB1, KiB512, 512),
+            (MiB1, MiB1, 1024),
+        ] {
+            let evidence = verify_with_windows(relay, exit, false)
+                .await
+                .unwrap_or_else(|error| panic!("relay {relay:?}, exit {exit:?}: {error}"));
+            assert_eq!(evidence.owner_receive_window, kib * 1024);
+            assert_eq!(evidence.device_receive_window, (kib * 1024) as u64);
+            eprintln!(
+                "relay {relay:?} exit {exit:?} granted {kib} KiB, saturated owner={} exit={} bytes",
+                evidence.echo_owner_receive_buffer, evidence.echo_device_receive_buffer,
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires TEST_REDIS_URL and the real three-relay HTTP forwarding path"]
+    async fn negotiated_http_window_recovers_a_stalled_echo_on_the_same_control_socket() {
+        verify_with_windows(HttpWindow::MiB1, HttpWindow::MiB1, true)
+            .await
+            .expect("recover the saturated 1 MiB windows and finish the echo exactly");
+    }
+
+    #[test]
+    fn negotiated_http_window_does_not_accept_a_downgrade_or_a_one_sided_grant() {
+        let mut evidence = passing();
+        let expected = HttpWindow::MiB1.bytes();
+        assert!(validate_with_window(&evidence, expected).is_err());
+        evidence.owner_receive_window = expected;
+        evidence.echo_owner_receive_buffer = expected;
+        evidence.max_owner_receive_buffer = expected;
+        assert!(validate_with_window(&evidence, expected).is_err());
+        evidence.device_receive_window = expected as u64;
+        assert!(validate_with_window(&evidence, expected).is_err());
+        evidence.echo_device_receive_buffer = expected;
+        evidence.max_device_receive_buffer = expected;
+        validate_with_window(&evidence, expected)
+            .expect("saturated and bounded in both directions");
+        assert!(validate_http_forward_real_path_evidence(&evidence).is_err());
+    }
 
     fn passing() -> HttpForwardRealPathEvidence {
         HttpForwardRealPathEvidence {

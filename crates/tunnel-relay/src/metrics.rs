@@ -13,7 +13,7 @@
 //! an authority failure class) or the crate version.  No tenant, device,
 //! session, connection, stream or operation identifier, subject, issuer,
 //! token, URL, path, endpoint, error text or payload byte is ever rendered;
-//! [`render`] reads identifiers from the snapshot only to count them, and
+//! the actor counts sessions locally and returns only aggregate counters.
 //! `metrics_tests.rs` seeds canaries into every identifier field to prove it.
 //!
 //! **Bounds.** One scrape at a time (a concurrent one gets `503`); the actor
@@ -42,7 +42,7 @@ use axum::{
 use tokio::sync::Semaphore;
 
 use crate::{
-    RelayHandle, RelaySnapshot,
+    RelayHandle,
     health::ReadinessChecks,
     peer_runtime::PeerRuntime,
     peer_transport_diagnostics::cells::{LabelTable, bump, read},
@@ -198,6 +198,90 @@ pub(crate) fn consumer_refusals() -> BTreeMap<(&'static str, &'static str), u64>
     refusals
 }
 
+/// Fixed-size counts only. Scraping never builds or sorts per-session
+/// diagnostics, and never clones stream, session or connection names.
+#[derive(Default, Debug, Eq, PartialEq)]
+pub(crate) struct SessionTotals {
+    count: u64,
+    sockets: u64,
+    streams: u64,
+    rotating: u64,
+    phases: [u64; ROTATION_PHASES.len()],
+    unknown: u64,
+    queued: u64,
+    replay: u64,
+}
+
+impl SessionTotals {
+    pub(crate) fn record(
+        &mut self,
+        phase: &str,
+        sockets: u8,
+        streams: usize,
+        unknown: bool,
+        queued: usize,
+        replay: usize,
+    ) {
+        self.count += 1;
+        self.sockets += u64::from(sockets);
+        self.streams += usize_u64(streams);
+        self.rotating += u64::from(phase != "active");
+        if let Some(index) = ROTATION_PHASES.iter().position(|p| *p == phase) {
+            self.phases[index] += 1;
+        }
+        self.unknown += u64::from(unknown);
+        self.queued = self.queued.saturating_add(usize_u64(queued));
+        self.replay = self.replay.saturating_add(usize_u64(replay));
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct ActorMetrics {
+    pub(crate) sessions: SessionTotals,
+    pub(crate) lifetime_application_dispatches: u64,
+    pub(crate) control_registration_conflicts: u64,
+    pub(crate) consumer_write_timeouts: u64,
+    pub(crate) http_writer_parks: u64,
+    pub(crate) http_writer_reparks: u64,
+    pub(crate) http_cancel_refusals: [u64; 4],
+    pub(crate) http_initial_response_windows: [u64; 4],
+    pub(crate) http_delayed_credit_bytes: [u64; 3],
+    pub(crate) rotation_freeze_hold: crate::RotationFreezeHoldSnapshot,
+    pub(crate) stage_counts: BTreeMap<&'static str, u64>,
+    pub(crate) cause_counts: BTreeMap<&'static str, u64>,
+}
+
+#[cfg(test)]
+impl From<&crate::RelaySnapshot> for ActorMetrics {
+    fn from(full: &crate::RelaySnapshot) -> Self {
+        let mut sessions = SessionTotals::default();
+        for session in &full.sessions {
+            sessions.record(
+                &session.phase,
+                session.sockets,
+                session.streams.len(),
+                session.owner_write_unknown.is_some(),
+                session.queue_bytes,
+                session.replay_bytes,
+            );
+        }
+        Self {
+            sessions,
+            lifetime_application_dispatches: full.lifetime_application_dispatches,
+            control_registration_conflicts: full.control_registration_conflicts,
+            consumer_write_timeouts: full.consumer_write_diagnostics.timeout_count,
+            http_writer_parks: full.http_writer_parks,
+            http_writer_reparks: full.http_writer_reparks,
+            http_cancel_refusals: full.http_cancel_refusals,
+            http_initial_response_windows: full.http_initial_response_windows,
+            http_delayed_credit_bytes: full.http_delayed_credit_bytes,
+            rotation_freeze_hold: full.rotation_freeze_hold,
+            stage_counts: full.peer_fault_diagnostics.stage_counts.clone(),
+            cause_counts: full.peer_fault_diagnostics.cause_counts.clone(),
+        }
+    }
+}
+
 /// Everything one scrape renders.
 pub(crate) struct MetricsInput<'a> {
     pub(crate) ready: bool,
@@ -211,7 +295,7 @@ pub(crate) struct MetricsInput<'a> {
     /// The signed-membership readiness of a cluster relay (task row M0-03);
     /// `None` on a relay without membership.
     pub(crate) membership: Option<crate::MembershipReadiness>,
-    pub(crate) snapshot: &'a RelaySnapshot,
+    pub(crate) snapshot: &'a ActorMetrics,
     pub(crate) local_proxy: crate::http_forward_diagnostics::LocalProxyTotals,
     pub(crate) consumer_refusals: BTreeMap<(&'static str, &'static str), u64>,
     /// The single relay actor's load (M6-C182, M6-C183).
@@ -662,6 +746,90 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
         "The relay actor command queue's bound.",
         load.queue_capacity,
     );
+    counter(
+        &mut out,
+        "tunnel_relay_actor_policy_ticks_total",
+        "Completed relay actor policy/maintenance ticks.",
+        load.policy_ticks,
+    );
+    counter(
+        &mut out,
+        "tunnel_relay_actor_policy_tick_microseconds_total",
+        "Total wall time spent in completed relay actor policy/maintenance ticks, in microseconds.",
+        load.policy_tick_nanos / 1_000,
+    );
+    gauge(
+        &mut out,
+        "tunnel_relay_actor_policy_tick_max_microseconds",
+        "Maximum wall time of a completed relay actor policy/maintenance tick, in microseconds.",
+        load.policy_tick_max_nanos / 1_000,
+    );
+    counter(
+        &mut out,
+        "tunnel_relay_actor_maintenance_due_dispatches_total",
+        "Authority maintenance rounds dispatched from the due-work batch.",
+        load.maintenance_due_dispatches,
+    );
+    counter(
+        &mut out,
+        "tunnel_relay_actor_maintenance_identity_rechecks_total",
+        "Ordinary identity rechecks actually dispatched by authority maintenance.",
+        load.maintenance_identity_rechecks,
+    );
+    counter(
+        &mut out,
+        "tunnel_relay_actor_maintenance_identity_lookup_errors_total",
+        "Maintenance resolve_device lookups that returned an authority error.",
+        load.maintenance_identity_lookup_errors,
+    );
+    counter(
+        &mut out,
+        "tunnel_relay_actor_maintenance_identity_timeouts_total",
+        "Maintenance resolve_device lookups that exceeded the authority deadline; included in identity lookup errors.",
+        load.maintenance_identity_timeouts,
+    );
+    counter(
+        &mut out,
+        "tunnel_relay_actor_maintenance_renew_errors_total",
+        "Maintenance owner renewals that returned an authority error other than an unknown write outcome.",
+        load.maintenance_renew_errors,
+    );
+    counter(
+        &mut out,
+        "tunnel_relay_actor_maintenance_unknown_owner_writes_total",
+        "Maintenance owner renewals whose write outcome was unknown.",
+        load.maintenance_unknown_owner_writes,
+    );
+    counter(
+        &mut out,
+        "tunnel_relay_actor_maintenance_unknown_owner_readbacks_total",
+        "Successful authoritative owner readbacks that resolved an uncertain maintenance renewal.",
+        load.maintenance_unknown_owner_readbacks,
+    );
+    counter(
+        &mut out,
+        "tunnel_relay_actor_maintenance_authority_session_closures_total",
+        "Live sessions closed from a maintenance authority result.",
+        load.maintenance_authority_session_closures,
+    );
+    gauge(
+        &mut out,
+        "tunnel_relay_actor_maintenance_oldest_confirmed_lease_age_milliseconds",
+        "Oldest confirmed owner lease age observed during the last policy tick, in milliseconds; unknown outcomes are excluded.",
+        load.maintenance_oldest_confirmed_lease_age_millis,
+    );
+    gauge(
+        &mut out,
+        "tunnel_relay_actor_maintenance_queued",
+        "Authority maintenance entries currently queued in the actor-owned backlog.",
+        load.maintenance_queued,
+    );
+    gauge(
+        &mut out,
+        "tunnel_relay_actor_maintenance_in_flight",
+        "Authority maintenance rounds currently in flight.",
+        load.maintenance_in_flight,
+    );
 
     render_listener_fairness(&mut out, &input.listeners);
 
@@ -670,25 +838,25 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
         &mut out,
         "tunnel_relay_device_sessions",
         "Live device sessions this relay owns.",
-        usize_u64(sessions.len()),
+        sessions.count,
     );
     gauge(
         &mut out,
         "tunnel_relay_device_sockets",
         "Device sockets attached to live sessions.",
-        sessions.iter().map(|s| u64::from(s.sockets)).sum(),
+        sessions.sockets,
     );
     gauge(
         &mut out,
         "tunnel_relay_streams",
         "Logical streams on live sessions.",
-        sessions.iter().map(|s| usize_u64(s.streams.len())).sum(),
+        sessions.streams,
     );
     gauge(
         &mut out,
         "tunnel_relay_sessions_rotating",
         "Live sessions whose data socket is in a rotation phase other than active.",
-        usize_u64(sessions.iter().filter(|s| s.phase != "active").count()),
+        sessions.rotating,
     );
     // M6-06: which phase, not only "not active". Nine fixed labels, every
     // one always present, so a scrape can watch a session enter and leave a
@@ -698,35 +866,30 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
         "gauge",
         "Live sessions by data-socket rotation phase.",
     );
-    for phase in ROTATION_PHASES {
+    for (phase, number) in ROTATION_PHASES.into_iter().zip(sessions.phases) {
         out.sample(
             "tunnel_relay_sessions_by_rotation_phase",
             &[("phase", phase)],
-            usize_u64(sessions.iter().filter(|s| s.phase == phase).count()),
+            number,
         );
     }
     gauge(
         &mut out,
         "tunnel_relay_sessions_owner_write_unknown",
         "Live sessions whose last owner-lease renewal has an unknown outcome.",
-        usize_u64(
-            sessions
-                .iter()
-                .filter(|s| s.owner_write_unknown.is_some())
-                .count(),
-        ),
+        sessions.unknown,
     );
     gauge(
         &mut out,
         "tunnel_relay_queue_bytes",
         "Bytes queued on live sessions.",
-        sessions.iter().map(|s| usize_u64(s.queue_bytes)).sum(),
+        sessions.queued,
     );
     gauge(
         &mut out,
         "tunnel_relay_replay_bytes",
         "Bytes retained for replay on live sessions.",
-        sessions.iter().map(|s| usize_u64(s.replay_bytes)).sum(),
+        sessions.replay,
     );
     counter(
         &mut out,
@@ -744,7 +907,7 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
         &mut out,
         "tunnel_relay_consumer_write_timeouts_total",
         "Public response writes that timed out.",
-        snapshot.consumer_write_diagnostics.timeout_count,
+        snapshot.consumer_write_timeouts,
     );
     counter(
         &mut out,
@@ -759,6 +922,51 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
         snapshot.http_writer_reparks,
     );
 
+    out.family(
+        "tunnel_relay_http_cancel_refusals_total",
+        "counter",
+        "Required HTTP CANCELs refused before the control writer accepted them.",
+    );
+    for (reason, total) in crate::runtime::HTTP_CANCEL_REFUSALS
+        .into_iter()
+        .zip(snapshot.http_cancel_refusals)
+    {
+        out.sample(
+            "tunnel_relay_http_cancel_refusals_total",
+            &[("reason", reason)],
+            total,
+        );
+    }
+    out.family(
+        "tunnel_relay_http_initial_response_windows_total",
+        "counter",
+        "HTTP OPENs queued by initial response window in KiB (le128 includes all smaller grants).",
+    );
+    for (size, total) in ["le128", "256", "512", "1024"]
+        .into_iter()
+        .zip(snapshot.http_initial_response_windows)
+    {
+        out.sample(
+            "tunnel_relay_http_initial_response_windows_total",
+            &[("window_kib", size)],
+            total,
+        );
+    }
+    out.family(
+        "tunnel_relay_http_delayed_credit_bytes_total",
+        "counter",
+        "Previously delayed HTTP and 9P response bytes newly credited by a later read, a command retry or a maintenance or activation sweep.",
+    );
+    for (trigger, total) in ["read", "command", "sweep"]
+        .into_iter()
+        .zip(snapshot.http_delayed_credit_bytes)
+    {
+        out.sample(
+            "tunnel_relay_http_delayed_credit_bytes_total",
+            &[("trigger", trigger)],
+            total,
+        );
+    }
     counter(
         &mut out,
         "tunnel_relay_http_proxy_local_heads_total",
@@ -796,13 +1004,12 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
         );
     }
 
-    let faults = &snapshot.peer_fault_diagnostics;
     out.family(
         "tunnel_relay_peer_faults_total",
         "counter",
         "Peer faults this relay observed, by fixed dispatch stage.",
     );
-    for (stage, count) in &faults.stage_counts {
+    for (stage, count) in &snapshot.stage_counts {
         out.sample(
             "tunnel_relay_peer_faults_total",
             &[("stage", stage)],
@@ -814,7 +1021,7 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
         "counter",
         "Peer faults this relay observed, by fixed cause.",
     );
-    for (cause, count) in &faults.cause_counts {
+    for (cause, count) in &snapshot.cause_counts {
         out.sample(
             "tunnel_relay_peer_fault_causes_total",
             &[("cause", cause)],
@@ -852,7 +1059,8 @@ async fn scrape(State(state): State<MetricsState>) -> Response {
     let Ok(_permit) = state.scrape.try_acquire() else {
         return (StatusCode::SERVICE_UNAVAILABLE, "scrape in progress\n").into_response();
     };
-    let Ok(Ok(snapshot)) = tokio::time::timeout(SNAPSHOT_DEADLINE, state.handle.snapshot()).await
+    let Ok(Ok(snapshot)) =
+        tokio::time::timeout(SNAPSHOT_DEADLINE, state.handle.metrics_snapshot()).await
     else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,

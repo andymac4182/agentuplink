@@ -57,6 +57,8 @@ const ERROR_LABELS = Object.freeze({
   LOCAL_PORT: 'No available local TCP port',
   HTTP_STREAM_INTERRUPTED: 'HTTP stream interrupted after handoff',
   CONNECTION_LIMIT: 'Connection limit',
+  ADMISSION_LIMIT: 'Admission limit',
+  STREAM_LIMIT: 'Stream limit',
   DEVICE_OFFLINE: 'Device offline',
   FORBIDDEN: 'Forbidden',
   HTTP_4XX: 'HTTP 4xx',
@@ -64,6 +66,11 @@ const ERROR_LABELS = Object.freeze({
   HTTP_429: 'HTTP 429',
   INCOMPLETE: 'Incomplete response',
   INVALID_BODY: 'Invalid body',
+  INVALID_TIMING_HEADER: 'Missing or malformed timing header',
+  INVALID_TIMING_RANGE: 'Timing outside request bounds',
+  INVALID_PREFIX: 'Wrong request marker',
+  SHORT_BODY: 'Short response body',
+  EXTRA_BODY: 'Excess response bytes',
   NOT_DISPATCHED: 'Not dispatched',
   OWNER_NOT_READY: 'Owner not ready',
   OVERSIZE_ERROR: 'Oversize error response',
@@ -79,11 +86,16 @@ const FAILURE_LABELS = Object.freeze({
   ABOVE_INTERVAL_P95: 'one-second p95 threshold exceeded',
   EXIT_NOT_READY: 'the relay or an exit was unavailable',
   HEALTH_SNAPSHOT_UNAVAILABLE: 'health snapshot was unavailable',
+  FLEET_MAINTENANCE_FAILED: 'fleet maintenance evidence was missing or outside its bounds',
+  FLEET_CHECKPOINT_FAILED: 'fleet verification failed between payloads',
   PROFILE_UNAVAILABLE: 'profiling data was incomplete or unavailable',
   WORKER_FAILURE: 'a caller thread failed to complete the step',
   SESSION_CHANGED: 'an exit started a new session',
   SESSION_SNAPSHOT_UNAVAILABLE: 'session snapshot was unavailable',
   ROTATION_MISSING: 'a required tunnel rotation was missing',
+  ROTATION_UNCLASSIFIED: 'the exit could not distinguish rotations from recoveries',
+  INTERRUPTION_MISMATCH: 'expected one data socket cut and three total connections on exit A',
+  RECOVERY_MISMATCH: 'expected exactly one retained recovery on exit A and no other replacements',
   WARMUP: 'the untimed warm-up failed',
   WARMUP_POST_UNKNOWN: 'an untimed POST has an uncertain outcome and was not retried',
   UNKNOWN_POSTS: 'a measured POST has an uncertain outcome',
@@ -94,7 +106,7 @@ const FAILURE_LABELS = Object.freeze({
   DUPLICATE_RECEIPT: 'duplicate origin receipt',
   INCOMPLETE_RUN: 'step was incomplete',
   METRICS_UNAVAILABLE: 'metrics were unavailable',
-  REDIS_COUNTERS_UNAVAILABLE: 'Redis script counters were unavailable',
+  REDIS_COUNTERS_UNAVAILABLE: 'Redis timing or script counters were unavailable',
   MISSING_EXIT: 'an expected exit was not observed',
   RECEIPTS_UNAVAILABLE: 'exit receipts were unavailable',
   RECEIPT_SNAPSHOT_UNAVAILABLE: 'receipt snapshot was unavailable',
@@ -138,6 +150,32 @@ const MAX_DURATION_MS = 86_400_000
 const MAX_LATENCY_MS = 86_400_000
 const MAX_CONCURRENCY = 1_000_000
 const MAX_ORIGIN_COUNT = 1_000_000
+const HTTP_WINDOW_KIB = Object.freeze([128, 512, 1024])
+const HTTP_WINDOW_RELAY_QUEUE_KIB = 65_536
+const HTTP_WINDOW_EXIT_QUEUE_KIB = 131_072
+const REDIS_PEAKS = Object.freeze([
+  { key: 'fsync', label: 'Append-only file sync' },
+  { key: 'write', label: 'Append-only file write' },
+  { key: 'command', label: 'Command execution' },
+  { key: 'other', label: 'Other Redis work' },
+])
+const HTTP_DELAYED_CREDIT = Object.freeze([
+  { key: 'command', label: 'Early retry' },
+  { key: 'read', label: 'Later read' },
+  { key: 'sweep', label: 'Maintenance or activation' },
+])
+const HTTP_CANCEL_REFUSALS = Object.freeze([
+  { key: 'encoding', label: 'Encoding' },
+  { key: 'byte_budget', label: 'Byte budget exhausted' },
+  { key: 'writer_full', label: 'Control writer full' },
+  { key: 'writer_closed', label: 'Control writer closed' },
+])
+const HTTP_INITIAL_WINDOW_BUCKETS = Object.freeze([
+  { key: 'le128', label: '≤128 KiB', ceiling: 128 },
+  { key: '256', label: '256 KiB', ceiling: 256 },
+  { key: '512', label: '512 KiB', ceiling: 512 },
+  { key: '1024', label: '1,024 KiB', ceiling: 1024 },
+])
 // A process can use more than one core, so cumulative CPU milliseconds may be
 // greater than the wall-clock duration. Keep the bound finite without making
 // a valid multi-worker sample disappear.
@@ -158,7 +196,7 @@ const SHARED_PROCESS_KEYS = Object.freeze(['caller', 'relay', 'redis'])
 // These labels are deliberately fixed. Timing data is diagnostic data, not a
 // source of report headings, endpoint names or payload text.
 const PATH_TIMING_STAGES = Object.freeze([
-  { key: 'toOriginMs', label: 'Caller start → origin handler begins', note: 'Routing, load and ingress authorization' },
+  { key: 'toOriginMs', label: 'Caller start → origin handler begins', note: 'Caller setup, scheduling, relay checks and tunnel delivery' },
   { key: 'uploadMs', label: 'Origin handler begins → full request body verified', note: 'Request body transfer and verification' },
   { key: 'originMs', label: 'Full request body verified → reply ready', note: 'Origin work and configured delay' },
   { key: 'toHeadersMs', label: 'Reply ready → caller response headers', note: 'Response path to headers' },
@@ -188,6 +226,26 @@ function finiteNumber(value, minimum = 0, maximum = Number.MAX_SAFE_INTEGER) {
   return typeof value === 'number' && Number.isFinite(value) && value >= minimum && value <= maximum
     ? value
     : null
+}
+
+// Only a contiguous prefix of the three milestones is meaningful. A short
+// transfer can finish without a full MiB on the replacement connection.
+function safeRecoveryTiming(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return null
+  const times = {}
+  let previous = 0
+  for (const key of ['replacementTcp', 'first64KiB', 'first1MiB']) {
+    if (!Object.hasOwn(input, key)) {
+      previous = null
+      continue
+    }
+    if (previous === null) return null
+    const value = finiteNumber(input[key], previous, MAX_DURATION_MS)
+    if (value === null) return null
+    times[key] = value
+    previous = value
+  }
+  return times.replacementTcp === undefined ? null : times
 }
 
 function count(value, maximum = MAX_COUNT) {
@@ -235,7 +293,26 @@ function safePathTiming(input, verifiedCount) {
   }
   const sum = PATH_TIMING_STAGES.slice(0, -1).reduce((n, {key}) => n + stages[key].mean, 0)
   if (Math.abs(sum - stages.totalMs.mean) > 0.003001) return null
-  return {count: verifiedCount, ...stages}
+  const timing = {count: verifiedCount, ...stages}
+  return {...timing, slowest:safeSlowest(input.slowest, timing)}
+}
+
+function safeSlowest(slow, timing) {
+  if (!slow || typeof slow !== 'object' || Array.isArray(slow) ||
+      count(slow.count) !== Math.ceil(timing.count / 20) ||
+      !slow.means || typeof slow.means !== 'object' || Array.isArray(slow.means)) return null
+  const means = {}
+  for (const {key} of PATH_TIMING_STAGES) {
+    const ms = finiteNumber(slow.means[key], 0, 60000)
+    if (ms === null || ms > timing[key].max ||
+        (ms - 0.000501) * slow.count > (timing[key].mean + 0.000501) * timing.count) return null
+    means[key] = ms
+  }
+  const cutoffMs = finiteNumber(slow.cutoffMs, 0, means.totalMs)
+  const sum = PATH_TIMING_STAGES.slice(0, -1).reduce((n, {key}) => n + means[key], 0)
+  if (cutoffMs === null || Math.abs(sum - means.totalMs) > 0.003001 ||
+      means.totalMs < timing.totalMs.mean || !means.totalMs || !sum) return null
+  return {count:slow.count, cutoffMs, means}
 }
 
 function localHeadCost(input, ok) {
@@ -248,6 +325,11 @@ function localHeadCost(input, ok) {
     values[stage] = us / (1000 * ok)
   }
   return values
+}
+
+function redisPeaks(source) {
+  const peaks = safeCounterSet(source, REDIS_PEAKS, 86_400_000)
+  return peaks && Object.values(peaks).every(value => value === 0 || value >= 5) ? peaks : null
 }
 
 function redisCost(input, ok) {
@@ -365,6 +447,24 @@ function safeMetricEntries(input, target, verifiedCalls) {
       unit: LOCAL_METRICS[key].unit,
       value: key === 'actorBusyFractionLowerBound' ? value * 100 : value,
     }))
+}
+
+function safeCounterSet(source, buckets, maximum = MAX_COUNT) {
+  if (!source || typeof source !== 'object' || Array.isArray(source) ||
+      Object.keys(source).length !== buckets.length ||
+      buckets.some(({key}) => !own(source, key))) return null
+  const values = Object.fromEntries(buckets.map(({key}) => [key, count(source[key], maximum)]))
+  return Object.values(values).some(value => value === null) ? null : values
+}
+
+function safeHttpInitialResponseWindows(input, requested, ok, attempted) {
+  if (!HTTP_WINDOW_KIB.includes(requested) || ok === null || attempted === null || ok === 0) return null
+  const values = safeCounterSet(input?.metrics?.httpInitialResponseWindows, HTTP_INITIAL_WINDOW_BUCKETS)
+  if (!values) return null
+  const total = Object.values(values).reduce((sum, value) => sum + value, 0)
+  if (total < ok || total > attempted || HTTP_INITIAL_WINDOW_BUCKETS.some(({key, ceiling}) =>
+    ceiling > requested && values[key] !== 0)) return null
+  return values
 }
 
 function safeIntervals(input) {
@@ -533,7 +633,22 @@ function safeProfile(input, ok) {
   return {kind:'allocation', role:role === 'relay' ? 'Relay' : 'Exit A', rows}
 }
 
-function normalizeStep(input, target, plan, index) {
+function mismatchLabel(input, profile, failed) {
+  const total = count(input.errors?.INVALID_BODY, failed)
+  if (!total || !input.bodyMismatches) return null
+  const {minOffset, maxOffset, unconfirmed} = input.bodyMismatches
+  if (count(unconfirmed, total) === null) return null
+  const limit = {small:256, medium:65536, upload:256, download:4194304}[profile]
+  if (total === unconfirmed) {
+    if (minOffset !== null || maxOffset !== null) return null
+  } else if (count(minOffset, limit - 1) === null || count(maxOffset, limit - 1) === null ||
+      minOffset > maxOffset || (total - unconfirmed === 1 && minOffset !== maxOffset)) return null
+  const offsets = minOffset === null ? 'none' : minOffset === maxOffset
+    ? formatCount(minOffset) : `${formatCount(minOffset)} to ${formatCount(maxOffset)}`
+  return `First differing payload byte (zero-based) · ${offsets} · unconfirmed comparisons ${formatCount(unconfirmed)}`
+}
+
+function normalizeStep(input, target, plan, index, requestedHttpWindowKiB, hostCpus) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return null
   const profile = enumValue(input.profile, PROFILE_LABELS)
   if (!profile) return null
@@ -541,6 +656,7 @@ function normalizeStep(input, target, plan, index) {
   const stage = Array.isArray(plan) ? plan[index] : null
   const plannedSeconds = stage?.phase === index && input.phase === index &&
     stage.profile === profile && stage.requests === 0 ? count(stage.seconds, MAX_INTERVALS) : null
+  const attempted = count(input.attempted)
   const ok = count(input.ok)
   const failed = count(input.failed)
   const exits = safeExits(input.exits)
@@ -561,7 +677,7 @@ function normalizeStep(input, target, plan, index) {
     concurrency: count(input.concurrency, MAX_CONCURRENCY),
     elapsedMs,
     plannedSeconds,
-    attempted: count(input.attempted),
+    attempted,
     ok,
     failed,
     rps: finiteNumber(input.rps, 0, MAX_COUNT),
@@ -579,18 +695,38 @@ function normalizeStep(input, target, plan, index) {
     generatorCpuPercent: generator.cpu,
     generatorSampleElapsedMs: generator.sampleElapsedMs,
     generatorPeakRssKiB: count(input.generatorPeakRssKiB),
+    cpuWindowMs: target === 'local' && elapsedMs > 0
+      ? finiteNumber(input.cpuWindowMs, Math.max(Number.MIN_VALUE, elapsedMs - 0.001), 750_000) : null,
     hostBusyPercent: target === 'local' ? finiteNumber(input.hostBusyPercent, 0, 100) : null,
+    hostCpus: target === 'local' ? count(hostCpus, 65536) : null,
     diagnostic: target === 'local' ? safeProfile(input.diagnostics, ok) : null,
     originReceipts: safeOriginPair(input.originReceipts),
     originConnections: count(input.originConnections, MAX_ORIGIN_COUNT * 2),
     originAborted: safeOriginPair(input.originAborted),
     originRejected: safeOriginPair(input.originRejected),
     rotations: safeExits(input.rotations),
+    recoveries: safeExits(input.recoveries),
+    tunnelConnectionsA: count(input.tunnelConnectionsA),
+    dataInterruptions: count(input.dataInterruptions),
+    recoveryTimingMs: safeRecoveryTiming(input.recoveryTimingMs),
     processes: Object.fromEntries(PROCESS_KEYS.map(name => [name, safeProcess(input.processes?.[name])])),
     callerProcess: generator,
     pathTiming: target === 'local' ? safePathTiming(input.pathTiming, ok) : null,
+    httpInitialResponseWindows: target === 'local'
+      ? safeHttpInitialResponseWindows(input, requestedHttpWindowKiB, ok, attempted) : null,
+    httpDelayedCreditBytes: target === 'local'
+      ? safeCounterSet(input?.metrics?.httpDelayedCreditBytes, HTTP_DELAYED_CREDIT, Number.MAX_SAFE_INTEGER) : null,
+    // The relay records failed caller lookups separately from unknown
+    // identities and refused grants. A missing final sample can hide them.
+    identityLookupRefusals: target === 'local' && Array.isArray(input.failures) &&
+      !input.failures.includes('METRICS_UNAVAILABLE')
+      ? count(input.metrics?.counters?.requestRefusalsByStage?.identity_lookup_unavailable) : null,
+    httpCancelRefusals: target === 'local'
+      ? safeCounterSet(input?.metrics?.httpCancelRefusals, HTTP_CANCEL_REFUSALS) : null,
     localHead: target === 'local' && !failures.length && failed === 0 && input.attempted === ok
       ? localHeadCost(input, ok) : null,
+    // A step-level peak is useful even when no requests completed.
+    redisPeakMs: target === 'local' ? redisPeaks(input.redisPeakMs) : null,
     redisCost: target === 'local' && !failures.length && failed === 0 && input.attempted === ok
       ? redisCost(input, ok) : null,
     latencyMs: safePercentiles(input.latencyMs),
@@ -601,6 +737,7 @@ function normalizeStep(input, target, plan, index) {
     peakInFlight: count(input.peakInFlight, MAX_CONCURRENCY),
     exits,
     errors: safeErrorEntries(input.errors),
+    mismatch: target === 'local' ? mismatchLabel(input, profile, failed) : null,
     connections: count(input.connections),
     reused: count(input.reused),
     bytesPerSecond: finiteNumber(input.bytesPerSecond, 0, MAX_BYTES),
@@ -615,6 +752,211 @@ function normalizeStep(input, target, plan, index) {
   }
 }
 
+const MAINTENANCE_EVENTS = [
+  'identityLookupErrors', 'identityTimeouts', 'renewErrors',
+  'unknownOwnerWrites', 'unknownOwnerReadbacks', 'authoritySessionClosures',
+]
+
+// Failed runs may lack a final ownership sample. Retain fixed numeric
+// evidence for the stage that stopped, including a sub-second outage.
+function maintenanceEvents(steps) {
+  if (!Array.isArray(steps)) return []
+  const rows = []
+  for (const step of steps.slice(0, 4)) {
+    const profile = enumValue(step?.profile, PROFILE_LABELS)
+    const m = step?.metrics?.optional?.maintenance
+    if (!profile || !m) continue
+    const values = MAINTENANCE_EVENTS.map(key => count(m[key]))
+    if (values.some(n => n > 0)) rows.push([PROFILE_LABELS[profile], ...values.map(formatCount)])
+  }
+  return rows
+}
+
+function safeFleet(report, selector) {
+  const {fleet:input, steps, plan, requestedSteps:required, requireRotation:rotation} = report
+  if (!['a', 'group'].includes(selector) || !Array.isArray(steps) || !Array.isArray(plan) ||
+      ![1, 4].includes(required) || steps.length !== required || plan.length !== required ||
+      typeof rotation !== 'boolean') return null
+  const connected = count(input?.connected, 25000)
+  const registered = count(input?.registered, 25000)
+  if (connected < 3 || registered < connected || input.idle !== connected - 2) return null
+  if (input.registrationPages !== undefined) {
+    const pages = Math.ceil((registered - 2) / 16)
+    if (input.registrationPages !== pages || count(input.provisionMs) === null ||
+        (input.registrationRedisScripts !== undefined &&
+          count(input.registrationRedisScripts?.calls) < pages + 2)) return null
+  }
+  const idle = connected - 2
+  const maxSockets = 2 * connected + Math.min(8, connected)
+  let ramp = null
+  if (input.ramp !== undefined) {
+    const r = input.ramp
+    if (!r || r.uncertainOwners !== 0 || r.deviceRefusals !== 0 || r.registrationConflicts !== 0 ||
+        r.peakSessions !== connected || count(r.peakSockets, maxSockets) < 2 * connected ||
+        count(r.sampleCount, 903) < 2 || !count(r.durationMs) || !count(r.queueCapacity) ||
+        count(r.peakQueue, r.queueCapacity) === null || count(r.peakDevicePressure, 1) === null ||
+        count(r.actorBusyMicroseconds, r.durationMs * 1000) === null) return null
+    ramp = {samples:r.sampleCount, queue:r.peakQueue, capacity:r.queueCapacity, pressure:r.peakDevicePressure,
+      sockets:r.peakSockets, busy:r.actorBusyMicroseconds / (10 * r.durationMs)}
+  }
+  const checkpoints = input.stageChecks
+  const staged = required === 4 && (input.registrationPages !== undefined || checkpoints !== undefined)
+  if (staged && (!checkpoints || Object.keys(checkpoints).length !== 3)) return null
+  const boundaries = staged ? [checkpoints.small, checkpoints.medium, checkpoints.upload] : []
+  const samples = [input.initial, input.before, ...boundaries, input.after].map(s => {
+    if (s?.ready !== idle || s.connected !== idle || s.session_changes !== 0 ||
+        s.not_ready !== 0 || s.recoveries_sum !== 0 || s.socket_timeouts !== 0 ||
+        s.leases?.verified !== idle || !count(s.leases.minRemainingMs) ||
+        count(s.rotatedSinceVerification, idle) === null) return null
+    const sockets = count(s.establishedDeviceSockets, maxSockets)
+    if (s.establishedDeviceSockets !== undefined && sockets < connected * 2) return null
+    const scans = s.establishedSocketScans
+    if (scans !== undefined || (report.host?.os === 'Linux' && input.registrationPages !== undefined)) {
+      if (!Array.isArray(scans) || scans.length < 1 || scans.length > 3 ||
+          scans.some(n => count(n) === null) || scans.at(-1) !== sockets) return null
+    }
+    return {leases: s.leases.verified, minRemaining: s.leases.minRemainingMs, sockets,
+      rotated: s.rotatedSinceVerification, rss: count(s.relayRssKiB), sdk: count(s.sdkRssKiB),
+      relayFiles: count(s.relayFiles), sdkFiles: count(s.sdkFiles),
+      relayPeak: count(s.relayHighWaterRssKiB), sdkPeak: count(s.sdkHighWaterRssKiB)}
+  })
+  // Every checkpoint peeks at the same pre-traffic rotation baseline.
+  if (samples.some(s => !s) || samples.slice(2).some((s, i, a) =>
+      (rotation && s.rotated !== idle) || (i > 0 && s.rotated < a[i-1].rotated)) ||
+      count(input.stopMs) === null || input.failure !== undefined) return null
+  const profiles = Object.keys(PROFILE_LABELS)
+  const maintenance = []
+  for (const [i, step] of steps.entries()) {
+    const measured = step?.metrics?.sampled
+    if (step?.phase !== i || plan[i]?.phase !== i || plan[i].profile !== step.profile ||
+        (required === 4 && step.profile !== profiles[i]) ||
+        measured?.deviceSessions?.min !== connected || measured.deviceSessions.max !== connected ||
+        count(measured.deviceSockets?.min, maxSockets) < 2 * connected ||
+        count(measured.deviceSockets?.max, maxSockets) < measured.deviceSockets.min ||
+        measured.sessionsOwnerWriteUnknown?.max !== 0 || measured.ready?.min !== 1) return null
+    if (rotation && i === 0 && ['a', 'b'].some(exit =>
+      !count(step.rotations?.[exit]) || count(step.recoveries?.[exit]) === null ||
+      step.rotations[exit] <= step.recoveries[exit])) return null
+    const m = step.metrics.optional?.maintenance
+    if (m !== undefined) {
+      const fields = [m?.ticks, m?.tickMicroseconds, m?.maxTickMicroseconds, m?.dueDispatches,
+        m?.identityRechecks, m?.oldestLeaseAgeMs?.max, m?.queued?.max, m?.inFlight?.max]
+      if ((staged || MAINTENANCE_EVENTS.some(key => m[key] !== undefined)) &&
+          MAINTENANCE_EVENTS.some(key => m[key] !== 0)) return null
+      if (fields.some(value => count(value) === null) || m.inFlight.max > 64 || m.queued.max > connected ||
+          m.oldestLeaseAgeMs.max >= 30000 || (plan[i].seconds >= 30 &&
+            (!m.ticks || m.dueDispatches < connected || !m.identityRechecks))) return null
+      maintenance.push([PROFILE_LABELS[step.profile], formatCount(m.ticks),
+        formatMs(m.ticks ? m.tickMicroseconds / (1000 * m.ticks) : null), formatMs(m.maxTickMicroseconds / 1000),
+        formatCount(m.dueDispatches), formatCount(m.identityRechecks), formatMs(m.oldestLeaseAgeMs.max),
+        formatCount(m.queued.max), formatCount(m.inFlight.max)])
+    }
+  }
+  if ((maintenance.length || staged) && maintenance.length !== required) return null
+  const members = registered >= 5 ? Math.min(2, idle - 1) : 0
+  if (ramp && [input.routesBefore, input.routesAfter].some(sample => {
+    return sample?.individual !== Math.min(4, idle) || sample.members !== members ||
+      count(sample.groupCalls, members ? 8 : 0) === null || sample.groupCalls < members
+  })) return null
+  if (ramp && ['a','b'].some(exit => {
+    const initial = count(input.activeRotationsBefore?.[exit])
+    const total = count(input.activeRotationsTotal?.[exit])
+    if (initial === null || total === null || total < initial) return true
+    if (steps.some(s => count(s.rotations?.[exit]) === null || s.recoveries?.[exit] !== 0)) return true
+    return steps.reduce((sum, s) => sum + s.rotations[exit], initial) > total
+  })) return null
+  return {connected, registered, samples, maintenance, ramp, members, startup: count(input.startup?.startup_latency_ms_p95),
+    observation: count(input.recovery?.keys), duration: count(input.recovery?.elapsedMs),
+    rampRelayPeak: count(input.rampProcesses?.relay?.peakSampledRssKiB),
+    rampSdkPeak: count(input.rampProcesses?.idleSdk?.peakSampledRssKiB),
+    workerPeak: count(input.recoveryProcesses?.worker?.peakSampledRssKiB),
+    redisPeak: count(input.recoveryProcesses?.redis?.peakSampledRssKiB),
+    commandPeak: count(input.recoveryRedisPeakMs?.command),
+    idleSeconds: count(input.idleSeconds, 120), scripts: count(input.idleRedisScripts?.calls),
+    cpu: safeProcess(input.idleProcesses?.relay).cpu, sdkCpu: safeProcess(input.idleProcesses?.idleSdk).cpu}
+}
+
+function renderFleet(fleet) {
+  if (!fleet) return ''
+  const rows = [
+    ['Verified idle owner leases', s => formatCount(s.leases)],
+    ['Shortest remaining lease', s => formatMs(s.minRemaining)],
+    ['Established tunnel sockets on Linux', s => formatCount(s.sockets)],
+    ['Idle exits rotated since baseline', s => formatCount(s.rotated)],
+    ['Relay resident memory', s => formatBytesPlain(s.rss === null ? null : s.rss * 1024)],
+    ['Idle SDK resident memory', s => formatBytesPlain(s.sdk === null ? null : s.sdk * 1024)],
+    ['Relay peak resident memory', s => formatBytesPlain(s.relayPeak === null ? null : s.relayPeak * 1024)],
+    ['Idle SDK peak resident memory', s => formatBytesPlain(s.sdkPeak === null ? null : s.sdkPeak * 1024)],
+    ['Relay open files', s => formatCount(s.relayFiles)],
+    ['Idle SDK open files', s => formatCount(s.sdkFiles)],
+  ]
+  const facts = [formatCount(fleet.registered) + ' registered in one tenant',
+    formatCount(fleet.connected) + ' connected, including exits A and B',
+    'Idle exit connection p95 ' + formatMs(fleet.startup)]
+  if (fleet.ramp) {
+    const r = fleet.ramp
+    const idle = fleet.connected - 2
+    facts.push('SDK routing checks before and after traffic · individual exits ' +
+      formatCount(Math.min(4, idle)) + ' · members reached through an additional group ' +
+      formatCount(fleet.members))
+    facts.push('Connection ramp across ' + formatCount(r.samples) + ' samples · peak queue ' +
+      formatCount(r.queue) + ' of ' + formatCount(r.capacity) + ' · peak sockets ' + formatCount(r.sockets) +
+      ' · actor busy at least ' + formatNumber(r.busy, 1) + '% · ' +
+      (r.pressure ? 'device listener pressure observed' : 'no device listener pressure sampled') +
+      ' · no refused device connections or registration conflicts')
+  }
+  if (fleet.rampRelayPeak && fleet.rampSdkPeak) {
+    facts.push('Peak sampled memory during connection ramp · relay ' + formatBytesPlain(fleet.rampRelayPeak * 1024) +
+      ' · idle SDK worker ' + formatBytesPlain(fleet.rampSdkPeak * 1024))
+  }
+  if (fleet.observation) facts.push('Recovery observation of ' + formatCount(fleet.observation) +
+    ' keys in ' + formatMs(fleet.duration))
+  if (fleet.observation && fleet.workerPeak && fleet.redisPeak) {
+    facts.push('Peak sampled memory during recovery observation · worker ' + formatBytesPlain(fleet.workerPeak * 1024) +
+      ' · Redis ' + formatBytesPlain(fleet.redisPeak * 1024))
+  }
+  if (fleet.commandPeak) facts.push('Longest recorded Redis command during observation ' + formatMs(fleet.commandPeak))
+  if (fleet.idleSeconds && fleet.scripts !== null) facts.push(formatCount(fleet.scripts) +
+    ' Redis script calls in ' + formatCount(fleet.idleSeconds) + ' idle seconds')
+  if (fleet.cpu !== null) facts.push('Idle relay CPU ' + formatNumber(fleet.cpu, 1) + '%')
+  if (fleet.sdkCpu !== null) facts.push('Idle SDK CPU ' + formatNumber(fleet.sdkCpu, 1) + '%')
+  return '<section><h2>Connected exit fleet</h2><p>' + escapeHtml(facts.join(' · ')) + '</p>' +
+    table('Ownership and resource checks outside timed traffic. Payload checks count rotations since traffic began.',
+      ['Check', 'After ramp', 'Before traffic', ...(fleet.samples.length === 6
+        ? ['After small', 'After medium', 'After upload'] : []), 'After traffic'],
+      rows.map(([label, read]) => [label, ...fleet.samples.map(read)])) +
+    (fleet.maintenance.length ? table('Relay maintenance during traffic. Queue, in-flight and lease values are sampled peaks.',
+      ['Payload', 'Ticks', 'Mean tick', 'Longest tick since start', 'Due checks', 'Identity checks',
+        'Oldest lease age', 'Queued', 'In flight'], fleet.maintenance) : '') + '</section>'
+}
+
+// Registration can fail before any request is made. Only project numerical
+// counters and fixed messages into the report, independently of live proof.
+function registrationSummary(fleet) {
+  const registered = count(fleet?.registered, 25000)
+  if (registered < 3) return null
+  const facts = []
+  const pages = count(fleet.registrationPages)
+  const floor = count(fleet.registrationFloor, registered - 2)
+  if (pages === Math.ceil((registered - 2) / 16) && count(fleet.provisionMs) !== null) {
+    facts.push(formatCount(pages) + ' owner pages in ' + formatMs(fleet.provisionMs))
+  } else if (floor !== null && floor % 1000 === 0 && fleet.failure !== undefined) {
+    facts.push('Registration stopped after at least ' + formatCount(floor) + ' additional exits')
+    if (['write_unknown_timeout', 'write_unknown_connection'].includes(fleet.failureClass)) {
+      facts.push('Write outcome unknown. Discard this fixture and start with a fresh catalog.')
+    } else if (fleet.failureClass === 'timeout') {
+      facts.push('Catalog operation timed out')
+    }
+  } else return null
+  const calls = count(fleet.registrationRedisScripts?.calls)
+  if (calls !== null) facts.push(formatCount(calls) + ' Redis script calls')
+  for (const [key, label] of [['fsync','file sync'], ['write','write'], ['command','command']]) {
+    const peak = count(fleet.registrationRedisPeakMs?.[key])
+    if (peak !== null) facts.push('Peak ' + label + ' ' + formatMs(peak))
+  }
+  return facts.join(' · ')
+}
+
 function normalizeReport(report) {
   const input = report && typeof report === 'object' && !Array.isArray(report) ? report : {}
   const target = enumValue(input.target, TARGET_LABELS)
@@ -622,7 +964,8 @@ function normalizeReport(report) {
   const connection = enumValue(input.connection, CONNECTION_LABELS)
   const status = enumValue(input.status, STATUS_LABELS) || 'fail'
   const steps = Array.isArray(input.steps)
-    ? input.steps.slice(0, MAX_STEPS).map((step, i) => normalizeStep(step, target, input.plan, i)).filter(Boolean)
+    ? input.steps.slice(0, MAX_STEPS).map((step, i) =>
+      normalizeStep(step, target, input.plan, i, input.httpWindowKiB, input.host?.cpus)).filter(Boolean)
     : []
   const minExitRps = finiteNumber(input.minExitRps, Number.MIN_VALUE, MAX_COUNT)
   const required = count(input.requestedSteps, 48)
@@ -636,12 +979,37 @@ function normalizeReport(report) {
       }
     }
   }
-  const complete = steps.length > 0 && steps.length === input.steps.length &&
+  const interruptAfterKiB = count(input.interruptAfterKiB, 16384)
+  const recoveryTest = target === 'local' && selector === 'a' && connection === 'h2' &&
+    interruptAfterKiB >= 128 && steps.length === 1 && ['upload','download'].includes(steps[0].profile)
+  if (recoveryTest) {
+    const [step] = steps
+    if (step.tunnelConnectionsA !== 3 || step.dataInterruptions !== 1) {
+      step.failures = appendFailure(step.failures, 'INTERRUPTION_MISMATCH')
+    }
+    if (step.rotations.a !== 1 || step.recoveries.a !== 1 || step.rotations.b !== 0 || step.recoveries.b !== 0) {
+      step.failures = appendFailure(step.failures, 'RECOVERY_MISMATCH')
+    }
+    step.cpuEligible = false
+  }
+  const fleet = target === 'local' && connection === 'h2' && input.fleet
+    ? safeFleet(input, selector) : null
+  const complete = (input.fleet === undefined || fleet !== null) &&
+    (input.interruptAfterKiB === undefined || recoveryTest) &&
+    steps.length > 0 && steps.length === input.steps.length &&
     (input.requestedSteps === undefined || steps.length === required) &&
     steps.every(step => step.failed === 0 && step.ok > 0 && step.ok === step.attempted &&
       step.elapsedMs > 0 && step.failures.length === 0)
+  const httpWindowKiB = target === 'local' &&
+    Number.isSafeInteger(input.httpWindowKiB) && HTTP_WINDOW_KIB.includes(input.httpWindowKiB) &&
+    input.relayQueueKiB === HTTP_WINDOW_RELAY_QUEUE_KIB &&
+    input.exitQueueKiB === HTTP_WINDOW_EXIT_QUEUE_KIB
+    ? input.httpWindowKiB : null
   return {
     schema: input.schema === 1 ? 1 : null,
+    fleet,
+    registration: target === 'local' && connection === 'h2' ? registrationSummary(input.fleet) : null,
+    maintenanceEvents: target === 'local' && input.fleet ? maintenanceEvents(input.steps) : [],
     target,
     selector,
     connection,
@@ -649,8 +1017,12 @@ function normalizeReport(report) {
     status: complete && target && selector && connection && input.schema === 1 ? status : 'fail',
     rate: count(input.plan?.[0]?.rate, 10_000),
     h2WindowKiB: connection === 'h2' ? count(input.h2WindowKiB, 8192) : null,
-    relayQueueKiB: target === 'local' && count(input.relayQueueKiB, 65536) >= 256 ? input.relayQueueKiB : null,
-    exitQueueKiB: target === 'local' && count(input.exitQueueKiB, 8192) >= 256 ? input.exitQueueKiB : null,
+    httpWindowKiB,
+    interruptAfterKiB: recoveryTest ? interruptAfterKiB : null,
+    relayQueueKiB: httpWindowKiB !== null ? HTTP_WINDOW_RELAY_QUEUE_KIB :
+      target === 'local' && count(input.relayQueueKiB, 65536) >= 256 ? input.relayQueueKiB : null,
+    exitQueueKiB: httpWindowKiB !== null ? HTTP_WINDOW_EXIT_QUEUE_KIB :
+      target === 'local' && count(input.exitQueueKiB, 8192) >= 256 ? input.exitQueueKiB : null,
     generatorWorkers: count(input.generatorWorkers, 8),
     warmup: count(input.warmup, 256),
     delay: count(input.delayMs, 2000),
@@ -860,20 +1232,24 @@ function renderDiagnostics(steps, target) {
       cells.push(formatCount(step.exits[key]),formatMs(step.exitLatencyMs[key].p95))
     }
     if (target === 'local') cells.push(formatCount(step.originConnections),
-      formatCount(step.rotations.a),formatCount(step.rotations.b))
-    if (target === 'laptop') cells.push(formatCount(step.rotations.l))
+      formatCount(step.rotations.a),formatCount(step.recoveries.a),
+      formatCount(step.rotations.b),formatCount(step.recoveries.b))
+    if (target === 'laptop') cells.push(formatCount(step.rotations.l),formatCount(step.recoveries.l))
     return cells
   })
   const headings = ['Workers', ...(target === 'laptop' ? ['Laptop','Laptop p95'] : ['Exit A','A p95','Exit B','B p95'])]
-  if (target === 'local') headings.push('New origin TCP','A rotations','B rotations')
-  if (target === 'laptop') headings.push('Laptop rotations')
+  if (target === 'local') headings.push('New origin TCP','A replacements','A recoveries','B replacements','B recoveries')
+  if (target === 'laptop') headings.push('Laptop replacements','Laptop recoveries')
   const counts = table('Requests by exit', headings, rows)
   const failures = steps.flatMap(s => {
     const labels = [...s.errors.map(e => `${e.label} (${formatCount(e.count)})`),...s.failures]
+    if (s.mismatch) labels.push(s.mismatch)
     return labels.length ? [`<li>${formatCount(s.concurrency)} workers · ${escapeHtml(labels.join(' · '))}</li>`] : []
   })
   return `${failures.length ? `<aside class="notice"><strong>Failed checks</strong><ul>${failures.join('')}</ul></aside>` : ''}
-  ${counts}${timings}
+  ${counts}
+  ${target === 'aws' ? '' : '<p class="muted">Replacements include rotations and recoveries. Only rotations satisfy the rotation check. A dash means the count was unavailable.</p>'}
+  ${timings}
   <p class="muted">¹ Maximum simultaneous calls. TLS covers new connections during measurement. TTFB includes any upload and ends at the response headers.
   ² For each successful request, the longest wait for another response chunk. Loop p99 measures scheduling delay in the generator.</p>`
 }
@@ -976,6 +1352,12 @@ function formatCpuCores(value) {
   return value === null ? 'Unavailable' : `${formatNumber(value, 3)} ${value === 1 ? 'core' : 'cores'}`
 }
 
+function cpuScope(steps) {
+  return steps.every(step => step.cpuWindowMs !== null)
+    ? 'Host and process CPU exclude warm-up. The parallel interval includes the shared worker start delay and collection of worker results.'
+    : 'The caller excludes warm-up. Server and host CPU can include setup and warm-up, so short runs can overstate server cost per call.'
+}
+
 function renderCpuCosts(steps, target, selector) {
   const keys = ['caller', ...PROCESS_KEYS]
   const costs = Object.fromEntries(keys.map(key => [key, steps.map(step => cpuCost(step, key, target, selector))]))
@@ -986,7 +1368,7 @@ function renderCpuCosts(steps, target, selector) {
   const cores = table('Estimated CPU cores at 1,000 validated requests/s per selected exit', ['Process', ...headings],
     keys.map(key => [PROCESS_LABELS[key], ...costs[key].map(value => formatCpuCores(value.cores))]))
   return `${perRequest}${cores}
-    <p class="muted">The core figure extrapolates the observed CPU cost. For two exits the shared caller, relay and Redis each handle 2,000 requests/s. Each exit and its origin handle 1,000. Caller CPU covers measured traffic across all generator threads. Other processes include setup and warm-up, which can inflate short runs. Actual capacity also depends on parallelism and bandwidth.</p>`
+    <p class="muted">${cpuScope(steps)} The core figure extrapolates the observed CPU cost. For two exits the shared caller, relay and Redis each handle 2,000 requests/s. Each exit and its origin handle 1,000. Caller CPU covers all generator threads. Actual capacity also depends on parallelism and bandwidth.</p>`
 }
 
 function formatShare(value, total) {
@@ -995,18 +1377,91 @@ function formatShare(value, total) {
   return Number.isFinite(share) && share >= 0 && share <= MAX_CPU_MS ? `${formatNumber(share * 100, 1)}%` : 'Unavailable'
 }
 
+const PATH_FOCUS = Object.freeze({
+  toOriginMs: ['Getting to the origin', '#2369cb',
+    'Check caller event-loop delay, stream scheduling, connection reuse and TLS setup. Then compare a pinned exit with group routing at the same concurrency. Check relay selection and authorization against Redis round trips.'],
+  uploadMs: ['Request body', '#0b947b',
+    'Check upload flow control and the time the origin spends verifying bytes. Compare the 512 and 1,024 KiB tunnel windows at the same delay. Both use larger queues than the default profile.'],
+  originMs: ['Origin work', '#b76907',
+    'Repeat with the origin delay set to zero. This interval includes the service’s own work after reading the request.'],
+  toHeadersMs: ['Returning headers', '#9658c6',
+    'Check the response route. Compare the same workload with and without added tunnel delay and check how long the relay waits for headers.'],
+  receiveMs: ['Response body', '#cb4b66',
+    'Check the credit actually granted, gaps between chunks and CPU at the relay and caller. Compare the 512 and 1,024 KiB tunnel windows at the same concurrency and delay. Both use larger queues than the default profile.'],
+})
+
+const duration = ms => `${formatNumber(ms, 3)} ms`
+
+// Compare only coordinated, post-warm-up measurements. The parent and child
+// read the counters in sequence, so use their respective sample durations.
+function fixtureCpuShare(step) {
+  if (!step.cpuEligible || !step.hostCpus || step.hostBusyPercent === null ||
+      step.generatorCpuMs === null || !step.cpuWindowMs) return null
+  let cores = step.generatorCpuMs / step.cpuWindowMs
+  for (const key of PROCESS_KEYS) {
+    const {cpuMs, sampleElapsedMs} = step.processes[key]
+    if (cpuMs === null || !(sampleElapsedMs > 0)) return null
+    cores += cpuMs / sampleElapsedMs
+  }
+  return finiteNumber(100 * cores / step.hostCpus, 0, 100)
+}
+
+function timingFocus(step) {
+  const timing = step.pathTiming
+  const fixture = fixtureCpuShare(step)
+  const host = fixture === null ? '' :
+    `<p class="chart-note">Whole host ${formatNumber(step.hostBusyPercent, 1)}% busy · test processes used about ${formatNumber(fixture, 1)}% of host CPU. If the host is busy and the test accounts for little of it, repeat on a quiet machine.</p>`
+  const stages = PATH_TIMING_STAGES.slice(0, -1)
+  const slow = timing.slowest
+  const mean = Object.fromEntries(stages.map(({key}) => [key, timing[key].mean]))
+  const largest = score => stages.reduce((a, b) => score(b.key) > score(a.key) ? b : a).key
+  const main = largest(key => mean[key])
+  const extra = key => slow.means[key] - mean[key]
+  const increase = largest(extra)
+  const driver = extra(increase) > 0.001 && slow.count < timing.count ? increase : null
+  const scale = slow.means.totalMs
+  function bar(label, values, overall) {
+    const sum = stages.reduce((n, {key}) => n + values[key], 0)
+    const segments = stages.map(({key}) => {
+      const width = sum > 0 ? (values[key] / sum) * (overall / scale) * 100 : 0
+      return `<i style="width:${width.toFixed(5)}%;background:${PATH_FOCUS[key][1]}"></i>`
+    }).join('')
+    return `<div class="duration-row"><span>${label}</span><strong>${duration(overall)}</strong></div>
+      <div class="duration-bar" aria-hidden="true">${segments}</div>`
+  }
+  const legend = stages.map(({key}) =>
+    `<span class="legend-item"><i style="background:${PATH_FOCUS[key][1]}"></i>${PATH_FOCUS[key][0]}</span>`).join('')
+  const change = driver
+    ? `The largest increase on slow calls was <strong>${PATH_FOCUS[driver][0].toLowerCase()}</strong>, up ${duration(extra(driver))} from the overall average.`
+    : ''
+  return `<figure class="chart-card">
+    <figcaption>Where requests spend time</figcaption>
+    <p>${PATH_FOCUS[main][0]} took <strong>${duration(mean[main])}</strong> on average (${formatShare(mean[main], timing.totalMs.mean)}). ${change}</p>
+    ${bar('All verified calls', mean, timing.totalMs.mean)}
+    ${bar('Slowest ' + formatCount(slow.count) + ' of ' + formatCount(timing.count), slow.means, scale)}
+    <div class="legend">${legend}</div>
+    <p class="chart-note">Both bars use the same scale. The second averages the slowest 5% of verified calls by total duration, rounded up to a whole call. Each took at least ${duration(slow.cutoffMs)}.</p>
+    <p class="chart-note"><strong>Next check</strong> · ${PATH_FOCUS[driver || main][2]}</p>
+    ${host}
+  </figure>`
+}
+
 function renderPathTiming(step, index = 0, profile = 'path') {
   if (!step.pathTiming) return ''
   const overall = step.pathTiming.totalMs.mean
+  const slow = overall > 0 && step.pathTiming.slowest
   const rows = PATH_TIMING_STAGES.map(({key, label, note}) => {
     const values = step.pathTiming[key]
-    return [label, note, formatMs(values.mean), key === 'totalMs' ? 'Overall' : formatShare(values.mean, overall),
+    const comparison = slow ? [duration(slow.means[key]), duration(slow.means[key] - values.mean)] : []
+    return [label, note, duration(values.mean), key === 'totalMs' ? 'Overall' : formatShare(values.mean, overall), ...comparison,
       formatMs(values.p50), formatMs(values.p95), formatMs(values.p99), formatMs(values.max)]
   })
+  const columns = slow ? ['Slow calls mean', 'Change from mean'] : []
   const headingId = `path-timing-${profile}-${index}`
   return `<section class="path-timing" aria-labelledby="${headingId}">
     <h3 id="${headingId}">Validated request path timing · ${escapeHtml(formatCount(step.concurrency))} workers</h3>
-    ${table('Validated request path timing', ['Stage', 'Definition', 'Mean', 'Mean share', 'p50', 'p95', 'p99', 'Max'], rows)}
+    ${slow ? timingFocus(step) : '<p class="muted">The slow-call comparison is unavailable. The table covers all verified calls.</p>'}
+    ${table('Validated request path timing', ['Stage', 'Definition', 'Mean', 'Mean share', ...columns, 'p50', 'p95', 'p99', 'Max'], rows)}
     <p class="muted">Measured ${formatCount(step.pathTiming.count)} verified requests after warm-up. Mean shares show where the time went. Compare percentiles within each row because different requests can be slow at different stages.</p>
     <p class="muted">The synthetic origin verifies each request body. The caller verifies every response byte and receipt. No payloads are rendered.</p>
   </section>`
@@ -1026,10 +1481,47 @@ function relayTimingSection(steps) {
       ['Script execution', ...steps.map(s => s.redisCost ? formatNumber(s.redisCost.micros, 2) + ' µs' : 'Unavailable')],
     ]) + '<p class="muted">Redis totals include warm-up and background work. Script execution excludes time in the network and client queue.</p>'
     : ''
-  return relay + redis
+  const pauses = steps.some(s => s.redisPeakMs)
+    ? table('Redis pauses during the step', ['Server event', ...headings],
+      REDIS_PEAKS.map(({key, label}) => [label, ...steps.map(s => {
+        const ms = s.redisPeakMs?.[key]
+        if (ms === undefined) return 'Unavailable'
+        return ms ? formatCount(ms) + ' ms' : 'None recorded'
+      })])) +
+      '<p class="muted">Longest event of at least 5 ms in the disposable Redis, including warm-up and background work. Peaks can overlap. Compare file sync with the 2,000 ms command deadline. These values cannot identify a particular request.</p>'
+    : ''
+  return relay + redis + pauses
 }
 
-function renderMetrics(steps, target, selector) {
+function renderHttpInitialResponseWindows(steps, requested) {
+  if (!HTTP_WINDOW_KIB.includes(requested) || !steps.some(step => step.httpInitialResponseWindows !== null)) return ''
+  const headings = steps.map(step => `${formatCount(step.concurrency)} workers`)
+  const rows = HTTP_INITIAL_WINDOW_BUCKETS.map(({key, label}) => [label, ...steps.map(step =>
+    formatCount(step.httpInitialResponseWindows?.[key] ?? null))])
+  return `${table(`Initial response credit · requested ceiling ${formatCount(requested)} KiB`,
+    ['Credit per stream', ...headings], rows)}
+  <p class="muted">Each queued HTTP OPEN counts once in its measured step. The relay can grant less credit than requested on every stream. A missing or invalid count appears as unavailable.</p>`
+}
+
+function renderDelayedCredit(steps, headings) {
+  if (!steps.some(step => step.httpDelayedCreditBytes)) return ''
+  const rows = HTTP_DELAYED_CREDIT.map(({key, label}) => [label, ...steps.map(step =>
+    formatBytesPlain(step.httpDelayedCreditBytes?.[key] ?? null))])
+  return `${table('Delayed response credit', ['Update queued by', ...headings], rows)}
+  <p class="muted">These bytes had to wait for a credit update. Each counts once when the relay queues the increase.
+  An early retry uses activity on the same tunnel. Maintenance runs every 500 ms and after a socket change.</p>`
+}
+
+function renderCancelRefusals(steps, headings) {
+  if (!steps.some(step => step.httpCancelRefusals && Object.values(step.httpCancelRefusals).some(n => n > 0))) return ''
+  const rows = HTTP_CANCEL_REFUSALS.map(({key, label}) => [label, ...steps.map(step =>
+    formatCount(step.httpCancelRefusals?.[key] ?? null))])
+  return `${table('Refused HTTP cancellations', ['Reason', ...headings], rows)}
+  <p class="muted">The relay closes the session when a required CANCEL cannot reach the control writer.
+  One such failure can interrupt several requests. Check the origin before repeating a request with side effects.</p>`
+}
+
+function renderMetrics(steps, target, selector, requestedHttpWindowKiB) {
   if (target !== 'local') return ''
   const headings = steps.map(s => `${formatCount(s.concurrency)} workers`)
   const originRows = [
@@ -1048,13 +1540,18 @@ function renderMetrics(steps, target, selector) {
     const metric = s.metrics.find(item => item.key === key)
     return metric ? `${formatNumber(metric.value,2)} ${metric.unit}` : 'Unavailable'
   })])
+  const lookupFailures = steps.some(s => s.identityLookupRefusals > 0)
+  if (lookupFailures) {
+    rows.push(['Caller identity lookup unavailable', ...steps.map(s => formatCount(s.identityLookupRefusals))])
+  }
   const procs = Object.fromEntries(PROCESS_KEYS.map(key => [key, PROCESS_LABELS[key]]))
   procs.caller = PROCESS_LABELS.caller
   const processRows = Object.entries(procs).map(([key, label]) => [label, ...steps.map(s => {
     const source = key === 'caller' ? s.callerProcess : s.processes[key]
+    const interval = s.cpuWindowMs ?? s.elapsedMs
     const cpu = key === 'caller'
-      ? (source.cpu ?? (s.generatorCpuMs !== null && s.elapsedMs !== null && s.elapsedMs > 0
-          ? s.generatorCpuMs * 100 / s.elapsedMs : null))
+      ? (source.cpu ?? (s.generatorCpuMs !== null && interval > 0
+          ? s.generatorCpuMs * 100 / interval : null))
       : source.cpu
     const rss = key === 'caller' ? (s.generatorPeakRssKiB ?? source.rss) : source.rss
     const peakCpu = key === 'caller' ? null : source.peakCpu
@@ -1064,22 +1561,28 @@ function renderMetrics(steps, target, selector) {
     if (peakCpu === null || peakRss === null) return summary
     return `${summary} · Peak ${formatNumber(peakCpu,1)}% · ${formatBytesPlain(peakRss * 1024)}`
   })])
-  const relay = keys.length
+  const relay = rows.length
     ? `${table('Relay counters and sampled gauges',['Metric', ...headings],rows)}
-  <p class="muted">Gauge peaks come from start, end and one-second observations. Short events can fall between samples. Actor time measures wall time in the shared command loop, including maintenance. Per-call averages include other commands over the same interval.</p>`
+  <p class="muted">Gauge peaks come from start, end and one-second observations. Short events can fall between samples. Actor time measures wall time in the shared command loop, including maintenance. Per-call averages include other commands over the same interval.</p>
+  ${lookupFailures ? '<p class="muted">The relay could not look up the caller in the catalog. Check Redis latency and connection errors. These counters span the relay, so they can include other requests.</p>' : ''}`
     : ''
   const cpu = steps.some(s => PROCESS_KEYS.some(key => s.processes[key].cpu !== null))
     ? `${table('CPU and resident memory', ['Process', ...headings],processRows)}
-  <p class="muted">One full core is 100%. Process CPU values include warm-up and setup when supplied by process snapshots. Caller generator values follow their measured interval. Memory is the resident size at the end of each step. Timed runs also show the highest CPU and resident memory observed at roughly one-second intervals. Short spikes can fall between samples.</p>` : ''
+  <p class="muted">One full core is 100%. Caller memory is the process high-water mark. Other processes show resident size at the end of each step. Timed runs also show the highest CPU and resident memory observed at roughly one-second intervals. Short spikes can fall between samples.</p>` : ''
   const costs = renderCpuCosts(steps, target, selector)
+  const estimates = steps.map(fixtureCpuShare)
   const host = steps.some(step => step.hostBusyPercent !== null)
     ? table('Whole host', ['Measure', ...headings], [
         ['CPU busy', ...steps.map(step => step.hostBusyPercent === null
           ? 'Unavailable' : formatNumber(step.hostBusyPercent, 1) + '%')],
-      ]) + '<p class="muted">100% here means all cores busy. The host reading includes warm-up and other applications. Compare it with the individual processes when a shared machine slows down.</p>'
+        ...(estimates.some(value => value !== null)
+          ? [['Test processes · estimate', ...estimates.map(value =>
+              value === null ? 'Unavailable' : formatNumber(value, 1) + '%')]]
+          : []),
+      ]) + '<p class="muted">100% here means all cores busy. The host reading includes other applications. Where available, the estimate adds CPU time divided by sample duration across the caller, relay, Redis, both exits and both origins, then divides by the host CPU count. Counters are read in sequence, so the gap is approximate.</p>'
     : ''
   return `<details><summary>Optional local diagnostics</summary>
-  ${origin}${relay}${host}${cpu}${costs}</details>`
+  ${origin}${renderHttpInitialResponseWindows(steps, requestedHttpWindowKiB)}${renderDelayedCredit(steps, headings)}${renderCancelRefusals(steps, headings)}${relay}${host}${cpu}${costs}</details>`
 }
 
 function renderTimeline(s) {
@@ -1119,7 +1622,7 @@ function renderIntervals(steps) {
     <p class="muted">Time starts at zero for each step. Seconds without a completed response have no percentile. Per-exit columns show one-second completion samples. The rate check uses the full step.</p></details>`
 }
 
-function renderProfile({profile,steps},target,selector) {
+function renderProfile({profile,steps},target,selector,requestedHttpWindowKiB) {
   const id = `profile-${profile}`
   const plots = [
     svgLineChart({id:id+'-rps',title:'Validated success rate · req/s',steps,
@@ -1142,7 +1645,7 @@ function renderProfile({profile,steps},target,selector) {
   return `<section class="profile" id="${id}">
     <div class="heading"><h2>${escapeHtml(PROFILE_LABELS[profile])}</h2>
     <span>${formatBytesPlain(uploadBytes)} up · ${formatBytesPlain(downloadBytes)} down</span></div>
-    ${chart}${steps.map(renderProfileSamples).join('')}${renderIntervals(steps)}${renderDiagnostics(steps,target)}${steps.map((step,index)=>renderPathTiming(step,index,profile)).join('')}${relayTimingSection(steps)}${renderMetrics(steps,target,selector)}
+    ${chart}${steps.map(renderProfileSamples).join('')}${renderIntervals(steps)}${renderDiagnostics(steps,target)}${steps.map((step,index)=>renderPathTiming(step,index,profile)).join('')}${relayTimingSection(steps)}${renderMetrics(steps,target,selector,requestedHttpWindowKiB)}
     <a href="#report-content" class="top">Back to summary ↑</a></section>`
 }
 
@@ -1178,6 +1681,9 @@ summary{font-weight:650;cursor:pointer;color:var(--accent)}
 figcaption,caption{font-weight:700;text-align:left;overflow-wrap:anywhere;white-space:normal}svg text{fill:var(--muted);font-size:15px}
 svg .grid{stroke:var(--line);stroke-dasharray:4 4}.series-line{fill:none;stroke-width:3}.series-point{stroke:var(--paper);stroke-width:1.5}
 .legend-item{display:inline-flex;align-items:center;gap:.45rem}.legend i{width:10px;height:10px;border-radius:50%}.chart-note{margin:6px 0 0}
+.duration-row{display:flex;justify-content:space-between;flex-wrap:wrap;gap:.25rem;font-size:.9rem}
+.duration-bar{display:flex;height:1rem;background:var(--bg);border-radius:.25rem;overflow:hidden;margin:.35rem 0 .9rem}
+.path-timing th:first-child,.path-timing td:nth-child(2){white-space:normal;min-width:8rem;max-width:14rem;text-align:left}
 .table-wrap{overflow-x:auto;margin:.8rem 0;max-width:100%}
 table{width:100%;border-collapse:separate;border-spacing:0;font-size:.91rem}
 td,th,caption{padding:.68rem .84rem}
@@ -1230,6 +1736,20 @@ function renderReport(report) {
   if (r.generatorWorkers > 1) context.push(`${formatCount(r.generatorWorkers)} caller threads sharing total concurrency`)
   if (r.relayQueueKiB !== null) context.push(`Relay queue · ${formatCount(r.relayQueueKiB)} KiB per exit`)
   if (r.exitQueueKiB !== null) context.push(`Exit queue · ${formatCount(r.exitQueueKiB)} KiB per exit`)
+  if (r.httpWindowKiB !== null) context.push(`Requested tunnel ceiling · ${formatCount(r.httpWindowKiB)} KiB/stream`)
+  if (r.httpWindowKiB === 128) context.push('Queue control · 128 KiB relay, 1,024 KiB exits')
+  if (r.interruptAfterKiB !== null) {
+    const [step] = r.steps
+    context.push(`Recovery test · interrupt exit A after ${formatCount(r.interruptAfterKiB)} KiB of encrypted traffic`)
+    context.push(`Observed data cuts · ${formatCount(step.dataInterruptions)} · Total connections on A · ${formatCount(step.tunnelConnectionsA)}`)
+    const timing = step.recoveryTimingMs
+    if (timing && step.dataInterruptions === 1 && step.tunnelConnectionsA === 3) {
+      context.push(`Cut to replacement TCP · ${formatMs(timing.replacementTcp)}`)
+      if (timing.first64KiB !== undefined) context.push(`Cut to 64 KiB · ${formatMs(timing.first64KiB)}`)
+      if (timing.first1MiB !== undefined) context.push(`Cut to 1 MiB · ${formatMs(timing.first1MiB)}`)
+      notes.push('The local forwarder times replacement TCP setup and counts encrypted bytes across all streams in the interrupted direction, including handshake and replay traffic. A caller can pause at a different time.')
+    }
+  }
   if (r.h2WindowKiB !== null) {
     context.push(r.h2WindowKiB ? `Caller window · ${formatCount(r.h2WindowKiB)} KiB/stream` : 'Default Node receive windows')
   }
@@ -1268,6 +1788,11 @@ function renderReport(report) {
 </header>
 ${notes.length ? `<aside class="notice">${escapeHtml(notes.join(' '))}</aside>` : ''}
 <dl>${cards}</dl>
+${r.registration ? `<section><h2>Fleet setup</h2><p>${escapeHtml(r.registration)}</p></section>` : ''}
+${r.maintenanceEvents.length ? table('Authority events during timed traffic. Identity timeouts are included in lookup errors.',
+  ['Payload', 'Identity lookup errors', 'Identity timeouts', 'Renewal errors', 'Uncertain writes',
+    'Confirmed owner reads', 'Authority closures'], r.maintenanceEvents) : ''}
+${renderFleet(r.fleet)}
 ${limits.length ? `<p>Configured checks · ${escapeHtml(limits.join(' · '))}</p>` : ''}
 ${r.steps.length ? renderOverview(r.steps) : '<p>No valid steps were supplied.</p>'}
 <p class="muted">Percentiles use valid replies. Small samples can put p95 at the slowest response.
@@ -1276,7 +1801,7 @@ ${r.steps.length ? renderOverview(r.steps) : '<p>No valid steps were supplied.</
   ${unknownPosts !== null && unknownPosts > 0 ? 'Uncertain POST outcomes are conservatively counted as failures and were not retried.' : ''}</p>
 ${r.steps.length ? renderExitRates(r.steps, r.target, r.selector, r.minExitRps) : ''}
 <nav aria-label="Payload profiles">${links}</nav>
-${groups.map(group=>renderProfile(group,r.target,r.selector)).join('')}
+${groups.map(group=>renderProfile(group,r.target,r.selector,r.httpWindowKiB)).join('')}
 <footer>Agent Uplink · Synthetic load test · Payload rates exclude framing and receipt markers.</footer>
 </main></body></html>`
 }

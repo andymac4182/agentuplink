@@ -80,7 +80,7 @@ const steps = [
   },
   {
     phase: '02 / AUTHORIZE', title: 'The relay checks who can call this service',
-    summary: 'Ingress derives tenant and principal, verifies the token, inspects the selectors, and performs an atomic tenant-scoped grant check before opening a stream.',
+    summary: 'The relay verifies the token. Redis resolves the caller and tenant, then checks current permissions. For a group, the relay reserves one eligible exit and checks its grant again.',
     nodes: ['caller', 'relay'], wires: ['request', 'auth'], packets: ['request', 'auth'],
     headers: 'Authorization → consumed at relay',
     selectors: 'X-Exit-Node-ID or X-Exit-Node-Group-ID; X-Service-ID',
@@ -120,11 +120,11 @@ const steps = [
   },
   {
     phase: '06 / RETURN', title: 'The response returns on the same logical stream',
-    summary: 'The bounded response travels back through the existing data socket. A transport acknowledgement is not an application success and an ambiguous side effect is never replayed automatically.',
+    summary: 'The exit sends the reply over the existing data socket. As the relay reads it, WINDOW_UPDATE lets the exit send more. A slow reader limits how much data is in flight.',
     nodes: ['service', 'envoy-1', 'envoy-2', 'exit-a', 'exit-b', 'tunnel', 'relay', 'caller'], wires: ['response', 'data'], packets: ['response'],
     headers: 'Approved response headers only; no upstream cookies or credentials',
     selectors: 'Operation ID and stream direction remain stable through the carrier.',
-    proof: 'Ordered FIN/ACK evidence; application completion is a separate result.',
+    proof: 'ACK confirms receipt and FIN ends a direction. Application success needs its own result. The tunnel never retries an uncertain side effect.',
     forwarded: 'No redirect follow and no new inbound device connection.',
     terminal: 'Original consumer HTTP/SSE response',
   },
@@ -309,7 +309,7 @@ function render() {
       <div class="rp-lifecycle-grid"><article class="rp-lifecycle-card"><span class="rp-card-number">01</span><h4>WebSocket rotation</h4><p>Default interval is 300 seconds. Prepare one candidate data socket, quiesce admission, freeze immutable per-stream/direction fences in both directions, drain contiguous ACKs, commit, then retire the old carrier. Abort before COMMIT returns to the old carrier without replaying the request.</p><div class="rp-sequence"><span>PREPARE</span><b>→</b><span>QUIESCE</span><b>→</b><span>FROZEN</span><b>→</b><span>DRAIN</span><b>→</b><span>COMMIT</span><b>→</b><span>RETIRE</span></div><a href="https://github.com/andymac4182/agentuplink/blob/main/docs/protocol.md#scheduled-handover-prepare-fence-drain-commit-retire">Read the rotation contract ↗</a></article><article class="rp-lifecycle-card"><span class="rp-card-number">02</span><h4>Rolling mTLS replacement</h4><p>Generate a fresh private key and CSR locally, obtain approval, install the successor, restart and verify A, then independently restart and verify B. Socket rotation never switches the pinned certificate.</p><div class="rp-sequence"><span>LOCAL KEY</span><b>→</b><span>CSR</span><b>→</b><span>APPROVE</span><b>→</b><span>VERIFY A</span><b>→</b><span>VERIFY B</span></div><a href="/docs#rolling-mtls">Read the rolling mTLS notes ↗</a></article></div>
     </div>
 
-    <div class="rp-source-row"><p><strong>Trace the contracts in the docs:</strong> <a href="/docs/tenant-routing">tenant routing</a>, <a href="/docs/http-proxy#envoy">HTTP proxy + Envoy</a>, <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/protocol.md#key-proof-in-protocol">key proof in protocol</a>, and <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/device-certificate-lifecycle.md#renewal-and-revocation">certificate replacement</a>.</p><p class="rp-boundary">CloudFront passthrough and direct mTLS are both trusted-path variants; neither creates end-to-end encryption through a relay.</p></div>
+    <div class="rp-source-row"><p><strong>Trace the contracts in the docs:</strong> <a href="/docs/tenant-routing">tenant routing</a>, <a href="/docs/production#round-trips">tunnel latency</a>, <a href="/docs/http-proxy#envoy">HTTP proxy + Envoy</a>, <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/protocol.md#key-proof-in-protocol">key proof in protocol</a>, and <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/device-certificate-lifecycle.md#renewal-and-revocation">certificate replacement</a>.</p><p class="rp-boundary">CloudFront passthrough and direct mTLS are both trusted-path variants; neither creates end-to-end encryption through a relay.</p></div>
   </section>`;
 }
 

@@ -20,13 +20,17 @@ for connectivity and edge certificate checks. Never point the capacity test at a
    Use an existing VPC and a public subnet in the same VPC that assigns a
    public IPv4 address and routes outbound traffic through an internet gateway.
    Check instance availability, the account's logging configuration and billing.
-   The template creates one On-Demand host, one 16 GiB encrypted
+   The template creates one On-Demand host, one encrypted 16 GiB (default)
    gp3 root volume, a security group, a temporary instance profile, a role
    and a policy for Systems Manager. EC2, the address and storage incur charges.
    The `InstanceType` parameter defaults to `c8g.4xlarge` (16 cores).
    Choose `c8g.16xlarge` (64 cores) explicitly to investigate CPU contention.
    Check quota, availability and hourly price for that size first. More
    cores leave per-stream credit and the number of data sockets unchanged.
+   For a separately budgeted three-hour fleet test with a local build,
+   use `RootVolumeGiB=32` and `ShutdownMinutes=165` on a **new** stack.
+   Keep the defaults of 16 GiB and 51 minutes for a one-hour run.
+   Never rely on a stack update to reschedule shutdown.
 3. Validate the template and review a CREATE change set with `CAPABILITY_IAM`.
    The role, session and data do not need access to the demo account's
    application resources. The caller operating the stack needs permission to
@@ -44,8 +48,8 @@ Three AWS Guard controls need review for this short-lived fixture.
 
 Execute the reviewed change set and record the EC2 launch time in UTC, the
 instance ID, root volume ID, security group and IAM resources. Set a separate
-operator deadline for cleanup. The host requests poweroff 51 minutes after
-its startup script runs. Instance-initiated shutdown terminates the host and
+operator deadline for cleanup. The host requests poweroff after the chosen
+number of minutes from startup. Instance-initiated shutdown terminates the host and
 deletes its disk. **The stack and its other resources still need deletion.**
 
 Check that the instance has the expected architecture and size, no ingress
@@ -156,6 +160,58 @@ diagnostic incomplete even when all receipts match. Use the
 to investigate delays on machines without perf. Include the same
 `--bin-dir` in each command. Leave time to retrieve the reports and
 delete the stack before the operator deadline.
+
+### Check a mostly idle fleet
+
+The [fleet exercise](exit-fleets.md#run-the-disposable-test) needs a
+source checkout and the workspace Rust toolchain. The test-only SDK
+worker ships as source. On the dedicated host, install the prerequisites
+above and use the same revision for the two binaries, test worker and
+scripts. In a private shell as the test user with the private OpenSSL
+and Node runtime on the path, start with the 128-exit group check in
+that guide. Confirm the pinned commit and save the build identifiers.
+
+```bash
+git rev-parse HEAD
+rustc --version
+sha256sum target/release/tunnel-{relay,exit-node} target/release/examples/http_fleet
+```
+
+Then follow the guide's descriptor, memory and port preflight. Use the
+20,000-connection command in an isolated process restricted to loopback.
+Run the individual exit and the group sequentially, with separate output
+directories. Keep time for setup, the ramp, rechecking owners, draining
+the fixture and deleting the stack. Each run spends at least 515 seconds
+in timed traffic alone. With a ramp of 150 exits per second, allow at
+least another 134 seconds to establish the sessions.
+
+Check that every ownership checkpoint passed and that the independently
+counted TCP connections match the relay. Keep the reports even when a
+rate threshold failed. These runs test one rotation during small requests
+and reuse the same connections for the other sizes. Use the separate
+capacity suite to exercise a full rotation for each size.
+
+### Compare HTTP windows separately
+
+The optional [window comparison](http-load.md#measure-larger-http-windows)
+uses a fresh local fixture for each setting, including simulated tunnel
+delay. It needs at least 36 minutes of measured traffic plus overhead.
+Schedule it separately from the capacity runs and leave time for setup,
+report transfer and cleanup within the approved lifetime.
+
+```bash
+python3 -I -B scripts/http-load-windows.py "$HOME/window-results" --bin-dir "$HOME/bin"
+```
+
+After copying each `report.json` with its parent directory name, run
+the same script locally with the report root and `--summary-only`.
+
+The [concurrency comparison](http-load.md#how-many-requests-should-run-at-once)
+needs **57 minutes 36 seconds of measurement alone**. Setup, warm-up,
+drain, retrieval and teardown take additional time. A one-hour instance
+window is too short. Use the [Linux runner](http-load.md#run-on-a-clean-linux-runner)
+or a host with enough time remaining. Add `--concurrency` on both the
+measurement and summary commands and choose a new directory.
 
 ## Retain the reports and delete the stack
 

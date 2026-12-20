@@ -815,7 +815,8 @@ device_canary = "my-device"
 # [limits]
 # max_streams = 64                   # 1..=64
 # max_queue_frames = 128             # 1..=1024
-# max_queue_bytes = 8388608          # 262144..=8388608
+# max_queue_bytes = 8388608          # 262144..=8388608 with the default HTTP window
+# http_window_kib = 128              # see the separate larger-window settings
 # grant_timeout_ms = 5000            # 1..=5000
 # operation_timeout_ms = 30000       # 1..=300000
 ```
@@ -826,6 +827,10 @@ device_canary = "my-device"
 - If `[exports]` is omitted the profile gets one export named `echo`, which matches no catalog service UUID; always write the table.
 - Other export types (`http-forward` with an `mcp` or `acp` table, `fs`) take the same tables the `tunnel-exit-node` executable takes; [mcp.md](mcp.md), [acp.md](acp.md) and [filesystem-api.md](filesystem-api.md) own them, and the example catalog files in `examples/` show the matching export table in their comments. Filesystem exports are refused on Windows. **Computer-control (CUA) exports are never enabled through the addon.**
 - The profile's `[supervisor]` table has no effect: the addon runs without the status socket and without a profile lock, so **run one client per device identity** (section 6.6).
+
+For bulk HTTP forwarding, read the [larger window settings](http-forwarding.md#larger-http-windows)
+before increasing the exit queue. A larger grant requires support at
+both ends and a separate memory budget per session.
 
 ### 6.3 PEM credentials and where they come from
 

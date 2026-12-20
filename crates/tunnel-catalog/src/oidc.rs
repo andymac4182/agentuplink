@@ -329,8 +329,8 @@ impl OidcVerifier {
     }
 
     /// [`OidcVerifier::validate_token`] without the configured-scope check,
-    /// so [`OidcVerifier::authenticate_access`] can apply every scope check
-    /// after the identity lookup.
+    /// so [`OidcVerifier::authenticate_access`] can defer scope refusals until
+    /// the identity and expiry checks have completed.
     fn validate_token_claims(&self, token: &str) -> Result<ValidatedClaims, OidcError> {
         if token.is_empty() || token.len() > self.config.max_token_bytes {
             return Err(OidcError::InvalidToken);
@@ -422,8 +422,9 @@ impl OidcVerifier {
         tenant_id: Option<Uuid>,
     ) -> Result<AuthenticatedConsumer, OidcError> {
         Ok(self
-            .authenticate_access(catalog, authorization, tenant_id, None)
+            .authenticate_access(catalog, authorization, tenant_id, None, None)
             .await?
+            .0
             .consumer)
     }
 
@@ -437,7 +438,29 @@ impl OidcVerifier {
         required_scope: &str,
     ) -> Result<ValidatedAccessToken, OidcError> {
         let required_scope = non_empty(required_scope.to_owned(), "OIDC scope")?;
-        self.authenticate_access(catalog, authorization, tenant_id, Some(&required_scope))
+        self.authenticate_access(
+            catalog,
+            authorization,
+            tenant_id,
+            Some(&required_scope),
+            None,
+        )
+        .await
+        .map(|(v, _)| v)
+    }
+
+    /// Authenticate for the service's operation. A supporting catalog may
+    /// read the exact device and grant, or prefetch candidates for the
+    /// relay. The selected group member always needs its own fresh read.
+    pub async fn authenticate_for_service(
+        &self,
+        catalog: &dyn Catalog,
+        authorization: &str,
+        tenant_id: Option<Uuid>,
+        query: crate::ServiceQuery<'_>,
+    ) -> Result<(ValidatedAccessToken, Option<crate::ServiceRead>), OidcError> {
+        let scope = non_empty(query.operation().to_owned(), "OIDC scope")?;
+        self.authenticate_access(catalog, authorization, tenant_id, Some(&scope), Some(query))
             .await
     }
 
@@ -447,39 +470,66 @@ impl OidcVerifier {
         authorization: &str,
         tenant_id: Option<Uuid>,
         required_scope: Option<&str>,
-    ) -> Result<ValidatedAccessToken, OidcError> {
+        query: Option<crate::ServiceQuery<'_>>,
+    ) -> Result<(ValidatedAccessToken, Option<crate::ServiceRead>), OidcError> {
         let token = bearer_token(authorization)?;
         if token.len() > self.config.max_token_bytes {
             return Err(OidcError::InvalidToken);
         }
         let claims = self.validate_token_claims(token)?;
-        let consumer = catalog
-            .resolve_consumer(&claims.issuer, &claims.subject, tenant_id)
-            .await
+        // Only a signed token with every required scope can request a
+        // service read. An insufficient scope still takes the identity-only
+        // path. Defer that refusal until identity and expiry are checked.
+        let scoped = self.require_configured_scopes(&claims).is_ok()
+            && required_scope.is_none_or(|scope| claims.scopes.contains(scope));
+        let resolved = if let Some(query) = query.filter(|_| scoped) {
+            catalog
+                .resolve_consumer_for_service(
+                    &claims.issuer,
+                    &claims.subject,
+                    tenant_id,
+                    query,
+                    Utc::now(),
+                )
+                .await
+        } else {
+            catalog
+                .resolve_consumer(&claims.issuer, &claims.subject, tenant_id)
+                .await
+                .map(|v| v.map(|consumer| (consumer, None)))
+        };
+        let (consumer, candidates) = resolved
             .map_err(OidcError::Catalog)?
             .ok_or(OidcError::UnknownConsumer)?;
-        // The catalog lookup is an await boundary.  Do not let a token that
-        // expired while it was in flight create a usable relay identity.
-        if Utc::now() >= claims.expires_at {
+        Ok((
+            claims.bind_consumer(consumer, scoped, Utc::now())?,
+            candidates,
+        ))
+    }
+}
+
+impl ValidatedClaims {
+    // The catalog lookup is an await boundary. A token that expired
+    // while it was in flight cannot create a usable relay identity.
+    fn bind_consumer(
+        self,
+        consumer: AuthenticatedConsumer,
+        scoped: bool,
+        at: DateTime<Utc>,
+    ) -> Result<ValidatedAccessToken, OidcError> {
+        if at >= self.expires_at {
             return Err(OidcError::ClaimsRejected);
         }
-        // M6-C53: the scope checks come after the identity lookup, so
-        // `InsufficientScope` -- which a route answers `403` -- is only ever
-        // said of a token whose signature, claims and consumer all passed.
-        // Checked first, an unknown consumer's token lacking the scope was
-        // told its token was fine and only its scope was wrong.
-        self.require_configured_scopes(&claims)?;
-        if let Some(scope) = required_scope
-            && !claims.scopes.contains(scope)
-        {
+        // M6-C53: only an identified, unexpired consumer gets a 403.
+        if !scoped {
             return Err(OidcError::InsufficientScope);
         }
         Ok(ValidatedAccessToken {
             consumer,
-            issuer: claims.issuer,
-            subject: claims.subject,
-            scopes: claims.scopes,
-            expires_at: claims.expires_at,
+            issuer: self.issuer,
+            subject: self.subject,
+            scopes: self.scopes,
+            expires_at: self.expires_at,
         })
     }
 }
@@ -766,6 +816,9 @@ fn der_positive_integer(contents: &[u8]) -> Result<&[u8], OidcError> {
         _ => Ok(contents),
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::service_verifier;
 
 #[cfg(test)]
 mod tests {
@@ -1268,6 +1321,126 @@ MCowBQYDK2VwAyEA+0dizco+FMBvifqw1ZUJzKYN5gspRlxsvm+MudOfijQ=
         verifier
             .validate_token(&key.sign(&header(Algorithm::EdDSA, ED_KID), &claims))
             .expect("token without nbf validates");
+    }
+
+    pub(crate) fn service_verifier() -> (OidcVerifier, impl Fn(&str) -> String) {
+        let key = EdKey::generate();
+        let config = config(vec![key.approved(ED_KID)])
+            .with_required_scopes(["devices:read".to_owned()])
+            .unwrap();
+        let token = move |scope: &str| {
+            let mut c = claims();
+            c["scope"] = json!(scope);
+            format!("Bearer {}", key.sign(&header(Algorithm::EdDSA, ED_KID), &c))
+        };
+        (OidcVerifier::new(config).unwrap(), token)
+    }
+
+    #[test]
+    fn service_token_must_still_be_live_after_the_read() {
+        let (verifier, token) = service_verifier();
+        let claims = verifier
+            .validate_bearer(&token("devices:read echo:invoke"))
+            .unwrap();
+        let expiry = claims.expires_at;
+        let consumer = crate::AuthenticatedConsumer {
+            tenant_id: uuid::Uuid::new_v4(),
+            principal_id: uuid::Uuid::new_v4(),
+        };
+        assert!(
+            claims
+                .clone()
+                .bind_consumer(
+                    consumer.clone(),
+                    true,
+                    expiry - chrono::Duration::microseconds(1)
+                )
+                .is_ok()
+        );
+        for completed in [expiry, expiry + chrono::Duration::seconds(1)] {
+            for scoped in [true, false] {
+                assert!(matches!(
+                    claims
+                        .clone()
+                        .bind_consumer(consumer.clone(), scoped, completed),
+                    Err(OidcError::ClaimsRejected)
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn service_selection_preserves_unknown_consumer_and_scope_ordering() {
+        use crate::{
+            Catalog, CatalogFixture, MembershipRecord, MembershipRole, MemoryCatalog,
+            PrincipalIdentity, ServiceOwnerQuery, TenantRecord, UserRecord,
+        };
+        use uuid::Uuid;
+        let catalog = MemoryCatalog::new();
+        let (verifier, token) = service_verifier();
+        let caps = [json!({"operations":["echo:invoke"]})];
+        let query = crate::ServiceQuery::Group(ServiceOwnerQuery {
+            group_id: None,
+            service_id: Uuid::new_v4(),
+            service_type: "echo",
+            operation: "echo:invoke",
+            capabilities: &caps,
+        });
+        let check = async |scope: &str| {
+            verifier
+                .authenticate_for_service(&catalog, &token(scope), None, query)
+                .await
+        };
+        assert!(matches!(check("").await, Err(OidcError::UnknownConsumer)));
+        let user_id = Uuid::new_v4();
+        let tenant_id = Uuid::new_v4();
+        catalog
+            .seed_fixture(&CatalogFixture {
+                tenants: vec![TenantRecord {
+                    tenant_id,
+                    display_name: "test".into(),
+                    active: true,
+                }],
+                users: vec![UserRecord {
+                    user_id,
+                    display_name: "test".into(),
+                }],
+                identities: vec![PrincipalIdentity {
+                    issuer: ISSUER.into(),
+                    subject: "consumer-a".into(),
+                    user_id,
+                }],
+                memberships: vec![MembershipRecord {
+                    tenant_id,
+                    user_id,
+                    role: MembershipRole::Member,
+                    active: true,
+                }],
+                ..CatalogFixture::default()
+            })
+            .await
+            .unwrap();
+        for scopes in ["", "echo:invoke", "devices:read"] {
+            assert!(matches!(
+                check(scopes).await,
+                Err(OidcError::InsufficientScope)
+            ));
+        }
+        let (verified, prefetched) = check("echo:invoke devices:read").await.unwrap();
+        assert!(prefetched.is_none());
+        assert_eq!(verified.consumer.principal_id, user_id);
+        assert_eq!(verified.consumer.tenant_id, tenant_id);
+        assert!(matches!(
+            verifier
+                .authenticate_for_service(
+                    &catalog,
+                    &token("devices:read echo:invoke"),
+                    Some(Uuid::new_v4()),
+                    query
+                )
+                .await,
+            Err(OidcError::UnknownConsumer)
+        ));
     }
 
     #[test]

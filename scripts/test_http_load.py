@@ -3,8 +3,10 @@ from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from importlib.util import module_from_spec, spec_from_file_location
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
+import tomllib
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -29,6 +31,102 @@ def result():
 
 
 class Plans(unittest.TestCase):
+    def test_recovery_is_one_bounded_local_burst(self):
+        for payload in ("upload", "download"):
+            cmd = ["recovery", "--payload", payload]
+            args = load.parse_command([*cmd, "--concurrency", "48", "--after-kib", "4096",
+                                       "--http-window-kib", "512"])
+            self.assertEqual((args.target, args.selector, args.connection), ("local", "a", "h2"))
+            self.assertEqual((args.interrupt_kib, args.http_window_kib), (4096, 512))
+            stage, = load.plan(args)
+            self.assertEqual((stage["profile"], stage["warmup"], stage["concurrency"], stage["requests"]),
+                             (payload, 0, 48, 48))
+            for extra in ("--selector group", "--bundle .", "aws", "laptop", "--concurrency 0",
+                          "--concurrency 49", "--after-kib 127", "--after-kib 16385", "--tunnel-rtt-ms 1",
+                          "--concurrency 1 --after-kib 2049", "--require-rotation", "--warmup 1"):
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    load.parse_command([*cmd, *extra.split()])
+        for mode in ("local", "aws", "laptop", "capacity"):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                load.parse_command([mode, "--after-kib", "512"])
+        self.assertIsNone(load.parse_command(["capacity"]).interrupt_kib)
+
+    def test_one_break_and_only_one_retained_recovery_on_a(self):
+        expected = {"a": 1, "b": 0}
+        for connections, cuts, rotations, recoveries, failures in (
+            (3, 1, expected, expected, []),
+            (4, 1, expected, expected, ["INTERRUPTION_MISMATCH"]),
+            (3, 0, expected, expected, ["INTERRUPTION_MISMATCH"]),
+            (3, 1, expected, None, ["RECOVERY_MISMATCH"]),
+            (3, 1, expected, {"a": 0, "b": 0}, ["RECOVERY_MISMATCH"]),
+            (3, 1, {"a": 1, "b": 1}, expected, ["RECOVERY_MISMATCH"]),
+        ):
+            step = dict(failures=[], rotations=rotations, recoveries=recoveries)
+            load.check_interruption(step, connections, cuts)
+            self.assertEqual(step["failures"], failures)
+            self.assertEqual((step["dataInterruptions"], step["tunnelConnectionsA"]), (cuts, connections))
+
+    def test_report_distinguishes_capacity_refusals_without_untrusted_text(self):
+        step = result()
+        step.update(errors={"STREAM_LIMIT": 1, "ADMISSION_LIMIT": 1, "opaque": 1},
+                    failures=["WARMUP", "STREAM_LIMIT"])
+        output = io.StringIO()
+        with redirect_stdout(output):
+            load.report_step(parse("local"), step, step)
+        self.assertIn("errors=STREAM_LIMIT:1,ADMISSION_LIMIT:1,OTHER", output.getvalue())
+        self.assertIn("failures=WARMUP,STREAM_LIMIT", output.getvalue())
+        self.assertNotIn("opaque", output.getvalue())
+
+    def test_report_keeps_timing_and_response_validation_failures_distinct(self):
+        for code in ("INVALID_TIMING_HEADER", "INVALID_TIMING_RANGE", "INVALID_PREFIX",
+                     "SHORT_BODY", "EXTRA_BODY", "INVALID_BODY"):
+            with self.subTest(code=code):
+                step = result()
+                step.update(errors={code: 1, "opaque": 1}, failures=["WARMUP", code, "opaque"])
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    load.report_step(parse("local"), step, step)
+                self.assertIn(f"errors={code}:1,OTHER", output.getvalue())
+                self.assertIn(f"failures=WARMUP,{code},OTHER", output.getvalue())
+                self.assertNotIn("opaque", output.getvalue())
+
+    def test_local_mismatch_offsets_are_bounded_to_the_reply(self):
+        args = load.parse_command(["local", "--profiles", "small", "--steps", "1", "--requests", "2"])
+        stage, = load.plan(args)
+        zero = {"a": 0, "b": 0, "l": 0}
+        step = dict(result(), ok=0, failed=2, errors={"INVALID_BODY": 2}, exits=zero, exitRps=zero,
+                    rps=0, intervals=[dict(second=0, ok=0, failed=2, exits=zero, p95Ms=None)],
+                    failures=["REQUEST_ERRORS"])
+        valid = dict(minOffset=0, maxOffset=255, unconfirmed=0)
+        for counters, expected in [(valid, "0 to 255"), (dict(valid, maxOffset=0, unconfirmed=1), "0"),
+                                   (dict(minOffset=None, maxOffset=None, unconfirmed=2), "none")]:
+            checked = dict(step, bodyMismatches=counters)
+            load.check_result(args, stage, checked)
+            output = io.StringIO()
+            with redirect_stdout(output):
+                load.report_step(args, stage, checked)
+            self.assertIn(f"First differing payload byte (zero-based) · {expected}  ·", output.getvalue())
+        for bad in (None, {}, dict(valid, minOffset=False), dict(valid, minOffset=-1),
+                    dict(valid, maxOffset=256), dict(valid, minOffset=8, maxOffset=7),
+                    dict(valid, unconfirmed=1), dict(valid, unconfirmed=2), dict(valid, unconfirmed=3),
+                    dict(valid, unconfirmed="opaque"), dict(valid, payload="opaque")):
+            with self.subTest(bad=bad):
+                checked = dict(step, bodyMismatches=bad)
+                with self.assertRaises(load.LoadError):
+                    load.check_result(args, stage, checked)
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    load.report_step(args, stage, checked)
+                self.assertNotIn("First differing", output.getvalue())
+                self.assertNotIn("opaque", output.getvalue())
+        with self.assertRaises(load.LoadError):
+            load.check_result(args, stage, dict(result(), bodyMismatches=valid))
+        with self.assertRaises(load.LoadError):
+            load.check_result(args, stage, step)
+        args.target = "aws"
+        with self.assertRaises(load.LoadError):
+            load.check_result(args, stage, dict(step, bodyMismatches=valid))
+
     def test_profile_can_only_target_new_local_processes(self):
         for mode in ("cpu", "cpu-path", "alloc-relay", "alloc-exit"):
             argv = ["profile", "--mode", mode, "--payload", "download"]
@@ -72,6 +170,66 @@ class Plans(unittest.TestCase):
             with self.assertRaises(load.LoadError):
                 load.script_delta(before, reset)
 
+    def test_redis_latency_is_a_bounded_step_peak_per_category(self):
+        def event(name, peak, last=5):
+            return (b"*4\r\n$%d\r\n" % len(name) + name +
+                    b"\r\n:100\r\n:%d\r\n:%d\r\n" % (last, peak))
+
+        def read(raw):
+            return load.parse_redis_peaks(io.BytesIO(raw))
+
+        self.assertEqual(read(b"*0\r\n"), dict(fsync=0, write=0, command=0, other=0))
+        data = (b"*7\r\n" + event(b"command", 29) + event(b"aof-write-active-child", 15)
+                + event(b"fast-command", 11) + event(b"aof-fsync-always", 420, 8)
+                + event(b"aof-write", 8) + event(b"unknown-private-label", 6) + event(b"fork", 19))
+        self.assertEqual(read(data), dict(fsync=420, write=15, command=29, other=19))
+        one = b"*1\r\n" + event(b"command", 20)
+        for invalid in [b"*-1\r\n", b"*129\r\n", b"-ERR sensitive\r\n", one[:-1],
+                        one.replace(b"*4", b"*8"), one.replace(b"$7", b"$129"),
+                        one.replace(b"command\r\n", b"command.."),
+                        one.replace(b":100", b":-1"), one.replace(b":5", b":4"),
+                        one.replace(b":5", b":21"), one.replace(b":20", b":86400001"),
+                        b"*2\r\n" + event(b"command", 7) * 2]:
+            with self.assertRaises(load.LoadError) as error:
+                read(invalid)
+            self.assertNotIn("sensitive", str(error.exception))
+
+    def test_timing_uses_one_local_redis_connection_per_boundary_and_discards_previous_peaks(self):
+        layout = SimpleNamespace(root=Path("fixture"), redis_port=12345)
+        counters = b"cmdstat_eval:calls=4,usec=21\r\n"
+        reply = b"$%d\r\n" % len(counters) + counters + b"\r\n"
+        with patch.object(load.socket, "create_connection") as connect, \
+                patch.object(load.ssl, "create_default_context") as context:
+            tls = context.return_value.wrap_socket.return_value.__enter__.return_value
+            tls.makefile.side_effect = [io.BytesIO(reply + suffix) for suffix in (
+                b":3\r\n", b"*0\r\n", b"-ERR private\r\n")]
+            self.assertEqual(load.redis_sample(layout, start=True), ((4, 21), None))
+            self.assertEqual(load.redis_sample(layout, start=False),
+                             ((4, 21), dict(fsync=0, write=0, command=0, other=0)))
+            self.assertEqual(connect.call_count, 2)
+            connect.assert_called_with(("127.0.0.1", 12345), timeout=2)
+            for call, action in zip(tls.sendall.call_args_list, (b"RESET", b"LATEST"), strict=True):
+                self.assertEqual(call.args[0].count(b"INFO\r\n"), 1)
+                self.assertEqual(call.args[0].count(b"LATENCY\r\n"), 1)
+                self.assertTrue(call.args[0].endswith(action + b"\r\n"))
+            with self.assertRaises(load.LoadError) as error:
+                load.redis_sample(layout, start=True)
+            self.assertNotIn("private", str(error.exception))
+
+    def test_redis_peaks_print_only_fixed_categories_for_local_calls(self):
+        valid = dict(fsync=420, command=17, write=0, other=5)
+        for target, values, visible in [("local", valid, True), ("aws", valid, False),
+                                        ("laptop", valid, False), ("local", dict(valid, private=11), False),
+                                        ("local", dict(valid, command=1), False), ("local", None, False)]:
+            step = result()
+            step.update(redisPeakMs=values, failures=["REQUEST_ERRORS"])
+            output = io.StringIO()
+            with redirect_stdout(output):
+                load.report_step(parse(target), step, step)
+            self.assertEqual("file sync 420 ms" in output.getvalue(), visible)
+            self.assertNotIn("private", output.getvalue())
+            self.assertNotIn("file write 0 ms", output.getvalue())
+
     def test_path_timings_cover_all_and_only_measured_successes(self):
         args = parse("local", "--steps", "1", "--profiles", "small", "--requests", "2", "--path-timing")
         stage, = load.plan(args)
@@ -80,7 +238,20 @@ class Plans(unittest.TestCase):
 
         path = dict(count=2, toOriginMs=timing(1), uploadMs=timing(0), originMs=timing(2),
                     toHeadersMs=timing(3), receiveMs=timing(4), totalMs=timing(10))
+        means = {k: v["mean"] for k, v in path.items() if k != "count"}
         load.check_result(args, stage, dict(result(), pathTiming=path))
+        load.check_result(args, stage, dict(result(), pathTiming=path, cpuWindowMs=10))
+        for bad in (None, True, 0, -1, 750_001, float("nan"), "untrusted"):
+            with self.assertRaises(load.LoadError):
+                load.check_result(args, stage, dict(result(), pathTiming=path, cpuWindowMs=bad))
+        slow = path["slowest"] = dict(count=1, cutoffMs=10, means=means)
+        load.check_result(args, stage, dict(result(), pathTiming=path))
+        for wrong in (None, {}, dict(slow, raw=[1]), dict(slow, count=True), dict(slow, count=2),
+                      dict(slow, means=dict(means, raw=1)), dict(slow, cutoffMs=11),
+                      dict(slow, means=dict(means, totalMs=9)), dict(slow, means=dict(means, uploadMs=1)),
+                      dict(slow, means=dict(means, toOriginMs=True)), dict(slow, cutoffMs=float("nan"))):
+            with self.subTest(slowest=wrong), self.assertRaises(load.LoadError):
+                load.check_path_timing(dict(path, slowest=wrong), 2)
         for bad in [None, {}, dict(path, count=True), dict(path, count=4), dict(path, timestamp=1),
                     dict(path, toOriginMs=None), dict(path, toOriginMs=timing(True)), dict(path, totalMs=timing(11)),
                     dict(path, totalMs=timing(float("nan"))), dict(path, toOriginMs=timing(float("inf"))),
@@ -93,10 +264,29 @@ class Plans(unittest.TestCase):
         args.path_timing = False
         with self.assertRaises(load.LoadError):
             load.check_result(args, stage, dict(result(), pathTiming=path))
-        empty = {name:timing(None) for name in path if name != "count"}
+        empty = {name:timing(None) for name in means}
+        empty["slowest"] = None
         load.check_path_timing(dict(empty, count=0), 0)
         with self.assertRaises(load.LoadError):
             load.check_path_timing(dict(empty, count=0, totalMs=timing(0)), 0)
+
+    def test_console_uses_mean_and_same_call_slowest_group_with_closed_labels(self):
+        def stats(value):
+            return dict(mean=value, p50=value, p95=12, p99=12, max=12)
+        means = dict(toOriginMs=1, uploadMs=0, originMs=0, toHeadersMs=2, receiveMs=7, totalMs=10)
+        path = {k: stats(v) for k, v in dict(means, toHeadersMs=1, totalMs=9).items()}
+        path.update(count=2, slowest=dict(count=1, cutoffMs=10, means=means))
+        step = dict(result(), pathTiming=path)
+        with redirect_stdout(io.StringIO()) as out:
+            load.report_step(parse("local"), step, step)
+        self.assertIn("response body 7.000 ms of 9.000 ms", out.getvalue())
+        self.assertIn("slowest 1 of 2 verified calls", out.getvalue())
+        self.assertIn("returning headers (+1.000 ms)", out.getvalue())
+        means["unsafe-field"] = "do-not-print"
+        with redirect_stdout(io.StringIO()) as out:
+            load.report_step(parse("local"), step, step)
+        self.assertNotIn("Largest mean stage", out.getvalue())
+        self.assertNotIn("do-not-print", out.getvalue())
 
     def test_worker_threads_split_the_same_local_h2_budget(self):
         mode = ["local", "--connection", "h2", "--seconds", "3", "--steps", "4,16",
@@ -248,6 +438,144 @@ class Plans(unittest.TestCase):
                 load.plan(parse(target, "--exit-queue-kib", str(size)))
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
             load.parse_command(["capacity", "--exit-queue-kib", "256"])
+
+    def test_http_window_mode_is_general_local_only_and_has_fixed_queues(self):
+        for size in load.HTTP_WINDOW_KIB:
+            args = parse("local", "--http-window-kib", str(size))
+            self.assertTrue(load.plan(args))
+            self.assertEqual(args.http_window_kib, size)
+        self.assertIsNone(parse("local").http_window_kib)
+        for target in ("aws", "laptop"):
+            with self.assertRaises(load.LoadError):
+                load.plan(parse(target, "--http-window-kib", "512"))
+        for option in ("--relay-queue-kib", "--exit-queue-kib"):
+            with self.assertRaises(load.LoadError):
+                load.plan(parse("local", "--http-window-kib", "512", option, "256"))
+        for bad in ("0", "511", "513", "2048"):
+            with self.subTest(size=bad), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parse("local", "--http-window-kib", bad)
+        for command in (
+            ["capacity", "--http-window-kib", "512"],
+            ["profile", "--mode", "cpu-path", "--payload", "small", "--http-window-kib", "512"],
+        ):
+            with self.subTest(command=command), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                load.parse_command(command)
+
+    def test_queue_control_keeps_the_relay_standard_and_both_exit_queues_large(self):
+        args = parse("local", "--match-http-queues")
+        self.assertTrue(load.plan(args))
+        self.assertEqual(args.http_window_kib, 128)
+        for target in ("aws", "laptop"):
+            with self.assertRaises(load.LoadError):
+                load.plan(parse(target, "--match-http-queues"))
+        for option in ("--relay-queue-kib", "--exit-queue-kib"):
+            with self.assertRaises(load.LoadError):
+                load.plan(parse("local", "--match-http-queues", option, "256"))
+        for command in (["capacity"], ["recovery", "--payload", "download"],
+                        ["local", "--http-window-kib", "512"]):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                load.parse_command([*command, "--match-http-queues"])
+        for ceiling in (128, 512, 1024):
+            with self.subTest(ceiling=ceiling), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                layout = SimpleNamespace(root=root, client_a_config=root / "a.toml",
+                                         client_b_config=root / "b.toml")
+                relay = root / "relay/relay.toml"
+                relay.parent.mkdir()
+                relay.touch()
+                layout.client_a_config.touch()
+                layout.client_b_config.write_text("[limits]\n")
+                load._configure_http_windows(layout, ceiling)
+                self.assertEqual(tomllib.loads(relay.read_text()),
+                                 {"max_queue_bytes": 67108864, "http_window_kib": ceiling})
+                for path in (layout.client_a_config, layout.client_b_config):
+                    self.assertEqual(tomllib.loads(path.read_text()), {"limits": {
+                        "max_queue_bytes": 134217728, "http_window_kib": 1024 if ceiling == 128 else ceiling}})
+        counters = {"le128": 2, "256": 0, "512": 0, "1024": 0}
+        step = dict(result(), metrics={"httpInitialResponseWindows": counters})
+        load.check_http_initial_response_windows(args, step)
+        counters.update({"le128": 1, "256": 1})
+        with self.assertRaises(load.LoadError):
+            load.check_http_initial_response_windows(args, step)
+
+    def test_http_window_config_has_exact_budgets_and_refuses_collisions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            relay = root / "relay.toml"
+            relay.write_text('redis_url = "rediss://127.0.0.1:6379/0"\n')
+            load._apply_http_window_config(
+                relay,
+                {"max_queue_bytes": load.HTTP_WINDOW_RELAY_QUEUE_KIB * 1024,
+                 "http_window_kib": 512},
+                section=None, label="relay")
+            self.assertTrue(relay.read_text().startswith(
+                "max_queue_bytes = 67108864\nhttp_window_kib = 512\n"))
+
+            exit_config = root / "exit.toml"
+            exit_config.write_text('device_id = "synthetic"\n')
+            load._apply_http_window_config(
+                exit_config,
+                {"max_queue_bytes": load.HTTP_WINDOW_EXIT_QUEUE_KIB * 1024,
+                 "http_window_kib": 1024},
+                section="limits", label="exit")
+            self.assertTrue(exit_config.read_text().startswith(
+                "limits.max_queue_bytes = 134217728\nlimits.http_window_kib = 1024\n"))
+
+            relay_collision = root / "relay-collision.toml"
+            relay_collision.write_text("http_window_kib = 512\n")
+            original = relay_collision.read_text()
+            with self.assertRaises(load.LoadError):
+                load._apply_http_window_config(
+                    relay_collision,
+                    {"max_queue_bytes": load.HTTP_WINDOW_RELAY_QUEUE_KIB * 1024,
+                     "http_window_kib": 1024},
+                    section=None, label="relay")
+            self.assertEqual(relay_collision.read_text(), original)
+
+            exit_collision = root / "exit-collision.toml"
+            exit_collision.write_text("[limits]\nmax_queue_bytes = 1\n")
+            original = exit_collision.read_text()
+            with self.assertRaises(load.LoadError):
+                load._apply_http_window_config(
+                    exit_collision,
+                    {"max_queue_bytes": load.HTTP_WINDOW_EXIT_QUEUE_KIB * 1024,
+                     "http_window_kib": 512},
+                    section="limits", label="exit")
+            self.assertEqual(exit_collision.read_text(), original)
+
+    def test_http_window_config_preserves_an_existing_limits_table_and_other_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "exit.toml"
+            limits = {"max_queue_bytes": 134217728, "http_window_kib": 512}
+            original = "device_id = 'demo'\n[limits] # existing\nmax_streams = 12\n"
+            path.write_text(original)
+            load._apply_http_window_config(path, limits, section="limits", label="exit")
+            self.assertEqual(load.tomllib.loads(path.read_text()), {
+                "device_id": "demo", "limits": {"max_streams": 12, **limits}})
+            for fixture in ('note = """\n[limits]\n"""\n' + original,
+                            "limits.max_streams = 12\n", "[limits]\ninvalid"):
+                path.write_text(fixture)
+                with self.assertRaises(load.LoadError):
+                    load._apply_http_window_config(path, limits, section="limits", label="exit")
+                self.assertEqual(path.read_text(), fixture)
+
+    def test_http_initial_response_windows_allow_lower_grants_but_bound_accounting(self):
+        args = parse("local", "--http-window-kib", "512", "--steps", "1",
+                     "--profiles", "small", "--requests", "2")
+        stage, = load.plan(args)
+        lower = {"le128": 2, "256": 0, "512": 0, "1024": 0}
+        load.check_result(args, stage, dict(result(), metrics={"httpInitialResponseWindows": lower}))
+        for counters in (
+            None,
+            {"le128": 1, "256": 0, "512": 0, "1024": 0},
+            {"le128": 2, "256": 1, "512": 0, "1024": 0},
+            {"le128": 2, "256": 0, "512": 0, "1024": 1},
+            {"le128": 2, "256": 0, "512": 0},
+            {"le128": 2, "256": 0, "512": 0, "1024": 0, "extra": 0},
+        ):
+            with self.subTest(counters=counters), self.assertRaises(load.LoadError):
+                metrics = {} if counters is None else {"httpInitialResponseWindows": counters}
+                load.check_result(args, stage, dict(result(), metrics=metrics))
 
     def test_capacity_preset_is_local_only_and_cannot_silently_lower_the_target(self):
         for selector in ("a", "b", "group"):
@@ -427,8 +755,8 @@ class Plans(unittest.TestCase):
             load.reconcile([step], origins, 2)
 
     def test_reconnection_is_not_counted_as_rotation(self):
-        before = {"a": ("a", 1, 1), "b": ("b", 2, 2)}
-        after = {"a": ("a", 1, 2), "b": ("b", 2, 3)}
+        before = {"a": ("a", 1, 1, 1), "b": ("b", 2, 2, 0)}
+        after = {"a": ("a", 1, 2, 1), "b": ("b", 2, 3, 0)}
         step = result()
         load.check_sessions(step, before, after, True)
         self.assertEqual(step["rotations"], {"a": 1, "b": 1})
@@ -436,11 +764,130 @@ class Plans(unittest.TestCase):
         step = result()
         load.check_sessions(step, before, before, True)
         self.assertEqual(step["failures"], ["ROTATION_MISSING"])
-        after["b"] = ("replacement", 3, 9)
+        after["b"] = ("replacement", 3, 9, 0)
         step = result()
         load.check_sessions(step, before, after, True)
         self.assertEqual(step["failures"], ["SESSION_CHANGED"])
         self.assertNotIn("replacement", json.dumps(step))
+
+    def test_socket_recovery_cannot_stand_in_for_scheduled_rotation(self):
+        before = {"a": ("a", 1, 3, 2), "b": ("b", 2, 0, 0)}
+        after = {"a": ("a", 1, 4, 3), "b": ("b", 2, 2, 1)}
+        step = result()
+        load.check_sessions(step, before, after, True)
+        self.assertEqual(step["rotations"], {"a": 1, "b": 2})
+        self.assertEqual(step["recoveries"], {"a": 1, "b": 1})
+        self.assertEqual(step["failures"], ["ROTATION_MISSING"])
+        step = result()
+        load.check_sessions(step, before, {**after, "a": ("a", 1, 5, 3)}, True)
+        self.assertFalse(step["failures"])
+        for invalid in [None, 1, 4]:
+            step = result()
+            load.check_sessions(step, before, {**after, "a": ("a", 1, 4, invalid)}, False)
+            self.assertEqual(step["failures"], ["SESSION_CHANGED"])
+
+    def test_legacy_status_does_not_prove_rotation(self):
+        for required in [True, False]:
+            step = result()
+            load.check_sessions(step, {"l": ("l", 1, 0, None)}, {"l": ("l", 1, 1, None)}, required)
+            self.assertEqual(step["failures"], ["ROTATION_UNCLASSIFIED"] if required else [])
+            self.assertEqual(step["rotations"], {"l": 1})
+            self.assertNotIn("recoveries", step)
+
+    def test_supervisor_status_counters_are_validated_before_subtraction(self):
+        def snapshot(**counters):
+            session = dict(session_id="private", epoch=1, **counters)
+            payload = json.dumps(dict(result=dict(session=session, state="ready")))
+            with patch.object(load.subprocess, "run", return_value=SimpleNamespace(stdout=payload)):
+                return load.session_snapshot("test", Path("client.toml"))
+
+        self.assertEqual(snapshot(rotations_completed=2), ("private", 1, 2, None))
+        self.assertEqual(snapshot(rotations_completed=2, recoveries_completed=1), ("private", 1, 2, 1))
+        for total, recovered in [(2, True), (2, 3), (2, -1), (False, 0), (2**64, 0), (-1, 0), (2, None)]:
+            with self.subTest(total=total, recovered=recovered), self.assertRaises(load.LoadError):
+                snapshot(rotations_completed=total, recoveries_completed=recovered)
+
+    @unittest.skipUnless(os.name == "posix", "uses a private socketpair")
+    def test_resource_signals_take_exactly_two_snapshots_and_join_on_abort(self):
+        with patch.object(load, "endpoint_snapshot", side_effect=["start", "end"]) as sample:
+            with load.measurement_boundaries(None, True) as (fd, snapshots):
+                self.assertEqual(snapshots, [])
+                for signal, count in [(b"B", 1), (b"E", 2)]:
+                    os.write(fd, signal)
+                    self.assertEqual(os.read(fd, 1), signal)
+                    self.assertEqual(len(snapshots), count)
+                self.assertEqual(snapshots, ["start", "end"])
+            with load.measurement_boundaries(None, False) as (fd, snapshots):
+                self.assertIsNone(fd)
+                self.assertEqual(snapshots, [])
+            with self.assertRaisesRegex(RuntimeError, "setup"):
+                with load.measurement_boundaries(None, True):
+                    raise RuntimeError("setup")
+            with self.assertRaises(load.LoadError):
+                with load.measurement_boundaries(None, True) as (fd, snapshots):
+                    os.write(fd, b"E")
+            self.assertEqual(sample.call_count, 2)
+
+    @unittest.skipUnless(os.name == "posix", "uses a private socketpair")
+    def test_parallel_caller_coordinates_snapshots_before_returning_its_summary(self):
+        args = parse("local", "--selector", "a", "--profiles", "small", "--steps", "4",
+                     "--generator-workers", "2", "--connection", "h2", "--warmup", "2",
+                     "--seconds", "1", "--rate", "2", "--path-timing")
+        stage, = load.plan(args)
+        config = dict(selector="a", pathTiming=True, service="11111111-1111-4111-8111-111111111111",
+                      id="22222222-2222-4222-8222-222222222222",
+                      ca="-----BEGIN CERTIFICATE-----", port=11223, metricsPort=11224)
+        popen = load.subprocess.Popen
+
+        def local_caller(command, **kwargs):
+            preload = str(load.HERE / "test-http-load-path.cjs")
+            return popen([command[0], "--require", preload, *command[1:]],
+                         env={**os.environ, "HTTP_LOAD_PATH_PARALLEL_FIXTURE": "1"}, **kwargs)
+
+        with patch.object(load.subprocess, "Popen", side_effect=local_caller), \
+                patch.object(load, "endpoint_snapshot", side_effect=["start", "end"]), \
+                load.measurement_boundaries(None, True) as (fd, snapshots):
+            step = load.measure(args, stage, config, b"path-fixture-token", timing_fd=fd)
+        self.assertEqual(snapshots, ["start", "end"])
+        self.assertEqual(step["failures"], [])
+        self.assertEqual((step["warmupExits"]["a"], step["ok"], step["pathTiming"]["count"]), (2, 2, 2))
+        self.assertEqual(step["pathTiming"]["slowest"]["count"], 1)
+        self.assertGreaterEqual(step["cpuWindowMs"], step["elapsedMs"] + 95)
+        self.assertGreater(step["generatorCpuMs"], 0)
+
+    def test_process_snapshot_retry_keeps_a_single_observation(self):
+        first = (1, {"relay": (0, 10), "redis": (0, 10)})
+        different = (2, {"exitA": (0, 10)})
+        full = (3, {k: (0, 10) for k in load.FIXTURE_PROCESSES})
+        for attempts, expected in [([full], full), ([first, full], full), ([first, different], first),
+                                   ([different, first], first), ([(1, {}), (2, {})], (2, {}))]:
+            with self.subTest(expected=expected), patch.object(load, "process_snapshot", side_effect=attempts) as take:
+                self.assertEqual(load.endpoint_snapshot(object()), expected)
+                self.assertEqual(take.call_count, len(attempts))
+
+    def test_cpu_path_requires_all_process_deltas_and_the_caller(self):
+        before = (10, {name: (1, 100) for name in load.FIXTURE_PROCESSES})
+        after = {name: (2, 100) for name in load.FIXTURE_PROCESSES}
+        for observer, caller, missing, fail in [
+            ("cpu-path", 0.01, None, False), ("cpu-path", 0, None, True),
+            ("cpu-path", 1, "originB", True), ("cpu-path", 1, "relay", True),
+            ("cpu-path", None, None, True), ("cpu-path", True, None, True),
+            ("cpu-path", float("nan"), None, True), ("cpu-path", -1, None, True),
+            (None, 1, "exitA", False), ("alloc-exit", None, "exitB", False),
+        ]:
+            with self.subTest(observer=observer, caller=caller, missing=missing):
+                step = result()
+                step["generatorCpuMs"] = caller
+                finish = {k: v for k, v in after.items() if k != missing}
+                load.record_process_usage(step, before, (11, finish), [], observer)
+                self.assertEqual(step["failures"], ["HEALTH_SNAPSHOT_UNAVAILABLE"] if fail else [])
+                self.assertEqual(step["processes"].keys(), finish.keys())
+                self.assertEqual(step["ok"], 2)
+        for value in (0, 1):
+            step = {**result(), "generatorCpuMs": 1}
+            finish = {**after, "exitA": (value, 100)}
+            load.record_process_usage(step, before, (11, finish), [], "cpu-path")
+            self.assertEqual(step["failures"], ["HEALTH_SNAPSHOT_UNAVAILABLE"])
 
     def test_resource_deltas_ignore_missing_or_reset_processes(self):
         before = (10, {"relay": (10, 500), "redis": (6, 400)})
@@ -498,6 +945,26 @@ upstream = "{self.upstream}"
             with load.laptop(self.base):
                 self.fail("must not launch")
         start.assert_not_called()
+
+    def test_laptop_reconnect_between_steps_and_during_final_probe(self):
+        first, second = ("unpublished", 1, 2, 0), ("new-session", 2, 0, 0)
+        for gap, snapshots, calls in [
+            ("between", [first, first, second, second], 1),
+            ("final", [first, first, first, first, second], 2),
+            ("stable", [first] * 5, 2),
+        ]:
+            args = parse("laptop", "--bundle", str(self.base), "--profiles", "small", "--steps", "1,2")
+            report = {"steps": []}
+            with self.subTest(gap=gap), patch.object(load, "laptop", return_value=nullcontext(None)), \
+                 patch.object(load, "session_snapshot", side_effect=snapshots), \
+                 patch.object(load, "ready", return_value=True), patch.object(load, "report_step"), \
+                 patch.object(load.demo, "fresh_token", return_value=b"placeholder-only"), \
+                 patch.object(load, "measure", side_effect=[result(), result()]) as send:
+                load.live(args, load.plan(args), report)
+                self.assertEqual(send.call_count, calls)
+                self.assertEqual(report["steps"][-1]["failures"], [] if gap == "stable" else ["SESSION_CHANGED"])
+                self.assertNotIn("new-session", json.dumps(report))
+                self.assertNotIn("unpublished", json.dumps(report))
 
     def test_missing_route_stops_before_payload_and_output_hides_issuer_data(self):
         out = self.base / "report"

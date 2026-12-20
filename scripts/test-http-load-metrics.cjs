@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 const { test } = require('node:test');
 
-const { sample, summarize } = require('./http-load-metrics.cjs');
+const { sample, summarize, rampSummary } = require('./http-load-metrics.cjs');
 
 const SERIES = [
   '# HELP tunnel_relay_ready ready',
@@ -61,6 +61,11 @@ const SERIES = [
   'tunnel_relay_consumer_refusals_total{route="http-forward",stage="grant"} 1',
   'tunnel_relay_build_info{version="canary-must-not-escape"} 1',
 ].join('\n') + '\n';
+
+function httpWindowSeries(values = {le128:1, '256':2, '512':3, '1024':4}) {
+  return Object.entries(values).map(([window, value]) =>
+    `tunnel_relay_http_initial_response_windows_total{window_kib="${window}"} ${value}`).join('\n') + '\n';
+}
 
 function listen(handler) {
   return new Promise((resolve, reject) => {
@@ -136,6 +141,11 @@ test('summarize reports fixed ranges, deltas and the actor lower bound', () => {
       assert.equal(result.counters.dispatches, 8);
       assert.equal(result.counters.failures.consumerWriteTimeouts, 1);
       assert.equal(result.actorBusyFractionLowerBound, 0.004);
+      secondMetrics.counters.listenerCapacityRefusals.device += 3;
+      const ramp = rampSummary([first, {at:2_000, metrics:secondMetrics}]);
+      assert.deepEqual(ramp, {sampleCount:2, durationMs:1000, peakSessions:3, peakSockets:6, peakQueue:5,
+        queueCapacity:8, peakDevicePressure:1, uncertainOwners:0, deviceRefusals:3,
+        registrationConflicts:0, actorBusyMicroseconds:4000});
       assert.equal(result.counters.actorCommands, 5);
       assert.equal(result.counters.actorBusyMicroseconds, 4000);
       assert.doesNotThrow(() => JSON.stringify(result));
@@ -143,6 +153,151 @@ test('summarize reports fixed ranges, deltas and the actor lower bound', () => {
       await close(server);
     }
   });
+});
+
+test('keeps unavailable caller lookups separate from unknown callers and grant refusals', async () => {
+  const denied = (stage, value, route = 'http-forward') =>
+    `tunnel_relay_consumer_refusals_total{route="${route}",stage="${stage}"} ${value}\n`;
+  const unavailable = 'identity_lookup_unavailable';
+  let suffix = '';
+  const server = await listen((_request, response) => response.end(SERIES + suffix));
+  try {
+    const {port} = server.address();
+    const first = await sample(port);
+    suffix = denied(unavailable, 48) + denied(unavailable, 1, 'echo') + denied('identity', 2);
+    const second = await sample(port);
+    second.at = first.at + 1_000;
+    assert.equal(first.metrics.counters.requestRefusalsByStage[unavailable], 0);
+    const counts = summarize([first, second]).counters.requestRefusalsByStage;
+    assert.equal(counts[unavailable], 49);
+    assert.equal(counts.identity, 2);
+    assert.equal(counts.grant, 0);
+    for (const invalid of [denied('unknown_stage', 1), denied(unavailable, 1, 'unknown_route'),
+      denied(unavailable, -1), denied(unavailable, 1) + denied(unavailable, 2)]) {
+      suffix = invalid;
+      await assert.rejects(sample(port), /invalid relay metrics evidence/);
+    }
+  } finally {
+    await close(server);
+  }
+});
+
+test('attributes cancellation failures only to fixed causes and rejects partial samples', async () => {
+  const counters = (encoding, byte_budget, writer_full, writer_closed) =>
+    Object.entries({encoding, byte_budget, writer_full, writer_closed}).map(([key, value]) =>
+      `tunnel_relay_http_cancel_refusals_total{reason="${key}"} ${value}\n`).join('');
+  let suffix = counters(2, 1, 6, 7);
+  const server = await listen((_request, response) => {
+    response.writeHead(200);
+    response.end(SERIES + suffix);
+  });
+  try {
+    const {port} = server.address();
+    const first = await sample(port);
+    suffix = counters(3, 3, 9, 11);
+    const second = await sample(port);
+    second.at = first.at + 1_000;
+    assert.deepEqual(summarize([first, second]).httpCancelRefusals,
+      {encoding:1, byte_budget:2, writer_full:3, writer_closed:4});
+    for (const invalid of [suffix.split('\n')[0] + '\n', suffix + suffix,
+      suffix.replace('encoding', 'unrecognized'), counters(1, 2, 3, -1)]) {
+      suffix = invalid;
+      await assert.rejects(sample(port), /invalid relay metrics evidence/);
+    }
+  } finally {
+    await close(server);
+  }
+});
+
+test('counts delayed credit once per retry path and rejects inconsistent samples', async () => {
+  const triggers = (read, command, sweep) => Object.entries({read, command, sweep}).map(([key, value]) =>
+    `tunnel_relay_http_delayed_credit_bytes_total{trigger="${key}"} ${value}\n`).join('');
+  let suffix = triggers(1, 2, 3);
+  const server = await listen((_request, response) => {
+    response.writeHead(200);
+    response.end(SERIES + suffix);
+  });
+  try {
+    const {port} = server.address();
+    const first = await sample(port);
+    suffix = triggers(12, 1048578, 10);
+    const second = await sample(port);
+    second.at = first.at + 1_000;
+    assert.deepEqual(summarize([first, second]).httpDelayedCreditBytes,
+      {read:11, command:1048576, sweep:7});
+    const middle = structuredClone(second);
+    middle.at -= 500;
+    middle.metrics.httpDelayedCreditBytes.sweep = 0;
+    assert.throws(() => summarize([first, middle, second]), /invalid relay metrics evidence/);
+    delete middle.metrics.httpDelayedCreditBytes;
+    assert.throws(() => summarize([first, middle]), /invalid relay metrics evidence/);
+    assert.throws(() => summarize([middle, second]), /invalid relay metrics evidence/);
+    for (const invalid of [
+      triggers(1, 2, 3).split('\n')[0] + '\n',
+      triggers(1, 2, 3) + triggers(1, 2, 3),
+      triggers(1, 2, 3).replace('sweep', 'unrecognized'),
+      triggers(1, 2, -1),
+    ]) {
+      suffix = invalid;
+      await assert.rejects(sample(port), /invalid relay metrics evidence/);
+    }
+  } finally {
+    await close(server);
+  }
+});
+
+test('parses all four optional HTTP initial response windows and emits deltas', async () => {
+  let calls = 0;
+  const server = await listen((_request, response) => {
+    response.writeHead(200);
+    response.end(SERIES + httpWindowSeries(calls++ ? {le128:7, '256':8, '512':10, '1024':11}
+      : {le128:2, '256':3, '512':4, '1024':5}));
+  });
+  try {
+    const {port} = server.address();
+    const first = await sample(port);
+    const second = await sample(port);
+    second.at = first.at + 1_000;
+    assert.deepEqual(first.metrics.httpInitialResponseWindows, {le128:2, '256':3, '512':4, '1024':5});
+    assert.deepEqual(summarize([first, second]).httpInitialResponseWindows,
+      {le128:5, '256':5, '512':6, '1024':6});
+  } finally {
+    await close(server);
+  }
+});
+
+test('HTTP initial response windows are all-or-none and monotonic', async () => {
+  const server = await listen((_request, response) => {
+    response.writeHead(200);
+    response.end(SERIES + httpWindowSeries({le128:2, '256':3, '512':4, '1024':5}));
+  });
+  try {
+    const {port} = server.address();
+    const first = await sample(port);
+    const reset = structuredClone(first);
+    reset.at += 1_000;
+    reset.metrics.httpInitialResponseWindows['256'] = 0;
+    assert.throws(() => summarize([first, reset]), /invalid relay metrics evidence/);
+  } finally {
+    await close(server);
+  }
+
+  for (const suffix of [
+    'tunnel_relay_http_initial_response_windows_total{window_kib="le128"} 1\n',
+    httpWindowSeries() + 'tunnel_relay_http_initial_response_windows_total{window_kib="le128"} 1\n',
+    httpWindowSeries({le128:1, '256':2, '512':3, '1024':4})
+      .replace('window_kib="1024"', 'window_kib="2048"'),
+  ]) {
+    const invalid = await listen((_request, response) => {
+      response.writeHead(200);
+      response.end(SERIES + suffix);
+    });
+    try {
+      await assert.rejects(sample(invalid.address().port), /invalid relay metrics evidence/);
+    } finally {
+      await close(invalid);
+    }
+  }
 });
 
 test('summarize rejects incomplete, unordered and reset evidence', () => {
@@ -172,6 +327,50 @@ test('sample refuses non-200, malformed and over-sized bodies', async () => {
     }
   } finally {
     await Promise.all(servers.map(close));
+  }
+});
+
+test('fleet maintenance samples preserve maxima, backlog ranges and counter deltas', async () => {
+  const names = ['policy_ticks_total', 'policy_tick_microseconds_total', 'policy_tick_max_microseconds',
+    'maintenance_due_dispatches_total', 'maintenance_identity_rechecks_total',
+    'maintenance_oldest_confirmed_lease_age_milliseconds', 'maintenance_queued', 'maintenance_in_flight',
+    'maintenance_identity_lookup_errors_total', 'maintenance_identity_timeouts_total', 'maintenance_renew_errors_total',
+    'maintenance_unknown_owner_writes_total', 'maintenance_unknown_owner_readbacks_total', 'maintenance_authority_session_closures_total'];
+  const valid = names.map((name, i) => 'tunnel_relay_actor_' + name + ' ' + (10 + i) + '\n').join('');
+  let suffix = valid;
+  const server = await listen((_request, response) => response.end(SERIES + suffix));
+  try {
+    const {port} = server.address();
+    const first = await sample(port);
+    const last = structuredClone(first);
+    last.at += 1000;
+    Object.assign(last.metrics.maintenance, {ticks:14, tickMicroseconds:45, maxTickMicroseconds:20,
+      dueDispatches:15, identityRechecks:24, oldestLeaseAgeMs:10, queued:3, inFlight:64,
+      identityLookupErrors:22, identityTimeouts:21, renewErrors:21,
+      unknownOwnerWrites:27, unknownOwnerReadbacks:27, authoritySessionClosures:28});
+    assert.deepEqual(summarize([first, last]).optional.maintenance, {
+      ticks:4, tickMicroseconds:34, maxTickMicroseconds:20, dueDispatches:2, identityRechecks:10,
+      identityLookupErrors:4, identityTimeouts:2, renewErrors:1,
+      unknownOwnerWrites:6, unknownOwnerReadbacks:5, authoritySessionClosures:5,
+      oldestLeaseAgeMs:{min:10,max:15}, queued:{min:3,max:16}, inFlight:{min:17,max:64},
+    });
+    for (const key of ['ticks', 'maxTickMicroseconds', 'dueDispatches', 'identityRechecks',
+      'identityLookupErrors', 'identityTimeouts', 'renewErrors',
+      'unknownOwnerWrites', 'unknownOwnerReadbacks', 'authoritySessionClosures']) {
+      const reset = structuredClone(first);
+      reset.at += 500;
+      reset.metrics.maintenance[key] = 1;
+      assert.throws(() => summarize([first, reset, last]));
+    }
+    const missing = structuredClone(last);
+    delete missing.metrics.maintenance;
+    assert.throws(() => summarize([first, missing]));
+    for (suffix of [valid.slice(valid.indexOf('\n')+1), valid + valid,
+      valid.replace(' 10\n', ' -1\n'), valid.replace(' 11\n', '{name="x"} 11\n')]) {
+      await assert.rejects(sample(port), /invalid relay metrics evidence/);
+    }
+  } finally {
+    await close(server);
   }
 });
 

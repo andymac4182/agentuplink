@@ -15,13 +15,14 @@ use std::{
     path::{Path, PathBuf},
 };
 use tunnel_core::{ConfigError as CoreConfigError, RotationConfig};
+use tunnel_protocol::HttpWindow;
 use url::Url;
 
 const MAX_DEVICE_ID_LEN: usize = 128;
 const MAX_EXPORT_NAME_LEN: usize = 128;
 const DEFAULT_MAX_STREAMS: usize = 64;
 const DEFAULT_QUEUE_FRAMES: usize = 128;
-const DEFAULT_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const DEFAULT_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_GRANT_TIMEOUT_MS: u64 = 5_000;
 /// Why an fs export is refused off Unix; the same words
 /// `tunnel_fs_host::unsupported_host_reason` uses.
@@ -934,6 +935,9 @@ pub struct LimitsConfig {
     pub max_streams: usize,
     pub max_queue_frames: usize,
     pub max_queue_bytes: usize,
+    /// Ceiling offered in HELLO. Both peers must opt in to a larger window.
+    #[serde(skip_serializing_if = "HttpWindow::is_standard")]
+    pub http_window_kib: HttpWindow,
     pub grant_timeout_ms: u64,
     pub operation_timeout_ms: u64,
 }
@@ -944,6 +948,7 @@ impl Default for LimitsConfig {
             max_streams: DEFAULT_MAX_STREAMS,
             max_queue_frames: DEFAULT_QUEUE_FRAMES,
             max_queue_bytes: DEFAULT_QUEUE_BYTES,
+            http_window_kib: HttpWindow::default(),
             grant_timeout_ms: DEFAULT_GRANT_TIMEOUT_MS,
             operation_timeout_ms: 30_000,
         }
@@ -962,9 +967,17 @@ impl LimitsConfig {
                 "limits.max_queue_frames must be between 1 and 1024",
             ));
         }
-        if self.max_queue_bytes < 256 * 1024 || self.max_queue_bytes > 8 * 1024 * 1024 {
+        if self.http_window_kib.is_standard() {
+            if !(256 * 1024..=DEFAULT_QUEUE_BYTES).contains(&self.max_queue_bytes) {
+                return Err(RuntimeConfigError::Invalid(
+                    "limits.max_queue_bytes must be between 262144 and 8388608",
+                ));
+            }
+        } else if self.max_queue_bytes != HttpWindow::EXIT_QUEUE_BYTES
+            || self.max_queue_frames < 128
+        {
             return Err(RuntimeConfigError::Invalid(
-                "limits.max_queue_bytes must be between 262144 and 8388608",
+                "limits.http_window_kib above 128 requires limits.max_queue_bytes = 134217728 and limits.max_queue_frames >= 128",
             ));
         }
         if self.grant_timeout_ms == 0 || self.grant_timeout_ms > MAX_GRANT_TIMEOUT_MS {
@@ -1699,6 +1712,58 @@ ca = "ca.pem"
                 .exports
                 .contains_key("11111111-1111-4111-8111-111111111111")
         );
+    }
+
+    #[test]
+    fn extended_http_credit_is_opt_in_and_requires_the_full_exit_budget() {
+        let standard = RuntimeConfig::parse(valid_toml()).expect("ordinary exit");
+        assert_eq!(standard.limits.http_window_kib, HttpWindow::Standard);
+        assert!(
+            !serde_json::to_string(&standard)
+                .expect("serialize")
+                .contains("http_window_kib")
+        );
+        let parse = |limits: &str| RuntimeConfig::parse(&format!("{limits}\n{}", valid_toml()));
+        assert_eq!(
+            parse("limits.http_window_kib = 128")
+                .expect("explicit default")
+                .limits,
+            standard.limits
+        );
+        assert!(parse("limits.max_queue_bytes = 8388609").is_err());
+        assert!(parse("limits.max_queue_bytes = 134217728").is_err());
+        let capacity = "limits.max_queue_bytes = 134217728";
+        for (kib, mode) in [(512, HttpWindow::KiB512), (1024, HttpWindow::MiB1)] {
+            let field = format!("limits.http_window_kib = {kib}");
+            assert!(parse(&field).is_err());
+            for size in [8388608, 134217727, 134217729] {
+                assert!(parse(&format!("{field}\nlimits.max_queue_bytes = {size}")).is_err());
+            }
+            assert!(
+                parse(&format!(
+                    "{field}\n{capacity}\nlimits.max_queue_frames = 127"
+                ))
+                .is_err()
+            );
+            let config = parse(&format!("{field}\n{capacity}")).expect("matching limits");
+            assert_eq!(config.limits.http_window_kib, mode);
+            assert_eq!(config.limits.max_queue_bytes, 128 * 1024 * 1024);
+            let saved = serde_json::to_value(&config).expect("serialize");
+            assert_eq!(saved["limits"]["http_window_kib"], kib);
+            let encoded = toml::to_string(&config).expect("round-trip configuration");
+            assert_eq!(
+                RuntimeConfig::parse(&encoded)
+                    .expect("stored profile")
+                    .limits,
+                config.limits
+            );
+        }
+        for value in ["0", "256", "513", "2048", "-1", "512.0", "true", "'512'"] {
+            assert!(
+                parse(&format!("limits.http_window_kib = {value}\n{capacity}")).is_err(),
+                "{value}"
+            );
+        }
     }
 
     #[test]

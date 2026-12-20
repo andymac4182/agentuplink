@@ -13,7 +13,8 @@ The AWS preflight at `/docs/production` is a browser-only checklist. Its
 optional Envoy section and progress reset on reload. To check the interactive
 controls separately, run `SITE_ONLY=production node site/verify.cjs`.
 The synthetic demo workflow runs this check in Chrome on loopback. It
-checks bandwidth, bytes in flight and replay hashing per receiver at desktop
+checks fleet sizing for an individual exit, a pair and a surviving member,
+bandwidth, bytes in flight and replay hashing per receiver at desktop
 and phone widths. It also checks the expandable SHA-256 explanation and
 verifies that the measured rates remain visible with JavaScript disabled.
 

@@ -30,6 +30,8 @@ gate "M4-71 long-lived http-forward/1 SSE outlives the connector's single-reques
   cargo run --locked -p tunnel-test-harness -- verify-m3-http-forward-long-lived
 gate "M3 http-forward/1 gate 4 rotation points, CANCEL/RESET race and outcome_unknown" \
   cargo run --locked -p tunnel-test-harness -- verify-m3-http-forward-rotation
+gate "M3 negotiated HTTP credit, mixed peers, saturation, recovery and rotation" \
+  cargo test --locked -p tunnel-test-harness --lib negotiated_http_window_ -- --ignored --test-threads=1 --nocapture
 gate "M3 MCP cloud client (rmcp) over non-owner ingress and the rotating tunnel to stdio and Streamable HTTP exports" \
   cargo run --locked -p tunnel-test-harness -- verify-m3-mcp-cloud-client
 gate "M3-04 MCP session isolation, concurrent correlation, unknown outcomes, revocation and rotation across two principals" \

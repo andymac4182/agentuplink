@@ -278,7 +278,7 @@ HEADERS
         <span>PATH B → 2</span><strong>Exit node B → Envoy 2</strong><small>mTLS WSS via CloudFront · ext_authz · <code>127.0.0.1:10001</code></small>
       </article>
     </div>
-    <p class="hp-envoy-routing-note">Members share <code>exit_node_group_id</code> in the catalog, while grants stay per exit node. The relay selects an online, granted exit node. Each exit node uses round-robin selection across its two gateways. It may try the other gateway only if the connection fails before HTTP is sent. A request is never retried after the exit node starts sending it upstream.</p>
+    <p class="hp-envoy-routing-note">Members share <code>exit_node_group_id</code> in the catalog, while grants stay per exit node. The relay selects an online, granted exit node with a free request slot on this relay. A full exit can be skipped before dispatch. Each exit node uses round-robin selection across its two gateways. It may try the other gateway only if the connection fails before HTTP is sent. A request is never retried after the exit node starts sending it upstream.</p>
     <p id="hp-envoy-status" class="hp-envoy-status" role="status" aria-live="polite">Orders request accepted. Envoy ext_authz returns short-lived scoped authorization for <code>orders.demo.internal</code>; nothing is returned to the calling client.</p>
     <div class="hp-envoy-legs" aria-label="Authorization checks by leg">
       <div data-envoy-leg="relay"><strong>Relay leg</strong><p><code>Authorization</code> is the relay bearer. The relay validates tenant and grant, consumes it, and does not send it to the exit node.</p></div>

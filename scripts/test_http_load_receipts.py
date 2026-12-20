@@ -235,15 +235,15 @@ class LocalProfileStops(unittest.TestCase):
         self.process = SimpleNamespace(process=process, poll=process.poll)
         self.origins = {"a": FakeOrigin(), "b": FakeOrigin()}
         self.stack = SimpleNamespace(
-            metrics=2, status=self.origins, redis=self.process, relay=self.process,
+            metrics=2, status=self.origins, redis=self.process, relay=self.process, fleet=None,
             clients={"a": self.process, "b": self.process}, start=lambda: None,
             cleanup=lambda: None, probe=lambda name: f"local-demo-{name}",
-            snapshots=lambda: {"a": ("a", 1, 0), "b": ("b", 1, 0)},
+            snapshots=lambda: {"a": ("a", 1, 0, 0), "b": ("b", 1, 0, 0)},
         )
         self.args = SimpleNamespace(
             target="local", warmup=2, delay_ms=0, caller_rtt_ms=0, origin_close=False, path_timing=False,
             selector="group", require_rotation=False, connection="reuse", observer=None, generator_workers=1,
-            exit_start_gap_seconds=None,
+            exit_start_gap_seconds=None, fleet=None,
         )
         self.report = {"selector": "group", "steps": []}
         self.stage_one = {"phase": 0, "profile": "small", "concurrency": 1,
@@ -252,11 +252,6 @@ class LocalProfileStops(unittest.TestCase):
                           "warmup": 2, "requests": 1, "seconds": 0, "rate": 0}
 
     def run_profile(self, results, stages, wait_side_effect=None):
-        snapshots = []
-        for _ in stages:
-            snapshots.extend([{"a": ("a", 1, 0), "b": ("b", 1, 0)},
-                              {"a": ("a", 1, 0), "b": ("b", 1, 0)}])
-        self.stack.snapshots = lambda: snapshots.pop(0)
         with patch.object(load, "LoadStack", return_value=self.stack), \
              patch.object(load.demo, "fresh_token", return_value=b"token"), \
              patch.object(load, "process_snapshot", return_value=(0, {})), \
@@ -283,6 +278,35 @@ class LocalProfileStops(unittest.TestCase):
         result = self.run_profile([first, second], [self.stage_one, self.stage_two])
         self.assertTrue(result)
         self.assertEqual(len(self.report["steps"]), 2)
+
+    def test_session_gap_after_measurement_cannot_hide_behind_successful_probes(self):
+        start = {"a": ("private-a", 1, 2, 0), "b": ("private-b", 2, 2, 0)}
+        end = {key: (*value[:2], 3, 0) for key, value in start.items()}
+        for last_b, failure in [(("new-exit", 3, 4, 0), "SESSION_CHANGED"),
+                                (("private-b", 3, 3, 0), "SESSION_CHANGED"),
+                                (start["b"], "SESSION_CHANGED"),
+                                (OSError("unprinted"), "SESSION_SNAPSHOT_UNAVAILABLE"),
+                                (("private-b", 2, 4, 1), None)]:
+            last = last_b if isinstance(last_b, Exception) else {**end, "b": last_b}
+            with self.subTest(expected=failure), patch.object(self.stack, "snapshots", side_effect=[start, end, last]):
+                current = step()
+                self.assertEqual(self.run_profile([current], [self.stage_one]), failure is None)
+                self.assertEqual(current["failures"], [failure] if failure else [])
+                self.assertEqual(current["rotations"], {"a": 1, "b": 1})
+                self.assertEqual(current["recoveries"], {"a": 0, "b": 0})
+                self.assertNotIn("unprinted", repr(current))
+                self.assertNotIn("private-", repr(current))
+                self.assertNotIn("new-exit", repr(current))
+                self.report["steps"].clear()
+
+    def test_changed_session_between_steps_stops_before_next_request(self):
+        first = self.stack.snapshots()
+        second = {**first, "b": ("replacement", 2, 0, 0)}
+        with patch.object(self.stack, "snapshots", side_effect=[first, first, second, second]):
+            ok = self.run_profile([step(), step(phase=1)], [self.stage_one, self.stage_two])
+        self.assertFalse(ok)
+        measured, = self.report["steps"]
+        self.assertEqual(measured["failures"], ["SESSION_CHANGED"])
 
     def test_postflight_failure_still_finalizes_receipts(self):
         self.stack.probe = lambda _name: (_ for _ in ()).throw(RuntimeError("fixture"))

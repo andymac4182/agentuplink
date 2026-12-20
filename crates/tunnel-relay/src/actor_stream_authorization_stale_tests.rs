@@ -19,6 +19,7 @@ use super::{
 #[derive(Clone, Copy, Debug)]
 enum Case {
     Live,
+    SlowRead,
     Window,
     Owner,
     Token,
@@ -76,6 +77,7 @@ async fn check(case: Case, expected_reason: Option<u16>, expected_close: Option<
     let session = actor.sessions.get_mut(&key.scope()).expect("session");
     session.profile = RuntimeProfile::M2;
     session.active_carrier = Some(DataCarrier {
+        disconnecting: Default::default(),
         context: CarrierContext::new(key.session_id.clone(), key.epoch, 1, "m4c70-data"),
         tx: data_tx,
     });
@@ -151,7 +153,7 @@ async fn check(case: Case, expected_reason: Option<u16>, expected_close: Option<
     };
     let (pending_tx, pending_rx) = oneshot::channel();
     let (dispatched_tx, dispatched_rx) = oneshot::channel();
-    if !matches!(case, Case::Live) {
+    if !matches!(case, Case::Live | Case::SlowRead) {
         let stream = actor
             .sessions
             .get_mut(&key.scope())
@@ -174,10 +176,10 @@ async fn check(case: Case, expected_reason: Option<u16>, expected_close: Option<
             nonce: "m4c70-nonce".into(),
             permission_digest: super::wire::permission_digest(&grant, &service_id.to_string()),
             grant_revision: grant.revision,
-            received_at: if matches!(case, Case::Window | Case::WindowAndToken) {
-                mono - std::time::Duration::from_secs(3)
-            } else {
-                mono
+            received_at: match case {
+                Case::Window | Case::WindowAndToken => mono - std::time::Duration::from_secs(3),
+                Case::SlowRead => mono - std::time::Duration::from_millis(1_200),
+                _ => mono,
             },
             lifetime: std::time::Duration::from_secs(2),
         },
@@ -246,7 +248,54 @@ async fn check(case: Case, expected_reason: Option<u16>, expected_close: Option<
         let stream = &actor.sessions[&key.scope()].streams[&stream_id];
         assert!(!stream.terminal && !stream.authorization_in_flight);
         assert!(stream.authorized_until.is_some());
+        if matches!(case, Case::SlowRead) {
+            let Ok(super::ControlOutbound::Text(mut text)) = control.rx.try_recv() else {
+                panic!("missing confirmation");
+            };
+            let message = super::wire::parse_control(text.as_bytes()).expect("control");
+            text.release();
+            let super::ControlMessage::AuthorizationConfirmed(confirmation) = message else {
+                panic!("expected confirmation");
+            };
+            // The exit anchors the wire span at challenge creation. The
+            // relay has at most 800 ms left on its own admission clock.
+            assert!((1_999..=2_000).contains(&confirmation.remaining_ms));
+            assert!(
+                stream.authorized_until.unwrap() <= mono + std::time::Duration::from_millis(800)
+            );
+        }
     }
+}
+
+#[test]
+fn confirmation_budget_stays_within_both_clocks_and_shorter_authority_limits() {
+    use std::time::Duration as Span;
+    let window = Span::from_secs(2);
+    for micros in [
+        0, 999, 1_000, 120_000, 1_200_100, 1_999_000, 1_999_001, 2_000_000, 10_000_000,
+    ] {
+        let age = Span::from_micros(micros);
+        for left in [0, 999, 1_000, 1_200_000, 1_555_555, 4_500_000] {
+            let authority = Span::from_micros(left);
+            let budget = super::ConfirmationBudget::new(window, age, authority);
+            let relay = Span::from_millis(budget.relay_ms);
+            let exit = Span::from_millis(budget.exit_ms);
+            assert_eq!(
+                relay.as_millis(),
+                window.saturating_sub(age).min(authority).as_millis()
+            );
+            assert_eq!(relay.is_zero(), exit.is_zero());
+            assert!(exit <= age + relay && exit <= window && exit <= authority);
+            assert!(exit >= relay);
+        }
+    }
+    let cap = super::ConfirmationBudget::new(Span::from_secs(10), Span::ZERO, Span::from_secs(9));
+    assert_eq!((cap.relay_ms, cap.exit_ms), (5_000, 5_000));
+}
+
+#[tokio::test]
+async fn challenge_read_time_is_charged_once_at_each_end() {
+    check(Case::SlowRead, None, None).await;
 }
 
 #[tokio::test]

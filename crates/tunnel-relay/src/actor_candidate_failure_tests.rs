@@ -339,6 +339,7 @@ async fn a_report_for_a_candidate_the_owner_holds_is_ignored() {
         .as_mut()
         .expect("rotation")
         .candidate = Some(super::DataCarrier {
+        disconnecting: Default::default(),
         context: super::CarrierContext::new(
             key.session_id.clone(),
             key.epoch,
