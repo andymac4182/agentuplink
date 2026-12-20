@@ -47,11 +47,15 @@ function reply(stream, headers, fault) {
     stream.respond({':status':200});
     return stream.end(Buffer.concat([prefix, body.subarray(0, 65536)]));
   }
-  stream.respond({':status':200, 'content-length':String(prefix.length + body.length)});
+  const responseHeaders = {':status':200};
+  if (fault !== 'reset') responseHeaders['content-length'] = String(prefix.length + body.length);
+  stream.respond(responseHeaders);
   if (fault === 'reset') {
-    stream.write(prefix, () => {
-      if (!stream.closed && !stream.destroyed) stream.close(http2.constants.NGHTTP2_CANCEL);
-    });
+    // Keep a partial body queued when issuing RST_STREAM. A tiny write can be
+    // observed as clean EOF by Node 24; Content-Length would turn the same
+    // partial response into a protocol error instead of a cancellation.
+    stream.write(Buffer.concat([prefix, body.subarray(0, 65536)]));
+    stream.close(http2.constants.NGHTTP2_CANCEL);
     return;
   }
   if (fault === 'duplicate') {

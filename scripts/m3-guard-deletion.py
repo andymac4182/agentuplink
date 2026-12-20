@@ -1086,18 +1086,18 @@ RETIRING_ADMISSION_CASES: list[Case] = [
                 # lock-removal refactor (56c5e6a6), so "admission closed, writer
                 # running" -- what gating on `Active` produced -- is the
                 # `Closing` state, reached by GOAWAY after the resume.
-                "        self.admission.apply(if resumed {\n"
+                "        self.apply_admission(if resumed {\n"
                 "            AdmissionEvent::Resume\n"
                 "        } else {\n"
                 "            AdmissionEvent::Freeze\n"
                 "        });\n",
-                "        self.admission.apply(if resumed {\n"
+                "        self.apply_admission(if resumed {\n"
                 "            AdmissionEvent::Resume\n"
                 "        } else {\n"
                 "            AdmissionEvent::Freeze\n"
                 "        });\n"
                 "        if self.rotation.phase() != RotationPhase::Active {\n"
-                "            self.admission.apply(AdmissionEvent::GoAway);\n"
+                "            self.apply_admission(AdmissionEvent::GoAway);\n"
                 "        }\n",
             )
         ],
@@ -1131,7 +1131,7 @@ RETIRING_ADMISSION_CASES: list[Case] = [
                 # alternative -- leaving the event and loosening the one read
                 # in `try_admit_open` -- would admit through a GOAWAY as well,
                 # which is wider in a different direction, so it was not taken.
-                "            self.admission.apply(AdmissionEvent::Freeze);\n"
+                "            self.apply_admission(AdmissionEvent::Freeze);\n"
                 "            if !self.recovery_requested",
                 "            if !self.recovery_requested",
             )
@@ -1155,14 +1155,13 @@ RETIRING_ADMISSION_CASES: list[Case] = [
         [
             (
                 CLIENT / "src" / "m2_runtime.rs",
-                "            self.admission.apply(AdmissionEvent::Freeze);\n"
+                "            self.apply_admission(AdmissionEvent::Freeze);\n"
                 "            if !self.recovery_requested",
-                "            self.admission\n"
-                "                .apply(if self.rotation.phase() == RotationPhase::Active {\n"
-                "                    AdmissionEvent::Freeze\n"
-                "                } else {\n"
-                "                    AdmissionEvent::GoAway\n"
-                "                });\n"
+                "            self.apply_admission(if self.rotation.phase() == RotationPhase::Active {\n"
+                "                AdmissionEvent::Freeze\n"
+                "            } else {\n"
+                "                AdmissionEvent::GoAway\n"
+                "            });\n"
                 "            if !self.recovery_requested",
             )
         ],
@@ -1308,7 +1307,7 @@ COMMIT_FLUSH = "        self.flush_frozen_writes(key);\n"
 # Both mutations must keep the credit retry on the replacement carrier.
 COMMIT_CREDIT = (
     "        // Give held frames their usual priority. A full writer leaves the\n"
-    "        // absolute limit and any outstanding read debt for the next tick.\n"
+    "        // absolute limit and outstanding read debt for a later command or tick.\n"
     "        self.redrive_owed_http_credit(key);\n"
 )
 COMMIT_ADMIT = (
@@ -2166,11 +2165,15 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
             (
                 CLIENT / "src" / "m2_runtime.rs",
                 "        while !self.admission.writes_frozen() {\n"
-                "            let Some(output) = self.pending_outputs.pop_front() else {\n",
+                "            if self.flush_one_pending_output()?.is_none() {\n"
+                "                break;\n"
+                "            }\n",
                 "        while !self.admission.writes_frozen()\n"
                 "            && self.rotation.phase() != RotationPhase::Retiring\n"
                 "        {\n"
-                "            let Some(output) = self.pending_outputs.pop_front() else {\n",
+                "            if self.flush_one_pending_output()?.is_none() {\n"
+                "                break;\n"
+                "            }\n",
             ),
         ],
         frozenset(

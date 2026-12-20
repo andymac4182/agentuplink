@@ -234,6 +234,28 @@ mod maintenance_tick_tests {
     }
 
     #[tokio::test]
+    async fn cancelling_a_woken_tick_returns_the_permit_and_leaves_the_next_tick_armed() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let (shutdown, _done) = oneshot::channel();
+        assert!(tx.try_send(Command::Shutdown(shutdown)).is_ok());
+        let pending = AtomicBool::new(false);
+
+        // Free the slot, then cancel the reservation before the ticker
+        // polls again. No tick has been committed to the actor yet.
+        {
+            let wait = queue_maintenance_tick(&tx, &pending);
+            tokio::pin!(wait);
+            assert!(futures_util::poll!(&mut wait).is_pending());
+            assert!(matches!(rx.try_recv(), Ok(Command::Shutdown(_))));
+        }
+        assert!(!pending.load(Ordering::Acquire));
+        assert_eq!(tx.capacity(), 1);
+        assert!(queue_maintenance_tick(&tx, &pending).await);
+        assert!(pending.load(Ordering::Acquire));
+        assert!(matches!(rx.try_recv(), Ok(Command::Tick)));
+    }
+
+    #[tokio::test]
     async fn a_closed_actor_channel_stops_the_ticker_without_leaving_state() {
         let (tx, rx) = mpsc::channel(1);
         drop(rx);
