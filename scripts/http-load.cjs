@@ -40,8 +40,9 @@ function sessionsReady(plan, { sampled }) {
   if (plan.expectedSessions === undefined) return sampled.deviceSessions.min === 2;
   const expected = plan.expectedSessions;
   return sampled.deviceSessions.min === expected && sampled.deviceSessions.max === expected &&
-    limit(sampled.deviceSockets.min, 2 * expected, 3 * expected) &&
-    limit(sampled.deviceSockets.max, sampled.deviceSockets.min, 2 * expected + Math.min(expected, 8)) &&
+    limit(sampled.deviceSockets.min, 2 * expected - (plan.fleetRecovery === true ? 1 : 0), 3 * expected) &&
+    limit(sampled.deviceSockets.max, Math.max(2 * expected, sampled.deviceSockets.min),
+      2 * expected + Math.min(expected, 8)) &&
     sampled.sessionsOwnerWriteUnknown.max === 0;
 }
 
@@ -57,7 +58,10 @@ function validate(c) {
       !uuid.test(c.id) || !uuid.test(c.service) || !/^[A-Za-z0-9._-]{1,8192}$/.test(c.bearer) ||
       (c.pathTiming !== undefined && typeof c.pathTiming !== 'boolean') ||
       (c.pathTiming === true && !local) ||
-      (c.expectedSessions !== undefined && !(local && c.connection === 'h2' && c.seconds > 0 &&
+      (c.fleetRecovery !== undefined && !(c.fleetRecovery === true && c.expectedSessions !== undefined &&
+        c.selector === 'a' && ['upload','download'].includes(c.profile) && generatorWorkers === 1 &&
+        c.seconds === 0 && c.requests === c.concurrency && c.concurrency <= 48 && !c.warmup && !c.rate)) ||
+      (c.expectedSessions !== undefined && !(local && c.connection === 'h2' && (c.seconds > 0 || c.fleetRecovery) &&
         c.pathTiming === true && limit(c.expectedSessions, 3, 25000))) ||
       !limit(c.phase, 0, 47) || !limit(c.concurrency, 1, local ? 128 : 4) ||
       !limit(generatorWorkers, 1, maxGeneratorWorkers) || generatorWorkers > c.concurrency ||

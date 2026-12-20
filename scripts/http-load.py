@@ -115,13 +115,20 @@ def parse_command(argv):
     """Keep the capacity contract fixed, independent of the smoke-test defaults."""
     argv = sys.argv[1:] if argv is None else argv
     parser = cli()
-    if argv and argv[0] == "fleet":
+    fleet = bool(argv and argv[0] == "fleet")
+    if fleet:
         sys.path.insert(0, str(HERE))
         import http_load_fleet
-        return http_load_fleet.parse(parser, argv[1:])
+        argv = argv[1:]
+        if not argv or argv[0] != "recovery":
+            return http_load_fleet.parse(parser, argv)
     if argv and argv[0] == "recovery":
-        check = argparse.ArgumentParser(prog=f"{parser.prog} recovery", allow_abbrev=False,
+        mode = "fleet recovery" if fleet else "recovery"
+        check = argparse.ArgumentParser(prog=f"{parser.prog} {mode}", allow_abbrev=False,
             description="Drop exit A's data socket once during a local HTTP/2 burst. Verify retained recovery.")
+        if fleet:
+            http_load_fleet.add_population_options(check)
+            check.set_defaults(require_rotation=False)
         check.add_argument("--payload", choices=["upload", "download"], required=True)
         check.add_argument("--concurrency", type=int, default=12, help="one request per worker, 1 to 48")
         check.add_argument("--after-kib", type=int, default=512,
@@ -139,6 +146,9 @@ def parse_command(argv):
                                   "--selector", "a", "--warmup", "0", "--path-timing",
                                   "--steps", str(opt.concurrency), "--requests", str(opt.concurrency),
                                   "--delay-ms", "250" if opt.payload == "download" else "0"])
+        if fleet:
+            http_load_fleet.validate_population(check, opt)
+            args.fleet = opt
         args.interrupt_kib, args.http_window_kib = opt.after_kib, opt.http_window_kib
         args.bin_dir, args.out = opt.bin_dir, opt.out
         return args
@@ -1386,6 +1396,8 @@ def local_profile(args, stages, report, profile, layout):
                   selector=selector, service=layout.service_id)
     if args.fleet is not None:
         config["expectedSessions"] = args.fleet.connected
+        if args.interrupt_kib is not None:
+            config["fleetRecovery"] = True
     if args.path_timing:
         report["pathTiming"] = config["pathTiming"] = True
     current = []

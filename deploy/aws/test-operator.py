@@ -107,6 +107,11 @@ class TerminalShortcuts(unittest.TestCase):
         recovery = subprocess.check_output([*command, "recovery", "--help"], text=True)
         self.assertIn("--after-kib", recovery)
         self.assertIn("--http-window-kib", recovery)
+        fleet = subprocess.check_output([*command, "fleet", "--help"], text=True)
+        self.assertIn("--connected", fleet)
+        loss = subprocess.check_output([*command, "fleet", "recovery", "--help"], text=True)
+        self.assertIn("--after-kib", loss)
+        self.assertIn("--connected", loss)
 
     def test_local_release_pair_is_separate_verified_and_switches_together(self):
         args = (self.bundle, demo.LOAD_DOMAIN, "77777777-7777-4777-8777-777777777777",
@@ -133,6 +138,51 @@ class TerminalShortcuts(unittest.TestCase):
         with self.assertRaises(ValueError):
             demo.install_load(*args, binary_dir=source)
         self.assertNotIn(first.name, launcher.read_text())
+
+    def test_fleet_worker_is_opt_in_and_part_of_the_binary_selection(self):
+        args = (self.bundle, demo.LOAD_DOMAIN, "77777777-7777-4777-8777-777777777777",
+                "88888888-8888-4888-8888-888888888888")
+        (self.bundle / "manifest.json").write_text('{"synthetic":true}')
+        source = self.home / "release"
+        (source / "examples").mkdir(parents=True)
+        for name in ("tunnel-relay", "tunnel-exit-node"):
+            (source / name).write_bytes(b"release")
+            (source / name).chmod(0o700)
+        with self.assertRaises(ValueError):
+            demo.install_load(*args, with_fleet=True)
+        with self.assertRaises(ValueError):
+            demo.install_load(*args, binary_dir=source, with_fleet=True)
+        helper = source / "examples/http_fleet"
+        helper.write_bytes(b"worker")
+        helper.chmod(0o700)
+        demo.install_load(*args, binary_dir=source)
+        launcher = self.bundle / "Test HTTP load.command"
+        root = self.bundle / "app/http-load"
+        pair, = root.glob("bin-*")
+        self.assertFalse((pair / "examples").exists())
+        for _ in range(2):
+            demo.install_load(*args, binary_dir=source, with_fleet=True)
+        first, = root.glob("bin-*/examples/http_fleet")
+        self.assertEqual(first.read_bytes(), helper.read_bytes())
+        self.assertEqual(first.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(first.parent.stat().st_mode & 0o777, 0o700)
+        self.assertIn(first.parent.parent.name, launcher.read_text())
+        self.assertNotIn(pair.name, launcher.read_text())
+        helper.write_bytes(b"replacement")
+        demo.install_load(*args, binary_dir=source, with_fleet=True)
+        selected = launcher.read_text()
+        self.assertNotIn(first.parent.parent.name, selected)
+        self.assertEqual(first.read_bytes(), b"worker")
+        helper.write_bytes(b"worker")
+        first.write_bytes(b"wrong")
+        with self.assertRaises(ValueError):
+            demo.install_load(*args, binary_dir=source, with_fleet=True)
+        first.parent.rename(first.parent.parent / "retired")
+        first.parent.symlink_to(helper.parent, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            demo.install_load(*args, binary_dir=source, with_fleet=True)
+        self.assertEqual(launcher.read_text(), selected)
+        self.assertFalse((self.bundle / "app/target").exists())
 
     def test_load_installer_checks_manifest_and_destination_before_copying(self):
         values = (self.bundle, demo.LOAD_DOMAIN, "77777777-7777-4777-8777-777777777777",

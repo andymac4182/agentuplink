@@ -772,7 +772,7 @@ function maintenanceEvents(steps) {
   return rows
 }
 
-function safeFleet(report, selector) {
+function safeFleet(report, selector, recoveryTest) {
   const {fleet:input, steps, plan, requestedSteps:required, requireRotation:rotation} = report
   if (!['a', 'group'].includes(selector) || !Array.isArray(steps) || !Array.isArray(plan) ||
       ![1, 4].includes(required) || steps.length !== required || plan.length !== required ||
@@ -785,6 +785,18 @@ function safeFleet(report, selector) {
     if (input.registrationPages !== pages || count(input.provisionMs) === null ||
         (input.registrationRedisScripts !== undefined &&
           count(input.registrationRedisScripts?.calls) < pages + 2)) return null
+  }
+  // Only the explicit, independently verified interruption can drop one
+  // data socket inside the sample. All ownership checkpoints stay strict.
+  if (recoveryTest) {
+    const [step] = steps
+    const [burst] = plan
+    if (!input.ramp || rotation || required !== 1 || burst?.seconds !== 0 || burst.rate !== 0 ||
+        burst.warmup !== 0 || !count(burst.concurrency, 48) || burst.requests !== burst.concurrency ||
+        step?.attempted !== burst.requests || step?.originReceipts?.a !== burst.requests ||
+        step.originReceipts.b !== 0 || step.unknownPosts !== 0 || step.exits?.a !== burst.requests ||
+        step.exits.b !== 0 || ['a','b'].some(exit =>
+          step.originAborted?.[exit] !== 0 || step.originRejected?.[exit] !== 0)) return null
   }
   const idle = connected - 2
   const maxSockets = 2 * connected + Math.min(8, connected)
@@ -831,8 +843,8 @@ function safeFleet(report, selector) {
     if (step?.phase !== i || plan[i]?.phase !== i || plan[i].profile !== step.profile ||
         (required === 4 && step.profile !== profiles[i]) ||
         measured?.deviceSessions?.min !== connected || measured.deviceSessions.max !== connected ||
-        count(measured.deviceSockets?.min, maxSockets) < 2 * connected ||
-        count(measured.deviceSockets?.max, maxSockets) < measured.deviceSockets.min ||
+        count(measured.deviceSockets?.min, maxSockets) < 2 * connected - (recoveryTest ? 1 : 0) ||
+        count(measured.deviceSockets?.max, maxSockets) < Math.max(2 * connected, measured.deviceSockets.min) ||
         measured.sessionsOwnerWriteUnknown?.max !== 0 || measured.ready?.min !== 1) return null
     if (rotation && i === 0 && ['a', 'b'].some(exit =>
       !count(step.rotations?.[exit]) || count(step.recoveries?.[exit]) === null ||
@@ -862,7 +874,8 @@ function safeFleet(report, selector) {
     const initial = count(input.activeRotationsBefore?.[exit])
     const total = count(input.activeRotationsTotal?.[exit])
     if (initial === null || total === null || total < initial) return true
-    if (steps.some(s => count(s.rotations?.[exit]) === null || s.recoveries?.[exit] !== 0)) return true
+    const expected = recoveryTest && exit === 'a' ? 1 : 0
+    if (steps.some(s => count(s.rotations?.[exit]) === null || s.recoveries?.[exit] !== expected)) return true
     return steps.reduce((sum, s) => sum + s.rotations[exit], initial) > total
   })) return null
   return {connected, registered, samples, maintenance, ramp, members, startup: count(input.startup?.startup_latency_ms_p95),
@@ -993,7 +1006,7 @@ function normalizeReport(report) {
     step.cpuEligible = false
   }
   const fleet = target === 'local' && connection === 'h2' && input.fleet
-    ? safeFleet(input, selector) : null
+    ? safeFleet(input, selector, recoveryTest) : null
   const complete = (input.fleet === undefined || fleet !== null) &&
     (input.interruptAfterKiB === undefined || recoveryTest) &&
     steps.length > 0 && steps.length === input.steps.length &&

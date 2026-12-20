@@ -218,6 +218,11 @@ jobs:
               assert sample["session_changes"] == sample["recoveries_sum"] == 0
           assert "idleSdk" in fleet["idleProcesses"]
           PY
+          for payload in upload download; do
+            python3 -I -B scripts/http-load.py fleet recovery --bin-dir target/debug --payload "$payload" \
+              --registered 32 --connected 12 --connect-rate 20 --connect-concurrency 4 --idle-seconds 1 \
+              --concurrency 4 --after-kib 512 --out "$RUNNER_TEMP/http-fleet-recovery-$payload"
+          done
       - name: Verify small and large HTTP transfers through two real exits
         run: |
           set -euo pipefail

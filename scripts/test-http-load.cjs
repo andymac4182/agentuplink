@@ -41,6 +41,28 @@ test('require the expected live count, two steady sockets, and no uncertain owne
   for (const expectedSessions of [2,25001,'20000',true,null]) assert.throws(() => validate({...plan,expectedSessions}));
 });
 
+test('one missing socket is confined to an explicit local fleet recovery burst', () => {
+  const plan = {...local, selector:'a', profile:'upload', expectedSessions:20000, pathTiming:true,
+    connection:'h2', requests:12, concurrency:12, fleetRecovery:true};
+  assert.doesNotThrow(() => validate(plan));
+  assert.doesNotThrow(() => validate({...plan,profile:'download'}));
+  for (const change of [{fleetRecovery:undefined},{fleetRecovery:'true'},{expectedSessions:undefined},
+    {target:'aws'}, {requests:13}, {warmup:1}, {rate:3}, {requests:49,concurrency:49},
+    {requests:0,seconds:335}, {profile:'medium'}, {selector:'b'}, {selector:'group'},
+    {connection:'reuse'}, {pathTiming:false}, {generatorWorkers:2}]) {
+    assert.throws(() => validate({...plan,...change}));
+  }
+  const sampled = {ready:{min:1},deviceSessions:{min:20000,max:20000},deviceSockets:{min:39999,max:40000},
+    sessionsOwnerWriteUnknown:{max:0}};
+  assert.equal(sessionsReady(plan,{sampled}),true);
+  assert.equal(sessionsReady({...plan,fleetRecovery:undefined},{sampled}),false);
+  for (const change of [{deviceSessions:{min:19999,max:20000}}, {deviceSockets:{min:39998,max:40000}},
+    {deviceSockets:{min:39999,max:39999}}, {deviceSockets:{min:39999,max:40009}},
+    {sessionsOwnerWriteUnknown:{max:1}}, {ready:{min:0}}]) {
+    assert.equal(sessionsReady(plan,{sampled:{...sampled,...change}}),false);
+  }
+});
+
 test('closed plans and upload/download bounds', () => {
   for (const [profile, uploadBytes, downloadBytes] of [
     ['small',0,256],['medium',65536,65536],['upload',1048576,256],['download',0,4194304],

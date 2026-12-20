@@ -25,6 +25,7 @@ separate limits for registered and connected exits.
 | --- | --- | --- |
 | `agentuplink-load local` | Local TLS caller → local relay → two outbound mTLS WebSocket exits → two loopback origins | Concurrency, rotation, CPU, memory and queue pressure on one machine |
 | `agentuplink-load recovery --payload download` | Local HTTP/2 burst pinned to exit A | Whether the same session finishes each request exactly once at the synthetic origin after a data socket loss |
+| `agentuplink-load fleet --connected 32` | Local relay, two CLI exits and 30 connected SDK exits | Busy exit throughput while idle exits renew their leases. Install the [optional worker](../deploy/aws/README.md#operator-load-tests) first. |
 | `agentuplink-load capacity` | Same local stack, HTTP/2 caller, 335 seconds per profile | Every exit must average 1,000 validated requests/s and rotate at least once for **each** size |
 | `agentuplink-load aws` | Mac → AWS relay on 8443 → hosted exit group → synthetic origins | Both hosted exits and the network from this Mac to AWS |
 | `agentuplink-load laptop` | Mac → AWS relay on 8443 → this Mac’s exit → loopback origin | A complete trip to AWS and back to the laptop |
@@ -162,6 +163,29 @@ driver checks both session IDs and epochs, every reply byte and every
 origin receipt. It never resends a request. A reconnect with a new session,
 a repeated origin receipt or an ambiguous upload fails the run. Use the
 separate capacity test for a sustained rate.
+
+To exercise the same loss with other exits connected, build the
+[fleet worker](exit-fleets.md#run-the-disposable-test) and use
+`fleet recovery`. Each command starts and stops its own local stack.
+
+```sh
+for payload in upload download; do
+  python3 -I -B scripts/http-load.py fleet recovery --payload "$payload" \
+    --registered 1100 --connected 512 --connect-rate 150 --idle-seconds 3 \
+    --concurrency 48 --after-kib 4096 --observe --rebuild-index \
+    --out "/tmp/agentuplink-fleet-recovery-$payload"
+done
+```
+
+Use the [same host limits as a timed fleet](exit-fleets.md#run-the-disposable-test).
+Keep the ramp, probes, idle period and burst short enough to finish before
+A's first scheduled data rotation. The forwarder tracks A's first data
+socket from startup. A rotation that changes the connection count fails
+this check. The relay must keep every session and every owner. During
+the burst its sampled data socket count may briefly fall by one.
+The other exits must show zero recoveries. Before and after the burst
+the test also checks every idle exit's lease and probes the group.
+The ordinary timed fleet test still rejects any data socket recovery.
 
 If TCP reconnects quickly but the first 1 MiB arrives around 100 ms
 later on an upload, check the [replay acknowledgement measurements](production-readiness.md#why-did-an-upload-pause-after-reconnecting).

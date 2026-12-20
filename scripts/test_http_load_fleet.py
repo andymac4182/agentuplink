@@ -33,6 +33,45 @@ def snapshot():
 
 
 class FleetTests(unittest.TestCase):
+    def test_recovery_keeps_the_fleet_and_uses_a_single_pinned_burst(self):
+        for payload in ("upload", "download"):
+            args = runner.parse_command(["fleet", "recovery", "--connected", "20000",
+                "--registered", "25000", "--payload", payload, "--observe", "--rebuild-index",
+                "--after-kib", "2048", "--http-window-kib", "512", "--concurrency", "24"])
+            self.assertEqual((args.fleet.connected, args.fleet.registered), (20000, 25000))
+            self.assertTrue(args.fleet.observe and args.fleet.rebuild_index)
+            self.assertFalse(args.require_rotation or args.fleet.require_rotation)
+            self.assertEqual((args.target, args.connection, args.selector, args.generator_workers),
+                             ("local", "h2", "a", 1))
+            self.assertEqual((args.interrupt_kib, args.http_window_kib), (2048, 512))
+            self.assertEqual(runner.plan(args), [dict(phase=0, profile=payload, concurrency=24,
+                                                     warmup=0, requests=24, seconds=0, rate=0)])
+        default = runner.parse_command("fleet recovery --connected 6 --payload upload".split())
+        self.assertEqual(default.fleet.registered, 6)
+        self.assertIsNone(runner.parse_command("recovery --payload upload".split()).fleet)
+
+    def test_fleet_recovery_rejects_ambiguous_or_unbounded_plans(self):
+        for flags in ("", "--connected 1", "--connected 64 --registered 63",
+                      "--connected 25001", "--connected 25000 --connect-rate 1",
+                      "--connected 64 --connect-concurrency 257", "--connected 8 --idle-seconds 121",
+                      "--connected 64 --selector group", "--connected 64 --concurrency 49",
+                      "--connected 64 --after-kib 1024 --concurrency 1", "--connected 64 --seconds 1",
+                      "--connected 64 --require-rotation", "--connected 64 --payload all"):
+            with self.subTest(flags=flags), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                runner.parse_command(["fleet", "recovery", "--payload", "upload", *flags.split()])
+
+    def test_only_an_explicit_interruption_can_recover_and_only_on_a(self):
+        start = {"a": ("first", 1, 0, 0), "b": ("second", 2, 0, 0)}
+        ok = {**start, "a": ("first", 1, 1, 1)}
+        self.assertEqual(fleet.active_exits(start, ok, runner.require, recovery=True), {"a": 1, "b": 0})
+        with self.assertRaises(runner.LoadError):
+            fleet.active_exits(start, ok, runner.require)
+        for bad in (start, {**ok, "b": ("second", 2, 1, 1)}, {**ok, "a": ("first", 1, 0, 1)},
+                    {**ok, "a": ("first", 1, 1, 0)}, {**ok, "a": ("first", 1, 2, 2)},
+                    {**ok, "a": ("first", 3, 1, 1)}, {**ok, "a": ("other", 1, 1, 1)}):
+            with self.subTest(bad=bad), self.assertRaises(runner.LoadError):
+                fleet.active_exits(start, bad, runner.require, recovery=True)
+
     def test_all_payload_reuses_one_timed_start_and_followup_durations(self):
         args = runner.parse_command(("fleet --connected 20 --payload all --selector group --seconds 335 "
                                      "--followup-seconds 60 --require-rotation --rate 1000 "

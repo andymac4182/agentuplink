@@ -21,9 +21,7 @@ import tomllib
 import uuid
 
 
-def parse(parser, argv):
-    command = argparse.ArgumentParser(prog=f"{parser.prog} fleet", allow_abbrev=False,
-        description="Hold real exit connections on loopback while testing a busy exit or its pair.")
+def add_population_options(command):
     command.add_argument("--connected", type=int, required=True, help="total live exits, including A and B")
     command.add_argument("--registered", type=int, help="catalog size including offline exits, default connected")
     command.add_argument("--connect-rate", type=int, default=200, help="maximum new SDK sessions/s")
@@ -31,6 +29,24 @@ def parse(parser, argv):
     command.add_argument("--idle-seconds", type=int, default=10)
     command.add_argument("--observe", action="store_true", help="also validate the fleet recovery snapshot before serving")
     command.add_argument("--rebuild-index", action="store_true", help="test an offline group index rebuild on this fixture")
+
+
+def validate_population(command, fleet):
+    if fleet.registered is None:
+        fleet.registered = fleet.connected
+    if not 3 <= fleet.connected <= fleet.registered <= 25000:
+        command.error("Use 3 to 25,000 connected exits and at most 25,000 total registrations.")
+    if not 1 <= fleet.connect_rate <= 1000 or not 1 <= fleet.connect_concurrency <= 256:
+        command.error("Use 1 to 1,000 starts/s and 1 to 256 concurrent connections.")
+    if not 0 <= fleet.idle_seconds <= 120 or fleet.connected > fleet.connect_rate * 600:
+        command.error("Use 0 to 120 idle seconds and a ramp of at most 600 seconds.")
+
+
+def parse(parser, argv):
+    command = argparse.ArgumentParser(prog=f"{parser.prog} fleet", allow_abbrev=False,
+        description="Hold real exit connections on loopback while testing a busy exit or its pair.",
+        epilog=f"To interrupt one transfer with the fleet connected, see {parser.prog} fleet recovery --help.")
+    add_population_options(command)
     command.add_argument("--payload", choices=["small", "medium", "upload", "download", "all"], default="small",
                          help="one profile, or all four profiles on the same provisioned fleet")
     command.add_argument("--selector", choices=["a", "group"], default="a")
@@ -48,14 +64,7 @@ def parse(parser, argv):
     command.add_argument("--bin-dir", type=Path)
     command.add_argument("--out", type=Path)
     fleet = command.parse_args(argv)
-    if fleet.registered is None:
-        fleet.registered = fleet.connected
-    if not 3 <= fleet.connected <= fleet.registered <= 25000:
-        command.error("Use 3 to 25,000 connected exits and at most 25,000 total registrations.")
-    if not 1 <= fleet.connect_rate <= 1000 or not 1 <= fleet.connect_concurrency <= 256:
-        command.error("Use 1 to 1,000 starts/s and 1 to 256 concurrent connections.")
-    if not 0 <= fleet.idle_seconds <= 120 or fleet.connected > fleet.connect_rate * 600:
-        command.error("Use 0 to 120 idle seconds and a ramp of at most 600 seconds.")
+    validate_population(command, fleet)
     if fleet.payload != "all" and fleet.followup_seconds is not None:
         command.error("Use --followup-seconds only with --payload all.")
     if fleet.followup_seconds is None:
@@ -199,14 +208,16 @@ def valid_snapshot(status, expected, require, *, verify=False, rotation=False):
     return status
 
 
-def active_exits(initial, latest, require):
+def active_exits(initial, latest, require, *, recovery=False):
     """Check each active session against the start of the ramp. Export counts only."""
     require(set(initial) == set(latest) == {"a", "b"}, "Both active exits must be present.")
     counts = {}
     for label in ("a", "b"):
         first, last = initial[label], latest[label]
-        require(first[:2] == last[:2] and first[2] <= last[2] and first[3] == last[3] == 0,
-                "An active exit changed session or recovered its data socket during the fleet check.")
+        expected = int(recovery and label == "a")
+        require(first[:2] == last[:2] and last[2] - first[2] >= expected and
+                first[3] == 0 and last[3] == expected,
+                "An active exit changed session or reported an unexpected recovery count.")
         counts[label] = last[2] - first[2]
     return counts
 
@@ -409,6 +420,7 @@ class Fleet:
         self.helper = self.layout.relay_binary.parent / "examples/http_fleet"
         self.child = None
         self.connected = False
+        self.recovery = "interruptAfterKiB" in report
         self.data = report["fleet"] = dict(registered=opts.registered, connected=opts.connected,
             idle=opts.connected-2, idleSeconds=opts.idle_seconds, connectRate=opts.connect_rate,
             connectConcurrency=opts.connect_concurrency)
@@ -619,7 +631,8 @@ class Fleet:
         self.data["routesAfter"] = self.check_routes()
         self.require(self.stack._group_labels() == {"local-demo-a", "local-demo-b"},
                      "The active pair did not both answer after traffic.")
-        self.data["activeRotationsTotal"] = active_exits(self.active_start, self.stack.snapshots(), self.require)
+        self.data["activeRotationsTotal"] = active_exits(
+            self.active_start, self.stack.snapshots(), self.require, recovery=self.recovery)
         print(f"Verified {self.opts.connected:,} exits, {self.data['after']['rotated']:,} idle exits rotated",
               flush=True)
 

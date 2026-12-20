@@ -339,6 +339,12 @@ a pinned selector the per-exit threshold applies only to that exit.
 Use the separate [capacity suite](http-load.md#check-1000-successful-requests-per-second-per-exit)
 to check a full rotation during every size.
 
+To test an unexpected disconnection with the same population, run the
+separate [fleet recovery check](http-load.md#interrupt-one-data-socket-during-a-transfer).
+It cuts only the busy member's initial data connection and checks every
+request against the origin. The `--observe` option checks the Redis
+catalog during startup and never interrupts a live socket.
+
 ### One busy exit among 1,024 online
 
 On an Apple M1 Pro the fixture registered 25,000 exits and connected

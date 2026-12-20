@@ -45,12 +45,12 @@ base="${0:A:h}"
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 load="$base/app/http-load/scripts/http-load.py"
 case "${1:-}" in
-  local|capacity|profile|recovery)
+  local|capacity|profile|recovery|fleet)
     binaries="$base/app/target/debug"
     exec python3 -I -B "$load" "$@" --bin-dir "$binaries" ;;
   aws|laptop) exec python3 -I -B "$load" "$@" --bundle "$base" ;;
   ""|-h|--help) exec python3 -I -B "$load" --help ;;
-  *) echo 'Choose capacity, profile, recovery, local, aws or laptop. Run agentuplink-load --help for options.' >&2; exit 2 ;;
+  *) echo 'Choose capacity, profile, recovery, fleet, local, aws or laptop. Run agentuplink-load --help for options.' >&2; exit 2 ;;
 esac
 """
 
@@ -84,15 +84,18 @@ def _put(path, data, mode):
     os.replace(tmp, path)
 
 
-def _load_binaries(app, source):
-    """Install a matched pair for local tests without touching the live laptop exit."""
-    names = ("tunnel-relay", "tunnel-exit-node")
+def _load_binaries(app, source, *, with_fleet):
+    """Switch local test executables together. The live laptop exit has its own directory."""
+    names = ["tunnel-relay", "tunnel-exit-node"]
+    if with_fleet:
+        names.append("examples/http_fleet")
     if not all((source / name).is_file() and os.access(source / name, os.X_OK) for name in names):
-        raise ValueError("A complete release binary pair is required.")
+        raise ValueError("Build all requested test executables first.")
     with tempfile.TemporaryDirectory(dir=app) as tmp:
         digest = hashlib.sha256()
         for name in names:
             binary = Path(tmp) / name
+            binary.parent.mkdir(mode=0o700, exist_ok=True)
             shutil.copyfile(source / name, binary)
             binary.chmod(0o700)
             with binary.open("rb") as incoming:
@@ -101,11 +104,17 @@ def _load_binaries(app, source):
         if not os.path.lexists(destination):
             os.rename(tmp, destination)
         else:
-            if destination.is_symlink() or not destination.is_dir():
-                raise ValueError("Unexpected local load binary directory.")
+            folders = [destination]
+            if with_fleet:
+                folders.append(destination / "examples")
+            for folder in folders:
+                info = folder.lstat()
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                    raise ValueError("Unexpected local load binary directory.")
             for name in names:
                 existing = destination / name
-                if existing.is_symlink() or not existing.is_file() or existing.stat().st_mode & 0o077:
+                if (existing.is_symlink() or not existing.is_file() or existing.stat().st_mode & 0o077
+                        or not os.access(existing, os.X_OK)):
                     raise ValueError("Unexpected local load binary.")
                 with existing.open("rb") as old, (Path(tmp) / name).open("rb") as new:
                     if hashlib.file_digest(old, "sha256").digest() != hashlib.file_digest(new, "sha256").digest():
@@ -113,7 +122,8 @@ def _load_binaries(app, source):
         return destination.name
 
 
-def install_load(base, domain, group, service, *, terminal_shortcuts=False, binary_dir=None):
+def install_load(base, domain, group, service, *, terminal_shortcuts=False, binary_dir=None,
+                 with_fleet=False):
     """Upgrade just the synthetic fixture. Leave existing operator scripts and keys in place."""
     base = base.expanduser().resolve(strict=True)
     if (base.is_relative_to(REPO_ROOT) or base.stat().st_uid != os.getuid()
@@ -122,25 +132,27 @@ def install_load(base, domain, group, service, *, terminal_shortcuts=False, bina
     _group_command(domain, group, service)  # Validate the two UUIDs before writing anything.
     if json.loads((base / "manifest.json").read_text()).get("synthetic") is not True:
         raise ValueError("Use the synthetic demo.")
+    if with_fleet and binary_dir is None:
+        raise ValueError("Supply the binary directory containing examples/http_fleet.")
     app = base / "app/http-load"
     for directory in (base / "app", app, app / "scripts", app / "examples", app / "deploy", app / "deploy/aws"):
         directory.mkdir(exist_ok=True, mode=0o700)
         info = directory.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError("Use a private, user-owned directory for the load fixture.")
+    launcher = LOAD_LAUNCHER
+    if binary_dir is not None:
+        binaries = _load_binaries(app, binary_dir, with_fleet=with_fleet)
+        launcher = launcher.replace("app/target/debug", f"app/http-load/{binaries}")
     for relative in (
         "scripts/http-load.py", "scripts/http-load.cjs", "scripts/http-load-origin.cjs",
         "scripts/http-load-report.cjs", "scripts/http-load-metrics.cjs", "scripts/http-load-demo.cjs",
-        "scripts/http_load_profile.py",
+        "scripts/http_load_profile.py", "scripts/http_load_fleet.py",
         "deploy/aws/local_demo.py", "deploy/aws/prepare.py", "deploy/aws/status.py",
         "examples/cloudfront-relay.toml", "examples/m6-catalog-proxy.toml", "examples/http-proxy-client.toml",
     ):
         _put(app / relative, (REPO_ROOT / relative).read_text(), 0o600)
     _put(base / "load-targets.json", json.dumps(dict(domain=domain, group=group, service=service)) + "\n", 0o600)
-    launcher = LOAD_LAUNCHER
-    if binary_dir is not None:
-        pair = _load_binaries(app, binary_dir)
-        launcher = launcher.replace("app/target/debug", f"app/http-load/{pair}")
     _put(base / "Test HTTP load.command", launcher, 0o700)
     if terminal_shortcuts:
         install_terminal_shortcuts(base, ["Test HTTP load"])
@@ -255,11 +267,16 @@ if __name__ == "__main__":
     parser.add_argument("--terminal-shortcuts", action="store_true",
                         help="also link space-free commands under ~/.local/bin on the operator Mac")
     parser.add_argument("--load-only", action="store_true", help="only install the synthetic HTTP load tester")
+    parser.add_argument("--with-fleet", action="store_true",
+                        help="also install examples/http_fleet from --bin for loopback fleet tests")
     args = parser.parse_args()
+    if args.with_fleet and (not args.load_only or args.bin is None):
+        parser.error("--with-fleet requires --load-only and --bin")
     try:
         if args.load_only:
             install_load(args.bundle, args.domain, args.group, args.service,
-                         terminal_shortcuts=args.terminal_shortcuts, binary_dir=args.bin)
+                         terminal_shortcuts=args.terminal_shortcuts, binary_dir=args.bin,
+                         with_fleet=args.with_fleet)
         else:
             setup(args.bundle, args.domain, args.bin or REPO_ROOT / "target/debug", args.group, args.service,
                   terminal_shortcuts=args.terminal_shortcuts)

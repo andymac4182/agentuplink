@@ -91,6 +91,27 @@ test('fleet reports require live owners, steady session samples and scheduled ro
   assert.doesNotMatch(view({ramp}), /opaque/)
   assert.match(view({ramp,activeRotationsTotal:{a:1,b:1}}), /class="fail">Fail/)
   assert.match(view({ramp}), /SDK routing checks before and after traffic/)
+  const cut = {...valid, profile:'upload', tunnelConnectionsA:3, dataInterruptions:1,
+    rotations:{a:1,b:0},recoveries:{a:1,b:0},originReceipts:{a:4,b:0},unknownPosts:0,
+    originAborted:{a:0,b:0},originRejected:{a:0,b:0},metrics:{sampled:{...sampled,deviceSockets:{min:39999,max:40000}}}}
+  const burstPlan = [{phase:0,profile:'upload',concurrency:4,requests:4,rate:0,seconds:0,warmup:0}]
+  const recovery = (changes = {}, overrides = {}, setup = {}) => view(
+    {ramp,activeRotationsBefore:{a:0,b:0},activeRotationsTotal:{a:1,b:0},...setup},
+    {requireRotation:false, interruptAfterKiB:512, plan:burstPlan, steps:[{...cut,...changes}], ...overrides})
+  assert.match(recovery(), /class="pass">Pass/)
+  for (const changes of [{originReceipts:{a:3,b:0}}, {originReceipts:undefined}, {originAborted:{a:1,b:0}},
+    {originRejected:{a:0,b:1}}, {unknownPosts:1}, {recoveries:{a:1,b:1}}, {rotations:{a:2,b:0}},
+    {dataInterruptions:0}, {tunnelConnectionsA:4}, {metrics:{sampled:{...sampled,deviceSockets:{min:39998,max:40000}}}}]) {
+    assert.match(recovery(changes), /class="fail">Fail/)
+  }
+  for (const overrides of [{interruptAfterKiB:undefined}, {requireRotation:true}, {selector:'group'},
+    {plan:[{...burstPlan[0],requests:5}]}, {plan:[{...burstPlan[0],seconds:335}]}]) {
+    assert.match(recovery({},overrides), /class="fail">Fail/)
+  }
+  for (const setup of [{after:{...status,recoveries_sum:1}}, {before:{...status,establishedDeviceSockets:39999}},
+    {ramp:undefined},{activeRotationsTotal:{a:0,b:0}}]) {
+    assert.match(recovery({}, {}, setup), /class="fail">Fail/)
+  }
   const partial = (registered, members) => {
     const pair = {...status, ready:2, connected:2, rotatedSinceVerification:2, establishedDeviceSockets:8,
       leases:{verified:2, minRemainingMs:6110}}

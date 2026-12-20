@@ -171,6 +171,26 @@ on `--load-only` installs a separate matched pair for the local and capacity
 checks. The laptop exit and the public service keep their deployed binaries.
 Omit `--bin` to use the existing demo binaries for local tests too.
 
+To test a [fleet on the Mac](../../docs/exit-fleets.md#run-the-disposable-test),
+build the three local executables together and include the worker when
+updating the shortcut. Only the disposable loopback stack uses the
+worker. Hosted and laptop modes keep their existing targets.
+
+```bash
+cargo build --release --locked --bins -p tunnel-relay -p tunnel-exit-node
+cargo build --release --locked -p tunnel-test-harness --example http_fleet
+python3 -I -B deploy/aws/operator.py --load-only --terminal-shortcuts --with-fleet \
+  --domain demo.agentuplink.dev --bundle "$B" --group "$GROUP_ID" --service "$SERVICE_ID" \
+  --bin target/release
+agentuplink-load fleet --connected 32 --registered 1100 --selector group \
+  --payload all --seconds 15 --followup-seconds 5 --rate 120 --min-rps 40
+agentuplink-load fleet recovery --connected 32 --payload upload
+```
+
+The installer selects a private directory by the hashes of the relay,
+exit and worker. Updating any executable switches all three together.
+An ordinary two-binary install does not copy the worker.
+
 ## Budget and lifetime
 
 Northern Virginia list prices checked on 16 December 2026, in USD before tax.
@@ -475,7 +495,7 @@ private bundle and bearer tokens on the operator side.
 | `agentuplink-enroll` | Enroll a new client.command |
 | `agentuplink-start` | Start local client.command |
 | `agentuplink-local-test` | Test two clients locally.command |
-| `agentuplink-load` | Test HTTP load.command (pass `local`, `recovery`, `capacity`, `profile`, `aws` or `laptop` in Terminal) |
+| `agentuplink-load` | Test HTTP load.command (pass `local`, `recovery`, `capacity`, `profile`, `fleet`, `aws` or `laptop` in Terminal) |
 
 The operator setup writes the launchers and a random enrollment password into the private bundle.
 Transfer **only** `enrollment-verifier.json` from that bundle to the
