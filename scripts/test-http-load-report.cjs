@@ -267,6 +267,74 @@ test('fleet reports require live owners, steady session samples and scheduled ro
   }
   assert.match(view({}, {steps:[{...optional, metrics:{...optional.metrics,
     sampled:{...optional.metrics.sampled, deviceIngressPermits:undefined}}}]}), /class="fail">Fail/)
+
+  const catalog = (registered, elapsedMs = 123) => {
+    const additional = registered - 2
+    const groups = 1 + Math.floor(additional / 4) + (additional % 4 >= 3 ? 1 : 0)
+    return {devices:registered, groups, members:2 * groups, elapsedMs}
+  }
+  const routeFailure = view({...setup, requireCatalogRoutes:true, failure:'catalog route verification',
+    failureClass:'opaque'}, {steps:[]})
+  assert.match(routeFailure, /class="fail">Fail/)
+  assert.match(routeFailure, /Offline catalog route check failed before the connection ramp/)
+  assert.doesNotMatch(routeFailure, /opaque|Connected exit fleet|Offline Redis catalog grants/)
+  const oldReport = view()
+  assert.match(oldReport, /class="pass">Pass/)
+  assert.doesNotMatch(oldReport, /Offline Redis catalog grants|pair memberships/)
+  const catalogView = (registered, members, elapsedMs = 123) => {
+    const connected = registered === 3 ? 3 : 4
+    const idle = connected - 2
+    const pair = {...status, ready:idle, connected:idle, rotatedSinceVerification:idle,
+      establishedDeviceSockets:2 * connected, leases:{verified:idle, minRemainingMs:6110}}
+    const probe = {individual:Math.min(4, idle), members, groupCalls:members}
+    const counters = {...sampled, deviceSessions:{min:connected, max:connected},
+      deviceSockets:{min:2 * connected, max:2 * connected}}
+    return view({connected, registered, idle, initial:pair, before:pair, after:pair,
+      routesBefore:probe, routesAfter:probe, ramp:{...ramp, peakSessions:connected, peakSockets:2 * connected},
+      requireCatalogRoutes:true, catalogRoutes:catalog(registered, elapsedMs)},
+      {steps:[{...valid, metrics:{...valid.metrics, sampled:counters}}]})
+  }
+  for (const [registered, members, groups, pairs] of [[3,0,1,2], [4,0,1,2], [5,1,2,4]]) {
+    const html = catalogView(registered, members)
+    assert.match(html, /class="pass">Pass/)
+    assert.match(html, new RegExp(`Offline Redis catalog grants · ${registered} exit IDs · ${groups} ${groups === 1 ? 'group' : 'groups'} · ${pairs} pair memberships · elapsed 123 ms`))
+  }
+  assert.match(catalogView(3, 0, 0), /Offline Redis catalog grants · 3 exit IDs · 1 group · 2 pair memberships · elapsed 0 ms/)
+  const largeCatalog = view({requireCatalogRoutes:true, catalogRoutes:catalog(25000, 300000)})
+  assert.match(largeCatalog, /class="pass">Pass/)
+  assert.match(largeCatalog, /Offline Redis catalog grants · 25,000 exit IDs · 6,250 groups · 12,500 pair memberships · elapsed 300,000 ms/)
+  const disabled = view({requireCatalogRoutes:false})
+  assert.match(disabled, /class="pass">Pass/)
+  assert.doesNotMatch(disabled, /Offline Redis catalog grants|pair memberships/)
+  const strayCatalog = view({catalogRoutes:{devices:true}})
+  assert.match(strayCatalog, /class="fail">Fail/)
+  assert.doesNotMatch(strayCatalog, /Offline Redis catalog grants|pair memberships/)
+  const validCatalog = catalog(25000)
+  const malformed = [
+    {requireCatalogRoutes:true},
+    {catalogRoutes:validCatalog},
+    {requireCatalogRoutes:false, catalogRoutes:validCatalog},
+    {requireCatalogRoutes:true, catalogRoutes:null},
+    {requireCatalogRoutes:true, catalogRoutes:{devices:validCatalog.devices, groups:validCatalog.groups,
+      members:validCatalog.members}},
+    {requireCatalogRoutes:true, catalogRoutes:{...validCatalog, extra:0}},
+    {requireCatalogRoutes:true, catalogRoutes:{...validCatalog, devices:24999}},
+    {requireCatalogRoutes:true, catalogRoutes:{...validCatalog, groups:6249}},
+    {requireCatalogRoutes:true, catalogRoutes:{...validCatalog, members:12498}},
+    {requireCatalogRoutes:true, catalogRoutes:{...validCatalog, elapsedMs:-1}},
+    {requireCatalogRoutes:true, catalogRoutes:{...validCatalog, elapsedMs:300001}},
+    {requireCatalogRoutes:true, catalogRoutes:{...validCatalog, devices:true}},
+    {requireCatalogRoutes:true, catalogRoutes:{...validCatalog, groups:false}},
+    {requireCatalogRoutes:true, catalogRoutes:{...validCatalog, members:true}},
+    {requireCatalogRoutes:true, catalogRoutes:{...validCatalog, elapsedMs:true}},
+    {requireCatalogRoutes:1, catalogRoutes:validCatalog},
+    {requireCatalogRoutes:'true', catalogRoutes:validCatalog},
+  ]
+  for (const changes of malformed) {
+    const html = view(changes)
+    assert.match(html, /class="fail">Fail/)
+    assert.doesNotMatch(html, /Offline Redis catalog grants|pair memberships|25,000 exit IDs/)
+  }
 })
 
 test('renders the fixed socket-budget failure label without exposing its code', () => {

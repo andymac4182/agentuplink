@@ -339,6 +339,17 @@ Repeat wide ranges on a quiet host. `callerCpuMsPerCall` covers measured
 traffic and `listenerCpuMsPerCall` includes warm-up and shutdown on
 macOS and Linux. `hostBusyPercent` includes other applications.
 
+If the control stops, keep the partial JSON file separate. The failed
+stage reports its round, payload and worker count on standard error.
+When the caller returned a failure record, check `warmup` and
+`warmup_post_unknown` first. The attempted, successful and
+`unknown_posts` counts cover the measured calls only. A body mismatch
+can include the lowest confirmed offset after the receipt, counted from
+zero. `unconfirmed` counts comparisons that failed but showed no
+difference when checked again. Both outcomes fail the control. A child
+that exits without a readable record leaves the cause unknown.
+Repeat the complete set on a quiet host before comparing rates.
+
 For two exits, compare **total** throughput with 2,000/s. If the direct
 path already falls short, separate the generator from the service or
 add caller capacity before interpreting a tunnel result. See the

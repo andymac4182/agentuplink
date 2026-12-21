@@ -29,6 +29,8 @@ def add_population_options(command):
     command.add_argument("--idle-seconds", type=int, default=10)
     command.add_argument("--observe", action="store_true", help="also validate the fleet recovery snapshot before serving")
     command.add_argument("--rebuild-index", action="store_true", help="test an offline group index rebuild on this fixture")
+    command.add_argument("--check-catalog-routes", action="store_true",
+                         help="verify the full catalog's direct and group route index before serving")
 
 
 def validate_population(command, fleet):
@@ -217,6 +219,21 @@ def valid_snapshot(status, expected, require, *, verify=False, rotation=False):
         require(verify, "A rotation check needs a full Redis verification.")
         require(status["rotated"] == status["rotatedSinceVerification"] == expected and status["rotations_min"] >= 1,
                 "A scheduled replacement was not observed on every idle exit.")
+    return status
+
+
+CATALOG_ROUTE_FIELDS = {"devices", "groups", "members", "elapsedMs"}
+
+
+def validate_catalog_routes(status, registered, require):
+    """Validate the bounded aggregate route-index check returned by the worker."""
+    require(isinstance(status, dict) and set(status) == CATALOG_ROUTE_FIELDS and
+            all(type(value) is int and 0 <= value < 2**53 for value in status.values()) and
+            status["devices"] == registered and
+            status["members"] == expected_edges(registered) and
+            status["groups"] * 2 == status["members"] and
+            status["elapsedMs"] <= 300_000,
+            "Invalid fleet catalog route verification.")
     return status
 
 
@@ -459,6 +476,7 @@ def failure_code(reason):
         "private profile cleanup failed": "profile cleanup",
         "fleet session could not stop": "shutdown",
         "fleet scheduled rotation count regressed": "rotation regression",
+        "fleet catalog route verification failed": "catalog route verification",
         "fleet teardown deadline elapsed": "shutdown deadline",
     }.get(reason, "worker") if isinstance(reason, str) else "worker"
 
@@ -482,6 +500,8 @@ class Fleet:
         self.data = report["fleet"] = dict(registered=opts.registered, connected=opts.connected,
             idle=opts.connected-2, idleSeconds=opts.idle_seconds, connectRate=opts.connect_rate,
             connectConcurrency=opts.connect_concurrency)
+        if opts.check_catalog_routes:
+            self.data["requireCatalogRoutes"] = True
         self.data["preflight"] = preflight(opts, self.helper, self.require)
         report["binarySha256"]["http_fleet"] = harness.fingerprint(self.helper)
         report["scriptSha256"]["http_load_fleet.py"] = harness.fingerprint(Path(__file__))
@@ -544,6 +564,8 @@ class Fleet:
             incarnation=self.incarnation, port=layout.device_port, redis_port=layout.redis_port,
             origin_port=layout.status_a_port, registered=opts.registered-2, connected=opts.connected-2,
             per_second=opts.connect_rate, concurrency=opts.connect_concurrency, observe=opts.observe)
+        if opts.check_catalog_routes:
+            parameters["route_pair"] = [layout.client_a_id, layout.client_b_id]
         scripts = h.redis_sample(layout, start=True)[0]
         print(f"Provisioning {opts.registered:,} exits under one tenant", flush=True)
         process = subprocess.Popen([str(self.helper)], cwd=layout.root, start_new_session=True,
@@ -611,8 +633,21 @@ class Fleet:
             self.require(result.returncode == 0 and result.stdout.startswith(
                 f"Rebuilt {edges} exit group memberships in namespace ".encode()), "Fleet index rebuild failed.")
             self.data["rebuild"] = dict(edges=edges, elapsedMs=round(1000 * (time.monotonic()-start)))
+        if opts.check_catalog_routes:
+            self.check_catalog_routes()
         ca = layout.root / "relay/credentials/device-ca.pem"
         h.demo.prepare._write(ca, ca.read_bytes().rstrip() + b"\n" + (layout.root / "idle-fleet-ca.pem").read_bytes())
+
+    def check_catalog_routes(self):
+        try:
+            routes = self.exchange("check-routes", "routes", 300)
+            totals = validate_catalog_routes(routes, self.opts.registered, self.require)
+        except self.harness.LoadError:
+            self.data.setdefault("failure", "catalog route verification")
+            raise
+        self.data["catalogRoutes"] = totals
+        print(f"Checked {totals['devices']:,} HTTP grants and {totals['groups']:,} groups "
+              f"in {totals['elapsedMs']:,} ms before opening tunnels", flush=True)
 
     def snapshot(self, name, *, checkpoint=False, rotation=False):
         request = "checkpoint" if checkpoint else "verify"
@@ -688,7 +723,8 @@ class Fleet:
             self.data["idleRedisPeakMs"] = peaks
         self.snapshot("before")
         self.data["activeRotationsBefore"] = active_exits(self.active_start, stack.snapshots(), self.require)
-        print(f"Verified live ownership of {opts.connected-2:,} idle exits and reached both CLI exits", flush=True)
+        print(f"Verified live ownership of {opts.connected-2:,} idle "
+              f"{'exit' if opts.connected == 3 else 'exits'} and reached both CLI exits", flush=True)
 
     def finish(self):
         self.snapshot("after", rotation=self.opts.require_rotation)

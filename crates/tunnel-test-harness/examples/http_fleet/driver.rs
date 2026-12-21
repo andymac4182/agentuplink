@@ -15,6 +15,8 @@ use uuid::Uuid;
 
 #[path = "provision.rs"]
 mod provision;
+#[path = "routes.rs"]
+mod routes;
 #[path = "sessions.rs"]
 mod sessions;
 
@@ -37,6 +39,8 @@ struct Config {
     concurrency: usize,
     per_second: usize,
     observe: bool,
+    // Only the optional offline check needs the expected IDs of both CLI exits.
+    route_pair: Option<[Uuid; 2]>,
     #[serde(skip)]
     ca: PathBuf,
 }
@@ -74,6 +78,12 @@ impl Config {
             || self.probe_group == self.group_id
             || self.probe_ids.iter().enumerate().any(|(index, probe_id)| {
                 probe_id.is_nil() || self.probe_ids[..index].contains(probe_id)
+            })
+            || self.route_pair.is_some_and(|[a, b]| {
+                a == b
+                    || [a, b]
+                        .iter()
+                        .any(|id| id.is_nil() || self.probe_ids.contains(id))
             })
             || self.port == 0
             || self.origin_port == 0
@@ -163,6 +173,7 @@ impl Config {
             concurrency: 1,
             per_second: 1,
             observe: false,
+            route_pair: None,
             ca: PathBuf::new(),
         }
     }
@@ -269,8 +280,11 @@ pub(super) async fn run() -> Result<(), WorkerFailure> {
         .and_then(|mut f| f.write_all(pki.device_ca.certificate_pem.as_bytes()))
         .map_err(|_| INVALID)?;
     let directory = tempfile::tempdir_in(".").map_err(|_| INVALID)?;
-    let (profiles, pages) =
-        provision::provision(catalog.clone(), pki, &config, directory.path()).await?;
+    let provision::Provisioned {
+        profiles,
+        pages,
+        routes,
+    } = provision::provision(catalog.clone(), pki, &config, directory.path()).await?;
     if profiles.len() != config.connected {
         return Err("incomplete provisioning".into());
     }
@@ -299,6 +313,15 @@ pub(super) async fn run() -> Result<(), WorkerFailure> {
                 "elapsedMs":started.elapsed().as_millis()
             }),
         )?;
+    }
+    if let Some(routes) = routes {
+        // The parent may rebuild the index after registration. Read it only
+        // after that barrier, and release expectations before opening sockets.
+        if read_line(&mut input)? != "check-routes" {
+            return Err(INPUT.into());
+        }
+        let counts = routes.verify(&catalog, &config).await?;
+        reply("routes", counts)?;
     }
     if read_line(&mut input)? != "connect" {
         return Err(INPUT.into());
@@ -374,6 +397,18 @@ mod tests {
             );
         }
         assert_eq!(json!(WorkerFailure::from(INPUT)), json!({"reason":INPUT}));
+    }
+
+    #[test]
+    fn route_pair_requires_two_distinct_cli_exits() {
+        let mut config = Config::for_test();
+        let a = Uuid::new_v4();
+        for b in [a, Uuid::nil(), config.probe_ids[0]] {
+            config.route_pair = Some([a, b]);
+            assert_eq!(config.validate(), Err(INVALID));
+        }
+        config.route_pair = Some([a, Uuid::new_v4()]);
+        assert!(config.validate().is_ok());
     }
 
     #[test]

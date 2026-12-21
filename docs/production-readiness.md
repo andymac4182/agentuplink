@@ -229,7 +229,23 @@ before queueing, service work and moving a larger body. Reusing the
 caller or service connection saves setup time on that leg. It leaves
 these four crossings in place.
 
-The latest [serial check](http-load.md#measure-the-cost-of-each-round-trip)
+The [four-CPU Linux check](https://github.com/andymac4182/agentuplink/actions/runs/50753086900)
+at `3e576f09` used the corrected forwarder with `TCP_NODELAY` on
+both legs. It verified 6,912 timed 256 B replies in 72 runs. The
+median group call took 2.20 ms on loopback, 12.83 ms with 10 ms
+added to the caller round trip and 23.80 ms with 10 ms added to
+the tunnel round trip. Over the 10–60 ms range, each extra
+millisecond cost 1.02 ms on the caller link and 2.03 ms on the
+tunnel, for both group and pinned traffic.
+
+With 5 ms added to the Redis round trip alone, group p50 reached
+22.30 ms and pinned p50 reached 15.05 ms. From 2 to 5 ms the
+respective increases were 4.29 and 2.80 ms per added millisecond.
+These slopes include scheduling and forwarding. They do not count
+commands. Keep the relay close to Redis, especially for groups,
+and measure the tunnel round trip separately.
+
+An earlier [serial check](http-load.md#measure-the-cost-of-each-round-trip)
 used relay `2db1bf1dd52e` and exit `adaa6db507a6` on the M1 Pro.
 It verified 6,912 calls with 256 B replies and no rotation. Each
 case ran four times, with eight warm-ups then 96 calls on one HTTP/2
@@ -797,9 +813,56 @@ cannot separate the effects of queueing, credit and CPU contention.
 **Two previous attempts failed.** The [17 failed content checks](#what-did-the-caller-reject-at-96-downloads)
 remain unexplained. The table uses six new complete passes.
 
+On 21 December we repeated the 4 MiB group download at 10 ms added
+tunnel RTT using the installed Mac release and Node 26.0.0. The relay
+and exit binary digests began with `d61a7e4bac54` and `4400c22129d0`.
+Four paired passes started with 48, 96, 96 and 48 calls in flight,
+respectively. Each step used three HTTP/2 workers, 24 warm-ups,
+12 timed seconds and a 512 KiB ceiling. Both exits served traffic
+in every step. All **17,156** timed replies matched their receipts.
+
+| In flight | Verified replies | Slower exit req/s | Group p95 ms | Full initial grants |
+| ---: | ---: | ---: | ---: | ---: |
+| 48 | 8,698 | 87.38 | 328.83 | 100.00% |
+| 96 | 8,458 | 82.65 | 673.28 | 3.73% |
+
+Counts are totals. The other columns are medians of four passes.
+In each pair, 48 in flight gave both a higher rate and lower p95.
+The shared host was about 94% busy at both limits.
+
 ##### Which settings held up on a separate Linux runner?
 
-Three jobs at [`1fff26a8`](https://github.com/andymac4182/agentuplink/commit/1fff26a8e0228dbdb290e956739c5e37e8bd2d35)
+The [credit test](https://github.com/andymac4182/agentuplink/actions/runs/50752980406)
+at `3e576f09` verified 317,535 requests in 144 steps on a four-CPU
+runner. With 10 ms added tunnel RTT and 24 requests in flight across
+the pair, moving from 128 to 512 KiB also increased queue budgets.
+The slower exit went from 23.55 to 42.39 replies/s for 4 MiB bodies and
+group p95 fell from 521.47 to 314.88 ms. At 1 MiB with the same larger
+queues the rate rose to 43.79/s but p95 rose to 326.27 ms. Uploads
+of 1 MiB followed a similar pattern at 64.07, 140.09 and 146.48/s.
+Try the 512 KiB configuration first for this delay and measure memory
+under concurrent load. These short tests excluded rotation.
+
+The [concurrency test](https://github.com/andymac4182/agentuplink/actions/runs/50753022261)
+at `3e576f09` verified another **610,785** calls in 288 steps.
+The relay and exit binary hashes matched the credit test. With the
+512 KiB ceiling and 10 ms added tunnel RTT, the group saw these
+medians across six passes. Rates are for the slower member.
+
+| In flight across both exits | 1 MiB uploads/s | Upload p95 ms | 4 MiB replies/s | Reply p95 ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 24 | 132.40 | 104.32 | 41.03 | 324.61 |
+| 48 | 135.24 | 208.13 | 41.49 | 657.66 |
+| 96 | 119.82 | 429.44 | 41.00 | 1,302.01 |
+
+Start with **24 in flight** for this setup. It reached 98.9% of the
+best median download rate. Download p95 was lower at 24 than at 48
+or 96 in all six passes. Even pinned to one exit with no added delay,
+three concurrent downloads delivered 81.90/s at 40.75 ms p95 while
+48 delivered 86.03/s at 591.10 ms. Repeat the comparison on the
+intended host before choosing a limit.
+
+Three earlier jobs at [`1fff26a8`](https://github.com/andymac4182/agentuplink/commit/1fff26a8e0228dbdb290e956739c5e37e8bd2d35)
 used identical driver files and release binaries. The GitHub runners
 reported four x86-64 CPUs. All three archived comparisons reproduced
 from the downloaded reports. Each job used direct loopback and two
@@ -3515,6 +3578,36 @@ on the download test. Doubling the worker count left the median rate
 near 249/s. Use this runner for regressions. A test of two exits at
 1,000/s each needs a caller and origin setup that can first sustain
 2,000 verified responses/s for the same payload.
+
+**Position-dependent bodies.** The newer caller and listener check
+the position of data throughout each large body. The [Linux run](https://github.com/andymac4182/agentuplink/actions/runs/50753145283)
+at `3e576f09` verified 407,737 measured calls. Three complete M1 Pro
+runs with additional failure diagnostics verified 1,396,818 calls.
+An earlier laptop run stopped during its first large download without
+enough detail to establish why. We excluded that partial run.
+
+Each row below covers four 16-second trials at 12 calls in flight,
+64 warm-ups per trial and at most 2,950 starts/s. The laptop rows
+show the last complete run. Rates, p95 and host activity are medians.
+The caller and listener shared one host. Neither test used a relay,
+exit, Redis or CloudFront.
+
+| Host | Payload | Workers | Verified calls | Total req/s | p95 | Host busy |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Linux, 4 CPUs | 1 MiB upload | 3 | 153,879 | 2,446.36 | 6.11 ms | 77.3% |
+| Linux, 4 CPUs | 1 MiB upload | 6 | 178,273 | 2,785.96 | 6.04 ms | 93.4% |
+| Linux, 4 CPUs | 4 MiB reply | 3 | 37,288 | 582.93 | 29.60 ms | 97.0% |
+| Linux, 4 CPUs | 4 MiB reply | 6 | 38,297 | 597.00 | 30.00 ms | 98.6% |
+| M1 Pro | 1 MiB upload | 3 | 178,035 | 2,812.30 | 5.18 ms | 67.1% |
+| M1 Pro | 1 MiB upload | 6 | 186,379 | 2,933.13 | 3.14 ms | 70.3% |
+| M1 Pro | 4 MiB reply | 3 | 45,062 | 705.95 | 23.34 ms | 95.4% |
+| M1 Pro | 4 MiB reply | 6 | 47,915 | 744.27 | 30.64 ms | 99.2% |
+
+Every upload trial in the four complete runs exceeded 2,000/s.
+Every download trial fell below 1,000/s. For large downloads,
+verify spare capacity on the generator and listener before attributing
+a limit to the tunnel. These host limits do not establish a ceiling
+for Graviton.
 
 ##### Isolated AWS host
 

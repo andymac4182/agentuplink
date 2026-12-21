@@ -297,7 +297,8 @@ The worker is a test example, separate from the release binaries.
 cargo build --release --locked --bins -p tunnel-relay -p tunnel-exit-node
 cargo build --release --locked -p tunnel-test-harness --example http_fleet
 python3 -I -B scripts/http-load.py fleet --registered 1100 --connected 128 \
-  --selector group --observe --rebuild-index --seconds 15 --rate 1500 \
+  --selector group --observe --rebuild-index --check-catalog-routes \
+  --seconds 15 --rate 1500 \
   --out /tmp/agentuplink-fleet-pair
 ```
 
@@ -326,6 +327,21 @@ the exits verify which destination answered. The shared synthetic origin
 rejects timed requests sent to any of those SDK exports. Timed requests carry
 unique origin receipts. On Linux the harness also checks established TCP
 connections, file counts and resident memory. It never targets a public relay.
+
+Use `--check-catalog-routes` to check **every registration** before
+the connection ramp. This also works with `fleet recovery`. After any
+index rebuild the worker looks up each exit and service by ID, checks
+the caller’s current HTTP grant and verifies that each group returns
+exactly its expected pair. It includes offline registrations and both
+CLI exits. At most 16 catalog reads are in flight. A missing grant,
+wrong member or incomplete result stops the test before timed requests.
+
+`fleet.catalogRoutes` records the number of devices, groups and group
+members checked, plus elapsed milliseconds. For 25,000 registrations
+expect 25,000 direct grants and 6,250 groups with 12,500 members.
+Each member remains individually addressable. This check verifies
+Redis records. Use `routesBefore` and `routesAfter` for the sampled
+HTTP requests and the lease snapshots for online ownership.
 
 For a dedicated test host with sufficient memory, descriptors, loopback
 ports and disk, increase the connected count and pin exit A. A single
@@ -415,6 +431,21 @@ separate [fleet recovery check](http-load.md#interrupt-one-data-socket-during-a-
 It cuts only the busy member's initial data connection and checks every
 request against the origin. The `--observe` option checks the Redis
 catalog during startup and never interrupts a live socket.
+
+### All 25,000 registrations on the Mac
+
+On 21 December 2026 UTC the installed [Mac shortcut](../deploy/aws/README.md#operator-load-tests)
+ran a release build with Redis 8.10.3 over TLS. After a 237,512-key
+recovery observation and an offline rebuild, the worker checked all
+25,000 direct HTTP grants, 6,250 groups and 12,500 member IDs in
+1.155 seconds. The rebuild took 13.832 seconds separately.
+
+The test then connected 32 exits, verified each SDK owner and ran
+the live routing probes before and after 240 successful group calls
+across the four payloads. The caller was capped at 16 starts/s.
+A separate negative test supplied an absent exit ID and stopped before
+the connection ramp. The catalog checks ran locally, separately from
+the larger EC2 connection test below.
 
 ### 20,000 online exits on EC2
 

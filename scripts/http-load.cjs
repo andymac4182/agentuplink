@@ -1447,7 +1447,18 @@ async function callerControl(c) {
   const s = await timedStep(c, true);
   if (s.failures.length || s.failed || s.unknownPosts || !s.ok || s.ok !== s.attempted ||
       s.exits.a !== s.ok || s.warmupExits.a !== c.warmup || s.peakInFlight > c.concurrency ||
-      s.elapsedMs < c.seconds * 1000 || s.metrics) throw Error('incomplete control');
+      s.elapsedMs < c.seconds * 1000 || s.metrics) {
+    // Only the private parent pipe sees this record. Never turn a partial
+    // control into a rate, or include raw HTTP, worker or exception text.
+    const codes = new Set([...Object.keys(s.errors), ...s.failures]);
+    const failure = [...fatalRequestErrors, 'TIMEOUT', 'INCOMPLETE', 'CONNECTION_RESET',
+      'H2_REFUSED', 'H2_RESET', 'H2_CALM', 'H2_CANCEL', 'H2_INTERNAL', 'H2_GOAWAY',
+      'H2_SESSION', 'CONNECTION', 'WORKER_FAILURE', 'REQUEST_ERRORS'].find(k => codes.has(k));
+    return {failure:failure ?? 'ACCOUNTING', warmup:codes.has('WARMUP'),
+      warmupPostUnknown:codes.has('WARMUP_POST_UNKNOWN'),
+      attempted:s.attempted, ok:s.ok, unknownPosts:s.unknownPosts,
+      minOffset:s.bodyMismatches?.minOffset ?? null, unconfirmed:s.bodyMismatches?.unconfirmed ?? 0};
+  }
   return {count:s.ok, elapsedMs:s.elapsedMs, p95Ms:s.latencyMs.p95,
     callerCpuMs:s.generatorCpuMs, hostBusyPercent:s.hostBusyPercent};
 }
@@ -1470,6 +1481,7 @@ if (!isMainThread) {
     const step = process.argv[2] === '--caller-control' ? await callerControl(plan)
       : process.argv[2] === '--resource-window' ? await timedStep(plan, false, Number(process.argv[3]))
       : await runStep(plan);
+    if (process.argv[2] === '--caller-control' && step.failure) process.exitCode = 2;
     process.stdout.write(JSON.stringify(step) + '\n');
   })().catch(() => {
     console.error('Load step setup, warm-up or metrics failed. Check the fixture and hybrid TLS.');

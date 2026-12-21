@@ -60,7 +60,10 @@ if (process.env.HTTP_LOAD_PARALLEL_FIXTURE === '1') {
           const label = direct || !(index % 2) ? 'a' : 'b';
           request.emit('data', Buffer.from(`${label}:${phase}:${index}\n`));
           const body = Buffer.alloc(shortBody ? 128 : 256, 0x7a);
-          if (process.env.HTTP_LOAD_INVALID_BODY === '1') body[index % 2 ? 255 : 0] = 0;
+          if (process.env.HTTP_LOAD_INVALID_BODY === '1' ||
+              (process.env.HTTP_LOAD_INVALID_BODY === 'measure' && phase === '0')) {
+            body[index % 2 ? 255 : 0] = 0;
+          }
           request.emit('data', body);
           request.emit('end');
         }, responseDelayMs);
@@ -110,7 +113,29 @@ if (process.env.HTTP_LOAD_PARALLEL_FIXTURE === '1') {
     assert.ok(result.count > 0 && result.elapsedMs >= 2000);
     assert.throws(() => runFixture({...plan, selector:'group'}, fixture, control), {status:2});
     assert.throws(() => runFixture({...plan, target:'aws'}, fixture, control), {status:2});
-    assert.throws(() => runFixture(plan, {...fixture, HTTP_LOAD_INVALID_BODY:'1'}, control), {status:2});
+    for (const [mode, warmup] of [['1', true], ['measure', false]]) {
+      assert.throws(() => runFixture(plan, {...fixture, HTTP_LOAD_INVALID_BODY:mode}, control), error => {
+        assert.equal(error.status, 2);
+        const failed = JSON.parse(error.stdout);
+        assert.deepEqual(Object.keys(failed).sort(),
+          ['attempted','failure','minOffset','ok','unconfirmed','unknownPosts','warmup','warmupPostUnknown']);
+        assert.equal(failed.failure, 'INVALID_BODY');
+        assert.equal(failed.warmup, warmup);
+        assert.equal(failed.warmupPostUnknown, warmup);
+        assert.equal(failed.ok, 0);
+        assert.equal(failed.unconfirmed, 0);
+        if (warmup) {
+          assert.equal(failed.attempted, 0);
+          assert.equal(failed.minOffset, null);
+        } else {
+          assert.ok(failed.attempted > 0);
+          assert.equal(failed.unknownPosts, failed.attempted);
+          assert.equal(failed.minOffset, 0);
+        }
+        assert.ok(!error.stdout.includes(plan.bearer));
+        return true;
+      });
+    }
     const regular = runFixture({...config, seconds:1, warmup:0, callerOnly:true});
     assert.equal(regular.metrics.sampled.deviceSessions.min, 2);
     assert.deepEqual(regular.failures, []);

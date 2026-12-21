@@ -182,10 +182,15 @@ cargo build --release --locked -p tunnel-test-harness --example http_fleet
 python3 -I -B deploy/aws/operator.py --load-only --terminal-shortcuts --with-fleet \
   --domain demo.agentuplink.dev --bundle "$B" --group "$GROUP_ID" --service "$SERVICE_ID" \
   --bin target/release
-agentuplink-load fleet --connected 32 --registered 1100 --selector group \
+agentuplink-load fleet --connected 32 --registered 1100 --selector group --check-catalog-routes \
   --payload all --seconds 15 --followup-seconds 5 --rate 120 --min-rps 40
 agentuplink-load fleet recovery --connected 32 --payload upload
 ```
+
+With `--check-catalog-routes` the worker verifies all 1,100 individual
+HTTP grants and 275 two-member groups in Redis. Only 32 exits connect
+in this example. This optional check also works with `fleet recovery`
+and finishes before the exit nodes connect or timed requests begin.
 
 The installer selects a private directory by the hashes of the relay,
 exit and worker. Updating any executable switches all three together.

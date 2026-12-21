@@ -840,14 +840,35 @@ function maintenanceEvents(steps) {
   return rows
 }
 
+function safeCatalogRoutes(routes, registered) {
+  const keys = ['devices', 'groups', 'members', 'elapsedMs']
+  if (!routes || typeof routes !== 'object' || Array.isArray(routes) ||
+      Object.keys(routes).length !== keys.length || keys.some(key => !own(routes, key))) return null
+  const devices = count(routes.devices, 25000)
+  const groups = count(routes.groups)
+  const members = count(routes.members)
+  const elapsedMs = count(routes.elapsedMs, 300000)
+  const additional = registered - 2
+  const expectedGroups = 1 + Math.floor(additional / 4) + (additional % 4 >= 3 ? 1 : 0)
+  if (devices !== registered || groups !== expectedGroups || members !== 2 * expectedGroups ||
+      elapsedMs === null) return null
+  return {devices, groups, members, elapsedMs}
+}
+
 function safeFleet(report, selector, recoveryTest) {
-  const {fleet:input, steps, plan, requestedSteps:required, requireRotation:rotation} = report
+  const source = report && typeof report === 'object' && !Array.isArray(report) ? report : {}
+  const {fleet:input, steps, plan, requestedSteps:required, requireRotation:rotation} = source
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return null
   if (!['a', 'group'].includes(selector) || !Array.isArray(steps) || !Array.isArray(plan) ||
       ![1, 4].includes(required) || steps.length !== required || plan.length !== required ||
-      typeof rotation !== 'boolean') return null
+      typeof rotation !== 'boolean' ||
+      (input.requireCatalogRoutes !== undefined && typeof input.requireCatalogRoutes !== 'boolean')) return null
+  if (own(input, 'catalogRoutes') && input.requireCatalogRoutes !== true) return null
   const connected = count(input?.connected, 25000)
   const registered = count(input?.registered, 25000)
   if (connected < 3 || registered < connected || input.idle !== connected - 2) return null
+  const catalogRoutes = input.requireCatalogRoutes ? safeCatalogRoutes(input.catalogRoutes, registered) : null
+  if (input.requireCatalogRoutes && !catalogRoutes) return null
   if (input.registrationPages !== undefined) {
     const pages = Math.ceil((registered - 2) / 16)
     if (input.registrationPages !== pages || count(input.provisionMs) === null ||
@@ -977,7 +998,8 @@ function safeFleet(report, selector, recoveryTest) {
     redisPeak: count(input.recoveryProcesses?.redis?.peakSampledRssKiB),
     commandPeak: count(input.recoveryRedisPeakMs?.command),
     idleSeconds: count(input.idleSeconds, 120), scripts: count(input.idleRedisScripts?.calls),
-    cpu: safeProcess(input.idleProcesses?.relay).cpu, sdkCpu: safeProcess(input.idleProcesses?.idleSdk).cpu}
+    cpu: safeProcess(input.idleProcesses?.relay).cpu, sdkCpu: safeProcess(input.idleProcesses?.idleSdk).cpu,
+    ...(catalogRoutes ? {catalogRoutes} : {})}
 }
 
 function renderFleet(fleet) {
@@ -1008,6 +1030,12 @@ function renderFleet(fleet) {
       ' · actor busy at least ' + formatNumber(r.busy, 1) + '% · ' +
       (r.pressure ? 'device listener pressure observed' : 'no device listener pressure sampled') +
       ' · no refused device connections or registration conflicts')
+  }
+  if (fleet.catalogRoutes) {
+    const c = fleet.catalogRoutes
+    facts.push('Offline Redis catalog grants · ' + formatCount(c.devices) + ' exit IDs · ' +
+      formatCount(c.groups) + (c.groups === 1 ? ' group · ' : ' groups · ') +
+      formatCount(c.members) + ' pair memberships · elapsed ' + formatMs(c.elapsedMs))
   }
   if (fleet.rampRelayPeak && fleet.rampSdkPeak) {
     facts.push('Peak sampled memory during connection ramp · relay ' + formatBytesPlain(fleet.rampRelayPeak * 1024) +
@@ -1076,6 +1104,9 @@ function registrationSummary(fleet) {
   for (const [key, label] of [['fsync','file sync'], ['write','write'], ['command','command']]) {
     const peak = count(fleet.registrationRedisPeakMs?.[key])
     if (peak !== null) facts.push('Peak ' + label + ' ' + formatMs(peak))
+  }
+  if (fleet.requireCatalogRoutes === true && fleet.failure === 'catalog route verification') {
+    facts.push('Offline catalog route check failed before the connection ramp.')
   }
   const failure = sessionFailure(fleet)
   if (failure) facts.push(failure)

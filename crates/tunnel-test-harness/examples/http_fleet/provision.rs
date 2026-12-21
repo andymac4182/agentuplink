@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use super::WorkerFailure;
+use super::{WorkerFailure, routes::RoutePlan};
 use chrono::{DateTime, Utc};
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use tunnel_catalog::{
@@ -18,7 +18,7 @@ use tunnel_test_harness::FixturePki;
 use uuid::Uuid;
 
 const DEVICES_PER_OWNER: usize = 16;
-const HTTP_FORWARD_PROFILE: &str = "http-proxy-v1";
+pub(super) const HTTP_FORWARD_PROFILE: &str = "http-proxy-v1";
 const SYNTHETIC_ISSUER: &str = "urn:agent-uplink:http-fleet";
 
 const CONFIGURATION_ERROR: &str = "invalid HTTP fleet configuration";
@@ -36,6 +36,12 @@ struct CertificateOutput {
     key: Option<PathBuf>,
 }
 
+pub(super) struct Provisioned {
+    pub(super) profiles: Vec<super::Profile>,
+    pub(super) pages: usize,
+    pub(super) routes: Option<RoutePlan>,
+}
+
 /// Prepare one small page in parallel, in registration order. Keep private
 /// key material on the worker and send only public records to the catalog.
 pub(super) async fn provision(
@@ -43,7 +49,7 @@ pub(super) async fn provision(
     pki: Arc<FixturePki>,
     config: &super::Config,
     directory: &Path,
-) -> Result<(Vec<super::Profile>, usize), WorkerFailure> {
+) -> Result<Provisioned, WorkerFailure> {
     if config.connected > config.registered {
         return Err(CONFIGURATION_ERROR.into());
     }
@@ -186,7 +192,15 @@ pub(super) async fn provision(
         }
     }
 
-    Ok((profiles, pages))
+    let routes = config
+        .route_pair
+        .map(|pair| RoutePlan::new(pair, config.group_id, &device_ids, &groups))
+        .transpose()?;
+    Ok(Provisioned {
+        profiles,
+        pages,
+        routes,
+    })
 }
 
 fn registration_device_ids(registered: usize, probe_ids: &[Uuid; 4]) -> Vec<Uuid> {

@@ -178,6 +178,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends redis-server
           rustup toolchain install 1.100.1 --profile minimal
           cargo build --locked --bins -p tunnel-relay -p tunnel-exit-node
+          cargo test --locked -p tunnel-test-harness --example http_fleet
           cargo build --locked -p tunnel-test-harness --example http_fleet
       - name: Match the HTTP caller control with the current synthetic body format
         run: |
@@ -191,7 +192,7 @@ jobs:
           export LD_LIBRARY_PATH="$RUNNER_TEMP/agent-uplink-openssl/3.5.10/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           ulimit -Sn 8192
           python3 -I -B scripts/http-load.py fleet --bin-dir target/debug --selector group \
-            --registered 32 --connected 12 --connect-rate 20 --connect-concurrency 4 --observe --rebuild-index \
+            --registered 32 --connected 12 --connect-rate 20 --connect-concurrency 4 --observe --rebuild-index --check-catalog-routes \
             --idle-seconds 1 --payload all --seconds 3 --followup-seconds 2 --concurrency 4 \
             --rate 16 --min-rps 1 --min-exit-rps 1 --out "$RUNNER_TEMP/http-fleet"
           python3 -I -B scripts/http-load.py report "$RUNNER_TEMP/http-fleet/report.json" \
@@ -224,6 +225,10 @@ jobs:
           assert set(fleet["recoveryProcesses"]) == {"worker", "redis"}
           assert all("idleSdk" in s["processes"] for s in report["steps"])
           assert fleet["rebuild"]["edges"] == 16
+          assert fleet["requireCatalogRoutes"] is True
+          catalog = fleet["catalogRoutes"]
+          assert (catalog["devices"], catalog["groups"], catalog["members"]) == (32, 8, 16)
+          assert 0 <= catalog["elapsedMs"] <= 300000
           for phase in ("routesBefore", "routesAfter"):
               assert fleet[phase]["individual"] == 4 and fleet[phase]["members"] == 2
               assert 2 <= fleet[phase]["groupCalls"] <= 8

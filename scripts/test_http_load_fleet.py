@@ -129,6 +129,17 @@ class FleetTests(unittest.TestCase):
                 with self.assertRaises((SystemExit, runner.LoadError)):
                     runner.plan(runner.parse_command(["fleet", *arguments.split()]))
 
+    def test_catalog_route_check_is_opt_in_for_fleet_and_recovery(self):
+        fleet_args = runner.parse_command(
+            "fleet --connected 25000 --registered 25000 --check-catalog-routes".split())
+        self.assertTrue(fleet_args.fleet.check_catalog_routes)
+        recovery_args = runner.parse_command(
+            "fleet recovery --connected 3 --payload upload --check-catalog-routes".split())
+        self.assertTrue(recovery_args.fleet.check_catalog_routes)
+        self.assertFalse(runner.parse_command("fleet --connected 3".split()).fleet.check_catalog_routes)
+        self.assertFalse(runner.parse_command("fleet recovery --connected 3 --payload upload".split())
+                         .fleet.check_catalog_routes)
+
     def test_budget_accounts_for_both_carriers_and_the_ramp(self):
         floor = fleet.budget(20000, 64)
         self.assertEqual(floor["processFiles"], 40008 + 2 * (256 + 16) + 1024)
@@ -298,6 +309,58 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(fleet.idle_delta((1, 6), (1, 6), runner.require), dict(calls=0, microseconds=0))
         with self.assertRaises(runner.LoadError):
             fleet.idle_delta((2, 6), (1, 6), runner.require)
+
+    def test_catalog_route_totals_validate_full_and_small_fleets(self):
+        for registered in (3, 6, 25000):
+            expected_members = fleet.expected_edges(registered)
+            totals = {"devices": registered, "groups": expected_members // 2,
+                      "members": expected_members, "elapsedMs": 300000}
+            with self.subTest(registered=registered):
+                self.assertEqual(fleet.validate_catalog_routes(totals, registered, runner.require), totals)
+
+    def test_catalog_route_totals_reject_malformed_or_partial_counts(self):
+        registered = 25000
+        members = fleet.expected_edges(registered)
+        valid = {"devices": registered, "groups": members // 2, "members": members, "elapsedMs": 42}
+        for change in (
+                {"devices": registered - 1}, {"groups": valid["groups"] - 1},
+                {"members": members - 2}, {"elapsedMs": 300001}, {"devices": True},
+                {"groups": -1}, {"members": 2**53}, {"elapsedMs": 1.0},
+                {"missing": 1}, {"extra": 1}):
+            candidate = {key: value for key, value in valid.items() if key != "missing"}
+            candidate.update(change)
+            if "missing" in change:
+                candidate.pop("elapsedMs")
+            with self.subTest(change=change), self.assertRaises(runner.LoadError):
+                fleet.validate_catalog_routes(candidate, registered, runner.require)
+
+    def test_catalog_route_report_is_written_only_after_validation(self):
+        from unittest.mock import Mock
+        worker = fleet.Fleet.__new__(fleet.Fleet)
+        worker.opts = SimpleNamespace(registered=25000, check_catalog_routes=True)
+        worker.require = runner.require
+        worker.harness = SimpleNamespace(LoadError=runner.LoadError)
+        worker.data = {"requireCatalogRoutes": True}
+        members = fleet.expected_edges(worker.opts.registered)
+        worker.exchange = Mock(return_value={"devices": 25000, "groups": members // 2,
+                                             "members": members, "elapsedMs": 123})
+        worker.check_catalog_routes()
+        self.assertEqual(worker.exchange.call_args.args, ("check-routes", "routes", 300))
+        self.assertEqual(worker.data["catalogRoutes"], worker.exchange.return_value)
+
+        worker.data.pop("catalogRoutes")
+        worker.exchange = Mock(return_value={"devices": 24999, "groups": members // 2,
+                                             "members": members, "elapsedMs": 123})
+        with self.assertRaises(runner.LoadError):
+            worker.check_catalog_routes()
+        self.assertNotIn("catalogRoutes", worker.data)
+        self.assertEqual(worker.data["failure"], "catalog route verification")
+
+        worker.data.pop("failure")
+        worker.exchange = Mock(side_effect=runner.LoadError("Fleet worker timed out."))
+        with self.assertRaisesRegex(runner.LoadError, "timed out"):
+            worker.check_catalog_routes()
+        self.assertEqual(worker.data, {"requireCatalogRoutes": True, "failure": "catalog route verification"})
 
     def test_failed_counts_are_bounded_and_include_startup_counters(self):
         status = {key: index for index, key in enumerate(fleet.FAILED_COUNT_FIELDS, 1)}
@@ -517,6 +580,8 @@ class FleetTests(unittest.TestCase):
                         fleet.read_reply(stream, time.monotonic()+0.1, runner.require)
         self.assertEqual(fleet.failure_code("unexpected group membership"), "group")
         self.assertEqual(fleet.failure_code("unable to add synthetic HTTP fleet page"), "registration page")
+        self.assertEqual(fleet.failure_code("fleet catalog route verification failed"),
+                         "catalog route verification")
         self.assertEqual(fleet.failure_code("unknown diagnostic text"), "worker")
 
 

@@ -179,6 +179,46 @@ struct Measurement {
     host_busy_percent: Option<f64>,
 }
 
+// A failed step has no rate. Only closed labels and counters may be
+// reported, even if the subprocess prints unexpected text to its pipe.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FailedStep<'a> {
+    failure: &'a str,
+    warmup: bool,
+    warmup_post_unknown: bool,
+    attempted: u32,
+    ok: u32,
+    unknown_posts: u32,
+    min_offset: Option<u32>,
+    unconfirmed: u32,
+}
+
+fn caller_failure(output: &[u8]) -> String {
+    let Ok(f) = serde_json::from_slice::<FailedStep<'_>>(output) else {
+        return "caller setup or process failed, check Node and TLS support".into();
+    };
+    let code = match f.failure {
+        "TIMEOUT" | "INCOMPLETE" | "CONNECTION_RESET" | "CONNECTION" | "LOCAL_PORT"
+        | "H2_REFUSED" | "H2_RESET" | "H2_CALM" | "H2_CANCEL" | "H2_INTERNAL" | "H2_GOAWAY"
+        | "H2_SESSION" | "INVALID_BODY" | "SHORT_BODY" | "EXTRA_BODY" | "INVALID_PREFIX"
+        | "WRONG_EXIT" | "AUTH" | "HTTP_4XX" | "UNEXPECTED_STATUS" | "OVERSIZE_ERROR"
+        | "WORKER_FAILURE" | "REQUEST_ERRORS" | "ACCOUNTING" => f.failure,
+        _ => "UNKNOWN",
+    };
+    format!(
+        "caller failure={code} warmup={} warmup_post_unknown={} attempted={} ok={} unknown_posts={} min_offset={} unconfirmed={}",
+        f.warmup,
+        f.warmup_post_unknown,
+        f.attempted,
+        f.ok,
+        f.unknown_posts,
+        f.min_offset
+            .map_or_else(|| "none".into(), |n| n.to_string()),
+        f.unconfirmed,
+    )
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn cpu_ms() -> Option<f64> {
     use rustix::time::{ClockId, clock_gettime};
@@ -221,9 +261,9 @@ async fn caller(config: serde_json::Value) -> Result<Measurement> {
     drop(input);
     let output = child.wait_with_output().await?;
     if !output.status.success() {
-        return Err("caller failed, check Node 26 and hybrid TLS support".into());
+        return Err(caller_failure(&output.stdout).into());
     }
-    Ok(serde_json::from_slice(&output.stdout)?)
+    serde_json::from_slice(&output.stdout).map_err(|_| "invalid caller measurement".into())
 }
 
 async fn trial(round: usize, upload: bool, workers: usize, seconds: usize) -> Result<()> {
@@ -263,14 +303,17 @@ async fn trial(round: usize, upload: bool, workers: usize, seconds: usize) -> Re
     cancel.cancel();
     timeout(Duration::from_secs(10), server).await???;
     let cpu = start.zip(cpu_ms()).map(|(a, b)| b - a);
-    let m = result??;
+    let stage = format!("round={round} profile={profile} workers={workers}");
+    let m = result
+        .map_err(|_| format!("{stage} caller exceeded 60 seconds"))?
+        .map_err(|error| format!("{stage} {error}"))?;
     if state.rejected.load(Ordering::Relaxed)
         || !state.receipts.complete(m.count)
         || m.elapsed_ms < seconds as f64 * 1000.0
         || m.caller_cpu_ms <= 0.0
         || m.p95_ms <= 0.0
     {
-        return Err("incomplete or mismatched direct measurement".into());
+        return Err(format!("{stage} incomplete or mismatched direct measurement").into());
     }
     let count = m.count as f64;
     // Whitelist scalar results. No raw data, URLs or credentials.
@@ -316,6 +359,31 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     use http_body_util::BodyExt;
+
+    #[test]
+    fn child_errors_only_expose_known_labels_and_counts() {
+        let mut failure = json!({
+            "failure": "INVALID_BODY", "warmup": false, "attempted": 4, "ok": 3,
+            "warmupPostUnknown": false, "unknownPosts": 0, "minOffset": 256, "unconfirmed": 0,
+        });
+        let message = caller_failure(&serde_json::to_vec(&failure).unwrap());
+        assert!(message.contains("INVALID_BODY"));
+        assert!(message.contains("attempted=4 ok=3"));
+        assert!(message.contains("min_offset=256"));
+        failure["failure"] = json!("untrusted child output");
+        let message = caller_failure(&serde_json::to_vec(&failure).unwrap());
+        assert!(message.contains("UNKNOWN"));
+        assert!(!message.contains("untrusted"));
+        failure["extra"] = json!("untrusted child output");
+        for output in [
+            &serde_json::to_vec(&failure).unwrap()[..],
+            b"untrusted child output",
+        ] {
+            let message = caller_failure(output);
+            assert!(message.contains("setup or process failed"));
+            assert!(!message.contains("untrusted"));
+        }
+    }
 
     #[test]
     fn require_warmups_and_exact_receipt_prefix_even_across_words() {
