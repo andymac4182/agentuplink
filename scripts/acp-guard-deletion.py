@@ -2436,7 +2436,7 @@ C5_CASES: list[tuple[str, list[Edit], bool]] = [
             (
                 ACP_CLUSTER,
                 """            evidence.owner_device_request_bytes_at_instant > 0
-                && evidence.owner_device_response_bytes_at_instant > 0,""",
+                && evidence.owner_device_response_bytes_at_instant >= STALLED_RESPONSE_FLOOR,""",
                 "            true,",
             )
         ],

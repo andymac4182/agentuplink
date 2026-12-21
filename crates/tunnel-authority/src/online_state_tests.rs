@@ -479,7 +479,7 @@ async fn a_fatal_latch_suppresses_even_a_successfully_persisted_checkpoint() {
     let fixture = Fixture::new();
     let coordinator = fixture.coordinator();
     coordinator
-        .call(true, |engine| {
+        .call(StateWork::Reserve, |engine| {
             let round = engine.reserve_round()?;
             engine.confirm(round)
         })
@@ -487,7 +487,7 @@ async fn a_fatal_latch_suppresses_even_a_successfully_persisted_checkpoint() {
         .unwrap();
     let fatal = coordinator.fatal.clone();
     let result = coordinator
-        .call(false, move |engine| {
+        .call(StateWork::Checkpoint, move |engine| {
             fatal.store(true, Ordering::SeqCst);
             engine.checkpoint(NONCE.into())
         })
@@ -512,7 +512,7 @@ async fn external_private_state_mutation_latches_fatal_and_is_not_repaired() {
     fs::write(&fixture.config.state_path, b"external corrupt state").unwrap();
     assert!(
         coordinator
-            .call(true, |engine| engine
+            .call(StateWork::Reserve, |engine| engine
                 .reserve_round()
                 .map(|round| round.version))
             .await
@@ -521,7 +521,7 @@ async fn external_private_state_mutation_latches_fatal_and_is_not_repaired() {
     assert!(coordinator.fatal.load(Ordering::SeqCst));
     assert!(
         coordinator
-            .call(false, |_| -> Result<()> {
+            .call(StateWork::Checkpoint, |_| -> Result<()> {
                 panic!("fatal coordinator ran another operation")
             })
             .await
@@ -545,13 +545,31 @@ async fn unsafe_state_permissions_make_persistence_failure_permanent() {
     .unwrap();
     assert!(
         coordinator
-            .call(true, |engine| engine
+            .call(StateWork::Reserve, |engine| engine
                 .reserve_round()
                 .map(|round| round.version))
             .await
             .is_err()
     );
     assert!(coordinator.fatal.load(Ordering::SeqCst));
+    let failure = coordinator.failure.get().unwrap();
+    assert_eq!(failure.work, StateWork::Reserve);
+    assert_eq!(failure.fault, StateFault::StateWrite);
+    assert!(matches!(
+        failure.completion.get(),
+        Some(Completion::Returned {
+            write_failed: true,
+            timing: SaveTiming {
+                load_ms: Some(_),
+                file_write_ms: None,
+                ..
+            },
+            ..
+        })
+    ));
+    let line = failure.to_string();
+    assert!(!line.contains("file_write_ms="));
+    assert!(!line.contains(fixture.config.state_path.to_str().unwrap()));
     fs::set_permissions(
         &fixture.config.state_path,
         fs::Permissions::from_mode(0o600),
@@ -559,7 +577,7 @@ async fn unsafe_state_permissions_make_persistence_failure_permanent() {
     .unwrap();
     assert!(
         coordinator
-            .call(true, |_| -> Result<()> {
+            .call(StateWork::Reserve, |_| -> Result<()> {
                 panic!("repairing permissions silently cleared the fatal latch")
             })
             .await
@@ -594,6 +612,132 @@ async fn eventually(mut condition: impl FnMut() -> bool) {
     .expect("bounded coordinator transition");
 }
 
+#[test]
+fn state_failure_format_has_closed_labels_and_omits_unreached_stages() {
+    for (work, publisher) in [
+        (StateWork::Readiness, false),
+        (StateWork::Checkpoint, false),
+        (StateWork::Reserve, true),
+        (StateWork::Confirm, true),
+    ] {
+        assert_eq!(work.publisher(), publisher);
+    }
+    let failure = Failure {
+        work: StateWork::Confirm,
+        fault: StateFault::Timeout,
+        elapsed_ms: 1_002,
+        completion: OnceLock::new(),
+    };
+    let prefix =
+        "authority_state_failure operation=confirm cause=timeout elapsed_ms=1002 budget_ms=1000";
+    assert_eq!(failure.to_string(), format!("{prefix} worker=pending"));
+    failure
+        .completion
+        .set(Completion::Returned {
+            write_failed: true,
+            spawn_to_start_ms: 1,
+            worker_ms: 1_500,
+            completion_scheduling_ms: 2,
+            timing: SaveTiming {
+                load_ms: Some(0),
+                file_write_ms: Some(4),
+                file_sync_ms: Some(1_489),
+                ..SaveTiming::default()
+            },
+        })
+        .unwrap();
+    assert_eq!(
+        failure.to_string(),
+        format!(
+            "{prefix} worker=state_write_failed spawn_to_start_ms=1 worker_ms=1500 completion_scheduling_ms=2 load_ms=0 file_write_ms=4 file_sync_ms=1489"
+        )
+    );
+    assert_eq!(millis(Duration::MAX), u32::MAX);
+}
+
+#[tokio::test]
+async fn lost_state_worker_records_only_its_closed_classification() {
+    let fixture = Fixture::new();
+    let coordinator = fixture.coordinator();
+    let result = coordinator
+        .call(StateWork::Readiness, |_| -> Result<()> {
+            panic!("synthetic task failure")
+        })
+        .await;
+    assert_eq!(result, Err(PERSISTENCE_UNAVAILABLE));
+    let failure = coordinator.failure.get().unwrap();
+    assert_eq!(failure.work, StateWork::Readiness);
+    assert_eq!(failure.fault, StateFault::WorkerLost);
+    assert!(matches!(
+        failure.completion.get(),
+        Some(Completion::WorkerLost)
+    ));
+    assert!(!failure.to_string().contains("synthetic"));
+    assert!(coordinator.fatal.load(Ordering::SeqCst));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_state_write_keeps_the_version_spent_and_the_timeout_latched() {
+    let fixture = Fixture::new();
+    let coordinator = fixture.coordinator();
+    let (entered, started) = oneshot::channel();
+    let (release, blocked) = mpsc::channel();
+    let release = ReleaseOnDrop(Some(release));
+    let caller = coordinator.clone();
+    let op = tokio::spawn(async move {
+        caller
+            .call(StateWork::Reserve, move |engine| {
+                let _ = entered.send(());
+                blocked
+                    .recv_timeout(STATE_IO_BUDGET * 5)
+                    .map_err(|_| "fixture stuck")?;
+                engine.reserve_round().map(|round| round.version)
+            })
+            .await
+    });
+    tokio::time::timeout(STATE_IO_BUDGET, started)
+        .await
+        .unwrap()
+        .unwrap();
+    let result = tokio::time::timeout(STATE_IO_BUDGET * 3, op)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result, Err(PERSISTENCE_UNAVAILABLE));
+    let failure = coordinator.failure.get().unwrap();
+    assert_eq!(failure.work, StateWork::Reserve);
+    assert_eq!(failure.fault, StateFault::Timeout);
+    assert!(failure.completion.get().is_none());
+    assert!(coordinator.operating());
+    release.release();
+    eventually(|| !coordinator.operating()).await;
+    assert!(matches!(
+        failure.completion.get(),
+        Some(Completion::Returned {
+            write_failed: false,
+            timing: SaveTiming {
+                parent_sync_ms: Some(_),
+                ..
+            },
+            ..
+        })
+    ));
+    assert_eq!(
+        coordinator
+            .inspect(|engine| engine.state.membership_high_water)
+            .await,
+        1
+    );
+    assert!(coordinator.fatal.load(Ordering::SeqCst));
+    assert_eq!(
+        coordinator
+            .call(StateWork::Readiness, |engine| Ok(engine.ready()))
+            .await,
+        Err(PERSISTENCE_UNAVAILABLE)
+    );
+    assert_eq!(failure.fault, StateFault::Timeout);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_slow_caller_keeps_its_watchdog_and_real_serializer_permit() {
     // The serializer is the engine's single owner: while the slow operation
@@ -606,7 +750,7 @@ async fn cancelled_slow_caller_keeps_its_watchdog_and_real_serializer_permit() {
     let caller_coordinator = coordinator.clone();
     let caller = tokio::spawn(async move {
         caller_coordinator
-            .call(false, move |engine| {
+            .call(StateWork::Checkpoint, move |engine| {
                 let _ = entered.send(());
                 blocked
                     .recv_timeout(STATE_IO_BUDGET * 5)
@@ -628,7 +772,7 @@ async fn cancelled_slow_caller_keeps_its_watchdog_and_real_serializer_permit() {
     );
     assert!(
         coordinator
-            .call(true, |_| -> Result<()> {
+            .call(StateWork::Reserve, |_| -> Result<()> {
                 panic!("a cancelled slow task allowed overlapping state work")
             })
             .await
@@ -649,7 +793,7 @@ async fn request_cancellation_alone_does_not_latch_global_failure() {
     let caller_coordinator = coordinator.clone();
     let caller = tokio::spawn(async move {
         caller_coordinator
-            .call(false, move |engine| {
+            .call(StateWork::Checkpoint, move |engine| {
                 let _ = entered.send(());
                 blocked
                     .recv_timeout(STATE_IO_BUDGET * 5)
@@ -667,7 +811,7 @@ async fn request_cancellation_alone_does_not_latch_global_failure() {
     release.release();
     eventually(|| !coordinator.operating()).await;
     let next = coordinator
-        .call(true, |engine| {
+        .call(StateWork::Reserve, |engine| {
             engine.reserve_round().map(|round| round.version)
         })
         .await
@@ -689,7 +833,7 @@ async fn http_admission_is_bounded_while_publisher_can_join_the_serializer() {
     let blocking_coordinator = coordinator.clone();
     let blocking = tokio::spawn(async move {
         blocking_coordinator
-            .call(true, move |_| {
+            .call(StateWork::Reserve, move |_| {
                 let _ = entered.send(());
                 blocked
                     .recv_timeout(STATE_IO_BUDGET * 5)
@@ -708,7 +852,7 @@ async fn http_admission_is_bounded_while_publisher_can_join_the_serializer() {
         let completed = completed.clone();
         callers.push(tokio::spawn(async move {
             coordinator
-                .call(false, move |_| {
+                .call(StateWork::Checkpoint, move |_| {
                     completed.fetch_add(1, Ordering::SeqCst);
                     Ok(())
                 })
@@ -718,13 +862,16 @@ async fn http_admission_is_bounded_while_publisher_can_join_the_serializer() {
     eventually(|| coordinator.admission.available_permits() == 0).await;
     assert_eq!(completed.load(Ordering::SeqCst), 0);
     assert_eq!(
-        coordinator.call(false, |_| Ok(())).await.unwrap_err(),
+        coordinator
+            .call(StateWork::Checkpoint, |_| Ok(()))
+            .await
+            .unwrap_err(),
         "state admission limit"
     );
     let publisher_coordinator = coordinator.clone();
     let publisher = tokio::spawn(async move {
         publisher_coordinator
-            .call(true, |engine| {
+            .call(StateWork::Reserve, |engine| {
                 engine.reserve_round().map(|round| round.version)
             })
             .await
@@ -792,7 +939,7 @@ async fn publisher_survives_three_admitted_durable_checkpoint_operations() {
     let fixture = Fixture::new();
     let coordinator = fixture.coordinator();
     coordinator
-        .call(true, |engine| {
+        .call(StateWork::Reserve, |engine| {
             let round = engine.reserve_round()?;
             engine.confirm(round)
         })
@@ -820,7 +967,7 @@ async fn publisher_survives_three_admitted_durable_checkpoint_operations() {
         http_tasks.push(AbortOnDrop(tokio::spawn(async move {
             let queued_at = tokio::time::Instant::now();
             caller
-                .call(false, move |engine| {
+                .call(StateWork::Checkpoint, move |engine| {
                     let _ = residence.send((index, queued_at.elapsed()));
                     if active.fetch_add(1, Ordering::SeqCst) != 0 {
                         overlap.store(true, Ordering::SeqCst);
@@ -867,17 +1014,19 @@ async fn publisher_survives_three_admitted_durable_checkpoint_operations() {
     let publisher_overlap = overlap.clone();
     let (observed_residence, mut publisher_residence) = tokio::sync::mpsc::unbounded_channel();
     let publisher_queued_at = tokio::time::Instant::now();
-    let mut publisher = Box::pin(publisher_coordinator.call(true, move |engine| {
-        let _ = observed_residence.send(publisher_queued_at.elapsed());
-        if publisher_active.fetch_add(1, Ordering::SeqCst) != 0 {
-            publisher_overlap.store(true, Ordering::SeqCst);
-        }
-        let _active = ActiveOperation(publisher_active);
-        if publisher_completed.load(Ordering::SeqCst) != 3 {
-            return Err("publisher overtook previously admitted HTTP writes");
-        }
-        engine.reserve_round().map(|round| round.version)
-    }));
+    let mut publisher = Box::pin(
+        publisher_coordinator.call(StateWork::Reserve, move |engine| {
+            let _ = observed_residence.send(publisher_queued_at.elapsed());
+            if publisher_active.fetch_add(1, Ordering::SeqCst) != 0 {
+                publisher_overlap.store(true, Ordering::SeqCst);
+            }
+            let _active = ActiveOperation(publisher_active);
+            if publisher_completed.load(Ordering::SeqCst) != 3 {
+                return Err("publisher overtook previously admitted HTTP writes");
+            }
+            engine.reserve_round().map(|round| round.version)
+        }),
+    );
     // Poll the actual call to Pending, establishing its fair queue position
     // behind all three HTTP calls rather than inferring it from task startup.
     assert!(poll_once(publisher.as_mut()).await.is_none());

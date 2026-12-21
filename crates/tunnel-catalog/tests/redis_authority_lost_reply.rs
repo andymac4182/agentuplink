@@ -47,6 +47,7 @@ const PROXY_IO_DEADLINE: StdDuration = StdDuration::from_secs(5);
 #[derive(Clone)]
 struct ProxyControl {
     armed: Arc<AtomicBool>,
+    malformed: Arc<AtomicBool>,
     selected_seen: Arc<Notify>,
     selected_count: Arc<AtomicUsize>,
 }
@@ -55,6 +56,7 @@ impl ProxyControl {
     fn new() -> Self {
         Self {
             armed: Arc::new(AtomicBool::new(false)),
+            malformed: Arc::new(AtomicBool::new(false)),
             selected_seen: Arc::new(Notify::new()),
             selected_count: Arc::new(AtomicUsize::new(0)),
         }
@@ -204,8 +206,10 @@ async fn proxy_connection(mut client: TcpStream, upstream: String, control: Prox
             control.selected_count.fetch_add(1, Ordering::AcqRel);
             control.selected_seen.notify_one();
             // Redis has already executed the script and returned its reply.
-            // Closing this client leg deliberately makes the caller observe
-            // an error/unknown result rather than a successful owner claim.
+            if control.malformed.load(Ordering::Acquire) {
+                // Invalid RESP type after a confirmed upstream mutation.
+                let _ = timeout(PROXY_IO_DEADLINE, client.write_all(b"?bad\r\n")).await;
+            }
             return;
         }
         match timeout(PROXY_IO_DEADLINE, client.write_all(&response)).await {
@@ -619,10 +623,22 @@ fn assert_typed_unknown<T>(
     }
 }
 
+#[derive(Clone, Copy)]
+enum RenewalFault {
+    SingleLoss,
+    GroupLoss,
+    GroupMalformed,
+}
+
 /// EC-020: a committed owner *renewal* whose reply is lost is the typed
 /// unknown outcome; the catalog never replays it, and the next authoritative
 /// read shows the lease the lost write actually committed.
-async fn run_renew_scenario(catalog: RedisCatalog, upstream_url: String, namespace: String) {
+async fn run_renew_scenario(
+    catalog: RedisCatalog,
+    upstream_url: String,
+    namespace: String,
+    fault: RenewalFault,
+) {
     catalog
         .activate_deployment_incarnation()
         .await
@@ -650,15 +666,48 @@ async fn run_renew_scenario(catalog: RedisCatalog, upstream_url: String, namespa
     let proxied = RedisCatalog::connect_for_recovery(&proxy.url, &namespace, INCARNATION)
         .await
         .expect("connect proxied catalog");
+    control.malformed.store(
+        matches!(fault, RenewalFault::GroupMalformed),
+        Ordering::Release,
+    );
     control.arm_selected_mutation();
     let renewed_lease = Utc::now() + Duration::seconds(25);
-    let outcome = timeout(
-        StdDuration::from_secs(5),
-        proxied.renew_owner(&claim.token, renewed_lease),
-    )
-    .await;
+    let rows = match fault {
+        RenewalFault::SingleLoss => 1,
+        RenewalFault::GroupLoss | RenewalFault::GroupMalformed => 32,
+    };
+    // Queue an entire group on the current-thread runtime before yielding.
+    // One live token extends the lease, the others cannot. No result is
+    // trustworthy after the shared reply goes missing.
+    let mut renewals = JoinSet::new();
+    for index in 0..rows {
+        let mut token = claim.token.clone();
+        let mut lease = renewed_lease;
+        if index != 0 {
+            token.session_id = format!("replaced-session-{index}");
+            lease += Duration::seconds(1);
+        }
+        let client = proxied.clone();
+        renewals.spawn(async move {
+            timeout(PROXY_IO_DEADLINE, client.renew_owner(&token, lease)).await
+        });
+    }
+    for _ in 0..rows {
+        let outcome = renewals.join_next().await.unwrap().unwrap();
+        match fault {
+            RenewalFault::GroupMalformed => assert!(
+                matches!(
+                    outcome,
+                    Ok(Err(CatalogError::WriteOutcomeUnknown(
+                        UnknownWriteCause::InvalidReply
+                    )))
+                ),
+                "unexpected outcome {outcome:?}"
+            ),
+            _ => assert_typed_unknown(outcome, "owner renewal"),
+        }
+    }
     control.wait_selected_mutation().await;
-    assert_typed_unknown(outcome, "owner renewal");
     timeout(
         StdDuration::from_secs(1),
         tokio::time::sleep(StdDuration::from_millis(250)),
@@ -706,6 +755,22 @@ async fn run_renew_scenario(catalog: RedisCatalog, upstream_url: String, namespa
 #[tokio::test]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn m7_ec020_committed_owner_renew_withheld_reply_is_typed_unknown_and_reconciles() {
+    check_withheld_renewal(RenewalFault::SingleLoss).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn one_lost_group_reply_requires_readback_for_every_renewal_without_replay() {
+    check_withheld_renewal(RenewalFault::GroupLoss).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn one_malformed_group_reply_cannot_confirm_or_reject_any_renewal() {
+    check_withheld_renewal(RenewalFault::GroupMalformed).await;
+}
+
+async fn check_withheld_renewal(fault: RenewalFault) {
     let upstream_url = std::env::var("TUNNEL_CATALOG_REDIS_URL")
         .expect("EC-020 lost-reply test requires TUNNEL_CATALOG_REDIS_URL");
     let namespace = format!("test-ec020-lost-renew-{}", Uuid::new_v4());
@@ -717,7 +782,13 @@ async fn m7_ec020_committed_owner_renew_withheld_reply_is_typed_unknown_and_reco
     let scenario_upstream = upstream_url.clone();
     let scenario_namespace = namespace.clone();
     let mut scenario = tokio::spawn(async move {
-        run_renew_scenario(scenario_catalog, scenario_upstream, scenario_namespace).await;
+        run_renew_scenario(
+            scenario_catalog,
+            scenario_upstream,
+            scenario_namespace,
+            fault,
+        )
+        .await;
     });
     let primary = match timeout(StdDuration::from_secs(30), &mut scenario).await {
         Ok(Ok(())) => Ok(()),

@@ -2,7 +2,7 @@
 use crate::{
     Result,
     online_config::{Config, Inventory, LIFETIME_SECONDS, run_id},
-    state_store::StateStore,
+    state_store::{SaveTiming, StateStore},
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,7 @@ use std::{
     collections::BTreeSet,
     path::Path,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -291,6 +291,7 @@ pub struct Round {
 
 pub struct Engine {
     store: StateStore,
+    save_timing: SaveTiming,
     state: Ledger,
     config: Config,
     issuer: Arc<MembershipIssuer>,
@@ -307,6 +308,7 @@ impl Engine {
         let (state, confirmed) = state.split();
         Ok(Self {
             store,
+            save_timing: SaveTiming::default(),
             state,
             config,
             issuer,
@@ -332,7 +334,9 @@ impl Engine {
     fn persist(&mut self, candidate: Ledger) -> Result<()> {
         self.refuse_after_failure()?;
         let state = State::compose(candidate, self.publication.confirmation().cloned());
-        let result = state.bytes().and_then(|bytes| self.store.replace(&bytes));
+        let result = state
+            .bytes()
+            .and_then(|bytes| self.store.replace_timed(&bytes, &mut self.save_timing));
         if result.is_err() {
             self.fatal.store(true, Ordering::SeqCst);
             let _ = self
@@ -486,10 +490,116 @@ pub fn validate_nonce(nonce: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum StateWork {
+    Readiness,
+    Checkpoint,
+    Reserve,
+    Confirm,
+}
+
+impl StateWork {
+    fn publisher(self) -> bool {
+        matches!(self, Self::Reserve | Self::Confirm)
+    }
+}
+
+// Store one closed diagnostic for the operator. The actor must never block
+// on stderr while enforcing a watchdog or returning the engine to its queue.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StateFault {
+    StateWrite,
+    Timeout,
+    WorkerLost,
+}
+
+#[derive(Debug)]
+pub(super) struct Failure {
+    work: StateWork,
+    fault: StateFault,
+    elapsed_ms: u32,
+    completion: OnceLock<Completion>,
+}
+
+// Completion may arrive after the watchdog has already refused the operation.
+// A permanently stuck worker must not hold up process shutdown or diagnostics.
+#[derive(Debug)]
+enum Completion {
+    WorkerLost,
+    Returned {
+        write_failed: bool,
+        spawn_to_start_ms: u32,
+        worker_ms: u32,
+        completion_scheduling_ms: u32,
+        timing: SaveTiming,
+    },
+}
+
+fn millis(duration: Duration) -> u32 {
+    u32::try_from(duration.as_millis()).unwrap_or(u32::MAX)
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let work = match self.work {
+            StateWork::Readiness => "readiness",
+            StateWork::Checkpoint => "checkpoint",
+            StateWork::Reserve => "reserve",
+            StateWork::Confirm => "confirm",
+        };
+        let cause = match self.fault {
+            StateFault::StateWrite => "state_write",
+            StateFault::Timeout => "timeout",
+            StateFault::WorkerLost => "worker_lost",
+        };
+        write!(
+            f,
+            "authority_state_failure operation={work} cause={cause} elapsed_ms={} budget_ms={}",
+            self.elapsed_ms,
+            STATE_IO_BUDGET.as_millis(),
+        )?;
+        match self.completion.get() {
+            None => write!(f, " worker=pending"),
+            Some(Completion::WorkerLost) => write!(f, " worker=lost"),
+            Some(Completion::Returned {
+                write_failed,
+                spawn_to_start_ms,
+                worker_ms,
+                completion_scheduling_ms,
+                timing,
+            }) => {
+                let outcome = if *write_failed {
+                    "state_write_failed"
+                } else {
+                    "returned"
+                };
+                write!(
+                    f,
+                    " worker={outcome} spawn_to_start_ms={spawn_to_start_ms} worker_ms={worker_ms} completion_scheduling_ms={completion_scheduling_ms}"
+                )?;
+                for (name, value) in [
+                    ("load_ms", timing.load_ms),
+                    ("file_write_ms", timing.file_write_ms),
+                    ("file_sync_ms", timing.file_sync_ms),
+                    ("recheck_ms", timing.recheck_ms),
+                    ("rename_ms", timing.rename_ms),
+                    ("parent_sync_ms", timing.parent_sync_ms),
+                ] {
+                    if let Some(ms) = value {
+                        write!(f, " {name}={ms}")?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 type Operation = Box<dyn FnOnce(&mut Engine) + Send>;
 
 /// One admitted state operation waiting for the engine.
 struct Job {
+    work: StateWork,
     /// Tells the caller its operation is about to run. A caller that left
     /// the queue (its wait budget passed, or it was cancelled) has closed or
     /// dropped the receiving half, and its operation is then never run.
@@ -520,6 +630,7 @@ pub struct Coordinator {
     commands: mpsc::Sender<Command>,
     admission: Arc<Semaphore>,
     pub fatal: Arc<AtomicBool>,
+    pub(super) failure: Arc<OnceLock<Failure>>,
     /// Whether the actor's blocking operation is still running.
     #[cfg(test)]
     // The tests that use this run only on Linux and macOS.
@@ -532,15 +643,18 @@ impl Coordinator {
     pub fn new(engine: Engine, fatal: Arc<AtomicBool>) -> Self {
         let (commands, queue) = mpsc::channel(ENGINE_QUEUE_BOUND);
         let operating = Arc::new(AtomicBool::new(false));
+        let failure = Arc::new(OnceLock::new());
         tokio::spawn(run_engine(
             engine,
             queue,
             Arc::clone(&fatal),
             Arc::clone(&operating),
+            Arc::clone(&failure),
         ));
         Self {
             commands,
             admission: Arc::new(Semaphore::new(32)),
+            failure,
             fatal,
             #[cfg(test)]
             operating,
@@ -548,13 +662,13 @@ impl Coordinator {
     }
     pub async fn call<T: Send + 'static>(
         &self,
-        wait: bool,
+        work: StateWork,
         operation: impl FnOnce(&mut Engine) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         if self.fatal.load(Ordering::SeqCst) {
             return Err(PERSISTENCE_UNAVAILABLE);
         }
-        let _admission = if wait {
+        let _admission = if work.publisher() {
             None
         } else {
             Some(
@@ -567,6 +681,7 @@ impl Coordinator {
         let (done, finished) = oneshot::channel();
         let (result, mut outcome) = oneshot::channel();
         let job = Job {
+            work,
             grant,
             operation: Box::new(move |engine| {
                 let _ = result.send(operation(engine));
@@ -574,7 +689,7 @@ impl Coordinator {
             done,
         };
         let queued = tokio::time::timeout(
-            if wait {
+            if work.publisher() {
                 PUBLISHER_QUEUE_BUDGET
             } else {
                 STATE_IO_BUDGET
@@ -649,6 +764,7 @@ async fn run_engine(
     mut queue: mpsc::Receiver<Command>,
     fatal: Arc<AtomicBool>,
     operating: Arc<AtomicBool>,
+    failure: Arc<OnceLock<Failure>>,
 ) {
     while let Some(command) = queue.recv().await {
         // Outside tests `Operate` is the only command.
@@ -668,40 +784,66 @@ async fn run_engine(
         }
         operating.store(true, Ordering::SeqCst);
         let Job {
-            operation, done, ..
+            work,
+            operation,
+            done,
+            ..
         } = job;
+        let submitted = Instant::now();
+        let record = |fault| {
+            failure.get_or_init(|| Failure {
+                work,
+                fault,
+                elapsed_ms: millis(submitted.elapsed()),
+                completion: OnceLock::new(),
+            })
+        };
         let mut task = tokio::task::spawn_blocking(move || {
+            let started = Instant::now();
+            engine.save_timing = SaveTiming::default();
             operation(&mut engine);
-            engine
+            (engine, started, Instant::now())
         });
-        // This watchdog belongs to the actor, so it outlives the request that
-        // queued the operation. A stuck operation latches fatal at its budget
-        // and still keeps the engine until it actually returns.
+        // A timed-out operation keeps the engine until it really returns.
+        // Drop its waiter immediately, even when the worker may still write.
+        let mut done = Some(done);
         let joined = match tokio::time::timeout(STATE_IO_BUDGET, &mut task).await {
             Ok(joined) => joined,
             Err(_) => {
                 fatal.store(true, Ordering::SeqCst);
-                drop(done);
-                let joined = task.await;
-                operating.store(false, Ordering::SeqCst);
-                match joined {
-                    Ok(returned) => engine = returned,
-                    Err(_) => return,
-                }
-                continue;
+                record(StateFault::Timeout);
+                drop(done.take());
+                task.await
             }
         };
-        match joined {
-            Ok(returned) => engine = returned,
-            Err(_) => {
-                // The operation panicked and took the engine with it.
-                fatal.store(true, Ordering::SeqCst);
-                operating.store(false, Ordering::SeqCst);
-                return;
-            }
+        let Ok((returned, started, finished)) = joined else {
+            fatal.store(true, Ordering::SeqCst);
+            let _ = record(StateFault::WorkerLost)
+                .completion
+                .set(Completion::WorkerLost);
+            operating.store(false, Ordering::SeqCst);
+            return;
+        };
+        engine = returned;
+        // A failed local replacement is distinct from a publisher setting
+        // the global latch for an unrelated Redis error.
+        let write_failed = matches!(engine.publication, Publication::Fatal);
+        if write_failed {
+            record(StateFault::StateWrite);
+        }
+        if let Some(first) = failure.get() {
+            let _ = first.completion.set(Completion::Returned {
+                write_failed,
+                spawn_to_start_ms: millis(started.duration_since(submitted)),
+                worker_ms: millis(finished.duration_since(started)),
+                completion_scheduling_ms: millis(finished.elapsed()),
+                timing: engine.save_timing,
+            });
         }
         operating.store(false, Ordering::SeqCst);
-        let _ = done.send(());
+        if let Some(done) = done {
+            let _ = done.send(());
+        }
     }
 }
 

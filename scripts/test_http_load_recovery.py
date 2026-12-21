@@ -21,7 +21,8 @@ TIMEOUT = 3
 FRAGMENT = bytes(index % 251 for index in range(4096))
 KIB = 1024
 MIB = 1024 * KIB
-TIMING_FIELDS = ("replacementTcp", "first64KiB", "first1MiB")
+TIMING_FIELDS = ("replacementTcp", "first64KiB", "first1MiB", "first4MiB",
+                 "first16MiB", "first32MiB", "first64MiB", "first128MiB")
 
 
 class Destination:
@@ -153,7 +154,7 @@ class RecoveryFixtureTests(unittest.TestCase):
                     self.assertEqual(self.timing_state(counters), at_64kib)
                     self.fragmented_transfer(matching_source, matching_sink, 1)
                     at_1mib = self.timing_state(counters)
-                    self.assertEqual(set(at_1mib), set(TIMING_FIELDS))
+                    self.assertEqual(tuple(at_1mib), TIMING_FIELDS[:3])
                     self.assertLessEqual(at_1mib["replacementTcp"], at_1mib["first64KiB"])
                     self.assertLessEqual(at_1mib["first64KiB"], at_1mib["first1MiB"])
                     self.assertEqual(at_1mib["replacementTcp"], replacement_state["replacementTcp"])
@@ -161,6 +162,10 @@ class RecoveryFixtureTests(unittest.TestCase):
                     self.fragmented_transfer(matching_source, matching_sink, len(FRAGMENT))
                     self.assertEqual(self.timing_state(counters), at_1mib)
 
+                    self.fragmented_transfer(matching_source, matching_sink, 3 * MIB - len(FRAGMENT))
+                    at_4mib = self.timing_state(counters)
+                    self.assertEqual(tuple(at_4mib), TIMING_FIELDS[:4])
+                    self.assertLessEqual(at_4mib["first1MiB"], at_4mib["first4MiB"])
                     replacement.sendall(b"replacement")
                     self.assertEqual(receive(relay_replacement, 11), b"replacement")
                     relay_replacement.sendall(b"continued")
@@ -171,14 +176,35 @@ class RecoveryFixtureTests(unittest.TestCase):
                     relay_control.close()
                 self.assertEqual((counters.connections, counters.interruptions), (3, 1))
                 final_state = self.timing_state(counters)
-                self.assertEqual(set(final_state), set(TIMING_FIELDS))
-                self.assertEqual(final_state, at_1mib)
+                self.assertEqual(final_state, at_4mib)
                 for name, value in vars(counters).items():
                     with self.subTest(counter=name):
-                        self.assertTrue(value is None or type(value) in (int, float))
+                        if name == "crossings_ns":
+                            self.assertEqual(len(value), 3)
+                            self.assertTrue(all(type(stamp) is int for stamp in value))
+                        else:
+                            self.assertTrue(value is None or type(value) in (int, float))
                 self.assertEqual(config.read_text(), original)
         finally:
             destination.close()
+
+    def test_milestones_are_cumulative_and_bounded(self):
+        counters = recovery.RecoveryCounters()
+        counters.connections, counters.interruptions = 3, 1
+        counters.cut_ns = counters.replacement_ns = recovery.time.monotonic_ns()
+        thresholds = [64 * KIB, MIB, 4 * MIB, 16 * MIB, 32 * MIB, 64 * MIB, 128 * MIB]
+        for i, threshold in enumerate(thresholds, start=1):
+            self.assertTrue(counters.observe_bytes(threshold - counters.replacement_bytes - 1))
+            self.assertEqual(tuple(self.timing_state(counters)), TIMING_FIELDS[:i])
+            self.assertEqual(counters.observe_bytes(1), i < len(thresholds))
+            self.assertEqual(tuple(self.timing_state(counters)), TIMING_FIELDS[:i + 1])
+        all_marks = self.timing_state(counters)
+        self.assertEqual(list(all_marks.values()), sorted(all_marks.values()))
+        self.assertFalse(counters.observe_bytes(1024 * MIB))
+        self.assertEqual(self.timing_state(counters), all_marks)
+        self.assertEqual(counters.replacement_bytes, thresholds[-1])
+        counters.connections += 1
+        self.assertEqual(counters.timing_ms(), {})
 
     def test_download_breaks_exit_to_relay(self):
         self.run_profile("download")

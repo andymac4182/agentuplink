@@ -113,6 +113,16 @@ groups:
           description: A relay owns live device sessions but fewer than two device sockets per session have remained attached.
           runbook: docs/production-monitoring.md#connection-and-ownership
 
+      - alert: AgentUplinkLeaseRenewalLate
+        expr: max_over_time(tunnel_relay_actor_maintenance_oldest_confirmed_lease_age_milliseconds{job="agent-uplink-relay"}[1m]) >= 22000 and on (job, instance) up{job="agent-uplink-relay"} == 1
+        for: 0s
+        labels:
+          severity: warning
+        annotations:
+          summary: Agent Uplink observed a late owner renewal
+          description: A confirmed owner lease was at least 22 seconds old in the last minute. Check renewal backlog and Redis latency before connecting more exits.
+          runbook: docs/production-monitoring.md#fleet-maintenance
+
       - alert: AgentUplinkOwnerWriteUnknown
         expr: tunnel_relay_sessions_owner_write_unknown{job="agent-uplink-relay"} > 0
         for: 1m

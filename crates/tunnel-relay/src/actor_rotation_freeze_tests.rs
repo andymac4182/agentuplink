@@ -380,6 +380,20 @@ impl FreezeFixture {
         self.session().rotation.as_ref().expect("fixture rotation")
     }
 
+    fn assert_socket_counts(&self, attached: u64, slots: u64) {
+        let metrics = self.actor.metrics_snapshot();
+        assert_eq!(
+            (metrics.sessions.sockets, metrics.sessions.socket_slots),
+            (attached, slots),
+            "carrier counts in {:?}",
+            self.phase()
+        );
+        assert_eq!(
+            metrics,
+            crate::metrics::ActorMetrics::from(&self.actor.snapshot())
+        );
+    }
+
     fn phase(&self) -> RotationPhase {
         self.rotation().state.phase()
     }
@@ -842,6 +856,33 @@ impl FreezeFixture {
     }
 }
 
+#[tokio::test]
+async fn socket_counts_follow_attachment_through_commit_retirement_and_abort() {
+    let mut fixture = FreezeFixture::new("metric-commit", false);
+    fixture.assert_socket_counts(3, 3);
+    let _active = fixture.write(b"active");
+    assert_eq!(sequenced(&drain_data(&mut fixture.old_rx)).len(), 1);
+    fixture.quiesce();
+    assert!(fixture.complete_barrier().is_empty());
+    fixture.assert_socket_counts(3, 3);
+    fixture.connector_frozen(0).await;
+    fixture.assert_socket_counts(3, 3);
+    fixture.connector_drained().await;
+    fixture.assert_socket_counts(3, 3);
+    fixture.connector_committed().await;
+    // The retired writer is no longer attached. Its slot remains live
+    // until both sides prove that the old transport has closed.
+    fixture.assert_socket_counts(2, 3);
+    fixture.retire_old_carrier().await;
+    fixture.assert_socket_counts(2, 2);
+
+    let mut aborted = FreezeFixture::new("metric-abort", false);
+    let message = aborted.abort_by_candidate_loss().await;
+    aborted.assert_socket_counts(2, 3);
+    aborted.connector_aborted(&message).await;
+    aborted.assert_socket_counts(2, 2);
+}
+
 /// Build a retained-recovery attempt with a real attached candidate after the
 /// active carrier has been lost.  The returned receiver keeps the candidate's
 /// data sender live until the test reports its loss.
@@ -861,6 +902,7 @@ async fn recovery_candidate_fixture(
     assert_eq!(fixture.phase(), RotationPhase::Recovering);
     fixture.drain_control();
 
+    fixture.assert_socket_counts(1, 1);
     let recovery_attempt = fixture.rotation_status().attempt.expect("recovery attempt");
     let candidate = CarrierKey {
         session: fixture.key.clone(),
@@ -890,6 +932,7 @@ async fn recovery_candidate_fixture(
         context: candidate.context(),
         tx: candidate_tx,
     });
+    fixture.assert_socket_counts(2, 2);
     (fixture, candidate, candidate_rx)
 }
 
@@ -958,6 +1001,7 @@ async fn assert_candidate_retry_releases_recovery_hold(unclassified: bool, label
         &candidate.connection_id,
         super::CandidateLoss::Attached,
     ));
+    fixture.assert_socket_counts(1, 1);
     // Release the newly queued control messages before observing the data
     // budget; the cleanup under test is the only remaining charge.
     fixture.drain_control();

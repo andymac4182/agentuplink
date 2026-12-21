@@ -330,6 +330,69 @@ test('sample refuses non-200, malformed and over-sized bodies', async () => {
   }
 });
 
+test('socket reservations and local permits are separate optional gauges', async () => {
+  const slots = 'tunnel_relay_device_socket_slots 40015\n';
+  const permits = 'tunnel_relay_device_ingress_permits_in_use 40008\n';
+  let suffix = '';
+  const fleet = SERIES.replace('device_sessions 2\n', 'device_sessions 20000\n')
+    .replace('device_sockets 4\n', 'device_sockets 40000\n');
+  const server = await listen((_request, response) => response.end(fleet + suffix));
+  try {
+    const {port} = server.address();
+    const legacy = await sample(port);
+    suffix = slots + permits;
+    const first = await sample(port);
+    const next = structuredClone(first);
+    next.at += 1000;
+    Object.assign(next.metrics, {deviceSocketSlots:40000, deviceIngressPermits:40001});
+    const {sampled} = summarize([first, next]);
+    assert.deepEqual(sampled.deviceSocketSlots, {min:40000, max:40015});
+    assert.deepEqual(sampled.deviceIngressPermits, {min:40001, max:40008});
+    assert.deepEqual(sampled.deviceSockets, {min:40000, max:40000});
+    const ramp = rampSummary([first, next]);
+    assert.equal(ramp.peakSocketSlots, 40015);
+    assert.equal(ramp.peakIngressPermits, 40008);
+    assert.equal(ramp.peakSockets, 40000);
+    assert.equal(ramp.ingressHighWater, undefined);
+
+    const high = 'tunnel_relay_device_ingress_permits_high_water 40008\n';
+    suffix = slots + permits + high;
+    const start = await sample(port);
+    const end = structuredClone(start);
+    start.metrics.deviceIngressPermits = 40000;
+    start.metrics.deviceIngressHighWater = 40002;
+    end.metrics.deviceIngressPermits = 40001;
+    end.at += 1000;
+    const peak = summarize([start, end]).sampled;
+    assert.deepEqual(peak.deviceIngressHighWater, {min:40002, max:40008});
+    assert.equal(peak.deviceIngressPermits.max, 40001);
+    assert.equal(rampSummary([start, end]).ingressHighWater, 40008);
+    for (const bad of [high, slots + permits + high + high, slots + permits + high.replace('40008', '40007')]) {
+      suffix = bad;
+      await assert.rejects(sample(port), /invalid relay metrics evidence/);
+    }
+    for (const bad of [40001, -1, 0.5, 2 ** 53, undefined]) {
+      const reset = structuredClone(end);
+      if (bad === undefined) delete reset.metrics.deviceIngressHighWater;
+      else reset.metrics.deviceIngressHighWater = bad;
+      assert.throws(() => summarize([start, reset]), /invalid relay metrics evidence/);
+    }
+    const missing = structuredClone(start);
+    delete missing.metrics.deviceIngressHighWater;
+    assert.throws(() => summarize([missing, end]), /invalid relay metrics evidence/);
+    legacy.at = first.at - 1;
+    assert.throws(() => summarize([legacy, next]), /invalid relay metrics evidence/);
+    legacy.at = next.at + 1;
+    assert.throws(() => summarize([next, legacy]), /invalid relay metrics evidence/);
+    for (suffix of [slots, permits, slots + slots + permits, slots + permits + permits,
+      slots + permits.replace(' 40008', ' -1'), permits + slots.replace(' 40015', '{id="x"} 40015')]) {
+      await assert.rejects(sample(port), /invalid relay metrics evidence/);
+    }
+  } finally {
+    await close(server);
+  }
+});
+
 test('fleet maintenance samples preserve maxima, backlog ranges and counter deltas', async () => {
   const names = ['policy_ticks_total', 'policy_tick_microseconds_total', 'policy_tick_max_microseconds',
     'maintenance_due_dispatches_total', 'maintenance_identity_rechecks_total',
@@ -354,6 +417,14 @@ test('fleet maintenance samples preserve maxima, backlog ranges and counter delt
       unknownOwnerWrites:6, unknownOwnerReadbacks:5, authoritySessionClosures:5,
       oldestLeaseAgeMs:{min:10,max:15}, queued:{min:3,max:16}, inFlight:{min:17,max:64},
     });
+    const ramp = rampSummary([first, last]);
+    assert.equal(ramp.peakLeaseAgeMs, 15);
+    assert.equal(ramp.peakMaintenanceQueued, 16);
+    assert.equal(ramp.peakMaintenanceInFlight, 64);
+    assert.equal(ramp.dueDispatches, 2);
+    assert.equal(ramp.identityRechecks, 10);
+    for (const [key, expected] of Object.entries({identityLookupErrors:4, identityTimeouts:2, renewErrors:1,
+      unknownOwnerWrites:6, unknownOwnerReadbacks:5, authoritySessionClosures:5})) assert.equal(ramp[key], expected);
     for (const key of ['ticks', 'maxTickMicroseconds', 'dueDispatches', 'identityRechecks',
       'identityLookupErrors', 'identityTimeouts', 'renewErrors',
       'unknownOwnerWrites', 'unknownOwnerReadbacks', 'authoritySessionClosures']) {

@@ -115,6 +115,15 @@ still failed on 20 December 2026 UTC. Use the individual rates when sizing a
 deployment. The 4 MiB target alone needs 33.55 Gbit/s per exit for the
 response bodies, before accounting for headers and encryption.
 
+**Timing correction for simulated links.** Earlier Python forwarders
+could add their own TCP delays on top of configured latency. The current
+scripts set `TCP_NODELAY` on both legs. For [48 concurrent interrupted
+downloads](exit-fleets.md#20000-online-exits-on-ec2), this reduced p95
+from 11,272 to 655 ms on the same 20,000-exit setup. Treat the earlier
+injected network delay and cut timings below as historical observations.
+Recheck them before tuning. Timed direct loopback runs without an
+injected network delay or cut do not use this forwarder.
+
 The caller, TLS Redis, relay, two direct mTLS WebSocket exits and two
 HTTP origins ran on the same machine in each test. The caller used three
 HTTP/2 connections. Each group step lasted 335 seconds with 12 requests
@@ -139,6 +148,26 @@ the second run with the updated exit.
 
 On Graviton even the two smaller sizes dipped below 1,000 for one
 second at rotation.
+
+##### One busy exit with 20,000 online
+
+The [larger fleet test](exit-fleets.md#20000-online-exits-on-ec2) used
+a different build with grouped owner renewals and 25,000 registrations
+in one tenant. It verified 653,524 requests to one exit by ID. Every
+exit rotated its data socket. The pinned member completed at least
+1,394 small calls in each of 335 seconds and 1,342 calls with 64 KiB
+each way in each of 60 seconds. Uploads of 1 MiB averaged 512.22/s
+and 4 MiB replies averaged 155.04/s. A separate active pair verified
+490,297 calls. Its slower member averaged 532.41, 509.38, 446.68 and
+156.51 requests/s for the same four payloads in order. The all-size
+target remains open.
+
+Two more pinned runs with the larger queues compared 512 KiB and
+1 MiB of initial tunnel credit. At 512 KiB, 4 MiB replies averaged
+156.26/s at 114.62 ms p95. Raising the ceiling to 1 MiB gave
+162.01/s at 186.37 ms p95. Neither setting met the bulk target.
+Repeat the checks with your own disk, network, identity provider and
+services before adopting a capacity estimate.
 
 ##### What limits request speed?
 
@@ -767,6 +796,32 @@ cannot separate the effects of queueing, credit and CPU contention.
 
 **Two previous attempts failed.** The [17 failed content checks](#what-did-the-caller-reject-at-96-downloads)
 remain unexplained. The table uses six new complete passes.
+
+##### Which settings held up on a separate Linux runner?
+
+Three jobs at [`1fff26a8`](https://github.com/andymac4182/agentuplink/commit/1fff26a8e0228dbdb290e956739c5e37e8bd2d35)
+used identical driver files and release binaries. The GitHub runners
+reported four x86-64 CPUs. All three archived comparisons reproduced
+from the downloaded reports. Each job used direct loopback and two
+exits. The short steps excluded rotation and the larger idle fleet.
+
+* The [concurrency test](https://github.com/andymac4182/agentuplink/actions/runs/50692258600)
+  verified 805,533 calls. With 512 KiB on the tunnel and no added
+  delay, three pinned downloads delivered 131.71/s with 25.93 ms p95.
+  At 48 in flight throughput was 131.70/s and p95 was 396.16 ms.
+  With 10 ms added to the tunnel, the pair delivered 63.27/s on its
+  slower member at 48 in flight and 62.38/s at 96. Group p95 rose
+  from 427.39 to 817.15 ms. All six passes finished.
+* The [credit comparison](https://github.com/andymac4182/agentuplink/actions/runs/50692205938)
+  verified 366,682 calls. With that same 10 ms delay and 24 concurrent
+  group downloads, the slower member delivered 9.31, 28.96 and
+  53.49/s with 128, 512 and 1,024 KiB ceilings. The larger two
+  configurations also increased queue limits.
+* The [serial comparison](https://github.com/andymac4182/agentuplink/actions/runs/50692334661)
+  verified 6,912 timed calls. Between 2 and 5 ms of added Redis round
+  trip time, the group median grew by 4.18 ms per extra millisecond.
+  A pinned call grew by 2.81 ms. These slopes include waiting and
+  scheduling. They cannot tell you how many Redis commands ran.
 
 ##### What changed on the same HTTP path?
 
@@ -4666,6 +4721,31 @@ gains on a pinned exit than on a pair. Even four sockets fell short
 of the 4,000 MiB/s download goal in this
 transport test. The shipping tunnel still uses one control and one
 data socket per exit with a temporary replacement during rotation.
+
+##### One verifier per data socket on Graviton
+
+On a 64-core c8g.16xlarge, the [transport test](http-load.md#does-another-websocket-help)
+used one shared allowance of 1 MiB for all data sockets combined. Each
+cell shows the median MiB/s of three 512 MiB transfers across loopback
+with mTLS, byte checks and SHA-256 at the receiver.
+
+| Direction and receiver | 1 socket | 2 sockets | 4 sockets | 8 sockets |
+| --- | ---: | ---: | ---: | ---: |
+| Upload inline | 855 | 1,124 | 2,436 | 4,879 |
+| Upload shared verifier | 800 | 1,210 | 1,211 | 1,182 |
+| Upload verifier per socket | 804 | 1,762 | 3,200 | 5,833 |
+| Download inline | 850 | 1,089 | 2,365 | 4,723 |
+| Download shared verifier | 671 | 1,205 | 1,195 | 1,186 |
+| Download verifier per socket | 675 | 1,687 | 3,179 | 5,847 |
+
+With one shared verifier the download rate flattened after two
+sockets. Eight sockets crossed 4,000 MiB/s when verification ran
+inline or in a task per socket. The complete experiment covered 192
+transfers, including separate controls for the hash and allowance.
+It excluded HTTP, Redis, group routing, rotation, recovery and the
+other 19,999 exits. The [HTTP experiment](http-tunnel-design.md#parallel-data-sockets)
+covers the extra work on a different host. Keep sizing deployments
+using the single data socket that ships today.
 
 ##### Does the receiver change the socket result?
 

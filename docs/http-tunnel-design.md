@@ -177,6 +177,13 @@ identity and live primary. Each stream stays on one socket in both directions.
 The session shares credit, queue charges and replay limits. A writer barrier
 waits for every participating writer.
 
+The [64-core Graviton transport test](production-readiness.md#one-verifier-per-data-socket-on-graviton)
+measured 5,847 MiB/s receiving on eight sockets with one verifier each.
+One verifier shared by all eight reached 1,186 MiB/s. If we revisit
+parallel data sockets, keep per-stream ordering and distribute receipt
+verification too. Test busy exits separately from the cost of keeping
+extra sockets open on thousands of idle exits.
+
 The [standalone comparison](production-readiness.md#linux-transport-measurements)
 suggested testing a second socket. We then included the caller, relay actor,
 Redis, authenticated exit and origin on a 10-core M1 Pro. The full HTTP

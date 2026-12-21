@@ -157,6 +157,33 @@ are evidence for independent recovery, not safe copies to restore over current
 state. Missing/corrupt state requires operator reconciliation; this slice does
 not introduce an automatic repair or external rollback anchor.
 
+### Diagnose a failed authority write
+
+If the state worker fails, look for one `authority_state_failure` line
+on the authority's standard error at shutdown. The first failure wins.
+The operation is `readiness`, `checkpoint`, `reserve` or `confirm`.
+
+| Cause | What the authority observed |
+| --- | --- |
+| `state_write` | Encoding or replacing the durable state failed. Check the private directory, permissions, free space and the existing state. |
+| `timeout` | The admitted operation exceeded its one-second watchdog. Check storage latency and worker scheduling on the authority host. |
+| `worker_lost` | The blocking worker exited without returning its engine. Check process diagnostics. |
+
+`elapsed_ms` measures dispatch to the first observed failure, excluding
+the admission queue. `budget_ms` is the operation deadline. The worker
+may still be `pending` at shutdown, be `lost`, have `returned`, or report
+`state_write_failed`. When available, the record includes worker start
+delay, execution time, handoff delay and timings for the state read,
+temporary write, file sync, recheck, rename and parent directory sync.
+An absent stage has no timing. A reported zero can mean less than 1 ms.
+The line contains only fixed labels and durations.
+
+A worker that returns late may have spent a version. Keep the authority
+stopped until you reconcile its state. Never restore a lower counter or
+retry an uncertain publication. A relay's 503 alone cannot identify this
+fault. Each relay also has its own [membership state](cluster.md) and
+a separate two-second save deadline.
+
 ## Change approval while stopped
 
 Stop the service, review a complete replacement inventory with revision exactly

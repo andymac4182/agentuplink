@@ -114,6 +114,22 @@ fn actor_with_sessions(count: usize) -> RelayActor {
 }
 
 #[test]
+fn socket_counts_distinguish_initial_control_and_active_pair() {
+    let key = key(0);
+    let (mut actor, _registration) = admitted_control_actor(identity(&key, 0), key.clone());
+    let control = actor.metrics_snapshot().sessions;
+    assert_eq!((control.sockets, control.socket_slots), (1, 1));
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    actor
+        .sessions
+        .get_mut(&key.scope())
+        .unwrap()
+        .attach_data_for_test(tx);
+    let active = actor.metrics_snapshot().sessions;
+    assert_eq!((active.sockets, active.socket_slots), (2, 2));
+}
+
+#[test]
 fn promotions_cannot_keep_unbounded_stale_rechecks_behind_a_busy_due_queue() {
     let mut backlog = MaintenanceBacklog::default();
     let early = key(1);
@@ -626,6 +642,78 @@ async fn result_callbacks_refill_the_cap_without_waiting_for_a_tick() {
         MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT
     );
     assert_eq!(actor.maintenance_backlog.len(), 0);
+}
+
+#[tokio::test]
+async fn promoted_recheck_is_counted_by_operation_and_preserves_cursor_semantics() {
+    let promoted_key = key(0);
+    let ordinary_key = key(1);
+    let mut actor = actor_with_sessions(2);
+    let previous_cursor = key(99).scope();
+    actor.maintenance_cursor = Some(previous_cursor.clone());
+
+    let renewal_at = Instant::now()
+        .checked_sub(actor.options.owner_lease)
+        .expect("test instant can represent one owner lease ago");
+    actor
+        .sessions
+        .get_mut(&promoted_key.scope())
+        .expect("promoted session")
+        .last_lease_renewal = renewal_at;
+    let capacity = actor.maintenance_backlog_capacity();
+    assert!(
+        actor
+            .maintenance_backlog
+            .enqueue_recheck(promoted_key.clone(), capacity)
+    );
+    assert!(
+        !actor
+            .maintenance_backlog
+            .enqueue_due(promoted_key.clone(), renewal_at, capacity,)
+    );
+    assert!(
+        actor
+            .maintenance_backlog
+            .enqueue_recheck(ordinary_key.clone(), capacity)
+    );
+
+    // Leave one slot so the promoted due item is dispatched first. The
+    // ordinary recheck remains queued for the result callback to refill.
+    actor.maintenance_in_flight = MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT - 1;
+    actor.pump_maintenance();
+    assert_eq!(
+        actor
+            .actor_load
+            .maintenance_due_dispatches
+            .load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        actor
+            .actor_load
+            .maintenance_identity_rechecks
+            .load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(actor.maintenance_cursor, Some(promoted_key.scope()));
+
+    let promoted_identity = actor
+        .sessions
+        .get(&promoted_key.scope())
+        .expect("promoted session remains live")
+        .identity
+        .clone();
+    actor
+        .finish_maintenance(promoted_key, Some(Ok(true)), Ok(Some(promoted_identity)))
+        .await;
+    assert_eq!(
+        actor
+            .actor_load
+            .maintenance_identity_rechecks
+            .load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(actor.maintenance_cursor, Some(ordinary_key.scope()));
 }
 
 #[tokio::test]

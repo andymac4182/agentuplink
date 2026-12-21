@@ -36,6 +36,7 @@ on:
       - 'crates/tunnel-exit-node/**'
       - 'crates/tunnel-relay/**'
       - 'crates/tunnel-catalog/**'
+      - 'crates/tunnel-test-harness/examples/caller_capacity.rs'
       - 'crates/tunnel-test-harness/examples/http_fleet*'
       - 'crates/tunnel-test-harness/examples/http_fleet/**'
       - 'Cargo.lock'
@@ -82,6 +83,7 @@ on:
       - 'crates/tunnel-exit-node/**'
       - 'crates/tunnel-relay/**'
       - 'crates/tunnel-catalog/**'
+      - 'crates/tunnel-test-harness/examples/caller_capacity.rs'
       - 'crates/tunnel-test-harness/examples/http_fleet*'
       - 'crates/tunnel-test-harness/examples/http_fleet/**'
       - 'Cargo.lock'
@@ -177,6 +179,12 @@ jobs:
           rustup toolchain install 1.100.1 --profile minimal
           cargo build --locked --bins -p tunnel-relay -p tunnel-exit-node
           cargo build --locked -p tunnel-test-harness --example http_fleet
+      - name: Match the HTTP caller control with the current synthetic body format
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/agent-uplink-openssl/3.5.10/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          cargo test --locked -p tunnel-test-harness --example caller_capacity
+          cargo run --locked -p tunnel-test-harness --example caller_capacity -- --smoke
       - name: Verify independent idle exits, busy group and large recovery profile
         run: |
           set -euo pipefail
@@ -186,6 +194,9 @@ jobs:
             --registered 32 --connected 12 --connect-rate 20 --connect-concurrency 4 --observe --rebuild-index \
             --idle-seconds 1 --payload all --seconds 3 --followup-seconds 2 --concurrency 4 \
             --rate 16 --min-rps 1 --min-exit-rps 1 --out "$RUNNER_TEMP/http-fleet"
+          python3 -I -B scripts/http-load.py report "$RUNNER_TEMP/http-fleet/report.json" \
+            --out "$RUNNER_TEMP/fleet-review.html"
+          cmp "$RUNNER_TEMP/http-fleet/report.html" "$RUNNER_TEMP/fleet-review.html"
           python3 -I -B - "$RUNNER_TEMP/http-fleet/report.json" <<'PY'
           from pathlib import Path
           import json, sys
@@ -196,7 +207,14 @@ jobs:
               assert step["attempted"] == step["ok"] and step["failures"] == []
               assert all(step["exits"][key] > 0 for key in ("a", "b"))
               assert step["metrics"]["optional"]["maintenance"]["inFlight"]["max"] <= 64
+              sampled = step["metrics"]["sampled"]
+              for gauge in ("deviceSockets", "deviceIngressPermits", "deviceSocketSlots", "deviceIngressHighWater"):
+                  assert sampled[gauge] == {"min": 24, "max": 24}, (gauge, sampled[gauge])
           fleet = report["fleet"]
+          ramp = fleet["ramp"]
+          assert ramp["ingressHighWater"] == ramp["peakIngressPermits"] == ramp["peakSocketSlots"] == ramp["peakSockets"] == 24
+          assert ramp["peakMaintenanceInFlight"] <= 64 and ramp["peakLeaseAgeMs"] < 30000
+          assert ramp["authoritySessionClosures"] == ramp["unknownOwnerWrites"] == 0
           assert report["minExitRps"] == 1 and fleet["registrationPages"] == 2
           assert fleet["registrationRedisScripts"]["calls"] >= fleet["registrationPages"] + 2
           assert set(fleet["registrationRedisPeakMs"]) == {"fsync", "command", "write", "other"}

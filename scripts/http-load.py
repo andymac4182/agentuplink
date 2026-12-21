@@ -62,7 +62,8 @@ def cli():
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
           epilog="Use fleet --help to exercise one busy exit among connected idle exits. "
                  "Use capacity [--selector a|b|group] for 1,000 validated requests/s per exit on every profile. "
-                 "Use profile --help for CPU or allocations, recovery --help to interrupt one local transfer.")
+                 "Use profile --help for CPU or allocations, recovery --help to interrupt one local transfer. "
+                 "Use report --help to render saved results offline.")
     p.set_defaults(observer=None, interrupt_kib=None, fleet=None)
     p.add_argument("target", choices=["local", "aws", "laptop"],
                    help="local stack, AWS group or AWS relay to the prepared Mac")
@@ -115,6 +116,13 @@ def parse_command(argv):
     """Keep the capacity contract fixed, independent of the smoke-test defaults."""
     argv = sys.argv[1:] if argv is None else argv
     parser = cli()
+    if argv and argv[0] == "report":
+        saved = argparse.ArgumentParser(prog=f"{parser.prog} report", allow_abbrev=False,
+            description="Render an existing HTTP load report offline. No workload runs.")
+        saved.set_defaults(target="report")
+        saved.add_argument("source", type=Path, help="saved report.json")
+        saved.add_argument("--out", type=Path, required=True, help="new .html file to create")
+        return saved.parse_args(argv[1:])
     fleet = bool(argv and argv[0] == "fleet")
     if fleet:
         sys.path.insert(0, str(HERE))
@@ -312,6 +320,11 @@ def loopback_port(destination, maximum, transfer):
         outbound = None
         try:
             back, outbound = await asyncio.open_connection("127.0.0.1", destination)
+            # A listener created with protocol 0 can leave Nagle enabled on
+            # accepted sockets. Forward small credit frames without waiting
+            # for the next TCP acknowledgement on either leg of the fixture.
+            for stream in (writer, outbound):
+                stream.get_extra_info("socket").setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             await transfer(reader, outbound, back, writer)
         except* (OSError, RuntimeError):
             pass  # A closed leg closes the other. The clients own reconnects.
@@ -351,34 +364,39 @@ def delayed_port(destination, rtt_ms, maximum):
 
 
 class RecoveryCounters:
+    # A single cut can interrupt up to 48 four-MiB downloads.
+    MARKS = ((64 * 1024, "first64KiB"), (MIB, "first1MiB"), (4 * MIB, "first4MiB"),
+             (16 * MIB, "first16MiB"), (32 * MIB, "first32MiB"),
+             (64 * MIB, "first64MiB"), (128 * MIB, "first128MiB"))
+
     def __init__(self):
         self.connections = 0
         self.interruptions = 0
         self.cut_ns = None
         self.replacement_ns = None
-        self.first_64k_ns = None
-        self.first_mib_ns = None
         self.replacement_bytes = 0
+        self.crossings_ns = []
 
     def observe_bytes(self, length):
-        # Count encrypted traffic in the interrupted direction on the
-        # replacement only. Take timestamps just at the two crossings.
-        before = self.replacement_bytes
-        self.replacement_bytes = min(MIB, before + length)
-        if before < 64 * 1024 <= self.replacement_bytes:
-            self.first_64k_ns = time.monotonic_ns()
-        if self.replacement_bytes == MIB and self.first_mib_ns is None:
-            self.first_mib_ns = time.monotonic_ns()
+        # Count only the interrupted direction on the replacement.
+        # Keep one timestamp per mark and stop after the last one.
+        self.replacement_bytes = min(self.MARKS[-1][0], self.replacement_bytes + length)
+        while (len(self.crossings_ns) < len(self.MARKS) and
+               self.replacement_bytes >= self.MARKS[len(self.crossings_ns)][0]):
+            self.crossings_ns.append(time.monotonic_ns())
+        return len(self.crossings_ns) < len(self.MARKS)
 
     def timing_ms(self):
-        if self.interruptions != 1 or self.connections != 3 or self.cut_ns is None:
+        if (self.interruptions != 1 or self.connections != 3 or
+                self.cut_ns is None or self.replacement_ns is None):
             return {}
-        result = {}
-        for name, stamp in (("replacementTcp", self.replacement_ns),
-                            ("first64KiB", self.first_64k_ns), ("first1MiB", self.first_mib_ns)):
-            if stamp is None:
-                break
-            result[name] = round((stamp - self.cut_ns) / 1_000_000, 3)
+
+        def elapsed(stamp):
+            return round((stamp - self.cut_ns) / 1_000_000, 3)
+
+        result = {"replacementTcp": elapsed(self.replacement_ns)}
+        for (_, name), stamp in zip(self.MARKS, self.crossings_ns):
+            result[name] = elapsed(stamp)
         return result
 
 
@@ -401,8 +419,7 @@ def interrupt_data_socket(layout, profile, after_kib):
             measure = replacement and profile == direction
             while block := await source.read(65536):
                 if measure:
-                    counters.observe_bytes(len(block))
-                    measure = counters.replacement_bytes < MIB
+                    measure = counters.observe_bytes(len(block))
                 sink.write(block[:remaining])
                 await sink.drain()
                 if remaining is not None:
@@ -783,7 +800,7 @@ def report_step(args, stage, step=None):
     }
     # Failed warm-ups carry a bounded request error code alongside WARMUP.
     failure_names = error_names | {
-        "ABOVE_INTERVAL_P95", "EXIT_NOT_READY", "SESSION_CHANGED", "ROTATION_MISSING", "WARMUP",
+        "ABOVE_INTERVAL_P95", "EXIT_NOT_READY", "EXIT_SOCKET_BUDGET", "SESSION_CHANGED", "ROTATION_MISSING", "WARMUP",
         "WARMUP_POST_UNKNOWN", "WORKER_FAILURE", "PROFILE_UNAVAILABLE",
         "METRICS_INVALID", "ABOVE_MAX_P95", "BELOW_MIN_RPS", "BELOW_MIN_EXIT_RPS",
         "DUPLICATE_RECEIPT", "INCOMPLETE_RUN", "METRICS_UNAVAILABLE", "MISSING_EXIT",
@@ -1494,6 +1511,11 @@ def local_profile(args, stages, report, profile, layout):
                 collect_receipts()
                 if stack.fleet is not None:
                     try:
+                        http_load_fleet.check_ingress_history(report["fleet"]["ramp"], current,
+                                                              args.fleet.connected, require)
+                    except (LoadError, KeyError, TypeError):
+                        mark(step, "EXIT_SOCKET_BUDGET")
+                    try:
                         http_load_fleet.check_maintenance(step["metrics"], args.fleet.connected,
                                                           stage["seconds"], require)
                     except (LoadError, KeyError, TypeError):
@@ -1710,6 +1732,43 @@ def source_digests():
     return {name: fingerprint(HERE / name) for name in paths}
 
 
+def render_html(data):
+    result = subprocess.run(["node", "-e",
+        "process.stdout.write(require(process.argv[1]).render(JSON.parse(require('node:fs').readFileSync(0, 'utf8'))))",
+        str(HERE / "http-load-report.cjs")], input=data, text=True, encoding="utf-8",
+        capture_output=True, timeout=25, check=True)
+    return result.stdout
+
+
+def render_saved_report(args):
+    try:
+        if args.out.suffix.lower() != ".html" or not args.source.is_file():
+            raise ValueError
+        limit = 32 * MIB
+        with args.source.open("rb") as source:
+            raw = source.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError
+        data = raw.decode("utf-8")
+        report = json.loads(data)
+        if not (isinstance(report, dict) and type(report.get("schema")) is int and report["schema"] == 1 and
+                report.get("target") in ("local", "laptop", "aws") and report.get("status") in ("pass", "fail") and
+                isinstance(report.get("steps"), list) and len(report["steps"]) <= 128):
+            raise ValueError
+        html = render_html(data)
+        with args.out.open("x", encoding="utf-8") as output:
+            output.write(html)
+    except FileExistsError:
+        print("Choose a new HTML file. Existing files are never replaced.", file=sys.stderr)
+        return 2
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+        print("Cannot render report. Check Node.js, the saved JSON (up to 32 MiB) and the new .html path.",
+              file=sys.stderr)
+        return 2
+    print(f"Rendered saved results offline at {args.out}")
+    return 0
+
+
 def main(argv=None):
     args = parse_command(argv)
     os.umask(0o077)
@@ -1718,6 +1777,8 @@ def main(argv=None):
                 "MallocStackLogging", "MallocStackLoggingNoCompact", "MallocStackLoggingDirectory"):
         os.environ.pop(key, None)
     os.environ["PATH"] = "/opt/homebrew/opt/curl/bin:/usr/local/opt/curl/bin:" + os.environ.get("PATH", "")
+    if args.target == "report":
+        return render_saved_report(args)
     try:
         stages = plan(args)
         runtime = prerequisites(args.target)
@@ -1765,10 +1826,7 @@ def main(argv=None):
     data = json.dumps(report, indent=2, allow_nan=False) + "\n"
     (path / "report.json").write_text(data)
     try:
-        html = subprocess.run(["node", "-e",
-            "process.stdout.write(require(process.argv[1]).render(JSON.parse(require('node:fs').readFileSync(0, 'utf8'))))",
-            str(HERE / "http-load-report.cjs")], input=data, text=True, capture_output=True, timeout=25, check=True)
-        (path / "report.html").write_text(html.stdout)
+        (path / "report.html").write_text(render_html(data), encoding="utf-8")
     except (OSError, subprocess.SubprocessError):
         print("Could not write HTML. JSON results are available.", file=sys.stderr)
         return 2

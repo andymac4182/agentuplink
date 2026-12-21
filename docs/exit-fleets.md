@@ -4,7 +4,9 @@ The target workload is one tenant with **20,000 live exit nodes**, most of
 them idle. A caller chooses one exit by ID or a small active-active group for
 a service. Test one busy exit at 1,000 successful requests/s. Measure the
 large payloads separately. Registration count, simultaneous connections and
-verified throughput answer different questions.
+verified throughput answer different questions. See the [20,000-exit
+EC2 results](#20000-online-exits-on-ec2) and the [laptop
+measurement](#one-busy-exit-among-1024-online).
 
 ## Select one exit or a group
 
@@ -82,7 +84,12 @@ before counting new connections and caller traffic. Measure actual
 dispatches, queue depth and lease age. A backlog can reduce throughput
 even when a single HTTP call is fast.
 
-Those are planning figures.
+Those are planning figures. The catalog can group up to 32 simultaneous
+renewals in one Redis command, with a 1 ms collection window. The group
+shares a round trip. Every session keeps its own authorization checks,
+lease and [fencing rules](cluster.md#atomic-leases-and-device-fencing).
+Due dispatch counters count sessions, so they can exceed the Redis
+renewal command count.
 
 In a separate Redis 8.10.3 loopback measurement, the same 27 catalog
 cases agreed before and after grouping the identity reads. In eight
@@ -160,6 +167,70 @@ work. An uncertain write is reconciled by reading the owner. A stale
 completion cannot extend a replacement session. The relay can reuse
 the identifiers of read-only Lua scripts. It still reads live Redis data
 for authority decisions. See the [cache measurements](http-tunnel-design.md#which-redis-data-can-the-relay-cache).
+
+### Why the identity check follows renewal
+
+Grouping the **writes** helped the [20,000-exit ramp](#20000-online-exits-on-ec2).
+We also measured whether to send the identity reads at the same time.
+The baseline waited for one renewal reply covering 32 exits, then sent
+32 identity reads together. The second variant sent all 33 commands at
+once. The third ran both checks per exit inside a single Lua script.
+
+| Commands for 32 exits | In memory, ms | With disk sync, ms | Disk p95, ms | Redis CPU with disk, ms | Write script with disk, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Wait for renewals | 0.857 | 6.341 | 11.323 | 1.246 | 0.396 |
+| Send together | 0.849 | 6.146 | 8.511 | 1.276 | 0.411 |
+| Combine in Lua | 0.814 | 6.148 | 12.110 | 1.228 | 0.817 |
+
+Each cell except p95 is the median of 12 trial means per group.
+Each trial timed 32 groups. The first three columns measure send to
+last byte, excluding parsing. The last two use process CPU and Redis
+command timings. For each storage setting we ran all six orderings
+twice on an M1 Pro with Redis 8.10.3 over a Unix socket.
+All 73,728 timed renewal and identity pairs matched. Each variant also
+checked mixed cases including stale owners and revoked credentials.
+
+With `appendfsync always`, sending together beat the baseline in seven
+of 12 comparisons. Combining in Lua won six and held Redis in one
+script for about twice as long. The relay keeps the separate fresh
+check. A lost renewal reply still requires an exact owner read before
+assuming success. These local timings exclude network latency, TLS,
+competing callers and the cost of recovery after a partial reply.
+
+### How renewals affect an independent reader
+
+In a second test we scheduled 1,000 fresh exit identity reads/s on a
+separate connection to the same Redis process. The background connection
+sent 32 identity reads every 16 ms. In the last row it also renewed those
+32 leases before each group of reads. We reused 32 synthetic records to
+isolate the effect of the commands.
+
+| Background work offered per second | Memory p95 | Disk sync p95 | Disk sync p99 |
+| --- | ---: | ---: | ---: |
+| None | 0.30 ms | 0.41 ms | 1.48 ms |
+| 2,000 identity checks | 0.52 ms | 0.51 ms | 1.52 ms |
+| 2,000 renewals and 2,000 checks | 0.46 ms | 6.17 ms | 18.30 ms |
+
+Each percentile covers 15,360 foreground reads across 12 trials, from
+send to complete reply. With disk sync, adding renewals increased p95
+in all 12 comparisons. Including sender scheduling delay changed the
+last two disk p95 figures to 1.17 and 7.05 ms. All 215,040 identity
+reads and 61,440 renewal results matched. The memory run is a diagnostic
+control. Keep the durability policy and measure storage sync latency
+alongside client wait time and lease age. Separate connections can still
+wait on the same primary. These short local trials cannot attribute
+a particular AWS request delay to disk.
+
+**Why stop at 32 renewals?** In a separate comparison we held the
+offered rates constant and always filled each group. With disk sync
+the foreground p95 was 7.88, 6.46 and 6.52 ms for groups of 16, 32
+and 64. All 276,480 reads and 184,320 renewal results matched across
+both storage settings. Groups of 64 beat 32 on disk p95 in six of
+12 trials. Median Redis execution time per write script rose from
+0.75 to 1.44 ms. Two 16-owner trials saw syncs longer than 100 ms.
+Removing both matched sets brought the p95 values to 6.68, 6.59 and
+6.16 ms. Actual occupancy varies within the relay’s 1 ms collection
+window. Keep the cap at 32 and measure the primary under real traffic.
 
 ### Short Redis interruptions
 
@@ -345,6 +416,285 @@ It cuts only the busy member's initial data connection and checks every
 request against the origin. The `--observe` option checks the Redis
 catalog during startup and never interrupts a live socket.
 
+### 20,000 online exits on EC2
+
+One relay kept **20,000 exits** connected in a tenant with 25,000
+registrations. An exit selected by ID sustained at least **1,000
+verified requests/s** in every full second of both smaller workloads,
+including the rotation during small requests. Neither large transfer
+reached the rate target. Size the busy exit for the mix it actually
+serves.
+
+This [isolated test](http-load-ec2.md#check-a-mostly-idle-fleet) used
+one 64-core Graviton c8g.16xlarge in Northern Virginia. All traffic
+used loopback. Two CLI exits and 19,998 SDK exits opened real control
+and data WebSockets with individual credentials. One SDK process hosted
+the 19,998 sessions. The caller, relay, exits, local origins and TLS
+Redis 7.0.15 shared the host. Redis used a 32 GiB gp3 root disk with
+`appendfsync always`. These results exclude CloudFront, a remote Redis
+primary, independent machines and certificate renewal.
+
+We used the test scripts at `1fff26a8` with a release build of the
+grouped renewal change (relay SHA-256 prefix `9bce0cb180f2`, exit
+`4db716912c2a`, SDK worker `02eb4f1818fb`). This build predates the
+additional check for malformed Redis replies. The pinned test began
+on 20 December 2026 UTC. It used three HTTP/2 connections, 5 MiB
+caller windows, 128 KiB of initial tunnel credit and up to 16 calls
+in flight. Each stage allowed 1,750 starts/s and ran 64 warm-ups.
+The rate includes drain time. The minimum counts only whole seconds.
+
+| Pinned exit | Seconds | Verified | Requests/s | Lowest second | p95 ms | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 B reply | 335 | 523,724 | 1,563.33 | 1,394 | 12.83 | 20.38 |
+| 64 KiB each way | 60 | 89,746 | 1,495.73 | 1,342 | 14.18 | 22.99 |
+| 1 MiB upload | 60 | 30,742 | 512.22 | 497 | 37.09 | 43.30 |
+| 4 MiB reply | 60 | 9,312 | 155.04 | 147 | 210.05 | 230.91 |
+
+All 653,524 replies matched the expected bytes and origin receipts.
+Each of six checkpoints confirmed all 19,998 SDK owners in Redis.
+The shortest remaining lease observed at a checkpoint was 14.09 s.
+Both CLI exits and all SDK exits rotated during the first stage. No
+session changed and no recovery was needed. The relay reported 40,000
+to 40,008 live or reserved protocol slots. Independent TCP scans counted 40,000 or
+40,001 at checkpoints. The relay used 4,474 MiB of resident memory
+after the idle interval and reached a 6,093 MiB high-water mark.
+
+**Idle cost.** During 15 seconds with no caller traffic, the relay
+used 0.70 of a CPU core, Redis used 0.37 and the SDK process used
+0.13. The SDK process held another 3,513 MiB of resident memory.
+It shared one runtime among 19,998 sessions. The relay needed at
+least 40,019 file descriptors at each checkpoint. Redis executed
+163,921 scripts during this interval. This is only a short sample
+between the ramp and the first rotation. Allow room for listener
+connections, file buffers, live streams, rotations and reconnects.
+
+**Active pair.** The same setup selected a two-exit group in a separate
+run with up to 24 calls in flight and 2,950 starts/s. The caller
+verified all 490,297 replies. The p95 covers both members. The last
+column counts whole seconds in which **each** exit reached 1,000/s.
+
+| Active pair | Seconds | Verified | A requests/s | B requests/s | p95 ms | Both at target |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 B reply | 335 | 356,738 | 532.42 | 532.41 | 31.63 | 3 of 335 |
+| 64 KiB each way | 60 | 61,143 | 509.38 | 509.40 | 32.90 | 0 of 60 |
+| 1 MiB upload | 60 | 53,623 | 446.70 | 446.68 | 40.32 | 0 of 60 |
+| 4 MiB reply | 60 | 18,793 | 156.51 | 156.53 | 90.82 | 0 of 60 |
+
+Small requests split almost evenly, with 178,371 served by A and
+178,367 by B. Both members reached 1,000/s together only in the
+first three seconds. The pair as a whole fell below 1,000/s in 45
+of the 335 whole seconds.
+
+**Time budget for a busy group.** At 24 calls in flight, finishing
+2,000 calls/s requires a mean of at most 12 ms per call. The small
+pair requests took 21.45 ms on average. Selecting the exit took just
+0.23 ms. The relay averaged 7.11 ms in identity and 6.45 ms in the
+separate grant check, already 13.56 ms together. Waiting for response
+headers took another 7.19 ms. These stages include waiting for other
+work. The [group performs one extra Redis read](production-readiness.md#catalog-work-on-the-http-path)
+to recheck the selected service and grant after reserving a slot.
+
+Each 335-second small-reply test sampled 63 or 64 of the 64 background
+maintenance slots in use. Renewals take priority and each ordinary
+renewal also checks the exit's identity. The extra checks column
+counts only identity checks dispatched without a renewal. Rates use
+the metrics observation interval.
+
+| Route and call limit | Mean call | Due rounds/s | Extra checks/s | Oldest sampled lease age |
+| --- | ---: | ---: | ---: | ---: |
+| Pinned, 16 | 5.95 ms | 1,901 | 4,461 | 11.94 s |
+| Pinned, 24 | 10.81 ms | 1,881 | 1,478 | 12.44 s |
+| Pair, 24 | 21.45 ms | 1,642 | 52 | 14.23 s |
+
+The three stages had no identity timeouts, renewal errors, uncertain
+owner writes or authority closures. Peak Redis file sync times were
+11, 21 and 68 ms respectively. These were separate runs with different
+storage delays and offered loads. They do not isolate a cause. When
+diagnosing a busy group, compare both routes at the same offered load
+and concurrency. Monitor lease age alongside the cost of the fresh
+identity and grant reads.
+
+**Where requests waited.** On the pinned exit, small calls took 5.95 ms on average, with
+5.54 ms spent reaching the origin. For 1 MiB uploads, the origin
+spent 23.49 ms reading the body out of 30.80 ms total. For 4 MiB
+replies, receiving and checking the body took 96.25 ms out of
+103.00 ms. For the slowest 5% of those replies this rose to 215.30 ms
+out of 222.56 ms. Check the [window and concurrency comparisons](http-load.md#measure-larger-http-windows)
+before increasing the amount of data in flight.
+
+**What a second exit added.** The pair delivered 313 large replies/s
+in total. Each member still delivered about 156/s. For a service that
+must keep working after losing either exit, size the surviving member
+against the full load. These two trials used the same binaries but
+different concurrency and start limits.
+
+| Payload and route | Total requests/s | Mean body time | Relay cores | Exit A cores | Exit B cores | Host busy |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 MiB upload, pinned | 512.22 | 23.49 ms | 3.20 | 1.85 | 0.00 | 10.27% |
+| 1 MiB upload, pair | 893.38 | 11.10 ms | 4.53 | 1.63 | 1.63 | 14.17% |
+| 4 MiB reply, pinned | 155.04 | 96.25 ms | 2.88 | 1.25 | 0.00 | 9.15% |
+| 4 MiB reply, pair | 313.04 | 66.41 ms | 4.63 | 1.24 | 1.24 | 13.97% |
+
+Body time covers the origin reading an upload or the caller receiving
+and checking a reply after headers. Cores are process CPU seconds per
+elapsed second. The host percentage covers all 64 cores. Spare host
+CPU can coexist with a busy socket or a task waiting for credit.
+Compare [per-socket throughput](production-readiness.md#one-verifier-per-data-socket-on-graviton)
+with the full path before adding more vCPUs.
+
+**Why the disk matters.** At 150 new exits/s the earlier build peaked
+at 14,785 and 15,024 sessions in two attempts on the same disk. In
+the second attempt the oldest confirmed lease reached 29.47 s and
+sessions began to close. When the test used a memory filesystem for its
+temporary directory, including Redis data, the earlier build completed
+the ramp and rotation. That control gives no durability evidence. The grouped renewal build kept
+the disk and the 30 s lease. It reached 20,000 in about 135 s. At the
+end of the ramp the oldest sampled lease was 20.65 s. During small
+requests the relay dispatched about 1,901 due rounds and 4,461
+additional identity checks per second. The queue peaked at 19,500
+and the oldest sampled lease reached 11.94 s. Watch both age and
+backlog before increasing the ramp or taking on more exits.
+
+**What changes with fewer online exits?** We kept 25,000 registrations
+and 128 KiB of tunnel credit but connected only 64 exits. This used the
+later Redis reply handling and the original 16-call load. All 732,528
+responses matched. Both CLI exits and all 62 SDK exits rotated.
+
+| Payload | Requests/s at 64 online | p95 ms | Requests/s at 20,000 online | p95 ms |
+| --- | ---: | ---: | ---: | ---: |
+| 256 B reply | 1,749.97 | 1.00 | 1,563.33 | 12.83 |
+| 64 KiB each way | 1,749.83 | 1.83 | 1,495.73 | 14.18 |
+| 1 MiB upload | 523.58 | 34.18 | 512.22 | 37.09 |
+| 4 MiB reply | 164.40 | 216.70 | 155.04 | 210.05 |
+
+For small calls the relay averaged 0.16 ms in the identity stage with
+64 online and 2.57 ms at 20,000. Redis executed about 3,630 versus
+9,840 scripts/s across the entire stack. The average number of calls
+in flight rose from 1.56 to 9.30. The run at 64 reached the offered
+rate, so it cannot show the maximum. Even with only 64 exits, the
+caller spent 93.38 ms of a 97.16 ms average downloading and checking a
+4 MiB reply. Focus on the body path for those calls. These are separate
+trials and the relay builds differ as described above.
+
+**Larger tunnel windows.** Two more runs pinned the same exit, with 16
+calls in flight, a 64 MiB relay queue and a 128 MiB exit queue. Both used
+the build with the extra Redis reply checks described below. The queue
+limits and build differ from the 128 KiB run. Only the configured window
+differs between these two runs.
+
+| Payload | 512 KiB requests/s | p95 ms | 1 MiB requests/s | p95 ms |
+| --- | ---: | ---: | ---: | ---: |
+| 256 B reply | 1,547.06 | 13.16 | 1,563.76 | 12.69 |
+| 64 KiB each way | 1,452.48 | 15.05 | 1,433.07 | 15.18 |
+| 1 MiB upload | 518.86 | 38.88 | 530.56 | 49.12 |
+| 4 MiB reply | 156.26 | 114.62 | 162.01 | 186.37 |
+
+All 645,949 and 651,437 replies respectively matched the receipts.
+Each run cleared 1,000/s every full second for both smaller sizes,
+rotated all 20,000 exits and passed six checks of all 19,998 SDK owners.
+Every 4 MiB download in the 512 KiB run started at that ceiling. At
+1 MiB only 8,510 of 9,730 did. Credit is reserved against a shared
+budget. The larger setting gained about six downloads/s while p95 rose
+by 72 ms. Compare both rates and completion times before changing limits.
+
+**More calls in flight.** With the later build and the same 128 KiB
+of tunnel credit, the caller pinned A again and allowed up to 24 calls
+in flight and 2,950 starts/s. Both the offered rate and concurrency
+changed from the first pinned test. Each of the 750,452 responses
+matched. Every exit rotated and all six owner checks passed.
+
+| Pinned at 24 | Seconds | Verified | Requests/s | Lowest second | p95 ms | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 B reply | 335 | 617,102 | 1,842.04 | 1,523 | 20.13 | 26.26 |
+| 64 KiB each way | 60 | 94,429 | 1,573.53 | 1,414 | 23.71 | 33.70 |
+| 1 MiB upload | 60 | 29,374 | 489.19 | 472 | 62.40 | 66.56 |
+| 4 MiB reply | 60 | 9,547 | 158.91 | 140 | 162.69 | 166.66 |
+
+More concurrency left room for other requests while a small call
+waited. Mean time to the origin increased from 5.54 to 10.32 ms.
+Small replies rose by 279/s but p95 increased by 7.30 ms. Neither
+bulk workload reached 1,000/s in any whole second.
+
+**Incomplete run with 48 calls in flight.** A second active pair used
+up to 2,950 starts/s, larger queues and 512 KiB of initial credit.
+It stopped after small calls. The caller verified all 350,079 replies
+and both origin counts. Every exit rotated and all 59,994 SDK owner
+observations matched. Only one full second reached 1,000/s on both
+members. The group picker averaged 0.36 ms. Identity checks averaged
+14.76 ms, grant checks 13.90 ms and waiting for headers 14.89 ms.
+
+| Pair at 48 | Seconds | Verified | A requests/s | B requests/s | p95 ms | Both at target |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 B reply | 335 | 350,079 | 522.45 | 522.44 | 57.76 | 1 of 335 |
+
+The readiness check compared a peak of 40,015 live or reserved
+protocol slots with the 40,008 socket limit. The relay stayed ready,
+20,000 sessions remained present and there were no uncertain writes. This build counted reserved replacements
+before attachment, including up to eight preparations while other
+sockets were draining. Three TCP checks each saw 40,000 connections
+but missed the peak. This result cannot prove physical socket use at
+that instant. The other three sizes have no measurements for this run.
+
+**Interrupted transfers.** We cut exit A's data socket once after
+4 MiB of encrypted traffic. Each run started 48 calls on one HTTP/2
+connection. The release binaries included the additional Redis reply
+handling (relay `39ffe3466b67`, exit `4db716912c2a`, SDK worker
+`78d23fafbf51`). A recovered once and B stayed connected. Each run
+checked all 19,998 SDK leases three times and verified all 48 replies
+and origin receipts. The upload used the original test forwarder.
+For downloads the table uses the corrected forwarder.
+
+| Payload | Cut to replacement TCP | Cut to 64 KiB | Cut to 1 MiB | Caller p95 |
+| --- | ---: | ---: | ---: | ---: |
+| 1 MiB upload | 1.87 ms | 42.29 ms | 85.72 ms | 205.06 ms |
+| 4 MiB reply | 3.69 ms | 10.82 ms | 12.89 ms | 654.85 ms |
+
+The caller timer starts before the cut and includes a 250 ms
+origin delay for downloads. The [replacement measurements](http-load.md#interrupt-one-data-socket-during-a-transfer)
+include encrypted handshake and replay traffic across all calls.
+
+**Why earlier downloads took 11 seconds.** The test forwarder could
+leave Nagle’s algorithm enabled on its accepted socket. This can
+delay small writes, including the credit messages returning to the
+exit. The original forwarder produced an 11,395 ms p95 with 20,000
+exits. At 64 online it still took 11,100 ms. Here is the comparison
+at 20,000 with the same binaries and 128 KiB of tunnel credit.
+
+| Test forwarder | Cut to 1 MiB | Cut to 64 MiB | Cut to 128 MiB | Longest gap between body reads | Caller p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original, with progress logging | 84.05 ms | 1,459.20 ms | 5,896.77 ms | 84.10 ms | 11,272.19 ms |
+| TCP_NODELAY on both legs | 12.89 ms | 116.05 ms | 241.46 ms | 17.26 ms | 654.85 ms |
+
+Only the test forwarder changed between those runs. The ordinary
+timed fleet tests run without this forwarder. A recovery burst
+cannot establish a sustained request rate.
+
+We repeated three smaller cases with two CLI exits and no SDK
+fleet. Each case ran in both orders. The columns show the range of
+the two caller p95 measurements in milliseconds. All 648 calls
+matched their origin receipts. The uninterrupted control connected
+directly. The other two cases used the same 4 MiB cut.
+
+| Concurrent downloads | Window ceiling | No cut | Original forwarder | Corrected forwarder |
+| ---: | ---: | ---: | ---: | ---: |
+| 12 | 128 KiB | 338–340 | 1,788–1,868 | 343 each |
+| 48 | 128 KiB | 658–678 | 11,092–11,100 | 625–632 |
+| 48 | 512 KiB | 561–565 | 1,920–1,997 | 553–556 |
+
+These short runs agree that the forwarder caused most of the delay.
+The two fastest corrected runs finished slightly ahead of their
+uninterrupted comparisons. Use more trials to estimate the cost of
+one recovery. To repeat a 48-way comparison with the current scripts
+on an isolated host, run each command in its own disposable stack.
+
+```sh
+python3 -IB scripts/http-load.py local --connection h2 --selector a \
+  --profiles download --steps 48 --requests 48 --warmup 0 \
+  --delay-ms 250 --path-timing
+python3 -IB scripts/http-load.py recovery --payload download \
+  --concurrency 48 --after-kib 4096
+```
+
 ### One busy exit among 1,024 online
 
 On an Apple M1 Pro the fixture registered 25,000 exits and connected
@@ -462,13 +812,66 @@ what happened in the earlier second with 57 completions.
 
 ### Locate pressure while requests are running
 
-Open the fleet table in `report.html`. Compare each payload with the
+Open the fleet table in `report.html`. If you have only the JSON,
+[render it offline](http-load.md#open-saved-results-offline).
+Compare each payload with the
 idle baseline and the same route on a small tenant. The connection ramp
 samples the loopback relay once per second plus both endpoints and
 process memory twice per second. It records the peak actor queue depth,
-listener pressure, refusals and registration conflicts before the first timed request. The relay gauge counts admitted
-sockets and allows at most eight extra during rotation, with at most one
-extra per exit. A Linux TCP table walk can span a replacement or include
+listener pressure, refusals and registration conflicts before the first
+timed request.
+
+If the ramp fails, start with **Fleet setup** in the HTML report or
+`fleet.ramp` in the JSON. The sampler keeps the highest observed session
+and socket counts, maintenance queue and in-flight counts, and oldest
+confirmed lease age. Totals for due work, identity checks and authority
+errors cover the ramp itself. An increasing lease age with a growing
+queue can precede session loss even when the listener refuses no sockets.
+Compare `peakLeaseAgeMs` with the 30,000 ms lease and check
+`authoritySessionClosures` before adjusting the connection rate.
+A sampler failure may leave no ramp data. Missing fields in older
+reports do not imply zero errors.
+
+For a timed stage, compare these ranges under `metrics.sampled` in
+`report.json`. This fixture has one relay and one mTLS admission pool.
+
+| Field | Meaning | Limit with 20,000 exits |
+| --- | --- | ---: |
+| `deviceSockets` | Carriers attached to the sessions | 40,008 |
+| `deviceIngressPermits` | Local authenticated admissions, including transports finishing setup or closure | 40,008 |
+| `deviceIngressHighWater` | Most simultaneous local admissions since this relay started, including between samples | 40,008 |
+| `deviceSocketSlots` | Live or reserved protocol slots | 60,000 |
+
+Compare `fleet.ramp.peakIngressPermits` with `fleet.ramp.ingressHighWater`
+at startup. The first is the largest sampled value. The second includes
+overlaps too brief to appear in a scrape. Each subsequent stage reports
+the minimum and maximum readings of this same lifetime gauge. A rise
+establishes a new peak. An unchanged value may include an earlier
+rotation. The test starts a fresh relay and rejects a falling or missing
+peak once it appears. Older runs without this gauge cannot establish an
+upper bound between samples.
+
+For example, in a local 256-exit run every one-second sample showed
+512 ingress permits. During 335 seconds of small requests the recorded
+maximum rose from 512 to 520. All 256 exits rotated. Every sample still
+showed 512 during the three subsequent payload checks and the maximum
+stayed at 520. The caller verified all 11,008 replies. This tests the
+counter on one relay. The earlier 20,000-exit runs lack that reading.
+
+A socket range outside these limits stops the test with
+`EXIT_SOCKET_BUDGET`. A failed readiness probe, a changed session
+count or an uncertain owner write still gives `EXIT_NOT_READY`.
+Only a deliberate recovery run permits a dip of one socket.
+
+The slot limit follows from the three-slot bound per session. It does
+not allow more than eight extra local admissions. A newly prepared
+replacement can reserve a slot while another exit waits for retirement.
+The old relay reported slots under `deviceSockets` alone. Its measured
+peaks cannot establish the corresponding number of attached carriers.
+See [connection and ownership](production-monitoring.md#connection-and-ownership)
+for the different counts on multi-relay deployments.
+
+A Linux TCP table walk can span a replacement or include
 upgrades in progress. The separate kernel check records every count in
 `establishedSocketScans` and retries a count outside the listener
 budget at most twice. At least one scan must fall between two sockets
@@ -499,8 +902,17 @@ renewal errors, uncertain writes and successful owner readbacks, and
 closures from maintenance authority results. These are counter changes
 over each measured stage. A clean capacity run requires zero of each.
 A recovered owner still counts as an interruption to availability.
-`processes.idleSdk` measures the shared SDK worker separately
-from the two CLI exit processes.
+
+The HTML report shows the shared SDK worker (`processes.idleSdk`)
+separately from the two CLI exits in **CPU and resident memory**.
+The whole-host estimate includes that worker. Per-call estimates exclude
+it because idle sessions continue consuming resources without requests.
+
+If a session check fails, use `fleet.failedCountsPhase` to distinguish
+startup from a later snapshot. `fleet.failedCounts` preserves only the
+accepted numeric counters from the failed check. Missing fields are
+unknown. Compare the last ready count with the observed peak on the
+relay and the number of confirmed owners.
 
 Keep `report.html` and `report.json`. A failed preparation, lost session,
 missing receipt, incomplete rotation or rate shortfall is a failure. Keep

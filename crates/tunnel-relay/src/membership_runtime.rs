@@ -46,7 +46,9 @@ use tunnel_cluster::membership::{
 
 use crate::{
     config::ClusterConfig,
-    membership_version_state::{MembershipVersionStateStore, MembershipVersionStateStoreError},
+    membership_version_state::{
+        MembershipVersionStateStore, MembershipVersionStateStoreError, SaveTiming, elapsed_ms,
+    },
     owner_task::OwnerTask,
     peer_runtime::peer_readiness::PeerRouteTarget,
     redis_connection::{RedisTlsMaterialKind, read_material},
@@ -2952,10 +2954,23 @@ impl Shared {
         let Some(store) = self.version_store.as_ref().cloned() else {
             return Ok(());
         };
-        let mut task = tokio::task::spawn_blocking(move || store.save(&version_state));
+        Self::save_with_deadline(move |timing| store.save_with_timing(&version_state, timing)).await
+    }
+
+    async fn save_with_deadline(
+        save: impl FnOnce(&mut SaveTiming) -> Result<(), MembershipVersionStateStoreError>
+        + Send
+        + 'static,
+    ) -> Result<(), MembershipRuntimeError> {
+        let submitted_at = Instant::now();
+        let mut task = tokio::task::spawn_blocking(move || {
+            let spawn_to_start_ms = elapsed_ms(submitted_at);
+            let mut timing = SaveTiming::default();
+            let result = save(&mut timing);
+            (result, spawn_to_start_ms, timing)
+        });
         match tokio::time::timeout(MAX_MEMBERSHIP_PERSISTENCE_TIMEOUT, &mut task).await {
-            Ok(Ok(Ok(()))) => Ok(()),
-            Ok(Ok(Err(error))) => Err(MembershipRuntimeError::Persistence(error)),
+            Ok(Ok((result, _, _))) => result.map_err(MembershipRuntimeError::Persistence),
             Ok(Err(_)) => Err(MembershipRuntimeError::Persistence(
                 MembershipVersionStateStoreError::Io,
             )),
@@ -2963,7 +2978,31 @@ impl Shared {
                 // Dropping a JoinHandle does not cancel a blocking task.  Join
                 // it before this pass concludes so a late write can never
                 // race a subsequent pass that might publish Ready.
-                let _ = task.await;
+                match task.await {
+                    Ok((result, spawn_to_start_ms, timing)) => {
+                        let outcome = if result.is_ok() { "ok" } else { "error" };
+                        tracing::warn!(
+                            phase = "membership_version_state_save",
+                            outcome,
+                            elapsed_ms = elapsed_ms(submitted_at),
+                            spawn_to_start_ms,
+                            writer_queue_ms = timing.writer_queue_ms,
+                            read_ms = timing.read_ms,
+                            file_write_ms = timing.file_write_ms,
+                            file_sync_ms = timing.file_sync_ms,
+                            rename_ms = timing.rename_ms,
+                            parent_sync_ms = timing.parent_sync_ms,
+                            completion_scheduling_ms = timing.completion_scheduling_ms(),
+                            "membership version-state save exceeded its timeout"
+                        );
+                    }
+                    Err(_) => tracing::warn!(
+                        phase = "membership_version_state_save",
+                        outcome = "join_failed",
+                        elapsed_ms = elapsed_ms(submitted_at),
+                        "membership version-state task failed after timeout"
+                    ),
+                }
                 Err(MembershipRuntimeError::PersistenceTimeout)
             }
         }
@@ -4423,6 +4462,31 @@ fn parse_root_certificates(pem: &[u8]) -> Result<RootCertStore, CheckpointAuthor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_membership_save_is_joined_and_still_fails_the_pass() {
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        let (completed, mut finished) = tokio::sync::oneshot::channel();
+        let mut pass = std::pin::pin!(Shared::save_with_deadline(move |_| {
+            blocked.blocking_recv().expect("release the simulated save");
+            completed.send(()).expect("completion observer");
+            Ok(())
+        }));
+        // Start the blocking task and poll the timeout through expiry before
+        // allowing the writer to report success. No wall-clock sleeps.
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(pass.as_mut().poll(&mut cx).is_pending());
+        tokio::time::advance(MAX_MEMBERSHIP_PERSISTENCE_TIMEOUT + Duration::from_millis(1)).await;
+        assert!(pass.as_mut().poll(&mut cx).is_pending());
+        release.send(()).expect("writer still waiting");
+        assert!(matches!(
+            pass.await,
+            Err(MembershipRuntimeError::PersistenceTimeout)
+        ));
+        finished
+            .try_recv()
+            .expect("writer completed before pass returned");
+    }
 
     fn rebind_check() -> RebindCheck {
         RebindCheck {

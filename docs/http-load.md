@@ -42,6 +42,30 @@ Run it from a writable directory. It prints the path of a new
 `target/http-load/<time>/report.html` and writes `report.json` beside it.
 Pass `--out <new-directory>` for a stable name. Existing directories are refused.
 
+### Open saved results offline
+
+To use the current renderer with a previous run, choose a new HTML
+file. Run from the repository root with Python and Node.js installed.
+
+```sh
+python3 -I -B scripts/http-load.py report /tmp/agentuplink-fleet-20000/report.json \
+  --out fleet-review.html
+```
+
+This reads a single saved JSON report of up to 32 MiB. It runs no
+traffic and needs no operator credentials. A zero exit status means
+the HTML was written. Check the **Pass** or **Fail** heading for the
+benchmark result. Existing files are never replaced. A newer renderer
+cannot recover measurements the original build omitted.
+
+If a local stage missed only a speed or latency target, compare **Mean
+time inside the owning relay**, **Redis work per call** and **CPU time
+per validated request** under the payload. The report keeps these
+measurements when both origins, the per-exit totals and all one-second
+counts agree. It leaves the failure in place and omits extrapolated CPU
+cores for that stage. A missing receipt, uncertain POST or actual request
+error prevents this comparison.
+
 ## Decide where to optimize
 
 For a quick comparison, see [which delays changed p95 and where the
@@ -152,6 +176,12 @@ opposite direction for an upload. The threshold is shared by all calls
 on that socket and includes TLS overhead. Downloads have a 250 ms origin
 delay so the requests can reach the service together.
 
+The local delay and interruption forwarders set `TCP_NODELAY` on both
+legs. Earlier scripts could delay small credit updates. A [matched
+20,000-exit recovery test](exit-fleets.md#20000-online-exits-on-ec2)
+showed how much this affected the result. Rerun earlier delay and
+interruption measurements before using them to size a deployment.
+
 The default is 12 workers and 512 KiB. Choose 1–48 workers and 128–16,384 KiB,
 up to half the total expected payload. Omit `--http-window-kib` to test
 the default window. The [larger window tests](#measure-larger-http-windows)
@@ -201,6 +231,7 @@ initial data socket. It uses a single monotonic clock.
 | Cut to replacement TCP | `replacementTcp` | It accepted the new connection from the exit and opened TCP to the relay. |
 | Cut to 64 KiB | `first64KiB` | It read the first 64 KiB on the replacement in the interrupted direction. |
 | Cut to 1 MiB | `first1MiB` | It read the first 1 MiB in that direction. A short transfer may finish before reaching this mark. |
+| Cut to 4, 16, 32, 64 or 128 MiB | `first4MiB` through `first128MiB` | These later marks show whether a busy replacement sustains its initial transfer rate. |
 
 These are cumulative intervals. They include encrypted bytes for the
 handshake and replay across **all** streams on that data socket. An
@@ -262,6 +293,11 @@ another two seconds to finish requests, those completions and both
 seconds count toward the average only. With a fixed number of calls or a
 legacy report without a timed plan, it uses each full elapsed second.
 A passing average does not guarantee a minimum in every second.
+**At target** counts the full seconds that met or exceeded the requested
+rate. **Longest dip** counts consecutive seconds under it. For an active
+pair, **Slower each second** uses the lower of A and B in each second.
+The member with the lower count can change. Use that row to check how
+often the two exits met their individual target at the same time.
 
 The test uses the real authenticated direct tunnel on the test machine.
 Record the hardware, binary digests, concurrency, round-trip time, payload
@@ -287,7 +323,10 @@ cargo run --release --locked -p tunnel-test-harness --example caller_capacity --
 The example starts a loopback listener with a temporary ML-DSA-65
 certificate. The usual HTTP/2 generator uses hybrid TLS 1.3 and checks
 the full reply. The listener checks a random fixture token, every upload
-byte and each request index. No real credentials, relay process, Redis,
+byte and each request index. After the first 256 bytes the fixture varies
+each complete four-byte word by position, using the same pattern as
+the JavaScript origin. The synthetic demo workflow checks both payload
+directions against that caller. No real credentials, relay process, Redis,
 exit, origin server or AWS access are involved.
 
 The measured run takes about five minutes after compilation. It prints

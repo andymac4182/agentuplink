@@ -1028,6 +1028,7 @@ async fn drive_episode(context: DriveContext<'_>) -> Result<HeldCutEpisodeEviden
                 &reopen,
                 device_id,
                 deadline,
+                scope,
                 "for the across-the-cut record",
             )
             .await?,
@@ -1719,31 +1720,78 @@ async fn dispatches_over_all_relays(cluster: &ProductionCluster, deadline: Insta
     Ok(total)
 }
 
+// Retain only known error labels. A failed upgrade may also contain a free-form
+// message, unrecognized JSON fields or a transport error with the full URI.
+fn stream_open_summary(failure: super::StreamConnectFailure) -> String {
+    use super::StreamConnectFailure;
+    match failure {
+        StreamConnectFailure::Harness(HarnessError::Timeout(_)) => "handshake_timeout".into(),
+        StreamConnectFailure::Harness(_) => "handshake_failed".into(),
+        StreamConnectFailure::Status { status, body } => {
+            let parsed = body
+                .as_deref()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok());
+            let field = |key: &str| parsed.as_ref()?.get(key)?.as_str();
+            let code = field("code")
+                .filter(|&code| {
+                    matches!(
+                        code,
+                        "CLUSTER_UNREADY"
+                            | "UNAUTHORIZED"
+                            | "FORBIDDEN"
+                            | "DEVICE_OFFLINE"
+                            | "NOT_FOUND"
+                            | "PEER_UNAVAILABLE"
+                            | "OWNER_CHANGED"
+                            | "AUTHORIZATION_UNAVAILABLE"
+                            | "REVERSE_CHANNEL_UNAVAILABLE"
+                            | "REVERSE_CHANNEL_INTERRUPTED"
+                            | "ADMISSION_LIMIT"
+                            | "ROTATION_FREEZE"
+                            | "STREAM_LIMIT"
+                    )
+                })
+                .unwrap_or("other");
+            let execution = field("execution")
+                .filter(|&value| matches!(value, "not_dispatched" | "unknown"))
+                .unwrap_or("other");
+            format!("status={status} code={code} execution={execution}")
+        }
+    }
+}
+
 async fn open_stream_until(
     reopen: &Reopen<'_>,
     device_id: uuid::Uuid,
     deadline: Instant,
+    scope: &str,
     what: &str,
 ) -> Result<ConsumerStream> {
-    loop {
-        match super::open_consumer_stream(
+    let mut attempts = 0_u64;
+    let mut last = String::from("none");
+    let mut pending = false;
+    while Instant::now() < deadline {
+        attempts += 1;
+        let attempt = super::open_consumer_stream(
             reopen.consumer_addr,
             reopen.server_ca_der,
             reopen.token,
             device_id,
             reopen.service_id,
-        )
-        .await
-        {
-            Ok(stream) => return Ok(stream),
-            Err(_) if Instant::now() < deadline => sleep(POLL).await,
+        );
+        match timeout_at(deadline.into(), attempt).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(failure)) => last = stream_open_summary(failure),
             Err(_) => {
-                return Err(HarnessError::Timeout(format!(
-                    "E1-33 embedded held-cut: no consumer stream {what}"
-                )));
+                pending = true;
+                break;
             }
         }
+        sleep(POLL.min(deadline.saturating_duration_since(Instant::now()))).await;
     }
+    Err(HarnessError::Timeout(format!(
+        "E1-33 {scope}: no consumer stream {what}, attempts={attempts} pending={pending} last={last}"
+    )))
 }
 
 async fn run_embedded_episode(
@@ -1879,6 +1927,7 @@ async fn run_embedded_episode(
             &reopen,
             device.id,
             started + STARTUP_TIMEOUT,
+            scope,
             "before the fault",
         )
         .await?;
@@ -2024,6 +2073,7 @@ async fn run_embedded_episode(
                 &reopen,
                 device.id,
                 Instant::now() + STARTUP_TIMEOUT,
+                scope,
                 "after the reconnect",
             )
             .await?;
@@ -2772,6 +2822,7 @@ async fn run_graceful_departure(
             &reopen,
             device_id,
             Instant::now() + STARTUP_TIMEOUT,
+            scope,
             "after the re-attach",
         )
         .await?;
@@ -2803,6 +2854,17 @@ async fn run_graceful_departure(
             .position(|relay| relay.node_id == victim)
             .ok_or_else(|| refused(scope, "the relay to kill is not running"))?;
         let killed = cluster.relays.swap_remove(victim_index);
+        // A live exit may have a forwarded data path through the victim.
+        // Keep only counts so a later timeout can distinguish those runs.
+        let victim_sockets = killed.running.as_ref().map(|process| {
+            cluster
+                .device_fanout
+                .diagnostics()
+                .open
+                .iter()
+                .filter(|connection| connection.target == process.device_addr)
+                .count()
+        });
         killed.kill().await;
         let killed_at = Instant::now();
         let killed_excuse_bound = super::ABSENT_PEER_EXCUSE_BOUND;
@@ -2896,13 +2958,64 @@ async fn run_graceful_departure(
         if killed_presence.departed.is_some() {
             killed_marker_observations += 1;
         }
-        let mut stream = open_stream_until(
+        let mut stream = match open_stream_until(
             &reopen,
             device_id,
             Instant::now() + STARTUP_TIMEOUT,
+            scope,
             "after the killed relay was excused",
         )
-        .await?;
+        .await
+        {
+            Ok(stream) => stream,
+            Err(HarnessError::Timeout(message)) => {
+                // Sample only after the bounded retry has failed. A separate
+                // diagnostic read cannot delay a successful re-open.
+                let ready = keeper.is_ready();
+                let victim_route = route_state(&keeper, &victim);
+                let routes = keeper.peer_readiness().map(|view| {
+                    let s = view.snapshot();
+                    (
+                        s.required_routes,
+                        s.reachable_routes,
+                        s.excused_routes,
+                        s.excused_by_departure_routes,
+                    )
+                });
+                let mut disconnects = 0;
+                let mut reconnects = 0;
+                for _ in 0..EMBEDDED_EVENT_CAPACITY {
+                    match events.try_recv() {
+                        Ok(EmbeddedEvent::Disconnected { .. }) => disconnects += 1,
+                        Ok(EmbeddedEvent::Reconnected { .. } | EmbeddedEvent::Ready { .. }) => {
+                            reconnects += 1
+                        }
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+                let sockets = cluster.device_fanout.diagnostics().open_count();
+                let owner = match timeout(
+                    Duration::from_secs(1),
+                    catalog.current_owner(tenant_id, device_id, Utc::now()),
+                )
+                .await
+                {
+                    Ok(Ok(Some(owner))) if owner.token.node_id == new_owner => "keeper",
+                    Ok(Ok(Some(_))) => "other",
+                    Ok(Ok(None)) => "absent",
+                    Ok(Err(_)) => "read_failed",
+                    Err(_) => "read_timeout",
+                };
+                return Err(HarnessError::Timeout(format!(
+                    "{message} ready={ready} victim_route={victim_route:?} \
+                     routes(required,reachable,excused,departed)={routes:?} owner={owner} \
+                     victim_sockets_before={victim_sockets:?} live_sockets={sockets} \
+                     disconnects={disconnects} reconnects={reconnects}"
+                )));
+            }
+            Err(error) => return Err(error),
+        };
         stream
             .round_trip(b"e1-33-after-kill-excuse", DEPARTURE_CANARY.as_bytes())
             .await?;
@@ -3647,5 +3760,41 @@ mod readiness_across_stop_tests {
             (inside.samples_before_stop, inside.samples_after_window),
             (1, 1)
         );
+    }
+}
+
+#[cfg(test)]
+mod stream_open_diagnostic_tests {
+    use super::{super::StreamConnectFailure, HarnessError, stream_open_summary};
+
+    #[test]
+    fn connection_diagnostics_allow_only_known_labels() {
+        let status = |body: &[u8]| {
+            stream_open_summary(StreamConnectFailure::Status {
+                status: 503,
+                body: Some(body.to_vec()),
+            })
+        };
+        assert_eq!(
+            status(
+                br#"{"code":"CLUSTER_UNREADY","execution":"not_dispatched","message":"private"}"#
+            ),
+            "status=503 code=CLUSTER_UNREADY execution=not_dispatched"
+        );
+        for body in [
+            b"malformed".as_slice(),
+            br#"{"code":"private","execution":"private"}"#,
+        ] {
+            assert_eq!(status(body), "status=503 code=other execution=other");
+        }
+        for (error, label) in [
+            (HarnessError::Http("private".into()), "handshake_failed"),
+            (HarnessError::Timeout("private".into()), "handshake_timeout"),
+        ] {
+            assert_eq!(
+                stream_open_summary(StreamConnectFailure::Harness(error)),
+                label
+            );
+        }
     }
 }

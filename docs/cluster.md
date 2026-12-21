@@ -221,6 +221,30 @@ Reject unsupported algorithms, duplicate fields, excess keys, unknown mandatory 
 
 At startup, obtain a fresh nonce-bound signed checkpoint from the membership authority containing the deployment incarnation and a bounded map of authorized node IDs to current minimum record versions. Then load Redis records and verify them against that checkpoint. Persist the highest accepted versions in restricted local state; a lower version, equal version with different signed contents, or old incarnation fails closed. An unavailable checkpoint authority leaves a new process unready. This prevents a restarted verifier from treating an old signed Redis snapshot as fresh membership. A running process is fenced at the same durable values, not only a restarted one (M6-C276): a pass that persisted a checkpoint fence and then failed before it had anything to install (a failed catalog read, or a later failed write) leaves the retained evidence as it was, and every later pass verifies against the retained fences raised to what the store holds. A checkpoint below that is refused as a rollback and one at it as an equal-version conflict; before that fix the first was reported as a failed write (`PersistenceUnavailable`) and the second was accepted.
 
+When local membership persistence is enabled, a version save has a
+two-second budget. If it expires, the relay waits for the outstanding
+writer before returning a persistence timeout. Even a late successful
+save fails that admission pass. Check the warning with
+`phase=membership_version_state_save`. It separates time waiting for a
+blocking worker and the bounded writer queue from reading the current
+fence, writing and syncing the temporary file, renaming it, syncing the
+parent directory and scheduling completion. Durations are milliseconds.
+A stage with no measurement is omitted. The total includes the wait for
+the writer to finish. Compare time in `file_sync_ms` and `parent_sync_ms`
+with storage latency and compare scheduling delays with CPU pressure.
+The warning omits paths, contents and system error text.
+
+For example, during a three-relay filesystem test on one Mac, three
+warnings reported 3,186–3,243 ms each. Reading the current file,
+creating and syncing its replacement, renaming it and syncing the
+directory accounted for 3,179–3,240 ms. Each writer queue measured
+under 1 ms. A separate 4 KiB file replacement on the same volume took
+2,817 ms at the same time. All three writes eventually succeeded, but
+the relay still rejected each late result. If you see that pattern,
+check the volume shared by the relays before tuning the Redis pool.
+The [online authority](authority.md#diagnose-a-failed-authority-write)
+reports its own state writes separately.
+
 Pub/Sub events are invalidation hints, followed by authenticated reads and signature checks. Reconcile all active peers at least every five seconds and revalidate before each new request. Redis Pub/Sub can lose messages, so a missed event cannot indefinitely preserve authorization. [Redis Pub/Sub delivery semantics](https://redis.io/docs/latest/develop/pubsub/)
 
 Do not renew trust freshness simply because a Redis read succeeds. The signed expiry remains the upper bound when the registry is stale or maliciously replaying still-valid records. Clock rollback, excessive skew, and an unreadable local checkpoint mark the node unready and stop new dispatch until verified recovery.
@@ -425,9 +449,35 @@ Acquire, renew, compare-release, and ticket consumption are small atomic Lua scr
 
 Renewal compares the complete owner token and current deployment incarnation before extending expiry. Release deletes only an exact matching token. A stale node cannot delete its successor's lease. Ticket consumption verifies its owner/key/generation binding and lease before a one-use state transition. Retain spent markers only until ticket expiry and enforce a per-device count cap. Atomic script execution is useful within one authority; it does not make asynchronous failover linearizable. [Redis scripting guarantees](https://redis.io/docs/latest/develop/programmability/eval-intro/)
 
+The relay runs up to 64 maintenance operations at once. On a single
+Redis primary, concurrent renewals can share one script invocation on
+either of the two maintenance connections. The catalog accepts up to
+128 renewals across its queue, collector and active groups. The first
+entry starts a 1 ms collection window. A group closes at 32 entries,
+or earlier if the window expires. Admission starts before waiting for
+capacity, and the earliest remaining two-second admission deadline
+applies to the group. The existing separate two-second authority reply
+deadline starts at dispatch.
+
+Each renewal still checks the active device, deployment, Redis run,
+node fence, full owner token and unexpired lease against Redis time.
+Each row has its own result, including stale and fenced outcomes. The
+collector never caches a positive answer. Claims, releases, identity
+checks and readbacks stay independent. A missing or extra response
+row makes every position uncertain. An invalid individual row makes
+only that position uncertain. A script error within one row cannot
+erase the results for the other rows.
+
 An unknown acquire/renew result leaves the actor unready for dispatch. It can read back its exact token while sufficient verified lease lifetime remains; it must not assume success or acquire a competing token under another identity. Epoch counters are never expired during a deployment incarnation, and the Redis profile caps epochs at its signed 64-bit increment limit rather than wrapping. Exhaustion, missing previously established counters, Redis restart, or evidence of rollback enters coordination recovery.
 
-The unknown result is typed. The catalog reports an owner-affecting write (`claim_owner`, `renew_owner`, `release_owner`) whose reply was lost *after* the command was dispatched, by reply deadline or severed connection, as `CatalogError::WriteOutcomeUnknown` with a payload-free cause (`reply_timeout` or `connection_lost`); a failure before dispatch and an actual authority reply keep their definite shapes, and the catalog never replays the write. The relay handles the two owner writes it issues as follows. An unknown claim is refused to the registering device and its armed cleanup reads the owner back and releases only an exact matching token, so a committed claim cannot be orphaned and no second claim is made under another identity. An unknown renewal marks the session `owner_write_unknown`: consumer dispatch answers `OWNER_AUTHORITY_UNKNOWN` (not dispatched) and stream admission answers owner-not-ready, `last_lease_renewal` keeps its pre-write value so the local lease clock never assumes the write committed, and the next maintenance round issues an authoritative `current_owner` read instead of another renewal. The exact token with lease lifetime remaining clears the state and re-anchors the local lease clock on the authority's remaining lifetime; a different or absent owner closes the session `OWNER_FENCED`; a failed read keeps the session unready and re-reads each tick until the last confirmed lease has run out, at which point the session closes `AUTHORITY_UNAVAILABLE`. Maintenance diagnostics carry the `outcome_unknown` category and the session snapshot exposes `owner_write_unknown` with its cause. The Redis half is proven by `redis_authority_lost_reply` (`--ignored`, severing loopback proxy) and the relay half by the `owner_write_tests` actor regressions.
+A dispatched owner claim, renewal or release can commit before a
+connection drops, a reply times out or decoding fails. The catalog
+returns `CatalogError::WriteOutcomeUnknown` with a payload-free cause
+of `connection_lost`, `reply_timeout` or `invalid_reply`. A lost response
+for a group leaves every member uncertain. Errors before dispatch and
+valid refusals remain definite. The catalog never replays the write.
+
+The relay handles the two owner writes it issues as follows. An unknown claim is refused to the registering device and its armed cleanup reads the owner back and releases only an exact matching token, so a committed claim cannot be orphaned and no second claim is made under another identity. An unknown renewal marks the session `owner_write_unknown`: consumer dispatch answers `OWNER_AUTHORITY_UNKNOWN` (not dispatched) and stream admission answers owner-not-ready, `last_lease_renewal` keeps its pre-write value so the local lease clock never assumes the write committed, and the next maintenance round issues an authoritative `current_owner` read instead of another renewal. The exact token with lease lifetime remaining clears the state and re-anchors the local lease clock on the authority's remaining lifetime; a different or absent owner closes the session `OWNER_FENCED`; a failed read keeps the session unready and re-reads each tick until the last confirmed lease has run out, at which point the session closes `AUTHORITY_UNAVAILABLE`. Maintenance diagnostics carry the `outcome_unknown` category and the session snapshot exposes `owner_write_unknown` with its cause. The Redis half is proven by `redis_authority_lost_reply` (`--ignored`, severing loopback proxy) and the relay half by the `owner_write_tests` actor regressions.
 
 A committed claim is not left fenced by a relay actor that panics or is aborted while a registration is in flight (task rows M6-C170 and M6-C178). The actor parks each registration's owner-claim cleanup guard in a registry, unarmed, before it spawns the registration task; the task arms it in place (claim request, then exact token), and the result command only names it. Dropping the command or aborting the task never drops the guard. The guard leaves the registry only when it is taken: by the actor handling the result; by `close_all`, which hands parked guards to the live cleanup worker only while the worker's bounded queue (`CLEANUP_QUEUE_CAPACITY`, 64) has room, leaves the rest parked, and after the worker has shut down releases them itself against the catalog within the same 5 s shutdown deadline (`CLEANUP_SHUTDOWN_TIMEOUT`, shared with the worker's drain; task row M6-C179), counting whatever does not fit and leaving it to lease expiry; or, once the actor has ended, by its supervisor, which releases each directly against the catalog because the worker ended with the actor. Every path is fenced exactly as the cleanup worker is: a token only while it is still the current owner, a claim request only after a lookup finds that exact identity, never a successor. The supervisor's release has one overall deadline (`CLEANUP_SHUTDOWN_TIMEOUT`, 5 s); whatever does not fit is counted in an error log and left to lease expiry. An aborted supervisor logs the count and hands the same bounded release to the runtime. **Limits:** a claim that commits after its guard was already taken at the actor's end is not seen again and waits for its lease; and a registration task that panics while the actor is alive leaves its guard parked until the relay shuts down, where it was previously released at once (a task panic already shuts the relay down).
 

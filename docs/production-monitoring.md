@@ -161,7 +161,23 @@ while retaining a separate alert for the underlying symptom.
   two device sockets per live session. A rotation may briefly use a bounded
   third socket, so the five-minute hold avoids paging on normal handover. A
   sustained value below two sockets per session indicates reconnect, listener,
-  certificate or owner trouble.
+  certificate or owner trouble. For a rotation, compare the following
+  gauges on the same relay.
+
+  | Gauge | What it counts |
+  | --- | --- |
+  | `tunnel_relay_device_sockets` | Control plus active and candidate data carriers attached to sessions the relay owns. |
+  | `tunnel_relay_device_socket_slots` | Live or reserved protocol slots for those sessions. A pending replacement can count before it connects. The old slot can count after commit until retirement finishes. |
+  | `tunnel_relay_device_ingress_permits_in_use` | Local authenticated admissions across device listeners and authentication profiles. mTLS holds a permit from reservation through transport teardown. An in-protocol proof takes one after verification. |
+  | `tunnel_relay_device_ingress_permits_high_water` | Highest simultaneous admissions on this relay handle. The relay updates this on each admission, so even very brief overlaps count. Creating a fresh handle resets it. |
+
+  In a cluster, a forwarded socket occupies an ingress permit on the
+  receiving relay and a carrier on the owner. These gauges measure different
+  stages. None is a kernel TCP count. Use the current gauge to diagnose
+  sustained pressure. The maximum includes earlier peaks and cannot tell
+  you when one occurred. Peaks on different relays may happen at different
+  times, so summing them can overstate simultaneous use. On older builds with
+  no slot gauge, `tunnel_relay_device_sockets` reported the protocol slot count.
 - `AgentUplinkOwnerWriteUnknown` is critical. A lease write may have reached
   Redis with an unknown client outcome. Treat affected operations as
   ambiguous; do not blindly retry a write or reset the owner record. Follow
@@ -377,20 +393,41 @@ tunnel_relay_actor_maintenance_queued
 tunnel_relay_actor_maintenance_in_flight
 ```
 
+The `AgentUplinkLeaseRenewalLate` warning flags a reachable relay when
+any sample in the last minute shows a confirmed lease at least 22 s old.
+This threshold leaves 8 s on the standard 30 s lease at the instant of
+that sample. The failed [EC2 fleet ramps](exit-fleets.md#20000-online-exits-on-ec2)
+showed why to check age ahead of disconnects. A large queue alone also
+occurs during healthy rotations.
+
+The default 15 s scrape and evaluation intervals can miss a short
+excursion or report it after expiry. For closer tracking during a large
+ramp, consider a 2 s scrape interval, a shorter scrape timeout and a
+2 s evaluation interval for the ownership rules. Check scrape cost,
+evaluation duration and notification delay first. An alert never
+extends a lease. Pause new joins, inspect Redis write and sync times
+and check that the oldest age falls again before resuming. Unknown
+writes require their own checks.
+
 A rising queue and older leases together suggest the relay is falling
 behind. Compare policy ticks with due owner checks and identity rechecks.
 The oldest confirmed lease gauge excludes uncertain writes. Monitor both.
 
 | Counter under `tunnel_relay_actor_maintenance_` | Meaning |
 | --- | --- |
-| `due_dispatches_total` | Work dispatched from the priority queue, including owner reconciliation |
-| `identity_rechecks_total` | Background checks dispatched from the identity queue |
+| `due_dispatches_total` | Sessions dispatched for owner renewal or to read back an uncertain owner write |
+| `identity_rechecks_total` | Sessions dispatched for an identity check alone |
 | `identity_lookup_errors_total` | Errors looking up a credential during maintenance |
 | `identity_timeouts_total` | Timeouts included in identity lookup errors |
 | `renew_errors_total` | Renewal errors with a definite result |
 | `unknown_owner_writes_total` | Renewals whose result could not be confirmed |
 | `unknown_owner_readbacks_total` | Exact, live owner claims confirmed after an uncertain renewal |
 | `authority_session_closures_total` | Live sessions closed on a maintenance authority result |
+
+Count the work at dispatch. If a queued identity check becomes due for
+renewal, it contributes one due dispatch. That round still checks the
+credential. Several owners can share one Redis command, so the number
+of due dispatches can exceed the number of renewal commands.
 
 Graph each counter's increase separately. A readback in one interval
 can reconcile a write from an earlier one. Check

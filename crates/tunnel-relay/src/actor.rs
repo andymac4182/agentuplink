@@ -4131,6 +4131,18 @@ impl DeviceSession {
                 .is_some_and(DataCarrier::closing_for_disconnect)
     }
 
+    /// The actor holds a control sender throughout a live session. A slot
+    /// reserved by PREPARE has no writer yet, and the retired writer leaves
+    /// the actor before the transport has necessarily finished closing.
+    fn attached_sockets(&self) -> u8 {
+        1 + u8::from(self.active_carrier.is_some())
+            + u8::from(
+                self.rotation
+                    .as_ref()
+                    .is_some_and(|r| r.candidate.is_some()),
+            )
+    }
+
     /// The active data socket's writer, present exactly while the session
     /// has an active carrier.
     fn data_tx(&self) -> Option<&mpsc::Sender<DataOutbound>> {
@@ -5199,6 +5211,7 @@ impl ConsumerStreamRegistration {
 /// task and are not counted.
 #[derive(Debug, Default)]
 pub(crate) struct ActorLoad {
+    device_ingress_permits: Arc<crate::http::DeviceIngressCounts>,
     commands: AtomicU64,
     busy_nanos: AtomicU64,
     policy_ticks: AtomicU64,
@@ -5293,6 +5306,8 @@ impl ActorLoad {
 /// A point-in-time reading of [`ActorLoad`] and the command queue.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ActorLoadSnapshot {
+    pub(crate) device_ingress_permits: u64,
+    pub(crate) device_ingress_permits_high_water: u64,
     pub(crate) commands: u64,
     /// Timed command handling in nanoseconds (a lower bound; see
     /// [`ActorLoad`]).  The metric reports it in microseconds.
@@ -5305,7 +5320,8 @@ pub(crate) struct ActorLoadSnapshot {
     pub(crate) policy_tick_nanos: u64,
     /// Maximum completed policy-tick wall time in nanoseconds.
     pub(crate) policy_tick_max_nanos: u64,
-    /// Authority rounds dispatched from due and identity-recheck batches.
+    /// Authority rounds classified by the operation dispatched: owner renewal
+    /// or uncertain-owner readback versus an identity-only recheck.
     pub(crate) maintenance_due_dispatches: u64,
     pub(crate) maintenance_identity_rechecks: u64,
     pub(crate) maintenance_identity_lookup_errors: u64,
@@ -6369,11 +6385,21 @@ impl RelayHandle {
         self.reply(receiver).await.ok_or(RelayError::Shutdown)
     }
 
+    /// Local authenticated ingress holds a permit until its transport exits.
+    /// A carrier forwarded from another relay is counted at that ingress only.
+    pub(crate) fn device_ingress_permits(&self) -> Arc<crate::http::DeviceIngressCounts> {
+        Arc::clone(&self.actor_load.device_ingress_permits)
+    }
+
     /// The actor's load counters and its command queue's occupancy, read
     /// without a round trip through the actor.
     pub(crate) fn actor_load(&self) -> ActorLoadSnapshot {
         let capacity = self.tx.max_capacity();
+        let (device_ingress_permits, device_ingress_permits_high_water) =
+            self.actor_load.device_ingress_permits.snapshot();
         ActorLoadSnapshot {
+            device_ingress_permits,
+            device_ingress_permits_high_water,
             commands: self.actor_load.commands.load(Ordering::Relaxed),
             busy_nanos: self.actor_load.busy_nanos.load(Ordering::Relaxed),
             queue_depth: u64::try_from(capacity.saturating_sub(self.tx.capacity()))
@@ -19817,19 +19843,20 @@ impl RelayActor {
                 continue;
             }
             self.maintenance_in_flight += 1;
-            match origin {
-                MaintenanceQueueOrigin::Due => {
-                    self.actor_load.record_maintenance_due_dispatch();
-                }
-                MaintenanceQueueOrigin::IdentityRecheck if !owner_write_unknown => {
-                    self.actor_load.record_maintenance_identity_recheck();
-                }
-                MaintenanceQueueOrigin::IdentityRecheck => {}
+            if owner_write_unknown || renew {
+                // Count the authority operation actually dispatched, rather
+                // than the queue from which its entry originated. A recheck
+                // promoted after its lease became due is a renewal here, and
+                // an uncertain renewal is an owner readback.
+                self.actor_load.record_maintenance_due_dispatch();
+            } else {
+                self.actor_load.record_maintenance_identity_recheck();
             }
             if matches!(origin, MaintenanceQueueOrigin::IdentityRecheck) && !owner_write_unknown {
                 // The cursor records dispatched identity work, never merely
-                // queued work.  A lost/unknown renewal is an owner read and
-                // does not consume a recheck turn.
+                // queued work. A promoted recheck still sends its identity
+                // read after the renewal, while an owner readback does not
+                // send one and therefore does not consume a recheck turn.
                 self.maintenance_cursor = Some(key.scope());
             }
             let catalog = self.catalog.clone();
@@ -21106,13 +21133,14 @@ impl RelayActor {
     fn metrics_snapshot(&self) -> crate::metrics::ActorMetrics {
         let mut sessions = crate::metrics::SessionTotals::default();
         for session in self.sessions.values() {
-            let (phase, sockets) = if let Some(rotation) = &session.rotation {
+            let attached = session.attached_sockets();
+            let (phase, slots) = if let Some(rotation) = &session.rotation {
                 (
                     runtime::phase_name(rotation.state.phase()),
                     rotation.state.socket_count(),
                 )
             } else {
-                ("active", if session.data_tx().is_some() { 2 } else { 1 })
+                ("active", attached)
             };
             let replay = session.streams.values().fold(0usize, |sum, stream| {
                 sum.saturating_add(
@@ -21124,7 +21152,7 @@ impl RelayActor {
             });
             sessions.record(
                 phase,
-                sockets,
+                crate::metrics::SessionSockets { attached, slots },
                 session.pending.len() + session.streams.len(),
                 session.lease_maintenance.is_outcome_unknown(),
                 session.queue_budget.used(),
@@ -21190,11 +21218,10 @@ impl RelayActor {
             let drain_proofs = status.as_ref().map_or(0, |status| {
                 status.drain_proofs.iter().filter(|proof| **proof).count()
             });
+            let attached_sockets = session.attached_sockets();
             let sockets = status
                 .as_ref()
-                .map_or(if session.data_tx().is_some() { 2 } else { 1 }, |status| {
-                    status.socket_count
-                });
+                .map_or(attached_sockets, |status| status.socket_count);
             let rotation_started_at_ms = status.as_ref().and_then(|status| status.started_at_ms);
             let rotation_deadline_ms = status.as_ref().and_then(|status| status.deadline_ms);
             let rotation_recovery_reason = status
@@ -21297,6 +21324,7 @@ impl RelayActor {
                 candidate_generation,
                 candidate_connection_id,
                 sockets,
+                attached_sockets,
                 queue_bytes: session.queue_budget.used(),
                 queue_messages: session.pending.len() + session.streams.len(),
                 queue_bytes_limit: session.queue_budget.limit(),
@@ -34004,8 +34032,18 @@ mod stream_identity_tests {
                 .map(|session| session.key.clone())
                 .collect();
             assert_eq!(preparing.len(), cap);
+            let metrics = actor.metrics_snapshot();
             assert_eq!(
-                actor.metrics_snapshot(),
+                metrics.sessions.sockets,
+                2 * (DUE - released) as u64,
+                "a scheduled reservation does not attach a third carrier"
+            );
+            assert_eq!(
+                metrics.sessions.socket_slots,
+                metrics.sessions.sockets + cap as u64
+            );
+            assert_eq!(
+                metrics,
                 crate::metrics::ActorMetrics::from(&actor.snapshot()),
                 "the aggregate metrics match detailed snapshots with mixed phases"
             );

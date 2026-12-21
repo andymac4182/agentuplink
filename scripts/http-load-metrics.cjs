@@ -26,6 +26,11 @@ const HTTP_COUNTERS = new Map([
   ['tunnel_relay_http_cancel_refusals_total',
     {path:'httpCancelRefusals', label:'reason', keys:['encoding', 'byte_budget', 'writer_full', 'writer_closed']}],
 ]);
+const SOCKET_GAUGES = new Map([
+  ['tunnel_relay_device_socket_slots', 'deviceSocketSlots'],
+  ['tunnel_relay_device_ingress_permits_in_use', 'deviceIngressPermits'],
+  ['tunnel_relay_device_ingress_permits_high_water', 'deviceIngressHighWater'],
+]);
 const MAINTENANCE = new Map([
   ['tunnel_relay_actor_policy_ticks_total', 'ticks'],
   ['tunnel_relay_actor_policy_tick_microseconds_total', 'tickMicroseconds'],
@@ -42,9 +47,10 @@ const MAINTENANCE = new Map([
   ['tunnel_relay_actor_maintenance_queued', 'queued'],
   ['tunnel_relay_actor_maintenance_in_flight', 'inFlight'],
 ]);
-const MAINTENANCE_COUNTERS = ['ticks', 'tickMicroseconds', 'dueDispatches', 'identityRechecks',
+const RAMP_COUNTERS = ['dueDispatches', 'identityRechecks',
   'identityLookupErrors', 'identityTimeouts', 'renewErrors',
   'unknownOwnerWrites', 'unknownOwnerReadbacks', 'authoritySessionClosures'];
+const MAINTENANCE_COUNTERS = ['ticks', 'tickMicroseconds', ...RAMP_COUNTERS];
 const MAINTENANCE_GAUGES = ['oldestLeaseAgeMs', 'queued', 'inFlight'];
 const SERIES = [
   ['tunnel_relay_queue_bytes', 'queueBytes', 'g', null, null, 'queueBytes'],
@@ -139,12 +145,11 @@ function parse(text) {
     if (line.includes('\r')) throw bad();
     if (!line.trim() || line.startsWith('#')) continue;
     const sample = parseLine(line);
-    // Historical relay builds predate this fixed optional metric set. Once any
-    // member appears, the entire fixed set must be present exactly once.
-    if (MAINTENANCE.has(sample.name)) {
+    // Check each optional family after reading the complete exposition.
+    if (MAINTENANCE.has(sample.name) || SOCKET_GAUGES.has(sample.name)) {
       exactLabels(sample.labels, {});
-      const key = MAINTENANCE.get(sample.name);
-      const values = metrics.maintenance ??= {};
+      const key = MAINTENANCE.get(sample.name) ?? SOCKET_GAUGES.get(sample.name);
+      const values = MAINTENANCE.has(sample.name) ? (metrics.maintenance ??= {}) : metrics;
       if (own(values, key)) throw bad();
       values[key] = integer(sample.value);
       continue;
@@ -200,6 +205,7 @@ function parse(text) {
   if (metrics.actorQueueDepth > metrics.actorQueueCapacity) throw bad();
   if (metrics.localProxy) validateLocalProxy(metrics.localProxy);
   validateMaintenance(metrics.maintenance);
+  validateSocketGauges(metrics);
   return metrics;
 }
 function body(chunks, length) { try { return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, length)); } catch { throw bad(); } }
@@ -252,6 +258,15 @@ function validateLocalProxy(proxy) {
   safe(proxy.heads);
   for (const stage of LOCAL_STAGES) safe(proxy[stage]);
 }
+function validateSocketGauges(metrics) {
+  // The original socket count predates both the slots/permits pair and
+  // the later lifetime maximum. Preserve complete historical formats.
+  const peak = own(metrics, 'deviceIngressHighWater');
+  if (!peak && !own(metrics, 'deviceSocketSlots') && !own(metrics, 'deviceIngressPermits')) return;
+  safe(metrics.deviceSocketSlots);
+  safe(metrics.deviceIngressPermits);
+  if (peak && safe(metrics.deviceIngressHighWater) < metrics.deviceIngressPermits) throw bad();
+}
 function validateMaintenance(values) {
   if (values === undefined) return;
   if (!plain(values) || Object.keys(values).length !== MAINTENANCE.size) throw bad();
@@ -300,6 +315,13 @@ function summarize(samples) {
   for (let i = 0; i < samples.length; i += 1) {
     if (!plain(samples[i]) || !Number.isSafeInteger(samples[i].at) || (i && samples[i].at <= samples[i - 1].at)) throw bad();
     validate(samples[i].metrics);
+    validateSocketGauges(samples[i].metrics);
+    if (i) {
+      const current = samples[i].metrics;
+      const previous = samples[i - 1].metrics;
+      for (const key of SOCKET_GAUGES.values()) if (own(current, key) !== own(previous, key)) throw bad();
+      if (current.deviceIngressHighWater < previous.deviceIngressHighWater) throw bad();
+    }
     const currentMaintenance = samples[i].metrics.maintenance;
     validateMaintenance(currentMaintenance);
     if (i) {
@@ -359,6 +381,9 @@ function summarize(samples) {
   };
   const sampled = {};
   for (const row of SERIES.filter((item) => item.range && item.range !== 'pressure')) sampled[row.range] = ranges(samples, row.path, !row.noPeak);
+  for (const key of SOCKET_GAUGES.values()) {
+    if (own(samples[0].metrics, key)) sampled[key] = ranges(samples, key, false);
+  }
   sampled.pressurePeak = Object.fromEntries(LISTENERS.map((key) => [key, ranges(samples, `pressure.${key}`, false).max]));
   const optional = {};
   if (samples[0].metrics.maintenance) {
@@ -387,8 +412,9 @@ function summarize(samples) {
 // closes it before measuring steady traffic. Keep the same strict metric
 // parser and deadline. Retain only counters, never the raw exposition.
 function rampSummary(samples) {
-  const {sampleCount, durationMs, sampled, counters} = summarize(samples);
-  return {
+  const {sampleCount, durationMs, sampled, counters, optional} = summarize(samples);
+  const m = optional.maintenance;
+  const ramp = {
     sampleCount, durationMs, peakSessions: sampled.deviceSessions.max, peakSockets: sampled.deviceSockets.max,
     peakQueue: sampled.actorQueueDepth.max, queueCapacity: sampled.actorQueueCapacity.max,
     peakDevicePressure: sampled.pressurePeak.device, uncertainOwners: sampled.sessionsOwnerWriteUnknown.max,
@@ -396,6 +422,18 @@ function rampSummary(samples) {
     registrationConflicts: counters.failures.controlRegistrationConflicts,
     actorBusyMicroseconds: counters.actorBusyMicroseconds,
   };
+  if (sampled.deviceSocketSlots) {
+    ramp.peakSocketSlots = sampled.deviceSocketSlots.max;
+    ramp.peakIngressPermits = sampled.deviceIngressPermits.max;
+    if (sampled.deviceIngressHighWater) ramp.ingressHighWater = sampled.deviceIngressHighWater.max;
+  }
+  if (m) {
+    ramp.peakLeaseAgeMs = m.oldestLeaseAgeMs.max;
+    ramp.peakMaintenanceQueued = m.queued.max;
+    ramp.peakMaintenanceInFlight = m.inFlight.max;
+    for (const key of RAMP_COUNTERS) ramp[key] = m[key];
+  }
+  return ramp;
 }
 
 async function ramp(port) {

@@ -147,7 +147,7 @@ pub struct RelaySessionSnapshot {
     pub session_id: String,
     pub epoch: u64,
     pub profile: &'static str,
-    /// Payload-free cause (`reply_timeout`, `connection_lost` or `unknown`)
+    /// Payload-free cause (`reply_timeout`, `connection_lost`, `invalid_reply` or `unknown`)
     /// while the session's last owner-lease renewal has an unknown outcome
     /// and the session is unready pending an authoritative owner read.
     pub owner_write_unknown: Option<&'static str>,
@@ -156,7 +156,11 @@ pub struct RelaySessionSnapshot {
     pub active_connection_id: String,
     pub candidate_generation: Option<u64>,
     pub candidate_connection_id: Option<String>,
+    /// Live or reserved slots in the rotation protocol, including pending
+    /// preparation and retirement. Preserved for transition diagnostics.
     pub sockets: u8,
+    /// Control plus active and candidate data carriers attached to this actor.
+    pub attached_sockets: u8,
     pub queue_bytes: usize,
     pub queue_messages: usize,
     /// Configured session byte budget (`limits.max_queue_bytes`).  Exposing the

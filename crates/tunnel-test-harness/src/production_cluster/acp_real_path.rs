@@ -459,6 +459,14 @@ pub(super) struct AcpConsumer {
 
 impl AcpConsumer {
     pub(super) async fn connect(addr: SocketAddr, ca_der: &[u8]) -> Result<Self> {
+        Self::connect_with_window(addr, ca_der, None).await
+    }
+
+    pub(super) async fn connect_with_window(
+        addr: SocketAddr,
+        ca_der: &[u8],
+        stream_window: Option<u32>,
+    ) -> Result<Self> {
         let mut roots = rustls::RootCertStore::empty();
         roots
             .add(CertificateDer::from(ca_der.to_vec()))
@@ -483,10 +491,11 @@ impl AcpConsumer {
             .connect(name, tcp)
             .await
             .map_err(|error| HarnessError::Http(format!("consumer TLS handshake: {error}")))?;
-        let (sender, connection) =
-            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
-                .await
-                .map_err(|error| HarnessError::Http(format!("consumer h2 handshake: {error}")))?;
+        let (sender, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .initial_stream_window_size(stream_window)
+            .handshake(TokioIo::new(tls))
+            .await
+            .map_err(|error| HarnessError::Http(format!("consumer h2 handshake: {error}")))?;
         let task = tokio::spawn(async move {
             let _ = connection.await;
         });

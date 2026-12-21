@@ -11,6 +11,15 @@ if (process.env.HTTP_LOAD_PARALLEL_FIXTURE === '1') {
   const shortBody = process.env.HTTP_LOAD_SHORT_BODY === '1';
   const responseDelayMs = direct ? 20 : 600;
 
+  function sessionSummary() {
+    const gate = process.env.HTTP_LOAD_FLEET_GATE;
+    if (!gate) return {sampled:{ready:{min:1}, deviceSessions:{min:2}}};
+    return {sampled:{ready:{min:gate === 'ready' ? 0 : 1},
+      deviceSessions:{min:20000,max:20000},
+      deviceSockets:{min:40000,max:gate === 'socket-ok' ? 40008 : 40015},
+      sessionsOwnerWriteUnknown:{max:0}}};
+  }
+
   http2.connect = () => {
     const connection = new EventEmitter();
     connection.alpnProtocol = 'h2';
@@ -43,7 +52,11 @@ if (process.env.HTTP_LOAD_PARALLEL_FIXTURE === '1') {
           if (request.destroyed) return;
           request.complete = true;
           request.rstCode = 0;
-          request.emit('response', {':status':200});
+          const responseHeaders = {':status':200};
+          const rawHeaders = process.env.HTTP_LOAD_FLEET_GATE
+            ? ['etag', `"${process.hrtime.bigint()}:${process.hrtime.bigint()}:${process.hrtime.bigint()}"`]
+            : undefined;
+          request.emit('response', responseHeaders, undefined, rawHeaders);
           const label = direct || !(index % 2) ? 'a' : 'b';
           request.emit('data', Buffer.from(`${label}:${phase}:${index}\n`));
           const body = Buffer.alloc(shortBody ? 128 : 256, 0x7a);
@@ -59,7 +72,7 @@ if (process.env.HTTP_LOAD_PARALLEL_FIXTURE === '1') {
 
   let sampleAt = Date.now();
   metrics.sample = async () => ({at:++sampleAt});
-  metrics.summarize = () => ({sampled:{ready:{min:1}, deviceSessions:{min:2}}});
+  metrics.summarize = sessionSummary;
 } else {
   const assert = require('node:assert/strict');
   const {execFileSync} = require('node:child_process');
@@ -186,5 +199,20 @@ if (process.env.HTTP_LOAD_PARALLEL_FIXTURE === '1') {
     // for 600 ms, so the common denominator must include the final completion.
     assert.ok(result.elapsedMs > config.seconds * 1000);
     assert.deepEqual(result.failures, []);
+  });
+
+  test('single and multi-worker fleet gates classify socket-only failures', () => {
+    const base = {...config, expectedSessions:20000, pathTiming:true, warmup:0, requests:0, seconds:1, rate:2};
+    for (const generatorWorkers of [1, 2]) {
+      const result = runFixture({...base, generatorWorkers}, {HTTP_LOAD_FLEET_GATE:'socket'});
+      assert.ok(result.failures.includes('EXIT_SOCKET_BUDGET'));
+      assert.ok(!result.failures.includes('EXIT_NOT_READY'));
+    }
+    const ready = runFixture({...base, generatorWorkers:2}, {HTTP_LOAD_FLEET_GATE:'socket-ok'});
+    assert.ok(!ready.failures.includes('EXIT_SOCKET_BUDGET'));
+    assert.ok(!ready.failures.includes('EXIT_NOT_READY'));
+    const unavailable = runFixture({...base, generatorWorkers:1}, {HTTP_LOAD_FLEET_GATE:'ready'});
+    assert.ok(unavailable.failures.includes('EXIT_NOT_READY'));
+    assert.ok(!unavailable.failures.includes('EXIT_SOCKET_BUDGET'));
   });
 }

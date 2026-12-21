@@ -39,7 +39,7 @@ use tokio::{
 use tunnel_catalog::{
     Catalog, CatalogError, CatalogFixture, CredentialRecord, FixtureDevice, GrantSpec,
     MembershipRecord, MembershipRole, OwnerClaimRequest, OwnerToken, PermissionSet,
-    PrincipalIdentity, RedisCatalog, ServiceSpec, TenantRecord, UserRecord,
+    PrincipalIdentity, RedisCatalog, RelayBeacon, ServiceSpec, TenantRecord, UserRecord,
 };
 use uuid::Uuid;
 
@@ -344,6 +344,187 @@ fn fixture_values() -> (CatalogFixture, Uuid, Uuid, Uuid, String) {
     )
 }
 
+#[derive(Clone, Copy, Debug)]
+enum RenewalExpectation {
+    Valid,
+    Stale,
+    Fenced,
+}
+
+async fn run_grouped_mixed_renewal_scenario(catalog: RedisCatalog) {
+    let (fixture, tenant_id, device_id, _, _) = fixture_values();
+    catalog
+        .seed_fixture(&fixture)
+        .await
+        .expect("seed grouped renewal fixture");
+    let owner = catalog
+        .claim_owner(&OwnerClaimRequest {
+            deployment_incarnation: INCARNATION.into(),
+            tenant_id,
+            device_id,
+            node_id: "renewal-node".into(),
+            boot_id: "renewal-boot".into(),
+            session_id: "renewal-session".into(),
+            lease_expires_at: Utc::now() + Duration::seconds(20),
+        })
+        .await
+        .expect("claim grouped renewal owner")
+        .token;
+
+    // A boot fence on a distinct node makes this deliberately invalid token
+    // return the explicit fenced error before token comparison. The grouped
+    // renewal must preserve it alongside stale `false` answers and successes.
+    let fenced_token = OwnerToken {
+        node_id: "renewal-fenced-node".into(),
+        boot_id: "renewal-fenced-boot".into(),
+        ..owner.clone()
+    };
+    catalog
+        .establish_node_fence(
+            &RelayBeacon {
+                deployment_incarnation: INCARNATION.into(),
+                node_id: fenced_token.node_id.clone(),
+                boot_id: "renewal-successor-boot".into(),
+            },
+            StdDuration::from_secs(60),
+        )
+        .await
+        .expect("establish invalid-token fence");
+    let stale_session = OwnerToken {
+        session_id: "renewal-stale-session".into(),
+        ..owner.clone()
+    };
+    let stale_epoch = OwnerToken {
+        epoch: owner.epoch.saturating_add(1),
+        ..owner.clone()
+    };
+
+    let valid_lease = Utc::now() + Duration::seconds(20);
+    let invalid_lease = Utc::now() + Duration::seconds(25);
+    let pattern = [
+        (owner.clone(), RenewalExpectation::Valid, valid_lease),
+        (
+            stale_session.clone(),
+            RenewalExpectation::Stale,
+            invalid_lease,
+        ),
+        (
+            fenced_token.clone(),
+            RenewalExpectation::Fenced,
+            invalid_lease,
+        ),
+        (owner.clone(), RenewalExpectation::Valid, valid_lease),
+        (
+            stale_epoch.clone(),
+            RenewalExpectation::Stale,
+            invalid_lease,
+        ),
+    ];
+    let mut renewals = JoinSet::new();
+    for (request_index, (token, _, lease_expires_at)) in pattern.iter().enumerate() {
+        let catalog = catalog.clone();
+        let token = token.clone();
+        let lease_expires_at = *lease_expires_at;
+        renewals.spawn(async move {
+            (
+                request_index,
+                catalog.renew_owner(&token, lease_expires_at).await,
+            )
+        });
+    }
+
+    let mut outcomes = (0..pattern.len())
+        .map(|_| None)
+        .collect::<Vec<Option<Result<bool, CatalogError>>>>();
+    while let Some(joined) = renewals.join_next().await {
+        let (request_index, result) = joined.expect("grouped renewal task");
+        outcomes[request_index] = Some(result);
+    }
+    for (request_index, (_, expectation, _)) in pattern.iter().enumerate() {
+        let result = outcomes[request_index]
+            .as_ref()
+            .expect("every grouped renewal has an answer");
+        match (expectation, result) {
+            (RenewalExpectation::Valid, Ok(true)) => {}
+            (RenewalExpectation::Stale, Ok(false)) => {}
+            (RenewalExpectation::Fenced, Err(error)) if error.is_node_fenced() => {}
+            (expectation, result) => panic!(
+                "grouped renewal item {request_index} expected {expectation:?}, got {result:?}"
+            ),
+        }
+    }
+
+    // The owner record remains bound to the exact token that was claimed;
+    // stale and fenced entries cannot mutate its lease or token.
+    let current = catalog
+        .current_owner(tenant_id, device_id, Utc::now())
+        .await
+        .expect("read grouped renewal owner")
+        .expect("grouped renewal owner remains live");
+    assert_eq!(
+        current.token, owner,
+        "owner token changed after grouped renewal"
+    );
+    assert_eq!(
+        current.lease_expires_at.timestamp_micros(),
+        valid_lease.timestamp_micros(),
+        "successful renewals must apply their requested expiry"
+    );
+
+    // Repeating invalid calls with a different expiry must not move the live
+    // owner's expiry, whether the refusal is stale or node-fenced.
+    let unchanged_expiry = current.lease_expires_at.timestamp_micros();
+    for (token, expectation) in [
+        (stale_session, RenewalExpectation::Stale),
+        (fenced_token, RenewalExpectation::Fenced),
+        (stale_epoch, RenewalExpectation::Stale),
+    ] {
+        let result = catalog
+            .renew_owner(&token, Utc::now() + Duration::seconds(28))
+            .await;
+        match (expectation, result) {
+            (RenewalExpectation::Stale, Ok(false)) => {}
+            (RenewalExpectation::Fenced, Err(error)) if error.is_node_fenced() => {}
+            (expectation, result) => {
+                panic!("invalid singleton expected {expectation:?}, got {result:?}")
+            }
+        }
+        let current = catalog
+            .current_owner(tenant_id, device_id, Utc::now())
+            .await
+            .expect("read owner after invalid renewal")
+            .expect("owner remains live after invalid renewal");
+        assert_eq!(
+            current.lease_expires_at.timestamp_micros(),
+            unchanged_expiry,
+            "invalid {expectation:?} renewal changed the owner expiry"
+        );
+    }
+
+    // Ordinary singleton calls still renew one item at a time, and each
+    // successive expiry is observable without relying on a grouping timer.
+    for round in 0..2_i64 {
+        let lease_expires_at = Utc::now() + Duration::seconds(10 + round * 4);
+        assert!(
+            catalog
+                .renew_owner(&owner, lease_expires_at)
+                .await
+                .expect("singleton grouped-renewal update")
+        );
+        let current = catalog
+            .current_owner(tenant_id, device_id, Utc::now())
+            .await
+            .expect("read singleton renewal owner")
+            .expect("singleton renewal owner remains live");
+        assert_eq!(current.token, owner);
+        assert_eq!(
+            current.lease_expires_at.timestamp_micros(),
+            lease_expires_at.timestamp_micros(),
+            "singleton renewal must update its own lease"
+        );
+    }
+}
+
 fn database_error<'a>(error: &'a CatalogError, context: &str) -> &'a redis::RedisError {
     match error {
         CatalogError::Database(database) => database,
@@ -556,4 +737,30 @@ async fn m7_maintenance_queue_delay_is_not_authority_loss() {
     cleanup
         .expect("namespace cleanup exceeded its deadline")
         .expect("namespace cleanup");
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn m7_renew_owner_group_preserves_mixed_results_and_exact_readback() {
+    let url = std::env::var("TUNNEL_CATALOG_REDIS_URL")
+        .expect("grouped renewal test requires TUNNEL_CATALOG_REDIS_URL");
+    let namespace = format!("test-renew-owner-group-{}", Uuid::new_v4());
+    let catalog = RedisCatalog::connect_for_recovery(&url, &namespace, INCARNATION)
+        .await
+        .expect("connect grouped renewal catalog");
+    catalog
+        .activate_deployment_incarnation()
+        .await
+        .expect("activate grouped renewal incarnation");
+
+    let scenario = timeout(
+        SCENARIO_DEADLINE,
+        run_grouped_mixed_renewal_scenario(catalog.clone()),
+    )
+    .await;
+    let cleanup = timeout(OPERATION_DEADLINE, catalog.cleanup_fixture_namespace()).await;
+    scenario.expect("mixed grouped renewal scenario exceeded its deadline");
+    cleanup
+        .expect("grouped renewal cleanup exceeded its deadline")
+        .expect("grouped renewal cleanup");
 }

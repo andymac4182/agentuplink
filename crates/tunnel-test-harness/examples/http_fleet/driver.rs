@@ -221,6 +221,9 @@ impl WorkerFailure {
             CatalogError::WriteOutcomeUnknown(UnknownWriteCause::ConnectionLost) => {
                 "write_unknown_connection"
             }
+            CatalogError::WriteOutcomeUnknown(UnknownWriteCause::InvalidReply) => {
+                "write_unknown_reply"
+            }
             CatalogError::NotFound => "not_found",
             CatalogError::Conflict(_) => "conflict",
             _ => CatalogConnectionFailure::classify(error).as_str(),
@@ -359,6 +362,10 @@ mod tests {
             (
                 CatalogError::WriteOutcomeUnknown(UnknownWriteCause::ConnectionLost),
                 "write_unknown_connection",
+            ),
+            (
+                CatalogError::WriteOutcomeUnknown(UnknownWriteCause::InvalidReply),
+                "write_unknown_reply",
             ),
         ] {
             assert_eq!(

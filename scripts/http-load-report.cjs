@@ -85,6 +85,7 @@ const FAILURE_LABELS = Object.freeze({
   ...ERROR_LABELS,
   ABOVE_INTERVAL_P95: 'one-second p95 threshold exceeded',
   EXIT_NOT_READY: 'the relay or an exit was unavailable',
+  EXIT_SOCKET_BUDGET: 'the fleet socket count was outside its allowed budget',
   HEALTH_SNAPSHOT_UNAVAILABLE: 'health snapshot was unavailable',
   FLEET_MAINTENANCE_FAILED: 'fleet maintenance evidence was missing or outside its bounds',
   FLEET_CHECKPOINT_FAILED: 'fleet verification failed between payloads',
@@ -130,6 +131,9 @@ const LOCAL_METRICS = Object.freeze({
   'sampled.actorQueueDepth.max': { label: 'Peak actor queue depth', unit: 'items' },
   'sampled.deviceSessions.min': { label: 'Minimum device sessions', unit: 'sessions' },
   'sampled.deviceSockets.max': { label: 'Peak device sockets', unit: 'sockets' },
+  'sampled.deviceSocketSlots.max': { label: 'Peak live or reserved socket slots', unit: 'slots' },
+  'sampled.deviceIngressPermits.max': { label: 'Peak sampled device ingress permits', unit: 'permits' },
+  'sampled.deviceIngressHighWater.max': { label: 'Highest ingress permits since relay start', unit: 'permits' },
   'sampled.ready.min': { label: 'Minimum relay readiness', unit: 'ready=1' },
   'sampled.pressurePeak.consumer': { label: 'Consumer pressure peak', unit: 'pressure=1' },
   'sampled.sessionsRotating.max': { label: 'Peak exits rotating', unit: 'exits' },
@@ -190,6 +194,7 @@ const PROCESS_LABELS = Object.freeze({
   exitB: 'Exit B',
   originA: 'Origin A',
   originB: 'Origin B',
+  idleSdk: 'Idle SDK worker',
 })
 const SHARED_PROCESS_KEYS = Object.freeze(['caller', 'relay', 'redis'])
 
@@ -228,13 +233,18 @@ function finiteNumber(value, minimum = 0, maximum = Number.MAX_SAFE_INTEGER) {
     : null
 }
 
-// Only a contiguous prefix of the three milestones is meaningful. A short
-// transfer can finish without a full MiB on the replacement connection.
+// Short transfers can finish between marks. Accept only a contiguous
+// prefix of the forwarder's fixed milestones.
+const RECOVERY_MARKS = [
+  ['replacementTcp', 'replacement TCP'], ['first64KiB', '64 KiB'],
+  ...[1, 4, 16, 32, 64, 128].map(mib => ['first' + mib + 'MiB', mib + ' MiB'])
+]
+
 function safeRecoveryTiming(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return null
   const times = {}
   let previous = 0
-  for (const key of ['replacementTcp', 'first64KiB', 'first1MiB']) {
+  for (const [key] of RECOVERY_MARKS) {
     if (!Object.hasOwn(input, key)) {
       previous = null
       continue
@@ -648,7 +658,29 @@ function mismatchLabel(input, profile, failed) {
   return `First differing payload byte (zero-based) · ${offsets} · unconfirmed comparisons ${formatCount(unconfirmed)}`
 }
 
-function normalizeStep(input, target, plan, index, requestedHttpWindowKiB, hostCpus) {
+// A missed target can still teach us where time went. Only use the
+// observed costs if both origins and every per-second receipt reconcile.
+const PERFORMANCE_FAILURES = new Set(['BELOW_MIN_RPS', 'BELOW_MIN_EXIT_RPS', 'ABOVE_MAX_P95',
+  'ABOVE_INTERVAL_P95'].map(code => FAILURE_LABELS[code]))
+
+function reconciledMiss(input, selector, exits, intervals, failures, elapsedMs) {
+  if (!Array.isArray(input.failures) || input.failures.length > MAX_FAILURES ||
+      !failures.length || !failures.every(label => PERFORMANCE_FAILURES.has(label)) ||
+      !['a', 'b', 'group'].includes(selector) || input.unknownPosts !== 0 || own(input, 'bodyMismatches') ||
+      !input.errors || typeof input.errors !== 'object' || Array.isArray(input.errors) ||
+      Object.keys(input.errors).length || !hasExitCounts(exits) || exits.l !== 0) return false
+  const expected = expectedExitKeys('local', selector)
+  if (['a','b'].some(key => (exits[key] > 0) !== expected.includes(key) ||
+    input.originReceipts?.[key] !== exits[key] || input.originAborted?.[key] !== 0 ||
+    input.originRejected?.[key] !== 0)) return false
+  // stepReceiptMismatch already checked individual counts and totals.
+  return intervals.length > 0 && intervals.length === input.intervals.length &&
+    intervals.every((v, i) => v.exits && v.failed === 0 && v.second !== null &&
+      v.second * 1000 <= elapsedMs && (i === 0 || v.second > intervals[i-1].second))
+}
+
+function normalizeStep(input, index, context) {
+  const {target, plan, requestedHttpWindowKiB, hostCpus, selector, minExitRps, interrupted} = context
   if (!input || typeof input !== 'object' || Array.isArray(input)) return null
   const profile = enumValue(input.profile, PROFILE_LABELS)
   if (!profile) return null
@@ -666,6 +698,19 @@ function normalizeStep(input, target, plan, index, requestedHttpWindowKiB, hostC
   if (unknownPosts !== null && unknownPosts > 0) failures = appendFailure(failures, 'UNKNOWN_POSTS')
   if (input.unknownPosts !== undefined && unknownPosts === null) failures = appendFailure(failures, 'POSTCHECK_FAILED')
   if (stepReceiptMismatch(input, exits, intervals, ok)) failures = appendFailure(failures, 'RECEIPT_MISMATCH')
+  const exitRps = Object.fromEntries(EXIT_KEYS.map(key => [key, derivedExitRate(exits[key], elapsedMs)]))
+  if (minExitRps !== null) {
+    const expected = expectedExitKeys(target, selector)
+    if (expected.some(key => exitRps[key] === null)) {
+      failures = appendFailure(failures, 'RECEIPTS_UNAVAILABLE')
+    } else if (expected.some(key => exitRps[key] < minExitRps)) {
+      failures = appendFailure(failures, 'BELOW_MIN_EXIT_RPS')
+    }
+  }
+  const complete = ok > 0 && failed === 0 && attempted === ok && elapsedMs > 0
+  const measuredOnly = complete && target === 'local' && !interrupted &&
+    reconciledMiss(input, selector, exits, intervals, failures, elapsedMs)
+  const reportCosts = complete && target === 'local' && (!failures.length || measuredOnly)
   const generatorSource = own(input, 'generatorCpuMs')
     ? {cpuMs: input.generatorCpuMs}
     : (input.processes?.caller ?? input.processes?.generator)
@@ -683,7 +728,7 @@ function normalizeStep(input, target, plan, index, requestedHttpWindowKiB, hostC
     rps: finiteNumber(input.rps, 0, MAX_COUNT),
     // Goodput is intentionally recomputed from the bounded receipt counts and
     // one common wall-clock duration. A supplied rate cannot hide a mismatch.
-    exitRps: Object.fromEntries(EXIT_KEYS.map((key) => [key, derivedExitRate(exits[key], elapsedMs)])),
+    exitRps,
     unknownPosts,
     bodyMs: safePercentiles(input.bodyMs),
     maxBodyGapMs: safePercentiles(input.maxBodyGapMs),
@@ -709,7 +754,7 @@ function normalizeStep(input, target, plan, index, requestedHttpWindowKiB, hostC
     tunnelConnectionsA: count(input.tunnelConnectionsA),
     dataInterruptions: count(input.dataInterruptions),
     recoveryTimingMs: safeRecoveryTiming(input.recoveryTimingMs),
-    processes: Object.fromEntries(PROCESS_KEYS.map(name => [name, safeProcess(input.processes?.[name])])),
+    processes: Object.fromEntries(context.processKeys.map(name => [name, safeProcess(input.processes?.[name])])),
     callerProcess: generator,
     pathTiming: target === 'local' ? safePathTiming(input.pathTiming, ok) : null,
     httpInitialResponseWindows: target === 'local'
@@ -723,12 +768,10 @@ function normalizeStep(input, target, plan, index, requestedHttpWindowKiB, hostC
       ? count(input.metrics?.counters?.requestRefusalsByStage?.identity_lookup_unavailable) : null,
     httpCancelRefusals: target === 'local'
       ? safeCounterSet(input?.metrics?.httpCancelRefusals, HTTP_CANCEL_REFUSALS) : null,
-    localHead: target === 'local' && !failures.length && failed === 0 && input.attempted === ok
-      ? localHeadCost(input, ok) : null,
+    localHead: reportCosts ? localHeadCost(input, ok) : null,
     // A step-level peak is useful even when no requests completed.
     redisPeakMs: target === 'local' ? redisPeaks(input.redisPeakMs) : null,
-    redisCost: target === 'local' && !failures.length && failed === 0 && input.attempted === ok
-      ? redisCost(input, ok) : null,
+    redisCost: reportCosts ? redisCost(input, ok) : null,
     latencyMs: safePercentiles(input.latencyMs),
     ttfbMs: safePercentiles(input.ttfbMs),
     tlsConnectMs: safePercentiles(input.tlsConnectMs),
@@ -744,11 +787,8 @@ function normalizeStep(input, target, plan, index, requestedHttpWindowKiB, hostC
     intervals,
     metrics: safeMetricEntries(input.metrics, target, failed === 0 && input.attempted === ok ? ok : null),
     failures,
-    // CPU projections are estimates for a complete, receipt-verified step
-    // only. Threshold misses and partial/failing steps remain diagnostics, not
-    // capacity inputs.
-    cpuEligible: ok !== null && ok > 0 && failed === 0 && input.attempted === ok &&
-      elapsedMs !== null && elapsedMs > 0 && failures.length === 0,
+    measuredOnly,
+    cpuEligible: complete && !failures.length,
   }
 }
 
@@ -756,6 +796,34 @@ const MAINTENANCE_EVENTS = [
   'identityLookupErrors', 'identityTimeouts', 'renewErrors',
   'unknownOwnerWrites', 'unknownOwnerReadbacks', 'authoritySessionClosures',
 ]
+
+const RAMP_ACTIVITY = ['peakLeaseAgeMs', 'peakMaintenanceQueued', 'peakMaintenanceInFlight',
+  'dueDispatches', 'identityRechecks', ...MAINTENANCE_EVENTS]
+
+// A failed ramp may be the only source of evidence. Render only known
+// numbers, independently of the all-or-nothing fleet verification below.
+function rampDiagnostics(r) {
+  if (!r || typeof r !== 'object' || Array.isArray(r)) return null
+  const facts = []
+  for (const [key, unit] of [['peakSessions', 'sessions'], ['peakSockets', 'device sockets'],
+    ['peakSocketSlots', 'protocol slots'], ['peakIngressPermits', 'ingress permits sampled'],
+    ['ingressHighWater', 'ingress permits since relay start'],
+    ['peakMaintenanceQueued', 'queued'], ['peakMaintenanceInFlight', 'in flight']]) {
+    if (count(r[key]) !== null) facts.push(formatCount(r[key]) + ' ' + unit)
+  }
+  const age = count(r.peakLeaseAgeMs)
+  if (age !== null) facts.push('oldest confirmed lease age ' + formatMs(age))
+  if (!facts.length) return null
+  const totals = []
+  for (const [key, label] of [['dueDispatches', 'due dispatches'], ['identityRechecks', 'identity rechecks'],
+    ['identityLookupErrors', 'lookup errors'], ['identityTimeouts', 'lookup timeouts'],
+    ['renewErrors', 'renewal errors'], ['unknownOwnerWrites', 'uncertain writes'],
+    ['unknownOwnerReadbacks', 'owner readbacks'], ['authoritySessionClosures', 'authority closures']]) {
+    if (count(r[key]) > 0) totals.push(formatCount(r[key]) + ' ' + label)
+  }
+  return 'Connection ramp peaks · ' + facts.join(' · ') +
+    (totals.length ? '. Ramp totals · ' + totals.join(' · ') : '')
+}
 
 // Failed runs may lack a final ownership sample. Retain fixed numeric
 // evidence for the stage that stopped, including a sub-second outage.
@@ -808,6 +876,13 @@ function safeFleet(report, selector, recoveryTest) {
         count(r.sampleCount, 903) < 2 || !count(r.durationMs) || !count(r.queueCapacity) ||
         count(r.peakQueue, r.queueCapacity) === null || count(r.peakDevicePressure, 1) === null ||
         count(r.actorBusyMicroseconds, r.durationMs * 1000) === null) return null
+    if (RAMP_ACTIVITY.some(key => own(r, key)) &&
+        (RAMP_ACTIVITY.some(key => count(r[key]) === null) || MAINTENANCE_EVENTS.some(key => r[key] !== 0) ||
+        r.peakLeaseAgeMs >= 30000 || r.peakMaintenanceInFlight > 64 || r.peakMaintenanceQueued > connected)) return null
+    if ((own(r, 'peakSocketSlots') || own(r, 'peakIngressPermits') || own(r, 'ingressHighWater')) &&
+        (count(r.peakSocketSlots, 3 * connected) < 2 * connected ||
+        count(r.peakIngressPermits, maxSockets) < 2 * connected ||
+        (own(r, 'ingressHighWater') && count(r.ingressHighWater, maxSockets) < r.peakIngressPermits))) return null
     ramp = {samples:r.sampleCount, queue:r.peakQueue, capacity:r.queueCapacity, pressure:r.peakDevicePressure,
       sockets:r.peakSockets, busy:r.actorBusyMicroseconds / (10 * r.durationMs)}
   }
@@ -838,14 +913,30 @@ function safeFleet(report, selector, recoveryTest) {
       count(input.stopMs) === null || input.failure !== undefined) return null
   const profiles = Object.keys(PROFILE_LABELS)
   const maintenance = []
+  let previousHigh = input.ramp?.ingressHighWater
   for (const [i, step] of steps.entries()) {
     const measured = step?.metrics?.sampled
+    const validSockets = (range, max) => {
+      const min = count(range?.min, max)
+      const peak = count(range?.max, max)
+      return min !== null && peak !== null && min >= 2 * connected - (recoveryTest ? 1 : 0) &&
+        peak >= Math.max(2 * connected, min)
+    }
+    const extended = measured?.deviceSocketSlots !== undefined || measured?.deviceIngressPermits !== undefined
     if (step?.phase !== i || plan[i]?.phase !== i || plan[i].profile !== step.profile ||
         (required === 4 && step.profile !== profiles[i]) ||
         measured?.deviceSessions?.min !== connected || measured.deviceSessions.max !== connected ||
-        count(measured.deviceSockets?.min, maxSockets) < 2 * connected - (recoveryTest ? 1 : 0) ||
-        count(measured.deviceSockets?.max, maxSockets) < Math.max(2 * connected, measured.deviceSockets.min) ||
+        !validSockets(measured.deviceSockets, maxSockets) ||
+        (extended && (!validSockets(measured.deviceIngressPermits, maxSockets) ||
+          !validSockets(measured.deviceSocketSlots, 3 * connected))) ||
         measured.sessionsOwnerWriteUnknown?.max !== 0 || measured.ready?.min !== 1) return null
+    const high = measured.deviceIngressHighWater
+    if (high !== undefined || previousHigh !== undefined) {
+      if (!extended || !validSockets(high, maxSockets) || high.max < measured.deviceIngressPermits.max ||
+          high.min < Math.max(2 * connected, measured.deviceIngressPermits.min) ||
+          (previousHigh === undefined ? (i > 0 || ramp !== null) : high.min < previousHigh)) return null
+      previousHigh = high.max
+    }
     if (rotation && i === 0 && ['a', 'b'].some(exit =>
       !count(step.rotations?.[exit]) || count(step.recoveries?.[exit]) === null ||
       step.rotations[exit] <= step.recoveries[exit])) return null
@@ -943,8 +1034,27 @@ function renderFleet(fleet) {
         'Oldest lease age', 'Queued', 'In flight'], fleet.maintenance) : '') + '</section>'
 }
 
-// Registration can fail before any request is made. Only project numerical
-// counters and fixed messages into the report, independently of live proof.
+// Setup may fail before any request is made. Keep partial worker counters
+// separate from the validated fleet measurements in safeFleet.
+function sessionFailure(fleet) {
+  const phase = fleet.failedCountsPhase
+  if (fleet.failure !== 'session check' || !['startup', 'snapshot'].includes(phase)) return null
+  const counters = fleet.failedCounts
+  if (!counters || typeof counters !== 'object' || Array.isArray(counters)) return null
+  const summary = []
+  for (const [key, label] of [
+    ['connected', 'connected'], ['ready', 'ready'], ['not_ready', 'unready'],
+    ['startup_count', 'started'], ['session_changes', 'session changes'],
+    ['socket_timeouts', 'socket timeouts'], ['recoveries_sum', 'recoveries'],
+    ['rotated', 'rotated'], ['rotatedSinceVerification', 'rotated since the previous check']
+  ]) {
+    const value = count(counters[key], Number.MAX_SAFE_INTEGER)
+    if (value !== null) summary.push(formatCount(value) + ' ' + label)
+  }
+  const when = phase === 'startup' ? 'at startup' : 'during a snapshot'
+  return summary.length ? 'SDK session check failed ' + when + '. Worker reported ' + summary.join(', ') : null
+}
+
 function registrationSummary(fleet) {
   const registered = count(fleet?.registered, 25000)
   if (registered < 3) return null
@@ -955,18 +1065,20 @@ function registrationSummary(fleet) {
     facts.push(formatCount(pages) + ' owner pages in ' + formatMs(fleet.provisionMs))
   } else if (floor !== null && floor % 1000 === 0 && fleet.failure !== undefined) {
     facts.push('Registration stopped after at least ' + formatCount(floor) + ' additional exits')
-    if (['write_unknown_timeout', 'write_unknown_connection'].includes(fleet.failureClass)) {
+    if (['write_unknown_timeout', 'write_unknown_connection', 'write_unknown_reply'].includes(fleet.failureClass)) {
       facts.push('Write outcome unknown. Discard this fixture and start with a fresh catalog.')
     } else if (fleet.failureClass === 'timeout') {
       facts.push('Catalog operation timed out')
     }
-  } else return null
+  } else return sessionFailure(fleet)
   const calls = count(fleet.registrationRedisScripts?.calls)
   if (calls !== null) facts.push(formatCount(calls) + ' Redis script calls')
   for (const [key, label] of [['fsync','file sync'], ['write','write'], ['command','command']]) {
     const peak = count(fleet.registrationRedisPeakMs?.[key])
     if (peak !== null) facts.push('Peak ' + label + ' ' + formatMs(peak))
   }
+  const failure = sessionFailure(fleet)
+  if (failure) facts.push(failure)
   return facts.join(' · ')
 }
 
@@ -976,22 +1088,14 @@ function normalizeReport(report) {
   const selector = enumValue(input.selector, SELECTOR_LABELS)
   const connection = enumValue(input.connection, CONNECTION_LABELS)
   const status = enumValue(input.status, STATUS_LABELS) || 'fail'
-  const steps = Array.isArray(input.steps)
-    ? input.steps.slice(0, MAX_STEPS).map((step, i) =>
-      normalizeStep(step, target, input.plan, i, input.httpWindowKiB, input.host?.cpus)).filter(Boolean)
-    : []
   const minExitRps = finiteNumber(input.minExitRps, Number.MIN_VALUE, MAX_COUNT)
+  const context = {target, selector, minExitRps, plan:input.plan, requestedHttpWindowKiB:input.httpWindowKiB,
+    hostCpus:input.host?.cpus, interrupted:input.interruptAfterKiB !== undefined,
+    processKeys:target === 'local' && input.fleet !== undefined ? [...PROCESS_KEYS, 'idleSdk'] : PROCESS_KEYS}
+  const steps = Array.isArray(input.steps)
+    ? input.steps.slice(0, MAX_STEPS).map((step, i) => normalizeStep(step, i, context)).filter(Boolean)
+    : []
   const required = count(input.requestedSteps, 48)
-  if (minExitRps !== null) {
-    const expected = expectedExitKeys(target, selector)
-    for (const step of steps) {
-      if (expected.some((key) => step.exitRps[key] === null)) {
-        step.failures = appendFailure(step.failures, 'RECEIPTS_UNAVAILABLE')
-      } else if (expected.some((key) => step.exitRps[key] < minExitRps)) {
-        step.failures = appendFailure(step.failures, 'BELOW_MIN_EXIT_RPS')
-      }
-    }
-  }
   const interruptAfterKiB = count(input.interruptAfterKiB, 16384)
   const recoveryTest = target === 'local' && selector === 'a' && connection === 'h2' &&
     interruptAfterKiB >= 128 && steps.length === 1 && ['upload','download'].includes(steps[0].profile)
@@ -1022,6 +1126,7 @@ function normalizeReport(report) {
     schema: input.schema === 1 ? 1 : null,
     fleet,
     registration: target === 'local' && connection === 'h2' ? registrationSummary(input.fleet) : null,
+    ramp: target === 'local' && connection === 'h2' ? rampDiagnostics(input.fleet?.ramp) : null,
     maintenanceEvents: target === 'local' && input.fleet ? maintenanceEvents(input.steps) : [],
     target,
     selector,
@@ -1193,18 +1298,32 @@ function renderExitSeconds(steps, expected, target) {
         intervalReceiptMismatch(step.intervals, step.exits, step.ok)) continue
     const buckets = new Map(step.intervals.map(v => [v.second, v.exits]))
     if (buckets.size !== step.intervals.length) continue
-    for (const key of expected) {
-      const counts = Array.from({ length: seconds }, (_, i) => buckets.get(i)?.[key] ?? 0)
+    const byExit = expected.map(key => Array.from({length: seconds}, (_, i) => buckets.get(i)?.[key] ?? 0))
+    function addRow(label, counts) {
       const low = Math.min(...counts)
-      const dips = counts.filter(value => value < target).length
-      rows.push([PROFILE_LABELS[step.profile], formatCount(step.concurrency), EXIT_LABELS[key],
-        formatCount(seconds), formatCount(dips), formatCount(low), formatCount(counts.indexOf(low)) + ' s'])
+      let dips = 0, streak = 0, longest = 0
+      for (const value of counts) {
+        if (value < target) {
+          dips++
+          streak++
+          longest = Math.max(longest, streak)
+        } else streak = 0
+      }
+      rows.push([PROFILE_LABELS[step.profile], formatCount(step.concurrency), label,
+        formatCount(seconds), formatCount(dips), formatCount(low), formatCount(counts.indexOf(low)) + ' s',
+        formatCount(seconds - dips), formatCount(longest) + ' s'])
+    }
+    expected.forEach((key, i) => addRow(EXIT_LABELS[key], byExit[i]))
+    if (expected.length === 2) {
+      // Which member is slower can change from one second to the next.
+      addRow('Slower each second', byExit[0].map((n, i) => Math.min(n, byExit[1][i])))
     }
   }
   if (!rows.length) return ''
   return table('One-second dips by exit',
-    ['Profile', 'Workers', 'Exit', 'Full seconds', 'Below target', 'Lowest count', 'First low'], rows)
-    + '<p class="muted">Time starts at zero. Counts include valid replies in full seconds only. Timed runs exclude the drain from this table. The rate verdict includes the drain.</p>'
+    ['Profile', 'Workers', 'Exit', 'Full seconds', 'Below target', 'Lowest count', 'First low', 'At target', 'Longest dip'], rows)
+    + '<p class="muted">Time starts at zero. Counts include valid replies in full seconds only. Timed runs exclude the drain from this table. The rate verdict includes the drain. Longest dip counts consecutive seconds below target.</p>'
+    + (expected.length === 2 ? '<p class="muted">Slower each second uses the smaller count for that second. It meets the target only when both members do.</p>' : '')
 }
 
 function renderExitRates(steps, target, selector, minExitRps) {
@@ -1293,7 +1412,7 @@ function renderProfileSamples({diagnostic}) {
 }
 
 function cpuStepTarget(step, target, selector) {
-  if (!step.cpuEligible || target !== 'local') return null
+  if ((!step.cpuEligible && !step.measuredOnly) || target !== 'local') return null
   const expected = expectedExitKeys(target, selector)
   if (!expected.length || expected.some(key => step.exits[key] === null || step.exits[key] <= 0)) return null
   // A group estimate is based on the exits that actually carried validated
@@ -1303,7 +1422,6 @@ function cpuStepTarget(step, target, selector) {
 }
 
 function processCpuMs(step, key) {
-  if (!step.cpuEligible) return null
   if (key === 'caller') {
     if (step.generatorCpuMs !== null) return step.generatorCpuMs
     if (step.generatorCpuMsProvided) return null
@@ -1353,7 +1471,7 @@ function cpuCost(step, key, target, selector) {
   const cores = perRequest * targetRps / 1000
   return Number.isFinite(perRequest) && Number.isFinite(cores) && perRequest >= 0 && cores >= 0 &&
     perRequest <= MAX_CPU_MS && cores <= MAX_CPU_MS
-    ? {perRequest, cores}
+    ? {perRequest, cores: step.cpuEligible ? cores : null}
     : {perRequest: null, cores: null}
 }
 
@@ -1378,10 +1496,16 @@ function renderCpuCosts(steps, target, selector) {
   const headings = steps.map(s => `${formatCount(s.concurrency)} workers`)
   const perRequest = table('CPU time per validated request', ['Process', ...headings],
     keys.map(key => [PROCESS_LABELS[key], ...costs[key].map(value => formatCpuPerRequest(value.perRequest))]))
-  const cores = table('Estimated CPU cores at 1,000 validated requests/s per selected exit', ['Process', ...headings],
-    keys.map(key => [PROCESS_LABELS[key], ...costs[key].map(value => formatCpuCores(value.cores))]))
+  const projected = keys.some(key => costs[key].some(value => value.cores !== null))
+  const cores = projected
+    ? table('Estimated CPU cores at 1,000 validated requests/s per selected exit', ['Process', ...headings],
+      keys.map(key => [PROCESS_LABELS[key], ...costs[key].map(value => formatCpuCores(value.cores))]))
+    : ''
+  const note = projected
+    ? ' The core figure extrapolates the observed CPU cost. For two exits the shared caller, relay and Redis each handle 2,000 requests/s. Each exit and its origin handle 1,000. Actual capacity also depends on parallelism and bandwidth.'
+    : ''
   return `${perRequest}${cores}
-    <p class="muted">${cpuScope(steps)} The core figure extrapolates the observed CPU cost. For two exits the shared caller, relay and Redis each handle 2,000 requests/s. Each exit and its origin handle 1,000. Caller CPU covers all generator threads. Actual capacity also depends on parallelism and bandwidth.</p>`
+    <p class="muted">${cpuScope(steps)} Caller CPU covers all generator threads.${note}</p>`
 }
 
 function formatShare(value, total) {
@@ -1411,8 +1535,7 @@ function fixtureCpuShare(step) {
   if (!step.cpuEligible || !step.hostCpus || step.hostBusyPercent === null ||
       step.generatorCpuMs === null || !step.cpuWindowMs) return null
   let cores = step.generatorCpuMs / step.cpuWindowMs
-  for (const key of PROCESS_KEYS) {
-    const {cpuMs, sampleElapsedMs} = step.processes[key]
+  for (const {cpuMs, sampleElapsedMs} of Object.values(step.processes)) {
     if (cpuMs === null || !(sampleElapsedMs > 0)) return null
     cores += cpuMs / sampleElapsedMs
   }
@@ -1557,7 +1680,10 @@ function renderMetrics(steps, target, selector, requestedHttpWindowKiB) {
   if (lookupFailures) {
     rows.push(['Caller identity lookup unavailable', ...steps.map(s => formatCount(s.identityLookupRefusals))])
   }
-  const procs = Object.fromEntries(PROCESS_KEYS.map(key => [key, PROCESS_LABELS[key]]))
+  // All steps share the same fixed process list. Idle sessions cost CPU
+  // independently of calls and are excluded from per-call projections.
+  const processKeys = Object.keys(steps[0].processes)
+  const procs = Object.fromEntries(processKeys.map(key => [key, PROCESS_LABELS[key]]))
   procs.caller = PROCESS_LABELS.caller
   const processRows = Object.entries(procs).map(([key, label]) => [label, ...steps.map(s => {
     const source = key === 'caller' ? s.callerProcess : s.processes[key]
@@ -1576,10 +1702,10 @@ function renderMetrics(steps, target, selector, requestedHttpWindowKiB) {
   })])
   const relay = rows.length
     ? `${table('Relay counters and sampled gauges',['Metric', ...headings],rows)}
-  <p class="muted">Gauge peaks come from start, end and one-second observations. Short events can fall between samples. Actor time measures wall time in the shared command loop, including maintenance. Per-call averages include other commands over the same interval.</p>
+  <p class="muted">Most gauge peaks come from start, end and one-second observations. Short events can fall between samples. The ingress high-water mark includes earlier peaks and admissions between samples. Actor time measures wall time in the shared command loop, including maintenance. Per-call averages include other commands over the same interval.</p>
   ${lookupFailures ? '<p class="muted">The relay could not look up the caller in the catalog. Check Redis latency and connection errors. These counters span the relay, so they can include other requests.</p>' : ''}`
     : ''
-  const cpu = steps.some(s => PROCESS_KEYS.some(key => s.processes[key].cpu !== null))
+  const cpu = steps.some(s => processKeys.some(key => s.processes[key].cpu !== null))
     ? `${table('CPU and resident memory', ['Process', ...headings],processRows)}
   <p class="muted">One full core is 100%. Caller memory is the process high-water mark. Other processes show resident size at the end of each step. Timed runs also show the highest CPU and resident memory observed at roughly one-second intervals. Short spikes can fall between samples.</p>` : ''
   const costs = renderCpuCosts(steps, target, selector)
@@ -1592,7 +1718,7 @@ function renderMetrics(steps, target, selector, requestedHttpWindowKiB) {
           ? [['Test processes · estimate', ...estimates.map(value =>
               value === null ? 'Unavailable' : formatNumber(value, 1) + '%')]]
           : []),
-      ]) + '<p class="muted">100% here means all cores busy. The host reading includes other applications. Where available, the estimate adds CPU time divided by sample duration across the caller, relay, Redis, both exits and both origins, then divides by the host CPU count. Counters are read in sequence, so the gap is approximate.</p>'
+      ]) + '<p class="muted">100% here means all cores busy. The host reading includes other applications. Where available, the estimate adds CPU time divided by sample duration across the caller, relay, Redis, both exits and both origins, then divides by the host CPU count. Fleet runs also include the idle SDK worker in this estimate. Counters are read in sequence, so the gap is approximate.</p>'
     : ''
   return `<details><summary>Optional local diagnostics</summary>
   ${origin}${renderHttpInitialResponseWindows(steps, requestedHttpWindowKiB)}${renderDelayedCredit(steps, headings)}${renderCancelRefusals(steps, headings)}${relay}${host}${cpu}${costs}</details>`
@@ -1739,6 +1865,7 @@ function renderReport(report) {
   }
   const notes = []
   if(r.schema===null) notes.push('Unrecognized report schema.')
+  if (r.steps.some(step => step.measuredOnly)) notes.push('Steps that missed a performance target still fail. Where all receipts match, the report shows measured costs and omits CPU projections for those steps.')
   if (r.steps.some(step => step.diagnostic || step.pathTiming)) notes.push('Profiling or path timing adds overhead. Use a separate uninstrumented run to measure throughput.')
   if(!r.steps.length) notes.push('No valid benchmark steps were available.')
   if(r.required!==null && r.steps.length!==r.required) {
@@ -1757,9 +1884,9 @@ function renderReport(report) {
     context.push(`Observed data cuts · ${formatCount(step.dataInterruptions)} · Total connections on A · ${formatCount(step.tunnelConnectionsA)}`)
     const timing = step.recoveryTimingMs
     if (timing && step.dataInterruptions === 1 && step.tunnelConnectionsA === 3) {
-      context.push(`Cut to replacement TCP · ${formatMs(timing.replacementTcp)}`)
-      if (timing.first64KiB !== undefined) context.push(`Cut to 64 KiB · ${formatMs(timing.first64KiB)}`)
-      if (timing.first1MiB !== undefined) context.push(`Cut to 1 MiB · ${formatMs(timing.first1MiB)}`)
+      for (const [key, label] of RECOVERY_MARKS) {
+        if (timing[key] !== undefined) context.push('Cut to ' + label + ' · ' + formatMs(timing[key]))
+      }
       notes.push('The local forwarder times replacement TCP setup and counts encrypted bytes across all streams in the interrupted direction, including handshake and replay traffic. A caller can pause at a different time.')
     }
   }
@@ -1801,7 +1928,9 @@ function renderReport(report) {
 </header>
 ${notes.length ? `<aside class="notice">${escapeHtml(notes.join(' '))}</aside>` : ''}
 <dl>${cards}</dl>
-${r.registration ? `<section><h2>Fleet setup</h2><p>${escapeHtml(r.registration)}</p></section>` : ''}
+${r.registration || r.ramp ? `<section><h2>Fleet setup</h2>
+  ${r.registration ? `<p>${escapeHtml(r.registration)}</p>` : ''}
+  ${r.ramp ? `<p>${escapeHtml(r.ramp)}</p>` : ''}</section>` : ''}
 ${r.maintenanceEvents.length ? table('Authority events during timed traffic. Identity timeouts are included in lookup errors.',
   ['Payload', 'Identity lookup errors', 'Identity timeouts', 'Renewal errors', 'Uncertain writes',
     'Confirmed owner reads', 'Authority closures'], r.maintenanceEvents) : ''}

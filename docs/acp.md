@@ -721,13 +721,14 @@ What the case holds and what it measures:
   stream keeps every message it has seen, so the loose picker matched the
   *warm-up* turn's `end_turn` still sitting in the buffer and reported it as
   the held turn's result. One session passed anyway, for the wrong reason.
-- **The side effect is counted from the agent's own append-only ledger**, one
-  per held turn, and again after a settle window. This needed a fixture
-  addition: every ledger-writing directive before this one also **crashed** the
-  agent, so a turn that must survive three rotations and then finish had no way
-  to record a durable effect. `effect` and `effect-permission` are that
-  addition, and they are the only reason this claim rests on what the agent
-  wrote rather than on the harness counting SSE messages.
+- **One durable effect per held turn.** The synthetic agent gives each
+  turn a distinct marker. It appends the entire line in a single write,
+  then syncs the file before asking for permission. A short write or sync
+  failure stops the agent. The test requires exactly one complete record
+  for each turn immediately after completion and two seconds later.
+  This catches duplicate execution even if a different turn went missing.
+  Earlier fixtures could append two names before either newline when both
+  workers ran together, causing the line count to understate executions.
 - **The documented socket count, and one new socket per round.** Every device
   socket passes a `TcpProxy`, so the count is read from underneath the tunnel:
   **two at every settled steady state** and a peak of **three**. Each rotation
@@ -995,12 +996,30 @@ connection and started a child.
   one instant while the key changed — the flooded stream shows forwarding
   under load survives the switch, not a saturation threshold, and M8-05's
   third discriminator is unchanged.
-- **The request direction of the ingress→owner peer hop was driven to its
-  credit window**, and the owner→device segment was measured beside it. This is
-  narrower than an earlier draft of this section claimed, and the correction is
-  recorded rather than applied quietly.
+- **Backpressure across two hops.** The current gate requires at least 90%
+  of the ingress→owner request credit window in flight. On the owner→exit
+  segment a single live snapshot must show both a parked upload and at
+  least 16 KiB buffered on the specific unread GET. This proves overlap.
+  It does not establish simultaneous saturation of both hops.
 
-  Recorded run: the ingress had **195,933** bytes sent toward the owner and not
+  The test opens two HTTP/2 connections. On the unread connection only,
+  the caller advertises a 16 KiB stream window. Hyper's default 2 MiB
+  window can absorb all 4,000 updates without the application reading an
+  event. An unread body alone therefore did not establish backpressure.
+  The harness identifies the GET by session, epoch and stream ID, waits for
+  the owner backlog, then starts a 900 KB prompt on the other connection.
+  It samples while the upload is outstanding and requires the first GET
+  to remain backed up through the live probe. A reset, cancellation or
+  replacement session fails the case. A data-socket rotation is allowed.
+  Each accepted upload must return `end_turn` before a further prompt.
+  The harness permits up to three uploads and requires at least 64
+  in-flight samples, including 32 observations of an upload's own peer hop.
+
+  **Earlier measurements with the default receive window.** The following
+  results describe the historical fixture. Their response byte counts
+  cannot be compared directly with the current backlog requirement.
+
+  In one run the ingress had **195,933** bytes sent toward the owner and not
   yet consumed, against a **196,608**-byte peer credit window — 99.7% — while a
   live SSE stream on a separate transport still completed a turn read off the
   wire, with a third stream parked unread and stalling. The owner→device
@@ -1016,10 +1035,8 @@ connection and started a child.
   recorded **180,510**. That run carried `refusals = 2` and `retries = 2`, both
   correlated (`unexplained = None`), but `owner_device_upload_attempts = 1`, so
   the documented upload-retry path was **not** taken and the deviation is
-  explained by no mechanism recorded here. What the gate actually requires is
-  weaker, and that does reproduce: `the request direction of the
-  ingress-to-owner peer hop reached over half its credit window`, which every
-  recorded run meets. The owner→device high-water is whatever the run saw, and it
+  explained by no mechanism recorded here. The gate then required more than half the request
+  credit window. Every recorded run met that earlier requirement. The owner→device high-water is whatever the run saw, and it
   is quoted here as two ranges rather than one because **chunk 7 changed the
   workload**: its sampler now runs concurrently with the upload, which shifts
   the timing the high-water is a mark of, so the two sets measure different

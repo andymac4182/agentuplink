@@ -8,6 +8,18 @@
 
 pub(crate) const MAX_STATE_BYTES: usize = 256 * 1024;
 
+/// Bounded timing measurements for one state replacement. Missing values mean
+/// that a stage did not run or could not return a measurement.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SaveTiming {
+    pub(crate) load_ms: Option<u32>,
+    pub(crate) file_write_ms: Option<u32>,
+    pub(crate) file_sync_ms: Option<u32>,
+    pub(crate) recheck_ms: Option<u32>,
+    pub(crate) rename_ms: Option<u32>,
+    pub(crate) parent_sync_ms: Option<u32>,
+}
+
 // These are the Unix server platforms this repository ships. Other targets
 // still compile, but do not get a weaker substitute for atomic NOREPLACE.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -20,6 +32,7 @@ mod platform {
         os::unix::fs::MetadataExt,
         path::{Component, Path, PathBuf},
         sync::atomic::{AtomicU64, Ordering},
+        time::Instant,
     };
 
     use rustix::{
@@ -30,12 +43,23 @@ mod platform {
         io::Errno,
     };
 
-    use super::MAX_STATE_BYTES;
+    use super::{MAX_STATE_BYTES, SaveTiming};
     use crate::Result;
 
     const MAX_PATH_BYTES: usize = 4096;
     const TEMP_ATTEMPTS: usize = 16;
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    fn elapsed_ms(started: Instant) -> u32 {
+        u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX)
+    }
+
+    fn measure<T>(field: &mut Option<u32>, operation: impl FnOnce() -> T) -> T {
+        let started = Instant::now();
+        let result = operation();
+        *field = Some(elapsed_ms(started));
+        result
+    }
 
     struct Directory {
         path: PathBuf,
@@ -322,13 +346,20 @@ mod platform {
             Err("cannot reserve authority state temporary file")
         }
 
-        fn write_and_sync(&mut self, bytes: &[u8]) -> Result<()> {
+        fn write(&mut self, bytes: &[u8]) -> Result<()> {
             let file = self
                 .file
                 .as_mut()
                 .ok_or("authority state temporary file is unavailable")?;
             file.write_all(bytes)
-                .map_err(|_| "cannot write authority state temporary file")?;
+                .map_err(|_| "cannot write authority state temporary file")
+        }
+
+        fn sync(&mut self) -> Result<()> {
+            let file = self
+                .file
+                .as_mut()
+                .ok_or("authority state temporary file is unavailable")?;
             file.sync_all()
                 .map_err(|_| "cannot sync authority state temporary file")?;
             let metadata = file
@@ -339,6 +370,11 @@ mod platform {
                 return Err("authority state temporary file changed");
             }
             Ok(())
+        }
+
+        fn write_and_sync(&mut self, bytes: &[u8]) -> Result<()> {
+            self.write(bytes)?;
+            self.sync()
         }
 
         fn take_published(&mut self) -> Result<File> {
@@ -483,37 +519,61 @@ mod platform {
         }
 
         pub(crate) fn replace(&mut self, bytes: &[u8]) -> Result<()> {
-            self.replace_observed(bytes, |_| Ok(()))
+            self.replace_timed(bytes, &mut SaveTiming::default())
+        }
+
+        pub(crate) fn replace_timed(
+            &mut self,
+            bytes: &[u8],
+            timing: &mut SaveTiming,
+        ) -> Result<()> {
+            self.replace_observed_timed(bytes, |_| Ok(()), timing)
         }
 
         // The observer is used only to inject failures/crashes at the actual
         // transaction boundaries in tests; production always supplies a no-op.
+        #[cfg(test)]
         fn replace_observed(
             &mut self,
             bytes: &[u8],
-            mut observe: impl FnMut(WriteStage) -> Result<()>,
+            observe: impl FnMut(WriteStage) -> Result<()>,
         ) -> Result<()> {
+            self.replace_observed_timed(bytes, observe, &mut SaveTiming::default())
+        }
+
+        fn replace_observed_timed(
+            &mut self,
+            bytes: &[u8],
+            mut observe: impl FnMut(WriteStage) -> Result<()>,
+            timing: &mut SaveTiming,
+        ) -> Result<()> {
+            *timing = SaveTiming::default();
             validate_bytes(bytes)?;
-            self.load()?;
-            let mut temporary = Temporary::create(&self.path.directory)?;
-            temporary.write_and_sync(bytes)?;
+            measure(&mut timing.load_ms, || self.load())?;
+            let mut temporary = measure(&mut timing.file_write_ms, || -> Result<_> {
+                let mut temporary = Temporary::create(&self.path.directory)?;
+                temporary.write(bytes)?;
+                Ok(temporary)
+            })?;
+            measure(&mut timing.file_sync_ms, || temporary.sync())?;
             observe(WriteStage::TemporarySynced)?;
             // Re-read instead of silently repairing an externally edited file.
-            self.load()?;
-            renameat(
-                &self.path.directory.file,
-                &temporary.name,
-                &self.path.directory.file,
-                &self.path.name,
-            )
-            .map_err(|_| "cannot replace authority state")?;
+            measure(&mut timing.recheck_ms, || self.load())?;
+            let renamed = measure(&mut timing.rename_ms, || {
+                renameat(
+                    &self.path.directory.file,
+                    &temporary.name,
+                    &self.path.directory.file,
+                    &self.path.name,
+                )
+            });
+            renamed.map_err(|_| "cannot replace authority state")?;
             let current = temporary.take_published()?;
             observe(WriteStage::Renamed)?;
-            self.path
-                .directory
-                .file
-                .sync_all()
-                .map_err(|_| "cannot sync authority state directory")?;
+            measure(&mut timing.parent_sync_ms, || {
+                self.path.directory.file.sync_all()
+            })
+            .map_err(|_| "cannot sync authority state directory")?;
             observe(WriteStage::DirectorySynced)?;
             self.path.validate()?;
             let current_identity = current
@@ -600,6 +660,47 @@ mod platform {
             assert_eq!(reopened.load().unwrap(), b"new");
             drop(reopened);
             assert!(StateStore::initialize(&fixture.state, b"overwrite").is_err());
+        }
+
+        #[test]
+        fn timed_replace_reports_bounded_durable_stages() {
+            let fixture = Fixture::new();
+            let mut store = StateStore::initialize(&fixture.state, b"old").unwrap();
+            let mut timing = SaveTiming::default();
+            store.replace_timed(b"new", &mut timing).unwrap();
+            assert!(timing.load_ms.is_some());
+            assert!(timing.file_write_ms.is_some());
+            assert!(timing.file_sync_ms.is_some());
+            assert!(timing.recheck_ms.is_some());
+            assert!(timing.rename_ms.is_some());
+            assert!(timing.parent_sync_ms.is_some());
+            assert_eq!(store.load().unwrap(), b"new");
+        }
+
+        #[test]
+        fn timed_replace_refusal_leaves_unreached_stages_unset() {
+            let fixture = Fixture::new();
+            let mut store = StateStore::initialize(&fixture.state, b"old").unwrap();
+            let mut timing = SaveTiming::default();
+            let result = store.replace_observed_timed(
+                b"new",
+                |stage| {
+                    if stage == WriteStage::TemporarySynced {
+                        Err("injected persistence refusal")
+                    } else {
+                        Ok(())
+                    }
+                },
+                &mut timing,
+            );
+            assert_eq!(result, Err("injected persistence refusal"));
+            assert!(timing.load_ms.is_some());
+            assert!(timing.file_write_ms.is_some());
+            assert!(timing.file_sync_ms.is_some());
+            assert!(timing.recheck_ms.is_none());
+            assert!(timing.rename_ms.is_none());
+            assert!(timing.parent_sync_ms.is_none());
+            assert_eq!(store.load().unwrap(), b"old");
         }
 
         #[test]
@@ -803,6 +904,10 @@ impl StateStore {
         Err("durable authority state requires Linux or macOS")
     }
     pub(crate) fn replace(&mut self, _: &[u8]) -> crate::Result<()> {
+        Err("durable authority state requires Linux or macOS")
+    }
+    pub(crate) fn replace_timed(&mut self, _: &[u8], timing: &mut SaveTiming) -> crate::Result<()> {
+        *timing = SaveTiming::default();
         Err("durable authority state requires Linux or macOS")
     }
 }

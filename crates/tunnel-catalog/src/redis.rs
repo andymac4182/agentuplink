@@ -34,6 +34,7 @@ mod recovery;
 mod recovery_fleet;
 mod recovery_scanner;
 mod recovery_schema;
+mod renewals;
 mod service_owners;
 use lane::{AuthorityLane, LaneGroup, RebindScope};
 pub(crate) use lane::{
@@ -319,6 +320,7 @@ pub struct RedisCatalog {
     /// authority deadline observed there must mean the authority stalled.
     maintenance_connections: Arc<Vec<AuthorityLane>>,
     maintenance_next: Arc<AtomicUsize>,
+    renewals: renewals::Renewals,
     namespace: String,
     prefix: String,
     /// The loss generation and Redis run binding every lane shares.
@@ -668,6 +670,12 @@ impl RedisCatalog {
         let authorization_connections = open_lanes(1, AUTHORIZATION_CONNECTIONS).await?;
         let maintenance_connections =
             open_lanes(1 + AUTHORIZATION_CONNECTIONS, MAINTENANCE_CONNECTIONS).await?;
+        let maintenance_connections = Arc::new(maintenance_connections);
+        let maintenance_next = Arc::new(AtomicUsize::new(0));
+        let renewals = renewals::Renewals::start(
+            Arc::clone(&maintenance_connections),
+            Arc::clone(&maintenance_next),
+        );
         let connection_group = Arc::clone(&lane_group);
         let connection = Arc::new(AuthorityLane::new(
             client.clone(),
@@ -680,8 +688,9 @@ impl RedisCatalog {
             connection,
             authorization_connections: Arc::new(authorization_connections),
             authorization_next: Arc::new(AtomicUsize::new(0)),
-            maintenance_connections: Arc::new(maintenance_connections),
-            maintenance_next: Arc::new(AtomicUsize::new(0)),
+            maintenance_connections,
+            maintenance_next,
+            renewals,
             namespace: namespace.to_owned(),
             prefix: format!("tunnel-catalog:{namespace}:"),
             lane_group: connection_group,
@@ -1741,19 +1750,6 @@ impl RedisCatalog {
         args: &[String],
     ) -> Result<T, CatalogError> {
         self.connection.query_eval(script, keys, args, true).await
-    }
-
-    /// Run the owner renewal script on the next maintenance lane with the
-    /// same lost-reply contract as [`Self::eval_owner_write`].
-    async fn eval_maintenance_owner_write<T: FromRedisValue>(
-        &self,
-        script: &str,
-        keys: &[String],
-        args: &[String],
-    ) -> Result<T, CatalogError> {
-        self.maintenance_lane()
-            .query_eval(script, keys, args, true)
-            .await
     }
 
     async fn eval_membership_publish(
@@ -3177,17 +3173,16 @@ impl Catalog for RedisCatalog {
         if lease_expires_at <= now || lease_expires_at - now > ChronoDuration::seconds(30) {
             return Err(CatalogError::InvalidOwner);
         }
-        let reply: Vec<String> = self
-            .eval_maintenance_owner_write(
-                SCRIPT_RENEW_OWNER,
-                &[
+        self.renewals
+            .renew(
+                [
                     self.owner_key(incarnation, token.tenant_id, token.device_id),
                     self.device_key(token.tenant_id, token.device_id),
                     self.active_incarnation_key(),
                     self.redis_run_id_key(),
                     self.node_fence_key(incarnation, &token.node_id),
                 ],
-                &[
+                [
                     incarnation.to_owned(),
                     bound_run_id().to_owned(),
                     token.epoch.to_string(),
@@ -3197,17 +3192,7 @@ impl Catalog for RedisCatalog {
                     datetime_micros(lease_expires_at)?.to_string(),
                 ],
             )
-            .await?;
-        match reply.first().map(String::as_str) {
-            Some("ok") => Ok(true),
-            Some("fenced") => Err(CatalogError::Conflict(crate::NODE_FENCED)),
-            Some("stale") => Ok(false),
-            Some("incarnation") => Ok(false),
-            Some("authority") => Ok(false),
-            _ => Err(CatalogError::Serialization(
-                "invalid Redis owner renew reply".into(),
-            )),
-        }
+            .await
     }
 
     async fn release_owner(&self, token: &OwnerToken) -> Result<bool, CatalogError> {

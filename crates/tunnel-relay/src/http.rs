@@ -3276,6 +3276,50 @@ enum DeviceAuthentication {
     KeyProof(device_proof::DeviceKeyProof),
 }
 
+/// Local to one relay handle. Track short overlaps even when both socket
+/// changes happen between scrapes. No per-message bookkeeping is needed.
+#[derive(Debug, Default)]
+pub(crate) struct DeviceIngressCounts {
+    current: AtomicU64,
+    high_water: AtomicU64,
+}
+
+impl DeviceIngressCounts {
+    pub(crate) fn snapshot(&self) -> (u64, u64) {
+        let current = self.current.load(Ordering::Relaxed);
+        // A new permit may still be publishing its high-water mark. Publish
+        // it here too so a release cannot make the next scrape go backwards.
+        let high = self.high_water.fetch_max(current, Ordering::Relaxed);
+        (current, high.max(current))
+    }
+}
+
+/// An authenticated local device ingress permit and its diagnostic gauges.
+struct DeviceIngressPermit {
+    _permit: OwnedSemaphorePermit,
+    held: Arc<DeviceIngressCounts>,
+}
+
+impl DeviceIngressPermit {
+    fn new(permit: OwnedSemaphorePermit, held: Arc<DeviceIngressCounts>) -> Self {
+        let current = held.current.fetch_add(1, Ordering::Relaxed) + 1;
+        held.high_water.fetch_max(current, Ordering::Relaxed);
+        Self {
+            _permit: permit,
+            held,
+        }
+    }
+}
+
+impl Drop for DeviceIngressPermit {
+    fn drop(&mut self) {
+        // Run before the OwnedSemaphorePermit field is implicitly dropped:
+        // releasing the semaphore first would let a new admission increment
+        // the gauge before this socket decremented it.
+        self.held.current.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// What a device socket holds across its upgrade.
 ///
 /// An mTLS socket is already authenticated, so it takes its device socket
@@ -3284,8 +3328,8 @@ enum DeviceAuthentication {
 /// budget instead, and its device socket permit only once its proof has
 /// verified, so unauthenticated sockets cannot spend device capacity.
 enum DeviceSocketAdmission {
-    Tls(TlsIdentity, tokio::sync::OwnedSemaphorePermit),
-    KeyProof(device_proof::PendingProof),
+    Tls(TlsIdentity, DeviceIngressPermit),
+    KeyProof(device_proof::PendingProof, Arc<DeviceIngressCounts>),
 }
 
 impl DeviceSocketAdmission {
@@ -3296,15 +3340,16 @@ impl DeviceSocketAdmission {
         authentication: DeviceAuthentication,
         role: DeviceProofRole,
     ) -> Result<Self, Box<Response>> {
+        let held = state.handle.device_ingress_permits();
         let reserved = match authentication {
             DeviceAuthentication::Tls(identity) => {
                 device_proof::try_device_socket_permit(&state.admission, role)
-                    .map(|permit| Self::Tls(identity, permit))
+                    .map(|permit| Self::Tls(identity, DeviceIngressPermit::new(permit, held)))
                     .ok_or("device socket capacity exhausted")
             }
             DeviceAuthentication::KeyProof(key_proof) => key_proof
                 .try_begin()
-                .map(Self::KeyProof)
+                .map(|pending| Self::KeyProof(pending, held))
                 .ok_or("device key proof capacity exhausted"),
         };
         reserved.map_err(|message| {
@@ -3329,10 +3374,13 @@ impl DeviceSocketAdmission {
         socket: &mut WebSocket,
         role: DeviceProofRole,
         attachment_ticket: Option<&str>,
-    ) -> Option<(TlsIdentity, tokio::sync::OwnedSemaphorePermit)> {
+    ) -> Option<(TlsIdentity, DeviceIngressPermit)> {
         match self {
             Self::Tls(identity, permit) => Some((identity, permit)),
-            Self::KeyProof(pending) => pending.prove(socket, role, attachment_ticket).await,
+            Self::KeyProof(pending, held) => pending
+                .prove(socket, role, attachment_ticket)
+                .await
+                .map(|(identity, permit)| (identity, DeviceIngressPermit::new(permit, held))),
         }
     }
 }

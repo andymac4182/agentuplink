@@ -58,6 +58,7 @@ REQUIRED_ALERTS = frozenset(
         "AgentUplinkDeviceSocketPairDegraded",
         "AgentUplinkExitPoolBelowTwo",
         "AgentUplinkOwnerWriteUnknown",
+        "AgentUplinkLeaseRenewalLate",
         "AgentUplinkListenerPressure",
         "AgentUplinkListenerCapacityRefusals",
         "AgentUplinkActorQueueNearCapacity",

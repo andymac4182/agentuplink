@@ -24,14 +24,10 @@
 //! genuine rotation needs a fixture relay that re-keys.  See
 //! [`Gate::case_key_rotation`], whose header is the long version.
 //!
-//! The second is **not** closed, and is recorded as unreachable rather than
-//! narrowed again.  `record_exchange` fires at exchange termination, so no two
-//! high-water marks it writes can show two segments saturated at once, and the
-//! peer hop publishes no live gauge to sample instead.  The owner↔device
-//! segment does publish one, per direction, coherently — so this gate now
-//! looks there, several hundred times a run, and records that both directions
-//! are never loaded together and why.  What a product change would have to add
-//! is on task row **M8-C22**.
+//! The saturation case samples the upload's peer hop independently of
+//! the owner's session. It requires one owner snapshot with both an upload
+//! waiting to send and bytes from the unread response waiting for a reader.
+//! Only the request direction has to saturate its peer credit window.
 //!
 //! This is the sibling of [`super::acp_real_path`], which put ACP on the real
 //! cluster for the first time.  Everything that gate listed as chunk 5's is
@@ -215,8 +211,8 @@ pub const NOT_COVERED: [&str; 14] = [
     "no retry beyond the moment of observation: a ledger is read when a stream has failed and again after a settle window, and a replay issued after that would not be observed",
     "the connection-capacity table at its real bounds: 256 tracked and 32 per principal are proven as arithmetic in tunnel-acp-export, not by opening 257 connections here",
     "the permission deadline and the idle, prompt-wall-time bounds of the limits table over the real route: they are measured against the export's own clock in tunnel-acp-export, not here",
-    "both directions of the ingress-to-owner PEER hop SATURATED at the same instant -- but the reason has changed, and the change is the point. M8-C22's product change has landed: the hop now latches its send/receive pair AT ONE INSTANT, at the credit charge and the receive push, and publishes that pair both on HttpExchangeRecord and, while the hop is still open, on the forwarding snapshot's live_peer_hops. So simultaneity on this hop is now MEASURABLE, where before it was not expressible at all. What the measurement returns is that the two directions are NOT loaded together: across fourteen runs with the sampler repaired the best-attested instant has a smaller half of 61-217 bytes against a 196,608-byte window (0%), while the request direction alone reads 180,510-195,933 (91.8-99.66%) ON THE LIVE PUBLICATION, which the gate now asserts. Where the response direction's backlog is held is NOT established, and an earlier draft of this entry asserted it was the ingress's own public response buffer. That was an inference and the measurement refutes it: the hop's receive high-water (362), the ingress's response handoff (362) and its queued public response body (354) are all the same negligible magnitude, so the response direction is not backing up at ANY published buffer on this path. WHERE it is held is not established here, and no replacement location is asserted: an earlier draft named the export's 30 s output-credit budget, which would have traded one unproven location for another. The gate now ASSERTS that reading, so it cannot go stale. The owner-to-device segment IS shown carrying bytes in both directions at one instant here, and that is a different segment; prefer 'carrying bytes' over 'loaded', since a 308-byte parked record is a real same-instant observation and is not the segment under load",
-    "the response direction of the peer hop driven to its credit window: the flood against a parked stream backs up behind the export's own output-credit stall, whose record lands only after that 30 s bound, so a bounded sampling window strictly shorter than 30 s can never see that record exist at all -- this gate measures the request direction of that hop and says so",
+    "both directions of one peer hop saturated at the same instant. The upload and the stalled response use separate exchanges. Their overlap is measured on the shared owner-to-device session.",
+    "the point at which the export would close an unread stream after a 30 s output stall. The fixture checks the owner backlog and a live turn, then drops the unread stream.",
     "this property at the shipped default configuration: the default rotation interval is 300 s and a membership record lives at most 60 s, so on a non-owner ingress an ACP connection is invalidated long before its first scheduled rotation; three rotations are reachable here only because the gate runs the device at the 3 s configuration floor",
     "peer-key rotation as a survivable event: the key-rotation case drives the teardown and attributes the INGRESS's own decision, it does not show an ACP stream surviving one. Nor does it separate the key change from the record-version bump that must accompany it ON THE WIRE -- the verifier refuses an equal-version re-sign, so every key change is also a version change, and the attribution rests on the reason the product itself latched (MembershipRevoked, reachable only through the membership runtime's in-process invalidation callback) together with the same-key control arm beside it",
     "which end's teardown closed the socket first IN THE PHANTOM-SUCCESSOR ARM: the peer-key-rotation case still withdraws the OWNER's own serving key for a phantom no certificate presents, deliberately, so it also drives the owner's runtime through MissingLocalKey to Unready (MembershipRejected before M7-C80's reason split) and invalidates the owner's own admission of the ingress at the same moment. That arm is three concurrent teardowns -- ingress-side revalidation, owner-side fail-closed, and the version bump -- and the control arm controls for the third only. Both ends' latched reasons are recorded rather than inferred. A relay no longer binds one serving identity for the life of its process (M8-C28, closed by the product change of M8-C45): the genuine-peer-key-rotation case re-keys the owner through its own PeerRekey state machine and shows the owner staying Ready, and that case -- not this arm -- is the peer-key rotation",
@@ -651,18 +647,9 @@ pub struct AcpClusterEvidence {
     pub owner_device_queue_limit: usize,
     /// **Both directions of the owner↔device segment, at one instant.**
     ///
-    /// The peer hop cannot show this and no amount of sampling fixes that: its
-    /// only published figures are two independent all-time `max` latches
-    /// written when an exchange terminates.  This segment can, because
-    /// `parked_bytes` (owner→device, waiting for send credit) and
-    /// `receive_buffered_bytes` (device→owner, waiting for the reader) are
-    /// live gauges produced by **one** owner-actor snapshot pass, so a sample
-    /// that finds both above zero is a same-instant observation rather than
-    /// two marks laid side by side.
-    ///
-    /// These two carry the sample whose *smaller* direction was largest — the
-    /// best-attested instant, not the best number in either direction taken
-    /// separately, which is the trick a pair of independent maxima plays.
+    /// One owner snapshot pairs an upload's parked bytes with the pending
+    /// response on the exact unread GET. Keep the pair with the largest
+    /// smaller direction, without combining peaks from different times.
     pub owner_device_request_bytes_at_instant: usize,
     pub owner_device_response_bytes_at_instant: usize,
     /// Samples taken, so a zero above is "looked and did not find" rather than
@@ -1564,6 +1551,16 @@ impl Gate<'_> {
         workspace: &std::path::Path,
     ) -> Result<Conversation> {
         let consumer = AcpConsumer::connect(self.ingress_addr, &self.ca).await?;
+        self.initialize(consumer, base_uri, token, workspace).await
+    }
+
+    async fn initialize(
+        &self,
+        consumer: AcpConsumer,
+        base_uri: &str,
+        token: &str,
+        workspace: &std::path::Path,
+    ) -> Result<Conversation> {
         let (status, headers, init_body) = self
             .post_as(
                 &consumer,
@@ -1882,25 +1879,15 @@ const INGRESS_NODE: &str = "relay-c";
 /// it; the bound is the contract, not the expectation.
 const KEY_STAGE_BOUND: Duration = Duration::from_secs(20);
 
-/// How long the saturation case samples, and how often.
-///
-/// The window covers the whole life of both loads it is watching — the flood
-/// and the near-limit upload both complete inside the first second — so its
-/// length is not about waiting for something to arrive. It is about making
-/// "the two directions were never loaded together" an **observation** rather
-/// than a shrug: a handful of samples would not distinguish that from bad
-/// luck. The interval is the smallest that keeps the owner-actor snapshot pass
-/// off the critical path.
+/// Bound each wait well inside the export's 30 s stall deadline.
 const SATURATION_SAMPLE_WINDOW: Duration = Duration::from_secs(12);
 const SATURATION_SAMPLE_INTERVAL: Duration = Duration::from_millis(25);
+/// The unread HTTP/2 consumer should back up at least one stream window
+/// at the owner before the other connection starts its upload.
+const STALLED_STREAM_WINDOW: u32 = 16 * 1024;
+const STALLED_RESPONSE_FLOOR: usize = STALLED_STREAM_WINDOW as usize;
 
-/// The fewest coherent samples that must land **while the upload is in
-/// flight** for the both-directions reading to be an observation.
-///
-/// A floor, not a tuned number: observed counts are 517-711, an order of
-/// magnitude above it, and it exists so a run whose upload finished before the
-/// sampler ever looked fails by name instead of quietly recording a reading it
-/// never took.
+/// Require observations during the upload even when one sample shows overlap.
 const MIN_LOADED_SAMPLES: u64 = 64;
 
 /// The level, as a percentage of a hop's per-direction credit window, at
@@ -1957,16 +1944,87 @@ const MIN_PEER_HOP_SAMPLES: u64 = 32;
 /// a disclosure load-bearing.  Provisional until re-run, per M8-C12.
 const COINCIDENT_DISCLOSURE_CEILING_PERCENT: u64 = 5;
 
-/// How many independent near-limit uploads the saturation case may take to
-/// observe both directions loaded at one instant.
-///
-/// Derived from the collision it exists to survive rather than tuned: the
-/// device rotates every 3 s and a QUIESCE-to-COMMIT freeze spans the handshake
-/// plus the candidate's overlap, so an upload can be refused and resent for
-/// seconds — observed once in twelve runs at 12,040 ms against a 156-188 ms
-/// norm. Three independent transfers cannot all land inside one freeze. The
-/// count actually used is recorded on the evidence.
+/// Each observation must finish before the next starts. A rotation can
+/// leave very few samples of an upload moving bytes. Keep a hard cap and
+/// disclose the number of attempts in the result.
 const SATURATION_UPLOAD_ATTEMPTS: u64 = 3;
+
+/// Track the unread GET from response headers through data-socket rotation.
+/// A new session may reuse the same stream ID.
+struct StalledResponse {
+    session_id: String,
+    epoch: u64,
+    stream_id: u64,
+}
+
+impl StalledResponse {
+    fn identify(
+        before: &tunnel_relay::RelaySessionSnapshot,
+        after: &tunnel_relay::RelaySessionSnapshot,
+    ) -> Result<Self> {
+        let mut opened = after.streams.iter().filter(|stream| {
+            stream.http.is_some()
+                && !before
+                    .streams
+                    .iter()
+                    .any(|old| old.stream_id == stream.stream_id)
+        });
+        let Some(stream) = opened.next() else {
+            return Err(HarnessError::Process("missing unread ACP stream".into()));
+        };
+        if opened.next().is_some()
+            || before.session_id != after.session_id
+            || before.epoch != after.epoch
+        {
+            return Err(HarnessError::Process("ambiguous unread ACP stream".into()));
+        }
+        Ok(Self {
+            session_id: after.session_id.clone(),
+            epoch: after.epoch,
+            stream_id: stream.stream_id,
+        })
+    }
+
+    fn buffered(&self, owner: &tunnel_relay::RelaySessionSnapshot) -> Result<usize> {
+        let response = owner
+            .streams
+            .iter()
+            .find(|s| s.stream_id == self.stream_id && !s.terminal)
+            .and_then(|s| s.http.as_ref())
+            .filter(|h| {
+                !h.response_fin_received
+                    && !h.cancel_sent
+                    && h.local_reset.is_none()
+                    && h.peer_reset.is_none()
+            });
+        match response {
+            Some(http) if self.session_id == owner.session_id && self.epoch == owner.epoch => {
+                Ok(http.receive_buffered_bytes)
+            }
+            _ => Err(HarnessError::Process("lost the unread ACP stream".into())),
+        }
+    }
+
+    fn sample(
+        &self,
+        owner: &tunnel_relay::RelaySessionSnapshot,
+        preexisting: &BTreeSet<u64>,
+    ) -> Result<(usize, usize)> {
+        let response = self.buffered(owner)?;
+        let request = owner
+            .streams
+            .iter()
+            .filter(|s| {
+                !s.terminal && s.stream_id != self.stream_id && !preexisting.contains(&s.stream_id)
+            })
+            .filter_map(|s| s.http.as_ref())
+            .filter(|h| !h.cancel_sent && h.local_reset.is_none() && h.peer_reset.is_none())
+            .map(|http| http.parked_bytes)
+            .max()
+            .unwrap_or(0);
+        Ok((request, response))
+    }
+}
 
 /// What one arm of the key-rotation case observed.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -3371,79 +3429,59 @@ impl Gate<'_> {
             .collect())
     }
 
-    /// Case `saturation`: the **request direction of the ingress→owner peer
-    /// hop** driven against its credit window, with the owner↔device segment
-    /// measured beside it as **load**, and a third, live SSE stream still
-    /// delivering.
-    ///
-    /// **This used to say "both forwarding segments driven to backpressure at
-    /// the same time … This case saturates both", and review withdrew that.**
-    /// `HttpExchangeRecord` is written at exchange *termination*, so its
-    /// figures are all-time high-water marks of finished exchanges and
-    /// simultaneity is not measurable with that instrument at all; the two
-    /// numbers the old comment leaned on were the same direction of the same
-    /// hop seen from each end.  The narrowed claim is the one the rules below
-    /// enforce and the one `NOT_COVERED` carries — this comment simply had not
-    /// caught up, which is the M8-C18 shape.
-    ///
-    /// `docs/acp.md`'s bounded per-hop queues were listed by chunk 4 as "not
-    /// asserted rather than asserted vacuously" because no case saturated a
-    /// hop.  This case asserts them.
-    ///
-    /// # Simultaneity: looked for, not found, and recorded as unreachable
-    ///
-    /// Review left "both segments at once" as something no instrument could
-    /// show.  That was right about the **peer hop** and incomplete about the
-    /// rest, so this case now separates the two.
-    ///
-    /// **The peer hop cannot show it, and no sampling fixes that.**  Its only
-    /// published figures are `peer_send_in_flight_high_water` and
-    /// `peer_receive_queue_high_water` on `HttpExchangeRecord`: two
-    /// independent all-time `max` latches, written once, when the exchange
-    /// *terminates*.  Both reading high is equally consistent with two
-    /// disjoint bursts, and there is no live gauge to sample instead — the
-    /// live `CreditState` and `QueueState` counters are private to
-    /// `tunnel_relay::http::forward` and reach no snapshot.  What would be
-    /// needed is written down on task row **M8-C22** and named in
-    /// `NOT_COVERED`; it is a product change, and none is attempted here.
-    /// This is also why a bounded loop shorter than the export's 30 s
-    /// output-credit stall can never see the response direction's record at
-    /// all: the record does not exist until the stall expires.
-    ///
-    /// **The owner↔device segment *can* show it, was watched for it, and
-    /// never showed it.**  `parked_bytes` (owner→device, held for send credit)
-    /// and `receive_buffered_bytes` (device→owner, held for the reader) are
-    /// live gauges produced by one owner-actor snapshot pass, so a sample
-    /// finding both above zero would be a same-instant observation.  Across
-    /// the whole window in which both loads exist, hundreds of samples find
-    /// both at zero, every run.  Neither direction ever accumulates *at this
-    /// segment*: the profile admits at most a 1 MiB body against a 4,063,232-
-    /// byte session budget and ample per-stream credit, so the request
-    /// direction cannot reach backpressure here at all.  Where the response
-    /// direction's backlog IS held is **not established**: an earlier draft
-    /// said the ingress's own public response buffer, and the figures refute
-    /// it -- hop receive high-water 362, ingress response handoff 362, queued
-    /// public response body 354, all negligible, so it backs up at none of
-    /// them.  No replacement location is asserted.
-    ///
-    /// So the figures are disclosed and **nothing is asserted about
-    /// simultaneity**.  What *is* asserted is that the looking happened, so
-    /// that "never both loaded" cannot be produced by a run that never looked.
+    /// Saturate the upload's peer-hop request direction while the same
+    /// exit also serves an unread response and a live SSE subscription.
     async fn case_saturation(&mut self, evidence: &mut AcpClusterEvidence) -> Result<()> {
-        // The stalled connection: a session nobody reads, flooded with
-        // updates.  This backs up the response direction through the device,
-        // the owner and the ingress.
-        let stalled = self.open_connection().await?;
+        // The default 2 MiB stream window fits all 4,000 small updates.
+        // Limit only the stalled consumer. Its transport is independent of
+        // the live connection and the tunnel keeps its ordinary limits.
+        let consumer = AcpConsumer::connect_with_window(
+            self.ingress_addr,
+            &self.ca,
+            Some(STALLED_STREAM_WINDOW),
+        )
+        .await?;
+        let stalled = self
+            .initialize(consumer, &self.base_uri, &self.token, &self.workspace)
+            .await?;
         let stalled_session = self.create_session(&stalled, "sat-stalled", &[]).await?;
+        let before = self.owner_session().await?;
         let parked = self.open_unread_stream(&stalled, &stalled_session).await?;
-        let _ = self
+        // Between snapshots we open exactly one GET. Identify it before
+        // the flood prompt creates a separate POST on this connection.
+        let unread = StalledResponse::identify(&before, &self.owner_session().await?)?;
+        let status = self
             .prompt(&stalled, &stalled_session, "sat-flood", "updates:4000")
             .await?;
-
+        if status != http::StatusCode::ACCEPTED {
+            return Err(HarnessError::Http(format!(
+                "the flood prompt answered {status}"
+            )));
+        }
         // The live connection: a separate transport, so the stalled one
         // reaching its output-credit bound cannot end this one.
         let live = self.open_connection().await?;
         let (live_session, live_stream) = self.open_session(&live, "sat-live", &[]).await?;
+
+        let mut peak = 0;
+        let start = Instant::now();
+        loop {
+            let queued = unread.buffered(&self.owner_session().await?)?;
+            peak = peak.max(queued);
+            if queued >= STALLED_RESPONSE_FLOOR {
+                break;
+            }
+            if start.elapsed() >= SATURATION_SAMPLE_WINDOW {
+                return Err(HarnessError::Timeout(format!(
+                    "ACP flood did not back up at the owner: peak={peak} bytes"
+                )));
+            }
+            sleep(SATURATION_SAMPLE_INTERVAL).await;
+        }
+        eprintln!(
+            "ACP flood at owner: buffered={peak} elapsed_ms={}",
+            start.elapsed().as_millis()
+        );
 
         // The request direction: a prompt close to the profile's 1 MiB body
         // limit, which is the largest request this profile admits at all.
@@ -3459,36 +3497,8 @@ impl Gate<'_> {
         let filler = "x".repeat(900_000);
         let gate: &Self = &*self;
 
-        // Sample while both directions are backed up.  The stalled stream is
-        // unread throughout, so the response direction stays full.
-        // **What these two figures are, exactly.**  The peer-hop figure comes
-        // from `HttpExchangeRecord`, which the relay writes when an exchange
-        // *terminates*, so it is an all-time high-water mark of finished
-        // exchanges rather than a live gauge.  The owner-to-device figure is
-        // `queue_bytes`, which is instantaneous, plus the session's own
-        // high-water mark.
-        //
-        // That asymmetry is why this case **does not claim the two segments
-        // were saturated simultaneously**.  An earlier version did, sampling
-        // both in one loop and calling that a measurement of concurrency; it
-        // was not, because one of the two only appears after its exchange has
-        // already ended.  The claim is narrowed to what the instruments can
-        // show, and the limit is recorded in `NOT_COVERED` rather than left to
-        // be read out of the word "concurrently".
-        // **Bounded attempts, disclosed rather than hidden.**  One attempt was
-        // not enough: a run whose upload collides with a rotation freeze meets
-        // `not_dispatched`, and `post_as` resends -- so `prompt` stays
-        // outstanding for seconds while almost none of that time is bytes
-        // moving. Observed once in twelve runs: a 12,040 ms "upload" against a
-        // 156-188 ms norm, with both directions reading zero throughout.
-        //
-        // Each attempt is an independent observation of the same property, so
-        // repeating it is measurement rather than tuning; the count is
-        // recorded either way, and a run that needed a second attempt says so.
-        // Three is derived from the collision it exists to survive: the device
-        // rotates every 3 s and a freeze spans the handshake plus the
-        // candidate's overlap, so three independent ~160 ms transfers cannot
-        // all land inside one.
+        // The completed peer exchanges publish high-water marks. Only the
+        // live owner observation below can pair these two different streams.
         let mut ingress = (0usize, 0usize, 0usize);
         let mut device_queue_peak = 0usize;
         // The best-attested *instant*, kept by the larger of its two smaller
@@ -3508,11 +3518,15 @@ impl Gate<'_> {
         let mut loaded_samples = 0u64;
         let mut high_water = 0usize;
         let mut limit = 0usize;
-        let mut upload_id = String::new();
         let mut attempts = 0u64;
-        while attempts < SATURATION_UPLOAD_ATTEMPTS && coherent.0.min(coherent.1) == 0 {
+        while attempts < SATURATION_UPLOAD_ATTEMPTS
+            && (coherent.0 == 0
+                || coherent.1 < STALLED_RESPONSE_FLOOR
+                || loaded_samples < MIN_LOADED_SAMPLES
+                || peer_hop_samples < MIN_PEER_HOP_SAMPLES)
+        {
             attempts += 1;
-            upload_id = if attempts == 1 {
+            let upload_id = if attempts == 1 {
                 "sat-upload".to_owned()
             } else {
                 format!("sat-upload-{attempts}")
@@ -3522,6 +3536,13 @@ impl Gate<'_> {
             // left behind.  Everything the sampler counts below is measured
             // against this set.
             let preexisting = self.open_hop_ids(INGRESS_NODE, "ingress_remote").await?;
+            let owner = self.owner_session().await?;
+            if unread.buffered(&owner)? < STALLED_RESPONSE_FLOOR {
+                return Err(HarnessError::Process(
+                    "the unread ACP response drained before upload".into(),
+                ));
+            }
+            let existing_streams = owner.streams.into_iter().map(|s| s.stream_id).collect();
             let in_flight = Arc::new(std::sync::atomic::AtomicBool::new(true));
             let flag = Arc::clone(&in_flight);
             let id = upload_id.clone();
@@ -3558,6 +3579,10 @@ impl Gate<'_> {
                 let deadline = Instant::now() + SATURATION_SAMPLE_WINDOW;
                 while in_flight.load(Ordering::SeqCst) && Instant::now() < deadline {
                     let hops = gate.live_hops(INGRESS_NODE, "ingress_remote").await?;
+                    let session = gate.owner_session().await?;
+                    if !in_flight.load(Ordering::SeqCst) {
+                        break;
+                    }
                     // **Only the hops this upload opened.**  The parked
                     // stalled stream and the live SSE stream are both
                     // `ingress_remote` hops at this relay for the whole case,
@@ -3599,24 +3624,15 @@ impl Gate<'_> {
                     if saw_upload_hop {
                         hop_samples += 1;
                     }
-                    let session = gate.owner_session().await?;
                     device_queue_peak = device_queue_peak.max(session.queue_bytes);
                     high_water = session.data_bytes_high_water;
                     limit = session.data_bytes_limit;
-                    let toward_device: usize = session
-                        .streams
-                        .iter()
-                        .filter_map(|stream| stream.http.as_ref())
-                        .map(|http| http.parked_bytes)
-                        .sum();
-                    let from_device: usize = session
-                        .streams
-                        .iter()
-                        .filter_map(|stream| stream.http.as_ref())
-                        .map(|http| http.receive_buffered_bytes)
-                        .sum();
+                    let (toward_device, from_device) =
+                        unread.sample(&session, &existing_streams)?;
                     taken += 1;
-                    if toward_device.min(from_device) > local.0.min(local.1) {
+                    if from_device >= STALLED_RESPONSE_FLOOR
+                        && toward_device.min(from_device) > local.0.min(local.1)
+                    {
                         local = (toward_device, from_device);
                     }
                 }
@@ -3630,7 +3646,11 @@ impl Gate<'_> {
                 ))
             };
             let (upload_outcome, measured) = tokio::join!(upload, sampler);
-            upload_outcome?;
+            if upload_outcome? != http::StatusCode::ACCEPTED {
+                return Err(HarnessError::Http(
+                    "the saturation upload was refused".into(),
+                ));
+            }
             let (local, taken, hop_live, hop_coincident, hop_window, hop_samples) = measured?;
             let (hop_live_send, hop_live_receive) = hop_live;
             samples += taken;
@@ -3646,6 +3666,20 @@ impl Gate<'_> {
                 coherent = local;
             }
             evidence.owner_device_upload_ms = started.elapsed().as_millis();
+
+            // A 202 only accepts the prompt. Read each result before another
+            // attempt or the live probe can claim the session's one turn.
+            evidence.saturating_upload_stop_reason = live_stream
+                .wait_for(
+                    "the saturating upload's result",
+                    stop_reason_for(&upload_id),
+                )
+                .await?;
+            if evidence.saturating_upload_stop_reason != "end_turn" {
+                return Err(HarnessError::Process(
+                    "saturation upload did not finish".into(),
+                ));
+            }
         }
 
         // The peer hop's own figure, which only exists once the exchange has
@@ -3776,33 +3810,7 @@ impl Gate<'_> {
             evidence.owner_device_upload_ms,
         );
 
-        // A live SSE stream still delivers **while the parked stream is still
-        // unread and stalling**, on a separate transport.  Read off the wire,
-        // as everything else here is.  The upload has completed by now, so
-        // this is not "while the request direction is full"; it is "while a
-        // hop is carrying a stalled stream", which is what it says.
-        // **Wait for the saturating upload's own result first.**  It shares a
-        // session with the probe, and `docs/acp.md` allows one active prompt
-        // per session, so a probe POSTed while the upload is still running is
-        // refused `ACP_PROMPT_ALREADY_ACTIVE` — which is that rule working,
-        // not this property failing.  Two runs in eight failed that way before
-        // this wait existed, and the case finished in under a second rather
-        // than timing out, which is what gave it away.
-        //
-        // Waiting also strengthens the claim: the saturating request itself
-        // completed, read off the wire, rather than merely being accepted.
-        evidence.saturating_upload_stop_reason = timeout(
-            Duration::from_secs(60),
-            live_stream.wait_for(
-                "the saturating upload's result",
-                stop_reason_for(&upload_id),
-            ),
-        )
-        .await
-        .ok()
-        .and_then(std::result::Result::ok)
-        .unwrap_or_default();
-
+        // Verify the live result while the original GET is still backed up.
         let status = self.prompt(&live, &live_session, "sat-probe", "ok").await?;
         evidence.live_probe_status = status.as_u16();
         evidence.live_stream_served_while_parked = status == http::StatusCode::ACCEPTED
@@ -3818,6 +3826,11 @@ impl Gate<'_> {
             .and_then(std::result::Result::ok)
             .is_some_and(|stop| stop == "end_turn");
 
+        if unread.buffered(&self.owner_session().await?)? < STALLED_RESPONSE_FLOOR {
+            return Err(HarnessError::Process(
+                "the unread ACP response drained before the probe completed".into(),
+            ));
+        }
         drop(parked);
         live_stream.break_now();
         live.connection_stream.break_now();
@@ -3841,17 +3854,28 @@ impl Gate<'_> {
     }
 }
 
-/// Count the lines naming `effect` in the agent's own append-only ledger.
-fn count_effect(ledger: &std::path::Path, effect: &str) -> u64 {
-    std::fs::read_to_string(ledger)
-        .map(|text| {
-            text.lines()
-                .filter(|line| line.contains(effect))
-                .count()
-                .try_into()
-                .unwrap_or(u64::MAX)
-        })
-        .unwrap_or(0)
+/// The rotation case runs first, in its own empty workspace. An aggregate
+/// count could hide a missing effect behind a duplicated sibling.
+fn rotation_effect_count(records: &str) -> Result<u64> {
+    let count = records.lines().count();
+    let complete = records.ends_with('\n')
+        && count == ROTATION_SESSIONS
+        && (0..ROTATION_SESSIONS).all(|index| {
+            let expected = format!("{ROTATION_EFFECT}-{index}");
+            records.lines().any(|line| line == expected)
+        });
+    if !complete {
+        return Err(HarnessError::Process(format!(
+            "expected one complete ledger entry per held ACP turn, found {count} lines"
+        )));
+    }
+    Ok(count as u64)
+}
+
+fn read_rotation_effects(ledger: &std::path::Path) -> Result<u64> {
+    let records = std::fs::read_to_string(ledger)
+        .map_err(|_| HarnessError::Process("could not read the ACP rotation ledger".into()))?;
+    rotation_effect_count(&records)
 }
 
 /// The `stopReason` of the result **for this request id**.
@@ -3953,7 +3977,7 @@ impl Gate<'_> {
                     &conversation,
                     session,
                     &format!("held-{index}"),
-                    &format!("effect-permission:{ROTATION_EFFECT}"),
+                    &format!("effect-permission:{ROTATION_EFFECT}-{index}"),
                 )
                 .await?;
             if status != http::StatusCode::ACCEPTED {
@@ -4215,9 +4239,9 @@ impl Gate<'_> {
         // The side effects, counted from the agent's own append-only ledger —
         // one per held turn, written and flushed by the agent process at the
         // moment the effect happened, not by a harness counter.
-        evidence.side_effects_in_ledger = count_effect(&ledger, ROTATION_EFFECT);
+        evidence.side_effects_in_ledger = read_rotation_effects(&ledger)?;
         sleep(Duration::from_secs(2)).await;
-        evidence.side_effects_after_settle = count_effect(&ledger, ROTATION_EFFECT);
+        evidence.side_effects_after_settle = read_rotation_effects(&ledger)?;
 
         for (_, stream) in sessions {
             stream.break_now();
@@ -4836,25 +4860,10 @@ pub fn validate_acp_cluster_evidence(evidence: &AcpClusterEvidence) -> Result<()
             evidence.owner_device_queue_limit > 0 && evidence.owner_device_queue_high_water > 0,
         ),
         (
-            // **This rule replaces a recorded impossibility, and the
-            // replacement is the point.**  An earlier version asserted only
-            // that the looking happened, and recorded that both directions
-            // were never loaded together.  That reading was an artefact: the
-            // sampler ran only after the upload's POST returned, and
-            // `acp-http-v1` parses the whole body before accepting, so the
-            // 900 KB was always already delivered.  With the upload in flight
-            // the segment shows both directions carrying bytes at one
-            // coherent instant, every run, and the "profile limits make this
-            // unreachable" explanation that stood beside the old reading was
-            // simply wrong.
-            //
-            // Both figures come from one owner-actor snapshot pass, so this is
-            // a same-instant observation rather than two marks laid side by
-            // side -- which is exactly what the peer hop cannot offer
-            // (M8-C22).
+            // Both directions must be present in a single owner snapshot.
             "both directions of the owner-to-device segment carried bytes at one coherent instant",
             evidence.owner_device_request_bytes_at_instant > 0
-                && evidence.owner_device_response_bytes_at_instant > 0,
+                && evidence.owner_device_response_bytes_at_instant >= STALLED_RESPONSE_FLOOR,
         ),
         (
             // Hygiene behind the rule above: without it, a run whose upload
@@ -5155,6 +5164,106 @@ pub async fn verify() -> Result<AcpClusterEvidence> {
 mod tests {
     use super::*;
 
+    use tunnel_relay::{
+        RelaySessionSnapshot, RelayStreamSnapshot,
+        http_forward_diagnostics::RelayHttpStreamSnapshot,
+    };
+
+    #[test]
+    fn ledger_requires_exactly_one_complete_record_for_each_held_turn() -> Result<()> {
+        assert_eq!(
+            rotation_effect_count("rotation-span-1\nrotation-span-0\n")?,
+            2
+        );
+        for malformed in [
+            "",
+            "rotation-span-0\n",
+            "rotation-span-0\nrotation-span-0\n",
+            "rotation-span-0rotation-span-1\n\n",
+            "rotation-span-0\nrotation-span-1",
+            "rotation-span-0\nrotation-span-1\nrotation-span-1\n",
+            "rotation-span-0\nrotation-span-11\n",
+        ] {
+            assert!(rotation_effect_count(malformed).is_err());
+        }
+        Ok(())
+    }
+
+    fn http_stream(id: u64, parked: usize, buffered: usize) -> RelayStreamSnapshot {
+        RelayStreamSnapshot {
+            stream_id: id,
+            http: Some(RelayHttpStreamSnapshot {
+                parked_bytes: parked,
+                receive_buffered_bytes: buffered,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn overlap_pairs_the_unread_response_with_a_new_upload_in_one_snapshot() -> Result<()> {
+        let mut owner = RelaySessionSnapshot::default();
+        owner.streams.push(http_stream(1, 65_536, 65_536));
+        let before = owner.clone();
+        owner.streams.push(http_stream(2, 1, 0));
+        let unread = StalledResponse::identify(&before, &owner)?;
+        let existing = BTreeSet::from([1, 2]);
+        owner.streams.push(http_stream(3, 8192, 65_536));
+        assert_eq!(unread.sample(&owner, &existing)?, (8192, 0));
+        owner.streams[1] = http_stream(2, 1, STALLED_RESPONSE_FLOOR);
+        owner.streams[2] = http_stream(3, 0, 65_536);
+        assert_eq!(
+            unread.sample(&owner, &existing)?,
+            (0, STALLED_RESPONSE_FLOOR)
+        );
+        owner.streams[2] = http_stream(3, 8192, 65_536);
+        assert_eq!(
+            unread.sample(&owner, &existing)?,
+            (8192, STALLED_RESPONSE_FLOOR)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unread_response_requires_a_unique_live_stream_in_the_same_session() -> Result<()> {
+        let before = RelaySessionSnapshot::default();
+        let mut owner = before.clone();
+        assert!(StalledResponse::identify(&before, &owner).is_err());
+        owner
+            .streams
+            .push(http_stream(1, 0, STALLED_RESPONSE_FLOOR));
+        let unread = StalledResponse::identify(&before, &owner)?;
+        owner.active_generation += 1;
+        assert_eq!(unread.buffered(&owner)?, STALLED_RESPONSE_FLOOR);
+        assert!(unread.buffered(&before).is_err());
+        owner
+            .streams
+            .push(http_stream(2, 0, STALLED_RESPONSE_FLOOR));
+        assert!(StalledResponse::identify(&before, &owner).is_err());
+        for change in [
+            (|o: &mut RelaySessionSnapshot| o.session_id.push('x'))
+                as fn(&mut RelaySessionSnapshot),
+            |o| o.epoch += 1,
+            |o| o.streams[0].terminal = true,
+            |o| {
+                o.streams[0]
+                    .http
+                    .as_mut()
+                    .expect("HTTP stream")
+                    .response_fin_received = true
+            },
+            |o| o.streams[0].http.as_mut().expect("HTTP stream").cancel_sent = true,
+            |o| o.streams[0].http.as_mut().expect("HTTP stream").local_reset = Some(7),
+            |o| o.streams[0].http.as_mut().expect("HTTP stream").peer_reset = Some(7),
+        ] {
+            let mut changed = owner.clone();
+            change(&mut changed);
+            assert!(unread.buffered(&changed).is_err());
+        }
+        Ok(())
+    }
+
     /// Task row M7-C161: a not_dispatched refusal names its typed code, and
     /// nothing else from the body.
     /// The peer re-convergence wait refuses at once what it could only
@@ -5336,9 +5445,8 @@ mod tests {
             owner_device_queue_peak_sampled: 180_744,
             owner_device_queue_high_water: 180_824,
             owner_device_queue_limit: 4_063_232,
-            // Real figures from a passing run, as everything else here is.
-            owner_device_request_bytes_at_instant: 308,
-            owner_device_response_bytes_at_instant: 188,
+            owner_device_request_bytes_at_instant: 16_392,
+            owner_device_response_bytes_at_instant: 131_028,
             owner_device_coherent_samples: 518,
             owner_device_loaded_samples: 517,
             owner_device_upload_ms: 171,
@@ -5855,7 +5963,7 @@ mod tests {
             (
                 "owner_device_response_bytes_at_instant",
                 |e| {
-                    e.owner_device_response_bytes_at_instant = 0;
+                    e.owner_device_response_bytes_at_instant = STALLED_RESPONSE_FLOOR - 1;
                 },
                 "carried bytes at one coherent instant",
             ),

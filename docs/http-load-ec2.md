@@ -178,7 +178,8 @@ sha256sum target/release/tunnel-{relay,exit-node} target/release/examples/http_f
 ```
 
 Then follow the guide's descriptor, memory and port preflight. Use the
-20,000-connection command in an isolated process restricted to loopback.
+20,000-exit command in an isolated process restricted to loopback.
+The relay needs 40,000 steady WebSockets for that population.
 Run the individual exit and the group sequentially, with separate output
 directories. Keep time for setup, the ramp, rechecking owners, draining
 the fixture and deleting the stack. Each run spends at least 515 seconds
@@ -186,10 +187,20 @@ in timed traffic alone. With a ramp of 150 exits per second, allow at
 least another 134 seconds to establish the sessions.
 
 Check that every ownership checkpoint passed and that the independently
-counted TCP connections match the relay. Keep the reports even when a
+counted TCP connections are within the expected range. Compare local
+admission permits, attached carriers and reserved slots using the
+[fleet diagnostics](exit-fleets.md#locate-pressure-while-requests-are-running). Keep the reports even when a
 rate threshold failed. These runs test one rotation during small requests
 and reuse the same connections for the other sizes. Use the separate
 capacity suite to exercise a full rotation for each size.
+
+The [20,000-exit measurement](exit-fleets.md#20000-online-exits-on-ec2)
+used a 131,072 descriptor limit, 32 GiB gp3 root volume and a 64-core
+host. The pinned run took about 12 minutes including setup. Keep Redis
+on the intended disk with its normal persistence settings. A memory
+filesystem can conceal missed lease deadlines during the ramp. Monitor
+the peak confirmed lease age, queue size and disk sync latency while
+connections are opening.
 
 ### Compare HTTP windows separately
 

@@ -1,4 +1,5 @@
 """Exercise the latency fixture on a private loopback listener."""
+from concurrent.futures import Future
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 import select
@@ -14,6 +15,24 @@ spec.loader.exec_module(load)
 HOST = "127.0.0.1"
 TIMEOUT = 5
 RTT_MS = 100
+
+
+class LoopbackPortTests(unittest.TestCase):
+    def test_forwarder_sends_small_writes_promptly_on_both_legs(self):
+        observed = Future()
+
+        async def inspect_streams(reader, outbound, back, writer):
+            observed.set_result(tuple(
+                bool(stream.get_extra_info("socket").getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY))
+                for stream in (writer, outbound)
+            ))
+
+        with socket.socket() as destination:
+            destination.bind((HOST, 0))
+            destination.listen(1)
+            with load.loopback_port(destination.getsockname()[1], 1, inspect_streams) as port:
+                with socket.create_connection((HOST, port), timeout=TIMEOUT):
+                    self.assertEqual(observed.result(timeout=TIMEOUT), (True, True))
 
 
 class DelayedPortTests(unittest.TestCase):

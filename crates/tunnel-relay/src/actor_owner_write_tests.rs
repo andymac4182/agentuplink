@@ -422,6 +422,20 @@ fn lost_reply_is_its_own_maintenance_category_with_a_payload_free_cause() {
         MaintenanceAuthorityCategory::OutcomeUnknown
     );
     assert_eq!(failure.unknown_cause, Some(UnknownWriteCause::ReplyTimeout));
+    let malformed = MaintenanceAuthorityFailure::from_catalog(
+        MaintenanceAuthorityOperation::RenewOwner,
+        &CatalogError::WriteOutcomeUnknown(UnknownWriteCause::InvalidReply),
+        Duration::from_millis(1),
+    );
+    assert_eq!(
+        malformed.category,
+        MaintenanceAuthorityCategory::OutcomeUnknown
+    );
+    assert_eq!(
+        malformed.unknown_cause,
+        Some(UnknownWriteCause::InvalidReply)
+    );
+    assert_eq!(malformed.unknown_cause.unwrap().as_str(), "invalid_reply");
     assert_eq!(
         MaintenanceAuthorityOperation::CurrentOwner.as_str(),
         "current_owner"

@@ -638,6 +638,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
               values.slice(1).map(value => value + ' ms'));
           }
           assert((await delayReport.innerText()).includes('10 ms tunnel test with 128 KiB credit'));
+          assert((await delayReport.innerText()).includes('forwarder could add delay'));
           assert(await fits(page), 'Slow call comparison overflow at ' + width);
           await delayReport.locator('summary').press('Enter');
           const relayTiming = selectedProfile.locator('.credit-times');
@@ -773,6 +774,60 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert(mixedText.includes('1 MiB it reached ' + mixed1024[0] + ' ms'));
         assert.equal(await mixedEvidence.locator('a').getAttribute('href'),
           repository + 'production-readiness.md#what-happens-when-small-calls-share-a-busy-exit');
+        const aws = page.locator('[data-fleet-aws]');
+        const awsDoc = guide.split('### 20,000 online exits on EC2')[1].split('###')[0];
+        const table = heading => awsDoc.split('| ' + heading + ' |')[1].split('\n\n')[0]
+          .split('\n').slice(2).map(line => line.split('|').slice(1, -1).map(cell => cell.trim()));
+        const direct = table('Pinned exit');
+        const pair = table('Active pair');
+        const recovery = table('Test forwarder').find(row => row[0].startsWith('TCP_NODELAY'));
+        const cutText = await aws.locator('[data-fleet-cut]').innerText();
+        assert(cutText.includes('48 concurrent 4 MiB downloads'));
+        assert(cutText.includes('1 MiB in ' + recovery[1]));
+        assert(cutText.includes('p95 was ' + recovery.at(-1)));
+        const selector = aws.locator('[data-fleet-run]');
+        const expanded = table('Pair at 48');
+        const checkFleetRun = async (name, direct, pair) => {
+          assert.equal(await selector.inputValue(), name);
+          const sample = aws.locator('[data-fleet-sample]:visible');
+          assert.equal(await sample.count(), 1);
+          assert.equal(await sample.getAttribute('data-fleet-sample'), name);
+          assert((await sample.innerText()).includes(pair[0][6] + ' seconds'));
+          assert.equal(direct.length, 4);
+          assert.equal(pair.length, name === 'first' ? 4 : 1);
+          for (const group of [direct, pair]) {
+            const verified = group.reduce((sum, row) => sum + count(row[2]), 0);
+            assert((await sample.innerText()).includes(verified.toLocaleString('en-US') + ' calls'));
+          }
+          const rows = sample.locator('tbody tr');
+          assert.equal(await rows.count(), 4);
+          for (let i = 0; i < 4; i++) {
+            const row = rows.nth(i);
+            if (!pair[i]) {
+              assert.equal(await row.locator('th').innerText(), direct[i][0]);
+              assert.equal(await row.locator('strong').innerText(), direct[i][3]);
+              assert.equal(await row.locator('span').innerText(), direct[i][5] + ' ms');
+              assert.equal(await row.locator('td').last().innerText(), 'Not run');
+              assert.equal(await row.locator('[data-route-rate="pair"]').count(), 0);
+              continue;
+            }
+            assert.equal(direct[i][0], pair[i][0]);
+            assert.equal(await row.locator('th').innerText(), direct[i][0]);
+            const slower = Math.min(count(pair[i][3]), count(pair[i][4]))
+              .toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+            assert.deepEqual(await row.locator('strong').allInnerTexts(), [direct[i][3], slower]);
+            assert.deepEqual(await row.locator('span').allInnerTexts(),
+              [direct[i][5] + ' ms', pair[i][5] + ' ms']);
+          }
+          assert(await fits(page), 'Fleet measurement overflow at ' + width);
+        };
+        await checkFleetRun('first', direct, pair);
+        assert.equal(await aws.locator('a').getAttribute('href'),
+          repository + 'exit-fleets.md#20000-online-exits-on-ec2');
+        const evidenceText = aws.locator('[data-fleet-match]');
+        const current = aws.locator('[data-route-rate][aria-current]');
+        assert.equal(await current.count(), 4);
+        assert.match(await evidenceText.innerText(), /Exit A averaged at least 1,000 requests\/s for 2 of the 4/);
         const fleetEvidence = page.locator('[data-fleet-measured]');
         const laptopRates = await fleetEvidence.innerText();
         assert(laptopRates.includes('25,000 exits registered and 1,024 online'));
@@ -804,9 +859,31 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         await model('service-rate').fill('2000');
         await loadSplit('pair', 1000, 1000, '19,998');
         assert.equal(await model('load-a').innerText(), '1,000 req/s');
+        const met = pair.filter(r => Math.min(count(r[3]), count(r[4])) >= 1000).length;
+        assert((await evidenceText.innerText()).includes('The slower member averaged at least 1,000 requests/s for ' + met + ' of the 4'));
+        assert.equal(await aws.locator('[data-route-rate="pair"][aria-current]').count(), 4);
+        await selector.selectOption('more');
+        await checkFleetRun('more', table('Pinned at 24'), expanded);
+        const partial = await aws.locator('[data-fleet-sample="more"]').innerText();
+        assert.match(partial, /40,015 slots, including reserved replacements/);
+        assert.match(partial, /peak number of open connections is unknown/);
+        await aws.screenshot({path:path.join(shots, 'agentuplink-fleet-more-' + width + '.png')});
+        assert.match(await evidenceText.innerText(), /only the small workload.*missed your target of 1,000/);
+        assert.equal(await current.count(), 1);
+        await loadSplit('id', 2000, 0, '19,999');
+        assert.equal(await aws.locator('[data-route-rate="id"][aria-current]').count(), 4);
+        await loadSplit('pair', 1000, 1000, '19,998');
+        await page.evaluate(() => window.dispatchEvent(new Event('pageshow')));
+        assert.equal(await selector.inputValue(), 'more');
+        assert.equal(await current.count(), 1);
+        await selector.selectOption('first');
+        await checkFleetRun('first', direct, pair);
+        await aws.screenshot({path:path.join(shots, 'agentuplink-fleet-evidence-' + width + '.png')});
         assert.equal(await model('fleet-a').evaluate(el => el.max), 2000);
         await fleetPlan.screenshot({path:path.join(shots, 'agentuplink-fleet-' + width + '.png')});
         await loadSplit('survivor', 0, 2000, '19,999');
+        assert.equal(await current.count(), 0);
+        assert.match(await evidenceText.innerText(), /Measure failover separately/);
         assert.equal(await model('load-b').innerText(), '2,000 req/s');
         await model('service-rate').fill('3');
         await loadSplit('pair', 1.5, 1.5, '19,998');
@@ -816,6 +893,8 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
             await model(field).fill(value);
             assert(await model('fleet-invalid').isVisible());
             assert(await model('fleet-result').isHidden());
+            assert(await evidenceText.isHidden());
+            assert.equal(await current.count(), 0);
           }
           await model(field).fill(field === 'service-rate' ? '100000' : '64');
           assert(await model('fleet-result').isVisible());
@@ -838,8 +917,11 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
           await model('online').fill(String(count));
           assert.equal(await model('rechecks').innerText(), checks);
         }
+        await model('route').selectOption('id');
         await model('online').fill('25000');
         assert.equal(await model('steady').innerText(), '50,000');
+        assert.equal(await current.count(), 0);
+        assert.match(await evidenceText.innerText(), /apply to 20,000 online exits/);
         assert.equal(await model('overlap').innerText(), '50,008');
         assert.equal(await model('rechecks').innerText(), '6,250');
         assert.match(await model('owners').innerText(), /1,563 owners/);
@@ -1094,6 +1176,10 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
       assert(await page.locator('.replay-cost p').first().isVisible(), 'Shared link opens the explanation without JavaScript');
       assert(await page.locator('[data-traffic]').isHidden());
       assert(await page.locator('[data-fleet]').isHidden());
+      assert(await page.locator('[data-fleet-run]').isHidden());
+      assert.equal(await page.locator('[data-fleet-sample]:visible').count(), 2);
+      assert.equal(await page.locator('[data-fleet-aws] tbody tr:visible').count(), 8);
+      assert(await page.locator('[data-fleet-match]').isHidden());
       assert.match(await page.locator('h2#fleet + p').innerText(), /40,000 WebSockets/);
       assert.equal(await page.locator('.load-results [data-result]:visible').count(), 4);
       assert.equal(await page.locator('.load-results [data-breakdown]:visible').count(), 4);

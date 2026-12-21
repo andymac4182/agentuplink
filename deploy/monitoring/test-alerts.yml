@@ -3,6 +3,35 @@ rule_files:
   - alerts.yml
 evaluation_interval: 1m
 tests:
+  - name: A brief lease delay is visible only on the affected reachable relay
+    interval: 5s
+    input_series:
+      - series: 'up{job="agent-uplink-relay",instance="healthy"}'
+        values: '1x24'
+      - series: 'up{job="agent-uplink-relay",instance="delayed"}'
+        values: '1x24'
+      - series: 'up{job="agent-uplink-relay",instance="down"}'
+        values: '0x24'
+      - series: 'up{job="other",instance="delayed"}'
+        values: '1x24'
+      - series: 'tunnel_relay_actor_maintenance_oldest_confirmed_lease_age_milliseconds{job="agent-uplink-relay",instance="healthy"}'
+        values: '21999x24'
+      - series: 'tunnel_relay_actor_maintenance_oldest_confirmed_lease_age_milliseconds{job="agent-uplink-relay",instance="delayed"}'
+        values: '10500x5 22000 10500x17'
+      - series: 'tunnel_relay_actor_maintenance_oldest_confirmed_lease_age_milliseconds{job="agent-uplink-relay",instance="down"}'
+        values: '29000x24'
+      - series: 'tunnel_relay_actor_maintenance_oldest_confirmed_lease_age_milliseconds{job="other",instance="delayed"}'
+        values: '29000x24'
+    promql_expr_test:
+      - expr: sum by (job, instance, severity) (ALERTS{alertstate="firing",alertname="AgentUplinkLeaseRenewalLate"})
+        eval_time: 1m
+        exp_samples:
+          - labels: '{job="agent-uplink-relay",instance="delayed",severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertstate="firing",alertname="AgentUplinkLeaseRenewalLate"}
+        eval_time: 2m
+        exp_samples: []
+
   - name: Normal data-socket replacement permits a temporary third socket
     interval: 1m
     input_series:

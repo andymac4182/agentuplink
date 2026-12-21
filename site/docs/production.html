@@ -49,6 +49,67 @@
       </div>
       <p class="traffic-note">For 1,000 requests/s on each member, enter 2,000 and select the active pair. Switch to the offline case to plan for one survivor. Estimates assume an even split, five-minute rotations and 30-second leases renewed every ten seconds. The online count excludes disconnected exits.</p>
     </section>
+    <section class="fleet-evidence" data-fleet-aws aria-labelledby="fleet-aws">
+      <h3 id="fleet-aws">Measured with 20,000 exits online</h3>
+      <p>One relay served a tenant with 25,000 registered exits on a 64-core EC2 host. All 20,000 connected exits rotated their data sockets. Each column shows verified <strong>requests/s per exit</strong> and p95 latency. For the pair, the rate is the slower member’s average and latency covers the whole group.</p>
+      <label class="fleet-run" hidden>Maximum calls in flight
+        <select data-fleet-run>
+          <option value="first">16 pinned · 24 for the pair</option><option value="more">24 pinned · 48 for the pair</option>
+        </select>
+      </label>
+      <div data-fleet-sample="first">
+      <p>The caller verified <strong>653,524 calls</strong> pinned to A with up to 16 in flight and <strong>490,297 calls</strong> through the pair with up to 24 in flight.</p>
+      <table aria-label="Requests per second per exit and p95 latency with up to 16 pinned calls or 24 group calls in flight">
+        <thead><tr><th scope="col">Payload</th><th scope="col">Pinned A</th><th scope="col">Active pair</th></tr></thead>
+        <tbody><tr><th scope="row">256 B reply</th>
+      <td data-route-rate="id" data-rate="1563.33">
+        <strong>1,563.33</strong><span>12.83 ms</span>
+      </td><td data-route-rate="pair" data-rate="532.41">
+        <strong>532.41</strong><span>31.63 ms</span>
+      </td></tr><tr><th scope="row">64 KiB each way</th>
+      <td data-route-rate="id" data-rate="1495.73">
+        <strong>1,495.73</strong><span>14.18 ms</span>
+      </td><td data-route-rate="pair" data-rate="509.38">
+        <strong>509.38</strong><span>32.90 ms</span>
+      </td></tr><tr><th scope="row">1 MiB upload</th>
+      <td data-route-rate="id" data-rate="512.22">
+        <strong>512.22</strong><span>37.09 ms</span>
+      </td><td data-route-rate="pair" data-rate="446.68">
+        <strong>446.68</strong><span>40.32 ms</span>
+      </td></tr><tr><th scope="row">4 MiB reply</th>
+      <td data-route-rate="id" data-rate="155.04">
+        <strong>155.04</strong><span>210.05 ms</span>
+      </td><td data-route-rate="pair" data-rate="156.51">
+        <strong>156.51</strong><span>90.82 ms</span>
+      </td></tr></tbody>
+      </table>
+      <p>Both members reached 1,000 small replies/s together in <strong>3 of 335 seconds</strong>. Both runs used 128 KiB of initial credit. The caller offered up to 1,750 starts/s for A or 2,950/s for the pair.</p>
+    </div><div data-fleet-sample="more">
+      <p>The caller verified <strong>750,452 calls</strong> pinned to A with up to 24 in flight and <strong>350,079 calls</strong> through the pair with up to 48 in flight.</p>
+      <table aria-label="Requests per second per exit and p95 latency with up to 24 pinned calls or 48 group calls in flight">
+        <thead><tr><th scope="col">Payload</th><th scope="col">Pinned A</th><th scope="col">Active pair</th></tr></thead>
+        <tbody><tr><th scope="row">256 B reply</th>
+      <td data-route-rate="id" data-rate="1842.04">
+        <strong>1,842.04</strong><span>20.13 ms</span>
+      </td><td data-route-rate="pair" data-rate="522.44">
+        <strong>522.44</strong><span>57.76 ms</span>
+      </td></tr><tr><th scope="row">64 KiB each way</th>
+      <td data-route-rate="id" data-rate="1573.53">
+        <strong>1,573.53</strong><span>23.71 ms</span>
+      </td><td>Not run</td></tr><tr><th scope="row">1 MiB upload</th>
+      <td data-route-rate="id" data-rate="489.19">
+        <strong>489.19</strong><span>62.40 ms</span>
+      </td><td>Not run</td></tr><tr><th scope="row">4 MiB reply</th>
+      <td data-route-rate="id" data-rate="158.91">
+        <strong>158.91</strong><span>162.69 ms</span>
+      </td><td>Not run</td></tr></tbody>
+      </table>
+      <p>Both members reached 1,000 small replies/s together in <strong>1 of 335 seconds</strong>. Both runs offered up to 2,950 starts/s. A used 128 KiB of initial credit. The pair used larger queues and a 512 KiB ceiling. During rotation the relay counted 40,015 slots, including reserved replacements. That exceeded the test’s 40,008 socket limit. The test stopped before the other three sizes. The peak number of open connections is unknown.</p>
+    </div>
+      <p data-fleet-match hidden aria-live="polite"></p>
+      <p data-fleet-cut><strong>When a data socket dropped</strong>, the busy exit recovered once and all 48 concurrent 4 MiB downloads matched their receipts. The replacement carried 1 MiB in 12.89 ms. Caller p95 was 654.85 ms, including 250 ms at the test service.</p>
+      <p>All traffic stayed on this host with disk-backed Redis. Test CloudFront and your own network separately. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/exit-fleets.md#20000-online-exits-on-ec2">See the setup, per-second results and limits</a>.</p>
+    </section>
     <p data-fleet-measured><strong>What we measured on a laptop.</strong> With 25,000 exits registered and 1,024 online, every connected exit rotated its data socket. One exit served 1,145.06 requests/s with 256 B replies and 130.97/s with 4 MiB replies. All 399,084 responses matched across four sizes. Only the smallest averaged over 1,000/s. It reached that rate in 260 of 335 full seconds. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/exit-fleets.md#one-busy-exit-among-1024-online">Repeat the direct loopback test</a>.</p>
     <p><strong>A connected exit can be unavailable.</strong> If an idle exit’s identity lookup times out, the relay blocks requests to it while it checks the credential and owner again. Both reads share two seconds. A group can use a healthy sibling. A pinned request cannot switch exits. If Redis stays unavailable, both exits can lose their sessions.</p>
     <p>Set <code>max_devices</code> above the expected simultaneous sessions. Its default is 1,024 per relay. Allow eight additional sockets for staggered replacement on the device listener, plus headroom for handshakes, callers and monitoring. Use the <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/exit-fleets.md">fleet test and upgrade guide</a> to check the catalog, leases and rotations with real connections.</p>
@@ -189,7 +250,7 @@
       </div>
       <details class="delay-times">
     <summary>Where did the slowest calls wait?</summary>
-    <p>On one Mac, we added a delay to one part of the path at a time. Each test used two exits and 12 calls in flight. These figures are the middle values from four runs, independent of the AWS results above.</p>
+    <p>On one Mac, we added a delay to one part of the path at a time. Each test used two exits and 12 calls in flight. These figures are the middle values from four earlier runs. The test forwarder could add delay of its own. Repeat the test with the current scripts before sizing a deployment.</p>
     <div class="delay-pair">
       <div><strong>Whole request · p95</strong><dl><div><dt>No added delay</dt><dd>26.06 ms</dd></div><div><dt>Service +10 ms</dt><dd>13.89 ms</dd></div><div><dt>Redis +2 ms</dt><dd>25.31 ms</dd></div><div><dt>Caller +10 ms · Node defaults</dt><dd>13.97 ms</dd></div><div><dt>Caller +10 ms · tuned</dt><dd>15.65 ms</dd></div><div><dt>Tunnel +10 ms · 128 KiB</dt><dd>26.49 ms</dd></div><div><dt>Tunnel +10 ms · 512 KiB</dt><dd>25.86 ms</dd></div><div><dt>Tunnel +10 ms · 1 MiB</dt><dd>25.67 ms</dd></div></dl></div>
       <div><strong>Slowest 5% · mean stage times</strong><dl><div><dt>Start to origin</dt><dd>22.77 ms</dd></div><div><dt>Upload and check</dt><dd>0.02 ms</dd></div><div><dt>Service work</dt><dd>0.00 ms</dd></div><div><dt>Return headers</dt><dd>7.22 ms</dd></div><div><dt>Read and check reply</dt><dd>0.23 ms</dd></div><div><dt>Whole request</dt><dd>30.03 ms</dd></div></dl></div>
@@ -220,7 +281,7 @@
       </div>
       <details class="delay-times">
     <summary>Where did the slowest calls wait?</summary>
-    <p>On one Mac, we added a delay to one part of the path at a time. Each test used two exits and 12 calls in flight. These figures are the middle values from four runs, independent of the AWS results above.</p>
+    <p>On one Mac, we added a delay to one part of the path at a time. Each test used two exits and 12 calls in flight. These figures are the middle values from four earlier runs. The test forwarder could add delay of its own. Repeat the test with the current scripts before sizing a deployment.</p>
     <div class="delay-pair">
       <div><strong>Whole request · p95</strong><dl><div><dt>No added delay</dt><dd>24.77 ms</dd></div><div><dt>Service +10 ms</dt><dd>18.50 ms</dd></div><div><dt>Redis +2 ms</dt><dd>27.50 ms</dd></div><div><dt>Caller +10 ms · Node defaults</dt><dd>97.98 ms</dd></div><div><dt>Caller +10 ms · tuned</dt><dd>16.91 ms</dd></div><div><dt>Tunnel +10 ms · 128 KiB</dt><dd>30.75 ms</dd></div><div><dt>Tunnel +10 ms · 512 KiB</dt><dd>29.73 ms</dd></div><div><dt>Tunnel +10 ms · 1 MiB</dt><dd>41.50 ms</dd></div></dl></div>
       <div><strong>Slowest 5% · mean stage times</strong><dl><div><dt>Start to origin</dt><dd>30.66 ms</dd></div><div><dt>Upload and check</dt><dd>0.76 ms</dd></div><div><dt>Service work</dt><dd>0.00 ms</dd></div><div><dt>Return headers</dt><dd>12.76 ms</dd></div><div><dt>Read and check reply</dt><dd>1.69 ms</dd></div><div><dt>Whole request</dt><dd>46.23 ms</dd></div></dl></div>
@@ -251,7 +312,7 @@
       </div>
       <details class="delay-times">
     <summary>Where did the slowest calls wait?</summary>
-    <p>On one Mac, we added a delay to one part of the path at a time. Each test used two exits and 12 calls in flight. These figures are the middle values from four runs, independent of the AWS results above.</p>
+    <p>On one Mac, we added a delay to one part of the path at a time. Each test used two exits and 12 calls in flight. These figures are the middle values from four earlier runs. The test forwarder could add delay of its own. Repeat the test with the current scripts before sizing a deployment.</p>
     <div class="delay-pair">
       <div><strong>Whole request · p95</strong><dl><div><dt>No added delay</dt><dd>56.11 ms</dd></div><div><dt>Service +10 ms</dt><dd>34.49 ms</dd></div><div><dt>Redis +2 ms</dt><dd>61.65 ms</dd></div><div><dt>Caller +10 ms · Node defaults</dt><dd>67.45 ms</dd></div><div><dt>Caller +10 ms · tuned</dt><dd>66.97 ms</dd></div><div><dt>Tunnel +10 ms · 128 KiB</dt><dd>159.17 ms</dd></div><div><dt>Tunnel +10 ms · 512 KiB</dt><dd>54.72 ms</dd></div><div><dt>Tunnel +10 ms · 1 MiB</dt><dd>75.18 ms</dd></div></dl></div>
       <div><strong>Slowest 5% · mean stage times</strong><dl><div><dt>Start to origin</dt><dd>24.52 ms</dd></div><div><dt>Upload and check</dt><dd>156.34 ms</dd></div><div><dt>Service work</dt><dd>0.01 ms</dd></div><div><dt>Return headers</dt><dd>7.29 ms</dd></div><div><dt>Read and check reply</dt><dd>0.17 ms</dd></div><div><dt>Whole request</dt><dd>188.37 ms</dd></div></dl></div>
@@ -297,7 +358,7 @@
       </div>
       <details class="delay-times">
     <summary>Where did the slowest calls wait?</summary>
-    <p>On one Mac, we added a delay to one part of the path at a time. Each test used two exits and 12 calls in flight. These figures are the middle values from four runs, independent of the AWS results above.</p>
+    <p>On one Mac, we added a delay to one part of the path at a time. Each test used two exits and 12 calls in flight. These figures are the middle values from four earlier runs. The test forwarder could add delay of its own. Repeat the test with the current scripts before sizing a deployment.</p>
     <div class="delay-pair">
       <div><strong>Whole request · p95</strong><dl><div><dt>No added delay</dt><dd>108.32 ms</dd></div><div><dt>Service +10 ms</dt><dd>87.10 ms</dd></div><div><dt>Redis +2 ms</dt><dd>102.50 ms</dd></div><div><dt>Caller +10 ms · Node defaults</dt><dd>6,178.82 ms</dd></div><div><dt>Caller +10 ms · tuned</dt><dd>138.30 ms</dd></div><div><dt>Tunnel +10 ms · 128 KiB</dt><dd>484.99 ms</dd></div><div><dt>Tunnel +10 ms · 512 KiB</dt><dd>136.83 ms</dd></div><div><dt>Tunnel +10 ms · 1 MiB</dt><dd>157.82 ms</dd></div></dl></div>
       <div><strong>Slowest 5% · mean stage times</strong><dl><div><dt>Start to origin</dt><dd>21.70 ms</dd></div><div><dt>Upload and check</dt><dd>0.03 ms</dd></div><div><dt>Service work</dt><dd>0.00 ms</dd></div><div><dt>Return headers</dt><dd>6.38 ms</dd></div><div><dt>Read and check reply</dt><dd>479.09 ms</dd></div><div><dt>Whole request</dt><dd>507.06 ms</dd></div></dl></div>

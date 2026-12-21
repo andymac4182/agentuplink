@@ -1190,6 +1190,26 @@ impl AuthorityLane {
         args: &[String],
         owner_write: bool,
     ) -> Result<T, CatalogError> {
+        self.query_eval_before(
+            tokio::time::Instant::now() + REDIS_OPERATION_TIMEOUT,
+            script,
+            keys,
+            args,
+            owner_write,
+        )
+        .await
+    }
+
+    /// Gathering renewals consumes part of the existing admission deadline.
+    /// Resolve the run binding only on the selected physical lane.
+    pub(super) async fn query_eval_before<T: FromRedisValue>(
+        &self,
+        deadline: tokio::time::Instant,
+        script: &str,
+        keys: &[String],
+        args: &[String],
+        owner_write: bool,
+    ) -> Result<T, CatalogError> {
         let dispatched = if owner_write {
             DispatchedFailure::Unknown
         } else {
@@ -1197,13 +1217,14 @@ impl AuthorityLane {
         };
         let placeholder = bound_run_id();
         reject_reserved_script_args(args, placeholder)?;
-        self.execute(
+        self.execute_before(
             async |connection, run_id| {
                 run_bound_script_command("EVAL", script, keys, args, placeholder, run_id)
                     .query_async::<T>(connection)
                     .await
             },
             dispatched,
+            deadline,
         )
         .await
     }
@@ -1271,11 +1292,28 @@ impl AuthorityLane {
         operation: impl AsyncFnOnce(&mut MultiplexedConnection, &str) -> Result<T, RedisError>,
         dispatched: DispatchedFailure,
     ) -> Result<T, CatalogError> {
+        self.execute_before(
+            operation,
+            dispatched,
+            tokio::time::Instant::now() + REDIS_OPERATION_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn execute_before<T>(
+        &self,
+        operation: impl AsyncFnOnce(&mut MultiplexedConnection, &str) -> Result<T, RedisError>,
+        dispatched: DispatchedFailure,
+        deadline: tokio::time::Instant,
+    ) -> Result<T, CatalogError> {
         let Admitted {
             mut connection,
             connection_generation,
             run_id,
-        } = self.admit().await?;
+        } = self.admit(deadline).await?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(CatalogError::Database(redis_timeout()));
+        }
         // Admission is over: this deadline covers only the authority's
         // handling of the caller's own command.  From here on the
         // command may have reached the authority, so `dispatched` decides
@@ -1330,8 +1368,7 @@ impl AuthorityLane {
     /// reconnect that exceeds it keeps running for the next command; a
     /// caller's command that times out releases the connection (see
     /// [`Self::execute`]).
-    async fn admit(&self) -> Result<Admitted, CatalogError> {
-        let deadline = tokio::time::Instant::now() + REDIS_OPERATION_TIMEOUT;
+    async fn admit(&self, deadline: tokio::time::Instant) -> Result<Admitted, CatalogError> {
         let timed_out = |_| CatalogError::Database(redis_timeout());
         let mut probed = None;
         loop {
@@ -1448,14 +1485,23 @@ impl DispatchedFailure {
     fn classify(self, error: RedisError, lost: bool) -> CatalogError {
         match self {
             Self::Definite => CatalogError::Database(error),
+            // A parse or conversion failure does not tell us whether a
+            // dispatched script committed. Treat the owner as unconfirmed.
+            Self::Unknown
+                if matches!(
+                    error.kind(),
+                    redis::ErrorKind::Parse | redis::ErrorKind::UnexpectedReturnType
+                ) =>
+            {
+                CatalogError::WriteOutcomeUnknown(UnknownWriteCause::InvalidReply)
+            }
             Self::Unknown if lost => {
                 CatalogError::WriteOutcomeUnknown(UnknownWriteCause::ConnectionLost)
             }
             Self::Unknown if error.is_timeout() => {
                 CatalogError::WriteOutcomeUnknown(UnknownWriteCause::ReplyTimeout)
             }
-            // An actual authority reply (server error, parse failure) is a
-            // definite outcome even for an owner write.
+            // Keep explicit server refusals distinct from unreadable replies.
             Self::Unknown => CatalogError::Database(error),
         }
     }
@@ -1468,17 +1514,20 @@ impl DispatchedFailure {
     }
 }
 
-/// Whether a command failure means the physical connection is gone.  Server
-/// replies and parse failures keep the connection; a reply timeout is
-/// classified before this is consulted and releases it.
+/// A framing failure can desynchronize a physical connection. A decoded
+/// reply of the wrong type leaves its boundary intact. A timeout is handled
+/// separately and also releases the connection.
 fn lane_lost(error: &RedisError) -> bool {
-    error.is_io_error() || error.is_connection_dropped()
+    error.is_io_error() || error.is_connection_dropped() || error.kind() == redis::ErrorKind::Parse
 }
 
 /// Only the lane-owned run placeholder may carry the reserved marker.  Keep
 /// this check shared by EVAL and EVALSHA so the optimization cannot widen the
 /// accepted argument language.
-fn reject_reserved_script_args(args: &[String], placeholder: &str) -> Result<(), CatalogError> {
+pub(super) fn reject_reserved_script_args(
+    args: &[String],
+    placeholder: &str,
+) -> Result<(), CatalogError> {
     if args
         .iter()
         .any(|arg| arg.starts_with(BOUND_RUN_MARKER) && arg != placeholder)
@@ -1565,6 +1614,40 @@ mod tests {
             .extract_error()
             .expect_err("NOPERM is an error");
         assert!(!is_noscript(&noperm));
+    }
+
+    #[tokio::test]
+    async fn expired_renewal_admission_never_dispatches_on_a_ready_lane() {
+        let mut server = FakeAuthority::start("lane-run-a").await;
+        let catalog = super::super::RedisCatalog::connect_for_recovery(
+            &server.url(),
+            "test-admission",
+            "test-incarnation",
+        )
+        .await
+        .unwrap();
+        let lane = catalog.maintenance_lane();
+        let expired = lane
+            .query_eval_before::<redis::Value>(
+                tokio::time::Instant::now(),
+                "return 'expired'",
+                &[],
+                &[],
+                true,
+            )
+            .await;
+        assert!(matches!(expired, Err(CatalogError::Database(e)) if e.is_timeout()));
+        // A later command on the same ordered connection witnesses that
+        // the expired one never reached the primary.
+        lane.query_eval::<redis::Value>("return 'fresh'", &[], &[], true)
+            .await
+            .unwrap();
+        let command = server.next_script_command().await;
+        assert_eq!(command.name, "EVAL");
+        assert_eq!(command.args[0], b"return 'fresh'");
+        assert!(server.script_commands.try_recv().is_err());
+        drop(catalog);
+        server.shutdown().await;
     }
 
     #[tokio::test]
@@ -3068,7 +3151,7 @@ mod tests {
     }
 
     #[test]
-    fn lane_loss_classification_is_transport_only() {
+    fn lane_loss_includes_framing_but_not_a_decoded_type_mismatch() {
         assert!(lane_lost(&RedisError::from(std::io::Error::from(
             std::io::ErrorKind::BrokenPipe
         ))));
@@ -3079,10 +3162,38 @@ mod tests {
             redis::ErrorKind::UnexpectedReturnType,
             "wrong value type"
         ))));
-        assert!(!lane_lost(&RedisError::from((
+        assert!(lane_lost(&RedisError::from((
             redis::ErrorKind::Parse,
             "malformed reply"
         ))));
+    }
+
+    #[test]
+    fn dispatched_owner_writes_need_a_trustworthy_reply() {
+        for kind in [
+            redis::ErrorKind::Parse,
+            redis::ErrorKind::UnexpectedReturnType,
+        ] {
+            let error = RedisError::from((kind, "unreadable reply"));
+            let lost = lane_lost(&error);
+            assert!(matches!(
+                DispatchedFailure::Unknown.classify(error.clone(), lost),
+                CatalogError::WriteOutcomeUnknown(UnknownWriteCause::InvalidReply)
+            ));
+            assert!(matches!(
+                DispatchedFailure::Definite.classify(error, lost),
+                CatalogError::Database(_)
+            ));
+        }
+        let denied = RedisError::from((
+            redis::ErrorKind::Server(redis::ServerErrorKind::NoPerm),
+            "refused",
+        ));
+        assert!(!lane_lost(&denied));
+        assert!(matches!(
+            DispatchedFailure::Unknown.classify(denied, false),
+            CatalogError::Database(_)
+        ));
     }
 
     /// M6-C65 review: a token re-binding needs a token acknowledged at most

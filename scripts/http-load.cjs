@@ -35,15 +35,36 @@ const pathTimingHistogramHighest = 60_000_000;
 const pathTimingMaxDurationNs = BigInt(pathTimingHistogramHighest) * 1000n;
 const limit = (n, min, max) => Number.isSafeInteger(n) && min <= n && n <= max;
 
-function sessionsReady(plan, { sampled }) {
-  if (sampled.ready.min !== 1) return false;
-  if (plan.expectedSessions === undefined) return sampled.deviceSessions.min === 2;
+function sessionsFailureCode(plan, { sampled }) {
+  if (sampled.ready.min !== 1) return 'EXIT_NOT_READY';
+  if (plan.expectedSessions === undefined) {
+    return sampled.deviceSessions.min === 2 ? null : 'EXIT_NOT_READY';
+  }
   const expected = plan.expectedSessions;
-  return sampled.deviceSessions.min === expected && sampled.deviceSessions.max === expected &&
-    limit(sampled.deviceSockets.min, 2 * expected - (plan.fleetRecovery === true ? 1 : 0), 3 * expected) &&
-    limit(sampled.deviceSockets.max, Math.max(2 * expected, sampled.deviceSockets.min),
-      2 * expected + Math.min(expected, 8)) &&
-    sampled.sessionsOwnerWriteUnknown.max === 0;
+  if (sampled.deviceSessions.min !== expected || sampled.deviceSessions.max !== expected ||
+      sampled.sessionsOwnerWriteUnknown.max !== 0) return 'EXIT_NOT_READY';
+
+  const lower = 2 * expected - (plan.fleetRecovery === true ? 1 : 0);
+  const upper = 2 * expected + Math.min(expected, 8);
+  const validRange = (range, max) => limit(range?.min, lower, max) &&
+    limit(range?.max, Math.max(2 * expected, range.min), max);
+  // Older relays expose only deviceSockets. A reserved replacement can
+  // be counted before it connects, while a retired transport can still be
+  // consuming an ingress permit after its writer leaves the actor.
+  const {deviceSocketSlots:slots, deviceIngressPermits:permits, deviceIngressHighWater:high} = sampled;
+  if (slots !== undefined || permits !== undefined || high !== undefined) {
+    if (![slots, permits].every(r => Number.isSafeInteger(r?.min) && Number.isSafeInteger(r?.max))) {
+      return 'EXIT_NOT_READY';
+    }
+    if (!validRange(slots, 3 * expected) || !validRange(permits, upper)) return 'EXIT_SOCKET_BUDGET';
+    if (high !== undefined && (!validRange(high, upper) || high.min < Math.max(2 * expected, permits.min) ||
+        high.max < permits.max)) return 'EXIT_SOCKET_BUDGET';
+  }
+  return validRange(sampled.deviceSockets, upper) ? null : 'EXIT_SOCKET_BUDGET';
+}
+
+function sessionsReady(plan, sample) {
+  return sessionsFailureCode(plan, sample) === null;
 }
 
 function validate(c) {
@@ -739,7 +760,8 @@ async function runSingleStep(c, resources) {
     if (metrics && samples.length >= 2) {
       try {
         summary = metrics.summarize(samples);
-        if (!sessionsReady(c, summary)) failures.add('EXIT_NOT_READY');
+        const failure = sessionsFailureCode(c, summary);
+        if (failure) failures.add(failure);
       } catch { failures.add('METRICS_INVALID'); }
     }
     // The fixed-size receipt ledger bounds the number of local requests.
@@ -1279,9 +1301,8 @@ async function runParallelStep(c, sizes, callerOnly, resources) {
       if (samples.length >= 2) {
         try {
           summary = metrics.summarize(samples);
-          if (!sessionsReady(c, summary)) {
-            aggregate.failures.add('EXIT_NOT_READY');
-          }
+          const failure = sessionsFailureCode(c, summary);
+          if (failure) aggregate.failures.add(failure);
         } catch { aggregate.failures.add('METRICS_INVALID'); }
       }
     }
@@ -1431,7 +1452,7 @@ async function callerControl(c) {
     callerCpuMs:s.generatorCpuMs, hostBusyPercent:s.hostBusyPercent};
 }
 
-module.exports = {validate, sessionsReady, classify, stats, parsePathTiming, pathTimingStats, runStep, SlowestPaths};
+module.exports = {validate, sessionsReady, sessionsFailureCode, classify, stats, parsePathTiming, pathTimingStats, runStep, SlowestPaths};
 if (!isMainThread) {
   // The parent sends all configuration over this private message channel. In
   // particular, credentials are never placed in workerData, argv or env.

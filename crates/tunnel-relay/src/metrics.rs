@@ -198,12 +198,18 @@ pub(crate) fn consumer_refusals() -> BTreeMap<(&'static str, &'static str), u64>
     refusals
 }
 
+pub(crate) struct SessionSockets {
+    pub(crate) attached: u8,
+    pub(crate) slots: u8,
+}
+
 /// Fixed-size counts only. Scraping never builds or sorts per-session
 /// diagnostics, and never clones stream, session or connection names.
 #[derive(Default, Debug, Eq, PartialEq)]
 pub(crate) struct SessionTotals {
     count: u64,
-    sockets: u64,
+    pub(crate) sockets: u64,
+    pub(crate) socket_slots: u64,
     streams: u64,
     rotating: u64,
     phases: [u64; ROTATION_PHASES.len()],
@@ -216,14 +222,15 @@ impl SessionTotals {
     pub(crate) fn record(
         &mut self,
         phase: &str,
-        sockets: u8,
+        sockets: SessionSockets,
         streams: usize,
         unknown: bool,
         queued: usize,
         replay: usize,
     ) {
         self.count += 1;
-        self.sockets += u64::from(sockets);
+        self.sockets += u64::from(sockets.attached);
+        self.socket_slots += u64::from(sockets.slots);
         self.streams += usize_u64(streams);
         self.rotating += u64::from(phase != "active");
         if let Some(index) = ROTATION_PHASES.iter().position(|p| *p == phase) {
@@ -258,7 +265,10 @@ impl From<&crate::RelaySnapshot> for ActorMetrics {
         for session in &full.sessions {
             sessions.record(
                 &session.phase,
-                session.sockets,
+                SessionSockets {
+                    attached: session.attached_sockets,
+                    slots: session.sockets,
+                },
                 session.streams.len(),
                 session.owner_write_unknown.is_some(),
                 session.queue_bytes,
@@ -767,13 +777,13 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
     counter(
         &mut out,
         "tunnel_relay_actor_maintenance_due_dispatches_total",
-        "Authority maintenance rounds dispatched from the due-work batch.",
+        "Authority maintenance dispatches that renew an owner lease or read back an uncertain owner write.",
         load.maintenance_due_dispatches,
     );
     counter(
         &mut out,
         "tunnel_relay_actor_maintenance_identity_rechecks_total",
-        "Ordinary identity rechecks actually dispatched by authority maintenance.",
+        "Authority maintenance dispatches that perform only an ordinary device identity recheck.",
         load.maintenance_identity_rechecks,
     );
     counter(
@@ -843,8 +853,26 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
     gauge(
         &mut out,
         "tunnel_relay_device_sockets",
-        "Device sockets attached to live sessions.",
+        "Control and data carriers attached to live sessions owned by this relay.",
         sessions.sockets,
+    );
+    gauge(
+        &mut out,
+        "tunnel_relay_device_socket_slots",
+        "Live or reserved protocol slots on owned sessions, including pending preparation and retirement.",
+        sessions.socket_slots,
+    );
+    gauge(
+        &mut out,
+        "tunnel_relay_device_ingress_permits_in_use",
+        "Authenticated device socket permits held on local ingress across admission profiles.",
+        load.device_ingress_permits,
+    );
+    gauge(
+        &mut out,
+        "tunnel_relay_device_ingress_permits_high_water",
+        "Highest simultaneous local device ingress permit count since this relay handle started.",
+        load.device_ingress_permits_high_water,
     );
     gauge(
         &mut out,

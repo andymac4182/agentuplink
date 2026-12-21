@@ -81,10 +81,54 @@ test('fleet reports require live owners, steady session samples and scheduled ro
   assert.match(view(failure), /Write outcome unknown/)
   assert.match(view(failure), /class="fail">Fail/)
   assert.doesNotMatch(view({...failure, failureClass:'opaque'}), /opaque/)
+  for (const failureClass of ['write_unknown_connection', 'write_unknown_reply']) {
+    assert.match(view({...failure, failureClass}), /Write outcome unknown/)
+  }
+  const lost = {failure:'session check', failedCountsPhase:'startup', failedCounts:{
+    connected:19998, ready:4555, not_ready:15443, startup_count:19998, session_changes:0,
+    socket_timeouts:0, recoveries_sum:0, rotated:0, rotatedSinceVerification:0, extra:'opaque'}}
+  const startupFailure = view({...setup,...lost}, {steps:[]})
+  assert.match(startupFailure, /class="fail">Fail/)
+  assert.match(startupFailure, /1,563 owner pages/)
+  assert.match(startupFailure, /SDK session check failed at startup\. Worker reported 19,998 connected, 4,555 ready, 15,443 unready/)
+  assert.match(startupFailure, /19,998 started, 0 session changes, 0 socket timeouts, 0 recoveries, 0 rotated, 0 rotated since/)
+  assert.doesNotMatch(startupFailure, /opaque|Connected exit fleet/)
+  const snapshot = view({...lost, failedCountsPhase:'snapshot', failedCounts:{
+    ready:17, connected:-1, not_ready:'opaque', recoveries_sum:0.5, rotated:true,
+    socket_timeouts:[1], startup_count:2 ** 53, session_changes:{value:1}, extra:'opaque'}})
+  assert.match(snapshot, /SDK session check failed during a snapshot\. Worker reported 17 ready<\/p>/)
+  assert.doesNotMatch(snapshot, /opaque|Connected exit fleet/)
+  for (const invalid of [{failedCountsPhase:'opaque'}, {failure:'opaque'}, {failedCounts:null},
+    {failedCounts:{ready:'opaque'}}, {failedCounts:[1]}, {failedCounts:'opaque'}]) {
+    assert.doesNotMatch(view({...setup,...lost,...invalid}), /opaque|SDK session check/)
+  }
   const ramp = {sampleCount:101,durationMs:100000,peakQueue:80,queueCapacity:128,peakDevicePressure:1,
     uncertainOwners:0,deviceRefusals:0,registrationConflicts:0,peakSessions:20000,peakSockets:40004,
     actorBusyMicroseconds:50000000,extra:'opaque'}
   assert.match(view({ramp}), /peak queue 80 of 128/)
+  const watch = {...ramp, peakLeaseAgeMs:29470, peakMaintenanceQueued:13000, peakMaintenanceInFlight:64,
+    peakSocketSlots:40015, peakIngressPermits:40008, identityLookupErrors:0, identityTimeouts:0,
+    renewErrors:0, unknownOwnerWrites:0, unknownOwnerReadbacks:0, authoritySessionClosures:0,
+    dueDispatches:10000, identityRechecks:60000}
+  const healthyRamp = view({ramp:watch})
+  assert.match(healthyRamp, /class="pass">Pass/)
+  assert.match(healthyRamp, /40,015 protocol slots/)
+  assert.match(healthyRamp, /40,008 ingress permits/)
+  const failedRamp = view({...setup, ...lost, ramp:{...watch, peakSessions:15024,
+    peakSocketSlots:30048, peakIngressPermits:30048, peakSockets:30048, authoritySessionClosures:12}}, {steps:[]})
+  assert.match(failedRamp, /class="fail">Fail/)
+  assert.match(failedRamp, /15,024 sessions/)
+  assert.match(failedRamp, /oldest confirmed lease age 29,470/)
+  assert.match(failedRamp, /13,000 queued/)
+  assert.match(failedRamp, /12 authority closures/)
+  assert.doesNotMatch(failedRamp, /opaque/)
+  for (const changed of [{peakSocketSlots:60001}, {peakIngressPermits:40009}, {peakSocketSlots:undefined},
+    {peakLeaseAgeMs:30000}, {authoritySessionClosures:1}, {identityTimeouts:'opaque'}, {renewErrors:undefined},
+    {peakMaintenanceInFlight:65}, {peakMaintenanceQueued:20001}]) {
+    const html = view({ramp:{...watch,...changed}})
+    assert.match(html, /class="fail">Fail/)
+    assert.doesNotMatch(html, /opaque/)
+  }
   const rampProcesses = {relay:{peakSampledRssKiB:67890}, idleSdk:{peakSampledRssKiB:98765}}
   assert.match(view({ramp,rampProcesses}), /Peak sampled memory during connection ramp/)
   assert.match(view({ramp}), /actor busy at least 50/)
@@ -188,6 +232,47 @@ test('fleet reports require live owners, steady session samples and scheduled ro
     assert.match(view(changes), /class="fail">Fail/)
     assert.doesNotMatch(view(changes), /opaque/)
   }
+  const optional = {...valid, metrics:{...valid.metrics, sampled:{...sampled,
+    deviceSocketSlots:{min:40000,max:40015}, deviceIngressPermits:{min:40000,max:40008}}}}
+  const optionalView = view({}, {steps:[optional]})
+  assert.match(optionalView, /class="pass">Pass/)
+  assert.match(optionalView, /Peak live or reserved socket slots/)
+  const withPeak = (s, min, max) => ({...s, metrics:{...optional.metrics,
+    sampled:{...optional.metrics.sampled, deviceIngressPermits:{min:40000,max:40001},
+      deviceIngressHighWater:{min,max}}}})
+  const peakRamp = {...watch,peakIngressPermits:40000,ingressHighWater:40002}
+  const observed = steps.map((s,i) => withPeak(s,40002+i,40003+i))
+  const peakView = (r, rows) => view({ramp:r}, {...suite,steps:rows})
+  const complete = peakView(peakRamp, observed)
+  assert.match(complete, /class="pass">Pass/)
+  assert.match(complete, /Highest ingress permits since relay start/)
+  assert.match(complete, /40,002 ingress permits since relay start/)
+  for (const changed of [{ingressHighWater:40009}, {ingressHighWater:39999}, {ingressHighWater:'opaque'},
+    {peakIngressPermits:40003}, {peakSocketSlots:undefined}, {ingressHighWater:40003}]) {
+    const html = peakView({...peakRamp,...changed}, observed)
+    assert.match(html, /class="fail">Fail/)
+    assert.doesNotMatch(html, /opaque/)
+  }
+  for (const invalid of [steps[2], withPeak(steps[2],40003,40005), withPeak(steps[2],40004,40009)]) {
+    assert.match(peakView(peakRamp, observed.with(2,invalid)), /class="fail">Fail/)
+  }
+  assert.match(peakView(watch, observed), /class="fail">Fail/)
+  assert.match(peakView(peakRamp, steps), /class="fail">Fail/)
+  for (const sampledChange of [
+    {deviceSocketSlots:{min:39999,max:40015}},
+    {deviceIngressPermits:{min:40000,max:40015}},
+  ]) {
+    assert.match(view({}, {steps:[{...optional, metrics:{...optional.metrics,
+      sampled:{...optional.metrics.sampled, ...sampledChange}}}]}), /class="fail">Fail/)
+  }
+  assert.match(view({}, {steps:[{...optional, metrics:{...optional.metrics,
+    sampled:{...optional.metrics.sampled, deviceIngressPermits:undefined}}}]}), /class="fail">Fail/)
+})
+
+test('renders the fixed socket-budget failure label without exposing its code', () => {
+  const html = render(report({steps:[step({failures:['EXIT_SOCKET_BUDGET']})]}))
+  assert.match(html, /the fleet socket count was outside its allowed budget/)
+  assert.doesNotMatch(html, /EXIT_SOCKET_BUDGET/)
 })
 
 test('recovery reports require the observed data cut and one retained replacement', () => {
@@ -228,6 +313,14 @@ test('recovery reports render only a valid timing prefix with fixed labels', () 
   assert.match(html, /Cut to 1 MiB[\s\S]{0,80}567\.75 ms/)
   assert.doesNotMatch(html, /ignoredField|<script>|alert\(1\)/)
 
+  const extended = scenario({recoveryTimingMs: {
+    ...burst.recoveryTimingMs, first4MiB:600, first16MiB:700, first32MiB:800, first64MiB:900, first128MiB:950
+  }})
+  for (const [amount, ms] of [[4,600], [16,700], [32,800], [64,900], [128,950]]) {
+    assert(extended.includes('Cut to ' + amount + ' MiB · ' + ms + ' ms'))
+  }
+  assert.doesNotMatch(extended, /ignoredField|<script>|alert\(1\)/)
+
   const partial = scenario({ recoveryTimingMs: { replacementTcp: 12.5, first64KiB: 34.25 } })
   assert.match(partial, /Cut to replacement TCP[\s\S]{0,80}12\.5 ms/)
   assert.match(partial, /Cut to 64 KiB[\s\S]{0,80}34\.25 ms/)
@@ -252,6 +345,8 @@ test('recovery timing labels are suppressed unless the evidence and prefix are v
     {replacementTcp: 20, first64KiB: 10, first1MiB: 30},
     {replacementTcp: '10', first64KiB: 20, first1MiB: 30},
     {replacementTcp: 10, first1MiB: 30},
+    {replacementTcp: 1, first64KiB: 2, first1MiB: 3, first16MiB: 4},
+    {replacementTcp: 1, first64KiB: 2, first1MiB: 3, first4MiB: 2},
   ]) assert.doesNotMatch(view(timing), labels)
   assert.doesNotMatch(view({replacementTcp: 1, first64KiB: 2, first1MiB: 3}, {tunnelConnectionsA: 4}), labels)
   assert.doesNotMatch(view({replacementTcp: 1, first64KiB: 2, first1MiB: 3}, {dataInterruptions: 2}), labels)
@@ -724,9 +819,31 @@ test('counts empty seconds in the per-exit diagnostic and excludes partial secon
     })],
   }))
   assert.match(html, /One-second dips by exit/)
-  assert.match(html, /Exit A<\/td><td>3<\/td><td>1<\/td><td>0<\/td><td>1 s<\/td>/)
+  assert.match(html, /Exit A<\/td><td>3<\/td><td>1<\/td><td>0<\/td><td>1 s<\/td><td>2<\/td><td>1 s<\/td>/)
+  assert.doesNotMatch(html, /Slower each second/)
   assert.match(html, /1,250 req\/s · Pass/)
   assert.doesNotMatch(html, /per-exit target was not met/)
+})
+
+test('reports simultaneous target seconds even when different members dip', () => {
+  // A and B each dip twice. Neither dips on the first or last second.
+  // The third second is missing and the large sixth bucket is drain.
+  const intervals = [[0, 1000, 1000], [1, 900, 1100], [3, 1100, 900],
+    [4, 1000, 1000], [5, 3000, 3000]].map(([second, a, b]) =>
+    ({second, ok: a + b, failed: 0, p95Ms: 1, exits: {a, b, l: 0}}))
+  const view = samples => render(report({
+    minExitRps: 1000,
+    plan: [{phase: 0, profile: 'small', requests: 0, seconds: 5}],
+    steps: [step({phase: 0, elapsedMs: 6100, ok: 14000, attempted: 14000, failed: 0,
+      exits: {a: 7000, b: 7000, l: 0}, failures: [], errors: {}, intervals: samples})],
+  }))
+  const html = view(intervals)
+  assert.match(html, /Exit A<\/td><td>5<\/td><td>2<\/td><td>0<\/td><td>2 s<\/td><td>3<\/td><td>2 s<\/td>/)
+  assert.match(html, /Exit B<\/td><td>5<\/td><td>2<\/td><td>0<\/td><td>2 s<\/td><td>3<\/td><td>2 s<\/td>/)
+  assert.match(html, /Slower each second<\/td><td>5<\/td><td>3<\/td><td>0<\/td><td>2 s<\/td><td>2<\/td><td>3 s<\/td>/)
+  assert.doesNotMatch(view(intervals.map(v => ({...v, exits: undefined}))), /One-second dips by exit/)
+  assert.doesNotMatch(view(intervals.slice(1)), /One-second dips by exit/)
+  assert.doesNotMatch(view([{...intervals[0], second: 1}, ...intervals.slice(1)]), /One-second dips by exit/)
 })
 
 test('a long drain only affects average rates, with legacy and fixed-count reports retaining full seconds', () => {
@@ -879,6 +996,25 @@ test('compares all seven test processes with the whole host on their own sample 
   assert.doesNotMatch(render(report({target:'aws',host:{cpus:4},steps:[timed]})), /Whole host|Test processes · estimate/)
 })
 
+test('whole-host fleet CPU and memory include the idle SDK worker separately from per-call costs', () => {
+  const timed = measuredStep({hostBusyPercent:97, cpuWindowMs:1000, elapsedMs:900})
+  for (const process of Object.values(timed.processes)) process.sampleElapsedMs = 2000
+  const sdk = {cpuMs:500, sampleElapsedMs:1000, cpuPercent:50, endRssKiB:1024}
+  const view = (idleSdk, extra = {}) => render(report({host:{cpus:4}, fleet:{}, ...extra,
+    steps:[{...timed, processes:{...timed.processes, idleSdk}}]}))
+  const html = view(sdk)
+  // Seven foreground roles used 0.55 cores. The fleet worker used 0.5.
+  assert.match(html, /Test processes · estimate<\/th><td>26\.3%/)
+  assert.match(html, /Idle SDK worker<\/th><td>50% · 1 MiB/)
+  assert.doesNotMatch(html, /Idle SDK worker<\/th><td>[^<]*(validated request|cores)/)
+  for (const invalid of [undefined, {cpuMs:'opaque'}, {...sdk,sampleElapsedMs:0}]) {
+    assert.doesNotMatch(view(invalid), /Test processes · estimate|opaque/)
+  }
+  const ordinary = view(sdk,{fleet:undefined})
+  assert.match(ordinary, /Test processes · estimate<\/th><td>13\.8%/)
+  assert.doesNotMatch(ordinary, /Idle SDK worker<\/th>/)
+})
+
 test('uses a common duration scale and the same slow calls for every measured stage', () => {
   const stats = (mean, max) => ({mean, p50:mean, p95:max, p99:max, max})
   const pathTiming = {
@@ -1009,6 +1145,59 @@ test('local stages use matching measured heads while Redis counters include warm
   assert.doesNotMatch(fixture('local', proxy, {failed:1, attempted:201}), cost)
   assert.doesNotMatch(fixture('aws', proxy), cost)
   assert.doesNotMatch(fixture('local', proxy, {warmupExits:null}), /Redis work per call/)
+})
+
+test('a missed target keeps reconciled observations without extrapolating CPU or passing', () => {
+  const sample = {
+    unknownPosts:0, failures:['BELOW_MIN_RPS', 'BELOW_MIN_EXIT_RPS'],
+    intervals:[{second:0,ok:200,failed:0,exits:{a:100,b:100,l:0}}],
+    metrics:{optional:{localProxy:{heads:200,stageMicroseconds:{
+      identity:80000,selection:250000,grant:120000,admission:30000,open:80000,head:990000,
+    }}}},
+    warmupExits:{a:10,b:10,l:0},redisScripts:{calls:2420,microseconds:41800},
+  }
+  const view = (change = {}, extra = {}) => render(report({minExitRps:1000,
+    steps:[measuredStep({...sample,...change})], ...extra}))
+  const observations = /Mean time inside the owning relay|Redis work per call|CPU time per validated request/
+  for (const failures of [sample.failures, [], ['ABOVE_MAX_P95'], ['ABOVE_INTERVAL_P95']]) {
+    const html = view({failures}, failures[0]?.startsWith('ABOVE') ? {minExitRps:null} : {})
+    assert.match(html, /class="fail">Fail/)
+    assert.match(html, /Target and exit selection<\/th><td>1\.25 ms/)
+    assert.match(html, /Script calls<\/th><td>11<\/td>/)
+    assert.match(html, /Relay<\/th><td>2 ms \/ validated request<\/td>/)
+    assert.match(html, /missed a performance target/)
+    assert.doesNotMatch(html, /Estimated CPU cores|core figure extrapolates/)
+  }
+  const pin = view({
+    exits:{a:200,b:0,l:0},originReceipts:{a:200,b:0},warmupExits:{a:20,b:0,l:0},
+    intervals:[{second:0,ok:200,failed:0,exits:{a:200,b:0,l:0}}],
+    hostBusyPercent:97,cpuWindowMs:1000,
+  }, {selector:'a',host:{cpus:4}})
+  assert.match(pin, /Exit A<\/th><td>0\.5 ms \/ validated request/)
+  assert.doesNotMatch(pin, /Estimated CPU cores|Test processes · estimate|Exit B<\/th><td>[0-9.]+ ms \/ validated request/)
+  const mixed = view({}, {steps:[measuredStep(sample),measuredStep({unknownPosts:0})],minExitRps:null})
+  assert.match(mixed, /Relay<\/th><td>Unavailable<\/td><td>4 cores/)
+  assert.match(mixed, /Relay<\/th><td>2 ms \/ validated request<\/td><td>2 ms \/ validated request/)
+  // Every count must reconcile even for a per-exit threshold found only by the renderer.
+  for (const change of [
+    {failures:['BELOW_MIN_RPS', 'ROTATION_MISSING']}, {failures:['opaque']},
+    {failures:Array(33).fill('BELOW_MIN_RPS')}, {attempted:201}, {unknownPosts:1},
+    // The driver emits only positive counts. An extra key is not a clean error ledger.
+    {unknownPosts:undefined}, {errors:{opaque:1}}, {errors:{TIMEOUT:0}}, {failed:1}, {bodyMismatches:{opaque:1}},
+    {originReceipts:{a:100,b:99}}, {originReceipts:null}, {originRejected:{a:0,b:1}},
+    {originAborted:{a:1,b:0},failures:[]}, {intervals:[]}, {intervals:[...sample.intervals,null]},
+    {intervals:[{...sample.intervals[0],failed:1}]},
+    {intervals:[{...sample.intervals[0],exits:{a:102,b:98,l:0}}]},
+    {intervals:[{...sample.intervals[0],second:2}]},
+    {intervals:[0,0].map(second=>({second,ok:100,failed:0,exits:{a:50,b:50,l:0}}))},
+  ]) {
+    const html = view(change)
+    assert.doesNotMatch(html, observations)
+    assert.doesNotMatch(html, /opaque|Estimated CPU cores/)
+  }
+  for (const extra of [{target:'aws'}, {selector:'a'}, {interruptAfterKiB:4096}]) {
+    assert.doesNotMatch(view({},extra), observations)
+  }
 })
 
 test('local Redis latency peaks survive a failed step without accepting arbitrary event labels', () => {

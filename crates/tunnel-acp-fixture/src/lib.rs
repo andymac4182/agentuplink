@@ -471,23 +471,34 @@ async fn run_directive(
     }
 }
 
-/// Append one synthetic side effect to the workspace ledger and flush it.
-///
-/// Opened for append and `sync_all`ed before returning, so the record is on
-/// disk before the caller crashes. An effect that is not durable by the time
-/// the process dies would make an exactly-once claim unfalsifiable.
-fn record_side_effect(name: &str) {
-    use std::io::Write as _;
+/// Concurrent prompts share this append-only ledger. A formatted write can
+/// split the name and newline into separate appends and merge two records.
+fn append_marker(writer: &mut impl std::io::Write, name: &str) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    if name.is_empty() || name.contains(['\r', '\n']) {
+        return Err(Error::from(ErrorKind::InvalidInput));
+    }
+    let record = format!("{name}\n");
+    // A second write after a short append might interleave with another turn.
+    if writer.write(record.as_bytes())? != record.len() {
+        return Err(Error::from(ErrorKind::WriteZero));
+    }
+    Ok(())
+}
 
-    let Ok(mut file) = std::fs::OpenOptions::new()
+/// Never acknowledge a turn if its effect could not be recorded durably.
+fn record_side_effect(name: &str) {
+    let result = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(SIDE_EFFECT_LEDGER)
-    else {
-        return;
-    };
-    if writeln!(file, "{name}").is_ok() {
-        let _ = file.sync_all();
+        .and_then(|mut file| {
+            append_marker(&mut file, name)?;
+            file.sync_all()
+        });
+    if result.is_err() {
+        eprintln!("synthetic agent could not persist the effect");
+        std::process::exit(1);
     }
 }
 
@@ -695,4 +706,51 @@ pub async fn run_supervise(workspace: &Path) {
     // below it would be unreachable and would only read as though it ran.
     let _handle = handle;
     std::future::pending::<()>().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::append_marker;
+    use std::io::{self, Write};
+
+    #[derive(Default)]
+    struct AppendProbe {
+        writes: Vec<Vec<u8>>,
+        short: bool,
+    }
+
+    impl Write for AppendProbe {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.writes.push(bytes.to_vec());
+            Ok(bytes.len().saturating_sub(usize::from(self.short)))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn each_marker_and_newline_share_one_append() {
+        let mut probe = AppendProbe::default();
+        for name in ["turn-0", "turn-1"] {
+            append_marker(&mut probe, name).expect("complete marker");
+        }
+        assert_eq!(probe.writes, [b"turn-0\n", b"turn-1\n"]);
+        for name in ["", "turn-2\nturn-3", "turn-4\r"] {
+            assert!(append_marker(&mut probe, name).is_err());
+        }
+        assert_eq!(probe.writes.len(), 2);
+    }
+
+    #[test]
+    fn short_append_fails_without_writing_a_suffix() {
+        let mut probe = AppendProbe {
+            short: true,
+            ..AppendProbe::default()
+        };
+        let err = append_marker(&mut probe, "turn-0").expect_err("short append");
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        assert_eq!(probe.writes.len(), 1);
+    }
 }

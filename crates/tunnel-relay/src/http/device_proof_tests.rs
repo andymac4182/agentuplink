@@ -2004,11 +2004,68 @@ async fn a_proven_device_over_capacity_gets_the_typed_non_terminal_close() {
     assert!(reattached.is_ok(), "device capacity never returned");
 }
 
+/// The local-ingress diagnostic counts only authenticated device permits:
+/// pending key proofs do not increment it, a proof refused for capacity does
+/// not increment it, and both accepted carriers release it with their socket.
+#[tokio::test]
+async fn device_ingress_permit_counter_tracks_keyproof_refusal_and_release() {
+    let relay = start_with(true, false, one_device()).await;
+    let held = relay.handle.device_ingress_permits();
+    assert_eq!(held.snapshot(), (0, 0));
+
+    let (mut control, welcome) = registered(&relay).await;
+    assert_eq!(held.snapshot(), (1, 1));
+    let data = attach_data(&relay, &mut control, &welcome.attachment_ticket).await;
+    assert_eq!(held.snapshot(), (2, 2));
+
+    // An upgraded socket still in its proof exchange has only a pending-proof
+    // slot, not a device ingress permit.
+    let mut third = open(
+        &relay,
+        "/v1/tunnel/control",
+        CONTROL_KEY_PROOF_SUBPROTOCOL,
+        None,
+    )
+    .await
+    .expect("pending proof upgrade");
+    assert_eq!(held.snapshot(), (2, 2));
+    let issued = challenge(&mut third).await;
+    send_proof(
+        &mut third,
+        relay
+            .device
+            .prove(&answer(&issued, DeviceProofRole::Control, None)),
+    )
+    .await;
+    assert_close(
+        next(&mut third).await,
+        DEVICE_PROOF_SOCKET_LIMIT_CLOSE_CODE,
+        DEVICE_PROOF_SOCKET_LIMIT_CLOSE_REASON,
+    );
+    assert_eq!(held.snapshot(), (2, 2));
+
+    drop(third);
+    drop(data);
+    drop(control);
+    timeout(BUDGET * 2, async {
+        loop {
+            if held.snapshot().0 == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("device ingress permits release with both sockets");
+    assert_eq!(held.snapshot(), (0, 2));
+}
+
 /// At a full ingress the owner can still prepare a replacement. The
 /// candidate shares the bounded data reserve and cannot admit a control.
 #[tokio::test]
 async fn full_mtls_ingress_allows_a_rotation_candidate_but_no_extra_control() {
     let relay = start_with(false, true, one_device()).await;
+    let held = relay.handle.device_ingress_permits();
     let mut control = open(&relay, "/v1/tunnel/control", CONTROL_SUBPROTOCOL, None)
         .await
         .expect("control");
@@ -2026,11 +2083,13 @@ async fn full_mtls_ingress_allows_a_rotation_candidate_but_no_extra_control() {
         relay.mtls_admission.available_permits(),
         MAX_ROTATION_SOCKET_OVERLAP
     );
+    assert_eq!(held.snapshot(), (2, 2));
     let prepare = request_rotation(&mut control, &registered).await;
     assert_eq!(
         prepare.attachment_purpose,
         DataAttachmentPurpose::RotationCandidate
     );
+    assert_eq!(held.snapshot(), (2, 2));
     let _candidate = open(
         &relay,
         "/v1/tunnel/data",
@@ -2044,12 +2103,14 @@ async fn full_mtls_ingress_allows_a_rotation_candidate_but_no_extra_control() {
         relay.mtls_admission.available_permits(),
         MAX_ROTATION_SOCKET_OVERLAP - 1
     );
+    assert_eq!(held.snapshot(), (3, 3));
     let denied = open(&relay, "/v1/tunnel/control", CONTROL_SUBPROTOCOL, None)
         .await
         .expect_err("data headroom cannot admit a control");
     let (status, body) = refused_status(denied);
     assert_eq!(status, 429);
     assert!(body.contains("SOCKET_LIMIT"), "{body}");
+    assert_eq!(held.snapshot(), (3, 3));
 }
 
 /// The mTLS permit is taken before the upgrade,

@@ -38,6 +38,20 @@ const CHUNK: usize = 64 * 1024;
 const SERVICE: &str = "11111111-1111-4111-8111-111111111111";
 const EXIT: &str = "22222222-2222-4222-8222-222222222222";
 
+// Keep this byte-for-byte equivalent to scripts/http-load-origin.cjs's
+// localPayload. The first 256 bytes retain the fill value; every later
+// complete little-endian word depends on its offset so a repeated block fails
+// the caller's incremental response check.
+fn local_payload(size: usize, fill: u8) -> Vec<u8> {
+    let mut body = vec![fill; size];
+    let seed = u32::from(fill).wrapping_mul(0x0101_0101);
+    for offset in (256..size.saturating_sub(3)).step_by(4) {
+        let word = (offset as u32 / 4).wrapping_mul(0x9e37_79b1) ^ seed;
+        body[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    body
+}
+
 // A separate bit for each possible request, including 64 warm-up slots.
 // HTTP/2 can deliver the requests out of index order.
 struct Receipts {
@@ -91,8 +105,8 @@ impl Fixture {
             authorization: format!("Bearer {token}"),
             receipts: Receipts::new(limit),
             rejected: AtomicBool::new(false),
-            upload: Bytes::from(vec![b'x'; if upload { MIB } else { 0 }]),
-            reply: Bytes::from(vec![b'z'; if upload { 256 } else { 4 * MIB }]),
+            upload: Bytes::from(local_payload(if upload { MIB } else { 0 }, b'x')),
+            reply: Bytes::from(local_payload(if upload { 256 } else { 4 * MIB }, b'z')),
         }
     }
 }
@@ -341,29 +355,96 @@ mod tests {
             .unwrap()
     }
 
+    fn download_request() -> Request {
+        Request::builder()
+            .method(Method::GET)
+            .uri("/load/0/0?upload=0&download=4194304")
+            .version(Version::HTTP_2)
+            .header("x-service-id", SERVICE)
+            .header("x-exit-node-id", EXIT)
+            .header("authorization", "Bearer test")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[test]
+    fn local_payload_matches_node_boundary_vectors_and_standard_sizes() {
+        assert!(local_payload(0, 0x7a).is_empty());
+        assert_eq!(local_payload(255, 0x7a), vec![0x7a; 255]);
+
+        let boundary = local_payload(264, 0x7a);
+        assert_eq!(
+            &boundary[252..260],
+            &[0x7a, 0x7a, 0x7a, 0x7a, 0x3a, 0x16, 0xa4, 0xf7]
+        );
+        assert_eq!(&boundary[260..], &[0x8b, 0x9f, 0x6f, 0x56]);
+
+        let medium = local_payload(65536, 0x78);
+        assert_eq!(
+            &medium[252..260],
+            &[0x78, 0x78, 0x78, 0x78, 0x38, 0x14, 0xa6, 0xf5]
+        );
+        assert_eq!(
+            &medium[65528..],
+            &[0xe6, 0x34, 0x85, 0xd9, 0x37, 0xbe, 0x4c, 0x38]
+        );
+
+        let upload = local_payload(MIB, 0x78);
+        assert_eq!(upload.len(), MIB);
+        assert_eq!(
+            &upload[MIB - 8..],
+            &[0xe6, 0x74, 0x2d, 0xd2, 0x37, 0xfe, 0xf4, 0x30]
+        );
+
+        let download = local_payload(4 * MIB, 0x7a);
+        assert_eq!(download.len(), 4 * MIB);
+        assert_eq!(
+            &download[252..260],
+            &[0x7a, 0x7a, 0x7a, 0x7a, 0x3a, 0x16, 0xa4, 0xf7]
+        );
+        assert_eq!(
+            &download[4 * MIB - 8..],
+            &[0xe4, 0x76, 0xdb, 0x24, 0x35, 0xfc, 0xa2, 0x86]
+        );
+    }
+
     #[tokio::test]
     async fn only_one_matching_upload_gets_a_receipt() {
         let f = Arc::new(Fixture::new("test", true, 1));
         let submit = |r| respond(State(f.clone()), Path((0, 0)), r);
-        let response = submit(request(vec![b'x'; MIB])).await.unwrap();
+        let response = submit(request(local_payload(MIB, b'x'))).await.unwrap();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let expected_reply = local_payload(256, b'z');
         assert_eq!(&bytes[..6], b"a:0:0\n");
-        assert_eq!(&bytes[6..], &[b'z'; 256]);
+        assert_eq!(&bytes[6..], expected_reply.as_slice());
         assert!(!f.rejected.load(Ordering::Relaxed));
-        assert!(submit(request(vec![b'x'; MIB])).await.is_err());
+        assert!(submit(request(local_payload(MIB, b'x'))).await.is_err());
         assert!(f.rejected.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn reply_receipt_precedes_the_four_mib_local_payload() {
+        let f = Arc::new(Fixture::new("test", false, 1));
+        let response = respond(State(f), Path((0, 0)), download_request())
+            .await
+            .unwrap();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let receipt = b"a:0:0\n";
+        let expected_reply = local_payload(4 * MIB, b'z');
+        assert_eq!(&bytes[..receipt.len()], receipt);
+        assert_eq!(&bytes[receipt.len()..], expected_reply.as_slice());
     }
 
     #[tokio::test]
     async fn bad_uploads_do_not_claim_an_index() {
         let f = Arc::new(Fixture::new("test", true, 1));
-        let mut missing = request(vec![b'x'; MIB]);
+        let mut missing = request(local_payload(MIB, b'x'));
         missing.headers_mut().remove("authorization");
         for r in [
             missing,
-            request(vec![b'x'; MIB - 1]),
-            request(vec![b'x'; MIB + 1]),
-            request(vec![b'y'; MIB]),
+            request(local_payload(MIB - 1, b'x')),
+            request(local_payload(MIB + 1, b'x')),
+            request(local_payload(MIB, b'y')),
         ] {
             assert!(respond(State(f.clone()), Path((0, 0)), r).await.is_err());
         }

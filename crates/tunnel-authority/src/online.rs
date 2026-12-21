@@ -2,7 +2,7 @@
 use crate::{
     Result,
     online_config::{Config, Inventory},
-    online_state::{Coordinator, Engine, Round, validate_nonce},
+    online_state::{Coordinator, Engine, Round, StateWork, validate_nonce},
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -70,6 +70,7 @@ pub fn run(config: Config) -> Result<()> {
         let _runtime = runtime.enter();
         Coordinator::new(engine, Arc::clone(&fatal))
     };
+    let state_failure = Arc::clone(&coordinator.failure);
     let application = Arc::new(Application {
         node_permits: inventory
             .nodes
@@ -112,6 +113,10 @@ pub fn run(config: Config) -> Result<()> {
     // A stuck fsync is not cancellable. Its timeout already latched fatal;
     // bound runtime shutdown rather than waiting forever on a blocking worker.
     runtime.shutdown_timeout(Duration::from_secs(2));
+    if let Some(failure) = state_failure.get() {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "{failure}");
+    }
     result
 }
 
@@ -255,7 +260,7 @@ async fn handle(
     {
         let ready = application
             .coordinator
-            .call(false, |engine| Ok(engine.ready()))
+            .call(StateWork::Readiness, |engine| Ok(engine.ready()))
             .await
             .unwrap_or(false);
         return Ok(response(
@@ -300,7 +305,9 @@ async fn handle(
     }
     let result = application
         .coordinator
-        .call(false, move |engine| engine.checkpoint(request.nonce))
+        .call(StateWork::Checkpoint, move |engine| {
+            engine.checkpoint(request.nonce)
+        })
         .await;
     Ok(match result {
         Ok(bytes) => response(StatusCode::OK, bytes),
@@ -363,7 +370,7 @@ async fn publish_loop(
         }
         let round = match application
             .coordinator
-            .call(true, Engine::reserve_round)
+            .call(StateWork::Reserve, Engine::reserve_round)
             .await
         {
             Ok(round) => round,
@@ -381,7 +388,7 @@ async fn publish_loop(
             Ok(Ok(())) => {
                 if application
                     .coordinator
-                    .call(true, move |engine| engine.confirm(round))
+                    .call(StateWork::Confirm, move |engine| engine.confirm(round))
                     .await
                     .is_ok()
                 {

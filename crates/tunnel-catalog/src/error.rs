@@ -148,6 +148,9 @@ impl CatalogConnectionFailure {
             CatalogError::Database(error) => classify_redis_error(error),
             CatalogError::WriteOutcomeUnknown(UnknownWriteCause::ReplyTimeout) => Self::Timeout,
             CatalogError::WriteOutcomeUnknown(UnknownWriteCause::ConnectionLost) => Self::Io,
+            CatalogError::WriteOutcomeUnknown(UnknownWriteCause::InvalidReply) => {
+                Self::InvalidReply
+            }
             CatalogError::InvalidInput(_) => Self::Config,
             CatalogError::Serialization(_) => Self::InvalidReply,
             CatalogError::Unauthorized => Self::Auth,
@@ -324,7 +327,7 @@ impl From<CatalogConnectionError> for CatalogError {
     }
 }
 
-/// Why an owner-affecting write has no known outcome.  Both causes occur
+/// Why an owner-affecting write has no known outcome. These failures occur
 /// only after the command was dispatched to the authority: the script may
 /// have committed before its reply was lost, so the caller must neither
 /// assume failure nor replay the write.
@@ -334,6 +337,8 @@ pub enum UnknownWriteCause {
     ReplyTimeout,
     /// The connection was severed after dispatch, before a reply arrived.
     ConnectionLost,
+    /// A dispatched group did not yield a trustworthy result for this owner.
+    InvalidReply,
 }
 
 impl UnknownWriteCause {
@@ -341,6 +346,7 @@ impl UnknownWriteCause {
         match self {
             Self::ReplyTimeout => "reply_timeout",
             Self::ConnectionLost => "connection_lost",
+            Self::InvalidReply => "invalid_reply",
         }
     }
 }

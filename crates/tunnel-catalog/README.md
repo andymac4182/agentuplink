@@ -66,34 +66,29 @@ The catalog opens seven physical lanes to the primary: one catalog lane for
 owner claim/release, tickets, membership and fixture pipelines; four
 authorization lanes for `authorize`; and two maintenance lanes for the
 relay's per-session `resolve_device` re-checks and `renew_owner` renewals.
-A lane never serializes its callers. Its lock is held only across the
-bounded probe or reconnect that verifies the physical connection; each
-caller then runs its own command on that multiplexed connection, so
-concurrent commands pipeline on one socket and the two-second deadline
-(enforced both by redis-rs' per-command response timeout and by the catalog)
-measures the authority's reply, never the time spent behind other callers.
-A queueing delay therefore cannot surface as an authority timeout. A reply
-that is genuinely later than two seconds fails that command closed with an
-I/O `TimedOut` error (`RedisError::is_timeout()`), which the relay reports as
-`timeout`; a severed connection fails with a connection-dropped I/O error,
-reported as `redis_io`. Both release the lane so its next command
-re-verifies the primary; neither replays the failed command. The relay bounds
-how many sessions it maintains per tick (see `docs/cluster.md`), so the lane
-count is a transport choice rather than a concurrency limit.
+A lane actor handles admission and connection bookkeeping. A caller gets
+two seconds for admission, including any wait for a reconnect or probe.
+The authority has a separate two seconds to reply once a command is
+dispatched on the multiplexed connection. A timeout, framing error or
+severed connection releases the lane. Its next use verifies the primary
+again. The catalog never resends the failed command.
 
-Owner-affecting writes (`claim_owner`, `renew_owner`, `release_owner`) refine
-that contract. Once such a command has been dispatched on its lane, a lost
-reply no longer proves the script did not run: Redis may have committed the
-owner mutation before the reply deadline passed or the connection was
-severed. Those two failures are returned as the typed
-`CatalogError::WriteOutcomeUnknown(UnknownWriteCause)` with a payload-free
-cause (`reply_timeout` or `connection_lost`) instead of a generic `Database`
-error, so the relay can distinguish "may have committed" from "failed", keep
-the affected session unready until a fresh `current_owner` read confirms the
-exact token, and never retry the write automatically. A failure before
-dispatch (lane admission or reconnect) and an actual authority reply keep
-their definite shapes. `tests/redis_authority_lost_reply.rs` proves this
-through a severing loopback proxy for both a claim and a renewal.
+On the two maintenance lanes, concurrent owner renewals share a Redis
+round trip. The collector waits up to 1 ms for a group of up to 32
+renewals, within the original admission deadline. A shared limit of 128
+covers accepted entries while queued, gathered and awaiting replies.
+Each entry checks its own tenant, device, owner token, node fence, Redis
+run, incarnation and expiry. Every identity check still reads Redis.
+See [atomic leases](../../docs/cluster.md#atomic-leases-and-device-fencing).
+
+An owner claim, renewal or release can commit even if its reply is lost.
+The catalog returns `CatalogError::WriteOutcomeUnknown` with a
+payload-free cause of `reply_timeout`, `connection_lost` or `invalid_reply`.
+A valid refusal and a failure before dispatch remain definite. An
+unconfirmed session stays unavailable until a fresh `current_owner` read
+confirms its exact token and remaining lease. The loopback proxy in
+`tests/redis_authority_lost_reply.rs` checks lost replies for a claim
+and a renewal, and lost or unreadable replies for a full renewal group.
 
 Owner lease comparisons and recovery quiescence checks use Redis server
 `TIME`; a caller-side clock skew can fail an operation closed. Authorization

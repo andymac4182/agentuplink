@@ -120,7 +120,7 @@ function delayComparison(id) {
   const [thresholds, slow] = injectedDelays[id];
   return `<details class="delay-times">
     <summary>Where did the slowest calls wait?</summary>
-    <p>On one Mac, we added a delay to one part of the path at a time. Each test used two exits and 12 calls in flight. These figures are the middle values from four runs, independent of the AWS results above.</p>
+    <p>On one Mac, we added a delay to one part of the path at a time. Each test used two exits and 12 calls in flight. These figures are the middle values from four earlier runs. The test forwarder could add delay of its own. Repeat the test with the current scripts before sizing a deployment.</p>
     <div class="delay-pair">
       ${timingColumn('Whole request · p95', [
         'No added delay', 'Service +10 ms', 'Redis +2 ms',
@@ -196,6 +196,76 @@ function requestBreakdown() {
     </figure>`).join('');
 }
 
+// Rates count verified replies. Pair latency covers all calls and the
+// rate is for the slower member. verify.cjs checks both against the guide.
+const fleetResults = [
+  {
+    name: 'first',
+    pinned: 16,
+    pair: 24,
+    verified: [653524, 490297],
+    together: 3,
+    setup: 'Both runs used 128 KiB of initial credit. The caller offered up to 1,750 starts/s for A or 2,950/s for the pair.',
+    rows: [
+      [1563.33, 12.83, 532.41, 31.63],
+      [1495.73, 14.18, 509.38, 32.90],
+      [512.22, 37.09, 446.68, 40.32],
+      [155.04, 210.05, 156.51, 90.82],
+    ],
+  },
+  {
+    name: 'more',
+    pinned: 24,
+    pair: 48,
+    verified: [750452, 350079],
+    together: 1,
+    setup: 'Both runs offered up to 2,950 starts/s. A used 128 KiB of initial credit. The pair used larger queues and a 512 KiB ceiling. During rotation the relay counted 40,015 slots, including reserved replacements. That exceeded the test’s 40,008 socket limit. The test stopped before the other three sizes. The peak number of open connections is unknown.',
+    rows: [
+      [1842.04, 20.13, 522.44, 57.76],
+      [1573.53, 23.71],
+      [489.19, 62.40],
+      [158.91, 162.69],
+    ],
+  },
+];
+
+function fleetSample(sample) {
+  const formatted = n => n.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+  const result = (key, rate, p95) => rate === undefined
+    ? '<td>Not run</td>'
+    : `<td data-route-rate="${key}" data-rate="${rate}">
+        <strong>${formatted(rate)}</strong><span>${formatted(p95)} ms</span>
+      </td>`;
+  const rows = sample.rows.map(([pin, pinP95, pair, pairP95], index) =>
+    `<tr><th scope="row">${timings[index][1]}</th>
+      ${result('id', pin, pinP95)}${result('pair', pair, pairP95)}</tr>`).join('');
+  const [pinCalls, pairCalls] = sample.verified.map(n => n.toLocaleString('en-US'));
+  return `<div data-fleet-sample="${sample.name}">
+      <p>The caller verified <strong>${pinCalls} calls</strong> pinned to A with up to ${sample.pinned} in flight and <strong>${pairCalls} calls</strong> through the pair with up to ${sample.pair} in flight.</p>
+      <table aria-label="Requests per second per exit and p95 latency with up to ${sample.pinned} pinned calls or ${sample.pair} group calls in flight">
+        <thead><tr><th scope="col">Payload</th><th scope="col">Pinned A</th><th scope="col">Active pair</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+      <p>Both members reached 1,000 small replies/s together in <strong>${sample.together} of 335 seconds</strong>. ${sample.setup}</p>
+    </div>`;
+}
+
+function fleetMeasurement() {
+  return `<section class="fleet-evidence" data-fleet-aws aria-labelledby="fleet-aws">
+      <h3 id="fleet-aws">Measured with 20,000 exits online</h3>
+      <p>One relay served a tenant with 25,000 registered exits on a 64-core EC2 host. All 20,000 connected exits rotated their data sockets. Each column shows verified <strong>requests/s per exit</strong> and p95 latency. For the pair, the rate is the slower member’s average and latency covers the whole group.</p>
+      <label class="fleet-run" hidden>Maximum calls in flight
+        <select data-fleet-run>
+          ${fleetResults.map(s => `<option value="${s.name}">${s.pinned} pinned · ${s.pair} for the pair</option>`).join('')}
+        </select>
+      </label>
+      ${fleetResults.map(fleetSample).join('')}
+      <p data-fleet-match hidden aria-live="polite"></p>
+      <p data-fleet-cut><strong>When a data socket dropped</strong>, the busy exit recovered once and all 48 concurrent 4 MiB downloads matched their receipts. The replacement carried 1 MiB in 12.89 ms. Caller p95 was 654.85 ms, including 250 ms at the test service.</p>
+      <p>All traffic stayed on this host with disk-backed Redis. Test CloudFront and your own network separately. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/exit-fleets.md#20000-online-exits-on-ec2">See the setup, per-second results and limits</a>.</p>
+    </section>`;
+}
+
 function fleetPlanner() {
   return `<h2 id="fleet">Size a fleet of exit nodes</h2>
     <p>Plan for every connection, then measure the exits that carry traffic. For example, 20,000 connected exits on one relay keep 40,000 WebSockets open even when only one exit handles requests.</p>
@@ -231,6 +301,7 @@ function fleetPlanner() {
       </div>
       <p class="traffic-note">For 1,000 requests/s on each member, enter 2,000 and select the active pair. Switch to the offline case to plan for one survivor. Estimates assume an even split, five-minute rotations and 30-second leases renewed every ten seconds. The online count excludes disconnected exits.</p>
     </section>
+    ${fleetMeasurement()}
     <p data-fleet-measured><strong>What we measured on a laptop.</strong> With 25,000 exits registered and 1,024 online, every connected exit rotated its data socket. One exit served 1,145.06 requests/s with 256 B replies and 130.97/s with 4 MiB replies. All 399,084 responses matched across four sizes. Only the smallest averaged over 1,000/s. It reached that rate in 260 of 335 full seconds. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/exit-fleets.md#one-busy-exit-among-1024-online">Repeat the direct loopback test</a>.</p>
     <p><strong>A connected exit can be unavailable.</strong> If an idle exit’s identity lookup times out, the relay blocks requests to it while it checks the credential and owner again. Both reads share two seconds. A group can use a healthy sibling. A pinned request cannot switch exits. If Redis stays unavailable, both exits can lose their sessions.</p>
     <p>Set <code>max_devices</code> above the expected simultaneous sessions. Its default is 1,024 per relay. Allow eight additional sockets for staggered replacement on the device listener, plus headroom for handshakes, callers and monitoring. Use the <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/exit-fleets.md">fleet test and upgrade guide</a> to check the catalog, leases and rotations with real connections.</p>`;

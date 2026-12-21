@@ -51,6 +51,36 @@
   margin: var(--sp-4) 0;
 }
 .traffic-plan h3 { margin: 0 0 var(--sp-4); }
+.fleet-evidence [hidden] { display: none; }
+.fleet-evidence .fleet-run:not([hidden]) {
+  display: grid;
+  gap: var(--sp-1);
+  margin-bottom: var(--sp-4);
+  max-width: 32rem;
+  font-size: 14px;
+  color: var(--text-muted);
+}
+.fleet-evidence table {
+  margin-bottom: var(--sp-4);
+  min-width: 0;
+  width: 100%;
+  font-variant-numeric: tabular-nums;
+}
+.fleet-evidence :is(th, td) {
+  padding: clamp(6px, 1.5vw, 14px);
+  vertical-align: middle;
+}
+.fleet-evidence tbody th { background: none; color: inherit; font-size: inherit; font-weight: 500; }
+.fleet-evidence tr > :not(:first-child) { text-align: right; }
+.fleet-evidence td span { display: block; color: var(--text-muted); font-size: 0.9em; }
+.fleet-evidence td[aria-current] { background: var(--bg-sunken); }
+.fleet-evidence td[aria-current] strong { color: var(--accent-text); }
+.fleet-evidence [data-fleet-match] {
+  padding: var(--sp-3) var(--sp-4);
+  background: var(--bg-sunken);
+  border-inline-start: 3px solid var(--accent);
+}
+
 .fleet-split { border-bottom: 1px solid var(--line); padding-bottom: var(--sp-3); }
 .fleet-split label {
   display: grid;
@@ -88,7 +118,7 @@
   line-height: 1.5;
 }
 .traffic-controls label { display: grid; gap: var(--sp-1); min-width: 0; }
-.traffic-plan :is(input, select) {
+.traffic-plan :is(input, select), .fleet-run select {
   width: 100%;
   min-width: 0;
   box-sizing: border-box;
@@ -100,7 +130,7 @@
   font: inherit;
   font-size: 16px;
 }
-.traffic-plan :focus-visible { outline: 2px solid var(--accent-text); outline-offset: 3px; }
+.traffic-plan :focus-visible, .fleet-run :focus-visible { outline: 2px solid var(--accent-text); outline-offset: 3px; }
 .traffic-plan dl { margin: var(--sp-5) 0 var(--sp-3); border-top: 1px solid var(--line); padding-top: var(--sp-4); }
 .traffic-plan dd { margin: 0; font-size: 21px; font-weight: 650; color: var(--accent-text); font-variant-numeric: tabular-nums; }
 .traffic-plan p { margin: var(--sp-3) 0 0; }

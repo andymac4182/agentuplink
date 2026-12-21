@@ -1,6 +1,6 @@
 """Contracts for the isolated worker, with no public host or real keys."""
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from importlib.util import module_from_spec, spec_from_file_location
 import io
 import json
@@ -171,10 +171,90 @@ class FleetTests(unittest.TestCase):
             reply = dict(phase="ramp", counters={**valid, **fields})
             return fleet.validate_ramp(reply, 20000, runner.require)
         self.assertEqual(parse(), valid)
-        for invalid in (dict(sampleCount=1), dict(peakSockets=40009), dict(peakQueue=513),
+        self.assertEqual(parse(peakSockets=40015)["peakSockets"], 40015)
+        for invalid in (dict(sampleCount=1), dict(peakSockets=60001), dict(peakQueue=513),
                         dict(actorBusyMicroseconds=10000001), dict(extra="opaque"), dict(deviceRefusals=True)):
             with self.subTest(invalid=invalid), self.assertRaises(runner.LoadError):
                 parse(**invalid)
+
+    def test_ramp_carries_pressure_and_closures_even_when_the_worker_fails(self):
+        from unittest.mock import MagicMock, patch
+        counters = dict(sampleCount=101, durationMs=100000, peakSessions=15024, peakSockets=30048,
+                        peakSocketSlots=30048, peakIngressPermits=30048, peakQueue=60, queueCapacity=128,
+                        peakDevicePressure=0, uncertainOwners=0, deviceRefusals=0, registrationConflicts=0,
+                        actorBusyMicroseconds=750000, peakLeaseAgeMs=29470, peakMaintenanceQueued=13500,
+                        peakMaintenanceInFlight=64, dueDispatches=10000, identityRechecks=60000,
+                        identityLookupErrors=0, identityTimeouts=0, renewErrors=0,
+                        unknownOwnerWrites=0, unknownOwnerReadbacks=0, authoritySessionClosures=12)
+
+        def run(data, values, worker_error=False):
+            probe = MagicMock()
+            probe.__enter__.return_value = probe
+            probe.wait.return_value = 0
+            replies = [{"phase": "watching", "counters": {}}, {"phase": "ramp", "counters": values}]
+            with patch.object(fleet.subprocess, "Popen", return_value=probe), \
+                    patch.object(fleet, "read_reply", side_effect=replies):
+                with fleet.observe_ramp(8080, 20000, data, runner.require):
+                    if worker_error:
+                        raise runner.LoadError("initial SDK failure")
+
+        data = {}
+        with self.assertRaisesRegex(runner.LoadError, "initial SDK failure"):
+            run(data, counters, True)
+        self.assertEqual(data["ramp"], counters)
+        for change in ({"peakLeaseAgeMs": True}, {"unknownOwnerWrites": -1}, {"extra": "opaque"},
+                       {"peakIngressPermits": 2**53}, {"identityTimeouts": None}):
+            with self.subTest(change=change), self.assertRaises(runner.LoadError):
+                run({}, {**counters, **change})
+        for key in ("peakIngressPermits", "peakSocketSlots", "peakLeaseAgeMs", "authoritySessionClosures"):
+            incomplete = {name: value for name, value in counters.items() if name != key}
+            data = {}
+            with self.subTest(key=key), self.assertRaisesRegex(runner.LoadError, "initial SDK failure"):
+                run(data, incomplete, True)
+            self.assertEqual(data, {})
+
+        healthy = {**counters, "peakSessions": 20000, "peakSockets": 40008, "peakSocketSlots": 40015,
+                   "peakIngressPermits": 40008, "authoritySessionClosures": 0}
+        run({}, healthy)
+        run({}, {**healthy, "ingressHighWater": 40008})
+        # Legacy socket peaks can include reserved slots. Preserve the
+        # evidence even if startup fails before the steady-state gate.
+        legacy = {name: value for name, value in healthy.items()
+                  if name not in ("peakSocketSlots", "peakIngressPermits")}
+        legacy["peakSockets"] = 40015
+        for aborted in (True, False):
+            data = {}
+            with self.assertRaisesRegex(runner.LoadError,
+                                        "initial SDK failure" if aborted else "socket counts"):
+                run(data, legacy, aborted)
+            self.assertEqual(data["ramp"], legacy)
+        for change in ({"ingressHighWater": 40009}, {"ingressHighWater": 40007},
+                       {"authoritySessionClosures": 1}, {"identityLookupErrors": 1}, {"renewErrors": 1},
+                       {"unknownOwnerWrites": 1}, {"peakLeaseAgeMs": 30000}, {"peakMaintenanceInFlight": 65},
+                       {"peakIngressPermits": 40009}, {"peakSocketSlots": 60001}):
+            data = {}
+            failed = {**healthy, **change}
+            with self.subTest(change=change), self.assertRaises(runner.LoadError):
+                run(data, failed)
+            self.assertEqual(data["ramp"], failed)
+
+    def test_ingress_high_water_follows_the_same_relay_through_the_run(self):
+        def step(low, high):
+            return {"metrics": {"sampled": {"deviceIngressHighWater": {"min": low, "max": high},
+                                            "deviceIngressPermits": {"min": 40000, "max": 40001}}}}
+
+        old = {"metrics": {"sampled": {}}}
+        ramp = {"ingressHighWater": 40002}
+        good = step(40002, 40004)
+        fleet.check_ingress_history({}, [old], 20000, runner.require)
+        fleet.check_ingress_history(ramp, [good, step(40004, 40005)], 20000, runner.require)
+        for bad in [old, step(40003, 40004), step(40004, 40009), step(40004, 40003), step(40004, True)]:
+            with self.subTest(bad=bad), self.assertRaises(runner.LoadError):
+                fleet.check_ingress_history(ramp, [good, bad], 20000, runner.require)
+        with self.assertRaises(runner.LoadError):
+            fleet.check_ingress_history({}, [good], 20000, runner.require)
+        with self.assertRaises(runner.LoadError):
+            fleet.check_ingress_history({"ingressHighWater": 40003}, [good], 20000, runner.require)
 
     def test_configuration_is_fresh_and_local(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -218,6 +298,66 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(fleet.idle_delta((1, 6), (1, 6), runner.require), dict(calls=0, microseconds=0))
         with self.assertRaises(runner.LoadError):
             fleet.idle_delta((2, 6), (1, 6), runner.require)
+
+    def test_failed_counts_are_bounded_and_include_startup_counters(self):
+        status = {key: index for index, key in enumerate(fleet.FAILED_COUNT_FIELDS, 1)}
+        status.update(opaque="not a counter", nested={"payload": "ignored"}, negative=-1,
+                      too_large=2**53, boolean=True)
+        self.assertEqual(fleet.failed_counts(status),
+                         {key: index for index, key in enumerate(fleet.FAILED_COUNT_FIELDS, 1)})
+
+        self.assertEqual(fleet.failed_counts({"connected": "20", "ready": None}), {})
+        for value in (True, -1, 2**53, 1.5, [], {"text": "ignored"}):
+            self.assertEqual(fleet.failed_counts({"connected": value, "ready": 0}), {"ready": 0})
+        self.assertEqual(fleet.failed_counts([]), {})
+
+    def test_invalid_checkpoint_preserves_only_safe_counters(self):
+        from unittest.mock import Mock
+        worker = fleet.Fleet.__new__(fleet.Fleet)
+        worker.opts = SimpleNamespace(connected=22)
+        worker.require = runner.require
+        worker.harness = SimpleNamespace(LoadError=runner.LoadError)
+        worker.data = {}
+        status = snapshot()
+        status["leases"] = {"details": "ignored"}
+        worker.exchange = Mock(return_value=status)
+        with self.assertRaisesRegex(runner.LoadError, "Redis could not confirm"):
+            worker.snapshot("medium", checkpoint=True)
+        self.assertEqual(worker.data, {
+            "stageChecks": {}, "failure": "session check", "failedCountsPhase": "snapshot",
+            "failedCounts": {key: status[key] for key in fleet.FAILED_COUNT_FIELDS},
+        })
+
+    def test_failed_startup_counts_preserve_validation_error_and_phase(self):
+        from unittest.mock import Mock, patch
+        worker = fleet.Fleet.__new__(fleet.Fleet)
+        worker.opts = SimpleNamespace(connected=22)
+        worker.require = runner.require
+        worker.harness = SimpleNamespace(LoadError=runner.LoadError)
+        worker.stack = SimpleNamespace(metrics=1, snapshots=Mock(return_value={}))
+        worker.data = {}
+        failed = {key: value for key, value in snapshot().items()
+                  if key not in ("verificationMs", "leases", "rotatedSinceVerification")}
+        failed.update(ready=19, not_ready=1, session_changes=1, socket_timeouts=2,
+                      recoveries_sum=3, rotated=4)
+        worker.exchange = Mock(return_value=failed)
+        worker.harness.endpoint_snapshot = Mock(return_value=(0, {}))
+        worker.harness.process_snapshot = Mock()
+        worker.harness.sample_resources = Mock(return_value=nullcontext([]))
+        with patch.object(fleet, "observe_ramp", return_value=nullcontext()):
+            with redirect_stdout(io.StringIO()), self.assertRaises(runner.LoadError) as caught:
+                worker.connect()
+        self.assertIn("An idle exit lost its session", str(caught.exception))
+        self.assertEqual(worker.data, {"failure": "session check", "failedCountsPhase": "startup",
+                                       "failedCounts": {key: failed[key] for key in fleet.FAILED_COUNT_FIELDS
+                                                        if key in failed}})
+
+        worker.data = {}
+        worker.exchange = Mock(side_effect=runner.LoadError("worker failure"))
+        with patch.object(fleet, "observe_ramp", return_value=nullcontext()):
+            with redirect_stdout(io.StringIO()), self.assertRaisesRegex(runner.LoadError, "worker failure"):
+                worker.connect()
+        self.assertEqual(worker.data, {})
 
     def test_observation_sampler_is_bounded_and_preserves_short_peak(self):
         from threading import Event
@@ -342,6 +482,7 @@ class FleetTests(unittest.TestCase):
     def test_command_failure_preserves_only_fixed_labels_and_progress(self):
         from unittest.mock import Mock
         for raw, expected in (("write_unknown_timeout", "write_unknown_timeout"),
+                              ("write_unknown_reply", "write_unknown_reply"),
                               ("unrecognized diagnostic", None), ({"reason": "text"}, None)):
             worker = fleet.Fleet.__new__(fleet.Fleet)
             worker.opts = SimpleNamespace(connected=4, registered=25000)

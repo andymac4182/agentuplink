@@ -11,7 +11,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use rcgen::{CertificateParams, KeyPair, SanType};
 use rustls::{NamedGroup, ServerConfig, pki_types::PrivatePkcs8KeyDer};
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot},
     task::{JoinHandle, JoinSet},
     time::timeout,
@@ -46,7 +46,7 @@ struct Relay {
     caller: Caller,
     requests: mpsc::Receiver<Pending>,
     connection: AbortOnDropHandle<()>,
-    listener: std::net::TcpListener,
+    listener: Arc<TcpListener>,
 }
 
 enum Session {
@@ -88,9 +88,7 @@ impl Relay {
         h2_tls.alpn_protocols.push(b"h2".to_vec());
         let h2_acceptor = TlsAcceptor::from(Arc::new(h2_tls));
         let no_alpn_acceptor = TlsAcceptor::from(Arc::new(tls));
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let incoming = TcpListener::from_std(listener.try_clone().unwrap()).unwrap();
+        let listener = Arc::new(TcpListener::bind(("127.0.0.1", 0)).await.unwrap());
         let origin = Origin::https(&format!("https://{}", listener.local_addr().unwrap())).unwrap();
         let caller = Caller::new(
             origin,
@@ -102,6 +100,7 @@ impl Relay {
         )
         .unwrap();
         let (tx, requests) = mpsc::channel(HTTP2_MAX_IN_FLIGHT + 1);
+        let incoming = Arc::clone(&listener);
         let connection = AbortOnDropHandle::new(tokio::spawn(async move {
             let mut sessions = JoinSet::new();
             for (connection, spec) in specs.into_iter().enumerate() {
@@ -211,18 +210,31 @@ impl Relay {
             .expect("request")
     }
 
-    fn no_other_calls(&mut self) {
+    // All expected handshakes have finished before this check. If the
+    // caller reconnected, that socket will be ahead of the test connection
+    // in the accept queue. A pending readiness notification alone cannot
+    // prove that the queue was empty.
+    async fn empty_backlog(&self) -> bool {
+        timeout(GUARD, async {
+            let probe = TcpStream::connect(self.listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (_accepted, peer) = self.listener.accept().await.unwrap();
+            peer == probe.local_addr().unwrap()
+        })
+        .await
+        .expect("listener backlog deadline")
+    }
+
+    async fn no_other_calls(&mut self) {
         assert!(self.requests.try_recv().is_err());
-        // A reconnect attempt would be left in the listener backlog.
-        assert_eq!(
-            self.listener.accept().unwrap_err().kind(),
-            ErrorKind::WouldBlock
-        );
+        assert!(self.empty_backlog().await, "unexpected reconnect");
+        assert!(self.requests.try_recv().is_err());
     }
 
     async fn wait_for_close(&mut self) {
         self.wait_for_server_task().await;
-        self.no_other_calls();
+        self.no_other_calls().await;
     }
 
     async fn wait_for_server_task(&mut self) {
@@ -231,6 +243,21 @@ impl Relay {
             .expect("close deadline")
             .expect("server task");
     }
+}
+
+#[tokio::test]
+async fn backlog_check_detects_an_unexpected_connection() {
+    let mut relay = Relay::start_specs(CallerConfig::default(), vec![]).await;
+    relay.wait_for_server_task().await;
+    assert!(relay.empty_backlog().await);
+    let _unexpected = timeout(
+        GUARD,
+        TcpStream::connect(relay.listener.local_addr().unwrap()),
+    )
+    .await
+    .expect("connect deadline")
+    .unwrap();
+    assert!(!relay.empty_backlog().await);
 }
 
 fn send(client: &Http2Caller, path: &str) -> JoinHandle<ResultOfCall> {
@@ -349,7 +376,7 @@ async fn one_timeout_and_oversize_body_leave_the_session_usable() {
     let later = send(&client, "/later");
     relay.next().await.respond("next");
     assert_eq!(finish(later).await.unwrap().body().as_ref(), b"next");
-    relay.no_other_calls();
+    relay.no_other_calls().await;
 }
 
 #[tokio::test]
@@ -374,7 +401,7 @@ async fn disconnect_after_dispatch_does_not_retry_an_ambiguous_post() {
             Http2CallError::Call(CallerError::Transport)
         );
     }
-    relay.no_other_calls();
+    relay.no_other_calls().await;
 }
 
 #[tokio::test]
@@ -402,7 +429,7 @@ async fn admission_is_bounded_across_clones_and_releases_slots() {
         finish(send(&client, "/busy")).await.unwrap_err(),
         Http2CallError::Busy
     );
-    relay.no_other_calls();
+    relay.no_other_calls().await;
     for request in held {
         request.respond("ok");
     }
@@ -412,7 +439,7 @@ async fn admission_is_bounded_across_clones_and_releases_slots() {
     let last = send(&client, "/last");
     relay.next().await.respond("ok");
     finish(last).await.unwrap();
-    relay.no_other_calls();
+    relay.no_other_calls().await;
 }
 
 #[tokio::test]
@@ -438,7 +465,7 @@ async fn invalid_ids_and_oversized_requests_fail_before_dispatch() {
         client.call(TARGET, SERVICE, large).await.unwrap_err(),
         Http2CallError::Call(CallerError::RequestTooLarge)
     );
-    relay.no_other_calls();
+    relay.no_other_calls().await;
 }
 
 // Poll and cancel calls without yielding to the connection driver. Until
@@ -478,7 +505,7 @@ async fn cancelling_before_dispatch_cannot_fill_an_unbounded_queue() {
     })
     .await
     .expect("free queued slots");
-    relay.no_other_calls();
+    relay.no_other_calls().await;
 }
 
 async fn wait_for_active_connections(client: &Http2Caller, expected: usize) {
@@ -512,7 +539,7 @@ async fn pool_balances_concurrent_calls_across_three_tls_sessions() {
     for job in jobs {
         assert_eq!(finish(job).await.unwrap().body().as_ref(), b"ok");
     }
-    relay.no_other_calls();
+    relay.no_other_calls().await;
     drop(client);
     relay.wait_for_close().await;
 }
@@ -533,7 +560,7 @@ async fn pool_admission_is_shared_across_clones_and_connections() {
         finish(send(&client, "/pool-busy")).await.unwrap_err(),
         Http2CallError::Busy
     );
-    relay.no_other_calls();
+    relay.no_other_calls().await;
     for pending in held {
         pending.respond("ok");
     }
@@ -575,7 +602,7 @@ async fn known_closed_pool_connection_is_skipped_and_post_is_not_resent() {
     for job in jobs {
         assert_eq!(finish(job).await.unwrap().body().as_ref(), b"sibling");
     }
-    relay.no_other_calls();
+    relay.no_other_calls().await;
     drop(client);
     relay.wait_for_close().await;
 }

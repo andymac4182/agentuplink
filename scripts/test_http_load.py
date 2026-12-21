@@ -30,6 +30,52 @@ def result():
                 ], failures=[], errors={})
 
 
+class OfflineReport(unittest.TestCase):
+    def test_render_uses_saved_json_only_and_will_not_replace_files(self):
+        with tempfile.TemporaryDirectory() as root, redirect_stdout(io.StringIO()) as output, \
+                redirect_stderr(io.StringIO()) as errors, patch.object(load, "prerequisites") as prerequisites, \
+                patch.object(load, "local") as local, patch.object(load, "live") as live:
+            source = Path(root) / "report.json"
+            target = Path(root) / "review.html"
+            raw = json.dumps(dict(schema=1, target="local", selector="a", connection="h2",
+                                  status="fail", steps=[], ignored="opaque"))
+            source.write_text(raw)
+            cmd = ["report", str(source), "--out", str(target)]
+            self.assertEqual(load.main(cmd), 0)
+            html = target.read_text()
+            self.assertIn('class="fail">Fail', html)
+            self.assertNotIn("opaque", html)
+            self.assertNotIn("PASS", output.getvalue())
+            self.assertEqual(target.stat().st_mode & 0o077, 0)
+            target.write_text("original")
+            self.assertEqual(load.main(cmd), 2)
+            self.assertEqual(target.read_text(), "original")
+            self.assertEqual(source.read_text(), raw)
+            self.assertNotIn("opaque", errors.getvalue())
+            for call in (prerequisites, local, live):
+                call.assert_not_called()
+
+    def test_render_rejects_invalid_and_large_inputs_before_running_node(self):
+        with tempfile.TemporaryDirectory() as root, redirect_stderr(io.StringIO()) as errors, \
+                patch.object(load.subprocess, "run") as render:
+            source = Path(root) / "report.json"
+            target = Path(root) / "review.html"
+            cmd = ["report", str(source), "--out", str(target)]
+            for invalid in (b"opaque", b"[1]", b'{"schema":true,"steps":[]}',
+                            b'{"schema":1,"steps":[]}', b'{"schema":1,"target":"local","steps":null}',
+                            b'{"schema":1,"target":"local","steps":[],"status":"pass","opaque":"\\xff"}'):
+                source.write_bytes(invalid)
+                self.assertEqual(load.main(cmd), 2)
+            with source.open("wb") as file:
+                file.truncate(64 * load.MIB)
+            self.assertEqual(load.main(cmd), 2)
+            self.assertFalse(target.exists())
+            self.assertNotIn("opaque", errors.getvalue())
+            render.assert_not_called()
+            with self.assertRaises(SystemExit):
+                load.parse_command([*cmd, "--bundle", "opaque"])
+
+
 class Plans(unittest.TestCase):
     def test_recovery_is_one_bounded_local_burst(self):
         for payload in ("upload", "download"):
@@ -75,6 +121,15 @@ class Plans(unittest.TestCase):
             load.report_step(parse("local"), step, step)
         self.assertIn("errors=STREAM_LIMIT:1,ADMISSION_LIMIT:1,OTHER", output.getvalue())
         self.assertIn("failures=WARMUP,STREAM_LIMIT", output.getvalue())
+        self.assertNotIn("opaque", output.getvalue())
+
+    def test_report_names_socket_budget_failures_without_accepting_arbitrary_text(self):
+        step = result()
+        step["failures"] = ["EXIT_SOCKET_BUDGET", "opaque"]
+        output = io.StringIO()
+        with redirect_stdout(output):
+            load.report_step(parse("local"), step, step)
+        self.assertIn("failures=EXIT_SOCKET_BUDGET,OTHER", output.getvalue())
         self.assertNotIn("opaque", output.getvalue())
 
     def test_report_keeps_timing_and_response_validation_failures_distinct(self):

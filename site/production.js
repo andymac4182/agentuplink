@@ -35,6 +35,44 @@
   const time = new Intl.NumberFormat('en-US', {maximumSignificantDigits: 5});
   const fleet = document.querySelector('[data-fleet]');
   const field = name => fleet.querySelector('[data-' + name + ']');
+  const evidence = document.querySelector('[data-fleet-aws]');
+  const observation = evidence?.querySelector('[data-fleet-match]');
+  const run = evidence?.querySelector('[data-fleet-run]');
+  const samples = evidence?.querySelectorAll('[data-fleet-sample]');
+  function compareFleet(problem, online, mode, perExit) {
+    if (!observation || !run) return;
+    // Only compare like routes. The measurements stay fixed if the
+    // calculator is used to plan another fleet or a member outage.
+    const compare = !problem && online === 20000 && mode !== 'survivor';
+    let reached = 0;
+    let measured = 0;
+    for (const sample of samples) {
+      sample.hidden = sample.dataset.fleetSample !== run.value;
+      for (const cell of sample.querySelectorAll('[data-route-rate]')) {
+        if (!sample.hidden && compare && cell.dataset.routeRate === mode) {
+          cell.setAttribute('aria-current', 'true');
+          measured++;
+          if (Number(cell.dataset.rate) >= perExit) reached++;
+        } else {
+          cell.removeAttribute('aria-current');
+        }
+      }
+    }
+    observation.hidden = Boolean(problem);
+    if (problem) return;
+    if (compare && measured < 4) {
+      observation.textContent = 'The pair completed only the small workload. The slower member ' +
+        (reached ? 'met' : 'missed') + ' your target of ' + number.format(perExit) + ' requests/s on average.';
+      return;
+    }
+    const route = mode === 'pair' ? 'The slower member' : 'Exit A';
+    observation.textContent = compare
+      ? route + ' averaged at least ' + number.format(perExit) + ' requests/s for ' +
+        reached + ' of the 4 payload sizes in this test.'
+      : mode === 'survivor'
+        ? 'Both exits were online during this test. Measure failover separately before relying on one survivor.'
+        : 'These measurements apply to 20,000 online exits. The planner above uses your chosen fleet size.';
+  }
   function estimateFleet() {
     const online = field('online').valueAsNumber;
     const mode = field('route').value;
@@ -52,6 +90,7 @@
     field('fleet-invalid').hidden = !problem;
     field('fleet-invalid').textContent = problem;
     field('fleet-result').hidden = Boolean(problem);
+    compareFleet(problem, online, mode, total / active);
     if (problem) return;
     field('overlap').textContent = number.format(online * 2 + Math.min(online, 8));
     field('steady').textContent = number.format(online * 2);
@@ -73,6 +112,10 @@
     const owners = Math.ceil(online / perOwner);
     field('owners').textContent = 'Plan for at least ' + number.format(owners) +
       (owners === 1 ? ' owner' : ' owners') + ' in this tenant.';
+  }
+  if (run) {
+    run.addEventListener('change', estimateFleet);
+    run.parentElement.hidden = false;
   }
   fleet.addEventListener('input', estimateFleet);
   window.addEventListener('pageshow', estimateFleet);

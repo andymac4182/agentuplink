@@ -178,6 +178,18 @@ def preflight(fleet, helper, require):
                 systemFilesChecked=system_files is not None, freeDiskMiB=free, floor=floor)
 
 
+FAILED_COUNT_FIELDS = ("connected", "ready", "not_ready", "startup_count", "session_changes",
+                       "socket_timeouts", "recoveries_sum", "rotated", "rotatedSinceVerification")
+
+
+def failed_counts(status):
+    """Return only bounded scalar counters that are safe to put in a report."""
+    if not isinstance(status, dict):
+        return {}
+    return {key: value for key in FAILED_COUNT_FIELDS
+            if type(value := status.get(key)) is int and 0 <= value < 2**53}
+
+
 def valid_snapshot(status, expected, require, *, verify=False, rotation=False):
     fields = {"connected", "ready", "not_ready", "rotations_min", "rotations_max", "rotations_sum",
               "rotated", "recoveries_min", "recoveries_max", "recoveries_sum", "session_changes",
@@ -273,13 +285,33 @@ def check_tunnels(sample, read_count, connected, require):
     require(False, "Established sockets disagree with fleet session count.")
 
 
+MAINTENANCE_ERRORS = ("identityLookupErrors", "identityTimeouts", "renewErrors", "unknownOwnerWrites",
+                      "unknownOwnerReadbacks", "authoritySessionClosures")
+
+
+def check_ingress_history(ramp, steps, connected, require):
+    """One fresh local relay supplies the ramp and all measured stages."""
+    previous = ramp.get("ingressHighWater")
+    limit = 2 * connected + min(connected, 8)
+    for step in steps:
+        gauges = step["metrics"]["sampled"]
+        if previous is None and "deviceIngressHighWater" not in gauges:
+            continue  # Older relay throughout.
+        high = gauges.get("deviceIngressHighWater")
+        require(isinstance(high, dict) and type(previous) is int and
+                type(high.get("min")) is int and type(high.get("max")) is int and
+                previous <= high["min"] <= high["max"] <= limit and
+                high["max"] >= gauges["deviceIngressPermits"]["max"],
+                "Inconsistent fleet ingress high-water mark.")
+        previous = high["max"]
+
+
 def check_maintenance(metrics, connected, seconds, require):
     # The local stack uses a 30 s lease. A complete lease interval must
     # include renewal work for every session, in addition to periodic
     # identity checks. The checkpoint reads verify the exact owners.
     m = metrics["optional"]["maintenance"]
-    errors = (m["identityLookupErrors"], m["identityTimeouts"], m["renewErrors"],
-              m["unknownOwnerWrites"], m["unknownOwnerReadbacks"], m["authoritySessionClosures"])
+    errors = [m[key] for key in MAINTENANCE_ERRORS]
     counters = (m["ticks"], m["tickMicroseconds"], m["maxTickMicroseconds"],
                 m["dueDispatches"], m["identityRechecks"], m["oldestLeaseAgeMs"]["max"],
                 m["queued"]["max"], m["inFlight"]["max"])
@@ -328,12 +360,21 @@ def validate_ramp(reply, connected, require):
     fields = {"sampleCount", "durationMs", "peakSessions", "peakSockets", "peakQueue", "queueCapacity",
               "peakDevicePressure", "uncertainOwners", "deviceRefusals", "registrationConflicts",
               "actorBusyMicroseconds"}
+    # Older relays omit entire families. Reject partial sets before saving
+    # anything, but keep well-formed failure counts for the offline report.
+    for family in ({"peakSocketSlots", "peakIngressPermits"},
+                   {"peakLeaseAgeMs", "peakMaintenanceQueued", "peakMaintenanceInFlight",
+                    "dueDispatches", "identityRechecks", *MAINTENANCE_ERRORS}):
+        if family.intersection(counters):
+            fields.update(family)
+    if "ingressHighWater" in counters and "peakIngressPermits" in counters:
+        fields.add("ingressHighWater")
     require(reply.get("phase") == "ramp" and set(counters) == fields and
             all(type(value) is int and 0 <= value < 2**53 for value in counters.values()) and
             2 <= counters["sampleCount"] <= 903 and counters["durationMs"] > 0 and
             counters["peakDevicePressure"] <= 1 and counters["peakQueue"] <= counters["queueCapacity"] and
-            counters["peakSessions"] <= connected and counters["peakSockets"] <= 2 * connected + min(connected, 8)
-            and counters["actorBusyMicroseconds"] <= counters["durationMs"] * 1000,
+            counters["peakSessions"] <= connected and counters["peakSockets"] <= 3 * connected and
+            counters["actorBusyMicroseconds"] <= counters["durationMs"] * 1000,
             "Invalid ramp counters.")
     return counters
 
@@ -363,14 +404,31 @@ def observe_ramp(port, connected, data, require):
             if probe.poll() is None:
                 probe.kill()
     r = data["ramp"]
-    require(r["peakSessions"] == connected and r["peakSockets"] >= 2 * connected and
+    if "peakLeaseAgeMs" in r:
+        # Sessions arrive throughout the ramp. Unlike steady traffic a full
+        # renewal round for the final population is not due at the endpoint.
+        require(r["peakLeaseAgeMs"] < 30_000 and r["peakMaintenanceInFlight"] <= 64 and
+                r["peakMaintenanceQueued"] <= connected and all(r[key] == 0 for key in MAINTENANCE_ERRORS),
+                "Lease maintenance exceeded its bounds or reported an error during the ramp.")
+    # Enforce the same socket budget on every version. Older relays
+    # counted slots, so persist even a failing observation for diagnosis.
+    steady = 2 * connected
+    limit = steady + min(connected, 8)
+    message = "Device socket counts exceeded their bounds during the ramp."
+    require(steady <= r["peakSockets"] <= limit, message)
+    if "peakIngressPermits" in r:
+        high = r.get("ingressHighWater", r["peakIngressPermits"])
+        require(steady <= r["peakIngressPermits"] <= high <= limit and
+                steady <= r["peakSocketSlots"] <= 3 * connected, message)
+    require(r["peakSessions"] == connected and
             r["uncertainOwners"] == r["deviceRefusals"] == r["registrationConflicts"] == 0,
             "The ramp lost sessions, refused connections or observed owner uncertainty.")
 
 
 def failure_class(value):
     # Only stable labels from the worker's typed errors may enter the report.
-    allowed = {"write_unknown_timeout", "write_unknown_connection", "timeout", "io", "not_found",
+    allowed = {"write_unknown_timeout", "write_unknown_connection", "write_unknown_reply",
+               "timeout", "io", "not_found",
                "conflict", "dns", "refused", "tls_certificate", "tls_alert", "tls", "auth", "noperm",
                "reply", "invalid_reply", "run_id_conflict", "unbound", "run_changed", "unprovisioned",
                "continuity", "persistence", "config", "catalog"}
@@ -470,6 +528,11 @@ class Fleet:
         self.require(reply.get("phase") == phase, "Unexpected fleet response.")
         return reply["counters"]
 
+    def record_failed_counts(self, counters, phase):
+        self.data["failure"] = "session check"
+        self.data["failedCounts"] = failed_counts(counters)
+        self.data["failedCountsPhase"] = phase
+
     def provision(self):
         h, opts, layout = self.harness, self.opts, self.layout
         records = tomllib.loads(layout.records.read_text(encoding="utf-8"))
@@ -559,10 +622,7 @@ class Fleet:
             sample = bucket[name] = valid_snapshot(snapshot, self.opts.connected-2, self.require,
                                                    verify=True, rotation=rotation)
         except self.harness.LoadError:
-            self.data["failure"] = "session check"
-            self.data["failedCounts"] = {k: v for k,v in snapshot.items()
-                if k in ("ready", "not_ready", "session_changes", "rotated", "rotatedSinceVerification",
-                         "socket_timeouts", "recoveries_sum") and type(v) is int and 0 <= v < 2**53}
+            self.record_failed_counts(snapshot, "snapshot")
             raise
         if sys.platform.startswith("linux"):
             def read_count():
@@ -600,8 +660,12 @@ class Fleet:
         ramp_start = h.endpoint_snapshot(stack)
         with observe_ramp(stack.metrics, opts.connected, self.data, self.require), \
                 h.sample_resources(lambda: h.process_snapshot(stack), True, interval=0.5, limit=1800) as samples:
-            self.data["startup"] = valid_snapshot(self.exchange("connect", "connected", 900),
-                                                  opts.connected-2, self.require)
+            startup = self.exchange("connect", "connected", 900)
+            try:
+                self.data["startup"] = valid_snapshot(startup, opts.connected-2, self.require)
+            except self.harness.LoadError:
+                self.record_failed_counts(startup, "startup")
+                raise
             self.connected = True
         self.data["rampProcesses"] = h.process_usage(ramp_start, h.endpoint_snapshot(stack), samples)
         self.require(self.data["rampProcesses"].keys() == h.FIXTURE_PROCESSES | {"idleSdk"},

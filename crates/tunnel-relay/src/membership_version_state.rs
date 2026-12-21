@@ -16,6 +16,7 @@ use std::{
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     sync::{Arc, mpsc},
+    time::Instant,
 };
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,38 @@ const MAX_STATE_PATH_BYTES: usize = 4 * 1024;
 const MAX_TEMP_FILE_ATTEMPTS: usize = 8;
 #[cfg(unix)]
 const FILE_MODE_MASK: u32 = 0o777;
+
+/// Timings for a single membership save. A missing value means the
+/// corresponding stage did not run or the writer could not return it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SaveTiming {
+    pub(crate) writer_queue_ms: Option<u64>,
+    pub(crate) read_ms: Option<u64>,
+    pub(crate) file_write_ms: Option<u64>,
+    pub(crate) file_sync_ms: Option<u64>,
+    pub(crate) rename_ms: Option<u64>,
+    pub(crate) parent_sync_ms: Option<u64>,
+    writer_finished: Option<Instant>,
+}
+
+impl SaveTiming {
+    /// From the writer's completion through both the blocking task and the
+    /// async runtime waking up to collect its result.
+    pub(crate) fn completion_scheduling_ms(&self) -> Option<u64> {
+        self.writer_finished.map(elapsed_ms)
+    }
+}
+
+pub(crate) fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn measure<T>(field: &mut Option<u64>, operation: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let result = operation();
+    *field = Some(elapsed_ms(started));
+    result
+}
 
 /// Stable identity to which a persisted version fence belongs.
 ///
@@ -160,7 +193,13 @@ const WRITER_QUEUE: usize = 16;
 /// One save and where its outcome goes.
 struct SaveRequest {
     state: MembershipVersionState,
-    outcome: mpsc::SyncSender<Result<(), MembershipVersionStateStoreError>>,
+    enqueued_at: Instant,
+    outcome: mpsc::SyncSender<SaveResponse>,
+}
+
+struct SaveResponse {
+    result: Result<(), MembershipVersionStateStoreError>,
+    timing: SaveTiming,
 }
 
 /// The fence file itself: its path and the identity it is bound to.
@@ -174,9 +213,20 @@ struct MembershipFenceFile {
 /// request at a time.  It reports an outcome only after the replacement is
 /// durable (or refused), and ends when the last store clone is dropped.
 fn run_writer(file: MembershipFenceFile, requests: mpsc::Receiver<SaveRequest>) {
-    for SaveRequest { state, outcome } in requests {
+    for SaveRequest {
+        state,
+        enqueued_at,
+        outcome,
+    } in requests
+    {
         // A caller that stopped waiting still has its save applied whole.
-        let _ = outcome.send(file.save(&state));
+        let mut timing = SaveTiming {
+            writer_queue_ms: Some(elapsed_ms(enqueued_at)),
+            ..SaveTiming::default()
+        };
+        let result = file.save_timed(&state, &mut timing);
+        timing.writer_finished = Some(Instant::now());
+        let _ = outcome.send(SaveResponse { result, timing });
     }
 }
 
@@ -238,16 +288,29 @@ impl MembershipVersionStateStore {
         &self,
         state: &MembershipVersionState,
     ) -> Result<(), MembershipVersionStateStoreError> {
+        self.save_with_timing(state, &mut SaveTiming::default())
+    }
+
+    /// The timing travels back on the same bounded channel as the outcome.
+    pub(crate) fn save_with_timing(
+        &self,
+        state: &MembershipVersionState,
+        timing: &mut SaveTiming,
+    ) -> Result<(), MembershipVersionStateStoreError> {
+        *timing = SaveTiming::default();
         let (outcome, durable) = mpsc::sync_channel(1);
         self.writer
             .send(SaveRequest {
                 state: state.clone(),
+                enqueued_at: Instant::now(),
                 outcome,
             })
             .map_err(|_| MembershipVersionStateStoreError::Io)?;
-        durable
+        let response = durable
             .recv()
-            .map_err(|_| MembershipVersionStateStoreError::Io)?
+            .map_err(|_| MembershipVersionStateStoreError::Io)?;
+        *timing = response.timing;
+        response.result
     }
 
     fn new(
@@ -287,9 +350,13 @@ impl MembershipFenceFile {
 
     /// The whole save: validate, compare against the durable fence, replace.
     /// Only the writer thread runs it.
-    fn save(&self, state: &MembershipVersionState) -> Result<(), MembershipVersionStateStoreError> {
+    fn save_timed(
+        &self,
+        state: &MembershipVersionState,
+        timing: &mut SaveTiming,
+    ) -> Result<(), MembershipVersionStateStoreError> {
         validate_state(state)?;
-        let current = self.load()?;
+        let current = measure(&mut timing.read_ms, || self.load())?;
         if state_rolls_back(&current, state) {
             return Err(MembershipVersionStateStoreError::StateRollback);
         }
@@ -301,7 +368,7 @@ impl MembershipFenceFile {
             state: state.clone(),
         };
         let bytes = encode_envelope(&envelope)?;
-        self.replace_atomically(&bytes)
+        self.replace_atomically(&bytes, timing)
     }
 
     fn validate_envelope(
@@ -339,7 +406,8 @@ impl MembershipFenceFile {
             Err(_) => return Err(MembershipVersionStateStoreError::Io),
         }
 
-        let temp = self.write_temporary(bytes)?;
+        let mut timing = SaveTiming::default();
+        let temp = self.write_temporary(bytes, &mut timing)?;
         let result = match fs::hard_link(&temp, &self.path) {
             Ok(()) => sync_parent_directory(parent, &parent_metadata),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -351,12 +419,18 @@ impl MembershipFenceFile {
         result
     }
 
-    fn replace_atomically(&self, bytes: &[u8]) -> Result<(), MembershipVersionStateStoreError> {
+    fn replace_atomically(
+        &self,
+        bytes: &[u8],
+        timing: &mut SaveTiming,
+    ) -> Result<(), MembershipVersionStateStoreError> {
         let parent = parent_directory(&self.path);
         let parent_metadata = ensure_parent_directory(parent)?;
-        let temp = self.write_temporary(bytes)?;
-        let result = match fs::rename(&temp, &self.path) {
-            Ok(()) => sync_parent_directory(parent, &parent_metadata),
+        let temp = self.write_temporary(bytes, timing)?;
+        let result = match measure(&mut timing.rename_ms, || fs::rename(&temp, &self.path)) {
+            Ok(()) => measure(&mut timing.parent_sync_ms, || {
+                sync_parent_directory(parent, &parent_metadata)
+            }),
             Err(_) => Err(MembershipVersionStateStoreError::Io),
         };
         if result.is_err() {
@@ -365,7 +439,11 @@ impl MembershipFenceFile {
         result
     }
 
-    fn write_temporary(&self, bytes: &[u8]) -> Result<PathBuf, MembershipVersionStateStoreError> {
+    fn write_temporary(
+        &self,
+        bytes: &[u8],
+        timing: &mut SaveTiming,
+    ) -> Result<PathBuf, MembershipVersionStateStoreError> {
         let parent = parent_directory(&self.path);
         let _parent_metadata = ensure_parent_directory(parent)?;
         for _ in 0..MAX_TEMP_FILE_ATTEMPTS {
@@ -385,17 +463,23 @@ impl MembershipFenceFile {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(MEMBERSHIP_VERSION_STATE_FILE_MODE);
             }
+            let file_write_started = Instant::now();
             let mut file = match options.open(&temp) {
                 Ok(file) => file,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(_) => return Err(MembershipVersionStateStoreError::Io),
+                Err(_) => {
+                    timing.file_write_ms = Some(elapsed_ms(file_write_started));
+                    return Err(MembershipVersionStateStoreError::Io);
+                }
             };
-            let result = (|| {
-                file.write_all(bytes)
-                    .map_err(|_| MembershipVersionStateStoreError::Io)?;
-                file.sync_all()
-                    .map_err(|_| MembershipVersionStateStoreError::DurableSync)
-            })();
+            let write_result = file.write_all(bytes);
+            timing.file_write_ms = Some(elapsed_ms(file_write_started));
+            let result = write_result
+                .map_err(|_| MembershipVersionStateStoreError::Io)
+                .and_then(|()| {
+                    measure(&mut timing.file_sync_ms, || file.sync_all())
+                        .map_err(|_| MembershipVersionStateStoreError::DurableSync)
+                });
             drop(file);
             if let Err(error) = result {
                 let _ = fs::remove_file(&temp);
@@ -874,6 +958,37 @@ mod tests {
                 & FILE_MODE_MASK;
             assert_eq!(mode, MEMBERSHIP_VERSION_STATE_FILE_MODE);
         }
+    }
+
+    #[test]
+    fn timed_save_reports_bounded_durable_stages() {
+        let directory = TestDirectory::new();
+        let store = MembershipVersionStateStore::bootstrap(directory.state_path(), identity())
+            .expect("bootstrap");
+
+        let mut timing = SaveTiming::default();
+        store
+            .save_with_timing(&state(7, &[("relay-a", 4), ("relay-b", 9)]), &mut timing)
+            .expect("save");
+        assert!(timing.writer_queue_ms.is_some());
+        assert!(timing.read_ms.is_some());
+        assert!(timing.file_write_ms.is_some());
+        assert!(timing.file_sync_ms.is_some());
+        assert!(timing.rename_ms.is_some());
+        assert!(timing.parent_sync_ms.is_some());
+        assert!(timing.completion_scheduling_ms().is_some());
+
+        assert_eq!(
+            store.save_with_timing(&state(6, &[("relay-a", 4), ("relay-b", 9)]), &mut timing),
+            Err(MembershipVersionStateStoreError::StateRollback)
+        );
+        assert!(timing.writer_queue_ms.is_some());
+        assert!(timing.read_ms.is_some());
+        assert!(timing.file_write_ms.is_none());
+        assert!(timing.file_sync_ms.is_none());
+        assert!(timing.rename_ms.is_none());
+        assert!(timing.parent_sync_ms.is_none());
+        assert!(timing.completion_scheduling_ms().is_some());
     }
 
     #[test]
