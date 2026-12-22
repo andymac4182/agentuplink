@@ -228,6 +228,22 @@ class Plans(unittest.TestCase):
         with self.assertRaises(load.LoadError):
             load.check_result(args, stage, dict(step, bodyMismatches=valid))
 
+    def test_profiles_keep_the_same_workload_on_each_direct_transport(self):
+        for mode in ("cpu", "cpu-path", "alloc-exit", "alloc-relay"):
+            base = ["profile", "--payload", "small", "--mode", mode]
+            ordinary = load.parse_command(base)
+            self.assertEqual(ordinary.tunnel_transport, "websocket")
+            for carrier in ("websocket", "masque", "masque-h2"):
+                with self.subTest(mode=mode, carrier=carrier):
+                    args = load.parse_command([*base, "--tunnel-transport", carrier,
+                                               "--http-open-profile", "small-256"])
+                    self.assertEqual(load.plan(args), load.plan(ordinary))
+                    self.assertEqual((args.tunnel_transport, args.target, args.connection),
+                                     (carrier, "local", "h2"))
+                    self.assertTrue(args.http_window_large_pool)
+                    self.assertTrue(args.http_open_reservations)
+                    self.assertEqual(args.http_window_kib, 1024)
+
     def test_profile_can_only_target_new_local_processes(self):
         for mode in ("cpu", "cpu-path", "alloc-relay", "alloc-exit"):
             argv = ["profile", "--mode", mode, "--payload", "download"]

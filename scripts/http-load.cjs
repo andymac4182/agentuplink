@@ -115,6 +115,9 @@ function validate(c) {
 const refusalCodes = new Set(['ROTATION_FREEZE', 'CONNECTION_LIMIT', 'RESOURCE_EXHAUSTED',
   'ADMISSION_LIMIT', 'STREAM_LIMIT',
   'OWNER_NOT_READY', 'DEVICE_OFFLINE', 'AUTHORIZATION_UNAVAILABLE', 'FORBIDDEN', 'DEVICE_REJECTED']);
+const gatewayCodes = new Set(['HTTP_DEADLINE_EXCEEDED', 'HTTP_CANCELLED', 'HTTP_BAD_RECORD',
+  'HTTP_INVALID_HEAD', 'HTTP_LENGTH_MISMATCH', 'HTTP_BODY_LIMIT', 'REVERSE_CHANNEL_INTERRUPTED',
+  'REVERSE_CHANNEL_UNAVAILABLE']);
 function executionDetail(status, raw) {
   let error;
   try {
@@ -137,7 +140,17 @@ function executionDetail(status, raw) {
   if (error?.execution === 'unknown' && error.code === 'HTTP_STREAM_INTERRUPTED') {
     return {code:'HTTP_STREAM_INTERRUPTED', execution:'unknown'};
   }
-  if (status >= 500 && status < 600) return {code:'HTTP_5XX_UNKNOWN'};
+  if (status >= 500 && status < 600) {
+    // A handler invocation does not prove an upstream side effect. Preserve
+    // the distinction for diagnostics. Only not_dispatched avoids unknownPosts.
+    if (error?.execution === 'dispatched' && error.code === 'HTTP_STREAM_INTERRUPTED') {
+      return {code:'HTTP_INTERRUPTED_AFTER_DISPATCH', execution:'dispatched'};
+    }
+    if ((error?.execution === 'unknown' || error?.execution === 'dispatched') && gatewayCodes.has(error.code)) {
+      return {code:error.code, execution:error.execution};
+    }
+    return {code:'HTTP_5XX_UNKNOWN'};
+  }
   if (status >= 400 && status < 500) return {code:'HTTP_4XX'};
   return {code:'UNEXPECTED_STATUS'};
 }

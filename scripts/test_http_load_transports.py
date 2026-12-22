@@ -50,7 +50,7 @@ def report(transport, *, count=3000, cpu=900.0, started="2026-12-22T00:00:00+00:
         originRejected={"a": 0, "b": 0},
         rotations={"a": 0, "b": 0},
         recoveries={"a": 0, "b": 0},
-        latencyMs={"p50": 200.0, "p95": 250.0},
+        latencyMs={"p50": 200.0, "p95": 250.0, "p99": 355.25},
         processes={"relay": {"cpuMs": cpu}, "exitA": {"cpuMs": cpu / 2}},
         intervals=[dict(second=0, ok=count, failed=0, exits=exits)],
         metrics={
@@ -128,10 +128,10 @@ class TransportComparisonTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         output = COMPARE.compare(paths)
         self.assertIn("Direct HTTP transport comparison (1 round)", output)
-        self.assertIn("| websocket | 1 | 100.000", output)
+        self.assertIn("| websocket | 1 | 100.000 | 200.000 | 250.000 | 355.250 |", output)
         self.assertIn("| masque-h2 | 1 | 80.000", output)
         self.assertIn("| masque | 1 | 60.000", output)
-        self.assertIn("Total correct requests: 7,200.", output)
+        self.assertIn("confirmed all 7,200 successful requests.", output)
         self.assertNotIn(str(temporary.name), output)
 
     def test_groups_three_rotated_rounds_and_allows_threshold_only_miss(self):
@@ -151,12 +151,12 @@ class TransportComparisonTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         output = COMPARE.compare(paths)
         self.assertIn("Direct HTTP transport comparison (3 rounds)", output)
-        self.assertIn("injected tunnel RTT: 200 ms; concurrency: 232; planned timed duration: 30 s", output)
+        self.assertIn("200 ms of added tunnel RTT, 232 concurrent requests and a 30-second measurement period", output)
         self.assertIn("| websocket | 3 | 110.000", output)
         self.assertIn("| masque-h2 | 3 | 90.000", output)
         self.assertIn("| masque | 3 | 70.000", output)
         self.assertIn("BELOW_MIN_EXIT_RPS 1/3", output)
-        self.assertIn("Total correct requests: 24,300.", output)
+        self.assertIn("confirmed all 24,300 successful requests.", output)
 
     def test_rejects_transport_identity_and_measurement_failures(self):
         base = [report("websocket"), report("masque-h2"), report("masque")]
@@ -167,6 +167,8 @@ class TransportComparisonTests(unittest.TestCase):
             (("plan", 0, "rate"), 999),
             (("tunnelRttMs",), 100),
             (("steps", 0, "failed"), 1),
+            (("steps", 0, "latencyMs", "p99"), 245.0),
+            (("steps", 0, "latencyMs", "p99"), None),
             (("steps", 0, "unknownPosts"), 1),
             (("steps", 0, "originReceipts", "a"), 1),
             (("steps", 0, "recoveries", "a"), 1),
@@ -200,7 +202,7 @@ class TransportComparisonTests(unittest.TestCase):
                 item["scriptSha256"].pop(COMPARE.UDP_HELPER)
         temporary, paths = save_reports(data)
         self.addCleanup(temporary.cleanup)
-        self.assertIn("injected tunnel RTT: 0 ms", COMPARE.compare(paths))
+        self.assertIn("0 ms of added tunnel RTT", COMPARE.compare(paths))
 
     def test_rejects_repeated_file_and_repeated_transport_trial(self):
         data = [report("websocket"), report("masque-h2"), report("masque")]
@@ -209,8 +211,10 @@ class TransportComparisonTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             COMPARE.compare([paths[0], paths[0], paths[2]])
         nine = []
-        for _ in range(3):
-            nine.extend(deepcopy(data))
+        for start in ("2026-12-22T00:00:00Z", "2026-12-22T10:00:00+10:00",
+                      "2026-12-22T00:05:00Z"):
+            for row in data:
+                nine.append(dict(row, startedAt=start))
         temporary2, paths2 = save_reports(nine)
         self.addCleanup(temporary2.cleanup)
         with self.assertRaises(ValueError):

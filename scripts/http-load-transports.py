@@ -242,7 +242,8 @@ def _validate_step(report):
     latency = mapping(step.get("latencyMs"))
     p50 = number(latency.get("p50"))
     p95 = number(latency.get("p95"))
-    check(p50 <= p95)
+    p99 = number(latency.get("p99"))
+    check(p50 <= p95 <= p99)
     for name in ("relay", "exitA"):
         process = mapping(step.get("processes", {}).get(name))
         number(process.get("cpuMs"))
@@ -257,6 +258,7 @@ def _validate_step(report):
         "rps": expected_rate,
         "p50": p50,
         "p95": p95,
+        "p99": p99,
         "relay_cpu": number(step["processes"]["relay"]["cpuMs"]) * 1000 / correct,
         "exit_cpu": number(step["processes"]["exitA"]["cpuMs"]) * 1000 / correct,
         "correct": correct,
@@ -369,8 +371,8 @@ def compare(paths):
         check(isinstance(timestamp, str))
         parsed = datetime.fromisoformat(timestamp)
         check(parsed.tzinfo is not None)
-        check(timestamp not in started[transport])
-        started[transport].add(timestamp)
+        check(parsed not in started[transport])
+        started[transport].add(parsed)
         measurements[transport].append(measurement)
     rounds = len(reports) // len(TRANSPORTS)
     check(all(len(measurements[name]) == rounds for name in TRANSPORTS))
@@ -379,14 +381,14 @@ def compare(paths):
     lines = [
         f"## Direct HTTP transport comparison ({rounds} round{'s' if rounds != 1 else ''})",
         "",
-        f"Local HTTP/2 selector A; injected tunnel RTT: {reports[0]['tunnelRttMs']} ms; "
-        f"concurrency: {reports[0]['plan'][0]['concurrency']}; "
-        f"planned timed duration: {reports[0]['plan'][0]['seconds']} s; one small-256 256 B reply per report. "
-        "Values are medians of per-run timed-step measurements.",
+        f"Each HTTP/2 trial used exit A with {reports[0]['tunnelRttMs']} ms of added tunnel RTT, "
+        f"{reports[0]['plan'][0]['concurrency']} concurrent requests and a "
+        f"{reports[0]['plan'][0]['seconds']}-second measurement period. "
+        "Each request returned 256 bytes using the small-256 profile. Rates, latency and CPU are medians across runs.",
         "",
-        "| Transport | Runs | Median requests/s | Median p50 ms | Median p95 ms | "
+        "| Transport | Runs | Median requests/s | Median p50 ms | Median p95 ms | Median p99 ms | "
         "Relay CPU µs/call | Exit A CPU µs/call | Correct requests | Threshold-only misses |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     total = 0
     for transport in TRANSPORTS:
@@ -400,13 +402,14 @@ def compare(paths):
         lines.append(
             f"| {transport} | {rounds} | {median(row['rps'] for row in rows):,.3f} | "
             f"{median(row['p50'] for row in rows):,.3f} | {median(row['p95'] for row in rows):,.3f} | "
+            f"{median(row['p99'] for row in rows):,.3f} | "
             f"{median(row['relay_cpu'] for row in rows):,.3f} | "
             f"{median(row['exit_cpu'] for row in rows):,.3f} | "
             f"{sum(row['correct'] for row in rows):,} | {miss} |"
         )
-    lines.extend(("", f"Total correct requests: {total:,}.",
-                  "Only BELOW_MIN_EXIT_RPS and BELOW_MIN_EARLY_PERCENT are permitted threshold-only misses; "
-                  "request errors, unknown outcomes, delay drops, freezes and recoveries invalidate the comparison."))
+    lines.extend(("", f"The synthetic origins confirmed all {total:,} successful requests.",
+                  "Only rate and early-data thresholds can be missed in a valid comparison. "
+                  "Request errors, unknown outcomes, proxy drops, freezes and recoveries invalidate it."))
     return "\n".join(lines)
 
 

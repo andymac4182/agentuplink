@@ -62,6 +62,11 @@ def require(ok, message):
         raise LoadError(message)
 
 
+def add_tunnel_transport(parser):
+    parser.add_argument("--tunnel-transport", choices=["websocket", "masque", "masque-h2"], default="websocket",
+                        help="exit-to-relay transport on the direct local fixture, pinned without fallback")
+
+
 def cli():
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
           epilog="Use fleet --help to exercise one busy exit among connected idle exits. "
@@ -81,8 +86,7 @@ def cli():
     p.add_argument("--require-rotation", action="store_true", help="verify each local or laptop exit rotates")
     p.add_argument("--exit-start-gap-seconds", type=int,
                    help="start B 1 to 30 seconds after A is ready (local group with --require-rotation only)")
-    p.add_argument("--tunnel-transport", choices=["websocket", "masque", "masque-h2"], default="websocket",
-                   help="exit-to-relay transport on the direct local fixture, pinned without fallback")
+    add_tunnel_transport(p)
     p.add_argument("--connection", choices=["reuse", "fresh", "h2"], default="reuse",
                    help="caller HTTP/1.1 keep-alive, new TLS for every call, or multiplexed HTTP/2")
     p.add_argument("--generator-workers", type=int, default=1,
@@ -184,6 +188,9 @@ def parse_command(argv):
         profile.add_argument("--mode", choices=["cpu", "cpu-path", "alloc-relay", "alloc-exit"], required=True,
                              help="cpu samples the relay and exit A. cpu-path profiles all seven group processes.")
         profile.add_argument("--payload", choices=list(PROFILES), required=True)
+        add_tunnel_transport(profile)
+        profile.add_argument("--http-open-profile", choices=["small-256"],
+                             help="use the matched long-distance HTTP profile on both local peers")
         profile.add_argument("--bin-dir", type=Path)
         profile.add_argument("--out", type=Path)
         options = profile.parse_args(argv[1:])
@@ -195,6 +202,8 @@ def parse_command(argv):
         else:
             workload = ["--selector", "a", "--steps", "4", "--requests", "16", "--warmup", "0"]
         args = parser.parse_args(["local", "--connection", "h2", "--profiles", options.payload, *workload])
+        args.tunnel_transport = options.tunnel_transport
+        args.http_open_profile = options.http_open_profile
         args.observer, args.bin_dir, args.out = options.mode, options.bin_dir, options.out
         return args
     if not argv or argv[0] != "capacity":
@@ -922,6 +931,9 @@ def report_step(args, stage, step=None):
         "AUTH", "AUTHORIZATION_UNAVAILABLE", "DEVICE_REJECTED", "CONNECTION", "LOCAL_PORT",
         "HTTP_STREAM_INTERRUPTED", "CONNECTION_LIMIT", "DEVICE_OFFLINE", "FORBIDDEN", "HTTP_4XX",
         "HTTP_5XX_UNKNOWN", "HTTP_429", "INCOMPLETE", "INVALID_BODY", "NOT_DISPATCHED",
+        "HTTP_INTERRUPTED_AFTER_DISPATCH", "HTTP_DEADLINE_EXCEEDED", "HTTP_CANCELLED",
+        "HTTP_BAD_RECORD", "HTTP_INVALID_HEAD", "HTTP_LENGTH_MISMATCH", "HTTP_BODY_LIMIT",
+        "REVERSE_CHANNEL_INTERRUPTED", "REVERSE_CHANNEL_UNAVAILABLE",
         "INVALID_TIMING_HEADER", "INVALID_TIMING_RANGE", "INVALID_PREFIX", "SHORT_BODY", "EXTRA_BODY",
         "OWNER_NOT_READY", "OVERSIZE_ERROR", "RESOURCE_EXHAUSTED", "ROTATION_FREEZE", "TIMEOUT",
         "UNEXPECTED_STATUS", "WRONG_EXIT",
