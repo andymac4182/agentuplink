@@ -18,7 +18,27 @@ class MatrixTests(unittest.TestCase):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        for name in matrix.BINARIES:
+            (self.root / name).write_bytes(name.encode())
         self.out = self.root / "results"
+
+    def test_changed_binary_stops_the_comparison_before_publishing_results(self):
+        original = matrix.fixture_manifest(self.root)
+        self.assertIn("  deploy/aws/local_demo.py\n", original)
+        self.assertIn("  scripts/http_load_udp.py\n", original)
+        self.assertNotIn(str(self.root), original)
+        (self.root / "relay.toml").write_bytes(b"synthetic configuration")
+        self.assertEqual(original, matrix.fixture_manifest(self.root))
+
+        def rebuild(*args, **kwargs):
+            (self.root / "tunnel-relay").write_bytes(b"new build")
+            return CompletedProcess([], 0)
+
+        with patch.object(matrix.subprocess, "run", side_effect=rebuild) as run:
+            self.assertEqual(matrix.measure(self.out, self.root, 1), 2)
+            run.assert_called_once()
+        self.assertEqual((self.out / "fixture.sha256").read_text(), original)
+        self.assertFalse((self.out / "comparison.md").exists())
 
     def test_rotation_is_balanced_and_arguments_match_within_each_workload(self):
         with patch.object(matrix.subprocess, "run", return_value=CompletedProcess([], 0)) as run, \

@@ -70,9 +70,8 @@ def _read_json(path):
     return value
 
 
-def _hashes(value, required=()):
-    value = mapping(value)
-    check(set(required) <= set(value))
+def _hashes(value, required):
+    value = exact_keys(value, required)
     check(all(isinstance(key, str) and HASH.fullmatch(item) for key, item in value.items()))
     return value
 
@@ -369,8 +368,10 @@ def _validate_report(report):
     # classify without duplicating the load driver's policy.
     check(report["minRps"] is None and report["maxP95Ms"] is None and report["maxIntervalP95Ms"] is None)
     _hashes(report["binarySha256"], ("tunnel-relay", "tunnel-exit-node"))
-    _hashes(report["scriptSha256"], REQUIRED_SCRIPTS)
-    check("http-load_profile.py" not in report["scriptSha256"])
+    scripts = REQUIRED_SCRIPTS
+    if report["tunnelTransport"] == "masque" and report["tunnelRttMs"]:
+        scripts = scripts | {UDP_HELPER}
+    _hashes(report["scriptSha256"], scripts)
     check(mapping(report["host"]) and mapping(report["runtime"]))
     measurements = [_validate_step(report, index, report["plan"]) for index in range(len(profiles))]
     _validate_delay(report, profiles)
@@ -397,15 +398,12 @@ def _validate_identity(reports):
     helper = None
     for report in reports:
         scripts = report["scriptSha256"]
-        transport = report["tunnelTransport"]
-        has_helper = UDP_HELPER in scripts
-        check(has_helper == (transport == "masque" and report["tunnelRttMs"] > 0))
         without_helper = {key: value for key, value in scripts.items() if key != UDP_HELPER}
         if common is None:
             common = without_helper
         else:
             check(without_helper == common)
-        if has_helper:
+        if UDP_HELPER in scripts:
             if helper is None:
                 helper = scripts[UDP_HELPER]
             else:

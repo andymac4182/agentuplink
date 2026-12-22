@@ -336,6 +336,15 @@ class TransportComparisonTests(unittest.TestCase):
         self.assertIn("### download: 0 B upload, 4,194,304 B reply", output)
         self.assertIn("confirmed all 1,260 successful requests.", output)
 
+    def test_consistently_instrumented_runs_are_ineligible_even_with_the_observer_field_cleared(self):
+        data = [report(mode) for mode in COMPARE.TRANSPORTS]
+        for item in data:
+            item["scriptSha256"]["http_load_profile.py"] = "f" * 64
+        temporary, paths = save_reports(data)
+        self.addCleanup(temporary.cleanup)
+        with self.assertRaises(ValueError):
+            COMPARE.compare(paths)
+
     def test_rejects_mixed_or_instrumented_bulk_evidence(self):
         base = [multi_profile_report(transport, ("medium", "upload", "download"))
                 for transport in COMPARE.TRANSPORTS]
@@ -347,7 +356,7 @@ class TransportComparisonTests(unittest.TestCase):
             (("plan", 1, "phase"), 0),
             (("tunnelDelay", "profiles", "upload"), None),
             (("observer",), "cpu"),
-            (("scriptSha256", "http-load_profile.py"), "f" * 64),
+            (("scriptSha256", "http_load_profile.py"), "f" * 64),
             (("interruptAfterKiB",), 1024),
             (("requireRotation",), True),
             (("httpOpenProfile",), "small-256"),

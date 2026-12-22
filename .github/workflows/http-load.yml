@@ -238,6 +238,7 @@ jobs:
             ${{ runner.temp }}/http-load/*/report.json
             ${{ runner.temp }}/http-load/*/report.html
             ${{ runner.temp }}/http-load/transports/comparison.md
+            ${{ runner.temp }}/http-load/transports/fixture.sha256
             ${{ runner.temp }}/http-load/transports/*/report.json
             ${{ runner.temp }}/http-load/transports/*/report.html
             ${{ runner.temp }}/http-load/windows/comparison.md
