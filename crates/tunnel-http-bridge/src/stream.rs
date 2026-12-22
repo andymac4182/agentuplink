@@ -142,9 +142,14 @@ impl ResponseBudget {
     pub fn grant(self, requested: usize) -> usize {
         let divisor = self.active.saturating_add(1);
         let fair = if self.slots == Self::LARGE_PROFILE_SLOTS {
-            // Avoid giving the entire extra pool to the first few streams
-            // of a burst. Once reserved these windows cannot be shrunk.
-            self.floor + self.remaining / divisor
+            // Share the original surplus. Dividing the remainder charges
+            // earlier streams twice and can leave the 48th with only 84 KiB.
+            // Taper the first grants to twice the average slot (256 KiB)
+            // so a few early arrivals cannot reserve all the surplus.
+            // capped() enforces the actual remaining bytes in either case.
+            let extra = Self::extra(self.pool, self.floor, self.slots);
+            let burst_limit = (requested / divisor).max(2 * (self.pool / self.slots));
+            (self.floor + extra / divisor).min(burst_limit)
         } else {
             self.pool / divisor
         };
@@ -152,7 +157,7 @@ impl ResponseBudget {
     }
 
     /// The exit can locally limit response replay below the credit in OPEN.
-    /// Share only the bytes above the 64 reserved floors. Counting the
+    /// Share only the bytes above the reserved floors. Counting the
     /// floors of idle slots again here lets a few renewing streams take
     /// almost all the spare room on a small exit. Existing limits never
     /// shrink, even when a sibling opens or the data socket rotates.
@@ -799,6 +804,7 @@ mod tests {
         assert_eq!(ResponseBudget::EXTENDED_POOL_BYTES, 20 * 1024 * 1024);
         assert_eq!(ResponseBudget::EXTENDED_LARGE_POOL_BYTES, 32 * 1024 * 1024);
         let mut budget = ResponseBudget::extended_large();
+        assert_eq!(budget.slots, 64);
         assert!(budget.pool < tunnel_protocol::HttpWindow::RELAY_QUEUE_BYTES);
         let mut reserved = 0;
         for _ in 0..21 {
@@ -826,6 +832,30 @@ mod tests {
         }
         assert_eq!(reserved, ResponseBudget::EXTENDED_LARGE_POOL_BYTES);
         assert!(!budget.can_reserve(1));
+    }
+
+    #[test]
+    fn large_256_grants_survive_repeated_turnover_at_48_streams() {
+        let mut windows = Vec::new();
+        for turn in 0..1_024 {
+            if windows.len() == 48 {
+                windows.swap_remove((turn * 13) % 48);
+            }
+            let mut budget = ResponseBudget::extended_large_256();
+            for &active in &windows {
+                budget.reserve(active);
+            }
+            let grant = budget.grant(tunnel_protocol::HttpWindow::MiB1.bytes());
+            let expected_kib = match turn {
+                0 => 1024,
+                1 => 512,
+                _ => 256,
+            };
+            assert_eq!(grant, expected_kib * 1024);
+            assert!(budget.can_reserve(grant));
+            assert_eq!(budget.local_replay_limit(grant), grant);
+            windows.push(grant);
+        }
     }
 
     #[test]
@@ -895,13 +925,28 @@ mod tests {
             }
             let grant = owner.grant(1024 * 1024);
             let replay = exit.local_replay_limit(grant);
+            if turn < ResponseBudget::LARGE_PROFILE_SLOTS {
+                let kib = match turn + 1 {
+                    1 => 1024,
+                    2 => 512,
+                    3..=59 => 256,
+                    60..=61 => 128,
+                    _ => 84,
+                };
+                assert_eq!(grant, kib * 1024);
+            }
             assert!(owner.can_reserve(grant));
             assert!(exit.can_reserve(replay));
             assert!(grant >= framed_medium && replay >= framed_medium && replay <= grant);
             assert!(tunnel_protocol::HttpWindow::MiB1.allows_open(grant as u64, grant as u64));
             windows.push(grant);
             limits.push(replay);
-            assert!(windows.iter().sum::<usize>() <= ResponseBudget::EXTENDED_LARGE_POOL_BYTES);
+            let idle = ResponseBudget::LARGE_PROFILE_SLOTS - windows.len();
+            let reserved = idle * tunnel_protocol::http_open::POST_EARLY_BYTES;
+            assert!(
+                windows.iter().sum::<usize>() + reserved
+                    <= ResponseBudget::EXTENDED_LARGE_POOL_BYTES
+            );
         }
     }
 
