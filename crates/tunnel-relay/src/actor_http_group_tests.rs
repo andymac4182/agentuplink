@@ -369,6 +369,16 @@ async fn scheduled_rotation_is_a_distinct_bounded_admission_hint() {
         fixture.actor.http_group_availability(&fixture.owner),
         HttpGroupAvailability::ScheduledFreeze
     );
+    fixture
+        .actor
+        .sessions
+        .get_mut(&fixture.key.scope())
+        .unwrap()
+        .http_openings = super::Reservations::negotiated_profile(true, true);
+    assert_eq!(
+        fixture.actor.http_group_availability(&fixture.owner),
+        HttpGroupAvailability::ScheduledProxyHold
+    );
     let mut stale = fixture.owner.clone();
     stale.epoch += 1;
     assert_eq!(

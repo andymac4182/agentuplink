@@ -45,7 +45,7 @@ pub(super) struct Selection {
 
 pub(super) struct Turn {
     scope: Scope,
-    ready: Vec<Uuid>,
+    tiers: [Vec<Uuid>; 2],
     reply: oneshot::Sender<Option<Selection>>,
 }
 
@@ -59,13 +59,13 @@ pub(super) struct Turns {
 
 impl Turns {
     /// No awaits between looking up the next member and reserving capacity.
-    /// Try only this request's authorized, preferred set (at most 32), and
+    /// Visit each authorized member at most once (at most 32 total), and
     /// take at most one permit. A full group does not consume a turn.
     pub(super) fn reserve(
         &mut self,
         Turn {
             scope,
-            ready,
+            tiers,
             reply,
         }: Turn,
         mut acquire: impl FnMut(OwnerScope) -> Option<ScopedAdmissionPermit>,
@@ -75,14 +75,19 @@ impl Turns {
         }
         // Members arrive sorted in UUID order. Start after the previous
         // winner even if it has since disconnected or lost its grant.
-        let next = self
-            .last
-            .get(&scope)
-            .map_or(0, |id| ready.partition_point(|candidate| candidate <= id));
-        let (before, after) = ready.split_at(next);
-        let selection = after.iter().chain(before).find_map(|&device| {
-            let permit = acquire(OwnerScope::new(scope.tenant, device))?;
-            Some(Selection { device, permit })
+        // Rotate each tier separately. A frozen exit never competes with
+        // a ready exit that still has a permit. Selection completes before
+        // any OPEN or request body, so this cannot retry a dispatched call.
+        let selection = tiers.iter().find_map(|members| {
+            let next = self
+                .last
+                .get(&scope)
+                .map_or(0, |id| members.partition_point(|candidate| candidate <= id));
+            let (before, after) = members.split_at(next);
+            after.iter().chain(before).find_map(|&device| {
+                let permit = acquire(OwnerScope::new(scope.tenant, device))?;
+                Some(Selection { device, permit })
+            })
         });
         let Some(selected) = selection else {
             let _ = reply.send(None);
@@ -106,15 +111,19 @@ impl Turns {
 }
 
 impl ScopedAdmission {
-    async fn reserve_member(&self, scope: Scope, ready: Vec<Uuid>) -> Result<Selection, Response> {
-        if ready.is_empty() {
+    async fn reserve_member(
+        &self,
+        scope: Scope,
+        tiers: [Vec<Uuid>; 2],
+    ) -> Result<Selection, Response> {
+        if tiers[0].is_empty() {
             return Err(failure_outcome("DEVICE_OFFLINE", "not_dispatched"));
         }
         let (reply, answer) = oneshot::channel();
         self.requests()
             .send(ScopedAdmissionRequest::Group(Turn {
                 scope,
-                ready,
+                tiers,
                 reply,
             }))
             .await
@@ -228,7 +237,7 @@ async fn availability(
 #[derive(Default)]
 struct Candidates {
     ready: Vec<Uuid>,
-    frozen: Vec<Uuid>,
+    frozen: Vec<(Uuid, bool)>,
 }
 
 impl Candidates {
@@ -263,18 +272,26 @@ impl Candidates {
     fn observe(&mut self, device: Uuid, state: HttpGroupAvailability) {
         match state {
             HttpGroupAvailability::Ready => self.ready.push(device),
-            HttpGroupAvailability::ScheduledFreeze => self.frozen.push(device),
+            HttpGroupAvailability::ScheduledFreeze => self.frozen.push((device, false)),
+            HttpGroupAvailability::ScheduledProxyHold => self.frozen.push((device, true)),
             HttpGroupAvailability::Offline => {}
         }
     }
 
-    fn preferred(self) -> Vec<Uuid> {
-        // Preserve the owner's ordinary bounded FIFO when every remaining
-        // member is frozen. Never add a second wait queue at the ingress.
-        if self.ready.is_empty() {
-            self.frozen
+    fn tiers(self) -> [Vec<Uuid>; 2] {
+        // With no ready siblings use the usual bounded freeze FIFO. If
+        // all ready siblings are at capacity, only the negotiated large
+        // profile has room for overflow. No ingress wait queue is added.
+        let all_frozen = self.ready.is_empty();
+        let held = self
+            .frozen
+            .into_iter()
+            .filter_map(|(device, expanded)| (all_frozen || expanded).then_some(device))
+            .collect();
+        if all_frozen {
+            [held, Vec::new()]
         } else {
-            self.ready
+            [self.ready, held]
         }
     }
 }
@@ -359,7 +376,7 @@ async fn select(
     };
     state
         .scoped_admission
-        .reserve_member(scope, candidates.preferred())
+        .reserve_member(scope, candidates.tiers())
         .await
 }
 
@@ -479,11 +496,8 @@ mod tests {
             finished.set(finished.get() + 1);
             Ok((device != id(4)).then_some(Ready))
         });
-        let chosen = inspect
-            .await
-            .expect("reads")
-            .expect("authorized")
-            .preferred();
+        let [chosen, fallback] = inspect.await.expect("reads").expect("authorized").tiers();
+        assert!(fallback.is_empty());
         assert_eq!(chosen, vec![id(1), id(2), id(3), id(5)]);
         assert_eq!(finished.get(), 5);
     }
@@ -511,7 +525,13 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(offline.expect("authorized").preferred().is_empty());
+        assert!(
+            offline
+                .expect("authorized")
+                .tiers()
+                .iter()
+                .all(Vec::is_empty)
+        );
     }
 
     #[test]
@@ -528,17 +548,61 @@ mod tests {
             for (key, state) in [id(1), id(2), id(3)].into_iter().zip(states) {
                 candidates.observe(key, state);
             }
-            assert_eq!(candidates.preferred(), expected);
+            assert_eq!(candidates.tiers(), [expected, vec![]]);
         }
     }
 
     impl ScopedAdmission {
         async fn choose(&self, scope: Scope, ready: Vec<Uuid>) -> Option<Uuid> {
-            self.reserve_member(scope, ready)
+            self.reserve_member(scope, [ready, vec![]])
                 .await
                 .ok()
                 .map(|s| s.device)
         }
+    }
+
+    #[tokio::test]
+    async fn only_expanded_freezes_can_hold_overflow_from_full_ready_siblings() {
+        use HttpGroupAvailability::{Offline, Ready, ScheduledFreeze, ScheduledProxyHold};
+        let registry = ScopedAdmission::new(1, 128);
+        let group = scope();
+        let candidates = || {
+            let mut peers = Candidates::default();
+            for (n, state) in [
+                (1, ScheduledFreeze),
+                (2, ScheduledProxyHold),
+                (3, ScheduledProxyHold),
+                (4, Ready),
+                (5, Offline),
+                (6, Ready),
+            ] {
+                peers.observe(id(n), state);
+            }
+            peers.tiers()
+        };
+        assert_eq!(candidates(), [vec![id(4), id(6)], vec![id(2), id(3)]]);
+        let reserve = || registry.reserve_member(group, candidates());
+        let a = reserve().await.unwrap();
+        let b = reserve().await.unwrap();
+        assert_eq!((a.device, b.device), (id(4), id(6)));
+        let held_a = reserve().await.unwrap();
+        let held_b = reserve().await.unwrap();
+        assert_eq!((held_a.device, held_b.device), (id(2), id(3)));
+        let Err(full) = reserve().await else {
+            panic!("a full group admitted another request");
+        };
+        assert_eq!(full.status(), StatusCode::TOO_MANY_REQUESTS);
+        drop((a, held_b));
+        // The earlier frozen slot has been freed too. Ready still wins.
+        assert_eq!(reserve().await.unwrap().device, id(4));
+        drop((b, held_a));
+        assert_eq!(registry.tracked_scopes().await, 0);
+
+        let mut frozen = Candidates::default();
+        frozen.observe(id(1), ScheduledFreeze);
+        frozen.observe(id(2), ScheduledProxyHold);
+        frozen.observe(id(3), Offline);
+        assert_eq!(frozen.tiers(), [vec![id(1), id(2)], vec![]]);
     }
 
     #[tokio::test]
@@ -549,7 +613,10 @@ mod tests {
         let owner = |device| OwnerScope::new(group.tenant, device);
         let pinned = registry.try_acquire(owner(a)).await.unwrap();
         for expected in [b, c, b, c] {
-            let selected = registry.reserve_member(group, vec![a, b, c]).await.unwrap();
+            let selected = registry
+                .reserve_member(group, [vec![a, b, c], vec![]])
+                .await
+                .unwrap();
             assert_eq!(selected.device, expected);
             assert_eq!(registry.in_flight(owner(a)).await, 1);
             assert_eq!(
@@ -573,7 +640,7 @@ mod tests {
             principal: id(22),
             ..group
         };
-        let Err(refused) = registry.reserve_member(sibling, vec![a]).await else {
+        let Err(refused) = registry.reserve_member(sibling, [vec![a], vec![]]).await else {
             panic!("busy owner admitted another principal");
         };
         assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -587,13 +654,21 @@ mod tests {
         let registry = ScopedAdmission::new(1, 128);
         let group = scope();
         let devices = || vec![id(11), id(12)];
-        let selected = registry.reserve_member(group, devices()).await.unwrap();
+        let selected = registry
+            .reserve_member(group, [devices(), vec![]])
+            .await
+            .unwrap();
         assert_eq!(selected.device, id(11));
         let pinned = registry
             .try_acquire(OwnerScope::new(group.tenant, id(12)))
             .await
             .unwrap();
-        assert!(registry.reserve_member(group, devices()).await.is_err());
+        assert!(
+            registry
+                .reserve_member(group, [devices(), vec![]])
+                .await
+                .is_err()
+        );
         drop((pinned, selected));
         let (reply, answer) = oneshot::channel();
         drop(answer);
@@ -601,7 +676,7 @@ mod tests {
             .requests()
             .send(ScopedAdmissionRequest::Group(Turn {
                 scope: group,
-                ready: devices(),
+                tiers: [devices(), vec![id(13)]],
                 reply,
             }))
             .await

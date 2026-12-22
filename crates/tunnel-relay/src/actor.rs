@@ -5377,6 +5377,9 @@ pub(crate) struct ActorLoadSnapshot {
 pub(crate) enum HttpGroupAvailability {
     Offline,
     ScheduledFreeze,
+    /// This session negotiated space to hold local proxy admissions even
+    /// when the preferred siblings are already at their per-owner limits.
+    ScheduledProxyHold,
     Ready,
 }
 
@@ -10685,10 +10688,13 @@ impl RelayActor {
         }) {
             return HttpGroupAvailability::Offline;
         }
-        if Self::rotation_frozen(session) {
-            HttpGroupAvailability::ScheduledFreeze
-        } else {
-            HttpGroupAvailability::Ready
+        match (
+            Self::rotation_frozen(session),
+            session.http_openings.large_profile(),
+        ) {
+            (false, _) => HttpGroupAvailability::Ready,
+            (true, true) => HttpGroupAvailability::ScheduledProxyHold,
+            (true, false) => HttpGroupAvailability::ScheduledFreeze,
         }
     }
 

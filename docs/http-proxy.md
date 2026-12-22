@@ -177,9 +177,14 @@ Each ingress relay rotates through authorized, eligible devices in UUID order
 for this tenant, caller, group and service. The relay checks fresh ownership,
 uses its local session state or a verified peer route, and rechecks the
 selected service and grant before opening a stream. During a scheduled
-handover, the relay prefers an eligible sibling over a locally frozen
-exit. If every eligible exit is locally frozen, normal round-robin
-selection and the bounded rotation hold still apply. A remote lease gives
+handover, the relay first tries every eligible ready sibling. When
+all their per-owner slots are taken, a locally frozen exit with the
+negotiated [small-256 profile](http-forwarding.md#long-distance-http-profiles)
+can hold a new proxy admission for at most 1.5 seconds. The relay reserves
+one permit before reading the body. The owner enforces the existing
+per-exit, tenant, relay and deadline limits. If every eligible exit is
+locally frozen, round-robin selection and each exit's normal bounded
+rotation hold still apply. A remote lease gives
 no immediate view of the remote owner's freeze. A remote lease may still
 be converging on a disconnect. A last-moment disconnect can therefore fail
 one call. The next request makes a fresh selection. No accepted request is
@@ -197,8 +202,8 @@ in-flight response.
   The relay also refuses larger groups before dispatch.
 - Before reading the body, the ingress relay reserves one request slot on
   the next eligible exit in turn. If A has reached its per-owner limit on
-  this relay, a new group request can go to B. When every exit in the
-  preferred set is full, the relay returns HTTP 429 with `ADMISSION_LIMIT`
+  this relay, a new group request can go to B. When no permitted
+  candidate has a free slot, the relay returns HTTP 429 with `ADMISSION_LIMIT`
   and `not_dispatched`. A full relay can also reject the request at its
   global limit. Each relay tracks its own slots. This check cannot predict
   a later refusal at a remote owner, on the stream or at the destination.
