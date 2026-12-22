@@ -200,3 +200,120 @@ async fn check(case: Case) {
     stop.cancel();
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn carrier_credit_requires_matching_endpoints_and_a_permit_on_both_transports() {
+    use tunnel_masque::WindowProfile::{Large, Standard};
+    for mode in [ConnectionTransport::Masque, ConnectionTransport::MasqueH2] {
+        for (client, server, permit, expected) in [
+            (Standard, Standard, true, Standard),
+            (Standard, Large, true, Standard),
+            (Large, Standard, true, Standard),
+            (Large, Large, false, Standard),
+            (Large, Large, true, Large),
+        ] {
+            timeout(
+                Duration::from_secs(10),
+                check_carrier_credit(mode, client, server, permit, expected),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{mode:?} {client:?}/{server:?} permit={permit} timed out"));
+        }
+    }
+}
+
+async fn check_carrier_credit(
+    mode: ConnectionTransport,
+    client: tunnel_masque::WindowProfile,
+    server: tunnel_masque::WindowProfile,
+    permit: bool,
+    expected: tunnel_masque::WindowProfile,
+) {
+    use futures_util::{SinkExt, StreamExt};
+    use tunnel_masque::{Message, WindowProfile};
+
+    let (tls, mut transport) = credentials();
+    transport.transport = mode;
+    transport.masque_windows = client;
+    let handler: tunnel_masque::Handler = Arc::new(move |incoming| {
+        Box::pin(async move {
+            assert_eq!(incoming.role(), Role::Data);
+            assert_eq!(incoming.ticket(), Some("synthetic"));
+            let granted = if permit {
+                server
+            } else {
+                WindowProfile::Standard
+            };
+            let mut socket = incoming
+                .accept_with_profile(MAX_FRAME_LEN, granted)
+                .await
+                .unwrap();
+            assert_eq!(socket.window_profile(), expected);
+            while let Some(Ok(message)) = socket.next().await {
+                socket.send(message).await.unwrap();
+            }
+        })
+    });
+    let (addr, driver): (_, std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>) =
+        if mode == ConnectionTransport::MasqueH2 {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let local = listener.local_addr().unwrap();
+            let mut options = (*tls).clone();
+            options.alpn_protocols = vec![b"h2".to_vec()];
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(options));
+            (
+                local,
+                Box::pin(async move {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let io = acceptor.accept(socket).await.unwrap();
+                    let identity = tunnel_identity::parse_leaf_identity(
+                        io.get_ref().1.peer_certificates().unwrap(),
+                    )
+                    .unwrap();
+                    tunnel_masque::serve_h2(io, identity, local, handler)
+                        .await
+                        .unwrap();
+                }),
+            )
+        } else {
+            let listener =
+                Server::bind_with_profile((Ipv4Addr::LOCALHOST, 0).into(), tls, 4, server).unwrap();
+            (
+                listener.local_addr(),
+                Box::pin(async move {
+                    listener
+                        .serve(handler, CancellationToken::new(), CancellationToken::new())
+                        .await
+                        .unwrap();
+                }),
+            )
+        };
+    let scenario = async {
+        let control = Url::parse(&format!("wss://{addr}/v1/tunnel/control")).unwrap();
+        let socket = open_socket_noting_refusal(
+            &crate::data_url_for(&control),
+            transport,
+            Some("synthetic"),
+            DATA_SUBPROTOCOL,
+            MAX_FRAME_LEN,
+            &CancellationToken::new(),
+            &mut None,
+        )
+        .await
+        .unwrap();
+        let crate::ClientWebSocket::Masque(mut socket) = socket else {
+            panic!("explicit transport fell back to WebSocket");
+        };
+        assert_eq!(socket.window_profile(), expected);
+        // Exercise more than one standard credit window in each direction.
+        for i in 0..8 {
+            let message = Message::Binary(vec![i; 48 * 1024].into());
+            socket.send(message.clone()).await.unwrap();
+            assert_eq!(socket.next().await.unwrap().unwrap(), message);
+        }
+    };
+    tokio::select! {
+        () = driver => panic!("carrier shut down before the echo completed"),
+        () = scenario => {}
+    }
+}

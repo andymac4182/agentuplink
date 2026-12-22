@@ -23660,10 +23660,15 @@ impl Relay {
         // listener task. The boot-fence startup path owns failure cleanup.
         let masque_server = match &listeners {
             PublicListeners::Sockets { device_tls, .. } if listener_options.device_masque => Some(
-                tunnel_masque::Server::bind(
+                tunnel_masque::Server::bind_with_profile(
                     device_addr,
                     device_tls.clone(),
                     listener_options.device.capacity.max_connections,
+                    if options.limits.http_window_large_pool {
+                        tunnel_masque::WindowProfile::Large
+                    } else {
+                        tunnel_masque::WindowProfile::Standard
+                    },
                 )
                 .map_err(|error| {
                     cancel.cancel();

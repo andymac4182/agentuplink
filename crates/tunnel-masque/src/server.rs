@@ -2,8 +2,8 @@
 //! connection. The public WebSocket and MASQUE paths share relay admission.
 
 use crate::{
-    Error, HEADER_LIMIT, Role, SETUP, Socket, handshake, quic_config, socket::ServerStream,
-    target::Association, tcp,
+    Error, HEADER_LIMIT, Role, SETUP, Socket, WindowProfile, WindowSettings, apply_quic_window,
+    handshake, quic_config, socket::ServerStream, target::Association, tcp,
 };
 use bytes::Bytes;
 use http::Response;
@@ -17,9 +17,15 @@ use tunnel_identity::TlsIdentity;
 /// been checked. The application makes its own capacity and readiness checks.
 pub type Handler = Arc<dyn Fn(Incoming) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
-enum Pending {
-    H3(Box<ServerStream>),
-    H2(tcp::Pending),
+pub(crate) enum Pending {
+    H3 {
+        stream: Box<ServerStream>,
+        connection: quinn::Connection,
+    },
+    H2 {
+        stream: tcp::Pending,
+        upgrade: tcp::H2WindowSender,
+    },
 }
 
 /// Authenticated request awaiting application admission. Deliberately does
@@ -31,16 +37,18 @@ pub struct Incoming {
     addr: SocketAddr,
     target: Association,
     stream: Pending,
+    large_windows: bool,
 }
 
 impl Incoming {
-    pub(crate) fn h2(
+    pub(crate) fn new(
         role: Role,
         ticket: Option<String>,
         identity: TlsIdentity,
         addr: SocketAddr,
         target: Association,
-        pending: tcp::Pending,
+        stream: Pending,
+        large_windows: bool,
     ) -> Self {
         Self {
             role,
@@ -48,9 +56,11 @@ impl Incoming {
             identity,
             addr,
             target,
-            stream: Pending::H2(pending),
+            stream,
+            large_windows,
         }
     }
+
     pub fn role(&self) -> Role {
         self.role
     }
@@ -61,46 +71,91 @@ impl Incoming {
         &self.identity
     }
 
+    /// Whether the authenticated CONNECT requested the exact large-flow
+    /// capability and this endpoint supports negotiating it.
+    pub fn requests_large_windows(&self) -> bool {
+        self.large_windows
+    }
+
     pub async fn reject(self, status: u16) -> Result<(), Error> {
         if !(400..600).contains(&status) {
             return Err(Error::Protocol);
         }
         let response = refusal(status)?;
         match self.stream {
-            Pending::H2(stream) => stream.reject(response),
-            Pending::H3(mut stream) => respond(&mut stream, response).await,
+            Pending::H2 { stream, .. } => stream.reject(response),
+            Pending::H3 { mut stream, .. } => respond(&mut stream, response).await,
         }
     }
 
     pub async fn accept(self, max_message: usize) -> Result<Socket, Error> {
+        self.accept_with_profile(max_message, WindowProfile::Standard)
+            .await
+    }
+
+    /// Accept the CONNECT with an explicit flow-control profile.
+    ///
+    /// `Large` is downgraded to the standard profile unless the peer's exact
+    /// large-flow request was recorded on this authenticated CONNECT.
+    pub async fn accept_with_profile(
+        self,
+        max_message: usize,
+        profile: WindowProfile,
+    ) -> Result<Socket, Error> {
         self.role.check_limit(max_message)?;
+        let Incoming {
+            role,
+            addr,
+            target,
+            stream,
+            large_windows,
+            ..
+        } = self;
+        let large = profile.is_large() && large_windows;
         let response = Response::builder()
             .status(200)
             .header(crate::CAPSULE, "?1")
-            .header(crate::PROFILE, self.role.protocol())
-            .body(())
-            .map_err(|_| Error::Protocol)?;
-        match self.stream {
-            Pending::H3(mut stream) => {
+            .header(crate::PROFILE, role.protocol());
+        let response = if large {
+            response.header(crate::FLOW_HEADER, crate::FLOW_LARGE)
+        } else {
+            response
+        }
+        .body(())
+        .map_err(|_| Error::Protocol)?;
+        match stream {
+            Pending::H3 {
+                mut stream,
+                connection,
+            } => {
+                if large {
+                    apply_quic_window(&connection, profile, role);
+                }
                 timeout(SETUP, stream.send_response(response))
                     .await
                     .map_err(|_| Error::Transport)?
                     .map_err(|_| Error::Closed)?;
-                Ok(Socket::server(
-                    *stream,
-                    self.role,
-                    max_message,
-                    self.addr,
-                    self.target,
-                ))
+                let mut socket = Socket::server(*stream, role, max_message, addr, target);
+                if large {
+                    socket.set_window_profile(profile);
+                }
+                Ok(socket)
             }
-            Pending::H2(stream) => Ok(Socket::h2_server(
-                stream.accept(response)?,
-                self.role,
-                max_message,
-                self.addr,
-                self.target,
-            )),
+            Pending::H2 { stream, upgrade } => {
+                if large {
+                    tcp::request_h2_window_upgrade(
+                        &upgrade,
+                        WindowSettings::for_profile(profile, role),
+                    )
+                    .await?;
+                }
+                let mut socket =
+                    Socket::h2_server(stream.accept(response)?, role, max_message, addr, target);
+                if large {
+                    socket.set_window_profile(profile);
+                }
+                Ok(socket)
+            }
         }
     }
 }
@@ -131,6 +186,7 @@ pub struct Server {
     endpoint: Endpoint,
     local: SocketAddr,
     limit: usize,
+    profile: WindowProfile,
 }
 
 impl Server {
@@ -138,6 +194,19 @@ impl Server {
         addr: SocketAddr,
         tls: Arc<rustls::ServerConfig>,
         limit: usize,
+    ) -> Result<Self, Error> {
+        Self::bind_with_profile(addr, tls, limit, WindowProfile::Standard)
+    }
+
+    /// Bind an HTTP/3 MASQUE listener with an explicit QUIC stream profile.
+    ///
+    /// Connection-level credit remains at the standard value until an
+    /// authenticated CONNECT is accepted with the large profile.
+    pub fn bind_with_profile(
+        addr: SocketAddr,
+        tls: Arc<rustls::ServerConfig>,
+        limit: usize,
+        profile: WindowProfile,
     ) -> Result<Self, Error> {
         if !(1..=4096).contains(&limit) {
             return Err(Error::Limit);
@@ -149,7 +218,7 @@ impl Server {
         let config = QuicServerConfig::try_from(tls).map_err(|_| Error::Protocol)?;
         let mut server = quinn::ServerConfig::with_crypto(Arc::new(config));
         server
-            .transport_config(quic_config())
+            .transport_config(quic_config(profile))
             .max_incoming(limit)
             .migration(false);
         let endpoint = Endpoint::server(server, addr).map_err(|_| Error::Transport)?;
@@ -158,6 +227,7 @@ impl Server {
             endpoint,
             local,
             limit,
+            profile,
         })
     }
 
@@ -175,6 +245,7 @@ impl Server {
     ) -> Result<(), Error> {
         let mut tasks = JoinSet::new();
         let mut accepting = true;
+        let profile = self.profile;
         loop {
             tokio::select! {
                 biased;
@@ -198,7 +269,7 @@ impl Server {
                     tasks.spawn(async move {
                         tokio::select!{
                             ()=token.cancelled()=>{},
-                            _=connection(incoming,local,handler)=>{},
+                            _=connection(incoming,local,handler,profile)=>{},
                         }
                     });
                 }
@@ -229,6 +300,7 @@ async fn connection(
     incoming: quinn::Incoming,
     local: SocketAddr,
     handler: Handler,
+    server_profile: WindowProfile,
 ) -> Result<(), Error> {
     let setup = async {
         let quic = incoming.await.map_err(|_| Error::Transport)?;
@@ -271,14 +343,18 @@ async fn connection(
             Err(Error::Protocol)
         };
         let pending = match params {
-            Ok((role, ticket)) => Some(Incoming {
+            Ok((role, ticket)) => Some(Incoming::new(
                 role,
                 ticket,
                 identity,
-                addr: local,
+                local,
                 target,
-                stream: Pending::H3(Box::new(stream)),
-            }),
+                Pending::H3 {
+                    stream: Box::new(stream),
+                    connection: quic.clone(),
+                },
+                server_profile.is_large() && handshake::large_flow_requested(request.headers()),
+            )),
             Err(error) => {
                 let status = match error {
                     Error::Refused { status, .. } => status,

@@ -12,11 +12,12 @@ use http::{Request, Response, StatusCode, Version};
 use rustls::pki_types::ServerName;
 use tokio::{
     net::TcpStream,
+    sync::{mpsc, oneshot},
     time::{Instant, timeout, timeout_at},
 };
 use tokio_rustls::TlsConnector;
 
-use crate::{Error, Role, Socket, target::Association};
+use crate::{Error, Role, Socket, WindowProfile, WindowSettings, handshake, target::Association};
 
 const H2_ALPN: &[u8] = b"h2";
 const H1_ALPN: &[u8] = b"http/1.1";
@@ -32,6 +33,58 @@ const DRAIN: Duration = Duration::from_secs(1);
 pub(crate) struct H2Stream {
     pub(crate) tx: h2::SendStream<Bytes>,
     pub(crate) rx: h2::RecvStream,
+}
+
+pub(crate) struct H2WindowRequest {
+    pub(crate) settings: WindowSettings,
+    pub(crate) complete: oneshot::Sender<Result<(), ()>>,
+}
+
+pub(crate) type H2WindowSender = mpsc::Sender<H2WindowRequest>;
+
+pub(crate) async fn request_h2_window_upgrade(
+    sender: &H2WindowSender,
+    settings: WindowSettings,
+) -> Result<(), Error> {
+    timeout(crate::SETUP, async {
+        let (complete, result) = oneshot::channel();
+        sender
+            .send(H2WindowRequest { settings, complete })
+            .await
+            .map_err(|_| Error::Closed)?;
+        result
+            .await
+            .map_err(|_| Error::Closed)?
+            .map_err(|_| Error::Transport)
+    })
+    .await
+    .map_err(|_| Error::Transport)?
+}
+
+fn apply_h2_server_window<IO>(
+    connection: &mut h2::server::Connection<IO, Bytes>,
+    settings: WindowSettings,
+) -> Result<(), ()>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    connection.set_target_window_size(settings.connection);
+    connection
+        .set_initial_window_size(settings.stream)
+        .map_err(|_| ())
+}
+
+fn apply_h2_client_window<IO>(
+    connection: &mut h2::client::Connection<IO, Bytes>,
+    settings: WindowSettings,
+) -> Result<(), ()>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    connection.set_target_window_size(settings.connection);
+    connection
+        .set_initial_window_size(settings.stream)
+        .map_err(|_| ())
 }
 
 /// A CONNECT stream that has been authenticated by the shared handshake but
@@ -71,6 +124,30 @@ pub async fn connect_h2(
     role: Role,
     ticket: Option<&str>,
     max_message: usize,
+) -> Result<Socket, Error> {
+    connect_h2_with_profile(
+        host,
+        port,
+        tls,
+        role,
+        ticket,
+        max_message,
+        WindowProfile::Standard,
+    )
+    .await
+}
+
+/// Connect one device association over TCP, TLS and HTTP/2 with an explicit
+/// flow-control profile. A large request falls back to standard windows when
+/// the peer omits the exact acknowledgement header.
+pub async fn connect_h2_with_profile(
+    host: &str,
+    port: u16,
+    tls: Arc<rustls::ClientConfig>,
+    role: Role,
+    ticket: Option<&str>,
+    max_message: usize,
+    profile: WindowProfile,
 ) -> Result<Socket, Error> {
     role.check_limit(max_message)?;
 
@@ -126,10 +203,27 @@ pub async fn connect_h2(
     // h2 only advances stream state while its connection future is polled.
     // The guard is retained by Socket and aborts the driver when the socket is
     // dropped, including every early-return path below.
+    let (upgrade_tx, mut upgrade_rx) = mpsc::channel::<H2WindowRequest>(1);
     let driver = tokio::spawn(async move {
-        let _ = connection.await;
+        let mut connection = connection;
+        loop {
+            tokio::select! {
+                result = &mut connection => {
+                    let _ = result;
+                    break;
+                }
+                request = upgrade_rx.recv() => {
+                    let Some(request) = request else { break };
+                    let result = apply_h2_client_window(&mut connection, request.settings);
+                    let _ = request.complete.send(result);
+                }
+            }
+        }
     });
-    let guard: Box<dyn Send> = Box::new(DriverGuard(driver));
+    let guard: Box<dyn Send> = Box::new(DriverGuard {
+        task: driver,
+        _upgrade: upgrade_tx.clone(),
+    });
 
     let mut offer = crate::handshake::offer_request(&authority)?;
     *offer.version_mut() = Version::HTTP_2;
@@ -158,7 +252,8 @@ pub async fn connect_h2(
         return Err(Error::Unavailable);
     }
 
-    let mut connect = crate::handshake::request(&authority, target_port, role, ticket)?;
+    let mut connect =
+        handshake::request_with_profile(&authority, target_port, role, ticket, profile)?;
     *connect.version_mut() = Version::HTTP_2;
     connect
         .extensions_mut()
@@ -179,15 +274,17 @@ pub async fn connect_h2(
         return Err(Error::Protocol);
     }
     let response = Response::from_parts(parts, ());
+    let large = profile.is_large() && handshake::large_flow_acknowledged(&response);
     crate::handshake::accepted(&response, role)?;
+    if large {
+        request_h2_window_upgrade(&upgrade_tx, WindowSettings::for_profile(profile, role)).await?;
+    }
 
-    Ok(Socket::h2_client(
-        H2Stream { tx, rx },
-        role,
-        max_message,
-        local_addr,
-        guard,
-    ))
+    let mut socket = Socket::h2_client(H2Stream { tx, rx }, role, max_message, local_addr, guard);
+    if large {
+        socket.set_window_profile(profile);
+    }
+    Ok(socket)
 }
 
 /// Serve one authenticated relay-side HTTP/2 connection.
@@ -262,26 +359,44 @@ where
         response,
         rx: connect_body,
     };
-    let incoming = crate::Incoming::h2(role, ticket, identity, local_addr, target, pending);
+    let (upgrade_tx, mut upgrade_rx) = mpsc::channel::<H2WindowRequest>(1);
+    let incoming = crate::Incoming::new(
+        role,
+        ticket,
+        identity,
+        local_addr,
+        target,
+        crate::server::Pending::H2 {
+            stream: pending,
+            upgrade: upgrade_tx,
+        },
+        handshake::large_flow_requested(connect_request.headers()),
+    );
 
     // The handler and h2 connection must be driven by the same task.  A
     // separate connection task would leave RecvStream notifications stalled
     // during a long-running device handler; polling accept here also gives us
     // a bounded place to reject any stream beyond the one association.
     let mut handler = std::pin::pin!(handler(incoming));
-    tokio::select! {
-        () = &mut handler => {
-            finish_connection(connection).await
-        }
-        accepted = connection.accept() => {
-            match accepted {
-                Some(Ok((request, mut response))) => {
-                    drop(request);
-                    let _ = response.send_response(status_response(StatusCode::MISDIRECTED_REQUEST), true);
-                    finish_protocol(connection).await
-                }
-                Some(Err(_)) => Err(Error::Transport),
-                None => Err(Error::Closed),
+    loop {
+        tokio::select! {
+            () = &mut handler => {
+                return finish_connection(connection).await;
+            }
+            Some(request) = upgrade_rx.recv() => {
+                let result = apply_h2_server_window(&mut connection, request.settings);
+                let _ = request.complete.send(result);
+            }
+            accepted = connection.accept() => {
+                return match accepted {
+                    Some(Ok((request, mut response))) => {
+                        drop(request);
+                        let _ = response.send_response(status_response(StatusCode::MISDIRECTED_REQUEST), true);
+                        finish_protocol(connection).await
+                    }
+                    Some(Err(_)) => Err(Error::Transport),
+                    None => Err(Error::Closed),
+                };
             }
         }
     }
@@ -365,10 +480,13 @@ fn tls_error(error: std::io::Error) -> Error {
         .map_or(Error::Transport, Error::Tls)
 }
 
-struct DriverGuard(tokio::task::JoinHandle<()>);
+struct DriverGuard {
+    task: tokio::task::JoinHandle<()>,
+    _upgrade: H2WindowSender,
+}
 
 impl Drop for DriverGuard {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
     }
 }

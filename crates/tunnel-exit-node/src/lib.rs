@@ -1149,11 +1149,27 @@ async fn try_open_masque_socket(
     };
     for &mode in modes {
         let result = if mode == MasqueH2 {
-            tunnel_masque::connect_h2(host, port, transport.tls(), role, ticket, max_message_size)
-                .await
+            tunnel_masque::connect_h2_with_profile(
+                host,
+                port,
+                transport.tls(),
+                role,
+                ticket,
+                max_message_size,
+                transport.masque_windows,
+            )
+            .await
         } else {
-            tunnel_masque::connect(host, port, transport.tls(), role, ticket, max_message_size)
-                .await
+            tunnel_masque::connect_with_profile(
+                host,
+                port,
+                transport.tls(),
+                role,
+                ticket,
+                max_message_size,
+                transport.masque_windows,
+            )
+            .await
         };
         match result {
             Ok(socket) => {

@@ -14,6 +14,8 @@ use std::{
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_util::{SinkExt, Stream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tunnel_masque::WindowProfile;
 
 use super::{
     DeviceAuthentication, DeviceSocketAdmission, HttpState, MAX_CONTROL_BYTES, cluster_is_ready,
@@ -84,21 +86,51 @@ fn from_masque_message(message: tunnel_masque::Message) -> Message {
     }
 }
 
+// A direct listener can serve thousands of idle exits. Do not grant each
+// connection a separate 32 MiB receive window. Charge the whole large
+// allowance, including temporary replacements, against one pool shared by
+// H2 and H3. This bounds the additional transport credit per direction.
+// The application queues and active stream limits remain independent.
+const LARGE_CREDIT_KIB: usize = 512 * 1024;
+
+fn reserve_large_window(
+    pool: Option<&Arc<Semaphore>>,
+    requested: bool,
+    role: tunnel_masque::Role,
+) -> Option<OwnedSemaphorePermit> {
+    if !requested {
+        return None;
+    }
+    let kib = WindowProfile::Large.connection_window(role).div_ceil(1024);
+    Arc::clone(pool?)
+        .try_acquire_many_owned(u32::try_from(kib).ok()?)
+        .ok()
+}
+
 /// Build the relay-side MASQUE handler with the same state and admission
 /// semaphore used by the device WebSocket router.
 pub(super) fn handler(state: HttpState) -> tunnel_masque::Handler {
+    let pool = state
+        .limits
+        .http_window_large_pool
+        .then(|| Arc::new(Semaphore::new(LARGE_CREDIT_KIB)));
     let handler: tunnel_masque::Handler = Arc::new(
         move |incoming: tunnel_masque::Incoming| -> Pin<Box<dyn Future<Output = ()> + Send>> {
             let state = state.clone();
+            let pool = pool.clone();
             Box::pin(async move {
-                handle_incoming(incoming, state).await;
+                handle_incoming(incoming, state, pool).await;
             })
         },
     );
     handler
 }
 
-async fn handle_incoming(incoming: tunnel_masque::Incoming, state: HttpState) {
+async fn handle_incoming(
+    incoming: tunnel_masque::Incoming,
+    state: HttpState,
+    pool: Option<Arc<Semaphore>>,
+) {
     // Match the device WebSocket middleware: readiness is checked before
     // accepting the carrier and before the data ticket can be consumed.
     if !cluster_is_ready(&state) {
@@ -152,7 +184,16 @@ async fn handle_incoming(incoming: tunnel_masque::Incoming, state: HttpState) {
         }
     };
 
-    let socket = match incoming.accept(max_message).await {
+    // Queue no extra work and never fail a rotation just because the
+    // enhanced credit is in use. A standard CONNECT needs no extra permit.
+    // Hold this permit until the ingress pump exits, including cancellation.
+    let credit = reserve_large_window(pool.as_ref(), incoming.requests_large_windows(), role);
+    let profile = if credit.is_some() {
+        WindowProfile::Large
+    } else {
+        WindowProfile::Standard
+    };
+    let socket = match incoming.accept_with_profile(max_message, profile).await {
         Ok(socket) => socket,
         Err(error) => {
             tracing::debug!(?error, "MASQUE device socket acceptance failed");
@@ -174,5 +215,28 @@ async fn handle_incoming(incoming: tunnel_masque::Incoming, state: HttpState) {
             let Some(ticket) = ticket else { return };
             handle_data_ingress(socket, identity, ticket, state).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tunnel_masque::Role;
+
+    #[test]
+    fn only_opted_in_carriers_charge_the_shared_window_budget() {
+        let pool = Arc::new(Semaphore::new(33 * 1024));
+        assert!(reserve_large_window(None, true, Role::Data).is_none());
+        assert!(reserve_large_window(Some(&pool), false, Role::Data).is_none());
+        assert_eq!(pool.available_permits(), 33 * 1024);
+        let control = reserve_large_window(Some(&pool), true, Role::Control).unwrap();
+        assert_eq!(pool.available_permits(), 32 * 1024);
+        let data = reserve_large_window(Some(&pool), true, Role::Data).unwrap();
+        assert_eq!(pool.available_permits(), 0);
+        assert!(reserve_large_window(Some(&pool), true, Role::Data).is_none());
+        drop(control);
+        assert!(reserve_large_window(Some(&pool), true, Role::Data).is_none());
+        drop(data);
+        assert_eq!(pool.available_permits(), 33 * 1024);
     }
 }

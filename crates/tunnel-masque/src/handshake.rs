@@ -2,7 +2,10 @@
 //! connection. The following extended CONNECT must name exactly that offer.
 //! This keeps destination selection and ticket redemption in separate steps.
 
-use crate::{CAPSULE, Error, OFFER, PROFILE, Role, TARGET_PORT, is_capsule, single, target};
+use crate::{
+    CAPSULE, Error, FLOW_HEADER, FLOW_LARGE, OFFER, PROFILE, Role, TARGET_PORT, WindowProfile,
+    is_capsule, single, target,
+};
 use http::{Method, Request, Response, StatusCode, header};
 
 pub(crate) fn offer_request(authority: &str) -> Result<Request<()>, Error> {
@@ -65,17 +68,31 @@ pub(crate) fn parse_offer(response: &Response<()>) -> Result<u16, Error> {
         .ok_or(Error::Protocol)
 }
 
+#[cfg(test)]
 pub(crate) fn request(
     authority: &str,
     port: u16,
     role: Role,
     ticket: Option<&str>,
 ) -> Result<Request<()>, Error> {
+    request_with_profile(authority, port, role, ticket, WindowProfile::Standard)
+}
+
+pub(crate) fn request_with_profile(
+    authority: &str,
+    port: u16,
+    role: Role,
+    ticket: Option<&str>,
+    profile: WindowProfile,
+) -> Result<Request<()>, Error> {
     let mut builder = Request::builder()
         .method(Method::CONNECT)
         .uri(format!("https://{authority}{}", target(port)))
         .header(CAPSULE, "?1")
         .header(PROFILE, role.protocol());
+    if profile.is_large() {
+        builder = builder.header(FLOW_HEADER, FLOW_LARGE);
+    }
     match (role, ticket) {
         (Role::Control, None) => {}
         (Role::Data, Some(value)) if valid_ticket(value) => {
@@ -87,6 +104,15 @@ pub(crate) fn request(
         _ => return Err(Error::Protocol),
     }
     builder.body(()).map_err(|_| Error::Protocol)
+}
+
+pub(crate) fn large_flow_requested(headers: &http::HeaderMap) -> bool {
+    single(headers, FLOW_HEADER) == Some(FLOW_LARGE)
+}
+
+pub(crate) fn large_flow_acknowledged(response: &Response<()>) -> bool {
+    response.status() == StatusCode::OK
+        && single(response.headers(), FLOW_HEADER) == Some(FLOW_LARGE)
 }
 
 fn valid_ticket(ticket: &str) -> bool {
@@ -176,6 +202,31 @@ mod tests {
         data.headers_mut()
             .append(header::AUTHORIZATION, "Bearer second".parse().unwrap());
         assert!(admit(&data, AUTH, 2).is_err());
+    }
+
+    #[test]
+    fn large_flow_requires_an_exact_single_header_and_acknowledgement() {
+        let standard = request(AUTH, 2, Role::Control, None).unwrap();
+        assert!(!large_flow_requested(standard.headers()));
+
+        let large =
+            request_with_profile(AUTH, 2, Role::Control, None, WindowProfile::Large).unwrap();
+        assert!(large_flow_requested(large.headers()));
+
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .header(CAPSULE, "?1")
+            .header(PROFILE, Role::Control.protocol())
+            .header(FLOW_HEADER, FLOW_LARGE)
+            .body(())
+            .unwrap();
+        assert!(large_flow_acknowledged(&response));
+
+        let mut duplicate = response.clone();
+        duplicate
+            .headers_mut()
+            .append(FLOW_HEADER, FLOW_LARGE.parse().unwrap());
+        assert!(!large_flow_acknowledged(&duplicate));
     }
 
     #[test]

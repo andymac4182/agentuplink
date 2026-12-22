@@ -75,6 +75,8 @@ pub(crate) struct DeviceTransport {
     proxy: Option<(String, u16)>,
     transport: ConnectionTransport,
     auto_selected: Arc<OnceLock<ConnectionTransport>>,
+    #[cfg(feature = "masque")]
+    pub(crate) masque_windows: tunnel_masque::WindowProfile,
 }
 
 /// What the device signs with and names itself as in a key proof.
@@ -96,6 +98,8 @@ impl From<Arc<rustls::ClientConfig>> for DeviceTransport {
             key_proof: None,
             proxy: None,
             transport: ConnectionTransport::WebSocket,
+            #[cfg(feature = "masque")]
+            masque_windows: tunnel_masque::WindowProfile::Standard,
             auto_selected: Arc::new(OnceLock::new()),
         }
     }
@@ -132,6 +136,12 @@ impl DeviceTransport {
                 key_proof: None,
                 proxy,
                 transport: config.connection.transport,
+                #[cfg(feature = "masque")]
+                masque_windows: if config.limits.http_window_large_pool {
+                    tunnel_masque::WindowProfile::Large
+                } else {
+                    tunnel_masque::WindowProfile::Standard
+                },
                 auto_selected: Arc::new(OnceLock::new()),
             }),
             DeviceAuth::KeyProof => {
@@ -170,6 +180,8 @@ impl DeviceTransport {
                     })),
                     proxy,
                     transport: config.connection.transport,
+                    #[cfg(feature = "masque")]
+                    masque_windows: tunnel_masque::WindowProfile::Standard,
                     auto_selected: Arc::new(OnceLock::new()),
                 })
             }

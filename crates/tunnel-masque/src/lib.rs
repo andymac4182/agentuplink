@@ -14,10 +14,10 @@ mod socket;
 mod target;
 mod tcp;
 
-pub use client::connect;
+pub use client::{connect, connect_with_profile};
 pub use server::{Handler, Incoming, Server};
 pub use socket::Socket;
-pub use tcp::{connect_h2, serve_h2};
+pub use tcp::{connect_h2, connect_h2_with_profile, serve_h2};
 
 use bytes::Bytes;
 use std::{sync::Arc, time::Duration};
@@ -46,6 +46,86 @@ impl Role {
             Err(Error::Limit)
         } else {
             Ok(())
+        }
+    }
+}
+
+/// The bounded HTTP flow-control profile requested for a MASQUE carrier.
+///
+/// `Standard` is the compatibility profile used by the existing public
+/// entry points. `Large` is only active when both peers exchange the exact
+/// `agent-tunnel-flow: large-v1` acknowledgement on the CONNECT response.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WindowProfile {
+    /// The historical 256 KiB stream and 512 KiB connection limits.
+    Standard,
+    /// The opt-in profile with a 1 MiB control or 32 MiB data connection
+    /// window in each direction.
+    Large,
+}
+
+impl WindowProfile {
+    /// Returns the post-admission connection window in bytes for `role`.
+    ///
+    /// `Standard` preserves the historical 512 KiB connection budget. The
+    /// opt-in `Large` profile uses 1 MiB for control and 32 MiB for data.
+    /// Callers should use this value for admission/semaphore sizing only after
+    /// the exact `large-v1` CONNECT negotiation succeeds.
+    pub const fn connection_window(self, role: Role) -> u64 {
+        match self {
+            Self::Standard => 512 * 1024,
+            Self::Large => match role {
+                Role::Control => 1024 * 1024,
+                Role::Data => 32 * 1024 * 1024,
+            },
+        }
+    }
+
+    fn stream_window(self, role: Role) -> u32 {
+        match self {
+            Self::Standard => 256 * 1024,
+            Self::Large => match role {
+                Role::Control => 1024 * 1024,
+                Role::Data => 32 * 1024 * 1024,
+            },
+        }
+    }
+
+    // QUIC transport setup has no authenticated role yet. A Large endpoint
+    // advertises the maximum role-specific stream ceiling, while aggregate
+    // connection credit stays at `initial_connection_window` until the CONNECT
+    // response has been acknowledged.
+    fn quic_stream_window(self) -> u32 {
+        match self {
+            Self::Standard => 256 * 1024,
+            Self::Large => 32 * 1024 * 1024,
+        }
+    }
+
+    fn initial_connection_window(self) -> u32 {
+        match self {
+            Self::Standard => 512 * 1024,
+            Self::Large => 256 * 1024,
+        }
+    }
+
+    pub(crate) fn is_large(self) -> bool {
+        matches!(self, Self::Large)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WindowSettings {
+    pub(crate) connection: u32,
+    pub(crate) stream: u32,
+}
+
+impl WindowSettings {
+    pub(crate) fn for_profile(profile: WindowProfile, role: Role) -> Self {
+        let connection = profile.connection_window(role) as u32;
+        Self {
+            connection,
+            stream: profile.stream_window(role),
         }
     }
 }
@@ -102,19 +182,25 @@ const PROFILE: &str = "agent-tunnel-protocol";
 const CAPSULE: &str = "capsule-protocol";
 const OFFER: &str = "/v1/tunnel/masque";
 const TARGET_PORT: &str = "agent-tunnel-udp-port";
+pub(crate) const FLOW_HEADER: &str = "agent-tunnel-flow";
+pub(crate) const FLOW_LARGE: &str = "large-v1";
 
 fn target(port: u16) -> String {
     format!("/.well-known/masque/udp/127.0.0.1/{port}/")
 }
 
-fn quic_config() -> Arc<quinn::TransportConfig> {
+fn quic_config(profile: WindowProfile) -> Arc<quinn::TransportConfig> {
     let mut config = quinn::TransportConfig::default();
+    let initial_connection_window = profile.initial_connection_window();
     config
         .max_concurrent_bidi_streams(2u32.into())
         .max_concurrent_uni_streams(4u32.into())
-        .stream_receive_window((256 * 1024u32).into())
-        .receive_window((512 * 1024u32).into())
-        .send_window(512 * 1024)
+        // A Large endpoint may advertise the larger per-stream ceiling during
+        // QUIC transport setup. Connection credit remains standard until the
+        // authenticated CONNECT is accepted and acknowledged.
+        .stream_receive_window(profile.quic_stream_window().into())
+        .receive_window(initial_connection_window.into())
+        .send_window(u64::from(initial_connection_window))
         .datagram_receive_buffer_size(None)
         .datagram_send_buffer_size(0)
         .max_idle_timeout(Some(quinn::IdleTimeout::from(quinn::VarInt::from_u32(
@@ -122,6 +208,17 @@ fn quic_config() -> Arc<quinn::TransportConfig> {
         ))))
         .keep_alive_interval(Some(Duration::from_secs(15)));
     Arc::new(config)
+}
+
+pub(crate) fn apply_quic_window(
+    connection: &quinn::Connection,
+    profile: WindowProfile,
+    role: Role,
+) {
+    let settings = WindowSettings::for_profile(profile, role);
+    let receive = quinn::VarInt::from_u32(settings.connection);
+    connection.set_receive_window(receive);
+    connection.set_send_window(u64::from(settings.connection));
 }
 
 fn single<'a>(headers: &'a http::HeaderMap, name: &str) -> Option<&'a str> {
@@ -135,4 +232,43 @@ fn is_capsule(headers: &http::HeaderMap) -> bool {
         && !headers.contains_key(http::header::CONTENT_LENGTH)
         && !headers.contains_key(http::header::CONTENT_TYPE)
         && !headers.contains_key(http::header::TRANSFER_ENCODING)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standard_profile_keeps_historical_windows() {
+        let control = WindowSettings::for_profile(WindowProfile::Standard, Role::Control);
+        let data = WindowSettings::for_profile(WindowProfile::Standard, Role::Data);
+        assert_eq!(control.connection, 512 * 1024);
+        assert_eq!(control.stream, 256 * 1024);
+        assert_eq!(data.connection, control.connection);
+        assert_eq!(data.stream, control.stream);
+    }
+
+    #[test]
+    fn large_profile_scales_connection_by_role() {
+        let control = WindowSettings::for_profile(WindowProfile::Large, Role::Control);
+        let data = WindowSettings::for_profile(WindowProfile::Large, Role::Data);
+        assert_eq!(
+            WindowProfile::Large.connection_window(Role::Control),
+            1024 * 1024
+        );
+        assert_eq!(
+            WindowProfile::Large.connection_window(Role::Data),
+            32 * 1024 * 1024
+        );
+        assert_eq!(control.connection, 1024 * 1024);
+        assert_eq!(data.connection, 32 * 1024 * 1024);
+        assert_eq!(control.stream, 1024 * 1024);
+        assert_eq!(data.stream, 32 * 1024 * 1024);
+    }
+
+    #[test]
+    fn large_quic_setup_caps_aggregate_credit_before_admission() {
+        assert_eq!(WindowProfile::Large.initial_connection_window(), 256 * 1024);
+        assert_eq!(WindowProfile::Large.quic_stream_window(), 32 * 1024 * 1024);
+    }
 }

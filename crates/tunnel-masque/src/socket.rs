@@ -2,7 +2,7 @@
 //! lives in the stream between polls, so cancellation of a single next()
 //! cannot lose the first half of a capsule.
 
-use crate::{Error, Message, Role, client::ClientGuard, codec, target::Association};
+use crate::{Error, Message, Role, WindowProfile, client::ClientGuard, codec, target::Association};
 use bytes::{Buf, Bytes};
 use futures_util::{Sink, Stream, sink, stream};
 use std::{
@@ -152,6 +152,7 @@ enum Heartbeat {
 /// application queue. A flush waits for the bounded HTTP write.
 pub struct Socket {
     local_addr: SocketAddr,
+    window_profile: WindowProfile,
     writer: Pin<Box<dyn Sink<Message, Error = Error> + Send>>,
     reader: Pin<Box<dyn Stream<Item = Result<Message, Error>> + Send>>,
     _client: Option<Box<dyn Send>>,
@@ -170,6 +171,19 @@ impl Socket {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// The flow-control profile successfully negotiated for this association.
+    ///
+    /// A socket starts at [`WindowProfile::Standard`] and changes to
+    /// [`WindowProfile::Large`] only after the authenticated CONNECT exchange
+    /// has carried the exact large-flow acknowledgement.
+    pub fn window_profile(&self) -> WindowProfile {
+        self.window_profile
+    }
+
+    pub(crate) fn set_window_profile(&mut self, profile: WindowProfile) {
+        self.window_profile = profile;
     }
 
     pub(crate) fn client(
@@ -288,6 +302,7 @@ impl Socket {
         );
         Self {
             local_addr,
+            window_profile: WindowProfile::Standard,
             writer: Box::pin(writer),
             reader: Box::pin(reader),
             _client: guard,

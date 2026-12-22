@@ -1,7 +1,10 @@
 //! HTTP/3 endpoint for one device carrier. An unsupported endpoint can be
 //! negotiated away only before an extended CONNECT has been attempted.
 
-use crate::{Error, HEADER_LIMIT, Role, SETUP, Socket, handshake, quic_config};
+use crate::{
+    Error, HEADER_LIMIT, Role, SETUP, Socket, WindowProfile, apply_quic_window, handshake,
+    quic_config,
+};
 use bytes::Bytes;
 use h3::ConnectionState;
 use quinn::{ConnectionError, Endpoint, crypto::rustls::QuicClientConfig};
@@ -119,6 +122,30 @@ pub async fn connect(
     ticket: Option<&str>,
     max_message: usize,
 ) -> Result<Socket, Error> {
+    connect_with_profile(
+        host,
+        port,
+        tls,
+        role,
+        ticket,
+        max_message,
+        WindowProfile::Standard,
+    )
+    .await
+}
+
+/// Establish one H3 CONNECT-UDP request with an explicit flow-control
+/// profile. `Large` falls back to the standard profile when the peer does not
+/// acknowledge the exact large-flow header.
+pub async fn connect_with_profile(
+    host: &str,
+    port: u16,
+    tls: Arc<rustls::ClientConfig>,
+    role: Role,
+    ticket: Option<&str>,
+    max_message: usize,
+    profile: WindowProfile,
+) -> Result<Socket, Error> {
     let host = host
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
@@ -131,9 +158,12 @@ pub async fn connect(
         return Err(Error::Protocol);
     }
     role.check_limit(max_message)?;
-    timeout(SETUP, dial(host, port, tls, role, ticket, max_message))
-        .await
-        .map_err(|_| Error::Transport)?
+    timeout(
+        SETUP,
+        dial(host, port, tls, role, ticket, max_message, profile),
+    )
+    .await
+    .map_err(|_| Error::Transport)?
 }
 
 async fn dial(
@@ -143,6 +173,7 @@ async fn dial(
     role: Role,
     ticket: Option<&str>,
     limit: usize,
+    profile: WindowProfile,
 ) -> Result<Socket, Error> {
     let mut tls = (*tls).clone();
     tls.alpn_protocols = vec![b"h3".to_vec()];
@@ -150,7 +181,7 @@ async fn dial(
     tls.resumption = rustls::client::Resumption::disabled();
     let crypto = QuicClientConfig::try_from(tls).map_err(|_| Error::Protocol)?;
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
-    config.transport_config(quic_config());
+    config.transport_config(quic_config(profile));
     let authority = if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
@@ -201,7 +232,7 @@ async fn dial(
     })
     .await
     .map_err(|_| Error::Unavailable)??;
-    let mut request = handshake::request(&authority, target, role, ticket)?;
+    let mut request = handshake::request_with_profile(&authority, target, role, ticket, profile)?;
     request
         .extensions_mut()
         .insert(h3::ext::Protocol::CONNECT_UDP);
@@ -210,8 +241,12 @@ async fn dial(
         .await
         .map_err(|_| Error::Transport)?;
     let response = stream.recv_response().await.map_err(|_| Error::Transport)?;
+    let large = profile.is_large() && handshake::large_flow_acknowledged(&response);
     handshake::accepted(&response, role)?;
-    Ok(Socket::client(
+    if large {
+        apply_quic_window(&connection, profile, role);
+    }
+    let mut socket = Socket::client(
         stream,
         role,
         limit,
@@ -221,5 +256,9 @@ async fn dial(
             _sender: sender,
             _driver: task,
         },
-    ))
+    );
+    if large {
+        socket.set_window_profile(profile);
+    }
+    Ok(socket)
 }
