@@ -16,6 +16,10 @@ pub const FEATURE: &str = "http-open-v1";
 pub const PROFILE_256_FEATURE: &str = "http-open-256-v1";
 /// The exit can report HTTP journal slots freed after carrier barriers.
 pub const RECLAIM_FEATURE: &str = "http-open-reclaim-v1";
+/// The owner can duplicate the final HTTP response ACK on its authenticated
+/// `STREAM_FORGET`. This is a sub-capability of the exact small-256 plus
+/// reclaim profile; it must never be selected on an ordinary HTTP session.
+pub const TERMINAL_ACK_FEATURE: &str = "http-terminal-ack-v1";
 /// Maximum stream IDs carried by one post-barrier reclamation advisory.
 pub const MAX_RECLAIM_IDS: usize = 32;
 /// Maximum number of post-barrier IDs an owner may keep unconfirmed for

@@ -17,7 +17,7 @@ use crate::rotation_control::{
     RecoveryBegin, RecoveryClosed, Resume, Resumed, RotateAbort, RotateAborted,
     RotateCandidateFailed, RotateCommit, RotateCommitted, RotateComplete, RotateDrained,
     RotateFrozen, RotatePrepare, RotateQuiesce, RotateRequest, RotateRetire, RotateRetired,
-    StreamForget, validate_recovery_begin_with_limit, validate_recovery_closed,
+    StreamForget, TerminalState, validate_recovery_begin_with_limit, validate_recovery_closed,
     validate_resume_with_limit, validate_resumed_with_limit, validate_roster_limit,
     validate_rotate_abort, validate_rotate_aborted, validate_rotate_candidate_failed,
     validate_rotate_commit, validate_rotate_committed, validate_rotate_complete,
@@ -25,6 +25,7 @@ use crate::rotation_control::{
     validate_rotate_quiesce_with_limit, validate_rotate_request, validate_rotate_retire,
     validate_rotate_retired, validate_stream_forget,
 };
+use crate::sequence::Direction;
 
 /// Maximum encoded control message size, inclusive.
 pub const MAX_CONTROL_MESSAGE_BYTES: usize = 32 * 1024;
@@ -1132,6 +1133,34 @@ pub struct StreamReclaimed {
     pub stream_ids: Vec<u64>,
 }
 
+/// The final C2R HTTP acknowledgement duplicated on the owner's
+/// authenticated `STREAM_FORGET`.
+///
+/// The values are deliberately independent of the ordinary stream snapshot:
+/// `sequence` is the connector sender's terminal cursor and `received_bytes`
+/// counts the DATA bytes the owner received. Copying this ACK to control
+/// cannot create sequence space or authorize reclamation on its own.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpTerminalAck {
+    #[serde(with = "decimal_u64")]
+    pub generation: u64,
+    #[serde(with = "decimal_u64")]
+    pub sequence: u64,
+    #[serde(with = "decimal_u64")]
+    pub received_bytes: u64,
+}
+
+/// HTTP-only `STREAM_FORGET` envelope carrying the duplicate final response
+/// acknowledgement. Both nested objects remain strict wire values so an
+/// unknown field cannot silently alter the proof being authenticated.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpStreamForget {
+    pub forget: StreamForget,
+    pub ack: HttpTerminalAck,
+}
+
 /// The initial M1 control-message registry.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "SCREAMING_SNAKE_CASE")]
@@ -1166,6 +1195,7 @@ pub enum ControlMessage {
     RotateAborted(RotateAborted),
     RotateCandidateFailed(RotateCandidateFailed),
     StreamForget(StreamForget),
+    HttpStreamForget(HttpStreamForget),
     StreamReclaimed(StreamReclaimed),
     Resume(Resume),
     Resumed(Resumed),
@@ -1213,6 +1243,7 @@ impl ControlMessage {
             Self::RotateAborted(message) => &message.message_id,
             Self::RotateCandidateFailed(message) => &message.message_id,
             Self::StreamForget(message) => &message.message_id,
+            Self::HttpStreamForget(message) => &message.forget.message_id,
             Self::StreamReclaimed(message) => &message.message_id,
             Self::PrincipalSessionsEnd(message) => &message.message_id,
             Self::Resume(message) => &message.message_id,
@@ -1255,6 +1286,7 @@ impl ControlMessage {
             Self::RotateAbort(message) => &message.reply_to,
             Self::RotateAborted(message) => &message.reply_to,
             Self::StreamForget(message) => &message.reply_to,
+            Self::HttpStreamForget(message) => &message.forget.reply_to,
             Self::Resume(message) => &message.reply_to,
             Self::Resumed(message) => &message.reply_to,
             Self::RecoveryBegin(message) => &message.reply_to,
@@ -1309,6 +1341,7 @@ impl ControlMessage {
             Self::RotateAborted(_) => "ROTATE_ABORTED",
             Self::RotateCandidateFailed(_) => "ROTATE_CANDIDATE_FAILED",
             Self::StreamForget(_) => "STREAM_FORGET",
+            Self::HttpStreamForget(_) => "HTTP_STREAM_FORGET",
             Self::StreamReclaimed(_) => "STREAM_RECLAIMED",
             Self::Resume(_) => "RESUME",
             Self::Resumed(_) => "RESUMED",
@@ -1484,6 +1517,7 @@ impl ControlMessage {
             Self::RotateAborted(message) => validate_rotate_aborted(message)?,
             Self::RotateCandidateFailed(message) => validate_rotate_candidate_failed(message)?,
             Self::StreamForget(message) => validate_stream_forget(message)?,
+            Self::HttpStreamForget(message) => validate_http_stream_forget(message)?,
             Self::StreamReclaimed(message) => validate_stream_reclaimed(message)?,
             Self::Resume(message) => validate_resume_with_limit(message, maximum)?,
             Self::Resumed(message) => validate_resumed_with_limit(message, maximum)?,
@@ -1788,6 +1822,46 @@ fn validate_stream_reclaimed(message: &StreamReclaimed) -> Result<(), ControlErr
     Ok(())
 }
 
+fn validate_http_stream_forget(message: &HttpStreamForget) -> Result<(), ControlError> {
+    // Keep the ordinary FORGET contract authoritative for the nested proof:
+    // this envelope adds only the HTTP-specific direction/terminal and ACK
+    // checks below.
+    validate_stream_forget(&message.forget)?;
+    validate_nonzero_counter("ack.generation", message.ack.generation)?;
+    validate_nonzero_counter("ack.sequence", message.ack.sequence)?;
+    if !message.forget.reply_to.is_empty() {
+        return Err(ControlError::InvalidHttpTerminalAck {
+            field: "forget.reply_to",
+        });
+    }
+    if message.forget.direction != Direction::RelayToConnector {
+        return Err(ControlError::InvalidHttpTerminalAck {
+            field: "forget.direction",
+        });
+    }
+    if message.forget.final_state.send_terminal != Some(TerminalState::Fin) {
+        return Err(ControlError::InvalidHttpTerminalAck {
+            field: "forget.final_state.send_terminal",
+        });
+    }
+    let request = &message.forget.final_state;
+    if request.recv_contiguous != 0
+        || request.delivered_contiguous != 0
+        || request.received_bytes != 0
+        || request.receive_terminal.is_some()
+    {
+        return Err(ControlError::InvalidHttpTerminalAck {
+            field: "forget.final_state",
+        });
+    }
+    if request.peer_acked != request.last_emitted {
+        return Err(ControlError::InvalidHttpTerminalAck {
+            field: "forget.final_state.peer_acked",
+        });
+    }
+    Ok(())
+}
+
 /// Errors from control serialization, parsing, and bounded validation.
 pub enum ControlError {
     Json(serde_json::Error),
@@ -1883,6 +1957,9 @@ pub enum ControlError {
         field: &'static str,
     },
     InvalidRecoveryStage {
+        field: &'static str,
+    },
+    InvalidHttpTerminalAck {
         field: &'static str,
     },
 }
@@ -2035,6 +2112,10 @@ impl fmt::Debug for ControlError {
                 .debug_struct("InvalidRecoveryStage")
                 .field("field", field)
                 .finish(),
+            Self::InvalidHttpTerminalAck { field } => formatter
+                .debug_struct("InvalidHttpTerminalAck")
+                .field("field", field)
+                .finish(),
         }
     }
 }
@@ -2148,6 +2229,9 @@ impl fmt::Display for ControlError {
             }
             Self::InvalidRecoveryStage { field } => {
                 write!(f, "recovery stage forbids {field}")
+            }
+            Self::InvalidHttpTerminalAck { field } => {
+                write!(f, "invalid HTTP terminal ACK evidence in {field}")
             }
         }
     }
@@ -2710,5 +2794,151 @@ mod stream_reclaimed_tests {
             decode_control(&encoded).expect("boundary decodes"),
             original
         );
+    }
+}
+
+#[cfg(test)]
+mod http_stream_forget_tests {
+    use super::*;
+    use crate::rotation_control::{ResumeDirectionState, StreamForget};
+
+    fn forget() -> StreamForget {
+        StreamForget {
+            message_id: "forget-1".to_owned(),
+            reply_to: String::new(),
+            session_id: "session-1".to_owned(),
+            epoch: 7,
+            stream_id: 9,
+            operation_id: "http-forward".to_owned(),
+            direction: Direction::RelayToConnector,
+            final_state: ResumeDirectionState::new(
+                9,
+                2,
+                2,
+                0,
+                0,
+                5,
+                0,
+                8,
+                8,
+                Some(TerminalState::Fin),
+                None,
+                None,
+            ),
+        }
+    }
+
+    fn envelope() -> HttpStreamForget {
+        HttpStreamForget {
+            forget: forget(),
+            ack: HttpTerminalAck {
+                generation: 3,
+                sequence: 4,
+                received_bytes: 11,
+            },
+        }
+    }
+
+    fn message() -> ControlMessage {
+        ControlMessage::HttpStreamForget(envelope())
+    }
+
+    fn assert_rejected(message: ControlMessage) {
+        assert!(encode_control(&message).is_err());
+        let raw = serde_json::to_vec(&message).expect("unchecked malformed fixture");
+        assert!(decode_control(&raw).is_err());
+    }
+
+    #[test]
+    fn http_terminal_ack_feature_and_envelope_are_exact() {
+        assert_eq!(
+            crate::http_open::TERMINAL_ACK_FEATURE,
+            "http-terminal-ack-v1"
+        );
+        let ack = HttpTerminalAck {
+            generation: 3,
+            sequence: 4,
+            received_bytes: 11,
+        };
+        let copied = ack;
+        assert_eq!(ack, copied);
+
+        let original = message();
+        let encoded = encode_control(&original).expect("valid HTTP terminal ACK");
+        let text = String::from_utf8(encoded.clone()).expect("UTF-8");
+        assert_eq!(
+            text,
+            r#"{"type":"HTTP_STREAM_FORGET","forget":{"message_id":"forget-1","session_id":"session-1","epoch":"7","stream_id":"9","operation_id":"http-forward","direction":"relay_to_connector","final_state":["9","2","2","0","0","5","0","8","8","F",null]},"ack":{"generation":"3","sequence":"4","received_bytes":"11"}}"#
+        );
+        assert_eq!(decode_control(&encoded).expect("round trip"), original);
+        assert_eq!(original.kind_name(), "HTTP_STREAM_FORGET");
+        assert_eq!(original.message_id(), "forget-1");
+        assert_eq!(original.reply_to(), None);
+    }
+
+    #[test]
+    fn ordinary_stream_forget_remains_the_same_envelope() {
+        let original = ControlMessage::StreamForget(forget());
+        let encoded = encode_control(&original).expect("ordinary FORGET remains valid");
+        let text = String::from_utf8(encoded.clone()).expect("UTF-8");
+        assert_eq!(
+            text,
+            r#"{"type":"STREAM_FORGET","message_id":"forget-1","session_id":"session-1","epoch":"7","stream_id":"9","operation_id":"http-forward","direction":"relay_to_connector","final_state":["9","2","2","0","0","5","0","8","8","F",null]}"#
+        );
+        assert_eq!(decode_control(&encoded).expect("round trip"), original);
+    }
+
+    #[test]
+    fn http_stream_forget_rejects_unknown_fields_and_numeric_ack_counters() {
+        let valid =
+            String::from_utf8(encode_control(&message()).expect("valid message")).expect("UTF-8");
+        let unknown = valid.replace(
+            r#""received_bytes":"11""#,
+            r#""received_bytes":"11","extra":true"#,
+        );
+        assert!(decode_control(unknown.as_bytes()).is_err());
+        let nested_unknown = valid.replace(
+            r#""operation_id":"http-forward""#,
+            r#""operation_id":"http-forward","extra":true"#,
+        );
+        assert!(decode_control(nested_unknown.as_bytes()).is_err());
+        let numeric = valid.replace(r#""sequence":"4""#, r#""sequence":4"#);
+        assert!(decode_control(numeric.as_bytes()).is_err());
+        let outer_unknown = format!(
+            "{},\"extra\":true}}",
+            valid.strip_suffix('}').expect("outer object")
+        );
+        assert!(decode_control(outer_unknown.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn http_stream_forget_rejects_zero_counters_and_inexact_proof() {
+        let mut invalid = envelope();
+        invalid.ack.generation = 0;
+        assert_rejected(ControlMessage::HttpStreamForget(invalid));
+
+        let mut invalid = envelope();
+        invalid.ack.sequence = 0;
+        assert_rejected(ControlMessage::HttpStreamForget(invalid));
+
+        let mut invalid = envelope();
+        invalid.forget.direction = Direction::ConnectorToRelay;
+        assert_rejected(ControlMessage::HttpStreamForget(invalid));
+
+        let mut invalid = envelope();
+        invalid.forget.final_state.send_terminal = Some(TerminalState::Reset { reason: 4_005 });
+        assert_rejected(ControlMessage::HttpStreamForget(invalid));
+
+        let mut invalid = envelope();
+        invalid.forget.final_state.peer_acked = 1;
+        assert_rejected(ControlMessage::HttpStreamForget(invalid));
+
+        let mut invalid = envelope();
+        invalid.forget.final_state.recv_contiguous = 1;
+        assert_rejected(ControlMessage::HttpStreamForget(invalid));
+
+        let mut invalid = envelope();
+        invalid.forget.reply_to = "reply".to_owned();
+        assert_rejected(ControlMessage::HttpStreamForget(invalid));
     }
 }

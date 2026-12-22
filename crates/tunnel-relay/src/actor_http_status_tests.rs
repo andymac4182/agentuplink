@@ -384,3 +384,141 @@ async fn m6_c427_status_rearms_the_next_wait_without_bypassing_an_owed_ack() {
     assert_eq!(released[0].stream_id, other);
     assert!(second.result_status.borrow().is_none());
 }
+
+#[tokio::test]
+async fn m6_c742_http_terminal_ack_is_nested_only_when_negotiated() {
+    for terminal_ack in [false, true] {
+        let mut fixture = FreezeFixture::new("terminal-ack-publication", false);
+        let mut features = vec![tunnel_protocol::http_open::RECLAIM_FEATURE.to_owned()];
+        if terminal_ack {
+            features.push(tunnel_protocol::http_open::TERMINAL_ACK_FEATURE.to_owned());
+        }
+        fixture
+            .actor
+            .sessions
+            .get_mut(&fixture.key.scope())
+            .expect("fixture session")
+            .http_reclaim = crate::actor::ReclaimWindow::negotiate(true, &features);
+        let _watchers = attach_http(&mut fixture);
+        let key = fixture.key.clone();
+        let generation = fixture.attempt.old_generation;
+
+        assert!(
+            fixture
+                .actor
+                .finish_http_stream(&key, STREAM_ID, OPERATION_ID)
+        );
+        assert_eq!(sequenced(&drain_data(&mut fixture.old_rx)).len(), 1);
+        fixture
+            .connector_frame(Frame::fin(1, generation, STREAM_ID, 1, 1))
+            .await;
+        let (response, _closed) = oneshot::channel();
+        fixture
+            .actor
+            .handle(actor::Command::CloseEchoStream {
+                key: key.clone(),
+                stream_id: STREAM_ID,
+                operation_id: OPERATION_ID.to_owned(),
+                cause: None,
+                peer_admission: Default::default(),
+                response,
+            })
+            .await;
+
+        let messages = fixture.drain_control();
+        if terminal_ack {
+            let envelope = messages.into_iter().find_map(|message| match message {
+                ControlMessage::HttpStreamForget(message) => Some(message),
+                ControlMessage::StreamForget(_) => {
+                    panic!("negotiated HTTP terminal ACK used legacy STREAM_FORGET")
+                }
+                _ => None,
+            });
+            let envelope = envelope.expect("nested HTTP terminal ACK was published");
+            assert_eq!(envelope.ack.generation, generation);
+            assert_eq!(envelope.ack.sequence, 1);
+            assert_eq!(envelope.ack.received_bytes, 0);
+        } else {
+            assert!(
+                messages
+                    .iter()
+                    .any(|message| matches!(message, ControlMessage::StreamForget(_)))
+            );
+            assert!(
+                !messages
+                    .iter()
+                    .any(|message| matches!(message, ControlMessage::HttpStreamForget(_)))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn m6_c742_rejected_http_open_keeps_the_no_stream_forget_format() {
+    let mut fixture = FreezeFixture::new("terminal-ack-rejected", true);
+    let features = vec![
+        tunnel_protocol::http_open::RECLAIM_FEATURE.to_owned(),
+        tunnel_protocol::http_open::TERMINAL_ACK_FEATURE.to_owned(),
+    ];
+    fixture
+        .actor
+        .sessions
+        .get_mut(&fixture.key.scope())
+        .expect("fixture session")
+        .http_reclaim = crate::actor::ReclaimWindow::negotiate(true, &features);
+    let _watchers = attach_http(&mut fixture);
+    fixture
+        .connector_rejected_stream("OWNER_REJECTED", "synthetic rejection")
+        .await;
+
+    let messages = fixture.drain_control();
+    assert!(
+        messages
+            .iter()
+            .any(|message| matches!(message, ControlMessage::StreamForget(_)))
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|message| matches!(message, ControlMessage::HttpStreamForget(_)))
+    );
+}
+
+#[tokio::test]
+async fn m6_c742_unary_forget_keeps_the_legacy_format() {
+    let mut fixture = FreezeFixture::new("terminal-ack-unary", false);
+    let features = vec![
+        tunnel_protocol::http_open::RECLAIM_FEATURE.to_owned(),
+        tunnel_protocol::http_open::TERMINAL_ACK_FEATURE.to_owned(),
+    ];
+    fixture
+        .actor
+        .sessions
+        .get_mut(&fixture.key.scope())
+        .expect("fixture session")
+        .http_reclaim = crate::actor::ReclaimWindow::negotiate(true, &features);
+    let (stream_id, _operation_id, _, mut receiver) =
+        fixture.admit_unary_echo(super::UNARY_BODY).await;
+    fixture.authorize_unary_echo(stream_id);
+    let generation = fixture.attempt.old_generation;
+    assert_eq!(sequenced(&drain_data(&mut fixture.old_rx)).len(), 2);
+    fixture
+        .connector_echo_response(stream_id, super::UNARY_REPLY, 1)
+        .await;
+    assert!(matches!(receiver.try_recv(), Ok(EchoOutcome::Success(_))));
+    fixture
+        .connector_frame(Frame::ack(1, generation, stream_id, 2))
+        .await;
+
+    let messages = fixture.drain_control();
+    assert!(
+        messages
+            .iter()
+            .any(|message| matches!(message, ControlMessage::StreamForget(_)))
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|message| matches!(message, ControlMessage::HttpStreamForget(_)))
+    );
+}

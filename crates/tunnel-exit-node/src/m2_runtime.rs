@@ -63,6 +63,7 @@ pub(crate) use candidate_redial::max_dials as max_candidate_dials;
 mod forget_barriers;
 #[path = "m2_http.rs"]
 mod m2_http;
+mod terminal_ack;
 pub(crate) use m2_http::HttpPoolScope;
 mod stream_state;
 use crate::http_forward::{HttpActorRequest, HttpHandlers};
@@ -407,7 +408,7 @@ pub(super) async fn connect_m2(
     // `http-open-reclaim-v1` is a sub-capability of the explicit small-256
     // profile. Validate it before opening the data socket so a peer cannot
     // make an impossible or ambiguous selection look like a legacy session.
-    accepted_http_reclaim(negotiated_small_256, &welcome)?;
+    accepted_http_retirement(negotiated_small_256, &welcome)?;
     let owner_id = welcome
         .owner_id
         .clone()
@@ -521,6 +522,7 @@ fn m2_hello(config: &RuntimeConfig) -> ControlMessage {
         features.push(tunnel_protocol::http_open::PROFILE_256_FEATURE.to_owned());
         features.push(tunnel_protocol::ROTATION_ROSTER_256_FEATURE.to_owned());
         features.push(tunnel_protocol::http_open::RECLAIM_FEATURE.to_owned());
+        features.push(tunnel_protocol::http_open::TERMINAL_ACK_FEATURE.to_owned());
     }
     // M3-16: this connector handles `PRINCIPAL_SESSIONS_END`; a relay sends
     // it only to connectors that say so.
@@ -642,6 +644,25 @@ fn accepted_http_reclaim(
         ));
     }
     Ok(true)
+}
+
+/// An exit that offered both extensions still accepts an older owner
+/// selecting neither, or reclaim notices alone. Check both at the socket
+/// boundary and use the same result when creating the actor.
+fn accepted_http_retirement(
+    small_256: bool,
+    welcome: &tunnel_protocol::Welcome,
+) -> Result<(bool, bool), ClientError> {
+    let reclaim = accepted_http_reclaim(small_256, welcome)?;
+    let feature = tunnel_protocol::http_open::TERMINAL_ACK_FEATURE;
+    let features = &welcome.supported_features;
+    let ack = features.iter().any(|value| value == feature);
+    if ack && (!reclaim || !tunnel_protocol::http_open::advertised_once(features, feature)) {
+        return Err(ClientError::Protocol(
+            "WELCOME selected a duplicate or unsupported HTTP terminal ACK".to_owned(),
+        ));
+    }
+    Ok((reclaim, ack))
 }
 
 fn owner_fencing_selected(welcome: &tunnel_protocol::Welcome) -> bool {
@@ -2047,6 +2068,8 @@ impl ForgetProof {
 #[derive(Clone, Debug)]
 struct PendingStreamForget {
     forget: tunnel_protocol::rotation_control::StreamForget,
+    // Pending duplicates must reproduce the entire authenticated envelope.
+    terminal_ack: Option<tunnel_protocol::HttpTerminalAck>,
     carriers: Vec<CarrierKey>,
     /// Each carrier's drain-barrier phase; see `forget_barriers`.
     barriers: ForgetBarriers<CarrierKey>,
@@ -2340,6 +2363,8 @@ struct M2Actor {
     /// Whether the owner selected the HTTP stream-reclaim notice as part of
     /// the exact small-256 profile. Legacy sessions never emit it.
     http_reclaim_enabled: bool,
+    /// The owner may duplicate its exact response FIN ACK on control.
+    http_terminal_ack_enabled: bool,
     /// Session-scoped rotation roster bound. Legacy and incompatible peers
     /// retain the 128-entry wire/replay shape even when this exit is
     /// configured for small-256.
@@ -2535,7 +2560,8 @@ async fn run_m2_session(
     );
     let http_open_256_enabled =
         accepted_small_256(&config, &welcome, http_window, http_window_large_pool);
-    let http_reclaim_enabled = accepted_http_reclaim(http_open_256_enabled, &welcome)?;
+    let (http_reclaim_enabled, http_terminal_ack_enabled) =
+        accepted_http_retirement(http_open_256_enabled, &welcome)?;
     let stream_limit = if http_open_256_enabled {
         config.limits.max_streams
     } else {
@@ -2643,6 +2669,7 @@ async fn run_m2_session(
         http_open_enabled,
         http_open_256_enabled,
         http_reclaim_enabled,
+        http_terminal_ack_enabled,
         max_roster_entries: if http_open_256_enabled {
             tunnel_protocol::MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES
         } else {
@@ -4832,6 +4859,9 @@ impl M2Actor {
             | ControlMessage::Pong(_)
             | ControlMessage::AuthorizationChallenge(_) => Ok(()),
             ControlMessage::StreamForget(forget) => self.handle_stream_forget(forget),
+            ControlMessage::HttpStreamForget(message) => {
+                self.handle_stream_forget_with_ack(message.forget, Some(message.ack))
+            }
             // STREAM_RECLAIMED is connector-to-owner only. A notice arriving
             // on this control socket is a reverse-direction protocol error;
             // it is never treated as an acknowledgement or replay input.
@@ -7102,12 +7132,25 @@ impl M2Actor {
         &mut self,
         forget: tunnel_protocol::rotation_control::StreamForget,
     ) -> Result<(), ClientError> {
+        self.handle_stream_forget_with_ack(forget, None)
+    }
+
+    fn handle_stream_forget_with_ack(
+        &mut self,
+        forget: tunnel_protocol::rotation_control::StreamForget,
+        terminal_ack: Option<tunnel_protocol::HttpTerminalAck>,
+    ) -> Result<(), ClientError> {
         // Authenticate before deciding anything, including benignity: a
         // message from another session or a stale epoch is a protocol error
         // whatever stream ID it names.
         if forget.session_id != self.session.session_id || forget.epoch != self.session.epoch {
             return Err(ClientError::Protocol(
                 "STREAM_FORGET context mismatch".to_owned(),
+            ));
+        }
+        if terminal_ack.is_some() && !self.http_terminal_ack_enabled {
+            return Err(ClientError::Protocol(
+                "HTTP_STREAM_FORGET was not negotiated".to_owned(),
             ));
         }
         // A STREAM_FORGET for a stream this session has already reclaimed, for
@@ -7130,14 +7173,20 @@ impl M2Actor {
             return Ok(());
         }
         if let Some(pending) = self.pending_forgets.get(&forget.stream_id) {
-            if pending.forget == forget {
+            if pending.forget == forget && pending.terminal_ack == terminal_ack {
                 return Ok(());
             }
             return Err(ClientError::Protocol(
                 "STREAM_FORGET changed while carrier barriers were pending".to_owned(),
             ));
         }
+        if let Some(ack) = terminal_ack {
+            self.validate_http_terminal_ack(&forget, ack)?;
+        }
         self.release_input_withheld_from_a_forgotten_stream(&forget);
+        if let Some(ack) = terminal_ack {
+            self.apply_http_terminal_ack(&forget, ack)?;
+        }
         // The control and data sockets are independent. An owner can publish
         // a fully authenticated FORGET after it has observed the peer's
         // terminal/ACK while this connector has not yet observed the final ACK
@@ -7172,6 +7221,7 @@ impl M2Actor {
             stream_id,
             PendingStreamForget {
                 forget,
+                terminal_ack,
                 carriers,
                 barriers: ForgetBarriers::default(),
                 proof,
@@ -7430,8 +7480,8 @@ impl M2Actor {
     /// and that ACK's carrier control may still be queued: every other check,
     /// including the pure sequence reconciliation and the owner snapshot's
     /// own invariants, runs exactly as in the final validation. It exists
-    /// only to classify an expired proof (task row M6-C105) and never
-    /// authorizes reclamation.
+    /// to classify expired proofs (M6-C105) and check an independent
+    /// response ACK (M6-C742). It never authorizes reclamation.
     fn validate_stream_forget_with(
         &self,
         forget: &tunnel_protocol::rotation_control::StreamForget,
@@ -7448,8 +7498,8 @@ impl M2Actor {
     /// -- the owner's evidence, the receive side, the sender's reorder
     /// state, adapter input debt, the pure sequence reconciliation and the
     /// owner snapshot's own invariants -- runs as in the final validation.
-    /// It only classifies a proof for retention and expiry and never
-    /// authorizes reclamation.
+    /// It can check the proof before applying an independent terminal ACK,
+    /// or classify retention and expiry. It never authorizes reclamation.
     fn validate_stream_forget_mode(
         &self,
         forget: &tunnel_protocol::rotation_control::StreamForget,
@@ -12006,6 +12056,7 @@ mod tests {
     #[cfg(unix)]
     mod fs_report_retirement;
     mod http_authorization;
+    mod http_terminal_ack;
     mod output_progress;
     mod replay_pressure;
     mod reserved_openings;
@@ -12145,6 +12196,7 @@ mod tests {
             http_open_enabled: false,
             http_open_256_enabled: false,
             http_reclaim_enabled: false,
+            http_terminal_ack_enabled: false,
             max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
             session,
             owner_id,
@@ -14883,6 +14935,45 @@ mod tests {
     }
 
     #[test]
+    fn http_terminal_ack_requires_one_explicit_offer_and_its_parents() {
+        use tunnel_protocol::http_open::{RECLAIM_FEATURE, TERMINAL_ACK_FEATURE};
+        let mut config = RuntimeConfig::default();
+        let ControlMessage::Hello(standard) = m2_hello(&config) else {
+            panic!("expected HELLO");
+        };
+        assert!(!standard.features.iter().any(|f| f == TERMINAL_ACK_FEATURE));
+        config.limits.http_open_profile = crate::config::HttpOpenProfile::Small256;
+        let ControlMessage::Hello(large) = m2_hello(&config) else {
+            panic!("expected HELLO");
+        };
+        assert!(tunnel_protocol::http_open::advertised_once(
+            &large.features,
+            TERMINAL_ACK_FEATURE
+        ));
+
+        let mut welcome = owner_fence_welcome();
+        let ack = TERMINAL_ACK_FEATURE.to_owned();
+        let reclaim = RECLAIM_FEATURE.to_owned();
+        for (profile, features, expected) in [
+            (false, vec![], Some((false, false))),
+            (true, vec![], Some((false, false))),
+            (true, vec![reclaim.clone()], Some((true, false))),
+            (true, vec![reclaim.clone(), ack.clone()], Some((true, true))),
+            (true, vec![ack.clone()], None),
+            (false, vec![reclaim.clone(), ack.clone()], None),
+            (true, vec![reclaim, ack.clone(), ack], None),
+        ] {
+            welcome.supported_features = features;
+            assert_eq!(
+                accepted_http_retirement(profile, &welcome).ok(),
+                expected,
+                "profile={profile}, features={:?}",
+                welcome.supported_features
+            );
+        }
+    }
+
+    #[test]
     fn http_reclaim_is_off_legacy_and_requires_exact_small_256_selection() {
         let ControlMessage::Hello(standard) = m2_hello(&RuntimeConfig::default()) else {
             panic!("M2 hello must be HELLO");
@@ -16961,6 +17052,15 @@ mod tests {
 
     #[tokio::test]
     async fn stream_forget_clears_ack_deadline_but_waits_for_active_roster_and_barriers() {
+        verify_forget_across_quiesce(false).await;
+    }
+
+    #[tokio::test]
+    async fn http_terminal_ack_waits_for_both_carriers_and_the_immutable_roster() {
+        verify_forget_across_quiesce(true).await;
+    }
+
+    async fn verify_forget_across_quiesce(with_ack: bool) {
         let (mut actor, active_key, mut active_receiver, _control_receiver) =
             test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
         let candidate_key = CarrierKey::new(2, "candidate");
@@ -17004,32 +17104,45 @@ mod tests {
             .expect("rotation enters quiescing");
 
         let (sequence, final_state) = test_owner_forget_before_owner_ack(1);
-        let mut stream = test_stream();
+        let mut stream = if with_ack {
+            actor.http_reclaim_enabled = true;
+            actor.http_terminal_ack_enabled = true;
+            http_stream_awaiting_response(1, 1_024)
+        } else {
+            test_stream()
+        };
         stream.sequence = sequence;
         stream.input.transition(InputEvent::Fin);
         stream
             .output
             .transition(OutputEvent::FinSequenced)
             .expect("an open response direction accepts its FIN");
+        let mut forget = http_forget_for(1, final_state);
+        forget.operation_id.clone_from(&stream.operation_id);
         actor.streams.insert(1, stream);
-        actor
-            .handle_stream_forget(tunnel_protocol::rotation_control::StreamForget {
-                message_id: "forget-converged-before-active".to_owned(),
-                reply_to: String::new(),
-                session_id: "session".to_owned(),
-                epoch: 1,
-                stream_id: 1,
-                operation_id: "operation".to_owned(),
-                direction: Direction::RelayToConnector,
-                final_state,
+        let message = if with_ack {
+            ControlMessage::HttpStreamForget(tunnel_protocol::HttpStreamForget {
+                forget,
+                ack: tunnel_protocol::HttpTerminalAck {
+                    generation: active_key.generation,
+                    sequence: 1,
+                    received_bytes: 0,
+                },
             })
-            .expect("proof-pending FORGET queues both immutable barriers");
+        } else {
+            ControlMessage::StreamForget(forget)
+        };
+        actor
+            .handle_control(message)
+            .await
+            .expect("queue both writer barriers");
         let pending = actor
             .pending_forgets
             .get(&1)
             .expect("proof remains roster-retained");
-        assert!(pending.proof.pending());
-        assert!(pending.proof.deadline().is_some());
+        assert_eq!(pending.proof.pending(), !with_ack);
+        assert_eq!(pending.proof.deadline().is_some(), !with_ack);
+        assert!(actor.pending_http_reclaims.is_empty());
         assert!(pending.defer_reclamation);
         assert_eq!(pending.barriers.queued_len(), 2);
         assert!(matches!(
@@ -17045,7 +17158,7 @@ mod tests {
             CarrierCommand::Barrier
         ));
 
-        // The ACK converges the proof while the rotation still owns the
+        // Even a late duplicate data ACK must respect the rotation’s
         // immutable roster. Refresh must clear only the proof lease; the
         // stream and both original carrier barriers remain retained.
         actor
@@ -17078,6 +17191,7 @@ mod tests {
             pending.barriers.completed_len()
         );
         assert_eq!(actor.rotation.phase(), RotationPhase::Quiescing);
+        assert!(actor.pending_http_reclaims.is_empty());
 
         actor
             .rotation
@@ -17109,6 +17223,7 @@ mod tests {
         assert!(!actor.streams.contains_key(&1));
         assert!(!actor.pending_forgets.contains_key(&1));
         assert_eq!(actor.forgotten_stream_through, 1);
+        assert_eq!(actor.pending_http_reclaims.contains(&1), with_ack);
     }
 
     #[test]
@@ -23514,6 +23629,7 @@ mod tests {
                         direction: Direction::RelayToConnector,
                         final_state,
                     },
+                    terminal_ack: None,
                     carriers: vec![key],
                     // Not queued: the carrier queue was full when it arrived.
                     barriers: ForgetBarriers::default(),

@@ -8318,6 +8318,7 @@ impl RelayActor {
                 http_open_reservations,
                 http_open_256,
                 http_open_reclaim: http_reclaim.enabled(),
+                http_terminal_ack: http_reclaim.terminal_ack_enabled(),
                 http_window_feature: selected_http_window.feature(),
                 http_window_large_pool,
             }),
@@ -9933,6 +9934,56 @@ impl RelayActor {
         ResumeDirectionState::from_sequence_snapshot(stream.sequence.stream_id(), sent).ok()
     }
 
+    /// Recheck ordinary FORGET eligibility at publication, including
+    /// rotation, admission, delivery and terminal state. Copy the response
+    /// ACK from that same live state only for a clean HTTP close. No
+    /// tentative ACK survives a failed queue attempt.
+    fn owner_forget_state_and_http_terminal_ack(
+        session: &DeviceSession,
+        stream: &M2Stream,
+    ) -> Option<(
+        ResumeDirectionState,
+        Option<tunnel_protocol::HttpTerminalAck>,
+    )> {
+        let final_state = Self::owner_stream_forget_state(session, stream)?;
+        Some((final_state, Self::http_terminal_ack(session, stream)))
+    }
+
+    fn http_terminal_ack(
+        session: &DeviceSession,
+        stream: &M2Stream,
+    ) -> Option<tunnel_protocol::HttpTerminalAck> {
+        if !session.http_reclaim.terminal_ack_enabled()
+            || session.owed_acks.contains_key(&stream.sequence.stream_id())
+            || !stream
+                .http
+                .as_ref()
+                .is_some_and(HttpStreamState::is_http_forward)
+        {
+            return None;
+        }
+        let carrier = session.active_carrier.as_ref()?;
+        if !carrier.accepts_open_for(session) {
+            return None;
+        }
+
+        let relay_to_connector = stream.sequence.direction(Direction::RelayToConnector);
+        let connector_to_relay = stream.sequence.direction(Direction::ConnectorToRelay);
+        // `owner_stream_forget_state` already established the sequence,
+        // delivery, replay and barrier proof. The nested receipt narrows only
+        // the terminal kinds: RESETs retain the ordinary format.
+        if relay_to_connector.send_terminal() != Some(Terminal::Fin)
+            || connector_to_relay.receive_terminal() != Some(Terminal::Fin)
+        {
+            return None;
+        }
+        Some(tunnel_protocol::HttpTerminalAck {
+            generation: session.generation,
+            sequence: connector_to_relay.recv_contiguous(),
+            received_bytes: connector_to_relay.received_bytes(),
+        })
+    }
+
     /// Whether a stream still counts against the connector's active stream
     /// limit (task row M7-C109).  The connector counts a stream until it has
     /// ended its own direction, which it does only after it processes the
@@ -10447,6 +10498,7 @@ impl RelayActor {
             // evidence under the same stable message ID; never publish a
             // stale final state. Rejected OPEN tombstones intentionally have
             // no live sequence terminal and keep their no-stream evidence.
+            let mut terminal_ack = None;
             let is_rejected_open = self
                 .session_for(key)
                 .and_then(|session| session.streams.get(&stream_id))
@@ -10473,15 +10525,17 @@ impl RelayActor {
                     pending.final_state = current_state;
                 }
             } else if !is_rejected_open {
-                let Some(current_state) = self.session_for(key).and_then(|session| {
-                    session
-                        .streams
-                        .get(&stream_id)
-                        .and_then(|stream| Self::owner_stream_forget_state(session, stream))
-                }) else {
+                let Some((current_state, current_terminal_ack)) =
+                    self.session_for(key).and_then(|session| {
+                        session.streams.get(&stream_id).and_then(|stream| {
+                            Self::owner_forget_state_and_http_terminal_ack(session, stream)
+                        })
+                    })
+                else {
                     self.arm_owner_forget_deadline(key);
                     return false;
                 };
+                terminal_ack = current_terminal_ack;
                 if let Some(pending) = self
                     .owner_forgets
                     .get_mut(key)
@@ -10498,17 +10552,24 @@ impl RelayActor {
             else {
                 continue;
             };
-            let message =
-                ControlMessage::StreamForget(tunnel_protocol::rotation_control::StreamForget {
-                    message_id: pending.message_id.clone(),
-                    reply_to: String::new(),
-                    session_id: key.session_id.clone(),
-                    epoch: key.epoch,
-                    stream_id,
-                    operation_id: pending.operation_id.clone(),
-                    direction: pending.direction,
-                    final_state: pending.final_state.clone(),
-                });
+            let forget = tunnel_protocol::rotation_control::StreamForget {
+                message_id: pending.message_id.clone(),
+                reply_to: String::new(),
+                session_id: key.session_id.clone(),
+                epoch: key.epoch,
+                stream_id,
+                operation_id: pending.operation_id.clone(),
+                direction: pending.direction,
+                final_state: pending.final_state.clone(),
+            };
+            // The terminal ACK is a compatibility-preserving nested
+            // extension. It came from the same live proof refresh as the
+            // ordinary final state; rejected and unary entries never assign it.
+            let message = if let Some(ack) = terminal_ack {
+                ControlMessage::HttpStreamForget(tunnel_protocol::HttpStreamForget { forget, ack })
+            } else {
+                ControlMessage::StreamForget(forget)
+            };
             let Ok(encoded) = wire::encode_control_message(&message) else {
                 // Encoding failure is also a failed critical publication: do
                 // not allow QUIESCE to overtake the retained identity.
@@ -17131,12 +17192,9 @@ impl RelayActor {
                     }
                 }
             }
-            ControlMessage::StreamForget(_) => {
-                // STREAM_FORGET is owner-originated reclamation. The relay
-                // owns this actor and must never let the connector erase a
-                // retained tombstone or clear terminal-send debt by sending
-                // a forged opposite-direction cursor proof. Fail closed at
-                // the authenticated session boundary instead.
+            ControlMessage::StreamForget(_) | ControlMessage::HttpStreamForget(_) => {
+                // Only the owner can publish a retirement proof. A peer
+                // cannot use either envelope to erase its own tombstone.
                 self.protocol_failure(&key, "UNEXPECTED_STREAM_FORGET")
                     .await;
             }
@@ -31153,6 +31211,65 @@ mod stream_identity_tests {
         rejected.release();
         assert!(matches!(
             rejected_message,
+            ControlMessage::Rejected(ref message)
+                if message.code == "UNEXPECTED_STREAM_FORGET"
+                    && message.reason == "device session closed"
+        ));
+    }
+
+    #[tokio::test]
+    async fn connector_http_stream_forget_is_rejected_as_owner_only_control() {
+        let now = Utc::now();
+        let key = SessionKey {
+            tenant_id: Uuid::from_u128(431),
+            device_id: Uuid::from_u128(432),
+            session_id: "http-forget-direction".to_owned(),
+            epoch: 1,
+        };
+        let (mut actor, mut control) =
+            admitted_control_actor(ec061_identity(&key, now), key.clone());
+        let message = ControlMessage::HttpStreamForget(tunnel_protocol::HttpStreamForget {
+            forget: tunnel_protocol::rotation_control::StreamForget {
+                message_id: "connector-http-forget".to_owned(),
+                reply_to: String::new(),
+                session_id: key.session_id.clone(),
+                epoch: key.epoch,
+                stream_id: 1,
+                operation_id: "http-operation".to_owned(),
+                direction: Direction::RelayToConnector,
+                final_state: tunnel_protocol::rotation_control::ResumeDirectionState::new(
+                    1,
+                    1,
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1024,
+                    1024,
+                    Some(tunnel_protocol::rotation_control::TerminalState::Fin),
+                    None,
+                    None,
+                ),
+            },
+            ack: tunnel_protocol::HttpTerminalAck {
+                generation: 1,
+                sequence: 1,
+                received_bytes: 0,
+            },
+        });
+        message
+            .validate()
+            .expect("well-formed proof in the wrong direction");
+        actor.inbound_control(key.clone(), message).await;
+        assert!(!actor.sessions.contains_key(&key.scope()));
+        let Some(ControlOutbound::Text(mut rejected)) = control.rx.recv().await else {
+            panic!("wrong-direction HTTP FORGET must close the session");
+        };
+        let message = super::wire::parse_control(rejected.as_bytes()).expect("rejection decodes");
+        rejected.release();
+        assert!(matches!(
+            message,
             ControlMessage::Rejected(ref message)
                 if message.code == "UNEXPECTED_STREAM_FORGET"
                     && message.reason == "device session closed"

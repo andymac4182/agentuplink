@@ -255,6 +255,8 @@ jobs:
         run: |
           set -euo pipefail
           export LD_LIBRARY_PATH="$RUNNER_TEMP/agent-uplink-openssl/3.5.10/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          # Hold the downstream data ACK past the independent control proof deadline.
+          python3 -I -B scripts/http-load-retirement.py --bin-dir target/debug
           for connection in reuse h2; do
             python3 -I -B scripts/http-load.py local --bin-dir target/debug --connection "$connection" \
               --steps 1,4 --requests 6 --out "$RUNNER_TEMP/http-$connection"

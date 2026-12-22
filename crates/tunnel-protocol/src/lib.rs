@@ -59,10 +59,10 @@ pub use control::{
     CONTROL_OWNER_BUSY_CLOSE_CODE, CONTROL_OWNER_BUSY_CLOSE_REASON,
     CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_CODE, CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_REASON, Cancel,
     Control, ControlError, ControlMessage, DEVICE_CONTROL_IDLE_TIMEOUT,
-    DEVICE_CONTROL_PING_INTERVAL, DataReady, GoAway, Hello, MAX_AUTHORIZATION_MESSAGE_BYTES,
-    MAX_CONTROL_MESSAGE_BYTES, MAX_RESULT_DETAIL_BYTES, Message, Open, Opened, Ping, Pong,
-    PrincipalSessionsEnd, Rejected, ResultDetail, ResultStatus, RotationPolicy,
-    ServiceAdvertisement, StreamReclaimed, Welcome, decode_control,
+    DEVICE_CONTROL_PING_INTERVAL, DataReady, GoAway, Hello, HttpStreamForget, HttpTerminalAck,
+    MAX_AUTHORIZATION_MESSAGE_BYTES, MAX_CONTROL_MESSAGE_BYTES, MAX_RESULT_DETAIL_BYTES, Message,
+    Open, Opened, Ping, Pong, PrincipalSessionsEnd, Rejected, ResultDetail, ResultStatus,
+    RotationPolicy, ServiceAdvertisement, StreamReclaimed, Welcome, decode_control,
     decode_control_with_roster_limit, encode_control, encode_control_with_roster_limit,
 };
 pub use frame::{

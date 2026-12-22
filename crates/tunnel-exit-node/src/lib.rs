@@ -2389,6 +2389,7 @@ impl SessionActor {
             | ControlMessage::RotateAborted(_)
             | ControlMessage::RotateCandidateFailed(_)
             | ControlMessage::StreamForget(_)
+            | ControlMessage::HttpStreamForget(_)
             | ControlMessage::StreamReclaimed(_)
             | ControlMessage::Resume(_)
             | ControlMessage::RecoveryBegin(_)

@@ -175,6 +175,10 @@ pub(crate) struct WelcomeM2Params<'a> {
     pub http_open_256: bool,
     /// The exit can signal post-FORGET capacity on a busy HTTP session.
     pub http_open_reclaim: bool,
+    /// The exit can carry an authenticated HTTP terminal ACK in the nested
+    /// owner FORGET envelope. This is a subfeature of reclaim and is listed
+    /// only when both sides selected that exact capability.
+    pub http_terminal_ack: bool,
     /// The selected opt-in extended HTTP window, if M2 negotiation found a
     /// compatible capability on both sides. Standard and M1 leave it absent.
     pub http_window_feature: Option<&'a str>,
@@ -220,6 +224,11 @@ pub fn welcome_m2(params: WelcomeM2Params<'_>) -> ControlMessage {
                 welcome
                     .supported_features
                     .push(tunnel_protocol::http_open::RECLAIM_FEATURE.to_owned());
+                if params.http_terminal_ack {
+                    welcome
+                        .supported_features
+                        .push(tunnel_protocol::http_open::TERMINAL_ACK_FEATURE.to_owned());
+                }
             }
         }
     }

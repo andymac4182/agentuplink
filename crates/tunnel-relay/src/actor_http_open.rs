@@ -151,24 +151,44 @@ impl Reservations {
 pub(super) enum ReclaimWindow {
     #[default]
     Disabled,
-    Enabled(BTreeSet<u64>),
+    Enabled {
+        pending: BTreeSet<u64>,
+        /// HTTP terminal ACK is an explicit subfeature of reclaim.  Keep the
+        /// decision beside the reclaim window so WELCOME and publication use
+        /// the same exact session-local negotiation result.
+        terminal_ack: bool,
+    },
 }
 
 impl ReclaimWindow {
     pub(super) fn negotiate(large: bool, features: &[String]) -> Self {
-        if large && http_open::advertised_once(features, http_open::RECLAIM_FEATURE) {
-            Self::Enabled(BTreeSet::new())
+        let reclaim = large && http_open::advertised_once(features, http_open::RECLAIM_FEATURE);
+        if reclaim {
+            Self::Enabled {
+                pending: BTreeSet::new(),
+                terminal_ack: http_open::advertised_once(features, http_open::TERMINAL_ACK_FEATURE),
+            }
         } else {
             Self::Disabled
         }
     }
 
     pub(super) const fn enabled(&self) -> bool {
-        matches!(self, Self::Enabled(_))
+        matches!(self, Self::Enabled { .. })
+    }
+
+    pub(super) const fn terminal_ack_enabled(&self) -> bool {
+        matches!(
+            self,
+            Self::Enabled {
+                terminal_ack: true,
+                ..
+            }
+        )
     }
 
     pub(super) fn full(&self, retained: usize) -> bool {
-        matches!(self, Self::Enabled(pending)
+        matches!(self, Self::Enabled { pending, .. }
             if retained.saturating_add(pending.len()) >= http_open::MAX_RECLAIM_PENDING)
     }
 
@@ -176,14 +196,14 @@ impl ReclaimWindow {
     /// The admission check bounds the sum of both tables, so this transfers
     /// one existing charge. A rejected OPEN has no remote stream to free.
     pub(super) fn retire(&mut self, stream_id: u64) {
-        if let Self::Enabled(pending) = self {
+        if let Self::Enabled { pending, .. } = self {
             debug_assert!(pending.len() < http_open::MAX_RECLAIM_PENDING);
             pending.insert(stream_id);
         }
     }
 
     pub(super) fn release(&mut self, stream_ids: &[u64]) -> usize {
-        let Self::Enabled(pending) = self else {
+        let Self::Enabled { pending, .. } = self else {
             return 0;
         };
         let before = pending.len();
@@ -292,14 +312,34 @@ mod tests {
     #[test]
     fn reclaim_requires_a_unique_offer_on_the_selected_profile() {
         let feature = http_open::RECLAIM_FEATURE.to_owned();
-        for (large, features, negotiated) in [
-            (false, vec![feature.clone()], false),
-            (true, vec![], false),
-            (true, vec![feature.clone(), feature.clone()], false),
-            (true, vec![feature], true),
+        let terminal_ack = http_open::TERMINAL_ACK_FEATURE.to_owned();
+        for (large, features, negotiated, terminal_negotiated) in [
+            (
+                false,
+                vec![feature.clone(), terminal_ack.clone()],
+                false,
+                false,
+            ),
+            (true, vec![], false, false),
+            (true, vec![terminal_ack.clone()], false, false),
+            (
+                true,
+                vec![feature.clone(), feature.clone(), terminal_ack.clone()],
+                false,
+                false,
+            ),
+            (
+                true,
+                vec![feature.clone(), terminal_ack.clone(), terminal_ack.clone()],
+                true,
+                false,
+            ),
+            (true, vec![feature.clone()], true, false),
+            (true, vec![feature, terminal_ack], true, true),
         ] {
             let mut window = ReclaimWindow::negotiate(large, &features);
             assert_eq!(window.enabled(), negotiated);
+            assert_eq!(window.terminal_ack_enabled(), terminal_negotiated);
             assert!(!window.full(http_open::MAX_RECLAIM_PENDING - 1));
             window.retire(15);
             window.retire(12);
