@@ -147,7 +147,7 @@ def install_load(base, domain, group, service, *, terminal_shortcuts=False, bina
     for relative in (
         "scripts/http-load.py", "scripts/http-load.cjs", "scripts/http-load-origin.cjs",
         "scripts/http-load-report.cjs", "scripts/http-load-metrics.cjs", "scripts/http-load-demo.cjs",
-        "scripts/http_load_profile.py", "scripts/http_load_fleet.py",
+        "scripts/http_load_profile.py", "scripts/http_load_fleet.py", "scripts/http_load_udp.py",
         "deploy/aws/local_demo.py", "deploy/aws/prepare.py", "deploy/aws/status.py",
         "examples/cloudfront-relay.toml", "examples/m6-catalog-proxy.toml", "examples/http-proxy-client.toml",
     ):

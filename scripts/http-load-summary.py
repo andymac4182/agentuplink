@@ -157,10 +157,12 @@ def read_local_h2(path, selector, *, floor, rotation, steps, warmup, rtt, cpu_pa
     report = read_json(path)
     check(report["schema"] == 1 and report["target"] == "local" and report["selector"] == selector)
     check(report["connection"] == "h2" and report["minExitRps"] == floor)
+    check(report.get("tunnelTransport", "websocket") == "websocket")
     check(report["h2WindowKiB"] == 5120 and 1 <= count(report["generatorWorkers"]) <= 8)
     for key, expected in (("callerRttMs", caller_rtt), ("redisRttMs", redis_rtt)):
         check(count(report[key]) == expected if expected else key not in report)
-    check(all(key not in report for key in ("exitStartGapSeconds", "redisScripts", "diagnostics")))
+    check(all(key not in report for key in ("exitStartGapSeconds", "redisScripts", "diagnostics",
+                                             "httpOpenReservations", "httpWindowLargePool", "httpOpenProfile", "minEarlyPercent")))
     for field, required in (
         ("binarySha256", {"tunnel-relay", "tunnel-exit-node"}),
         ("scriptSha256", {"http-load.py", "http-load.cjs", "http-load-origin.cjs"}),

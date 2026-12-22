@@ -246,6 +246,24 @@ test('counts delayed credit once per retry path and rejects inconsistent samples
   }
 });
 
+test('opening counters distinguish the first early DATA from a reserved OPEN', async () => {
+  let calls = 0;
+  const server = await listen((_request, response) => {
+    const counts = calls++ ? {ordinary:8, reserved:30, early_data:27} : {ordinary:2, reserved:8, early_data:7};
+    response.end(SERIES + Object.entries(counts).map(([mode, value]) =>
+      "tunnel_relay_http_openings_total{mode=\"" + mode + "\"} " + value + "\n").join(''));
+  });
+  try {
+    const {port} = server.address();
+    const first = await sample(port);
+    const second = await sample(port);
+    second.at = first.at + 1_000;
+    assert.deepEqual(summarize([first, second]).httpOpenings, {ordinary:6, reserved:22, early_data:20});
+  } finally {
+    await close(server);
+  }
+});
+
 test('parses all four optional HTTP initial response windows and emits deltas', async () => {
   let calls = 0;
   const server = await listen((_request, response) => {

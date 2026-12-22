@@ -94,6 +94,7 @@ const FAILURE_LABELS = Object.freeze({
   SESSION_CHANGED: 'an exit started a new session',
   SESSION_SNAPSHOT_UNAVAILABLE: 'session snapshot was unavailable',
   ROTATION_MISSING: 'a required tunnel rotation was missing',
+  TUNNEL_DELAY_INVALID: 'the UDP delay fixture dropped a datagram or missed a tunnel association',
   ROTATION_UNCLASSIFIED: 'the exit could not distinguish rotations from recoveries',
   INTERRUPTION_MISMATCH: 'expected one data socket cut and three total connections on exit A',
   RECOVERY_MISMATCH: 'expected exactly one retained recovery on exit A and no other replacements',
@@ -104,6 +105,7 @@ const FAILURE_LABELS = Object.freeze({
   ABOVE_MAX_P95: 'p95 latency threshold exceeded',
   BELOW_MIN_RPS: 'minimum success RPS was not met',
   BELOW_MIN_EXIT_RPS: 'per-exit target was not met',
+  BELOW_MIN_EARLY_PERCENT: 'too few valid requests queued DATA before OPENED',
   DUPLICATE_RECEIPT: 'duplicate origin receipt',
   INCOMPLETE_RUN: 'step was incomplete',
   METRICS_UNAVAILABLE: 'metrics were unavailable',
@@ -173,6 +175,11 @@ const HTTP_CANCEL_REFUSALS = Object.freeze([
   { key: 'byte_budget', label: 'Byte budget exhausted' },
   { key: 'writer_full', label: 'Control writer full' },
   { key: 'writer_closed', label: 'Control writer closed' },
+])
+const HTTP_OPENINGS = Object.freeze([
+  { key: 'ordinary', label: 'Ordinary openings' },
+  { key: 'reserved', label: 'Reserved openings' },
+  { key: 'early_data', label: 'First DATA before OPENED' },
 ])
 const HTTP_INITIAL_WINDOW_BUCKETS = Object.freeze([
   { key: 'le128', label: '≤128 KiB', ceiling: 128 },
@@ -467,6 +474,16 @@ function safeCounterSet(source, buckets, maximum = MAX_COUNT) {
   return Object.values(values).some(value => value === null) ? null : values
 }
 
+function safeHttpOpenings(input, ok, attempted, allowMedium) {
+  if (ok === null || attempted === null || ok === 0) return null
+  const values = safeCounterSet(input?.metrics?.httpOpenings, HTTP_OPENINGS, 1_000_000)
+  if (!values || values.early_data > values.reserved ||
+      (input.uploadBytes !== 0 && values.reserved !== 0 &&
+       !(allowMedium && input.profile === 'medium' && input.uploadBytes === 65536))) return null
+  const total = values.ordinary + values.reserved
+  return total >= ok && total <= attempted ? values : null
+}
+
 function safeHttpInitialResponseWindows(input, requested, ok, attempted) {
   if (!HTTP_WINDOW_KIB.includes(requested) || ok === null || attempted === null || ok === 0) return null
   const values = safeCounterSet(input?.metrics?.httpInitialResponseWindows, HTTP_INITIAL_WINDOW_BUCKETS)
@@ -707,6 +724,12 @@ function normalizeStep(input, index, context) {
       failures = appendFailure(failures, 'BELOW_MIN_EXIT_RPS')
     }
   }
+  const httpOpenings = target === 'local' ? safeHttpOpenings(input, ok, attempted, context.small256) : null
+  if (context.minEarlyPercent !== null &&
+      (!httpOpenings || failed === null || !ok ||
+       100 * Math.max(0, httpOpenings.early_data - failed) < context.minEarlyPercent * ok)) {
+    failures = appendFailure(failures, 'BELOW_MIN_EARLY_PERCENT')
+  }
   const complete = ok > 0 && failed === 0 && attempted === ok && elapsedMs > 0
   const measuredOnly = complete && target === 'local' && !interrupted &&
     reconciledMiss(input, selector, exits, intervals, failures, elapsedMs)
@@ -757,6 +780,7 @@ function normalizeStep(input, index, context) {
     processes: Object.fromEntries(context.processKeys.map(name => [name, safeProcess(input.processes?.[name])])),
     callerProcess: generator,
     pathTiming: target === 'local' ? safePathTiming(input.pathTiming, ok) : null,
+    httpOpenings,
     httpInitialResponseWindows: target === 'local'
       ? safeHttpInitialResponseWindows(input, requestedHttpWindowKiB, ok, attempted) : null,
     httpDelayedCreditBytes: target === 'local'
@@ -1113,6 +1137,32 @@ function registrationSummary(fleet) {
   return facts.join(' · ')
 }
 
+function safeTunnelDelay(data, udp) {
+  if (data?.chunkBytes !== (udp ? 65535 : 65536) || data?.queueChunks !== (udp ? 65536 : 4096) ||
+      data?.queueBytes !== 64 * 1024 * 1024) return []
+  const rows = []
+  for (const [key, label] of [...Object.entries(PROFILE_LABELS), ['all', 'Fleet']]) {
+    const pair = data.profiles?.[key]
+    if (!pair) continue
+    const starts = pair.socketStartMs
+    const gap = pair.connections === 6 && Array.isArray(starts) && starts.length === 6 &&
+      starts[0] === 0 && starts.every((ms, i) => finiteNumber(ms, 0, MAX_DURATION_MS) !== null &&
+        (!i || starts[i - 1] <= ms)) ? formatMs(starts[5] - starts[4]) : '—'
+    for (const [direction, leg] of [['toRelay', 'Exit to relay'], ['toExit', 'Relay to exit']]) {
+      const stats = pair[direction]
+      const depth = count(stats?.maxPendingChunks, data.queueChunks)
+      const bytes = count(stats?.maxPendingBytes, data.queueBytes)
+      const full = count(stats?.fullEvents, Number.MAX_SAFE_INTEGER)
+      const late = finiteNumber(stats?.maxLateMs, 0, MAX_DURATION_MS)
+      const drops = udp ? count(stats?.droppedDatagrams, Number.MAX_SAFE_INTEGER) : 0
+      if ([depth, bytes, full, late, drops].includes(null)) return []
+      rows.push([label, leg, formatCount(depth), formatBytesPlain(bytes), formatCount(full),
+        ...(udp ? [formatCount(drops)] : []), formatMs(late), gap])
+    }
+  }
+  return rows
+}
+
 function normalizeReport(report) {
   const input = report && typeof report === 'object' && !Array.isArray(report) ? report : {}
   const target = enumValue(input.target, TARGET_LABELS)
@@ -1120,7 +1170,11 @@ function normalizeReport(report) {
   const connection = enumValue(input.connection, CONNECTION_LABELS)
   const status = enumValue(input.status, STATUS_LABELS) || 'fail'
   const minExitRps = finiteNumber(input.minExitRps, Number.MIN_VALUE, MAX_COUNT)
-  const context = {target, selector, minExitRps, plan:input.plan, requestedHttpWindowKiB:input.httpWindowKiB,
+  const minEarlyPercent = target === 'local' && input.httpOpenReservations === true
+    ? count(input.minEarlyPercent, 100) || null : null
+  const small256 = target === 'local' && input.httpWindowKiB === 1024 && input.httpOpenReservations === true &&
+    input.httpWindowLargePool === true && input.httpOpenProfile === 'small-256'
+  const context = {target, selector, minExitRps, minEarlyPercent, small256, plan:input.plan, requestedHttpWindowKiB:input.httpWindowKiB,
     hostCpus:input.host?.cpus, interrupted:input.interruptAfterKiB !== undefined,
     processKeys:target === 'local' && input.fleet !== undefined ? [...PROCESS_KEYS, 'idleSdk'] : PROCESS_KEYS}
   const steps = Array.isArray(input.steps)
@@ -1167,6 +1221,11 @@ function normalizeReport(report) {
     rate: count(input.plan?.[0]?.rate, 10_000),
     h2WindowKiB: connection === 'h2' ? count(input.h2WindowKiB, 8192) : null,
     httpWindowKiB,
+    tunnelTransport: target === 'local' && ['websocket', 'masque', 'masque-h2'].includes(input.tunnelTransport)
+      ? input.tunnelTransport : null,
+    httpOpenProfile: small256,
+    httpOpenReservations: target === 'local' && input.httpOpenReservations === true,
+    httpWindowLargePool: [512, 1024].includes(httpWindowKiB) && input.httpWindowLargePool === true,
     interruptAfterKiB: recoveryTest ? interruptAfterKiB : null,
     relayQueueKiB: httpWindowKiB !== null ? HTTP_WINDOW_RELAY_QUEUE_KIB :
       target === 'local' && count(input.relayQueueKiB, 65536) >= 256 ? input.relayQueueKiB : null,
@@ -1180,6 +1239,9 @@ function normalizeReport(report) {
     callerRtt: target === 'local' && connection === 'h2' ? count(input.callerRttMs, 350) : null,
     redisRtt: target === 'local' ? count(input.redisRttMs, 20) : null,
     rtt: count(input.tunnelRttMs, 350),
+    minEarlyPercent,
+    tunnelDelay: target === 'local' && count(input.tunnelRttMs, 350) > 0
+      ? safeTunnelDelay(input.tunnelDelay, input.tunnelTransport === 'masque') : [],
     required,
     maxP95: finiteNumber(input.maxP95Ms),
     maxSecond: finiteNumber(input.maxIntervalP95Ms),
@@ -1660,6 +1722,14 @@ function relayTimingSection(steps) {
   return relay + redis + pauses
 }
 
+function renderHttpOpenings(steps, headings) {
+  if (!steps.some(step => step.httpOpenings)) return ''
+  const rows = HTTP_OPENINGS.map(({key, label}) => [label, ...steps.map(step =>
+    formatCount(step.httpOpenings?.[key] ?? null))])
+  return table('HTTP stream openings', ['Relay count', ...headings], rows) +
+    '<p class="muted">First DATA before OPENED counts a subset of reserved openings. The relay queued request bytes before the exit acknowledgement. The exit still requires a fresh authorization confirmation before dispatch.</p>'
+}
+
 function renderHttpInitialResponseWindows(steps, requested) {
   if (!HTTP_WINDOW_KIB.includes(requested) || !steps.some(step => step.httpInitialResponseWindows !== null)) return ''
   const headings = steps.map(step => `${formatCount(step.concurrency)} workers`)
@@ -1752,7 +1822,7 @@ function renderMetrics(steps, target, selector, requestedHttpWindowKiB) {
       ]) + '<p class="muted">100% here means all cores busy. The host reading includes other applications. Where available, the estimate adds CPU time divided by sample duration across the caller, relay, Redis, both exits and both origins, then divides by the host CPU count. Fleet runs also include the idle SDK worker in this estimate. Counters are read in sequence, so the gap is approximate.</p>'
     : ''
   return `<details><summary>Optional local diagnostics</summary>
-  ${origin}${renderHttpInitialResponseWindows(steps, requestedHttpWindowKiB)}${renderDelayedCredit(steps, headings)}${renderCancelRefusals(steps, headings)}${relay}${host}${cpu}${costs}</details>`
+  ${origin}${renderHttpOpenings(steps, headings)}${renderHttpInitialResponseWindows(steps, requestedHttpWindowKiB)}${renderDelayedCredit(steps, headings)}${renderCancelRefusals(steps, headings)}${relay}${host}${cpu}${costs}</details>`
 }
 
 function renderTimeline(s) {
@@ -1903,11 +1973,19 @@ function renderReport(report) {
     notes.push(`Only ${formatCount(r.steps.length)} of ${formatCount(r.required)} planned steps returned results.`)
   }
   const context = [TARGET_LABELS[r.target] ?? 'Unspecified target', SELECTOR_LABELS[r.selector], CONNECTION_LABELS[r.connection]]
+  if (r.tunnelTransport) {
+    const modes = {websocket: 'WebSocket over TCP', masque: 'MASQUE over HTTP/3 and UDP',
+      'masque-h2': 'MASQUE over HTTP/2 and TCP'}
+    context.push('Exit tunnel · ' + modes[r.tunnelTransport])
+  }
   if (r.rate) context.push(`Up to ${formatCount(r.rate)} starts/s`)
   if (r.generatorWorkers > 1) context.push(`${formatCount(r.generatorWorkers)} caller threads sharing total concurrency`)
   if (r.relayQueueKiB !== null) context.push(`Relay queue · ${formatCount(r.relayQueueKiB)} KiB per exit`)
   if (r.exitQueueKiB !== null) context.push(`Exit queue · ${formatCount(r.exitQueueKiB)} KiB per exit`)
   if (r.httpWindowKiB !== null) context.push(`Requested tunnel ceiling · ${formatCount(r.httpWindowKiB)} KiB/stream`)
+  if (r.httpOpenProfile) context.push('Requested small-256 profile')
+  if (r.httpOpenReservations) context.push('Requested opening reservations')
+  if (r.httpWindowLargePool) context.push('Requested 32 MiB HTTP pool')
   if (r.httpWindowKiB === 128) context.push('Queue control · 128 KiB relay, 1,024 KiB exits')
   if (r.interruptAfterKiB !== null) {
     const [step] = r.steps
@@ -1932,6 +2010,7 @@ function renderReport(report) {
   const limits = []
   if (r.maxP95 !== null) limits.push(`step p95 ≤ ${formatMs(r.maxP95)}`)
   if (r.maxSecond !== null) limits.push(`one-second p95 ≤ ${formatMs(r.maxSecond)}`)
+  if (r.minEarlyPercent !== null) limits.push(`early DATA on ≥ ${r.minEarlyPercent}% of valid requests`)
   if (r.minRps !== null) limits.push(`goodput ≥ ${formatRate(r.minRps)}`)
   if (r.minExitRps !== null) limits.push(`each selected exit ≥ ${formatRate(r.minExitRps)}`)
   const scope = r.target === 'local'
@@ -1966,6 +2045,14 @@ ${r.maintenanceEvents.length ? table('Authority events during timed traffic. Ide
   ['Payload', 'Identity lookup errors', 'Identity timeouts', 'Renewal errors', 'Uncertain writes',
     'Confirmed owner reads', 'Authority closures'], r.maintenanceEvents) : ''}
 ${renderFleet(r.fleet)}
+${r.tunnelDelay.length ? table('Simulated tunnel delay including warm-up and setup',
+  ['Payload', 'Direction', r.tunnelTransport === 'masque' ? 'Peak datagrams queued' : 'Peak chunks queued',
+    'Peak bytes queued', 'Queue full events', ...(r.tunnelTransport === 'masque' ? ['Proxy drops'] : []),
+    'Max late write', 'Gap between sockets 5 and 6'], r.tunnelDelay) +
+  (r.tunnelTransport === 'masque'
+    ? '<p class="muted">Each direction holds up to 65,536 UDP datagrams and 64 MiB across associations. Proxy drops count discarded datagrams through postflight. Kernel drops and QUIC retransmissions are outside this counter.'
+    : '<p class="muted">Each socket direction holds up to 4,096 chunks of at most 64 KiB each, with a 64 MiB total byte limit. A full queue slows the reader.') +
+  ' Late writes add to the requested delay. When exactly six sockets connect, the gap shows how far apart the last two opened after the four steady sockets. Check the rotation and recovery counts to distinguish handovers from reconnects.</p>' : ''}
 ${limits.length ? `<p>Configured checks · ${escapeHtml(limits.join(' · '))}</p>` : ''}
 ${r.steps.length ? renderOverview(r.steps) : '<p>No valid steps were supplied.</p>'}
 <p class="muted">Percentiles use valid replies. Small samples can put p95 at the slowest response.

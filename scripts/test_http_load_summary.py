@@ -273,7 +273,7 @@ class SummaryTests(unittest.TestCase):
 
     def test_queue_and_delay_overrides_are_not_a_fixed_capacity_run(self):
         for key in ("httpWindowKiB", "relayQueueKiB", "exitQueueKiB", "callerRttMs", "redisRttMs",
-                    "exitStartGapSeconds", "pathTiming", "redisScripts", "diagnostics"):
+                    "exitStartGapSeconds", "pathTiming", "redisScripts", "diagnostics", "tunnelTransport"):
             report = fixture("group")
             report[key] = 256
             self.save(report)

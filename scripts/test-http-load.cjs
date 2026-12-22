@@ -138,6 +138,18 @@ test('parallel generator mode is bounded to timed local HTTP/2 plans', () => {
   ]) assert.throws(() => validate({...timedH2, ...change}));
   assert.doesNotThrow(() => validate({...timedH2, concurrency:128, generatorWorkers:8}));
   assert.throws(() => validate({...timedH2, concurrency:129, generatorWorkers:8}));
+  const high = {...timedH2, httpOpenProfile:'small-256', concurrency:256, generatorWorkers:3};
+  assert.doesNotThrow(() => validate(high));
+  const group = {...high, concurrency:512, generatorWorkers:6};
+  assert.doesNotThrow(() => validate(group));
+  for (const change of [{selector:'a'}, {selector:'b'}, {generatorWorkers:5}, {concurrency:513}]) {
+    assert.throws(() => validate({...group, ...change}));
+  }
+  assert.doesNotThrow(() => validate({...timedH2, rate:10000, seconds:100}));
+  assert.throws(() => validate({...timedH2, rate:10000, seconds:101}));
+  for (const change of [{concurrency:257}, {generatorWorkers:2}, {httpOpenProfile:true},
+    {concurrency:1, generatorWorkers:1, target:'aws', selector:'group', port:undefined,
+      metricsPort:undefined, ca:undefined, rate:1}]) assert.throws(() => validate({...high, ...change}));
 });
 
 test('caller h2 receive windows are bounded per stream and connection', async t => {
@@ -151,7 +163,8 @@ test('caller h2 receive windows are bounded per stream and connection', async t 
     connection.setLocalWindowSize = value => record.push(value);
     connection.destroy = () => { connection.destroyed = true; };
     queueMicrotask(() => connection.emit('connect'));
-    connection.request = headers => {
+    connection.request = (headers, options) => {
+      assert.equal(options.endStream, true);
       const req = new EventEmitter();
       const index = headers[':path'].split('?')[0].split('/').at(-1);
       req.end = () => queueMicrotask(() => {

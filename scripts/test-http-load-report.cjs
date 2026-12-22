@@ -593,6 +593,79 @@ test('queue overrides are bounded and apply only to the disposable stack', () =>
   assert.doesNotMatch(render(report({target:'laptop', exitQueueKiB:256})), /Exit queue ·/)
 })
 
+test('opening counts separate requests for reservations from early DATA and ignore invalid data', () => {
+  const show = (httpOpenings, overrides = {}) => render(report({
+    httpOpenReservations:true, httpWindowKiB:1024, httpWindowLargePool:true,
+    relayQueueKiB:65536, exitQueueKiB:131072,
+    steps:[step({uploadBytes:0, metrics:{...step().metrics, httpOpenings}})], ...overrides,
+  }))
+  const counts = {ordinary:1, reserved:18, early_data:17}
+  assert.match(show(counts), /Requested opening reservations/)
+  assert.match(show(counts, {minEarlyPercent:100}), /too few valid requests/)
+  assert.doesNotMatch(show(counts, {minEarlyPercent:50}), /too few valid requests/)
+  assert.match(show(counts, {minEarlyPercent:50}), /early DATA on ≥ 50%/)
+  const post = {steps:[step({profile:'medium', uploadBytes:65536, responseBytes:65536,
+    metrics:{...step().metrics, httpOpenings:counts}})]}
+  assert.doesNotMatch(show(counts, post), /HTTP stream openings/)
+  assert.match(show(counts, {...post, httpOpenProfile:'small-256'}), /HTTP stream openings/)
+  assert.match(show(counts), /Requested 32 MiB HTTP pool/)
+  assert.match(show(counts), /First DATA before OPENED<[^>]*>\s*<td[^>]*>17</)
+  for (const invalid of [{extra:1}, {reserved:16}, {reserved:20}, {early_data:19}, {ordinary:'1'}]) {
+    assert.doesNotMatch(show({...counts, ...invalid}), /HTTP stream openings/)
+  }
+  assert.doesNotMatch(show(counts, {target:'aws'}), /HTTP stream openings|Requested opening reservations|32 MiB HTTP pool/)
+})
+
+test('delay fixture exposes bounded queue pressure for local tunnel legs only', () => {
+  const direction = {maxPendingChunks:844, maxPendingBytes:7340032, fullEvents:0, maxLateMs:1.5}
+  const show = (overrides = {}, toExit = direction) => render(report({
+    tunnelRttMs:200, tunnelDelay:{chunkBytes:65536, queueChunks:4096, queueBytes:67108864,
+      profiles:{small:{toExit, toRelay:direction}, ignored:'untrusted'}}, ...overrides,
+  }))
+  assert.match(show({tunnelTransport:'masque'}), /Exit tunnel · MASQUE over HTTP\/3 and UDP/)
+  assert.match(show({tunnelTransport:'masque-h2'}), /Exit tunnel · MASQUE over HTTP\/2 and TCP/)
+  assert.match(show({tunnelTransport:'websocket'}), /Exit tunnel · WebSocket over TCP/)
+  assert.doesNotMatch(show({tunnelTransport:'bogus'}), /Exit tunnel ·|bogus/)
+  assert.doesNotMatch(show({target:'aws',tunnelTransport:'masque'}), /Exit tunnel ·/)
+  assert.match(show(), /Peak chunks queued/)
+  assert.match(show(), /Exit to relay/)
+  assert.match(show(), /844/)
+  assert.match(show(), /7 MiB/)
+  const connections = (socketStartMs, total = 6) => show({tunnelDelay:{chunkBytes:65536, queueChunks:4096, queueBytes:67108864,
+    profiles:{small:{toExit:direction, toRelay:direction, connections:total, socketStartMs}}}})
+  const starts = [0, 10, 20, 30, 300000, 303123.456]
+  assert.match(connections(starts), /3,123\.46 ms/)
+  assert.doesNotMatch(connections(starts, 7), /3,123\.46 ms/)
+  assert.doesNotMatch(connections([0, 20, 10, 30, ...starts.slice(4)]), /3,123\.46 ms/)
+  assert.doesNotMatch(connections([0, 'untrusted', 20, 30, ...starts.slice(4)]), /3,123\.46 ms|untrusted/)
+  assert.doesNotMatch(show(), /untrusted/)
+  assert.doesNotMatch(show({target:'aws'}), /Peak chunks queued/)
+  assert.doesNotMatch(show({tunnelRttMs:0}), /Peak chunks queued/)
+  for (const bad of [{maxPendingChunks:4097}, {maxPendingBytes:67108865}, {fullEvents:-1}, {maxLateMs:'invalid'}]) {
+    assert.doesNotMatch(show({}, {...direction, ...bad}), /Peak chunks queued/)
+  }
+})
+
+test('shows UDP queue and drop counters only for delayed direct QUIC', () => {
+  const direction = {maxPendingChunks:5000, maxPendingBytes:500000, fullEvents:0, maxLateMs:2, droppedDatagrams:0}
+  function show(droppedDatagrams, tunnelTransport = 'masque') {
+    return render(report({
+      tunnelRttMs:200, tunnelTransport,
+      tunnelDelay:{chunkBytes:65535, queueChunks:65536, queueBytes:67108864,
+        profiles:{small:{toExit:direction, toRelay:{...direction, droppedDatagrams}}}},
+    }))
+  }
+  assert.match(show(0), /Peak datagrams queued/)
+  assert.match(show(1), /Proxy drops/)
+  assert.match(show(1), /Kernel drops and QUIC retransmissions/)
+  assert.doesNotMatch(show(0), /Peak chunks queued/)
+  for (const value of [-1, null, undefined, 'untrusted', Number.MAX_SAFE_INTEGER + 1]) {
+    assert.doesNotMatch(show(value), /Peak datagrams queued|untrusted/)
+  }
+  assert.doesNotMatch(show(1, 'masque-h2'), /Peak datagrams queued/)
+  assert.doesNotMatch(show(1, 'websocket'), /Peak datagrams queued/)
+})
+
 test('renders only canonical local requested HTTP window ceilings', () => {
   for (const httpWindowKiB of [128, 512, 1024]) {
     const html = render(report({httpWindowKiB, relayQueueKiB:65536, exitQueueKiB:131072}))

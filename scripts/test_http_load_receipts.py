@@ -241,7 +241,7 @@ class LocalProfileStops(unittest.TestCase):
             snapshots=lambda: {"a": ("a", 1, 0, 0), "b": ("b", 1, 0, 0)},
         )
         self.args = SimpleNamespace(
-            target="local", warmup=2, delay_ms=0, caller_rtt_ms=0, origin_close=False, path_timing=False,
+            target="local", http_open_profile=None, warmup=2, delay_ms=0, caller_rtt_ms=0, origin_close=False, path_timing=False,
             selector="group", require_rotation=False, connection="reuse", observer=None, generator_workers=1,
             exit_start_gap_seconds=None, fleet=None,
         )

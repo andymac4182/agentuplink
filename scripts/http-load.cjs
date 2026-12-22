@@ -71,6 +71,7 @@ function validate(c) {
   const local = c.target === 'local';
   const generatorWorkers = c.generatorWorkers === undefined ? 1 : c.generatorWorkers;
   const selectors = { local: ['group', 'a', 'b'], aws: ['group'], laptop: ['l'] };
+  const localConcurrency = c.httpOpenProfile ? (c.selector === 'group' ? 512 : 256) : 128;
   if (!Object.hasOwn(selectors, c.target) || !selectors[c.target].includes(c.selector) ||
       !profiles.has(c.profile) || !['reuse', 'fresh', 'h2'].includes(c.connection) ||
       (c.h2WindowKiB != null && (c.connection !== 'h2' ||
@@ -84,11 +85,14 @@ function validate(c) {
         c.seconds === 0 && c.requests === c.concurrency && c.concurrency <= 48 && !c.warmup && !c.rate)) ||
       (c.expectedSessions !== undefined && !(local && c.connection === 'h2' && (c.seconds > 0 || c.fleetRecovery) &&
         c.pathTiming === true && limit(c.expectedSessions, 3, 25000))) ||
-      !limit(c.phase, 0, 47) || !limit(c.concurrency, 1, local ? 128 : 4) ||
+      (c.httpOpenProfile !== undefined && (!local || c.httpOpenProfile !== 'small-256')) ||
+      !limit(c.phase, 0, 47) || !limit(c.concurrency, 1, local ? localConcurrency : 4) ||
+      (c.concurrency > 128 && generatorWorkers < 3) || (c.concurrency > 256 && generatorWorkers < 6) ||
       !limit(generatorWorkers, 1, maxGeneratorWorkers) || generatorWorkers > c.concurrency ||
       !limit(c.warmup, 0, local ? 256 : 4) || !limit(c.seconds, 0, local ? 600 : 360) ||
       (local ? !limit(c.rate, 0, localRate) : !limit(c.rate, 1, liveRate)) ||
       !limit(c.requests, 0, local ? maxLocalCalls : 256) || Boolean(c.requests) === Boolean(c.seconds) ||
+      (c.seconds * c.rate > maxLocalCalls) ||
       (c.requests && c.requests < c.concurrency)) throw Error('invalid plan');
   if (generatorWorkers > 1 && !(local && c.connection === 'h2' && c.seconds > 0)) {
     throw Error('parallel mode is local timed HTTP/2 only');
@@ -557,7 +561,9 @@ function requester(c, sizes) {
       } else reusedH2 = true;
       try {
         req = session.request({':method':method, ':path':path, ...headers,
-          [http2.sensitiveHeaders]:['authorization']}, {endStream:false});
+          // Mark an empty request complete with its HEADERS so ingress can
+          // distinguish a bodyless read from a potentially streaming GET.
+          [http2.sensitiveHeaders]:['authorization']}, {endStream:uploadBytes === 0});
       } catch (error) { return finish(transportError(error)); }
       req.on('response', (h, _flags, raw) => receive(req, h[':status'], raw));
       req.on('close', () => finish('INCOMPLETE'));

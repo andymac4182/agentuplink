@@ -77,6 +77,40 @@ class OfflineReport(unittest.TestCase):
 
 
 class Plans(unittest.TestCase):
+    def test_transport_choice_is_local_only_and_separate_from_the_caller(self):
+        self.assertEqual(parse("local").tunnel_transport, "websocket")
+        for mode in ("masque", "masque-h2"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp:
+                args = parse("local", "--connection", "h2", "--tunnel-transport", mode)
+                load.plan(args)
+                self.assertEqual(args.connection, "h2")
+                self.assertEqual(args.tunnel_transport, mode)
+                for target in ["aws", "laptop"]:
+                    with self.assertRaises(load.LoadError):
+                        load.plan(parse(target, "--tunnel-transport", mode))
+                root = Path(temp)
+                relay = root / "relay" / "relay.toml"
+                relay.parent.mkdir()
+                relay.write_text('device_bind = "127.0.0.1:8443"\n')
+                layout = SimpleNamespace(root=root, device_port=8443, client_a_config=root / "a.toml",
+                                         client_b_config=root / "b.toml")
+                source = ('relay_url = "wss://127.0.0.1:8443/v1/tunnel/control"\n'
+                          '[connection]\ntransport = "websocket"\ndevice_auth = "mtls"\n')
+                layout.client_a_config.write_text(source)
+                layout.client_b_config.write_text(source.replace("mtls", "proof"))
+                with self.assertRaises(load.LoadError):
+                    load.configure_local_transport(layout, mode)
+                self.assertEqual(layout.client_a_config.read_text(), source)
+                self.assertNotIn("device_masque", relay.read_text())
+                layout.client_b_config.write_text(source)
+                load.configure_local_transport(layout, mode)
+                for path in (layout.client_a_config, layout.client_b_config):
+                    self.assertEqual(tomllib.loads(path.read_text())["connection"],
+                                     {"transport": mode, "device_auth": "mtls"})
+                self.assertIs(tomllib.loads(relay.read_text())["device_masque"], True)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parse("local", "--tunnel-transport", "auto")
+
     def test_recovery_is_one_bounded_local_burst(self):
         for payload in ("upload", "download"):
             cmd = ["recovery", "--payload", payload]
@@ -96,6 +130,18 @@ class Plans(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 load.parse_command([mode, "--after-kib", "512"])
         self.assertIsNone(load.parse_command(["capacity"]).interrupt_kib)
+
+    def test_recovery_can_use_the_negotiated_profile_without_enlarging_the_burst(self):
+        cmd = ["recovery", "--payload", "download", "--http-open-profile", "small-256"]
+        args = load.parse_command(cmd)
+        stage, = load.plan(args)
+        self.assertEqual((args.http_window_kib, args.interrupt_kib), (1024, 512))
+        self.assertTrue(args.http_window_large_pool and args.http_open_reservations)
+        self.assertEqual(stage["requests"], 12)
+        with self.assertRaises(load.LoadError):
+            load.plan(load.parse_command([*cmd, "--http-window-kib", "512"]))
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            load.parse_command([*cmd, "--concurrency", "49"])
 
     def test_one_break_and_only_one_retained_recovery_on_a(self):
         expected = {"a": 1, "b": 0}
@@ -493,6 +539,99 @@ class Plans(unittest.TestCase):
                 load.plan(parse(target, "--exit-queue-kib", str(size)))
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
             load.parse_command(["capacity", "--exit-queue-kib", "256"])
+
+    def test_group_can_fill_two_independent_256_stream_exits(self):
+        cmd = ["local", "--http-open-profile", "small-256", "--connection", "h2",
+               "--seconds", "335", "--rate", "2250", "--selector", "group", "--steps", "512",
+               "--generator-workers", "6"]
+        self.assertEqual(load.plan(parse(*cmd))[0]["concurrency"], 512)
+        for original, replacement in [("group", "a"), ("group", "b"), ("512", "513"), ("6", "5")]:
+            with self.subTest(value=replacement), self.assertRaises(load.LoadError):
+                load.plan(parse(*(replacement if arg == original else arg for arg in cmd)))
+
+    def test_paced_plan_cannot_outlive_the_generator_call_limit(self):
+        cmd = ["local", "--rate", "10000", "--seconds"]
+        self.assertEqual(load.plan(parse(*cmd, "100"))[0]["seconds"], 100)
+        with self.assertRaisesRegex(load.LoadError, "1,000,000"):
+            load.plan(parse(*cmd, "101"))
+
+    def test_small_256_profile_is_matched_and_local(self):
+        opts = ["--http-open-profile", "small-256"]
+        high = [*opts, "--steps", "256", "--connection", "h2", "--seconds", "10"]
+        args = parse("local", *high, "--generator-workers", "3")
+        self.assertEqual(load.plan(args)[0]["concurrency"], 256)
+        self.assertEqual(args.http_window_kib, 1024)
+        self.assertTrue(args.http_window_large_pool and args.http_open_reservations)
+        for argv in [["aws", *opts], ["laptop", *opts], ["local", *high],
+                     ["local", *high, "--generator-workers", "2"], ["local", *opts, "--match-http-queues"],
+                     ["local", *opts, "--http-window-kib", "512"], ["local", *opts, "--relay-queue-kib", "256"]]:
+            with self.assertRaises(load.LoadError):
+                load.plan(parse(*argv))
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "relay").mkdir()
+            relay = root / "relay/relay.toml"
+            layout = SimpleNamespace(root=root, client_a_config=root / "a", client_b_config=root / "b")
+            for path in [relay, layout.client_a_config, layout.client_b_config]:
+                path.write_text("name = 'test'\n")
+            load._configure_http_windows(layout, 1024, True, "small-256")
+            self.assertEqual(tomllib.loads(relay.read_text())["max_pending_operations_per_owner"], 256)
+            for path in (layout.client_a_config, layout.client_b_config):
+                limits = tomllib.loads(path.read_text())["limits"]
+                self.assertEqual(limits["http_open_profile"], "small-256")
+                self.assertEqual(limits["max_streams"], 256)
+
+    def test_early_data_gate_needs_successful_eligible_requests(self):
+        opts = ["--http-open-profile", "small-256"]
+        args = parse("local", *opts, "--profiles", "small,download", "--min-early-percent", "50")
+        self.assertTrue(load.plan(args))
+        for early, failed, passed in [(1, 0, True), (0, 0, False), (1, 1, False), (2, 1, True)]:
+            counters = dict(ordinary=2 + failed - early, reserved=early, early_data=early)
+            step = dict(result(), metrics={"httpOpenings": counters}, failed=failed, attempted=2 + failed)
+            load.check_http_openings(args, step)
+            self.assertEqual(step["failures"], [] if passed else ["BELOW_MIN_EARLY_PERCENT"])
+        args = parse("local", *opts, "--profiles", "small,medium", "--min-early-percent", "50")
+        self.assertTrue(load.plan(args))
+        counters = dict(ordinary=1, reserved=1, early_data=1)
+        step = dict(result(), metrics={"httpOpenings": counters}, uploadBytes=65536, profile="medium")
+        load.check_http_openings(args, step)
+        self.assertFalse(step["failures"])
+        for bad in [dict(step, profile="upload"), dict(step, uploadBytes=65537)]:
+            with self.assertRaises(load.LoadError):
+                load.check_http_openings(args, bad)
+        for options in [[], [*opts, "--profiles", "upload"], ["--http-open-reservations", "--profiles", "medium"]]:
+            with self.assertRaises(load.LoadError):
+                load.plan(parse("local", *options, "--min-early-percent", "50"))
+        for percent in ["0", "101"]:
+            with self.assertRaises(load.LoadError):
+                load.plan(parse("local", *opts, "--profiles", "small", "--min-early-percent", percent))
+
+    def test_opening_and_pool_opt_ins_are_local_and_measured(self):
+        args = parse("local", "--http-open-reservations", "--http-window-kib", "1024",
+                     "--http-window-large-pool")
+        self.assertTrue(load.plan(args))
+        for target in ["aws", "laptop"]:
+            with self.assertRaises(load.LoadError):
+                load.plan(parse(target, "--http-open-reservations"))
+        for options in [[], ["--match-http-queues"]]:
+            with self.assertRaises(load.LoadError):
+                load.plan(parse("local", "--http-window-large-pool", *options))
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root, "relay.toml")
+            path.write_text("name = 'test'\n")
+            load._apply_http_window_config(path, {"http_open_reservations": True}, section=None, label="relay")
+            self.assertIs(tomllib.loads(path.read_text())["http_open_reservations"], True)
+        counters = dict(ordinary=1, reserved=1, early_data=1)
+        step = dict(result(), metrics={"httpOpenings": counters})
+        load.check_http_openings(args, step)
+        for bad in [dict(early_data=2), dict(reserved=2), dict(ordinary=0), dict(extra=1),
+                    dict(ordinary=True), dict(reserved=None)]:
+            with self.assertRaises(load.LoadError):
+                load.check_http_openings(args, dict(step, metrics={"httpOpenings": {**counters, **bad}}))
+        with self.assertRaises(load.LoadError):
+            load.check_http_openings(args, dict(step, uploadBytes=65536))
+        load.check_http_openings(args, dict(step, uploadBytes=65536, metrics={
+            "httpOpenings": dict(ordinary=2, reserved=0, early_data=0)}))
 
     def test_http_window_mode_is_general_local_only_and_has_fixed_queues(self):
         for size in load.HTTP_WINDOW_KIB:

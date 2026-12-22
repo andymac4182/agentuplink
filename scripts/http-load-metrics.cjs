@@ -19,6 +19,8 @@ const LOCAL_TIMES = 'tunnel_relay_http_proxy_local_stage_microseconds_total';
 // Each optional family can be absent on older builds. When present it
 // must include its complete set of labels throughout a measurement.
 const HTTP_COUNTERS = new Map([
+  ['tunnel_relay_http_openings_total',
+    {path:'httpOpenings', label:'mode', keys:['ordinary', 'reserved', 'early_data']}],
   ['tunnel_relay_http_initial_response_windows_total',
     {path:'httpInitialResponseWindows', label:'window_kib', keys:['le128', '256', '512', '1024']}],
   ['tunnel_relay_http_delayed_credit_bytes_total',

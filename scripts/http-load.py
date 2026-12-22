@@ -29,6 +29,10 @@ from urllib.parse import urlsplit
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
+# Isolated Python (-I) excludes the script directory. Resolve only the
+# packaged helper directories, including when tests import this file.
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT / "deploy/aws"))
 import local_demo as demo  # noqa: E402
 
@@ -77,6 +81,8 @@ def cli():
     p.add_argument("--require-rotation", action="store_true", help="verify each local or laptop exit rotates")
     p.add_argument("--exit-start-gap-seconds", type=int,
                    help="start B 1 to 30 seconds after A is ready (local group with --require-rotation only)")
+    p.add_argument("--tunnel-transport", choices=["websocket", "masque", "masque-h2"], default="websocket",
+                   help="exit-to-relay transport on the direct local fixture, pinned without fallback")
     p.add_argument("--connection", choices=["reuse", "fresh", "h2"], default="reuse",
                    help="caller HTTP/1.1 keep-alive, new TLS for every call, or multiplexed HTTP/2")
     p.add_argument("--generator-workers", type=int, default=1,
@@ -93,6 +99,14 @@ def cli():
     window.add_argument("--match-http-queues", action="store_const", const=HTTP_WINDOW_CONTROL_KIB,
                         dest="http_window_kib",
                         help="keep the standard 128 KiB tunnel ceiling with the same larger queues (local control)")
+    p.add_argument("--http-open-profile", choices=["small-256"],
+                   help="set the matched 256-stream profile, 1 MiB windows, 32 MiB pool and reservations (local only)")
+    p.add_argument("--http-window-large-pool", action="store_true",
+                   help="negotiate a 32 MiB HTTP pool with --http-window-kib (local only)")
+    p.add_argument("--min-early-percent", type=int,
+                   help="minimum percentage of valid requests with DATA before OPENED (1 to 100, eligible profiles only)")
+    p.add_argument("--http-open-reservations", action="store_true",
+                   help="request single-round-trip openings for warm bodyless proxy reads (local only)")
     p.add_argument("--origin-close", action="store_true", help="have the local HTTP origin initiate TCP close")
     p.add_argument("--selector", choices=["group", "a", "b"], help="local only, default group")
     p.add_argument("--delay-ms", type=int, default=0, help="local origin delay, 0 to 2000")
@@ -125,7 +139,6 @@ def parse_command(argv):
         return saved.parse_args(argv[1:])
     fleet = bool(argv and argv[0] == "fleet")
     if fleet:
-        sys.path.insert(0, str(HERE))
         import http_load_fleet
         argv = argv[1:]
         if not argv or argv[0] != "recovery":
@@ -142,6 +155,9 @@ def parse_command(argv):
         check.add_argument("--after-kib", type=int, default=512,
                            help="interrupt after 128 to 16384 KiB of encrypted traffic in the payload direction")
         check.add_argument("--http-window-kib", type=int, choices=HTTP_WINDOW_KIB)
+        if not fleet:
+            check.add_argument("--http-open-profile", choices=["small-256"],
+                               help="exercise the matched 256-stream profile during retained recovery")
         check.add_argument("--bin-dir", type=Path)
         check.add_argument("--out", type=Path)
         opt = check.parse_args(argv[1:])
@@ -157,6 +173,8 @@ def parse_command(argv):
         if fleet:
             http_load_fleet.validate_population(check, opt)
             args.fleet = opt
+        else:
+            args.http_open_profile = opt.http_open_profile
         args.interrupt_kib, args.http_window_kib = opt.after_kib, opt.http_window_kib
         args.bin_dir, args.out = opt.bin_dir, opt.out
         return args
@@ -203,6 +221,14 @@ def parse_command(argv):
 
 def plan(args):
     local = args.target == "local"
+    if args.http_open_profile:
+        require(local and args.http_window_kib in (None, 1024),
+                "Use --http-open-profile small-256 only locally with a 1024 KiB window.")
+        args.http_window_kib = 1024
+        args.http_window_large_pool = True
+        args.http_open_reservations = True
+    require(args.tunnel_transport == "websocket" or local and args.interrupt_kib is None and not args.fleet,
+            "MASQUE transport comparisons require direct local exits without the WebSocket interruption proxy.")
     require(local or not args.path_timing, "Path timing requires the same-host local fixture.")
     require(args.relay_queue_kib is None or local and 256 <= args.relay_queue_kib <= 65536,
             "Use --relay-queue-kib only on a local stack, with 256 to 65536 KiB.")
@@ -211,19 +237,36 @@ def plan(args):
     require(args.http_window_kib is None or
             local and args.relay_queue_kib is None and args.exit_queue_kib is None,
             "Use --http-window-kib or --match-http-queues only on a local run without queue overrides.")
+    require(not args.http_window_large_pool or local and args.http_window_kib in HTTP_WINDOW_KIB,
+            "Use --http-window-large-pool with --http-window-kib on a local stack.")
+    require(not args.http_open_reservations or local, "HTTP opening reservations are local only.")
     require(args.h2_window_kib is None or args.connection == "h2" and
             (args.h2_window_kib == 0 or 64 <= args.h2_window_kib <= 8192),
             "Use --h2-window-kib with --connection h2. Set 64 to 8192 KiB or 0 for Node defaults.")
     profiles = args.profiles.split(",")
     require(len(set(profiles)) == len(profiles) and all(x in PROFILES for x in profiles),
             "Choose each of small, medium, upload or download at most once.")
+    require(args.min_early_percent is None or
+            (local and args.http_open_reservations and 1 <= args.min_early_percent <= 100
+             and all(PROFILES[profile][0] == 0 or (profile == "medium" and args.http_open_profile == "small-256")
+                     for profile in profiles)),
+            "Use --min-early-percent 1 to 100 with local opening reservations for reads or small-256 medium POSTs.")
     default_steps = "1,8,32" if local else ("4" if args.seconds else "1,4")
     text = args.steps if args.steps is not None else default_steps
     require(re.fullmatch(r"[1-9][0-9]{0,2}(,[1-9][0-9]{0,2}){0,11}", text),
             "Use up to 12 positive concurrency levels.")
     levels = list(map(int, text.split(",")))
-    require(len(set(levels)) == len(levels) and max(levels) <= (128 if local else 4),
-            "Concurrency must be unique, up to 128 locally or 4 on the shared demo.")
+    # Concurrency is the whole caller pool, while small-256 is per exit.
+    # A group may use both local exits. Leave the live demo ceiling alone.
+    local_max = 128
+    if args.http_open_profile:
+        local_max = 512 if args.selector in (None, "group") else 256
+    require(len(set(levels)) == len(levels) and max(levels) <= (local_max if local else 4),
+            f"Use unique concurrency levels up to {local_max if local else 4} for this target and selector.")
+    require(max(levels) <= 256 or args.generator_workers >= 6,
+            "Over 256 group calls use at least six local HTTP/2 generators.")
+    require(max(levels) <= 128 or args.generator_workers >= 3,
+            "Over 128 concurrent calls use at least three generators with local timed HTTP/2.")
     require(1 <= args.generator_workers <= min(8, min(levels)) and
             (args.generator_workers == 1 or (local and args.connection == "h2" and args.seconds)),
             "Use 1 to 8 generator workers within every concurrency level. Multiple workers require local --connection h2 --seconds.")
@@ -271,6 +314,8 @@ def plan(args):
             seconds = args.seconds or 0
             if fleet_all and stages:
                 seconds = args.fleet.followup_seconds
+            require(not (seconds and args.rate) or seconds * args.rate <= 1_000_000,
+                    "Keep the paced run at or below 1,000,000 starts per step.")
             stages.append(dict(phase=len(stages), profile=profile, concurrency=concurrency, warmup=args.warmup,
                                requests=0 if seconds else count, seconds=seconds,
                                rate=args.rate or (0 if local else 8)))
@@ -283,14 +328,49 @@ def read_ready(process):
     return bool(select.select([process.stdout], [], [], 8)[0]) and process.stdout.readline(16) == b"ready\n"
 
 
-async def delayed_direction(reader, writer, one_way):
+# Each direction of a delayed tunnel socket may hold one full 32 MiB
+# application flight plus framing and a bounded number of short reads.
+# The old 32 x 64 KiB queue capped a 100 ms one-way path near 20 MiB/s
+# even with full reads. Keep the smaller bound on caller and Redis sockets.
+DELAY_CHUNK_BYTES = 64 * 1024
+TUNNEL_DELAY_CHUNKS = 4096
+TUNNEL_DELAY_BYTES = 64 * MIB
+
+
+def tunnel_delay_stats():
+    return {direction: dict(maxPendingChunks=0, maxPendingBytes=0, fullEvents=0, maxLateMs=0)
+            for direction in ("toRelay", "toExit")}
+
+
+async def delayed_direction(reader, writer, one_way, stats=None):
     """Timestamp on arrival so the delay overlaps for bytes already in flight."""
-    pending = asyncio.Queue(maxsize=32)
+    pending = asyncio.Queue(maxsize=TUNNEL_DELAY_CHUNKS if stats is not None else 32)
+
+    # TCP reads need not fill a chunk. Bound bytes separately so a burst
+    # of short TLS records does not impose an artificial bandwidth ceiling.
+    # Only this reader and its writer mutate the counter, on one event loop.
+    queued = 0
+    space = asyncio.Event()
 
     async def read():
+        nonlocal queued
         while True:
-            data = await reader.read(65536)
-            await pending.put((time.monotonic() + one_way, data))
+            limit = DELAY_CHUNK_BYTES
+            if stats is not None:
+                if queued == TUNNEL_DELAY_BYTES:
+                    stats["fullEvents"] += 1
+                    space.clear()
+                    await space.wait()
+                limit = min(limit, TUNNEL_DELAY_BYTES - queued)
+            data = await reader.read(limit)
+            due = time.monotonic() + one_way
+            if stats is not None and pending.full():
+                stats["fullEvents"] += 1
+            await pending.put((due, data))
+            if stats is not None:
+                queued += len(data)
+                stats["maxPendingChunks"] = max(stats["maxPendingChunks"], pending.qsize())
+                stats["maxPendingBytes"] = max(stats["maxPendingBytes"], queued)
             if not data:
                 return
 
@@ -298,10 +378,15 @@ async def delayed_direction(reader, writer, one_way):
         tasks.create_task(read())
         while True:
             due, data = await pending.get()
-            await asyncio.sleep(max(0, due - time.monotonic()))
+            while (remaining := due - time.monotonic()) > 0:
+                await asyncio.sleep(remaining)
             if not data:
                 writer.write_eof()
                 return
+            if stats is not None:
+                stats["maxLateMs"] = max(stats["maxLateMs"], round(-remaining * 1000, 3))
+                queued -= len(data)
+                space.set()
             writer.write(data)
             await writer.drain()
 
@@ -351,14 +436,29 @@ def loopback_port(destination, maximum, transfer):
             future.result(timeout=5)
 
 
-def delayed_port(destination, rtt_ms, maximum):
+def delayed_port(destination, rtt_ms, maximum, *, tunnel_stats=None):
     if not rtt_ms:
         return nullcontext(destination)
 
+    # Only observe the first four steady sockets and the first two new
+    # sockets. The TLS bytes are opaque. These times alone do not prove a
+    # handover, so report the total count and check session counters too.
+    first_ns = None
+
     async def transfer(reader, outbound, back, writer):
+        nonlocal first_ns
+        if tunnel_stats is not None:
+            now = time.monotonic_ns()
+            if first_ns is None:
+                first_ns = now
+            tunnel_stats["connections"] = tunnel_stats.get("connections", 0) + 1
+            starts = tunnel_stats.setdefault("socketStartMs", [])
+            if len(starts) < 6:
+                starts.append(round((now - first_ns) / 1_000_000, 3))
         async with asyncio.TaskGroup() as directions:
-            directions.create_task(delayed_direction(reader, outbound, rtt_ms / 2000))
-            directions.create_task(delayed_direction(back, writer, rtt_ms / 2000))
+            stats = tunnel_stats or {}
+            directions.create_task(delayed_direction(reader, outbound, rtt_ms / 2000, stats.get("toRelay")))
+            directions.create_task(delayed_direction(back, writer, rtt_ms / 2000, stats.get("toExit")))
 
     return loopback_port(destination, maximum, transfer)
 
@@ -449,10 +549,38 @@ def interrupt_data_socket(layout, profile, after_kib):
             demo.prepare._write(path, source)
 
 
+def configure_local_transport(layout, transport):
+    """Pin the synthetic exits to a direct transport. Do not permit auto fallback."""
+    if transport == "websocket":
+        return
+    require(transport in ("masque", "masque-h2"), "Choose an explicit local tunnel transport.")
+    updates = []
+    for path in (layout.client_a_config, layout.client_b_config):
+        source = path.read_text(encoding="utf-8")
+        parsed = tomllib.loads(source)
+        require(parsed.get("connection") == {"transport": "websocket", "device_auth": "mtls"}
+                and parsed.get("relay_url") == f"wss://127.0.0.1:{layout.device_port}/v1/tunnel/control"
+                and source.splitlines().count('transport = "websocket"') == 1,
+                "Transport selection requires the direct local mTLS fixture.")
+        parsed["connection"]["transport"] = transport
+        updated = source.replace('transport = "websocket"', f'transport = "{transport}"')
+        require(tomllib.loads(updated) == parsed, "Unexpected local transport configuration.")
+        updates.append((path, updated))
+    _apply_http_window_config(layout.root / "relay/relay.toml", {"device_masque": True},
+                              section=None, label="relay")
+    for path, updated in updates:
+        demo.prepare._write(path, updated)
+
+
 @contextmanager
-def delayed_tunnel(layout, rtt_ms):
+def delayed_tunnel(layout, rtt_ms, transport="websocket"):
     # Two local exits, each with two steady sockets plus one during rotation.
-    with delayed_port(layout.device_port, rtt_ms, 6) as port:
+    stats = tunnel_delay_stats()
+    forward = delayed_port
+    if transport == "masque" and rtt_ms:
+        from http_load_udp import delayed_udp_port
+        forward = delayed_udp_port
+    with forward(layout.device_port, rtt_ms, 6, tunnel_stats=stats) as port:
         if not rtt_ms:
             yield
             return
@@ -461,7 +589,7 @@ def delayed_tunnel(layout, rtt_ms):
             old = f"wss://127.0.0.1:{layout.device_port}/v1/tunnel/control"
             require(source.count(old) == 1, "Unexpected local tunnel configuration.")
             demo.prepare._write(path, source.replace(old, f"wss://127.0.0.1:{port}/v1/tunnel/control"))
-        yield
+        yield stats
 
 
 @contextmanager
@@ -802,10 +930,10 @@ def report_step(args, stage, step=None):
     failure_names = error_names | {
         "ABOVE_INTERVAL_P95", "EXIT_NOT_READY", "EXIT_SOCKET_BUDGET", "SESSION_CHANGED", "ROTATION_MISSING", "WARMUP",
         "WARMUP_POST_UNKNOWN", "WORKER_FAILURE", "PROFILE_UNAVAILABLE",
-        "METRICS_INVALID", "ABOVE_MAX_P95", "BELOW_MIN_RPS", "BELOW_MIN_EXIT_RPS",
+        "METRICS_INVALID", "ABOVE_MAX_P95", "BELOW_MIN_RPS", "BELOW_MIN_EXIT_RPS", "BELOW_MIN_EARLY_PERCENT",
         "DUPLICATE_RECEIPT", "INCOMPLETE_RUN", "METRICS_UNAVAILABLE", "MISSING_EXIT",
         "RECEIPT_MISMATCH", "REQUEST_ERRORS", "HEALTH_SNAPSHOT_UNAVAILABLE", "SESSION_SNAPSHOT_UNAVAILABLE",
-        "FLEET_MAINTENANCE_FAILED", "FLEET_CHECKPOINT_FAILED",
+        "FLEET_MAINTENANCE_FAILED", "FLEET_CHECKPOINT_FAILED", "TUNNEL_DELAY_INVALID",
         "RECEIPT_SNAPSHOT_UNAVAILABLE", "RECEIPT_FINALIZATION_UNAVAILABLE",
         "RECEIPT_RECONCILIATION_FAILED", "POSTFLIGHT_FAILED", "CLEANUP_FAILED",
         "INTERRUPTION_MISMATCH", "RECOVERY_MISMATCH", "REDIS_COUNTERS_UNAVAILABLE",
@@ -972,6 +1100,28 @@ def check_path_timing(timing, ok):
                     for k, v in means.items()), error)
 
 
+def check_http_openings(args, step):
+    """A reservation attempt is distinct from DATA issued before OPENED."""
+    if not args.http_open_reservations or step["ok"] == 0:
+        return
+    metrics = step.get("metrics")
+    counters = metrics.get("httpOpenings") if isinstance(metrics, dict) else None
+    error = "Invalid local HTTP opening counters."
+    require(isinstance(counters, dict) and set(counters) == {"ordinary", "reserved", "early_data"}
+            and all(type(v) is int and 0 <= v <= 1_000_000 for v in counters.values()), error)
+    require(step["ok"] <= counters["ordinary"] + counters["reserved"] <= step["attempted"]
+            and counters["early_data"] <= counters["reserved"]
+            and (not step["uploadBytes"] or not counters["reserved"]
+                 or (args.http_open_profile == "small-256" and step["uploadBytes"] == 65536
+                     and step["profile"] == "medium")), error)
+    if args.min_early_percent is not None:
+        # Counters include failed requests. Attribute those to early DATA
+        # first so an ordinary-only successful run can never satisfy a gate.
+        early_ok = max(0, counters["early_data"] - step["failed"])
+        if 100 * early_ok < args.min_early_percent * step["ok"]:
+            mark(step, "BELOW_MIN_EARLY_PERCENT")
+
+
 def check_http_initial_response_windows(args, step):
     """Reconcile opt-in relay OPEN grants without requiring the requested cap."""
     if args.http_window_kib is None or step["ok"] == 0:
@@ -1055,6 +1205,7 @@ def check_result(args, stage, step):
     if args.path_timing:
         check_path_timing(step["pathTiming"], step["ok"])
     check_http_initial_response_windows(args, step)
+    check_http_openings(args, step)
     if args.target == "local":
         check_body_mismatches(step, sizes[1])
     else:
@@ -1317,11 +1468,11 @@ def _apply_http_window_config(path, values, *, section, label):
     target = parsed if section is None else parsed.get(section, {})
     require(isinstance(target, dict) and not any(key in target for key in values),
             f"The {label} config already defines an HTTP window setting.")
-    lines = "\n".join(f"{key} = {value}" for key, value in values.items())
+    lines = "\n".join(f"{key} = {json.dumps(value)}" for key, value in values.items())
     if section is None:
         updated = lines + "\n" + source
     elif section not in parsed:
-        updated = "\n".join(f"{section}.{key} = {value}" for key, value in values.items()) + "\n" + source
+        updated = "\n".join(f"{section}.{key} = {json.dumps(value)}" for key, value in values.items()) + "\n" + source
     else:
         header = re.search(rf"(?m)^[ \t]*\[{re.escape(section)}\][ \t]*(?:#.*)?$", source)
         require(header is not None, f"The {label} config has an incompatible existing [{section}] section.")
@@ -1337,19 +1488,48 @@ def _apply_http_window_config(path, values, *, section, label):
     demo.prepare._write(path, updated)
 
 
-def _configure_http_windows(layout, ceiling):
+def _configure_http_windows(layout, ceiling, large_pool=False, profile=None):
     # Standard exits cannot reserve 128 MiB. In the queue control the
     # relay caps the negotiation at 128 KiB while exits offer 1 MiB.
     exit_ceiling = 1024 if ceiling == HTTP_WINDOW_CONTROL_KIB else ceiling
+    extra = {"http_window_large_pool": True} if large_pool else {}
+    relay = {}
+    exits = {}
+    if profile == "small-256":
+        extra["http_open_profile"] = profile
+        relay.update(max_streams_per_device=256, max_pending_operations=512,
+                     max_pending_operations_per_owner=256, max_queue_messages=1024)
+        exits.update(max_streams=256, max_queue_frames=1024)
     _apply_http_window_config(
         layout.root / "relay/relay.toml",
-        {"max_queue_bytes": HTTP_WINDOW_RELAY_QUEUE_KIB * 1024, "http_window_kib": ceiling},
+        {"max_queue_bytes": HTTP_WINDOW_RELAY_QUEUE_KIB * 1024, "http_window_kib": ceiling, **extra, **relay},
         section=None, label="relay")
     for config in (layout.client_a_config, layout.client_b_config):
         _apply_http_window_config(
             config,
-            {"max_queue_bytes": HTTP_WINDOW_EXIT_QUEUE_KIB * 1024, "http_window_kib": exit_ceiling},
+            {"max_queue_bytes": HTTP_WINDOW_EXIT_QUEUE_KIB * 1024, "http_window_kib": exit_ceiling, **extra, **exits},
             section="limits", label="exit")
+
+
+def record_udp_delay(report, profile, stats, current):
+    """Freeze a profile after postflight, before either QUIC peer shuts down."""
+    from http_load_udp import UDP_DELAY_BYTES, UDP_DELAY_DATAGRAMS, UDP_MAX_DATAGRAM_BYTES
+
+    # An association closing at stack cleanup can legitimately discard its
+    # queued QUIC close packets. Count every proxy drop through the last probe.
+    pair = dict(connections=stats["connections"], socketStartMs=list(stats["socketStartMs"]))
+    for direction in ("toRelay", "toExit"):
+        pair[direction] = stats[direction].copy()
+    report.setdefault("tunnelDelay", dict(chunkBytes=UDP_MAX_DATAGRAM_BYTES,
+                                           queueChunks=UDP_DELAY_DATAGRAMS,
+                                           queueBytes=UDP_DELAY_BYTES,
+                                           profiles={}))["profiles"][profile] = pair
+    if pair["connections"] < 4 or any(pair[d]["droppedDatagrams"] or pair[d]["fullEvents"]
+                                      for d in ("toRelay", "toExit")):
+        # Delay counters cover the whole profile including warm-up. A failed
+        # profile cannot prove a no-injected-loss throughput result at any step.
+        for step in current:
+            mark(step, "TUNNEL_DELAY_INVALID")
 
 
 def local(args, stages, report):
@@ -1366,11 +1546,13 @@ def local(args, stages, report):
     for profile in profiles:
         with tempfile.TemporaryDirectory(prefix="au-http-load-", dir="/tmp") as temp:
             layout = demo._build_layout(Path(temp), bin_dir=binary_dir, consumer_algorithm=demo.prepare.ML_DSA_65)
+            configure_local_transport(layout, args.tunnel_transport)
             if args.path_timing:
                 with (layout.root / "relay/redis/redis.conf").open("a", encoding="utf-8") as config:
                     config.write("\nlatency-monitor-threshold 5\n")
             if args.http_window_kib is not None:
-                _configure_http_windows(layout, args.http_window_kib)
+                _configure_http_windows(layout, args.http_window_kib, args.http_window_large_pool,
+                                        args.http_open_profile)
             elif args.relay_queue_kib is not None:
                 config = layout.root / "relay/relay.toml"
                 demo.prepare._write(config, f"max_queue_bytes = {args.relay_queue_kib * 1024}\n" + config.read_text())
@@ -1380,6 +1562,9 @@ def local(args, stages, report):
                     demo.prepare._write(config, f"limits.max_queue_bytes = {args.exit_queue_kib * 1024}\n" +
                                         config.read_text())
                 report["exitQueueKiB"] = args.exit_queue_kib
+            if args.http_open_reservations:
+                _apply_http_window_config(layout.root / "relay/relay.toml", {"http_open_reservations": True},
+                                          section=None, label="relay")
             if args.interrupt_kib is not None:
                 with interrupt_data_socket(layout, profile, args.interrupt_kib) as cut:
                     local_profile(args, stages, report, profile, layout)
@@ -1389,15 +1574,23 @@ def local(args, stages, report):
                     if timing := cut.timing_ms():
                         step["recoveryTimingMs"] = timing
                 return
-            with delayed_tunnel(layout, args.tunnel_rtt_ms), delayed_catalog(layout, args.redis_rtt_ms):
-                if not local_profile(args, stages, report, profile, layout):
-                    break
+            with delayed_tunnel(layout, args.tunnel_rtt_ms, args.tunnel_transport) as delay, \
+                    delayed_catalog(layout, args.redis_rtt_ms):
+                udp_stats = delay if args.tunnel_transport == "masque" else None
+                proceed = local_profile(args, stages, report, profile, layout, udp_stats=udp_stats)
+            if delay is not None and udp_stats is None:
+                # The event loop has stopped. No request or device details leave it.
+                report.setdefault("tunnelDelay", dict(chunkBytes=DELAY_CHUNK_BYTES,
+                                                       queueChunks=TUNNEL_DELAY_CHUNKS,
+                                                       queueBytes=TUNNEL_DELAY_BYTES,
+                                                       profiles={}))["profiles"][profile] = delay
+            if not proceed:
+                break
 
 
-def local_profile(args, stages, report, profile, layout):
+def local_profile(args, stages, report, profile, layout, *, udp_stats=None):
     observer = None
     if args.observer:
-        sys.path.insert(0, str(HERE))
         from http_load_profile import Profile
         observer = Profile(args.observer, layout.root)
     stack = LoadStack(layout, profile, args.delay_ms, args.origin_close, observer, args.path_timing,
@@ -1411,6 +1604,8 @@ def local_profile(args, stages, report, profile, layout):
     config = dict(port=layout.consumer_port, metricsPort=stack.metrics, ca=layout.consumer_ca.read_text(),
                   id={"group":layout.group_id, "a":layout.client_a_id, "b":layout.client_b_id}[selector],
                   selector=selector, service=layout.service_id)
+    if args.http_open_profile:
+        config["httpOpenProfile"] = args.http_open_profile
     if args.fleet is not None:
         config["expectedSessions"] = args.fleet.connected
         if args.interrupt_kib is not None:
@@ -1542,6 +1737,8 @@ def local_profile(args, stages, report, profile, layout):
                 check_postflight_sessions(current[-1], previous, stack.snapshots)
             if stack.fleet is not None:
                 stack.fleet.finish()
+            if udp_stats is not None:
+                record_udp_delay(report, profile, udp_stats, current)
         except Exception:
             if current:
                 mark(current[-1], "POSTFLIGHT_FAILED")
@@ -1783,6 +1980,8 @@ def main(argv=None):
         stages = plan(args)
         runtime = prerequisites(args.target)
         scripts = source_digests()
+        if args.tunnel_transport == "masque" and args.tunnel_rtt_ms:
+            scripts["http_load_udp.py"] = fingerprint(HERE / "http_load_udp.py")
         if args.observer:
             require(sys.platform == "darwin" or (args.observer in ("cpu", "cpu-path") and sys.platform.startswith("linux")),
                     "Use macOS for allocation histories, or macOS or Linux for CPU profiles.")
@@ -1809,6 +2008,16 @@ def main(argv=None):
                   minRps=args.min_rps, minExitRps=args.min_exit_rps, steps=[])
     if args.interrupt_kib is not None:
         report["interruptAfterKiB"] = args.interrupt_kib
+    if args.target == "local":
+        report["tunnelTransport"] = args.tunnel_transport
+    if args.http_open_profile:
+        report["httpOpenProfile"] = args.http_open_profile
+    if args.min_early_percent is not None:
+        report["minEarlyPercent"] = args.min_early_percent
+    if args.http_open_reservations:
+        report["httpOpenReservations"] = True
+    if args.http_window_large_pool:
+        report["httpWindowLargePool"] = True
     if args.http_window_kib is not None:
         report.update(httpWindowKiB=args.http_window_kib,
                       relayQueueKiB=HTTP_WINDOW_RELAY_QUEUE_KIB,

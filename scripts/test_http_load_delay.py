@@ -6,6 +6,7 @@ import select
 import socket
 import time
 import unittest
+from unittest.mock import patch
 
 
 spec = spec_from_file_location("http_load", Path(__file__).with_name("http-load.py"))
@@ -15,6 +16,80 @@ spec.loader.exec_module(load)
 HOST = "127.0.0.1"
 TIMEOUT = 5
 RTT_MS = 100
+
+
+class UdpDelayReportingTests(unittest.TestCase):
+    def test_postflight_snapshot_excludes_shutdown_and_invalidates_affected_stages(self):
+        for associations, drops, full in ((4, 0, 0), (6, 0, 0), (3, 0, 0), (4, 1, 0), (4, 0, 2)):
+            with self.subTest(connections=associations, drops=drops, full=full):
+                report = {}
+                stages = [dict(failures=[]), dict(failures=[])]
+                stats = load.tunnel_delay_stats()
+                stats.update(connections=associations, socketStartMs=list(range(associations)))
+                stats["toExit"].update(droppedDatagrams=drops)
+                stats["toRelay"].update(droppedDatagrams=0, fullEvents=full)
+                load.record_udp_delay(report, "small", stats, stages)
+                stats["toExit"]["droppedDatagrams"] += 1
+                stats["socketStartMs"].append(999)
+                snapshot = report["tunnelDelay"]["profiles"]["small"]
+                self.assertEqual(snapshot["toExit"]["droppedDatagrams"], drops)
+                self.assertEqual(snapshot["socketStartMs"], list(range(associations)))
+                self.assertEqual(report["tunnelDelay"]["queueChunks"], 65536)
+                failed = bool(associations < 4 or drops or full)
+                for step in stages:
+                    self.assertEqual(step["failures"], ["TUNNEL_DELAY_INVALID"] if failed else [])
+
+
+class TunnelFlightTests(unittest.IsolatedAsyncioTestCase):
+    async def burst(self, chunks):
+        # Simulate many short TLS reads becoming ready in the same event
+        # loop turn. No wall-clock or socket buffer assumptions.
+        written = bytearray()
+        expected = bytes(index % 251 for index in range(chunks))
+        incoming = iter(expected)
+        eof = []
+
+        class Reader:
+            async def read(self, limit):
+                if not 0 < limit <= 65536:
+                    raise AssertionError("unexpected read limit")
+                return bytes([item]) if (item := next(incoming, None)) is not None else b""
+
+        class Writer:
+            def write(self, data):
+                written.extend(data)
+
+            async def drain(self):
+                pass
+
+            def write_eof(self):
+                eof.append(len(written))
+
+        stats = load.tunnel_delay_stats()
+        await load.delayed_direction(Reader(), Writer(), 0, stats["toRelay"])
+        self.assertEqual(written, expected)
+        self.assertEqual(eof, [chunks])
+        self.assertEqual(stats["toExit"], load.tunnel_delay_stats()["toExit"])
+        self.assertGreaterEqual(stats["toRelay"]["maxLateMs"], 0)
+        return stats["toRelay"]
+
+    async def test_short_reads_do_not_artificially_limit_an_in_flight_tunnel(self):
+        stats = await self.burst(512)
+        self.assertEqual(stats["maxPendingChunks"], 513)  # includes EOF
+        self.assertEqual(stats["maxPendingBytes"], 512)
+        self.assertEqual(stats["fullEvents"], 0)
+
+    async def test_byte_bound_is_independent_of_short_read_count(self):
+        with patch.object(load, "TUNNEL_DELAY_BYTES", 31):
+            stats = await self.burst(257)
+        self.assertEqual(stats["maxPendingBytes"], 31)
+        self.assertLess(stats["maxPendingChunks"], load.TUNNEL_DELAY_CHUNKS)
+        self.assertGreater(stats["fullEvents"], 0)
+
+    async def test_queue_saturation_is_bounded_and_visible(self):
+        stats = await self.burst(load.TUNNEL_DELAY_CHUNKS + 1)
+        self.assertEqual(stats["maxPendingChunks"], load.TUNNEL_DELAY_CHUNKS)
+        self.assertGreater(stats["fullEvents"], 0)
 
 
 class LoopbackPortTests(unittest.TestCase):
@@ -33,6 +108,27 @@ class LoopbackPortTests(unittest.TestCase):
             with load.loopback_port(destination.getsockname()[1], 1, inspect_streams) as port:
                 with socket.create_connection((HOST, port), timeout=TIMEOUT):
                     self.assertEqual(observed.result(timeout=TIMEOUT), (True, True))
+
+
+    def test_only_first_six_delayed_socket_starts_are_kept(self):
+        stats = load.tunnel_delay_stats()
+        with socket.socket() as listener:
+            listener.bind((HOST, 0))
+            listener.listen(8)
+            listener.settimeout(TIMEOUT)
+            port = load.delayed_port(listener.getsockname()[1], 2, 8, tunnel_stats=stats)
+            with port as local:
+                for _ in range(8):
+                    with socket.create_connection((HOST, local), timeout=TIMEOUT) as sender, \
+                            listener.accept()[0] as receiver:
+                        receiver.settimeout(TIMEOUT)
+                        sender.sendall(b"x")
+                        self.assertEqual(receiver.recv(1), b"x")
+        self.assertEqual(stats["connections"], 8)
+        starts = stats["socketStartMs"]
+        self.assertEqual(len(starts), 6)
+        self.assertEqual(starts[0], 0)
+        self.assertEqual(starts, sorted(starts))
 
 
 class DelayedPortTests(unittest.TestCase):
