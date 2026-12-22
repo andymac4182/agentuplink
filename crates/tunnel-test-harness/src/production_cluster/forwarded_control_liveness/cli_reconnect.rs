@@ -81,6 +81,9 @@ async fn m6c68_cli_reconnects_after_both_forwarded_paths_vanish() {
         Err(error) => Err(error),
     };
     barrier.release();
+    if scenario.is_err() {
+        super::report_forwarded_failure(&cluster);
+    }
     let cluster_cleanup = cluster.shutdown().await;
     let harness_cleanup = harness.shutdown().await;
     let evidence = scenario.expect("actual CLI forwarded cut-path acceptance");

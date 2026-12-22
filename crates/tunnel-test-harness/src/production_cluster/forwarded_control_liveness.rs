@@ -58,6 +58,33 @@ const PHASE: Duration = Duration::from_secs(10);
 // finish inside the client's 60 s OWNER_BUSY window.
 const RELEASE_BOUND: Duration = Duration::from_secs(DEVICE_CONTROL_IDLE_TIMEOUT.as_secs() + 5);
 
+// Observe only after the scenario has already failed, before shutdown
+// withdraws trust. These are local snapshots and may postdate the cause.
+// Do not probe the route, wait for another refresh or print backend errors.
+fn report_forwarded_failure(cluster: &ProductionCluster) {
+    let resign_failed = cluster.membership_resign_failure().is_some();
+    for (index, relay) in cluster.relays.iter().enumerate() {
+        let membership = relay.membership.snapshot();
+        let peer = relay.peer_runtime.unready_diagnostics();
+        eprintln!(
+            "m6c68-forwarded-failure relay_index={index} membership={} checkpoint={:?} \
+             generation={} resign_failed={resign_failed} pins_empty={} bindings_ready={} \
+             route_evidence_current={} routes_known={:?} required_routes={:?} \
+             reachable_routes={:?} capacity_ready_routes={:?}",
+            membership.readiness.code(),
+            membership.checkpoint_version,
+            membership.generation,
+            peer.pins_empty,
+            peer.bindings_ready,
+            peer.route_evidence_current,
+            peer.routes.map(|routes| routes.routes_known),
+            peer.routes.map(|routes| routes.required_routes),
+            peer.routes.map(|routes| routes.reachable_routes),
+            peer.routes.map(|routes| routes.capacity_ready_routes),
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires TEST_REDIS_URL; real three-relay device-control liveness acceptance"]
 async fn m6c68_forwarded_control_releases_a_blackholed_device_and_reconnects() {
@@ -103,6 +130,9 @@ async fn m6c68_forwarded_control_releases_a_blackholed_device_and_reconnects() {
     } else {
         resign
     };
+    if scenario.is_err() {
+        report_forwarded_failure(&cluster);
+    }
     let cluster_cleanup = cluster.shutdown().await;
     let harness_cleanup = harness.shutdown().await;
     scenario.expect("forwarded device liveness acceptance");
