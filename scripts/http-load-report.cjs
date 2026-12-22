@@ -96,6 +96,7 @@ const FAILURE_LABELS = Object.freeze({
   EXIT_NOT_READY: 'the relay or an exit was unavailable',
   EXIT_SOCKET_BUDGET: 'the fleet socket count was outside its allowed budget',
   HEALTH_SNAPSHOT_UNAVAILABLE: 'health snapshot was unavailable',
+  RESOURCE_WINDOW_MISMATCH: 'caller and process timers disagree, rerun with the host awake',
   FLEET_MAINTENANCE_FAILED: 'fleet maintenance evidence was missing or outside its bounds',
   FLEET_CHECKPOINT_FAILED: 'fleet verification failed between payloads',
   PROFILE_UNAVAILABLE: 'profiling data was incomplete or unavailable',
@@ -739,6 +740,14 @@ function normalizeStep(input, index, context) {
        100 * Math.max(0, httpOpenings.early_data - failed) < context.minEarlyPercent * ok)) {
     failures = appendFailure(failures, 'BELOW_MIN_EARLY_PERCENT')
   }
+  // Recheck older path-timing reports that predate the barrier guard.
+  // A laptop can suspend while only one of the two clocks advances.
+  const cpuWindowMs = target === 'local' && elapsedMs > 0
+    ? finiteNumber(input.cpuWindowMs, Math.max(Number.MIN_VALUE, elapsedMs - 0.001), 750_000) : null
+  if (cpuWindowMs !== null && context.processKeys.some(name => {
+    const span = input.processes?.[name]?.sampleElapsedMs
+    return Number.isFinite(span) && (span + 0.001 < elapsedMs || Math.abs(span - cpuWindowMs) > 1000)
+  })) failures = appendFailure(failures, 'RESOURCE_WINDOW_MISMATCH')
   const complete = ok > 0 && failed === 0 && attempted === ok && elapsedMs > 0
   const measuredOnly = complete && target === 'local' && !interrupted &&
     reconciledMiss(input, selector, exits, intervals, failures, elapsedMs)
@@ -772,8 +781,7 @@ function normalizeStep(input, index, context) {
     generatorCpuPercent: generator.cpu,
     generatorSampleElapsedMs: generator.sampleElapsedMs,
     generatorPeakRssKiB: count(input.generatorPeakRssKiB),
-    cpuWindowMs: target === 'local' && elapsedMs > 0
-      ? finiteNumber(input.cpuWindowMs, Math.max(Number.MIN_VALUE, elapsedMs - 0.001), 750_000) : null,
+    cpuWindowMs,
     hostBusyPercent: target === 'local' ? finiteNumber(input.hostBusyPercent, 0, 100) : null,
     hostCpus: target === 'local' ? count(hostCpus, 65536) : null,
     diagnostic: target === 'local' ? safeProfile(input.diagnostics, ok) : null,

@@ -945,6 +945,7 @@ def report_step(args, stage, step=None):
         "METRICS_INVALID", "ABOVE_MAX_P95", "BELOW_MIN_RPS", "BELOW_MIN_EXIT_RPS", "BELOW_MIN_EARLY_PERCENT",
         "DUPLICATE_RECEIPT", "INCOMPLETE_RUN", "METRICS_UNAVAILABLE", "MISSING_EXIT",
         "RECEIPT_MISMATCH", "REQUEST_ERRORS", "HEALTH_SNAPSHOT_UNAVAILABLE", "SESSION_SNAPSHOT_UNAVAILABLE",
+        "RESOURCE_WINDOW_MISMATCH",
         "FLEET_MAINTENANCE_FAILED", "FLEET_CHECKPOINT_FAILED", "TUNNEL_DELAY_INVALID",
         "RECEIPT_SNAPSHOT_UNAVAILABLE", "RECEIPT_FINALIZATION_UNAVAILABLE",
         "RECEIPT_RECONCILIATION_FAILED", "POSTFLIGHT_FAILED", "CLEANUP_FAILED",
@@ -1293,6 +1294,15 @@ def endpoint_snapshot(stack):
 def record_process_usage(step, before, after, samples, observer):
     usage = process_usage(before, after, samples)
     step["processes"] = usage
+    if "cpuWindowMs" in step:
+        # The caller and sampler bracket traffic with the same two barriers.
+        # Kernel clock sources can disagree across a laptop suspend. A full
+        # second of unexplained time would also invalidate interval counts.
+        caller_ms = step["cpuWindowMs"]
+        sample_ms = (after[0] - before[0]) * 1000
+        if (min(caller_ms, sample_ms) + 0.001 < step["elapsedMs"]
+                or abs(caller_ms - sample_ms) > 1000):
+            mark(step, "RESOURCE_WINDOW_MISMATCH")
     if observer == "cpu-path":
         # The full profile always drives both exits and origins. Match the
         # offline CPU summary, which requires a positive delta for each role.

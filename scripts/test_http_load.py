@@ -1075,6 +1075,21 @@ class Plans(unittest.TestCase):
                 self.assertEqual(load.endpoint_snapshot(object()), expected)
                 self.assertEqual(take.call_count, len(attempts))
 
+    def test_timed_barriers_reject_suspend_and_truncated_samples(self):
+        for caller_ms, span, valid in [
+            (335585.013, 394.578835, False),
+            (335585.013, 335.613, True),
+            (335585, 336.585, True),
+            (335585, 336.586, False),
+            (335585, 334.99, False),
+            (334999, 335.1, False),
+        ]:
+            with self.subTest(caller=caller_ms, sampler=span):
+                step = dict(elapsedMs=335000, cpuWindowMs=caller_ms, failures=[])
+                load.record_process_usage(step, (0, {}), (span, {}), [], None)
+                self.assertEqual(step["failures"], [] if valid else ["RESOURCE_WINDOW_MISMATCH"])
+                self.assertEqual(load.failure_stops_load(step), not valid)
+
     def test_cpu_path_requires_all_process_deltas_and_the_caller(self):
         before = (10, {name: (1, 100) for name in load.FIXTURE_PROCESSES})
         after = {name: (2, 100) for name in load.FIXTURE_PROCESSES}

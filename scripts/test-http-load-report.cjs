@@ -1115,6 +1115,17 @@ function measuredStep(overrides = {}) {
   })
 }
 
+test('rejects saved path measurements whose local timers disagree across a suspend', () => {
+  const timed = measuredStep({hostBusyPercent:70, cpuWindowMs:335585.013, elapsedMs:335202.222})
+  for (const span of [394578.835, 335000]) {
+    timed.processes.relay.sampleElapsedMs = span
+    const html = render(report({status:'pass', steps:[timed]}))
+    assert.match(html, /class="fail">Fail/)
+    assert.match(html, /caller and process timers disagree/)
+    assert.doesNotMatch(html, /CPU time per validated request/)
+  }
+})
+
 test('compares all seven test processes with the whole host on their own sample intervals', () => {
   const timed = measuredStep({hostBusyPercent:97, cpuWindowMs:1000, elapsedMs:900})
   for (const process of Object.values(timed.processes)) process.sampleElapsedMs = 2000
@@ -1313,6 +1324,7 @@ test('a missed target keeps reconciled observations without extrapolating CPU or
     exits:{a:200,b:0,l:0},originReceipts:{a:200,b:0},warmupExits:{a:20,b:0,l:0},
     intervals:[{second:0,ok:200,failed:0,exits:{a:200,b:0,l:0}}],
     hostBusyPercent:97,cpuWindowMs:1000,
+    processes:{...measuredStep().processes, relay:{cpuMs:400, sampleElapsedMs:1015}},
   }, {selector:'a',host:{cpus:4}})
   assert.match(pin, /Exit A<\/th><td>0\.5 ms \/ validated request/)
   assert.doesNotMatch(pin, /Estimated CPU cores|Test processes · estimate|Exit B<\/th><td>[0-9.]+ ms \/ validated request/)
