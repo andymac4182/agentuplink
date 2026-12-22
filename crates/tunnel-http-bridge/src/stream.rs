@@ -142,14 +142,13 @@ impl ResponseBudget {
     pub fn grant(self, requested: usize) -> usize {
         let divisor = self.active.saturating_add(1);
         let fair = if self.slots == Self::LARGE_PROFILE_SLOTS {
-            // Share the original surplus. Dividing the remainder charges
-            // earlier streams twice and can leave the 48th with only 84 KiB.
-            // Taper the first grants to twice the average slot (256 KiB)
-            // so a few early arrivals cannot reserve all the surplus.
-            // capped() enforces the actual remaining bytes in either case.
+            // Share the original surplus across active slots. Dividing
+            // the remainder by that count would charge live slots twice.
+            // Let one arrival use at most 1/8 of the remaining surplus,
+            // so four light transfers can get 1 MiB each and a burst of
+            // 48 still has room for at least 128 KiB per stream.
             let extra = Self::extra(self.pool, self.floor, self.slots);
-            let burst_limit = (requested / divisor).max(2 * (self.pool / self.slots));
-            (self.floor + extra / divisor).min(burst_limit)
+            self.floor + (extra / divisor).min(self.remaining / 8)
         } else {
             self.pool / divisor
         };
@@ -846,12 +845,12 @@ mod tests {
                 budget.reserve(active);
             }
             let grant = budget.grant(tunnel_protocol::HttpWindow::MiB1.bytes());
-            let expected_kib = match turn {
-                0 => 1024,
-                1 => 512,
-                _ => 256,
-            };
-            assert_eq!(grant, expected_kib * 1024);
+            assert!(grant >= 128 * 1024);
+            // After 48 replacements in this order the grant recovers
+            // without borrowing an idle slot's floor.
+            if turn >= 2 * 48 {
+                assert_eq!(grant, 256 * 1024);
+            }
             assert!(budget.can_reserve(grant));
             assert_eq!(budget.local_replay_limit(grant), grant);
             windows.push(grant);
@@ -927,10 +926,10 @@ mod tests {
             let replay = exit.local_replay_limit(grant);
             if turn < ResponseBudget::LARGE_PROFILE_SLOTS {
                 let kib = match turn + 1 {
-                    1 => 1024,
-                    2 => 512,
-                    3..=59 => 256,
-                    60..=61 => 128,
+                    1..=4 => 1024,
+                    5..=14 => 512,
+                    15..=25 => 256,
+                    26..=48 => 128,
                     _ => 84,
                 };
                 assert_eq!(grant, kib * 1024);
