@@ -180,6 +180,104 @@ async fn fresh_read_before_or_after_opened_sequences_exactly_once() {
 }
 
 #[tokio::test]
+async fn recovery_keeps_acknowledged_reads_and_forgets_only_exact_refusals_after_early_data() {
+    use crate::actor::stream_identity_tests::enable_active_rotation;
+    for rejected in [true, false] {
+        let (mut fixture, open, read) = HttpFixture::reserved_read().await;
+        enable_active_rotation(&mut fixture.actor, &fixture.key);
+        fixture.actor.handle(read).await;
+        assert!(matches!(
+            fixture.recv_control().await,
+            ControlMessage::AuthorizationConfirmed(_)
+        ));
+        // Exercise the production GET order before the exit's OPENED can
+        // arrive. All three frames can be in the lost writer or on the wire.
+        let request = request_bytes();
+        let (head, end) = request.split_at(request.len() - END_RECORD.len());
+        for record in [head, end] {
+            let (tx, mut rx) = oneshot::channel();
+            fixture.actor.write_echo_stream(
+                fixture.key.clone(),
+                open.stream_id,
+                open.operation_id.clone(),
+                record.to_vec(),
+                tx,
+            );
+            assert!(rx.try_recv().unwrap().is_ok());
+        }
+        assert!(
+            fixture
+                .actor
+                .finish_http_stream(&fixture.key, 2, &open.operation_id)
+        );
+        assert_eq!(fixture.drain_data().len(), 3);
+        assert!(fixture.stream(2).admission.open_pending());
+        fixture.actor.disconnect_data(fixture.carrier.clone()).await;
+        assert!(fixture.drain_control().is_empty());
+        let mut wrong = open.clone();
+        wrong.message_id.push('x');
+        fixture.acknowledge_read(&wrong).await;
+        assert!(fixture.drain_control().is_empty());
+        assert_eq!(
+            fixture
+                .stream(2)
+                .sequence
+                .direction(Direction::RelayToConnector)
+                .replay_len(),
+            3
+        );
+        if rejected {
+            let refusal = Rejected::new(
+                "expired",
+                open.message_id,
+                open.session_id,
+                EPOCH,
+                open.stream_id,
+                open.operation_id.clone(),
+                tunnel_protocol::open_refusal::AUTHORIZATION_WINDOW_EXPIRED.code(),
+                "expired",
+            );
+            fixture
+                .actor
+                .inbound_control(fixture.key.clone(), ControlMessage::Rejected(refusal))
+                .await;
+            let ControlMessage::StreamForget(forget) = fixture.recv_control().await else {
+                panic!("the exact refusal must precede the roster");
+            };
+            assert_eq!(forget.operation_id, open.operation_id);
+            assert_eq!(forget.stream_id, 2);
+            assert!(fixture.registration(2).base.open_refusal.get().is_some());
+        } else {
+            fixture.acknowledge_read(&open).await;
+            assert_eq!(
+                fixture
+                    .stream(2)
+                    .sequence
+                    .direction(Direction::RelayToConnector)
+                    .replay_len(),
+                3
+            );
+        }
+        let ControlMessage::RecoveryBegin(begin) = fixture.recv_control().await else {
+            panic!("missing recovery roster");
+        };
+        assert_eq!(
+            begin.roster.stream_ids,
+            if rejected { vec![1] } else { vec![1, 2] }
+        );
+        assert!(matches!(
+            fixture.recv_control().await,
+            ControlMessage::RecoveryClosed(_)
+        ));
+        assert!(fixture.drain_control().is_empty());
+        assert!(fixture.drain_data().is_empty());
+        if rejected {
+            assert_eq!(fixture.session_budget().0, 0);
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_cancelled_reserved_read_never_confirms_a_late_result() {
     let (mut fixture, open, read) = HttpFixture::reserved_read().await;
     fixture

@@ -4097,6 +4097,12 @@ impl DataCarrier {
 }
 
 impl DeviceSession {
+    fn settling_opens(&self) -> bool {
+        self.rotation
+            .as_ref()
+            .is_some_and(|rotation| rotation.pending_recovery.is_some())
+    }
+
     /// For a settled, empty session only authority work can be due. A
     /// preparing rotation, unflushed frame, open handshake, armed deadline
     /// or uncertain owner always takes the full ordered path below.
@@ -4591,11 +4597,22 @@ struct RotationRuntime {
     replayed_frames: u64,
     pending_ticket: Option<PendingCatalogTicket>,
     journal: ControlJournal,
+    /// The carrier has closed and writes are frozen. No recovery roster
+    /// exists until all earlier OPENs have an outcome on the control FIFO.
+    pending_recovery: Option<Box<PendingRecovery>>,
     recovery: Option<RecoveryRuntime>,
     /// Last attempt proof retained through COMPLETE for bounded diagnostics.
     /// It is captured with the exact drain set at COMMIT, then latched with
     /// both old-carrier closure bits before the pure state clears its attempt.
     completed_rotation_diagnostics: Option<RelayRotationSnapshot>,
+}
+
+/// One loss episode. Waiting for in-flight OPENs spends the same deadline
+/// as closure, attachment and replay, without reserving another carrier.
+struct PendingRecovery {
+    attempt: RotationAttemptIdentity,
+    episode_deadline_ms: u64,
+    canceled_candidate_connection_id: Option<String>,
 }
 
 /// A catalog issue is asynchronous so the actor never waits on Redis while
@@ -8445,6 +8462,7 @@ impl RelayActor {
                         monotonic_millis().saturating_add(overlap_timeout_ms),
                     )
                     .expect("validated rotation journal bounds"),
+                    pending_recovery: None,
                     recovery: None,
                     completed_rotation_diagnostics: None,
                 }),
@@ -10410,10 +10428,10 @@ impl RelayActor {
     /// by QUIESCE, so successful FORGETs precede the next immutable roster.
     fn flush_owner_stream_forgets(&mut self, key: &SessionKey) -> bool {
         let http_diagnostics = self.http_forward_diagnostics.clone();
-        if self.session_for(key).is_none() {
+        let Some(session) = self.session_for(key) else {
             self.owner_forgets.remove(key);
             return true;
-        }
+        };
 
         // FORGET is serialized with QUIESCE: an entry leaves a snapshot only
         // when its FORGET precedes QUIESCE (docs/protocol.md RESET/terminal
@@ -10424,56 +10442,59 @@ impl RelayActor {
         // REJECTED-open reclamation — until the attempt releases the roster.
         // `begin_rotation_quiesce` flushes while still `Preparing`, before this
         // guard engages, preserving the pre-QUIESCE serialization.
-        if self.session_for(key).is_some_and(Self::rotation_frozen) {
+        // Data loss freezes writes immediately, before the first recovery
+        // roster exists. Only an exact OPEN refusal can leave in that gap.
+        // Its no-stream FORGET must precede RECOVERY_BEGIN even if the
+        // owner already emitted optimistic HTTP frames on the lost carrier.
+        let settling_opens = session.settling_opens();
+        if !settling_opens && Self::rotation_frozen(session) {
             return true;
         }
 
-        let candidates = self
-            .session_for(key)
-            .map(|session| {
-                session
-                    .streams
-                    .iter()
-                    .filter(|(stream_id, _)| {
-                        !self
-                            .owner_forgets
-                            .get(key)
-                            .is_some_and(|pending| pending.contains_key(stream_id))
-                    })
-                    .filter_map(|(stream_id, stream)| {
-                        Self::owner_stream_forget_state(session, stream).map(|final_state| {
-                            (*stream_id, stream.operation_id.clone(), final_state)
+        let candidates = if settling_opens {
+            Vec::new()
+        } else {
+            session
+                .streams
+                .iter()
+                .filter(|(stream_id, _)| {
+                    !self
+                        .owner_forgets
+                        .get(key)
+                        .is_some_and(|pending| pending.contains_key(stream_id))
+                })
+                .filter_map(|(stream_id, stream)| {
+                    Self::owner_stream_forget_state(session, stream)
+                        .map(|final_state| (*stream_id, stream.operation_id.clone(), final_state))
+                })
+                // Finished unary echoes (M7-C92), each once its own
+                // terminal proof is complete.  The rotation freeze guard
+                // above already covers them.
+                .chain(
+                    session
+                        .unary_tombstones
+                        .iter()
+                        .filter(|(stream_id, _)| {
+                            !self
+                                .owner_forgets
+                                .get(key)
+                                .is_some_and(|pending| pending.contains_key(stream_id))
                         })
-                    })
-                    // Finished unary echoes (M7-C92), each once its own
-                    // terminal proof is complete.  The rotation freeze guard
-                    // above already covers them.
-                    .chain(
-                        session
-                            .unary_tombstones
-                            .iter()
-                            .filter(|(stream_id, _)| {
-                                !self
-                                    .owner_forgets
-                                    .get(key)
-                                    .is_some_and(|pending| pending.contains_key(stream_id))
-                            })
-                            .filter_map(|(stream_id, tombstone)| {
-                                Self::unary_forget_state(session, *stream_id, tombstone).map(
-                                    |final_state| {
-                                        (*stream_id, tombstone.operation_id.clone(), final_state)
-                                    },
-                                )
-                            }),
-                    )
-                    // The connector's FORGET proof needs this relay's final
-                    // ACK; a stream whose ACK is still owed is not yet
-                    // forgettable, so an owed ACK is never dropped by its own
-                    // FORGET (review of #199).
-                    .filter(|(stream_id, _, _)| !session.owed_acks.contains_key(stream_id))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+                        .filter_map(|(stream_id, tombstone)| {
+                            Self::unary_forget_state(session, *stream_id, tombstone).map(
+                                |final_state| {
+                                    (*stream_id, tombstone.operation_id.clone(), final_state)
+                                },
+                            )
+                        }),
+                )
+                // The connector's FORGET proof needs this relay's final
+                // ACK; a stream whose ACK is still owed is not yet
+                // forgettable, so an owed ACK is never dropped by its own
+                // FORGET (review of #199).
+                .filter(|(stream_id, _, _)| !session.owed_acks.contains_key(stream_id))
+                .collect::<Vec<_>>()
+        };
         for (stream_id, operation_id, final_state) in candidates {
             let staged = self.stage_owner_stream_forget(
                 key,
@@ -10502,7 +10523,13 @@ impl RelayActor {
             let is_rejected_open = self
                 .session_for(key)
                 .and_then(|session| session.streams.get(&stream_id))
-                .is_some_and(|stream| stream.admission.open_pending());
+                .is_some_and(|stream| {
+                    stream.admission.open_pending()
+                        && (!settling_opens || stream.open_refusal.get().is_some())
+                });
+            if settling_opens && !is_rejected_open {
+                continue;
+            }
             let unary_state = self.session_for(key).and_then(|session| {
                 session
                     .unary_tombstones
@@ -12951,16 +12978,13 @@ impl RelayActor {
         }
     }
 
-    /// Start the coordinator-owned retained recovery episode after a physical
-    /// data carrier disappears.  The pure rotation state is advanced before a
-    /// control message is queued: the old carrier is released with explicit
-    /// closure evidence, the immutable roster is captured, and one fresh
-    /// generation/connection identity is reserved for this episode.
+    /// Freeze immediately on carrier loss. A control OPEN can still be in
+    /// flight and even have early DATA on the lost carrier. Do not turn a
+    /// refusal crossing this boundary into an unknown stream at the exit.
     fn begin_recovery_after_loss(&mut self, key: &SessionKey, old_connection_id: &str) -> bool {
         let now_ms = monotonic_millis();
-        let configured_limit = self.options.limits.max_streams_per_device;
         let journal_bytes = self.options.limits.max_queue_bytes.min(4 * 1024 * 1024);
-        let prepared = {
+        let canceled_attempt = {
             let Some(session) = self.session_mut(key) else {
                 return false;
             };
@@ -13036,13 +13060,6 @@ impl RelayActor {
             if rotation.state.active_connection_id() != old_connection_id {
                 return false;
             }
-            let mut stream_ids: Vec<u64> = session.streams.keys().copied().collect();
-            stream_ids.sort_unstable();
-            if stream_ids.len() > configured_limit.min(session.max_roster_entries) {
-                return false;
-            }
-            let snapshot_id = wire::random_token();
-            let roster = StreamRoster::new(snapshot_id.clone(), stream_ids);
             let Some(new_generation) = rotation.state.generation_high_watermark().checked_add(1)
             else {
                 return false;
@@ -13096,65 +13113,26 @@ impl RelayActor {
                         )
                         .is_err()
                 })
-                || rotation
-                    .state
-                    .begin_recovery(
-                        attempt.clone(),
-                        roster.clone(),
-                        now_ms,
-                        RecoveryReason::OldTransportLost,
-                        episode_deadline_ms,
-                    )
-                    .is_err()
             {
                 return false;
             }
-            let begin = wire::recovery_begin(
-                "",
-                attempt.clone(),
-                &snapshot_id,
-                1,
-                roster.clone(),
-                episode_deadline_ms.saturating_sub(now_ms),
-            );
-            let begin_id = begin.message_id().to_owned();
-            let mut closed_connection_ids = vec![old_connection_id.to_owned()];
-            if let Some(connection_id) = canceled_candidate_connection_id {
-                closed_connection_ids.push(connection_id);
-            }
-            closed_connection_ids.sort_unstable();
-            let mut local_closed = RecoveryClosed {
-                message_id: wire::random_token(),
-                reply_to: begin_id.clone(),
-                attempt: attempt.clone(),
-                episode_id: snapshot_id.clone(),
-                attempt_no: 1,
-                closed_connection_ids,
-                closure_digest: String::new(),
-            };
-            let Ok(local_digest) = local_closed.closure_digest_for(RecoverySide::Relay) else {
+            // The loss request itself can arrive first. Observe it in the
+            // new journal even if we have to wait for OPEN acknowledgements.
+            let Ok(journal) = ControlJournal::new(
+                tunnel_protocol::control_journal::MAX_JOURNAL_ENTRIES,
+                journal_bytes,
+                now_ms,
+                episode_deadline_ms,
+            ) else {
                 return false;
             };
-            local_closed.closure_digest = local_digest;
-            let closed = wire::recovery_closed(
-                &begin_id,
-                attempt.clone(),
-                &snapshot_id,
-                1,
-                local_closed.closed_connection_ids.clone(),
-                &local_closed.closure_digest,
-            );
-            let Ok(begin) = Self::encode_rotation_control(rotation, &begin) else {
-                return false;
-            };
-            let Ok(closed) = Self::encode_rotation_control(rotation, &closed) else {
-                return false;
-            };
-            rotation.attempt = Some(attempt);
+            rotation.journal = journal;
+            rotation.attempt_deadline_ms = Some(episode_deadline_ms);
+            rotation.attempt = None;
             rotation.completed_rotation_diagnostics = None;
-            rotation.snapshot_id = snapshot_id;
-            rotation.prepare_message_id = begin_id.clone();
-            rotation.last_message_id = begin_id;
+            rotation.snapshot_id.clear();
+            rotation.prepare_message_id.clear();
+            rotation.last_message_id.clear();
             rotation.abort.reset();
             rotation.peer_message_id.clear();
             Self::clear_phase_message_ids(rotation);
@@ -13162,48 +13140,12 @@ impl RelayActor {
             rotation.barrier_rx = None;
             rotation.candidate = None;
             rotation.pending_ticket = None;
-            rotation.recovery = Some(RecoveryRuntime {
-                episode_id: local_closed.episode_id.clone(),
-                attempt_no: 1,
+            rotation.pending_recovery = Some(Box::new(PendingRecovery {
+                attempt,
                 episode_deadline_ms,
-                prepare_sent_at_ms: None,
-                roster,
-                expected_closed_connection_ids: local_closed.closed_connection_ids.clone(),
-                local_closed: Some(local_closed.clone()),
-                progress: RecoveryProgress::local_closed(),
-                resume_message_ids: [None, None],
-                snapshot_reply_ids: [None, None],
-                local_snapshots: [Vec::new(), Vec::new()],
-                ready_snapshots: [Vec::new(), Vec::new()],
-                ready_message_ids: [None, None],
-                remote_snapshots: [HashMap::new(), HashMap::new()],
-                ready_remote_snapshots: [HashMap::new(), HashMap::new()],
-                replay: None,
-                deferred_frames: VecDeque::new(),
-                deferred_bytes: 0,
-                unclassified_frames: VecDeque::new(),
-            });
-            // Recovery has its own immutable retention window.  This journal
-            // cannot silently inherit an expired overlap deadline.
-            if let Ok(journal) = ControlJournal::new(
-                tunnel_protocol::control_journal::MAX_JOURNAL_ENTRIES,
-                journal_bytes,
-                now_ms,
-                episode_deadline_ms,
-            ) {
-                rotation.journal = journal;
-                rotation.attempt_deadline_ms = Some(episode_deadline_ms);
-            }
-            Some((
-                session.control_tx.clone(),
-                session.queue_budget.clone(),
-                begin,
-                closed,
-                pending_rotation_attempt.or(abandoned_rotation_attempt),
-            ))
-        };
-        let Some((control_tx, budget, begin, closed, canceled_attempt)) = prepared else {
-            return false;
+                canceled_candidate_connection_id,
+            }));
+            pending_rotation_attempt.or(abandoned_rotation_attempt)
         };
         // A data loss can coalesce a Preparing rotation into retained
         // recovery. That transition releases the scheduled PREPARING slot.
@@ -13220,8 +13162,152 @@ impl RelayActor {
                     && ticket.is_candidate())
             });
         }
-        queue_control(&control_tx, &budget, begin).is_ok()
-            && queue_control(&control_tx, &budget, closed).is_ok()
+        // An exact rejection may already be staged behind a full queue or
+        // the abandoned handover. Leave it charged until FORGET is queued.
+        let _ = self.flush_owner_stream_forgets(key);
+        self.publish_recovery_when_ready(key, now_ms)
+    }
+
+    /// Before the first RECOVERY_BEGIN only, wait for admissions to settle
+    /// and space for both controls. Every later retry uses the fixed roster.
+    /// False means the surviving session must close.
+    fn publish_recovery_when_ready(&mut self, key: &SessionKey, now_ms: u64) -> bool {
+        let configured_limit = self.options.limits.max_streams_per_device;
+        let Some(session) = self.session_mut(key) else {
+            return false;
+        };
+        let Some(rotation) = session.rotation.as_mut() else {
+            return false;
+        };
+        let Some(pending) = rotation.pending_recovery.as_ref() else {
+            return true;
+        };
+        let episode_deadline_ms = pending.episode_deadline_ms;
+        if now_ms >= episode_deadline_ms || session.control_tx.is_closed() {
+            return false;
+        }
+        // A refused OPEN remains pending until its exact no-stream FORGET
+        // is queued. Never infer zero sequence state from an absent ACK.
+        if session
+            .streams
+            .values()
+            .any(|stream| stream.admission.open_pending())
+        {
+            return true;
+        }
+        // Reserve both slots before fixing the roster. A single-slot
+        // queue can never carry this pair atomically, even when empty.
+        if session.control_tx.max_capacity() < 2 {
+            return false;
+        }
+        let permits = match session.control_tx.try_reserve_many(2) {
+            Ok(permits) => permits,
+            Err(mpsc::error::TrySendError::Full(_)) => return true,
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+        };
+        let attempt = pending.attempt.clone();
+        let mut stream_ids: Vec<u64> = session.streams.keys().copied().collect();
+        stream_ids.sort_unstable();
+        if stream_ids.len() > configured_limit.min(session.max_roster_entries) {
+            return false;
+        }
+        let snapshot_id = wire::random_token();
+        let roster = StreamRoster::new(snapshot_id.clone(), stream_ids);
+        let begin = wire::recovery_begin(
+            "",
+            attempt.clone(),
+            &snapshot_id,
+            1,
+            roster.clone(),
+            episode_deadline_ms.saturating_sub(now_ms),
+        );
+        let begin_id = begin.message_id().to_owned();
+        let mut closed_connection_ids = vec![attempt.old_connection_id.clone()];
+        if let Some(connection_id) = pending.canceled_candidate_connection_id.clone() {
+            closed_connection_ids.push(connection_id);
+        }
+        closed_connection_ids.sort_unstable();
+        let mut local_closed = RecoveryClosed {
+            message_id: wire::random_token(),
+            reply_to: begin_id.clone(),
+            attempt: attempt.clone(),
+            episode_id: snapshot_id.clone(),
+            attempt_no: 1,
+            closed_connection_ids,
+            closure_digest: String::new(),
+        };
+        let Ok(local_digest) = local_closed.closure_digest_for(RecoverySide::Relay) else {
+            return false;
+        };
+        local_closed.closure_digest = local_digest;
+        let closed = wire::recovery_closed(
+            &begin_id,
+            attempt.clone(),
+            &snapshot_id,
+            1,
+            local_closed.closed_connection_ids.clone(),
+            &local_closed.closure_digest,
+        );
+        let Ok(begin) = Self::encode_rotation_control(rotation, &begin) else {
+            return false;
+        };
+        let Ok(closed) = Self::encode_rotation_control(rotation, &closed) else {
+            return false;
+        };
+        let budget = &session.queue_budget;
+        let pair_bytes = begin.len().saturating_add(closed.len());
+        if !budget.reserve_control(pair_bytes) {
+            budget.pressure().record_control_refusal();
+            return pair_bytes <= budget.limit;
+        }
+        let pair = [begin, closed].map(|text| QueuedText::new(text, budget.clone()));
+        if rotation
+            .state
+            .begin_recovery(
+                attempt.clone(),
+                roster.clone(),
+                now_ms,
+                RecoveryReason::OldTransportLost,
+                episode_deadline_ms,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        rotation.pending_recovery = None;
+        rotation.attempt = Some(attempt);
+        rotation.snapshot_id = snapshot_id;
+        rotation.prepare_message_id = begin_id.clone();
+        rotation.last_message_id = begin_id;
+        rotation.recovery = Some(RecoveryRuntime {
+            episode_id: local_closed.episode_id.clone(),
+            attempt_no: 1,
+            episode_deadline_ms,
+            prepare_sent_at_ms: None,
+            roster,
+            expected_closed_connection_ids: local_closed.closed_connection_ids.clone(),
+            local_closed: Some(local_closed.clone()),
+            progress: RecoveryProgress::local_closed(),
+            resume_message_ids: [None, None],
+            snapshot_reply_ids: [None, None],
+            local_snapshots: [Vec::new(), Vec::new()],
+            ready_snapshots: [Vec::new(), Vec::new()],
+            ready_message_ids: [None, None],
+            remote_snapshots: [HashMap::new(), HashMap::new()],
+            ready_remote_snapshots: [HashMap::new(), HashMap::new()],
+            replay: None,
+            deferred_frames: VecDeque::new(),
+            deferred_bytes: 0,
+            unclassified_frames: VecDeque::new(),
+        });
+        for (permit, item) in permits.zip(pair) {
+            permit.send(ControlOutbound::Text(item));
+            budget.pressure().record_control_enqueue();
+        }
+        budget
+            .pressure()
+            .latch_control_depth(control_occupancy(&session.control_tx).depth);
+        true
     }
 
     fn recovery_remaining_ms(rotation: &RotationRuntime, now_ms: u64) -> u64 {
@@ -13691,6 +13777,15 @@ impl RelayActor {
         key: &SessionKey,
         now_ms: u64,
     ) -> Option<&'static str> {
+        if self
+            .session_for(key)
+            .is_some_and(DeviceSession::settling_opens)
+        {
+            // No candidate has been announced yet. The old attempt's
+            // handshake wake cannot restart or shorten this episode.
+            return (!self.publish_recovery_when_ready(key, now_ms))
+                .then_some("RECOVERY_START_FAILED");
+        }
         match self.poll_unattached_recovery_candidate(key, now_ms) {
             (UnattachedCandidate::NotApplicable, _) => self
                 .poll_rotation_deadline_at(key, now_ms)
@@ -16672,9 +16767,19 @@ impl RelayActor {
     }
 
     async fn inbound_control(&mut self, key: SessionKey, message: ControlMessage) {
-        if self.session_for(&key).is_none() {
+        let Some(session) = self.session_for(&key) else {
             return;
-        }
+        };
+        // A normal (non-reserved) challenge may also prove admission. Keep
+        // the fast path free of extra lookups and key copies.
+        let settling = (session.settling_opens()
+            && matches!(
+                &message,
+                ControlMessage::Opened(_)
+                    | ControlMessage::Rejected(_)
+                    | ControlMessage::AuthorizationChallenge(_)
+            ))
+        .then(|| key.clone());
         // Task row M7-C178: the connector's loss report can overtake the
         // physical close of a carrier another relay terminates.  Apply it as
         // that close before anything else classifies the request, so the
@@ -17226,6 +17331,11 @@ impl RelayActor {
                     ),
                 );
             }
+        }
+        if let Some(key) = settling
+            && !self.publish_recovery_when_ready(&key, monotonic_millis())
+        {
+            self.close_session(&key, "RECOVERY_START_FAILED").await;
         }
     }
 
@@ -31753,9 +31863,28 @@ mod stream_identity_tests {
             pending_ticket: None,
             journal: ControlJournal::new(128, 4 * 1024 * 1024, now, deadline)
                 .expect("test journal"),
+            pending_recovery: None,
             recovery: None,
             completed_rotation_diagnostics: None,
         }
+    }
+
+    pub(super) fn enable_active_rotation(actor: &mut RelayActor, key: &SessionKey) {
+        let now = super::monotonic_millis();
+        let session = actor.session_mut(key).expect("attached test session");
+        let mut attempt = session_attempt(
+            key,
+            &super::runtime::owner_id(&session.owner),
+            "open-loss",
+            session.generation,
+        );
+        attempt.old_connection_id.clone_from(&session.connection_id);
+        let mut rotation = test_rotation_runtime(now, attempt, now + 60_000);
+        rotation.attempt = None;
+        rotation
+            .old_connection_id
+            .clone_from(&session.connection_id);
+        session.rotation = Some(rotation);
     }
 
     pub(super) fn test_recovery_runtime(now: u64, stream_id: u64) -> RecoveryRuntime {

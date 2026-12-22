@@ -22,7 +22,8 @@ use tunnel_protocol::{
     ControlMessage, Direction, Frame, FrameKind,
     rotation::{RecoveryReason, RotationPhase},
     rotation_control::{
-        DataAttachmentPurpose, ResumeDirectionState, RotationAttemptIdentity, TerminalState,
+        DataAttachmentPurpose, ResumeDirectionState, RotateRequest, RotationAttemptIdentity,
+        TerminalState,
     },
     sequence::{StreamSnapshot, Terminal},
 };
@@ -35,7 +36,8 @@ use super::{
     monotonic_millis,
     runtime::{self, CarrierContext},
     stream_identity_tests::{
-        admitted_control_actor, session_attempt, shared_device_fixture, test_rotation_runtime,
+        admitted_control_actor, enable_active_rotation, session_attempt, shared_device_fixture,
+        test_rotation_runtime,
     },
     wire,
 };
@@ -233,6 +235,20 @@ impl PendingOpenFixture {
 
     fn budget_used(&self) -> usize {
         self.session().queue_budget.used()
+    }
+
+    fn data_loss_request(&self, message_id: &str) -> ControlMessage {
+        ControlMessage::RotateRequest(RotateRequest {
+            message_id: message_id.to_owned(),
+            reply_to: String::new(),
+            session_id: self.key.session_id.clone(),
+            epoch: self.key.epoch,
+            owner_id: runtime::owner_id(&self.session().owner),
+            generation: self.carrier.generation,
+            connection_id: self.carrier.connection_id.clone(),
+            desired_interval_ms: None,
+            reason: Some("data_loss".to_owned()),
+        })
     }
 
     /// A sibling that never saw the abandonment keeps its complete pending
@@ -750,6 +766,293 @@ async fn unclaimed_pending_open_expiry_defers_to_owner_outcome_then_fails_closed
     )));
     assert!(forgets(&messages).is_empty());
     assert!(drain_data(&mut fixture.data_rx).is_empty());
+}
+
+#[tokio::test]
+async fn pending_recovery_queues_exact_forget_before_an_atomic_control_pair() {
+    let mut fixture = PendingOpenFixture::new("m6c749-control-capacity");
+    enable_active_rotation(&mut fixture.actor, &fixture.key);
+    let registration = fixture.open().await.expect("pending OPEN admitted");
+    let stream_id = registration.stream_id;
+    let operation_id = registration.operation_id.clone();
+    let open_message_id = fixture.open_message_id(stream_id);
+    assert!(
+        drain_control(&mut fixture.control.rx)
+            .iter()
+            .all(|message| matches!(message, ControlMessage::Open(_)))
+    );
+
+    // Keep the control FIFO at a tiny, observable boundary. The two recovery
+    // controls must be admitted together, while the exact rejected OPEN's
+    // FORGET is allowed to consume the one slot that becomes available first.
+    let (control_tx, mut control_rx) = mpsc::channel(2);
+    control_tx
+        .try_send(ControlOutbound::Close)
+        .expect("first control filler");
+    control_tx
+        .try_send(ControlOutbound::Close)
+        .expect("second control filler");
+    fixture
+        .actor
+        .session_mut(&fixture.key)
+        .expect("session")
+        .control_tx = control_tx;
+
+    fixture.actor.disconnect_data(fixture.carrier.clone()).await;
+    assert_eq!(
+        control_rx.capacity(),
+        0,
+        "loss waits on OPEN and a full FIFO"
+    );
+    fixture
+        .rejected(
+            "m6c749-rejected",
+            &open_message_id,
+            stream_id,
+            &operation_id,
+        )
+        .await;
+    let forget_message_id = fixture
+        .actor
+        .owner_forgets
+        .get(&fixture.key)
+        .and_then(|pending| pending.get(&stream_id))
+        .map(|pending| pending.message_id.clone())
+        .expect("exact rejection stages one FORGET");
+
+    // Free only one slot. The tick may publish the staged FORGET, but it may
+    // not publish half of RECOVERY_BEGIN/RECOVERY_CLOSED.
+    assert!(matches!(control_rx.try_recv(), Ok(ControlOutbound::Close)));
+    fixture.actor.tick().await;
+    assert!(matches!(control_rx.try_recv(), Ok(ControlOutbound::Close)));
+    assert_eq!(control_rx.capacity(), 1, "only one pair slot is free");
+    assert_eq!(
+        fixture
+            .actor
+            .poll_recovery_and_rotation_deadline_at(&fixture.key, monotonic_millis()),
+        None
+    );
+    let Some(ControlOutbound::Text(mut encoded)) = control_rx.try_recv().ok() else {
+        panic!("the one freed slot must carry STREAM_FORGET");
+    };
+    let forget = wire::parse_control(encoded.as_bytes()).expect("FORGET decodes");
+    encoded.release();
+    let ControlMessage::StreamForget(forget) = forget else {
+        panic!("expected STREAM_FORGET");
+    };
+    assert_eq!(forget.message_id, forget_message_id);
+    assert_eq!(forget.stream_id, stream_id);
+    assert_eq!(forget.operation_id, operation_id);
+    assert!(
+        control_rx.try_recv().is_err(),
+        "one free slot cannot publish half of the recovery pair"
+    );
+    assert!(!fixture.session().streams.contains_key(&stream_id));
+
+    // Two free slots alone cannot overrun the control byte budget. A
+    // retry spends only the remainder of the original episode deadline.
+    let budget = fixture.session().queue_budget.clone();
+    assert_eq!(budget.used(), 0);
+    assert!(budget.reserve_control(budget.limit));
+    let deadline = fixture
+        .session()
+        .rotation
+        .as_ref()
+        .unwrap()
+        .pending_recovery
+        .as_ref()
+        .unwrap()
+        .episode_deadline_ms;
+    assert_eq!(
+        fixture
+            .actor
+            .poll_recovery_and_rotation_deadline_at(&fixture.key, deadline - 3_000),
+        None
+    );
+    assert_eq!(control_rx.capacity(), 2);
+    budget.release(budget.limit);
+    assert_eq!(
+        fixture
+            .actor
+            .poll_recovery_and_rotation_deadline_at(&fixture.key, deadline - 2_500),
+        None
+    );
+    let messages = drain_control(&mut control_rx);
+    assert_eq!(messages.len(), 2);
+    let ControlMessage::RecoveryBegin(begin) = &messages[0] else {
+        panic!("RECOVERY_BEGIN must be first");
+    };
+    assert!(begin.roster.stream_ids.is_empty());
+    assert_eq!(begin.remaining_ms, 2_500);
+    assert!(matches!(messages[1], ControlMessage::RecoveryClosed(_)));
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn unresolved_pending_recovery_expires_without_publishing_a_roster() {
+    let mut fixture = PendingOpenFixture::new("m6c749-unresolved-deadline");
+    enable_active_rotation(&mut fixture.actor, &fixture.key);
+    let registration = fixture.open().await.expect("pending OPEN admitted");
+    let stream_id = registration.stream_id;
+    assert!(
+        drain_control(&mut fixture.control.rx)
+            .iter()
+            .all(|message| matches!(message, ControlMessage::Open(_)))
+    );
+
+    fixture.actor.disconnect_data(fixture.carrier.clone()).await;
+    let episode_deadline_ms = fixture
+        .session()
+        .rotation
+        .as_ref()
+        .and_then(|rotation| rotation.pending_recovery.as_ref())
+        .map(|pending| pending.episode_deadline_ms)
+        .expect("loss retains an unresolved recovery episode");
+    assert!(drain_control(&mut fixture.control.rx).is_empty());
+
+    let reason = fixture
+        .actor
+        .poll_recovery_and_rotation_deadline_at(&fixture.key, episode_deadline_ms);
+    assert_eq!(reason, Some("RECOVERY_START_FAILED"));
+    assert!(drain_control(&mut fixture.control.rx).is_empty());
+    let rotation = fixture
+        .session()
+        .rotation
+        .as_ref()
+        .expect("pending recovery remains inspectable");
+    assert_eq!(
+        rotation
+            .pending_recovery
+            .as_ref()
+            .map(|pending| pending.episode_deadline_ms),
+        Some(episode_deadline_ms)
+    );
+    assert!(rotation.recovery.is_none());
+    assert!(rotation.attempt.is_none());
+    assert!(rotation.snapshot_id.is_empty());
+    assert!(fixture.session().streams.contains_key(&stream_id));
+
+    let reason = reason.expect("deadline poll supplies a typed close reason");
+    fixture.actor.close_session(&fixture.key, reason).await;
+    assert_eq!(
+        fixture
+            .actor
+            .session_terminal_events
+            .back()
+            .map(|event| event.reason),
+        Some(reason)
+    );
+    let messages = drain_control(&mut fixture.control.rx);
+    assert!(messages.iter().any(|message| matches!(
+        message,
+        ControlMessage::Rejected(rejected) if rejected.code == reason
+    )));
+}
+
+#[tokio::test]
+async fn stale_open_decisions_do_not_release_pending_recovery() {
+    let mut fixture = PendingOpenFixture::new("m6c749-stale-decision");
+    enable_active_rotation(&mut fixture.actor, &fixture.key);
+    let first = fixture.open().await.expect("first OPEN admitted");
+    let second = fixture.open().await.expect("second OPEN admitted");
+    let first_open = fixture.open_message_id(first.stream_id);
+    let second_open = fixture.open_message_id(second.stream_id);
+    assert_eq!(drain_control(&mut fixture.control.rx).len(), 2);
+
+    fixture.actor.disconnect_data(fixture.carrier.clone()).await;
+    fixture
+        .rejected(
+            "m6c749-stale-rejected",
+            &format!("{second_open}-stale"),
+            second.stream_id,
+            &second.operation_id,
+        )
+        .await;
+    fixture
+        .opened("m6c749-stale-opened", first.stream_id, "wrong-operation")
+        .await;
+
+    assert!(drain_control(&mut fixture.control.rx).is_empty());
+    assert!(
+        fixture
+            .session()
+            .rotation
+            .as_ref()
+            .is_some_and(|rotation| rotation.pending_recovery.is_some())
+    );
+    fixture.assert_untouched_pending(first.stream_id, &first.operation_id);
+    fixture.assert_untouched_pending(second.stream_id, &second.operation_id);
+    assert_eq!(first_open, fixture.open_message_id(first.stream_id));
+}
+
+#[tokio::test]
+async fn loss_request_and_physical_close_preserve_the_same_mixed_open_roster() {
+    for request_first in [false, true] {
+        let label = if request_first {
+            "m6c749-request-first"
+        } else {
+            "m6c749-close-first"
+        };
+        let mut fixture = PendingOpenFixture::new(label);
+        enable_active_rotation(&mut fixture.actor, &fixture.key);
+        let accepted = fixture.open().await.expect("accepted OPEN admitted");
+        let refused = fixture.open().await.expect("refused OPEN admitted");
+        let refused_open = fixture.open_message_id(refused.stream_id);
+        assert_eq!(drain_control(&mut fixture.control.rx).len(), 2);
+
+        let loss = fixture.data_loss_request("m6c749-data-loss");
+        if request_first {
+            fixture
+                .actor
+                .inbound_control(fixture.key.clone(), loss)
+                .await;
+            assert!(fixture.session().active_carrier.is_none());
+            fixture.actor.disconnect_data(fixture.carrier.clone()).await;
+        } else {
+            fixture.actor.disconnect_data(fixture.carrier.clone()).await;
+            fixture
+                .actor
+                .inbound_control(fixture.key.clone(), loss)
+                .await;
+        }
+        assert!(RelayActor::rotation_frozen(fixture.session()));
+        assert!(
+            fixture
+                .session()
+                .rotation
+                .as_ref()
+                .is_some_and(|rotation| rotation.pending_recovery.is_some())
+        );
+        assert!(drain_control(&mut fixture.control.rx).is_empty());
+
+        fixture
+            .opened("m6c749-opened", accepted.stream_id, &accepted.operation_id)
+            .await;
+        assert!(drain_control(&mut fixture.control.rx).is_empty());
+        fixture
+            .rejected(
+                "m6c749-rejected",
+                &refused_open,
+                refused.stream_id,
+                &refused.operation_id,
+            )
+            .await;
+
+        let messages = drain_control(&mut fixture.control.rx);
+        assert_eq!(messages.len(), 3, "FORGET then the atomic recovery pair");
+        let ControlMessage::StreamForget(forget) = &messages[0] else {
+            panic!("exact REJECTED must queue FORGET first");
+        };
+        assert_eq!(forget.stream_id, refused.stream_id);
+        assert_eq!(forget.operation_id, refused.operation_id);
+        let ControlMessage::RecoveryBegin(begin) = &messages[1] else {
+            panic!("RECOVERY_BEGIN must follow the exact FORGET");
+        };
+        assert_eq!(begin.roster.stream_ids, vec![accepted.stream_id]);
+        assert!(matches!(messages[2], ControlMessage::RecoveryClosed(_)));
+        assert!(fixture.session().streams.contains_key(&accepted.stream_id));
+        assert!(!fixture.session().streams.contains_key(&refused.stream_id));
+    }
 }
 
 // ---------------------------------------------------------------------------
