@@ -75,8 +75,8 @@ impl Turns {
         }
         // Members arrive sorted in UUID order. Start after the previous
         // winner even if it has since disconnected or lost its grant.
-        // Rotate each tier separately. A frozen exit never competes with
-        // a ready exit that still has a permit. Selection completes before
+        // Rotate each tier separately. A ready exit with a permit wins
+        // over one waiting for capacity or handover. Selection finishes before
         // any OPEN or request body, so this cannot retry a dispatched call.
         let selection = tiers.iter().find_map(|members| {
             let next = self
@@ -237,7 +237,9 @@ async fn availability(
 #[derive(Default)]
 struct Candidates {
     ready: Vec<Uuid>,
-    frozen: Vec<(Uuid, bool)>,
+    /// A member waiting for rotation or journal space. The flag allows
+    /// the negotiated proxy to hold overflow when ready exits are full.
+    deferred: Vec<(Uuid, bool)>,
 }
 
 impl Candidates {
@@ -272,23 +274,23 @@ impl Candidates {
     fn observe(&mut self, device: Uuid, state: HttpGroupAvailability) {
         match state {
             HttpGroupAvailability::Ready => self.ready.push(device),
-            HttpGroupAvailability::ScheduledFreeze => self.frozen.push((device, false)),
-            HttpGroupAvailability::ScheduledProxyHold => self.frozen.push((device, true)),
+            HttpGroupAvailability::ScheduledFreeze => self.deferred.push((device, false)),
+            HttpGroupAvailability::ProxyHold => self.deferred.push((device, true)),
             HttpGroupAvailability::Offline => {}
         }
     }
 
     fn tiers(self) -> [Vec<Uuid>; 2] {
-        // With no ready siblings use the usual bounded freeze FIFO. If
-        // all ready siblings are at capacity, only the negotiated large
-        // profile has room for overflow. No ingress wait queue is added.
-        let all_frozen = self.ready.is_empty();
+        // Prefer ready siblings over a freeze or a full exit journal.
+        // If ready siblings run out of permits, only the large profile
+        // supports bounded overflow. No ingress wait queue is added.
+        let no_ready = self.ready.is_empty();
         let held = self
-            .frozen
+            .deferred
             .into_iter()
-            .filter_map(|(device, expanded)| (all_frozen || expanded).then_some(device))
+            .filter_map(|(device, expanded)| (no_ready || expanded).then_some(device))
             .collect();
-        if all_frozen {
+        if no_ready {
             [held, Vec::new()]
         } else {
             [self.ready, held]
@@ -562,16 +564,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_expanded_freezes_can_hold_overflow_from_full_ready_siblings() {
-        use HttpGroupAvailability::{Offline, Ready, ScheduledFreeze, ScheduledProxyHold};
+    async fn only_expanded_peers_can_hold_overflow_from_full_ready_siblings() {
+        use HttpGroupAvailability::{Offline, ProxyHold, Ready, ScheduledFreeze};
         let registry = ScopedAdmission::new(1, 128);
         let group = scope();
         let candidates = || {
             let mut peers = Candidates::default();
             for (n, state) in [
                 (1, ScheduledFreeze),
-                (2, ScheduledProxyHold),
-                (3, ScheduledProxyHold),
+                (2, ProxyHold),
+                (3, ProxyHold),
                 (4, Ready),
                 (5, Offline),
                 (6, Ready),
@@ -600,7 +602,7 @@ mod tests {
 
         let mut frozen = Candidates::default();
         frozen.observe(id(1), ScheduledFreeze);
-        frozen.observe(id(2), ScheduledProxyHold);
+        frozen.observe(id(2), ProxyHold);
         frozen.observe(id(3), Offline);
         assert_eq!(frozen.tiers(), [vec![id(1), id(2)], vec![]]);
     }

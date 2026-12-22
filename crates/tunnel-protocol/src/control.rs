@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::http_open::MAX_RECLAIM_IDS;
 use crate::owner_fencing::{MAX_OWNER_FENCING_MESSAGE_BYTES, OwnerFence, OwnerFenced};
 use crate::rotation_control::{
     RecoveryBegin, RecoveryClosed, Resume, Resumed, RotateAbort, RotateAborted,
@@ -160,6 +161,49 @@ pub mod optional_decimal_u64 {
         value
             .map(|value| parse_canonical_u64(&value).map_err(serde::de::Error::custom))
             .transpose()
+    }
+}
+
+mod decimal_u64_vec {
+    use super::*;
+
+    pub fn serialize<S>(values: &[u64], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_seq(values.iter().map(u64::to_string))
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u64>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Id(#[serde(with = "decimal_u64")] u64);
+
+        struct Ids;
+        impl<'de> serde::de::Visitor<'de> for Ids {
+            type Value = Vec<u64>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a bounded array of decimal stream IDs")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut ids = Vec::with_capacity(MAX_RECLAIM_IDS);
+                while let Some(Id(id)) = seq.next_element()? {
+                    if ids.len() == MAX_RECLAIM_IDS {
+                        return Err(serde::de::Error::custom("too many reclaimed stream IDs"));
+                    }
+                    ids.push(id);
+                }
+                Ok(ids)
+            }
+        }
+        deserializer.deserialize_seq(Ids)
     }
 }
 
@@ -1072,6 +1116,22 @@ pub struct PrincipalSessionsEnd {
     pub reason: String,
 }
 
+/// STREAM_RECLAIMED is a device-to-owner, session-level resource advisory.
+///
+/// The exit has already removed these journal entries after their carrier
+/// barriers. The owner can release the corresponding capacity. The notice
+/// has no authorization, sequence or dispatch meaning.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamReclaimed {
+    pub message_id: String,
+    pub session_id: String,
+    #[serde(with = "decimal_u64")]
+    pub epoch: u64,
+    #[serde(with = "decimal_u64_vec")]
+    pub stream_ids: Vec<u64>,
+}
+
 /// The initial M1 control-message registry.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "SCREAMING_SNAKE_CASE")]
@@ -1106,6 +1166,7 @@ pub enum ControlMessage {
     RotateAborted(RotateAborted),
     RotateCandidateFailed(RotateCandidateFailed),
     StreamForget(StreamForget),
+    StreamReclaimed(StreamReclaimed),
     Resume(Resume),
     Resumed(Resumed),
     RecoveryBegin(RecoveryBegin),
@@ -1152,6 +1213,7 @@ impl ControlMessage {
             Self::RotateAborted(message) => &message.message_id,
             Self::RotateCandidateFailed(message) => &message.message_id,
             Self::StreamForget(message) => &message.message_id,
+            Self::StreamReclaimed(message) => &message.message_id,
             Self::PrincipalSessionsEnd(message) => &message.message_id,
             Self::Resume(message) => &message.message_id,
             Self::Resumed(message) => &message.message_id,
@@ -1207,6 +1269,7 @@ impl ControlMessage {
             | Self::AuthorizationInvalidated(_)
             | Self::PrincipalSessionsEnd(_)
             | Self::RotateCandidateFailed(_)
+            | Self::StreamReclaimed(_)
             | Self::OwnerFence(_) => return None,
         };
         (!value.is_empty()).then_some(value)
@@ -1246,6 +1309,7 @@ impl ControlMessage {
             Self::RotateAborted(_) => "ROTATE_ABORTED",
             Self::RotateCandidateFailed(_) => "ROTATE_CANDIDATE_FAILED",
             Self::StreamForget(_) => "STREAM_FORGET",
+            Self::StreamReclaimed(_) => "STREAM_RECLAIMED",
             Self::Resume(_) => "RESUME",
             Self::Resumed(_) => "RESUMED",
             Self::RecoveryBegin(_) => "RECOVERY_BEGIN",
@@ -1420,6 +1484,7 @@ impl ControlMessage {
             Self::RotateAborted(message) => validate_rotate_aborted(message)?,
             Self::RotateCandidateFailed(message) => validate_rotate_candidate_failed(message)?,
             Self::StreamForget(message) => validate_stream_forget(message)?,
+            Self::StreamReclaimed(message) => validate_stream_reclaimed(message)?,
             Self::Resume(message) => validate_resume_with_limit(message, maximum)?,
             Self::Resumed(message) => validate_resumed_with_limit(message, maximum)?,
             Self::RecoveryBegin(message) => validate_recovery_begin_with_limit(message, maximum)?,
@@ -1693,6 +1758,36 @@ fn validate_metadata(metadata: &BTreeMap<String, String>) -> Result<(), ControlE
     Ok(())
 }
 
+fn validate_stream_reclaimed(message: &StreamReclaimed) -> Result<(), ControlError> {
+    validate_id("session_id", &message.session_id)?;
+    validate_nonzero_counter("epoch", message.epoch)?;
+    if message.stream_ids.is_empty() {
+        return Err(ControlError::InvalidListLength {
+            field: "stream_ids",
+            minimum: 1,
+            maximum: MAX_RECLAIM_IDS,
+            actual: 0,
+        });
+    }
+    if message.stream_ids.len() > MAX_RECLAIM_IDS {
+        return Err(ControlError::TooManyEntries {
+            field: "stream_ids",
+            maximum: MAX_RECLAIM_IDS,
+        });
+    }
+    let mut previous = 0;
+    for stream_id in &message.stream_ids {
+        validate_nonzero_counter("stream_id", *stream_id)?;
+        if *stream_id <= previous {
+            return Err(ControlError::UnorderedEntries {
+                field: "stream_ids",
+            });
+        }
+        previous = *stream_id;
+    }
+    Ok(())
+}
+
 /// Errors from control serialization, parsing, and bounded validation.
 pub enum ControlError {
     Json(serde_json::Error),
@@ -1718,6 +1813,12 @@ pub enum ControlError {
     TooManyEntries {
         field: &'static str,
         maximum: usize,
+    },
+    InvalidListLength {
+        field: &'static str,
+        minimum: usize,
+        maximum: usize,
+        actual: usize,
     },
     LimitTooLarge {
         field: &'static str,
@@ -1829,6 +1930,18 @@ impl fmt::Debug for ControlError {
                 .debug_struct("TooManyEntries")
                 .field("field", field)
                 .field("maximum", maximum)
+                .finish(),
+            Self::InvalidListLength {
+                field,
+                minimum,
+                maximum,
+                actual,
+            } => formatter
+                .debug_struct("InvalidListLength")
+                .field("field", field)
+                .field("minimum", minimum)
+                .field("maximum", maximum)
+                .field("actual", actual)
                 .finish(),
             Self::LimitTooLarge {
                 field,
@@ -1951,6 +2064,15 @@ impl fmt::Display for ControlError {
             Self::TooManyEntries { field, maximum } => {
                 write!(f, "{field} has more than {maximum} entries")
             }
+            Self::InvalidListLength {
+                field,
+                minimum,
+                maximum,
+                actual,
+            } => write!(
+                f,
+                "{field} has {actual} entries, expected between {minimum} and {maximum}"
+            ),
             Self::LimitTooLarge {
                 field,
                 maximum,
@@ -2517,5 +2639,76 @@ mod principal_sessions_end_tests {
                 "{refused:?} is not a principal binding"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod stream_reclaimed_tests {
+    use super::*;
+
+    fn message(stream_ids: Vec<u64>) -> ControlMessage {
+        ControlMessage::StreamReclaimed(StreamReclaimed {
+            message_id: "reclaim-1".to_owned(),
+            session_id: "session-1".to_owned(),
+            epoch: 7,
+            stream_ids,
+        })
+    }
+
+    #[test]
+    fn stream_reclaimed_round_trips_with_canonical_decimal_ids() {
+        let original = message(vec![1, 2, u64::MAX]);
+        let encoded = encode_control(&original).expect("encode");
+        let text = String::from_utf8(encoded.clone()).expect("UTF-8");
+        assert!(text.contains(r#""type":"STREAM_RECLAIMED""#), "{text}");
+        assert!(text.contains(r#""epoch":"7""#), "{text}");
+        assert!(text.contains(r#""stream_ids":["1","2","18446744073709551615"]"#));
+        assert_eq!(decode_control(&encoded).expect("decode"), original);
+        assert_eq!(original.kind_name(), "STREAM_RECLAIMED");
+        assert_eq!(original.reply_to(), None);
+    }
+
+    #[test]
+    fn stream_reclaimed_rejects_empty_zero_unordered_duplicate_and_oversized_lists() {
+        for ids in [
+            Vec::new(),
+            vec![0],
+            vec![2, 1],
+            vec![1, 1],
+            (1..=(MAX_RECLAIM_IDS as u64 + 1)).collect(),
+        ] {
+            let invalid = message(ids);
+            assert!(encode_control(&invalid).is_err());
+            let raw = serde_json::to_vec(&invalid).expect("unchecked wire fixture");
+            assert!(decode_control(&raw).is_err());
+        }
+    }
+
+    #[test]
+    fn stream_reclaimed_rejects_unknown_fields_numeric_counters_and_noncanonical_ids() {
+        let valid = String::from_utf8(encode_control(&message(vec![1, 2])).expect("encode"))
+            .expect("UTF-8");
+        let mut unknown = valid;
+        assert_eq!(unknown.pop(), Some('}'));
+        unknown.push_str(",\"extra\":true}");
+        assert!(decode_control(unknown.as_bytes()).is_err());
+
+        for malformed in [
+            r#"{"type":"STREAM_RECLAIMED","message_id":"m","session_id":"s","epoch":"1","stream_ids":[1]}"#,
+            r#"{"type":"STREAM_RECLAIMED","message_id":"m","session_id":"s","epoch":"1","stream_ids":["01"]}"#,
+            r#"{"type":"STREAM_RECLAIMED","message_id":"m","session_id":"s","epoch":1,"stream_ids":["1"]}"#,
+        ] {
+            assert!(decode_control(malformed.as_bytes()).is_err(), "{malformed}");
+        }
+    }
+
+    #[test]
+    fn stream_reclaimed_accepts_the_exact_list_boundary() {
+        let original = message((1..=MAX_RECLAIM_IDS as u64).collect());
+        let encoded = encode_control(&original).expect("boundary encodes");
+        assert_eq!(
+            decode_control(&encoded).expect("boundary decodes"),
+            original
+        );
     }
 }

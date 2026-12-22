@@ -647,6 +647,8 @@ pub(crate) struct HttpMaintenance {
     pub(super) initial_response_windows: [u64; 4],
     /// Ordinary and reserved OPENs, then reserved first DATA before OPENED.
     pub(super) openings: [u64; 3],
+    /// Matched slots, batches releasing at least one slot, full-journal waits.
+    pub(super) reclamation: [u64; 3],
     /// Only previously unadvertised bytes on HTTP and 9P streams. Each
     /// increase counts once, when the writer first accepts the new limit.
     pub(super) delayed_credit_on_read: u64,

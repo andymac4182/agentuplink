@@ -2,6 +2,7 @@
 //! owner start the *same* catalog challenge as soon as it allocates an OPEN.
 //! Nothing here is a grant. There is no reservation cache across sessions.
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use tunnel_protocol::{AuthorizationChallenge, Open, Opened, http_open};
@@ -142,6 +143,57 @@ impl Reservations {
     }
 }
 
+/// A queued FORGET can reach the exit before the last data ACK. Charge the
+/// slot until the exit crosses both barriers. This set holds only session-
+/// unique IDs, never the stream, grant, replay or terminal evidence. A hint
+/// can release a charged slot but cannot acknowledge or mutate a live stream.
+#[derive(Default)]
+pub(super) enum ReclaimWindow {
+    #[default]
+    Disabled,
+    Enabled(BTreeSet<u64>),
+}
+
+impl ReclaimWindow {
+    pub(super) fn negotiate(large: bool, features: &[String]) -> Self {
+        if large && http_open::advertised_once(features, http_open::RECLAIM_FEATURE) {
+            Self::Enabled(BTreeSet::new())
+        } else {
+            Self::Disabled
+        }
+    }
+
+    pub(super) const fn enabled(&self) -> bool {
+        matches!(self, Self::Enabled(_))
+    }
+
+    pub(super) fn full(&self, retained: usize) -> bool {
+        matches!(self, Self::Enabled(pending)
+            if retained.saturating_add(pending.len()) >= http_open::MAX_RECLAIM_PENDING)
+    }
+
+    /// Called only when an admitted HTTP stream leaves the retained table.
+    /// The admission check bounds the sum of both tables, so this transfers
+    /// one existing charge. A rejected OPEN has no remote stream to free.
+    pub(super) fn retire(&mut self, stream_id: u64) {
+        if let Self::Enabled(pending) = self {
+            debug_assert!(pending.len() < http_open::MAX_RECLAIM_PENDING);
+            pending.insert(stream_id);
+        }
+    }
+
+    pub(super) fn release(&mut self, stream_ids: &[u64]) -> usize {
+        let Self::Enabled(pending) = self else {
+            return 0;
+        };
+        let before = pending.len();
+        for id in stream_ids {
+            pending.remove(id);
+        }
+        before - pending.len()
+    }
+}
+
 impl DeviceSession {
     pub(super) fn wake_http_admission(&mut self) {
         if let Some(waiting) = self.http_retirement.take() {
@@ -236,6 +288,35 @@ impl M2Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reclaim_requires_a_unique_offer_on_the_selected_profile() {
+        let feature = http_open::RECLAIM_FEATURE.to_owned();
+        for (large, features, negotiated) in [
+            (false, vec![feature.clone()], false),
+            (true, vec![], false),
+            (true, vec![feature.clone(), feature.clone()], false),
+            (true, vec![feature], true),
+        ] {
+            let mut window = ReclaimWindow::negotiate(large, &features);
+            assert_eq!(window.enabled(), negotiated);
+            assert!(!window.full(http_open::MAX_RECLAIM_PENDING - 1));
+            window.retire(15);
+            window.retire(12);
+            assert_eq!(window.full(http_open::MAX_RECLAIM_PENDING - 2), negotiated);
+            assert_eq!(window.release(&[1, 13, 16]), 0);
+            assert_eq!(
+                window.release(&[12, 15, 18]),
+                if negotiated { 2 } else { 0 }
+            );
+            assert_eq!(window.release(&[12, 15]), 0);
+            assert!(!window.full(http_open::MAX_RECLAIM_PENDING - 1));
+        }
+        assert_eq!(
+            http_open::MAX_RECLAIM_PENDING,
+            crate::HTTP_OPEN_SMALL_256_STREAMS * super::super::RETAINED_ECHO_STREAM_FACTOR
+        );
+    }
 
     #[test]
     fn only_negotiated_fresh_future_slots_on_the_exact_generation_are_usable() {

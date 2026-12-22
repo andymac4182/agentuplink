@@ -253,6 +253,7 @@ pub(crate) struct ActorMetrics {
     pub(crate) http_cancel_refusals: [u64; 4],
     pub(crate) http_initial_response_windows: [u64; 4],
     pub(crate) http_openings: [u64; 3],
+    pub(crate) http_reclamation: [u64; 3],
     pub(crate) http_delayed_credit_bytes: [u64; 3],
     pub(crate) rotation_freeze_hold: crate::RotationFreezeHoldSnapshot,
     pub(crate) stage_counts: BTreeMap<&'static str, u64>,
@@ -286,6 +287,7 @@ impl From<&crate::RelaySnapshot> for ActorMetrics {
             http_cancel_refusals: full.http_cancel_refusals,
             http_initial_response_windows: full.http_initial_response_windows,
             http_openings: full.http_openings,
+            http_reclamation: full.http_reclamation,
             http_delayed_credit_bytes: full.http_delayed_credit_bytes,
             rotation_freeze_hold: full.rotation_freeze_hold,
             stage_counts: full.peer_fault_diagnostics.stage_counts.clone(),
@@ -977,6 +979,21 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
         .zip(snapshot.http_openings)
     {
         out.sample("tunnel_relay_http_openings_total", &[("mode", mode)], total);
+    }
+    out.family(
+        "tunnel_relay_http_reclamation_total",
+        "counter",
+        "HTTP journal slots released by exits, matched batches and waits including repeat checks at capacity.",
+    );
+    for (event, total) in ["released", "batches", "waits"]
+        .into_iter()
+        .zip(snapshot.http_reclamation)
+    {
+        out.sample(
+            "tunnel_relay_http_reclamation_total",
+            &[("event", event)],
+            total,
+        );
     }
     out.family(
         "tunnel_relay_http_initial_response_windows_total",

@@ -6,6 +6,23 @@ use crate::actor::{Command, HttpAdmission, Reservations, TERMINAL_STREAM_CHALLEN
 use tunnel_protocol::{Open, Rejected, http_open};
 
 impl HttpFixture {
+    fn enable_reclaim(&mut self) {
+        self.actor.options.limits.max_streams_per_device = crate::HTTP_OPEN_SMALL_256_STREAMS;
+        let session = self.actor.session_mut(&self.key).unwrap();
+        session.http_openings = Reservations::negotiated_profile(true, true);
+        session.http_reclaim =
+            crate::actor::ReclaimWindow::negotiate(true, &[http_open::RECLAIM_FEATURE.to_owned()]);
+    }
+
+    fn reclaimed(&self, stream_ids: &[u64]) -> ControlMessage {
+        ControlMessage::StreamReclaimed(tunnel_protocol::StreamReclaimed {
+            message_id: wire::random_token(),
+            session_id: self.key.session_id.clone(),
+            epoch: EPOCH,
+            stream_ids: stream_ids.to_vec(),
+        })
+    }
+
     async fn reserved_read() -> (Self, Open, Command) {
         let mut fixture = Self::new(1).await;
         let mut offers = Reservations::negotiated(true);
@@ -275,6 +292,7 @@ async fn reserved_data_is_bounded_then_resumes_only_on_matching_opened() {
 async fn reserved_rejection_releases_replay_without_reissuing_the_operation() {
     for confirmed in [false, true] {
         let (mut fixture, open, read) = HttpFixture::reserved_read().await;
+        fixture.enable_reclaim();
         let mut read = Some(read);
         if confirmed {
             fixture.actor.handle(read.take().unwrap()).await;
@@ -312,6 +330,94 @@ async fn reserved_rejection_releases_replay_without_reissuing_the_operation() {
         assert!(fixture.drain_control().is_empty());
         assert!(fixture.drain_data().is_empty());
         assert_eq!(fixture.session_budget().0, 0);
+        let session = fixture.actor.session_mut(&fixture.key).unwrap();
+        assert_eq!(session.http_reclaim.release(&[2]), 0, "no admitted stream");
+    }
+}
+
+#[tokio::test]
+async fn full_remote_journal_waits_before_open_until_an_exact_slot_is_reclaimed() {
+    use crate::actor::HttpOpening;
+    let mut fixture = HttpFixture::new(1).await;
+    fixture.enable_reclaim();
+    let cap = http_open::MAX_RECLAIM_PENDING as u64;
+    let session = fixture.actor.session_mut(&fixture.key).unwrap();
+    // One live stream and 511 older FORGETs still waiting at the exit.
+    for id in 2..=cap {
+        session.http_reclaim.retire(id);
+    }
+    session.next_stream_id = cap + 1;
+    let Ok(HttpAdmission::Wait(wait)) = fixture.start_http_request(1, HttpOpening::Proxy).await
+    else {
+        panic!("remote journal must pace admission")
+    };
+    let mut ready = std::pin::pin!(wait.capacity_available());
+    let ignored = fixture.reclaimed(&[1, cap + 1]);
+    fixture
+        .actor
+        .inbound_control(fixture.key.clone(), ignored)
+        .await;
+    assert!(futures_util::poll!(&mut ready).is_pending());
+    // FORGET transfers the slot. The early notice for 1 released nothing.
+    fixture.reset_and_forget(1, 1).await;
+    assert!(futures_util::poll!(&mut ready).is_pending());
+    assert!(fixture.control_rx.is_empty());
+    let session = fixture.actor.session_mut(&fixture.key).unwrap();
+    assert!(session.streams.is_empty());
+    assert_eq!(session.next_stream_id, cap + 1);
+    assert!(session.http_reclaim.full(0));
+    // An old control task cannot affect this session, even with the same IDs.
+    let mut stale = fixture.key.clone();
+    stale.epoch += 1;
+    let receipt = fixture.reclaimed(&[1]);
+    fixture.actor.inbound_control(stale, receipt.clone()).await;
+    assert!(futures_util::poll!(&mut ready).is_pending());
+    fixture
+        .actor
+        .inbound_control(fixture.key.clone(), receipt.clone())
+        .await;
+    assert!(futures_util::poll!(&mut ready).is_ready());
+    let Ok(HttpAdmission::Admitted(next)) = fixture.start_http_request(2, HttpOpening::Proxy).await
+    else {
+        panic!("exactly one slot must be available")
+    };
+    assert_eq!(next.base.stream_id, cap + 1);
+    assert!(matches!(
+        fixture.recv_control().await,
+        ControlMessage::Open(_)
+    ));
+    fixture
+        .actor
+        .inbound_control(fixture.key.clone(), receipt)
+        .await;
+    assert!(matches!(
+        fixture.start_http_request(3, HttpOpening::Proxy).await,
+        Ok(HttpAdmission::Wait(_))
+    ));
+    assert!(fixture.control_rx.is_empty());
+    assert_eq!(fixture.actor.http_maintenance.reclamation, [1, 1, 2]);
+}
+
+#[tokio::test]
+async fn unsolicited_or_mismatched_reclaim_advisories_close_the_control_session() {
+    for (negotiated, wrong_session) in [(false, false), (true, false), (true, true)] {
+        let mut fixture = HttpFixture::new(1).await;
+        if negotiated {
+            fixture.enable_reclaim();
+        }
+        let mut message = fixture.reclaimed(&[1]);
+        if let ControlMessage::StreamReclaimed(report) = &mut message {
+            if wrong_session {
+                report.session_id.push_str("-stale");
+            } else if negotiated {
+                report.epoch += 1;
+            }
+        }
+        fixture
+            .actor
+            .inbound_control(fixture.key.clone(), message)
+            .await;
+        assert!(fixture.actor.session_for(&fixture.key).is_none());
     }
 }
 

@@ -52,6 +52,7 @@ fn canary_snapshot() -> RelaySnapshot {
         http_writer_reparks: 12,
         http_initial_response_windows: [17, 9, 4, 2],
         http_openings: [8, 24, 21],
+        http_reclamation: [105, 9, 7],
         http_delayed_credit_bytes: [2048, 8192, 512],
         http_cancel_refusals: [8, 7, 6, 5],
         sessions: vec![
@@ -268,6 +269,9 @@ fn m6c24_a_scrape_reports_the_aggregates() {
         "tunnel_relay_http_openings_total{mode=\"ordinary\"} 8",
         "tunnel_relay_http_openings_total{mode=\"reserved\"} 24",
         "tunnel_relay_http_openings_total{mode=\"early_data\"} 21",
+        "tunnel_relay_http_reclamation_total{event=\"released\"} 105",
+        "tunnel_relay_http_reclamation_total{event=\"batches\"} 9",
+        "tunnel_relay_http_reclamation_total{event=\"waits\"} 7",
         "tunnel_relay_http_initial_response_windows_total{window_kib=\"le128\"} 17",
         "tunnel_relay_http_initial_response_windows_total{window_kib=\"256\"} 9",
         "tunnel_relay_http_initial_response_windows_total{window_kib=\"512\"} 4",

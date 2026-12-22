@@ -173,6 +173,8 @@ pub(crate) struct WelcomeM2Params<'a> {
     /// capability is listed only with the base reservation capability so an
     /// older exit cannot accidentally enlarge its session.
     pub http_open_256: bool,
+    /// The exit can signal post-FORGET capacity on a busy HTTP session.
+    pub http_open_reclaim: bool,
     /// The selected opt-in extended HTTP window, if M2 negotiation found a
     /// compatible capability on both sides. Standard and M1 leave it absent.
     pub http_window_feature: Option<&'a str>,
@@ -214,6 +216,11 @@ pub fn welcome_m2(params: WelcomeM2Params<'_>) -> ControlMessage {
             welcome
                 .supported_features
                 .push(tunnel_protocol::ROTATION_ROSTER_256_FEATURE.to_owned());
+            if params.http_open_reclaim {
+                welcome
+                    .supported_features
+                    .push(tunnel_protocol::http_open::RECLAIM_FEATURE.to_owned());
+            }
         }
     }
     if params.candidate_failure_reports {

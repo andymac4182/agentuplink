@@ -264,6 +264,23 @@ test('opening counters distinguish the first early DATA from a reserved OPEN', a
   }
 });
 
+test('exit journal notices and repeated admission waits use independent counters', async () => {
+  let calls = 0;
+  const server = await listen((_request, response) => {
+    const counts = calls++ ? {released:48, batches:7, waits:14} : {released:12, batches:2, waits:0};
+    response.end(SERIES + Object.entries(counts).map(([event, value]) =>
+      "tunnel_relay_http_reclamation_total{event=\"" + event + "\"} " + value + "\n").join(''));
+  });
+  try {
+    const first = await sample(server.address().port);
+    const last = await sample(server.address().port);
+    last.at = first.at + 1_000;
+    assert.deepEqual(summarize([first, last]).httpReclamation, {released:36, batches:5, waits:14});
+  } finally {
+    await close(server);
+  }
+});
+
 test('parses all four optional HTTP initial response windows and emits deltas', async () => {
   let calls = 0;
   const server = await listen((_request, response) => {

@@ -14,6 +14,14 @@ pub const FEATURE: &str = "http-open-v1";
 /// retaining the standard 64-stream profile, and must never be enlarged by a
 /// relay-only setting.
 pub const PROFILE_256_FEATURE: &str = "http-open-256-v1";
+/// The exit can report HTTP journal slots freed after carrier barriers.
+pub const RECLAIM_FEATURE: &str = "http-open-reclaim-v1";
+/// Maximum stream IDs carried by one post-barrier reclamation advisory.
+pub const MAX_RECLAIM_IDS: usize = 32;
+/// Maximum number of post-barrier IDs an owner may keep unconfirmed for
+/// resource accounting. The advisory does not remove journal entries or
+/// alter replay, terminal proof, or stream-retirement state.
+pub const MAX_RECLAIM_PENDING: usize = 512;
 
 /// Return true only for an unambiguous, exactly-once capability advertisement.
 /// A repeated opt-in is treated as malformed rather than silently selecting a

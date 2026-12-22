@@ -590,6 +590,9 @@ pub struct RelaySnapshot {
     /// of reserved OPENs with a first DATA frame queued before OPENED.
     /// These counters give no evidence of dispatch at the origin.
     pub http_openings: [u64; 3],
+    /// Released HTTP journal slots, batches releasing at least one slot,
+    /// and waits for remote capacity. Waits count repeated admission checks.
+    pub http_reclamation: [u64; 3],
     /// Delayed HTTP and 9P response credit first published on a later
     /// read, an early command retry, or a maintenance or activation sweep.
     pub http_delayed_credit_bytes: [u64; 3],

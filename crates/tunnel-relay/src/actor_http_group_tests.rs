@@ -361,6 +361,33 @@ fn readiness_fails_closed_for_each_live_session_exclusion() {
 }
 
 #[tokio::test]
+async fn full_exit_journal_is_only_a_bounded_fallback_for_group_selection() {
+    use tunnel_protocol::http_open;
+    let mut fixture = ActorFixture::new();
+    let session = fixture.actor.session_mut(&fixture.key).unwrap();
+    session.http_openings = super::Reservations::negotiated_profile(true, true);
+    session.http_reclaim =
+        super::ReclaimWindow::negotiate(true, &[http_open::RECLAIM_FEATURE.to_owned()]);
+    for id in 1..=http_open::MAX_RECLAIM_PENDING as u64 {
+        session.http_reclaim.retire(id);
+    }
+    assert_eq!(
+        fixture.actor.http_group_availability(&fixture.owner),
+        HttpGroupAvailability::ProxyHold
+    );
+    fixture.actor.enter_rotation_freeze_for_test(&fixture.key);
+    let session = fixture.actor.session_mut(&fixture.key).unwrap();
+    assert!(session.http_reclaim.full(0));
+    assert_eq!(session.http_reclaim.release(&[4]), 1);
+    assert!(!session.http_reclaim.full(0));
+    assert_eq!(
+        fixture.actor.http_group_availability(&fixture.owner),
+        HttpGroupAvailability::ProxyHold,
+        "a release notice cannot unfreeze rotation"
+    );
+}
+
+#[tokio::test]
 async fn scheduled_rotation_is_a_distinct_bounded_admission_hint() {
     let mut fixture = ActorFixture::new();
     assert!(fixture.ready());
@@ -377,7 +404,7 @@ async fn scheduled_rotation_is_a_distinct_bounded_admission_hint() {
         .http_openings = super::Reservations::negotiated_profile(true, true);
     assert_eq!(
         fixture.actor.http_group_availability(&fixture.owner),
-        HttpGroupAvailability::ScheduledProxyHold
+        HttpGroupAvailability::ProxyHold
     );
     let mut stale = fixture.owner.clone();
     stale.epoch += 1;

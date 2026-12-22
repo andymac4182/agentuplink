@@ -118,6 +118,12 @@ const M2_STREAM_FORGET_REVALIDATION_TIMEOUT: Duration = M2_CRITICAL_CONTROL_TIME
 const M2_WRITER_TIMEOUT: Duration = Duration::from_secs(5);
 const M2_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const M2_DEADLINE_POLL: Duration = Duration::from_millis(100);
+/// A negotiated HTTP reclaim notice is advisory and noncritical, but its
+/// stream IDs must remain bounded while the control writer is full.  The
+/// protocol's maximum batch is smaller than this queue so a full queue is
+/// still recoverable on the next ordinary deadline tick.
+const M2_PENDING_RECLAIM_IDS: usize = tunnel_protocol::http_open::MAX_RECLAIM_PENDING;
+const M2_RECLAIM_BATCH_THRESHOLD: usize = 16;
 const M2_RECOVERY_RESET_FENCED_SUCCESSOR: &str = "fenced_successor_activated";
 const M2_EVENT_CAPACITY: usize = 256;
 const M2_CARRIER_QUEUE_FRAMES: usize = 128;
@@ -398,6 +404,10 @@ pub(super) async fn connect_m2(
         selected_http_window,
         selected_http_window_large_pool,
     );
+    // `http-open-reclaim-v1` is a sub-capability of the explicit small-256
+    // profile. Validate it before opening the data socket so a peer cannot
+    // make an impossible or ambiguous selection look like a legacy session.
+    accepted_http_reclaim(negotiated_small_256, &welcome)?;
     let owner_id = welcome
         .owner_id
         .clone()
@@ -510,6 +520,7 @@ fn m2_hello(config: &RuntimeConfig) -> ControlMessage {
     ) {
         features.push(tunnel_protocol::http_open::PROFILE_256_FEATURE.to_owned());
         features.push(tunnel_protocol::ROTATION_ROSTER_256_FEATURE.to_owned());
+        features.push(tunnel_protocol::http_open::RECLAIM_FEATURE.to_owned());
     }
     // M3-16: this connector handles `PRINCIPAL_SESSIONS_END`; a relay sends
     // it only to connectors that say so.
@@ -601,6 +612,36 @@ fn accepted_small_256(
         .all(|feature| {
             tunnel_protocol::http_open::advertised_once(&welcome.supported_features, feature)
         })
+}
+
+/// Select the HTTP stream-reclaim notice only when the complete, explicit
+/// small-256 profile was selected exactly once. Absence remains the legacy
+/// behavior; an advertised reclaim sub-capability without its parent profile
+/// is an impossible selection and must fail the session rather than silently
+/// changing the wire contract.
+fn accepted_http_reclaim(
+    small_256: bool,
+    welcome: &tunnel_protocol::Welcome,
+) -> Result<bool, ClientError> {
+    let reclaim_count = welcome
+        .supported_features
+        .iter()
+        .filter(|feature| feature.as_str() == tunnel_protocol::http_open::RECLAIM_FEATURE)
+        .count();
+    if reclaim_count == 0 {
+        return Ok(false);
+    }
+    if reclaim_count != 1 {
+        return Err(ClientError::Protocol(
+            "WELCOME selected duplicate http-open-reclaim-v1 capabilities".to_owned(),
+        ));
+    }
+    if !small_256 {
+        return Err(ClientError::Protocol(
+            "WELCOME selected HTTP stream reclaim without the exact small-256 profile".to_owned(),
+        ));
+    }
+    Ok(true)
 }
 
 fn owner_fencing_selected(welcome: &tunnel_protocol::Welcome) -> bool {
@@ -2296,6 +2337,9 @@ struct M2Actor {
     /// profile. This is separate from the v1 reservation capability so a
     /// standard session never inherits the larger actor tables.
     http_open_256_enabled: bool,
+    /// Whether the owner selected the HTTP stream-reclaim notice as part of
+    /// the exact small-256 profile. Legacy sessions never emit it.
+    http_reclaim_enabled: bool,
     /// Session-scoped rotation roster bound. Legacy and incompatible peers
     /// retain the 128-entry wire/replay shape even when this exit is
     /// configured for small-256.
@@ -2400,6 +2444,10 @@ struct M2Actor {
     quiesce: QuiesceStep<RotateQuiesce>,
     pending_retire: Option<RotateRetire>,
     pending_forgets: BTreeMap<u64, PendingStreamForget>,
+    /// Reclaimed HTTP stream IDs accepted by the actor but not yet accepted
+    /// by the noncritical control writer. Kept sorted for deterministic
+    /// bounded batches and retried on the ordinary deadline tick.
+    pending_http_reclaims: BTreeSet<u64>,
     /// When this session first refused an OPEN because its retention (the
     /// OPEN journal, or the retained stream table full of terminal streams)
     /// was exhausted, reset by the next reclamation (task row M7-C95).
@@ -2487,6 +2535,7 @@ async fn run_m2_session(
     );
     let http_open_256_enabled =
         accepted_small_256(&config, &welcome, http_window, http_window_large_pool);
+    let http_reclaim_enabled = accepted_http_reclaim(http_open_256_enabled, &welcome)?;
     let stream_limit = if http_open_256_enabled {
         config.limits.max_streams
     } else {
@@ -2593,6 +2642,7 @@ async fn run_m2_session(
         http_window_large_pool,
         http_open_enabled,
         http_open_256_enabled,
+        http_reclaim_enabled,
         max_roster_entries: if http_open_256_enabled {
             tunnel_protocol::MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES
         } else {
@@ -2662,6 +2712,7 @@ async fn run_m2_session(
         quiesce: QuiesceStep::Idle,
         pending_retire: None,
         pending_forgets: BTreeMap::new(),
+        pending_http_reclaims: BTreeSet::new(),
         open_retention_exhausted_since: None,
         open_retention_paused_at: None,
         #[cfg(test)]
@@ -2722,6 +2773,12 @@ async fn run_m2_session(
                     break Err(error);
                 }
                 if let Err(error) = actor.flush_pending_critical_controls() {
+                    break Err(error);
+                }
+                // STREAM_RECLAIMED is deliberately noncritical.  A queued
+                // writer-full notice remains in the bounded set and is
+                // retried after critical control traffic has drained.
+                if let Err(error) = actor.flush_pending_http_reclaims(true) {
                     break Err(error);
                 }
                 if let Err(error) = actor.flush_pending_carrier_controls() {
@@ -3309,6 +3366,7 @@ impl M2Actor {
             && self.openings.ready.is_empty()
             && self.openings.pending_auth.is_empty()
             && self.pending_authorization_refresh.is_none()
+            && self.pending_http_reclaims.is_empty()
             && self.open_retention_exhausted_since.is_none()
             && self.open_retention_paused_at.is_none()
             && self.pending_critical_controls.is_empty()
@@ -3684,6 +3742,38 @@ impl M2Actor {
         }
         self.control_queue
             .try_send_with_deadline(self.encode_control_message_for_session(&message)?, deadline)
+    }
+
+    /// A full writer leaves the batch in place behind critical traffic.
+    /// A quiet session flushes even the last short batch on the next tick.
+    /// Drain a backlog in this turn when space permits, up to 512 IDs.
+    fn flush_pending_http_reclaims(&mut self, force: bool) -> Result<(), ClientError> {
+        let threshold = if force { 1 } else { M2_RECLAIM_BATCH_THRESHOLD };
+        while self.pending_http_reclaims.len() >= threshold {
+            let stream_ids = self
+                .pending_http_reclaims
+                .iter()
+                .take(tunnel_protocol::http_open::MAX_RECLAIM_IDS)
+                .copied()
+                .collect::<Vec<_>>();
+            let count = stream_ids.len();
+            let notice = ControlMessage::StreamReclaimed(tunnel_protocol::StreamReclaimed {
+                message_id: message_id(),
+                session_id: self.session.session_id.clone(),
+                epoch: self.session.epoch,
+                stream_ids,
+            });
+            match self.send_control(notice, None) {
+                Ok(()) => {
+                    for _ in 0..count {
+                        self.pending_http_reclaims.pop_first();
+                    }
+                }
+                Err(ClientError::QueueLimit) => break,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 
     fn critical_control_deadline(&self) -> Result<DualDeadline, ClientError> {
@@ -4742,6 +4832,12 @@ impl M2Actor {
             | ControlMessage::Pong(_)
             | ControlMessage::AuthorizationChallenge(_) => Ok(()),
             ControlMessage::StreamForget(forget) => self.handle_stream_forget(forget),
+            // STREAM_RECLAIMED is connector-to-owner only. A notice arriving
+            // on this control socket is a reverse-direction protocol error;
+            // it is never treated as an acknowledgement or replay input.
+            ControlMessage::StreamReclaimed(_) => Err(ClientError::Protocol(
+                "connector received an unsolicited STREAM_RECLAIMED".to_owned(),
+            )),
             ControlMessage::PrincipalSessionsEnd(end) => {
                 // M3-16: advisory and idempotent.  A message for another
                 // session or epoch is stale and ignored; authorization itself
@@ -7803,6 +7899,19 @@ impl M2Actor {
             else {
                 continue;
             };
+            // Only a real admitted HTTP stream transfers a slot. A refused
+            // OPEN can still have a journal entry but no live stream.
+            let notify_reclaim = self.http_reclaim_enabled
+                && self.streams.get(&stream_id).is_some_and(|stream| {
+                    stream.operation == HTTP_FORWARD_OPERATION
+                        && stream.operation_id == forget.operation_id
+                });
+            // Check before mutating the journal/stream so an impossible
+            // bounded-notice overflow fails closed without a partial
+            // reclamation.
+            if notify_reclaim && self.pending_http_reclaims.len() >= M2_PENDING_RECLAIM_IDS {
+                return Err(ClientError::QueueLimit);
+            }
             if let Err(error) = self.validate_stream_forget(&forget) {
                 if !proof_pending || !self.stream_forget_proof_may_still_complete(&forget) {
                     return Err(error);
@@ -7834,6 +7943,9 @@ impl M2Actor {
             self.collect_completed_fs_report(stream_id);
             self.streams.remove(&stream_id);
             self.release_http_open_reserved_stream(stream_id);
+            if notify_reclaim {
+                self.pending_http_reclaims.insert(stream_id);
+            }
             self.pending_forgets.remove(&stream_id);
             // Reclamation is progress: exhaustion is a latency again.
             self.open_retention_exhausted_since = None;
@@ -7841,6 +7953,7 @@ impl M2Actor {
             self.retired_streams.insert(stream_id);
         }
         if had_ready {
+            self.flush_pending_http_reclaims(false)?;
             self.publish_status();
         }
         Ok(())
@@ -12026,6 +12139,7 @@ mod tests {
             http_window_large_pool: false,
             http_open_enabled: false,
             http_open_256_enabled: false,
+            http_reclaim_enabled: false,
             max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
             session,
             owner_id,
@@ -12087,6 +12201,7 @@ mod tests {
             quiesce: QuiesceStep::Idle,
             pending_retire: None,
             pending_forgets: BTreeMap::new(),
+            pending_http_reclaims: BTreeSet::new(),
             open_retention_exhausted_since: None,
             open_retention_paused_at: None,
             #[cfg(test)]
@@ -12249,6 +12364,26 @@ mod tests {
             .last()
             .cloned()
             .expect("a status was published")
+    }
+
+    /// The owner-to-connector direction has no STREAM_RECLAIMED acknowledgement.
+    #[tokio::test]
+    async fn stream_reclaimed_is_rejected_in_the_reverse_direction() {
+        let (mut actor, ..) = test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let error = actor
+            .handle_control(ControlMessage::StreamReclaimed(
+                tunnel_protocol::StreamReclaimed {
+                    message_id: "reclaim-inbound".to_owned(),
+                    session_id: "session".to_owned(),
+                    epoch: 1,
+                    stream_ids: vec![1],
+                },
+            ))
+            .await
+            .expect_err("owner-to-connector STREAM_RECLAIMED is invalid");
+        assert!(
+            matches!(error, ClientError::Protocol(detail) if detail.contains("STREAM_RECLAIMED"))
+        );
     }
 
     /// M7-C167: every OPEN refusal the connector sends is counted under its
@@ -14743,6 +14878,59 @@ mod tests {
     }
 
     #[test]
+    fn http_reclaim_is_off_legacy_and_requires_exact_small_256_selection() {
+        let ControlMessage::Hello(standard) = m2_hello(&RuntimeConfig::default()) else {
+            panic!("M2 hello must be HELLO");
+        };
+        assert!(
+            !standard
+                .features
+                .iter()
+                .any(|feature| feature == tunnel_protocol::http_open::RECLAIM_FEATURE)
+        );
+
+        let mut config = RuntimeConfig::default();
+        config.limits.http_open_profile = crate::config::HttpOpenProfile::Small256;
+        let ControlMessage::Hello(small) = m2_hello(&config) else {
+            panic!("M2 hello must be HELLO");
+        };
+        assert!(
+            small
+                .features
+                .iter()
+                .any(|feature| feature == tunnel_protocol::http_open::RECLAIM_FEATURE)
+        );
+
+        let mut welcome = owner_fence_welcome();
+        welcome.supported_features = [
+            tunnel_protocol::http_open::FEATURE,
+            tunnel_protocol::http_open::PROFILE_256_FEATURE,
+            tunnel_protocol::ROTATION_ROSTER_256_FEATURE,
+            tunnel_protocol::http_open::RECLAIM_FEATURE,
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let negotiated = |welcome: &tunnel_protocol::Welcome| {
+            let large =
+                accepted_small_256(&config, welcome, tunnel_protocol::HttpWindow::MiB1, true);
+            accepted_http_reclaim(large, welcome)
+        };
+        assert!(negotiated(&welcome).expect("complete small-256 reclaim selection"));
+        assert!(accepted_http_reclaim(false, &welcome).is_err());
+        let feature = welcome.supported_features.pop().unwrap();
+        assert!(!negotiated(&welcome).expect("legacy small-256 session"));
+        welcome
+            .supported_features
+            .extend([feature.clone(), feature]);
+        assert!(negotiated(&welcome).is_err());
+        welcome.supported_features.pop();
+        welcome
+            .supported_features
+            .retain(|feature| feature != tunnel_protocol::http_open::PROFILE_256_FEATURE);
+        assert!(negotiated(&welcome).is_err());
+    }
+
+    #[test]
     fn accepted_http_window_large_pool_requires_matching_welcome_capability() {
         let mut config = RuntimeConfig::default();
         config.limits.http_window_kib = tunnel_protocol::HttpWindow::MiB1;
@@ -15591,6 +15779,225 @@ mod tests {
             )
             .expect("request FIN");
         stream
+    }
+
+    /// A live HTTP_FORWARD stream with the complete terminal sequence proof
+    /// used by STREAM_FORGET tests. The operation ID stays distinct from the
+    /// operation kind, matching the wire contract.
+    fn completed_http_stream_for_reclaim(stream_id: u64) -> (M2Stream, ResumeDirectionState) {
+        let (mut sequence, final_state) = test_owner_forget_sequence(stream_id);
+        // Complete the connector sender's peer-ACK side as well. The helper
+        // above stops at the owner's snapshot so other tests can exercise the
+        // overtaking case; reclaim requires the full post-barrier proof.
+        let owner_ack = Frame::ack(1, 1, stream_id, 1);
+        sequence
+            .receive_frame(Direction::RelayToConnector, &owner_ack)
+            .expect("owner final ACK completes the connector sender proof");
+        let mut stream = http_stream_awaiting_response(stream_id, 1_024);
+        stream.sequence = sequence;
+        assert!(stream.input.transition(InputEvent::Fin));
+        stream
+            .output
+            .transition(OutputEvent::FinSequenced)
+            .expect("HTTP response accepts FIN");
+        (stream, final_state)
+    }
+
+    fn http_forget_for(
+        stream_id: u64,
+        final_state: ResumeDirectionState,
+    ) -> tunnel_protocol::rotation_control::StreamForget {
+        tunnel_protocol::rotation_control::StreamForget {
+            message_id: format!("forget-http-{stream_id}"),
+            reply_to: String::new(),
+            session_id: "session".to_owned(),
+            epoch: 1,
+            stream_id,
+            operation_id: format!("http-operation-{stream_id}"),
+            direction: Direction::RelayToConnector,
+            final_state,
+        }
+    }
+
+    #[tokio::test]
+    async fn http_reclaim_waits_for_the_real_forget_barrier_and_ignores_non_http() {
+        let (mut actor, key, mut carrier_receiver, mut control_receiver) =
+            test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 8);
+        actor.http_reclaim_enabled = true;
+        let stream_id = 41;
+        let (stream, final_state) = completed_http_stream_for_reclaim(stream_id);
+        actor.streams.insert(stream_id, stream);
+        actor
+            .handle_control(ControlMessage::StreamForget(http_forget_for(
+                stream_id,
+                final_state,
+            )))
+            .await
+            .expect("HTTP FORGET is queued");
+        assert!(actor.streams.contains_key(&stream_id));
+        assert!(actor.pending_forgets.contains_key(&stream_id));
+        assert!(actor.pending_http_reclaims.is_empty());
+        assert!(matches!(
+            carrier_receiver.try_recv(),
+            Ok(CarrierCommand::Barrier)
+        ));
+        assert!(control_receiver.try_recv().is_err());
+
+        actor
+            .handle_barrier_complete(&key)
+            .expect("barrier completes the authenticated FORGET");
+        assert!(!actor.streams.contains_key(&stream_id));
+        assert!(!actor.pending_forgets.contains_key(&stream_id));
+        assert!(actor.pending_http_reclaims.contains(&stream_id));
+        assert!(control_receiver.try_recv().is_err());
+        actor
+            .flush_pending_http_reclaims(true)
+            .expect("single reclaim remainder is retryable");
+        assert!(matches!(
+            drain_control_messages(&mut control_receiver).as_slice(),
+            [ControlMessage::StreamReclaimed(notice)] if notice.stream_ids == [stream_id]
+        ));
+
+        // A terminal non-HTTP stream follows the same proof/barrier path but
+        // cannot consume the HTTP reclaim queue.
+        let non_http_id = 43;
+        let (mut non_http, final_state) = completed_http_stream_for_reclaim(non_http_id);
+        non_http.operation_id = "echo-operation-43".to_owned();
+        non_http.operation = "echo_stream".to_owned();
+        non_http.http = None;
+        actor.streams.insert(non_http_id, non_http);
+        let mut forget = http_forget_for(non_http_id, final_state);
+        forget.operation_id = "echo-operation-43".to_owned();
+        actor
+            .handle_control(ControlMessage::StreamForget(forget))
+            .await
+            .expect("non-HTTP FORGET is queued");
+        actor
+            .handle_barrier_complete(&key)
+            .expect("non-HTTP barrier completes");
+        assert!(!actor.pending_http_reclaims.contains(&non_http_id));
+        assert!(control_receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn http_reclaim_retries_after_noncritical_control_queue_pressure() {
+        let (mut actor, key, mut carrier_receiver, mut control_receiver) =
+            test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 1);
+        actor.http_reclaim_enabled = true;
+        let stream_id = 47;
+        let (stream, final_state) = completed_http_stream_for_reclaim(stream_id);
+        actor.streams.insert(stream_id, stream);
+        actor
+            .handle_control(ControlMessage::StreamForget(http_forget_for(
+                stream_id,
+                final_state,
+            )))
+            .await
+            .expect("HTTP FORGET is queued");
+        assert!(matches!(
+            carrier_receiver.try_recv(),
+            Ok(CarrierCommand::Barrier)
+        ));
+        actor
+            .handle_barrier_complete(&key)
+            .expect("barrier completes the authenticated FORGET");
+
+        actor
+            .send_control(
+                ControlMessage::Ping(Ping::new("fill", "session", 1, 1)),
+                None,
+            )
+            .expect("the noncritical queue has one slot");
+        actor
+            .flush_pending_http_reclaims(true)
+            .expect("QueueLimit retains the reclaim ID");
+        assert!(actor.pending_http_reclaims.contains(&stream_id));
+
+        control_receiver
+            .try_recv()
+            .expect("drain the unrelated noncritical control");
+        actor
+            .flush_pending_http_reclaims(true)
+            .expect("reclaim retries after the queue drains");
+        assert!(actor.pending_http_reclaims.is_empty());
+        assert!(matches!(
+            drain_control_messages(&mut control_receiver).as_slice(),
+            [ControlMessage::StreamReclaimed(notice)] if notice.stream_ids == [stream_id]
+        ));
+    }
+
+    #[tokio::test]
+    async fn reclaim_backlog_drains_in_bounded_batches_behind_writer_pressure() {
+        let (mut actor, _key, _carrier, mut control) =
+            test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 2);
+        actor.http_reclaim_enabled = true;
+        let max = tunnel_protocol::http_open::MAX_RECLAIM_IDS;
+        let ids = (1..=M2_PENDING_RECLAIM_IDS as u64).collect::<Vec<_>>();
+        actor
+            .pending_http_reclaims
+            .extend(ids.iter().rev().copied());
+        let mut got = Vec::new();
+        for _ in 0..ids.len().div_ceil(2 * max) {
+            actor.flush_pending_http_reclaims(true).unwrap();
+            let messages = drain_control_messages(&mut control);
+            assert!((1..=2).contains(&messages.len()));
+            for message in messages {
+                let ControlMessage::StreamReclaimed(batch) = message else {
+                    panic!("expected release notice")
+                };
+                assert_eq!(batch.stream_ids.len(), max);
+                got.extend(batch.stream_ids);
+            }
+        }
+        assert!(actor.pending_http_reclaims.is_empty());
+        assert_eq!(got, ids);
+    }
+
+    #[tokio::test]
+    async fn http_reclaim_batches_are_sorted_and_leave_one_tick_remainder() {
+        let (mut actor, key, mut carrier_receiver, mut control_receiver) =
+            test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 8);
+        actor.http_reclaim_enabled = true;
+        for stream_id in 1..=17 {
+            let (stream, final_state) = completed_http_stream_for_reclaim(stream_id);
+            actor.streams.insert(stream_id, stream);
+            actor
+                .handle_control(ControlMessage::StreamForget(http_forget_for(
+                    stream_id,
+                    final_state,
+                )))
+                .await
+                .expect("HTTP FORGET is queued");
+            assert!(matches!(
+                carrier_receiver.try_recv(),
+                Ok(CarrierCommand::Barrier)
+            ));
+            actor
+                .handle_barrier_complete(&key)
+                .expect("HTTP FORGET barrier completes");
+        }
+        let messages = drain_control_messages(&mut control_receiver);
+        assert!(matches!(
+            messages.as_slice(),
+            [ControlMessage::StreamReclaimed(first)]
+                if first.stream_ids == (1..=16).collect::<Vec<_>>()
+        ));
+        assert_eq!(
+            actor
+                .pending_http_reclaims
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            [17]
+        );
+
+        actor
+            .flush_pending_http_reclaims(true)
+            .expect("the final one is sent on a regular tick");
+        assert!(matches!(
+            drain_control_messages(&mut control_receiver).as_slice(),
+            [ControlMessage::StreamReclaimed(last)] if last.stream_ids == [17]
+        ));
     }
 
     fn cancel_for(stream_id: u64) -> Cancel {

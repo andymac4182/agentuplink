@@ -21,6 +21,8 @@ const LOCAL_TIMES = 'tunnel_relay_http_proxy_local_stage_microseconds_total';
 const HTTP_COUNTERS = new Map([
   ['tunnel_relay_http_openings_total',
     {path:'httpOpenings', label:'mode', keys:['ordinary', 'reserved', 'early_data']}],
+  ['tunnel_relay_http_reclamation_total',
+    {path:'httpReclamation', label:'event', keys:['released', 'batches', 'waits']}],
   ['tunnel_relay_http_initial_response_windows_total',
     {path:'httpInitialResponseWindows', label:'window_kib', keys:['le128', '256', '512', '1024']}],
   ['tunnel_relay_http_delayed_credit_bytes_total',

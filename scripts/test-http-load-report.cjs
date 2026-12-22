@@ -616,6 +616,21 @@ test('opening counts separate requests for reservations from early DATA and igno
   assert.doesNotMatch(show(counts, {target:'aws'}), /HTTP stream openings|Requested opening reservations|32 MiB HTTP pool/)
 })
 
+test('exit journal waits include rechecks and remain distinct from completions', () => {
+  const show = (httpReclamation, overrides = {}) => render(report({
+    httpOpenReservations:true, httpWindowKiB:1024, httpWindowLargePool:true,
+    httpOpenProfile:'small-256', relayQueueKiB:65536, exitQueueKiB:131072,
+    steps:[step({uploadBytes:0, metrics:{...step().metrics, httpReclamation}})], ...overrides,
+  }))
+  const counts = {released:128, batches:4, waits:117}
+  assert.match(show(counts), /Waits at capacity<[^>]*>\s*<td[^>]*>117</)
+  for (const invalid of [{extra:1}, {released:129}, {batches:129}, {waits:-1}, {released:'1'}]) {
+    assert.doesNotMatch(show({...counts, ...invalid}), /Exit journal capacity/)
+  }
+  assert.doesNotMatch(show(counts, {target:'aws'}), /Exit journal capacity/)
+  assert.doesNotMatch(show(counts, {httpOpenProfile:undefined}), /Exit journal capacity/)
+})
+
 test('delay fixture exposes bounded queue pressure for local tunnel legs only', () => {
   const direction = {maxPendingChunks:844, maxPendingBytes:7340032, fullEvents:0, maxLateMs:1.5}
   const show = (overrides = {}, toExit = direction) => render(report({

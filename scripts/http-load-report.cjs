@@ -191,6 +191,11 @@ const HTTP_OPENINGS = Object.freeze([
   { key: 'reserved', label: 'Reserved openings' },
   { key: 'early_data', label: 'First DATA before OPENED' },
 ])
+const HTTP_RECLAMATION = Object.freeze([
+  { key: 'released', label: 'Slots released' },
+  { key: 'batches', label: 'Release batches' },
+  { key: 'waits', label: 'Waits at capacity' },
+])
 const HTTP_INITIAL_WINDOW_BUCKETS = Object.freeze([
   { key: 'le128', label: '≤128 KiB', ceiling: 128 },
   { key: '256', label: '256 KiB', ceiling: 256 },
@@ -492,6 +497,12 @@ function safeHttpOpenings(input, ok, attempted, allowMedium) {
        !(allowMedium && input.profile === 'medium' && input.uploadBytes === 65536))) return null
   const total = values.ordinary + values.reserved
   return total >= ok && total <= attempted ? values : null
+}
+
+function safeHttpReclamation(input) {
+  const values = safeCounterSet(input?.metrics?.httpReclamation, HTTP_RECLAMATION)
+  if (!values || values.batches > values.released || values.released > 32 * values.batches) return null
+  return values
 }
 
 function safeHttpInitialResponseWindows(input, requested, ok, attempted) {
@@ -798,6 +809,7 @@ function normalizeStep(input, index, context) {
     callerProcess: generator,
     pathTiming: target === 'local' ? safePathTiming(input.pathTiming, ok) : null,
     httpOpenings,
+    httpReclamation: context.small256 ? safeHttpReclamation(input) : null,
     httpInitialResponseWindows: target === 'local'
       ? safeHttpInitialResponseWindows(input, requestedHttpWindowKiB, ok, attempted) : null,
     httpDelayedCreditBytes: target === 'local'
@@ -1747,6 +1759,14 @@ function renderHttpOpenings(steps, headings) {
     '<p class="muted">First DATA before OPENED counts a subset of reserved openings. The relay queued request bytes before the exit acknowledgement. The exit still requires a fresh authorization confirmation before dispatch.</p>'
 }
 
+function renderHttpReclamation(steps, headings) {
+  if (!steps.some(step => step.httpReclamation)) return ''
+  const rows = HTTP_RECLAMATION.map(({key, label}) => [label, ...steps.map(step =>
+    formatCount(step.httpReclamation?.[key] ?? null))])
+  return table('Exit journal capacity', ['Relay count', ...headings], rows) +
+    '<p class="muted">Releases can cross a measurement boundary. Waits include repeated checks before opening a stream. A release does not confirm application completion.</p>'
+}
+
 function renderHttpInitialResponseWindows(steps, requested) {
   if (!HTTP_WINDOW_KIB.includes(requested) || !steps.some(step => step.httpInitialResponseWindows !== null)) return ''
   const headings = steps.map(step => `${formatCount(step.concurrency)} workers`)
@@ -1839,7 +1859,7 @@ function renderMetrics(steps, target, selector, requestedHttpWindowKiB) {
       ]) + '<p class="muted">100% here means all cores busy. The host reading includes other applications. Where available, the estimate adds CPU time divided by sample duration across the caller, relay, Redis, both exits and both origins, then divides by the host CPU count. Fleet runs also include the idle SDK worker in this estimate. Counters are read in sequence, so the gap is approximate.</p>'
     : ''
   return `<details><summary>Optional local diagnostics</summary>
-  ${origin}${renderHttpOpenings(steps, headings)}${renderHttpInitialResponseWindows(steps, requestedHttpWindowKiB)}${renderDelayedCredit(steps, headings)}${renderCancelRefusals(steps, headings)}${relay}${host}${cpu}${costs}</details>`
+  ${origin}${renderHttpOpenings(steps, headings)}${renderHttpReclamation(steps, headings)}${renderHttpInitialResponseWindows(steps, requestedHttpWindowKiB)}${renderDelayedCredit(steps, headings)}${renderCancelRefusals(steps, headings)}${relay}${host}${cpu}${costs}</details>`
 }
 
 function renderTimeline(s) {

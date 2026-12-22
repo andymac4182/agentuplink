@@ -122,8 +122,8 @@ use rotation_attempt_state::{AbortEvent, AbortExchange, PeerPhasePins, RotationF
 
 #[path = "actor_http_open.rs"]
 mod reserved_open;
-use reserved_open::Reservations;
 pub(crate) use reserved_open::{HttpOpening, HttpRoute};
+use reserved_open::{ReclaimWindow, Reservations};
 
 #[path = "actor_http_stream.rs"]
 mod http_stream;
@@ -4828,6 +4828,8 @@ struct DeviceSession {
     /// a protocol violation.
     candidate_failure_reports: bool,
     http_openings: Reservations,
+    /// Survives data rotation, discarded with this exact control session.
+    http_reclaim: ReclaimWindow,
     /// Only allocated when a negotiated busy proxy reaches its slot cap.
     /// Completed responses can still own slots until both directions close.
     http_retirement: Option<CancellationToken>,
@@ -5377,9 +5379,9 @@ pub(crate) struct ActorLoadSnapshot {
 pub(crate) enum HttpGroupAvailability {
     Offline,
     ScheduledFreeze,
-    /// This session negotiated space to hold local proxy admissions even
-    /// when the preferred siblings are already at their per-owner limits.
-    ScheduledProxyHold,
+    /// A scheduled freeze or a full exit journal can hold local proxy
+    /// admissions when preferred siblings have no per-owner permits.
+    ProxyHold,
     Ready,
 }
 
@@ -8261,6 +8263,7 @@ impl RelayActor {
                 &hello.features,
                 tunnel_protocol::ROTATION_ROSTER_256_FEATURE,
             );
+        let http_reclaim = ReclaimWindow::negotiate(http_open_256, &hello.features);
         // A high-profile relay may still accept an old or incompatible exit.
         // Keep that session's queue shape and aggregate budget at the
         // historical bounds; only the two-sided small-256 selection pays for
@@ -8314,6 +8317,7 @@ impl RelayActor {
                 candidate_failure_reports: advertises_candidate_failure,
                 http_open_reservations,
                 http_open_256,
+                http_open_reclaim: http_reclaim.enabled(),
                 http_window_feature: selected_http_window.feature(),
                 http_window_large_pool,
             }),
@@ -8505,6 +8509,7 @@ impl RelayActor {
                     http_open_256,
                 ),
                 http_retirement: None,
+                http_reclaim,
                 http_openings: Reservations::negotiated_profile(
                     http_open_reservations,
                     http_open_256,
@@ -9501,7 +9506,11 @@ impl RelayActor {
             }
         }
         let retained_stream_limit = stream_limit.saturating_mul(RETAINED_ECHO_STREAM_FACTOR);
-        if active_streams >= stream_limit || session.streams.len() >= retained_stream_limit {
+        let journal_full = session.http_reclaim.full(session.streams.len());
+        if active_streams >= stream_limit
+            || session.streams.len() >= retained_stream_limit
+            || journal_full
+        {
             // After a freeze many callers can finish in the same turn
             // while FIN and FORGET for those streams are still in flight.
             // The caller already holds bounded ingress and owner permits.
@@ -9523,6 +9532,10 @@ impl RelayActor {
                     grant,
                     request_id,
                 }))));
+                if journal_full {
+                    let waits = &mut self.http_maintenance.reclamation[2];
+                    *waits = waits.saturating_add(1);
+                }
             } else {
                 let _ = response.send(Err(RelayError::StreamLimit));
             }
@@ -10532,9 +10545,19 @@ impl RelayActor {
                 } else if !matches {
                     false
                 } else if let Some(mut stream) = session.streams.remove(&stream_id) {
-                    // The correlated FORGET is already queued. Any OPEN
-                    // admitted after this wake must follow it on control.
-                    session.wake_http_admission();
+                    // The correlated FORGET is queued. On negotiated sessions
+                    // the exit may still be waiting on a final data ACK.
+                    if !is_rejected_open
+                        && stream
+                            .http
+                            .as_ref()
+                            .is_some_and(|http| http.is_http_forward())
+                    {
+                        session.http_reclaim.retire(stream_id);
+                    }
+                    if !session.http_reclaim.full(session.streams.len()) {
+                        session.wake_http_admission();
+                    }
                     // A connector RESET can make an HTTP stream reclaimable
                     // before its relay task closes it; its bounded record
                     // is still taken exactly once.
@@ -10688,12 +10711,15 @@ impl RelayActor {
         }) {
             return HttpGroupAvailability::Offline;
         }
+        if session.http_reclaim.full(session.streams.len()) {
+            return HttpGroupAvailability::ProxyHold;
+        }
         match (
             Self::rotation_frozen(session),
             session.http_openings.large_profile(),
         ) {
             (false, _) => HttpGroupAvailability::Ready,
-            (true, true) => HttpGroupAvailability::ScheduledProxyHold,
+            (true, true) => HttpGroupAvailability::ProxyHold,
             (true, false) => HttpGroupAvailability::ScheduledFreeze,
         }
     }
@@ -17084,6 +17110,27 @@ impl RelayActor {
             ControlMessage::Resumed(resumed) => {
                 self.handle_resumed(&key, resumed).await;
             }
+            ControlMessage::StreamReclaimed(report) => {
+                if report.session_id != key.session_id || report.epoch != key.epoch {
+                    self.protocol_failure(&key, "STALE_CONTROL").await;
+                } else if let Some(session) = self.session_mut(&key) {
+                    if !session.http_reclaim.enabled() {
+                        self.protocol_failure(&key, "UNEXPECTED_STREAM_RECLAIMED")
+                            .await;
+                    } else {
+                        let was_full = session.http_reclaim.full(session.streams.len());
+                        let count = session.http_reclaim.release(&report.stream_ids);
+                        if count > 0 {
+                            if was_full {
+                                session.wake_http_admission();
+                            }
+                            let [released, batches, _] = &mut self.http_maintenance.reclamation;
+                            *released = released.saturating_add(count as u64);
+                            *batches = batches.saturating_add(1);
+                        }
+                    }
+                }
+            }
             ControlMessage::StreamForget(_) => {
                 // STREAM_FORGET is owner-originated reclamation. The relay
                 // owns this actor and must never let the connector erase a
@@ -21553,6 +21600,7 @@ impl RelayActor {
             http_cancel_refusals: self.http_maintenance.cancel_refusals,
             http_initial_response_windows: self.http_maintenance.initial_response_windows,
             http_openings: self.http_maintenance.openings,
+            http_reclamation: self.http_maintenance.reclamation,
             http_delayed_credit_bytes: [
                 self.http_maintenance.delayed_credit_on_read,
                 self.http_maintenance.delayed_credit_on_command,
@@ -21790,6 +21838,7 @@ impl RelayActor {
             http_cancel_refusals: self.http_maintenance.cancel_refusals,
             http_initial_response_windows: self.http_maintenance.initial_response_windows,
             http_openings: self.http_maintenance.openings,
+            http_reclamation: self.http_maintenance.reclamation,
             http_delayed_credit_bytes: [
                 self.http_maintenance.delayed_credit_on_read,
                 self.http_maintenance.delayed_credit_on_command,
@@ -24889,6 +24938,7 @@ mod stream_identity_tests {
             ),
             candidate_failure_reports: false,
             http_openings: Default::default(),
+            http_reclaim: Default::default(),
             http_retirement: None,
             max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
         };
@@ -27020,6 +27070,7 @@ mod stream_identity_tests {
                     ),
                     candidate_failure_reports: false,
                     http_openings: Default::default(),
+                    http_reclaim: Default::default(),
                     http_retirement: None,
                     max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
                 },
@@ -31305,6 +31356,7 @@ mod stream_identity_tests {
             ),
             candidate_failure_reports: false,
             http_openings: Default::default(),
+            http_reclaim: Default::default(),
             http_retirement: None,
             max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
         }
