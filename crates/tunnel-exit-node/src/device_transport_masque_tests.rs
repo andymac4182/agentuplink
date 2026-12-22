@@ -92,14 +92,13 @@ async fn auto_only_falls_back_on_pre_admission_unavailability() {
 }
 
 async fn check(case: Case) {
-    let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let addr = tcp.local_addr().unwrap();
     let (server, mut transport) = credentials();
     if matches!(case, Case::WrongIssuer) {
         transport = credentials().1;
     }
+    let (server, tcp) = bind_masque_listeners(&server).await;
+    let addr = tcp.local_addr().unwrap();
     let control = Url::parse(&format!("wss://{addr}/v1/tunnel/control")).unwrap();
-    let server = Server::bind(addr, server, 5).unwrap();
     let stop = CancellationToken::new();
     let shutdown = stop.clone();
     let requests = Arc::new(AtomicUsize::new(0));
@@ -199,6 +198,21 @@ async fn check(case: Case) {
     }
     stop.cancel();
     task.await.unwrap().unwrap();
+}
+
+// TCP and UDP have independent port assignments. Keep the QUIC
+// listener bound and retry only a TCP port collision, before any dial.
+async fn bind_masque_listeners(tls: &Arc<rustls::ServerConfig>) -> (Server, TcpListener) {
+    for _ in 0..16 {
+        let udp = Server::bind((Ipv4Addr::LOCALHOST, 0).into(), tls.clone(), 5)
+            .expect("bind UDP MASQUE test listener");
+        match TcpListener::bind(udp.local_addr()).await {
+            Ok(tcp) => return (udp, tcp),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(error) => panic!("bind TCP MASQUE test listener: {error}"),
+        }
+    }
+    panic!("could not bind matching TCP and UDP MASQUE test listeners")
 }
 
 #[tokio::test]

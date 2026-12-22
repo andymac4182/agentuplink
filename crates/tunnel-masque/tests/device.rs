@@ -86,6 +86,21 @@ async fn dial(
     }
 }
 
+// TCP and UDP have independent port assignments. Keep the QUIC
+// listener bound and retry only a TCP port collision, before any dial.
+async fn bind_masque_listeners(tls: &Arc<rustls::ServerConfig>) -> (Server, TcpListener) {
+    for _ in 0..16 {
+        let udp = Server::bind((Ipv4Addr::LOCALHOST, 0).into(), tls.clone(), 8)
+            .expect("bind UDP MASQUE test listener");
+        match TcpListener::bind(udp.local_addr()).await {
+            Ok(tcp) => return (udp, tcp),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(error) => panic!("bind TCP MASQUE test listener: {error}"),
+        }
+    }
+    panic!("could not bind matching TCP and UDP MASQUE test listeners")
+}
+
 struct Fixture {
     port: u16,
     client: Arc<rustls::ClientConfig>,
@@ -98,9 +113,8 @@ impl Fixture {
         let (server, client) = certificates(role);
         let stop = CancellationToken::new();
         let mut tasks = JoinSet::new();
-        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let addr = tcp.local_addr().unwrap();
-        let udp = Server::bind(addr, server.clone(), 8).unwrap();
+        let (udp, tcp) = bind_masque_listeners(&server).await;
+        let addr = udp.local_addr();
         let h3_stop = stop.clone();
         let h3_handler = handler.clone();
         tasks.spawn(async move {
