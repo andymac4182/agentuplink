@@ -7661,41 +7661,45 @@ impl M2Actor {
     /// queued (measured locally and on hosted Linux).
     fn refresh_pending_forget_proofs(&mut self) -> Result<(), ClientError> {
         let mut converged = Vec::new();
-        let stream_ids = self
-            .pending_forgets
-            .iter()
-            .filter_map(|(&stream_id, pending)| pending.proof.pending().then_some(stream_id))
-            .collect::<Vec<_>>();
         let now = Instant::now();
-        for stream_id in stream_ids {
-            let Some((forget, deadline)) = self
-                .pending_forgets
-                .get(&stream_id)
-                .map(|pending| (pending.forget.clone(), pending.proof.deadline()))
-            else {
+        for (&stream_id, pending) in &self.pending_forgets {
+            let Some(deadline) = pending.proof.deadline() else {
                 continue;
             };
-            // Validate before looking at the clock: a proof that is complete
-            // when it is examined is complete, whenever its last piece of
-            // evidence arrived. The deadline bounds retention; it is not a
-            // safety property of the proof.
-            match self.validate_stream_forget(&forget) {
-                Ok(()) => {
-                    // Only awaited proofs were selected above.
-                    if let Some(pending) = self.pending_forgets.get_mut(&stream_id)
-                        && pending.proof.converged().is_ok()
-                    {
-                        converged.push(stream_id);
-                    }
+            let forget = &pending.forget;
+            // Frames for other streams can wake this sweep many times while
+            // the last data ACK is in flight. A gap here necessarily fails
+            // the strict sender check. Only skip constructing that error
+            // when the existing convergence test still allows retention.
+            // Contradictions, local debt and expiry take the normal path.
+            if now < deadline
+                && self.streams.get(&stream_id).is_some_and(|stream| {
+                    let sender = stream.sequence.direction(Direction::ConnectorToRelay);
+                    sender.peer_acked() < sender.last_emitted()
+                })
+                && self.stream_forget_proof_may_converge(forget)
+            {
+                continue;
+            }
+            // Always validate before classifying expiry. Even a late ACK can
+            // complete the proof. The deadline only bounds the time we wait.
+            match self.validate_stream_forget(forget) {
+                Ok(()) => converged.push(stream_id),
+                Err(error) if now >= deadline => {
+                    return Err(self.expired_stream_forget_proof_error(forget, error));
                 }
-                Err(error) if deadline.is_none_or(|deadline| now >= deadline) => {
-                    return Err(self.expired_stream_forget_proof_error(&forget, error));
-                }
-                Err(_) if self.stream_forget_proof_may_still_complete(&forget) => {}
+                Err(_) if self.stream_forget_proof_may_still_complete(forget) => {}
                 Err(error) => return Err(error),
             }
         }
         if !converged.is_empty() {
+            // No actor event can interleave with this read-only validation
+            // pass. Transition only the proofs that passed in full.
+            converged.retain(|id| {
+                self.pending_forgets
+                    .get_mut(id)
+                    .is_some_and(|pending| pending.proof.converged().is_ok())
+            });
             self.queue_pending_forget_barriers(converged)?;
         }
         Ok(())
@@ -11998,6 +12002,7 @@ mod tests {
     pub(super) mod c240_actor_loop;
     mod c240_queue_boundary;
     mod e1_31_forget_behind_refresh;
+    mod forget_refresh;
     #[cfg(unix)]
     mod fs_report_retirement;
     mod http_authorization;
