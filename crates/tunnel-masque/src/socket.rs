@@ -277,10 +277,18 @@ impl Socket {
                 let mut writer = writer.ok_or(Error::Closed)?;
                 let close = matches!(message, Message::Close(_));
                 if let Some(target) = outbound {
-                    for payload in codec::datagrams(role, limit, message)? {
-                        let response = target.deliver_response(payload).await?;
-                        writer.write(codec::capsule(response)?, close).await?;
+                    // Keep the service hop datagram-by-datagram. Only the
+                    // reliable CONNECT write is shared, and only within
+                    // one bounded logical message. Nothing is buffered
+                    // across flushes or across a Close.
+                    let fragments = codec::datagrams(role, limit, message)?;
+                    let mut capsules = codec::capsule_buffer(&fragments)?;
+                    let mut response = Vec::new();
+                    for payload in fragments {
+                        target.deliver_response(&payload, &mut response).await?;
+                        codec::append_capsule(&mut capsules, &response)?;
                     }
+                    writer.write(Bytes::from(capsules), close).await?;
                 } else {
                     writer
                         .write(codec::encode(role, limit, message)?, close)

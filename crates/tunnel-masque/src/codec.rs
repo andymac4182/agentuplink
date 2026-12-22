@@ -127,6 +127,10 @@ impl Capsules {
                         return Err(Error::Limit);
                     } else {
                         let length = usize::try_from(remaining).map_err(|_| Error::Limit)?;
+                        if input.chunk().len() >= length {
+                            self.state = CapsuleState::Type(VarInt::new());
+                            return Ok(Some(input.copy_to_bytes(length)));
+                        }
                         let mut payload = Vec::new();
                         try_reserve(&mut payload, length)?;
                         self.state = CapsuleState::Datagram {
@@ -165,7 +169,7 @@ impl Capsules {
 ///
 /// `payload` includes the fragment flag and therefore must contain at least
 /// one byte and at most one flag plus the 8 KiB fragment limit.
-pub(crate) fn capsule(payload: Bytes) -> Result<Bytes, Error> {
+pub(crate) fn append_capsule(output: &mut Vec<u8>, payload: &[u8]) -> Result<(), Error> {
     if payload.is_empty() {
         return Err(Error::Protocol);
     }
@@ -173,14 +177,20 @@ pub(crate) fn capsule(payload: Bytes) -> Result<Bytes, Error> {
         return Err(Error::Limit);
     }
     let capsule_length = payload.len().checked_add(1).ok_or(Error::Limit)?;
-    let mut output = Vec::new();
     output
-        .try_reserve_exact(1 + varint_len(capsule_length as u64) + capsule_length)
+        .try_reserve_exact(capsule_size(payload.len())?)
         .map_err(|_| Error::Limit)?;
     output.push(CAPSULE_DATAGRAM as u8);
-    put_varint(&mut output, capsule_length as u64)?;
+    put_varint(output, capsule_length as u64)?;
     output.push(0); // CONNECT-UDP context id zero.
-    output.extend_from_slice(&payload);
+    output.extend_from_slice(payload);
+    Ok(())
+}
+
+#[cfg(test)]
+fn capsule(payload: Bytes) -> Result<Bytes, Error> {
+    let mut output = Vec::new();
+    append_capsule(&mut output, &payload)?;
     Ok(Bytes::from(output))
 }
 
@@ -388,9 +398,9 @@ impl Decoder {
     }
 }
 
-/// Encode one logical message as canonical DATAGRAM capsules.
-pub(crate) fn encode(role: Role, max_message: usize, message: Message) -> Result<Bytes, Error> {
-    let fragments = datagrams(role, max_message, message)?;
+/// Reserve the exact wire size once for the validated fragments of one
+/// message. The service hop must preserve their lengths and contents.
+pub(crate) fn capsule_buffer(fragments: &[Bytes]) -> Result<Vec<u8>, Error> {
     let total = fragments.iter().try_fold(0usize, |total, payload| {
         total
             .checked_add(capsule_size(payload.len())?)
@@ -398,9 +408,15 @@ pub(crate) fn encode(role: Role, max_message: usize, message: Message) -> Result
     })?;
     let mut output = Vec::new();
     output.try_reserve_exact(total).map_err(|_| Error::Limit)?;
+    Ok(output)
+}
+
+/// Encode one logical message as canonical DATAGRAM capsules.
+pub(crate) fn encode(role: Role, max_message: usize, message: Message) -> Result<Bytes, Error> {
+    let fragments = datagrams(role, max_message, message)?;
+    let mut output = capsule_buffer(&fragments)?;
     for payload in fragments {
-        let wrapped = capsule(payload)?;
-        output.extend_from_slice(&wrapped);
+        append_capsule(&mut output, &payload)?;
     }
     Ok(Bytes::from(output))
 }
@@ -758,6 +774,97 @@ mod tests {
         assert_eq!(parser.push(&mut input).expect("parse"), Some(raw));
         assert!(!input.has_remaining());
         parser.finish().expect("complete");
+    }
+
+    #[test]
+    fn append_capsule_preserves_wire_at_length_varint_boundaries() {
+        for payload_len in [1, 62, 63, MAX_FRAGMENT + 1] {
+            let payload = vec![FLAG_START | FLAG_END | OPCODE_BINARY; payload_len];
+            let mut output = Vec::new();
+            append_capsule(&mut output, &payload).expect("append capsule");
+
+            let mut expected = Vec::new();
+            expected.push(CAPSULE_DATAGRAM as u8);
+            put_varint(&mut expected, (payload_len + 1) as u64).expect("length varint");
+            expected.push(0);
+            expected.extend_from_slice(&payload);
+            assert_eq!(output, expected, "payload length {payload_len}");
+            assert_eq!(
+                output.len(),
+                capsule_size(payload_len).expect("capsule size")
+            );
+            assert_eq!(
+                capsule(Bytes::from(payload)).expect("capsule").as_ref(),
+                output.as_slice()
+            );
+        }
+
+        assert!(matches!(
+            append_capsule(&mut Vec::new(), &[]),
+            Err(Error::Protocol)
+        ));
+        assert!(matches!(
+            append_capsule(&mut Vec::new(), &vec![0; MAX_FRAGMENT + 2]),
+            Err(Error::Limit)
+        ));
+    }
+
+    #[test]
+    fn contiguous_bytes_take_complete_capsule_payload_without_copying() {
+        let payload = Bytes::from(vec![FLAG_START | FLAG_END | OPCODE_BINARY; 63]);
+        let wrapped = capsule(payload).expect("capsule");
+        let source = wrapped.clone();
+        let payload_offset = 1 + varint_len(64) + 1;
+        let mut input = wrapped;
+        let mut parser = Capsules::default();
+
+        let raw = parser.push(&mut input).expect("parse").expect("payload");
+        assert_eq!(raw.len(), 63);
+        assert_eq!(raw.as_ptr(), source[payload_offset..].as_ptr());
+        assert!(!input.has_remaining());
+        parser.finish().expect("complete");
+    }
+
+    #[test]
+    fn fragmented_capsule_payload_still_accumulates_and_decodes() {
+        let payload = Bytes::from(vec![FLAG_START | FLAG_END | OPCODE_BINARY; 63]);
+        let wrapped = capsule(payload.clone()).expect("capsule");
+        let split = wrapped.len() - 17;
+        let mut first = wrapped.slice(..split);
+        let mut second = wrapped.slice(split..);
+        let mut parser = Capsules::default();
+
+        assert_eq!(parser.push(&mut first).expect("first fragment"), None);
+        assert_eq!(
+            parser.push(&mut second).expect("second fragment"),
+            Some(payload)
+        );
+        parser.finish().expect("complete");
+    }
+
+    #[test]
+    fn empty_messages_keep_one_flag_payload_on_the_wire() {
+        let control =
+            datagrams(Role::Control, 32_768, Message::Text(String::new())).expect("empty text");
+        assert_eq!(
+            control,
+            vec![Bytes::from_static(&[FLAG_START | FLAG_END | OPCODE_TEXT])]
+        );
+        assert_eq!(
+            round_trip(Role::Control, Message::Text(String::new()), 32_768),
+            Message::Text(String::new())
+        );
+
+        let data = datagrams(Role::Data, MAX_DATA_MESSAGE, Message::Binary(Bytes::new()))
+            .expect("empty binary");
+        assert_eq!(
+            data,
+            vec![Bytes::from_static(&[FLAG_START | FLAG_END | OPCODE_BINARY])]
+        );
+        assert_eq!(
+            round_trip(Role::Data, Message::Binary(Bytes::new()), MAX_DATA_MESSAGE),
+            Message::Binary(Bytes::new())
+        );
     }
 
     #[test]
