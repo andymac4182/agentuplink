@@ -13,6 +13,7 @@ on:
       - 'deploy/docker/test_verify_http_proxy.py'
       - 'docs/http-proxy.md'
       - 'docs/http-load.md'
+      - 'docs/http-distance.md'
       - 'docs/sdks.md'
       - 'site/build-*.cjs'
       - 'site/test-*.cjs'
@@ -60,6 +61,7 @@ on:
       - 'deploy/docker/test_verify_http_proxy.py'
       - 'docs/http-proxy.md'
       - 'docs/http-load.md'
+      - 'docs/http-distance.md'
       - 'docs/sdks.md'
       - 'site/build-*.cjs'
       - 'site/test-*.cjs'
@@ -143,6 +145,9 @@ jobs:
           python3 -I -B scripts/test_m6_soak.py
           python3 -I -B scripts/test_http_load.py
           python3 -I -B scripts/test_http_load_delay.py
+          python3 -I -B scripts/test_http_load_udp.py
+          python3 -I -B scripts/test_http_load_transports.py
+          python3 -I -B scripts/test_http_load_matrix.py
           python3 -I -B scripts/test_http_load_receipts.py
           python3 -I -B scripts/test_http_load_profile.py
           python3 -I -B scripts/test_http_load_recovery.py

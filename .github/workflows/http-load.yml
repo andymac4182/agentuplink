@@ -17,6 +17,7 @@ on:
           - caller
           - http-windows
           - concurrency
+          - transports
           - sockets
           - replay
         default: all
@@ -79,7 +80,27 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Build the locked release binaries
         if: ${{ inputs.suite != 'sockets' && inputs.suite != 'replay' && inputs.suite != 'caller' }}
-        run: cargo build --locked --release --bins -p tunnel-relay -p tunnel-exit-node
+        shell: bash
+        run: |
+          set -euo pipefail
+          features=()
+          if [[ $SUITE == transports ]]; then
+            features=(--features tunnel-exit-node/masque)
+          fi
+          cargo build --locked --release --bins -p tunnel-relay -p tunnel-exit-node "${features[@]}"
+      - name: Compare WebSocket and both direct MASQUE carriers
+        if: ${{ inputs.suite == 'transports' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/agent-uplink-openssl/3.5.10/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          reports="$RUNNER_TEMP/http-load/transports"
+          verdict=0
+          python3 -IB scripts/http-load-matrix.py "$reports" --rounds 3 || verdict=$?
+          if [[ -s "$reports/comparison.md" ]]; then
+            cat "$reports/comparison.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$verdict"
       - name: Compare receiver fingerprints using disposable builds
         if: ${{ inputs.suite == 'replay' }}
         shell: bash
@@ -117,7 +138,7 @@ jobs:
           cp "$RUNNER_TEMP/round-trips.md" "$reports/comparison.md"
           cat "$reports/comparison.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Measure validated requests and reconcile origin receipts
-        if: ${{ inputs.suite != 'sockets' && inputs.suite != 'replay' && inputs.suite != 'caller' && inputs.suite != 'http-windows' && inputs.suite != 'concurrency' }}
+        if: ${{ inputs.suite != 'sockets' && inputs.suite != 'replay' && inputs.suite != 'caller' && inputs.suite != 'http-windows' && inputs.suite != 'concurrency' && inputs.suite != 'transports' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -216,6 +237,9 @@ jobs:
           path: |
             ${{ runner.temp }}/http-load/*/report.json
             ${{ runner.temp }}/http-load/*/report.html
+            ${{ runner.temp }}/http-load/transports/comparison.md
+            ${{ runner.temp }}/http-load/transports/*/report.json
+            ${{ runner.temp }}/http-load/transports/*/report.html
             ${{ runner.temp }}/http-load/windows/comparison.md
             ${{ runner.temp }}/http-load/windows/grants-flow-*/report.json
             ${{ runner.temp }}/http-load/windows/grants-flow-*/report.html
