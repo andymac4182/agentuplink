@@ -1,0 +1,644 @@
+//! Opening offers, independent carrier arrival, cancellation and expiry.
+use super::*;
+
+#[path = "cancel_reservations.rs"]
+mod cancel_reservations;
+
+#[test]
+fn http_open_anchor_supports_multiple_strictly_later_slots() {
+    let (mut actor, _key, _carrier, _control) =
+        test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+    register_http_test_export(&mut actor);
+    actor.http_open_enabled = true;
+    let expires = DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(1))
+        .expect("anchor deadline");
+    actor.offer_http_open_anchor("anchor".to_owned(), 1, 1, expires);
+
+    for stream_id in [2, 3] {
+        let mut open = http_open(stream_id, 1_024);
+        open.metadata.insert(
+            tunnel_protocol::http_open::RESERVATION.to_owned(),
+            "anchor".to_owned(),
+        );
+        let reservation = actor
+            .take_http_open_reservation(&open)
+            .expect("reservation is valid")
+            .expect("reservation is present");
+        assert_eq!(reservation.anchor_id, "anchor");
+    }
+    assert_eq!(actor.openings.reserved_streams.len(), 2);
+    assert!(actor.openings.anchors.contains_key("anchor"));
+}
+
+#[test]
+fn http_open_eligibility_requires_the_negotiated_bodyless_read_hint() {
+    let (mut actor, _key, _carrier, _control) =
+        test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+    register_http_test_export(&mut actor);
+    let mut open = http_open(2, 1_024);
+    open.metadata
+        .remove(tunnel_protocol::http_open::BODYLESS_READ_KEY);
+    assert!(!actor.http_open_eligible(&open));
+    open.metadata.insert(
+        tunnel_protocol::http_open::BODYLESS_READ_KEY.to_owned(),
+        tunnel_protocol::http_open::BODYLESS_READ.to_owned(),
+    );
+    open.metadata
+        .insert("body_length".to_owned(), "1".to_owned());
+    assert!(!actor.http_open_eligible(&open));
+    open.metadata
+        .insert("body_length".to_owned(), "0".to_owned());
+    assert!(actor.http_open_eligible(&open));
+}
+
+#[test]
+fn http_open_fixed_post_requires_a_configured_proxy_and_a_matched_session() {
+    use tunnel_protocol::http_open;
+    let (mut actor, _key, _carrier, _control) =
+        test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+    register_http_test_export(&mut actor);
+    let mut open = http_open(2, http_open::POST_EARLY_BYTES as u64);
+    open.metadata.remove(http_open::BODYLESS_READ_KEY);
+    open.metadata
+        .insert(http_open::POST_BYTES_KEY.into(), "65536".into());
+    actor.http_open_256_enabled = true;
+    assert!(!actor.http_open_eligible(&open));
+    actor.config.exports.get_mut("http-svc").unwrap().proxy = Some(crate::HttpProxyConfig {
+        upstream: "http://127.0.0.1:1234".to_owned(),
+        ..Default::default()
+    });
+    assert!(actor.http_open_eligible(&open));
+    actor.http_open_256_enabled = false;
+    assert!(!actor.http_open_eligible(&open));
+}
+
+#[test]
+fn http_open_anchor_indexes_release_and_expire_together() {
+    let (mut actor, _key, _carrier, _control) =
+        test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+    actor.http_open_enabled = true;
+    register_http_test_export(&mut actor);
+    let expires = DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(1))
+        .expect("anchor deadline");
+    actor.offer_http_open_anchor("anchor".to_owned(), 1, 1, expires);
+    assert_eq!(
+        actor.openings.anchor_by_stream.get(&1),
+        Some(&"anchor".to_owned())
+    );
+    assert!(
+        actor
+            .openings
+            .anchor_expiry_mono
+            .get(&expires.monotonic)
+            .is_some_and(|ids| ids.contains("anchor"))
+    );
+
+    let mut open = http_open(2, 1_024);
+    open.metadata.insert(
+        tunnel_protocol::http_open::RESERVATION.to_owned(),
+        "anchor".to_owned(),
+    );
+    actor
+        .take_http_open_reservation(&open)
+        .expect("reservation is valid")
+        .expect("reservation is present");
+    assert!(
+        actor
+            .openings
+            .anchor_streams
+            .get("anchor")
+            .is_some_and(|streams| streams.contains(&2))
+    );
+    actor.release_http_open_reserved_stream(2);
+    assert!(!actor.openings.anchor_streams.contains_key("anchor"));
+
+    let expired = DualDeadline::new(
+        Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("instant"),
+        SystemTime::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("wall clock"),
+        Duration::from_millis(0),
+    )
+    .expect("expired anchor deadline");
+    actor.offer_http_open_anchor("expired".to_owned(), 2, 1, expired);
+    actor
+        .expire_http_open_anchors()
+        .expect("expired anchors are reclaimed");
+    assert!(!actor.openings.anchors.contains_key("expired"));
+    assert!(!actor.openings.anchor_by_stream.contains_key(&2));
+    assert!(
+        actor
+            .openings
+            .anchor_expiry_mono
+            .values()
+            .all(|ids| !ids.contains("expired"))
+    );
+}
+
+#[tokio::test]
+async fn rejected_http_open_tombstone_blocks_late_data_and_reopen() {
+    let (mut actor, key, mut carrier, mut control) =
+        test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+    register_http_test_export(&mut actor);
+    actor.http_open_enabled = true;
+    let mut open = http_open(2, 1_024);
+    open.metadata.insert(
+        tunnel_protocol::http_open::RESERVATION.to_owned(),
+        "missing-anchor".to_owned(),
+    );
+    actor
+        .handle_control(ControlMessage::Open(open.clone()))
+        .await
+        .expect("invalid reservation is refused");
+    assert!(actor.openings.rejected_streams.contains(&2));
+    let rejected = drain_control_messages(&mut control);
+    assert!(rejected.iter().any(|message| {
+        matches!(message, ControlMessage::Rejected(rejected) if rejected.stream_id == 2)
+    }));
+
+    actor
+        .handle_frame(key, Frame::data(1, 1, 2, 1, 0, vec![1]))
+        .await
+        .expect("late data is absorbed by the retired fence");
+    assert!(!actor.openings.escrow.contains_key(&2));
+    assert!(
+        carrier.try_recv().is_err(),
+        "late data does not cause a second reset"
+    );
+
+    let retry = Open {
+        message_id: "different-open-message".to_owned(),
+        ..open
+    };
+    actor
+        .handle_control(ControlMessage::Open(retry))
+        .await
+        .expect("same rejected stream remains refused");
+    assert!(actor.streams.is_empty());
+}
+
+#[tokio::test]
+async fn rejected_id_survives_compaction_with_a_live_offer() {
+    let (mut actor, key, mut carrier, mut control) =
+        test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+    register_http_test_export(&mut actor);
+    actor.http_open_enabled = true;
+    actor.config.limits.max_streams = 2;
+    let expires = actor.new_http_open_deadline().unwrap();
+    actor.offer_http_open_anchor("live".into(), 1, 1, expires);
+    actor.reject_http_open_frame(&key, 2).unwrap();
+    assert!(carrier.try_recv().is_ok());
+    for id in 3..=1100 {
+        actor.note_http_open_rejected(id);
+    }
+    assert!(actor.openings.rejected_through >= 2);
+    assert!(!actor.openings.rejected_streams.contains(&2));
+    assert!(actor.openings.rejected_streams.len() <= 512 + retained_stream_limit(2));
+    actor
+        .handle_frame(key.clone(), Frame::data(1, 1, 2, 1, 0, vec![1]))
+        .await
+        .unwrap();
+    actor
+        .handle_frame(key, Frame::fin(1, 1, 2, 2, 0))
+        .await
+        .unwrap();
+    assert!(actor.openings.escrow.is_empty());
+    assert!(carrier.try_recv().is_err());
+    let mut open = http_open(2, 1024);
+    open.metadata.insert(
+        tunnel_protocol::http_open::RESERVATION.into(),
+        "live".into(),
+    );
+    actor
+        .handle_control(ControlMessage::Open(open))
+        .await
+        .unwrap();
+    assert!(actor.streams.is_empty());
+    assert!(
+        drain_control_messages(&mut control)
+            .iter()
+            .any(|m| { matches!(m, ControlMessage::Rejected(r) if r.stream_id == 2) })
+    );
+}
+
+#[tokio::test]
+async fn early_fin_keeps_all_possible_issuers_until_the_real_offer_is_named() {
+    let (mut actor, key, _carrier, _control) =
+        test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+    register_http_test_export(&mut actor);
+    actor.http_open_enabled = true;
+    let expires = actor.new_http_open_deadline().unwrap();
+    actor.offer_http_open_anchor("first".into(), 1, 1, expires);
+    actor.offer_http_open_anchor("second".into(), 2, 1, expires);
+    actor
+        .handle_frame(key, Frame::fin(1, 1, 3, 1, 0))
+        .await
+        .unwrap();
+    assert!(actor.openings.escrow[&3].anchor_id.is_none());
+    for id in 4..=520 {
+        actor.offer_http_open_anchor(format!("issued-{id}"), id, 1, expires);
+    }
+    assert_eq!(actor.openings.anchors.len(), 512);
+    assert!(actor.openings.anchors.contains_key("first"));
+    assert!(actor.openings.anchors.contains_key("second"));
+    assert!(!actor.openings.anchors.contains_key("issued-4"));
+    let mut open = http_open(3, 1024);
+    open.metadata.insert(
+        tunnel_protocol::http_open::RESERVATION.into(),
+        "first".into(),
+    );
+    actor
+        .handle_control(ControlMessage::Open(open))
+        .await
+        .unwrap();
+    assert_eq!(
+        actor.openings.escrow[&3].anchor_id.as_deref(),
+        Some("first")
+    );
+}
+
+#[tokio::test]
+async fn an_offer_created_after_input_or_an_expired_escrow_cannot_admit_the_stream() {
+    for expired in [true, false] {
+        let (mut actor, key, mut carrier, mut control) =
+            test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+        register_http_test_export(&mut actor);
+        actor.http_open_enabled = true;
+        let expires = actor.new_http_open_deadline().unwrap();
+        actor.offer_http_open_anchor("first".into(), 1, 1, expires);
+        actor
+            .handle_frame(key.clone(), Frame::fin(1, 1, 3, 1, 0))
+            .await
+            .unwrap();
+        let held = actor.openings.escrow.get_mut(&3).unwrap();
+        let mut open = http_open(3, 1024);
+        let selected = if expired {
+            // Exercise the same-turn race: maintenance inside handle_open
+            // both drops these bytes and rejects the stream.
+            held.expires = held.expires.shorten(Duration::ZERO).unwrap();
+            "first"
+        } else {
+            let later = DualDeadline::new(
+                held.received + Duration::from_nanos(1),
+                SystemTime::now(),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+            actor.offer_http_open_anchor("later".into(), 2, 1, later);
+            "later"
+        };
+        open.metadata.insert(
+            tunnel_protocol::http_open::RESERVATION.into(),
+            selected.into(),
+        );
+        actor
+            .handle_control(ControlMessage::Open(open))
+            .await
+            .unwrap();
+        assert!(actor.streams.is_empty());
+        assert!(actor.openings.escrow.is_empty());
+        assert!(actor.openings.reserved_streams.is_empty());
+        assert!(
+            drain_control_messages(&mut control)
+                .iter()
+                .any(|m| { matches!(m, ControlMessage::Rejected(r) if r.stream_id == 3) })
+        );
+        assert!(carrier.try_recv().is_ok());
+        actor
+            .handle_frame(key, Frame::fin(1, 1, 3, 1, 0))
+            .await
+            .unwrap();
+        assert!(carrier.try_recv().is_err());
+        assert!(actor.openings.escrow.is_empty());
+    }
+}
+
+#[test]
+fn early_http_escrow_has_an_explicit_stream_scaled_cap() {
+    let (mut actor, key, mut carrier, _control) =
+        test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+    actor.http_open_enabled = true;
+    actor.config.limits.max_streams = 2;
+    let expires = DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(1))
+        .expect("escrow deadline");
+    for stream_id in [2_u64, 3] {
+        for sequence in 0..tunnel_protocol::http_open::EARLY_FRAMES {
+            actor
+                .escrow_http_open_frame(
+                    key.clone(),
+                    Frame::data(1, 1, stream_id, sequence as u64 + 1, 0, vec![1]).into(),
+                    expires,
+                )
+                .expect("each stream stays within its early-frame cap");
+        }
+    }
+    assert_eq!(actor.openings.escrow_frames, 16);
+    assert_eq!(actor.openings.escrow_bytes, 16);
+    actor
+        .escrow_http_open_frame(key, Frame::data(1, 1, 4, 1, 0, vec![1]).into(), expires)
+        .expect("aggregate overflow is reported by a reset, not a session failure");
+    assert_eq!(actor.openings.escrow_frames, 16);
+    assert!(actor.openings.rejected_streams.contains(&4));
+    assert!(
+        carrier.try_recv().is_ok(),
+        "overflow publishes a bounded reset"
+    );
+}
+
+#[tokio::test]
+async fn canceling_pending_http_open_retire_fences_the_stream_id() {
+    let (mut actor, _key, _carrier, mut control) =
+        test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 1);
+    register_http_test_export(&mut actor);
+    actor.http_open_enabled = true;
+    actor
+        .control_queue
+        .try_send_with_deadline(Message::Text("held".into()), None)
+        .expect("fill the control writer");
+    let expires = DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(1))
+        .expect("anchor deadline");
+    actor.offer_http_open_anchor("anchor".to_owned(), 1, 1, expires);
+    let open = http_open(2, 1_024);
+    let mut open = open;
+    open.metadata.insert(
+        tunnel_protocol::http_open::RESERVATION.to_owned(),
+        "anchor".to_owned(),
+    );
+    actor
+        .handle_control(ControlMessage::Open(open.clone()))
+        .await
+        .expect("OPEN is retained behind control pressure");
+    assert!(actor.pending_open.is_some() || !actor.pending_open_queue.is_empty());
+
+    actor
+        .handle_cancel(Cancel::new(
+            "cancel-pending",
+            "session",
+            1,
+            open.stream_id,
+            open.operation_id.clone(),
+        ))
+        .await
+        .expect("CANCEL removes the pending OPEN synchronously");
+    assert!(actor.pending_open_queue.is_empty());
+    assert!(actor.retired_streams.contains(open.stream_id));
+    assert!(actor.openings.rejected_streams.contains(&open.stream_id));
+
+    let late_confirmation = AuthorizationConfirmed::new(
+        "late-confirmation",
+        "anchor",
+        open.session_id.clone(),
+        open.epoch,
+        open.stream_id,
+        open.message_id.clone(),
+        tunnel_protocol::http_open::nonce(&open, &actor.owner_id, 1),
+        "m2-echo",
+        0,
+        1_000,
+    );
+    actor
+        .handle_authorization_confirmed(late_confirmation)
+        .await
+        .expect("late confirmation after CANCEL is ignored");
+    assert!(actor.openings.pending_auth.is_empty());
+
+    let forget = tunnel_protocol::rotation_control::StreamForget {
+        message_id: "forget-canceled".to_owned(),
+        reply_to: String::new(),
+        session_id: "session".to_owned(),
+        epoch: 1,
+        stream_id: open.stream_id,
+        operation_id: open.operation_id.clone(),
+        direction: Direction::RelayToConnector,
+        final_state: no_stream_forget_state(open.stream_id),
+    };
+    actor
+        .handle_stream_forget(forget)
+        .expect("STREAM_FORGET for a canceled allocation is benign");
+
+    let _ = control.try_recv().expect("free control writer");
+    let retry = Open {
+        message_id: "retry-after-cancel".to_owned(),
+        ..open
+    };
+    actor
+        .handle_control(ControlMessage::Open(retry))
+        .await
+        .expect("the retired stream receives a typed refusal");
+    assert!(actor.streams.is_empty());
+    assert!(actor.pending_open_queue.is_empty());
+}
+
+#[test]
+fn freeze_defers_http_early_reset_until_the_writer_resumes() {
+    let (mut actor, key, mut carrier, _control) =
+        test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+    actor.http_open_enabled = true;
+    let expires = DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(1))
+        .expect("escrow deadline");
+    actor
+        .escrow_http_open_frame(key, Frame::data(1, 1, 2, 1, 0, vec![1]).into(), expires)
+        .expect("early frame is held");
+    actor.apply_admission(AdmissionEvent::Freeze);
+    assert!(actor.openings.escrow.is_empty());
+    assert!(actor.openings.pending_resets.contains_key(&2));
+    assert!(
+        carrier.try_recv().is_err(),
+        "freeze does not emit an unrostered reset"
+    );
+
+    actor.apply_admission(AdmissionEvent::Resume);
+    actor
+        .flush_http_open_pending_resets()
+        .expect("deferred reset flushes after resume");
+    assert!(!actor.openings.pending_resets.contains_key(&2));
+    assert!(carrier.try_recv().is_ok());
+}
+
+#[test]
+fn full_data_writer_defers_http_reset_without_ending_the_session() {
+    let (mut actor, key, mut carrier, _control) = test_actor_with_control_capacity(1, 16);
+    actor.http_open_enabled = true;
+    actor
+        .active
+        .tx
+        .try_send(CarrierCommand::Barrier)
+        .expect("fill the data writer");
+    actor
+        .reject_http_open_frame(&key, 2)
+        .expect("a full writer parks the reset");
+    assert!(actor.openings.pending_resets.contains_key(&2));
+    assert!(matches!(carrier.try_recv(), Ok(CarrierCommand::Barrier)));
+    actor
+        .flush_http_open_pending_resets()
+        .expect("the parked reset flushes after capacity returns");
+    assert!(actor.openings.pending_resets.is_empty());
+    assert!(matches!(carrier.try_recv(), Ok(CarrierCommand::Frame(_))));
+}
+
+#[tokio::test]
+async fn early_http_data_binds_only_after_the_named_open_arrives() {
+    let (mut actor, key, _carrier, _control) =
+        test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+    register_http_test_export(&mut actor);
+    actor.http_open_enabled = true;
+    let expires = DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(1))
+        .expect("anchor deadline");
+    actor.offer_http_open_anchor("old".to_owned(), 1, 1, expires);
+    actor.offer_http_open_anchor("actual".to_owned(), 2, 1, expires);
+
+    let held = Frame::data(1, 1, 3, 1, 0, vec![1, 2, 3]);
+    let early_deadline = actor
+        .anchor_for_early_frame(3, 1)
+        .expect("issued slot accepts early data");
+    actor
+        .escrow_http_open_frame(key.clone(), held.into(), early_deadline)
+        .expect("bounded early data is escrowed");
+    assert_eq!(
+        actor
+            .openings
+            .escrow
+            .get(&3)
+            .and_then(|escrow| escrow.anchor_id.as_deref()),
+        None,
+        "overlapping offers must not be guessed before OPEN"
+    );
+
+    let mut open = http_open(3, 1_024);
+    open.metadata.insert(
+        tunnel_protocol::http_open::RESERVATION.to_owned(),
+        "actual".to_owned(),
+    );
+    actor
+        .handle_control(ControlMessage::Open(open))
+        .await
+        .expect("reserved OPEN is admitted");
+    assert_eq!(
+        actor
+            .openings
+            .escrow
+            .get(&3)
+            .and_then(|escrow| escrow.anchor_id.as_deref()),
+        Some("actual")
+    );
+    assert!(actor.openings.ready.contains(&3));
+    actor
+        .drain_http_open_escrow()
+        .await
+        .expect("escrow drains through normal sequencing");
+    assert_eq!(actor.streams[&3].pending.len(), 1);
+}
+
+#[tokio::test]
+async fn early_reset_discards_the_request_before_a_queued_confirmation_releases_it() {
+    let (mut actor, key, _carrier, _control) =
+        test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+    register_http_test_export(&mut actor);
+    actor.http_open_enabled = true;
+    let deadline = actor.new_http_open_deadline().unwrap();
+    actor.offer_http_open_anchor("anchor".into(), 1, 1, deadline);
+    actor
+        .handle_frame(key.clone(), Frame::data(1, 1, 2, 1, 0, vec![1]))
+        .await
+        .unwrap();
+    actor
+        .handle_frame(
+            key,
+            Frame::reset(1, 1, 2, 2, 0, tunnel_protocol::reset_reason::CANCELLED),
+        )
+        .await
+        .unwrap();
+
+    let mut open = http_open(2, 1024);
+    open.metadata.insert(
+        tunnel_protocol::http_open::RESERVATION.into(),
+        "anchor".into(),
+    );
+    let confirmation = AuthorizationConfirmed::new(
+        "confirmation",
+        "anchor",
+        open.session_id.clone(),
+        open.epoch,
+        open.stream_id,
+        open.message_id.clone(),
+        tunnel_protocol::http_open::nonce(&open, &actor.owner_id, 1),
+        "m2-echo",
+        0,
+        1_000,
+    );
+    actor
+        .handle_control(ControlMessage::Open(open))
+        .await
+        .unwrap();
+    actor
+        .hold_pending_http_authorization(2, PendingHttpAuthorization::Confirmed(confirmation))
+        .unwrap();
+    actor.progress_http_openings().await.unwrap();
+    let stream = &actor.streams[&2];
+    assert!(stream.peer_reset_discarded_record);
+    assert!(stream.input.reset());
+    assert!(stream.pending.is_empty());
+    assert_eq!(stream.pending_bytes, 0);
+    assert!(actor.openings.pending_auth.is_empty());
+    assert!(actor.openings.escrow.is_empty());
+}
+
+#[tokio::test]
+async fn confirmation_waits_for_a_queued_reserved_open_and_is_applied_once_admitted() {
+    let (mut actor, _key, _carrier, mut control) =
+        test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 2);
+    register_http_test_export(&mut actor);
+    actor.http_open_enabled = true;
+    let expires = DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(1))
+        .expect("anchor deadline");
+    actor.offer_http_open_anchor("anchor".to_owned(), 1, 1, expires);
+
+    actor
+        .control_queue
+        .try_send_with_deadline(Message::Text("held".into()), None)
+        .expect("one control slot is occupied");
+    actor
+        .control_queue
+        .try_send_with_deadline(Message::Text("held-again".into()), None)
+        .expect("both control slots are occupied");
+    let mut open = http_open(2, 1_024);
+    open.metadata.insert(
+        tunnel_protocol::http_open::RESERVATION.to_owned(),
+        "anchor".to_owned(),
+    );
+    let confirmation = AuthorizationConfirmed::new(
+        "confirmation",
+        "anchor",
+        open.session_id.clone(),
+        open.epoch,
+        open.stream_id,
+        open.message_id.clone(),
+        tunnel_protocol::http_open::nonce(&open, &actor.owner_id, 1),
+        "m2-echo",
+        0,
+        1_000,
+    );
+    actor
+        .handle_control(ControlMessage::Open(open))
+        .await
+        .expect("OPEN is retained behind bounded control pressure");
+    assert!(actor.streams.is_empty());
+    actor
+        .handle_authorization_confirmed(confirmation)
+        .await
+        .expect("the exact answer is held, not dropped");
+    assert_eq!(actor.openings.pending_auth.len(), 1);
+
+    let _ = control.try_recv().expect("free the occupied control slot");
+    actor
+        .flush_pending_open()
+        .expect("OPEN now admits atomically");
+    actor
+        .drain_pending_http_authorization()
+        .await
+        .expect("held confirmation applies after admission");
+    assert!(actor.streams[&2].auth.confirmed());
+    assert!(actor.openings.pending_auth.is_empty());
+}

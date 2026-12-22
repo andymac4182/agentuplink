@@ -16,12 +16,13 @@ use crate::rotation_control::{
     RecoveryBegin, RecoveryClosed, Resume, Resumed, RotateAbort, RotateAborted,
     RotateCandidateFailed, RotateCommit, RotateCommitted, RotateComplete, RotateDrained,
     RotateFrozen, RotatePrepare, RotateQuiesce, RotateRequest, RotateRetire, RotateRetired,
-    StreamForget, validate_recovery_begin, validate_recovery_closed, validate_resume,
-    validate_resumed, validate_rotate_abort, validate_rotate_aborted,
-    validate_rotate_candidate_failed, validate_rotate_commit, validate_rotate_committed,
-    validate_rotate_complete, validate_rotate_drained, validate_rotate_frozen,
-    validate_rotate_prepare, validate_rotate_quiesce, validate_rotate_request,
-    validate_rotate_retire, validate_rotate_retired, validate_stream_forget,
+    StreamForget, validate_recovery_begin_with_limit, validate_recovery_closed,
+    validate_resume_with_limit, validate_resumed_with_limit, validate_roster_limit,
+    validate_rotate_abort, validate_rotate_aborted, validate_rotate_candidate_failed,
+    validate_rotate_commit, validate_rotate_committed, validate_rotate_complete,
+    validate_rotate_drained_with_limit, validate_rotate_frozen_with_limit, validate_rotate_prepare,
+    validate_rotate_quiesce_with_limit, validate_rotate_request, validate_rotate_retire,
+    validate_rotate_retired, validate_stream_forget,
 };
 
 /// Maximum encoded control message size, inclusive.
@@ -582,6 +583,14 @@ pub struct Opened {
     pub send_window: u64,
     #[serde(with = "decimal_u64")]
     pub receive_window: u64,
+    /// With http-open-v1, this OPENED's random ID also reserves a bounded
+    /// range of future stream IDs on this generation. It grants no access.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_decimal_u64"
+    )]
+    pub http_open_generation: Option<u64>,
 }
 
 impl Opened {
@@ -606,6 +615,7 @@ impl Opened {
             operation_id: operation_id.into(),
             send_window,
             receive_window,
+            http_open_generation: None,
         }
     }
 }
@@ -1258,6 +1268,16 @@ impl ControlMessage {
 
     /// Validate IDs, bounded collections, and message-specific limits.
     pub fn validate(&self) -> Result<(), ControlError> {
+        self.validate_with_roster_limit(MAX_LIST_ENTRIES)
+    }
+
+    /// Validate a control message under an explicitly selected rotation
+    /// roster profile.  Generic control collections remain at
+    /// [`MAX_LIST_ENTRIES`]; only rotation, fence, drain and resume values
+    /// use `maximum`.  Callers must pass 256 only after the authenticated
+    /// endpoints have negotiated the compact roster capability.
+    pub fn validate_with_roster_limit(&self, maximum: usize) -> Result<(), ControlError> {
+        validate_roster_limit(maximum)?;
         validate_message_id(self.message_id())?;
         match self {
             Self::Hello(message) => {
@@ -1327,6 +1347,9 @@ impl ControlMessage {
                 validate_id("session_id", &message.session_id)?;
                 validate_nonzero_counter("stream_id", message.stream_id)?;
                 validate_id("operation_id", &message.operation_id)?;
+                if let Some(generation) = message.http_open_generation {
+                    validate_nonzero_counter("http_open_generation", generation)?;
+                }
             }
             Self::Rejected(message) => {
                 validate_id("reply_to", &message.reply_to)?;
@@ -1385,9 +1408,9 @@ impl ControlMessage {
             Self::OwnerFenced(message) => message.validate()?,
             Self::RotateRequest(message) => validate_rotate_request(message)?,
             Self::RotatePrepare(message) => validate_rotate_prepare(message)?,
-            Self::RotateQuiesce(message) => validate_rotate_quiesce(message)?,
-            Self::RotateFrozen(message) => validate_rotate_frozen(message)?,
-            Self::RotateDrained(message) => validate_rotate_drained(message)?,
+            Self::RotateQuiesce(message) => validate_rotate_quiesce_with_limit(message, maximum)?,
+            Self::RotateFrozen(message) => validate_rotate_frozen_with_limit(message, maximum)?,
+            Self::RotateDrained(message) => validate_rotate_drained_with_limit(message, maximum)?,
             Self::RotateCommit(message) => validate_rotate_commit(message)?,
             Self::RotateCommitted(message) => validate_rotate_committed(message)?,
             Self::RotateRetire(message) => validate_rotate_retire(message)?,
@@ -1397,9 +1420,9 @@ impl ControlMessage {
             Self::RotateAborted(message) => validate_rotate_aborted(message)?,
             Self::RotateCandidateFailed(message) => validate_rotate_candidate_failed(message)?,
             Self::StreamForget(message) => validate_stream_forget(message)?,
-            Self::Resume(message) => validate_resume(message)?,
-            Self::Resumed(message) => validate_resumed(message)?,
-            Self::RecoveryBegin(message) => validate_recovery_begin(message)?,
+            Self::Resume(message) => validate_resume_with_limit(message, maximum)?,
+            Self::Resumed(message) => validate_resumed_with_limit(message, maximum)?,
+            Self::RecoveryBegin(message) => validate_recovery_begin_with_limit(message, maximum)?,
             Self::RecoveryClosed(message) => validate_recovery_closed(message)?,
             Self::PrincipalSessionsEnd(message) => {
                 validate_id("session_id", &message.session_id)?;
@@ -1425,7 +1448,17 @@ impl ControlMessage {
 
 /// Encode a validated control message, enforcing the inclusive byte bound.
 pub fn encode_control(message: &ControlMessage) -> Result<Vec<u8>, ControlError> {
-    message.validate()?;
+    encode_control_with_roster_limit(message, MAX_LIST_ENTRIES)
+}
+
+/// Encode a control message under an explicitly negotiated rotation roster
+/// limit.  The legacy entry point above remains byte-for-byte compatible for
+/// all messages accepted by the 128-entry profile.
+pub fn encode_control_with_roster_limit(
+    message: &ControlMessage,
+    maximum: usize,
+) -> Result<Vec<u8>, ControlError> {
+    message.validate_with_roster_limit(maximum)?;
     let encoded = serde_json::to_vec(message).map_err(ControlError::Json)?;
     if encoded.len() > message.encoded_limit() {
         return Err(ControlError::MessageTooLarge {
@@ -1438,6 +1471,16 @@ pub fn encode_control(message: &ControlMessage) -> Result<Vec<u8>, ControlError>
 
 /// Decode one complete bounded control message and reject unknown fields.
 pub fn decode_control(encoded: &[u8]) -> Result<ControlMessage, ControlError> {
+    decode_control_with_roster_limit(encoded, MAX_LIST_ENTRIES)
+}
+
+/// Decode one complete bounded control message under an explicitly
+/// negotiated rotation roster limit.  The 32 KiB hard bound and all generic
+/// list bounds remain unchanged at every profile.
+pub fn decode_control_with_roster_limit(
+    encoded: &[u8],
+    maximum: usize,
+) -> Result<ControlMessage, ControlError> {
     if encoded.len() > MAX_CONTROL_MESSAGE_BYTES {
         return Err(ControlError::MessageTooLarge {
             length: encoded.len(),
@@ -1445,7 +1488,7 @@ pub fn decode_control(encoded: &[u8]) -> Result<ControlMessage, ControlError> {
         });
     }
     let message = serde_json::from_slice::<ControlMessage>(encoded).map_err(ControlError::Json)?;
-    message.validate()?;
+    message.validate_with_roster_limit(maximum)?;
     if encoded.len() > message.encoded_limit() {
         return Err(ControlError::MessageTooLarge {
             length: encoded.len(),
@@ -2000,6 +2043,12 @@ impl std::error::Error for ControlError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rotation_control::{
+        DrainProof, FenceSnapshot, MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES, RecoveryBegin,
+        ResumeDirectionState, ResumeStage, RotateDrained, RotateFrozen, RotateQuiesce,
+        RotationAttemptIdentity, StreamAck, StreamFence, StreamRoster,
+    };
+    use crate::sequence::Direction;
 
     fn result_status(detail: Option<ResultDetail>) -> ControlMessage {
         ControlMessage::ResultStatus(ResultStatus::new(
@@ -2063,6 +2112,166 @@ mod tests {
 
     fn ping() -> ControlMessage {
         ControlMessage::Ping(Ping::new("m-1", "session-1", 7, u64::MAX))
+    }
+
+    fn negotiated_stream_ids() -> Vec<u64> {
+        (1..=MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES as u64).collect()
+    }
+
+    fn negotiated_attempt() -> RotationAttemptIdentity {
+        RotationAttemptIdentity::new("session", 7, "owner", "rotation", 3, 4, "old", "new")
+    }
+
+    fn negotiated_resume_entries() -> Vec<ResumeDirectionState> {
+        negotiated_stream_ids()
+            .into_iter()
+            .map(|stream_id| {
+                ResumeDirectionState::new(stream_id, 1, 1, 1, 1, 0, 0, 1, 1, None, None, None)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn legacy_control_codec_is_byte_exact_and_high_codec_is_explicit() {
+        let message = ping();
+        let canonical = serde_json::to_vec(&message).expect("canonical ping");
+        assert_eq!(encode_control(&message).expect("legacy ping"), canonical);
+        assert_eq!(
+            encode_control_with_roster_limit(&message, MAX_LIST_ENTRIES)
+                .expect("explicit legacy ping"),
+            canonical
+        );
+        assert_eq!(decode_control(&canonical).expect("legacy decode"), message);
+        assert_eq!(
+            decode_control_with_roster_limit(&canonical, MAX_LIST_ENTRIES)
+                .expect("explicit legacy decode"),
+            message
+        );
+    }
+
+    #[test]
+    fn negotiated_control_codec_accepts_only_the_bound_roster_fields() {
+        let entries = negotiated_resume_entries();
+        let message = ControlMessage::Resume(Resume {
+            message_id: "resume".to_owned(),
+            reply_to: String::new(),
+            attempt: negotiated_attempt(),
+            snapshot_id: "snapshot".to_owned(),
+            stage: ResumeStage::Snapshot,
+            direction: Direction::RelayToConnector,
+            reconnect_credential: None,
+            entries,
+            remaining_ms: 30_000,
+        });
+        let encoded =
+            encode_control_with_roster_limit(&message, MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES)
+                .expect("negotiated resume encode");
+        assert!(encoded.len() <= MAX_CONTROL_MESSAGE_BYTES);
+        assert!(
+            encode_control(&message).is_err(),
+            "legacy codec must stay at 128"
+        );
+        assert!(
+            decode_control(&encoded).is_err(),
+            "legacy decoder must stay at 128"
+        );
+        assert_eq!(
+            decode_control_with_roster_limit(&encoded, MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES,)
+                .expect("negotiated resume decode"),
+            message
+        );
+        assert!(matches!(
+            message.validate_with_roster_limit(129),
+            Err(ControlError::InvalidRotationPolicy { .. })
+        ));
+
+        let mut hello = Hello::new("hello", "connector", 1, 1);
+        hello.features = (0..=MAX_LIST_ENTRIES)
+            .map(|index| format!("feature-{index}"))
+            .collect();
+        assert!(matches!(
+            ControlMessage::Hello(hello)
+                .validate_with_roster_limit(MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES,),
+            Err(ControlError::TooManyEntries {
+                field: "feature",
+                maximum: MAX_LIST_ENTRIES,
+            })
+        ));
+    }
+
+    #[test]
+    fn negotiated_control_codec_routes_all_roster_message_variants() {
+        let stream_ids = negotiated_stream_ids();
+        let fences = FenceSnapshot::new(
+            "snapshot",
+            stream_ids
+                .iter()
+                .map(|stream_id| StreamFence::new(*stream_id, Direction::RelayToConnector, 1))
+                .collect(),
+        );
+        let acks = stream_ids
+            .iter()
+            .map(|stream_id| StreamAck::new(*stream_id, 1))
+            .collect();
+        let roster = StreamRoster::new("snapshot", stream_ids);
+        let attempt = negotiated_attempt();
+        let messages = vec![
+            ControlMessage::RotateQuiesce(RotateQuiesce {
+                message_id: "quiesce".to_owned(),
+                reply_to: "request".to_owned(),
+                attempt: attempt.clone(),
+                roster: roster.clone(),
+                remaining_ms: 30_000,
+            }),
+            ControlMessage::RotateFrozen(RotateFrozen {
+                message_id: "frozen".to_owned(),
+                reply_to: "request".to_owned(),
+                attempt: attempt.clone(),
+                snapshot: fences,
+            }),
+            ControlMessage::RotateDrained(RotateDrained {
+                message_id: "drained".to_owned(),
+                reply_to: "request".to_owned(),
+                attempt: attempt.clone(),
+                proof: DrainProof::new(
+                    "snapshot",
+                    "a".repeat(64),
+                    Direction::RelayToConnector,
+                    acks,
+                ),
+            }),
+            ControlMessage::RecoveryBegin(RecoveryBegin {
+                message_id: "recovery".to_owned(),
+                reply_to: "request".to_owned(),
+                attempt,
+                episode_id: "episode".to_owned(),
+                attempt_no: 1,
+                roster,
+                remaining_ms: 30_000,
+            }),
+            ControlMessage::Resume(Resume {
+                message_id: "resume".to_owned(),
+                reply_to: "request".to_owned(),
+                attempt: negotiated_attempt(),
+                snapshot_id: "snapshot".to_owned(),
+                stage: ResumeStage::Snapshot,
+                direction: Direction::RelayToConnector,
+                reconnect_credential: None,
+                entries: negotiated_resume_entries(),
+                remaining_ms: 30_000,
+            }),
+        ];
+        for message in messages {
+            let encoded =
+                encode_control_with_roster_limit(&message, MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES)
+                    .expect("negotiated roster message encode");
+            assert!(encoded.len() <= MAX_CONTROL_MESSAGE_BYTES);
+            assert_eq!(
+                decode_control_with_roster_limit(&encoded, MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES,)
+                    .expect("negotiated roster message decode"),
+                message
+            );
+        }
     }
 
     #[test]

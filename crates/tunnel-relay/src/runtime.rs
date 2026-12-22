@@ -586,6 +586,10 @@ pub struct RelaySnapshot {
     /// HTTP OPENs by initial response credit, in disjoint KiB buckets
     /// of up to 128, 256, 512 and 1,024. Excludes filesystem streams.
     pub http_initial_response_windows: [u64; 4],
+    /// Queued ordinary and reserved HTTP OPENs, followed by the subset
+    /// of reserved OPENs with a first DATA frame queued before OPENED.
+    /// These counters give no evidence of dispatch at the origin.
+    pub http_openings: [u64; 3],
     /// Delayed HTTP and 9P response credit first published on a later
     /// read, an early command retry, or a maintenance or activation sweep.
     pub http_delayed_credit_bytes: [u64; 3],

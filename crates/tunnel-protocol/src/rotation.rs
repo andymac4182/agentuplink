@@ -35,6 +35,12 @@ pub const DEFAULT_RECOVERY_TIMEOUT_MS: RotationTime = 30_000;
 pub const MAX_RECOVERY_TIMEOUT_MS: RotationTime = DEFAULT_RECOVERY_TIMEOUT_MS;
 /// Hard maximum for a drain roster.
 pub const MAX_ROSTER_ENTRIES: usize = 128;
+/// Maximum roster available to a mutually negotiated HTTP rotation profile.
+///
+/// `MAX_ROSTER_ENTRIES` remains the legacy/default limit.  This larger value
+/// is intentionally separate from `control::MAX_LIST_ENTRIES`, which bounds
+/// unrelated control collections and must not grow with this profile.
+pub const MAX_NEGOTIATED_ROSTER_ENTRIES: usize = 256;
 /// One control socket plus two data sockets is the maximum transition shape.
 pub const MAX_DATA_SOCKETS: u8 = 2;
 /// The control socket is present in every non-closed state.
@@ -174,9 +180,12 @@ impl RotationConfig {
                 "recovery timeout exceeds the 30-second protocol bound",
             ));
         }
-        if self.max_roster_entries == 0 || self.max_roster_entries > MAX_ROSTER_ENTRIES {
+        if self.max_roster_entries == 0
+            || (self.max_roster_entries > MAX_ROSTER_ENTRIES
+                && self.max_roster_entries != MAX_NEGOTIATED_ROSTER_ENTRIES)
+        {
             return Err(RotationError::InvalidConfig(
-                "roster size exceeds the protocol hard bound",
+                "roster size must be within the legacy 128-entry limit or exactly the negotiated 256-entry limit",
             ));
         }
         Ok(())
@@ -316,6 +325,16 @@ pub struct ValidatedRecovery {
 }
 
 impl ValidatedRecovery {
+    #[cfg(test)]
+    pub(crate) fn test_with_replay(stream_id: u64, replay: Vec<ReplayRange>) -> Self {
+        Self {
+            stream_id,
+            replay,
+            failures: Vec::new(),
+            ready: false,
+        }
+    }
+
     /// Convert a successful sequence-agent plan into a payload-free verdict.
     /// The sequence module has already checked terminal, credit, ACK and
     /// retained-history invariants before this conversion.
@@ -1066,7 +1085,7 @@ impl RotationState {
         let Some(fences) = attempt.progress.frozen_fence(direction) else {
             return Err(RotationError::MissingFrozenFence { direction });
         };
-        if proof.fence_digest != digest_for_snapshot(fences)? {
+        if proof.fence_digest != digest_for_snapshot_with_limit(fences, maximum)? {
             return Err(RotationError::FenceDigestMismatch);
         }
         if proof.ack_cursors.len() > maximum {
@@ -2158,7 +2177,7 @@ fn validate_fence_snapshot(
     // call it here so state-machine inputs receive the same bounds as wire
     // messages.  Empty snapshots are valid because `direction` is explicit.
     snapshot
-        .digest()
+        .digest_with_limit(maximum)
         .map_err(|_| RotationError::FenceDigestUnavailable)?;
     Ok(())
 }
@@ -2177,9 +2196,17 @@ fn same_fence_roster(left: &FenceSnapshot, right: &FenceSnapshot) -> bool {
     left_ids == right_ids
 }
 
+#[cfg(test)]
 fn digest_for_snapshot(snapshot: &FenceSnapshot) -> Result<String, RotationError> {
+    digest_for_snapshot_with_limit(snapshot, MAX_ROSTER_ENTRIES)
+}
+
+fn digest_for_snapshot_with_limit(
+    snapshot: &FenceSnapshot,
+    maximum: usize,
+) -> Result<String, RotationError> {
     snapshot
-        .digest()
+        .digest_with_limit(maximum)
         .map_err(|_| RotationError::FenceDigestUnavailable)
 }
 
@@ -2524,7 +2551,7 @@ impl std::error::Error for RotationError {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rotation_control::StreamFence;
+    use crate::rotation_control::{StreamAck, StreamFence};
 
     fn state() -> RotationState {
         RotationState::new(
@@ -3774,6 +3801,98 @@ mod tests {
             RotationState::new("session", "owner", 7, 3, "data-old", config),
             Err(RotationError::InvalidConfig(_))
         ));
+    }
+
+    #[test]
+    fn rotation_config_accepts_only_the_legacy_or_negotiated_roster_limits() {
+        let config = RotationConfig {
+            max_roster_entries: MAX_NEGOTIATED_ROSTER_ENTRIES,
+            ..RotationConfig::default()
+        };
+        assert!(config.validate().is_ok());
+        let config = RotationConfig {
+            max_roster_entries: MAX_NEGOTIATED_ROSTER_ENTRIES + 1,
+            ..RotationConfig::default()
+        };
+        assert!(matches!(
+            config.validate(),
+            Err(RotationError::InvalidConfig(_))
+        ));
+        let config = RotationConfig {
+            max_roster_entries: 129,
+            ..RotationConfig::default()
+        };
+        assert!(matches!(
+            config.validate(),
+            Err(RotationError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn negotiated_256_rotation_preserves_ordered_direction_fences_and_drain_proofs() {
+        let config = RotationConfig {
+            max_roster_entries: MAX_NEGOTIATED_ROSTER_ENTRIES,
+            ..RotationConfig::new(100, 10, 30).expect("valid timings")
+        };
+        let mut machine = RotationState::new("session", "owner", 7, 3, "data-old", config)
+            .expect("valid 256-entry state");
+        let identity = attempt(4);
+        let stream_ids = (1_u64..=MAX_NEGOTIATED_ROSTER_ENTRIES as u64).collect::<Vec<_>>();
+        machine.prepare(identity.clone(), 0).expect("prepare");
+        machine
+            .candidate_ready(&identity, 1)
+            .expect("candidate ready");
+        machine
+            .quiesce(
+                &identity,
+                StreamRoster::new("snapshot", stream_ids.clone()),
+                2,
+            )
+            .expect("quiesce");
+        for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
+            machine
+                .frozen(
+                    &identity,
+                    FenceSnapshot::new(
+                        "snapshot",
+                        stream_ids
+                            .iter()
+                            .map(|stream_id| StreamFence::new(*stream_id, direction, 1))
+                            .collect(),
+                    ),
+                    direction,
+                    3,
+                )
+                .expect("ordered fence");
+        }
+        for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
+            machine
+                .drained(
+                    &identity,
+                    DrainProof::new(
+                        "snapshot",
+                        digest_for_snapshot_with_limit(
+                            machine
+                                .attempt
+                                .as_ref()
+                                .expect("attempt")
+                                .progress
+                                .frozen_fence(direction)
+                                .expect("fence"),
+                            MAX_NEGOTIATED_ROSTER_ENTRIES,
+                        )
+                        .expect("fence digest"),
+                        direction,
+                        stream_ids
+                            .iter()
+                            .map(|stream_id| StreamAck::new(*stream_id, 1))
+                            .collect(),
+                    ),
+                    4,
+                )
+                .expect("complete drain proof");
+        }
+        assert_eq!(machine.phase(), RotationPhase::Committing);
     }
 
     #[test]

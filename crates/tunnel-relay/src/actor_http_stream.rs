@@ -131,6 +131,8 @@ enum StatusGrace {
 
 /// Per-stream HTTP state on the owner.
 pub(crate) struct HttpStreamState {
+    /// Peer reserved the start of this stream before the owner sent OPEN.
+    pub(super) reserved_open: Option<tunnel_protocol::http_open::InitialRequest>,
     chunks: VecDeque<Vec<u8>>,
     /// Fixed by OPEN. Credit advances by the bytes the reader consumes.
     receive_window: usize,
@@ -308,15 +310,44 @@ impl HttpWindows {
     /// legacy method is intentional: old split-v1 exits retain their exact
     /// admission and reservation behavior, while the new profile cannot be
     /// selected accidentally by a Standard relay.
+    #[cfg(test)]
     pub(super) fn negotiate_configured(
         budget: &QueueBudget,
         features: &[String],
         selected: HttpWindow,
     ) -> Self {
+        Self::negotiate_configured_with_pool(budget, features, selected, false, false)
+    }
+
+    /// Negotiate the explicit larger aggregate pool only when the peer named
+    /// its separate capability.  Keeping this as a distinct entry point lets
+    /// old callers retain the 20 MiB profile even when their per-stream
+    /// ceiling is 512 or 1024 KiB.
+    pub(super) fn negotiate_configured_with_pool(
+        budget: &QueueBudget,
+        features: &[String],
+        selected: HttpWindow,
+        large_pool: bool,
+        large_profile_256: bool,
+    ) -> Self {
+        let large_pool = large_pool && selected.large_pool_selected(features);
+        let large_profile_256 = large_profile_256
+            && tunnel_protocol::http_open::advertised_once(
+                features,
+                tunnel_protocol::http_open::PROFILE_256_FEATURE,
+            );
         if !selected.is_standard() && selected.select(features) == selected {
             return Self::Large {
                 selected,
-                response_pool: tunnel_http_bridge::stream::ResponseBudget::extended(),
+                response_pool: if large_pool {
+                    if large_profile_256 {
+                        tunnel_http_bridge::stream::ResponseBudget::extended_large_256()
+                    } else {
+                        tunnel_http_bridge::stream::ResponseBudget::extended_large()
+                    }
+                } else {
+                    tunnel_http_bridge::stream::ResponseBudget::extended()
+                },
             };
         }
         Self::negotiate(budget, features)
@@ -547,23 +578,29 @@ pub(crate) struct HttpStreamRegistration {
 /// owns the bounded ingress slot and the untouched request body.
 pub(super) enum HttpAdmission {
     Admitted(HttpStreamRegistration),
-    Wait(Box<LegacyWait>),
+    Wait(Box<HttpAdmissionWait>),
 }
 
-pub(super) struct LegacyWait {
-    pub(super) closed: Vec<CancellationToken>,
+pub(super) struct HttpAdmissionWait {
+    /// Legacy readers signal closure individually. A busy proxy shares
+    /// one lazy wake for the next actual stream retirement.
+    pub(super) wake: Vec<CancellationToken>,
     pub(super) session: SessionKey,
     pub(super) consumer: AuthenticatedConsumer,
     pub(super) grant: GrantSnapshot,
     pub(super) request_id: Option<String>,
 }
 
-impl LegacyWait {
-    pub(super) async fn reader_closed(&self) {
+impl HttpAdmissionWait {
+    pub(super) async fn capacity_available(&self) {
         use futures_util::StreamExt as _;
 
+        if let [only] = self.wake.as_slice() {
+            only.cancelled().await;
+            return;
+        }
         let mut waiting = self
-            .closed
+            .wake
             .iter()
             .map(CancellationToken::cancelled)
             .collect::<futures_util::stream::FuturesUnordered<_>>();
@@ -608,6 +645,8 @@ pub(crate) struct HttpMaintenance {
     /// One bucket per HTTP OPEN queued for the first time. A queued OPEN
     /// alone says nothing about authorization or a side effect at the exit.
     pub(super) initial_response_windows: [u64; 4],
+    /// Ordinary and reserved OPENs, then reserved first DATA before OPENED.
+    pub(super) openings: [u64; 3],
     /// Only previously unadvertised bytes on HTTP and 9P streams. Each
     /// increase counts once, when the writer first accepts the new limit.
     pub(super) delayed_credit_on_read: u64,
@@ -790,6 +829,7 @@ impl HttpStreamState {
         let freeze_rx = freeze_tx.signal();
         (
             Self {
+                reserved_open: None,
                 chunks: VecDeque::new(),
                 receive_window,
                 buffered: 0,
@@ -1491,7 +1531,7 @@ impl RelayActor {
             };
             if stream.operation_id != operation_id
                 || stream.terminal
-                || stream.admission.open_pending()
+                || (stream.admission.open_pending() && !stream.reserved_http())
             {
                 return false;
             }
@@ -1610,7 +1650,7 @@ impl RelayActor {
             };
             if stream.operation_id != operation_id
                 || stream.terminal
-                || stream.admission.open_pending()
+                || (stream.admission.open_pending() && !stream.reserved_http())
             {
                 return outcome;
             }
@@ -2326,6 +2366,55 @@ mod tests {
         assert!(selected.is_standard());
         assert!(!policy.is_extended());
         assert_eq!(policy.for_open(), (WINDOW, WINDOW));
+    }
+
+    #[test]
+    fn extended_http_large_pool_requires_the_separate_peer_capability() {
+        let split = tunnel_protocol::HTTP_WINDOW_SPLIT_FEATURE.to_owned();
+        let max = tunnel_protocol::HttpWindow::MiB1
+            .feature()
+            .unwrap()
+            .to_owned();
+        let pool = tunnel_protocol::HTTP_WINDOW_LARGE_POOL_FEATURE.to_owned();
+        let profile_256 = tunnel_protocol::http_open::PROFILE_256_FEATURE.to_owned();
+        let features = vec![split, max, pool, profile_256];
+        let budget = QueueBudget::new(tunnel_protocol::HttpWindow::RELAY_QUEUE_BYTES);
+        let selected = tunnel_protocol::HttpWindow::MiB1.select(&features);
+
+        let mut ordinary =
+            HttpWindows::negotiate_configured_with_pool(&budget, &features, selected, false, false);
+        let mut large =
+            HttpWindows::negotiate_configured_with_pool(&budget, &features, selected, true, false);
+        for _ in 0..21 {
+            let (state, _) =
+                HttpStreamState::new(false, selected.bytes(), HTTP_FORWARD_STREAM_OPERATION);
+            ordinary.reserve(&state);
+            large.reserve(&state);
+        }
+        assert_eq!(ordinary.for_open(), (128 * 1024, 128 * 1024));
+        assert_eq!(large.for_open(), (512 * 1024, 512 * 1024));
+
+        let mut large_256 =
+            HttpWindows::negotiate_configured_with_pool(&budget, &features, selected, true, true);
+        let mut total = 0;
+        for _ in 0..tunnel_http_bridge::stream::ResponseBudget::LARGE_PROFILE_SLOTS {
+            let (_, grant) = large_256.for_open();
+            assert!((64 * 1024..=selected.bytes()).contains(&grant));
+            total += grant;
+            let (state, _) = HttpStreamState::new(false, grant, HTTP_FORWARD_STREAM_OPERATION);
+            large_256.reserve(&state);
+        }
+        assert!(total <= tunnel_http_bridge::stream::ResponseBudget::EXTENDED_LARGE_POOL_BYTES);
+
+        let without_pool = features[..2].to_vec();
+        let fallback = HttpWindows::negotiate_configured_with_pool(
+            &budget,
+            &without_pool,
+            selected,
+            true,
+            false,
+        );
+        assert_eq!(fallback.for_open(), (selected.bytes(), selected.bytes()));
     }
 
     #[test]

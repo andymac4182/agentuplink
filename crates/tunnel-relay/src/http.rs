@@ -4426,6 +4426,7 @@ async fn handle_peer_device_control(
     };
     let key = registration.key.clone();
     let welcome = registration.welcome;
+    let max_roster_entries = registration.max_roster_entries;
     let mut outbound = registration.rx;
     let mut cleanup = handle.control_cleanup_guard(key.clone());
     let peer_idle_timeout = recv.idle_timeout();
@@ -4456,7 +4457,8 @@ async fn handle_peer_device_control(
                         break;
                     }
                     let message =
-                        wire::parse_control(record.body()).map_err(|_| PeerRuntimeError::Closed)?;
+                        wire::parse_control_with_roster_limit(record.body(), max_roster_entries)
+                            .map_err(|_| PeerRuntimeError::Closed)?;
                     handle
                         .inbound_control(key.clone(), message)
                         .await
@@ -5264,6 +5266,7 @@ async fn handle_control(
         }
     };
     let key = registration.key.clone();
+    let max_roster_entries = registration.max_roster_entries;
     let mut cleanup = handle.control_cleanup_guard(key.clone());
     if !send_device_socket(&mut socket, Message::Text(registration.welcome.into())).await {
         finish_control_task(&handle, key, TaskClosureCause::WriteFailed, &mut cleanup).await;
@@ -5304,7 +5307,10 @@ async fn handle_control(
                 liveness.observe_inbound(tokio::time::Instant::now());
                 match inbound {
                     Some(Ok(Message::Text(text))) if text.len() <= MAX_CONTROL_BYTES => {
-                        if let Ok(message) = wire::parse_control(text.as_bytes()) {
+                        if let Ok(message) = wire::parse_control_with_roster_limit(
+                            text.as_bytes(),
+                            max_roster_entries,
+                        ) {
                             let _ = handle.inbound_control(key.clone(), message).await;
                         } else { closure_cause = TaskClosureCause::ProtocolError; break; }
                     }

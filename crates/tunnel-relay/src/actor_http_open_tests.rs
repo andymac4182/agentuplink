@@ -1,0 +1,389 @@
+//! Exercise both orders of the independent control and data carriers, with
+//! the same actor and catalog lookup used by the ordinary HTTP fixture.
+
+use super::*;
+use crate::actor::{Command, HttpAdmission, Reservations, TERMINAL_STREAM_CHALLENGE_REASON};
+use tunnel_protocol::{Open, Rejected, http_open};
+
+impl HttpFixture {
+    async fn reserved_read() -> (Self, Open, Command) {
+        let mut fixture = Self::new(1).await;
+        let mut offers = Reservations::negotiated(true);
+        let mut previous = Opened::new(
+            "prior",
+            "request",
+            &fixture.key.session_id,
+            EPOCH,
+            1,
+            "op",
+            4096,
+            4096,
+        );
+        previous.http_open_generation = Some(GENERATION);
+        offers.observe(&previous, GENERATION, std::time::Instant::now());
+        fixture
+            .actor
+            .session_mut(&fixture.key)
+            .unwrap()
+            .http_openings = offers;
+        let HttpAdmission::Admitted(registration) = fixture
+            .start_http_request(1, crate::actor::HttpOpening::BodylessRead)
+            .await
+            .unwrap()
+        else {
+            panic!("reserved stream must be admitted locally");
+        };
+        fixture.registrations.push(registration);
+        let ControlMessage::Open(open) = fixture.recv_control().await else {
+            panic!("expected OPEN");
+        };
+        assert_eq!(open.stream_id, 2);
+        assert_eq!(
+            open.metadata[http_open::BODYLESS_READ_KEY],
+            http_open::BODYLESS_READ
+        );
+        assert_eq!(open.metadata[http_open::RESERVATION], "prior");
+        assert!(fixture.stream(2).authorization_in_flight);
+        assert!(fixture.stream(2).admission.open_pending());
+        let command = tokio::time::timeout(StdDuration::from_secs(2), fixture.actor.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(command, Command::ChallengeAuthorized { .. }));
+        (fixture, open, command)
+    }
+
+    async fn acknowledge_read(&mut self, open: &Open) {
+        let mut reply = Opened::new(
+            "newer",
+            &open.message_id,
+            &self.key.session_id,
+            EPOCH,
+            open.stream_id,
+            &open.operation_id,
+            open.initial_receive_window,
+            open.initial_send_window,
+        );
+        reply.http_open_generation = Some(GENERATION);
+        self.actor
+            .inbound_control(self.key.clone(), ControlMessage::Opened(reply))
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn only_a_negotiated_bodyless_read_can_request_a_standard_offer() {
+    use crate::actor::HttpOpening;
+    for (negotiated, opening, expected) in [
+        (false, HttpOpening::BodylessRead, false),
+        (true, HttpOpening::Ordinary, false),
+        (true, HttpOpening::Proxy, false),
+        (true, HttpOpening::FixedPost(65536), false),
+        (true, HttpOpening::BodylessRead, true),
+    ] {
+        let mut fixture = HttpFixture::new(1).await;
+        fixture
+            .actor
+            .session_mut(&fixture.key)
+            .unwrap()
+            .http_openings = Reservations::negotiated(negotiated);
+        let HttpAdmission::Admitted(registration) =
+            fixture.start_http_request(1, opening).await.unwrap()
+        else {
+            panic!("expected ordinary HTTP admission");
+        };
+        fixture.registrations.push(registration);
+        let ControlMessage::Open(open) = fixture.recv_control().await else {
+            panic!("expected OPEN");
+        };
+        assert_eq!(
+            open.metadata
+                .get(http_open::BODYLESS_READ_KEY)
+                .map(String::as_str),
+            expected.then_some(http_open::BODYLESS_READ)
+        );
+        assert!(!open.metadata.contains_key(http_open::RESERVATION));
+        assert!(!open.metadata.contains_key(http_open::POST_BYTES_KEY));
+        assert!(!fixture.stream(open.stream_id).authorization_in_flight);
+    }
+}
+
+#[tokio::test]
+async fn fresh_read_before_or_after_opened_sequences_exactly_once() {
+    for opened_first in [false, true] {
+        let (mut fixture, open, read) = HttpFixture::reserved_read().await;
+        let (tx, mut rx) = oneshot::channel();
+        fixture.actor.write_echo_stream(
+            fixture.key.clone(),
+            2,
+            open.operation_id.clone(),
+            request_bytes(),
+            tx,
+        );
+        if opened_first {
+            fixture.acknowledge_read(&open).await;
+        }
+        assert!(rx.try_recv().is_err());
+        assert!(fixture.drain_data().is_empty());
+        assert!(fixture.drain_control().is_empty());
+        fixture.actor.handle(read).await;
+        let ControlMessage::AuthorizationConfirmed(confirmed) = fixture.recv_control().await else {
+            panic!("expected confirmation");
+        };
+        let owner = &fixture.actor.session_for(&fixture.key).unwrap().owner;
+        assert_eq!(
+            confirmed.nonce,
+            http_open::nonce(&open, &wire::owner_id(owner), GENERATION)
+        );
+        assert_eq!(confirmed.reply_to, "prior");
+        assert_eq!(confirmed.challenge_id, open.message_id);
+        assert!(rx.try_recv().unwrap().is_ok());
+        assert_eq!(fixture.stream(2).admission.open_pending(), !opened_first);
+        assert_eq!(
+            fixture.actor.http_maintenance.openings,
+            [1, 1, u64::from(!opened_first)]
+        );
+        assert!(
+            fixture
+                .actor
+                .finish_http_stream(&fixture.key, 2, &open.operation_id)
+        );
+        let sent = fixture.drain_data();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            (sent[0].kind, sent[1].kind),
+            (FrameKind::Data, FrameKind::Fin)
+        );
+        fixture.acknowledge_read(&open).await;
+        fixture.acknowledge_read(&open).await;
+        assert!(!fixture.stream(2).admission.open_pending());
+        assert!(fixture.drain_data().is_empty());
+        assert!(fixture.drain_control().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_reserved_read_never_confirms_a_late_result() {
+    let (mut fixture, open, read) = HttpFixture::reserved_read().await;
+    fixture
+        .actor
+        .remove_echo_stream(&fixture.key, 2, &open.operation_id);
+    assert!(fixture.stream(2).admission.registration_dropped());
+    fixture.actor.handle(read).await;
+    let ControlMessage::AuthorizationInvalidated(message) = fixture.recv_control().await else {
+        panic!("cancelled reads cannot release held bytes");
+    };
+    assert_eq!(message.reason, TERMINAL_STREAM_CHALLENGE_REASON);
+    assert!(!fixture.stream(2).authorization_in_flight);
+    assert!(fixture.stream(2).authorized_until.is_none());
+    assert!(fixture.drain_data().is_empty());
+    fixture.acknowledge_read(&open).await;
+    let frames = fixture.drain_data();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].kind, FrameKind::Reset);
+}
+
+#[tokio::test]
+async fn a_reserved_read_rechecks_the_exact_fence_and_principal() {
+    for change in ["owner", "principal", "constraints", "credential", "stale"] {
+        let (mut fixture, open, mut read) = HttpFixture::reserved_read().await;
+        let Command::ChallengeAuthorized {
+            result, challenge, ..
+        } = &mut read
+        else {
+            unreachable!()
+        };
+        let (Some(grant), Some(owner), Some(identity), _) = result.as_mut().as_mut().unwrap()
+        else {
+            panic!("fixture must have an active owner and identity");
+        };
+        match change {
+            "owner" => owner.token.boot_id.push('x'),
+            "principal" => grant.principal_id = Uuid::nil(),
+            "constraints" => grant.constraints = serde_json::json!({"changed":true}),
+            "credential" => identity.credential_active = false,
+            "stale" => challenge.received_at -= StdDuration::from_secs(10),
+            _ => unreachable!(),
+        }
+        let (tx, mut rx) = oneshot::channel();
+        fixture.actor.write_echo_stream(
+            fixture.key.clone(),
+            2,
+            open.operation_id.clone(),
+            request_bytes(),
+            tx,
+        );
+        fixture.actor.handle(read).await;
+        assert!(
+            matches!(
+                fixture.recv_control().await,
+                ControlMessage::AuthorizationInvalidated(_)
+            ),
+            "{change}"
+        );
+        assert!(rx.try_recv().unwrap().is_err());
+        assert!(fixture.stream(2).authorized_until.is_none());
+        assert!(fixture.drain_data().is_empty());
+        assert_eq!(fixture.actor.http_maintenance.openings, [1, 1, 0]);
+    }
+}
+
+#[tokio::test]
+async fn reserved_data_is_bounded_then_resumes_only_on_matching_opened() {
+    for bytes in [1, http_open::EARLY_BYTES] {
+        let (mut fixture, open, read) = HttpFixture::reserved_read().await;
+        fixture.actor.handle(read).await;
+        assert!(matches!(
+            fixture.recv_control().await,
+            ControlMessage::AuthorizationConfirmed(_)
+        ));
+        let limit = (http_open::EARLY_BYTES / bytes).min(http_open::EARLY_FRAMES - 2);
+        for _ in 0..limit {
+            let (tx, mut rx) = oneshot::channel();
+            fixture.actor.write_echo_stream(
+                fixture.key.clone(),
+                2,
+                open.operation_id.clone(),
+                vec![0; bytes],
+                tx,
+            );
+            assert!(rx.try_recv().unwrap().is_ok());
+        }
+        let (tx, mut rx) = oneshot::channel();
+        fixture.actor.write_echo_stream(
+            fixture.key.clone(),
+            2,
+            open.operation_id.clone(),
+            vec![0],
+            tx,
+        );
+        assert_eq!(fixture.drain_data().len(), limit);
+        assert!(rx.try_recv().is_err());
+        let mut wrong = open.clone();
+        wrong.message_id.push('x');
+        fixture.acknowledge_read(&wrong).await;
+        assert!(fixture.drain_data().is_empty());
+        assert!(rx.try_recv().is_err());
+        fixture.acknowledge_read(&open).await;
+        assert_eq!(fixture.drain_data().len(), 1);
+        assert!(rx.try_recv().unwrap().is_ok());
+        assert_eq!(fixture.actor.http_maintenance.openings, [1, 1, 1]);
+    }
+}
+
+#[tokio::test]
+async fn reserved_rejection_releases_replay_without_reissuing_the_operation() {
+    for confirmed in [false, true] {
+        let (mut fixture, open, read) = HttpFixture::reserved_read().await;
+        let mut read = Some(read);
+        if confirmed {
+            fixture.actor.handle(read.take().unwrap()).await;
+            assert!(matches!(
+                fixture.recv_control().await,
+                ControlMessage::AuthorizationConfirmed(_)
+            ));
+            fixture.write_request(2).await;
+            assert_eq!(fixture.drain_data().len(), 1);
+        }
+        let refusal = tunnel_protocol::open_refusal::OPEN_ADMISSION_FULL;
+        let rejected = Rejected::new(
+            "rejected",
+            open.message_id,
+            open.session_id,
+            EPOCH,
+            2,
+            open.operation_id,
+            refusal.code(),
+            "busy",
+        );
+        fixture
+            .actor
+            .inbound_control(fixture.key.clone(), ControlMessage::Rejected(rejected))
+            .await;
+        if let Some(read) = read {
+            fixture.actor.handle(read).await;
+        }
+        assert!(fixture.registration(2).base.closed.is_cancelled());
+        assert!(fixture.registration(2).base.open_refusal.get().is_some());
+        assert!(matches!(
+            fixture.recv_control().await,
+            ControlMessage::StreamForget(_)
+        ));
+        assert!(fixture.drain_control().is_empty());
+        assert!(fixture.drain_data().is_empty());
+        assert_eq!(fixture.session_budget().0, 0);
+    }
+}
+
+#[tokio::test]
+async fn busy_proxy_waits_for_retirement_before_allocating_a_new_stream_id() {
+    use crate::actor::HttpOpening;
+    for (large, opening, should_wait) in [
+        (true, HttpOpening::BodylessRead, true),
+        (true, HttpOpening::FixedPost(512), true),
+        (true, HttpOpening::Ordinary, false),
+        (false, HttpOpening::BodylessRead, false),
+    ] {
+        // Scale down the slot limit to force the same capacity edge on
+        // every run. No clock races or new OPEN are needed for the wait.
+        let mut fixture = HttpFixture::new(1).await;
+        fixture.actor.options.limits.max_streams_per_device = 1;
+        fixture
+            .actor
+            .session_mut(&fixture.key)
+            .unwrap()
+            .http_openings = Reservations::negotiated_profile(true, large);
+        let result = fixture.start_http_request(1, opening).await;
+        assert!(fixture.control_rx.is_empty());
+        if !should_wait {
+            assert!(matches!(result, Err(crate::actor::RelayError::StreamLimit)));
+            continue;
+        }
+        let Ok(HttpAdmission::Wait(wait)) = result else {
+            panic!("expected bounded wait")
+        };
+        let mut ready = std::pin::pin!(wait.capacity_available());
+        assert!(futures_util::poll!(&mut ready).is_pending());
+        fixture.reset_and_forget(1, 1).await;
+        assert!(futures_util::poll!(&mut ready).is_ready());
+        assert!(
+            fixture
+                .actor
+                .session_mut(&fixture.key)
+                .unwrap()
+                .http_retirement
+                .is_none()
+        );
+        let Ok(HttpAdmission::Admitted(next)) = fixture.start_http_request(2, opening).await else {
+            panic!("retirement releases a slot");
+        };
+        assert_eq!(next.base.stream_id, 2);
+        assert!(matches!(
+            fixture.recv_control().await,
+            ControlMessage::Open(_)
+        ));
+        assert!(fixture.control_rx.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn closing_a_busy_session_releases_waiters_without_sending_an_open() {
+    let mut fixture = HttpFixture::new(1).await;
+    fixture.actor.options.limits.max_streams_per_device = 1;
+    fixture
+        .actor
+        .session_mut(&fixture.key)
+        .unwrap()
+        .http_openings = Reservations::negotiated_profile(true, true);
+    let Ok(HttpAdmission::Wait(wait)) = fixture
+        .start_http_request(1, crate::actor::HttpOpening::Proxy)
+        .await
+    else {
+        panic!("expected bounded wait")
+    };
+    let mut ready = std::pin::pin!(wait.capacity_available());
+    assert!(futures_util::poll!(&mut ready).is_pending());
+    let _ = fixture.actor.remove_session(&fixture.key.scope()).unwrap();
+    assert!(futures_util::poll!(&mut ready).is_ready());
+    assert!(fixture.control_rx.is_empty());
+}

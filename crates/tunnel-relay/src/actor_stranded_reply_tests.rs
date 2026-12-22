@@ -239,7 +239,14 @@ async fn a_stranded_http_open_returns_shutdown() {
     let (handle, owner) = stranded_handle().await;
     let outcome = timeout(
         BOUND,
-        handle.open_http_stream(consumer(), DEVICE, SERVICE, grant(), expires(), None),
+        handle.open_http_stream(
+            consumer(),
+            DEVICE,
+            SERVICE,
+            grant(),
+            expires(),
+            super::HttpRoute::Local(super::HttpOpening::Ordinary),
+        ),
     )
     .await
     .expect("an OPEN stranded behind an ended actor waited for a reply it could never get");

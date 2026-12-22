@@ -1,0 +1,335 @@
+//! Reservations issued on the authenticated control socket. These let an
+//! owner start the *same* catalog challenge as soon as it allocates an OPEN.
+//! Nothing here is a grant. There is no reservation cache across sessions.
+
+use std::time::{Duration, Instant};
+
+use tunnel_protocol::{AuthorizationChallenge, Open, Opened, http_open};
+
+use super::{DeviceSession, M2Stream, RelayActor, wire};
+
+/// Only the local proxy ingress has a validated HTTP head at admission.
+/// An HTTP/3 admission arrives before its head, so it cannot make that claim.
+pub(crate) enum HttpRoute {
+    Local(HttpOpening),
+    Forwarded(String),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HttpOpening {
+    Ordinary,
+    Proxy,
+    BodylessRead,
+    FixedPost(u64),
+}
+
+impl HttpOpening {
+    /// Only the busy profile has enough guaranteed credit to allow an
+    /// entire bounded POST. Leave every other write on ordinary admission.
+    fn set_hint(self, open: &mut Open, small_256: bool) -> Option<http_open::InitialRequest> {
+        match self {
+            Self::BodylessRead => {
+                open.metadata.insert(
+                    http_open::BODYLESS_READ_KEY.into(),
+                    http_open::BODYLESS_READ.into(),
+                );
+            }
+            Self::FixedPost(len)
+                if small_256
+                    && (1..=http_open::MAX_POST_BODY as u64).contains(&len)
+                    && open.initial_receive_window >= http_open::POST_EARLY_BYTES as u64 =>
+            {
+                open.metadata
+                    .insert(http_open::POST_BYTES_KEY.into(), len.to_string());
+            }
+            _ => return None,
+        }
+        http_open::InitialRequest::from_open(open, small_256)
+    }
+}
+
+/// Stop speculating well before the ordinary two-second challenge timeout.
+/// The exit enforces the actual dual-clock limit from *issuance*, including
+/// time in both queues. It can always reject an expired reservation.
+const USE_WITHIN: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+pub(super) enum Reservations {
+    #[default]
+    Disabled,
+    Waiting {
+        first: u64,
+        large: bool,
+    },
+    Offered {
+        stream_id: u64,
+        generation: u64,
+        anchor: String,
+        received: Instant,
+        large: bool,
+    },
+}
+
+impl Reservations {
+    #[cfg(test)]
+    pub(super) const fn negotiated(enabled: bool) -> Self {
+        Self::negotiated_profile(enabled, false)
+    }
+
+    pub(super) const fn negotiated_profile(enabled: bool, large: bool) -> Self {
+        if enabled {
+            Self::Waiting { first: 1, large }
+        } else {
+            Self::Disabled
+        }
+    }
+
+    pub(super) const fn enabled(&self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    pub(super) const fn large_profile(&self) -> bool {
+        match self {
+            Self::Disabled => false,
+            Self::Waiting { large, .. } | Self::Offered { large, .. } => *large,
+        }
+    }
+
+    /// This barrier also covers an aborted handover on the same generation.
+    /// A late reply for a stream declared before the barrier cannot re-arm it.
+    pub(super) fn retire(&mut self, first: u64) {
+        if !matches!(self, Self::Disabled) {
+            let large = self.large_profile();
+            *self = Self::Waiting { first, large };
+        }
+    }
+
+    /// Called only for the first matching OPENED of a pending HTTP stream.
+    pub(super) fn observe(&mut self, reply: &Opened, generation: u64, received: Instant) {
+        let large = self.large_profile();
+        let newer = match self {
+            Self::Disabled => false,
+            Self::Waiting { first, .. } => reply.stream_id >= *first,
+            Self::Offered { stream_id, .. } => reply.stream_id > *stream_id,
+        };
+        if newer && reply.http_open_generation == Some(generation) {
+            *self = Self::Offered {
+                stream_id: reply.stream_id,
+                generation,
+                anchor: reply.message_id.clone(),
+                received,
+                large,
+            };
+        }
+    }
+
+    fn offer(&self, id: u64, current: u64, now: Instant) -> Option<(&str, Instant)> {
+        let Self::Offered {
+            stream_id,
+            generation,
+            anchor,
+            received,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        (*generation == current
+            && id > *stream_id
+            && id - *stream_id <= http_open::SLOTS
+            && now.checked_duration_since(*received)? < USE_WITHIN)
+            .then_some((anchor, *received))
+    }
+}
+
+impl DeviceSession {
+    pub(super) fn wake_http_admission(&mut self) {
+        if let Some(waiting) = self.http_retirement.take() {
+            waiting.cancel();
+        }
+    }
+
+    /// Stream IDs are allocated once, even if OPEN fails to enter the writer.
+    /// That allocation consumes the slot. Never switch to a new stream on a
+    /// delivery error, and never treat the offer as an admission acknowledgement.
+    pub(super) fn reserve_http_open(
+        &self,
+        open: &mut Open,
+        opening: HttpOpening,
+        digest: &str,
+        revision: u64,
+    ) -> Option<(AuthorizationChallenge, Instant, http_open::InitialRequest)> {
+        if !self.http_openings.enabled() {
+            return None;
+        }
+        // The ordinary first OPEN also needs this hint so its OPENED can
+        // offer slots. Other routes and unbounded uploads get no hint.
+        let shape = opening.set_hint(open, self.http_openings.large_profile())?;
+        let (anchor, received) =
+            self.http_openings
+                .offer(open.stream_id, self.generation, Instant::now())?;
+        open.metadata
+            .insert(http_open::RESERVATION.into(), anchor.into());
+        let nonce = http_open::nonce(open, &wire::owner_id(&self.owner), self.generation);
+        Some((
+            AuthorizationChallenge::new(
+                anchor,
+                &open.session_id,
+                open.epoch,
+                open.stream_id,
+                &open.message_id,
+                nonce,
+                &open.service_id,
+                digest,
+                revision,
+            ),
+            received,
+            shape,
+        ))
+    }
+
+    pub(super) fn observe_http_offer(&mut self, reply: &Opened) {
+        if !RelayActor::rotation_frozen(self)
+            && self.streams.get(&reply.stream_id).is_some_and(|stream| {
+                stream.admission.open_pending()
+                    && !stream.closed.is_cancelled()
+                    && !stream.terminal
+                    && stream.open_message_id == reply.reply_to
+                    && stream.operation_id == reply.operation_id
+                    && stream
+                        .http
+                        .as_ref()
+                        .is_some_and(|http| http.is_http_forward())
+            })
+        {
+            self.http_openings
+                .observe(reply, self.generation, Instant::now());
+        }
+    }
+}
+
+impl M2Stream {
+    /// Only this negotiated path can send before OPENED. Keep two frame
+    /// positions for an ordered FIN and a following cancellation RESET.
+    pub(super) fn early_http_room(&self, bytes: usize) -> bool {
+        if !self.admission.open_pending() {
+            return true;
+        }
+        let Some(shape) = self.http.as_ref().and_then(|http| http.reserved_open) else {
+            return false;
+        };
+        let (max_bytes, max_frames) = shape.limits();
+        let sent = self
+            .sequence
+            .direction(tunnel_protocol::Direction::RelayToConnector);
+        sent.last_emitted() < (max_frames - 2) as u64
+            && sent.sent_bytes().saturating_add(bytes as u64) <= max_bytes as u64
+    }
+
+    pub(super) fn reserved_http(&self) -> bool {
+        self.http
+            .as_ref()
+            .is_some_and(|http| http.reserved_open.is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_negotiated_fresh_future_slots_on_the_exact_generation_are_usable() {
+        let mut ack = Opened::new("anchor", "open", "session", 1, 9, "op", 32, 32);
+        ack.http_open_generation = Some(1);
+        let start = Instant::now();
+        let mut offers = Reservations::negotiated(false);
+        offers.observe(&ack, 1, start);
+        assert!(offers.offer(10, 1, start).is_none());
+        offers = Reservations::negotiated(true);
+        offers.observe(&ack, 2, start);
+        assert!(offers.offer(10, 2, start).is_none());
+        offers.observe(&ack, 1, start);
+        for (id, generation, elapsed, available) in [
+            (9, 1, 0, false),
+            (10, 1, 0, true),
+            (10, 2, 0, false),
+            (9 + http_open::SLOTS, 1, 499, true),
+            (10 + http_open::SLOTS, 1, 1, false),
+            (10, 1, 500, false),
+        ] {
+            assert_eq!(
+                offers
+                    .offer(id, generation, start + Duration::from_millis(elapsed))
+                    .is_some(),
+                available
+            );
+        }
+        // Identical journal replies cannot extend the original timeout.
+        offers.observe(&ack, 1, start + USE_WITHIN);
+        assert!(offers.offer(10, 1, start + USE_WITHIN).is_none());
+        offers.retire(14);
+        ack.stream_id = 13;
+        offers.observe(&ack, 1, start);
+        assert!(offers.offer(14, 1, start).is_none());
+        ack.stream_id = 14;
+        offers.observe(&ack, 1, start);
+        assert!(offers.offer(15, 1, start).is_some());
+    }
+
+    #[test]
+    fn post_hints_require_matched_credit_exact_length_and_large_profile() {
+        for (len, window, large, allowed) in [
+            (0, 86016, true, false),
+            (65537, 86016, true, false),
+            (65536, 86015, true, false),
+            (65536, 86016, false, false),
+            (65536, 86016, true, true),
+            (1, 131072, true, true),
+        ] {
+            let mut open = Open::new(
+                "id",
+                "s",
+                1,
+                2,
+                "op",
+                "service",
+                "http_forward",
+                window,
+                window,
+            );
+            open.metadata.insert("body_length".into(), "0".into());
+            let shape = HttpOpening::FixedPost(len).set_hint(&mut open, large);
+            assert_eq!(
+                shape,
+                allowed.then_some(http_open::InitialRequest::FixedPost(len as usize))
+            );
+            assert_eq!(
+                open.metadata.contains_key(http_open::POST_BYTES_KEY),
+                allowed
+            );
+            assert!(!open.metadata.contains_key(http_open::BODYLESS_READ_KEY));
+        }
+    }
+
+    #[test]
+    fn large_profile_is_session_local_and_survives_rotation_retirement() {
+        let mut ack = Opened::new("anchor", "open", "session", 1, 9, "op", 32, 32);
+        ack.http_open_generation = Some(1);
+        let start = Instant::now();
+
+        let mut ordinary = Reservations::negotiated(true);
+        assert!(!ordinary.large_profile());
+        ordinary.observe(&ack, 1, start);
+        ordinary.retire(10);
+        assert!(!ordinary.large_profile());
+
+        let mut large = Reservations::negotiated_profile(true, true);
+        assert!(large.large_profile());
+        large.observe(&ack, 1, start);
+        large.retire(10);
+        assert!(large.large_profile());
+        ack.stream_id = 10;
+        large.observe(&ack, 1, start);
+        assert!(large.offer(11, 1, start).is_some());
+    }
+}

@@ -252,6 +252,7 @@ pub(crate) struct ActorMetrics {
     pub(crate) http_writer_reparks: u64,
     pub(crate) http_cancel_refusals: [u64; 4],
     pub(crate) http_initial_response_windows: [u64; 4],
+    pub(crate) http_openings: [u64; 3],
     pub(crate) http_delayed_credit_bytes: [u64; 3],
     pub(crate) rotation_freeze_hold: crate::RotationFreezeHoldSnapshot,
     pub(crate) stage_counts: BTreeMap<&'static str, u64>,
@@ -284,6 +285,7 @@ impl From<&crate::RelaySnapshot> for ActorMetrics {
             http_writer_reparks: full.http_writer_reparks,
             http_cancel_refusals: full.http_cancel_refusals,
             http_initial_response_windows: full.http_initial_response_windows,
+            http_openings: full.http_openings,
             http_delayed_credit_bytes: full.http_delayed_credit_bytes,
             rotation_freeze_hold: full.rotation_freeze_hold,
             stage_counts: full.peer_fault_diagnostics.stage_counts.clone(),
@@ -964,6 +966,17 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
             &[("reason", reason)],
             total,
         );
+    }
+    out.family(
+        "tunnel_relay_http_openings_total",
+        "counter",
+        "Queued HTTP OPENs by mode. Early data counts the reserved subset sending DATA before OPENED.",
+    );
+    for (mode, total) in ["ordinary", "reserved", "early_data"]
+        .into_iter()
+        .zip(snapshot.http_openings)
+    {
+        out.sample("tunnel_relay_http_openings_total", &[("mode", mode)], total);
     }
     out.family(
         "tunnel_relay_http_initial_response_windows_total",

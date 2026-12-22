@@ -32,6 +32,9 @@ use super::{
     wire,
 };
 
+#[path = "actor_http_open_tests.rs"]
+mod reserved_open_tests;
+
 const STREAM_COUNT: usize = 33;
 const SLOW_STREAMS: usize = 10;
 const TARGET: u64 = SLOW_STREAMS as u64 + 1;
@@ -340,7 +343,7 @@ impl HttpFixture {
                     grant.service_id,
                     grant,
                     Utc::now() + Duration::seconds(30),
-                    Some("second".to_owned()),
+                    super::HttpRoute::Forwarded("second".to_owned()),
                 )
                 .await
         });
@@ -357,6 +360,15 @@ impl HttpFixture {
         &mut self,
         index: usize,
     ) -> Result<super::HttpAdmission, super::RelayError> {
+        self.start_http_request(index, super::HttpOpening::Ordinary)
+            .await
+    }
+
+    async fn start_http_request(
+        &mut self,
+        index: usize,
+        opening: super::HttpOpening,
+    ) -> Result<super::HttpAdmission, super::RelayError> {
         let now = Utc::now();
         let grant = self.grant(now);
         let consumer = AuthenticatedConsumer {
@@ -370,8 +382,11 @@ impl HttpFixture {
             grant.service_id,
             grant,
             now + Duration::seconds(30),
-            Some(format!("m4-47-request-{index}")),
-            StreamAdmissionReply::Http(open_tx),
+            (opening == super::HttpOpening::Ordinary).then(|| format!("m4-47-request-{index}")),
+            StreamAdmissionReply::Http {
+                response: open_tx,
+                opening,
+            },
         );
         tokio::time::timeout(StdDuration::from_secs(1), open_rx)
             .await
@@ -1052,7 +1067,7 @@ async fn legacy_wait_can_progress_while_the_other_readers_stay_open() {
             panic!("three live grants should exhaust the response pool");
         };
         assert!(fixture.control_rx.is_empty());
-        let mut wake = std::pin::pin!(wait.reader_closed());
+        let mut wake = std::pin::pin!(wait.capacity_available());
         assert!(futures_util::poll!(&mut wake).is_pending());
         fixture.reset_and_forget(closing, 1).await;
         assert!(futures_util::poll!(&mut wake).is_ready());
@@ -1844,8 +1859,8 @@ async fn extended_http_actor_admission_is_symmetric_and_raises_reorder_floor() {
 #[tokio::test]
 async fn extended_http_keeps_excess_reserved_after_peer_reset_until_the_last_ack() {
     let mut fixture = HttpFixture::with_extended_window(tunnel_protocol::HttpWindow::KiB512).await;
-    // At 512 KiB the first 32 streams consume exactly the 12 MiB
-    // above the reserved floors. Hold back the ACK of our RESET.
+    // At 512 KiB the first 32 streams consume exactly the 12 MiB above
+    // the reserved floors. Hold back the ACK of our RESET.
     for i in 0..32 {
         let registration = fixture.admit_http(i).await;
         fixture.registrations.push(registration);

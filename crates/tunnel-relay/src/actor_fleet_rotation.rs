@@ -16,23 +16,99 @@
 
 use std::{
     cmp::Ordering,
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     time::{Duration, Instant as StdInstant},
 };
 
 use tokio::time::Instant;
 
-use super::SessionKey;
+use super::{DeviceScope, SessionKey};
 
 /// A refill is deliberately slower than a normal local command turn but much
 /// faster than the 500 ms policy tick.  It leaves room for the candidate's
 /// attach and control messages without turning the actor into a tight loop.
 pub(super) const SCHEDULED_ROTATION_REFILL_INTERVAL: Duration = Duration::from_millis(25);
 
+/// The production scheduler only phases the default five-minute policy.  The
+/// explicit accelerated policies used by M2 acceptance and fault tests remain
+/// byte-for-byte and timer-for-timer unchanged.
+pub(super) const PRODUCTION_ROTATION_INTERVAL_MS: u64 = 300_000;
+
+// Use the same half-second resolution as the policy tick. Place the
+// first deadline at most 15 s early. A sparse pair gets 3 s of separation
+// where possible. Dense fleets share all 31 possible tick boundaries.
+const TICK_MS: u64 = 500;
+const CYCLE: usize = (PRODUCTION_ROTATION_INTERVAL_MS / TICK_MS) as usize;
+const MAX_ADVANCE: usize = 30;
+const GAP: usize = 6;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct DeferredRotation {
     pub(super) due_at: StdInstant,
     pub(super) key: SessionKey,
+}
+
+/// Seed the first replacement of each active default-policy exit. Compare
+/// deadlines rather than relative delays, so connecting three seconds apart
+/// does not accidentally undo a three-second stagger. The fixed ring wraps
+/// at the normal interval. No admission ever walks the session table.
+#[derive(Debug)]
+pub(super) struct InitialRotationPhaseAllocator {
+    base: StdInstant,
+    assignments: HashMap<DeviceScope, usize>,
+    occupants: Box<[usize]>,
+}
+
+impl Default for InitialRotationPhaseAllocator {
+    fn default() -> Self {
+        Self {
+            base: StdInstant::now(),
+            assignments: HashMap::new(),
+            occupants: vec![0; CYCLE].into_boxed_slice(),
+        }
+    }
+}
+
+impl InitialRotationPhaseAllocator {
+    pub(super) fn phase_for_interval(
+        &mut self,
+        scope: &DeviceScope,
+        interval_ms: u64,
+        now: StdInstant,
+    ) -> u64 {
+        self.release(scope);
+        if interval_ms != PRODUCTION_ROTATION_INTERVAL_MS {
+            return 0;
+        }
+
+        let elapsed = now.saturating_duration_since(self.base).as_millis();
+        let due = ((elapsed / u128::from(TICK_MS)) % CYCLE as u128) as usize;
+        let slot = |advance| (due + CYCLE - advance) % CYCLE;
+        // Prefer an empty neighborhood, then the least occupied individual
+        // tick. On a tie fill the sparse grid first, starting with the
+        // ordinary five-minute deadline. Only 31 narrow neighborhoods are
+        // examined even on a fleet-wide reconnect.
+        let advance = (0..=MAX_ADVANCE)
+            .min_by_key(|&advance| {
+                let target = slot(advance);
+                let nearby = (1..GAP).any(|delta| {
+                    self.occupants[(target + delta) % CYCLE] != 0
+                        || self.occupants[(target + CYCLE - delta) % CYCLE] != 0
+                });
+                let count = self.occupants[target];
+                (nearby || count != 0, count, advance % GAP, advance)
+            })
+            .expect("initial phase always includes the regular deadline");
+        self.assignments.insert(scope.clone(), slot(advance));
+        self.occupants[slot(advance)] += 1;
+        advance as u64 * TICK_MS
+    }
+
+    pub(super) fn release(&mut self, scope: &DeviceScope) {
+        if let Some(slot) = self.assignments.remove(scope) {
+            self.occupants[slot] -= 1;
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -192,10 +268,11 @@ mod tests {
     use std::time::{Duration, Instant as StdInstant};
 
     use super::{
-        DeferredRotation, SCHEDULED_ROTATION_REFILL_INTERVAL, ScheduledRotationRefill,
-        sort_longest_due_first,
+        DeferredRotation, InitialRotationPhaseAllocator, MAX_ADVANCE,
+        PRODUCTION_ROTATION_INTERVAL_MS, SCHEDULED_ROTATION_REFILL_INTERVAL,
+        ScheduledRotationRefill, sort_longest_due_first,
     };
-    use crate::actor::SessionKey;
+    use crate::actor::{DeviceScope, SessionKey};
     use tokio::time::Instant;
     use uuid::Uuid;
 
@@ -205,6 +282,71 @@ mod tests {
             device_id: Uuid::from_u128(index as u128 + 1),
             session_id: format!("fleet-{index}"),
             epoch: 1,
+        }
+    }
+
+    fn scope(index: usize) -> DeviceScope {
+        DeviceScope {
+            tenant_id: Uuid::from_u128(0xD100),
+            device_id: Uuid::from_u128(0xD200 + index as u128),
+        }
+    }
+
+    #[test]
+    fn sparse_pairs_account_for_join_time_and_reconnect_without_a_fleet_scan() {
+        let interval = PRODUCTION_ROTATION_INTERVAL_MS;
+        for gap in [0, 500, 1_500, 3_000, 15_000, interval - 500, interval] {
+            let mut allocator = InitialRotationPhaseAllocator::default();
+            let start = allocator.base;
+            let second = start + Duration::from_millis(gap);
+            assert_eq!(allocator.phase_for_interval(&scope(1), interval, start), 0);
+            let shift = allocator.phase_for_interval(&scope(2), interval, second);
+            let actual = (interval + gap - shift) % interval;
+            assert!(actual.min(interval - actual) >= 3_000, "arrival gap {gap}");
+            allocator.release(&scope(2));
+            assert_eq!(
+                allocator.phase_for_interval(&scope(2), interval, second),
+                shift
+            );
+            assert_eq!(allocator.assignments.len(), 2);
+        }
+    }
+
+    #[test]
+    fn simultaneous_small_group_then_a_dense_fleet_uses_bounded_balanced_ticks() {
+        let mut allocator = InitialRotationPhaseAllocator::default();
+        let now = allocator.base;
+        for index in 0..20_000 {
+            let shift =
+                allocator.phase_for_interval(&scope(index), PRODUCTION_ROTATION_INTERVAL_MS, now);
+            assert!(shift <= 15_000);
+            if index < 6 {
+                assert_eq!(shift, index as u64 * 3_000);
+            }
+        }
+        let occupied = allocator
+            .occupants
+            .iter()
+            .copied()
+            .filter(|&n| n > 0)
+            .collect::<Vec<_>>();
+        assert_eq!(occupied.len(), MAX_ADVANCE + 1);
+        assert_eq!(occupied.iter().sum::<usize>(), 20_000);
+        assert!(occupied.iter().max().unwrap() - occupied.iter().min().unwrap() <= 1);
+        for index in 0..20_000 {
+            allocator.release(&scope(index));
+        }
+        assert!(allocator.assignments.is_empty());
+        assert!(allocator.occupants.iter().all(|&count| count == 0));
+    }
+
+    #[test]
+    fn explicit_nondefault_intervals_are_unchanged() {
+        let mut allocator = InitialRotationPhaseAllocator::default();
+        let now = allocator.base;
+        for interval in [1_000, 299_999, 300_001] {
+            assert_eq!(allocator.phase_for_interval(&scope(1), interval, now), 0);
+            assert!(allocator.assignments.is_empty());
         }
     }
 

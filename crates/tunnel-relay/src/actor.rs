@@ -120,6 +120,11 @@ use recovery_state::{
 mod rotation_attempt_state;
 use rotation_attempt_state::{AbortEvent, AbortExchange, PeerPhasePins, RotationFences};
 
+#[path = "actor_http_open.rs"]
+mod reserved_open;
+use reserved_open::Reservations;
+pub(crate) use reserved_open::{HttpOpening, HttpRoute};
+
 #[path = "actor_http_stream.rs"]
 mod http_stream;
 pub(crate) use http_stream::{
@@ -127,7 +132,7 @@ pub(crate) use http_stream::{
     HttpStreamRegistration, StreamTeardownCause,
 };
 use http_stream::{
-    HttpAdmission, HttpMaintenance, HttpStreamState, HttpWrite, LegacyBlock, LegacyWait,
+    HttpAdmission, HttpAdmissionWait, HttpMaintenance, HttpStreamState, HttpWrite, LegacyBlock,
     StreamWriteReply,
 };
 
@@ -3131,6 +3136,10 @@ pub(crate) struct ControlRegistration {
     pub(crate) key: SessionKey,
     pub(crate) welcome: String,
     pub(crate) rx: mpsc::Receiver<ControlOutbound>,
+    /// The authenticated rotation roster bound selected for this control
+    /// socket. HELLO starts at 128; only the two-sided small-256 profile uses
+    /// 256 for subsequent control decode.
+    pub(crate) max_roster_entries: usize,
 }
 
 pub(crate) struct DataRegistration {
@@ -4422,7 +4431,10 @@ fn connector_open_refusal_code(code: &str, attempt_frozen: bool) -> &'static str
 /// The reply channel of one consumer stream admission.
 enum StreamAdmissionReply {
     Echo(oneshot::Sender<Result<ConsumerStreamRegistration, RelayError>>),
-    Http(oneshot::Sender<Result<HttpAdmission, RelayError>>),
+    Http {
+        response: oneshot::Sender<Result<HttpAdmission, RelayError>>,
+        opening: HttpOpening,
+    },
     /// A filesystem 9P stream.
     ///
     /// It uses the same raw bidirectional machinery as `http-forward/1` — which
@@ -4449,6 +4461,16 @@ impl StreamAdmissionReply {
         matches!(self, Self::Fs { .. })
     }
 
+    const fn is_local_proxy(&self) -> bool {
+        matches!(
+            self,
+            Self::Http {
+                opening: HttpOpening::Proxy | HttpOpening::BodylessRead | HttpOpening::FixedPost(_),
+                ..
+            }
+        )
+    }
+
     fn fs_capabilities(&self) -> Option<&str> {
         match self {
             Self::Fs { capabilities, .. } => Some(capabilities.as_str()),
@@ -4460,7 +4482,7 @@ impl StreamAdmissionReply {
     fn is_closed(&self) -> bool {
         match self {
             Self::Echo(response) => response.is_closed(),
-            Self::Http(response) => response.is_closed(),
+            Self::Http { response, .. } => response.is_closed(),
             Self::Fs { response, .. } => response.is_closed(),
         }
     }
@@ -4473,14 +4495,14 @@ impl StreamAdmissionReply {
         };
         match self {
             Self::Echo(response) => response.send(Err(error)).map_err(drop),
-            Self::Http(response) => response.send(Err(error)).map_err(drop),
+            Self::Http { response, .. } => response.send(Err(error)).map_err(drop),
             Self::Fs { response, .. } => response.send(Err(error)).map_err(drop),
         }
     }
 
     fn send_http(self, registration: HttpStreamRegistration) -> Option<HttpStreamRegistration> {
         match self {
-            Self::Http(response) => {
+            Self::Http { response, .. } => {
                 match send_registration(response, Ok(HttpAdmission::Admitted(registration))) {
                     Some(HttpAdmission::Admitted(returned)) => Some(returned),
                     _ => None,
@@ -4526,6 +4548,10 @@ type PendingConsumerRecord = (Vec<u8>, StreamWriteReply);
 /// * `barrier_rx` exists while QUIESCE's writer-flush barrier is outstanding.
 struct RotationRuntime {
     state: RotationState,
+    /// Session-scoped roster bound used for every rotation/recovery wire
+    /// encode. It is 128 for legacy/incompatible peers and 256 only for the
+    /// negotiated small-256 profile.
+    max_roster_entries: usize,
     attempt: Option<RotationAttemptIdentity>,
     attempt_deadline_ms: Option<u64>,
     snapshot_id: String,
@@ -4801,6 +4827,14 @@ struct DeviceSession {
     /// send `ROTATE_CANDIDATE_FAILED`.  One arriving on any other session is
     /// a protocol violation.
     candidate_failure_reports: bool,
+    http_openings: Reservations,
+    /// Only allocated when a negotiated busy proxy reaches its slot cap.
+    /// Completed responses can still own slots until both directions close.
+    http_retirement: Option<CancellationToken>,
+    /// Session-scoped rotation roster bound. This stays at the historical
+    /// 128 entries for legacy and incompatible peers even when the process is
+    /// configured for the opt-in small-256 profile.
+    max_roster_entries: usize,
 }
 
 /// Whether this relay's device data route would admit a rotation candidate
@@ -5008,6 +5042,7 @@ enum Command {
         consumer_expires_at: chrono::DateTime<Utc>,
         request_id: Option<String>,
         expected: Option<Box<SessionKey>>,
+        opening: HttpOpening,
         response: oneshot::Sender<Result<HttpAdmission, RelayError>>,
     },
     OpenFsStream {
@@ -5610,6 +5645,7 @@ impl RelayHandle {
             freeze_hold: freeze_hold::FreezeHold::default(),
             deadline_wakes: deadline_wake::DeadlineWakes::default(),
             scheduled_rotation_refill: fleet_rotation::ScheduledRotationRefill::default(),
+            rotation_phase_allocator: fleet_rotation::InitialRotationPhaseAllocator::default(),
             candidate_attach_readiness: handle.candidate_attach_readiness.clone(),
             node_fence,
             scheduled_rotations_deferred: 0,
@@ -5999,8 +6035,12 @@ impl RelayHandle {
         service_id: Uuid,
         mut grant: GrantSnapshot,
         consumer_expires_at: chrono::DateTime<Utc>,
-        mut request_id: Option<String>,
+        route: HttpRoute,
     ) -> Result<HttpStreamRegistration, RelayError> {
+        let (mut request_id, opening) = match route {
+            HttpRoute::Local(kind) => (None, kind),
+            HttpRoute::Forwarded(id) => (Some(id), HttpOpening::Ordinary),
+        };
         let mut expected = None;
         let mut wait_deadline = None;
         loop {
@@ -6014,6 +6054,7 @@ impl RelayHandle {
                     consumer_expires_at,
                     request_id,
                     expected,
+                    opening,
                     response,
                 })
                 .await
@@ -6032,7 +6073,7 @@ impl RelayHandle {
                 () = self.actor_completion.wait() => return Err(RelayError::Shutdown),
                 () = self.cancel.cancelled() => return Err(RelayError::Shutdown),
                 () = tokio::time::sleep_until(deadline) => return Err(RelayError::StreamLimit),
-                () = wait.reader_closed() => {}
+                () = wait.capacity_available() => {}
             }
             expected = Some(Box::new(wait.session));
             consumer = wait.consumer;
@@ -6893,6 +6934,9 @@ struct RelayActor {
     /// Temporary, paced refill of scheduled rotation slots released before
     /// the next 500 ms policy tick. The backlog is replaced on each tick.
     scheduled_rotation_refill: fleet_rotation::ScheduledRotationRefill,
+    /// Bounded initial phase assignments for the default production rotation
+    /// policy. The allocator uses six sparse slots and never scans sessions.
+    rotation_phase_allocator: fleet_rotation::InitialRotationPhaseAllocator,
     /// E1-34: whether this relay's own device data route admits a rotation
     /// candidate.  `None` (no peer runtime) is always ready.
     candidate_attach_readiness: watch::Sender<Option<CandidateAttachReadiness>>,
@@ -6919,6 +6963,38 @@ struct RelayActor {
 }
 
 impl RelayActor {
+    /// A relay may be configured with the 256-stream profile, but only a
+    /// session that negotiated both HTTP-opening capabilities receives the
+    /// larger active/retained admission bound. Legacy and forwarded ordinary
+    /// sessions therefore keep the historical 64-stream ceiling and do not
+    /// inherit larger per-session tables merely because the process serves a
+    /// busy exit.
+    fn stream_limit_for_session(
+        configured: usize,
+        session: &DeviceSession,
+        dedicated_http: bool,
+    ) -> usize {
+        if dedicated_http && session.http_openings.large_profile() {
+            configured.min(crate::HTTP_OPEN_SMALL_256_STREAMS)
+        } else {
+            configured.min(64)
+        }
+    }
+
+    fn encode_control_for_session(
+        session: &DeviceSession,
+        message: &ControlMessage,
+    ) -> Result<String, tunnel_protocol::ControlError> {
+        wire::encode_control_message_with_roster_limit(message, session.max_roster_entries)
+    }
+
+    fn encode_rotation_control(
+        rotation: &RotationRuntime,
+        message: &ControlMessage,
+    ) -> Result<String, tunnel_protocol::ControlError> {
+        wire::encode_control_message_with_roster_limit(message, rotation.max_roster_entries)
+    }
+
     async fn run(mut self) {
         loop {
             tokio::select! {
@@ -7363,8 +7439,12 @@ impl RelayActor {
                 consumer_expires_at,
                 request_id,
                 expected,
+                opening,
                 response,
             } => {
+                if response.is_closed() {
+                    return;
+                }
                 if expected.is_some_and(|key| self.session_for(&key).is_none()) {
                     let _ = response.send(Err(RelayError::OwnerNotReady));
                     return;
@@ -7376,7 +7456,7 @@ impl RelayActor {
                     grant,
                     consumer_expires_at,
                     request_id,
-                    StreamAdmissionReply::Http(response),
+                    StreamAdmissionReply::Http { response, opening },
                 );
             }
             Command::OpenFsStream {
@@ -7521,7 +7601,8 @@ impl RelayActor {
     }
 
     fn remove_session(&mut self, scope: &DeviceScope) -> Option<DeviceSession> {
-        let session = self.sessions.remove(scope)?;
+        let mut session = self.sessions.remove(scope)?;
+        session.wake_http_admission();
         if !session.closed {
             self.remove_active_session_for_user(&session.identity);
         }
@@ -8024,8 +8105,6 @@ impl RelayActor {
             session_id: session_id.clone(),
             epoch: claim.token.epoch,
         };
-        let (control_tx, rx) = mpsc::channel(self.options.limits.max_queue_messages);
-        let queue_budget = QueueBudget::new(self.options.limits.max_queue_bytes);
         let welcome_message_id = wire::random_token();
         let cluster_profile = self.options.cluster.is_some();
         if cluster_profile && catalog_ticket.is_none() {
@@ -8079,6 +8158,9 @@ impl RelayActor {
         } else {
             tunnel_protocol::HttpWindow::Standard
         };
+        let http_window_large_pool = profile.supports_rotation()
+            && self.options.limits.http_window_large_pool
+            && selected_http_window.large_pool_selected(&hello.features);
         let relay_interval_ms = self.options.rotation.interval_seconds.saturating_mul(1_000);
         let relay_handshake_ms = self
             .options
@@ -8157,6 +8239,51 @@ impl RelayActor {
                 },
             },
         );
+        let http_open_reservations = profile.supports_rotation()
+            && self.options.limits.http_open_reservations
+            && self.options.challenge_interval >= tunnel_protocol::http_open::MAX_LIFETIME
+            && tunnel_protocol::http_open::advertised_once(
+                &hello.features,
+                tunnel_protocol::http_open::FEATURE,
+            );
+        let http_open_256 = http_open_reservations
+            && self.options.limits.http_open_profile == crate::HttpOpenProfile::Small256
+            && selected_http_window == tunnel_protocol::HttpWindow::MiB1
+            && http_window_large_pool
+            && tunnel_protocol::http_open::advertised_once(
+                &hello.features,
+                tunnel_protocol::http_open::PROFILE_256_FEATURE,
+            )
+            && tunnel_protocol::http_open::advertised_once(
+                &hello.features,
+                tunnel_protocol::ROTATION_ROSTER_256_FEATURE,
+            );
+        // A high-profile relay may still accept an old or incompatible exit.
+        // Keep that session's queue shape and aggregate budget at the
+        // historical bounds; only the two-sided small-256 selection pays for
+        // the larger per-session queues. Extended-window-only sessions retain
+        // their separately negotiated queue budget.
+        let legacy_small_256_session =
+            self.options.limits.max_streams_per_device > 64 && !http_open_256;
+        let session_queue_messages = if legacy_small_256_session {
+            self.options
+                .limits
+                .max_queue_messages
+                .min(RelayLimits::default().max_queue_messages)
+        } else {
+            self.options.limits.max_queue_messages
+        };
+        let session_queue_bytes = if legacy_small_256_session && selected_http_window.is_standard()
+        {
+            self.options
+                .limits
+                .max_queue_bytes
+                .min(RelayLimits::default().max_queue_bytes)
+        } else {
+            self.options.limits.max_queue_bytes
+        };
+        let (control_tx, rx) = mpsc::channel(session_queue_messages);
+        let queue_budget = QueueBudget::new(session_queue_bytes);
         let welcome = match profile {
             RuntimeProfile::M1 => wire::welcome(
                 &welcome_message_id,
@@ -8182,7 +8309,10 @@ impl RelayActor {
                 overlap_timeout_ms,
                 owner_fencing: cluster_profile,
                 candidate_failure_reports: advertises_candidate_failure,
+                http_open_reservations,
+                http_open_256,
                 http_window_feature: selected_http_window.feature(),
+                http_window_large_pool,
             }),
         };
         let welcome = match wire::encode_control_message(&welcome) {
@@ -8247,8 +8377,13 @@ impl RelayActor {
         };
         let trace_tenant_id = device_identity.tenant_id;
         let trace_epoch = claim.token.epoch;
+        let max_roster_entries = if http_open_256 {
+            tunnel_protocol::MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES
+        } else {
+            tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES
+        };
         let rotation = if profile.supports_rotation() {
-            let protocol_config = match runtime::protocol_rotation_config_ms(
+            let mut protocol_config = match runtime::protocol_rotation_config_ms(
                 rotation_interval_ms,
                 handshake_timeout_ms,
                 overlap_timeout_ms,
@@ -8264,6 +8399,7 @@ impl RelayActor {
                     return;
                 }
             };
+            protocol_config.max_roster_entries = max_roster_entries;
             match RotationState::new(
                 session_id.clone(),
                 runtime::owner_id(&claim.token),
@@ -8274,6 +8410,7 @@ impl RelayActor {
             ) {
                 Ok(state) => Some(RotationRuntime {
                     state,
+                    max_roster_entries,
                     attempt: None,
                     attempt_deadline_ms: None,
                     snapshot_id: String::new(),
@@ -8294,7 +8431,7 @@ impl RelayActor {
                     replayed_frames: 0,
                     pending_ticket: None,
                     journal: ControlJournal::new(
-                        128,
+                        tunnel_protocol::control_journal::MAX_JOURNAL_ENTRIES,
                         self.options.limits.max_queue_bytes.min(4 * 1024 * 1024),
                         monotonic_millis(),
                         monotonic_millis().saturating_add(overlap_timeout_ms),
@@ -8316,6 +8453,9 @@ impl RelayActor {
         } else {
             None
         };
+        let last_rotation = rotation.as_ref().map_or_else(Instant::now, |rotation| {
+            self.initial_last_rotation(&key, rotation.state.config().rotation_interval_ms)
+        });
         self.insert_session(
             scope,
             DeviceSession {
@@ -8342,7 +8482,7 @@ impl RelayActor {
                 http_credit_waiting: VecDeque::new(),
                 http_freeze_published: false,
                 rotation,
-                last_rotation: Instant::now(),
+                last_rotation,
                 rotation_deferred_since: None,
                 rotation_unready_since: None,
                 rotations_completed: 0,
@@ -8354,11 +8494,19 @@ impl RelayActor {
                 lease_maintenance: crate::actor::LeaseMaintenance::Idle,
                 closed: false,
                 principal_sessions_end: advertises_principal_sessions_end,
-                http_windows: http_stream::HttpWindows::negotiate_configured(
+                http_windows: http_stream::HttpWindows::negotiate_configured_with_pool(
                     &queue_budget,
                     &hello.features,
                     selected_http_window,
+                    http_window_large_pool,
+                    http_open_256,
                 ),
+                http_retirement: None,
+                http_openings: Reservations::negotiated_profile(
+                    http_open_reservations,
+                    http_open_256,
+                ),
+                max_roster_entries,
                 // Only the M2 WELCOME lists the feature back.
                 candidate_failure_reports: advertises_candidate_failure
                     && matches!(profile, RuntimeProfile::M2),
@@ -8377,7 +8525,12 @@ impl RelayActor {
             epoch = trace_epoch,
             phase = "session_admitted",
         );
-        let registration = ControlRegistration { key, welcome, rx };
+        let registration = ControlRegistration {
+            key,
+            welcome,
+            rx,
+            max_roster_entries,
+        };
         self.send_control_registration(response, registration).await;
     }
 
@@ -8758,7 +8911,17 @@ impl RelayActor {
         {
             return Err(RelayError::Unauthorized);
         }
-        let (data_tx, rx) = mpsc::channel(self.options.limits.max_queue_messages);
+        let session_queue_messages = if self.options.limits.max_streams_per_device > 64
+            && !session.http_openings.large_profile()
+        {
+            self.options
+                .limits
+                .max_queue_messages
+                .min(RelayLimits::default().max_queue_messages)
+        } else {
+            self.options.limits.max_queue_messages
+        };
+        let (data_tx, rx) = mpsc::channel(session_queue_messages);
         let carrier = CarrierKey {
             session: session.key.clone(),
             generation: ticket.generation,
@@ -8905,6 +9068,7 @@ impl RelayActor {
             return freeze_hold::Admission::Refused;
         }
         let scope = DeviceScope::new(consumer.tenant_id, device_id);
+        let configured_stream_limit = self.options.limits.max_streams_per_device;
         let Some(session) = self.sessions.get_mut(&scope) else {
             let _ = response.send(EchoOutcome::Failure {
                 code: "DEVICE_OFFLINE",
@@ -8992,14 +9156,20 @@ impl RelayActor {
         // they obey the same retained-table factor as M2 streams, so a
         // stalled FORGET publication degrades to a typed, retryable refusal
         // here instead of a connector-side REJECTED (M7-C92).
-        let retained_limit = self
-            .options
-            .limits
-            .max_streams_per_device
+        // Unary echo never consumes the owner-local HTTP profile's larger
+        // stream allowance.
+        let stream_limit = Self::stream_limit_for_session(configured_stream_limit, session, false);
+        let retained_limit = stream_limit
             .max(1)
             .saturating_mul(RETAINED_ECHO_STREAM_FACTOR);
-        if session.pending.len() >= self.options.limits.max_pending_operations
-            || session.pending.len() >= self.options.limits.max_streams_per_device
+        let pending_limit =
+            if configured_stream_limit > 64 && !session.http_openings.large_profile() {
+                self.options.limits.max_pending_operations.min(128)
+            } else {
+                self.options.limits.max_pending_operations
+            };
+        if session.pending.len() >= pending_limit
+            || session.pending.len() >= stream_limit
             || session
                 .pending
                 .len()
@@ -9012,7 +9182,12 @@ impl RelayActor {
             });
             return freeze_hold::Admission::Refused;
         }
-        if session.queued_bytes.saturating_add(body.len()) > self.options.limits.max_queue_bytes {
+        if session.queued_bytes.saturating_add(body.len())
+            > session
+                .queue_budget
+                .limit()
+                .min(self.options.limits.max_queue_bytes)
+        {
             let _ = response.send(EchoOutcome::Failure {
                 code: "RESOURCE_EXHAUSTED",
                 execution: "not_dispatched",
@@ -9226,6 +9401,7 @@ impl RelayActor {
             return freeze_hold::Admission::Refused;
         }
         let scope = DeviceScope::new(consumer.tenant_id, device_id);
+        let configured_stream_limit = self.options.limits.max_streams_per_device;
         let Some(session) = self.sessions.get_mut(&scope) else {
             let _ = response.send(Err(RelayError::DeviceOffline));
             return freeze_hold::Admission::Refused;
@@ -9300,6 +9476,9 @@ impl RelayActor {
             );
         }
         let large_http = http && !fs && session.http_windows.is_extended();
+        let dedicated_http = request_id.is_none() && response.is_local_proxy();
+        let stream_limit =
+            Self::stream_limit_for_session(configured_stream_limit, session, dedicated_http);
         let mut windows = session.http_windows;
         let mut active_streams = 0;
         for stream in session.streams.values() {
@@ -9318,26 +9497,45 @@ impl RelayActor {
                 windows.reserve(state);
             }
         }
-        let retained_stream_limit = self
-            .options
-            .limits
-            .max_streams_per_device
-            .saturating_mul(RETAINED_ECHO_STREAM_FACTOR);
-        if active_streams >= self.options.limits.max_streams_per_device
-            || session.streams.len() >= retained_stream_limit
-        {
-            let _ = response.send(Err(RelayError::StreamLimit));
+        let retained_stream_limit = stream_limit.saturating_mul(RETAINED_ECHO_STREAM_FACTOR);
+        if active_streams >= stream_limit || session.streams.len() >= retained_stream_limit {
+            // After a freeze many callers can finish in the same turn
+            // while FIN and FORGET for those streams are still in flight.
+            // The caller already holds bounded ingress and owner permits.
+            // Wait before allocating an ID, using the same absolute deadline
+            // and session fence as the legacy receive-window wait.
+            if dedicated_http
+                && session.http_openings.large_profile()
+                && let StreamAdmissionReply::Http {
+                    response: sender, ..
+                } = response
+            {
+                let wake = session
+                    .http_retirement
+                    .get_or_insert_with(CancellationToken::new);
+                let _ = sender.send(Ok(HttpAdmission::Wait(Box::new(HttpAdmissionWait {
+                    wake: vec![wake.clone()],
+                    session: session.key.clone(),
+                    consumer,
+                    grant,
+                    request_id,
+                }))));
+            } else {
+                let _ = response.send(Err(RelayError::StreamLimit));
+            }
             return freeze_hold::Admission::Refused;
         }
         if http
             && !fs
             && let Some(block) = windows.legacy_block(session)
-            && let StreamAdmissionReply::Http(sender) = response
+            && let StreamAdmissionReply::Http {
+                response: sender, ..
+            } = response
         {
             let _ = sender.send(match block {
                 LegacyBlock::Full => Err(RelayError::StreamLimit),
-                LegacyBlock::Wait(closed) => Ok(HttpAdmission::Wait(Box::new(LegacyWait {
-                    closed,
+                LegacyBlock::Wait(closed) => Ok(HttpAdmission::Wait(Box::new(HttpAdmissionWait {
+                    wake: closed,
                     session: session.key.clone(),
                     consumer,
                     grant,
@@ -9382,6 +9580,16 @@ impl RelayActor {
             open.initial_send_window = reply as u64;
             open.initial_receive_window = request as u64;
         }
+        // Only an eligible owner-local proxy request can consume a slot.
+        // The permit never authorizes bytes. The catalog must still answer
+        // the exact context below before the writer is allowed to run.
+        let reserved = if let StreamAdmissionReply::Http { opening, .. } = &response
+            && request_id.is_none()
+        {
+            session.reserve_http_open(&mut open, *opening, &digest, grant.revision)
+        } else {
+            None
+        };
         let open_message_id = open.message_id.clone();
         let send_window = open.initial_receive_window;
         let receive_window = open.initial_send_window;
@@ -9401,8 +9609,10 @@ impl RelayActor {
         if operation == HTTP_FORWARD_STREAM_OPERATION {
             self.http_maintenance
                 .note_initial_response_window(receive_window);
+            let count = &mut self.http_maintenance.openings[usize::from(reserved.is_some())];
+            *count = count.saturating_add(1);
         }
-        let stream_slots = self.options.limits.max_streams_per_device.max(1);
+        let stream_slots = stream_limit.max(1);
         // Keep enough retained capacity for one legal response record even
         // when the fair-share value is smaller.  The actual aggregate budget
         // remains the session queue budget; this floor prevents a maximum
@@ -9427,7 +9637,9 @@ impl RelayActor {
         } else {
             0
         };
-        let per_stream_queue = (self.options.limits.max_queue_bytes / stream_slots)
+        let queue_bytes = session.queue_budget.limit();
+        let queue_messages = session.control_tx.max_capacity();
+        let per_stream_queue = (queue_bytes / stream_slots)
             .max(minimum_record_bytes)
             .max(actual_http_window);
         let frame_floor = if large_http {
@@ -9435,8 +9647,7 @@ impl RelayActor {
         } else {
             1
         };
-        let per_stream_frames =
-            (self.options.limits.max_queue_messages / stream_slots).max(frame_floor);
+        let per_stream_frames = (queue_messages / stream_slots).max(frame_floor);
         let limits = tunnel_protocol::sequence::SequenceLimits::new(
             tunnel_protocol::sequence::DEFAULT_MAX_REPLAY_FRAMES,
             tunnel_protocol::sequence::DEFAULT_MAX_REPLAY_BYTES.min(per_stream_queue),
@@ -9461,11 +9672,12 @@ impl RelayActor {
         let admission_deadline = Instant::now() + self.options.limits.operation_timeout;
         let registration_key = session.key.clone();
         let (http_state, http_watchers) = if http {
-            let (state, watchers) = HttpStreamState::new(
+            let (mut state, watchers) = HttpStreamState::new(
                 Self::rotation_frozen(session),
                 receive_window as usize,
                 operation,
             );
+            state.reserved_open = reserved.as_ref().map(|(_, _, shape)| *shape);
             (Some(state), Some(watchers))
         } else {
             (None, None)
@@ -9521,7 +9733,7 @@ impl RelayActor {
         };
         match (response, http_watchers) {
             (
-                response @ (StreamAdmissionReply::Http(_) | StreamAdmissionReply::Fs { .. }),
+                response @ (StreamAdmissionReply::Http { .. } | StreamAdmissionReply::Fs { .. }),
                 Some(watchers),
             ) => {
                 // The HTTP ingress has no upgrade callback: it owns the
@@ -9548,9 +9760,12 @@ impl RelayActor {
             (StreamAdmissionReply::Echo(response), _) => {
                 self.send_echo_registration(response, registration);
             }
-            (StreamAdmissionReply::Http(_) | StreamAdmissionReply::Fs { .. }, None) => {
+            (StreamAdmissionReply::Http { .. } | StreamAdmissionReply::Fs { .. }, None) => {
                 unreachable!("a raw-stream admission always creates HTTP stream state")
             }
+        }
+        if let Some((challenge, offered_at, _)) = reserved {
+            self.begin_device_challenge_at(registration_key, challenge, Some(offered_at));
         }
         freeze_hold::Admission::Admitted
     }
@@ -9786,12 +10001,13 @@ impl RelayActor {
         if retained_operation != operation_id || final_state.stream_id != stream_id {
             return false;
         }
-        let limit = self
-            .options
-            .limits
-            .max_streams_per_device
-            .max(1)
-            .saturating_mul(RETAINED_ECHO_STREAM_FACTOR);
+        let limit = Self::stream_limit_for_session(
+            self.options.limits.max_streams_per_device,
+            session,
+            true,
+        )
+        .max(1)
+        .saturating_mul(RETAINED_ECHO_STREAM_FACTOR);
         let pending = self.owner_forgets.entry(key.clone()).or_default();
         if let Some(existing) = pending.get(&stream_id) {
             return existing.operation_id == operation_id
@@ -9930,7 +10146,7 @@ impl RelayActor {
                 Err(QueueRefusal::Closed.flow_control_close_reason())
             }
             Err(QueueRefusal::Budget | QueueRefusal::Full | QueueRefusal::Closed) => {
-                let limit = self.owed_ack_limit();
+                let limit = self.owed_ack_limit(key);
                 let Some(session) = self.session_mut(key) else {
                     return Ok(());
                 };
@@ -9979,10 +10195,12 @@ impl RelayActor {
     /// healthy session can never reach it; reaching it means the invariant
     /// broke, and the session is fenced `FLOW_CONTROL_OWED_LIMIT` instead of
     /// growing the table.
-    fn owed_ack_limit(&self) -> usize {
-        self.options
-            .limits
-            .max_streams_per_device
+    fn owed_ack_limit(&self, key: &SessionKey) -> usize {
+        let configured = self.options.limits.max_streams_per_device;
+        let stream_limit = self.session_for(key).map_or(configured.min(64), |session| {
+            Self::stream_limit_for_session(configured, session, true)
+        });
+        stream_limit
             .max(1)
             .saturating_mul(RETAINED_ECHO_STREAM_FACTOR)
             .saturating_mul(2)
@@ -10311,6 +10529,9 @@ impl RelayActor {
                 } else if !matches {
                     false
                 } else if let Some(mut stream) = session.streams.remove(&stream_id) {
+                    // The correlated FORGET is already queued. Any OPEN
+                    // admitted after this wake must follow it on control.
+                    session.wake_http_admission();
                     // A connector RESET can make an HTTP stream reclaimable
                     // before its relay task closes it; its bounded record
                     // is still taken exactly once.
@@ -10714,9 +10935,10 @@ impl RelayActor {
             }));
             return;
         }
-        let max_pending_operations = self.options.limits.max_pending_operations;
-        let max_queue_bytes = self.options.limits.max_queue_bytes;
         let now = Utc::now();
+        let configured_streams = self.options.limits.max_streams_per_device;
+        let configured_pending = self.options.limits.max_pending_operations;
+        let configured_queue_bytes = self.options.limits.max_queue_bytes;
         let Some(session) = self.session_mut(&key) else {
             let _ = response.send(Err(EchoOutcome::Failure {
                 code: "DEVICE_OFFLINE",
@@ -10724,6 +10946,13 @@ impl RelayActor {
             }));
             return;
         };
+        let max_pending_operations =
+            if configured_streams > 64 && !session.http_openings.large_profile() {
+                configured_pending.min(128)
+            } else {
+                configured_pending
+            };
+        let max_queue_bytes = configured_queue_bytes.min(session.queue_budget.limit());
         let can_recover = session.supports_data_recovery();
         let carrier = session.active_carrier.as_ref();
         let data_tx = carrier.map(|active| &active.tx);
@@ -10835,6 +11064,7 @@ impl RelayActor {
         if stream
             .authorized_until
             .is_none_or(|deadline| deadline <= Instant::now())
+            || !stream.early_http_room(body.len())
         {
             if stream.pending_records.len() >= max_pending_operations
                 || stream.pending_record_bytes.saturating_add(body.len()) > max_queue_bytes
@@ -10941,6 +11171,10 @@ impl RelayActor {
         }
 
         if raw {
+            let starts_early = stream.reserved_http()
+                && stream.admission.open_pending()
+                && stream.send_bytes == 0
+                && !body.is_empty();
             let body = match http_stream::enqueue_http_chunk(
                 stream,
                 key.epoch,
@@ -10950,6 +11184,10 @@ impl RelayActor {
                 body,
             ) {
                 Ok(()) => {
+                    if starts_early {
+                        let count = &mut self.http_maintenance.openings[2];
+                        *count = count.saturating_add(1);
+                    }
                     let _ = response.send(Ok(Vec::new()));
                     self.http_maintenance.clear_writer_held(&key, stream_id);
                     self.record_application_dispatch();
@@ -11188,6 +11426,9 @@ impl RelayActor {
                         return None;
                     }
                     let (body, response) = stream.pending_records.front()?;
+                    if !stream.early_http_room(body.len()) {
+                        return None;
+                    }
                     let raw = stream.http.is_some();
                     let record_len = body.len().checked_add(if raw { 0 } else { 4 })?;
                     let direction = stream.sequence.direction(Direction::RelayToConnector);
@@ -11393,9 +11634,10 @@ impl RelayActor {
     ) -> bool {
         // A consumer can disappear while its OPEN is still pending admission:
         // the public handler was dropped before the 101, the socket closed
-        // before OPENED, or the unclaimed lease expired.  No sequenced frame
-        // and no terminal result may exist for a stream the connector has not
-        // admitted.  Keep the exact OPEN identity, stop the unclaimed-lease
+        // before OPENED, or the unclaimed lease expired. A reserved HTTP
+        // opening may already have bounded, sequenced bytes on the other
+        // carrier. They cannot prove admission. Ordinary openings have no
+        // early frames. Keep the exact OPEN identity, stop the unclaimed-lease
         // path, and defer the real terminal transition until the owner proves
         // OPENED (a real FIN) or REJECTED (a no-stream FORGET).  The actor
         // tick fails the fenced session closed if neither arrives by the
@@ -11792,6 +12034,21 @@ impl RelayActor {
         None
     }
 
+    /// Seed a newly admitted M2 session just before its normal interval.
+    ///
+    /// The allocator compares first due times on a bounded ring. A reconnect
+    /// releases its predecessor's slot. Only this initial seed
+    /// changes. Every completed or aborted attempt continues to reset
+    /// `last_rotation` at its existing state-machine boundary.
+    fn initial_last_rotation(&mut self, key: &SessionKey, interval_ms: u64) -> Instant {
+        let now = Instant::now();
+        let phase_ms =
+            self.rotation_phase_allocator
+                .phase_for_interval(&key.scope(), interval_ms, now);
+        now.checked_sub(Duration::from_millis(phase_ms))
+            .unwrap_or(now)
+    }
+
     /// Record that a due scheduled rotation was held on this tick: one
     /// deferral episode per session, however many ticks it lasts.
     fn note_scheduled_rotation_deferred(&mut self, key: &SessionKey) {
@@ -12137,8 +12394,12 @@ impl RelayActor {
                 return Self::rotation_prepare_failure(error);
             }
             let journal_deadline = rotation.state.status().deadline_ms.unwrap_or(now_ms);
-            let Ok(journal) = ControlJournal::new(128, journal_bytes, now_ms, journal_deadline)
-            else {
+            let Ok(journal) = ControlJournal::new(
+                tunnel_protocol::control_journal::MAX_JOURNAL_ENTRIES,
+                journal_bytes,
+                now_ms,
+                journal_deadline,
+            ) else {
                 // The pure machine has already consumed this attempt; an
                 // unjournaled attempt cannot be left `Preparing`.
                 return RotationStart::Failed("ROTATION_PREPARE_INVALID");
@@ -12314,8 +12575,12 @@ impl RelayActor {
             // that stale journal would silently drop the connector's phase
             // acknowledgements as expired.
             let journal_deadline = rotation.state.status().deadline_ms.unwrap_or(now_ms);
-            let Ok(journal) = ControlJournal::new(128, journal_bytes, now_ms, journal_deadline)
-            else {
+            let Ok(journal) = ControlJournal::new(
+                tunnel_protocol::control_journal::MAX_JOURNAL_ENTRIES,
+                journal_bytes,
+                now_ms,
+                journal_deadline,
+            ) else {
                 return RotationStart::Failed("ROTATION_PREPARE_INVALID");
             };
             rotation.journal = journal;
@@ -12328,7 +12593,7 @@ impl RelayActor {
                 &ticket,
                 overlap_ms,
             );
-            let Ok(encoded) = wire::encode_control_message(&prepare) else {
+            let Ok(encoded) = Self::encode_rotation_control(rotation, &prepare) else {
                 return RotationStart::Failed("ROTATION_PREPARE_INVALID");
             };
             let prepare_message_id = prepare.message_id().to_owned();
@@ -12478,7 +12743,7 @@ impl RelayActor {
                 return;
             }
         };
-        let Some((owner, spki, tenant_id, control_tx, budget)) =
+        let Some((owner, spki, tenant_id, control_tx, budget, max_roster_entries)) =
             self.session_for(key).map(|session| {
                 (
                     session.owner.clone(),
@@ -12486,6 +12751,7 @@ impl RelayActor {
                     session.identity.tenant_id,
                     session.control_tx.clone(),
                     session.queue_budget.clone(),
+                    session.max_roster_entries,
                 )
             })
         else {
@@ -12515,7 +12781,9 @@ impl RelayActor {
             &ticket.ticket,
             remaining_ms,
         );
-        let Ok(encoded) = wire::encode_control_message(&prepare) else {
+        let Ok(encoded) =
+            wire::encode_control_message_with_roster_limit(&prepare, max_roster_entries)
+        else {
             self.close_session(key, "ROTATION_PREPARE_INVALID").await;
             return;
         };
@@ -12597,7 +12865,7 @@ impl RelayActor {
     /// generation/connection identity is reserved for this episode.
     fn begin_recovery_after_loss(&mut self, key: &SessionKey, old_connection_id: &str) -> bool {
         let now_ms = monotonic_millis();
-        let maximum_streams = self.options.limits.max_streams_per_device.min(128);
+        let configured_limit = self.options.limits.max_streams_per_device;
         let journal_bytes = self.options.limits.max_queue_bytes.min(4 * 1024 * 1024);
         let prepared = {
             let Some(session) = self.session_mut(key) else {
@@ -12606,6 +12874,7 @@ impl RelayActor {
             if !session.profile.supports_rotation() || session.data_tx().is_some() {
                 return false;
             }
+            session.http_openings.retire(session.next_stream_id);
             let Some(rotation) = session.rotation.as_mut() else {
                 return false;
             };
@@ -12676,7 +12945,7 @@ impl RelayActor {
             }
             let mut stream_ids: Vec<u64> = session.streams.keys().copied().collect();
             stream_ids.sort_unstable();
-            if stream_ids.len() > maximum_streams {
+            if stream_ids.len() > configured_limit.min(session.max_roster_entries) {
                 return false;
             }
             let snapshot_id = wire::random_token();
@@ -12782,10 +13051,10 @@ impl RelayActor {
                 local_closed.closed_connection_ids.clone(),
                 &local_closed.closure_digest,
             );
-            let Ok(begin) = wire::encode_control_message(&begin) else {
+            let Ok(begin) = Self::encode_rotation_control(rotation, &begin) else {
                 return false;
             };
-            let Ok(closed) = wire::encode_control_message(&closed) else {
+            let Ok(closed) = Self::encode_rotation_control(rotation, &closed) else {
                 return false;
             };
             rotation.attempt = Some(attempt);
@@ -12823,9 +13092,12 @@ impl RelayActor {
             });
             // Recovery has its own immutable retention window.  This journal
             // cannot silently inherit an expired overlap deadline.
-            if let Ok(journal) =
-                ControlJournal::new(128, journal_bytes, now_ms, episode_deadline_ms)
-            {
+            if let Ok(journal) = ControlJournal::new(
+                tunnel_protocol::control_journal::MAX_JOURNAL_ENTRIES,
+                journal_bytes,
+                now_ms,
+                episode_deadline_ms,
+            ) {
                 rotation.journal = journal;
                 rotation.attempt_deadline_ms = Some(episode_deadline_ms);
             }
@@ -13147,10 +13419,10 @@ impl RelayActor {
                 expected.clone(),
                 &local_closed.closure_digest,
             );
-            let Ok(begin) = wire::encode_control_message(&begin) else {
+            let Ok(begin) = Self::encode_rotation_control(rotation, &begin) else {
                 return false;
             };
-            let Ok(closed) = wire::encode_control_message(&closed) else {
+            let Ok(closed) = Self::encode_rotation_control(rotation, &closed) else {
                 return false;
             };
             // A failed candidate may have left recovery DATA held while its
@@ -13204,8 +13476,12 @@ impl RelayActor {
                 deferred_bytes: 0,
                 unclassified_frames: VecDeque::new(),
             });
-            if let Ok(journal) = ControlJournal::new(128, journal_bytes, now_ms, previous_deadline)
-            {
+            if let Ok(journal) = ControlJournal::new(
+                tunnel_protocol::control_journal::MAX_JOURNAL_ENTRIES,
+                journal_bytes,
+                now_ms,
+                previous_deadline,
+            ) {
                 rotation.journal = journal;
                 rotation.attempt_deadline_ms = Some(previous_deadline);
             }
@@ -13353,8 +13629,8 @@ impl RelayActor {
         if !self.flush_owner_stream_forgets(key) {
             return;
         }
-        let maximum_streams = self.options.limits.max_streams_per_device.min(128);
-        let (quiesce, active_tx, prepared_state) = {
+        let configured_limit = self.options.limits.max_streams_per_device;
+        let (quiesce, active_tx, prepared_state, max_roster_entries) = {
             let Some(session) = self.session_for(key) else {
                 return;
             };
@@ -13378,7 +13654,7 @@ impl RelayActor {
                 .collect();
             stream_ids.sort_unstable();
             stream_ids.dedup();
-            if stream_ids.len() > maximum_streams {
+            if stream_ids.len() > configured_limit.min(session.max_roster_entries) {
                 return;
             }
             let snapshot_id = wire::random_token();
@@ -13406,9 +13682,16 @@ impl RelayActor {
             let Some(active) = session.active_carrier.as_ref() else {
                 return;
             };
-            (quiesce, active.tx.clone(), prepared_state)
+            (
+                quiesce,
+                active.tx.clone(),
+                prepared_state,
+                session.max_roster_entries,
+            )
         };
-        let Ok(encoded) = wire::encode_control_message(&quiesce) else {
+        let Ok(encoded) =
+            wire::encode_control_message_with_roster_limit(&quiesce, max_roster_entries)
+        else {
             return;
         };
         let Some(session) = self.session_mut(key) else {
@@ -13444,6 +13727,7 @@ impl RelayActor {
         let Some(rotation) = session.rotation.as_mut() else {
             return;
         };
+        session.http_openings.retire(session.next_stream_id);
         rotation.state = prepared_state;
         if let ControlMessage::RotateQuiesce(ref value) = quiesce {
             rotation.snapshot_id = value.roster.snapshot_id.clone();
@@ -13637,7 +13921,7 @@ impl RelayActor {
                     },
                 )?;
                 let message = wire::rotate_frozen(&source, attempt, snapshot);
-                let encoded = wire::encode_control_message(&message)
+                let encoded = Self::encode_control_for_session(session, &message)
                     .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
                 Self::complete_rotation_reply(rotation, &message, &encoded)
                     .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
@@ -13654,9 +13938,11 @@ impl RelayActor {
                 else {
                     return Ok::<(), tunnel_protocol::rotation::RotationError>(());
                 };
-                let fence_digest = fences.digest().map_err(|_| {
-                    tunnel_protocol::rotation::RotationError::FenceDigestUnavailable
-                })?;
+                let fence_digest = fences
+                    .digest_with_limit(session.max_roster_entries)
+                    .map_err(|_| {
+                        tunnel_protocol::rotation::RotationError::FenceDigestUnavailable
+                    })?;
                 let mut acks = Vec::with_capacity(fences.entries.len());
                 for fence in &fences.entries {
                     let acknowledged = session
@@ -13711,7 +13997,7 @@ impl RelayActor {
                     .map(str::to_owned)
                     .ok_or(tunnel_protocol::rotation::RotationError::MissingAttempt)?;
                 let message = wire::rotate_drained(&source, attempt, proof);
-                let encoded = wire::encode_control_message(&message)
+                let encoded = Self::encode_control_for_session(session, &message)
                     .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
                 Self::complete_rotation_reply(rotation, &message, &encoded)
                     .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
@@ -13727,6 +14013,9 @@ impl RelayActor {
                     .clone()
                     .ok_or(tunnel_protocol::rotation::RotationError::MissingAttempt)?;
                 let drain_set = rotation.state.drain_set(&attempt)?;
+                drain_set
+                    .validate_with_limit(session.max_roster_entries)
+                    .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
                 rotation.state.commit(&attempt, monotonic_millis())?;
                 let status_after_commit = rotation.state.status();
                 rotation.completed_rotation_diagnostics = Self::rotation_diagnostics_for(
@@ -13761,7 +14050,7 @@ impl RelayActor {
                     return Err(tunnel_protocol::rotation::RotationError::MissingAttempt);
                 }
                 let message = wire::rotate_commit(&source, attempt, &rotation.snapshot_id, refs);
-                let encoded = wire::encode_control_message(&message)
+                let encoded = Self::encode_control_for_session(session, &message)
                     .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
                 Self::complete_rotation_reply(rotation, &message, &encoded)
                     .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
@@ -13829,15 +14118,37 @@ impl RelayActor {
         let Some(rotation) = session.rotation.as_mut() else {
             return RotationJournalDecision::Error(JournalError::MissingMessage);
         };
-        Self::observe_rotation_journal(rotation, message, monotonic_millis())
+        Self::observe_rotation_journal_with_limit(
+            rotation,
+            message,
+            monotonic_millis(),
+            session.max_roster_entries,
+        )
     }
 
+    #[cfg(test)]
     fn observe_rotation_journal(
         rotation: &mut RotationRuntime,
         message: &ControlMessage,
         now: u64,
     ) -> RotationJournalDecision {
-        let Ok(canonical) = wire::encode_control_message(message) else {
+        Self::observe_rotation_journal_with_limit(
+            rotation,
+            message,
+            now,
+            tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
+        )
+    }
+
+    fn observe_rotation_journal_with_limit(
+        rotation: &mut RotationRuntime,
+        message: &ControlMessage,
+        now: u64,
+        max_roster_entries: usize,
+    ) -> RotationJournalDecision {
+        let Ok(canonical) =
+            wire::encode_control_message_with_roster_limit(message, max_roster_entries)
+        else {
             return RotationJournalDecision::Error(JournalError::OversizedMessage);
         };
         Self::prune_rotation_tombstones(rotation, now);
@@ -13919,8 +14230,17 @@ impl RelayActor {
         request: &ControlMessage,
         response: &str,
     ) -> Result<(), JournalError> {
-        let canonical =
-            wire::encode_control_message(request).map_err(|_| JournalError::OversizedMessage)?;
+        // The request is retained as the canonical idempotency fingerprint.
+        // Use the authenticated session profile here as well as on the
+        // outbound response path: a negotiated 256-entry ROTATE_REQUEST (or
+        // a future request carrying a roster) must not fall back to the
+        // legacy 128-entry codec while being journaled.
+        let max_roster_entries = self
+            .session_for(key)
+            .map(|session| session.max_roster_entries)
+            .ok_or(JournalError::MissingMessage)?;
+        let canonical = wire::encode_control_message_with_roster_limit(request, max_roster_entries)
+            .map_err(|_| JournalError::OversizedMessage)?;
         let Some(session) = self.session_mut(key) else {
             return Err(JournalError::MissingMessage);
         };
@@ -14268,7 +14588,7 @@ impl RelayActor {
                 committed.attempt.clone(),
                 &rotation.snapshot_id,
             );
-            let encoded = wire::encode_control_message(&message)
+            let encoded = Self::encode_rotation_control(rotation, &message)
                 .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
             Self::complete_rotation_reply(rotation, &message, &encoded)
                 .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
@@ -14385,7 +14705,7 @@ impl RelayActor {
             };
             let message =
                 wire::rotate_complete(&source, attempt, &rotation.snapshot_id, forced, reason);
-            let encoded = wire::encode_control_message(&message)
+            let encoded = Self::encode_rotation_control(rotation, &message)
                 .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
             match Self::complete_rotation_reply(rotation, &message, &encoded) {
                 Ok(()) => {}
@@ -15050,7 +15370,7 @@ impl RelayActor {
         // the abort itself has to wait on the bounded control queue.
         self.scheduled_rotation_refill
             .remove_preparing(key, MAX_SCHEDULED_ROTATIONS_PREPARING);
-        let Some((attempt, remaining_ms, control_tx, budget)) =
+        let Some((attempt, remaining_ms, control_tx, budget, max_roster_entries)) =
             self.session_for(key).and_then(|session| {
                 let rotation = session.rotation.as_ref()?;
                 if rotation.abort.is_sent() || rotation.state.phase() != RotationPhase::Aborting {
@@ -15068,6 +15388,7 @@ impl RelayActor {
                     remaining_ms,
                     session.control_tx.clone(),
                     session.queue_budget.clone(),
+                    session.max_roster_entries,
                 ))
             })
         else {
@@ -15077,7 +15398,9 @@ impl RelayActor {
             return;
         }
         let message = wire::rotate_abort("", attempt.clone(), reason, remaining_ms);
-        let Ok(encoded) = wire::encode_control_message(&message) else {
+        let Ok(encoded) =
+            wire::encode_control_message_with_roster_limit(&message, max_roster_entries)
+        else {
             tracing::warn!(
                 device_id = %key.device_id,
                 session_id = %key.session_id,
@@ -15163,7 +15486,7 @@ impl RelayActor {
                 aborted.attempt.clone(),
                 &aborted.reason,
             );
-            let encoded = wire::encode_control_message(&response)
+            let encoded = Self::encode_rotation_control(rotation, &response)
                 .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
             Self::complete_rotation_reply(rotation, &response, &encoded)
                 .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
@@ -15386,7 +15709,7 @@ impl RelayActor {
             &ticket,
             remaining_ms,
         );
-        let Ok(encoded) = wire::encode_control_message(&prepare) else {
+        let Ok(encoded) = Self::encode_rotation_control(rotation, &prepare) else {
             return;
         };
         let prepare_message_id = prepare.message_id().to_owned();
@@ -15509,7 +15832,7 @@ impl RelayActor {
                     relay_entries[direction_index(direction)].clone(),
                     remaining_ms,
                 );
-                let Ok(encoded) = wire::encode_control_message(&message) else {
+                let Ok(encoded) = Self::encode_rotation_control(rotation, &message) else {
                     return;
                 };
                 messages.push((message.message_id().to_owned(), encoded));
@@ -15690,7 +16013,7 @@ impl RelayActor {
                     entries[index].clone(),
                     remaining_ms,
                 );
-                let encoded = wire::encode_control_message(&message)
+                let encoded = Self::encode_rotation_control(rotation, &message)
                     .map_err(|error| RelayError::Protocol(error.to_string()))?;
                 messages.push((index, message, encoded));
             }
@@ -15930,8 +16253,12 @@ impl RelayActor {
                 .map_err(|error| RelayError::Protocol(error.to_string()))?;
             plans.insert(*id, verdict);
         }
-        let cursor = ReplayCursor::new(&plans, Direction::RelayToConnector)
-            .map_err(|error| RelayError::Protocol(error.to_string()))?;
+        let cursor = ReplayCursor::new_with_limit(
+            &plans,
+            Direction::RelayToConnector,
+            session.max_roster_entries,
+        )
+        .map_err(|error| RelayError::Protocol(error.to_string()))?;
         // A final ACK may have died on the lost socket (M6-C163).
         // The authenticated receive cursors above cover exactly that prefix.
         for id in &recovery.roster.stream_ids {
@@ -16357,6 +16684,9 @@ impl RelayActor {
                 if opened.session_id != key.session_id || opened.epoch != key.epoch {
                     self.protocol_failure(&key, "STALE_CONTROL").await;
                 } else {
+                    if let Some(session) = self.session_mut(&key) {
+                        session.observe_http_offer(&opened);
+                    }
                     let detached = self
                         .session_for(&key)
                         .and_then(|session| session.streams.get(&opened.stream_id))
@@ -16371,7 +16701,10 @@ impl RelayActor {
                         && stream.operation_id == opened.operation_id
                         && stream.open_message_id == opened.reply_to
                     {
-                        stream.admission.apply(AdmissionEvent::Admitted);
+                        let newly_admitted = stream.admission.apply(AdmissionEvent::Admitted);
+                        if newly_admitted && stream.reserved_http() && !detached {
+                            self.retry_pending_echo_records(&key, opened.stream_id);
+                        }
                     }
                     // A unary echo's OPENED: the connector now holds a stream
                     // an abandoned exchange must end (task row M7-C94).
@@ -16911,6 +17244,15 @@ impl RelayActor {
     }
 
     fn begin_device_challenge(&mut self, key: SessionKey, message: AuthorizationChallenge) {
+        self.begin_device_challenge_at(key, message, None);
+    }
+
+    fn begin_device_challenge_at(
+        &mut self,
+        key: SessionKey,
+        message: AuthorizationChallenge,
+        offered_at: Option<Instant>,
+    ) {
         if message.session_id != key.session_id || message.epoch != key.epoch {
             return;
         }
@@ -16923,10 +17265,10 @@ impl RelayActor {
             nonce: message.nonce,
             permission_digest: message.permission_digest,
             grant_revision: message.grant_revision,
-            received_at: Instant::now(),
+            received_at: offered_at.unwrap_or_else(Instant::now),
             lifetime: self.options.challenge_interval.min(AUTHORIZATION_LIFETIME),
         };
-        let authorization_started_at_ms = monotonic_millis();
+        let authorization_started_at_ms = runtime::monotonic_millis_at(challenge.received_at);
         let authorization_deadline_ms = authorization_started_at_ms
             .saturating_add(u64::try_from(challenge.lifetime.as_millis()).unwrap_or(u64::MAX));
         // Which in-flight record rejected a mismatched challenge.  The pending
@@ -17030,7 +17372,9 @@ impl RelayActor {
                 mismatched = Some(MismatchedChallenge::Stream);
                 None
             } else {
-                if !cleanly_closed {
+                // A reservation is not an OPENED. Only the exit can report
+                // actual admission or refusal of this specific stream.
+                if !cleanly_closed && offered_at.is_none() {
                     stream.admission.apply(AdmissionEvent::Admitted);
                 }
                 stream.authorization_in_flight = true;
@@ -17620,6 +17964,30 @@ impl RelayActor {
         if challenge_id.as_deref() != Some(challenge.challenge_id.as_str()) {
             return;
         }
+        // A reserved read can finish after the caller has gone away, even
+        // before the exit has acknowledged the OPEN. Do not release request
+        // data or confirm dispatch. The matching OPENED still owes a real
+        // terminal frame and a matching REJECTED still owns its no-stream
+        // FORGET. Neither outcome can be inferred from the lost caller.
+        if let Some(stream) = self
+            .session_mut(&key)
+            .and_then(|session| session.streams.get_mut(&challenge.stream_id))
+            && stream.reserved_http()
+            && stream.admission.open_pending()
+            && stream.closed.is_cancelled()
+        {
+            stream.authorization_in_flight = false;
+            stream.authorization_started_at_ms = None;
+            stream.authorization_deadline_ms = None;
+            if stream.open_refusal.get().is_none() {
+                self.answer_terminal_stream_challenge(
+                    &key,
+                    &challenge,
+                    TERMINAL_STREAM_CHALLENGE_REASON,
+                );
+            }
+            return;
+        }
         let (current, owner, identity, owner_deadline) = match result {
             Ok(value) => value,
             Err(_) => {
@@ -17674,6 +18042,8 @@ impl RelayActor {
                     == challenge.permission_digest
                 && current.valid_until > now_wall
                 && grant.tenant_id == current.tenant_id
+                && grant.principal_id == current.principal_id
+                && grant.constraints == current.constraints
                 && grant.service_id == current.service_id
         });
         if !valid {
@@ -20255,7 +20625,7 @@ impl RelayActor {
         let mut old_closed = false;
         let mut active_lost = false;
         let mut recovery_candidate_lost = false;
-        let mut candidate_abort: Option<(RotationAttemptIdentity, String, u64)> = None;
+        let mut candidate_abort: Option<(RotationAttemptIdentity, String, u64, usize)> = None;
         let mut candidate_failure = false;
         let mut candidate_lost_after_deadline = false;
         // EC-061: stamps are allocated inside the session borrow, immediately
@@ -20381,7 +20751,12 @@ impl RelayActor {
                                 // phase id that may already have a cached
                                 // DRAINED reply; an empty reply_to keeps the
                                 // abort journal-independent.
-                                candidate_abort = Some((attempt, String::new(), remaining_ms));
+                                candidate_abort = Some((
+                                    attempt,
+                                    String::new(),
+                                    remaining_ms,
+                                    rotation.max_roster_entries,
+                                ));
                             }
                         }
                     } else {
@@ -20456,7 +20831,7 @@ impl RelayActor {
             }
             return;
         }
-        if let Some((attempt, reply_to, remaining_ms)) = candidate_abort {
+        if let Some((attempt, reply_to, remaining_ms, max_roster_entries)) = candidate_abort {
             if remaining_ms == 0 {
                 candidate_failure = true;
             } else {
@@ -20466,7 +20841,7 @@ impl RelayActor {
                     "candidate transport lost",
                     remaining_ms,
                 );
-                match wire::encode_control_message(&message) {
+                match wire::encode_control_message_with_roster_limit(&message, max_roster_entries) {
                     Ok(encoded) => {
                         let queued = self
                             .session_for(&key)
@@ -20592,6 +20967,7 @@ impl RelayActor {
         }
         self.scheduled_rotation_refill
             .remove_preparing(key, MAX_SCHEDULED_ROTATIONS_PREPARING);
+        self.rotation_phase_allocator.release(&key.scope());
         // Capture the terminal path while the authenticated session and its
         // current rotation attempt are still available. This remains purely
         // diagnostic: the event does not retain the session or alter the
@@ -21066,8 +21442,9 @@ impl RelayActor {
         if rotation.snapshot_id.is_empty() && rotation.attempt.is_none() {
             return None;
         }
-        let fence_digest =
-            |fence: Option<&FenceSnapshot>| fence.and_then(|fence| fence.digest().ok());
+        let fence_digest = |fence: Option<&FenceSnapshot>| {
+            fence.and_then(|fence| fence.digest_with_limit(rotation.max_roster_entries).ok())
+        };
         let fence_sequences = |fence: Option<&FenceSnapshot>| {
             fence
                 .map(|fence| {
@@ -21169,6 +21546,7 @@ impl RelayActor {
             http_writer_reparks: self.http_maintenance.writer_reparks_total,
             http_cancel_refusals: self.http_maintenance.cancel_refusals,
             http_initial_response_windows: self.http_maintenance.initial_response_windows,
+            http_openings: self.http_maintenance.openings,
             http_delayed_credit_bytes: [
                 self.http_maintenance.delayed_credit_on_read,
                 self.http_maintenance.delayed_credit_on_command,
@@ -21405,6 +21783,7 @@ impl RelayActor {
             http_writer_reparks: self.http_maintenance.writer_reparks_total,
             http_cancel_refusals: self.http_maintenance.cancel_refusals,
             http_initial_response_windows: self.http_maintenance.initial_response_windows,
+            http_openings: self.http_maintenance.openings,
             http_delayed_credit_bytes: [
                 self.http_maintenance.delayed_credit_on_read,
                 self.http_maintenance.delayed_credit_on_command,
@@ -24498,6 +24877,9 @@ mod stream_identity_tests {
                 crate::wire::M2_INITIAL_WINDOW_BYTES,
             ),
             candidate_failure_reports: false,
+            http_openings: Default::default(),
+            http_retirement: None,
+            max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
         };
         let (command_tx, command_rx) = mpsc::channel(4);
         let (terminal_tx, terminal_cleanup_rx) =
@@ -24564,6 +24946,8 @@ mod stream_identity_tests {
             freeze_hold: super::freeze_hold::FreezeHold::default(),
             deadline_wakes: super::deadline_wake::DeadlineWakes::default(),
             scheduled_rotation_refill: super::fleet_rotation::ScheduledRotationRefill::default(),
+            rotation_phase_allocator: super::fleet_rotation::InitialRotationPhaseAllocator::default(
+            ),
             candidate_attach_readiness: tokio::sync::watch::channel(None).0,
             node_fence: crate::node_fence::NodeFence::new("test", "test", "test"),
             preparing_scan_sessions: 0,
@@ -24577,6 +24961,7 @@ mod stream_identity_tests {
                 key,
                 welcome: String::new(),
                 rx: control_rx,
+                max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
             },
         )
     }
@@ -25796,14 +26181,16 @@ mod stream_identity_tests {
             .await
             .expect("echo registration response")
             .expect("echo stream admitted");
-        actor
+        let stream = actor
             .sessions
             .get_mut(&carrier.session.scope())
             .expect("test session")
             .streams
             .get_mut(&registration.stream_id)
-            .expect("test stream")
-            .authorized_until =
+            .expect("test stream");
+        // A real echo grant follows the connector's admission of this OPEN.
+        assert!(stream.admission.apply(super::AdmissionEvent::Admitted));
+        stream.authorized_until =
             Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
         let (write_tx, _write_rx) = oneshot::channel();
         actor.write_echo_stream(
@@ -25813,7 +26200,7 @@ mod stream_identity_tests {
             b"application-record".to_vec(),
             write_tx,
         );
-        let outbound = data_rx.recv().await.expect("application data enqueue");
+        let outbound = data_rx.try_recv().expect("application data enqueue");
         assert!(matches!(outbound, DataOutbound::Binary(_)));
         assert_eq!(actor.lifetime_application_dispatches, 1);
 
@@ -26621,6 +27008,9 @@ mod stream_identity_tests {
                         crate::wire::M2_INITIAL_WINDOW_BYTES,
                     ),
                     candidate_failure_reports: false,
+                    http_openings: Default::default(),
+                    http_retirement: None,
+                    max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
                 },
                 control_rx,
             )
@@ -29581,7 +29971,7 @@ mod stream_identity_tests {
             .expect("live carrier");
         let budget = actor.sessions[&key.scope()].queue_budget.clone();
         assert!(m6c160_fill_live_carrier(&data_tx, &budget) > 0);
-        let limit = actor.owed_ack_limit();
+        let limit = actor.owed_ack_limit(&key);
         assert_eq!(
             limit,
             actor.options.limits.max_streams_per_device.max(1)
@@ -30903,6 +31293,9 @@ mod stream_identity_tests {
                 crate::wire::M2_INITIAL_WINDOW_BYTES,
             ),
             candidate_failure_reports: false,
+            http_openings: Default::default(),
+            http_retirement: None,
+            max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
         }
     }
 
@@ -31158,6 +31551,7 @@ mod stream_identity_tests {
                 config,
             )
             .expect("test rotation state"),
+            max_roster_entries: config.max_roster_entries,
             attempt: Some(attempt),
             attempt_deadline_ms: Some(deadline),
             snapshot_id: String::new(),
@@ -33428,6 +33822,39 @@ mod stream_identity_tests {
             actor.tickets.is_empty(),
             "the never-published candidate ticket must be withdrawn"
         );
+    }
+
+    #[tokio::test]
+    async fn a_256_stream_session_prepares_with_the_standard_control_message_journal() {
+        let (mut actor, _control, key, _data) =
+            actor_with_a_rotation_due("large-profile-prepare", 1_000, 2_000).await;
+        let session = actor.sessions.get_mut(&key.scope()).unwrap();
+        let limit = tunnel_protocol::MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES;
+        session.http_openings = super::Reservations::negotiated_profile(true, true);
+        session.max_roster_entries = limit;
+        let rotation = session.rotation.as_mut().unwrap();
+        let mut config = rotation.state.config();
+        config.max_roster_entries = limit;
+        rotation.max_roster_entries = limit;
+        rotation.state = RotationState::new(
+            key.session_id.clone(),
+            super::runtime::owner_id(&session.owner),
+            key.epoch,
+            session.generation,
+            session.connection_id.clone(),
+            config,
+        )
+        .unwrap();
+        // Thousands of streams over a session never imply hundreds of
+        // control messages in one rotation attempt.
+        assert!(matches!(
+            actor.start_rotation(&key, None, "policy_timer", None),
+            super::RotationStart::Started(_)
+        ));
+        let rotation = actor.sessions[&key.scope()].rotation.as_ref().unwrap();
+        assert_eq!(rotation.state.phase(), RotationPhase::Preparing);
+        assert_eq!(rotation.state.config().max_roster_entries, 256);
+        assert!(rotation.attempt.is_some());
     }
 
     /// An admitted session whose scheduled rotation has just been started

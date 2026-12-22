@@ -58,7 +58,7 @@ use tunnel_http_forward::HttpErrorCode;
 use tunnel_protocol::{ResultDetail, reset_reason};
 
 use super::*;
-use crate::actor::{HttpPeerReset, HttpRead, HttpStreamRegistration};
+use crate::actor::{HttpOpening, HttpPeerReset, HttpRead, HttpRoute, HttpStreamRegistration};
 use crate::http_forward_diagnostics::{
     HopBytePair, HopLivePair, HttpExchangeRecord, HttpForwardDiagnostics,
 };
@@ -2667,11 +2667,9 @@ async fn http_forward_route_inner(
     // A head the bridge would refuse is refused here, before any owner
     // route, peer stream or tunnel stream exists: a malformed or forbidden
     // head must not amplify into peer→owner→device admission work.
-    let write_mode =
+    let declared =
         match tunnel_http_bridge::normalize::request_head(&parts, &export.profile.request) {
-            Ok(normalized) => {
-                ActorWriteMode::for_request(is_http_proxy, normalized.head.body_length)
-            }
+            Ok(normalized) => normalized.head.body_length,
             Err(error) => {
                 state
                     .handle
@@ -2684,6 +2682,7 @@ async fn http_forward_route_inner(
                 );
             }
         };
+    let write_mode = ActorWriteMode::for_request(is_http_proxy, declared);
     let request = http::Request::from_parts(parts, body);
 
     // The exchange never outlives the consumer's verified token.
@@ -2844,6 +2843,20 @@ async fn http_forward_route_inner(
         _ => {
             let watch = watches_principal_sessions(&export)
                 .then(|| (validated.consumer.clone(), grant.tenant_id));
+            let opening = match (is_http_proxy, request.method(), declared) {
+                (false, _, _) => HttpOpening::Ordinary,
+                (true, &http::Method::GET | &http::Method::HEAD, None | Some(0))
+                    if http_body::Body::is_end_stream(request.body()) =>
+                {
+                    HttpOpening::BodylessRead
+                }
+                (true, &http::Method::POST, Some(len))
+                    if (1..=tunnel_protocol::http_open::MAX_POST_BODY as u64).contains(&len) =>
+                {
+                    HttpOpening::FixedPost(len)
+                }
+                _ => HttpOpening::Proxy,
+            };
             let registration = match timeout(
                 state.limits.operation_timeout,
                 state.handle.open_http_stream(
@@ -2852,7 +2865,7 @@ async fn http_forward_route_inner(
                     service_id,
                     grant,
                     validated.expires_at,
-                    None,
+                    HttpRoute::Local(opening),
                 ),
             )
             .await
@@ -3255,7 +3268,7 @@ pub(crate) async fn handle_peer_http_stream(
             service_id,
             grant,
             consumer_expires_at,
-            Some(request_id.clone()),
+            HttpRoute::Forwarded(request_id.clone()),
         )
         .await
     {

@@ -28,6 +28,27 @@ pub const DEFAULT_MAX_PENDING_OPERATIONS_PER_OWNER: usize = 64;
 /// relay-global ceiling so the configuration cannot advertise a per-owner
 /// allowance the process bound could never grant.
 pub const MAX_PENDING_OPERATIONS_PER_OWNER_CEILING: usize = 128;
+/// The opt-in owner-local HTTP profile's stream ceiling.  The ordinary
+/// profile remains capped at 64 even when a relay process is configured to
+/// serve this profile.
+pub const HTTP_OPEN_SMALL_256_STREAMS: usize = 256;
+/// Two busy exits may each consume the full owner-local profile at once.
+pub const HTTP_OPEN_SMALL_256_PENDING_OPERATIONS: usize = 512;
+/// One owner may consume one exit's full stream allowance; the process bound
+/// above still leaves the other busy exit room.
+pub const HTTP_OPEN_SMALL_256_PENDING_PER_OWNER: usize = 256;
+
+/// The explicit relay configuration profile for one-RTT owner-local HTTP
+/// openings. Kept as a small enum so unknown spellings fail at the TOML
+/// boundary instead of silently selecting the standard profile.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum HttpOpenProfile {
+    #[default]
+    Standard,
+    #[serde(rename = "small-256")]
+    Small256,
+}
 
 /// Runtime limits enforced before a request or WebSocket message allocates
 /// payload storage.  These are hard upper bounds for the M1 profile.
@@ -59,6 +80,13 @@ pub struct RelayLimits {
     pub max_queue_bytes: usize,
     /// Per-stream ceiling, negotiated independently with each exit.
     pub http_window_kib: HttpWindow,
+    /// Opt in to the separately negotiated 32 MiB aggregate HTTP pool.
+    /// Without the peer capability, the existing 20 MiB pool remains active.
+    pub http_window_large_pool: bool,
+    /// Negotiate short-lived opening offers for eligible local proxy requests.
+    pub http_open_reservations: bool,
+    /// Select the same profile explicitly in SDK and TOML deployments.
+    pub http_open_profile: HttpOpenProfile,
     pub operation_timeout: Duration,
 }
 
@@ -75,6 +103,9 @@ impl Default for RelayLimits {
             max_queue_messages: 128,
             max_queue_bytes: 4 * 1024 * 1024,
             http_window_kib: HttpWindow::default(),
+            http_window_large_pool: false,
+            http_open_reservations: false,
+            http_open_profile: HttpOpenProfile::Standard,
             operation_timeout: Duration::from_secs(30),
         }
     }
@@ -88,22 +119,57 @@ impl RelayLimits {
         if self.max_control_bytes == 0 || self.max_control_bytes > 32 * 1024 {
             return Err(ConfigError::Invalid("max_control_bytes must be 1..=32768"));
         }
-        if self.max_streams_per_device == 0 || self.max_streams_per_device > 64 {
-            return Err(ConfigError::Invalid(
-                "max_streams_per_device must be 1..=64",
-            ));
-        }
-        if self.max_pending_operations == 0 || self.max_pending_operations > 128 {
-            return Err(ConfigError::Invalid(
-                "max_pending_operations must be 1..=128",
-            ));
-        }
-        if self.max_pending_operations_per_owner == 0
-            || self.max_pending_operations_per_owner > MAX_PENDING_OPERATIONS_PER_OWNER_CEILING
-        {
-            return Err(ConfigError::Invalid(
-                "max_pending_operations_per_owner must be 1..=128",
-            ));
+        match self.http_open_profile {
+            HttpOpenProfile::Standard => {
+                if self.max_streams_per_device == 0 || self.max_streams_per_device > 64 {
+                    return Err(ConfigError::Invalid(
+                        "max_streams_per_device must be 1..=64",
+                    ));
+                }
+                if self.max_pending_operations == 0 || self.max_pending_operations > 128 {
+                    return Err(ConfigError::Invalid(
+                        "max_pending_operations must be 1..=128",
+                    ));
+                }
+                if self.max_pending_operations_per_owner == 0
+                    || self.max_pending_operations_per_owner
+                        > MAX_PENDING_OPERATIONS_PER_OWNER_CEILING
+                {
+                    return Err(ConfigError::Invalid(
+                        "max_pending_operations_per_owner must be 1..=128",
+                    ));
+                }
+            }
+            HttpOpenProfile::Small256 => {
+                if !self.http_open_reservations {
+                    return Err(ConfigError::Invalid(
+                        "http_open_profile = small-256 requires http_open_reservations = true",
+                    ));
+                }
+                if self.max_streams_per_device != HTTP_OPEN_SMALL_256_STREAMS
+                    || self.max_pending_operations != HTTP_OPEN_SMALL_256_PENDING_OPERATIONS
+                    || self.max_pending_operations_per_owner
+                        != HTTP_OPEN_SMALL_256_PENDING_PER_OWNER
+                    || self.max_queue_messages < 512
+                {
+                    return Err(ConfigError::Invalid(
+                        "http_open_profile = small-256 requires max_streams_per_device = 256, max_pending_operations = 512, max_pending_operations_per_owner = 256, and max_queue_messages >= 512",
+                    ));
+                }
+                if self.max_control_bytes != tunnel_protocol::control::MAX_CONTROL_MESSAGE_BYTES {
+                    return Err(ConfigError::Invalid(
+                        "http_open_profile = small-256 requires a 32768-byte rotation control limit",
+                    ));
+                }
+                if self.http_window_kib != HttpWindow::MiB1
+                    || !self.http_window_large_pool
+                    || self.max_queue_bytes != HttpWindow::RELAY_QUEUE_BYTES
+                {
+                    return Err(ConfigError::Invalid(
+                        "http_open_profile = small-256 requires http_window_kib = 1024, http_window_large_pool = true, and max_queue_bytes = 67108864",
+                    ));
+                }
+            }
         }
         if self.max_devices == 0 || self.max_devices > 1_000_000 {
             return Err(ConfigError::Invalid("max_devices must be 1..=1000000"));
@@ -125,6 +191,11 @@ impl RelayLimits {
         {
             return Err(ConfigError::Invalid(
                 "http_window_kib above 128 requires max_queue_bytes = 67108864 and max_queue_messages >= 128",
+            ));
+        }
+        if self.http_window_large_pool && self.http_window_kib.is_standard() {
+            return Err(ConfigError::Invalid(
+                "http_window_large_pool requires http_window_kib = 512 or 1024",
             ));
         }
         if self.operation_timeout.is_zero() || self.operation_timeout > Duration::from_secs(300) {
@@ -805,16 +876,38 @@ pub struct ServeConfig {
     pub max_devices: usize,
     #[serde(default = "default_max_devices_per_user")]
     pub max_devices_per_user: usize,
+    /// Maximum live streams for the ordinary profile, or exactly 256 for the
+    /// explicit `small-256` owner-local HTTP profile.
+    #[serde(default = "default_max_streams_per_device")]
+    pub max_streams_per_device: usize,
+    /// Relay-global consumer admission permits. The `small-256` profile uses
+    /// 512 so two busy exits can each reach their owner-local 256-stream cap.
+    #[serde(default = "default_max_pending_operations")]
+    pub max_pending_operations: usize,
     /// Per-`(tenant, device)` consumer admission permits, layered under the
     /// relay-global bound.  Absence keeps the documented default so existing
     /// M1/M2 configuration files stay valid.
     #[serde(default = "default_max_pending_operations_per_owner")]
     pub max_pending_operations_per_owner: usize,
+    /// Bounded control/data queue slots per device session.
+    #[serde(default = "default_max_queue_messages")]
+    pub max_queue_messages: usize,
     #[serde(default = "default_max_queue_bytes")]
     pub max_queue_bytes: usize,
     /// Optional per-stream HTTP ceiling in KiB. Standard is 128.
     #[serde(default)]
     pub http_window_kib: HttpWindow,
+    /// Opt in to the separately negotiated 32 MiB aggregate HTTP pool.
+    #[serde(default)]
+    pub http_window_large_pool: bool,
+    /// Opt in on new sessions only. Old exits retain their ordinary challenge.
+    #[serde(default)]
+    pub http_open_reservations: bool,
+    /// `standard` preserves the existing 64-stream session shape. `small-256`
+    /// is an explicit owner-local profile and requires the matching 256/512
+    /// stream and admission limits below.
+    #[serde(default)]
+    pub http_open_profile: HttpOpenProfile,
     #[serde(default)]
     pub rotation: RotationConfig,
     /// M7 is opt-in.  Absence preserves the existing M1/M2 configuration
@@ -1242,9 +1335,43 @@ impl ServeConfig {
     fn apply_limits(&self, limits: &mut RelayLimits) {
         limits.max_devices = self.max_devices;
         limits.max_devices_per_user = self.max_devices_per_user;
-        limits.max_pending_operations_per_owner = self.max_pending_operations_per_owner;
+        // Older embedders set these caps directly in RelayOptions. A
+        // defaulted TOML field must not silently raise a tighter process
+        // limit. Only an unmodified option takes the full configured cap.
+        // Incompatible small-256 combinations fail normal validation.
+        let bounded = |existing: usize, default: usize, configured: usize| {
+            if existing == default {
+                configured
+            } else {
+                existing.min(configured)
+            }
+        };
+        let defaults = RelayLimits::default();
+        limits.max_streams_per_device = bounded(
+            limits.max_streams_per_device,
+            defaults.max_streams_per_device,
+            self.max_streams_per_device,
+        );
+        limits.max_pending_operations = bounded(
+            limits.max_pending_operations,
+            defaults.max_pending_operations,
+            self.max_pending_operations,
+        );
+        limits.max_pending_operations_per_owner = bounded(
+            limits.max_pending_operations_per_owner,
+            defaults.max_pending_operations_per_owner,
+            self.max_pending_operations_per_owner,
+        );
+        limits.max_queue_messages = bounded(
+            limits.max_queue_messages,
+            defaults.max_queue_messages,
+            self.max_queue_messages,
+        );
         limits.max_queue_bytes = self.max_queue_bytes;
         limits.http_window_kib = self.http_window_kib;
+        limits.http_window_large_pool = self.http_window_large_pool;
+        limits.http_open_reservations = self.http_open_reservations;
+        limits.http_open_profile = self.http_open_profile;
     }
 
     /// Resolve the authoritative endpoint only when opening a connection.
@@ -1816,8 +1943,20 @@ fn default_max_devices_per_user() -> usize {
     16
 }
 
+fn default_max_streams_per_device() -> usize {
+    RelayLimits::default().max_streams_per_device
+}
+
+fn default_max_pending_operations() -> usize {
+    RelayLimits::default().max_pending_operations
+}
+
 fn default_max_pending_operations_per_owner() -> usize {
     DEFAULT_MAX_PENDING_OPERATIONS_PER_OWNER
+}
+
+fn default_max_queue_messages() -> usize {
+    RelayLimits::default().max_queue_messages
 }
 
 fn default_listener_max_connections() -> usize {
@@ -2839,6 +2978,28 @@ profiles = ["http-proxy-v1"]
     }
 
     #[test]
+    fn config_preserves_stricter_sdk_ingress_stream_and_queue_caps() {
+        let mut config = ServeConfig::parse(valid_toml()).unwrap();
+        let mut limits = RelayLimits {
+            max_streams_per_device: 4,
+            max_pending_operations: 2,
+            max_pending_operations_per_owner: 1,
+            max_queue_messages: 32,
+            ..RelayLimits::default()
+        };
+        config.apply_limits(&mut limits);
+        limits.validate().unwrap();
+        assert_eq!(limits.max_streams_per_device, 4);
+        assert_eq!(limits.max_pending_operations, 2);
+        assert_eq!(limits.max_pending_operations_per_owner, 1);
+        assert_eq!(limits.max_queue_messages, 32);
+
+        config.max_pending_operations = 1;
+        config.apply_limits(&mut limits);
+        assert_eq!(limits.max_pending_operations, 1);
+    }
+
+    #[test]
     fn max_devices_is_configurable_for_standalone_and_embedded_relays() {
         let default = ServeConfig::parse(valid_toml()).expect("valid serve configuration");
         assert_eq!(default.max_devices, 1_024);
@@ -2942,6 +3103,81 @@ profiles = ["http-proxy-v1"]
                 "{value}"
             );
         }
+    }
+
+    #[test]
+    fn large_http_pool_is_explicit_and_requires_an_extended_window() {
+        let base = format!(
+            "http_window_large_pool = true\nhttp_window_kib = 1024\nmax_queue_bytes = 67108864\n{}",
+            valid_toml()
+        );
+        let config = ServeConfig::parse(&base).expect("large pool profile");
+        let mut limits = RelayLimits::default();
+        config.apply_limits(&mut limits);
+        assert!(limits.http_window_large_pool);
+        limits.validate().expect("large pool limits validate");
+
+        let standard = format!("http_window_large_pool = true\n{}", valid_toml());
+        assert!(ServeConfig::parse(&standard).is_err());
+    }
+
+    #[test]
+    fn small_256_http_open_profile_is_explicit_and_spelled_with_a_separator() {
+        let input = format!(
+            "http_open_profile = \"small-256\"\n\
+             http_open_reservations = true\n\
+             max_streams_per_device = 256\n\
+             max_pending_operations = 512\n\
+             max_pending_operations_per_owner = 256\n\
+             max_queue_messages = 1024\n\
+             max_queue_bytes = 67108864\n\
+             http_window_kib = 1024\n\
+             http_window_large_pool = true\n{}",
+            valid_toml()
+        );
+        let config = ServeConfig::parse(&input).expect("small-256 relay profile");
+        assert_eq!(config.http_open_profile, HttpOpenProfile::Small256);
+        let mut limits = RelayLimits::default();
+        config.apply_limits(&mut limits);
+        limits.validate().expect("small-256 relay limits");
+        assert_eq!(limits.http_open_profile, HttpOpenProfile::Small256);
+        for partial in [
+            RelayLimits {
+                http_open_profile: HttpOpenProfile::Standard,
+                ..limits.clone()
+            },
+            RelayLimits {
+                max_streams_per_device: 65,
+                ..limits.clone()
+            },
+            RelayLimits {
+                max_pending_operations: 256,
+                ..limits.clone()
+            },
+            RelayLimits {
+                max_control_bytes: 1_024,
+                ..limits.clone()
+            },
+            RelayLimits {
+                http_window_large_pool: false,
+                ..limits.clone()
+            },
+        ] {
+            assert!(partial.validate().is_err());
+        }
+
+        let unknown_spelling = format!("http_open_profile = \"small256\"\n{}", valid_toml());
+        assert!(ServeConfig::parse(&unknown_spelling).is_err());
+
+        let without_reservations = input.replacen("http_open_reservations = true\n", "", 1);
+        let error = ServeConfig::parse(&without_reservations)
+            .expect_err("small-256 must not be enabled without reservations");
+        assert!(error.to_string().contains("http_open_reservations"));
+
+        let ordinary = ServeConfig::parse(valid_toml()).expect("ordinary relay profile");
+        assert_eq!(ordinary.http_open_profile, HttpOpenProfile::Standard);
+        assert_eq!(ordinary.max_streams_per_device, 64);
+        assert_eq!(ordinary.max_pending_operations, 128);
     }
 
     #[test]

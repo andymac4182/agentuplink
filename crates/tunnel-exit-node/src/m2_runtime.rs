@@ -54,6 +54,7 @@ use tunnel_protocol::{
     OwnerFenceState, Ping, Pong, Rejected, RotateAbort, RotateAborted, RotateCandidateFailed,
     RotateCommit, RotateCommitted, RotateComplete, RotateDrained, RotateFrozen, RotatePrepare,
     RotateQuiesce, RotateRequest, RotateRetire, RotateRetired, decode_control,
+    decode_control_with_roster_limit, encode_control_with_roster_limit,
 };
 use url::Url;
 
@@ -87,7 +88,8 @@ const M2_PENDING_CRITICAL_CONTROL_BYTES: usize = MAX_CONTROL_MESSAGE_BYTES;
 // four-frame spill turned the fifth such refusal into a session-fatal
 // `QueueLimit`: one consumer flood ended the device's session for every user
 // of it.  The spill therefore also holds one refusal per retained stream slot,
-// `retained_stream_limit(max_streams)` (at most 128), at 2 KiB each (a
+// `retained_stream_limit(max_streams)` (at most 512 for negotiated small-256,
+// otherwise 128), at 2 KiB each (a
 // REJECTED is a few hundred bytes; the allowance covers maximum-length
 // identifiers).
 //
@@ -164,9 +166,14 @@ const M2_RETAINED_STREAM_FACTOR: usize = 2;
 const OPEN_RETENTION_EXHAUSTION_MARGIN: Duration = Duration::from_secs(5);
 
 fn retained_stream_limit(max_streams: usize) -> usize {
+    let journal_limit = if max_streams > crate::config::DEFAULT_MAX_STREAMS {
+        512
+    } else {
+        MAX_JOURNAL_ENTRIES
+    };
     max_streams
         .saturating_mul(M2_RETAINED_STREAM_FACTOR)
-        .min(M2_OPEN_JOURNAL_MAX_ENTRIES)
+        .min(journal_limit)
 }
 
 const M2_MAX_REASSEMBLY_BYTES: usize =
@@ -382,7 +389,15 @@ pub(super) async fn connect_m2(
     // socket.  A relay that does not list the configured positive capability
     // deliberately falls back to the documented standard mode; an invalid or
     // larger selection is a protocol error and must not start a data session.
-    accepted_http_window(&options.config, &welcome)?;
+    let selected_http_window = accepted_http_window(&options.config, &welcome)?;
+    let selected_http_window_large_pool =
+        accepted_http_window_large_pool(&options.config, &welcome, selected_http_window);
+    let negotiated_small_256 = accepted_small_256(
+        &options.config,
+        &welcome,
+        selected_http_window,
+        selected_http_window_large_pool,
+    );
     let owner_id = welcome
         .owner_id
         .clone()
@@ -412,7 +427,8 @@ pub(super) async fn connect_m2(
     .await?;
     let data_ready = super::receive_data_ready(&mut control, &options.cancellation).await?;
     validate_data_ready_m2(&data_ready, &session, &welcome)?;
-    let rotation_config = negotiated_rotation_config(&options.config, &welcome)?;
+    let rotation_config =
+        negotiated_rotation_config(&options.config, &welcome, negotiated_small_256)?;
     let control_local_addr = super::socket_local_addr(&control);
     let active_local_addr = super::socket_local_addr(&data);
     let (control_sink, control_stream) = super::split_device_socket(control);
@@ -481,6 +497,20 @@ fn m2_hello(config: &RuntimeConfig) -> ControlMessage {
         .collect::<Vec<_>>();
     features.push(M2_FEATURE.to_owned());
     features.push(OWNER_FENCING_FEATURE.to_owned());
+    // The relay may echo this only when its M2 owner/fencing path can issue
+    // bounded opening anchors.  Absence in WELCOME keeps the old challenge
+    // round trip exactly unchanged.
+    features.push(tunnel_protocol::http_open::FEATURE.to_owned());
+    // The 256-stream profile is never inferred from a larger local queue. It
+    // is advertised only by an exit explicitly configured for the profile;
+    // the relay must list it back before any session receives the larger cap.
+    if matches!(
+        config.limits.http_open_profile,
+        crate::config::HttpOpenProfile::Small256
+    ) {
+        features.push(tunnel_protocol::http_open::PROFILE_256_FEATURE.to_owned());
+        features.push(tunnel_protocol::ROTATION_ROSTER_256_FEATURE.to_owned());
+    }
     // M3-16: this connector handles `PRINCIPAL_SESSIONS_END`; a relay sends
     // it only to connectors that say so.
     features.push("principal-sessions-end-v1".to_owned());
@@ -503,6 +533,9 @@ fn m2_hello(config: &RuntimeConfig) -> ControlMessage {
     // exit retain the legacy 128 KiB behavior.
     if let Some(feature) = config.limits.http_window_kib.feature() {
         features.push(feature.to_owned());
+        if config.limits.http_window_large_pool {
+            features.push(tunnel_protocol::HTTP_WINDOW_LARGE_POOL_FEATURE.to_owned());
+        }
     }
     // E1-41/E1-51: this connector can report a lost rotation candidate.  It
     // does so only on a session whose WELCOME lists the feature back.
@@ -536,6 +569,37 @@ fn accepted_http_window(
         .accepted(&welcome.supported_features)
         .ok_or_else(|| {
             ClientError::Protocol("relay selected an invalid HTTP window capability".to_owned())
+        })
+}
+
+fn accepted_http_window_large_pool(
+    config: &RuntimeConfig,
+    welcome: &tunnel_protocol::Welcome,
+    selected: tunnel_protocol::HttpWindow,
+) -> bool {
+    config.limits.http_window_large_pool
+        && selected.large_pool_selected(&welcome.supported_features)
+}
+
+/// Apply exactly the same WELCOME decision when sizing the rotation
+/// protocol and the live actor. No subset can enlarge a legacy session.
+fn accepted_small_256(
+    config: &RuntimeConfig,
+    welcome: &tunnel_protocol::Welcome,
+    selected: tunnel_protocol::HttpWindow,
+    large_pool: bool,
+) -> bool {
+    config.limits.http_open_profile == crate::config::HttpOpenProfile::Small256
+        && selected == tunnel_protocol::HttpWindow::MiB1
+        && large_pool
+        && [
+            tunnel_protocol::http_open::FEATURE,
+            tunnel_protocol::http_open::PROFILE_256_FEATURE,
+            tunnel_protocol::ROTATION_ROSTER_256_FEATURE,
+        ]
+        .into_iter()
+        .all(|feature| {
+            tunnel_protocol::http_open::advertised_once(&welcome.supported_features, feature)
         })
 }
 
@@ -692,6 +756,7 @@ async fn complete_owner_fence(
 fn negotiated_rotation_config(
     local: &RuntimeConfig,
     welcome: &tunnel_protocol::Welcome,
+    negotiated_small_256: bool,
 ) -> Result<RotationConfig, ClientError> {
     let interval_ms = welcome
         .rotation_interval_ms
@@ -709,6 +774,9 @@ fn negotiated_rotation_config(
         RotationConfig::new(interval_ms, handshake_ms, overlap_ms).map_err(|error| {
             ClientError::Protocol(format!("invalid negotiated rotation policy: {error}"))
         })?;
+    if negotiated_small_256 {
+        config.max_roster_entries = tunnel_protocol::MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES;
+    }
     if let Some(recovery_ms) = welcome.rotation_recovery_timeout_ms {
         config.recovery_timeout_ms = recovery_ms;
         config.validate().map_err(|error| {
@@ -1280,6 +1348,94 @@ struct PendingAuthorization {
     auth_deadline: DualDeadline,
 }
 
+/// A reservation held by one pending HTTP OPEN.  One anchor may authorize
+/// every strictly later stream slot in its bounded range; this state only
+/// keeps the selected anchor and the immutable grant deadline for this OPEN.
+#[derive(Clone, Debug)]
+struct PendingHttpOpen {
+    anchor_id: String,
+    auth_deadline: DualDeadline,
+    generation: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum PendingHttpAuthorization {
+    Confirmed(AuthorizationConfirmed),
+    Invalidated(AuthorizationInvalidated),
+}
+
+#[derive(Clone, Debug)]
+struct HttpOpenAnchor {
+    session_id: String,
+    epoch: u64,
+    generation: u64,
+    issuing_stream_id: u64,
+    expires: DualDeadline,
+}
+
+#[derive(Debug)]
+struct HttpOpenEscrow {
+    /// Data may beat the matching OPEN, so this remains unbound until the
+    /// control message names its actual anchor.  Overlapping offers must not
+    /// be guessed by picking the newest anchor.
+    anchor_id: Option<String>,
+    // An offer issued after the first byte cannot have produced that byte.
+    received: Instant,
+    expires: DualDeadline,
+    key: CarrierKey,
+    frames: VecDeque<HeldFrame>,
+    bytes: usize,
+}
+
+/// Bounded, actor-owned state for the negotiated opening extension.
+/// All indices and pending bytes belong to one authenticated session.
+#[derive(Default)]
+struct HttpOpenings {
+    /// Bounded single-use opening anchors issued by this exit. The key is the
+    /// random OPENED message ID, never a caller-controlled reservation.
+    anchors: BTreeMap<String, HttpOpenAnchor>,
+    /// Issuing stream index for O(log n) future-slot lookup and eviction.
+    anchor_by_stream: BTreeMap<u64, String>,
+    /// Dual-clock expiry indexes. The actor samples each clock once per
+    /// maintenance/open turn and visits only due anchors.
+    anchor_expiry_mono: BTreeMap<Instant, BTreeSet<String>>,
+    anchor_expiry_wall: BTreeMap<SystemTime, BTreeSet<String>>,
+    wall_last: Option<SystemTime>,
+    /// Reverse index for openings that reference one offer.
+    anchor_streams: BTreeMap<String, BTreeSet<u64>>,
+    /// Reserved openings currently waiting for an OPENED/authorization
+    /// confirmation on the control socket.
+    reserved_streams: BTreeMap<u64, String>,
+    /// Early data that arrived before its reserved OPEN. Payloads are charged
+    /// in the actor's aggregate retained-byte check while held here.
+    escrow: BTreeMap<u64, HttpOpenEscrow>,
+    escrow_bytes: usize,
+    escrow_frames: usize,
+    /// Resets for early frames released while the data writer was frozen.
+    /// They are sent on the first writable turn, never directly across a
+    /// quiesce fence.
+    pending_resets: BTreeMap<u64, (CarrierKey, u16, u64)>,
+    /// A freeze-edge reset must not silently discard early bytes if the
+    /// reserved data lane is already unavailable. The actor loop turns this
+    /// flag into a session-fatal error on its next turn.
+    retire_failed: bool,
+    /// Unknown streams reset on the negotiated data lane are tombstoned so a
+    /// later OPEN cannot create a fresh sequence state after the peer has
+    /// acknowledged that RESET.
+    rejected_streams: BTreeSet<u64>,
+    /// Old refusals folded into one monotonic fence for unadmitted IDs.
+    /// Never apply this conservative lower bound to a live stream.
+    rejected_through: u64,
+    /// One exact owner answer may arrive while its reserved OPEN waits behind
+    /// control-writer pressure. It is replayed only after the stream exists.
+    pending_auth: BTreeMap<u64, PendingHttpAuthorization>,
+    /// Streams whose escrow should be replayed through the ordinary frame
+    /// path after the control OPEN creates their StreamState.
+    ready: BTreeSet<u64>,
+    /// The stream-ID monotonicity fence for reservations consumed by OPENs.
+    last_reserved_stream: u64,
+}
+
 /// An owned reservation in the parsed-OPEN pool. Keeping the reservation on
 /// the deferred item makes every move/drop path release exactly once,
 /// including an admission error after the item has been removed from the
@@ -1316,6 +1472,7 @@ struct PendingOpen {
     open: Open,
     operation_deadline: DualDeadline,
     authorization: Option<PendingAuthorization>,
+    http_open: Option<PendingHttpOpen>,
     _reservation: PendingOpenReservation,
 }
 
@@ -1375,7 +1532,11 @@ fn pending_open_retained_bytes(open: &Open) -> Option<usize> {
         .and_then(|total| total.checked_add(payload_headroom))
 }
 
+/// The standard profile retains the protocol's historical OPEN table. The
+/// owner-local 256-stream profile opts into its larger table at session setup;
+/// it does not enlarge legacy or incompatible sessions.
 const M2_OPEN_JOURNAL_MAX_ENTRIES: usize = MAX_JOURNAL_ENTRIES;
+const M2_OPEN_JOURNAL_SMALL_256_ENTRIES: usize = crate::config::HTTP_OPEN_SMALL_256_OPEN_ENTRIES;
 /// Retired stream IDs are kept as disjoint inclusive ranges.  The range count
 /// is not derived from the retained-entry cap: a gap can be a stream the
 /// session still retains, but it can equally be an ID the owner allocated and
@@ -1383,7 +1544,7 @@ const M2_OPEN_JOURNAL_MAX_ENTRIES: usize = MAX_JOURNAL_ENTRIES;
 /// pressure can open arbitrarily many.  The bound is enforced by coalescing
 /// instead, which is safe because every absorbed ID is below the reclamation
 /// watermark and therefore already benign.
-const M2_RETIRED_STREAM_RANGES: usize = M2_OPEN_JOURNAL_MAX_ENTRIES + 64;
+const M2_RETIRED_STREAM_RANGES: usize = MAX_JOURNAL_ENTRIES + 64;
 // The journal retains encoded wire messages and deadline metadata rather than
 // parsed response trees. Keep a conservative fixed charge for the enclosing
 // BTree/String/Vec/Message allocations in addition to their encoded bytes.
@@ -1446,11 +1607,20 @@ struct OpenJournal {
     tombstones: usize,
     used_bytes: usize,
     max_active_entries: usize,
+    max_entries: usize,
     max_bytes: usize,
 }
 
 impl OpenJournal {
     fn new(max_active_entries: usize, max_bytes: usize) -> Self {
+        Self::new_with_entry_limit(max_active_entries, M2_OPEN_JOURNAL_MAX_ENTRIES, max_bytes)
+    }
+
+    fn new_with_entry_limit(
+        max_active_entries: usize,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> Self {
         Self {
             entries: BTreeMap::new(),
             next_receive_ordinal: 0,
@@ -1458,6 +1628,7 @@ impl OpenJournal {
             tombstones: 0,
             used_bytes: 0,
             max_active_entries: max_active_entries.max(1),
+            max_entries: max_entries.max(1),
             max_bytes,
         }
     }
@@ -1489,8 +1660,7 @@ impl OpenJournal {
         // active entry consumes one of the same fixed slots that its future
         // tombstone needs, so every admitted stream can still complete
         // STREAM_FORGET without discovering that no retention slot remains.
-        if self.active_entries >= self.max_active_entries
-            || self.entries.len() >= M2_OPEN_JOURNAL_MAX_ENTRIES
+        if self.active_entries >= self.max_active_entries || self.entries.len() >= self.max_entries
         {
             return Err(OpenJournalError::Capacity);
         }
@@ -1576,7 +1746,7 @@ impl OpenJournal {
         {
             return Ok(());
         }
-        if self.tombstones >= M2_OPEN_JOURNAL_MAX_ENTRIES {
+        if self.tombstones >= self.max_entries {
             return Err(OpenJournalError::TombstoneCapacity);
         }
         let released = {
@@ -2118,6 +2288,18 @@ struct M2Actor {
     config: RuntimeConfig,
     /// Immutable HTTP window mode accepted from this session's WELCOME.
     http_window: tunnel_protocol::HttpWindow,
+    /// Whether both sides selected the separately negotiated 32 MiB pool.
+    http_window_large_pool: bool,
+    /// Whether both sides selected the additive one-RTT HTTP opening profile.
+    http_open_enabled: bool,
+    /// Whether both sides selected the explicit owner-local 256-stream
+    /// profile. This is separate from the v1 reservation capability so a
+    /// standard session never inherits the larger actor tables.
+    http_open_256_enabled: bool,
+    /// Session-scoped rotation roster bound. Legacy and incompatible peers
+    /// retain the 128-entry wire/replay shape even when this exit is
+    /// configured for small-256.
+    max_roster_entries: usize,
     session: SessionInfo,
     owner_id: String,
     owner_fence: Option<OwnerFenceState>,
@@ -2187,6 +2369,7 @@ struct M2Actor {
     // The head is retried atomically; later OPENs retain their receive-time
     // operation deadlines in FIFO order and are bounded by max_streams.
     pending_open_queue: VecDeque<PendingOpen>,
+    openings: HttpOpenings,
     // Keep only the first challenge blocked by the writer. Other streams
     // keep their existing deadlines and get a nonce when space returns.
     pending_authorization_refresh: Option<PendingAuthorizationRefresh>,
@@ -2266,6 +2449,7 @@ struct PendingCriticalControl {
 }
 
 mod admission;
+mod reserved_openings;
 use admission::{Admission, AdmissionEvent};
 mod recovery_state;
 use recovery_state::{RecoveryEvent, RecoveryProgress};
@@ -2274,7 +2458,7 @@ use rotation_steps::{QuiesceEvent, QuiesceStep, RotationPhaseMessageIds};
 
 #[allow(clippy::too_many_arguments)]
 async fn run_m2_session(
-    config: RuntimeConfig,
+    mut config: RuntimeConfig,
     session: SessionInfo,
     welcome: tunnel_protocol::Welcome,
     owner_id: String,
@@ -2296,10 +2480,44 @@ async fn run_m2_session(
     // accepted mode on the actor rather than consulting the mutable-looking
     // configuration again when later streams arrive or carriers rotate.
     let http_window = accepted_http_window(&config, &welcome)?;
+    let http_window_large_pool = accepted_http_window_large_pool(&config, &welcome, http_window);
+    let http_open_enabled = tunnel_protocol::http_open::advertised_once(
+        &welcome.supported_features,
+        tunnel_protocol::http_open::FEATURE,
+    );
+    let http_open_256_enabled =
+        accepted_small_256(&config, &welcome, http_window, http_window_large_pool);
+    let stream_limit = if http_open_256_enabled {
+        config.limits.max_streams
+    } else {
+        config
+            .limits
+            .max_streams
+            .min(crate::config::DEFAULT_MAX_STREAMS)
+    };
+    if matches!(
+        config.limits.http_open_profile,
+        crate::config::HttpOpenProfile::Small256
+    ) && !http_open_256_enabled
+    {
+        // A high-profile exit can be reached by an old relay. Keep that
+        // session's replay/frame shape at the historical bound until the
+        // profile capability is actually selected.
+        config.limits.max_queue_frames = config
+            .limits
+            .max_queue_frames
+            .min(crate::config::DEFAULT_QUEUE_FRAMES);
+        if http_window.is_standard() {
+            config.limits.max_queue_bytes = config
+                .limits
+                .max_queue_bytes
+                .min(crate::config::DEFAULT_QUEUE_BYTES);
+        }
+    }
     let (events_tx, mut events_rx) = mpsc::channel(M2_EVENT_CAPACITY);
     // Each HTTP exchange task holds at most one outstanding request.
     let (http_requests_tx, mut http_requests_rx) =
-        mpsc::channel(config.limits.max_streams.max(1).saturating_mul(2));
+        mpsc::channel(stream_limit.max(1).saturating_mul(2));
     let (writer_failure_tx, mut writer_failure_rx) = mpsc::channel(2);
     let (control_queue, control_receiver) = OutboundQueue::new(
         config.limits.max_queue_frames.min(16),
@@ -2320,7 +2538,20 @@ async fn run_m2_session(
         cancellation.clone(),
         test_writer_gate,
     ));
-    let data_budget = Arc::new(QueueBudget::new(config.limits.max_queue_bytes));
+    let session_queue_bytes = if matches!(
+        config.limits.http_open_profile,
+        crate::config::HttpOpenProfile::Small256
+    ) && !http_open_256_enabled
+        && http_window.is_standard()
+    {
+        config
+            .limits
+            .max_queue_bytes
+            .min(crate::config::DEFAULT_QUEUE_BYTES)
+    } else {
+        config.limits.max_queue_bytes
+    };
+    let data_budget = Arc::new(QueueBudget::new(session_queue_bytes));
     let active_key = CarrierKey::new(session.generation, welcome.connection_id.clone());
     let active = spawn_carrier(
         active_key,
@@ -2340,17 +2571,33 @@ async fn run_m2_session(
         rotation_config,
     )
     .map_err(|error| ClientError::Protocol(format!("invalid rotation state: {error}")))?;
-    let open_journal = OpenJournal::new(
-        retained_stream_limit(config.limits.max_streams).max(1),
-        config.limits.max_queue_bytes.min(MAX_JOURNAL_BYTES),
-    );
+    let open_journal = if http_open_256_enabled {
+        OpenJournal::new_with_entry_limit(
+            retained_stream_limit(stream_limit).max(1),
+            M2_OPEN_JOURNAL_SMALL_256_ENTRIES,
+            config.limits.max_queue_bytes.min(MAX_JOURNAL_BYTES),
+        )
+    } else {
+        OpenJournal::new(
+            retained_stream_limit(stream_limit).max(1),
+            config.limits.max_queue_bytes.min(MAX_JOURNAL_BYTES),
+        )
+    };
     let pending_open_budget = Arc::new(QueueBudget::new(pending_open_budget_max(
-        config.limits.max_streams,
+        stream_limit,
         config.limits.max_queue_bytes,
     )));
     let mut actor = M2Actor {
         config,
         http_window,
+        http_window_large_pool,
+        http_open_enabled,
+        http_open_256_enabled,
+        max_roster_entries: if http_open_256_enabled {
+            tunnel_protocol::MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES
+        } else {
+            tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES
+        },
         session,
         owner_id,
         owner_fence,
@@ -2396,6 +2643,7 @@ async fn run_m2_session(
         pending_open_budget,
         pending_open: None,
         pending_open_queue: VecDeque::new(),
+        openings: HttpOpenings::default(),
         pending_authorization_refresh: None,
         admission: Admission::Open,
         auth_expired_streams: 0,
@@ -2470,10 +2718,16 @@ async fn run_m2_session(
                 if let Err(error) = actor.flush_pending_open() {
                     break Err(error);
                 }
+                if let Err(error) = actor.expire_http_open_anchors() {
+                    break Err(error);
+                }
                 if let Err(error) = actor.flush_pending_critical_controls() {
                     break Err(error);
                 }
                 if let Err(error) = actor.flush_pending_carrier_controls() {
+                    break Err(error);
+                }
+                if let Err(error) = actor.flush_http_open_pending_resets() {
                     break Err(error);
                 }
                 if let Err(error) = actor.flush_maintenance_outputs().await {
@@ -2554,6 +2808,14 @@ async fn run_m2_session(
             // Last in the biased select. Activity on any other branch also
             // retries the queue below and cancels this capacity reservation.
             () = writer_wait.changed(&actor.active, &actor.data_budget), if writer_wait != WriterWait::Idle => {}
+        }
+        if let Err(error) = actor.progress_http_openings().await {
+            break Err(error);
+        }
+        if actor.openings.retire_failed {
+            break Err(ClientError::Protocol(
+                "HTTP opening escrow could not be reset during admission freeze".to_owned(),
+            ));
         }
         writer_wait =
             if actor.pending_outputs.is_empty() && actor.active.pending_controls.is_empty() {
@@ -2831,12 +3093,30 @@ async fn carrier_writer_loop(
 }
 
 impl M2Actor {
+    /// Return the immutable stream ceiling selected for this session. The
+    /// process may be configured for `small-256`, but a missing/legacy peer
+    /// capability keeps this actor at the ordinary 64-stream shape and thus
+    /// avoids allocating larger channels or replay tables for idle exits.
+    fn stream_limit(&self) -> usize {
+        if self.http_open_256_enabled {
+            self.config.limits.max_streams
+        } else {
+            self.config
+                .limits
+                .max_streams
+                .min(crate::config::DEFAULT_MAX_STREAMS)
+        }
+    }
+
     /// Signal each actual freeze edge, including a thaw within the same
     /// actor turn. Ordinary DATA and ACKs need no per-exchange watch update.
     fn apply_admission(&mut self, event: AdmissionEvent) {
         let before = self.admission.writes_frozen();
         self.admission.apply(event);
         let frozen = self.admission.writes_frozen();
+        if !before && frozen {
+            self.retire_http_open_state();
+        }
         if before != frozen {
             for stream in self.streams.values() {
                 if let Some(http) = stream.http.as_ref() {
@@ -2946,6 +3226,27 @@ impl M2Actor {
             .data_budget
             .current()
             .saturating_add(self.pending_output_bytes);
+        total = total.saturating_add(self.openings.escrow_bytes);
+        total = total.saturating_add(
+            self.openings
+                .pending_auth
+                .values()
+                .map(|answer| match answer {
+                    PendingHttpAuthorization::Confirmed(confirmed) => {
+                        confirmed.message_id.len()
+                            + confirmed.reply_to.len()
+                            + confirmed.challenge_id.len()
+                            + confirmed.nonce.len()
+                            + confirmed.permission_digest.len()
+                    }
+                    PendingHttpAuthorization::Invalidated(invalidated) => {
+                        invalidated.message_id.len()
+                            + invalidated.challenge_id.len()
+                            + invalidated.reason.len()
+                    }
+                })
+                .sum::<usize>(),
+        );
         for stream in self.streams.values() {
             total = total
                 .saturating_add(stream.pending_bytes)
@@ -3002,6 +3303,11 @@ impl M2Actor {
         self.streams.is_empty()
             && self.pending_open.is_none()
             && self.pending_open_queue.is_empty()
+            && self.openings.anchors.is_empty()
+            && self.openings.escrow.is_empty()
+            && self.openings.pending_resets.is_empty()
+            && self.openings.ready.is_empty()
+            && self.openings.pending_auth.is_empty()
             && self.pending_authorization_refresh.is_none()
             && self.open_retention_exhausted_since.is_none()
             && self.open_retention_paused_at.is_none()
@@ -3377,7 +3683,7 @@ impl M2Actor {
             return Err(ClientError::QueueLimit);
         }
         self.control_queue
-            .try_send_with_deadline(Self::encode_control_message(&message)?, deadline)
+            .try_send_with_deadline(self.encode_control_message_for_session(&message)?, deadline)
     }
 
     fn critical_control_deadline(&self) -> Result<DualDeadline, ClientError> {
@@ -3401,7 +3707,7 @@ impl M2Actor {
         message: ControlMessage,
         deadline: Option<DualDeadline>,
     ) -> Result<(), ClientError> {
-        self.send_critical_message(Self::encode_control_message(&message)?, deadline)
+        self.send_critical_message(self.encode_control_message_for_session(&message)?, deadline)
     }
 
     fn send_critical_message(
@@ -3436,7 +3742,7 @@ impl M2Actor {
     /// one OPEN refusal per retained stream slot (task row M6-C120).
     fn pending_critical_control_frame_limit(&self) -> usize {
         M2_PENDING_CRITICAL_CONTROL_FRAMES
-            .saturating_add(retained_stream_limit(self.config.limits.max_streams))
+            .saturating_add(retained_stream_limit(self.stream_limit()))
     }
 
     /// The critical spill's byte bound, sized like its frame bound.
@@ -3444,7 +3750,7 @@ impl M2Actor {
         M2_PENDING_CRITICAL_CONTROL_BYTES
             .max(M2_CRITICAL_READ_HEADROOM_BYTES)
             .saturating_add(
-                retained_stream_limit(self.config.limits.max_streams)
+                retained_stream_limit(self.stream_limit())
                     .saturating_mul(M2_PENDING_OPEN_REFUSAL_SPILL_BYTES),
             )
     }
@@ -3498,6 +3804,18 @@ impl M2Actor {
                 .and_then(|value| value.checked_add(super::message_size(response)))
                 .ok_or(ClientError::QueueLimit)
         })
+    }
+
+    fn encode_control_message_for_session(
+        &self,
+        message: &ControlMessage,
+    ) -> Result<Message, ClientError> {
+        let bytes = encode_control_with_roster_limit(message, self.max_roster_entries)
+            .map_err(|error| ClientError::Protocol(error.to_string()))?;
+        let text = String::from_utf8(bytes).map_err(|_| {
+            ClientError::Protocol("control codec produced non-UTF-8 JSON".to_owned())
+        })?;
+        Ok(Message::Text(text.into()))
     }
 
     fn complete_open_journal(
@@ -3901,8 +4219,8 @@ impl M2Actor {
         message: &ControlMessage,
         scope: RotationJournalScope,
     ) -> Result<JournalObservation, ClientError> {
-        let canonical =
-            encode_control(message).map_err(|error| ClientError::Protocol(error.to_string()))?;
+        let canonical = encode_control_with_roster_limit(message, self.max_roster_entries)
+            .map_err(|error| ClientError::Protocol(error.to_string()))?;
         let now = self.now_ms();
         match scope {
             RotationJournalScope::Completed => {
@@ -3967,9 +4285,12 @@ impl M2Actor {
                     }
                     let max_bytes = self.config.limits.max_queue_bytes.min(4 * 1024 * 1024);
                     let journal =
-                        ControlJournal::new(128, max_bytes, now, deadline).map_err(|error| {
-                            ClientError::Protocol(format!("rotation journal unavailable: {error}"))
-                        })?;
+                        ControlJournal::new(MAX_JOURNAL_ENTRIES, max_bytes, now, deadline)
+                            .map_err(|error| {
+                                ClientError::Protocol(format!(
+                                    "rotation journal unavailable: {error}"
+                                ))
+                            })?;
                     self.rotation_journal = Some(journal);
                     self.rotation_journal_attempt = Some(attempt);
                     self.rotation_journal_deadline_ms = Some(deadline);
@@ -3991,7 +4312,7 @@ impl M2Actor {
         response: Option<&ControlMessage>,
     ) -> Result<(), ClientError> {
         let encoded = match response {
-            Some(response) => encode_control(response)
+            Some(response) => encode_control_with_roster_limit(response, self.max_roster_entries)
                 .map_err(|error| ClientError::Protocol(error.to_string()))?,
             None => Vec::new(),
         };
@@ -4122,15 +4443,15 @@ impl M2Actor {
         message: &ControlMessage,
         deadline_ms: u64,
     ) -> Result<JournalObservation, ClientError> {
-        let canonical =
-            encode_control(message).map_err(|error| ClientError::Protocol(error.to_string()))?;
+        let canonical = encode_control_with_roster_limit(message, self.max_roster_entries)
+            .map_err(|error| ClientError::Protocol(error.to_string()))?;
         let now = self.now_ms();
         if self.control_journal.is_none() {
             let max_bytes = self.config.limits.max_queue_bytes.min(4 * 1024 * 1024);
             self.control_journal = Some(
-                ControlJournal::new(128, max_bytes, now, deadline_ms).map_err(|error| {
-                    ClientError::Protocol(format!("control journal unavailable: {error}"))
-                })?,
+                ControlJournal::new(MAX_JOURNAL_ENTRIES, max_bytes, now, deadline_ms).map_err(
+                    |error| ClientError::Protocol(format!("control journal unavailable: {error}")),
+                )?,
             );
         }
         self.control_journal
@@ -4312,8 +4633,9 @@ impl M2Actor {
     async fn handle_control_message(&mut self, message: Message) -> Result<(), ClientError> {
         match message {
             Message::Text(text) => {
-                let control = decode_control(text.as_bytes())
-                    .map_err(|error| ClientError::Protocol(error.to_string()))?;
+                let control =
+                    decode_control_with_roster_limit(text.as_bytes(), self.max_roster_entries)
+                        .map_err(|error| ClientError::Protocol(error.to_string()))?;
                 self.handle_control(control).await
             }
             Message::Binary(_) => Err(ClientError::Protocol(
@@ -4891,8 +5213,20 @@ impl M2Actor {
             open,
             operation_deadline,
             authorization: None,
+            http_open: None,
             _reservation: reservation,
         })
+    }
+
+    fn pending_open_ref(&self, stream_id: u64) -> Option<&PendingOpen> {
+        self.pending_open
+            .as_ref()
+            .filter(|pending| pending.open.stream_id == stream_id)
+            .or_else(|| {
+                self.pending_open_queue
+                    .iter()
+                    .find(|pending| pending.open.stream_id == stream_id)
+            })
     }
 
     fn send_open_rejected_journaled(
@@ -4900,6 +5234,14 @@ impl M2Actor {
         open: &Open,
         refusal: OpenRefusal,
     ) -> Result<(), ClientError> {
+        // A reserved first flight is a bounded transport resource, not an
+        // ordinary retry.  Release it before publishing the refusal and make
+        // any held bytes visible as a RESET; dropping them silently would let
+        // the owner believe its request was still eligible for admission.
+        if self.is_registered_http_open(open) {
+            self.note_http_open_rejected(open.stream_id);
+        }
+        self.clear_http_open_stream(open.stream_id, true)?;
         let response = ControlMessage::Rejected(Rejected::new(
             message_id(),
             open.message_id.clone(),
@@ -4910,7 +5252,7 @@ impl M2Actor {
             refusal.code(),
             refusal.reason(),
         ));
-        let response = Self::encode_control_message(&response)?;
+        let response = self.encode_control_message_for_session(&response)?;
         let response_bytes = match Self::open_response_bytes(std::slice::from_ref(&response)) {
             Ok(response_bytes) => response_bytes,
             Err(ClientError::QueueLimit) => {
@@ -4993,7 +5335,19 @@ impl M2Actor {
         if self.http_window.is_standard() {
             return true;
         }
-        let mut budget = tunnel_http_bridge::stream::ResponseBudget::extended();
+        // The exit must use the same separately negotiated aggregate pool as
+        // the relay.  Keeping the legacy 20 MiB budget here when the 32 MiB
+        // capability is selected makes later OPENs fail with
+        // RESOURCE_EXHAUSTED even though the relay has granted them fairly.
+        let mut budget = if self.http_window_large_pool {
+            if self.http_open_256_enabled {
+                tunnel_http_bridge::stream::ResponseBudget::extended_large_256()
+            } else {
+                tunnel_http_bridge::stream::ResponseBudget::extended_large()
+            }
+        } else {
+            tunnel_http_bridge::stream::ResponseBudget::extended()
+        };
         for window in self
             .streams
             .values()
@@ -5086,7 +5440,7 @@ impl M2Actor {
         // STREAM_FORGET reclaims it, and a disarmed clock was re-armed only
         // by a later refused OPEN, so a session whose live streams drained
         // with no further OPEN never gave up.
-        if self.active_stream_count() >= self.config.limits.max_streams
+        if self.active_stream_count() >= self.stream_limit()
             && self.open_retention_exhausted_since.is_some()
         {
             self.open_retention_exhausted_since = Some(now);
@@ -5172,6 +5526,13 @@ impl M2Actor {
             OpenJournalObservation::New => {}
         }
 
+        // Expiry can reject this very stream by releasing held DATA.
+        self.expire_http_open_anchors()?;
+        if self.http_open_rejected(open.stream_id) {
+            return self
+                .send_open_rejected_journaled(&open, open_refusal::AUTHORIZATION_WINDOW_EXPIRED);
+        }
+
         // Refuse a locally served HTTP OPEN before it enters the pending OPEN
         // queue.  `try_admit_open` repeats the check because a previously
         // queued OPEN can race a change in active elevated reservations.
@@ -5182,6 +5543,56 @@ impl M2Actor {
             return self.send_open_rejected_journaled(&open, open_refusal::OPEN_ADMISSION_FULL);
         }
 
+        let reserved_http_open = match self.take_http_open_reservation(&open) {
+            Ok(reserved) => reserved,
+            Err(refusal) => return self.send_open_rejected_journaled(&open, refusal),
+        };
+        // DATA may have arrived before this control OPEN.  It was admitted
+        // only because an issued slot covered the stream, but the actual
+        // anchor is known only now.  Bind it to the caller-named anchor and
+        // refuse an ordinary OPEN rather than ever dispatching escrow under
+        // the wrong reservation.
+        if self.openings.escrow.contains_key(&open.stream_id) {
+            let Some(reserved) = reserved_http_open.as_ref() else {
+                return self.send_open_rejected_journaled(
+                    &open,
+                    open_refusal::AUTHORIZATION_WINDOW_EXPIRED,
+                );
+            };
+            let now = Instant::now();
+            let wall_now = SystemTime::now();
+            let bind_ok = self
+                .openings
+                .escrow
+                .get(&open.stream_id)
+                .is_some_and(|escrow| {
+                    let Some(shape) = tunnel_protocol::http_open::InitialRequest::from_open(
+                        &open,
+                        self.http_open_256_enabled,
+                    ) else {
+                        return false;
+                    };
+                    let (max_bytes, max_frames) = shape.limits();
+                    escrow.key == self.active.key
+                        && reserved.auth_deadline.started <= escrow.received
+                        && escrow.frames.len() <= max_frames
+                        && escrow.bytes <= max_bytes
+                        && !escrow.expires.expired_at(now, wall_now)
+                        && (escrow.anchor_id.is_none()
+                            || escrow.anchor_id.as_deref() == Some(reserved.anchor_id.as_str()))
+                });
+            if !bind_ok {
+                return self.send_open_rejected_journaled(
+                    &open,
+                    open_refusal::AUTHORIZATION_WINDOW_EXPIRED,
+                );
+            }
+            if let Some(escrow) = self.openings.escrow.get_mut(&open.stream_id) {
+                escrow.anchor_id = Some(reserved.anchor_id.clone());
+                escrow.expires = escrow.expires.min(reserved.auth_deadline);
+            }
+        }
+
         let reservation = match self.reserve_pending_open(&open) {
             Ok(reservation) => reservation,
             Err(ClientError::QueueLimit) => {
@@ -5190,12 +5601,13 @@ impl M2Actor {
             Err(error) => return Err(error),
         };
         let mut pending = self.prepare_pending_open(open, reservation)?;
+        pending.http_open = reserved_http_open;
         let pending_count =
             self.pending_open_queue.len() + if self.pending_open.is_some() { 1 } else { 0 };
         if pending_count > 0 || !self.pending_critical_controls.is_empty() {
             let active_streams = self.active_stream_count();
-            let retained_limit = retained_stream_limit(self.config.limits.max_streams);
-            if active_streams.saturating_add(pending_count) >= self.config.limits.max_streams
+            let retained_limit = retained_stream_limit(self.stream_limit());
+            if active_streams.saturating_add(pending_count) >= self.stream_limit()
                 || self.streams.len().saturating_add(pending_count) >= retained_limit
             {
                 return self.send_open_rejected_journaled(
@@ -5259,14 +5671,28 @@ impl M2Actor {
         if !self.admission.accepting() {
             return self.send_open_rejected_journaled(open, open_refusal::CONNECTOR_DRAINING);
         }
-        if self.active_stream_count() >= self.config.limits.max_streams
-            || self.streams.len() >= retained_stream_limit(self.config.limits.max_streams)
+        // Expiry can reject this very stream by releasing held DATA.
+        self.expire_http_open_anchors()?;
+        if self.http_open_rejected(open.stream_id) {
+            return self
+                .send_open_rejected_journaled(open, open_refusal::AUTHORIZATION_WINDOW_EXPIRED);
+        }
+        if pending
+            .http_open
+            .as_ref()
+            .is_some_and(|http| http.generation != self.active.key.generation)
+        {
+            return self
+                .send_open_rejected_journaled(open, open_refusal::AUTHORIZATION_WINDOW_EXPIRED);
+        }
+        if self.active_stream_count() >= self.stream_limit()
+            || self.streams.len() >= retained_stream_limit(self.stream_limit())
         {
             // A table full of *terminal* streams is retention the owner has
             // not reclaimed, not concurrent work (task row M7-C95).  At the
             // live limit the give-up check keeps restarting the clock until
             // the live streams drain (M6-C196).
-            if self.streams.len() >= retained_stream_limit(self.config.limits.max_streams) {
+            if self.streams.len() >= retained_stream_limit(self.stream_limit()) {
                 self.note_open_retention_exhausted();
             }
             return self.send_open_rejected_journaled(open, open_refusal::STREAM_LIMIT);
@@ -5365,17 +5791,43 @@ impl M2Actor {
                 .get("grant_revision")
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or(0);
-            let auth_deadline = DualDeadline::new(
-                started,
-                started_wall,
-                Duration::from_millis(self.config.limits.grant_timeout_ms),
-            )
-            .ok_or_else(|| ClientError::Protocol("authorization deadline overflow".to_owned()))?;
+            let auth_deadline = if let Some(reserved) = pending.http_open.as_ref() {
+                // The first-flight grant clock starts at anchor creation, not
+                // when this OPEN reaches the actor.  This keeps control
+                // backlog and a suspended desktop from extending the offer.
+                reserved.auth_deadline
+            } else {
+                DualDeadline::new(
+                    started,
+                    started_wall,
+                    Duration::from_millis(self.config.limits.grant_timeout_ms),
+                )
+                .ok_or_else(|| {
+                    ClientError::Protocol("authorization deadline overflow".to_owned())
+                })?
+            };
+            let (challenge_message_id, challenge_id, nonce) =
+                if let Some(reserved) = pending.http_open.as_ref() {
+                    (
+                        reserved.anchor_id.clone(),
+                        open.message_id.clone(),
+                        tunnel_protocol::http_open::nonce(
+                            open,
+                            &self.owner_id,
+                            pending
+                                .http_open
+                                .as_ref()
+                                .map_or(self.active.key.generation, |http| http.generation),
+                        ),
+                    )
+                } else {
+                    (message_id(), message_id(), message_id())
+                };
             pending.authorization = Some(PendingAuthorization {
                 opened_message_id: message_id(),
-                challenge_message_id: message_id(),
-                challenge_id: message_id(),
-                nonce: message_id(),
+                challenge_message_id,
+                challenge_id,
+                nonce,
                 permission_digest,
                 grant_revision,
                 auth_deadline,
@@ -5421,7 +5873,19 @@ impl M2Actor {
             }
             None => None,
         };
-        let opened = ControlMessage::Opened(Opened::new(
+        let http_open_offer = self.http_open_enabled
+            && self.http_open_eligible(open)
+            && self.http_open_anchor_slot_available();
+        // Sample this before attempting to enqueue OPENED.  The anchor's
+        // lifetime is an offer lifetime, so queue pressure must consume it.
+        let http_open_anchor_deadline = if http_open_offer {
+            Some(self.new_http_open_deadline().ok_or_else(|| {
+                ClientError::Protocol("HTTP opening anchor deadline overflow".to_owned())
+            })?)
+        } else {
+            None
+        };
+        let mut opened_payload = Opened::new(
             authorization.opened_message_id.clone(),
             open.message_id.clone(),
             self.session.session_id.clone(),
@@ -5430,20 +5894,28 @@ impl M2Actor {
             open.operation_id.clone(),
             open.initial_receive_window,
             open.initial_send_window,
-        ));
-        let challenge = ControlMessage::AuthorizationChallenge(AuthorizationChallenge::new(
-            authorization.challenge_message_id.clone(),
-            self.session.session_id.clone(),
-            self.session.epoch,
-            open.stream_id,
-            authorization.challenge_id.clone(),
-            authorization.nonce.clone(),
-            open.service_id.clone(),
-            authorization.permission_digest.clone(),
-            authorization.grant_revision,
-        ));
-        let opened_message = Self::encode_control_message(&opened)?;
-        let challenge_message = Self::encode_control_message(&challenge)?;
+        );
+        if http_open_offer {
+            opened_payload.http_open_generation = Some(self.active.key.generation);
+        }
+        let opened = ControlMessage::Opened(opened_payload);
+        let opened_message = self.encode_control_message_for_session(&opened)?;
+        let challenge_message = if pending.http_open.is_none() {
+            let challenge = ControlMessage::AuthorizationChallenge(AuthorizationChallenge::new(
+                authorization.challenge_message_id.clone(),
+                self.session.session_id.clone(),
+                self.session.epoch,
+                open.stream_id,
+                authorization.challenge_id.clone(),
+                authorization.nonce.clone(),
+                open.service_id.clone(),
+                authorization.permission_digest.clone(),
+                authorization.grant_revision,
+            ));
+            Some(self.encode_control_message_for_session(&challenge)?)
+        } else {
+            None
+        };
         // The initial challenge is an independent grant-freshness event. Keep
         // only OPENED in the completed OPEN journal so a retry after the
         // stream is confirmed cannot accidentally trigger authorization
@@ -5480,7 +5952,7 @@ impl M2Actor {
         // number of admitted streams. This keeps the aggregate retained
         // history bounded when several streams are active concurrently; a
         // per-stream default must never multiply the configured memory cap.
-        let stream_slots = self.config.limits.max_streams.max(1);
+        let stream_slots = self.stream_limit().max(1);
         // A larger HTTP queue must leave echo and filesystem baselines
         // unchanged. Only the negotiated per-stream floor can raise them.
         let replay_bytes = (self
@@ -5544,14 +6016,8 @@ impl M2Actor {
         };
         let mut stream = stream;
         if let Some(http_export) = http_export {
-            stream.http = Some(self.start_http_exchange(
-                open.stream_id,
-                &open.service_id,
-                http_export,
-                initial_credit,
-                receive_credit,
-                open.metadata.get("http_pool_scope").map(String::as_str),
-            ));
+            stream.http =
+                Some(self.start_http_exchange(open, http_export, initial_credit, receive_credit));
         } else if let Some((settings, granted)) = fs_export {
             // The authority the provider reads before every host call.  It is
             // created confirmed, because the OPEN only reaches here after the
@@ -5570,19 +6036,39 @@ impl M2Actor {
                 receive_credit,
             ));
         }
-        self.control_queue.try_send_pair(
-            opened_message.clone(),
-            None,
-            challenge_message,
-            Some(auth_deadline),
-        )?;
+        if let Some(challenge_message) = challenge_message {
+            self.control_queue.try_send_pair(
+                opened_message.clone(),
+                None,
+                challenge_message,
+                Some(auth_deadline),
+            )?;
+        } else {
+            self.control_queue
+                .try_send_with_deadline(opened_message.clone(), None)?;
+        }
         self.complete_open_journal(&open.message_id, vec![opened_message], vec![None])?;
+        if let Some(expires) = http_open_anchor_deadline {
+            self.offer_http_open_anchor(
+                authorization.opened_message_id.clone(),
+                open.stream_id,
+                self.active.key.generation,
+                expires,
+            );
+        }
         self.streams.insert(open.stream_id, stream);
+        if pending.http_open.is_some() && self.openings.escrow.contains_key(&open.stream_id) {
+            self.openings.ready.insert(open.stream_id);
+        }
         self.publish_status();
         Ok(())
     }
 
     fn send_rejected(&mut self, open: &Open, refusal: OpenRefusal) -> Result<(), ClientError> {
+        if self.is_registered_http_open(open) {
+            self.note_http_open_rejected(open.stream_id);
+        }
+        self.clear_http_open_stream(open.stream_id, true)?;
         self.send_critical_control(
             ControlMessage::Rejected(Rejected::new(
                 message_id(),
@@ -5797,9 +6283,27 @@ impl M2Actor {
             ));
         }
         let stream_id = confirmed.stream_id;
+        if self.openings.rejected_streams.contains(&stream_id)
+            && self.streams.contains_key(&stream_id)
+        {
+            return self.expire_stream(stream_id).await;
+        }
+        let reserved_reply_to = self.openings.reserved_streams.get(&stream_id).cloned();
         let mut refresh_before_poll = false;
         let (pending, pending_bytes) = {
             let Some(stream) = self.streams.get_mut(&stream_id) else {
+                if let Some(pending) = self.pending_open_ref(stream_id) {
+                    if !self.pending_http_confirmation_is_valid(pending, &confirmed, now, wall_now)
+                    {
+                        return Err(ClientError::Protocol(
+                            "pending HTTP authorization confirmation failed validation".to_owned(),
+                        ));
+                    }
+                    return self.hold_pending_http_authorization(
+                        stream_id,
+                        PendingHttpAuthorization::Confirmed(confirmed),
+                    );
+                }
                 return Ok(());
             };
             // A late answer cannot revive an invalidated stream or race the
@@ -5811,6 +6315,9 @@ impl M2Actor {
                 && stream.auth.nonce == confirmed.nonce
                 && stream.auth.permission_digest == confirmed.permission_digest
                 && stream.auth.grant_revision == confirmed.grant_revision
+                && reserved_reply_to
+                    .as_ref()
+                    .is_none_or(|anchor_id| confirmed.reply_to == *anchor_id)
                 && stream.auth.refresh_in_flight()
                 && (1..=5_000).contains(&confirmed.remaining_ms)
                 && !stream.auth.deadline.expired_at(now, wall_now)
@@ -5853,7 +6360,7 @@ impl M2Actor {
                                 .confirm(stream.auth.grant_revision, authority.current_grant());
                         }
                         if let Some(http) = stream.http.as_mut() {
-                            http.note_confirmation();
+                            http.note_confirmation(deadline.min(stream.auth.operation_deadline));
                         }
                         (std::mem::take(&mut stream.pending), stream.pending_bytes)
                     }
@@ -5869,6 +6376,17 @@ impl M2Actor {
             if !valid {
                 return self.expire_stream(stream_id).await;
             }
+        }
+        if self
+            .streams
+            .get(&stream_id)
+            .is_some_and(|stream| stream.auth.confirmed())
+        {
+            // The anchor's reply correlation is required only through the
+            // first confirmation.  Once consumed, ordinary refresh replies
+            // use their own challenge IDs and no longer need reservation
+            // state.
+            self.release_http_open_reserved_stream(stream_id);
         }
         // `pending_bytes` is buffered input, counted per stream; it was
         // never part of `pending_output_bytes` (deferred output only).
@@ -6024,6 +6542,9 @@ impl M2Actor {
                     stream.auth.challenge_id = pending.challenge.challenge_id;
                     stream.auth.nonce = pending.challenge.nonce;
                     stream.auth.deadline = pending.auth_deadline;
+                    if let Some(http) = stream.http.as_mut() {
+                        http.pause_dispatch_for_refresh();
+                    }
                 }
             }
             Err(ClientError::QueueLimit) => {
@@ -6069,6 +6590,20 @@ impl M2Actor {
             return Err(ClientError::Protocol(
                 "authorization invalidation context mismatch".to_owned(),
             ));
+        }
+        if !self.streams.contains_key(&invalidated.stream_id) {
+            if let Some(pending) = self.pending_open_ref(invalidated.stream_id) {
+                if !self.pending_http_invalidation_is_valid(pending, &invalidated) {
+                    return Err(ClientError::Protocol(
+                        "pending HTTP authorization invalidation failed validation".to_owned(),
+                    ));
+                }
+                return self.hold_pending_http_authorization(
+                    invalidated.stream_id,
+                    PendingHttpAuthorization::Invalidated(invalidated),
+                );
+            }
+            return Ok(());
         }
         if self
             .streams
@@ -6306,7 +6841,11 @@ impl M2Actor {
     /// it queued would admit a request for a stream the owner has already
     /// forgotten.  Keep all other operations in their original FIFO order
     /// and deadlines.
-    fn remove_pending_open_for_forget(&mut self, stream_id: u64, operation_id: &str) {
+    fn remove_pending_open_for_forget(
+        &mut self,
+        stream_id: u64,
+        operation_id: &str,
+    ) -> Result<(), ClientError> {
         let matches = |pending: &PendingOpen| {
             pending.open.stream_id == stream_id && pending.open.operation_id == operation_id
         };
@@ -6314,9 +6853,10 @@ impl M2Actor {
             self.pending_open = None;
         }
         self.pending_open_queue.retain(|pending| !matches(pending));
+        self.clear_http_open_stream(stream_id, true)
     }
 
-    fn remove_pending_open_for_cancel(&mut self, cancel: &Cancel) -> Result<(), ClientError> {
+    fn remove_pending_open_for_cancel(&mut self, cancel: &Cancel) -> Result<bool, ClientError> {
         let matches = |pending: &PendingOpen| {
             pending.open.stream_id == cancel.stream_id
                 && pending.open.operation_id == cancel.operation_id
@@ -6335,6 +6875,7 @@ impl M2Actor {
                 true
             }
         });
+        let removed = !removed_message_ids.is_empty();
         for message_id in removed_message_ids {
             self.open_journal
                 .compact(&message_id)
@@ -6349,27 +6890,58 @@ impl M2Actor {
                     }
                 })?;
         }
-        Ok(())
+        Ok(removed)
+    }
+
+    /// The control writer can delay admission while data arrives separately.
+    /// A cancellation can only retire the named operation once one is known.
+    fn cancel_unadmitted_open(&mut self, cancel: &Cancel) -> Result<(), ClientError> {
+        let id = cancel.stream_id;
+        if let Some(pending) = self.pending_open_ref(id) {
+            if pending.open.operation_id != cancel.operation_id {
+                return Ok(());
+            }
+            let http = self.is_registered_http_open(&pending.open);
+            if self.remove_pending_open_for_cancel(cancel)? {
+                self.retired_streams.insert(id);
+                if http {
+                    self.note_http_open_rejected(id);
+                }
+            }
+        } else {
+            match self
+                .open_journal
+                .retained_operation_matches(id, &cancel.operation_id)
+            {
+                Some(true) => {}
+                None if self.http_open_enabled && id > self.forgotten_stream_through => {
+                    // No OPEN has assigned an operation to these early bytes.
+                    // The session never reuses IDs, so fence the allocation
+                    // itself. A later FORGET for it remains benign.
+                    self.retired_streams.insert(id);
+                    self.note_http_open_rejected(id);
+                }
+                _ => return Ok(()),
+            }
+        }
+        self.clear_http_open_stream(id, true)
     }
 
     async fn handle_cancel(&mut self, cancel: Cancel) -> Result<(), ClientError> {
         if cancel.session_id != self.session.session_id || cancel.epoch != self.session.epoch {
             return Err(ClientError::Protocol("CANCEL context mismatch".to_owned()));
         }
-        // A deferred OPEN has not created a stream or emitted OPENED yet, so
-        // cancellation removes only the matching admission state.  Keep the
-        // active-stream path below intact for a reused stream ID, and require
-        // the operation ID to match before dropping any pending request.
-        self.remove_pending_open_for_cancel(&cancel)?;
-        let matches_operation = self.streams.get(&cancel.stream_id).is_some_and(|stream| {
-            stream.operation_id == cancel.operation_id
-                && self.config.exports.contains_key(&stream.service_id)
-        });
-        let http_stream = self
-            .streams
-            .get(&cancel.stream_id)
-            .is_some_and(M2Stream::is_http);
-        if matches_operation && http_stream {
+        let Some(stream) = self.streams.get(&cancel.stream_id) else {
+            return self.cancel_unadmitted_open(&cancel);
+        };
+        if stream.operation_id != cancel.operation_id
+            || !self.config.exports.contains_key(&stream.service_id)
+        {
+            return Ok(());
+        }
+        let http_stream = stream.is_http();
+        self.clear_http_open_stream(cancel.stream_id, true)?;
+        if http_stream {
             // An owner CANCEL for an HTTP stream stops the handler out of
             // band at once.  The bridge then emits the stream's ordered
             // RESET(CANCELLED) with its RESULT_STATUS; only an exchange that
@@ -6377,11 +6949,12 @@ impl M2Actor {
             // (both FINs, the response FIN possibly still deferred) needs
             // none: a RESET after its FIN would trail a stream the owner is
             // already reclaiming, and the owner never acknowledges it.
-            if self.http_cancel(cancel.stream_id) && !self.http_stream_settled(cancel.stream_id) {
+            let handler_finished = self.http_cancel(cancel.stream_id);
+            self.end_authorization_at_own_reset(cancel.stream_id);
+            if handler_finished && !self.http_stream_settled(cancel.stream_id) {
                 // This RESET ends the stream like any other the connector
                 // sends for its own reason; a live exchange task reaches the
                 // same handling through `http_reset`.
-                self.end_authorization_at_own_reset(cancel.stream_id);
                 self.emit_terminal(PendingOutput {
                     stream_id: cancel.stream_id,
                     kind: FrameKind::Reset,
@@ -6392,32 +6965,30 @@ impl M2Actor {
             }
             return Ok(());
         }
-        if matches_operation {
-            self.http_abort(cancel.stream_id, tunnel_protocol::reset_reason::CANCELLED);
-            {
-                let stream = self
-                    .streams
-                    .get_mut(&cancel.stream_id)
-                    .expect("operation match checked above");
-                stream.input.transition(InputEvent::Reset);
-                // An already invalidated authorization stays invalidated.
-                let _ = stream.auth.transition(AuthEvent::Invalidate);
-                if let Some(authority) = stream.fs_authority.as_ref() {
-                    authority.invalidate();
-                }
-                stream.record_buffer.clear();
-                stream.record_expected = None;
-                stream.pending.clear();
-                stream.pending_bytes = 0;
+        self.http_abort(cancel.stream_id, tunnel_protocol::reset_reason::CANCELLED);
+        {
+            let stream = self
+                .streams
+                .get_mut(&cancel.stream_id)
+                .expect("operation match checked above");
+            stream.input.transition(InputEvent::Reset);
+            // An already invalidated authorization stays invalidated.
+            let _ = stream.auth.transition(AuthEvent::Invalidate);
+            if let Some(authority) = stream.fs_authority.as_ref() {
+                authority.invalidate();
             }
-            self.emit_terminal(PendingOutput {
-                stream_id: cancel.stream_id,
-                kind: FrameKind::Reset,
-                payload: Vec::new(),
-                reset_reason: Some(M2_RESET_PROTOCOL),
-            })
-            .await?;
+            stream.record_buffer.clear();
+            stream.record_expected = None;
+            stream.pending.clear();
+            stream.pending_bytes = 0;
         }
+        self.emit_terminal(PendingOutput {
+            stream_id: cancel.stream_id,
+            kind: FrameKind::Reset,
+            payload: Vec::new(),
+            reset_reason: Some(M2_RESET_PROTOCOL),
+        })
+        .await?;
         Ok(())
     }
 
@@ -7241,7 +7812,7 @@ impl M2Actor {
                 continue;
             }
             let operation_id = forget.operation_id.clone();
-            self.remove_pending_open_for_forget(stream_id, &operation_id);
+            self.remove_pending_open_for_forget(stream_id, &operation_id)?;
             // The OPEN retry horizon: the owner has asserted this entry is
             // reclaimed and can never retry its message ID, so release the
             // canonical request and its retained reply instead of keeping a
@@ -7252,6 +7823,7 @@ impl M2Actor {
             self.open_journal.release_matching(stream_id, &operation_id);
             self.collect_completed_fs_report(stream_id);
             self.streams.remove(&stream_id);
+            self.release_http_open_reserved_stream(stream_id);
             self.pending_forgets.remove(&stream_id);
             // Reclamation is progress: exhaustion is a latency again.
             self.open_retention_exhausted_since = None;
@@ -7529,6 +8101,27 @@ impl M2Actor {
                 && !self.streams.contains_key(&stream_id))
         {
             return Ok(());
+        }
+        if !self.streams.contains_key(&stream_id) {
+            // A refusal/overflow already published a terminal RESET for this
+            // stream. Late DATA must not be reclassified under a still-live
+            // overlapping anchor (nor emit a second unrostered RESET).
+            self.expire_http_open_anchors()?;
+            if self.http_open_rejected(stream_id) {
+                return Ok(());
+            }
+            if key == self.active.key
+                && let Some(expires) = self.anchor_for_early_frame(stream_id, key.generation)
+            {
+                return self.escrow_http_open_frame(key, held, expires);
+            }
+            if self.http_open_enabled && key == self.active.key {
+                return self.reject_http_open_frame(&key, stream_id);
+            }
+            if self.admission.writes_frozen() {
+                return Ok(());
+            }
+            return self.send_raw_reset(&key, stream_id, M2_RESET_PROTOCOL, 0);
         }
         let acknowledge_frame = should_ack_incoming_frame(frame_kind);
         // The two-byte RESET reason can use the critical reserve even if
@@ -9340,7 +9933,7 @@ impl M2Actor {
             acks.push(StreamAck::new(entry.stream_id, ack));
         }
         let digest = fence
-            .digest()
+            .digest_with_limit(self.max_roster_entries)
             .map_err(|error| ClientError::Protocol(error.to_string()))?;
         let proof = tunnel_protocol::rotation_control::DrainProof::new(
             fence.snapshot_id.clone(),
@@ -10010,7 +10603,13 @@ impl M2Actor {
             plans.insert(stream_id, verdict);
         }
         let cursor = queue_replay
-            .then(|| ReplayCursor::new(&plans, Direction::ConnectorToRelay))
+            .then(|| {
+                ReplayCursor::new_with_limit(
+                    &plans,
+                    Direction::ConnectorToRelay,
+                    self.max_roster_entries,
+                )
+            })
             .transpose()
             .map_err(|error| ClientError::Protocol(error.to_string()))?;
         // Every entry and replay range is valid. A rejected later stream
@@ -10157,7 +10756,7 @@ impl M2Actor {
         let request_id = message
             .reply_to()
             .ok_or_else(|| ClientError::Protocol("missing recovery request id".to_owned()))?;
-        let encoded = Self::encode_control_message(&message)?;
+        let encoded = self.encode_control_message_for_session(&message)?;
         self.complete_recovery_message(request_id, &encoded.clone().into_data())?;
         self.send_critical_message(encoded, None)?;
         let ControlMessage::Resumed(reply) = message else {
@@ -10446,6 +11045,11 @@ impl M2Actor {
                 .streams
                 .get(&stream_id)
                 .is_some_and(M2Stream::awaiting_initial_http_grant);
+        // A stream may be invalidated while its bounded first-flight frames
+        // still await the actor's escrow-drain turn.  The terminal RESET
+        // below is the visible refusal; clear private escrow without emitting
+        // a duplicate raw reset on the data carrier.
+        self.clear_http_open_stream(stream_id, false)?;
         self.http_abort(stream_id, reset_reason);
         if let Some(stream) = self.streams.get_mut(&stream_id) {
             // Counted once per stream. The expired-stream selection skips
@@ -11276,6 +11880,7 @@ mod tests {
     mod http_authorization;
     mod output_progress;
     mod replay_pressure;
+    mod reserved_openings;
     mod retained_output_accounting;
     mod writer_loss;
     use crate::test_hooks;
@@ -11408,6 +12013,10 @@ mod tests {
         let actor = M2Actor {
             config,
             http_window: tunnel_protocol::HttpWindow::Standard,
+            http_window_large_pool: false,
+            http_open_enabled: false,
+            http_open_256_enabled: false,
+            max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
             session,
             owner_id,
             owner_fence: None,
@@ -11450,6 +12059,7 @@ mod tests {
             pending_open_budget,
             pending_open: None,
             pending_open_queue: VecDeque::new(),
+            openings: HttpOpenings::default(),
             pending_authorization_refresh: None,
             admission: Admission::Open,
             auth_expired_streams: 0,
@@ -12539,6 +13149,12 @@ mod tests {
         open.operation = HTTP_FORWARD_OPERATION.to_owned();
         open.initial_receive_window = window;
         open.initial_send_window = window;
+        open.metadata.insert(
+            tunnel_protocol::http_open::BODYLESS_READ_KEY.to_owned(),
+            tunnel_protocol::http_open::BODYLESS_READ.to_owned(),
+        );
+        open.metadata
+            .insert("body_length".to_owned(), "0".to_owned());
         open
     }
 
@@ -13984,6 +14600,43 @@ mod tests {
     }
 
     #[test]
+    fn m2_hello_advertises_large_pool_only_with_an_extended_window() {
+        let mut config = RuntimeConfig::default();
+        config.limits.http_window_large_pool = true;
+        let ControlMessage::Hello(standard) = m2_hello(&config) else {
+            panic!("M2 hello must be HELLO");
+        };
+        assert!(
+            !standard
+                .features
+                .iter()
+                .any(|feature| feature == tunnel_protocol::HTTP_WINDOW_LARGE_POOL_FEATURE)
+        );
+
+        config.limits.http_window_kib = tunnel_protocol::HttpWindow::MiB1;
+        let ControlMessage::Hello(expanded) = m2_hello(&config) else {
+            panic!("M2 hello must be HELLO");
+        };
+        assert!(
+            expanded
+                .features
+                .iter()
+                .any(|feature| feature == tunnel_protocol::HTTP_WINDOW_LARGE_POOL_FEATURE)
+        );
+
+        config.limits.http_window_large_pool = false;
+        let ControlMessage::Hello(legacy_pool) = m2_hello(&config) else {
+            panic!("M2 hello must be HELLO");
+        };
+        assert!(
+            !legacy_pool
+                .features
+                .iter()
+                .any(|feature| feature == tunnel_protocol::HTTP_WINDOW_LARGE_POOL_FEATURE)
+        );
+    }
+
+    #[test]
     fn accepted_http_window_falls_back_but_rejects_invalid_or_larger_welcome() {
         let mut config = RuntimeConfig::default();
         config.limits.http_window_kib = tunnel_protocol::HttpWindow::KiB512;
@@ -14022,6 +14675,102 @@ mod tests {
             "http-window-max-2048k-v2".to_owned(),
         ];
         assert!(accepted_http_window(&config, &invalid).is_err());
+    }
+
+    #[test]
+    fn http_open_256_needs_one_of_each_capability_and_both_local_budgets() {
+        use tunnel_protocol::{HttpWindow, ROTATION_ROSTER_256_FEATURE, http_open};
+        let mut config = RuntimeConfig::default();
+        let mut welcome = owner_fence_welcome();
+        let features = [
+            http_open::FEATURE,
+            http_open::PROFILE_256_FEATURE,
+            ROTATION_ROSTER_256_FEATURE,
+        ];
+        welcome.supported_features = features.map(str::to_owned).to_vec();
+        assert!(!accepted_small_256(
+            &config,
+            &welcome,
+            HttpWindow::MiB1,
+            true
+        ));
+        config.limits.http_open_profile = crate::config::HttpOpenProfile::Small256;
+        assert!(accepted_small_256(
+            &config,
+            &welcome,
+            HttpWindow::MiB1,
+            true
+        ));
+        assert!(!accepted_small_256(
+            &config,
+            &welcome,
+            HttpWindow::KiB512,
+            true
+        ));
+        assert!(!accepted_small_256(
+            &config,
+            &welcome,
+            HttpWindow::MiB1,
+            false
+        ));
+        for feature in features {
+            welcome.supported_features.push(feature.into());
+            assert!(!accepted_small_256(
+                &config,
+                &welcome,
+                HttpWindow::MiB1,
+                true
+            ));
+            welcome.supported_features.retain(|name| name != feature);
+            assert!(!accepted_small_256(
+                &config,
+                &welcome,
+                HttpWindow::MiB1,
+                true
+            ));
+            welcome.supported_features.push(feature.into());
+        }
+    }
+
+    #[test]
+    fn accepted_http_window_large_pool_requires_matching_welcome_capability() {
+        let mut config = RuntimeConfig::default();
+        config.limits.http_window_kib = tunnel_protocol::HttpWindow::MiB1;
+        config.limits.http_window_large_pool = true;
+
+        let mut selected = owner_fence_welcome();
+        selected.supported_features = vec![
+            tunnel_protocol::HTTP_WINDOW_SPLIT_FEATURE.to_owned(),
+            tunnel_protocol::HttpWindow::MiB1
+                .feature()
+                .unwrap()
+                .to_owned(),
+            tunnel_protocol::HTTP_WINDOW_LARGE_POOL_FEATURE.to_owned(),
+        ];
+        assert!(accepted_http_window_large_pool(
+            &config,
+            &selected,
+            tunnel_protocol::HttpWindow::MiB1,
+        ));
+
+        selected
+            .supported_features
+            .retain(|feature| feature != tunnel_protocol::HTTP_WINDOW_LARGE_POOL_FEATURE);
+        assert!(!accepted_http_window_large_pool(
+            &config,
+            &selected,
+            tunnel_protocol::HttpWindow::MiB1,
+        ));
+
+        config.limits.http_window_large_pool = false;
+        selected
+            .supported_features
+            .push(tunnel_protocol::HTTP_WINDOW_LARGE_POOL_FEATURE.to_owned());
+        assert!(!accepted_http_window_large_pool(
+            &config,
+            &selected,
+            tunnel_protocol::HttpWindow::MiB1,
+        ));
     }
 
     #[test]
@@ -14088,6 +14837,51 @@ mod tests {
         oversized.initial_send_window = 1024 * 1024;
         oversized.initial_receive_window = 1024 * 1024;
         assert!(!actor.http_open_within_window_policy(&oversized));
+    }
+
+    #[test]
+    fn elevated_http_admission_uses_the_selected_large_pool() {
+        for large_pool in [false, true] {
+            let (mut actor, ..) = test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+            actor.http_window = tunnel_protocol::HttpWindow::MiB1;
+            actor.http_window_large_pool = large_pool;
+            for stream_id in 1..=20 {
+                actor.streams.insert(
+                    stream_id,
+                    http_stream_awaiting_response(stream_id, 1024 * 1024),
+                );
+            }
+
+            let candidate = http_open(100, 1024 * 1024);
+            assert_eq!(
+                actor.http_open_within_window_policy(&candidate),
+                large_pool,
+                "the exit admission pool must match the negotiated relay pool"
+            );
+        }
+    }
+
+    #[test]
+    fn small_256_http_admission_uses_a_256_slot_response_pool() {
+        for profile_256 in [false, true] {
+            let (mut actor, ..) = test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+            actor.http_window = tunnel_protocol::HttpWindow::MiB1;
+            actor.http_window_large_pool = true;
+            actor.http_open_256_enabled = profile_256;
+            for stream_id in 1..=255 {
+                actor.streams.insert(
+                    stream_id,
+                    http_stream_awaiting_response(stream_id, 64 * 1024),
+                );
+            }
+
+            let candidate = http_open(256, 64 * 1024);
+            assert_eq!(
+                actor.http_open_within_window_policy(&candidate),
+                profile_256,
+                "only the negotiated small-256 profile may use all 256 floor slots"
+            );
+        }
     }
 
     #[test]
@@ -21133,6 +21927,51 @@ mod tests {
                 .expect("duplicate cleanup must be idempotent");
         }
         assert_eq!(journal.used_bytes(), after_forget);
+    }
+
+    #[test]
+    fn small_256_open_journal_has_a_profile_scoped_512_entry_budget() {
+        assert_eq!(M2_OPEN_JOURNAL_MAX_ENTRIES, MAX_JOURNAL_ENTRIES);
+        assert_eq!(M2_RETIRED_STREAM_RANGES, MAX_JOURNAL_ENTRIES + 64);
+        assert_eq!(
+            retained_stream_limit(crate::config::DEFAULT_MAX_STREAMS),
+            128
+        );
+        assert_eq!(
+            retained_stream_limit(crate::config::HTTP_OPEN_SMALL_256_STREAMS),
+            512
+        );
+        let mut journal = OpenJournal::new_with_entry_limit(
+            crate::config::HTTP_OPEN_SMALL_256_STREAMS,
+            M2_OPEN_JOURNAL_SMALL_256_ENTRIES,
+            MAX_JOURNAL_BYTES,
+        );
+        for index in 0..M2_OPEN_JOURNAL_SMALL_256_ENTRIES {
+            let message_id = format!("small-256-open-{index}");
+            let canonical = format!("small-256-canonical-{index}");
+            assert!(matches!(
+                journal.observe(
+                    &message_id,
+                    canonical.as_bytes(),
+                    index as u64 + 1,
+                    &format!("small-256-operation-{index}"),
+                ),
+                Ok(OpenJournalObservation::New)
+            ));
+            journal
+                .compact(&message_id)
+                .expect("small-256 journal should retain each bounded tombstone");
+        }
+        assert_eq!(journal.entries.len(), M2_OPEN_JOURNAL_SMALL_256_ENTRIES);
+        let error = journal
+            .observe(
+                "small-256-open-overflow",
+                b"small-256-overflow",
+                513,
+                "small-256-operation-overflow",
+            )
+            .expect_err("small-256 journal must refuse its 513th retained entry");
+        assert_eq!(error, OpenJournalError::Capacity);
     }
 
     const TEST_SETUP_TIMEOUT: Duration = Duration::from_secs(2);

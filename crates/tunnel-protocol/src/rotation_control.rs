@@ -13,9 +13,11 @@
 
 use core::fmt;
 
-use serde::de::SeqAccess;
-use serde::ser::SerializeTuple;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde::de::{Error as _, SeqAccess};
+use serde::ser::{Error as _, SerializeStruct, SerializeTuple};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::control::{
@@ -28,10 +30,51 @@ use crate::sequence::Direction;
 /// Maximum number of logical streams represented by one rotation roster,
 /// fence snapshot, proof or resume state.
 pub const MAX_ROTATION_ROSTER_ENTRIES: usize = MAX_LIST_ENTRIES;
+/// Maximum number of logical streams represented by the opt-in delayed-link
+/// rotation profile.  This is deliberately separate from
+/// [`MAX_LIST_ENTRIES`], which remains the generic legacy control bound.
+pub const MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES: usize = 256;
+/// HELLO/WELCOME capability for the compact 256-entry rotation profile.
+pub const ROTATION_ROSTER_256_FEATURE: &str = "rotation-roster-256-v1";
 /// Maximum number of proof references in a commit (one per direction).
 pub const MAX_DRAIN_PROOF_REFERENCES: usize = 2;
 /// Maximum number of replay ranges carried by one resume acknowledgement.
 pub const MAX_REPLAY_RANGES: usize = MAX_LIST_ENTRIES;
+/// Maximum replay ranges under the negotiated 256-entry profile.
+pub const MAX_NEGOTIATED_REPLAY_RANGES: usize = MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES;
+
+/// Select the rotation roster limit after both authenticated endpoints have
+/// compared their feature lists.  A capability is accepted only once on each
+/// side, so duplicate or otherwise ambiguous advertisements stay on the
+/// legacy 128-entry profile.
+#[must_use]
+pub fn negotiated_rotation_roster_limit(local: &[String], peer: &[String]) -> usize {
+    let once = |features: &[String]| {
+        features
+            .iter()
+            .filter(|feature| feature.as_str() == ROTATION_ROSTER_256_FEATURE)
+            .count()
+            == 1
+    };
+    if once(local) && once(peer) {
+        MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES
+    } else {
+        MAX_ROTATION_ROSTER_ENTRIES
+    }
+}
+
+pub(crate) fn validate_roster_limit(maximum: usize) -> Result<(), ControlError> {
+    if (1..=MAX_ROTATION_ROSTER_ENTRIES).contains(&maximum)
+        || maximum == MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES
+    {
+        Ok(())
+    } else {
+        Err(ControlError::InvalidRotationPolicy {
+            field: "max_roster_entries",
+            reason: "must be within the legacy 128-entry limit or exactly the negotiated 256-entry profile",
+        })
+    }
+}
 /// Maximum number of physical connections whose closure is attested by one
 /// recovery record.
 pub const MAX_RECOVERY_CLOSED_CONNECTIONS: usize = 2;
@@ -212,6 +255,7 @@ impl StreamFence {
 #[serde(deny_unknown_fields)]
 pub struct FenceSnapshot {
     pub snapshot_id: String,
+    #[serde(with = "compact_fences")]
     pub entries: Vec<StreamFence>,
 }
 
@@ -228,17 +272,25 @@ impl FenceSnapshot {
     /// payload bytes.  The digest is used by [`DrainProof`] as a compact
     /// reference to the immutable fence set.
     pub fn digest(&self) -> Result<String, ControlError> {
-        self.validate()?;
+        self.digest_with_limit(MAX_ROTATION_ROSTER_ENTRIES)
+    }
+
+    /// Return a digest using an explicitly negotiated roster limit.  The
+    /// default [`Self::digest`] deliberately keeps legacy validation at 128.
+    pub fn digest_with_limit(&self, maximum: usize) -> Result<String, ControlError> {
+        validate_roster_limit(maximum)?;
+        self.validate_with_limit(maximum)?;
         let bytes = serde_json::to_vec(self).map_err(ControlError::Json)?;
         Ok(sha256_hex(&bytes))
     }
 
-    pub(crate) fn validate(&self) -> Result<(), ControlError> {
+    pub fn validate_with_limit(&self, maximum: usize) -> Result<(), ControlError> {
+        validate_roster_limit(maximum)?;
         validate_id("snapshot_id", &self.snapshot_id)?;
-        if self.entries.len() > MAX_ROTATION_ROSTER_ENTRIES {
+        if self.entries.len() > maximum {
             return Err(ControlError::TooManyEntries {
                 field: "fence_snapshot.entries",
-                maximum: MAX_ROTATION_ROSTER_ENTRIES,
+                maximum,
             });
         }
         let mut direction = None;
@@ -294,6 +346,7 @@ pub struct DrainProof {
     pub snapshot_id: String,
     pub fence_digest: String,
     pub direction: Direction,
+    #[serde(with = "compact_acks")]
     pub ack_cursors: Vec<StreamAck>,
 }
 
@@ -313,10 +366,14 @@ impl DrainProof {
         }
     }
 
-    pub(crate) fn validate(&self) -> Result<(), ControlError> {
+    /// Validate both directional proofs under the selected authenticated
+    /// roster profile. The legacy `validate` entry point remains fixed at
+    /// 128; callers may select 256 only after capability negotiation.
+    pub fn validate_with_limit(&self, maximum: usize) -> Result<(), ControlError> {
+        validate_roster_limit(maximum)?;
         validate_id("snapshot_id", &self.snapshot_id)?;
         validate_id("fence_digest", &self.fence_digest)?;
-        validate_acks(&self.ack_cursors, "drain_proof.ack_cursors")
+        validate_acks(&self.ack_cursors, "drain_proof.ack_cursors", maximum)
     }
 }
 
@@ -330,8 +387,13 @@ pub struct DrainSet {
 
 impl DrainSet {
     pub fn validate(&self) -> Result<(), ControlError> {
-        self.relay_to_connector.validate()?;
-        self.connector_to_relay.validate()?;
+        self.validate_with_limit(MAX_ROTATION_ROSTER_ENTRIES)
+    }
+
+    /// Validate both directions against the roster bound selected at handshake.
+    pub fn validate_with_limit(&self, maximum: usize) -> Result<(), ControlError> {
+        self.relay_to_connector.validate_with_limit(maximum)?;
+        self.connector_to_relay.validate_with_limit(maximum)?;
         if self.relay_to_connector.snapshot_id != self.connector_to_relay.snapshot_id {
             return Err(ControlError::MismatchedSnapshot);
         }
@@ -366,7 +428,7 @@ impl DrainProofRef {
 #[serde(deny_unknown_fields)]
 pub struct StreamRoster {
     pub snapshot_id: String,
-    #[serde(with = "decimal_u64_vec")]
+    #[serde(with = "compact_stream_ids")]
     pub stream_ids: Vec<u64>,
 }
 
@@ -379,12 +441,13 @@ impl StreamRoster {
         }
     }
 
-    pub(crate) fn validate(&self) -> Result<(), ControlError> {
+    pub(crate) fn validate_with_limit(&self, maximum: usize) -> Result<(), ControlError> {
+        validate_roster_limit(maximum)?;
         validate_id("snapshot_id", &self.snapshot_id)?;
-        if self.stream_ids.len() > MAX_ROTATION_ROSTER_ENTRIES {
+        if self.stream_ids.len() > maximum {
             return Err(ControlError::TooManyEntries {
                 field: "stream_roster.stream_ids",
-                maximum: MAX_ROTATION_ROSTER_ENTRIES,
+                maximum,
             });
         }
         let mut previous = 0;
@@ -404,8 +467,10 @@ impl StreamRoster {
 /// One endpoint's complete replay state for one stream direction.
 ///
 /// Resume state is sent per endpoint direction: at most 128 entries are
-/// carried by a message.  Short wire names keep the worst case (all counters
-/// at `u64::MAX`, with terminal evidence) below the 32 KiB control bound.
+/// carried by a legacy message.  The negotiated 256-entry profile uses a
+/// fixed-width base64 record for the larger form.  Short wire names keep the
+/// worst case (all counters at `u64::MAX`, with terminal evidence) below the
+/// 32 KiB control bound.
 /// `recv_contiguous` is the replay cursor.  The other counters are retained
 /// so a reconnect cannot silently reduce an observed fence or credit limit.
 /// The wire form is a compact 11-item tuple; terminal sequence numbers and
@@ -1171,6 +1236,7 @@ pub struct Resume {
     pub direction: Direction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconnect_credential: Option<String>,
+    #[serde(with = "compact_resume_entries")]
     pub entries: Vec<ResumeDirectionState>,
     #[serde(with = "decimal_u64")]
     pub remaining_ms: u64,
@@ -1196,8 +1262,7 @@ impl fmt::Debug for Resume {
 }
 
 /// RESUMED acknowledges bounded reconciliation and reports replay ranges.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Resumed {
     pub message_id: String,
     pub reply_to: String,
@@ -1206,8 +1271,365 @@ pub struct Resumed {
     pub stage: ResumeStage,
     pub direction: Direction,
     pub entries: Vec<ResumeDirectionState>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replay: Vec<ReplayRange>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResumedWire {
+    #[serde(alias = "m")]
+    message_id: String,
+    #[serde(alias = "r")]
+    reply_to: String,
+    #[serde(alias = "a")]
+    attempt: Value,
+    #[serde(alias = "s")]
+    snapshot_id: String,
+    #[serde(alias = "g")]
+    stage: ResumeStage,
+    #[serde(alias = "d")]
+    direction: Value,
+    #[serde(alias = "e")]
+    entries: Value,
+    #[serde(default, alias = "p")]
+    replay: OptionalResumedValue,
+}
+
+#[derive(Default)]
+struct OptionalResumedValue(Option<Value>);
+
+impl<'de> Deserialize<'de> for OptionalResumedValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        if value.is_null() {
+            return Err(D::Error::custom("resumed replay must not be null"));
+        }
+        Ok(Self(Some(value)))
+    }
+}
+
+struct CompactAttemptRef<'a>(&'a RotationAttemptIdentity);
+
+impl Serialize for CompactAttemptRef<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut tuple = serializer.serialize_tuple(8)?;
+        tuple.serialize_element(&self.0.session_id)?;
+        tuple.serialize_element(&self.0.epoch.to_string())?;
+        tuple.serialize_element(&self.0.owner_id)?;
+        tuple.serialize_element(&self.0.rotation_id)?;
+        tuple.serialize_element(&self.0.old_generation.to_string())?;
+        tuple.serialize_element(&self.0.new_generation.to_string())?;
+        tuple.serialize_element(&self.0.old_connection_id)?;
+        tuple.serialize_element(&self.0.new_connection_id)?;
+        tuple.end()
+    }
+}
+
+fn decode_attempt_value(value: Value) -> Result<RotationAttemptIdentity, String> {
+    match value {
+        Value::Array(values) => {
+            if values.len() != 8 {
+                return Err("compact rotation attempt must have 8 fields".to_owned());
+            }
+            let mut values = values.into_iter();
+            let string = |value: Option<Value>, field: &'static str| -> Result<String, String> {
+                match value {
+                    Some(Value::String(value)) => Ok(value),
+                    _ => Err(format!("compact rotation attempt {field} is not a string")),
+                }
+            };
+            let session_id = string(values.next(), "session_id")?;
+            let epoch =
+                parse_counter::<serde::de::value::Error>(string(values.next(), "epoch")?, "epoch")
+                    .map_err(|error| error.to_string())?;
+            let owner_id = string(values.next(), "owner_id")?;
+            let rotation_id = string(values.next(), "rotation_id")?;
+            let old_generation = parse_counter::<serde::de::value::Error>(
+                string(values.next(), "old_generation")?,
+                "old_generation",
+            )
+            .map_err(|error| error.to_string())?;
+            let new_generation = parse_counter::<serde::de::value::Error>(
+                string(values.next(), "new_generation")?,
+                "new_generation",
+            )
+            .map_err(|error| error.to_string())?;
+            let old_connection_id = string(values.next(), "old_connection_id")?;
+            let new_connection_id = string(values.next(), "new_connection_id")?;
+            Ok(RotationAttemptIdentity::new(
+                session_id,
+                epoch,
+                owner_id,
+                rotation_id,
+                old_generation,
+                new_generation,
+                old_connection_id,
+                new_connection_id,
+            ))
+        }
+        value => serde_json::from_value(value)
+            .map_err(|error| format!("rotation attempt is malformed: {error}")),
+    }
+}
+
+fn decode_direction_value(value: Value) -> Result<Direction, String> {
+    let Value::String(value) = value else {
+        return Err("resumed direction must be a string".to_owned());
+    };
+    match value.as_str() {
+        "r" | "relay_to_connector" => Ok(Direction::RelayToConnector),
+        "c" | "connector_to_relay" => Ok(Direction::ConnectorToRelay),
+        _ => Err("resumed direction is invalid".to_owned()),
+    }
+}
+
+fn decode_resume_entries_value(value: Value) -> Result<Vec<ResumeDirectionState>, String> {
+    match value {
+        Value::Array(values) => {
+            if values.len() > MAX_ROTATION_ROSTER_ENTRIES {
+                return Err("legacy resume roster exceeds 128 entries".to_owned());
+            }
+            values
+                .into_iter()
+                .map(|value| {
+                    serde_json::from_value(value)
+                        .map_err(|error| format!("resume entry is malformed: {error}"))
+                })
+                .collect()
+        }
+        Value::String(value) => {
+            let bytes = decode_compact_bytes(&value, COMPACT_RESUME_MARKER, 77, "resume roster")?;
+            let (records, remainder) = bytes[1..].as_chunks::<77>();
+            debug_assert!(remainder.is_empty());
+            records
+                .iter()
+                .map(|record| {
+                    decode_resume_state::<serde::de::value::Error>(record, "resume entry")
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| error.to_string())
+        }
+        _ => Err("resume entries must be an array or compact base64 string".to_owned()),
+    }
+}
+
+fn encode_compact_replay_ranges(values: &[ReplayRange]) -> Result<Vec<u8>, String> {
+    if values.len() <= MAX_REPLAY_RANGES || values.len() > MAX_NEGOTIATED_REPLAY_RANGES {
+        return Err("replay range list is not in compact range".to_owned());
+    }
+    let mut raw = Vec::with_capacity(1 + values.len() * 25);
+    raw.push(COMPACT_REPLAY_MARKER);
+    for value in values {
+        push_u64(&mut raw, value.stream_id);
+        raw.push(direction_byte(value.direction));
+        push_u64(&mut raw, value.from);
+        push_u64(&mut raw, value.through);
+    }
+    Ok(raw)
+}
+
+fn encode_resumed_replay(
+    values: &[ReplayRange],
+    entries: &[ResumeDirectionState],
+    direction: Direction,
+) -> Result<Vec<u8>, String> {
+    if values.len() <= MAX_REPLAY_RANGES || values.len() > MAX_NEGOTIATED_REPLAY_RANGES {
+        return Err("replay range list is not in compact range".to_owned());
+    }
+    let mut raw = Vec::with_capacity(1 + values.len() * 17);
+    raw.push(COMPACT_RESUMED_REPLAY_MARKER);
+    for value in values {
+        if value.direction != direction {
+            return Err("replay range direction does not match resumed direction".to_owned());
+        }
+        let index = entries
+            .binary_search_by_key(&value.stream_id, |entry| entry.stream_id)
+            .map_err(|_| "replay range stream is absent from resume entries".to_owned())?;
+        let index = u8::try_from(index).map_err(|_| "resume entry index exceeds 255".to_owned())?;
+        raw.push(index);
+        push_u64(&mut raw, value.from);
+        push_u64(&mut raw, value.through);
+    }
+    Ok(raw)
+}
+
+fn decode_replay_value(
+    value: Value,
+    entries: &[ResumeDirectionState],
+    direction: Direction,
+) -> Result<Vec<ReplayRange>, String> {
+    match value {
+        Value::Array(values) => {
+            if values.len() > MAX_REPLAY_RANGES {
+                return Err("legacy replay range list exceeds 128 entries".to_owned());
+            }
+            values
+                .into_iter()
+                .map(|value| {
+                    serde_json::from_value(value)
+                        .map_err(|error| format!("replay range is malformed: {error}"))
+                })
+                .collect()
+        }
+        Value::String(value) => {
+            if value.len() > 32 * 1024 {
+                return Err("replay compact base64 is too long".to_owned());
+            }
+            let bytes = STANDARD
+                .decode(&value)
+                .map_err(|_| "replay compact base64 is malformed".to_owned())?;
+            if STANDARD.encode(&bytes) != value {
+                return Err("replay compact base64 is not canonical".to_owned());
+            }
+            let Some(marker) = bytes.first().copied() else {
+                return Err("replay compact base64 is empty".to_owned());
+            };
+            match marker {
+                COMPACT_RESUMED_REPLAY_MARKER => {
+                    let count = bytes.len().saturating_sub(1);
+                    if count == 0 || !count.is_multiple_of(17) {
+                        return Err("resumed replay compact record width is invalid".to_owned());
+                    }
+                    let count = count / 17;
+                    if !(MAX_REPLAY_RANGES + 1..=MAX_NEGOTIATED_REPLAY_RANGES).contains(&count) {
+                        return Err("resumed replay compact entry count is invalid".to_owned());
+                    }
+                    let (records, remainder) = bytes[1..].as_chunks::<17>();
+                    debug_assert!(remainder.is_empty());
+                    records
+                        .iter()
+                        .map(|record| {
+                            let index = usize::from(record[0]);
+                            let Some(entry) = entries.get(index) else {
+                                return Err(
+                                    "resumed replay stream index is out of range".to_owned()
+                                );
+                            };
+                            Ok(ReplayRange {
+                                stream_id: entry.stream_id,
+                                direction,
+                                from: read_u64(&record[1..9]),
+                                through: read_u64(&record[9..]),
+                            })
+                        })
+                        .collect()
+                }
+                COMPACT_REPLAY_MARKER => {
+                    if bytes.len() > 32 * 1024 {
+                        return Err("replay compact base64 is too long".to_owned());
+                    }
+                    let payload = bytes.len().saturating_sub(1);
+                    if payload == 0 || !payload.is_multiple_of(25) {
+                        return Err("replay compact record width is invalid".to_owned());
+                    }
+                    let count = payload / 25;
+                    if !(MAX_REPLAY_RANGES + 1..=MAX_NEGOTIATED_REPLAY_RANGES).contains(&count) {
+                        return Err("replay compact entry count is invalid".to_owned());
+                    }
+                    let (records, remainder) = bytes[1..].as_chunks::<25>();
+                    debug_assert!(remainder.is_empty());
+                    records
+                        .iter()
+                        .map(|record| {
+                            let direction = parse_direction(record[8])
+                                .ok_or_else(|| "replay range direction is invalid".to_owned())?;
+                            Ok(ReplayRange {
+                                stream_id: read_u64(&record[..8]),
+                                direction,
+                                from: read_u64(&record[9..17]),
+                                through: read_u64(&record[17..]),
+                            })
+                        })
+                        .collect()
+                }
+                _ => Err("replay compact marker is invalid".to_owned()),
+            }
+        }
+        _ => Err("replay must be an array or compact base64 string".to_owned()),
+    }
+}
+
+impl Serialize for Resumed {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let compact = self.entries.len() > MAX_ROTATION_ROSTER_ENTRIES
+            || self.replay.len() > MAX_REPLAY_RANGES;
+        let mut state = serializer.serialize_struct("Resumed", 8)?;
+        if compact {
+            state.serialize_field("m", &self.message_id)?;
+            state.serialize_field("r", &self.reply_to)?;
+            state.serialize_field("a", &CompactAttemptRef(&self.attempt))?;
+            state.serialize_field("s", &self.snapshot_id)?;
+            state.serialize_field("g", &self.stage)?;
+            let direction = match self.direction {
+                Direction::RelayToConnector => "r",
+                Direction::ConnectorToRelay => "c",
+            };
+            state.serialize_field("d", &direction)?;
+        } else {
+            state.serialize_field("message_id", &self.message_id)?;
+            state.serialize_field("reply_to", &self.reply_to)?;
+            state.serialize_field("attempt", &self.attempt)?;
+            state.serialize_field("snapshot_id", &self.snapshot_id)?;
+            state.serialize_field("stage", &self.stage)?;
+            state.serialize_field("direction", &self.direction)?;
+        }
+        if self.entries.len() <= MAX_ROTATION_ROSTER_ENTRIES {
+            state.serialize_field(if compact { "e" } else { "entries" }, &self.entries)?;
+        } else {
+            let raw = encode_resume_entries(&self.entries).map_err(S::Error::custom)?;
+            state.serialize_field(if compact { "e" } else { "entries" }, &STANDARD.encode(raw))?;
+        }
+        if !self.replay.is_empty() {
+            if self.replay.len() <= MAX_REPLAY_RANGES {
+                state.serialize_field(if compact { "p" } else { "replay" }, &self.replay)?;
+            } else {
+                let raw = encode_resumed_replay(&self.replay, &self.entries, self.direction)
+                    .or_else(|_| encode_compact_replay_ranges(&self.replay))
+                    .map_err(S::Error::custom)?;
+                state
+                    .serialize_field(if compact { "p" } else { "replay" }, &STANDARD.encode(raw))?;
+            }
+        }
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Resumed {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = ResumedWire::deserialize(deserializer)?;
+        let attempt = decode_attempt_value(wire.attempt).map_err(D::Error::custom)?;
+        let direction = decode_direction_value(wire.direction).map_err(D::Error::custom)?;
+        let entries = decode_resume_entries_value(wire.entries).map_err(D::Error::custom)?;
+        let replay = wire
+            .replay
+            .0
+            .map(|value| decode_replay_value(value, &entries, direction))
+            .transpose()
+            .map_err(D::Error::custom)?
+            .unwrap_or_default();
+        Ok(Self {
+            message_id: wire.message_id,
+            reply_to: wire.reply_to,
+            attempt,
+            snapshot_id: wire.snapshot_id,
+            stage: wire.stage,
+            direction,
+            entries,
+            replay,
+        })
+    }
 }
 
 /// Validate a decoded M2 message's structural fields and bounds.
@@ -1246,11 +1668,14 @@ pub(crate) fn validate_rotate_prepare(message: &RotatePrepare) -> Result<(), Con
     validate_remaining_ms(message.remaining_ms)
 }
 
-pub(crate) fn validate_recovery_begin(message: &RecoveryBegin) -> Result<(), ControlError> {
+pub(crate) fn validate_recovery_begin_with_limit(
+    message: &RecoveryBegin,
+    maximum: usize,
+) -> Result<(), ControlError> {
     validate_header(&message.message_id, &message.reply_to, &message.attempt)?;
     validate_id("episode_id", &message.episode_id)?;
     validate_recovery_attempt_no(message.attempt_no)?;
-    message.roster.validate()?;
+    message.roster.validate_with_limit(maximum)?;
     validate_recovery_remaining_ms(message.remaining_ms)
 }
 
@@ -1261,20 +1686,29 @@ pub(crate) fn validate_recovery_closed(message: &RecoveryClosed) -> Result<(), C
     validate_digest("closure_digest", &message.closure_digest)
 }
 
-pub(crate) fn validate_rotate_quiesce(message: &RotateQuiesce) -> Result<(), ControlError> {
+pub(crate) fn validate_rotate_quiesce_with_limit(
+    message: &RotateQuiesce,
+    maximum: usize,
+) -> Result<(), ControlError> {
     validate_header(&message.message_id, &message.reply_to, &message.attempt)?;
-    message.roster.validate()?;
+    message.roster.validate_with_limit(maximum)?;
     validate_remaining_ms(message.remaining_ms)
 }
 
-pub(crate) fn validate_rotate_frozen(message: &RotateFrozen) -> Result<(), ControlError> {
+pub(crate) fn validate_rotate_frozen_with_limit(
+    message: &RotateFrozen,
+    maximum: usize,
+) -> Result<(), ControlError> {
     validate_reply_header(&message.message_id, &message.reply_to, &message.attempt)?;
-    message.snapshot.validate()
+    message.snapshot.validate_with_limit(maximum)
 }
 
-pub(crate) fn validate_rotate_drained(message: &RotateDrained) -> Result<(), ControlError> {
+pub(crate) fn validate_rotate_drained_with_limit(
+    message: &RotateDrained,
+    maximum: usize,
+) -> Result<(), ControlError> {
     validate_reply_header(&message.message_id, &message.reply_to, &message.attempt)?;
-    message.proof.validate()
+    message.proof.validate_with_limit(maximum)
 }
 
 pub(crate) fn validate_rotate_commit(message: &RotateCommit) -> Result<(), ControlError> {
@@ -1390,28 +1824,44 @@ pub(crate) fn validate_stream_forget(message: &StreamForget) -> Result<(), Contr
     Ok(())
 }
 
-pub(crate) fn validate_resume(message: &Resume) -> Result<(), ControlError> {
+pub(crate) fn validate_resume_with_limit(
+    message: &Resume,
+    maximum: usize,
+) -> Result<(), ControlError> {
     validate_header(&message.message_id, &message.reply_to, &message.attempt)?;
     validate_id("snapshot_id", &message.snapshot_id)?;
     if let Some(credential) = &message.reconnect_credential {
         validate_credential("reconnect_credential", credential)?;
     }
     validate_recovery_remaining_ms(message.remaining_ms)?;
-    validate_resume_entries(&message.entries, message.direction)
+    validate_resume_entries(&message.entries, message.direction, maximum)
 }
 
-pub(crate) fn validate_resumed(message: &Resumed) -> Result<(), ControlError> {
+pub(crate) fn validate_resumed_with_limit(
+    message: &Resumed,
+    maximum: usize,
+) -> Result<(), ControlError> {
     validate_reply_header(&message.message_id, &message.reply_to, &message.attempt)?;
     validate_id("snapshot_id", &message.snapshot_id)?;
-    validate_resume_entries(&message.entries, message.direction)?;
-    if message.replay.len() > MAX_REPLAY_RANGES {
+    validate_resume_entries(&message.entries, message.direction, maximum)?;
+    if message.replay.len() > maximum {
         return Err(ControlError::TooManyEntries {
             field: "resumed.replay",
-            maximum: MAX_REPLAY_RANGES,
+            maximum,
         });
     }
+    let mut previous = 0;
     for range in &message.replay {
         range.validate()?;
+        if range.direction != message.direction {
+            return Err(ControlError::MixedFenceDirections);
+        }
+        if range.stream_id <= previous {
+            return Err(ControlError::UnorderedEntries {
+                field: "resumed.replay",
+            });
+        }
+        previous = range.stream_id;
     }
     if message.stage == ResumeStage::Ready && !message.replay.is_empty() {
         return Err(ControlError::InvalidRecoveryStage { field: "replay" });
@@ -1444,11 +1894,13 @@ fn validate_reply_header(
 fn validate_resume_entries(
     entries: &[ResumeDirectionState],
     _direction: Direction,
+    maximum: usize,
 ) -> Result<(), ControlError> {
-    if entries.len() > MAX_ROTATION_ROSTER_ENTRIES {
+    validate_roster_limit(maximum)?;
+    if entries.len() > maximum {
         return Err(ControlError::TooManyEntries {
             field: "resume.entries",
-            maximum: MAX_ROTATION_ROSTER_ENTRIES,
+            maximum,
         });
     }
     let mut previous = 0;
@@ -1464,12 +1916,14 @@ fn validate_resume_entries(
     Ok(())
 }
 
-fn validate_acks(acks: &[StreamAck], field: &'static str) -> Result<(), ControlError> {
-    if acks.len() > MAX_ROTATION_ROSTER_ENTRIES {
-        return Err(ControlError::TooManyEntries {
-            field,
-            maximum: MAX_ROTATION_ROSTER_ENTRIES,
-        });
+fn validate_acks(
+    acks: &[StreamAck],
+    field: &'static str,
+    maximum: usize,
+) -> Result<(), ControlError> {
+    validate_roster_limit(maximum)?;
+    if acks.len() > maximum {
+        return Err(ControlError::TooManyEntries { field, maximum });
     }
     let mut previous = 0;
     for ack in acks {
@@ -1592,35 +2046,455 @@ fn validate_closed_connection_ids(values: &[String]) -> Result<(), ControlError>
     Ok(())
 }
 
-/// Decimal-string serialization for a bounded vector of u64 stream IDs.
-mod decimal_u64_vec {
+const COMPACT_STREAM_IDS_MARKER: u8 = 0x49;
+const COMPACT_FENCES_MARKER: u8 = 0x46;
+const COMPACT_ACKS_MARKER: u8 = 0x41;
+const COMPACT_RESUME_MARKER: u8 = 0x55;
+const COMPACT_REPLAY_MARKER: u8 = 0x52;
+const COMPACT_RESUMED_REPLAY_MARKER: u8 = 0x53;
+
+/// Decode one canonical compact base64 value.  Compact values are reserved
+/// for the >128 form, which makes an accidentally compact legacy message a
+/// protocol error instead of a silently accepted alternate spelling.
+fn decode_compact<E: serde::de::Error>(
+    value: &str,
+    marker: u8,
+    width: usize,
+    field: &'static str,
+) -> Result<Vec<u8>, E> {
+    decode_compact_bytes(value, marker, width, field).map_err(E::custom)
+}
+
+fn decode_compact_bytes(
+    value: &str,
+    marker: u8,
+    width: usize,
+    field: &'static str,
+) -> Result<Vec<u8>, String> {
+    if value.is_empty() || value.len() > 32 * 1024 {
+        return Err(format!("{field} compact base64 has an invalid length"));
+    }
+    let bytes = STANDARD
+        .decode(value)
+        .map_err(|_| format!("{field} compact base64 is malformed"))?;
+    if STANDARD.encode(&bytes) != value {
+        return Err(format!("{field} compact base64 is not canonical"));
+    }
+    if bytes.first().copied() != Some(marker) {
+        return Err(format!("{field} compact marker is invalid"));
+    }
+    let payload_len = bytes.len().saturating_sub(1);
+    if payload_len == 0 || !payload_len.is_multiple_of(width) {
+        return Err(format!("{field} compact record width is invalid"));
+    }
+    let count = payload_len / width;
+    if !(MAX_ROTATION_ROSTER_ENTRIES + 1..=MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES).contains(&count)
+    {
+        return Err(format!(
+            "{field} compact entry count is outside the negotiated range"
+        ));
+    }
+    Ok(bytes)
+}
+
+fn serialize_compact<S: Serializer>(raw: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&STANDARD.encode(raw))
+}
+
+fn parse_direction(byte: u8) -> Option<Direction> {
+    match byte {
+        0 => Some(Direction::RelayToConnector),
+        1 => Some(Direction::ConnectorToRelay),
+        _ => None,
+    }
+}
+
+fn direction_byte(direction: Direction) -> u8 {
+    match direction {
+        Direction::RelayToConnector => 0,
+        Direction::ConnectorToRelay => 1,
+    }
+}
+
+fn push_u64(raw: &mut Vec<u8>, value: u64) {
+    raw.extend_from_slice(&value.to_be_bytes());
+}
+
+fn read_u64(bytes: &[u8]) -> u64 {
+    let mut value = [0_u8; 8];
+    value.copy_from_slice(bytes);
+    u64::from_be_bytes(value)
+}
+
+fn terminal_code(value: Option<TerminalState>) -> u32 {
+    match value {
+        None => 0,
+        Some(TerminalState::Fin) => 1,
+        Some(TerminalState::Reset { reason }) => 2 + u32::from(reason),
+    }
+}
+
+fn terminal_from_code<E: serde::de::Error>(
+    code: u32,
+    field: &'static str,
+) -> Result<Option<TerminalState>, E> {
+    match code {
+        0 => Ok(None),
+        1 => Ok(Some(TerminalState::Fin)),
+        2..=65_537 => Ok(Some(TerminalState::Reset {
+            reason: u16::try_from(code - 2).expect("compact reset code fits u16"),
+        })),
+        _ => Err(E::custom(format!("{field} terminal code is invalid"))),
+    }
+}
+
+fn push_resume_state(raw: &mut Vec<u8>, state: &ResumeDirectionState) -> Result<(), String> {
+    state.validate().map_err(|error| error.to_string())?;
+    for value in [
+        state.stream_id,
+        state.last_emitted,
+        state.peer_acked,
+        state.recv_contiguous,
+        state.delivered_contiguous,
+        state.sent_bytes,
+        state.received_bytes,
+        state.send_credit,
+        state.receive_credit,
+    ] {
+        push_u64(raw, value);
+    }
+    let packed = u64::from(terminal_code(state.send_terminal))
+        | (u64::from(terminal_code(state.receive_terminal)) << 17);
+    raw.extend_from_slice(&packed.to_be_bytes()[3..]);
+    Ok(())
+}
+
+fn decode_resume_state<E: serde::de::Error>(
+    bytes: &[u8],
+    field: &'static str,
+) -> Result<ResumeDirectionState, E> {
+    let mut values = [0_u64; 9];
+    for (index, value) in values.iter_mut().enumerate() {
+        let start = index * 8;
+        *value = read_u64(&bytes[start..start + 8]);
+    }
+    let packed = u64::from_be_bytes([
+        0, 0, 0, bytes[72], bytes[73], bytes[74], bytes[75], bytes[76],
+    ]);
+    if packed >> 34 != 0 {
+        return Err(E::custom(format!("{field} terminal padding is nonzero")));
+    }
+    let send_terminal = terminal_from_code(packed as u32 & ((1 << 17) - 1), field)?;
+    let receive_terminal = terminal_from_code((packed >> 17) as u32, field)?;
+    let state = ResumeDirectionState::new(
+        values[0],
+        values[1],
+        values[2],
+        values[3],
+        values[4],
+        values[5],
+        values[6],
+        values[7],
+        values[8],
+        send_terminal,
+        receive_terminal,
+        if values[1] > values[2] {
+            values[2].checked_add(1)
+        } else {
+            None
+        },
+    );
+    state
+        .validate()
+        .map_err(|error| E::custom(format!("{field} is invalid: {error}")))?;
+    Ok(state)
+}
+
+mod compact_stream_ids {
     use super::*;
 
     pub fn serialize<S>(values: &[u64], serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        values
-            .iter()
-            .map(u64::to_string)
-            .collect::<Vec<_>>()
-            .serialize(serializer)
+        if values.len() <= MAX_ROTATION_ROSTER_ENTRIES {
+            return values
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .serialize(serializer);
+        }
+        if values.len() > MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES {
+            return Err(S::Error::custom("stream roster exceeds negotiated bound"));
+        }
+        let mut raw = Vec::with_capacity(1 + values.len() * 8);
+        raw.push(COMPACT_STREAM_IDS_MARKER);
+        for value in values {
+            push_u64(&mut raw, *value);
+        }
+        serialize_compact(&raw, serializer)
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u64>, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let values = Vec::<String>::deserialize(deserializer)?;
-        values
-            .into_iter()
-            .map(|value| {
-                crate::control::decimal_u64::deserialize(serde::de::value::StringDeserializer::<
-                    D::Error,
-                >::new(value))
-            })
-            .collect()
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Vec<u64>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a legacy stream-ID array or compact roster base64")
+            }
+
+            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut values = Vec::with_capacity(MAX_ROTATION_ROSTER_ENTRIES);
+                while let Some(value) = sequence.next_element::<String>()? {
+                    if values.len() == MAX_ROTATION_ROSTER_ENTRIES {
+                        return Err(serde::de::Error::custom(
+                            "legacy stream roster exceeds 128 entries",
+                        ));
+                    }
+                    values.push(parse_counter(value, "stream_id")?);
+                }
+                Ok(values)
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                let bytes = decode_compact(value, COMPACT_STREAM_IDS_MARKER, 8, "stream roster")?;
+                let (records, remainder) = bytes[1..].as_chunks::<8>();
+                debug_assert!(remainder.is_empty());
+                Ok(records.iter().map(|record| read_u64(record)).collect())
+            }
+        }
+        deserializer.deserialize_any(Visitor)
     }
+}
+
+mod compact_fences {
+    use super::*;
+
+    pub fn serialize<S>(values: &[StreamFence], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if values.len() <= MAX_ROTATION_ROSTER_ENTRIES {
+            return values.serialize(serializer);
+        }
+        if values.len() > MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES {
+            return Err(S::Error::custom("fence roster exceeds negotiated bound"));
+        }
+        let mut raw = Vec::with_capacity(1 + values.len() * 17);
+        raw.push(COMPACT_FENCES_MARKER);
+        for value in values {
+            push_u64(&mut raw, value.stream_id);
+            raw.push(direction_byte(value.direction));
+            push_u64(&mut raw, value.last_emitted);
+        }
+        serialize_compact(&raw, serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<StreamFence>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Vec<StreamFence>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a legacy fence array or compact fence base64")
+            }
+
+            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut values = Vec::with_capacity(MAX_ROTATION_ROSTER_ENTRIES);
+                while let Some(value) = sequence.next_element::<StreamFence>()? {
+                    if values.len() == MAX_ROTATION_ROSTER_ENTRIES {
+                        return Err(serde::de::Error::custom(
+                            "legacy fence roster exceeds 128 entries",
+                        ));
+                    }
+                    values.push(value);
+                }
+                Ok(values)
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                let bytes = decode_compact(value, COMPACT_FENCES_MARKER, 17, "fence roster")?;
+                let (records, remainder) = bytes[1..].as_chunks::<17>();
+                debug_assert!(remainder.is_empty());
+                records
+                    .iter()
+                    .map(|record| {
+                        let direction = parse_direction(record[8]).ok_or_else(|| {
+                            E::custom("fence roster contains an invalid direction")
+                        })?;
+                        Ok(StreamFence::new(
+                            read_u64(&record[..8]),
+                            direction,
+                            read_u64(&record[9..]),
+                        ))
+                    })
+                    .collect()
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+mod compact_acks {
+    use super::*;
+
+    pub fn serialize<S>(values: &[StreamAck], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if values.len() <= MAX_ROTATION_ROSTER_ENTRIES {
+            return values.serialize(serializer);
+        }
+        if values.len() > MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES {
+            return Err(S::Error::custom("ack roster exceeds negotiated bound"));
+        }
+        let mut raw = Vec::with_capacity(1 + values.len() * 16);
+        raw.push(COMPACT_ACKS_MARKER);
+        for value in values {
+            push_u64(&mut raw, value.stream_id);
+            push_u64(&mut raw, value.acknowledged);
+        }
+        serialize_compact(&raw, serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<StreamAck>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Vec<StreamAck>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a legacy ACK array or compact ACK base64")
+            }
+
+            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut values = Vec::with_capacity(MAX_ROTATION_ROSTER_ENTRIES);
+                while let Some(value) = sequence.next_element::<StreamAck>()? {
+                    if values.len() == MAX_ROTATION_ROSTER_ENTRIES {
+                        return Err(serde::de::Error::custom(
+                            "legacy ACK roster exceeds 128 entries",
+                        ));
+                    }
+                    values.push(value);
+                }
+                Ok(values)
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                let bytes = decode_compact(value, COMPACT_ACKS_MARKER, 16, "ACK roster")?;
+                let (records, remainder) = bytes[1..].as_chunks::<16>();
+                debug_assert!(remainder.is_empty());
+                Ok(records
+                    .iter()
+                    .map(|record| StreamAck::new(read_u64(&record[..8]), read_u64(&record[8..])))
+                    .collect())
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+mod compact_resume_entries {
+    use super::*;
+
+    pub fn serialize<S>(values: &[ResumeDirectionState], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if values.len() <= MAX_ROTATION_ROSTER_ENTRIES {
+            return values.serialize(serializer);
+        }
+        if values.len() > MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES {
+            return Err(S::Error::custom("resume roster exceeds negotiated bound"));
+        }
+        let raw = encode_resume_entries(values).map_err(S::Error::custom)?;
+        serialize_compact(&raw, serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<ResumeDirectionState>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Vec<ResumeDirectionState>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a legacy resume array or compact resume base64")
+            }
+
+            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut values = Vec::with_capacity(MAX_ROTATION_ROSTER_ENTRIES);
+                while let Some(value) = sequence.next_element::<ResumeDirectionState>()? {
+                    if values.len() == MAX_ROTATION_ROSTER_ENTRIES {
+                        return Err(serde::de::Error::custom(
+                            "legacy resume roster exceeds 128 entries",
+                        ));
+                    }
+                    values.push(value);
+                }
+                Ok(values)
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                let bytes = decode_compact(value, COMPACT_RESUME_MARKER, 77, "resume roster")?;
+                let (records, remainder) = bytes[1..].as_chunks::<77>();
+                debug_assert!(remainder.is_empty());
+                records
+                    .iter()
+                    .map(|record| decode_resume_state(record, "resume entry"))
+                    .collect()
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+fn encode_resume_entries(values: &[ResumeDirectionState]) -> Result<Vec<u8>, String> {
+    if values.len() <= MAX_ROTATION_ROSTER_ENTRIES
+        || values.len() > MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES
+    {
+        return Err("resume roster is not in compact range".to_owned());
+    }
+    let mut raw = Vec::with_capacity(1 + values.len() * 77);
+    raw.push(COMPACT_RESUME_MARKER);
+    for value in values {
+        push_resume_state(&mut raw, value)?;
+    }
+    Ok(raw)
 }
 
 #[cfg(test)]
@@ -1679,6 +2553,13 @@ mod tests {
             Some(TerminalState::Reset { reason: u16::MAX }),
             Some(u64::MAX),
         )
+    }
+
+    fn worst_resume_entries() -> Vec<ResumeDirectionState> {
+        let first_stream = u64::MAX - (MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES as u64 - 1);
+        (0..MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES)
+            .map(|offset| worst_direction_state(first_stream + offset as u64))
+            .collect()
     }
 
     /// E1-41/E1-51.  The report carries the attempt and one of a closed set
@@ -1839,6 +2720,123 @@ mod tests {
             decode_control(&encoded).expect("worst-case round trip"),
             message
         );
+    }
+
+    #[test]
+    fn negotiated_256_resume_uses_canonical_compact_records_under_32k() {
+        let entries = worst_resume_entries();
+        let message = Resume {
+            message_id: "m".repeat(64),
+            reply_to: String::new(),
+            attempt: worst_attempt(),
+            snapshot_id: "x".repeat(64),
+            stage: ResumeStage::Snapshot,
+            direction: Direction::RelayToConnector,
+            reconnect_credential: None,
+            entries: entries.clone(),
+            remaining_ms: 30_000,
+        };
+        let encoded = serde_json::to_vec(&message).expect("compact resume encodes");
+        assert!(
+            encoded.len() <= MAX_CONTROL_MESSAGE_BYTES,
+            "{}",
+            encoded.len()
+        );
+        let text = String::from_utf8(encoded.clone()).expect("UTF-8");
+        assert!(text.contains("\"entries\":\""), "{text}");
+        let decoded: Resume = serde_json::from_slice(&encoded).expect("compact resume decodes");
+        assert_eq!(decoded, message);
+        assert!(
+            validate_resume_with_limit(&decoded, MAX_ROTATION_ROSTER_ENTRIES).is_err(),
+            "legacy validation must stay at 128"
+        );
+        validate_resume_with_limit(&decoded, MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES)
+            .expect("negotiated resume validates");
+
+        let mut malformed = text;
+        let marker = malformed.find("\"entries\":\"").expect("entries marker") + 11;
+        malformed.replace_range(marker..marker + 1, "!");
+        assert!(serde_json::from_str::<Resume>(&malformed).is_err());
+    }
+
+    #[test]
+    fn negotiated_256_fences_acks_and_resumed_replay_stay_under_32k() {
+        let first_stream = u64::MAX - (MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES as u64 - 1);
+        let stream_ids = (0..MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES)
+            .map(|offset| first_stream + offset as u64)
+            .collect::<Vec<_>>();
+        let fences = FenceSnapshot::new(
+            "snapshot",
+            stream_ids
+                .iter()
+                .map(|stream_id| {
+                    StreamFence::new(*stream_id, Direction::RelayToConnector, u64::MAX)
+                })
+                .collect(),
+        );
+        let fence_json = serde_json::to_vec(&fences).expect("compact fences encode");
+        assert!(fence_json.len() <= MAX_CONTROL_MESSAGE_BYTES);
+        assert!(
+            String::from_utf8(fence_json)
+                .expect("UTF-8")
+                .contains("\"entries\":\"")
+        );
+        let fence_json = serde_json::to_vec(&fences).expect("compact fences encode");
+        let decoded_fences: FenceSnapshot =
+            serde_json::from_slice(&fence_json).expect("compact fences decode");
+        assert_eq!(decoded_fences, fences);
+        assert!(
+            decoded_fences
+                .validate_with_limit(MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES)
+                .is_ok()
+        );
+
+        let proof = DrainProof::new(
+            "snapshot",
+            "a".repeat(64),
+            Direction::RelayToConnector,
+            stream_ids
+                .iter()
+                .map(|stream_id| StreamAck::new(*stream_id, u64::MAX))
+                .collect(),
+        );
+        let proof_json = serde_json::to_vec(&proof).expect("compact ACKs encode");
+        assert!(proof_json.len() <= MAX_CONTROL_MESSAGE_BYTES);
+        let decoded_proof: DrainProof =
+            serde_json::from_slice(&proof_json).expect("compact ACKs decode");
+        assert_eq!(decoded_proof, proof);
+
+        let entries = worst_resume_entries();
+        let replay = entries
+            .iter()
+            .map(|entry| ReplayRange {
+                stream_id: entry.stream_id,
+                direction: Direction::RelayToConnector,
+                from: u64::MAX - 1,
+                through: u64::MAX,
+            })
+            .collect::<Vec<_>>();
+        let resumed = Resumed {
+            message_id: "m".repeat(64),
+            reply_to: "r".repeat(64),
+            attempt: worst_attempt(),
+            snapshot_id: "x".repeat(64),
+            stage: ResumeStage::Snapshot,
+            direction: Direction::RelayToConnector,
+            entries,
+            replay,
+        };
+        let encoded = serde_json::to_vec(&ControlMessage::Resumed(resumed.clone()))
+            .expect("compact resumed encodes");
+        assert!(
+            encoded.len() <= MAX_CONTROL_MESSAGE_BYTES,
+            "{}",
+            encoded.len()
+        );
+        let decoded: ControlMessage = serde_json::from_slice(&encoded).expect("resumed decodes");
+        assert_eq!(decoded, ControlMessage::Resumed(resumed.clone()));
+        validate_resumed_with_limit(&resumed, MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES)
+            .expect("negotiated resumed validates");
     }
 
     #[test]

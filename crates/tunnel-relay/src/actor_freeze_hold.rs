@@ -24,6 +24,10 @@
 //! - **Count per tenant.** [`MAX_HELD_PER_TENANT`] (64) across that tenant's
 //!   devices, so one tenant cannot take the whole relay's hold.
 //! - **Count per relay.** [`MAX_HELD_TOTAL`] (256) across every tenant.
+//! - The negotiated small-256 proxy has an independent metadata-only
+//!   allowance of 256 per device, 256 per tenant and 512 across the relay.
+//!   These callers already occupy bounded HTTP admission permits. They
+//!   cannot consume the ordinary hold or extend the hold deadline.
 //! - **Bytes.** A held stream OPEN carries no request bytes: its body is still
 //!   with the consumer (or the ingress, behind HTTP/3 flow control). A held
 //!   unary echo carries its body, at most the relay's `max_body_bytes`
@@ -101,6 +105,9 @@ pub(super) const MAX_HELD_PER_TENANT: usize = 64;
 /// The most requests the relay holds across every tenant.
 pub(super) const MAX_HELD_TOTAL: usize = 256;
 
+const BUSY_PROXY_PER_TENANT: usize = crate::HTTP_OPEN_SMALL_256_STREAMS;
+const BUSY_PROXY_TOTAL: usize = BUSY_PROXY_PER_TENANT * 2;
+
 /// The retry hint carried by a `ROTATION_FREEZE` refusal. It is the existing
 /// owner-not-ready hint, so the `Retry-After` header and `retry_after_ms`
 /// stay derived from one number.
@@ -165,6 +172,7 @@ pub(super) enum HeldKind {
 
 /// One held request.
 pub(super) struct HeldOpen {
+    pub(super) busy_proxy: bool,
     pub(super) key: SessionKey,
     pub(super) kind: HeldKind,
     pub(super) held_at: Instant,
@@ -232,14 +240,21 @@ pub(crate) const ROTATION_FREEZE_ECHO_CODE: &str = "ROTATION_FREEZE";
 #[derive(Default)]
 pub(super) struct FreezeHold {
     queues: HashMap<DeviceScope, VecDeque<HeldOpen>>,
+    // Ordinary and large-profile requests keep their relative FIFO order.
+    // Account them separately so one large exit cannot fill the legacy hold.
+    budgets: [HoldBudget; 2],
+    counters: RotationFreezeHoldSnapshot,
+}
+
+#[derive(Default)]
+struct HoldBudget {
     tenants: HashMap<Uuid, usize>,
     total: usize,
-    counters: RotationFreezeHoldSnapshot,
 }
 
 impl FreezeHold {
     pub(super) fn is_empty(&self) -> bool {
-        self.total == 0
+        self.queues.is_empty()
     }
 
     /// The earliest deadline of any held OPEN.
@@ -252,7 +267,7 @@ impl FreezeHold {
 
     pub(super) fn snapshot(&self) -> RotationFreezeHoldSnapshot {
         RotationFreezeHoldSnapshot {
-            currently_held: self.total as u64,
+            currently_held: self.budgets.iter().map(|budget| budget.total as u64).sum(),
             ..self.counters
         }
     }
@@ -305,24 +320,36 @@ impl FreezeHold {
         let Some(queue) = self.queues.get_mut(scope) else {
             return;
         };
-        let before = queue.len();
-        queue.retain(|held| !held.is_closed());
-        let removed = before - queue.len();
+        let mut removed = [0; 2];
+        queue.retain(|held| {
+            let closed = held.is_closed();
+            removed[usize::from(held.busy_proxy)] += usize::from(closed);
+            !closed
+        });
         let empty = queue.is_empty();
         self.forget(scope, removed);
-        self.counters.cancelled += removed as u64;
+        self.counters.cancelled += removed.iter().sum::<usize>() as u64;
         if empty {
             self.queues.remove(scope);
         }
     }
 
-    /// Account `count` requests of `scope` as having left the hold.
-    fn forget(&mut self, scope: &DeviceScope, count: usize) {
-        self.total -= count;
-        if let Some(tenant) = self.tenants.get_mut(&scope.tenant_id) {
-            *tenant -= count;
-            if *tenant == 0 {
-                self.tenants.remove(&scope.tenant_id);
+    fn counts(queue: &VecDeque<HeldOpen>) -> [usize; 2] {
+        let large = queue.iter().filter(|held| held.busy_proxy).count();
+        [queue.len() - large, large]
+    }
+
+    fn forget(&mut self, scope: &DeviceScope, removed: [usize; 2]) {
+        for (count, budget) in removed.into_iter().zip(&mut self.budgets) {
+            if count == 0 {
+                continue;
+            }
+            budget.total -= count;
+            if let Some(tenant) = budget.tenants.get_mut(&scope.tenant_id) {
+                *tenant -= count;
+                if *tenant == 0 {
+                    budget.tenants.remove(&scope.tenant_id);
+                }
             }
         }
     }
@@ -335,25 +362,36 @@ impl FreezeHold {
         per_device_cap: usize,
     ) -> Option<HeldOpen> {
         self.sweep_cancelled(&scope);
-        let device_held = self.queues.get(&scope).map_or(0, VecDeque::len);
-        let tenant_held = self.tenants.get(&scope.tenant_id).copied().unwrap_or(0);
-        if device_held >= per_device_cap
-            || tenant_held >= MAX_HELD_PER_TENANT
-            || self.total >= MAX_HELD_TOTAL
-        {
+        let class = usize::from(held.busy_proxy);
+        let budget = &mut self.budgets[class];
+        let device_held = self
+            .queues
+            .get(&scope)
+            .map_or(0, |q| Self::counts(q)[class]);
+        let tenant_held = budget.tenants.get(&scope.tenant_id).copied().unwrap_or(0);
+        let (device_cap, tenant_cap, total_cap) = if held.busy_proxy {
+            (
+                crate::HTTP_OPEN_SMALL_256_STREAMS,
+                BUSY_PROXY_PER_TENANT,
+                BUSY_PROXY_TOTAL,
+            )
+        } else {
+            (per_device_cap, MAX_HELD_PER_TENANT, MAX_HELD_TOTAL)
+        };
+        if device_held >= device_cap || tenant_held >= tenant_cap || budget.total >= total_cap {
             self.counters.refused_hold_full += 1;
             return Some(held);
         }
-        *self.tenants.entry(scope.tenant_id).or_default() += 1;
+        *budget.tenants.entry(scope.tenant_id).or_default() += 1;
         self.queues.entry(scope).or_default().push_back(held);
-        self.total += 1;
+        budget.total += 1;
         self.counters.held += 1;
         None
     }
 
     fn take(&mut self, scope: &DeviceScope) -> VecDeque<HeldOpen> {
         let queue = self.queues.remove(scope).unwrap_or_default();
-        self.forget(scope, queue.len());
+        self.forget(scope, Self::counts(&queue));
         queue
     }
 
@@ -361,8 +399,12 @@ impl FreezeHold {
         if queue.is_empty() {
             return;
         }
-        self.total += queue.len();
-        *self.tenants.entry(scope.tenant_id).or_default() += queue.len();
+        for (count, budget) in Self::counts(&queue).into_iter().zip(&mut self.budgets) {
+            if count > 0 {
+                budget.total += count;
+                *budget.tenants.entry(scope.tenant_id).or_default() += count;
+            }
+        }
         self.queues.insert(scope, queue);
     }
 
@@ -413,6 +455,18 @@ impl RelayActor {
     /// Settle the held OPENs of one device against its current session.
     pub(super) fn service_held_scope(&mut self, scope: &DeviceScope, now: Instant) {
         self.freeze_hold.sweep_cancelled(scope);
+        // Most passes while a device rotates have nothing to release.
+        // Avoid copying a whole FIFO on every unrelated actor command.
+        if let Some(session) = self.sessions.get(scope)
+            && attempt_frozen(session)
+            && self.freeze_hold.queues.get(scope).is_some_and(|queue| {
+                queue
+                    .iter()
+                    .all(|held| held.key == session.key && now < held.deadline)
+            })
+        {
+            return;
+        }
         let queue = self.freeze_hold.take(scope);
         if queue.is_empty() {
             return;
@@ -549,7 +603,14 @@ impl RelayActor {
             waiting.push(Duration::from_secs(cluster.peer_idle_timeout_seconds));
         }
         waiting.extend(fs_handshake);
+        let busy_proxy = matches!(&kind, HeldKind::Stream {
+            request_id: None, response, ..
+        } if response.is_local_proxy())
+            && self
+                .session_for(&session_key)
+                .is_some_and(|session| session.http_openings.large_profile());
         let held = HeldOpen {
+            busy_proxy,
             key: session_key,
             kind,
             held_at: now,

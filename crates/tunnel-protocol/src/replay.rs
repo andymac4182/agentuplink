@@ -1,7 +1,10 @@
 //! A replacement writer can be smaller than the retained replay. Keep
 //! immutable snapshot verdicts separate from the physical send cursor.
 
-use crate::rotation::{MAX_ROSTER_ENTRIES, ReplayRange, RotationError, ValidatedRecovery};
+use crate::rotation::{
+    MAX_NEGOTIATED_ROSTER_ENTRIES, MAX_ROSTER_ENTRIES, ReplayRange, RotationError,
+    ValidatedRecovery,
+};
 use crate::sequence::Direction;
 use std::collections::{BTreeMap, VecDeque};
 
@@ -18,11 +21,27 @@ pub const CARRIER_FEEDBACK_SLOTS: usize = 4;
 pub struct ReplayCursor(VecDeque<ReplayRange>);
 
 impl ReplayCursor {
+    /// Build a cursor under the legacy 128-stream recovery profile.
     pub fn new(
         plans: &BTreeMap<u64, ValidatedRecovery>,
         direction: Direction,
     ) -> Result<Self, RotationError> {
-        if plans.len() > MAX_ROSTER_ENTRIES {
+        Self::new_with_limit(plans, direction, MAX_ROSTER_ENTRIES)
+    }
+
+    /// Build a cursor under an explicitly selected roster profile.  The
+    /// caller chooses 256 only after the authenticated endpoints negotiated
+    /// the compact rotation capability.  No payload is copied here, and the
+    /// queue remains bounded by the selected roster limit.
+    pub fn new_with_limit(
+        plans: &BTreeMap<u64, ValidatedRecovery>,
+        direction: Direction,
+        maximum: usize,
+    ) -> Result<Self, RotationError> {
+        if (!(1..=MAX_ROSTER_ENTRIES).contains(&maximum)
+            && maximum != MAX_NEGOTIATED_ROSTER_ENTRIES)
+            || plans.len() > maximum
+        {
             return Err(RotationError::InvalidRecoveryVerdict);
         }
         let mut ranges = VecDeque::new();
@@ -113,5 +132,26 @@ mod tests {
             cursor.advance();
         }
         assert_eq!(cursor.pending(), None);
+    }
+
+    #[test]
+    fn negotiated_cursor_accepts_256_but_legacy_stays_at_128() {
+        let plans = (1_u64..=256)
+            .map(|stream_id| {
+                (
+                    stream_id,
+                    ValidatedRecovery::test_with_replay(stream_id, vec![range(stream_id, 1, 1)]),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert!(ReplayCursor::new(&plans, Direction::ConnectorToRelay).is_err());
+        let cursor = ReplayCursor::new_with_limit(
+            &plans,
+            Direction::ConnectorToRelay,
+            MAX_NEGOTIATED_ROSTER_ENTRIES,
+        )
+        .expect("negotiated 256-entry cursor");
+        assert_eq!(cursor.0.len(), 256);
+        assert_eq!(cursor.pending(), Some((1, 1)));
     }
 }

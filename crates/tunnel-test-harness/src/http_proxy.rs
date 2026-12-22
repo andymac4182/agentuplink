@@ -139,6 +139,11 @@ async fn run_scenario(harness: &RunningHarness) -> Result<()> {
                 max_queue_bytes: 256 * 1024,
                 // Make the scoped limit observable with one held response.
                 max_pending_operations_per_owner: 1,
+                // Exercise the negotiated http-open-v1 profile against the
+                // smallest legal relay queue.  This remains an opt-in gate;
+                // all other HTTP proxy paths below must continue to work with
+                // ordinary OPEN/challenge admission when no offer is ready.
+                http_open_reservations: true,
                 ..Default::default()
             },
         )
@@ -175,6 +180,8 @@ async fn run_scenario(harness: &RunningHarness) -> Result<()> {
                     Some(ENVOY_HOST.to_owned()),
                     true,
                 ),
+                (services.revocation, upstream_a, None, false),
+                (services.fencing, upstream_a, None, false),
             ],
             edge_addr,
         )
@@ -202,13 +209,14 @@ async fn run_scenario(harness: &RunningHarness) -> Result<()> {
             .await
             .map_err(|error| HarnessError::Process(format!("HTTP proxy relay snapshot: {error}")))?;
         let snapshot = format!(
-            "phase=http_proxy sessions={} application_dispatches={} consumer_chunk_reads={} stream_terminal_events={} http_writer_parks={} http_writer_reparks={}",
+            "phase=http_proxy sessions={} application_dispatches={} consumer_chunk_reads={} stream_terminal_events={} http_writer_parks={} http_writer_reparks={} http_openings={:?}",
             snapshot.sessions.len(),
             snapshot.lifetime_application_dispatches,
             snapshot.lifetime_consumer_chunk_reads,
             snapshot.stream_terminal_events.len(),
             snapshot.http_writer_parks,
             snapshot.http_writer_reparks,
+            snapshot.http_openings,
         );
         crate::c11_capture::record_snapshot("http-proxy-relay", snapshot.as_bytes())
     }
@@ -230,6 +238,8 @@ struct ProxyServices {
     b: Uuid,
     c: Uuid,
     forward: Uuid,
+    revocation: Uuid,
+    fencing: Uuid,
     group_id: Uuid,
     group_service_id: Uuid,
 }
@@ -242,11 +252,18 @@ async fn seed_proxy_services(harness: &RunningHarness) -> Result<ProxyServices> 
         HarnessError::InvalidInput("HTTP proxy fixture needs two tenant-A devices".to_owned())
     })?;
     let catalog = harness.production_catalog()?;
-    let mut ids = [Uuid::nil(); 4];
-    let service_devices = [&devices[0], &devices[0], &devices[1], &devices[0]];
+    let mut ids = [Uuid::nil(); 6];
+    let service_devices = [
+        &devices[0],
+        &devices[0],
+        &devices[1],
+        &devices[0],
+        &devices[0],
+        &devices[0],
+    ];
     for (index, device) in service_devices.iter().enumerate() {
         let service_id = Uuid::new_v4();
-        let capabilities = if index >= 2 {
+        let capabilities = if (2..=3).contains(&index) {
             serde_json::json!({
                 "operations": ["http:invoke"],
                 "http_forward_profile": PROXY_PROFILE,
@@ -331,6 +348,8 @@ async fn seed_proxy_services(harness: &RunningHarness) -> Result<ProxyServices> 
         b: ids[1],
         c: ids[2],
         forward: ids[3],
+        revocation: ids[4],
+        fencing: ids[5],
         group_id,
         group_service_id,
     })
@@ -354,6 +373,8 @@ async fn exercise_proxy(
     let other_tenant = harness.topology.consumers_b.first().ok_or_else(|| {
         HarnessError::InvalidInput("HTTP proxy fixture has no other tenant".to_owned())
     })?;
+
+    exercise_http_open_v1(harness, resources, services, consumer_addr, devices).await?;
 
     // Check the full default request limit with distinct 64 KiB blocks
     // so that the backend can detect reordered blocks of the same length.
@@ -766,6 +787,233 @@ async fn exercise_proxy(
     Ok(())
 }
 
+/// Exercise the negotiated one-round-trip opening profile on the same real
+/// CloudFront-origin path as the ordinary proxy gate.
+///
+/// The first bodyless GET is intentionally ordinary: the relay cannot reserve
+/// a stream until the exit has returned an `OPENED` anchor. The next eligible
+/// GET is sent immediately after that exchange completes and must consume the
+/// fresh anchor. A later catalog revocation must still block a new request
+/// without dispatch, and reconnecting the device must retire the old session's
+/// anchor rather than allowing it to authorize a new stream.
+async fn exercise_http_open_v1(
+    harness: &RunningHarness,
+    resources: &mut ProxyResources,
+    services: ProxyServices,
+    consumer_addr: SocketAddr,
+    devices: &[crate::DeviceFixture],
+) -> Result<()> {
+    let authorized = harness.topology.consumers_a.first().ok_or_else(|| {
+        HarnessError::InvalidInput("HTTP proxy fixture has no http-open caller".to_owned())
+    })?;
+    let upstream_a = resources
+        .backend_a
+        .as_ref()
+        .ok_or_else(|| HarnessError::Process("HTTP proxy backend A disappeared".to_owned()))?
+        .address();
+    let upstream_b = resources
+        .backend_b
+        .as_ref()
+        .ok_or_else(|| HarnessError::Process("HTTP proxy backend B disappeared".to_owned()))?
+        .address();
+
+    let baseline = proxy_snapshot(resources, "http-open baseline").await?;
+
+    // A fresh session has no opening anchor. Keep this request bodyless and
+    // complete before issuing the next eligible request so the following
+    // reservation is anchored by this OPENED, never by a later concurrent
+    // exchange.
+    let first = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest::get(devices[0].id, services.fencing, REQUEST_TARGET),
+    )
+    .await?;
+    require_status(&first, StatusCode::OK, "http-open ordinary response")?;
+    require_safe_response_headers(&first, "http-open ordinary response")?;
+    if first.body.as_slice() != RESPONSE_A {
+        return Err(HarnessError::Http(
+            "http-open ordinary response body was not fixed-upstream content".to_owned(),
+        ));
+    }
+    let observed = resources
+        .backend_a
+        .as_mut()
+        .ok_or_else(|| HarnessError::Process("HTTP proxy backend A disappeared".to_owned()))?
+        .next()
+        .await?;
+    assert_observed(&observed, "proxy-a", "GET", REQUEST_TARGET, &[])?;
+
+    let after_first = proxy_snapshot(resources, "http-open ordinary snapshot").await?;
+    if after_first.http_openings[0] != baseline.http_openings[0].saturating_add(1)
+        || after_first.http_openings[1] != baseline.http_openings[1]
+    {
+        return Err(HarnessError::Http(format!(
+            "http-open first GET was not ordinary: before={:?} after={:?}",
+            baseline.http_openings, after_first.http_openings
+        )));
+    }
+
+    // Reconnect before using the first session's offer. The replacement
+    // session's first request must be ordinary; an old OPENED anchor is bound
+    // to the old session and cannot cross the owner/epoch fence.
+    resources.disconnect(devices[0].id).await?;
+    let edge_addr = resources
+        .edge
+        .as_ref()
+        .map(crate::cloudfront::SyntheticCloudFront::local_addr)
+        .ok_or_else(|| HarnessError::Process("HTTP proxy edge disappeared".to_owned()))?;
+    let replacement = connect_device(
+        harness,
+        &devices[0],
+        &[
+            (services.a, upstream_a, None, true),
+            (services.b, upstream_b, None, false),
+            (services.group_service_id, upstream_a, None, false),
+            (
+                services.forward,
+                upstream_a,
+                Some(ENVOY_HOST.to_owned()),
+                true,
+            ),
+            (services.revocation, upstream_a, None, false),
+            (services.fencing, upstream_a, None, false),
+        ],
+        edge_addr,
+    )
+    .await?;
+    resources.devices.push(replacement);
+
+    // Build a fresh offer on a dedicated service. The first request on the
+    // replacement session must be ordinary, proving the old session's anchor
+    // did not cross the owner/epoch fence; the next request then consumes this
+    // new session's offer.
+    let before_reconnect_request =
+        proxy_snapshot(resources, "http-open reconnect snapshot").await?;
+    let ordinary_started = std::time::Instant::now();
+    let ordinary = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest::get(devices[0].id, services.revocation, REQUEST_TARGET),
+    )
+    .await?;
+    require_status(
+        &ordinary,
+        StatusCode::OK,
+        "http-open revocation ordinary response",
+    )?;
+    require_safe_response_headers(&ordinary, "http-open revocation ordinary response")?;
+    let observed = resources
+        .backend_a
+        .as_mut()
+        .ok_or_else(|| HarnessError::Process("HTTP proxy backend A disappeared".to_owned()))?
+        .next()
+        .await?;
+    assert_observed(&observed, "proxy-a", "GET", REQUEST_TARGET, &[])?;
+    let after_reconnect = proxy_snapshot(resources, "http-open fenced-session snapshot").await?;
+    if after_reconnect.http_openings[0]
+        != before_reconnect_request.http_openings[0].saturating_add(1)
+        || after_reconnect.http_openings[1] != before_reconnect_request.http_openings[1]
+    {
+        return Err(HarnessError::Http(format!(
+            "stale http-open anchor crossed a session fence: before={:?} after={:?}",
+            before_reconnect_request.http_openings, after_reconnect.http_openings
+        )));
+    }
+    if ordinary_started.elapsed() >= Duration::from_millis(500) {
+        return Err(HarnessError::Timeout(
+            "http-open reserved GET was not issued within its 500 ms OPENED window".to_owned(),
+        ));
+    }
+
+    // The reserved OPEN names the prior OPENED.message_id. The relay must
+    // perform the same fresh owner-side Redis challenge and the exit must
+    // wait for AUTHORIZATION_CONFIRMED before this backend observation can
+    // exist.
+    let reserved = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest::get(devices[0].id, services.revocation, REQUEST_TARGET),
+    )
+    .await?;
+    require_status(&reserved, StatusCode::OK, "http-open reserved response")?;
+    require_safe_response_headers(&reserved, "http-open reserved response")?;
+    let observed = resources
+        .backend_a
+        .as_mut()
+        .ok_or_else(|| HarnessError::Process("HTTP proxy backend A disappeared".to_owned()))?
+        .next()
+        .await?;
+    assert_observed(&observed, "proxy-a", "GET", REQUEST_TARGET, &[])?;
+    if resources
+        .backend_a
+        .as_mut()
+        .ok_or_else(|| HarnessError::Process("HTTP proxy backend A disappeared".to_owned()))?
+        .has_pending()
+    {
+        return Err(HarnessError::Http(
+            "reserved http-open GET dispatched more than once".to_owned(),
+        ));
+    }
+    let after_reserved = proxy_snapshot(resources, "http-open reserved snapshot").await?;
+    if after_reserved.http_openings[0] != after_reconnect.http_openings[0]
+        || after_reserved.http_openings[1] != after_reconnect.http_openings[1].saturating_add(1)
+    {
+        return Err(HarnessError::Http(format!(
+            "warm http-open GET did not consume one reserved offer: before={:?} after={:?}",
+            after_reconnect.http_openings, after_reserved.http_openings
+        )));
+    }
+
+    let catalog = harness.production_catalog()?;
+    catalog
+        .revoke_grant(
+            devices[0].tenant_id,
+            authorized.id,
+            devices[0].id,
+            services.revocation,
+            Utc::now(),
+        )
+        .await
+        .map_err(|error| HarnessError::Redis(format!("revoking http-open grant: {error}")))?;
+    let revoked = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest::get(devices[0].id, services.revocation, REQUEST_TARGET),
+    )
+    .await?;
+    require_not_success(&revoked, "revoked http-open grant")?;
+    if resources
+        .backend_a
+        .as_mut()
+        .ok_or_else(|| HarnessError::Process("HTTP proxy backend A disappeared".to_owned()))?
+        .has_pending()
+    {
+        return Err(HarnessError::Http(
+            "revoked http-open grant reached the backend or dispatched twice".to_owned(),
+        ));
+    }
+
+    Ok(())
+}
+
+async fn proxy_snapshot(
+    resources: &ProxyResources,
+    label: &str,
+) -> Result<tunnel_relay::RelaySnapshot> {
+    resources
+        .relay
+        .as_ref()
+        .ok_or_else(|| HarnessError::Process("HTTP proxy relay disappeared".to_owned()))?
+        .snapshot()
+        .await
+        .map_err(|error| HarnessError::Process(format!("{label}: {error}")))
+}
+
 async fn exercise_group_proxy(
     harness: &RunningHarness,
     resources: &mut ProxyResources,
@@ -996,11 +1244,7 @@ async fn exercise_group_proxy(
 
     // Stop the second device through its normal connection handle. The first
     // member remains eligible and must serve the group alone.
-    let disconnected = resources
-        .devices
-        .pop()
-        .ok_or_else(|| HarnessError::Process("group device B disappeared".to_owned()))?;
-    disconnected.shutdown().await?;
+    resources.disconnect(devices[1].id).await?;
     let failover = request_once(
         harness,
         consumer_addr,
@@ -1535,6 +1779,7 @@ async fn connect_device(
         .map_err(|_| HarnessError::Timeout("HTTP proxy device readiness timed out".to_owned()))?
         .map_err(|error| HarnessError::Process(format!("HTTP proxy device readiness: {error}")))?;
     Ok(ConnectedDevice {
+        device_id: device.id,
         handle,
         _directory: directory,
     })
@@ -1550,6 +1795,16 @@ struct ProxyResources {
 }
 
 impl ProxyResources {
+    // Reconnection changes vector order. Always stop the selected identity.
+    async fn disconnect(&mut self, id: Uuid) -> Result<()> {
+        let index = self
+            .devices
+            .iter()
+            .position(|device| device.device_id == id)
+            .ok_or_else(|| HarnessError::Process("HTTP proxy exit disappeared".to_owned()))?;
+        self.devices.swap_remove(index).shutdown().await
+    }
+
     async fn shutdown(&mut self) -> Result<()> {
         let mut errors = Vec::new();
         while let Some(device) = self.devices.pop() {
@@ -1592,6 +1847,7 @@ impl ProxyResources {
 }
 
 struct ConnectedDevice {
+    device_id: Uuid,
     handle: ConnectionHandle,
     _directory: TempDir,
 }

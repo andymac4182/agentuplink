@@ -24,23 +24,37 @@ use crate::status::ResetDetail;
 /// with an older owner that gives every response full request credit.
 ///
 /// Build a fresh budget from the active grants before each admission.
-/// Both endpoints admit at most 64 streams. Physical byte checks still
-/// include other services and terminal streams awaiting cleanup.
+/// Ordinary sessions admit at most 64 streams; the explicit small-256 profile
+/// uses a separate 256-slot budget. Physical byte checks still include other
+/// services and terminal streams awaiting cleanup.
 #[derive(Clone, Copy, Debug)]
 pub struct ResponseBudget {
     pool: usize,
+    slots: usize,
     floor: usize,
     remaining: usize,
     active: usize,
 }
 
 impl ResponseBudget {
-    const SLOTS: usize = 64;
+    const DEFAULT_SLOTS: usize = 64;
+    /// Slots used by the explicit `http-open-256-v1` profile. This is kept
+    /// separate from the ordinary 64-stream profile so an older peer never
+    /// inherits a larger admission table.
+    pub const LARGE_PROFILE_SLOTS: usize = 256;
 
     /// Ceiling shared by split-window and whole-record HTTP exits.
     pub const MAX_POOL_BYTES: usize = 2_560 * 1024;
-    /// Fixed pool for the explicitly matched extended-window profile.
+    /// Fixed pool for the existing explicitly matched extended-window profile.
     pub const EXTENDED_POOL_BYTES: usize = 20 * 1024 * 1024;
+    /// Fixed pool for the separately negotiated delayed-link profile.
+    ///
+    /// This is deliberately below the matched relay queue ceiling. A relay
+    /// must retain room in that shared queue for request bytes, replay copies,
+    /// control traffic and terminal frames while all 64 HTTP slots are live.
+    /// Keeping the value fixed also prevents a peer or stream count from
+    /// turning negotiated credit into unbounded process memory.
+    pub const EXTENDED_LARGE_POOL_BYTES: usize = 32 * 1024 * 1024;
 
     /// Leave a minimum grant available for every possible slot. Charge
     /// that minimum even for a smaller request, so replacing that stream
@@ -59,12 +73,47 @@ impl ResponseBudget {
         Self::from_pool(Self::EXTENDED_POOL_BYTES)
     }
 
-    fn from_pool(pool: usize) -> Self {
-        let floor = 1_usize << (pool / (2 * Self::SLOTS)).max(1).ilog2();
+    /// Build the separately negotiated delayed-link profile. This must not be
+    /// selected merely because a peer supports a larger per-stream ceiling.
+    #[must_use]
+    pub fn extended_large() -> Self {
+        Self::from_pool(Self::EXTENDED_LARGE_POOL_BYTES)
+    }
+
+    /// Reserve 84 KiB for every slot. This fits a 64 KiB body, the maximum
+    /// 16 KiB head, record headers and END. At exactly 64 KiB even a tiny
+    /// head forced an extra credit round trip for both request and reply.
+    /// The 21 MiB of floors leave 11 MiB for larger windows.
+    #[must_use]
+    pub fn extended_large_256() -> Self {
+        let pool = Self::EXTENDED_LARGE_POOL_BYTES;
+        let slots = Self::LARGE_PROFILE_SLOTS;
+        let floor = tunnel_protocol::http_open::POST_EARLY_BYTES;
         Self {
             pool,
+            slots,
             floor,
-            remaining: Self::extra(pool, floor),
+            remaining: Self::extra(pool, floor, slots),
+            active: 0,
+        }
+    }
+
+    fn from_pool(pool: usize) -> Self {
+        Self::from_pool_with_slots(pool, Self::DEFAULT_SLOTS)
+    }
+
+    fn from_pool_with_slots(pool: usize, slots: usize) -> Self {
+        let slots = slots.max(1);
+        let floor = if pool == 0 {
+            0
+        } else {
+            1_usize << (pool / (2 * slots)).max(1).ilog2()
+        };
+        Self {
+            pool,
+            slots,
+            floor,
+            remaining: Self::extra(pool, floor, slots),
             active: 0,
         }
     }
@@ -82,7 +131,7 @@ impl ResponseBudget {
     /// of fair share. Their views of closed streams can differ in flight.
     #[must_use]
     pub fn can_reserve(self, window: usize) -> bool {
-        self.active < Self::SLOTS
+        self.active < self.slots
             && window > 0
             && window <= self.pool.min(self.remaining + self.floor)
     }
@@ -91,7 +140,14 @@ impl ResponseBudget {
     /// powers of two so a full record splits into equal-sized writes.
     #[must_use]
     pub fn grant(self, requested: usize) -> usize {
-        let fair = self.pool / self.active.saturating_add(1);
+        let divisor = self.active.saturating_add(1);
+        let fair = if self.slots == Self::LARGE_PROFILE_SLOTS {
+            // Avoid giving the entire extra pool to the first few streams
+            // of a burst. Once reserved these windows cannot be shrunk.
+            self.floor + self.remaining / divisor
+        } else {
+            self.pool / divisor
+        };
         self.capped(requested, fair)
     }
 
@@ -102,19 +158,25 @@ impl ResponseBudget {
     /// shrink, even when a sibling opens or the data socket rotates.
     #[must_use]
     pub fn local_replay_limit(self, negotiated: usize) -> usize {
-        let extra = Self::extra(self.pool, self.floor);
+        let extra = Self::extra(self.pool, self.floor, self.slots);
         let fair = self.floor + extra / self.active.saturating_add(1);
         self.capped(negotiated, fair)
     }
 
-    fn extra(pool: usize, floor: usize) -> usize {
-        pool.saturating_sub(Self::SLOTS * floor)
+    fn extra(pool: usize, floor: usize, slots: usize) -> usize {
+        pool.saturating_sub(slots.saturating_mul(floor))
     }
 
     fn capped(self, requested: usize, fair: usize) -> usize {
+        if requested == 0 || self.pool == 0 {
+            return 0;
+        }
         let available = self.remaining + self.floor;
-        let share = fair.min(available).max(self.floor);
-        requested.min(1_usize << share.ilog2())
+        let share = fair.min(available);
+        if share == 0 {
+            return 0;
+        }
+        requested.min((1_usize << share.ilog2()).max(self.floor.min(share)))
     }
 }
 
@@ -672,7 +734,9 @@ mod tests {
         assert_eq!(budget.grant(65_536), 256);
         assert_eq!(budget.local_replay_limit(65_536), 256);
         assert_eq!(ResponseBudget::new(0).grant(0), 0);
+        assert_eq!(ResponseBudget::new(0).grant(65_536), 0);
         assert_eq!(ResponseBudget::new(0).local_replay_limit(0), 0);
+        assert_eq!(ResponseBudget::new(0).local_replay_limit(65_536), 0);
     }
 
     #[test]
@@ -728,6 +792,117 @@ mod tests {
             budget.reserve(128 * 1024);
         }
         assert!(!budget.can_reserve(1));
+    }
+
+    #[test]
+    fn large_extended_pool_keeps_one_megabyte_grants_bounded_at_sixty_four_slots() {
+        assert_eq!(ResponseBudget::EXTENDED_POOL_BYTES, 20 * 1024 * 1024);
+        assert_eq!(ResponseBudget::EXTENDED_LARGE_POOL_BYTES, 32 * 1024 * 1024);
+        let mut budget = ResponseBudget::extended_large();
+        assert!(budget.pool < tunnel_protocol::HttpWindow::RELAY_QUEUE_BYTES);
+        let mut reserved = 0;
+        for _ in 0..21 {
+            let grant = budget.grant(tunnel_protocol::HttpWindow::MiB1.bytes());
+            assert_eq!(grant, tunnel_protocol::HttpWindow::MiB1.bytes());
+            assert!(budget.can_reserve(grant));
+            budget.reserve(grant);
+            reserved += grant;
+        }
+        assert_eq!(reserved, 21 * 1024 * 1024);
+
+        // The remaining slots receive only the bounded fair share, rather
+        // than borrowing from the relay's request/control queue headroom.
+        let grant = budget.grant(tunnel_protocol::HttpWindow::MiB1.bytes());
+        assert_eq!(grant, 512 * 1024);
+        assert!(budget.can_reserve(grant));
+        budget.reserve(grant);
+        reserved += grant;
+        for _ in 0..42 {
+            let grant = budget.grant(tunnel_protocol::HttpWindow::MiB1.bytes());
+            assert_eq!(grant, 256 * 1024);
+            assert!(budget.can_reserve(grant));
+            budget.reserve(grant);
+            reserved += grant;
+        }
+        assert_eq!(reserved, ResponseBudget::EXTENDED_LARGE_POOL_BYTES);
+        assert!(!budget.can_reserve(1));
+    }
+
+    #[test]
+    fn large_extended_pool_keeps_turnover_replay_within_its_fixed_ceiling() {
+        const REPLAY_CEILING: usize = 1024 * 1024;
+        let mut active = Vec::new();
+        for index in 0..1_024 {
+            if active.len() == 64 || (!active.is_empty() && index % 7 == 0) {
+                active.swap_remove((index * 17) % active.len());
+            }
+            let mut budget = ResponseBudget::extended_large();
+            let reserved: usize = active.iter().sum();
+            for grant in &active {
+                budget.reserve(*grant);
+            }
+            let request = if index % 2 == 0 {
+                tunnel_protocol::HttpWindow::MiB1.bytes()
+            } else {
+                tunnel_protocol::HttpWindow::KiB512.bytes()
+            };
+            let grant = budget.grant(request);
+            let replay = budget.local_replay_limit(request);
+            for candidate in [grant, replay] {
+                assert!((1..=request).contains(&candidate));
+                assert!(candidate <= REPLAY_CEILING);
+                assert!(reserved + candidate <= ResponseBudget::EXTENDED_LARGE_POOL_BYTES);
+            }
+            assert!(replay <= grant);
+            active.push(replay);
+        }
+        assert_eq!(active.len(), 64);
+    }
+
+    #[test]
+    fn large_extended_256_pool_guarantees_a_framed_medium_body_and_bounds_slots() {
+        let floor = 84 * 1024;
+        let mut budget = ResponseBudget::extended_large_256();
+        assert_eq!(ResponseBudget::LARGE_PROFILE_SLOTS, 256);
+        assert!(budget.can_reserve(floor));
+        assert!(budget.can_reserve(128 * 1024));
+
+        for _ in 0..ResponseBudget::LARGE_PROFILE_SLOTS {
+            assert!(budget.can_reserve(floor));
+            budget.reserve(floor);
+        }
+        assert!(!budget.can_reserve(floor));
+        assert!(!budget.can_reserve(1));
+    }
+
+    #[test]
+    fn large_256_turnover_never_spends_an_idle_siblings_credit() {
+        use tunnel_http_forward::{MAX_HEAD_PAYLOAD_LEN, MAX_RECORD_LEN, RECORD_HEADER_LEN};
+        let framed_medium = MAX_HEAD_PAYLOAD_LEN + MAX_RECORD_LEN + 4 * RECORD_HEADER_LEN;
+        let mut windows = Vec::new();
+        let mut limits = Vec::new();
+        for turn in 0..1024 {
+            if windows.len() == 256 {
+                let index = (turn * 13) % 256;
+                windows.swap_remove(index);
+                limits.swap_remove(index);
+            }
+            let mut owner = ResponseBudget::extended_large_256();
+            let mut exit = owner;
+            for (&window, &limit) in windows.iter().zip(&limits) {
+                owner.reserve(window);
+                exit.reserve(limit);
+            }
+            let grant = owner.grant(1024 * 1024);
+            let replay = exit.local_replay_limit(grant);
+            assert!(owner.can_reserve(grant));
+            assert!(exit.can_reserve(replay));
+            assert!(grant >= framed_medium && replay >= framed_medium && replay <= grant);
+            assert!(tunnel_protocol::HttpWindow::MiB1.allows_open(grant as u64, grant as u64));
+            windows.push(grant);
+            limits.push(replay);
+            assert!(windows.iter().sum::<usize>() <= ResponseBudget::EXTENDED_LARGE_POOL_BYTES);
+        }
     }
 
     #[test]

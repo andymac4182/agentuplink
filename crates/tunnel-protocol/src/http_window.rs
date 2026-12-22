@@ -11,6 +11,10 @@ use crate::{HTTP_WINDOW_CAPS, HTTP_WINDOW_SPLIT_FEATURE};
 
 const MAX_512K_FEATURE: &str = "http-window-max-512k-v2";
 const MAX_1024K_FEATURE: &str = "http-window-max-1024k-v2";
+/// Separate opt-in for the larger aggregate credit pool.  This is intentionally
+/// orthogonal to the per-stream ceiling: existing 512/1024 KiB peers keep the
+/// 20 MiB pool unless both sides explicitly advertise this capability.
+pub const HTTP_WINDOW_LARGE_POOL_FEATURE: &str = "http-window-pool-32m-v1";
 
 /// One of the bounded HTTP forwarding window profiles.
 ///
@@ -32,6 +36,9 @@ impl HttpWindow {
     pub const RELAY_QUEUE_BYTES: usize = 64 * 1024 * 1024;
     /// The queue size used by the matched exit profile.
     pub const EXIT_QUEUE_BYTES: usize = 128 * 1024 * 1024;
+    /// The aggregate pool used by the separately negotiated delayed-link
+    /// profile.  The ordinary extended profile remains at 20 MiB.
+    pub const LARGE_POOL_BYTES: usize = 32 * 1024 * 1024;
 
     const STANDARD_BYTES: usize = 128 * 1024;
     const KIB512_BYTES: usize = 512 * 1024;
@@ -108,6 +115,23 @@ impl HttpWindow {
             return None;
         }
         (peer <= self).then_some(peer)
+    }
+
+    /// Whether `features` explicitly selects the larger aggregate pool for
+    /// this already-negotiated per-stream ceiling.
+    ///
+    /// The pool capability is deliberately separate from the 512/1024 KiB
+    /// ceiling.  An absent capability keeps the existing 20 MiB pool, and a
+    /// duplicate capability is treated as ambiguous and therefore disabled.
+    #[must_use]
+    pub fn large_pool_selected(self, features: &[String]) -> bool {
+        !self.is_standard()
+            && self.select(features) == self
+            && features
+                .iter()
+                .filter(|feature| feature.as_str() == HTTP_WINDOW_LARGE_POOL_FEATURE)
+                .count()
+                == 1
     }
 
     /// Whether an OPEN's two initial credits fit this selected profile.
@@ -214,6 +238,8 @@ mod tests {
         assert_eq!(HttpWindow::MiB1.bytes(), 1024 * 1024);
         assert_eq!(HttpWindow::RELAY_QUEUE_BYTES, 64 * 1024 * 1024);
         assert_eq!(HttpWindow::EXIT_QUEUE_BYTES, 128 * 1024 * 1024);
+        assert_eq!(HttpWindow::LARGE_POOL_BYTES, 32 * 1024 * 1024);
+        assert_eq!(HTTP_WINDOW_LARGE_POOL_FEATURE, "http-window-pool-32m-v1");
         assert_eq!(HttpWindow::Standard.feature(), None);
         assert_eq!(
             HttpWindow::KiB512.feature(),
@@ -328,6 +354,25 @@ mod tests {
             ])),
             None
         );
+    }
+
+    #[test]
+    fn large_pool_requires_one_matching_explicit_capability() {
+        let split = HTTP_WINDOW_SPLIT_FEATURE;
+        let pool = HTTP_WINDOW_LARGE_POOL_FEATURE;
+        let selected = features(&[split, "http-window-max-1024k-v2", pool]);
+        assert!(HttpWindow::MiB1.large_pool_selected(&selected));
+        assert!(HttpWindow::KiB512.large_pool_selected(&selected));
+        assert!(!HttpWindow::Standard.large_pool_selected(&selected));
+
+        for items in [
+            vec![split, "http-window-max-1024k-v2"],
+            vec![split, pool],
+            vec![split, "http-window-max-1024k-v2", pool, pool],
+            vec!["http-window-max-1024k-v2", pool],
+        ] {
+            assert!(!HttpWindow::MiB1.large_pool_selected(&features(&items)));
+        }
     }
 
     #[test]

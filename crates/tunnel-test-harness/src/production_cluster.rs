@@ -6398,7 +6398,13 @@ async fn start_relay(
         } else {
             tunnel_relay::HttpWindow::RELAY_QUEUE_BYTES
         },
+        max_streams_per_device: tunnel_relay::RelayLimits::default().max_streams_per_device,
+        max_pending_operations: tunnel_relay::RelayLimits::default().max_pending_operations,
+        max_queue_messages: tunnel_relay::RelayLimits::default().max_queue_messages,
         http_window_kib: harness.http_window_kib,
+        http_open_reservations: false,
+        http_window_large_pool: false,
+        http_open_profile: Default::default(),
         rotation: harness.rotation_config(),
         cluster: Some(cluster_config),
         recovery: None,

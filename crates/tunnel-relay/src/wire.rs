@@ -6,7 +6,8 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use tunnel_catalog::OwnerToken;
 use tunnel_protocol::{
     AuthorizationConfirmed, AuthorizationInvalidated, ControlError, ControlMessage, DataReady,
-    Frame, FrameError, Open, OwnerFence, Rejected, Welcome, decode_control, encode_control,
+    Frame, FrameError, Open, OwnerFence, Rejected, Welcome, decode_control,
+    decode_control_with_roster_limit, encode_control, encode_control_with_roster_limit,
 };
 
 /// Maximum consumer/device payload in the M1 echo profile.
@@ -74,8 +75,34 @@ pub fn parse_control(bytes: &[u8]) -> Result<ControlMessage, ControlError> {
     decode_control(bytes)
 }
 
+/// Decode a device control record under the session's authenticated rotation
+/// roster profile. HELLO always uses the legacy bound; only an already
+/// negotiated small-256 session may pass the 256-entry limit here.
+pub fn parse_control_with_roster_limit(
+    bytes: &[u8],
+    maximum: usize,
+) -> Result<ControlMessage, ControlError> {
+    decode_control_with_roster_limit(bytes, maximum)
+}
+
 pub fn encode_control_message(message: &ControlMessage) -> Result<String, ControlError> {
     let bytes = encode_control(message)?;
+    String::from_utf8(bytes).map_err(|_| {
+        ControlError::Json(serde_json::Error::io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "control message was not UTF-8",
+        )))
+    })
+}
+
+/// Encode a device control record under the session's negotiated roster
+/// limit. Ordinary callers should keep using [`encode_control_message`],
+/// which intentionally remains at the historical 128-entry profile.
+pub fn encode_control_message_with_roster_limit(
+    message: &ControlMessage,
+    maximum: usize,
+) -> Result<String, ControlError> {
+    let bytes = encode_control_with_roster_limit(message, maximum)?;
     String::from_utf8(bytes).map_err(|_| {
         ControlError::Json(serde_json::Error::io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -141,9 +168,17 @@ pub(crate) struct WelcomeM2Params<'a> {
     /// feature is listed back only then, so a connector that does not know
     /// it gets the WELCOME it always got.
     pub candidate_failure_reports: bool,
+    pub http_open_reservations: bool,
+    /// The explicit owner-local 256-stream HTTP profile was selected. This
+    /// capability is listed only with the base reservation capability so an
+    /// older exit cannot accidentally enlarge its session.
+    pub http_open_256: bool,
     /// The selected opt-in extended HTTP window, if M2 negotiation found a
     /// compatible capability on both sides. Standard and M1 leave it absent.
     pub http_window_feature: Option<&'a str>,
+    /// The separately negotiated aggregate pool capability. It is listed
+    /// only alongside an extended per-stream ceiling.
+    pub http_window_large_pool: bool,
 }
 
 pub fn welcome_m2(params: WelcomeM2Params<'_>) -> ControlMessage {
@@ -168,6 +203,19 @@ pub fn welcome_m2(params: WelcomeM2Params<'_>) -> ControlMessage {
             .supported_features
             .push(OWNER_FENCING_FEATURE.to_owned());
     }
+    if params.http_open_reservations {
+        welcome
+            .supported_features
+            .push(tunnel_protocol::http_open::FEATURE.to_owned());
+        if params.http_open_256 {
+            welcome
+                .supported_features
+                .push(tunnel_protocol::http_open::PROFILE_256_FEATURE.to_owned());
+            welcome
+                .supported_features
+                .push(tunnel_protocol::ROTATION_ROSTER_256_FEATURE.to_owned());
+        }
+    }
     if params.candidate_failure_reports {
         welcome
             .supported_features
@@ -178,6 +226,11 @@ pub fn welcome_m2(params: WelcomeM2Params<'_>) -> ControlMessage {
             .supported_features
             .push(tunnel_protocol::HTTP_WINDOW_SPLIT_FEATURE.to_owned());
         welcome.supported_features.push(feature.to_owned());
+        if params.http_window_large_pool {
+            welcome
+                .supported_features
+                .push(tunnel_protocol::HTTP_WINDOW_LARGE_POOL_FEATURE.to_owned());
+        }
     }
     welcome.owner_id = Some(owner_id(params.owner));
     welcome.rotation_interval_ms = Some(params.rotation_interval_ms);

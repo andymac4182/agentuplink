@@ -734,6 +734,7 @@ fn synthetic_held(
     receivers.push(receiver);
     let now = Instant::now();
     HeldOpen {
+        busy_proxy: false,
         key: fixture.key.clone(),
         kind: HeldKind::Echo(DispatchRequest {
             consumer: fixture.consumer.clone(),
@@ -754,6 +755,96 @@ fn scope(tenant: u128, device: u128) -> DeviceScope {
         tenant_id: uuid::Uuid::from_u128(tenant),
         device_id: uuid::Uuid::from_u128(device),
     }
+}
+
+#[tokio::test]
+async fn only_negotiated_local_proxy_metadata_can_use_the_larger_hold() {
+    use crate::actor::{HttpOpening, Reservations, StreamAdmissionReply};
+    for (large, opening, remote, limit) in [
+        (false, HttpOpening::BodylessRead, false, MAX_HELD_PER_DEVICE),
+        (true, HttpOpening::Ordinary, false, MAX_HELD_PER_DEVICE),
+        (true, HttpOpening::BodylessRead, true, MAX_HELD_PER_DEVICE),
+        (true, HttpOpening::BodylessRead, false, 256),
+        (true, HttpOpening::Proxy, false, 256),
+    ] {
+        let mut fixture = FreezeFixture::new("hold-busy", false);
+        fixture.quiesce();
+        fixture.actor.options.limits.max_streams_per_device = 256;
+        fixture
+            .actor
+            .session_mut(&fixture.key)
+            .unwrap()
+            .http_openings = Reservations::negotiated_profile(true, large);
+        let mut replies = Vec::new();
+        for index in 0..=limit {
+            let (response, receiver) = oneshot::channel();
+            replies.push(receiver);
+            let result = fixture.actor.hold_request(
+                fixture.key.scope(),
+                fixture.key.clone(),
+                10_000,
+                HeldKind::Stream {
+                    consumer: fixture.consumer.clone(),
+                    device_id: fixture.device_id,
+                    service_id: fixture.service_id,
+                    grant: fixture.grant.clone(),
+                    consumer_expires_at: fixture.consumer_expires_at,
+                    request_id: remote.then(|| "forwarded".to_owned()),
+                    response: StreamAdmissionReply::Http { response, opening },
+                },
+                None,
+            );
+            assert_eq!(
+                matches!(result, freeze_hold::Admission::Held),
+                index < limit
+            );
+        }
+        assert_eq!(fixture.hold().currently_held, limit as u64);
+        assert_eq!(fixture.hold().refused_hold_full, 1);
+        assert_eq!(fixture.opens_sent(), 0);
+        replies.remove(0);
+        fixture.actor.service_held_opens(Instant::now());
+        assert_eq!(fixture.hold().cancelled, 1);
+        assert_eq!(
+            fixture.actor.freeze_hold.refuse_revoked(
+                &fixture.key,
+                fixture.service_id,
+                fixture.consumer.principal_id,
+                Instant::now()
+            ),
+            limit as u64 - 1
+        );
+        assert_eq!(fixture.hold().currently_held, 0);
+        assert!(fixture.actor.freeze_hold.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn busy_holds_are_tenant_bounded_and_leave_room_for_legacy_callers() {
+    let fixture = FreezeFixture::new("separate-holds", false);
+    let mut hold = freeze_hold::FreezeHold::default();
+    let mut replies = Vec::new();
+    let mut enqueue = |tenant, device, busy_proxy| {
+        let mut held = synthetic_held(&fixture, &mut replies);
+        held.busy_proxy = busy_proxy;
+        hold.try_hold(scope(tenant, device), held, MAX_HELD_PER_DEVICE)
+            .is_none()
+    };
+    for tenant in 1..=2 {
+        for _ in 0..256 {
+            assert!(enqueue(tenant, 1, true));
+        }
+        assert!(!enqueue(tenant, 2, true), "tenant limit");
+    }
+    assert!(!enqueue(3, 1, true), "global limit");
+    for _ in 0..MAX_HELD_PER_DEVICE {
+        assert!(enqueue(1, 1, false));
+    }
+    assert!(!enqueue(1, 1, false));
+    assert_eq!(
+        hold.snapshot().currently_held,
+        512 + MAX_HELD_PER_DEVICE as u64
+    );
 }
 
 #[tokio::test]

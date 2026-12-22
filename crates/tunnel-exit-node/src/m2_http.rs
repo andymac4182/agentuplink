@@ -45,6 +45,96 @@ pub(super) const HTTP_FORWARD_OPERATION: &str = "http_forward";
 /// does not serve a refusal rather than a surprise.
 pub(super) const FS_STREAM_OPERATION: &str = "fs_9p";
 
+/// The opening hint is never a substitute for checking the actual HTTP
+/// records. Only a clean END can yield None. A chunk, reset or truncated
+/// body fails closed before the export (including a custom handler) runs.
+/// The ordinary streaming path never waits for this check.
+async fn verify_bodyless_read(
+    request: &mut http::Request<tunnel_http_bridge::ChannelBody>,
+) -> Result<(), crate::http_forward::HttpHandlerError> {
+    use http_body_util::BodyExt as _;
+    if !matches!(*request.method(), http::Method::GET | http::Method::HEAD)
+        || request.body_mut().frame().await.is_some()
+        || request
+            .extensions()
+            .get::<tunnel_http_bridge::HandlerCancellation>()
+            .is_some_and(|signal| signal.0.is_cancelled())
+    {
+        return Err(crate::http_forward::HttpHandlerError);
+    }
+    Ok(())
+}
+
+/// A reserved write must be complete and match both declared lengths
+/// before dispatch. The stream slot bounds the extra staging allocation to
+/// one 64 KiB body. Ordinary uploads continue streaming unchanged.
+async fn verify_fixed_post(
+    request: &mut http::Request<tunnel_http_bridge::ChannelBody>,
+    expected: usize,
+) -> Result<(), crate::http_forward::HttpHandlerError> {
+    use crate::http_forward::HttpHandlerError;
+    use http_body::Body as _;
+    use http_body_util::BodyExt as _;
+    if request.method() != http::Method::POST
+        || !(1..=tunnel_protocol::http_open::MAX_POST_BODY).contains(&expected)
+        || request.body().size_hint().exact() != Some(expected as u64)
+    {
+        return Err(HttpHandlerError);
+    }
+    let mut received = bytes::BytesMut::with_capacity(expected);
+    while let Some(frame) = request.body_mut().frame().await {
+        let data = frame
+            .map_err(|_| HttpHandlerError)?
+            .into_data()
+            .map_err(|_| HttpHandlerError)?;
+        if data.len() > expected - received.len() {
+            return Err(HttpHandlerError);
+        }
+        received.extend_from_slice(&data);
+    }
+    if received.len() != expected
+        || request
+            .extensions()
+            .get::<tunnel_http_bridge::HandlerCancellation>()
+            .is_some_and(|signal| signal.0.is_cancelled())
+    {
+        return Err(HttpHandlerError);
+    }
+    *request.body_mut() = tunnel_http_bridge::ChannelBody::full(received.freeze());
+    Ok(())
+}
+
+/// A reserved request can finish buffering just as the actor pauses for
+/// renewal. Recheck the actor's live grant *after* the last body await, so
+/// suspension, cancellation or a queued END cannot stretch authorization.
+/// The actor is the sole publisher. It drops the sender on abort.
+async fn check_reserved_dispatch(
+    mut grant: tokio::sync::watch::Receiver<Option<DualDeadline>>,
+    request: &http::Request<tunnel_http_bridge::ChannelBody>,
+) -> Result<(), crate::http_forward::HttpHandlerError> {
+    use crate::http_forward::HttpHandlerError;
+    loop {
+        let current = *grant.borrow_and_update();
+        if let Some(deadline) = current {
+            match grant.has_changed() {
+                Ok(true) => continue,
+                Err(_) => return Err(HttpHandlerError),
+                Ok(false) => {}
+            }
+            if deadline.expired()
+                || request
+                    .extensions()
+                    .get::<tunnel_http_bridge::HandlerCancellation>()
+                    .is_some_and(|signal| signal.0.is_cancelled())
+            {
+                return Err(HttpHandlerError);
+            }
+            return Ok(());
+        }
+        grant.changed().await.map_err(|_| HttpHandlerError)?;
+    }
+}
+
 /// Opaque, authenticated HTTP origin-pool identity supplied by the relay.
 ///
 /// It is intentionally private to the exit's HTTP adapter: handlers may use
@@ -140,6 +230,9 @@ pub(super) struct DeviceHttpState {
     chunks: VecDeque<Vec<u8>>,
     buffered: usize,
     buffered_high_water: usize,
+    /// Shared only until the first reserved dispatch. Never carries a grant
+    /// across streams, sessions or operations.
+    dispatch_grant: Option<tokio::sync::watch::Sender<Option<DualDeadline>>>,
     /// Request side: FIN progress and the RESET that ended the stream.
     request: RequestState,
     reader: Option<oneshot::Sender<DeviceRead>>,
@@ -257,6 +350,7 @@ impl DeviceHttpState {
             chunks: VecDeque::new(),
             buffered: 0,
             buffered_high_water: 0,
+            dispatch_grant: None,
             request: RequestState::Receiving,
             reader: None,
             notifier,
@@ -296,7 +390,10 @@ impl DeviceHttpState {
     }
 
     /// M6-C190: an authorization confirmation for this stream was accepted.
-    pub(super) fn note_confirmation(&mut self) {
+    pub(super) fn note_confirmation(&mut self, deadline: DualDeadline) {
+        if let Some(grant) = &self.dispatch_grant {
+            grant.send_replace(Some(deadline));
+        }
         self.confirmations = self.confirmations.saturating_add(1);
         if self.first_confirmation_ms.is_none() {
             self.first_confirmation_ms = Some(self.age_ms());
@@ -305,6 +402,12 @@ impl DeviceHttpState {
         // before the challenge. There need not be another DATA or FIN.
         if !self.chunks.is_empty() || self.request.fin_received() && !self.request.fin_delivered() {
             self.wake_reader();
+        }
+    }
+
+    pub(super) fn pause_dispatch_for_refresh(&mut self) {
+        if let Some(grant) = &self.dispatch_grant {
+            grant.send_replace(None);
         }
     }
 
@@ -323,6 +426,7 @@ impl DeviceHttpState {
     /// Accept a peer or local RESET: unread bytes are dropped, the reader
     /// learns of it, and a stalled handler is signalled out of band.
     fn abort(&mut self, reason: u16, after_fin: bool) {
+        self.dispatch_grant = None;
         // A second RESET is refused: the first reason and signal stay.
         if self.request.transition(RequestEvent::Reset(reason)).is_ok() {
             self.notifier.notify(SignaledReset {
@@ -575,10 +679,17 @@ impl M2Actor {
         let headroom = (bulk / 2).min(M2_CARRIER_RESERVED_BYTES);
         let mut budget = if self.http_window.is_standard() {
             tunnel_http_bridge::stream::ResponseBudget::new((bulk - headroom) / 3)
+        } else if self.http_window_large_pool {
+            if self.http_open_256_enabled {
+                tunnel_http_bridge::stream::ResponseBudget::extended_large_256()
+            } else {
+                tunnel_http_bridge::stream::ResponseBudget::extended_large()
+            }
         } else {
             // The negotiated high-window profile has an independent bounded
-            // replay pool.  SequenceLimits and the session queue still apply
-            // below this local bridge budget.
+            // replay pool. SequenceLimits and the session queue still apply
+            // below this local bridge budget. The 32 MiB variant is selected
+            // only by the separate pool capability.
             tunnel_http_bridge::stream::ResponseBudget::extended()
         };
         for stream in self.streams.values().filter(|stream| !stream.terminal()) {
@@ -599,13 +710,20 @@ impl M2Actor {
     /// which can only arrive after the stream's authorization is confirmed.
     pub(super) fn start_http_exchange(
         &self,
-        stream_id: u64,
-        service_id: &str,
+        open: &tunnel_protocol::Open,
         export: HttpExport,
         send_window: u64,
         receive_window: u64,
-        pool_scope: Option<&str>,
     ) -> DeviceHttpState {
+        let stream_id = open.stream_id;
+        use tunnel_protocol::http_open::{InitialRequest, RESERVATION};
+        let (dispatch_grant, reserved) = if open.metadata.contains_key(RESERVATION) {
+            let (publisher, grant) = tokio::sync::watch::channel(None);
+            let shape = InitialRequest::from_open(open, self.http_open_256_enabled);
+            (Some(publisher), Some((shape, grant)))
+        } else {
+            (None, None)
+        };
         let (notifier, signal) = reset_signal_pair();
         let (request_tx, request_rx, request_handoff) = channel(HANDOFF_CAPACITY);
         // The actor sequences a whole handoff at a time. A larger handoff
@@ -630,8 +748,11 @@ impl M2Actor {
             Arc::new(std::sync::OnceLock::new());
         let slot = Arc::clone(&body_stats);
         let handler = Arc::clone(&export.handler);
-        let service_id = service_id.to_owned();
-        let pool_scope = pool_scope.and_then(HttpPoolScope::parse);
+        let service_id = open.service_id.clone();
+        let pool_scope = open
+            .metadata
+            .get("http_pool_scope")
+            .and_then(|scope| HttpPoolScope::parse(scope));
         // The caller settled this exchange's bounds at admission
         // (`http_exchange_bounds`, M4-71): the head bound, then the export's
         // absolute deadline.
@@ -651,7 +772,20 @@ impl M2Actor {
                         request.extensions_mut().insert(scope);
                     }
                     let _ = slot.set(request.body().stats());
-                    handler.call(request)
+                    async move {
+                        if let Some((shape, grant)) = reserved {
+                            match shape.ok_or(crate::http_forward::HttpHandlerError)? {
+                                InitialRequest::BodylessRead => {
+                                    verify_bodyless_read(&mut request).await?
+                                }
+                                InitialRequest::FixedPost(bytes) => {
+                                    verify_fixed_post(&mut request, bytes).await?
+                                }
+                            }
+                            check_reserved_dispatch(grant, &request).await?;
+                        }
+                        handler.call(request).await
+                    }
                 },
             );
             let (report, _, _) = tokio::join!(
@@ -678,6 +812,7 @@ impl M2Actor {
         });
         let mut state = DeviceHttpState::new(notifier, receive_window, freeze, Some(task));
         state.response_limit = Some(response_limit);
+        state.dispatch_grant = dispatch_grant;
         state
     }
 
@@ -1620,6 +1755,120 @@ fn merge_json(target: &mut serde_json::Value, extra: serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reserved_reads_require_the_actual_method_and_a_clean_empty_end() {
+        use tunnel_http_bridge::{ChannelBody, HandlerCancellation};
+        let request =
+            |method: &str, body| http::Request::builder().method(method).body(body).unwrap();
+        for method in ["GET", "HEAD", "POST", "PUT"] {
+            let mut empty = request(method, ChannelBody::full(bytes::Bytes::new()));
+            assert_eq!(
+                verify_bodyless_read(&mut empty).await.is_ok(),
+                matches!(method, "GET" | "HEAD")
+            );
+            let mut chunked = request(method, ChannelBody::full(bytes::Bytes::from_static(b"x")));
+            assert!(verify_bodyless_read(&mut chunked).await.is_err());
+        }
+        let (sender, body) = ChannelBody::channel(1, None, None);
+        drop(sender);
+        assert!(
+            verify_bodyless_read(&mut request("GET", body))
+                .await
+                .is_err()
+        );
+
+        let mut cancelled = request("HEAD", ChannelBody::full(bytes::Bytes::new()));
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        cancellation.cancel();
+        cancelled
+            .extensions_mut()
+            .insert(HandlerCancellation(cancellation));
+        assert!(verify_bodyless_read(&mut cancelled).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn reserved_dispatch_waits_for_confirmation_and_rechecks_both_clocks_after_end() {
+        use tunnel_http_bridge::ChannelBody;
+        let request = http::Request::get("/")
+            .body(ChannelBody::full(bytes::Bytes::new()))
+            .unwrap();
+        let valid =
+            DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(60)).unwrap();
+        let (mut http, _signal, ()) = state();
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        http.dispatch_grant = Some(tx);
+        let mut pending = std::pin::pin!(check_reserved_dispatch(rx.clone(), &request));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        http.note_confirmation(valid);
+        http.pause_dispatch_for_refresh();
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        http.note_confirmation(valid);
+        pending.await.unwrap();
+        for expired in [
+            DualDeadline {
+                monotonic: Instant::now(),
+                ..valid
+            },
+            DualDeadline {
+                wall: SystemTime::now(),
+                ..valid
+            },
+            DualDeadline {
+                started_wall: SystemTime::now() + Duration::from_secs(15),
+                ..valid
+            },
+        ] {
+            http.note_confirmation(expired);
+            assert!(check_reserved_dispatch(rx.clone(), &request).await.is_err());
+        }
+        http.note_confirmation(valid);
+        http.abort(tunnel_protocol::reset_reason::CANCELLED, true);
+        assert!(check_reserved_dispatch(rx, &request).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn reserved_posts_preserve_only_exact_complete_and_uncancelled_bodies() {
+        use bytes::Bytes;
+        use http_body_util::BodyExt as _;
+        use tunnel_http_bridge::{ChannelBody, HandlerCancellation};
+        let post = |body| http::Request::post("/").body(body).unwrap();
+        let (sender, body) = ChannelBody::channel(2, Some(65536), None);
+        sender.send(Bytes::from(vec![7; 32768])).await.unwrap();
+        sender.send(Bytes::from(vec![8; 32768])).await.unwrap();
+        sender.finish();
+        let mut request = post(body);
+        verify_fixed_post(&mut request, 65536).await.unwrap();
+        let bytes = request.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..32768], vec![7; 32768]);
+        assert_eq!(&bytes[32768..], vec![8; 32768]);
+        for (declared, actual, finish) in [
+            (None, 3, true),
+            (Some(3), 2, true),
+            (Some(3), 4, true),
+            (Some(4), 3, true),
+            (Some(3), 3, false),
+        ] {
+            let (sender, body) = ChannelBody::channel(1, declared, None);
+            sender.send(Bytes::from(vec![1; actual])).await.unwrap();
+            if finish {
+                sender.finish();
+            } else {
+                drop(sender);
+            }
+            assert!(verify_fixed_post(&mut post(body), 3).await.is_err());
+        }
+        let body = || ChannelBody::full(Bytes::from_static(b"abc"));
+        let mut put = http::Request::put("/").body(body()).unwrap();
+        assert!(verify_fixed_post(&mut put, 3).await.is_err());
+        let mut cancelled = post(body());
+        let token = tokio_util::sync::CancellationToken::new();
+        token.cancel();
+        cancelled
+            .extensions_mut()
+            .insert(HandlerCancellation(token));
+        assert!(verify_fixed_post(&mut cancelled, 3).await.is_err());
+    }
 
     #[test]
     fn http_pool_scope_requires_canonical_lowercase_sha256_hex() {

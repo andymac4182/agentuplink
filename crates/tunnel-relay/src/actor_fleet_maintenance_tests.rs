@@ -180,6 +180,7 @@ fn http_open_and_dispatch_only_refresh_the_selected_tenant_and_exit() {
             grant: grant.clone(),
             consumer_expires_at: grant.valid_until,
             expected,
+            opening: super::HttpOpening::Ordinary,
             request_id: None,
             response: tokio::sync::oneshot::channel().0,
         };

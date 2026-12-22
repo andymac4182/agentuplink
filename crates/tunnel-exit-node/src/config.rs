@@ -20,8 +20,8 @@ use url::Url;
 
 const MAX_DEVICE_ID_LEN: usize = 128;
 const MAX_EXPORT_NAME_LEN: usize = 128;
-const DEFAULT_MAX_STREAMS: usize = 64;
-const DEFAULT_QUEUE_FRAMES: usize = 128;
+pub(super) const DEFAULT_MAX_STREAMS: usize = 64;
+pub(super) const DEFAULT_QUEUE_FRAMES: usize = 128;
 pub(super) const DEFAULT_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_GRANT_TIMEOUT_MS: u64 = 5_000;
 /// Why an fs export is refused off Unix; the same words
@@ -29,6 +29,22 @@ const DEFAULT_GRANT_TIMEOUT_MS: u64 = 5_000;
 pub const FS_EXPORT_UNSUPPORTED_ON_THIS_HOST: &str =
     "filesystem exports are unsupported on this host";
 const MAX_GRANT_TIMEOUT_MS: u64 = 5_000;
+
+/// The exit-side HTTP opening profile. `small-256` is deliberately explicit:
+/// an exit configured for it still runs at the ordinary 64-stream ceiling
+/// unless the relay also selects `http-open-256-v1` in WELCOME.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HttpOpenProfile {
+    #[default]
+    Standard,
+    #[serde(rename = "small-256")]
+    Small256,
+}
+
+pub const HTTP_OPEN_SMALL_256_STREAMS: usize = 256;
+pub const HTTP_OPEN_SMALL_256_QUEUE_FRAMES: usize = 512;
+pub const HTTP_OPEN_SMALL_256_OPEN_ENTRIES: usize = 512;
 
 /// The only edge suffix accepted by the explicit CloudFront compatibility
 /// profile.  A direct profile never infers a classical credential from a
@@ -938,6 +954,13 @@ pub struct LimitsConfig {
     /// Ceiling offered in HELLO. Both peers must opt in to a larger window.
     #[serde(skip_serializing_if = "HttpWindow::is_standard")]
     pub http_window_kib: HttpWindow,
+    /// Opt in to the separately negotiated 32 MiB aggregate HTTP pool.
+    /// Without the peer capability, the existing 20 MiB pool remains active.
+    #[serde(default)]
+    pub http_window_large_pool: bool,
+    /// Explicit owner-local one-RTT HTTP opening profile.
+    #[serde(default)]
+    pub http_open_profile: HttpOpenProfile,
     pub grant_timeout_ms: u64,
     pub operation_timeout_ms: u64,
 }
@@ -949,6 +972,8 @@ impl Default for LimitsConfig {
             max_queue_frames: DEFAULT_QUEUE_FRAMES,
             max_queue_bytes: DEFAULT_QUEUE_BYTES,
             http_window_kib: HttpWindow::default(),
+            http_window_large_pool: false,
+            http_open_profile: HttpOpenProfile::Standard,
             grant_timeout_ms: DEFAULT_GRANT_TIMEOUT_MS,
             operation_timeout_ms: 30_000,
         }
@@ -957,10 +982,31 @@ impl Default for LimitsConfig {
 
 impl LimitsConfig {
     fn validate(&self) -> Result<(), RuntimeConfigError> {
-        if self.max_streams == 0 || self.max_streams > DEFAULT_MAX_STREAMS {
-            return Err(RuntimeConfigError::Invalid(
-                "limits.max_streams must be between 1 and 64",
-            ));
+        match self.http_open_profile {
+            HttpOpenProfile::Standard => {
+                if self.max_streams == 0 || self.max_streams > DEFAULT_MAX_STREAMS {
+                    return Err(RuntimeConfigError::Invalid(
+                        "limits.max_streams must be between 1 and 64",
+                    ));
+                }
+            }
+            HttpOpenProfile::Small256 => {
+                if self.max_streams != HTTP_OPEN_SMALL_256_STREAMS
+                    || self.max_queue_frames < HTTP_OPEN_SMALL_256_QUEUE_FRAMES
+                {
+                    return Err(RuntimeConfigError::Invalid(
+                        "limits.http_open_profile = small-256 requires limits.max_streams = 256 and limits.max_queue_frames >= 512",
+                    ));
+                }
+                if self.http_window_kib != HttpWindow::MiB1
+                    || !self.http_window_large_pool
+                    || self.max_queue_bytes != HttpWindow::EXIT_QUEUE_BYTES
+                {
+                    return Err(RuntimeConfigError::Invalid(
+                        "limits.http_open_profile = small-256 requires limits.http_window_kib = 1024, limits.http_window_large_pool = true, and limits.max_queue_bytes = 134217728",
+                    ));
+                }
+            }
         }
         if self.max_queue_frames == 0 || self.max_queue_frames > 1_024 {
             return Err(RuntimeConfigError::Invalid(
@@ -978,6 +1024,11 @@ impl LimitsConfig {
         {
             return Err(RuntimeConfigError::Invalid(
                 "limits.http_window_kib above 128 requires limits.max_queue_bytes = 134217728 and limits.max_queue_frames >= 128",
+            ));
+        }
+        if self.http_window_large_pool && self.http_window_kib.is_standard() {
+            return Err(RuntimeConfigError::Invalid(
+                "limits.http_window_large_pool requires limits.http_window_kib = 512 or 1024",
             ));
         }
         if self.grant_timeout_ms == 0 || self.grant_timeout_ms > MAX_GRANT_TIMEOUT_MS {
@@ -1764,6 +1815,40 @@ ca = "ca.pem"
                 "{value}"
             );
         }
+    }
+
+    #[test]
+    fn large_http_pool_is_explicit_and_requires_an_extended_window() {
+        let parse = |limits: &str| RuntimeConfig::parse(&format!("{limits}\n{}", valid_toml()));
+        assert!(parse("limits.http_window_large_pool = true").is_err());
+        let config = parse(
+            "limits.http_window_kib = 1024\nlimits.http_window_large_pool = true\nlimits.max_queue_bytes = 134217728",
+        )
+        .expect("large pool profile");
+        assert!(config.limits.http_window_large_pool);
+    }
+
+    #[test]
+    fn small_256_http_open_profile_is_explicit_and_requires_the_large_pool() {
+        let parse = |limits: &str| RuntimeConfig::parse(&format!("{limits}\n{}", valid_toml()));
+        let config = parse(
+            "limits.http_open_profile = \"small-256\"\n\
+             limits.max_streams = 256\n\
+             limits.max_queue_frames = 1024\n\
+             limits.max_queue_bytes = 134217728\n\
+             limits.http_window_kib = 1024\n\
+             limits.http_window_large_pool = true",
+        )
+        .expect("small-256 exit profile");
+        assert_eq!(config.limits.http_open_profile, HttpOpenProfile::Small256);
+        assert_eq!(config.limits.max_streams, HTTP_OPEN_SMALL_256_STREAMS);
+        assert_eq!(config.limits.max_queue_frames, 1024);
+
+        assert!(parse("limits.http_open_profile = \"small256\"").is_err());
+        assert!(parse(
+            "limits.http_open_profile = \"small-256\"\nlimits.max_streams = 256\nlimits.max_queue_frames = 512"
+        )
+        .is_err());
     }
 
     #[test]

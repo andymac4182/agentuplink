@@ -23,8 +23,9 @@ pub const HTTP_WINDOW_CAPS: [(&str, usize); 4] = [
     ("http-window-max-64k-v1", 64 * 1024),
 ];
 
+pub mod http_open;
 pub mod http_window;
-pub use http_window::HttpWindow;
+pub use http_window::{HTTP_WINDOW_LARGE_POOL_FEATURE, HttpWindow};
 
 /// The canonical 64 lowercase hex digits of a wire digest or proof nonce.
 /// Write straight into the final string without formatting each byte into
@@ -61,7 +62,8 @@ pub use control::{
     DEVICE_CONTROL_PING_INTERVAL, DataReady, GoAway, Hello, MAX_AUTHORIZATION_MESSAGE_BYTES,
     MAX_CONTROL_MESSAGE_BYTES, MAX_RESULT_DETAIL_BYTES, Message, Open, Opened, Ping, Pong,
     PrincipalSessionsEnd, Rejected, ResultDetail, ResultStatus, RotationPolicy,
-    ServiceAdvertisement, Welcome, decode_control, encode_control,
+    ServiceAdvertisement, Welcome, decode_control, decode_control_with_roster_limit,
+    encode_control, encode_control_with_roster_limit,
 };
 pub use frame::{
     DataContext, Frame, FrameError, FrameKind, HEADER_LEN, MAGIC, MAX_FRAME_LEN, MAX_PAYLOAD_LEN,
@@ -73,11 +75,13 @@ pub use owner_fencing::{
     OwnerFenced,
 };
 pub use rotation_control::{
-    DataAttachmentPurpose, ROTATE_CANDIDATE_FAILED_FEATURE, ROTATE_CANDIDATE_FAILED_REASONS,
-    RecoveryBegin, RecoveryClosed, RecoverySide, Resume, ResumeStage, Resumed, RotateAbort,
-    RotateAborted, RotateCandidateFailed, RotateCommit, RotateCommitted, RotateComplete,
-    RotateDrained, RotateFrozen, RotatePrepare, RotateQuiesce, RotateRequest, RotateRetire,
-    RotateRetired, StreamForget, combined_closure_digest,
+    DataAttachmentPurpose, MAX_NEGOTIATED_REPLAY_RANGES, MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES,
+    MAX_ROTATION_ROSTER_ENTRIES, ROTATE_CANDIDATE_FAILED_FEATURE, ROTATE_CANDIDATE_FAILED_REASONS,
+    ROTATION_ROSTER_256_FEATURE, RecoveryBegin, RecoveryClosed, RecoverySide, Resume, ResumeStage,
+    Resumed, RotateAbort, RotateAborted, RotateCandidateFailed, RotateCommit, RotateCommitted,
+    RotateComplete, RotateDrained, RotateFrozen, RotatePrepare, RotateQuiesce, RotateRequest,
+    RotateRetire, RotateRetired, StreamForget, combined_closure_digest,
+    negotiated_rotation_roster_limit,
 };
 pub use sequence::{
     Direction, DirectionSnapshot, DirectionState, ReceiveDisposition, RecoveryPlan, RecoveryRanges,
