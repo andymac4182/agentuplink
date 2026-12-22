@@ -791,7 +791,7 @@ async fn run_capacity_phase(
     )
     .await
     .map_err(|_| HarnessError::Timeout("peer-capacity public canary handshake timed out".into()))?
-    .map_err(super::connect_failure_to_harness)?;
+    .map_err(|error| public_admission_error("canary", error))?;
     resources.streams.push(public_canary);
     timeout(
         CAPACITY_HANDSHAKE_TIMEOUT,
@@ -1385,7 +1385,7 @@ async fn run_capacity_phase(
     )
     .await
     .map_err(|_| HarnessError::Timeout("peer-capacity recovery admission timed out".into()))?
-    .map_err(super::connect_failure_to_harness)?;
+    .map_err(|error| public_admission_error("recovery", error))?;
     resources.streams.push(fresh);
     let fresh_recovery_echo = resources
         .streams
@@ -1556,6 +1556,16 @@ async fn start_direct_cli(
     // child and can perform the required kill+wait reaping.
     resources.processes.push(process);
     Ok(())
+}
+
+fn public_admission_error(phase: &'static str, error: super::StreamConnectFailure) -> HarnessError {
+    match error {
+        super::StreamConnectFailure::Status { status, body } => HarnessError::Http(format!(
+            "peer-capacity {phase} admission returned HTTP {status} ({})",
+            super::redacted_admission_failure(body.as_deref()),
+        )),
+        super::StreamConnectFailure::Harness(error) => error,
+    }
 }
 
 async fn wait_for_owner(
@@ -2320,6 +2330,28 @@ mod c17_validator_tests {
         peer_admission_harness_error, validate_peer_capacity_evidence,
     };
     use crate::acceptance_test_support::assert_rejected;
+
+    #[test]
+    fn public_admission_diagnostics_distinguish_phases_and_omit_response_text() {
+        for phase in ["canary", "recovery"] {
+            let failure = super::super::StreamConnectFailure::Status {
+                status: 503,
+                body: Some(
+                    br#"{"code":"CLUSTER_UNREADY","execution":"not_dispatched","detail":"private"}"#
+                        .to_vec(),
+                ),
+            };
+            let HarnessError::Http(message) = super::public_admission_error(phase, failure) else {
+                panic!("expected an HTTP failure");
+            };
+            assert_eq!(
+                message,
+                format!(
+                    "peer-capacity {phase} admission returned HTTP 503 (code=CLUSTER_UNREADY,execution=not_dispatched)"
+                )
+            );
+        }
+    }
 
     #[test]
     fn refresh_diagnostics_distinguish_trust_from_transport_and_omit_free_text() {
