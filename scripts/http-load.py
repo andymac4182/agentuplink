@@ -1988,14 +1988,24 @@ def render_saved_report(args):
     return 0
 
 
-def main(argv=None):
-    args = parse_command(argv)
+def prepare_environment():
+    """Use the same isolated child settings for all direct HTTP fixtures."""
     os.umask(0o077)
     for key in ("SSLKEYLOGFILE", "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS", "NODE_TLS_REJECT_UNAUTHORIZED",
                 "NODE_USE_ENV_PROXY", "NODE_DEBUG", "NODE_DEBUG_NATIVE", "NODE_V8_COVERAGE",
                 "MallocStackLogging", "MallocStackLoggingNoCompact", "MallocStackLoggingDirectory"):
         os.environ.pop(key, None)
-    os.environ["PATH"] = "/opt/homebrew/opt/curl/bin:/usr/local/opt/curl/bin:" + os.environ.get("PATH", "")
+    if sys.platform == "darwin":
+        # A system curl without ML-DSA support can make a healthy exit appear
+        # offline. Prefer Homebrew curl for the local HTTPS readiness probes.
+        preferred = ("/opt/homebrew/opt/curl/bin", "/usr/local/opt/curl/bin")
+        rest = [p for p in os.get_exec_path() if p not in preferred]
+        os.environ["PATH"] = os.pathsep.join((*preferred, *rest))
+
+
+def main(argv=None):
+    args = parse_command(argv)
+    prepare_environment()
     if args.target == "report":
         return render_saved_report(args)
     try:

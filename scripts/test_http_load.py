@@ -30,6 +30,22 @@ def result():
                 ], failures=[], errors={})
 
 
+class FixtureEnvironment(unittest.TestCase):
+    def test_probes_use_the_same_curl_and_isolate_tls_settings(self):
+        path = "/opt/local/bin:/usr/bin"
+        for system in ("darwin", "linux"):
+            with self.subTest(system=system), patch.object(load.sys, "platform", system), \
+                    patch.object(os, "umask") as mask, patch.dict(os.environ, {
+                        "PATH": path, "SSLKEYLOGFILE": "unused", "NODE_OPTIONS": "unused",
+                    }, clear=True):
+                load.prepare_environment()
+                mask.assert_called_once_with(0o077)
+                expected = "/opt/homebrew/opt/curl/bin:/usr/local/opt/curl/bin:" + path if system == "darwin" else path
+                self.assertEqual(dict(os.environ), {"PATH": expected})
+                load.prepare_environment()
+                self.assertEqual(os.environ["PATH"], expected)
+
+
 class OfflineReport(unittest.TestCase):
     def test_render_uses_saved_json_only_and_will_not_replace_files(self):
         with tempfile.TemporaryDirectory() as root, redirect_stdout(io.StringIO()) as output, \

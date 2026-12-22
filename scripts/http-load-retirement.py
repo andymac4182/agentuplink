@@ -126,6 +126,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=load.ROOT / "target/debug")
     args = parser.parse_args()
+    load.prepare_environment()
     with tempfile.TemporaryDirectory(prefix="au-retirement-", dir="/tmp") as temp:
         layout = demo._build_layout(Path(temp), bin_dir=args.bin_dir.resolve(),
                                     consumer_algorithm=demo.prepare.ML_DSA_65)
