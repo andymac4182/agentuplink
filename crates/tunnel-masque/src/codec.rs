@@ -170,20 +170,25 @@ impl Capsules {
 /// `payload` includes the fragment flag and therefore must contain at least
 /// one byte and at most one flag plus the 8 KiB fragment limit.
 pub(crate) fn append_capsule(output: &mut Vec<u8>, payload: &[u8]) -> Result<(), Error> {
-    if payload.is_empty() {
+    append_header(output, payload.len())?;
+    output.extend_from_slice(payload);
+    Ok(())
+}
+
+fn append_header(output: &mut Vec<u8>, payload_len: usize) -> Result<(), Error> {
+    if payload_len == 0 {
         return Err(Error::Protocol);
     }
-    if payload.len() > MAX_FRAGMENT + 1 {
+    if payload_len > MAX_FRAGMENT + 1 {
         return Err(Error::Limit);
     }
-    let capsule_length = payload.len().checked_add(1).ok_or(Error::Limit)?;
+    let capsule_length = payload_len + 1;
     output
-        .try_reserve_exact(capsule_size(payload.len())?)
+        .try_reserve_exact(capsule_size(payload_len)?)
         .map_err(|_| Error::Limit)?;
     output.push(CAPSULE_DATAGRAM as u8);
     put_varint(output, capsule_length as u64)?;
     output.push(0); // CONNECT-UDP context id zero.
-    output.extend_from_slice(payload);
     Ok(())
 }
 
@@ -233,14 +238,14 @@ impl Decoder {
             let Some(payload) = self.capsules.push(input)? else {
                 return Ok(None);
             };
-            if let Some(message) = self.datagram(payload)? {
+            if let Some(message) = self.datagram(&payload)? {
                 return Ok(Some(message));
             }
         }
     }
 
     /// Decode one already-extracted raw UDP payload.
-    pub(crate) fn datagram(&mut self, payload: Bytes) -> Result<Option<Message>, Error> {
+    pub(crate) fn datagram(&mut self, payload: &[u8]) -> Result<Option<Message>, Error> {
         if self.closed {
             return Err(Error::Closed);
         }
@@ -316,10 +321,18 @@ impl Decoder {
                 let message_limit = self.message_limit();
                 let current = self.current.as_mut().ok_or(Error::Protocol)?;
                 let new_len = current.data.len().checked_add(len).ok_or(Error::Limit)?;
-                if new_len > message_limit {
-                    return Err(Error::Limit);
+                // A nonterminal fragment is exactly 8 KiB. Avoid moving
+                // the growing prefix on every fragment. Never reserve
+                // past the role-specific cap or trust a wire size hint.
+                // A short final fragment needs only its exact length.
+                let target = if end {
+                    new_len
+                } else {
+                    new_len.saturating_mul(2).min(message_limit)
+                };
+                if current.data.capacity() < new_len {
+                    try_reserve(&mut current.data, target - prior_len)?;
                 }
-                try_reserve(&mut current.data, len)?;
                 Ok(Frame::Data { end })
             }
             OPCODE_CLOSE | OPCODE_PING | OPCODE_PONG => {
@@ -398,117 +411,107 @@ impl Decoder {
     }
 }
 
-/// Reserve the exact wire size once for the validated fragments of one
-/// message. The service hop must preserve their lengths and contents.
-pub(crate) fn capsule_buffer(fragments: &[Bytes]) -> Result<Vec<u8>, Error> {
-    let total = fragments.iter().try_fold(0usize, |total, payload| {
-        total
-            .checked_add(capsule_size(payload.len())?)
-            .ok_or(Error::Limit)
-    })?;
-    let mut output = Vec::new();
-    output.try_reserve_exact(total).map_err(|_| Error::Limit)?;
-    Ok(output)
+/// A validated message split into borrowed fragments. There is always
+/// one initial fragment, even when the payload is empty.
+pub(crate) struct Fragments {
+    opcode: u8,
+    body: Bytes,
 }
 
-/// Encode one logical message as canonical DATAGRAM capsules.
-pub(crate) fn encode(role: Role, max_message: usize, message: Message) -> Result<Bytes, Error> {
-    let fragments = datagrams(role, max_message, message)?;
-    let mut output = capsule_buffer(&fragments)?;
-    for payload in fragments {
-        append_capsule(&mut output, &payload)?;
-    }
-    Ok(Bytes::from(output))
-}
+impl Fragments {
+    pub(crate) fn new(role: Role, max_message: usize, message: Message) -> Result<Self, Error> {
+        let limit = match role {
+            Role::Control => max_message,
+            Role::Data => max_message.min(MAX_DATA_MESSAGE),
+        };
 
-/// Split one logical message into bounded raw UDP payloads.
-pub(crate) fn datagrams(
-    role: Role,
-    max_message: usize,
-    message: Message,
-) -> Result<Vec<Bytes>, Error> {
-    let limit = match role {
-        Role::Control => max_message,
-        Role::Data => max_message.min(MAX_DATA_MESSAGE),
-    };
-
-    let mut control_body = Vec::new();
-    let (opcode, body): (u8, &[u8]) = match &message {
-        Message::Text(text) => {
-            if !matches!(role, Role::Control) {
-                return Err(Error::Protocol);
-            }
-            (OPCODE_TEXT, text.as_bytes())
-        }
-        Message::Binary(bytes) => {
-            if !matches!(role, Role::Data) {
-                return Err(Error::Protocol);
-            }
-            (OPCODE_BINARY, bytes.as_ref())
-        }
-        Message::Ping(bytes) => (OPCODE_PING, bytes.as_ref()),
-        Message::Pong(bytes) => (OPCODE_PONG, bytes.as_ref()),
-        Message::Close(close) => {
-            if let Some((code, reason)) = close {
-                if !valid_close_code(*code) {
+        let (opcode, body) = match message {
+            Message::Text(text) => {
+                if !matches!(role, Role::Control) {
                     return Err(Error::Protocol);
                 }
-                if reason.len() > MAX_CONTROL_PAYLOAD - 2 {
-                    return Err(Error::Limit);
-                }
-                control_body
-                    .try_reserve_exact(2 + reason.len())
-                    .map_err(|_| Error::Limit)?;
-                control_body.extend_from_slice(&code.to_be_bytes());
-                control_body.extend_from_slice(reason.as_bytes());
+                (OPCODE_TEXT, Bytes::from(text))
             }
-            (OPCODE_CLOSE, control_body.as_slice())
-        }
-    };
+            Message::Binary(bytes) => {
+                if !matches!(role, Role::Data) {
+                    return Err(Error::Protocol);
+                }
+                (OPCODE_BINARY, bytes)
+            }
+            Message::Ping(bytes) => (OPCODE_PING, bytes),
+            Message::Pong(bytes) => (OPCODE_PONG, bytes),
+            Message::Close(close) => {
+                let mut control_body = Vec::new();
+                if let Some((code, reason)) = close {
+                    if !valid_close_code(code) {
+                        return Err(Error::Protocol);
+                    }
+                    if reason.len() > MAX_CONTROL_PAYLOAD - 2 {
+                        return Err(Error::Limit);
+                    }
+                    control_body
+                        .try_reserve_exact(2 + reason.len())
+                        .map_err(|_| Error::Limit)?;
+                    control_body.extend_from_slice(&code.to_be_bytes());
+                    control_body.extend_from_slice(reason.as_bytes());
+                }
+                (OPCODE_CLOSE, Bytes::from(control_body))
+            }
+        };
 
-    if body.len() > limit {
-        return Err(Error::Limit);
-    }
-    let is_control = matches!(opcode, OPCODE_CLOSE | OPCODE_PING | OPCODE_PONG);
-    if is_control && body.len() > MAX_CONTROL_PAYLOAD {
-        return Err(Error::Limit);
+        if body.len() > limit {
+            return Err(Error::Limit);
+        }
+        let is_control = matches!(opcode, OPCODE_CLOSE | OPCODE_PING | OPCODE_PONG);
+        if is_control && body.len() > MAX_CONTROL_PAYLOAD {
+            return Err(Error::Limit);
+        }
+
+        Ok(Self { opcode, body })
     }
 
-    let fragment_count = if body.is_empty() {
-        1
-    } else {
-        body.len().div_ceil(MAX_FRAGMENT)
-    };
-    let mut fragments = Vec::new();
-    fragments
-        .try_reserve_exact(fragment_count)
-        .map_err(|_| Error::Limit)?;
-
-    let mut offset = 0;
-    let mut first = true;
-    while first || offset < body.len() {
-        let remaining = body.len() - offset;
-        let len = remaining.min(MAX_FRAGMENT);
-        let end = remaining <= MAX_FRAGMENT;
-        if !end && len != MAX_FRAGMENT {
-            return Err(Error::Protocol);
-        }
-        if !first && end && len == 0 {
-            return Err(Error::Protocol);
-        }
-        let flags = if end { FLAG_END } else { 0 } | if first { FLAG_START } else { 0 };
-        let fragment_opcode = if first { opcode } else { OPCODE_CONTINUATION };
-        let mut payload = Vec::new();
-        payload
-            .try_reserve_exact(1 + len)
-            .map_err(|_| Error::Limit)?;
-        payload.push(flags | fragment_opcode);
-        payload.extend_from_slice(&body[offset..offset + len]);
-        fragments.push(Bytes::from(payload));
-        offset += len;
-        first = false;
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (u8, &[u8])> {
+        let count = self.body.len().div_ceil(MAX_FRAGMENT).max(1);
+        (0..count).map(move |index| {
+            let start = index * MAX_FRAGMENT;
+            let end = (start + MAX_FRAGMENT).min(self.body.len());
+            let mut flag = if index == 0 {
+                FLAG_START | self.opcode
+            } else {
+                OPCODE_CONTINUATION
+            };
+            if index + 1 == count {
+                flag |= FLAG_END;
+            }
+            (flag, &self.body[start..end])
+        })
     }
-    Ok(fragments)
+
+    /// Reserve the exact wire size once for the validated fragments.
+    /// The service hop must preserve their lengths and contents.
+    pub(crate) fn capsule_buffer(&self) -> Result<Vec<u8>, Error> {
+        let total = self.iter().try_fold(0usize, |total, (_, data)| {
+            total
+                .checked_add(capsule_size(data.len() + 1)?)
+                .ok_or(Error::Limit)
+        })?;
+        let mut output = Vec::new();
+        output.try_reserve_exact(total).map_err(|_| Error::Limit)?;
+        Ok(output)
+    }
+}
+
+/// Encode straight into the outgoing HTTP buffer. Only the server,
+/// which actually forwards UDP, needs separate raw datagram storage.
+pub(crate) fn encode(role: Role, max_message: usize, message: Message) -> Result<Bytes, Error> {
+    let fragments = Fragments::new(role, max_message, message)?;
+    let mut output = fragments.capsule_buffer()?;
+    for (flag, data) in fragments.iter() {
+        append_header(&mut output, data.len() + 1)?;
+        output.push(flag);
+        output.extend_from_slice(data);
+    }
+    Ok(Bytes::from(output))
 }
 
 #[derive(Clone, Copy)]
@@ -723,6 +726,17 @@ mod tests {
 
     use super::*;
 
+    fn datagrams(role: Role, limit: usize, message: Message) -> Result<Vec<Bytes>, Error> {
+        let mut encoded = encode(role, limit, message)?;
+        let mut parser = Capsules::default();
+        let mut raw = Vec::new();
+        while let Some(payload) = parser.push(&mut encoded)? {
+            raw.push(payload);
+        }
+        parser.finish()?;
+        Ok(raw)
+    }
+
     fn round_trip(role: Role, message: Message, max: usize) -> Message {
         let encoded = encode(role, max, message).expect("encode");
         let mut decoder = Decoder::new(role, max);
@@ -917,6 +931,75 @@ mod tests {
             Some(Message::Binary(Bytes::from_static(b"two")))
         );
         decoder.finish().expect("complete");
+    }
+
+    #[test]
+    fn direct_encoding_matches_service_capsules_at_fragment_boundaries() {
+        for len in [
+            0,
+            1,
+            61,
+            62,
+            MAX_FRAGMENT - 1,
+            MAX_FRAGMENT,
+            MAX_FRAGMENT + 1,
+            MAX_FRAGMENT * 2,
+            MAX_DATA_MESSAGE,
+        ] {
+            let body = Bytes::from((0..len).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+            let message = Message::Binary(body.clone());
+            let fragments = Fragments::new(Role::Data, MAX_DATA_MESSAGE, message.clone()).unwrap();
+            let mut wrapped = fragments.capsule_buffer().unwrap();
+            let reserved = wrapped.as_ptr();
+            for (i, (flag, data)) in fragments.iter().enumerate() {
+                let start = MAX_FRAGMENT * i;
+                let end = len.min(start + MAX_FRAGMENT);
+                assert_eq!(data, &body[start..end]);
+                assert_eq!(flag & FLAG_START != 0, i == 0);
+                assert_eq!(flag & FLAG_END != 0, end == len);
+                assert_eq!(
+                    flag & 0x3f,
+                    if i == 0 {
+                        OPCODE_BINARY
+                    } else {
+                        OPCODE_CONTINUATION
+                    }
+                );
+                let mut response = vec![flag];
+                response.extend_from_slice(data);
+                append_capsule(&mut wrapped, &response).unwrap();
+                assert_eq!(wrapped.as_ptr(), reserved);
+            }
+            assert_eq!(
+                encode(Role::Data, MAX_DATA_MESSAGE, message).unwrap(),
+                wrapped
+            );
+        }
+    }
+
+    #[test]
+    fn reassembly_grows_in_bounded_steps_and_honors_a_non_aligned_limit() {
+        let limit = 3 * MAX_FRAGMENT + 17;
+        let mut decoder = Decoder::new(Role::Data, limit);
+        let mut fragment = vec![FLAG_START | OPCODE_BINARY; MAX_FRAGMENT + 1];
+        assert!(decoder.datagram(&fragment).unwrap().is_none());
+        fragment[0] = OPCODE_CONTINUATION;
+        assert!(decoder.datagram(&fragment).unwrap().is_none());
+        let space = &decoder.current.as_ref().unwrap().data;
+        let storage = space.as_ptr();
+        assert_eq!(space.capacity(), limit);
+        assert!(decoder.datagram(&fragment).unwrap().is_none());
+        assert_eq!(decoder.current.as_ref().unwrap().data.as_ptr(), storage);
+        fragment[0] = FLAG_END;
+        assert!(matches!(
+            decoder.datagram(&fragment[..19]),
+            Err(Error::Limit)
+        ));
+        let Some(Message::Binary(data)) = decoder.datagram(&fragment[..18]).unwrap() else {
+            panic!("incomplete reassembly");
+        };
+        assert_eq!(data.len(), limit);
+        assert_eq!(data.as_ptr(), storage);
     }
 
     #[test]

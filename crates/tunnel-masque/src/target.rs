@@ -3,7 +3,6 @@
 //! No client input is used to bind, resolve, or connect a destination.
 
 use crate::Error;
-use bytes::Bytes;
 use std::{net::Ipv4Addr, time::Duration};
 use tokio::{net::UdpSocket, time::timeout};
 
@@ -36,10 +35,12 @@ impl Association {
         })
     }
 
-    pub(crate) async fn to_service(&self, body: Bytes) -> Result<Bytes, Error> {
-        let mut received = Vec::new();
-        deliver(&self.proxy, &self.service, &body, &mut received).await?;
-        Ok(Bytes::from(received))
+    pub(crate) async fn to_service(
+        &self,
+        body: &[u8],
+        received: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        deliver(&self.proxy, &self.service, body, received).await
     }
 
     pub(crate) async fn deliver_response(

@@ -113,6 +113,9 @@ impl Input {
         if self.ended {
             return Ok(None);
         }
+        // Reuse one scratch buffer for this message's actual service
+        // deliveries. An idle association retains no completed buffer.
+        let mut received = Vec::new();
         loop {
             if self.pending.is_empty() {
                 let Some(chunk) = self.reader.receive().await? else {
@@ -128,7 +131,8 @@ impl Input {
                     let Some(payload) = self.capsules.push(&mut self.pending)? else {
                         continue;
                     };
-                    self.decoder.datagram(target.to_service(payload).await?)?
+                    target.to_service(&payload, &mut received).await?;
+                    self.decoder.datagram(&received)?
                 }
             };
             if let Some(message) = message {
@@ -281,11 +285,18 @@ impl Socket {
                     // reliable CONNECT write is shared, and only within
                     // one bounded logical message. Nothing is buffered
                     // across flushes or across a Close.
-                    let fragments = codec::datagrams(role, limit, message)?;
-                    let mut capsules = codec::capsule_buffer(&fragments)?;
+                    let fragments = codec::Fragments::new(role, limit, message)?;
+                    let mut capsules = fragments.capsule_buffer()?;
+                    let mut request = Vec::new();
                     let mut response = Vec::new();
-                    for payload in fragments {
-                        target.deliver_response(&payload, &mut response).await?;
+                    for (flag, data) in fragments.iter() {
+                        request.clear();
+                        request
+                            .try_reserve_exact(data.len() + 1)
+                            .map_err(|_| Error::Limit)?;
+                        request.push(flag);
+                        request.extend_from_slice(data);
+                        target.deliver_response(&request, &mut response).await?;
                         codec::append_capsule(&mut capsules, &response)?;
                     }
                     writer.write(Bytes::from(capsules), close).await?;
