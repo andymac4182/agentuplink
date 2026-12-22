@@ -6308,6 +6308,16 @@ impl M2Actor {
             };
             // A late answer cannot revive an invalidated stream or race the
             // original RESET while its HTTP status waits for control room.
+            // Peer RESET is the terminal fence for a reserved HTTP opening
+            // too: the data socket can deliver it before this control answer,
+            // and accepting the answer would make the dead stream current
+            // again (and eligible for refresh) even though its input and
+            // handler have already been aborted.
+            if stream.is_http()
+                && (stream.input.reset() || stream.output.reset() || stream.output.reset_queued())
+            {
+                return Ok(());
+            }
             if stream.auth.invalidated() || stream.auth.is_current() {
                 return Ok(());
             }

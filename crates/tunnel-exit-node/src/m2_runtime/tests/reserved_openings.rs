@@ -457,6 +457,84 @@ fn freeze_defers_http_early_reset_until_the_writer_resumes() {
     assert!(carrier.try_recv().is_ok());
 }
 
+#[tokio::test]
+async fn frozen_http_early_reset_moves_to_the_replacement_and_keeps_its_fence() {
+    let (mut actor, key, _carrier, mut control) =
+        test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+    actor.http_open_enabled = true;
+    let expires = DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(1))
+        .expect("escrow deadline");
+    actor
+        .escrow_http_open_frame(key, Frame::data(1, 1, 2, 1, 0, vec![1]).into(), expires)
+        .expect("early frame is held");
+
+    actor.apply_admission(AdmissionEvent::Freeze);
+    assert!(actor.openings.escrow.is_empty());
+    assert!(actor.openings.pending_resets.contains_key(&2));
+    assert!(actor.openings.rejected_streams.contains(&2));
+
+    // A recovery placeholder cannot carry the deferred refusal.  The reset
+    // must survive until the replacement carrier is installed, then move to
+    // that carrier without losing the stream-ID fence.
+    actor.active = recovery_placeholder(BTreeMap::new());
+    actor.apply_admission(AdmissionEvent::Resume);
+    actor
+        .flush_http_open_pending_resets()
+        .expect("placeholder keeps the deferred reset");
+    assert!(actor.openings.pending_resets.contains_key(&2));
+
+    let replacement_key = CarrierKey::new(2, "replacement");
+    let (replacement_tx, mut replacement) = mpsc::channel(M2_CARRIER_QUEUE_FRAMES);
+    actor.active = Carrier {
+        writer_failure_announced: Default::default(),
+        key: replacement_key.clone(),
+        local_addr: None,
+        tx: replacement_tx,
+        pending_controls: BTreeMap::new(),
+        reader_cancel: CancellationToken::new(),
+        reader: None,
+        writer: None,
+    };
+    actor
+        .flush_http_open_pending_resets()
+        .expect("replacement carries the deferred reset");
+    assert!(!actor.openings.pending_resets.contains_key(&2));
+    let CarrierCommand::Frame(reset) = replacement.try_recv().expect("replacement reset") else {
+        panic!("expected a reset frame on the replacement carrier");
+    };
+    let reset = Frame::decode(&reset.bytes).expect("reset frame decodes");
+    assert_eq!(reset.generation, 2);
+    assert_eq!(reset.stream_id, 2);
+    assert_eq!(reset.sequence, 1);
+    assert_eq!(
+        reset.reset_reason().expect("reset reason"),
+        Some(M2_RESET_PROTOCOL)
+    );
+
+    actor
+        .handle_frame(replacement_key, Frame::data(1, 2, 2, 1, 0, vec![9]))
+        .await
+        .expect("late data remains fenced after replacement");
+    assert!(
+        replacement.try_recv().is_err(),
+        "late data gets no second reset"
+    );
+
+    let mut retry = http_open(2, 1_024);
+    retry.metadata.insert(
+        tunnel_protocol::http_open::RESERVATION.to_owned(),
+        "retired-anchor".to_owned(),
+    );
+    actor
+        .handle_control(ControlMessage::Open(retry))
+        .await
+        .expect("late OPEN is refused by the retained fence");
+    assert!(actor.streams.is_empty());
+    assert!(drain_control_messages(&mut control).iter().any(|message| {
+        matches!(message, ControlMessage::Rejected(rejected) if rejected.stream_id == 2)
+    }));
+}
+
 #[test]
 fn full_data_writer_defers_http_reset_without_ending_the_session() {
     let (mut actor, key, mut carrier, _control) = test_actor_with_control_capacity(1, 16);
@@ -533,7 +611,7 @@ async fn early_http_data_binds_only_after_the_named_open_arrives() {
 
 #[tokio::test]
 async fn early_reset_discards_the_request_before_a_queued_confirmation_releases_it() {
-    let (mut actor, key, _carrier, _control) =
+    let (mut actor, key, _carrier, mut control) =
         test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
     register_http_test_export(&mut actor);
     actor.http_open_enabled = true;
@@ -572,6 +650,7 @@ async fn early_reset_discards_the_request_before_a_queued_confirmation_releases_
         .handle_control(ControlMessage::Open(open))
         .await
         .unwrap();
+    let _ = drain_control_messages(&mut control);
     actor
         .hold_pending_http_authorization(2, PendingHttpAuthorization::Confirmed(confirmation))
         .unwrap();
@@ -579,10 +658,25 @@ async fn early_reset_discards_the_request_before_a_queued_confirmation_releases_
     let stream = &actor.streams[&2];
     assert!(stream.peer_reset_discarded_record);
     assert!(stream.input.reset());
+    assert!(
+        !stream.auth.confirmed(),
+        "a peer RESET must fence the late first confirmation"
+    );
     assert!(stream.pending.is_empty());
     assert_eq!(stream.pending_bytes, 0);
     assert!(actor.openings.pending_auth.is_empty());
     assert!(actor.openings.escrow.is_empty());
+
+    actor
+        .refresh_authorizations()
+        .await
+        .expect("a reset stream must not schedule authorization refresh");
+    assert!(
+        drain_control_messages(&mut control)
+            .into_iter()
+            .all(|message| !matches!(message, ControlMessage::AuthorizationChallenge(_))),
+        "a late confirmation must not make the reset stream refreshable"
+    );
 }
 
 #[tokio::test]
