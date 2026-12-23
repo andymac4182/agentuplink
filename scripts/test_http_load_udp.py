@@ -61,6 +61,52 @@ def receive(client, count=1):
 
 
 class UdpDelayTests(unittest.TestCase):
+    def test_fast_rotations_exhaust_mappings_until_the_old_pair_is_idle(self):
+        stats = load.tunnel_delay_stats()
+        listener = Mock()
+        destination = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(destination.close)
+        destination.bind((HOST, 0))
+        proxy = load._UdpDelayLoop(
+            listener, None, None, destination.getsockname()[1], .1, 6, stats, None, None, []
+        )
+        self.addCleanup(proxy.selector.close)
+
+        def cleanup():
+            for association in list(proxy.associations.values()):
+                proxy._close_association(association, count_drops=False)
+
+        self.addCleanup(cleanup)
+        # Two exits have four live sockets and two retired UDP source ports.
+        sources = [(HOST, 12000 + i) for i in range(8)]
+        for source in sources[:6]:
+            self.assertIsNotNone(proxy._new_association(source, 0.0))
+        live = [proxy.associations[source] for source in sources[:4]]
+        packet = bytes(1200)
+
+        def offer_pair(now):
+            for association in live:
+                association.last_activity = now
+            listener.recvfrom.side_effect = [
+                (packet, sources[6]), (packet, sources[7]), BlockingIOError()
+            ]
+            with patch.object(load.time, "monotonic", return_value=now):
+                proxy._drain_listener()
+
+        offer_pair(12.0)
+        offer_pair(29.999)
+        self.assertEqual(set(proxy.associations), set(sources[:6]))
+        self.assertEqual(stats["toRelay"]["fullEvents"], 4)
+        self.assertEqual(stats["toRelay"]["droppedBytes"], 4800)
+        self.assertEqual(stats["toRelay"]["maxPendingBytes"], 0)
+
+        offer_pair(30.0)
+        self.assertEqual(set(proxy.associations), set(sources[:4] + sources[6:]))
+        self.assertTrue(all(proxy.associations[p.client] is p for p in live))
+        self.assertEqual(stats["connections"], 8)
+        self.assertEqual(stats["toRelay"]["droppedDatagrams"], 4)
+        self.assertEqual(stats["toRelay"]["maxPendingBytes"], 2400)
+
     def test_retry_preserves_the_original_delivery_deadline(self):
         stats = load.tunnel_delay_stats()
         proxy = load._UdpDelayLoop(None, None, None, 1234, .1, 6, stats, None, None, [])
