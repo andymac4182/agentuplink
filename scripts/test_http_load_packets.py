@@ -200,10 +200,14 @@ class PacketResults(unittest.TestCase):
         self.tag, self.args = self.trials[0]
         self.row = dict(profile="small", concurrency=8, ok=18, attempted=18, failed=0,
                         unknownPosts=0, latencyMs={"p99": 208}, elapsedMs=3000, failures=[],
-                        intervals=[dict(second=0, ok=18, exits=dict(a=18), failed=0)])
+                        intervals=[dict(second=0, ok=18, exits=dict(a=18), failed=0)],
+                        processes={"relay": dict(cpuMs=36, peakSampledRssKiB=4096),
+                                   "exitA": dict(cpuMs=18, peakSampledRssKiB=2048)},
+                        rotations={"a": 2, "b": 0}, recoveries={"a": 1, "b": 0})
         self.report = dict(target="local", connection="h2", selector="a", testDevicePort=26318, tunnelRttMs=0,
                            tunnelTransport="websocket", status="pass", steps=[self.row],
-                           plan=[dict(profile="small", concurrency=8, seconds=3)],
+                           plan=[dict(profile="small", concurrency=8, seconds=3, warmup=4, rate=100)],
+                           requireRotation=False, generatorWorkers=1,
                            packetDelay=dict(mode=self.mode, sourceSha256={}, oneWayMs=100, clockChecks=[],
                                counters={"drops": 0, "TcpRetransSegs": 1, "UdpInErrors": 0}))
 
@@ -221,13 +225,47 @@ class PacketResults(unittest.TestCase):
         self.assertEqual(len(raw.getvalue().splitlines()), 2)
         first, second = csv.DictReader(io.StringIO(table.getvalue()))
         self.assertEqual((first["verifiedRps"], first["p99Ms"]), ("6.0", "208"))
+        self.assertEqual((first["relayCpuUsPerVerified"], first["exitCpuUsPerVerified"],
+                          first["relayPeakRssKiB"], first["exitPeakRssKiB"]),
+                         ("2000.0", "1000.0", "4096", "2048"))
         self.assertEqual((second["verifiedRps"], second["p99Ms"]), ("", ""))
+        self.assertEqual((second["relayCpuUsPerVerified"], second["exitCpuUsPerVerified"],
+                          second["relayPeakRssKiB"], second["exitPeakRssKiB"]), ("", "", "", ""))
+
+    def test_empty_and_partial_aggregates_never_invent_process_or_failure_data(self):
+        empty = dict(self.row, processes={})
+        result = packets.summary(self.tag, self.args, self.mode,
+                                 dict(self.report, steps=[empty]), {})
+        self.assertEqual((result["relayCpuUsPerVerified"], result["exitCpuUsPerVerified"],
+                          result["relayPeakRssKiB"], result["exitPeakRssKiB"]), ("", "", "", ""))
+
+        partial = dict(self.row, processes={"relay": dict(cpuMs=9)}, failures=["untrusted"])
+        result = packets.summary(self.tag, self.args, self.mode,
+                                 dict(self.report, status="fail", steps=[partial]), {})
+        self.assertEqual((result["relayCpuUsPerVerified"], result["exitCpuUsPerVerified"],
+                          result["relayPeakRssKiB"], result["exitPeakRssKiB"]), (500.0, "", "", ""))
+        self.assertEqual(result["failed"], 0)
+        self.assertNotIn("untrusted", str(result))
+        self.assertEqual((result["rotationsA"], result["recoveriesA"]), (2, 1))
+
+    def test_zero_validated_reports_zero_rate_but_no_latency_or_per_reply_cost(self):
+        zero = dict(self.row, ok=0, attempted=1, failed=1,
+                    intervals=[dict(second=0, ok=0, exits=dict(a=0), failed=1)])
+        result = packets.summary(self.tag, self.args, self.mode,
+                                 dict(self.report, status="fail", steps=[zero]), {})
+        self.assertEqual((result["verifiedRps"], result["p99Ms"], result["relayCpuUsPerVerified"],
+                          result["exitCpuUsPerVerified"]), (0.0, "", "", ""))
+        self.assertEqual((result["relayPeakRssKiB"], result["exitPeakRssKiB"]), (4096, 2048))
 
     def test_rejects_double_delay_inconsistent_counts_and_extra_output(self):
         with self.assertRaises(RuntimeError):
             self.consume(io.StringIO(), io.StringIO(), b"extra")
-        for field, value in (("target", "aws"), ("tunnelRttMs", 200), ("testDevicePort", 443)):
+        for field, value in (("target", "aws"), ("tunnelRttMs", 200), ("testDevicePort", 443),
+                             ("tunnelDelay", {}), ("fleet", {}), ("requireRotation", True), ("generatorWorkers", 2)):
             with patch.dict(self.report, {field: value}), self.assertRaises(RuntimeError):
+                self.consume(io.StringIO(), io.StringIO())
+        for field, value in (("warmup", 0), ("rate", 200)):
+            with patch.dict(self.report["plan"][0], {field: value}), self.assertRaises(RuntimeError):
                 self.consume(io.StringIO(), io.StringIO())
         for field, value in (("attempted", 11), ("elapsedMs", 500), ("failures", ["REQUEST_ERRORS"])):
             with patch.dict(self.row, {field: value}), self.assertRaises(RuntimeError):
@@ -243,6 +281,20 @@ class PacketResults(unittest.TestCase):
         self.row["intervals"].append(bucket(3, 0))
         with self.assertRaises(RuntimeError):
             packets.per_second({"seconds": 3}, self.row)
+
+    def test_comparison_keeps_every_attempt_and_separates_link_and_concurrency(self):
+        base = packets.summary(self.tag, self.args, self.mode, self.report, {})
+        sample = dict(base, relayCpuUsPerVerified=201, exitCpuUsPerVerified=302)
+        missed = dict(sample, status="fail", verified=17, verifiedRps=5.667, unknownPosts=1)
+        early = dict(sample, status="fail", verified=10, complete=False, unknownPosts=2)
+        rows = [sample, missed, dict(sample, verifiedRps=8), dict(sample, concurrent=48),
+                dict(early, mode="loss"), dict(sample, mode="loss"), dict(sample, transport="masque-h2")]
+        lines = [l for l in packets.comparison(rows).splitlines() if l.startswith(("| 200 ms", "| 0.1%"))]
+        self.assertEqual(len(lines), 4)
+        self.assertIn("WebSocket | 2/3 | 3/3 | 53 / 54 | 1 | 6.000 | 208.000 | 201.000 | 302.000", lines[0])
+        self.assertIn("48 | WebSocket | 1/1", lines[1])
+        self.assertIn("1/2 | 1/2 | 28 / 36 | 2 | — | — | — | —", lines[2])
+        self.assertIn("MASQUE HTTP/2 | 1/1", lines[3])
 
 
 if __name__ == "__main__":

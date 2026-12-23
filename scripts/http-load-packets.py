@@ -8,6 +8,7 @@ import json
 import math
 from pathlib import Path
 import re
+from statistics import median
 import subprocess
 import sys
 import tarfile
@@ -133,40 +134,119 @@ def per_second(stage, row):
                 zeroSeconds=counts.count(0), minimum=min(counts, default=""))
 
 
+def exact_count(value):
+    return value if type(value) is int and 0 <= value < 2**53 else None
+
+
+def finite_number(value):
+    return value if type(value) in (int, float) and math.isfinite(value) and value >= 0 else None
+
+
+def process_summary(row, complete):
+    processes = row.get("processes")
+    relay = processes.get("relay") if isinstance(processes, dict) else None
+    exit_a = processes.get("exitA") if isinstance(processes, dict) else None
+    verified = exact_count(row.get("ok"))
+
+    def cpu_cost(process):
+        if not complete or not verified or not isinstance(process, dict):
+            return ""
+        cpu_ms = finite_number(process.get("cpuMs"))
+        return round(cpu_ms * 1000 / verified, 3) if cpu_ms is not None else ""
+
+    def sampled_peak(process):
+        if not complete or not isinstance(process, dict):
+            return ""
+        return exact_count(process.get("peakSampledRssKiB")) or ""
+
+    return dict(relayCpuUsPerVerified=cpu_cost(relay), exitCpuUsPerVerified=cpu_cost(exit_a),
+                relayPeakRssKiB=sampled_peak(relay), exitPeakRssKiB=sampled_peak(exit_a))
+
+
 def summary(name, args, mode, report, digests):
     stage, = report["plan"]
     row, = report["steps"]
     delay = report["packetDelay"]
+    generators = int(args[args.index("--generator-workers") + 1]) if "--generator-workers" in args else 1
     require(report["status"] in ("pass", "fail") and report["target"] == "local"
             and report["connection"] == "h2" and report["selector"] == "a"
             and report["tunnelRttMs"] == 0 and report["testDevicePort"] == PORT
+            and "tunnelDelay" not in report and "fleet" not in report
+            and report["requireRotation"] == ("--require-rotation" in args)
+            and report["generatorWorkers"] == generators
             and report["tunnelTransport"] == args[args.index("--tunnel-transport") + 1]
             and stage["profile"] == row["profile"] == args[args.index("--profiles") + 1]
             and stage["seconds"] == int(args[args.index("--seconds") + 1])
+            and stage["rate"] == int(args[args.index("--rate") + 1])
+            and stage["warmup"] == int(args[args.index("--warmup") + 1])
             and stage["concurrency"] == row["concurrency"] == int(args[args.index("--steps") + 1])
             and delay["mode"] == mode and delay["oneWayMs"] == 100
             and delay["sourceSha256"] == digests, "Packet report did not match its plan")
-    require(row["attempted"] == row["ok"] + row["failed"] and row["elapsedMs"] > 0
+    require(all(exact_count(row[k]) is not None for k in ("attempted", "ok", "failed", "unknownPosts"))
+            and row["attempted"] == row["ok"] + row["failed"] and row["elapsedMs"] > 0
             and 0 <= row["unknownPosts"] <= row["failed"]
             and math.isfinite(row["elapsedMs"]), "Invalid packet measurement")
     complete = row["elapsedMs"] >= stage["seconds"] * 1000 and "INCOMPLETE_RUN" not in row["failures"]
-    require(report["status"] == "fail" or (complete and not row["failures"] and not row["failed"]),
+    require(report["status"] == "fail" or (complete and row["ok"] > 0 and not row["failures"] and not row["failed"]),
             "Passing report contains a failed or incomplete measurement")
     network = delay["counters"]
     receipts = row.get("originReceipts")
     expired = (row.get("metrics") or {}).get("httpOpenRefusals", {}).get("authorization_window_expired")
+    rotations = row.get("rotations")
+    recoveries = row.get("recoveries")
     return dict(trial=name, mode=mode, transport=report["tunnelTransport"], profile=stage["profile"],
                 concurrent=stage["concurrency"], status=report["status"], complete=complete,
                 verified=row["ok"], attempted=row["attempted"], unknownPosts=row["unknownPosts"],
+                failed=row["failed"],
                 originCompleted=sum(receipts.values()) if receipts else "", expiredOpenings=expired,
                 verifiedRps=round(row["ok"] * 1000 / row["elapsedMs"], 3) if complete else "",
-                p99Ms=row["latencyMs"].get("p99") if complete else "",
+                p99Ms=finite_number(row["latencyMs"].get("p99")) if complete and row["ok"] else "",
                 **per_second(stage, row),
                 netemDrops=network["drops"], tcpRetransmits=network["TcpRetransSegs"],
-                udpReceiveErrors=network["UdpInErrors"], clockChanges=len(delay["clockChecks"]))
+                udpReceiveErrors=network["UdpInErrors"], clockChanges=len(delay["clockChecks"]),
+                rotationsA=exact_count(rotations.get("a")) if isinstance(rotations, dict) else "",
+                recoveriesA=exact_count(recoveries.get("a")) if isinstance(recoveries, dict) else "",
+                **process_summary(row, complete))
 
 
-def consume(stream, trials, mode, digests, image, raw, table):
+def comparison(rows):
+    """Summarize just the current pinned image, workload plan and source snapshot."""
+    links = dict(delay="200 ms", wide="64 MiB TCP", access="20/100 Mbit/s", loss="0.1% loss")
+    payloads = dict(small="256 B GET", medium="64 KiB each way", upload="1 MiB upload", download="4 MiB reply")
+    carriers = {"websocket": "WebSocket", "masque-h2": "MASQUE HTTP/2", "masque": "MASQUE HTTP/3"}
+    groups = {}
+    for row in rows:
+        key = (row["mode"], row["profile"], row["concurrent"], row["transport"])
+        groups.setdefault(key, []).append(row)
+    lines = [
+        "# Direct exit performance at 200 ms round trip",
+        "",
+        "Each row covers the same payload, concurrency, link and transport. Rates include drain time.",
+        "Latency and CPU show the median of per-trial values. Verified/s is the median verified rate.",
+        "Counts include every attempt, including early stops. A dash means a trial stopped early or",
+        "the measurement was unavailable. A complete run can still miss a target.",
+        "",
+        "| Link | Payload | In flight | Transport | Passed | Complete | Verified / attempted | Uncertain POSTs "
+        "| Verified/s | p99 (ms) | Relay CPU (µs/reply) | Exit CPU (µs/reply) |",
+        "| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for (mode, profile, concurrent, transport), trials in groups.items():
+        completed = sum(row["complete"] for row in trials)
+        passed = sum(row["status"] == "pass" for row in trials)
+        ok, attempted, unknown = (sum(row[k] for row in trials) for k in ("verified", "attempted", "unknownPosts"))
+        estimates = []
+        for key in ("verifiedRps", "p99Ms", "relayCpuUsPerVerified", "exitCpuUsPerVerified"):
+            values = [r[key] for r in trials if r.get(key) not in (None, "")]
+            estimates.append(f"{median(values):,.3f}" if completed == len(trials) == len(values) else "—")
+        lines.append(f"| {links[mode]} | {payloads[profile]} | {concurrent} | {carriers[transport]} "
+                     f"| {passed}/{len(trials)} | {completed}/{len(trials)} | {ok:,} / {attempted:,} | {unknown:,} "
+                     f"| {' | '.join(estimates)} |")
+    lines += ["", "CPU covers each process during the timed workload, including any failed calls.",
+              "See `summary.csv` for individual trials and `reports.jsonl` for receipt and failure details.", ""]
+    return "\n".join(lines)
+
+
+def consume(stream, trials, mode, digests, image, raw, table, *, rows=None):
     failed = 0
     for tag, args in trials:
         line = stream.readline(MAX_LINE + 1)
@@ -183,6 +263,8 @@ def consume(stream, trials, mode, digests, image, raw, table):
             writer.writeheader()
         writer.writerow(result)
         table.flush()
+        if rows is not None:
+            rows.append(result)
         failed += result["status"] == "fail"
         print(tag, result["status"], result["verified"], "verified of", result["attempted"],
               result["verifiedRps"] if result["complete"] else "incomplete", flush=True)
@@ -201,6 +283,7 @@ def run(options):
     output = options.out
     output.mkdir(mode=0o700, parents=True)
     failed = 0
+    rows = []
     with tempfile.TemporaryFile() as archive, (output / "reports.jsonl").open("x") as raw, \
             (output / "summary.csv").open("x", newline="") as table:
         digests = inputs(archive)
@@ -209,11 +292,13 @@ def run(options):
             with subprocess.Popen(command(image, options.suite, batch), stdin=archive,
                                   stdout=subprocess.PIPE) as process:
                 try:
-                    failed += consume(process.stdout, trials, mode, digests, image, raw, table)
+                    failed += consume(process.stdout, trials, mode, digests, image, raw, table, rows=rows)
                     require(process.wait(timeout=60) == 0, "Packet container exited with an error")
                 finally:
                     if process.poll() is None:
                         process.terminate()
+    with (output / "comparison.md").open("x", encoding="utf-8") as overview:
+        overview.write(comparison(rows))
     print(f"Saved {output} with {failed} failed trials")
     return int(failed > 0)
 
@@ -224,7 +309,7 @@ def main(argv=None):
     parser.add_argument("--image", default=IMAGE, help="trusted local packet-test image")
     selection = parser.add_mutually_exclusive_group(required=True)
     selection.add_argument("--plan", action="store_true", help="list workloads offline")
-    selection.add_argument("--out", type=Path, help="new directory for reports.jsonl and summary.csv")
+    selection.add_argument("--out", type=Path, help="new directory for comparison.md, reports.jsonl and summary.csv")
     try:
         return run(parser.parse_args(argv))
     except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
