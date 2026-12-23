@@ -693,6 +693,12 @@ function mismatchLabel(input, profile, failed) {
   if (!total || !input.bodyMismatches) return null
   const {minOffset, maxOffset, unconfirmed} = input.bodyMismatches
   if (count(unconfirmed, total) === null) return null
+  const confirmed = total - unconfirmed
+  let repeatedResponseHeads = null
+  if (own(input.bodyMismatches, 'repeatedResponseHeads')) {
+    repeatedResponseHeads = count(input.bodyMismatches.repeatedResponseHeads, confirmed)
+    if (repeatedResponseHeads === null || repeatedResponseHeads < 1) return null
+  }
   const limit = {small:256, medium:65536, upload:256, download:4194304}[profile]
   if (total === unconfirmed) {
     if (minOffset !== null || maxOffset !== null) return null
@@ -700,7 +706,9 @@ function mismatchLabel(input, profile, failed) {
       minOffset > maxOffset || (total - unconfirmed === 1 && minOffset !== maxOffset)) return null
   const offsets = minOffset === null ? 'none' : minOffset === maxOffset
     ? formatCount(minOffset) : `${formatCount(minOffset)} to ${formatCount(maxOffset)}`
-  return `First differing payload byte (zero-based) · ${offsets} · unconfirmed comparisons ${formatCount(unconfirmed)}`
+  const headers = repeatedResponseHeads === null ? '' :
+    ` · ${formatCount(repeatedResponseHeads)} matching response headers`
+  return `First differing payload byte (zero-based) · ${offsets} · unconfirmed comparisons ${formatCount(unconfirmed)}${headers}`
 }
 
 // A missed target can still teach us where time went. Only use the

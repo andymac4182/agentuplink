@@ -4,11 +4,13 @@
 // worker. It keeps this test entirely local and gives each successful response
 // a valid synthetic path-timing ETag.
 if (process.env.HTTP_LOAD_PATH_PARALLEL_FIXTURE === '1' ||
-    process.env.HTTP_LOAD_PATH_PARALLEL_TAIL_FIXTURE === '1') {
+    process.env.HTTP_LOAD_PATH_PARALLEL_TAIL_FIXTURE === '1' ||
+    process.env.HTTP_LOAD_PATH_HEAD_FIXTURE === '1') {
   const {EventEmitter} = require('node:events');
   const http2 = require('node:http2');
   const metrics = require('./http-load-metrics.cjs');
   const tailFixture = process.env.HTTP_LOAD_PATH_PARALLEL_TAIL_FIXTURE === '1';
+  const headFixture = process.env.HTTP_LOAD_PATH_HEAD_FIXTURE === '1';
 
   http2.connect = () => {
     const connection = new EventEmitter();
@@ -46,7 +48,11 @@ if (process.env.HTTP_LOAD_PATH_PARALLEL_FIXTURE === '1' ||
           const finish = () => {
             if (request.destroyed) return;
             request.emit('data', Buffer.from(`a:${phase}:${index}\n`));
-            request.emit('data', Buffer.alloc(256, 0x7a));
+            const body = Buffer.alloc(256, 0x7a);
+            if (headFixture && phase === '0') {
+              Buffer.from(`HTTP/1.1 200 OK\r\netag: ${etag}\r\n\r\na:${phase}:${index}\n`).copy(body);
+            }
+            request.emit('data', body);
             request.emit('end');
           };
           // Use the first indexes so even a busy host that misses the final
@@ -161,7 +167,7 @@ if (process.env.HTTP_LOAD_PATH_PARALLEL_FIXTURE === '1' ||
     profile:'small', connection:'reuse', concurrency:1, warmup:0, requests:2, seconds:0, rate:0,
   };
 
-  function responseParts(request, response, etagFactory, bodyByte = 0x7a) {
+  function responseParts(request, response, etagFactory, bodyByte = 0x7a, bodyFactory) {
     const pathMatch = /\/load\/(\d+)\/(\d+)\?/.exec(request.options.path);
     const phase = pathMatch[1];
     const index = pathMatch[2];
@@ -172,11 +178,11 @@ if (process.env.HTTP_LOAD_PATH_PARALLEL_FIXTURE === '1' ||
       Array.isArray(etag) ? etag : ['ETag', etag];
     request.emit('response', response);
     response.emit('data', Buffer.from(`a:${phase}:${index}\n`));
-    response.emit('data', Buffer.alloc(256, bodyByte));
+    response.emit('data', bodyFactory ? bodyFactory({etag, phase, index}) : Buffer.alloc(256, bodyByte));
     response.emit('end');
   }
 
-  function fixture(t, etagFactory, bodyByte = 0x7a) {
+  function fixture(t, etagFactory, bodyByte = 0x7a, bodyFactory) {
     t.mock.method(metrics, 'sample', async () => ({}));
     t.mock.method(metrics, 'summarize', () => ({sampled:{ready:{min:1}, deviceSessions:{min:2}}}));
     t.mock.method(https, 'request', options => {
@@ -188,7 +194,7 @@ if (process.env.HTTP_LOAD_PATH_PARALLEL_FIXTURE === '1' ||
         const response = new EventEmitter();
         response.statusCode = 200;
         response.complete = true;
-        responseParts(request, response, etagFactory, bodyByte);
+        responseParts(request, response, etagFactory, bodyByte, bodyFactory);
       });
       return request;
     });
@@ -273,8 +279,64 @@ if (process.env.HTTP_LOAD_PATH_PARALLEL_FIXTURE === '1' ||
     const result = await runStep({...local, pathTiming:true, requests:1});
     assert.equal(result.ok, 0);
     assert.deepEqual(result.errors, {INVALID_BODY:1});
+    assert.deepEqual(result.bodyMismatches, {minOffset:0, maxOffset:0, unconfirmed:0});
     assert.equal(result.pathTiming.count, 0);
   });
+
+  function timingTag() {
+    const stamp = process.hrtime.bigint();
+    return `"${stamp}:${stamp}:${stamp}"`;
+  }
+
+  function markedBody(marker) {
+    const body = Buffer.alloc(256, 0x7a);
+    Buffer.from(marker).copy(body);
+    return body;
+  }
+
+  test('counts an exact repeated synthetic response head at the confirmed mismatch', async t => {
+    fixture(t, timingTag, 0x7a, ({etag, phase, index}) => markedBody(
+      `HTTP/1.1 200 OK\r\netag: ${etag}\r\n\r\na:${phase}:${index}\n`));
+    const result = await runStep({...local, pathTiming:true, requests:1});
+    assert.deepEqual(result.errors, {INVALID_BODY:1});
+    assert.deepEqual(result.bodyMismatches, {
+      minOffset:0, maxOffset:0, unconfirmed:0, repeatedResponseHeads:1,
+    });
+    assert.doesNotMatch(JSON.stringify(result), /HTTP\/1\.1 200 OK|etag/);
+  });
+
+  test('does not count a response head with the wrong tag, prefix or incomplete header', async t => {
+    const cases = [
+      ['wrong tag', ({phase, index}) => `HTTP/1.1 200 OK\r\netag: "0:0:0"\r\n\r\na:${phase}:${index}\n`],
+      ['wrong receipt', ({etag, phase, index}) => `HTTP/1.1 200 OK\r\nETag: ${etag}\r\n\r\nb:${phase}:${index}\n`],
+      ['duplicate tag', ({etag, phase, index}) =>
+        `HTTP/1.1 200 OK\r\nETag: ${etag}\r\netag: ${etag}\r\n\r\na:${phase}:${index}\n`],
+      ['late marker', ({etag, phase, index}) => `!HTTP/1.1 200 OK\r\nETag: ${etag}\r\n\r\na:${phase}:${index}\n`],
+      ['wrong prefix', ({etag, phase, index}) => `HTTP/1.0 200 OK\r\netag: ${etag}\r\n\r\na:${phase}:${index}\n`],
+      ['incomplete header', ({etag, phase, index}) => `HTTP/1.1 200 OK\r\netag: ${etag}\r\na:${phase}:${index}\n`],
+    ];
+    for (const [name, marker] of cases) {
+      await t.test(name, async tt => {
+        fixture(tt, timingTag, 0x7a, values => markedBody(marker(values)));
+        const result = await runStep({...local, pathTiming:true, requests:1});
+        assert.deepEqual(result.errors, {INVALID_BODY:1});
+        assert.deepEqual(result.bodyMismatches, {minOffset:0, maxOffset:0, unconfirmed:0});
+      });
+    }
+  });
+
+  for (const length of [1024, 1025]) {
+    test(`checks the receipt within the first 1024 bytes of a ${length}-byte marker`, async t => {
+      fixture(t, timingTag, 0x7a, ({etag, phase, index}) => {
+        const head = 'HTTP/1.1 200 OK\r\nPad: ';
+        const tail = `\r\nETag: ${etag}\r\n\r\na:${phase}:${index}\n`;
+        return Buffer.from(head.padEnd(length - tail.length, 'x') + tail);
+      });
+      const result = await runStep({...local, profile:'medium', pathTiming:true, requests:1});
+      assert.deepEqual(result.errors, {INVALID_BODY:1});
+      assert.equal(result.bodyMismatches.repeatedResponseHeads, length === 1024 ? 1 : undefined);
+    });
+  }
 
   test('the origin CLI rejects duplicate timing flags before opening a listener', () => {
     const script = path.join(__dirname, 'http-load-origin.cjs');
@@ -328,6 +390,21 @@ if (process.env.HTTP_LOAD_PATH_PARALLEL_FIXTURE === '1' ||
     for (const field of ['toOriginMs','uploadMs','originMs','toHeadersMs','receiveMs','totalMs']) {
       assert.ok(Number.isFinite(result.pathTiming[field].p95));
     }
+  });
+
+  test('parallel workers merge positive repeated-response-head counts', () => {
+    const plan = {
+      ...local, connection:'h2', selector:'a', concurrency:4, generatorWorkers:2,
+      warmup:0, requests:0, seconds:1, rate:8, pathTiming:true,
+    };
+    const output = execFileSync(process.execPath, ['--require', __filename, path.join(__dirname, 'http-load.cjs')], {
+      env:{...process.env, HTTP_LOAD_PATH_HEAD_FIXTURE:'1'},
+      input:JSON.stringify(plan), encoding:'utf8', timeout:15_000, maxBuffer:512 * 1024,
+    });
+    const result = JSON.parse(output);
+    assert.ok(result.failures.includes('INVALID_BODY'));
+    assert.ok(result.bodyMismatches.repeatedResponseHeads > 0);
+    assert.equal(result.bodyMismatches.repeatedResponseHeads, result.errors.INVALID_BODY);
   });
 
   test('parallel workers select the global slow tail instead of averaging worker tails', () => {

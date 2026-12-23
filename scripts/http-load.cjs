@@ -29,6 +29,9 @@ const fatalRequestErrors = new Set([
 ]);
 const pathTimingFields = ['toOriginMs', 'uploadMs', 'originMs', 'toHeadersMs', 'receiveMs', 'totalMs'];
 const pathTimingEtag = /^"((?:0|[1-9][0-9]{0,19})):((?:0|[1-9][0-9]{0,19})):((?:0|[1-9][0-9]{0,19}))"$/;
+const repeatedResponseHeadPrefix = Buffer.from('HTTP/1.1 200 OK\r\n');
+const repeatedResponseHeadCrlf = Buffer.from('\r\n');
+const repeatedResponseHeadBytes = 1024;
 // Histogram records are microseconds (see record()), so this is a fixed 60 s
 // ceiling expressed in that unit. The caller request deadline is 30 s.
 const pathTimingHistogramHighest = 60_000_000;
@@ -416,18 +419,50 @@ function mergePathTiming(target, source, expectedCount) {
 // Zero-based offsets within the synthetic payload, excluding the receipt.
 // Recheck only a chunk that already failed. Even a non-reproducible comparison
 // is still a failed request. Never retain the chunk, its value or a request ID.
-function mergeBodyMismatches(target, {minOffset, maxOffset, unconfirmed}) {
+function mergeBodyMismatches(target, {minOffset, maxOffset, unconfirmed, repeatedResponseHeads = 0}) {
   const range = target.bodyMismatches ??= {minOffset:null, maxOffset:null, unconfirmed:0};
   range.unconfirmed += unconfirmed;
+  if (repeatedResponseHeads > 0) {
+    range.repeatedResponseHeads = (range.repeatedResponseHeads ?? 0) + repeatedResponseHeads;
+  }
   if (minOffset === null) return;
   range.minOffset = Math.min(range.minOffset ?? minOffset, minOffset);
   range.maxOffset = Math.max(range.maxOffset ?? maxOffset, maxOffset);
 }
 
-function noteBodyMismatch(target, bytes, start, expected) {
+// Only count the synthetic origin's own header and receipt, starting at
+// the first difference in this chunk. Never buffer a split header.
+function repeatedResponseHeadMatches(bytes, first, timing, receipt) {
+  if (!timing) return false;
+  const candidate = bytes.subarray(first, first + repeatedResponseHeadBytes);
+  if (!candidate.subarray(0, repeatedResponseHeadPrefix.length).equals(repeatedResponseHeadPrefix)) return false;
+  const tag = Buffer.from(` "${timing.entryNs}:${timing.bodyNs}:${timing.readyNs}"`);
+
+  let cursor = repeatedResponseHeadPrefix.length;
+  let etagSeen = false;
+  for (;;) {
+    const lineEnd = candidate.indexOf(repeatedResponseHeadCrlf, cursor);
+    if (lineEnd < 0) return false;
+    if (lineEnd === cursor) {
+      if (!etagSeen) return false;
+      cursor += repeatedResponseHeadCrlf.length;
+      break;
+    }
+    const line = candidate.subarray(cursor, lineEnd);
+    if (line.toString('latin1', 0, 5).toLowerCase() === 'etag:') {
+      if (etagSeen || !line.subarray(5).equals(tag)) return false;
+      etagSeen = true;
+    }
+    cursor = lineEnd + repeatedResponseHeadCrlf.length;
+  }
+  return candidate.subarray(cursor, cursor + receipt.length).equals(receipt);
+}
+
+function noteBodyMismatch(target, bytes, start, expected, timing, receipt) {
   const i = bytes.findIndex((value, index) => value !== expected[start + index]);
   const offset = i < 0 ? null : start + i;
-  mergeBodyMismatches(target, {minOffset:offset, maxOffset:offset, unconfirmed:i < 0 ? 1 : 0});
+  mergeBodyMismatches(target, {minOffset:offset, maxOffset:offset, unconfirmed:i < 0 ? 1 : 0,
+    repeatedResponseHeads:i >= 0 && repeatedResponseHeadMatches(bytes, i, timing, receipt) ? 1 : 0});
 }
 
 function requester(c, sizes) {
@@ -533,7 +568,9 @@ function requester(c, sizes) {
         if (read + chunk.length > prefix.length + expected.length) return finish('EXTRA_BODY');
         const bytes = chunk.subarray(n);
         if (!expected.subarray(start, start + bytes.length).equals(bytes)) {
-          if (local && phase === c.phase) noteBodyMismatch(diagnostics, bytes, start, expected);
+          if (local && phase === c.phase) {
+            noteBodyMismatch(diagnostics, bytes, start, expected, originTiming, prefix);
+          }
           return finish('INVALID_BODY');
         }
         read += chunk.length;

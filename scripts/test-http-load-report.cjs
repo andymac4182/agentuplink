@@ -469,12 +469,21 @@ test('shows only bounded local offsets from failed payload checks', () => {
     step({downloadBytes:256, errors:{INVALID_BODY:2}, bodyMismatches}),
   ]}))
   assert.match(sample(valid), /First differing payload byte \(zero-based\) · 0 to 255 · unconfirmed comparisons 0/)
+  assert.match(sample({...valid, repeatedResponseHeads:2}),
+    /First differing payload byte \(zero-based\) · 0 to 255 · unconfirmed comparisons 0 · 2 matching response headers/)
   assert.match(sample({minOffset:null, maxOffset:null, unconfirmed:2}), /none · unconfirmed comparisons 2/)
   assert.match(sample({minOffset:7, maxOffset:7, unconfirmed:1}), /7 · unconfirmed comparisons 1/)
+  assert.match(sample({minOffset:7, maxOffset:7, unconfirmed:1, repeatedResponseHeads:1}),
+    /7 · unconfirmed comparisons 1 · 1 matching response headers/)
   assert.doesNotMatch(sample(valid, 'aws'), /First differing/)
+  assert.doesNotMatch(sample({...valid, repeatedResponseHeads:2}, 'aws'), /First differing|matching response headers/)
   for (const bad of [undefined, {}, {...valid, maxOffset:256}, {...valid, minOffset:-1},
     {...valid, minOffset:3, maxOffset:2}, {...valid, minOffset:'opaque'},
-    {...valid, unconfirmed:1}, {...valid, unconfirmed:3}]) {
+    {...valid, unconfirmed:1}, {...valid, unconfirmed:3}, {...valid, repeatedResponseHeads:0},
+    {...valid, repeatedResponseHeads:-1}, {...valid, repeatedResponseHeads:3},
+    {...valid, repeatedResponseHeads:1.5}, {...valid, repeatedResponseHeads:'opaque'},
+    {...valid, repeatedResponseHeads:undefined},
+    {minOffset:null, maxOffset:null, unconfirmed:2, repeatedResponseHeads:1}]) {
     assert.doesNotMatch(sample(bad), /First differing|opaque/)
     assert.match(sample(bad), /Invalid body/)
   }

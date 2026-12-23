@@ -162,6 +162,12 @@ def parse_command(argv):
         if not fleet:
             check.add_argument("--http-open-profile", choices=["small-256"],
                                help="exercise the matched 256-stream profile during retained recovery")
+            check.add_argument("--http-window-large-pool", action="store_true",
+                               help="negotiate a 32 MiB HTTP pool with --http-window-kib")
+            check.add_argument("--http-open-reservations", action="store_true",
+                               help="request single-round-trip openings for warm bodyless proxy reads")
+            check.add_argument("--tunnel-rtt-ms", type=int, default=0,
+                               help="add 0 to 350 ms round-trip to local exit sockets")
         check.add_argument("--bin-dir", type=Path)
         check.add_argument("--out", type=Path)
         opt = check.parse_args(argv[1:])
@@ -170,6 +176,8 @@ def parse_command(argv):
         max_kib = min(16384, max(PROFILES[opt.payload][:2]) * opt.concurrency // 2048)
         if not 128 <= opt.after_kib <= max_kib:
             check.error(f"Use --after-kib 128 to {max_kib} to interrupt within the first half of the burst.")
+        if not fleet and not 0 <= opt.tunnel_rtt_ms <= 350:
+            check.error("Use --tunnel-rtt-ms 0 to 350.")
         args = parser.parse_args(["local", "--connection", "h2", "--profiles", opt.payload,
                                   "--selector", "a", "--warmup", "0", "--path-timing",
                                   "--steps", str(opt.concurrency), "--requests", str(opt.concurrency),
@@ -179,6 +187,9 @@ def parse_command(argv):
             args.fleet = opt
         else:
             args.http_open_profile = opt.http_open_profile
+            args.http_window_large_pool = opt.http_window_large_pool
+            args.http_open_reservations = opt.http_open_reservations
+            args.tunnel_rtt_ms = opt.tunnel_rtt_ms
         args.interrupt_kib, args.http_window_kib = opt.after_kib, opt.http_window_kib
         args.bin_dir, args.out = opt.bin_dir, opt.out
         return args
@@ -510,7 +521,7 @@ class RecoveryCounters:
 
 
 @contextmanager
-def interrupt_data_socket(layout, profile, after_kib):
+def interrupt_data_socket(layout, profile, after_kib, *, destination=None):
     """Interrupt only A's initial data socket. Control attaches first."""
     if profile not in ("upload", "download") or type(after_kib) is not int or not 1 <= after_kib <= 16384:
         raise ValueError("Invalid local interruption profile or threshold.")
@@ -549,13 +560,38 @@ def interrupt_data_socket(layout, profile, after_kib):
     source = path.read_text()
     original = f"wss://127.0.0.1:{layout.device_port}/v1/tunnel/control"
     require(source.count(original) == 1, "Unexpected local tunnel configuration.")
-    with loopback_port(layout.device_port, 3, transfer) as port:
+    with loopback_port(layout.device_port if destination is None else destination, 3, transfer) as port:
         try:
             replacement = f"wss://127.0.0.1:{port}/v1/tunnel/control"
             demo.prepare._write(path, source.replace(original, replacement))
             yield counters
         finally:
             demo.prepare._write(path, source)
+
+
+@contextmanager
+def delayed_recovery(layout, profile, after_kib, rtt_ms):
+    """Cut A's data socket on the exit side of the delay shared by A and B."""
+    if type(rtt_ms) is not int or not 0 <= rtt_ms <= 350:
+        raise ValueError("Invalid local recovery delay.")
+    if not rtt_ms:
+        with interrupt_data_socket(layout, profile, after_kib) as cut:
+            yield cut, None
+        return
+
+    path = layout.client_b_config
+    source = path.read_text()
+    original = f"wss://127.0.0.1:{layout.device_port}/v1/tunnel/control"
+    require(source.count(original) == 1, "Unexpected local tunnel configuration.")
+    stats = tunnel_delay_stats()
+    with delayed_port(layout.device_port, rtt_ms, 6, tunnel_stats=stats) as destination:
+        with interrupt_data_socket(layout, profile, after_kib, destination=destination) as cut:
+            replacement = f"wss://127.0.0.1:{destination}/v1/tunnel/control"
+            try:
+                demo.prepare._write(path, source.replace(original, replacement))
+                yield cut, stats
+            finally:
+                demo.prepare._write(path, source)
 
 
 def configure_local_transport(layout, transport):
@@ -1015,8 +1051,10 @@ def report_step(args, stage, step=None):
         data = step["bodyMismatches"]
         low, high = data["minOffset"], data["maxOffset"]
         offsets = "none" if low is None else str(low) if low == high else f"{low} to {high}"
+        matches = data.get("repeatedResponseHeads")
+        label = f"  ·  matching response headers {matches}" if matches else ""
         print(f"  First differing payload byte (zero-based) · {offsets}  ·  "
-              f"unconfirmed comparisons {data['unconfirmed']}", flush=True)
+              f"unconfirmed comparisons {data['unconfirmed']}{label}", flush=True)
     if target == "local" and ok and "pathTiming" in step:
         timing = step["pathTiming"]
         try:
@@ -1162,9 +1200,12 @@ def check_body_mismatches(step, download):
         return
     data = step.get("bodyMismatches")
     require(type(count) is int and 0 < count <= 1_000_000 and isinstance(data, dict)
-            and set(data) == {"minOffset", "maxOffset", "unconfirmed"}, error)
+            and set(data) - {"repeatedResponseHeads"} == {"minOffset", "maxOffset", "unconfirmed"}, error)
     low, high, unknown = data["minOffset"], data["maxOffset"], data["unconfirmed"]
     require(type(unknown) is int and 0 <= unknown <= count, error)
+    if "repeatedResponseHeads" in data:
+        matches = data["repeatedResponseHeads"]
+        require(type(matches) is int and 1 <= matches <= count - unknown, error)
     if unknown == count:
         require(low is None and high is None, error)
     else:
@@ -1554,6 +1595,13 @@ def record_udp_delay(report, profile, stats, current):
             mark(step, "TUNNEL_DELAY_INVALID")
 
 
+def record_tunnel_delay(report, profile, stats):
+    report.setdefault("tunnelDelay", dict(chunkBytes=DELAY_CHUNK_BYTES,
+                                           queueChunks=TUNNEL_DELAY_CHUNKS,
+                                           queueBytes=TUNNEL_DELAY_BYTES,
+                                           profiles={}))["profiles"][profile] = stats
+
+
 def local(args, stages, report):
     binary_dir = (args.bin_dir or ROOT / "target/release").resolve()
     if args.caller_rtt_ms:
@@ -1588,13 +1636,15 @@ def local(args, stages, report):
                 _apply_http_window_config(layout.root / "relay/relay.toml", {"http_open_reservations": True},
                                           section=None, label="relay")
             if args.interrupt_kib is not None:
-                with interrupt_data_socket(layout, profile, args.interrupt_kib) as cut:
+                with delayed_recovery(layout, profile, args.interrupt_kib, args.tunnel_rtt_ms) as (cut, delay):
                     local_profile(args, stages, report, profile, layout)
                 if report["steps"]:
                     step = report["steps"][0]
                     check_interruption(step, cut.connections, cut.interruptions)
                     if timing := cut.timing_ms():
                         step["recoveryTimingMs"] = timing
+                if delay is not None:
+                    record_tunnel_delay(report, profile, delay)
                 return
             with delayed_tunnel(layout, args.tunnel_rtt_ms, args.tunnel_transport) as delay, \
                     delayed_catalog(layout, args.redis_rtt_ms):
@@ -1602,10 +1652,7 @@ def local(args, stages, report):
                 proceed = local_profile(args, stages, report, profile, layout, udp_stats=udp_stats)
             if delay is not None and udp_stats is None:
                 # The event loop has stopped. No request or device details leave it.
-                report.setdefault("tunnelDelay", dict(chunkBytes=DELAY_CHUNK_BYTES,
-                                                       queueChunks=TUNNEL_DELAY_CHUNKS,
-                                                       queueBytes=TUNNEL_DELAY_BYTES,
-                                                       profiles={}))["profiles"][profile] = delay
+                record_tunnel_delay(report, profile, delay)
             if not proceed:
                 break
 

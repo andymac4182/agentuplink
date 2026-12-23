@@ -48,10 +48,13 @@ class Destination:
 @contextmanager
 def layout_for(destination):
     with tempfile.TemporaryDirectory() as temporary:
-        config = Path(temporary) / "client.toml"
+        config = Path(temporary) / "client-a.toml"
+        peer_config = Path(temporary) / "client-b.toml"
         original = f'relay_url = "wss://{HOST}:{destination.port}/v1/tunnel/control"\n'
         config.write_text(original)
-        yield SimpleNamespace(client_a_config=config, device_port=destination.port), config, original
+        peer_config.write_text(original)
+        yield SimpleNamespace(client_a_config=config, client_b_config=peer_config,
+                              device_port=destination.port), config, original
 
 
 def proxy_port(config):
@@ -97,13 +100,25 @@ class RecoveryFixtureTests(unittest.TestCase):
             self.assertGreaterEqual(value, 0)
         return state
 
-    def run_profile(self, profile):
+    def run_profile(self, profile, rtt_ms=0):
         destination = Destination()
         try:
             with layout_for(destination) as (layout, config, original):
-                with recovery.interrupt_data_socket(layout, profile, 1) as counters:
+                context = (recovery.delayed_recovery(layout, profile, 1, rtt_ms)
+                           if rtt_ms else recovery.interrupt_data_socket(layout, profile, 1))
+                with context as result:
+                    counters, delay = result if rtt_ms else (result, None)
                     port = proxy_port(config)
                     self.assertNotEqual(config.read_text(), original)
+
+                    if rtt_ms:
+                        peer_port = proxy_port(layout.client_b_config)
+                        self.assertNotIn(peer_port, (port, destination.port))
+                        with socket.create_connection((HOST, peer_port), TIMEOUT) as peer, destination.accept() as back:
+                            peer.sendall(b"peer")
+                            self.assertEqual(receive(back, 4), b"peer")
+                            back.sendall(b"reply")
+                            self.assertEqual(receive(peer, 5), b"reply")
 
                     control = socket.create_connection((HOST, port), TIMEOUT)
                     relay_control = destination.accept()
@@ -185,6 +200,14 @@ class RecoveryFixtureTests(unittest.TestCase):
                         else:
                             self.assertTrue(value is None or type(value) in (int, float))
                 self.assertEqual(config.read_text(), original)
+                self.assertEqual(layout.client_b_config.read_text(), original)
+                if rtt_ms:
+                    self.assertIsNotNone(delay)
+                    self.assertEqual(delay["connections"], 4)
+                    self.assertEqual(len(delay["socketStartMs"]), 4)
+                    for direction in ("toRelay", "toExit"):
+                        self.assertTrue(0 < delay[direction]["maxPendingChunks"] <= recovery.TUNNEL_DELAY_CHUNKS)
+                        self.assertTrue(0 < delay[direction]["maxPendingBytes"] <= recovery.TUNNEL_DELAY_BYTES)
         finally:
             destination.close()
 
@@ -212,14 +235,22 @@ class RecoveryFixtureTests(unittest.TestCase):
     def test_upload_breaks_relay_to_exit(self):
         self.run_profile("upload")
 
+    def test_small_tunnel_delay_keeps_cut_and_replacement_counters_bounded(self):
+        self.run_profile("download", 5)
+
     def test_config_is_restored_when_body_fails(self):
         destination = Destination()
         try:
             with layout_for(destination) as (layout, config, original):
-                with self.assertRaisesRegex(RuntimeError, "synthetic failure"):
-                    with recovery.interrupt_data_socket(layout, "download", 1):
-                        raise RuntimeError("synthetic failure")
-                self.assertEqual(config.read_text(), original)
+                for ms in (0, 10):
+                    with self.subTest(ms=ms), self.assertRaisesRegex(RuntimeError, "synthetic failure"):
+                        with recovery.delayed_recovery(layout, "download", 1, ms) as (_, stats):
+                            self.assertNotEqual(config.read_text(), original)
+                            self.assertEqual(layout.client_b_config.read_text() == original, ms == 0)
+                            self.assertEqual(stats is None, ms == 0)
+                            raise RuntimeError("synthetic failure")
+                    self.assertEqual(config.read_text(), original)
+                    self.assertEqual(layout.client_b_config.read_text(), original)
         finally:
             destination.close()
 
@@ -227,12 +258,18 @@ class RecoveryFixtureTests(unittest.TestCase):
         destination = Destination()
         try:
             with layout_for(destination) as (layout, _, _):
+                with recovery.delayed_recovery(layout, "download", 1, 0) as (cut, delay):
+                    self.assertIsInstance(cut, recovery.RecoveryCounters)
+                    self.assertIsNone(delay)
                 for profile in ("small", "medium", ""):
                     with self.subTest(profile=profile), self.assertRaises(ValueError):
                         recovery.interrupt_data_socket(layout, profile, 1).__enter__()
                 for threshold in (0, -1, 1.0, True):
                     with self.subTest(threshold=threshold), self.assertRaises(ValueError):
                         recovery.interrupt_data_socket(layout, "download", threshold).__enter__()
+                for rtt_ms in (-1, 351, 1.0, True):
+                    with self.subTest(rtt_ms=rtt_ms), self.assertRaises(ValueError):
+                        recovery.delayed_recovery(layout, "download", 1, rtt_ms).__enter__()
         finally:
             destination.close()
 

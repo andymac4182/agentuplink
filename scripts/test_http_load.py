@@ -138,7 +138,7 @@ class Plans(unittest.TestCase):
             self.assertEqual((stage["profile"], stage["warmup"], stage["concurrency"], stage["requests"]),
                              (payload, 0, 48, 48))
             for extra in ("--selector group", "--bundle .", "aws", "laptop", "--concurrency 0",
-                          "--concurrency 49", "--after-kib 127", "--after-kib 16385", "--tunnel-rtt-ms 1",
+                          "--concurrency 49", "--after-kib 127", "--after-kib 16385",
                           "--concurrency 1 --after-kib 2049", "--require-rotation", "--warmup 1"):
                 with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                     load.parse_command([*cmd, *extra.split()])
@@ -158,6 +158,39 @@ class Plans(unittest.TestCase):
             load.plan(load.parse_command([*cmd, "--http-window-kib", "512"]))
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             load.parse_command([*cmd, "--concurrency", "49"])
+
+    def test_recovery_tunnel_rtt_is_local_bounded_and_zero_is_unchanged(self):
+        plain = load.parse_command(["recovery", "--payload", "download"])
+        zero = load.parse_command(["recovery", "--payload", "download", "--tunnel-rtt-ms", "0"])
+        self.assertEqual((plain.tunnel_rtt_ms, zero.tunnel_rtt_ms), (0, 0))
+        self.assertEqual(load.plan(plain), load.plan(zero))
+        for value in (0, 1, 350):
+            args = load.parse_command(["recovery", "--payload", "download", "--tunnel-rtt-ms", str(value)])
+            self.assertEqual(args.tunnel_rtt_ms, value)
+            self.assertTrue(load.plan(args))
+        for value in (-1, 351):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                load.parse_command(["recovery", "--payload", "download", "--tunnel-rtt-ms", str(value)])
+        for target in ("aws", "laptop"):
+            with self.subTest(target=target), self.assertRaises(load.LoadError):
+                load.plan(load.parse_command([target, "--tunnel-rtt-ms", "1"]))
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            load.parse_command(["fleet", "recovery", "--payload", "download", "--tunnel-rtt-ms", "1"])
+
+    def test_recovery_bulk64_flags_are_local_and_require_an_explicit_window(self):
+        cmd = ["recovery", "--payload", "download", "--http-window-kib", "1024",
+               "--http-window-large-pool", "--http-open-reservations"]
+        args = load.parse_command(cmd)
+        self.assertTrue(load.plan(args))
+        self.assertEqual((args.http_window_kib, args.tunnel_rtt_ms), (1024, 0))
+        self.assertTrue(args.http_window_large_pool and args.http_open_reservations)
+        with self.assertRaises(load.LoadError):
+            load.plan(load.parse_command(["recovery", "--payload", "download", "--http-window-large-pool"]))
+        for target in ("aws", "laptop"):
+            with self.subTest(target=target), self.assertRaises(load.LoadError):
+                load.plan(load.parse_command([target, "--profiles", "download", *cmd[3:]]))
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            load.parse_command(["fleet", *cmd])
 
     def test_one_break_and_only_one_retained_recovery_on_a(self):
         expected = {"a": 1, "b": 0}
@@ -223,7 +256,15 @@ class Plans(unittest.TestCase):
             with redirect_stdout(output):
                 load.report_step(args, stage, checked)
             self.assertIn(f"First differing payload byte (zero-based) · {expected}  ·", output.getvalue())
+        headers = dict(step, bodyMismatches=dict(valid, maxOffset=0, repeatedResponseHeads=2))
+        load.check_result(args, stage, headers)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            load.report_step(args, stage, headers)
+        self.assertIn("matching response headers 2", output.getvalue())
         for bad in (None, {}, dict(valid, minOffset=False), dict(valid, minOffset=-1),
+                    *(dict(valid, repeatedResponseHeads=v) for v in [0, True, 3, None, "opaque", 1.0]),
+                    dict(valid, maxOffset=0, unconfirmed=1, repeatedResponseHeads=2),
                     dict(valid, maxOffset=256), dict(valid, minOffset=8, maxOffset=7),
                     dict(valid, unconfirmed=1), dict(valid, unconfirmed=2), dict(valid, unconfirmed=3),
                     dict(valid, unconfirmed="opaque"), dict(valid, payload="opaque")):
