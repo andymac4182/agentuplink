@@ -104,7 +104,7 @@ const FAILURE_LABELS = Object.freeze({
   SESSION_CHANGED: 'an exit started a new session',
   SESSION_SNAPSHOT_UNAVAILABLE: 'session snapshot was unavailable',
   ROTATION_MISSING: 'a required tunnel rotation was missing',
-  TUNNEL_DELAY_INVALID: 'the UDP delay fixture dropped a datagram or missed a tunnel association',
+  TUNNEL_DELAY_INVALID: 'the tunnel delay fixture missed traffic, filled a queue or dropped a datagram',
   ROTATION_UNCLASSIFIED: 'the exit could not distinguish rotations from recoveries',
   INTERRUPTION_MISMATCH: 'expected one data socket cut and three total connections on exit A',
   RECOVERY_MISMATCH: 'expected exactly one retained recovery on exit A and no other replacements',
@@ -925,6 +925,21 @@ function safeCatalogRoutes(routes, registered) {
   return {devices, groups, members, elapsedMs}
 }
 
+// Only the two named WebSocket exits run through the delay process. Never
+// infer latency for the idle SDK connections from the requested RTT.
+function fleetRtt(source, input, profile, recoveryTest) {
+  const rtt = own(source, 'tunnelRttMs') ? count(source.tunnelRttMs, 350) : 0
+  if (rtt === 0) return own(input, 'delayScope') || own(source, 'tunnelDelay') ? null : 0
+  const data = source.tunnelDelay
+  const pair = data?.profiles?.[profile]
+  if (!rtt || recoveryTest || input.delayScope !== 'active_exits' || source.tunnelTransport !== 'websocket' ||
+      !own(data?.profiles, profile) || Object.keys(data.profiles).length !== 1 ||
+      safeTunnelDelay(data, false).length !== 2 || count(pair?.connections) < 4 ||
+      [pair.toRelay, pair.toExit].some(leg => !leg.maxPendingChunks || !leg.maxPendingBytes ||
+        leg.fullEvents || own(leg, 'droppedDatagrams'))) return null
+  return rtt
+}
+
 function safeFleet(report, selector, recoveryTest) {
   const source = report && typeof report === 'object' && !Array.isArray(report) ? report : {}
   const {fleet:input, steps, plan, requestedSteps:required, requireRotation:rotation} = source
@@ -934,6 +949,8 @@ function safeFleet(report, selector, recoveryTest) {
       typeof rotation !== 'boolean' ||
       (input.requireCatalogRoutes !== undefined && typeof input.requireCatalogRoutes !== 'boolean')) return null
   if (own(input, 'catalogRoutes') && input.requireCatalogRoutes !== true) return null
+  const rtt = fleetRtt(source, input, required === 4 ? 'all' : steps[0]?.profile, recoveryTest)
+  if (rtt === null) return null
   const connected = count(input?.connected, 25000)
   const registered = count(input?.registered, 25000)
   if (connected < 3 || registered < connected || input.idle !== connected - 2) return null
@@ -1060,7 +1077,7 @@ function safeFleet(report, selector, recoveryTest) {
     if (steps.some(s => count(s.rotations?.[exit]) === null || s.recoveries?.[exit] !== expected)) return true
     return steps.reduce((sum, s) => sum + s.rotations[exit], initial) > total
   })) return null
-  return {connected, registered, samples, maintenance, ramp, members, startup: count(input.startup?.startup_latency_ms_p95),
+  return {connected, registered, samples, maintenance, ramp, members, rtt, startup: count(input.startup?.startup_latency_ms_p95),
     observation: count(input.recovery?.keys), duration: count(input.recovery?.elapsedMs),
     rampRelayPeak: count(input.rampProcesses?.relay?.peakSampledRssKiB),
     rampSdkPeak: count(input.rampProcesses?.idleSdk?.peakSampledRssKiB),
@@ -1089,6 +1106,7 @@ function renderFleet(fleet) {
   const facts = [formatCount(fleet.registered) + ' registered in one tenant',
     formatCount(fleet.connected) + ' connected, including exits A and B',
     'Idle exit connection p95 ' + formatMs(fleet.startup)]
+  if (fleet.rtt) facts.push(formatMs(fleet.rtt) + ' added round trip on exits A and B only. Idle SDK exits use direct loopback.')
   if (fleet.ramp) {
     const r = fleet.ramp
     const idle = fleet.connected - 2
@@ -1242,6 +1260,7 @@ function normalizeReport(report) {
   }
   const fleet = target === 'local' && connection === 'h2' && input.fleet
     ? safeFleet(input, selector, recoveryTest) : null
+  const rtt = target === 'local' && input.fleet === undefined ? count(input.tunnelRttMs, 350) : fleet?.rtt ?? null
   const complete = (input.fleet === undefined || fleet !== null) &&
     (input.interruptAfterKiB === undefined || recoveryTest) &&
     steps.length > 0 && steps.length === input.steps.length &&
@@ -1284,9 +1303,9 @@ function normalizeReport(report) {
       ? count(input.exitStartGapSeconds, 30) : null,
     callerRtt: target === 'local' && connection === 'h2' ? count(input.callerRttMs, 350) : null,
     redisRtt: target === 'local' ? count(input.redisRttMs, 20) : null,
-    rtt: count(input.tunnelRttMs, 350),
+    rtt,
     minEarlyPercent,
-    tunnelDelay: target === 'local' && count(input.tunnelRttMs, 350) > 0
+    tunnelDelay: rtt > 0
       ? safeTunnelDelay(input.tunnelDelay, input.tunnelTransport === 'masque') : [],
     required,
     maxP95: finiteNumber(input.maxP95Ms),
@@ -2066,7 +2085,7 @@ function renderReport(report) {
     context.push(r.h2WindowKiB ? `Caller window · ${formatCount(r.h2WindowKiB)} KiB/stream` : 'Default Node receive windows')
   }
   if (r.callerRtt) context.push(`${formatCount(r.callerRtt)} ms added caller RTT`)
-  if (r.rtt) context.push(`${formatCount(r.rtt)} ms added tunnel RTT`)
+  if (r.rtt) context.push(`${formatCount(r.rtt)} ms added tunnel RTT${r.fleet ? ' on A and B only' : ''}`)
   if (r.redisRtt) context.push(`${formatCount(r.redisRtt)} ms added Redis RTT`)
   if (r.startGap) context.push(`${formatCount(r.startGap)} s wait after A is ready before starting B`)
   if (r.delay) context.push(`${formatCount(r.delay)} ms origin delay`)

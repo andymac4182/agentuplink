@@ -63,6 +63,16 @@ def parse(parser, argv):
                          help="also require this verified rate from each selected exit independently")
     command.add_argument("--require-rotation", action="store_true")
     command.add_argument("--http-window-kib", choices=[512, 1024], type=int)
+    command.add_argument("--http-open-profile", choices=["small-256"],
+                         help="set the matched 256-stream profile (local timed fleet only)")
+    command.add_argument("--http-window-large-pool", action="store_true",
+                         help="negotiate a 32 MiB HTTP pool with --http-window-kib")
+    command.add_argument("--http-open-reservations", action="store_true",
+                         help="request single-round-trip openings for warm bodyless proxy reads")
+    command.add_argument("--min-early-percent", type=int,
+                         help="minimum percentage of eligible requests with DATA before OPENED")
+    command.add_argument("--tunnel-rtt-ms", type=int, default=0,
+                         help="add 0 to 350 ms round-trip to local busy exit sockets")
     command.add_argument("--bin-dir", type=Path)
     command.add_argument("--out", type=Path)
     fleet = command.parse_args(argv)
@@ -82,6 +92,11 @@ def parse(parser, argv):
     args.fleet = fleet
     args.min_exit_rps = fleet.min_exit_rps
     args.http_window_kib = fleet.http_window_kib
+    args.http_open_profile = fleet.http_open_profile
+    args.http_window_large_pool = fleet.http_window_large_pool
+    args.http_open_reservations = fleet.http_open_reservations
+    args.min_early_percent = fleet.min_early_percent
+    args.tunnel_rtt_ms = fleet.tunnel_rtt_ms
     args.require_rotation, args.bin_dir, args.out = fleet.require_rotation, fleet.bin_dir, fleet.out
     return args
 
@@ -90,7 +105,12 @@ def listener_capacity(concurrency):
     return max(64, 4 * concurrency)
 
 
-def budget(count, concurrency):
+TUNNEL_DELAY_QUEUE_MIB = 64
+TUNNEL_DELAY_DIRECTIONS = 2
+TUNNEL_DELAY_SOCKETS = 6
+
+
+def budget(count, concurrency, *, tunnel_rtt_ms=0):
     """Mirror listener_descriptor_demand for this WebSocket-only relay.
 
     Include both listener pools and refusal margins, eight replacements,
@@ -98,8 +118,13 @@ def budget(count, concurrency):
     """
     descriptors = 2 * count + 8 + 2 * (listener_capacity(concurrency) + 16) + 1024
     ports = descriptors + (2 * count + 9) // 10
+    memory = 1024 + 2 * count
+    if tunnel_rtt_ms:
+        # delayed_tunnel covers two busy exits, with two steady sockets and
+        # one rotation socket per exit. Each direction is bounded to 64 MiB.
+        memory += TUNNEL_DELAY_QUEUE_MIB * TUNNEL_DELAY_DIRECTIONS * TUNNEL_DELAY_SOCKETS
     return dict(processFiles=descriptors, systemFiles=2 * descriptors,
-                ephemeralPorts=ports, memoryMiB=1024 + 2 * count,
+                ephemeralPorts=ports, memoryMiB=memory,
                 diskMiB=512 + (count + 19) // 20)
 
 
@@ -141,7 +166,8 @@ def preflight(fleet, helper, require):
     import resource
     require(helper.is_file() and os.access(helper, os.X_OK),
             "Build the matching Rust example with cargo build --locked --release -p tunnel-test-harness --example http_fleet.")
-    floor = budget(fleet.connected, fleet.connect_concurrency)
+    floor = budget(fleet.connected, fleet.connect_concurrency,
+                   tunnel_rtt_ms=getattr(fleet, "tunnel_rtt_ms", 0))
     soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
     system_files = None
     if sys.platform.startswith("linux"):
@@ -500,6 +526,10 @@ class Fleet:
         self.data = report["fleet"] = dict(registered=opts.registered, connected=opts.connected,
             idle=opts.connected-2, idleSeconds=opts.idle_seconds, connectRate=opts.connect_rate,
             connectConcurrency=opts.connect_concurrency)
+        # The local delay proxy rewrites only the two busy A/B profiles;
+        # idle SDK sessions continue to connect directly to the device port.
+        if getattr(opts, "tunnel_rtt_ms", 0):
+            self.data["delayScope"] = "active_exits"
         if opts.check_catalog_routes:
             self.data["requireCatalogRoutes"] = True
         self.data["preflight"] = preflight(opts, self.helper, self.require)

@@ -97,6 +97,30 @@ class FleetTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(runner.LoadError):
                 runner.plan(runner.parse_command(command + ["--min-exit-rps", bad]))
 
+    def test_timed_fleet_forwards_bulk_profile_options_to_the_local_plan(self):
+        self.assertEqual(runner.parse_command(["fleet", "--connected", "3"]).tunnel_rtt_ms, 0)
+        for concurrency in (232, 240):
+            with self.subTest(concurrency=concurrency):
+                args = runner.parse_command([
+                    "fleet", "--connected", "3", "--seconds", "60", "--concurrency", str(concurrency),
+                    "--generator-workers", "3", "--http-open-profile", "small-256",
+                    "--http-window-large-pool", "--http-open-reservations", "--min-early-percent", "50",
+                    "--tunnel-rtt-ms", "350",
+                ])
+                self.assertEqual((args.http_open_profile, args.http_window_kib), ("small-256", None))
+                self.assertTrue(args.http_window_large_pool and args.http_open_reservations)
+                self.assertEqual((args.min_early_percent, args.tunnel_rtt_ms), (50, 350))
+                self.assertEqual(runner.plan(args)[0]["concurrency"], concurrency)
+                self.assertEqual(args.http_window_kib, 1024)
+        for value in (-1, 351):
+            with self.subTest(value=value):
+                args = runner.parse_command(["fleet", "--connected", "3", "--tunnel-rtt-ms", str(value)])
+                with self.assertRaises(runner.LoadError):
+                    runner.plan(args)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            runner.parse_command(["fleet", "recovery", "--connected", "3", "--payload", "upload",
+                                  "--tunnel-rtt-ms", "1"])
+
     def test_followup_duration_is_only_an_all_payload_option(self):
         for value in ("30", "60"):
             with self.subTest(value=value), self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
@@ -148,6 +172,15 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(floor["systemFiles"], 2 * floor["processFiles"])
         self.assertLess(fleet.budget(25000, 256)["ephemeralPorts"], 64512)
         self.assertGreater(floor["memoryMiB"], 20000)
+
+    def test_preflight_adds_only_bounded_active_exit_delay_queue_headroom(self):
+        plain = fleet.budget(3, 1)
+        self.assertEqual(fleet.budget(3, 1, tunnel_rtt_ms=0), plain)
+        delayed = fleet.budget(3, 1, tunnel_rtt_ms=1)
+        self.assertEqual(delayed["memoryMiB"] - plain["memoryMiB"], 2 * 6 * 64)
+        for field in ("processFiles", "systemFiles", "ephemeralPorts", "diskMiB"):
+            with self.subTest(field=field):
+                self.assertEqual(delayed[field], plain[field])
 
     def test_file_table_and_nested_cgroup_headroom(self):
         self.assertEqual(fleet.linux_file_headroom("400 10 1000\n"), 610)

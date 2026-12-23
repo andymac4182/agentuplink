@@ -70,6 +70,27 @@ test('fleet reports require live owners, steady session samples and scheduled ro
     fleet:{...fleet, ...changes}, requestedSteps:1, plan:[{phase:0,profile:'small'}], steps:[valid], ...overrides}))
   assert.match(view(), /class="pass">Pass/)
   assert.match(view(), /25,000 registered in one tenant/)
+  const leg = {maxPendingChunks:3,maxPendingBytes:1000,fullEvents:0,maxLateMs:2}
+  const scope = {delayScope:'active_exits'}
+  const pair = {connections:6,toRelay:leg,toExit:leg}
+  const delayed = (values = {}) => ({tunnelTransport:'websocket',tunnelRttMs:200,
+    tunnelDelay:{chunkBytes:65536,queueChunks:4096,queueBytes:64*1024*1024,profiles:{small:pair}},...values})
+  assert.match(view(scope, delayed()), /class="pass">Pass/)
+  assert.match(view(scope, delayed()), /200 ms added tunnel RTT on A and B only/)
+  assert.match(view(scope, delayed()), /200 ms added round trip on exits A and B only. Idle SDK exits use direct loopback/)
+  for (const page of [
+    view({}, delayed()), view(scope), view({delayScope:'all'}, delayed()),
+    view(scope, delayed({tunnelRttMs:0})), view(scope, delayed({tunnelRttMs:-1})),
+    view(scope, delayed({target:'laptop'})), view(scope, delayed({tunnelTransport:'masque'})),
+    view(scope, delayed({tunnelDelay:undefined})),
+    ...[{all:pair}, {small:{...pair,connections:3}}, {small:pair,medium:pair}, {small:{toRelay:leg}},
+      ...[{maxLateMs:-1}, {maxPendingChunks:0}, {maxPendingBytes:0}, {fullEvents:1}, {droppedDatagrams:0}]
+        .map(changes => ({small:{...pair,toExit:{...leg,...changes}}}))]
+      .map(profiles => view(scope,delayed({tunnelDelay:{...delayed().tunnelDelay,profiles}}))),
+  ]) {
+    assert.match(page, /class="fail">Fail/)
+    assert.doesNotMatch(page, /added round trip on exits A and B only|added tunnel RTT|Simulated tunnel delay/)
+  }
   const setup = {registrationPages:1563, provisionMs:31000, registrationRedisScripts:{calls:1566},
     registrationRedisPeakMs:{fsync:178,write:2,command:3}}
   assert.match(view(setup), /1,563 owner pages in 31,000 ms/)

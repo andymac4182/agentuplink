@@ -344,7 +344,7 @@ def _validate_report(report):
     check(report["schema"] == 1 and report["target"] == "local")
     # Netem delays the transport ACKs too. A zero application delay in such a
     # report must never be presented as a clean loopback comparison.
-    check("packetDelay" not in report and "testDevicePort" not in report)
+    check("packetDelay" not in report and "testDevicePort" not in report and "fleet" not in report)
     check(report["selector"] == "a" and report["connection"] == "h2")
     check(report["status"] in ("pass", "fail"))
     check(report["tunnelTransport"] in TRANSPORTS)

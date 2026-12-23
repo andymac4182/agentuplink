@@ -18,6 +18,22 @@ TIMEOUT = 5
 RTT_MS = 100
 
 
+class FleetDelayReportingTests(unittest.TestCase):
+    def test_both_named_pairs_and_both_directions_required_across_shared_stages(self):
+        for connections, chunks, size, full in ((4, 2, 420, 0), (3, 2, 420, 0), (6, 0, 420, 0),
+                                                 (6, 2, 0, 0), (6, 2, 420, 1)):
+            with self.subTest(connections=connections, chunks=chunks, size=size, full=full):
+                result = dict(fleet=dict(delayScope="active_exits"), steps=[dict(failures=[]) for _ in range(4)])
+                stats = load.tunnel_delay_stats()
+                stats["connections"] = connections
+                stats["toRelay"].update(maxPendingChunks=chunks, maxPendingBytes=size, fullEvents=full)
+                stats["toExit"].update(maxPendingChunks=1, maxPendingBytes=210)
+                load.record_tunnel_delay(result, "all", stats)
+                self.assertEqual(result["tunnelDelay"]["profiles"], {"all": stats})
+                for step in result["steps"]:
+                    self.assertEqual(step["failures"], [] if connections == 4 else ["TUNNEL_DELAY_INVALID"])
+
+
 class UdpDelayReportingTests(unittest.TestCase):
     def test_postflight_snapshot_excludes_shutdown_and_invalidates_affected_stages(self):
         for associations, drops, full in ((4, 0, 0), (6, 0, 0), (3, 0, 0), (4, 1, 0), (4, 0, 2)):

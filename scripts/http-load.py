@@ -1608,6 +1608,14 @@ def record_tunnel_delay(report, profile, stats):
                                            queueChunks=TUNNEL_DELAY_CHUNKS,
                                            queueBytes=TUNNEL_DELAY_BYTES,
                                            profiles={}))["profiles"][profile] = stats
+    if "fleet" in report:
+        # All payloads share one stack. Require evidence that both named
+        # socket pairs reached this proxy and traffic flowed both ways.
+        if stats.get("connections", 0) < 4 or any(
+                stats[d]["fullEvents"] or not stats[d]["maxPendingChunks"] or not stats[d]["maxPendingBytes"]
+                for d in ("toRelay", "toExit")):
+            for step in report["steps"]:
+                mark(step, "TUNNEL_DELAY_INVALID")
 
 
 def local(args, stages, report):
@@ -1660,6 +1668,9 @@ def local(args, stages, report):
                     delayed_catalog(layout, args.redis_rtt_ms):
                 udp_stats = delay if args.tunnel_transport == "masque" else None
                 proceed = local_profile(args, stages, report, profile, layout, udp_stats=udp_stats)
+            if args.fleet and args.tunnel_rtt_ms:
+                require(delay is not None and udp_stats is None,
+                        "Missing WebSocket delay observation for the active fleet exits.")
             if delay is not None and udp_stats is None:
                 # The event loop has stopped. No request or device details leave it.
                 record_tunnel_delay(report, profile, delay)
