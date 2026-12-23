@@ -166,6 +166,74 @@ async fn m7_owner_claims_are_atomic_and_stale_tokens_cannot_renew_or_release() {
     cleanup(&catalog).await;
 }
 
+/// The caller supplies an absolute expiry. Neither a timestamp outside the
+/// 30-second bound nor a valid timestamp paired with an old token may
+/// change the live lease. No adjustment of the host clock is needed.
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn m6c767_owner_renewal_bounds_leave_the_lease_unchanged() {
+    let (catalog, fixture, _) = catalog().await;
+    let owner = catalog
+        .claim_owner(&boot_claim(&fixture, "node-a", "boot-old"))
+        .await
+        .expect("claim owner");
+    let before = current(&catalog, &fixture).await.expect("live owner");
+    assert_eq!(before, owner);
+
+    for seconds in [-1, 60] {
+        let expiry = Utc::now() + Duration::seconds(seconds);
+        assert!(matches!(
+            catalog.renew_owner(&owner.token, expiry).await,
+            Err(tunnel_catalog::CatalogError::InvalidOwner)
+        ));
+        assert_eq!(current(&catalog, &fixture).await.as_ref(), Some(&before));
+    }
+
+    // Redis stores microseconds. Compare the exact persisted instant even
+    // on systems where the original wall clock has finer resolution.
+    let expiry = Utc::now() + Duration::seconds(25);
+    assert!(
+        catalog
+            .renew_owner(&owner.token, expiry)
+            .await
+            .expect("bounded renewal")
+    );
+    let renewed = current(&catalog, &fixture).await.expect("renewed owner");
+    assert_eq!(renewed.token, owner.token);
+    assert_eq!(
+        renewed.lease_expires_at.timestamp_micros(),
+        expiry.timestamp_micros()
+    );
+    assert!(renewed.lease_expires_at > before.lease_expires_at);
+
+    let successor = relay_beacon("m7-incarnation", "node-a", "boot-new");
+    catalog
+        .establish_node_fence(&successor, FENCE_TTL)
+        .await
+        .expect("successor fence");
+    let replacement = catalog
+        .claim_owner(&boot_claim(&fixture, "node-a", "boot-new"))
+        .await
+        .expect("fenced successor takeover");
+    assert_eq!(replacement.token.epoch, owner.token.epoch + 1);
+    assert!(is_node_fenced(
+        &catalog
+            .renew_owner(&owner.token, Utc::now() + Duration::seconds(15))
+            .await
+    ));
+    assert_eq!(
+        current(&catalog, &fixture).await.as_ref(),
+        Some(&replacement)
+    );
+    assert!(
+        catalog
+            .release_owner(&replacement.token)
+            .await
+            .expect("release successor")
+    );
+    cleanup(&catalog).await;
+}
+
 #[tokio::test]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn m7_owner_lease_has_ttl_while_device_and_epoch_are_durable() {
