@@ -642,6 +642,10 @@ test('rejects malformed, missing, remote and unsupported Redis probes without ra
   assert.match(view(), /Redis timing probe/)
   assert.match(view({redisProbe:undefined, redisProbeFailure:'ping_timeout'}), /Diagnostic PING timed out/)
   assert.match(view({redisProbeFailure:'alignment'}), /Could not align the observation clocks/)
+  const pending = probe.intervals.map(row => ({...row, pingMs:3500, pingLowerBound:true}))
+  const partial = view({redisProbe:{...probe, intervals:pending}})
+  assert.match(partial, /≥ 3,500/)
+  assert.match(partial, /PING still waiting/)
   assert.match(view({}, {observer:null}), /Redis timing probe/)
   assert.match(view({elapsedMs:4200, intervals:[{second:4, ok:100, failed:0}]}), /Redis timing probe/)
   // Only parallel workers repeat the generator count on the step.
@@ -664,6 +668,9 @@ test('rejects malformed, missing, remote and unsupported Redis probes without ra
   const invalid = [
     {redisProbe:undefined},
     {redisProbeFailure:'not-rendered'},
+    {redisProbe:{...probe, intervals:[pending[0], probe.intervals[1]]}},
+    {redisProbe:{...probe, intervals:[pending[0], {...pending[1], pingMs:1}]}},
+    {redisProbe:{...probe, intervals:[probe.intervals[0], {...pending[1], pingLowerBound:'not-rendered'}]}},
     {attempted:101},
     {concurrency:8},
     {intervals:[]},

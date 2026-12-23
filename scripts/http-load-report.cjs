@@ -589,16 +589,22 @@ function safeRedisProbe(input, stage, elapsedMs, generatorWorkers, pathTiming) {
 
   const intervalKeys = ['second', 'pingMs', 'timerLateMs']
   const probeIntervals = []
+  let pending = null
   for (let second = 0; second < seconds; second += 1) {
     const interval = source.intervals[second]
     if (!interval || typeof interval !== 'object' || Array.isArray(interval) ||
-        Object.keys(interval).length !== intervalKeys.length ||
+        Object.keys(interval).length !== intervalKeys.length + Number(own(interval, 'pingLowerBound')) ||
+        (own(interval, 'pingLowerBound') && interval.pingLowerBound !== true) ||
         intervalKeys.some(key => !own(interval, key)) ||
         count(interval.second, seconds - 1) !== second) return null
     const pingMs = finiteNumber(interval.pingMs, 0, REDIS_PROBE_MAX_TIMING_MS)
     const timerLateMs = finiteNumber(interval.timerLateMs, 0, REDIS_PROBE_MAX_TIMING_MS)
     if (pingMs === null || timerLateMs === null) return null
-    probeIntervals.push({second, pingMs, timerLateMs})
+    const pingLowerBound = interval.pingLowerBound === true
+    // One final unanswered PING can cover several consecutive seconds.
+    if (pending !== null && (!pingLowerBound || pending !== pingMs)) return null
+    if (pingLowerBound) pending = pingMs
+    probeIntervals.push({second, pingMs, timerLateMs, pingLowerBound})
   }
 
   // Gaps mean zero completed calls only when the full totals reconcile.
@@ -1936,6 +1942,11 @@ function renderCancelRefusals(steps, headings) {
   One such failure can interrupt several requests. Check the origin before repeating a request with side effects.</p>`
 }
 
+function formatPing(sample) {
+  if (!sample) return 'Unavailable'
+  return sample.pingLowerBound ? '≥ ' + formatMs(Math.floor(sample.pingMs * 100) / 100) : formatMs(sample.pingMs)
+}
+
 function redisProbeSummary(step) {
   if (!step.redisProbe) return null
   const seconds = step.redisProbe.intervals.length
@@ -1948,7 +1959,7 @@ function redisProbeSummary(step) {
   }
   return {
     startUncertaintyMs: step.redisProbe.startUncertaintyMs,
-    peakPingMs: Math.max(...step.redisProbe.intervals.map(interval => interval.pingMs)),
+    peakPing: step.redisProbe.intervals.reduce((a, b) => a.pingMs > b.pingMs ? a : b),
     peakTimerLateMs: Math.max(...step.redisProbe.intervals.map(interval => interval.timerLateMs)),
     quietSeconds: quiet.filter(Boolean).length,
     quietPingSeconds: quiet.reduce((total, isQuiet, second) =>
@@ -1976,7 +1987,7 @@ function renderProbeSeconds(steps) {
     const errors = samples.filter(v => v.failed).sort((a,b) => b.failed - a.failed || a.second - b.second).slice(0, 5)
     const selected = [...new Set([...fewest, ...errors])].sort((a,b) => a.second - b.second)
     const rows = selected.map(v => [formatCount(v.second), formatCount(v.ok), formatCount(v.failed),
-      formatMs(v.p95Ms), formatMs(v.pingMs), formatMs(v.timerLateMs)])
+      formatMs(v.p95Ms), formatPing(v), formatMs(v.timerLateMs)])
     tables.push(table(`Completions and observer timing · ${formatCount(step.concurrency)} workers`,
       ['Second', 'Valid', 'Failed', 'p95', 'Peak PING', 'Largest timer delay'], rows))
   }
@@ -1991,7 +2002,7 @@ function renderRedisProbe(steps, headings) {
   const value = (summary, read) => summary ? read(summary) : null
   const rows = [
     ['Start uncertainty', ...summaries.map(summary => formatMs(value(summary, s => s.startUncertaintyMs)))],
-    ['Peak PING', ...summaries.map(summary => formatMs(value(summary, s => s.peakPingMs)))],
+    ['Peak PING', ...summaries.map(summary => formatPing(summary?.peakPing))],
     ['Largest timer delay', ...summaries.map(summary => formatMs(value(summary, s => s.peakTimerLateMs)))],
     ['Full seconds below 1,000 verified', ...summaries.map(summary => formatCount(value(summary, s => s.quietSeconds)))],
     ['Below 1,000 with PING ≥20 ms', ...summaries.map(summary => formatCount(value(summary, s => s.quietPingSeconds)))],
@@ -1999,11 +2010,11 @@ function renderRedisProbe(steps, headings) {
     ['Fewest validated calls', ...summaries.map(summary => summary
       ? `${formatCount(summary.fewestSecond)} s (zero-based) · ${formatCount(summary.fewestCalls)} valid`
       : 'Unavailable')],
-    ['PING in that second', ...summaries.map(summary => formatMs(value(summary, s => s.slowest.pingMs)))],
+    ['PING in that second', ...summaries.map(summary => formatPing(summary?.slowest))],
     ['Timer delay in that second', ...summaries.map(summary => formatMs(value(summary, s => s.slowest.timerLateMs)))],
   ]
   return `${table('Redis timing probe', ['Measure', ...headings], rows)}
-  <p class="muted">Observational only. The probe includes process scheduling, the Redis socket and Redis. A slow PING cannot distinguish a blocked server from a delayed observer.</p>
+  <p class="muted">Observational only. A ≥ marks a PING still waiting at the end of the measurement. The probe includes process scheduling, the Redis socket and Redis. A slow PING cannot distinguish a blocked server from a delayed observer.</p>
   ${renderProbeSeconds(steps)}`
 }
 

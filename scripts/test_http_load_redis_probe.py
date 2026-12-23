@@ -49,6 +49,26 @@ class RedisProbeTests(unittest.TestCase):
                     value.summary(elapsed, 4, workers)
                 self.assertEqual(probe.failure_reason(error.exception), "alignment")
 
+    def test_unanswered_ping_retains_full_seconds_and_marks_only_clipped_peaks(self):
+        value = synthetic_probe(0, 4_112_345_678,
+                                [(5_000_000, 12_000_000, 7)],
+                                [(i, i, 0) for i in range(100, 4_000_000_000, 1_000_000_000)])
+        value._started_ns = 10_000
+        value._pending_ping_ns = 1_500_000_000
+        result = value.summary(4100, 5, 1)
+        a, *clipped = result["intervals"]
+        self.assertEqual(result["pingCount"], 2)
+        self.assertEqual(a, {"second": 0, "pingMs": 7.0, "timerLateMs": 0})
+        self.assertEqual([r["pingMs"] for r in clipped], [2612.345] * 3)
+        self.assertTrue(all(r["pingLowerBound"] for r in clipped))
+        value._pending_ping_ns = 5_000_000
+        value._pings = []
+        self.assertEqual(value.summary(4100, 5, 1)["pingCount"], 1)
+        value._pending_ping_ns = 2_250_000_000
+        with self.assertRaises(probe.RedisProbeError) as error:
+            value.summary(4100, 5, 1)
+        self.assertEqual(probe.failure_reason(error.exception), "coverage")
+
     def test_diagnostic_timeout_is_specific_and_redacted(self):
         tls, reader = Mock(), Mock()
         reader.readline.side_effect = TimeoutError("private peer")
@@ -82,6 +102,7 @@ class RedisProbeTests(unittest.TestCase):
             value._ping_loop()
             reader.readline.assert_called_once_with(16)
             self.assertEqual(value._pings, [])
+            self.assertEqual(value._pending_ping_ns, 10)
             self.assertIsNone(value._error)
 
         def ticks():

@@ -67,6 +67,7 @@ class RedisProbe:
         self._end_ns = None
         self._error = None
         self._pings = []
+        self._pending_ping_ns = None
         self._timers = []
 
     def __enter__(self):
@@ -160,6 +161,15 @@ class RedisProbe:
             for second in _sample_seconds(start_ns, end_ns, lower, upper, full_seconds):
                 intervals[second]["pingMs"] = max(intervals[second]["pingMs"], duration_ms)
                 ping_seen[second] = True
+        pending = self._pending_ping_ns
+        # A stopped caller may finish during an outage. Mark a lower bound
+        # instead of losing the preceding seconds or inventing a PONG.
+        if pending is not None and pending < self._end_ns:
+            waited_ms = (self._end_ns - pending) // 1000 / 1000
+            for second in _sample_seconds(pending, self._end_ns, lower, upper, full_seconds):
+                if not ping_seen[second] or waited_ms >= intervals[second]["pingMs"]:
+                    intervals[second].update(pingMs=waited_ms, pingLowerBound=True)
+                ping_seen[second] = True
         for scheduled_ns, observed_ns, late_ms in self._timers:
             for second in _sample_seconds(scheduled_ns, observed_ns, lower, upper, full_seconds):
                 intervals[second]["timerLateMs"] = max(intervals[second]["timerLateMs"], late_ms)
@@ -170,7 +180,7 @@ class RedisProbe:
             interval["pingMs"] = round(interval["pingMs"], 3)
             interval["timerLateMs"] = round(interval["timerLateMs"], 3)
         return {"startUncertaintyMs": round(uncertainty / 1_000_000, 3),
-                "pingCount": len(self._pings), "timerCount": len(self._timers),
+                "pingCount": len(self._pings) + int(pending is not None), "timerCount": len(self._timers),
                 "intervals": intervals}
 
     def _require_entered(self):
@@ -198,13 +208,15 @@ class RedisProbe:
                     started = self._now()
                     if self._stop_event.is_set():
                         return
+                    self._pending_ping_ns = started
                     tls.sendall(PING)
                     response = reader.readline(16)
                     finished = self._now()
-                    # A sample covering teardown can make a healthy final
-                    # second appear stalled. Keep only complete samples.
+                    # Retain only the wait up to the end signal if this PING
+                    # spans teardown. A late reply cannot inflate that wait.
                     if self._end_ns is not None and finished > self._end_ns:
                         return
+                    self._pending_ping_ns = None
                     if response != PONG or finished < started:
                         self._set_error("Invalid Redis diagnostic PING response or duration.", "ping_response")
                         return
