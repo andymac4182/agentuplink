@@ -75,41 +75,9 @@ enum Carrier {
     H3,
 }
 
-async fn dial(
-    carrier: Carrier,
-    port: u16,
-    tls: Arc<rustls::ClientConfig>,
-    role: Role,
-    ticket: Option<&str>,
-) -> Result<Socket, Error> {
-    let limit = if role == Role::Control {
-        MAX_CONTROL_MESSAGE_BYTES
-    } else {
-        MAX_FRAME_LEN
-    };
-    match carrier {
-        Carrier::H3 => connect("127.0.0.1", port, tls, role, ticket, limit).await,
-        Carrier::H2 => connect_h2("127.0.0.1", port, tls, role, ticket, limit).await,
-    }
-}
-
-// TCP and UDP have independent port assignments. Keep the QUIC
-// listener bound and retry only a TCP port collision, before any dial.
-async fn bind_masque_listeners(tls: &Arc<rustls::ServerConfig>) -> (Server, TcpListener) {
-    for _ in 0..16 {
-        let udp = Server::bind((Ipv4Addr::LOCALHOST, 0).into(), tls.clone(), 8)
-            .expect("bind UDP MASQUE test listener");
-        match TcpListener::bind(udp.local_addr()).await {
-            Ok(tcp) => return (udp, tcp),
-            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
-            Err(error) => panic!("bind TCP MASQUE test listener: {error}"),
-        }
-    }
-    panic!("could not bind matching TCP and UDP MASQUE test listeners")
-}
-
 struct Fixture {
-    port: u16,
+    h2_port: u16,
+    h3_port: u16,
     client: Arc<rustls::ClientConfig>,
     stop: CancellationToken,
     tasks: JoinSet<()>,
@@ -120,8 +88,15 @@ impl Fixture {
         let (server, client) = certificates(role);
         let stop = CancellationToken::new();
         let mut tasks = JoinSet::new();
-        let (udp, tcp) = bind_masque_listeners(&server).await;
-        let addr = udp.local_addr();
+        // Explicit dials need no shared port. A UDP port can be reserved
+        // for TCP on Windows, or already in use by another test.
+        let udp = Server::bind((Ipv4Addr::LOCALHOST, 0).into(), server.clone(), 8)
+            .expect("bind UDP MASQUE test listener");
+        let h3_port = udp.local_addr().port();
+        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind TCP MASQUE test listener");
+        let addr = tcp.local_addr().unwrap();
         let h3_stop = stop.clone();
         let h3_handler = handler.clone();
         tasks.spawn(async move {
@@ -153,10 +128,29 @@ impl Fixture {
             sessions.shutdown().await;
         });
         Self {
-            port: addr.port(),
+            h2_port: addr.port(),
+            h3_port,
             client,
             stop,
             tasks,
+        }
+    }
+
+    async fn dial(
+        &self,
+        carrier: Carrier,
+        role: Role,
+        ticket: Option<&str>,
+    ) -> Result<Socket, Error> {
+        let limit = if role == Role::Control {
+            MAX_CONTROL_MESSAGE_BYTES
+        } else {
+            MAX_FRAME_LEN
+        };
+        let tls = self.client.clone();
+        match carrier {
+            Carrier::H3 => connect("127.0.0.1", self.h3_port, tls, role, ticket, limit).await,
+            Carrier::H2 => connect_h2("127.0.0.1", self.h2_port, tls, role, ticket, limit).await,
         }
     }
 
@@ -201,15 +195,10 @@ async fn authenticated_carriers_preserve_boundaries_and_close_reasons() {
         .await;
         for carrier in [Carrier::H3, Carrier::H2] {
             for role in [Role::Control, Role::Data] {
-                let mut socket = dial(
-                    carrier,
-                    fixture.port,
-                    fixture.client.clone(),
-                    role,
-                    (role == Role::Data).then_some("fixture"),
-                )
-                .await
-                .unwrap_or_else(|e| panic!("{carrier:?} {role:?} handshake failed: {e}"));
+                let mut socket = fixture
+                    .dial(carrier, role, (role == Role::Data).then_some("fixture"))
+                    .await
+                    .unwrap_or_else(|e| panic!("{carrier:?} {role:?} handshake failed: {e}"));
                 let large = match role {
                     Role::Control => Message::Text("a".repeat(MAX_CONTROL_MESSAGE_BYTES)),
                     Role::Data => Message::Binary(vec![0xa5; MAX_FRAME_LEN].into()),
@@ -255,14 +244,7 @@ async fn wrong_certificate_role_never_reaches_device_admission() {
         )
         .await;
         for carrier in [Carrier::H3, Carrier::H2] {
-            let result = dial(
-                carrier,
-                fixture.port,
-                fixture.client.clone(),
-                Role::Control,
-                None,
-            )
-            .await;
+            let result = fixture.dial(carrier, Role::Control, None).await;
             assert!(result.is_err() && !matches!(result, Err(Error::Unavailable)));
         }
         fixture.shutdown().await;
@@ -285,14 +267,7 @@ async fn refusal_is_explicit_and_retains_retry_hint_on_each_carrier() {
         )
         .await;
         for carrier in [Carrier::H3, Carrier::H2] {
-            let result = dial(
-                carrier,
-                fixture.port,
-                fixture.client.clone(),
-                Role::Data,
-                Some("fixture"),
-            )
-            .await;
+            let result = fixture.dial(carrier, Role::Data, Some("fixture")).await;
             match result {
                 Err(Error::Refused {
                     status: 429,
@@ -324,15 +299,7 @@ async fn closing_the_sink_sends_one_terminal_message() {
         )
         .await;
         for carrier in [Carrier::H3, Carrier::H2] {
-            let mut socket = dial(
-                carrier,
-                fixture.port,
-                fixture.client.clone(),
-                Role::Control,
-                None,
-            )
-            .await
-            .unwrap();
+            let mut socket = fixture.dial(carrier, Role::Control, None).await.unwrap();
             socket.close().await.unwrap();
             socket.close().await.unwrap();
             assert!(socket.send(Message::Text(String::new())).await.is_err());
@@ -373,15 +340,10 @@ async fn split_auto_pong_survives_a_stalled_data_write_on_both_carriers() {
             let fixture = Fixture::start("device", handler).await;
             let (stalled_tx, stalled_rx) = oneshot::channel::<()>();
             let (resume_tx, resume_rx) = oneshot::channel::<()>();
-            let mut client = dial(
-                carrier,
-                fixture.port,
-                fixture.client.clone(),
-                Role::Data,
-                Some("fixture"),
-            )
-            .await
-            .unwrap_or_else(|error| panic!("{carrier:?} handshake failed: {error}"));
+            let mut client = fixture
+                .dial(carrier, Role::Data, Some("fixture"))
+                .await
+                .unwrap_or_else(|error| panic!("{carrier:?} handshake failed: {error}"));
             let (mut server, done_tx) = timeout(Duration::from_secs(2), accepted_rx.recv())
                 .await
                 .expect("server admission timed out")
@@ -478,15 +440,7 @@ async fn automatic_pongs_keep_the_original_ping_visible_to_silence_detection() {
         )
         .await;
         for carrier in [Carrier::H3, Carrier::H2] {
-            let mut socket = dial(
-                carrier,
-                fixture.port,
-                fixture.client.clone(),
-                Role::Control,
-                None,
-            )
-            .await
-            .unwrap();
+            let mut socket = fixture.dial(carrier, Role::Control, None).await.unwrap();
             socket.enable_auto_pong();
             let (_writer, mut reader) = socket.split();
             for _ in 0..3 {

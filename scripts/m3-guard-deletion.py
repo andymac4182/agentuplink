@@ -1303,6 +1303,7 @@ FREEZE_HOLD_TEST = [
     "freeze",
 ]
 HOLD = "actor::rotation_freeze_tests::freeze_hold_tests::"
+BUSY_HOLD_WITNESS = HOLD + "busy_holds_are_tenant_bounded_and_leave_room_for_legacy_callers"
 COMMIT_FLUSH = "        self.flush_frozen_writes(key);\n"
 # Both mutations must keep the credit retry on the replacement carrier.
 COMMIT_CREDIT = (
@@ -1347,12 +1348,15 @@ FREEZE_HOLD_CASES: list[Case] = [
         [
             (
                 FREEZE_HOLD,
-                "        if device_held >= per_device_cap\n"
-                "            || tenant_held >= MAX_HELD_PER_TENANT",
-                "        if tenant_held >= MAX_HELD_PER_TENANT",
+                "if device_held >= device_cap || tenant_held >= tenant_cap",
+                "if tenant_held >= tenant_cap",
             )
         ],
-        frozenset({HOLD + "the_hold_cap_is_enforced_per_device"}),
+        frozenset({
+            HOLD + "the_hold_cap_is_enforced_per_device",
+            HOLD + "negotiated_http_hold_caps_cover_profiles_routes_fallbacks_and_limits",
+            BUSY_HOLD_WITNESS,
+        }),
     ),
     Case(
         "a held OPEN whose consumer went away is dropped, not dispatched",
@@ -1475,22 +1479,22 @@ FREEZE_HOLD_CASES: list[Case] = [
         [
             (
                 FREEZE_HOLD,
-                "            || tenant_held >= MAX_HELD_PER_TENANT\n",
+                " || tenant_held >= tenant_cap",
                 "",
             )
         ],
-        frozenset({HOLD + "the_hold_cap_is_enforced_per_tenant"}),
+        frozenset({HOLD + "the_hold_cap_is_enforced_per_tenant", BUSY_HOLD_WITNESS}),
     ),
     Case(
         "the relay-wide hold cap refuses the request over it",
         [
             (
                 FREEZE_HOLD,
-                "            || self.total >= MAX_HELD_TOTAL\n",
+                " || budget.total >= total_cap",
                 "",
             )
         ],
-        frozenset({HOLD + "the_hold_cap_is_enforced_per_relay"}),
+        frozenset({HOLD + "the_hold_cap_is_enforced_per_relay", BUSY_HOLD_WITNESS}),
     ),
     Case(
         "the actor loop wakes at the earliest hold deadline with no command",
@@ -2030,7 +2034,7 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
         [
             (
                 CLIENT / "src" / "m2_runtime.rs",
-                "        if self.active_stream_count() >= self.config.limits.max_streams\n"
+                "        if self.active_stream_count() >= self.stream_limit()\n"
                 "            && self.open_retention_exhausted_since.is_some()\n"
                 "        {\n"
                 "            self.open_retention_exhausted_since = Some(now);\n"
@@ -2080,9 +2084,9 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
             (
                 CLIENT / "src" / "m2_runtime.rs",
                 "            if self.streams.len() >= "
-                "retained_stream_limit(self.config.limits.max_streams) {\n"
+                "retained_stream_limit(self.stream_limit()) {\n"
                 "                self.note_open_retention_exhausted();\n",
-                "            if self.active_stream_count() < self.config.limits.max_streams {\n"
+                "            if self.active_stream_count() < self.stream_limit() {\n"
                 "                self.note_open_retention_exhausted();\n",
             )
         ],

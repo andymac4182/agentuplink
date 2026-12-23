@@ -200,19 +200,22 @@ async fn check(case: Case) {
     task.await.unwrap().unwrap();
 }
 
-// TCP and UDP have independent port assignments. Keep the QUIC
-// listener bound and retry only a TCP port collision, before any dial.
+// Automatic fallback must trip the TCP listener on the exact QUIC port.
+// Let the OS select a usable TCP port first (some are reserved on Windows).
+// Only retry UDP listener setup, before any authentication or dial.
 async fn bind_masque_listeners(tls: &Arc<rustls::ServerConfig>) -> (Server, TcpListener) {
     for _ in 0..16 {
-        let udp = Server::bind((Ipv4Addr::LOCALHOST, 0).into(), tls.clone(), 5)
-            .expect("bind UDP MASQUE test listener");
-        match TcpListener::bind(udp.local_addr()).await {
-            Ok(tcp) => return (udp, tcp),
-            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
-            Err(error) => panic!("bind TCP MASQUE test listener: {error}"),
+        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind TCP MASQUE test listener");
+        let addr = tcp.local_addr().unwrap();
+        match Server::bind(addr, tls.clone(), 5) {
+            Ok(udp) => return (udp, tcp),
+            Err(tunnel_masque::Error::Transport) => continue,
+            Err(error) => panic!("bind UDP MASQUE test listener on {addr}: {error}"),
         }
     }
-    panic!("could not bind matching TCP and UDP MASQUE test listeners")
+    panic!("could not bind UDP on the TCP fallback port in 16 attempts")
 }
 
 #[tokio::test]
