@@ -315,6 +315,46 @@ function ranges(samples, path, peak = true) {
   return peak ? { min, max, peak: max } : { min, max };
 }
 function mapDelta(samples, path, keys) { return Object.fromEntries(keys.map((key) => [key, delta(samples, path, key)])); }
+
+// The counters are read at some point inside each scrape. A change
+// therefore falls between the earlier start and the later end. Round
+// outwards. Never attribute the whole gap to the handover.
+function rotationWindows(samples, brackets, started, expected) {
+  if (!Array.isArray(samples) || samples.length < 2 || samples.length > 700 ||
+      !Array.isArray(brackets) || brackets.length !== samples.length) return undefined;
+  const relative = value => {
+    if (typeof value === 'bigint' && typeof started === 'bigint') return Number(value - started) / 1e6;
+    if (Number.isFinite(value) && Number.isFinite(started)) return value - started;
+    return NaN;
+  };
+  const valid = value => Number.isSafeInteger(value) && value >= 0;
+  const windows = [];
+  let sumHeld = 0, sumAdmitted = 0, previous, previousStart, previousEnd;
+  for (let i = 0; i < samples.length; i++) {
+    const current = samples[i]?.metrics?.rotation;
+    const start = relative(brackets[i]?.before);
+    const end = relative(brackets[i]?.after);
+    if (!valid(current?.freezeHoldHeld) || !valid(current?.freezeHoldAdmitted) ||
+        !Number.isFinite(start) || !Number.isFinite(end) || start < -120_000 ||
+        end > 780_000 || end < start || (i && start < previousEnd)) return undefined;
+    if (previous) {
+      const held = current.freezeHoldHeld - previous.freezeHoldHeld;
+      const admitted = current.freezeHoldAdmitted - previous.freezeHoldAdmitted;
+      if (held < 0 || admitted < 0) return undefined;
+      if (held || admitted) {
+        windows.push({fromMs:Math.floor(previousStart), throughMs:Math.ceil(end), held, admitted});
+        sumHeld += held;
+        sumAdmitted += admitted;
+      }
+    }
+    previous = current;
+    previousStart = start;
+    previousEnd = end;
+  }
+  if (sumHeld !== expected?.freezeHoldHeld || sumAdmitted !== expected?.freezeHoldAdmitted) return undefined;
+  return windows;
+}
+
 function summarize(samples) {
   if (!Array.isArray(samples) || samples.length < 2) throw bad();
   const local = samples[0]?.metrics?.localProxy !== undefined;
@@ -470,4 +510,4 @@ if (require.main === module) {
   else ramp(process.argv[3]).catch(() => { process.stdin.pause(); process.exitCode = 1; });
 }
 
-module.exports = { sample, summarize, rampSummary };
+module.exports = { sample, summarize, rampSummary, rotationWindows };

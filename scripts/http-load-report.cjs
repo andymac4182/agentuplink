@@ -167,6 +167,7 @@ const MAX_DURATION_MS = 86_400_000
 const MAX_LATENCY_MS = 86_400_000
 const MAX_CONCURRENCY = 1_000_000
 const MAX_ORIGIN_COUNT = 1_000_000
+const ORIGIN_RESPONSE_FIELDS = Object.freeze(['heads', 'finished', 'closedBeforeHead', 'closedAfterHead'])
 const REDIS_PROBE_MAX_SECONDS = 600
 const REDIS_PROBE_FAILURES = new Map([
   ['ping_timeout', 'Diagnostic PING timed out'],
@@ -177,6 +178,10 @@ const REDIS_PROBE_FAILURES = new Map([
   ['collector', 'Diagnostic collector failed'],
 ])
 const REDIS_PROBE_MAX_TIMING_MS = 700_000
+const ROTATION_WINDOW_MAX_COUNT = 699
+const ROTATION_WINDOW_MIN_MS = -120_000
+const ROTATION_WINDOW_MAX_MS = 780_000
+const ROTATION_WINDOW_KEYS = Object.freeze(['fromMs', 'throughMs', 'held', 'admitted'])
 const HTTP_WINDOW_KIB = Object.freeze([128, 512, 1024])
 const HTTP_WINDOW_RELAY_QUEUE_KIB = 65_536
 const HTTP_WINDOW_EXIT_QUEUE_KIB = 131_072
@@ -499,6 +504,46 @@ function safeMetricEntries(input, target, verifiedCalls) {
     }))
 }
 
+function plainObject(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return false
+  const prototype = Object.getPrototypeOf(input)
+  return prototype === Object.prototype || prototype === null
+}
+
+function safeRotationWindows(metrics) {
+  const windows = metrics?.rotationWindows
+  if (!Array.isArray(windows) || windows.length > ROTATION_WINDOW_MAX_COUNT) return []
+  const heldTotal = count(metrics?.counters?.rotation?.freezeHoldHeld)
+  const admittedTotal = count(metrics?.counters?.rotation?.freezeHoldAdmitted)
+  if (heldTotal === null || admittedTotal === null) return []
+  let heldSum = 0
+  let admittedSum = 0
+  let previousFrom = null
+  let previousThrough = null
+  const normalized = []
+  for (const window of windows) {
+    if (!plainObject(window) || Object.keys(window).length !== ROTATION_WINDOW_KEYS.length ||
+        ROTATION_WINDOW_KEYS.some(key => !own(window, key))) return []
+    const fromMs = Number.isSafeInteger(window.fromMs) &&
+      window.fromMs >= ROTATION_WINDOW_MIN_MS && window.fromMs <= ROTATION_WINDOW_MAX_MS
+      ? window.fromMs : null
+    const throughMs = Number.isSafeInteger(window.throughMs) &&
+      window.throughMs >= ROTATION_WINDOW_MIN_MS && window.throughMs <= ROTATION_WINDOW_MAX_MS
+      ? window.throughMs : null
+    const held = count(window.held)
+    const admitted = count(window.admitted)
+    if (fromMs === null || throughMs === null || fromMs > throughMs || held === null ||
+        admitted === null || (held === 0 && admitted === 0) ||
+        (previousFrom !== null && (fromMs < previousFrom || throughMs < previousThrough))) return []
+    normalized.push({fromMs, throughMs, held, admitted})
+    heldSum += held
+    admittedSum += admitted
+    previousFrom = fromMs
+    previousThrough = throughMs
+  }
+  return heldSum === heldTotal && admittedSum === admittedTotal ? normalized : []
+}
+
 function safeCounterSet(source, buckets, maximum = MAX_COUNT) {
   if (!source || typeof source !== 'object' || Array.isArray(source) ||
       Object.keys(source).length !== buckets.length ||
@@ -555,6 +600,11 @@ function safeIntervals(input) {
     .sort((left, right) => (left.second ?? Number.MAX_SAFE_INTEGER) - (right.second ?? Number.MAX_SAFE_INTEGER))
 }
 
+function emptyPathTiming(input) {
+  return input?.count === 0 &&
+    PATH_TIMING_STAGES.every(({key}) => PATH_TIMING_STATS.every(stat => input[key]?.[stat] === null))
+}
+
 function safeRedisProbe(input, stage, elapsedMs, generatorWorkers, pathTiming) {
   const attempted = count(input.attempted)
   const ok = count(input.ok)
@@ -562,8 +612,7 @@ function safeRedisProbe(input, stage, elapsedMs, generatorWorkers, pathTiming) {
   const concurrency = count(stage?.concurrency, MAX_CONCURRENCY)
   // No successful requests means there was no validated path to time.
   // The independent PING and timer observations can still be complete.
-  const noSuccesses = ok === 0 && input.pathTiming?.count === 0 &&
-    PATH_TIMING_STAGES.every(({key}) => PATH_TIMING_STATS.every(stat => input.pathTiming[key]?.[stat] === null))
+  const noSuccesses = ok === 0 && emptyPathTiming(input.pathTiming)
   if (!stage || stage.requests !== 0 ||
       count(stage.seconds, REDIS_PROBE_MAX_SECONDS) === null ||
       input.phase !== stage.phase || input.profile !== stage.profile ||
@@ -643,6 +692,31 @@ function safeExits(input) {
 function safeOriginPair(input) {
   const source = input && typeof input === 'object' && !Array.isArray(input) ? input : {}
   return Object.fromEntries(['a', 'b'].map((key) => [key, count(source[key], MAX_ORIGIN_COUNT)]))
+}
+
+function safeOriginCounterPair(input) {
+  if (!plainObject(input) || Object.keys(input).length !== 2 ||
+      !own(input, 'a') || !own(input, 'b')) return null
+  const values = {a: count(input.a, MAX_ORIGIN_COUNT), b: count(input.b, MAX_ORIGIN_COUNT)}
+  return Object.values(values).some(value => value === null) ? null : values
+}
+
+function safeOriginResponses(input, receipts) {
+  if (!plainObject(input) || Object.keys(input).length !== 2 ||
+      !own(input, 'a') || !own(input, 'b')) return null
+  const values = {}
+  for (const key of ['a', 'b']) {
+    const source = input[key]
+    if (!plainObject(source) || Object.keys(source).length !== ORIGIN_RESPONSE_FIELDS.length ||
+        ORIGIN_RESPONSE_FIELDS.some(field => !own(source, field))) return null
+    const response = Object.fromEntries(ORIGIN_RESPONSE_FIELDS.map(field => [field, count(source[field], MAX_ORIGIN_COUNT)]))
+    const received = count(receipts?.[key], MAX_ORIGIN_COUNT)
+    if (Object.values(response).some(value => value === null) || received === null ||
+        response.heads > received || response.finished + response.closedAfterHead > response.heads ||
+        response.closedBeforeHead > received - response.heads) return null
+    values[key] = response
+  }
+  return values
 }
 
 function derivedExitRate(exitCount, elapsedMs) {
@@ -826,6 +900,7 @@ function normalizeStep(input, index, context) {
   const ok = count(input.ok)
   const failed = count(input.failed)
   const exits = safeExits(input.exits)
+  const originReceipts = safeOriginPair(input.originReceipts)
   const intervals = safeIntervals(input.intervals)
   const unknownPosts = safeUnknownPosts(input, failed)
   let failures = safeFailureLabels(input.failures)
@@ -856,10 +931,15 @@ function normalizeStep(input, index, context) {
     return Number.isFinite(span) && (span + 0.001 < elapsedMs || Math.abs(span - cpuWindowMs) > 1000)
   })) failures = appendFailure(failures, 'RESOURCE_WINDOW_MISMATCH')
   const pathTiming = target === 'local' ? safePathTiming(input.pathTiming, ok) : null
+  const measuredOrigin = target === 'local' && context.timedOrigin && (pathTiming || ok === 0 && emptyPathTiming(input.pathTiming))
+  const originResponses = measuredOrigin ? safeOriginResponses(input.originResponses, originReceipts) : null
+  const originClientErrors = measuredOrigin ? safeOriginCounterPair(input.originClientErrors) : null
+  const originDroppedConnections = measuredOrigin ? safeOriginCounterPair(input.originDroppedConnections) : null
   const probeFailed = own(input, 'redisProbeFailure')
   const redisProbe = context.redisProbeSupported && plannedSeconds !== null && !probeFailed
     ? safeRedisProbe(input, stage, elapsedMs, context.generatorWorkers, pathTiming)
     : null
+  const rotationWindows = redisProbe ? safeRotationWindows(input.metrics) : []
   if ((context.redisProbeRequested || own(input, 'redisProbe') || probeFailed) && redisProbe === null) {
     failures = appendFailure(failures, 'REDIS_PROBE_UNAVAILABLE')
     const reason = context.redisProbeSupported && REDIS_PROBE_FAILURES.get(input.redisProbeFailure)
@@ -905,7 +985,7 @@ function normalizeStep(input, index, context) {
     hostBusyPercent: target === 'local' ? finiteNumber(input.hostBusyPercent, 0, 100) : null,
     hostCpus: target === 'local' ? count(hostCpus, 65536) : null,
     diagnostic: target === 'local' ? safeProfile(input.diagnostics, ok) : null,
-    originReceipts: safeOriginPair(input.originReceipts),
+    originReceipts,
     originConnections: count(input.originConnections, MAX_ORIGIN_COUNT * 2),
     originAborted: safeOriginPair(input.originAborted),
     originRejected: safeOriginPair(input.originRejected),
@@ -917,7 +997,11 @@ function normalizeStep(input, index, context) {
     processes: Object.fromEntries(context.processKeys.map(name => [name, safeProcess(input.processes?.[name])])),
     callerProcess: generator,
     pathTiming,
+    originResponses,
+    originClientErrors,
+    originDroppedConnections,
     redisProbe,
+    rotationWindows,
     httpOpenings,
     httpOpenRefusals: target === 'local'
       ? safeCounterSet(input?.metrics?.httpOpenRefusals, HTTP_OPEN_REFUSALS) : null,
@@ -1339,7 +1423,7 @@ function normalizeReport(report) {
     input.pathTiming === true && generatorWorkers !== null && generatorWorkers >= 1 &&
     !own(input, 'interruptAfterKiB') && input.observer == null && !own(input, 'testDevicePort') &&
     Array.isArray(input.plan)
-  const context = {target, selector, minExitRps, minEarlyPercent, small256, plan:input.plan, requestedHttpWindowKiB:input.httpWindowKiB,
+  const context = {target, selector, minExitRps, minEarlyPercent, small256, timedOrigin:input.pathTiming === true, plan:input.plan, requestedHttpWindowKiB:input.httpWindowKiB,
     hostCpus:input.host?.cpus, interrupted:input.interruptAfterKiB !== undefined,
     generatorWorkers, redisProbeRequested, redisProbeSupported,
     processKeys:target === 'local' && input.fleet !== undefined ? [...PROCESS_KEYS, 'idleSdk'] : PROCESS_KEYS}
@@ -1996,6 +2080,46 @@ function renderProbeSeconds(steps) {
     ${tables.join('')}</details>`
 }
 
+function rotationWindowObservation(step, window) {
+  const completed = new Map(step.intervals.map(interval => [interval.second, interval.ok]))
+  let slowest = null
+  let peakPing = null
+  for (const probe of step.redisProbe.intervals) {
+    const fromMs = probe.second * 1000
+    const throughMs = fromMs + 1000
+    if (throughMs < window.fromMs || fromMs > window.throughMs) continue
+    const valid = completed.get(probe.second) ?? 0
+    if (slowest === null || valid < slowest) slowest = valid
+    if (peakPing === null || probe.pingMs > peakPing.pingMs) peakPing = probe
+  }
+  return {slowest, peakPing}
+}
+
+function renderRotationWindows(steps) {
+  const entries = steps.flatMap(step => step.rotationWindows.map(window => ({step, window})))
+  if (!entries.length) return ''
+  const visible = entries.slice(0, 8)
+  const rows = visible.map(({step, window}) => {
+    const observation = rotationWindowObservation(step, window)
+    return [
+      formatCount(step.concurrency),
+      `${formatNumber(window.fromMs)} to ${formatNumber(window.throughMs)} ms`,
+      formatCount(window.held),
+      formatCount(window.admitted),
+      observation.slowest === null ? 'Unavailable' : `${formatCount(observation.slowest)} valid/s`,
+      formatPing(observation.peakPing),
+    ]
+  })
+  const truncated = entries.length - visible.length
+  const note = 'The relay held or admitted calls between consecutive observations. Ranges start at the earlier poll and end after the later one. '
+    + 'Times are relative to the scheduled start. The comparison includes every full second that touched the range. '
+    + 'Ranges can overlap, so the same second can appear more than once.'
+    + (truncated ? ` ${formatCount(truncated)} more ranges in the JSON report.` : '')
+  return `${table('Rotation hold windows',
+    ['Workers', 'Sampled range from caller start', 'Held', 'Admitted', 'Slowest full second', 'Max PING'], rows)}
+  <p class="muted">${note}</p>`
+}
+
 function renderRedisProbe(steps, headings) {
   const summaries = steps.map(redisProbeSummary)
   if (!summaries.some(Boolean)) return ''
@@ -2015,7 +2139,7 @@ function renderRedisProbe(steps, headings) {
   ]
   return `${table('Redis timing probe', ['Measure', ...headings], rows)}
   <p class="muted">Observational only. A ≥ marks a PING still waiting at the end of the measurement. The probe includes process scheduling, the Redis socket and Redis. A slow PING cannot distinguish a blocked server from a delayed observer.</p>
-  ${renderProbeSeconds(steps)}`
+  ${renderProbeSeconds(steps)}${renderRotationWindows(steps)}`
 }
 
 function renderMetrics(steps, target, selector, requestedHttpWindowKiB) {
@@ -2030,8 +2154,28 @@ function renderMetrics(steps, target, selector, requestedHttpWindowKiB) {
     ['Rejected requests · Origin A', ...steps.map(s => formatCount(s.originRejected.a))],
     ['Rejected requests · Origin B', ...steps.map(s => formatCount(s.originRejected.b))],
   ]
+  const hasResponses = steps.some(step => step.originResponses)
+  const hasErrors = steps.some(step => step.originClientErrors || step.originDroppedConnections)
+  if (hasResponses) {
+    const outcomes = [
+      ['Response heads queued', 'heads'], ['Responses finished', 'finished'],
+      ['Closed before headers', 'closedBeforeHead'], ['Closed after headers', 'closedAfterHead'],
+    ]
+    for (const [label, field] of outcomes) {
+      originRows.push([label + ' · A / B', ...steps.map(({originResponses}) => originResponses
+        ? formatCount(originResponses.a[field]) + ' / ' + formatCount(originResponses.b[field]) : 'Unavailable')])
+    }
+  }
+  if (hasErrors) {
+    const pair = data => data ? formatCount(data.a) + ' / ' + formatCount(data.b) : 'Unavailable'
+    originRows.push(['Origin client errors · A / B', ...steps.map(step => pair(step.originClientErrors))],
+      ['Connections dropped · A / B', ...steps.map(step => pair(step.originDroppedConnections))])
+  }
   const origin = `${table('Synthetic origin evidence', ['Signal', ...headings], originRows)}
-  <p class="muted">Validated receipts are full measured requests and exclude warm-ups. Aborted bodies and rejected requests are bounded counter deltas since the previous origin snapshot, so they can include warm-up and finalization traffic. Unavailable means the field was absent or invalid, not zero.</p>`
+  <p class="muted">Receipts count requests with accepted bodies and exclude warm-ups. ${hasResponses
+    ? 'A finished response means Node handed the response to the OS. Only the caller verifies delivery. '
+    : ''}Aborted and rejected requests${hasErrors ? ', client errors and dropped connections' : ''}
+  include traffic between snapshots, including warm-up, readiness and shutdown. Unavailable means a field was missing or invalid.</p>`
   const keys = [...new Set(steps.flatMap(s => s.metrics.map(m => m.key)))]
   const rows = keys.map(key => [LOCAL_METRICS[key].label, ...steps.map(s => {
     const metric = s.metrics.find(item => item.key === key)

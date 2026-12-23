@@ -656,13 +656,41 @@ function requester(c, sizes) {
   }};
 }
 
+// Measure the bounds of the existing relay polls only when the independent
+// local timing probe is enabled. The worker start clock is also the basis of
+// its one-second completion buckets. Never return the raw clock values.
+function relaySamples(metrics, c, clock) {
+  const samples = [];
+  const brackets = c.target === 'local' && c.redisProbe === true ? [] : null;
+  return {
+    samples,
+    async read() {
+      const before = brackets && clock();
+      const value = await metrics.sample(c.metricsPort);
+      // Keep the first observation and the most recent endpoint at the cap.
+      const index = Math.min(samples.length, maxMetricSamples - 1);
+      samples[index] = value;
+      if (brackets) brackets[index] = {before, after:clock()};
+    },
+    summarize(started) {
+      const summary = metrics.summarize(samples);
+      if (brackets) {
+        const windows = metrics.rotationWindows(samples, brackets, started, summary.counters?.rotation);
+        if (windows) summary.rotationWindows = windows;
+      }
+      return summary;
+    },
+  };
+}
+
 async function runSingleStep(c, resources) {
   const sizes = validate(c);
   const local = c.target === 'local';
   const metrics = local ? require('./http-load-metrics.cjs') : null;
   const {send, diagnostics, close} = requester(c, sizes);
   const zeroExits = () => ({a:0, b:0, l:0});
-  const samples = [], errors = {}, exits = zeroExits(), warmupExits = zeroExits(), intervals = [];
+  const {samples, read, summarize} = relaySamples(metrics, c, () => performance.now());
+  const errors = {}, exits = zeroExits(), warmupExits = zeroExits(), intervals = [];
   const latency = createHistogram(), first = createHistogram(), tls = createHistogram();
   const transfer = createHistogram(), readGap = createHistogram();
   const window = createHistogram();
@@ -679,11 +707,7 @@ async function runSingleStep(c, resources) {
   let nextStart, intervalOverflow = false;
   const sample = async () => {
     try {
-      const value = await metrics.sample(c.metricsPort);
-      // Keep the first observation and a bounded tail. Counter deltas remain
-      // useful without retaining one object per polling tick indefinitely.
-      if (samples.length < maxMetricSamples) samples.push(value);
-      else samples[maxMetricSamples - 1] = value;
+      await read();
     }
     catch (err) {
       failures.add('METRICS_UNAVAILABLE');
@@ -816,7 +840,7 @@ async function runSingleStep(c, resources) {
     let summary;
     if (metrics && samples.length >= 2) {
       try {
-        summary = metrics.summarize(samples);
+        summary = summarize(started);
         const failure = sessionsFailureCode(c, summary);
         if (failure) failures.add(failure);
       } catch { failures.add('METRICS_INVALID'); }
@@ -1297,13 +1321,11 @@ async function runParallelStep(c, sizes, callerOnly, resources) {
   }));
 
   let polling, sampler;
-  const samples = [];
+  const {samples, read, summarize} = relaySamples(metrics, c, process.hrtime.bigint);
   const sample = async () => {
     if (!metrics) return;
     try {
-      const value = await metrics.sample(c.metricsPort);
-      if (samples.length < maxMetricSamples) samples.push(value);
-      else samples[maxMetricSamples - 1] = value;
+      await read();
     } catch (error) {
       aggregate.failures.add('METRICS_UNAVAILABLE');
       if (error.code === 'LOCAL_PORT') {
@@ -1358,7 +1380,7 @@ async function runParallelStep(c, sizes, callerOnly, resources) {
       await sample();
       if (samples.length >= 2) {
         try {
-          summary = metrics.summarize(samples);
+          summary = summarize(startNs);
           const failure = sessionsFailureCode(c, summary);
           if (failure) aggregate.failures.add(failure);
         } catch { aggregate.failures.add('METRICS_INVALID'); }

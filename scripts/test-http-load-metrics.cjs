@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 const { test } = require('node:test');
 
-const { sample, summarize, rampSummary } = require('./http-load-metrics.cjs');
+const { sample, summarize, rampSummary, rotationWindows } = require('./http-load-metrics.cjs');
 
 const SERIES = [
   '# HELP tunnel_relay_ready ready',
@@ -348,6 +348,65 @@ test('HTTP OPEN refusal counters reject partial, duplicate and unknown evidence'
   } finally {
     await close(changing);
   }
+});
+
+test('rotation windows bracket only changing adjacent scrapes and preserve deltas', () => {
+  const samples = [
+    {metrics:{rotation:{freezeHoldHeld:0, freezeHoldAdmitted:0}}},
+    {metrics:{rotation:{freezeHoldHeld:2, freezeHoldAdmitted:1}}},
+    {metrics:{rotation:{freezeHoldHeld:2, freezeHoldAdmitted:1}}},
+    {metrics:{rotation:{freezeHoldHeld:4, freezeHoldAdmitted:4}}},
+  ];
+  const brackets = [
+    {before:900, after:910},
+    {before:1900, after:1910},
+    {before:2900, after:2910},
+    {before:3900, after:3910},
+  ];
+  assert.deepEqual(
+    rotationWindows(samples, brackets, 1_000, {freezeHoldHeld:4, freezeHoldAdmitted:4}),
+    [
+      {fromMs:-100, throughMs:910, held:2, admitted:1},
+      {fromMs:1_900, throughMs:2_910, held:2, admitted:3},
+    ],
+  );
+  assert.deepEqual(
+    rotationWindows(
+      [{metrics:{rotation:{freezeHoldHeld:4, freezeHoldAdmitted:4}}},
+       {metrics:{rotation:{freezeHoldHeld:5, freezeHoldAdmitted:7}}}],
+      [{before:10n, after:20n}, {before:1_000_000_010n, after:1_000_001_010n}],
+      10n,
+      {freezeHoldHeld:1, freezeHoldAdmitted:3},
+    ),
+    [{fromMs:0, throughMs:1_001, held:1, admitted:3}],
+  );
+});
+
+test('rotation windows omit unsafe or incomplete optional diagnostics', () => {
+  const samples = [
+    {metrics:{rotation:{freezeHoldHeld:0, freezeHoldAdmitted:0}}},
+    {metrics:{rotation:{freezeHoldHeld:1, freezeHoldAdmitted:0}}},
+  ];
+  const brackets = [{before:0, after:1}, {before:2, after:3}];
+  const totals = {freezeHoldHeld:1, freezeHoldAdmitted:0};
+  const zero = {freezeHoldHeld:0, freezeHoldAdmitted:0};
+  assert.deepEqual(rotationWindows([samples[0], samples[0]], brackets, 0, zero), []);
+  for (const second of [{before:0, after:3}, {before:3, after:2}, {before:2, after:780_001},
+                        {before:2, after:NaN}, {before:1, after:2n}]) {
+    assert.equal(rotationWindows(samples, [brackets[0],second], 0, totals), undefined);
+  }
+  assert.equal(rotationWindows(samples.toReversed(), brackets, 0, totals), undefined);
+  assert.equal(rotationWindows(samples, brackets, 0, {freezeHoldHeld:0, freezeHoldAdmitted:0}), undefined);
+  assert.equal(rotationWindows([
+    samples[0],
+    {metrics:{rotation:{freezeHoldHeld:Number.MAX_SAFE_INTEGER + 1, freezeHoldAdmitted:0}}},
+  ], brackets, 0, {freezeHoldHeld:1, freezeHoldAdmitted:0}), undefined);
+  assert.equal(rotationWindows(samples, brackets.slice(0, 1), 0, {freezeHoldHeld:1, freezeHoldAdmitted:0}), undefined);
+  assert.equal(
+    rotationWindows(samples, [{before:-121_000, after:-120_999}, brackets[1]], 0,
+      {freezeHoldHeld:1, freezeHoldAdmitted:0}),
+    undefined,
+  );
 });
 
 test('exit journal notices and repeated admission waits use independent counters', async () => {

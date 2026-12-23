@@ -738,6 +738,84 @@ test('allows a short failed run when its probe covers one full second', () => {
   assert.match(html, /class="fail">Fail/)
 })
 
+test('shows bounded rotation hold windows beside valid Redis timing', () => {
+  const stats = (mean) => ({mean, p50:mean, p95:mean, p99:mean, max:mean})
+  const pathTiming = {
+    count:2500, toOriginMs:stats(1), uploadMs:stats(1), originMs:stats(1),
+    toHeadersMs:stats(1), receiveMs:stats(1), totalMs:stats(5),
+  }
+  const timed = step({phase:0, generatorWorkers:1, elapsedMs:3400,
+    attempted:2600, ok:2500, failed:100, errors:{TIMEOUT:100}, failures:['REQUEST_ERRORS'],
+    intervals:[
+      {second:0, ok:900, failed:50, p95Ms:1},
+      {second:2, ok:1100, failed:50, p95Ms:1},
+      {second:3, ok:500, failed:0, p95Ms:1},
+    ], pathTiming, metrics:{counters:{rotation:{freezeHoldHeld:6, freezeHoldAdmitted:6}}},
+    redisProbe:{startUncertaintyMs:7, pingCount:10, timerCount:20,
+      intervals:[
+        {second:0, pingMs:21, timerLateMs:5},
+        {second:1, pingMs:19, timerLateMs:20},
+        {second:2, pingMs:30, timerLateMs:25},
+      ]},
+  })
+  timed.metrics.rotationWindows = [
+    {fromMs:-50, throughMs:1250, held:3, admitted:1},
+    {fromMs:900, throughMs:2300, held:2, admitted:4},
+    {fromMs:5000, throughMs:6000, held:1, admitted:1},
+  ]
+  const html = render(report({connection:'h2', pathTiming:true, redisProbe:true, generatorWorkers:1,
+    plan:[{phase:0, profile:'small', concurrency:4, requests:0, rate:1000, seconds:3}],
+    requestedSteps:1, steps:[timed]}))
+  assert.match(html, /Redis timing probe/)
+  const section = html.split('<caption>Rotation hold windows</caption>')[1].split('</table>')[0]
+  assert.match(section, /-50 to 1,250 ms/)
+  assert.match(section, /<td>3<\/td><td>1<\/td>/)
+  assert.match(section, /0 valid\/s/)
+  assert.match(section, /21 ms/)
+  assert.match(section, /5,000 to 6,000 ms/)
+  assert.match(section, /Unavailable/)
+  assert.match(html, /earlier poll/)
+  assert.match(html, /Ranges can overlap/)
+  assert.doesNotMatch(section, /6<\/td>/)
+})
+
+test('ignores absent or malformed rotation windows without hiding the probe', () => {
+  const stats = (mean) => ({mean, p50:mean, p95:mean, p99:mean, max:mean})
+  const pathTiming = {count:100, toOriginMs:stats(1), uploadMs:stats(1), originMs:stats(1),
+    toHeadersMs:stats(1), receiveMs:stats(1), totalMs:stats(5)}
+  const probe = {startUncertaintyMs:1, pingCount:1, timerCount:1,
+    intervals:[{second:0, pingMs:1, timerLateMs:1}, {second:1, pingMs:1, timerLateMs:1}]}
+  const base = step({phase:0, generatorWorkers:1, elapsedMs:2100, attempted:100, ok:100, failed:0,
+    errors:{}, failures:[], intervals:[{second:0, ok:100, failed:0}], pathTiming, redisProbe:probe,
+    metrics:{counters:{rotation:{freezeHoldHeld:3, freezeHoldAdmitted:2}}}})
+  const show = (windows, counters = base.metrics.counters) => render(report({connection:'h2', pathTiming:true,
+    redisProbe:true, generatorWorkers:1, plan:[{phase:0, profile:'small', concurrency:4, requests:0, rate:1000, seconds:2}],
+    requestedSteps:1, steps:[{...base, metrics:{...base.metrics, counters, rotationWindows:windows}}]}))
+  assert.match(show([]), /Redis timing probe/)
+  assert.doesNotMatch(show([]), /Rotation hold windows/)
+  const bad = [
+    [{fromMs:0, throughMs:10, held:1, admitted:1, extra:'diagnostic-payload'}],
+    [{fromMs:10, throughMs:0, held:1, admitted:1}],
+    [{fromMs:10, throughMs:20, held:1, admitted:1}, {fromMs:9, throughMs:21, held:2, admitted:1}],
+    [{fromMs:0, throughMs:10, held:0, admitted:0}],
+    [{fromMs:-120001, throughMs:10, held:1, admitted:1}],
+    [{fromMs:0, throughMs:10, held:'diagnostic-payload', admitted:1}],
+    Array.from({length:700}, () => ({fromMs:0, throughMs:1, held:1, admitted:1})),
+  ]
+  for (const windows of bad) {
+    const html = show(windows)
+    assert.match(html, /Redis timing probe/)
+    assert.doesNotMatch(html, /Rotation hold windows|diagnostic-payload/)
+  }
+  const mismatch = show([{fromMs:0, throughMs:10, held:1, admitted:1}],
+    {rotation:{freezeHoldHeld:2, freezeHoldAdmitted:1}})
+  assert.match(mismatch, /Redis timing probe/)
+  assert.doesNotMatch(mismatch, /Rotation hold windows/)
+  const remote = render(report({target:'aws', redisProbe:true, steps:[{...base,
+    metrics:{...base.metrics, rotationWindows:[{fromMs:0, throughMs:10, held:3, admitted:2}]}}]}))
+  assert.doesNotMatch(remote, /Rotation hold windows|5,000 to 6,000 ms/)
+})
+
 test('caller, Redis, tunnel and origin delays stay distinct in local HTTP/2 reports', () => {
   const base = {connection:'h2', callerRttMs:50, redisRttMs:2, tunnelRttMs:100, delayMs:10}
   const html = render(report(base))
@@ -1292,6 +1370,70 @@ test('shows bounded local origin evidence, including failed-step receipt diagnos
   assert.match(html, />5</)
   assert.match(html, /receipt reconciliation failed/)
   assert.match(html, /exclude warm-ups/)
+})
+
+test('shows validated origin response stages beside local receipts', () => {
+  const stats = {mean:1, p50:1, p95:1, p99:1, max:1}
+  const html = render(report({pathTiming:true, steps:[measuredStep({
+    pathTiming:{count:200, toOriginMs:stats, uploadMs:stats, originMs:stats,
+      toHeadersMs:stats, receiveMs:stats, totalMs:{...stats, mean:5, max:5}},
+    originReceipts:{a:100, b:100},
+    originResponses:{
+      a:{heads:90, finished:80, closedBeforeHead:5, closedAfterHead:10},
+      b:{heads:80, finished:70, closedBeforeHead:20, closedAfterHead:10},
+    },
+    originClientErrors:{a:2, b:3},
+    originDroppedConnections:{a:4, b:5},
+  })]}))
+  assert.match(html, /Response heads queued · A \/ B/)
+  assert.match(html, /Responses finished · A \/ B/)
+  assert.match(html, /Closed before headers · A \/ B/)
+  assert.match(html, /Closed after headers · A \/ B/)
+  assert.match(html, /Origin client errors · A \/ B/)
+  assert.match(html, /90 \/ 80/)
+  assert.match(html, /80 \/ 70/)
+  assert.match(html, /5 \/ 20/)
+  assert.match(html, /10 \/ 10/)
+  assert.match(html, /2 \/ 3/)
+  assert.match(html, /4 \/ 5/)
+  assert.match(html, /accepted bodies/)
+  assert.match(html, /handed the response to the OS/)
+  assert.match(html, /warm-up, readiness and shutdown/)
+  assert.match(html, /Only the caller verifies delivery/)
+})
+
+test('suppresses partial or invalid origin response diagnostics without raw data', () => {
+  const stats = {mean:1, p50:1, p95:1, p99:1, max:1}
+  const pathTiming = {count:200, toOriginMs:stats, uploadMs:stats, originMs:stats,
+    toHeadersMs:stats, receiveMs:stats, totalMs:{...stats, mean:5, max:5}}
+  const valid = {
+    a:{heads:90, finished:80, closedBeforeHead:5, closedAfterHead:10},
+    b:{heads:80, finished:70, closedBeforeHead:20, closedAfterHead:10},
+  }
+  const show = (changes = {}, extra = {}) => render(report({pathTiming:true, ...extra, steps:[measuredStep({
+    pathTiming, originReceipts:{a:100, b:100}, originResponses:valid, ...changes,
+  })]}))
+  assert.doesNotMatch(show({originResponses:undefined}), /Response heads queued · A \/ B/)
+  for (const originResponses of [
+    {...valid, a:{...valid.a, extra:'secret'}},
+    {...valid, a:{...valid.a, heads:101}},
+    {...valid, a:{...valid.a, finished:81, closedAfterHead:10}},
+    {...valid, b:{...valid.b, closedBeforeHead:21}},
+    {...valid, b:{...valid.b, heads:'secret'}},
+    {a:valid.a},
+  ]) {
+    const html = show({originResponses})
+    assert.doesNotMatch(html, /Response heads queued|secret/)
+  }
+  for (const pair of [{a:1}, {a:-1, b:2}, {a:1.5, b:2}, {a:'secret', b:2}, {a:1, b:2, extra:3}]) {
+    const html = show({originClientErrors:pair})
+    assert.doesNotMatch(html, /Origin client errors|secret/)
+  }
+  const noTiming = show({pathTiming:undefined, originResponses:undefined,
+    originClientErrors:{a:1, b:2}, originDroppedConnections:{a:3, b:4}})
+  assert.doesNotMatch(noTiming, /Response heads queued|Origin client errors/)
+  const remote = show({originClientErrors:{a:1, b:2}, originDroppedConnections:{a:3, b:4}}, {target:'aws'})
+  assert.doesNotMatch(remote, /Response heads queued|Origin client errors|accepted bodies/)
 })
 
 test('keeps missing or hostile origin diagnostics unavailable and suppresses them remotely', () => {

@@ -1,5 +1,6 @@
 """Focused receipt protocol and fail-fast tests; no operator bundle or network."""
 from importlib.util import module_from_spec, spec_from_file_location
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -18,6 +19,18 @@ SUMMARY = {
         "50": {"received": 2, "unique": 2, "duplicates": 0, "connections": 1},
     },
 }
+
+
+def response_summary(*, client_errors=0, dropped_connections=0, counters=None):
+    phases = {
+        "0": {"received": 1, "unique": 1, "duplicates": 0, "connections": 1},
+        "50": {"received": 2, "unique": 2, "duplicates": 0, "connections": 1},
+    }
+    counters = counters or {"0": [1, 1, 0, 0], "50": [2, 2, 0, 0]}
+    return {"invalid": 0, "aborted": 0, "rejected": 0, "phases": phases,
+            "responseCounters": {"clientErrors": client_errors,
+                                  "droppedConnections": dropped_connections,
+                                  "phases": counters}}
 
 
 class FakeInput:
@@ -105,6 +118,60 @@ class ReceiptProtocol(unittest.TestCase):
             self.assertEqual(origin.last_delta, {"invalid": 1, "aborted": 1, "rejected": 2})
             origin.finish()
         self.assertEqual(origin.last_delta, {"invalid": 0, "aborted": 0, "rejected": 0})
+
+    def test_response_counter_snapshot_can_be_incomplete_but_finish_must_be_terminal(self):
+        lines = [
+            (json.dumps(response_summary(client_errors=2, dropped_connections=1,
+                                         counters={"0": [1, 0, 0, 0], "50": [2, 1, 0, 0]})
+                       ).encode() + b"\n"),
+            (json.dumps(response_summary(client_errors=2, dropped_connections=1)).encode() + b"\n"),
+        ]
+        process = FakeProcess(lines)
+        origin = load.Origin.__new__(load.Origin)
+        origin.child = SimpleNamespace(process=process)
+        origin.finished = False
+        with patch.object(load.select, "select", return_value=([process.stdout], [], [])):
+            origin.snapshot()
+            self.assertEqual(origin.last_response_delta, {"clientErrors": 2, "droppedConnections": 1})
+            origin.finish()
+        self.assertEqual(origin.last_response_delta, {"clientErrors": 0, "droppedConnections": 0})
+
+    def test_response_counter_schema_is_bounded_and_disappearing_data_fails_closed(self):
+        base = response_summary()
+        invalid = [
+            {**base, "responseCounters": {"clientErrors": 0, "droppedConnections": 0,
+                                           "phases": {"0": [2, 1, 0, 0], "50": [2, 2, 0, 0]}}},
+            {**base, "responseCounters": {"clientErrors": 0, "droppedConnections": 0,
+                                           "phases": {"0": [1, 1, 0], "50": [2, 2, 0, 0]}}},
+            {**base, "responseCounters": {"clientErrors": 0, "droppedConnections": 0,
+                                           "phases": {"0": [1, 0, 0, 0], "50": [2, 1, 0, 0]}}},
+        ]
+        for summary in invalid[:2]:
+            with self.subTest(summary=summary), self.assertRaises(load.LoadError):
+                load.validated_response_counters(summary)
+        with self.assertRaises(load.LoadError):
+            load.validated_response_counters(invalid[2], final=True)
+
+        process = FakeProcess([(json.dumps(response_summary()).encode() + b"\n"),
+                               (json.dumps(SUMMARY).encode() + b"\n")])
+        origin = load.Origin.__new__(load.Origin)
+        origin.child = SimpleNamespace(process=process)
+        origin.finished = False
+        with patch.object(load.select, "select", return_value=([process.stdout], [], [])):
+            origin.snapshot()
+            with self.assertRaises(load.LoadError):
+                origin.finish()
+
+    def test_response_events_and_phase_totals_never_regress(self):
+        origin = load.Origin.__new__(load.Origin)
+        origin.track_responses = True
+        with self.assertRaises(load.LoadError):
+            origin._response_delta(None)
+        origin.last_responses = load.validated_response_counters(response_summary(client_errors=2))
+        for snapshot in (response_summary(client_errors=1),
+                         response_summary(client_errors=2, counters={"0": [1, 0, 0, 1], "50": [2, 2, 0, 0]})):
+            with self.assertRaises(load.LoadError):
+                origin._response_delta(load.validated_response_counters(snapshot))
 
     def test_reconciliation_does_not_duplicate_fixed_failures(self):
         duplicate = {
@@ -223,6 +290,42 @@ class ReceiptProtocol(unittest.TestCase):
                        {"a": {"invalid": 0, "aborted": 0, "rejected": 1},
                         "b": {"invalid": 0, "aborted": 0, "rejected": 0}})
         self.assertIn("RECEIPT_RECONCILIATION_FAILED", item["failures"])
+
+    def test_response_counters_map_measured_phase_and_step_local_deltas(self):
+        item = step()
+        origins = {
+            "a": response_summary(client_errors=3, dropped_connections=2,
+                                  counters={"0": [1, 1, 0, 0], "50": [2, 2, 0, 0]}),
+            "b": response_summary(counters={"0": [0, 0, 0, 0], "50": [0, 0, 0, 0]}),
+        }
+        load.reconcile([item], origins, 2,
+                       response_deltas={"a": {"clientErrors": 3, "droppedConnections": 2},
+                                        "b": {"clientErrors": 0, "droppedConnections": 0}})
+        self.assertEqual(item["originResponses"], {
+            "a": {"heads": 1, "finished": 1, "closedBeforeHead": 0, "closedAfterHead": 0},
+            "b": {"heads": 0, "finished": 0, "closedBeforeHead": 0, "closedAfterHead": 0},
+        })
+        self.assertEqual(item["originClientErrors"], {"a": 3, "b": 0})
+        self.assertEqual(item["originDroppedConnections"], {"a": 2, "b": 0})
+        load.reconcile([item], origins, 2,
+                       response_deltas={"a": {"clientErrors": 0, "droppedConnections": 0},
+                                        "b": {"clientErrors": 0, "droppedConnections": 0}})
+        self.assertEqual(item["originClientErrors"], {"a": 3, "b": 0})
+
+    def test_response_counters_preserve_all_zero_measured_phases(self):
+        item = step()
+        item.update(ok=0, attempted=0, exits={"a": 0, "b": 0, "l": 0})
+        idle = response_summary(counters={"50": [0, 0, 0, 0]})
+        del idle["phases"]["0"]
+        origins = {"a": response_summary(counters={"0": [0, 0, 0, 0], "50": [0, 0, 0, 0]}),
+                   "b": idle}
+        load.reconcile([item], origins, 2,
+                       response_deltas={"a": {"clientErrors": 0, "droppedConnections": 0},
+                                        "b": {"clientErrors": 0, "droppedConnections": 0}})
+        self.assertEqual(item["originResponses"], {
+            "a": {"heads": 0, "finished": 0, "closedBeforeHead": 0, "closedAfterHead": 0},
+            "b": {"heads": 0, "finished": 0, "closedBeforeHead": 0, "closedAfterHead": 0},
+        })
 
 
 class LocalProfileStops(unittest.TestCase):

@@ -83,11 +83,17 @@ function createOrigin({label, uploadBytes, downloadBytes, delayMs, close = false
   const upload = payload(shared || allProfiles ? 1048576 : uploadBytes, 0x78);
   const download = payload(shared || allProfiles ? 4194304 : downloadBytes, 0x7a);
   const phases = {}, receipts = {};
+  const responseCounters = pathTiming ? {
+    clientErrors: 0,
+    droppedConnections: 0,
+    phases: {},
+  } : undefined;
   const seenSockets = new WeakSet();
   // `invalid` remains the legacy 400 counter; rejected also includes bounded
   // capacity refusals, while aborted is reserved for interrupted request bodies.
   const counters = {aborted:0, rejected:0};
   let invalid = 0, active = 0, stopping = false;
+  let drained;
 
   function increment(name) {
     if (counters[name] < MAX_COUNTER) ++counters[name];
@@ -95,6 +101,27 @@ function createOrigin({label, uploadBytes, downloadBytes, delayMs, close = false
 
   function incrementInvalid() {
     if (invalid < MAX_COUNTER) ++invalid;
+  }
+
+  // One compact array per accepted phase fits the bounded receipt pipe:
+  // heads queued, finish, close before headers, close after headers.
+  // Only the last three are mutually exclusive. An HTTP finish means
+  // Node handed the response to the OS. The caller checks receipt.
+  function trackResponse(phase, res) {
+    const counts = responseCounters.phases[phase] ??= [0, 0, 0, 0];
+    let terminal = false;
+    function end(index) {
+      if (terminal) return;
+      terminal = true;
+      if (counts[index] < MAX_COUNTER) ++counts[index];
+    }
+    // The peer may have gone away while we were reading the upload.
+    if (res.destroyed) end(2);
+    else {
+      res.once('finish', () => end(1));
+      res.once('close', () => end(res.headersSent ? 3 : 2));
+    }
+    return counts;
   }
 
   function mark(phase, index, socket) {
@@ -156,7 +183,9 @@ function createOrigin({label, uploadBytes, downloadBytes, delayMs, close = false
     if (active >= (shared ? 8 : 128)) return reject(429);
 
     ++active;
-    res.once('close', () => --active);
+    res.once('close', () => {
+      if (--active === 0) drained?.();
+    });
     if (up) {
       const body = await validBody(req, upload.subarray(0,up));
       if (body === 'aborted') return abort();
@@ -164,6 +193,7 @@ function createOrigin({label, uploadBytes, downloadBytes, delayMs, close = false
     }
     const pathBody = pathTiming ? process.hrtime.bigint() : undefined;
     mark(phase, index, req.socket);
+    const response = responseCounters && trackResponse(phase, res);
     if (delayMs) await delay(delayMs);
     if (res.destroyed) return;
     const prefix = label + ':' + phase + ':' + index + '\n';
@@ -175,6 +205,7 @@ function createOrigin({label, uploadBytes, downloadBytes, delayMs, close = false
       responseHeaders.etag = `\"${pathEntry}:${pathBody}:${pathReady}\"`;
     }
     res.writeHead(200, responseHeaders);
+    if (response && response[0] < MAX_COUNTER) ++response[0];
     res.write(prefix);
     sendBody(res, download.subarray(0, down));
   }
@@ -187,13 +218,31 @@ function createOrigin({label, uploadBytes, downloadBytes, delayMs, close = false
     }));
   server.maxConnections = shared ? 32 : 256;
   server.setTimeout(15000, socket => socket.destroy());
-  server.on('clientError', (_, socket) => socket.destroy());
-  const summary = () => ({invalid, ...counters, phases});
+  if (responseCounters) {
+    server.on('drop', () => {
+      if (responseCounters.droppedConnections < MAX_COUNTER) ++responseCounters.droppedConnections;
+    });
+  }
+  server.on('clientError', (_, socket) => {
+    if (responseCounters && responseCounters.clientErrors < MAX_COUNTER) ++responseCounters.clientErrors;
+    socket.destroy();
+  });
+  const summary = () => ({invalid, ...counters, phases, ...(responseCounters ? {responseCounters} : {})});
   server.shutdown = async () => {
     stopping = true;
     const timeout = setTimeout(() => server.closeAllConnections(), 5000);
     try { await new Promise(resolve => server.close(resolve)); }
     finally { clearTimeout(timeout); }
+    // The server can close before a reset response emits 'close'. Drain
+    // those callbacks before taking the final snapshot. A missing event
+    // leaves an incomplete counter for the parent to reject.
+    if (responseCounters && active) {
+      await new Promise(resolve => {
+        const deadline = setTimeout(resolve, 500);
+        drained = () => { clearTimeout(deadline); resolve(); };
+      });
+      drained = undefined;
+    }
     return summary();
   };
   return {server, summary};

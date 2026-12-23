@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const net = require('node:net');
+const {once} = require('node:events');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const test = require('node:test');
@@ -72,6 +73,29 @@ function abortedUpload(port) {
       socket.end('POST /load/2/10?upload=4&download=5 HTTP/1.1\r\n' +
         'Host: 127.0.0.1\r\nConnection: close\r\nContent-Length: 4\r\n\r\nx');
     });
+  });
+}
+
+function malformedClient(port) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({host:'127.0.0.1', port});
+    let settled = false;
+    const finish = () => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    };
+    socket.once('close', finish);
+    socket.once('error', finish);
+    socket.setTimeout(3000, () => {
+      if (!settled) {
+        settled = true;
+        socket.destroy();
+        reject(new Error('origin did not close malformed request'));
+      }
+    });
+    socket.once('connect', () => socket.end('not-http-request\r\n\r\n'));
   });
 }
 
@@ -154,13 +178,42 @@ function listen(server) {
   });
 }
 
+function interruptResponse(origin, port, phase, beforeHead) {
+  return new Promise((resolve, reject) => {
+    const client = http.request({
+      host:'127.0.0.1', port, method:'POST', agent:false,
+      path:`/load/${phase}/0?upload=4&download=4194304`,
+      headers:{connection:'close', 'content-length':'4'},
+    });
+    let closing = false;
+    client.once('error', error => { if (!closing) reject(error); });
+    client.once('close', () => closing ? resolve() : reject(Error('unexpected close')));
+    client.once('response', response => {
+      if (beforeHead) reject(Error('unexpected response'));
+      closing = true;
+      response.destroy();
+    });
+    client.end(Buffer.alloc(4, 0x78));
+    if (beforeHead) {
+      // Wait for the receipt, then close during the configured delay.
+      function check() {
+        if (client.destroyed) return;
+        if (!origin.summary().phases[phase]?.received) return setImmediate(check);
+        closing = true;
+        client.destroy();
+      }
+      setImmediate(check);
+    }
+  });
+}
+
 test('CLI reports early exit without waiting for the readiness deadline', async (t) => {
   await assert.rejects(startCli(t, 0, 'a', 0, 4, 0), /origin exited before readiness/);
 });
 
 test('CLI status and fixed GET profile are exact and aggregate only', async (t) => {
   const port = await freePort();
-  const running = await startCli(t, port, 'a', 0, 4, 0);
+  const running = await startCli(t, port, 'a', 0, 4, 0, ['--path-timing']);
 
   const status = await request(port, { path: '/status?detail=1' });
   assert.equal(status.statusCode, 200);
@@ -185,6 +238,11 @@ test('CLI status and fixed GET profile are exact and aggregate only', async (t) 
   assert.equal(stopped.summary.aborted, 0);
   assert.equal(stopped.summary.rejected, 2);
   assert.deepEqual(stopped.summary.phases['0'], { received: 2, unique: 1, duplicates: 1, connections: 2 });
+  assert.deepEqual(stopped.summary.responseCounters, {
+    clientErrors: 0,
+    droppedConnections: 0,
+    phases: {'0': [2, 2, 0, 0]},
+  });
   assert.doesNotMatch(stopped.stdout, /fixture-header-marker/);
   assert.equal(stopped.stderr, '');
 });
@@ -293,15 +351,75 @@ test('shared factory supports guest probes, four profiles, and an eight-request 
   assert.equal(summary.invalid, 1);
   assert.equal(summary.aborted, 0);
   assert.equal(summary.rejected, 2);
+  assert.equal(summary.responseCounters, undefined);
   assert.equal(summary.phases['3'].received, 4);
   assert.equal(summary.phases['4'].received, 8);
   assert.equal(summary.phases['4'].unique, 0);
   assert.equal(summary.phases['4'].duplicates, 0);
 });
 
+test('origin connection limit can drop a socket before any HTTP receipt', {timeout:10000}, async () => {
+  const { createOrigin } = require('./http-load-origin.cjs');
+  const origin = createOrigin({label:'a', uploadBytes:0, downloadBytes:256, delayMs:0, pathTiming:true});
+  const port = await listen(origin.server);
+  origin.server.maxConnections = 1;
+  const first = once(origin.server, 'connection');
+  const open = net.createConnection({host:'127.0.0.1', port});
+  let extra;
+  try {
+    await first;
+    const drop = once(origin.server, 'drop');
+    extra = net.createConnection({host:'127.0.0.1', port});
+    extra.on('error', () => {}); // The refused connection can receive a reset.
+    await drop;
+    assert.equal(origin.summary().responseCounters.droppedConnections, 1);
+    assert.deepEqual(origin.summary().phases, {});
+  } finally {
+    extra?.destroy();
+    open.destroy();
+    await origin.server.shutdown();
+  }
+});
+
+test('path timing response counters classify finished and peer-closed responses', {timeout:10000}, async () => {
+  const { createOrigin } = require('./http-load-origin.cjs');
+  const origin = createOrigin({
+    label: 'a', uploadBytes: 4, downloadBytes: 4194304, delayMs: 150, pathTiming: true,
+  });
+  const port = await listen(origin.server);
+  try {
+    const normal = await request(port, {
+      method: 'POST',
+      path: '/load/0/0?upload=4&download=4194304',
+      headers: {'content-length': '4'},
+    }, Buffer.alloc(4, 0x78));
+    assert.equal(normal.statusCode, 200);
+    // Interrupting the later responses can also produce a clientError
+    // after the local client closes. Isolate the malformed request first.
+    assert.equal(origin.summary().responseCounters.clientErrors, 0);
+    await malformedClient(port);
+    assert.equal(origin.summary().responseCounters.clientErrors, 1);
+    await interruptResponse(origin, port, 1, true);
+    await interruptResponse(origin, port, 2, false);
+  } finally {
+    const summary = await origin.server.shutdown();
+    assert.ok(summary.responseCounters.clientErrors >= 1);
+    assert.equal(summary.responseCounters.droppedConnections, 0);
+    assert.deepEqual(summary.responseCounters.phases, {
+      '0': [1, 1, 0, 0],
+      '1': [0, 0, 1, 0],
+      '2': [1, 0, 0, 1],
+    });
+    for (const counts of Object.values(summary.responseCounters.phases)) {
+      assert.equal(counts.length, 4);
+      assert.ok(counts.every((value) => Number.isSafeInteger(value) && value >= 0 && value <= 1000000));
+    }
+  }
+});
+
 test('all-profile CLI accepts only the four exact sizes and keeps duplicate receipts', async (t) => {
   const port = await freePort();
-  const running = await startCli(t, port, 'a', 0, 0, 0, ['--all']);
+  const running = await startCli(t, port, 'a', 0, 0, 0, ['--all', '--path-timing']);
   const profiles = [[0, 256], [65536, 65536], [1048576, 256], [0, 4194304]];
   for (const [index, [uploadBytes, downloadBytes]] of profiles.entries()) {
     const response = await request(port, {
@@ -328,6 +446,13 @@ test('all-profile CLI accepts only the four exact sizes and keeps duplicate rece
   assert.equal(stopped.summary.rejected, 4);
   assert.deepEqual(stopped.summary.phases['0'], {received: 2, unique: 1, duplicates: 1, connections: 2});
   assert.deepEqual(Object.keys(stopped.summary.phases), ['0', '1', '2', '3', '50']);
+  assert.deepEqual(stopped.summary.responseCounters.phases, {
+    '0': [2, 2, 0, 0],
+    '1': [1, 1, 0, 0],
+    '2': [1, 1, 0, 0],
+    '3': [1, 1, 0, 0],
+    '50': [1, 1, 0, 0],
+  });
 });
 
 test('CLI EOF performs bounded cleanup and prints one aggregate line', async (t) => {

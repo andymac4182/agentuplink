@@ -1076,12 +1076,46 @@ class Plans(unittest.TestCase):
         self.assertEqual(step["originReceipts"], {"a": 1, "b": 1})
         self.assertEqual(step["originConnections"], 2)
         self.assertEqual(step["failures"], [])
+        self.assertNotIn("originResponses", step)
         origins["a"]["phases"]["0"].update(received=2, duplicates=1)
         load.reconcile([step], origins, 2)
         self.assertEqual(step["failures"], ["DUPLICATE_RECEIPT", "RECEIPT_MISMATCH"])
         origins["a"]["phases"]["3"] = receipt
         with self.assertRaises(load.LoadError):
             load.reconcile([step], origins, 2)
+
+    def test_path_timing_origin_response_counters_are_exact_and_step_local(self):
+        def origin(client_errors, dropped, measured, *, omit_measured=False):
+            phases = {
+                "0": {"received": 1, "unique": 1, "duplicates": 0, "connections": 1},
+                "50": {"received": 2, "unique": 2, "duplicates": 0, "connections": 1},
+            }
+            response_phases = {"0": measured, "50": [2, 2, 0, 0]}
+            if omit_measured:
+                del phases["0"]
+                del response_phases["0"]
+            return {
+                "invalid": 0,
+                "phases": phases,
+                "responseCounters": {
+                    "clientErrors": client_errors, "droppedConnections": dropped,
+                    "phases": response_phases,
+                },
+            }
+
+        step = result()
+        origins = {"a": origin(2, 1, [1, 1, 0, 0]),
+                   "b": origin(0, 0, [0, 0, 0, 0], omit_measured=True)}
+        step["exits"]["b"] = 0
+        load.reconcile([step], origins, 2,
+                       response_deltas={"a": {"clientErrors": 2, "droppedConnections": 1},
+                                        "b": {"clientErrors": 0, "droppedConnections": 0}})
+        self.assertEqual(step["originResponses"], {
+            "a": {"heads": 1, "finished": 1, "closedBeforeHead": 0, "closedAfterHead": 0},
+            "b": {"heads": 0, "finished": 0, "closedBeforeHead": 0, "closedAfterHead": 0},
+        })
+        self.assertEqual(step["originClientErrors"], {"a": 2, "b": 0})
+        self.assertEqual(step["originDroppedConnections"], {"a": 1, "b": 0})
 
     def test_reconnection_is_not_counted_as_rotation(self):
         before = {"a": ("a", 1, 1, 1), "b": ("b", 2, 2, 0)}
