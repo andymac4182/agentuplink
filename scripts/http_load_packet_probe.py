@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 
+from http_load_packet_plan import TCP_LIMITS
 
 PORT = 26318
 LOOPBACK = "127.0.0.1"
@@ -27,7 +28,7 @@ def query(*command):
 
 
 def check_namespace(mode):
-    require(mode in ("delay", "loss", "wide", "access"), "Unknown test mode")
+    require(mode in ("delay", "loss", "access", *TCP_LIMITS), "Unknown test mode")
     require(sys.platform == "linux" and os.geteuid() != 0, "Expected an unprivileged Linux process")
     status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines())
     require(int(status["CapEff"], 16) == 0 and int(status["NoNewPrivs"]) == 1,
@@ -54,6 +55,16 @@ def tcp_settings():
         if path.is_file():
             settings[name] = list(map(int, path.read_text().split()))
     return settings
+
+
+def check_tcp_defaults(mode, settings):
+    """Verify the requested triples. Other kernel defaults remain observations."""
+    if mode not in TCP_LIMITS:
+        return
+    require(isinstance(settings, dict)
+            and all(settings.get(key) == values and all(type(n) is int for n in settings[key])
+                    for key, values in TCP_LIMITS[mode].items()),
+            f"Unexpected TCP auto-tuning ceilings for {mode}")
 
 
 def check_queue(options, mode, direction):
@@ -178,10 +189,8 @@ def measure_rate(outbound, speed, count):
 
 def calibrate(mode):
     check_namespace(mode)
-    if mode == "wide":
-        settings = tcp_settings()
-        require(all(settings[key][-1] == 67108864 for key in ("tcp_rmem", "tcp_wmem")),
-                "Expected 64 MiB TCP buffer ceilings")
+    if mode in TCP_LIMITS:
+        check_tcp_defaults(mode, tcp_settings())
     timings = {}
     for port, path in ((PORT - 1, "Control"), (PORT, "Delayed")):
         for kind, protocol in (("udp", socket.SOCK_DGRAM), ("tcp", socket.SOCK_STREAM)):

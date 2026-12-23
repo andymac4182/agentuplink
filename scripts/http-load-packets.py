@@ -16,8 +16,8 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from http_load_packet_plan import SOURCES, SUITES, plan  # noqa: E402
-from http_load_packet_probe import PORT, require  # noqa: E402
+from http_load_packet_plan import SOURCES, SUITES, TCP_LIMITS, plan  # noqa: E402
+from http_load_packet_probe import PORT, check_tcp_defaults, require  # noqa: E402
 
 IMAGE = "agentuplink-packets:local"
 MAX_LINE = 2 * 1024 * 1024
@@ -52,7 +52,7 @@ pair() {
 }
 port=$1
 case "$2" in
-    delay|wide) pair aubuf auin 'sport dport' ;;
+    delay|base|send|receive|wide) pair aubuf auin 'sport dport' ;;
     loss) pair aubuf auin 'sport dport' loss random 0.1% ;;
     access) pair aubuf auin dport rate 20mbit
             pair auback aubackin sport rate 100mbit ;;
@@ -87,9 +87,9 @@ def command(image, suite, batch):
         **{f"net.ipv4.conf.{scope}.{key}": value for scope in ("all", "default")
            for key, value in (("route_localnet", "1"), ("accept_local", "1"), ("rp_filter", "0"))},
     }
-    if mode == "wide":
-        settings.update({"net.ipv4.tcp_wmem": "4096 16384 67108864",
-                         "net.ipv4.tcp_rmem": "4096 131072 67108864"})
+    if mode in TCP_LIMITS:
+        settings.update({f"net.ipv4.{name}": " ".join(map(str, values))
+                         for name, values in TCP_LIMITS[mode].items()})
     return [
         "docker", "run", "--pull=never", "--rm", "--init", "--network", "none",
         "--user", "0:0", "--cap-drop", "ALL", "--cap-add", "SETUID", "--cap-add", "SETGID",
@@ -226,6 +226,7 @@ def summary(name, args, mode, report, digests):
     stage, = report["plan"]
     row, = report["steps"]
     delay = report["packetDelay"]
+    check_tcp_defaults(mode, delay.get("tcpDefaults"))
     generators = int(args[args.index("--generator-workers") + 1]) if "--generator-workers" in args else 1
     profile = args[args.index("--http-open-profile") + 1] if "--http-open-profile" in args else None
     early = int(args[args.index("--min-early-percent") + 1]) if "--min-early-percent" in args else None
@@ -283,6 +284,11 @@ def summary(name, args, mode, report, digests):
 def comparison(rows):
     """Summarize just the current pinned image, workload plan and source snapshot."""
     links = dict(delay="200 ms", wide="64 MiB TCP", access="20/100 Mbit/s", loss="0.1% loss")
+    explicit = any(row["mode"] in ("base", "send", "receive") for row in rows)
+    if explicit:
+        for mode, settings in TCP_LIMITS.items():
+            send, receive = (settings[key][-1] // (1024 * 1024) for key in ("tcp_wmem", "tcp_rmem"))
+            links[mode] = f"TCP {send} / {receive} MiB"
     payloads = dict(small="256 B GET", medium="64 KiB each way", upload="1 MiB upload", download="4 MiB reply")
     carriers = {"websocket": "WebSocket", "masque-h2": "MASQUE HTTP/2", "masque": "MASQUE HTTP/3"}
     groups = {}
@@ -305,6 +311,8 @@ def comparison(rows):
         lines[2:2] = ["This diagnostic samples the data socket once per second. Compare its own TCP runs only.",
                       "See `summary.csv` for each sender’s receive-window and send-buffer waits.",
                       "Passed covers the HTTP checks. A blank sample count fails the separate TCP diagnostic.", ""]
+    if explicit:
+        lines[2:2] = ["Link shows send / receive ceilings for TCP auto-tuning. Both ends use the same limits.", ""]
     for (mode, profile, concurrent, transport), trials in groups.items():
         completed = sum(row["complete"] for row in trials)
         passed = sum(row["status"] == "pass" for row in trials)

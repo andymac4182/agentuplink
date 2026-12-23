@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline checks for the direct packet lab. No Docker or network setup."""
 from contextlib import redirect_stdout
+from copy import deepcopy
 import csv
 from importlib.util import module_from_spec, spec_from_file_location
 import io
@@ -24,12 +25,41 @@ packets = module("http-load-packets")
 load = module("http-load")
 import http_load_packet_tcp as tcp  # noqa: E402
 import http_load_packet_probe as probe  # noqa: E402
-from http_load_packet_plan import SMOKE_LINKS, SOURCES, SUITES, TRANSPORTS, plan  # noqa: E402
+from http_load_packet_plan import SMALL, SMOKE_LINKS, SOURCES, SUITES, TRANSPORTS, plan  # noqa: E402
+
+
+TCP_TRANSPORTS = ("websocket", "masque-h2")
+TCP_LIMITS = {
+    "base": {"net.ipv4.tcp_wmem": "4096 16384 4194304",
+             "net.ipv4.tcp_rmem": "4096 131072 6291456"},
+    "send": {"net.ipv4.tcp_wmem": "4096 16384 67108864",
+             "net.ipv4.tcp_rmem": "4096 131072 6291456"},
+    "receive": {"net.ipv4.tcp_wmem": "4096 16384 4194304",
+                "net.ipv4.tcp_rmem": "4096 131072 67108864"},
+    "wide": {"net.ipv4.tcp_wmem": "4096 16384 67108864",
+             "net.ipv4.tcp_rmem": "4096 131072 67108864"},
+}
+TCP_INFO = {
+    "samples": 3, "spanMs": 1000,
+    "toExit": {"ackedBytes": 1, "busyMs": 1, "receiveLimitedMs": 0, "sendLimitedMs": 0,
+               "retransmits": 0, "peakUnsentBytes": 0, "medianCongestionBytes": 1,
+               "medianSendWindowBytes": 1},
+    "toRelay": {"ackedBytes": 1, "busyMs": 1, "receiveLimitedMs": 0, "sendLimitedMs": 0,
+                "retransmits": 0, "peakUnsentBytes": 0, "medianCongestionBytes": 1,
+                "medianSendWindowBytes": 1},
+}
+TCP_DEFAULTS_BY_MODE = {
+    mode: {key.removeprefix("net.ipv4."): list(map(int, value.split())) for key, value in limits.items()}
+    for mode, limits in TCP_LIMITS.items()
+}
 
 
 class PacketPlans(unittest.TestCase):
     def test_all_trials_pass_the_real_local_parser_and_keep_delay_outside_the_load_driver(self):
-        counts = dict(post=9, concurrency=36, tcp=12, wide=6, edge=6, rotate=3, access=36, loss=36)
+        counts = dict(post=9, concurrency=36, wide=6, edge=6, rotate=3, access=36, loss=36)
+        if "tcp" in SUITES:
+            counts["tcp"] = 12
+        counts["tcp-limits"] = 24
         counts.update(dict.fromkeys(SMOKE_LINKS, 3))
         counts["wide-rotate"] = 4
         self.assertEqual(set(SUITES), set(counts))
@@ -56,6 +86,23 @@ class PacketPlans(unittest.TestCase):
                                 dict(small=232, medium=16, upload=8, download=2)[stage["profile"]])
                             self.assertEqual(parsed.generator_workers, 4 if stage["profile"] == "small" else 1)
             self.assertEqual(len(tags), expected)
+
+    def test_tcp_limits_keep_fixed_sampling_shape_and_balance_carriers(self):
+        expected_tail = (SMALL + ["--profiles", "medium", "--steps", "240", "--seconds", "30",
+                                 "--warmup", "64", "--generator-workers", "4", "--rate", "1100"] +
+                        ["--min-early-percent", "99", "--min-exit-rps", "1000"])
+        groups = plan("tcp-limits")
+        self.assertEqual(len(groups), 12)
+        modes = list(TCP_LIMITS)
+        for i in range(3):
+            batch = groups[4 * i:4 * (i + 1)]
+            self.assertEqual([mode for mode, _ in batch], modes[i:] + modes[:i])
+            for mode, trials in batch:
+                order = TCP_TRANSPORTS if i % 2 == 0 else TCP_TRANSPORTS[::-1]
+                self.assertEqual(trials, [
+                    (f"tcp-{mode}-{i+1}-{carrier}", ["--tunnel-transport", carrier, *expected_tail])
+                    for carrier in order
+                ])
 
     def test_balanced_order_and_loss_pairs(self):
         groups = plan("loss")
@@ -117,7 +164,10 @@ class PacketIsolation(unittest.TestCase):
                 self.assertEqual([cmd[i+1] for i, k in enumerate(cmd) if k == "--cap-add"],
                                  ["SETUID", "SETGID", "NET_ADMIN"])
                 self.assertEqual(cmd[-4:], ["26318", mode, suite, str(batch)])
-                self.assertEqual(sum("67108864" in arg for arg in cmd), 2 if mode == "wide" else 0)
+                sysctls = [cmd[i+1] for i, key in enumerate(cmd[:-1]) if key == "--sysctl"]
+                tcp_sysctls = dict(item.split("=", 1) for item in sysctls
+                                   if item.startswith("net.ipv4.tcp_"))
+                self.assertEqual(tcp_sysctls, TCP_LIMITS.get(mode, {}))
         self.assertLess(packets.SETUP.index("exec setpriv"), packets.SETUP.index("tar xf -"))
         subprocess.run(["sh", "-n"], input=packets.SETUP, text=True, check=True)
 
@@ -202,10 +252,13 @@ class PacketIsolation(unittest.TestCase):
         with patch.object(probe, "check_namespace"), patch.object(probe, "echo_samples", return_value=[]), \
                 patch.object(probe.time, "sleep"), patch.object(probe, "measure_rate") as rate, \
                 patch.object(probe, "tcp_settings", return_value={"tcp_wmem": [4096], "tcp_rmem": [4096]}) as read:
-            with self.assertRaisesRegex(RuntimeError, "64 MiB"):
+            with self.assertRaisesRegex(RuntimeError, "ceilings"):
                 probe.calibrate("wide")
-            read.return_value = {"tcp_wmem": [67108864], "tcp_rmem": [67108864]}
-            for mode in ("wide", "delay", "loss"):
+            for mode in ("wide", "base", "send", "receive"):
+                read.return_value = {name: list(values) for name, values in probe.TCP_LIMITS[mode].items()}
+                probe.calibrate(mode)
+            for mode in ("delay", "loss"):
+                read.return_value = {"tcp_wmem": [4096], "tcp_rmem": [4096]}
                 probe.calibrate(mode)
             rate.assert_not_called()
             rate.side_effect = [19.9, 99.8]
@@ -313,13 +366,14 @@ class TcpObservations(unittest.TestCase):
                 packets.tcp_summary(tag, {"tcpInfo": dict(info, toRelay={**info["toRelay"], key: value})})
 
     def test_profile_changes_only_the_tcp_settings_and_order(self):
-        reference = dict(plan("post")[0][1])
-        trials = plan("tcp")
-        self.assertEqual([mode for mode, _ in trials], ["delay", "wide", "wide", "delay", "delay", "wide"])
-        for mode, batch in trials:
+        legacy_reference = dict(plan("post")[0][1])
+        legacy = plan("tcp")
+        self.assertEqual([mode for mode, _ in legacy], ["delay", "wide", "wide", "delay", "delay", "wide"])
+        for mode, batch in legacy:
             for label, args in batch:
                 self.assertTrue(label.startswith(f"tcp-{mode}-"))
-                self.assertEqual(args, reference["post-1-" + args[1]])
+                self.assertEqual(args, legacy_reference["post-1-" + args[1]])
+
 
 
 class PacketResults(unittest.TestCase):
@@ -345,6 +399,50 @@ class PacketResults(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             return packets.consume(stream, self.trials[:1], self.mode, {}, "image", raw, table)
 
+    def tcp_fixture(self, mode, transport="websocket", defaults=None):
+        args = ["--tunnel-transport", transport, *SMALL, "--profiles", "medium",
+                "--steps", "240", "--seconds", "30", "--warmup", "64",
+                "--generator-workers", "4", "--rate", "1100",
+                "--min-early-percent", "99", "--min-exit-rps", "1000"]
+        report = deepcopy(self.report)
+        row = deepcopy(self.row)
+        row.update(profile="medium", concurrency=240, generatorWorkers=4, elapsedMs=30_000)
+        report.update(tunnelTransport=transport, generatorWorkers=4, minEarlyPercent=99, minExitRps=1000,
+                      plan=[dict(profile="medium", concurrency=240, seconds=30, warmup=64,
+                                 rate=1100)], steps=[row])
+        delay = deepcopy(report["packetDelay"])
+        delay["mode"] = mode
+        delay["tcpInfo"] = deepcopy(TCP_INFO)
+        delay["tcpDefaults"] = deepcopy(defaults if defaults is not None else TCP_DEFAULTS_BY_MODE[mode])
+        report["packetDelay"] = delay
+        return f"tcp-{mode}-1-{transport}", args, report
+
+    def test_tcp_triples_are_full_and_mode_specific_in_host_summary(self):
+        for mode in TCP_DEFAULTS_BY_MODE:
+            with self.subTest(mode=mode):
+                tag, args, report = self.tcp_fixture(mode)
+                result = packets.summary(tag, args, mode, report, {})
+                self.assertEqual(result["tcpSamples"], 3)
+
+        invalid = [
+            dict(TCP_DEFAULTS_BY_MODE["base"], tcp_wmem=[4097, 16384, 4194304]),
+            dict(TCP_DEFAULTS_BY_MODE["base"], tcp_rmem=[4096, 131073, 6291456]),
+            dict(TCP_DEFAULTS_BY_MODE["base"], tcp_wmem=[4096, 16384, 67108864]),
+            dict(TCP_DEFAULTS_BY_MODE["base"], tcp_rmem=[4096, 131072, 67108864]),
+            dict(TCP_DEFAULTS_BY_MODE["base"], tcp_wmem=[4096, 16384, 4194304.0]),
+            dict(TCP_DEFAULTS_BY_MODE["base"], tcp_rmem=[4096, 131072, 6291456, 0]),
+            {"tcp_wmem": [4096, 16384, 4194304]}, {},
+        ]
+        for defaults in invalid:
+            with self.subTest(defaults=defaults):
+                tag, args, report = self.tcp_fixture("base", defaults=defaults)
+                with self.assertRaises(RuntimeError):
+                    packets.summary(tag, args, "base", report, {})
+
+    def test_uninstrumented_delay_does_not_require_tcp_defaults(self):
+        result = packets.summary(self.tag, self.args, self.mode, self.report, {})
+        self.assertNotIn("tcpSamples", result)
+
     def test_accepted_requests_do_not_prove_origin_responses_finished(self):
         row = dict(originReceipts={"a": 4, "b": 1})
         legacy = packets.origin_summary(row)
@@ -364,7 +462,8 @@ class PacketResults(unittest.TestCase):
                 self.assertNotIn("invalid", str(result))
 
     def test_missing_tcp_measurement_retains_the_call_results_and_fails(self):
-        self.tag = "tcp-delay-1-websocket"
+        self.tag, self.args, self.report = self.tcp_fixture("base")
+        self.mode = "base"
         self.trials = [(self.tag, self.args)]
         self.report["packetDelay"]["tcpInfo"] = None
         raw, table = io.StringIO(), io.StringIO()

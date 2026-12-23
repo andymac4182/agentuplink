@@ -1,7 +1,22 @@
 """Matched direct HTTP trials, grouped by the network namespace they share."""
 
 SMOKE_LINKS = {"smoke": "delay", "smoke-wide": "wide", "smoke-access": "access", "smoke-loss": "loss"}
-SUITES = (*SMOKE_LINKS, "post", "concurrency", "tcp", "wide", "edge", "rotate", "wide-rotate", "access", "loss")
+# Keep the initial auto-tuning values fixed while varying only the two
+# ceilings.  This table is also consumed by the Docker command and the
+# unprivileged calibration, so the namespace and its report cannot drift.
+TCP_LIMITS = {
+    "base": {"tcp_wmem": [4096, 16384, 4 * 1024 * 1024],
+             "tcp_rmem": [4096, 131072, 6 * 1024 * 1024]},
+    "send": {"tcp_wmem": [4096, 16384, 64 * 1024 * 1024],
+             "tcp_rmem": [4096, 131072, 6 * 1024 * 1024]},
+    "receive": {"tcp_wmem": [4096, 16384, 4 * 1024 * 1024],
+                 "tcp_rmem": [4096, 131072, 64 * 1024 * 1024]},
+    "wide": {"tcp_wmem": [4096, 16384, 64 * 1024 * 1024],
+             "tcp_rmem": [4096, 131072, 64 * 1024 * 1024]},
+}
+TCP_LIMIT_MODES = tuple(TCP_LIMITS)
+SUITES = (*SMOKE_LINKS, "post", "concurrency", "tcp", "tcp-limits", "wide", "edge", "rotate",
+          "wide-rotate", "access", "loss")
 SOURCES = (
     "scripts/http-load.py", "scripts/http-load.cjs", "scripts/http-load-metrics.cjs",
     "scripts/http-load-report.cjs", "scripts/http-load-origin.cjs", "scripts/http-load-demo.cjs",
@@ -57,12 +72,13 @@ def access_trials():
 def plan(suite: str) -> list[tuple[str, list[Trial]]]:
     if suite in SMOKE_LINKS:
         return [(SMOKE_LINKS[suite], series(suite, TRANSPORTS, SMALL + calls("small", 8, 3, 4, 100, 1)))]
-    if suite == "tcp":
-        # Match the POST work across TCP buffer settings. Alternate which
-        # network and carrier starts each round. Sampling is opt-in.
+    if suite in ("tcp", "tcp-limits"):
+        # Each mode uses a fresh namespace. Rotate the ceilings and change
+        # the first carrier for every mode from one round to the next.
+        modes = TCP_LIMIT_MODES if suite == "tcp-limits" else ("delay", "wide")
         args = SMALL + calls("medium", 240, 30, 64, 1100) + EARLY + TARGET
         return [(mode, series(f"tcp-{mode}-{i+1}", order(i, TRANSPORTS[:2]), args))
-                for i in range(3) for mode in order(i, ("delay", "wide"))]
+                for i in range(3) for mode in order(i, modes)]
     if suite == "concurrency":
         # Each width sees all three carrier orders and a different position
         # in every round. Keep payload, target, caller and TCP limits fixed.

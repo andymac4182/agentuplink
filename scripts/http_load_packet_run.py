@@ -13,7 +13,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from http_load_packet_plan import SOURCES, plan  # noqa: E402
 from http_load_packet_probe import (  # noqa: E402
-    PORT, calibrate, clock_observer, counters, require, tcp_settings,
+    PORT, calibrate, check_tcp_defaults, clock_observer, counters, require, tcp_settings,
 )
 from http_load_packet_tcp import observe_tcp, reduce_samples  # noqa: E402
 
@@ -42,10 +42,12 @@ def measure(mode, args, observed, digests, *, tcp=False):
     diff = {k: after[k] - v for k, v in before.items()}
     require(diff["packets"] > 0 and diff["bytes"] > 0 and min(diff.values()) >= 0,
             "Missing packet traffic or invalid counters")
+    tcp_defaults = tcp_settings()
+    check_tcp_defaults(mode, tcp_defaults)
     delay = dict(kind="linux-netem", mode=mode, placement="ingress-veth", oneWayMs=100,
                  configuredRandomLossPercent=.1 if mode == "loss" else 0,
                  limitPackets=16384, calibration=observed, counters=diff, clockChecks=jumps,
-                 tcpDefaults=tcp_settings(), sourceSha256=digests, os=platform.system(),
+                 tcpDefaults=tcp_defaults, sourceSha256=digests, os=platform.system(),
                  kernel=platform.release(), arch=platform.machine(), processors=os.cpu_count())
     if mode == "access":
         delay.update(exitToRelayMbit=20, relayToExitMbit=100)
@@ -75,7 +77,7 @@ def main(suite, batch):
     digests = {f: hashlib.sha256(Path(f).read_bytes()).hexdigest() for f in SOURCES}
     for tag, args in trials:
         print("Running", tag, file=sys.stderr, flush=True)
-        row = measure(mode, args, calibration, digests, tcp=suite == "tcp")
+        row = measure(mode, args, calibration, digests, tcp=suite in ("tcp", "tcp-limits"))
         print(json.dumps([tag, row], separators=(",", ":"), allow_nan=False), flush=True)
 
 
