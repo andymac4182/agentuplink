@@ -38,8 +38,8 @@ use tunnel_relay::membership_runtime::{
     CheckpointAuthority, CheckpointAuthorityError, CheckpointRequest, HttpsCheckpointAuthority,
 };
 use tunnel_test_harness::{
-    CertificateMaterial, ClusterFixture, FixturePki, FixtureTopology, ManagedProcess, OidcFixture,
-    ProcessSpec,
+    CertificateMaterial, ClusterFixture, FixturePki, FixtureTopology, HarnessError, ManagedProcess,
+    OidcFixture, ProcessSpec,
 };
 use tunnel_transport::load_server_config_from_pem;
 use uuid::Uuid;
@@ -1705,6 +1705,43 @@ struct OwnedRedis {
     address: SocketAddr,
 }
 
+// The command can contain paths and fixture identities. Report only the
+// fixed Docker verb, the kind of wait failure and a monotonic duration.
+fn docker_wait_diagnostic(verb: Option<&str>, error: &HarnessError, elapsed: Duration) -> String {
+    const ACTIONS: [&str; 6] = ["inspect", "restart", "stop", "start", "cp", "exec"];
+    let action = verb
+        .filter(|name| ACTIONS.contains(name))
+        .unwrap_or("other");
+    let result = match error {
+        HarnessError::Timeout(_) => "deadline",
+        HarnessError::Process(_) => "process",
+        _ => "other",
+    };
+    format!(
+        "owned Redis Docker action={action} wait={result} elapsed_ms={}",
+        elapsed.as_millis()
+    )
+}
+
+#[test]
+fn docker_wait_diagnostic_excludes_arguments_and_error_text() {
+    let elapsed = Duration::from_millis(8_006);
+    let timeout = HarnessError::Timeout("private timeout detail".into());
+    let process = HarnessError::Process("private process detail".into());
+    for verb in ["inspect", "restart", "stop", "start", "cp", "exec"] {
+        assert_eq!(
+            docker_wait_diagnostic(Some(verb), &timeout, elapsed),
+            format!("owned Redis Docker action={verb} wait=deadline elapsed_ms=8006")
+        );
+    }
+    for unknown in [None, Some("inspect private-path"), Some("restart\nextra")] {
+        assert_eq!(
+            docker_wait_diagnostic(unknown, &process, elapsed),
+            "owned Redis Docker action=other wait=process elapsed_ms=8006"
+        );
+    }
+}
+
 async fn docker_output(args: &[String]) -> GateResult<Vec<u8>> {
     let mut spec = ProcessSpec::new("docker");
     for arg in args {
@@ -1713,9 +1750,16 @@ async fn docker_output(args: &[String]) -> GateResult<Vec<u8>> {
     let mut child = ManagedProcess::spawn("m6-owned-redis-command", spec)
         .await
         .map_err(|_| "start owned Redis command")?;
+    let started = Instant::now();
     let status = wait_for_exit(&mut child, PROCESS_BOUND)
         .await
-        .map_err(|_| "owned Redis command deadline");
+        .map_err(|error| {
+            eprintln!(
+                "{}",
+                docker_wait_diagnostic(args.first().map(String::as_str), &error, started.elapsed())
+            );
+            "owned Redis Docker wait failed"
+        });
     let output = child.stdout();
     child
         .shutdown(Duration::from_millis(100))
