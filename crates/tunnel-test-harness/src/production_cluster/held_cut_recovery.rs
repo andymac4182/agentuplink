@@ -1446,6 +1446,11 @@ enum EmbeddedEvent {
         session_id: Option<String>,
         code: &'static str,
     },
+    Backoff {
+        attempt: u32,
+        delay_ms: u64,
+        code: &'static str,
+    },
     Reconnected {
         session_id: Option<String>,
     },
@@ -1484,6 +1489,16 @@ impl tunnel_exit_node::supervisor::Observer for EmbeddedObserver {
                 session_id, code, ..
             } => EmbeddedEvent::Disconnected {
                 session_id: session_id.map(str::to_owned),
+                code,
+            },
+            Event::Backoff {
+                attempt,
+                delay_ms,
+                code,
+                ..
+            } => EmbeddedEvent::Backoff {
+                attempt,
+                delay_ms,
                 code,
             },
             Event::Reconnected { session_id, .. } => EmbeddedEvent::Reconnected {
@@ -1883,7 +1898,7 @@ async fn run_embedded_episode(
                     session_id,
                     generation,
                 } => break (session_id, generation),
-                EmbeddedEvent::Status { .. } | EmbeddedEvent::Other => {}
+                EmbeddedEvent::Status { .. } | EmbeddedEvent::Backoff { .. } | EmbeddedEvent::Other => {}
                 other => {
                     return Err(refused(scope, format!("unexpected {other:?} before ready")));
                 }
@@ -2034,7 +2049,7 @@ async fn run_embedded_episode(
                     }
                     break;
                 }
-                EmbeddedEvent::Other => {}
+                EmbeddedEvent::Backoff { .. } | EmbeddedEvent::Other => {}
                 other => {
                     return Err(refused(
                         scope,
@@ -2528,6 +2543,47 @@ pub(super) async fn sample_survivor_readiness(
 /// What the departure gate's device appends to every echoed record.
 const DEPARTURE_CANARY: &str = "e1-33-graceful-departure";
 
+// Send both initial data sockets through B, including the one lost at
+// the hard stop. After that only C is listening. The default cyclic
+// schedule never offers C twice in a row, so a surviving control socket
+// could recover its data path but a fresh session could never attach.
+const DEPARTURE_KEEPER: &str = "relay-c";
+const DEPARTURE_VICTIM: &str = "relay-b";
+// Room for two initial pairs, a full retained recovery (39 candidates)
+// and 42 more control/data pairs. Reject evidence if the schedule wraps.
+const DEPARTURE_FANOUT: [&str; 128] = {
+    let mut targets = [DEPARTURE_KEEPER; 128];
+    targets[0] = OWNER_NODE;
+    targets[1] = DEPARTURE_VICTIM;
+    targets[3] = DEPARTURE_VICTIM;
+    targets
+};
+
+/// The last few accepted routes, even if they closed out of order. Never
+/// report socket addresses, session identifiers or supervisor messages.
+fn departure_route_tail(
+    targets: &[std::net::SocketAddr],
+    view: &crate::FanoutProxyDiagnostics,
+) -> Vec<(u64, &'static str)> {
+    let mut tail: Vec<_> = view
+        .open
+        .iter()
+        .chain(&view.closed)
+        .filter(|route| route.index >= view.accepted.saturating_sub(8))
+        .map(|route| {
+            let node = targets
+                .iter()
+                .position(|target| *target == route.target)
+                .and_then(|idx| DEPARTURE_FANOUT.get(idx))
+                .copied()
+                .unwrap_or("other");
+            (route.index, node)
+        })
+        .collect();
+    tail.sort_unstable();
+    tail
+}
+
 async fn run_graceful_departure(
     cluster: &mut ProductionCluster,
     harness: &RunningHarness,
@@ -2544,6 +2600,7 @@ async fn run_graceful_departure(
             "this gate needs a debug build: a release relay has no departure hold",
         ));
     }
+    cluster.rebind_device_fanout(&DEPARTURE_FANOUT).await?;
     let started = Instant::now();
     // The fixture signs 60 second membership records once.  This gate now
     // outlives them (a beacon lifetime after the kill), so sign fresh ones
@@ -2596,7 +2653,9 @@ async fn run_graceful_departure(
         loop {
             match next_embedded(&mut events, started + STARTUP_TIMEOUT, "ready session").await? {
                 EmbeddedEvent::Ready { .. } => break,
-                EmbeddedEvent::Status { .. } | EmbeddedEvent::Other => {}
+                EmbeddedEvent::Status { .. }
+                | EmbeddedEvent::Backoff { .. }
+                | EmbeddedEvent::Other => {}
                 other => {
                     return Err(refused(scope, format!("unexpected {other:?} before ready")));
                 }
@@ -2853,18 +2912,30 @@ async fn run_graceful_departure(
             .iter()
             .position(|relay| relay.node_id == victim)
             .ok_or_else(|| refused(scope, "the relay to kill is not running"))?;
+        // Keep the fault real. A successful run must actually lose a
+        // forwarded socket on the second relay when it is killed.
+        let victim_sockets = cluster.relays[victim_index]
+            .running
+            .as_ref()
+            .map(|process| {
+                cluster
+                    .device_fanout
+                    .diagnostics()
+                    .open
+                    .iter()
+                    .filter(|connection| connection.target == process.device_addr)
+                    .count()
+            });
+        if new_owner != DEPARTURE_KEEPER || victim != DEPARTURE_VICTIM || victim_sockets != Some(1)
+        {
+            return Err(refused(
+                scope,
+                format!(
+                    "expected one forwarded socket before kill, victim_sockets={victim_sockets:?}"
+                ),
+            ));
+        }
         let killed = cluster.relays.swap_remove(victim_index);
-        // A live exit may have a forwarded data path through the victim.
-        // Keep only counts so a later timeout can distinguish those runs.
-        let victim_sockets = killed.running.as_ref().map(|process| {
-            cluster
-                .device_fanout
-                .diagnostics()
-                .open
-                .iter()
-                .filter(|connection| connection.target == process.device_addr)
-                .count()
-        });
         killed.kill().await;
         let killed_at = Instant::now();
         let killed_excuse_bound = super::ABSENT_PEER_EXCUSE_BOUND;
@@ -2984,17 +3055,27 @@ async fn run_graceful_departure(
                 });
                 let mut disconnects = 0;
                 let mut reconnects = 0;
+                let mut last_backoff = None;
                 for _ in 0..EMBEDDED_EVENT_CAPACITY {
                     match events.try_recv() {
                         Ok(EmbeddedEvent::Disconnected { .. }) => disconnects += 1,
-                        Ok(EmbeddedEvent::Reconnected { .. } | EmbeddedEvent::Ready { .. }) => {
-                            reconnects += 1
+                        // Reconnected and Ready describe the same successful attempt.
+                        Ok(EmbeddedEvent::Reconnected { .. }) => reconnects += 1,
+                        Ok(EmbeddedEvent::Backoff {
+                            attempt,
+                            delay_ms,
+                            code,
+                        }) => {
+                            last_backoff = Some((attempt, delay_ms, code));
                         }
                         Ok(_) => {}
                         Err(_) => break,
                     }
                 }
-                let sockets = cluster.device_fanout.diagnostics().open_count();
+                let view = cluster.device_fanout.diagnostics();
+                let sockets = view.open_count();
+                let accepted = view.accepted;
+                let tail = departure_route_tail(cluster.device_fanout.targets(), &view);
                 let owner = match timeout(
                     Duration::from_secs(1),
                     catalog.current_owner(tenant_id, device_id, Utc::now()),
@@ -3011,7 +3092,9 @@ async fn run_graceful_departure(
                     "{message} ready={ready} victim_route={victim_route:?} \
                      routes(required,reachable,excused,departed)={routes:?} owner={owner} \
                      victim_sockets_before={victim_sockets:?} live_sockets={sockets} \
-                     disconnects={disconnects} reconnects={reconnects}"
+                     disconnects={disconnects} reconnects={reconnects} \
+                     last_backoff(attempt,delay_ms,code)={last_backoff:?} \
+                     accepted={accepted} routes_tail={tail:?}"
                 )));
             }
             Err(error) => return Err(error),
@@ -3021,6 +3104,9 @@ async fn run_graceful_departure(
             .await?;
         let _ = stream.close().await;
         let millis = |duration: Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        if cluster.device_fanout.diagnostics().accepted > DEPARTURE_FANOUT.len() as u64 {
+            return Err(refused(scope, "device fanout wrapped after the kill"));
+        }
         Ok(GracefulDepartureEvidence {
             departed_route_absent,
             survivors_ready_after_departure,
@@ -3681,6 +3767,53 @@ mod tests {
             let message = refusal(&with(refused));
             assert!(message.contains(EXPECTED), "{refused}: {message}");
         }
+    }
+
+    #[test]
+    fn departure_preserves_the_forwarded_fault_and_allows_fresh_pairs_after_any_redial() {
+        let schedule = DEPARTURE_FANOUT;
+        assert_eq!(&schedule[..4], ["relay-a", "relay-b", "relay-c", "relay-b"]);
+        let candidates = u64::from(MAX_RECOVERY_ATTEMPTS) * attempt_dial_ceiling();
+        assert!(schedule.len() as u64 >= 4 + candidates + 2);
+        for pair in schedule[4..].windows(2) {
+            assert_eq!(pair, ["relay-c", "relay-c"]);
+        }
+    }
+
+    #[test]
+    fn departure_reports_only_the_eight_latest_route_indices_and_node_labels() {
+        let endpoint = |port| std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let targets = [endpoint(1), endpoint(2), endpoint(3)];
+        let mut view = crate::FanoutProxyDiagnostics {
+            accepted: 13,
+            ..Default::default()
+        };
+        for index in (0..13).rev() {
+            let target = if index == 12 {
+                endpoint(4)
+            } else {
+                targets[index as usize % 3]
+            };
+            let route = crate::FanoutConnection { index, target };
+            if index == 9 {
+                view.open.push(route);
+            } else {
+                view.closed.push(route);
+            }
+        }
+        assert_eq!(
+            departure_route_tail(&targets, &view),
+            [
+                (5, "relay-c"),
+                (6, "relay-a"),
+                (7, "relay-b"),
+                (8, "relay-c"),
+                (9, "relay-a"),
+                (10, "relay-b"),
+                (11, "relay-c"),
+                (12, "other")
+            ]
+        );
     }
 
     /// The schedule the held-cut gates bind: the owner takes the control
