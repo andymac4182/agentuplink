@@ -263,6 +263,8 @@ class TransportComparisonTests(unittest.TestCase):
             (("binarySha256", "tunnel-relay"), "e" * 64),
             (("plan", 0, "rate"), 999),
             (("tunnelRttMs",), 100),
+            (("packetDelay",), {"oneWayMs": 100}),
+            (("testDevicePort",), 26318),
             (("steps", 0, "failed"), 1),
             (("steps", 0, "peakInFlight"), 233),
             (("steps", 0, "hostBusyPercent"), 101),

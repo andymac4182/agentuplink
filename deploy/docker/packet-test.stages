@@ -1,0 +1,16 @@
+
+# Appended only for build-source-image.sh --component packet-test.
+FROM node:26.15.1-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS test-node
+FROM redis:8.4.8-trixie@sha256:b9e537e7a39419c7cc2da1b359932a69de48a891c91f3fb605e19021148bc0fb AS test-redis
+FROM python:3.13.18-slim-trixie@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534 AS packet-test
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      curl iproute2 libatomic1 libstdc++6 openssl procps util-linux && \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=test-node /usr/local/bin/node /usr/local/bin/node
+COPY --from=test-redis /usr/local/bin/redis-server /usr/local/bin/redis-server
+COPY --from=build /out/ /usr/local/bin/
+USER 65534:65534
+RUN node -p '[process.versions.node,process.versions.openssl]' && redis-server --version && \
+    openssl version && python3 --version && tc -V && command -v setpriv && \
+    tunnel-relay --help >/dev/null && tunnel-exit-node --help >/dev/null
+LABEL dev.agentuplink.fixture="packet-test"

@@ -1,0 +1,86 @@
+"""Matched direct HTTP trials, grouped by the network namespace they share."""
+
+SMOKE_LINKS = {"smoke": "delay", "smoke-wide": "wide", "smoke-access": "access", "smoke-loss": "loss"}
+SUITES = (*SMOKE_LINKS, "post", "wide", "edge", "rotate", "wide-rotate", "access", "loss")
+SOURCES = (
+    "scripts/http-load.py", "scripts/http-load.cjs", "scripts/http-load-metrics.cjs",
+    "scripts/http-load-report.cjs", "scripts/http-load-origin.cjs", "scripts/http-load-demo.cjs",
+    "scripts/http_load_udp.py", "scripts/http_load_packet_run.py", "scripts/http_load_packet_plan.py",
+    "scripts/http_load_packet_probe.py", "deploy/aws/local_demo.py", "deploy/aws/prepare.py",
+    "deploy/aws/status.py", "examples/cloudfront-relay.toml", "examples/http-proxy-client.toml",
+    "examples/m6-catalog-proxy.toml",
+)
+TRANSPORTS = ("websocket", "masque-h2", "masque")
+SMALL = ["--http-open-profile", "small-256"]
+BULK = ["--http-window-kib", "1024", "--http-window-large-pool", "--http-open-reservations"]
+TARGET = ["--min-exit-rps", "1000"]
+EARLY = ["--min-early-percent", "99"]
+Trial = tuple[str, list[str]]
+
+
+def order(offset, transports=TRANSPORTS):
+    start = offset % len(transports)
+    return transports[start:] + transports[:start]
+
+
+def calls(profile, steps, seconds, warmup, rate, generators=4):
+    return ["--profiles", profile, "--steps", str(steps), "--seconds", str(seconds),
+            "--warmup", str(warmup), "--generator-workers", str(generators), "--rate", str(rate)]
+
+
+def series(label, transports, args):
+    return [(f"{label}-{mode}", ["--tunnel-transport", mode, *args]) for mode in transports]
+
+
+def access_trials():
+    # A different carrier goes first for each workload and round.
+    cases = (
+        ("small", 232, 64, 1120),
+        ("medium", 16, 8, 1100),
+        ("upload", 8, 4, 1200),
+        ("download", 2, 2, 1200),
+    )
+    trials = []
+    for i in range(3):
+        for j, (profile, steps, warmup, rate) in enumerate(cases):
+            args = ["--profiles", profile, "--seconds", "30", *TARGET,
+                    *(SMALL if profile in ("small", "medium") else BULK),
+                    "--steps", str(steps), "--warmup", str(warmup)]
+            if profile == "small":
+                args += ["--generator-workers", "4", "--rate", str(rate), *EARLY]
+            else:
+                args += ["--rate", str(rate)]
+            trials += series(f"access-{profile}-{i+1}", order(i + j), args)
+    return trials
+
+
+def plan(suite: str) -> list[tuple[str, list[Trial]]]:
+    if suite in SMOKE_LINKS:
+        return [(SMOKE_LINKS[suite], series(suite, TRANSPORTS, SMALL + calls("small", 8, 3, 4, 100, 1)))]
+    if suite in ("post", "wide", "edge"):
+        carriers = TRANSPORTS if suite == "post" else TRANSPORTS[:2]
+        args = SMALL + calls("medium", 252 if suite == "edge" else 240, 30, 64, 1100) + EARLY + TARGET
+        trials = [t for i in range(3) for t in series(f"{suite}-{i+1}", order(i, carriers), args)]
+        return [("delay" if suite == "post" else "wide", trials)]
+    if suite == "rotate":
+        args = SMALL + calls("small", 248, 335, 128, 1120) + EARLY + TARGET + ["--require-rotation"]
+        return [("delay", series(suite, order(1), args))]
+    if suite == "wide-rotate":
+        trials = []
+        for i, width in enumerate((240, 252)):
+            args = SMALL + calls("medium", width, 335, 64, 1100) + EARLY + TARGET + ["--require-rotation"]
+            trials += series(f"{suite}-{width}", order(i, TRANSPORTS[:2]), args)
+        return [("wide", trials)]
+    if suite == "access":
+        return [("access", access_trials())]
+    if suite == "loss":
+        # Repeat each order on both links, reversing which link starts round two.
+        groups = []
+        for i in range(3):
+            for mode in order(i, ("delay", "loss")):
+                label = f"{mode}-{i+1}"
+                trials = series(f"{label}-get", order(i), SMALL + calls("small", 48, 18, 12, 280))
+                trials += series(f"{label}-post", order(i + 1), SMALL + calls("medium", 16, 18, 12, 100))
+                groups.append((mode, trials))
+        return groups
+    raise ValueError("Unknown packet test suite")

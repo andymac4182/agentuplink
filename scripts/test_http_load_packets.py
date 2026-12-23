@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Offline checks for the direct packet lab. No Docker or network setup."""
+from contextlib import redirect_stdout
+import csv
+from importlib.util import module_from_spec, spec_from_file_location
+import io
+import json
+from pathlib import Path
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+def module(name):
+    spec = spec_from_file_location(name, Path(__file__).with_name(name + ".py"))
+    target = module_from_spec(spec)
+    spec.loader.exec_module(target)
+    return target
+
+
+packets = module("http-load-packets")
+load = module("http-load")
+import http_load_packet_probe as probe  # noqa: E402
+from http_load_packet_plan import SMOKE_LINKS, SOURCES, SUITES, TRANSPORTS, plan  # noqa: E402
+
+
+class PacketPlans(unittest.TestCase):
+    def test_all_trials_pass_the_real_local_parser_and_keep_delay_outside_the_load_driver(self):
+        counts = dict(post=9, wide=6, edge=6, rotate=3, access=36, loss=36)
+        counts.update(dict.fromkeys(SMOKE_LINKS, 3))
+        counts["wide-rotate"] = 4
+        self.assertEqual(set(SUITES), set(counts))
+        for suite, expected in counts.items():
+            tags = set()
+            for mode, trials in plan(suite):
+                for tag, args in trials:
+                    with self.subTest(tag=tag):
+                        self.assertNotIn(tag, tags)
+                        tags.add(tag)
+                        parsed = load.parse_command(["local", "--device-port", "26318",
+                            "--connection", "h2", "--selector", "a", "--path-timing", *args])
+                        stage, = load.plan(parsed)
+                        self.assertEqual((parsed.target, parsed.device_port, parsed.tunnel_rtt_ms),
+                                         ("local", 26318, 0))
+                        self.assertEqual(parsed.require_rotation, suite in ("rotate", "wide-rotate"))
+                        if mode == "wide" and suite not in SMOKE_LINKS:
+                            self.assertNotEqual(parsed.tunnel_transport, "masque")
+                        if suite in SMOKE_LINKS:
+                            self.assertEqual((stage["seconds"], stage["concurrency"], mode),
+                                             (3, 8, SMOKE_LINKS[suite]))
+                        if suite == "access":
+                            self.assertEqual(stage["concurrency"],
+                                dict(small=232, medium=16, upload=8, download=2)[stage["profile"]])
+                            self.assertEqual(parsed.generator_workers, 4 if stage["profile"] == "small" else 1)
+            self.assertEqual(len(tags), expected)
+
+    def test_balanced_order_and_loss_pairs(self):
+        groups = plan("loss")
+        self.assertEqual([mode for mode, _ in groups], ["delay", "loss", "loss", "delay", "delay", "loss"])
+        for i in (0, 2, 4):
+            self.assertEqual([args for _, args in groups[i][1]], [args for _, args in groups[i+1][1]])
+        for suite in ("post", "access"):
+            trials = plan(suite)[0][1]
+            for offset in range(0, len(trials) // 3, 3):
+                for pos in range(3):
+                    firsts = [trials[offset + pos + j * len(trials) // 3][1][1] for j in range(3)]
+                    self.assertCountEqual(firsts, TRANSPORTS)
+
+    def test_offline_plan_never_contacts_docker(self):
+        output = io.StringIO()
+        with patch.object(subprocess, "Popen") as launch, redirect_stdout(output):
+            self.assertEqual(packets.main(["loss", "--plan"]), 0)
+        launch.assert_not_called()
+        self.assertEqual(len(output.getvalue().splitlines()), 36)
+
+
+class PacketIsolation(unittest.TestCase):
+    def test_network_flags_and_fixed_setup(self):
+        for suite in SUITES:
+            for batch, (mode, _) in enumerate(plan(suite)):
+                cmd = packets.command("image", suite, batch)
+                for flag, value in (("--network", "none"), ("--security-opt", "no-new-privileges"),
+                                    ("--cap-drop", "ALL"), ("--pids-limit", "1024")):
+                    self.assertEqual(cmd[cmd.index(flag)+1], value)
+                self.assertTrue({"--read-only", "--rm", "--pull=never"} <= set(cmd))
+                self.assertFalse({"--privileged", "--volume", "-v", "--mount", "-p", "--publish"} & set(cmd))
+                self.assertEqual([cmd[i+1] for i, k in enumerate(cmd) if k == "--cap-add"],
+                                 ["SETUID", "SETGID", "NET_ADMIN"])
+                self.assertEqual(cmd[-4:], ["26318", mode, suite, str(batch)])
+                self.assertEqual(sum("67108864" in arg for arg in cmd), 2 if mode == "wide" else 0)
+        self.assertLess(packets.SETUP.index("exec setpriv"), packets.SETUP.index("tar xf -"))
+        subprocess.run(["sh", "-n"], input=packets.SETUP, text=True, check=True)
+
+    def test_sources_are_fixed_regular_files_without_local_state(self):
+        stream = io.BytesIO()
+        digests = packets.inputs(stream)
+        stream.seek(0)
+        with tarfile.open(fileobj=stream) as archive:
+            self.assertEqual(archive.getnames(), list(SOURCES))
+            self.assertEqual(sorted(digests), sorted(SOURCES))
+            for member in archive:
+                self.assertTrue(member.isfile())
+                self.assertTrue(member.name.startswith(("scripts/", "examples/", "deploy/aws/")))
+                self.assertNotIn("..", member.name.split("/"))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            path = root / SOURCES[0]
+            path.parent.mkdir()
+            path.symlink_to(Path(__file__).resolve())
+            with self.assertRaises(RuntimeError):
+                packets.inputs(io.BytesIO(), root)
+
+    def test_pins_a_local_fixture_image(self):
+        item = {"Id": "sha256:" + "d" * 64, "Config": {"Labels": {}}}
+        with patch.object(subprocess, "check_output") as inspect:
+            inspect.return_value = json.dumps([item])
+            with self.assertRaises(RuntimeError):
+                packets.image_id("unrelated")
+            item["Config"]["Labels"]["dev.agentuplink.fixture"] = "packet-test"
+            inspect.return_value = json.dumps([item])
+            self.assertEqual(packets.image_id("local"), item["Id"])
+
+    def test_namespace_checks_precede_socket_probes(self):
+        with patch.object(probe.sys, "platform", "linux"), patch.object(probe.os, "geteuid", return_value=65534, create=True), \
+                patch.object(Path, "read_text", return_value="CapEff: 0\nNoNewPrivs: 1"), \
+                patch.object(probe, "query") as query, patch.object(probe, "echo_samples") as echo:
+            links = [{"ifname": name} for name in probe.LINKS]
+            query.return_value = links + [{"ifname": "eth0"}]
+            with self.assertRaisesRegex(RuntimeError, "interface"):
+                probe.calibrate("delay")
+            query.side_effect = [links, [{"dst": "default", "dev": "lo"}]]
+            with self.assertRaisesRegex(RuntimeError, "route"):
+                probe.calibrate("delay")
+            echo.assert_not_called()
+
+    def test_only_inert_kernel_fallback_interfaces_can_accompany_loopback(self):
+        links = [{"ifname": name} for name in probe.LINKS]
+        fallback = [dict(ifname=name, flags=["NOARP"], operstate="DOWN", addr_info=[])
+                    for name in ("tunl0", "ip6tnl0")]
+        with patch.object(probe.sys, "platform", "linux"), \
+                patch.object(probe.os, "geteuid", return_value=65534, create=True), \
+                patch.object(Path, "read_text", return_value="CapEff: 0\nNoNewPrivs: 1"), \
+                patch.object(probe, "query") as query:
+            query.side_effect = [links + fallback, [], []]
+            probe.check_namespace("delay")
+            for bad in (dict(flags=["UP"]), dict(operstate="UP"), dict(addr_info=[{}]), dict(ifname="eth0")):
+                query.side_effect = [links + [dict(fallback[0], **bad)]]
+                with self.assertRaisesRegex(RuntimeError, "interface"):
+                    probe.check_namespace("delay")
+
+    def test_rejects_an_unexpected_queue_before_counting_packets(self):
+        base = {"limit": 16384, "delay": {"delay": .1}}
+        probe.check_queue(base, "delay", "")
+        probe.check_queue(dict(base, **{"loss-random": {"loss": .001}}), "loss", "")
+        for direction, rate in (("toRelay", 2_500_000), ("toExit", 12_500_000)):
+            probe.check_queue(dict(base, rate={"rate": rate}), "access", direction)
+        for mode, direction, row in (
+            ("delay", "", {}),
+            ("delay", "", dict(base, limit=1000)),
+            ("wide", "", dict(base, delay={"delay": .2})),
+            ("delay", "", dict(base, delay={"delay": .1, "jitter": .01})),
+            ("delay", "", dict(base, **{"loss-random": {"loss": .001}})),
+            ("loss", "", base),
+            ("access", "toRelay", base),
+            ("access", "toExit", dict(base, rate={"rate": 2_500_000})),
+            ("wide", "", dict(base, rate={"rate": 12_500_000})),
+        ):
+            with self.subTest(mode=mode, row=row), self.assertRaises(RuntimeError):
+                probe.check_queue(row, mode, direction)
+
+    def test_calibrates_rate_only_on_access_link_and_checks_wide_buffers(self):
+        with patch.object(probe, "check_namespace"), patch.object(probe, "echo_samples", return_value=[]), \
+                patch.object(probe.time, "sleep"), patch.object(probe, "measure_rate") as rate, \
+                patch.object(probe, "tcp_settings", return_value={"tcp_wmem": [4096], "tcp_rmem": [4096]}) as read:
+            with self.assertRaisesRegex(RuntimeError, "64 MiB"):
+                probe.calibrate("wide")
+            read.return_value = {"tcp_wmem": [67108864], "tcp_rmem": [67108864]}
+            for mode in ("wide", "delay", "loss"):
+                probe.calibrate(mode)
+            rate.assert_not_called()
+            rate.side_effect = [19.9, 99.8]
+            observed = probe.calibrate("access")
+            self.assertEqual((observed["toRelayMbitSec"], observed["toExitMbitSec"]), (19.9, 99.8))
+
+    def test_clock_jump_remains_signed_and_bounded(self):
+        history = []
+        with patch.object(probe.time, "monotonic_ns", side_effect=[1, 1, 8_000_001, 8_000_001]), \
+                patch.object(probe.time, "time_ns", side_effect=[50_000_000, 12_000_000]), \
+                patch.object(probe.threading.Event, "is_set", side_effect=[False, False, True]), \
+                patch.object(probe.threading.Event, "wait"):
+            probe.observe_clock(history, probe.threading.Event(), 0)
+        self.assertEqual(history, [dict(atMs=8, elapsedUs=8000, wallStepUs=-46000, backward=True)])
+
+
+class PacketResults(unittest.TestCase):
+    def setUp(self):
+        self.mode, self.trials = plan("smoke")[0]
+        self.tag, self.args = self.trials[0]
+        self.row = dict(profile="small", concurrency=8, ok=18, attempted=18, failed=0,
+                        unknownPosts=0, latencyMs={"p99": 208}, elapsedMs=3000, failures=[],
+                        intervals=[dict(second=0, ok=18, exits=dict(a=18), failed=0)])
+        self.report = dict(target="local", connection="h2", selector="a", testDevicePort=26318, tunnelRttMs=0,
+                           tunnelTransport="websocket", status="pass", steps=[self.row],
+                           plan=[dict(profile="small", concurrency=8, seconds=3)],
+                           packetDelay=dict(mode=self.mode, sourceSha256={}, oneWayMs=100, clockChecks=[],
+                               counters={"drops": 0, "TcpRetransSegs": 1, "UdpInErrors": 0}))
+
+    def consume(self, raw, table, trailing=b""):
+        stream = io.BytesIO(json.dumps([self.tag, self.report]).encode() + b"\n" + trailing)
+        with redirect_stdout(io.StringIO()):
+            return packets.consume(stream, self.trials[:1], self.mode, {}, "image", raw, table)
+
+    def test_status_and_incomplete_rates(self):
+        raw, table = io.StringIO(), io.StringIO()
+        self.assertEqual(self.consume(raw, table), 0)
+        self.report["status"] = "fail"
+        self.row.update(failures=["INCOMPLETE_RUN"], elapsedMs=200)
+        self.assertEqual(self.consume(raw, table), 1)
+        self.assertEqual(len(raw.getvalue().splitlines()), 2)
+        first, second = csv.DictReader(io.StringIO(table.getvalue()))
+        self.assertEqual((first["verifiedRps"], first["p99Ms"]), ("6.0", "208"))
+        self.assertEqual((second["verifiedRps"], second["p99Ms"]), ("", ""))
+
+    def test_rejects_double_delay_inconsistent_counts_and_extra_output(self):
+        with self.assertRaises(RuntimeError):
+            self.consume(io.StringIO(), io.StringIO(), b"extra")
+        for field, value in (("target", "aws"), ("tunnelRttMs", 200), ("testDevicePort", 443)):
+            with patch.dict(self.report, {field: value}), self.assertRaises(RuntimeError):
+                self.consume(io.StringIO(), io.StringIO())
+        for field, value in (("attempted", 11), ("elapsedMs", 500), ("failures", ["REQUEST_ERRORS"])):
+            with patch.dict(self.row, {field: value}), self.assertRaises(RuntimeError):
+                self.consume(io.StringIO(), io.StringIO())
+
+    def test_missing_second_is_zero_and_drain_is_excluded(self):
+        def bucket(i, n):
+            return dict(second=i, ok=n, exits=dict(a=n), failed=0)
+
+        self.row.update(ok=2300, intervals=[bucket(0, 300), bucket(2, 1000), bucket(3, 1000)])
+        self.assertEqual(packets.per_second({"seconds": 3}, self.row),
+                         dict(seconds=3, secondsAt1000=1, zeroSeconds=1, minimum=0))
+        self.row["intervals"].append(bucket(3, 0))
+        with self.assertRaises(RuntimeError):
+            packets.per_second({"seconds": 3}, self.row)
+
+
+if __name__ == "__main__":
+    unittest.main()

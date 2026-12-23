@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Compare direct exit transports over an isolated 200 ms Linux packet path."""
+import argparse
+import csv
+import hashlib
+import io
+import json
+import math
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from http_load_packet_plan import SOURCES, SUITES, plan  # noqa: E402
+from http_load_packet_probe import PORT, require  # noqa: E402
+
+IMAGE = "agentuplink-packets:local"
+MAX_LINE = 2 * 1024 * 1024
+
+# Only this fixed shell fragment has NET_ADMIN. It runs inside a new Docker
+# network namespace with only lo up. The test inputs arrive
+# over stdin after dropping privileges. No host volume or published port.
+SETUP = r"""
+set -eu
+if [ "$(ip -o link show up | wc -l)" -ne 1 ] || [ -z "$(ip -o link show up dev lo)" ]; then
+    echo 'Expected isolated loopback networking' >&2
+    exit 2
+fi
+tc qdisc add dev lo clsact
+pair() {
+    send=$1
+    receive=$2
+    selectors=$3
+    shift 3
+    ip link add "$send" type veth peer name "$receive"
+    ip link set "$send" mtu 65535 up
+    ip link set "$receive" mtu 65535 up
+    tc qdisc add dev "$send" root handle 10: netem limit 16384 delay 100ms "$@"
+    tc qdisc add dev "$receive" clsact
+    for proto in 6 17; do
+        for side in $selectors; do
+            tc filter add dev lo ingress protocol ip pref 10 u32 match ip protocol "$proto" 0xff \
+                match ip "$side" "$port" 0xffff action mirred egress redirect dev "$send"
+        done
+    done
+    tc filter add dev "$receive" ingress protocol ip u32 match u32 0 0 action skbedit ptype host
+}
+port=$1
+case "$2" in
+    delay|wide) pair aubuf auin 'sport dport' ;;
+    loss) pair aubuf auin 'sport dport' loss random 0.1% ;;
+    access) pair aubuf auin dport rate 20mbit
+            pair auback aubackin sport rate 100mbit ;;
+    *) exit 2 ;;
+esac
+exec setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs sh -ec '
+    cd /tmp
+    mkdir test
+    cd test
+    tar xf -
+    exec python3 -IB scripts/http_load_packet_run.py "$1" "$2"
+' packet-test "$3" "$4"
+"""
+
+
+def image_id(name):
+    # Pin every batch to the same local build, even if its tag changes.
+    info = json.loads(subprocess.check_output(
+        ["docker", "image", "inspect", "--", name], timeout=30))
+    item, = info
+    require((item["Config"].get("Labels") or {}).get("dev.agentuplink.fixture") == "packet-test"
+            and re.fullmatch(r"sha256:[0-9a-f]{64}", item["Id"]), "Build the packet-test image first")
+    return item["Id"]
+
+
+def command(image, suite, batch):
+    mode, _ = plan(suite)[batch]
+    settings = {
+        # Keep loopback IPv6. The IPv4-only veth pair must stay unnumbered
+        # so IPv6 address discovery does not contaminate rate calibration.
+        "net.ipv6.conf.default.disable_ipv6": "1", "net.ipv6.conf.lo.disable_ipv6": "0",
+        **{f"net.ipv4.conf.{scope}.{key}": value for scope in ("all", "default")
+           for key, value in (("route_localnet", "1"), ("accept_local", "1"), ("rp_filter", "0"))},
+    }
+    if mode == "wide":
+        settings.update({"net.ipv4.tcp_wmem": "4096 16384 67108864",
+                         "net.ipv4.tcp_rmem": "4096 131072 67108864"})
+    return [
+        "docker", "run", "--pull=never", "--rm", "--init", "--network", "none",
+        "--user", "0:0", "--cap-drop", "ALL", "--cap-add", "SETUID", "--cap-add", "SETGID",
+        "--cap-add", "NET_ADMIN", "--security-opt", "no-new-privileges", "--read-only",
+        "--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777,size=768m", "--pids-limit", "1024",
+        *(arg for k, v in settings.items() for arg in ("--sysctl", f"{k}={v}")),
+        "-i", "--entrypoint", "/bin/sh", image, "-ec", SETUP, "packet-test",
+        str(PORT), mode, suite, str(batch),
+    ]
+
+
+def inputs(output, root=HERE.parent):
+    digests = {}
+    with tarfile.open(fileobj=output, mode="w") as archive:
+        for name in SOURCES:
+            path = root / name
+            require(path.resolve() == path and path.is_file() and path.stat().st_size <= MAX_LINE,
+                    "Expected regular files in the test checkout")
+            data = path.read_bytes()
+            digests[name] = hashlib.sha256(data).hexdigest()
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            archive.addfile(entry, io.BytesIO(data))
+    return digests
+
+
+def per_second(stage, row):
+    # The generator omits quiet seconds, including a possible rotation pause.
+    # Account for them as zero and exclude only the post-deadline drain.
+    seen = {}
+    failures = 0
+    for bucket in row["intervals"]:
+        index = bucket["second"]
+        require(type(index) is int and 0 <= index <= row["elapsedMs"] // 1000 and index not in seen
+                and bucket["ok"] == bucket["exits"]["a"], "Inconsistent interval")
+        failures += bucket["failed"]
+        seen[index] = bucket["ok"]
+    require(sum(seen.values()) == row["ok"] and failures == row["failed"], "Inconsistent interval totals")
+    seconds = min(stage["seconds"], int(row["elapsedMs"] / 1000))
+    counts = [seen.get(i, 0) for i in range(seconds)]
+    return dict(seconds=seconds, secondsAt1000=sum(n >= 1000 for n in counts),
+                zeroSeconds=counts.count(0), minimum=min(counts, default=""))
+
+
+def summary(name, args, mode, report, digests):
+    stage, = report["plan"]
+    row, = report["steps"]
+    delay = report["packetDelay"]
+    require(report["status"] in ("pass", "fail") and report["target"] == "local"
+            and report["connection"] == "h2" and report["selector"] == "a"
+            and report["tunnelRttMs"] == 0 and report["testDevicePort"] == PORT
+            and report["tunnelTransport"] == args[args.index("--tunnel-transport") + 1]
+            and stage["profile"] == row["profile"] == args[args.index("--profiles") + 1]
+            and stage["seconds"] == int(args[args.index("--seconds") + 1])
+            and stage["concurrency"] == row["concurrency"] == int(args[args.index("--steps") + 1])
+            and delay["mode"] == mode and delay["oneWayMs"] == 100
+            and delay["sourceSha256"] == digests, "Packet report did not match its plan")
+    require(row["attempted"] == row["ok"] + row["failed"] and row["elapsedMs"] > 0
+            and 0 <= row["unknownPosts"] <= row["failed"]
+            and math.isfinite(row["elapsedMs"]), "Invalid packet measurement")
+    complete = row["elapsedMs"] >= stage["seconds"] * 1000 and "INCOMPLETE_RUN" not in row["failures"]
+    require(report["status"] == "fail" or (complete and not row["failures"] and not row["failed"]),
+            "Passing report contains a failed or incomplete measurement")
+    network = delay["counters"]
+    receipts = row.get("originReceipts")
+    expired = (row.get("metrics") or {}).get("httpOpenRefusals", {}).get("authorization_window_expired")
+    return dict(trial=name, mode=mode, transport=report["tunnelTransport"], profile=stage["profile"],
+                concurrent=stage["concurrency"], status=report["status"], complete=complete,
+                verified=row["ok"], attempted=row["attempted"], unknownPosts=row["unknownPosts"],
+                originCompleted=sum(receipts.values()) if receipts else "", expiredOpenings=expired,
+                verifiedRps=round(row["ok"] * 1000 / row["elapsedMs"], 3) if complete else "",
+                p99Ms=row["latencyMs"].get("p99") if complete else "",
+                **per_second(stage, row),
+                netemDrops=network["drops"], tcpRetransmits=network["TcpRetransSegs"],
+                udpReceiveErrors=network["UdpInErrors"], clockChanges=len(delay["clockChecks"]))
+
+
+def consume(stream, trials, mode, digests, image, raw, table):
+    failed = 0
+    for tag, args in trials:
+        line = stream.readline(MAX_LINE + 1)
+        require(line, f"No result for {tag}. Check the preceding setup or workload error.")
+        require(len(line) <= MAX_LINE, "Oversized packet report")
+        name, report = json.loads(line)
+        require(tag == name, "Unexpected order of packet reports")
+        report["packetDelay"]["imageId"] = image
+        raw.write(json.dumps([name, report], allow_nan=False, separators=(",", ":")) + "\n")
+        raw.flush()
+        result = summary(tag, args, mode, report, digests)
+        writer = csv.DictWriter(table, fieldnames=result)
+        if table.tell() == 0:
+            writer.writeheader()
+        writer.writerow(result)
+        table.flush()
+        failed += result["status"] == "fail"
+        print(tag, result["status"], result["verified"], "verified of", result["attempted"],
+              result["verifiedRps"] if result["complete"] else "incomplete", flush=True)
+    require(not stream.read(1), "Unexpected extra packet report")
+    return failed
+
+
+def run(options):
+    groups = plan(options.suite)
+    if options.plan:
+        for mode, trials in groups:
+            for tag, args in trials:
+                print(mode, tag, *args)
+        return 0
+    image = image_id(options.image)
+    output = options.out
+    output.mkdir(mode=0o700, parents=True)
+    failed = 0
+    with tempfile.TemporaryFile() as archive, (output / "reports.jsonl").open("x") as raw, \
+            (output / "summary.csv").open("x", newline="") as table:
+        digests = inputs(archive)
+        for batch, (mode, trials) in enumerate(groups):
+            archive.seek(0)
+            with subprocess.Popen(command(image, options.suite, batch), stdin=archive,
+                                  stdout=subprocess.PIPE) as process:
+                try:
+                    failed += consume(process.stdout, trials, mode, digests, image, raw, table)
+                    require(process.wait(timeout=60) == 0, "Packet container exited with an error")
+                finally:
+                    if process.poll() is None:
+                        process.terminate()
+    print(f"Saved {output} with {failed} failed trials")
+    return int(failed > 0)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("suite", choices=SUITES)
+    parser.add_argument("--image", default=IMAGE, help="trusted local packet-test image")
+    selection = parser.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--plan", action="store_true", help="list workloads offline")
+    selection.add_argument("--out", type=Path, help="new directory for reports.jsonl and summary.csv")
+    try:
+        return run(parser.parse_args(argv))
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        print(str(error) if isinstance(error, RuntimeError) else
+              "Check Docker, the packet-test image, the checkout and a fresh output directory.", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

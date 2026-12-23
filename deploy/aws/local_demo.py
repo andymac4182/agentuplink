@@ -71,6 +71,22 @@ def _free_port(used: set[int]) -> int:
     _fail("could not allocate isolated loopback ports")
 
 
+def _reserve_device_port(port: int, used: set[int]) -> None:
+    if type(port) is not int or not 1024 <= port <= 65535 or port in used:
+        _fail("requested device port is unavailable")
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp, \
+                socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            # The previous trial may have a connection in TIME_WAIT.
+            tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            tcp.bind(("127.0.0.1", port))
+            tcp.listen(1)
+            udp.bind(("127.0.0.1", port))
+    except OSError:
+        _fail("requested device port is unavailable")
+    used.add(port)
+
+
 def _spawn(name: str, args: list[str], *, cwd: Path, extra_env: dict[str, str] | None = None) -> "Child":
     environment = os.environ.copy()
     if extra_env:
@@ -454,7 +470,8 @@ operations = ["http:invoke"]
 
 
 def _build_layout(root: Path, *, bin_dir: Path | None = None,
-                  consumer_algorithm: str = prepare.CLASSICAL_P256) -> Layout:
+                  consumer_algorithm: str = prepare.CLASSICAL_P256,
+                  device_port: int | None = None) -> Layout:
     if os.name != "posix":
         _fail("the local demo requires a Mac or Unix process environment")
     relay = bin_dir / "tunnel-relay" if bin_dir else RELAY_BINARY
@@ -480,8 +497,11 @@ def _build_layout(root: Path, *, bin_dir: Path | None = None,
     group_id = str(uuid.uuid4())
 
     used: set[int] = set()
+    if device_port is not None:
+        _reserve_device_port(device_port, used)
     consumer_port = _free_port(used)
-    device_port = _free_port(used)
+    if device_port is None:
+        device_port = _free_port(used)
     redis_port = _free_port(used)
     status_a_port = _free_port(used)
     status_b_port = _free_port(used)

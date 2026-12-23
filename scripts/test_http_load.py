@@ -923,6 +923,47 @@ class Plans(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaises(load.LoadError):
                 load.plan(parse("local", *extra.split()))
 
+    def test_fixed_device_port_is_bounded_and_only_for_timed_local_loads(self):
+        args = parse("local", "--profiles", "small", "--seconds", "1", "--device-port", "26318")
+        self.assertEqual(args.device_port, 26318)
+        self.assertTrue(load.plan(args))
+        for port in (0, 1023, 65536):
+            with self.subTest(port=port), self.assertRaises(load.LoadError):
+                load.plan(parse("local", "--profiles", "small", "--seconds", "1",
+                                "--device-port", str(port)))
+        with self.assertRaises(load.LoadError):
+            load.plan(parse("local", "--device-port", "26318"))
+        with self.assertRaises(load.LoadError):
+            load.plan(parse("local", "--profiles", "small", "--seconds", "1",
+                            "--device-port", "26318", "--tunnel-rtt-ms", "1"))
+        for target in ("aws", "laptop"):
+            with self.subTest(target=target), self.assertRaises(load.LoadError):
+                load.plan(parse(target, "--profiles", "small", "--seconds", "1", "--device-port", "26318"))
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            load.parse_command(["recovery", "--payload", "download", "--device-port", "26318"])
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            load.parse_command(["fleet", "--connected", "3", "--device-port", "26318"])
+
+    def test_fixed_device_port_is_only_reported_when_explicit(self):
+        def complete(args, stages, report):
+            report["steps"].extend(dict(failures=[]) for _ in stages)
+
+        with tempfile.TemporaryDirectory() as root, patch.object(load, "prepare_environment"), \
+                patch.object(load, "prerequisites", return_value={}), \
+                patch.object(load, "source_digests", return_value={}), \
+                patch.object(load, "render_html", return_value="<html></html>"), \
+                patch.object(load, "local", side_effect=complete):
+            for extra, expected in (([], None), (["--device-port", "26318"], 26318)):
+                output = Path(root) / ("explicit" if expected else "default")
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    self.assertEqual(load.main(["local", "--profiles", "small", "--seconds", "1",
+                                                "--out", str(output), *extra]), 0)
+                report = json.loads((output / "report.json").read_text())
+                if expected is None:
+                    self.assertNotIn("testDevicePort", report)
+                else:
+                    self.assertEqual(report["testDevicePort"], expected)
+
     def test_existing_output_and_arbitrary_urls_are_refused(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(load, "local") as stack, redirect_stderr(io.StringIO()):
             self.assertEqual(load.main(["local", "--out", temp]), 2)

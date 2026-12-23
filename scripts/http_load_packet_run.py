@@ -1,0 +1,75 @@
+"""Run one fixed batch after the container has handed off to the unprivileged user."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from http_load_packet_plan import SOURCES, plan  # noqa: E402
+from http_load_packet_probe import (  # noqa: E402
+    PORT, calibrate, clock_observer, counters, require, tcp_settings,
+)
+
+
+def measure(mode, args, observed, digests):
+    before = counters(mode)
+    with tempfile.TemporaryDirectory(dir="/tmp") as root:
+        path = Path(root) / "trial"
+        command = [
+            sys.executable, "-IB", "scripts/http-load.py", "local", "--bin-dir", "/usr/local/bin",
+            "--out", str(path), "--connection", "h2", "--selector", "a", "--path-timing",
+            "--device-port", str(PORT), *args,
+        ]
+        seconds = int(args[args.index("--seconds") + 1])
+        with clock_observer() as (clock_start, jumps):
+            result = subprocess.run(command, stdout=sys.stderr, timeout=seconds + 180)
+        require(result.returncode in (0, 1), "Local packet workload could not run")
+        row = json.loads((path / "report.json").read_bytes())
+    require(row["target"] == "local" and row["selector"] == "a" and row["connection"] == "h2"
+            and row["testDevicePort"] == PORT and row["tunnelRttMs"] == 0 and "tunnelDelay" not in row,
+            "Unexpected local packet workload")
+    require(row["status"] == ("fail" if result.returncode else "pass"), "Workload status mismatch")
+    time.sleep(.6)  # Include late packets from connection shutdown.
+    after = counters(mode)
+    diff = {k: after[k] - v for k, v in before.items()}
+    require(diff["packets"] > 0 and diff["bytes"] > 0 and min(diff.values()) >= 0,
+            "Missing packet traffic or invalid counters")
+    delay = dict(kind="linux-netem", mode=mode, placement="ingress-veth", oneWayMs=100,
+                 configuredRandomLossPercent=.1 if mode == "loss" else 0,
+                 limitPackets=16384, calibration=observed, counters=diff, clockChecks=jumps,
+                 tcpDefaults=tcp_settings(), sourceSha256=digests, os=platform.system(),
+                 kernel=platform.release(), arch=platform.machine(), processors=os.cpu_count())
+    if mode == "access":
+        delay.update(exitToRelayMbit=20, relayToExitMbit=100)
+    if row["steps"]:
+        resource_start = row["steps"][0].pop("testResourceStartNs", None)
+        if resource_start is not None:
+            require(clock_start <= resource_start <= time.monotonic_ns(), "Invalid sample boundary")
+            delay["resourceStartMs"] = (resource_start - clock_start) // 1_000_000
+    row["packetDelay"] = delay
+    return row
+
+
+def main(suite, batch):
+    mode, trials = plan(suite)[int(batch)]
+    calibration = calibrate(mode)
+    print("Calibration", mode, json.dumps(calibration), file=sys.stderr)
+    digests = {f: hashlib.sha256(Path(f).read_bytes()).hexdigest() for f in SOURCES}
+    for tag, args in trials:
+        print("Running", tag, file=sys.stderr, flush=True)
+        row = measure(mode, args, calibration, digests)
+        print(json.dumps([tag, row], separators=(",", ":"), allow_nan=False), flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main(*sys.argv[1:])
+    except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError, RuntimeError) as error:
+        print(str(error) if isinstance(error, RuntimeError) else "Packet fixture failed during setup or measurement",
+              file=sys.stderr)
+        sys.exit(2)

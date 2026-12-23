@@ -118,6 +118,8 @@ def cli():
                    help="break down each successful call using same-host synthetic origin timings (local only)")
     p.add_argument("--caller-rtt-ms", type=int, default=0, help="add 0 to 350 ms round-trip to local HTTP/2 callers")
     p.add_argument("--tunnel-rtt-ms", type=int, default=0, help="add 0 to 350 ms round-trip to local exit sockets")
+    p.add_argument("--device-port", type=int,
+                   help="fixed device listener port for a timed local packet-delay fixture, 1024 to 65535")
     p.add_argument("--redis-rtt-ms", type=int, default=0, help="add 0 to 20 ms round-trip to local relay catalog calls")
     p.add_argument("--min-rps", type=float, help="fail any step below this goodput")
     p.add_argument("--min-exit-rps", type=float,
@@ -301,6 +303,12 @@ def plan(args):
     require(0 <= args.caller_rtt_ms <= (350 if local and args.connection == "h2" else 0),
             "Caller delay requires local --connection h2, up to 350 ms.")
     require(0 <= args.tunnel_rtt_ms <= (350 if local else 0), "Tunnel delay is local only, up to 350 ms.")
+    require(args.device_port is None or type(args.device_port) is int and 1024 <= args.device_port <= 65535,
+            "Use --device-port from 1024 to 65535.")
+    require(args.device_port is None or
+            local and args.fleet is None and args.interrupt_kib is None and
+            args.seconds is not None and args.tunnel_rtt_ms == 0,
+            "Use --device-port only for timed local loads without --tunnel-rtt-ms.")
     require(0 <= args.redis_rtt_ms <= (20 if local else 0), "Redis delay is local only, up to 20 ms.")
     require(local or args.selector is None, "Exit pinning is for the local stack.")
     require(local or args.bin_dir is None, "Custom binaries are for local mode.")
@@ -1615,7 +1623,9 @@ def local(args, stages, report):
     profiles = ["all"] if args.fleet is not None and args.fleet.payload == "all" else args.profiles.split(",")
     for profile in profiles:
         with tempfile.TemporaryDirectory(prefix="au-http-load-", dir="/tmp") as temp:
-            layout = demo._build_layout(Path(temp), bin_dir=binary_dir, consumer_algorithm=demo.prepare.ML_DSA_65)
+            options = {"device_port": args.device_port} if args.device_port is not None else {}
+            layout = demo._build_layout(Path(temp), bin_dir=binary_dir,
+                                        consumer_algorithm=demo.prepare.ML_DSA_65, **options)
             configure_local_transport(layout, args.tunnel_transport)
             if args.path_timing:
                 with (layout.root / "relay/redis/redis.conf").open("a", encoding="utf-8") as config:
@@ -1748,6 +1758,10 @@ def local_profile(args, stages, report, profile, layout, *, udp_stats=None):
                     require((fd is not None) == ("cpuWindowMs" in step) and len(boundaries) == 2,
                             "Missing resource timing signals.")
                     cpu_start, cpu_end = boundaries
+                    if fd is not None and "testDevicePort" in report:
+                        # The packet observer uses this same monotonic clock.
+                        # Its public report keeps only offsets within the run.
+                        step["testResourceStartNs"] = round(cpu_start[0] * 1e9)
                     samples = [s for s in samples if cpu_start[0] < s[0] < cpu_end[0]]
                     record_process_usage(step, cpu_start, cpu_end, samples, args.observer)
                     if stack.fleet is not None:
@@ -2101,6 +2115,8 @@ def main(argv=None):
         report.update(httpWindowKiB=args.http_window_kib,
                       relayQueueKiB=HTTP_WINDOW_RELAY_QUEUE_KIB,
                       exitQueueKiB=HTTP_WINDOW_EXIT_QUEUE_KIB)
+    if args.device_port is not None:
+        report["testDevicePort"] = args.device_port
     try:
         (local if args.target == "local" else live)(args, stages, report)
         if len(report["steps"]) == len(stages) and not any(x["failures"] for x in report["steps"]):

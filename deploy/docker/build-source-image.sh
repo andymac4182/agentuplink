@@ -7,11 +7,12 @@ set -euo pipefail
 
 usage() {
   cat >&2 <<'EOF'
-usage: build-source-image.sh --component relay|exit-node --tag IMAGE \
+usage: build-source-image.sh --component relay|exit-node|packet-test --tag IMAGE \
   [--platform linux/amd64|linux/arm64]
 
 The result is loaded into the local Docker image store. This is a development
 path; release CI must use an extracted and verified release archive instead.
+The packet-test target includes local load tools and is only for isolated tests.
 EOF
 }
 
@@ -57,8 +58,11 @@ case "$component" in
   exit-node)
     target=exit-node
     ;;
+  packet-test)
+    target=packet-test
+    ;;
   *)
-    echo "--component must be relay or exit-node" >&2
+    echo "--component must be relay, exit-node or packet-test" >&2
     usage
     exit 2
     ;;
@@ -108,6 +112,10 @@ trap cleanup EXIT
 tar -C "$repo" -cf - Cargo.toml Cargo.lock rust-toolchain.toml LICENSE .cargo crates vendor \
   | tar -C "$context" -xf -
 cp "$script_dir/Dockerfile.source" "$context/Dockerfile"
+if [[ "$target" == packet-test ]]; then
+  # Only the test build needs the extra tools. Reuse the same locked Rust stage.
+  cat "$script_dir/packet-test.stages" >> "$context/Dockerfile"
+fi
 cp "$script_dir/Dockerfile.source.dockerignore" "$context/Dockerfile.dockerignore"
 
 docker buildx build \

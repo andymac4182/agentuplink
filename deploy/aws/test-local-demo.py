@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -72,6 +73,30 @@ class SetupFailureTests(unittest.TestCase):
 
 
 class LocalDemoTests(unittest.TestCase):
+    def test_requested_device_port_is_free_for_tcp_and_udp(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        used: set[int] = set()
+        local_demo._reserve_device_port(port, used)
+        self.assertEqual(used, {port})
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp, \
+                socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            tcp.bind(("127.0.0.1", port))
+            udp.bind(("127.0.0.1", port))
+
+    def test_requested_device_port_has_one_safe_failure_for_invalid_or_occupied_ports(self) -> None:
+        for port in (1023, 65536, True):
+            with self.subTest(port=port), self.assertRaisesRegex(
+                    local_demo.DemoError, "^requested device port is unavailable$"):
+                local_demo._reserve_device_port(port, set())
+        for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+            with self.subTest(kind=kind), socket.socket(socket.AF_INET, kind) as occupied:
+                occupied.bind(("127.0.0.1", 0))
+                port = occupied.getsockname()[1]
+                with self.assertRaisesRegex(local_demo.DemoError, "^requested device port is unavailable$"):
+                    local_demo._reserve_device_port(port, set())
+
     def test_direct_device_and_public_consumer_tls_use_separate_profiles(self) -> None:
         with tempfile.TemporaryDirectory(prefix="agent-uplink-local-demo-") as temporary:
             root = Path(temporary)
