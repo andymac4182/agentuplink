@@ -218,6 +218,11 @@ node in a container cannot reach a host process through its own loopback.
 
 ## Local source images
 
+For [isolated packet-delay tests](../../docs/http-load.md#delay-packets-and-acknowledgements-in-docker),
+the separate `packet-test` build includes both binaries, Redis, runtime
+tools and Linux traffic control. Use it only for synthetic tests.
+Deploy the individual relay and exit images for service traffic.
+
 For local development only, the allowlisted source helper creates a temporary
 context and builds the selected package with the pinned Rust 1.100.1 toolchain
 and `Cargo.lock`, then discards the builder stage:

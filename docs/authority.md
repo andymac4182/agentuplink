@@ -184,6 +184,17 @@ retry an uncertain publication. A relay's 503 alone cannot identify this
 fault. Each relay also has its own [membership state](cluster.md) and
 a separate two-second save deadline.
 
+In a local three-relay [older-backup recovery drill](tasks.md) on
+`a79957ed`, a public canary returned `CLUSTER_UNREADY` before dispatch.
+All three relays had received HTTP 503 from the checkpoint endpoint.
+The authority recorded `operation=checkpoint`, `cause=timeout` and
+`elapsed_ms=1003` against a 1,000 ms budget. The worker returned after
+1,222 ms, including 1,211 ms in file sync and 8 ms syncing the parent
+directory. The checkpoint counters observed on different relays were
+6, 7 and 8. Those counters alone could not identify the delay.
+Two fresh drills passed with the same limits. Keep storage latency
+in the investigation even if the tunnel and Redis both look healthy.
+
 ## Change approval while stopped
 
 Stop the service, review a complete replacement inventory with revision exactly

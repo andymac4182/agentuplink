@@ -46,6 +46,69 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
   const url = route => new URL(route, base).href;
   let browser;
 
+  async function checkPacketTable(directView, directData, width, interactive) {
+    await checkPacketView(directView, directData, width, interactive, false);
+    await checkPacketView(directView, directData, width, interactive, true);
+  }
+
+  async function checkPacketView(directView, directData, width, interactive, buffers) {
+    const kind = buffers ? 'buffers' : 'packet';
+    const limits = directView.locator(buffers ? '#packet-windows' : '#packet-concurrency');
+    const packetMode = limits.locator('[data-' + kind + '-run]');
+    const caseAttr = 'data-' + kind + '-case';
+    const count = buffers ? 2 : 3;
+    if (interactive) await packetMode.waitFor({state:'visible'});
+    else {
+      assert(await packetMode.isHidden());
+      assert.equal(await limits.locator('[' + caseAttr + ']:visible').count(), 3);
+    }
+    const heading = buffers ? 'What changed when the relay kept reading?' : 'Concurrency after the MASQUE change';
+    const target = buffers ? 'what-changed-when-the-relay-kept-reading' : 'concurrency-after-the-masque-change';
+    const lines = directData.split('##### ' + heading + '\n')[1].split('\n#')[0]
+      .split('\n').filter(line => /^\| (WebSocket|MASQUE HTTP\/[23]) \|/.test(line))
+      .map(line => line.slice(1, -1).split('|').map(value => value.trim()));
+    assert.equal(lines.length, count * 4);
+    assert.equal(await limits.locator('a[href$="http-distance.md#' + target + '"]').count(), 1);
+    if (buffers) {
+      for (const fields of lines) {
+        const [ok, attempts] = fields[3].replaceAll(',', '').split(' / ').map(Number);
+        assert(attempts >= ok && ok > 0);
+        fields[6] = String(attempts - ok);
+        fields[1] = fields[1].replace(/ MiB$/, '');
+      }
+    }
+    for (const [view, column] of [['rate',4],['p99',5],['errors',6]]) {
+      if (interactive) {
+        await packetMode.selectOption(view);
+        assert.equal(await limits.locator('[' + caseAttr + ']:visible').count(), 1);
+      }
+      const figure = limits.locator('[' + caseAttr + '="' + view + '"]:visible');
+      assert.equal(await figure.count(), 1);
+      assert.equal(await figure.getAttribute(caseAttr), view);
+      const values = lines.map(fields => fields[column] === '—' ? null : Number(fields[column].replaceAll(',', '')));
+      const maximum = Math.max(1, ...values);
+      for (const [i, value] of values.entries()) {
+        const row = figure.locator('tbody tr').nth(Math.floor(i / count));
+        assert.equal(await row.locator('th').textContent(), lines[i][1]);
+        assert.equal(lines[i][0], ['WebSocket', 'MASQUE HTTP/2', 'MASQUE HTTP/3'][i % count]);
+        const cell = row.locator('td').nth(i % count);
+        const bar = cell.locator('svg[aria-hidden=true] rect');
+        if (value === null) {
+          assert.notEqual(lines[i][2], '3 / 3');
+          assert.equal(await cell.textContent(), '—');
+          assert.equal(await bar.count(), 0);
+        } else {
+          assert.equal(Number((await cell.textContent()).replaceAll(',', '')), value);
+          assert.equal(await bar.getAttribute('width'), (100 * value / maximum).toFixed(2));
+        }
+      }
+      assert(await figure.evaluate(el => [el, ...el.querySelectorAll('th, td')]
+        .every(item => item.scrollWidth <= item.clientWidth + 1)), 'Packet comparison fits ' + width);
+    }
+    if (interactive) await packetMode.selectOption('rate');
+    await limits.screenshot({path:path.join(shots, 'agentuplink-' + kind + '-' + width + (interactive ? '' : '-static') + '.png')});
+  }
+
   // A page whose console errors, CSP violations, script errors and failed
   // responses are all collected, so each check can assert there were none.
   async function open(options) {
@@ -342,6 +405,8 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
       assert(await get('demo').isChecked());
       assert(await get('echo-enabled').isDisabled());
       assert(await get('http-upstream').isDisabled());
+      assert(await get('transport').isDisabled());
+      assert.equal(await get('transport').inputValue(), 'websocket');
       assert.equal(await get('http-upstream').inputValue(), 'http://127.0.0.1:19485');
       await get('server-host').fill('dexample.cloudfront.net');
       await page.locator('[data-generate="group"]').click();
@@ -380,13 +445,89 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
       assert(await page.locator('[data-download="client"]').isDisabled());
       await get('key-policy').selectOption('prefer-hardware');
       assert(await page.locator('[data-download="client"]').isEnabled());
+      assert(await get('http-performance').isHidden());
       await get('demo').uncheck();
+      assert(await get('http-performance').isVisible());
+      const carrier = get('transport');
+      const generated = get('relay-settings-output');
+      const unchangedService = await get('service-http-output').textContent();
+      for (const mode of ['masque-h2', 'masque', 'auto']) {
+        await carrier.selectOption(mode);
+        assert((await get('client-output').textContent()).includes(`transport = "${mode}"`));
+        assert.equal(await get('service-http-output').textContent(), unchangedService);
+        assert.equal((await generated.textContent()).trim(), 'device_masque = true');
+        assert.match(await get('transport-help').textContent(), /masque feature/);
+        assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1));
+      }
+      await get('http-open-profile').selectOption('small-256');
+      assert.match(await generated.textContent(), /^device_masque = true\nhttp_open_reservations = true/);
+      await page.locator('[data-copy="relay-settings"]').click();
+      assert.equal(await page.evaluate(() => window.copiedSample), await generated.textContent());
+      const [listenerDownload] = await Promise.all([
+        page.waitForEvent('download'), page.locator('[data-download="relay-settings"]').click(),
+      ]);
+      assert.equal(listenerDownload.suggestedFilename(), 'relay-settings.toml');
+      assert.equal(await fs.readFile(await listenerDownload.path(), 'utf8'), await generated.textContent());
+      await get('demo').check();
+      assert.equal(await carrier.inputValue(), 'websocket');
+      assert(await carrier.isDisabled());
+      assert(await get('relay-output').isHidden());
+      assert.doesNotMatch(await get('client-output').textContent(), /masque|http_open_profile/);
+      await get('demo').uncheck();
+      await carrier.selectOption('masque');
+      await get('server-host').fill('dexample.cloudfront.net');
+      assert(await carrier.isDisabled());
+      assert.equal(await carrier.inputValue(), 'websocket');
+      assert(await get('relay-output').isHidden());
+      await get('server-host').fill('relay.example');
+      assert(await carrier.isEnabled());
+      assert.equal(await carrier.inputValue(), 'websocket');
+      const tuning = get('http-open-profile');
+      const windowLimit = get('http-window-kib');
+      const reservations = get('http-open-reservations');
+      const relaySettings = get('relay-http-window-output');
+      assert.equal(await tuning.inputValue(), 'ordinary');
+      assert.equal(await windowLimit.inputValue(), '128');
+      assert(!(await reservations.isChecked()));
+      await reservations.check();
+      assert.equal((await relaySettings.textContent()).trim(), 'http_open_reservations = true');
+      await windowLimit.selectOption('512');
+      for (const profile of ['bulk-64', 'small-256']) {
+        await tuning.selectOption(profile);
+        assert(await reservations.isDisabled());
+        assert(await reservations.isChecked());
+        assert(await windowLimit.isDisabled());
+        assert.equal(await windowLimit.inputValue(), '1024');
+        const relay = await relaySettings.textContent();
+        const exit = await get('client-output').textContent();
+        assert.match(relay, /max_queue_bytes = 67108864/);
+        assert.match(exit, /max_queue_bytes = 134217728/);
+        for (const toml of [exit, relay]) {
+          assert.match(toml, /http_window_large_pool = true/);
+          assert.equal(toml.includes('http_open_profile = "small-256"'), profile === 'small-256');
+        }
+        assert.equal(relay.includes('max_pending_operations_per_owner = 256'), profile === 'small-256');
+        assert.equal(exit.includes('max_streams = 256'), profile === 'small-256');
+        await page.locator('[data-copy="relay-http-window"]').click();
+        assert.equal(await page.evaluate(() => window.copiedSample), relay);
+        assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+      }
+      await tuning.selectOption('ordinary');
+      assert(await windowLimit.isEnabled());
+      assert(await reservations.isEnabled());
+      assert.equal(await windowLimit.inputValue(), '512');
+      assert(await reservations.isChecked());
       await get('echo-enabled').check();
       assert.match(await get('client-output').textContent(), /type = "echo"/);
       assert.equal(await page.locator('#cfg-owner-output [data-output]').count(), 4);
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
       await get('demo').check();
       assert(!(await get('echo-enabled').isChecked()));
+      assert(await get('http-performance').isHidden());
+      assert.equal(await relaySettings.count(), 0);
+      assert.equal(await tuning.inputValue(), 'ordinary');
+      assert(!(await reservations.isChecked()));
+      assert.doesNotMatch(await get('client-output').textContent(), /http_window|http_open|\[limits\]/);
       assert.deepEqual(activity, []);
       assert.deepEqual(failures, []);
       await context.close();
@@ -441,6 +582,149 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert(await replayLink.isHidden());
         await replayCost.locator('summary').click();
         assert(await replayLink.isVisible());
+        const directData = await fs.readFile(path.join(__dirname, '..', 'docs', 'http-distance.md'), 'utf8');
+        const directView = page.locator('#direct-transports');
+        const directMode = directView.locator('[data-direct-run]');
+        assert(await directMode.isHidden());
+        await page.goto(url('/docs/production#direct-transports'));
+        await directMode.waitFor({state:'visible'});
+        // Hash changes must open both nested disclosures even after a visitor
+        // explicitly closed the outer one. Keyboard access must also work.
+        for (const id of ['packet-concurrency', 'packet-windows']) {
+          await directView.locator(':scope > summary').press('Enter');
+          assert(await directMode.isHidden());
+          await page.goto(url('/docs/production#' + id));
+          const comparison = directView.locator('#' + id);
+          await comparison.waitFor({state:'visible'});
+          await comparison.locator('select').press('f');
+          await comparison.locator('[data-' + (id === 'packet-concurrency' ? 'packet' : 'buffers') + '-case="errors"]').waitFor({state:'visible'});
+          await comparison.locator('select').selectOption('rate');
+          assert.equal(await comparison.locator('select').inputValue(), 'rate');
+          await directView.locator('[data-direct-packets] > summary').press('Enter');
+        }
+        await page.goto(url('/docs/production#direct-transports'));
+        const notes = directView.locator('[data-direct-changes] > summary, [data-direct-rotation] > summary, [data-direct-packets] > summary');
+        assert.equal(await notes.count(), 3);
+        for (const note of await notes.all()) await note.click();
+        const sourceNote = await directView.innerText();
+        assert(sourceNote.includes('e5a52278') && sourceNote.includes('All 1,330,802 replies'));
+        assert(directData.includes('origin recorded 1,330,802 requests'));
+        assert.equal(await directView.locator('a[href$="http-distance.md#what-changed-when-we-switched-only-the-relay"]').count(), 1);
+        for (const suffix of ['why-a-ping-could-stop-a-busy-exit','tcp-progress-after-the-split-socket-repair','when-the-exit-never-saw-the-request-head']) {
+          assert.equal(await directView.locator('a[href$="http-distance.md#'+suffix+'"]').count(), 1);
+        }
+        assert(sourceNote.includes('18ca9a87') && sourceNote.includes('0 of 18 diagnostic runs, down from 15 of 18'));
+        assert(sourceNote.includes('230,470 of 230,640 POSTs') && directData.includes('**230,470 of 230,640**'));
+        assert(sourceNote.includes('858/s and WebSocket 669/s') && directData.includes('78,778 / 78,778 | 858') && directData.includes('60,858 / 60,858 | 669'));
+        assert(sourceNote.includes('unknown') && sourceNote.includes('check the operation at the destination first'));
+        assert(sourceNote.includes('539,142 POSTs succeeded') && directData.includes('**539,142** replies'));
+        for (const [name, gain] of [['WebSocket','0.2%'], ['HTTP/2 MASQUE','28.8%'], ['HTTP/3 MASQUE','13.7%']]) {
+          assert(sourceNote.includes(gain + ' for ' + name) && directData.includes('| +' + gain + ' |'));
+        }
+        assert.equal(await directView.locator('a[href$="http-distance.md#measurements-with-the-duplex-relay"]').count(), 1);
+        assert(sourceNote.includes('26 uploads on HTTP/2') && sourceNote.includes('47 downloads on HTTP/3'));
+        assert(directData.includes('7,662 / 7,688') && directData.includes('3,800 / 3,847'));
+        assert.equal(await directView.locator('a[href$="http-distance.md#bulk-requests-after-the-queue-change"]').count(), 1);
+        assert(sourceNote.includes('45 seconds between swaps') && directData.includes('45-second rotation interval'));
+        assert(sourceNote.includes('all 16,674 transfers') && directData.includes('All 16,674 replies'));
+        assert(sourceNote.includes('93 queued calls') && directData.includes('93 held calls'));
+        assert(sourceNote.includes('failed the delay check') && directData.includes('TUNNEL_DELAY_INVALID'));
+        assert.equal(await directView.locator('a[href$="http-distance.md#a-failed-4-mib-response"]').count(), 1);
+        assert(sourceNote.includes('failed a byte check') && directData.includes('payload byte 154,920'));
+        for (const count of ['7,894', '18,043']) {
+          assert(sourceNote.includes(count) && directData.includes(count + ' / ' + count));
+        }
+        assert.equal(await directView.locator('a[href$="http-distance.md#which-direction-slowed-down"]').count(), 1);
+        for (const [transport, ok, total, rate] of [['WebSocket', '138,666', '138,667', '855.13'], ['HTTP/2 MASQUE', '161,927', '161,933', '891.43']]) {
+          assert(sourceNote.includes(transport + ' verified ' + ok + ' of ' + total + ' POSTs at a median ' + Math.round(Number(rate)) + '/s'));
+          assert(directData.includes(ok + ' of ' + total + ' POSTs') && directData.includes(rate + '/s'));
+        }
+        assert(sourceNote.includes('4.2% difference') && directData.includes('4.2% lead'));
+        assert(sourceNote.includes('One HTTP/2 POST had an uncertain outcome'));
+        assert(sourceNote.includes('53 retransmissions') && directData.includes('315 | 53 | 7.31 |'));
+        assert(sourceNote.includes('288 ms to reach the service') && directData.includes('288 | 66 | 9.68 |'));
+        assert(sourceNote.includes('39 uncertain HTTP/2 writes') && directData.includes('39 interrupted POSTs'));
+        assert(sourceNote.includes('860 verified POSTs/s') && directData.includes('| 859.95 |'));
+        assert(sourceNote.includes('averaged 905/s') && directData.includes('| 905.00 |'));
+        assert(sourceNote.includes('830 held calls') && directData.includes('830 held calls'));
+        assert(sourceNote.includes('154 more POSTs') && directData.includes('12,263 request bodies'));
+        assert.equal(await directView.locator('a[href$="http-load.md#delay-packets-and-acknowledgements-in-docker"]').count(), 1);
+        assert(sourceNote.includes('101, 268 and 481 ms'));
+        for (const n of ['363,865', '215,718', '135,180']) {
+          assert(sourceNote.includes(n) && directData.includes('| ' + n + ' |'));
+        }
+        assert(sourceNote.includes('42,682 POSTs') && directData.includes('42,682 of 42,682'));
+        assert(sourceNote.includes('one HTTP/3 POST had an uncertain outcome'));
+        await checkPacketTable(directView, directData, width, true);
+        for (const note of await notes.all()) await note.click();
+        assert(sourceNote.includes('local macOS tests') && sourceNote.includes('TCP acknowledgements locally'));
+        assert(sourceNote.includes('separate Linux VM') && sourceNote.includes('refused before reaching'));
+        const packetAnchor = await directView.locator('a[href$="http-distance.md#packet-delay-on-linux"]').count();
+        assert.equal(packetAnchor, 1);
+        assert(directData.includes('## Packet delay on Linux'));
+        assert.equal(await directView.locator('a[href$="http-distance.md#small-gets-across-a-scheduled-rotation-with-packet-delay"]').count(), 1);
+        assert(sourceNote.includes('Increasing only the send limit slowed both transports'));
+        assert(sourceNote.includes('stalled with 13 uncertain POSTs') && directData.includes('| 10,881 / 11,145 | — | — | 13 |'));
+        assert.equal(await directView.locator('a[href$="http-distance.md#the-stalled-http2-profile"]').count(), 1);
+        assert.equal(await directView.locator('a[href$="http-distance.md#increasing-concurrency-from-240-to-252"]').count(), 1);
+        assert(sourceNote.includes('1,058/s on WebSocket and 904/s on MASQUE HTTP/3'));
+        assert(sourceNote.includes('359 and 425 ms') && sourceNote.includes('missed 63 and 61 requests'));
+        assert(sourceNote.includes('stopped after 25.84 seconds') && directData.includes('after 25.84 seconds'));
+        assert(directData.includes('| WebSocket | 354,780 / 354,843 | 1,058.38 | 359 | 298 / 335 | 231 / 231 |'));
+        assert(directData.includes('| MASQUE HTTP/3 | 303,271 / 303,332 | 904.41 | 425 | 102 / 335 | 241 / 241 |'));
+        assert.equal(await directView.locator('a[href$="http-distance.md#how-a-20-mbits-exit-uplink-changes-the-result"]').count(), 1);
+        assert(sourceNote.includes('simulated 20 Mbit/s exit uplink') && sourceNote.includes('38.15 such replies/s'));
+        assert(sourceNote.includes('954/s on WebSocket, 992/s on MASQUE HTTP/2 and 917/s on MASQUE HTTP/3'));
+        assert(sourceNote.includes('0, 14 and 44 calls failed'));
+        assert(directData.includes('| 256 B reply | 232 | 954 (0) | 992 (14) | 917 (44) |'));
+        assert.equal(await page.locator('a[href$="protocol.md#http-exit-capacity-feedback"]').count(), 1);
+        assert(sourceNote.includes('76 calls/s') && directData.includes('4,187 / 4,187'));
+        assert(sourceNote.includes('953 of 1,005 seconds') && directData.includes('953 of 1,005 seconds'));
+        assert(sourceNote.includes('third stopped after 126 seconds') && directData.includes('126.01 seconds'));
+        assert(sourceNote.includes('0.1% simulated loss') && directData.includes('### When the link loses packets'));
+        assert(sourceNote.includes('37% more small GETs/s') && directData.includes('37% more small GETs'));
+        assert(sourceNote.includes('47% more 64 KiB POSTs/s') && directData.includes('47% more 64 KiB POSTs'));
+        assert.equal(await directView.locator('a[href$="http-distance.md#scheduled-handovers-at-248-requests-in-flight"]').count(), 1);
+        for (const [key, title] of [
+          ['distant', 'Small GETs over 200 ms'],
+          ['loopback', 'Small GETs on loopback'],
+          ['post', '64 KiB POSTs over 200 ms'],
+          ['cleanpost', '64 KiB POSTs on loopback'],
+          ['normal', '64 KiB POSTs on Bulk-64'],
+          ['upload', '1 MiB POSTs on Bulk-64'],
+          ['download', '4 MiB replies on Bulk-64'],
+        ]) {
+          await directMode.selectOption(key);
+          const directCases = directView.locator('[data-direct-case]:visible');
+          assert.equal(await directCases.count(), 1);
+          assert.equal(await directCases.getAttribute('data-direct-case'), key);
+          // The POST section also breaks latency down by stage for each transport.
+          const sections = directData.split('### ' + title + '\n');
+          assert.equal(sections.length, 2, title);
+          const tables = sections[1].split('\n#')[0].trim().split(/\n\n+/)
+            .filter(block => block.startsWith('| Transport | Verified/s | p50 | p95 | p99 | Relay CPU/call |'));
+          assert.equal(tables.length, 1, title);
+          const rows = tables[0].split('\n').slice(2)
+            .map(line => line.slice(1, -1).split('|').map(value => value.trim()))
+            .map(cols => [cols[0], cols[1], cols[4].replace(' ms', ''), cols[5].replace(' µs', '')]);
+          assert.deepEqual(rows.map(row => row[0]), ['WebSocket', 'MASQUE HTTP/2', 'MASQUE HTTP/3'], title);
+          const asNumber = text => Number(text.replaceAll(',', ''));
+          for (const [i, [name, ...values]] of rows.entries()) {
+            const visibleRow = directCases.locator('tbody tr').nth(i);
+            assert.equal(await visibleRow.locator('th').textContent(), name);
+            assert.deepEqual(await visibleRow.locator('td').allTextContents(), values);
+            for (const [j, label] of values.entries()) {
+              const max = Math.max(...rows.map(row => asNumber(row[j+1])));
+              const bar = visibleRow.locator('td').nth(j).locator('svg[aria-hidden=true] rect');
+              assert.equal(await bar.getAttribute('width'), (100 * asNumber(label) / max).toFixed(2));
+            }
+          }
+          assert(await directCases.evaluate(el => [el, ...el.querySelectorAll('th, td')]
+            .every(item => item.scrollWidth <= item.clientWidth + 1)), 'Transport comparison fits ' + width);
+        }
+        await directMode.selectOption('distant');
+        await directView.screenshot({ path:path.join(shots, 'agentuplink-direct-' + width + '.png') });
+        await page.locator('#direct-transports > summary').click();
         const source = await fs.readFile(path.join(__dirname, '..', 'docs', 'production-readiness.md'), 'utf8');
         const creditLink = page.locator('a[href="' + repository + 'production-readiness.md#how-the-negotiated-window-changes-the-wait"]');
         const creditText = await creditLink.locator('..').innerText();
@@ -840,9 +1124,66 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert.deepEqual(fleetRows.map(row => count(row[3]) >= 1000), [true, false, false, false]);
         assert.equal(await fleetEvidence.locator('a').getAttribute('href'),
           repository + 'exit-fleets.md#one-busy-exit-among-1024-online');
+        const delayedFleet = page.locator('[data-fleet-delay]');
+        const delayedFleetText = await delayedFleet.innerText();
+        const delayedRows = guide.split('#### One delayed exit with 1,022 idle SDK exits')[1].split('###')[0]
+          .split('\n').filter(line => /^\| (?:GET|POST) with/.test(line))
+          .map(line => line.split('|').slice(1, -1).map(cell => cell.trim()));
+        assert.equal(delayedRows.length, 2);
+        for (const row of delayedRows) {
+          const [verified, attempted] = row[2].split(' / ');
+          assert(delayedFleetText.includes(verified) && delayedFleetText.includes(attempted) && delayedFleetText.includes(row[3] + '/s'));
+          if (verified !== attempted) {
+            assert(delayedFleetText.includes((count(attempted) - count(verified)) + ' POSTs had uncertain outcomes'));
+          }
+        }
+        assert(delayedFleetText.includes('200 ms round trip') && delayedFleetText.includes('1,022 idle exits on loopback'));
+        assert.equal(await delayedFleet.locator('a').getAttribute('href'),
+          repository + 'exit-fleets.md#one-delayed-exit-with-1022-idle-sdk-exits');
+        const pauseSample = guide.split('#### Comparing the slow seconds with Redis')[1].split('###')[0];
+        const observedSeconds = pauseSample.split('\n').filter(line => /^\| \d+ \|/.test(line))
+          .map(line => line.split('|').slice(1, -1).map(cell => cell.trim()));
+        assert.equal(observedSeconds.length, 10);
+        const holdSample = guide.split('##### When did the relay hold new requests?')[1].split('###')[0];
+        assert(holdSample.includes('| 271 | 531 | 208 | 10.96 | Yes |'));
+        assert(holdSample.includes('| 272 | 573 | 1,237 | 5.04 | Yes |'));
+        const pauses = page.locator('details.fleet-pauses');
+        await pauses.locator('summary').press('Enter');
+        assert(await pauses.locator('.fleet-samples').isVisible());
+        for (const value of ['357,514', '239', '531', '573']) {
+          assert(holdSample.includes(value) && (await pauses.innerText()).includes(value));
+        }
+        assert.equal(await pauses.locator('a[href$="exit-fleets.md#when-did-the-relay-hold-new-requests"]').count(), 1);
+        for (const value of ['359,204', '319 of 335', '52.56']) {
+          assert(pauseSample.includes(value) && (await pauses.innerText()).includes(value));
+        }
+        assert.deepEqual(await pauses.locator('tbody tr').evaluateAll(rows =>
+          rows.map(row => [...row.cells].map(cell => cell.textContent.trim()))), observedSeconds);
+        assert.deepEqual(await pauses.locator('rect + rect').evaluateAll(bars =>
+          bars.map(bar => Math.round(Number(bar.getAttribute('width')) * 10))),
+          observedSeconds.map(row => count(row[1])));
+        assert(await pauses.evaluate(box => box.scrollWidth <= box.clientWidth + 1));
+        await pauses.locator('summary').press('Enter');
         const model = name => fleetPlan.locator('[data-' + name + ']');
         assert.equal(await model('steady').innerText(), '40,000');
+        const masqueDetails = model('masque-plan').locator('summary');
+        await masqueDetails.click();
+        assert.match(await model('masque-cost').innerText(), /40,000 slots and 80,000 local UDP ports/);
+        assert.match(await model('masque-cost').innerText(), /40,008 slots and 80,016 ports/);
+        assert.match(await model('masque-limit').innerText(), /exceeds the 4,096-slot limit/);
+        await masqueDetails.click();
         assert.equal(await model('rotations').innerText(), '66.67');
+        assert.match(await model('prep-budget').innerText(), /at most 120 ms.*Spread the exits/);
+        const prep = model('prep-plan').locator('summary');
+        await prep.click();
+        assert.match(await model('prep-count').innerText(), /At least 9 relays/);
+        for (const [ms, expected] of [[120, /At least 1 relay /], [121, /At least 2 relays/],
+          [200, /At least 2 relays/], [0, /Enter a whole/], [300001, /Enter a whole/]]) {
+          await model('prep-ms').fill(String(ms));
+          assert.match(await model('prep-count').innerText(), expected);
+        }
+        await model('prep-ms').fill('1000');
+        await prep.click();
         assert.equal(await model('renewals').innerText(), '2,000');
         assert.equal(await model('rechecks').innerText(), '5,000');
         assert.match(await model('owners').innerText(), /1,250 owners/);
@@ -912,6 +1253,18 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         await loadSplit('survivor', 0, 1000, 'total 0.');
         assert.match(await model('owners').innerText(), /1 owner in this tenant/);
         assert.equal(await model('overlap').innerText(), '3');
+        assert.equal(await model('rotations').innerText(), '<0.01');
+        assert.match(await model('prep-budget').innerText(), /one wave/);
+        await masqueDetails.click();
+        assert.match(await model('masque-cost').innerText(), /2 slots and 4 local UDP ports/);
+        assert.match(await model('masque-cost').innerText(), /3 slots and 6 ports/);
+        for (const [online, limit] of [[27, /fits within/], [28, /All 64 default slots/], [29, /exceeds the default/],
+          [2043, /exceeds the default/], [2044, /All 4,096 slots/], [2045, /exceeds the 4,096-slot limit/]]) {
+          await model('online').fill(String(online));
+          assert.match(await model('masque-limit').innerText(), limit);
+        }
+        await model('online').fill('1');
+        await masqueDetails.click();
         assert.equal(await model('rechecks').innerText(), '1');
         for (const [count, checks] of [[63, '63'], [65, '64'], [257, '65']]) {
           await model('online').fill(String(count));
@@ -923,6 +1276,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert.equal(await current.count(), 0);
         assert.match(await evidenceText.innerText(), /apply to 20,000 online exits/);
         assert.equal(await model('overlap').innerText(), '50,008');
+        assert.match(await model('prep-budget').innerText(), /at most 96 ms/);
         assert.equal(await model('rechecks').innerText(), '6,250');
         assert.match(await model('owners').innerText(), /1,563 owners/);
         await model('online').fill('25001');
@@ -931,6 +1285,90 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         await loadSplit('id', 1000, 0, '19,999');
         assert.equal(await traffic('total').innerText(), '2,000 req/s');
         assert.match(await traffic('failover').innerText(), /2,000 req\/s/);
+        // Ordinary remains the default. Opt-in opening reservations apply to
+        // the two named profiles and the small-256 profile also admits one
+        // fixed-length POST shape.
+        assert.equal(await traffic('policy').inputValue(), 'ordinary');
+        assert.equal(await traffic('path').inputValue(), 'warm-local');
+        assert.match(await traffic('policy-note').innerText(), /64 streams/);
+        assert.match(await traffic('policy-note').innerText(), /two round trips/);
+        assert.doesNotMatch(await traffic('policy-note').innerText(), /84 KiB/);
+        assert.match(await traffic('crossings').innerText(), /two round trips/);
+        assert.match(await traffic('crossings').innerText(), /Complete response transfer can take many more round trips/);
+        const rotationPolicy = await traffic('rotation-policy').innerText();
+        assert.match(rotationPolicy, /15 seconds early/);
+        assert.match(rotationPolicy, /31 half-second phase choices/);
+        assert.match(rotationPolicy, /3 seconds between simultaneous active-active peers/);
+        assert.match(rotationPolicy, /no fleet-wide guarantee/);
+        assert.match(rotationPolicy, /bounded temporary third/);
+        assert.match(rotationPolicy, /does not replay a request/);
+        await traffic('policy').selectOption('bulk-64');
+        assert.match(await traffic('policy-note').innerText(), /64 streams/);
+        assert.match(await traffic('policy-note').innerText(), /opening reservations/);
+        assert.match(await traffic('policy-note').innerText(), /32 MiB pool per direction/);
+        assert.match(await traffic('policy-note').innerText(), /1 MiB per-stream ceiling/);
+        assert.doesNotMatch(await traffic('policy-note').innerText(), /84 KiB/);
+        assert.match(await traffic('policy-note').innerText(), /one round trip/);
+        assert.match(await traffic('crossings').innerText(), /50 ms/);
+        await traffic('profile').selectOption('medium');
+        assert.match(await traffic('policy-note').innerText(), /two round trips/);
+        assert.match(await traffic('crossings').innerText(), /100 ms/);
+        await traffic('profile').selectOption('small');
+        await traffic('policy').selectOption('small-256');
+        assert.match(await traffic('policy-note').innerText(), /256 streams/);
+        assert.match(await traffic('policy-note').innerText(), /32 MiB pool per direction/);
+        assert.match(await traffic('policy-note').innerText(), /84 KiB floor per slot/);
+        assert.match(await traffic('policy-note').innerText(), /dedicated proxy exit/);
+        assert.match(await traffic('policy-note').innerText(), /1 MiB per-stream ceiling/);
+        assert.match(await traffic('policy-note').innerText(), /one round trip/);
+        await traffic('profile').selectOption('download');
+        assert.match(await traffic('policy-note').innerText(), /one round trip/);
+        assert.match(await traffic('crossings').innerText(), /50 ms/);
+        assert.match(await traffic('larger-credit').innerText(), /256 slots.*32 MiB shared per direction/);
+        // A 50 ms warm download needs one RTT before the reply. Reflect
+        // the owner's initial grants, including the end of the extra pool.
+        for (const [rps, grant] of [
+          [20, '1 MiB'], [80, '1 MiB'], [100, '512 KiB'], [280, '512 KiB'],
+          [300, '256 KiB'], [500, '256 KiB'], [520, '128 KiB'], [960, '128 KiB'],
+          [980, '84 KiB'], [5120, '84 KiB'],
+        ]) {
+          await traffic('rps').fill(String(rps));
+          assert((await traffic('grants').innerText()).includes('last starts with ' + grant + ' each way'));
+        }
+        await traffic('rps').fill('1000');
+        await traffic('profile').selectOption('medium');
+        assert.match(await traffic('policy-note').innerText(), /fixed-length POST/);
+        assert.match(await traffic('policy-note').innerText(), /within 500 ms/);
+        assert.match(await traffic('policy-note').innerText(), /after a quiet period/);
+        assert.match(await traffic('policy-note').innerText(), /one round trip/);
+        assert.match(await traffic('crossings').innerText(), /50 ms/);
+        await traffic('profile').selectOption('upload');
+        assert.match(await traffic('policy-note').innerText(), /two round trips/);
+        assert.match(await traffic('crossings').innerText(), /100 ms/);
+        await traffic('profile').selectOption('download');
+        for (const path of ['cold-read', 'private-h3', 'legacy']) {
+          await traffic('path').selectOption(path);
+          if (path === 'private-h3') {
+            assert.match(await traffic('policy-note').innerText(), /ordinary opening.*64-stream.*32 MiB/);
+            assert.doesNotMatch(await traffic('policy-note').innerText(), /one round trip/);
+          }
+          if (path === 'legacy') {
+            assert.match(await traffic('policy-note').innerText(), /64 streams/);
+            assert.doesNotMatch(await traffic('policy-note').innerText(), /256 streams/);
+          }
+          assert.match(await traffic('policy-note').innerText(), /two round trips/);
+          assert.match(await traffic('crossings').innerText(), /100 ms/);
+        }
+        await traffic('path').selectOption('warm-local');
+        await traffic('policy').selectOption('ordinary');
+        await traffic('rtt').fill('200');
+        assert.match(await traffic('crossings').innerText(), /400 ms/);
+        await traffic('policy').selectOption('small-256');
+        await traffic('profile').selectOption('download');
+        assert.match(await traffic('crossings').innerText(), /200 ms/);
+        await traffic('policy').selectOption('ordinary');
+        await traffic('rtt').fill('50');
+        await traffic('profile').selectOption('small');
         const perRoundTrip = {
           medium: '800 replies/s per exit',
           upload: '160 uploads/s per exit',
@@ -947,7 +1385,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
           assert.equal(await traffic('down').innerText(), down);
           assert((await traffic('flight').innerText()).includes(flight));
           const crossings = await traffic('crossings').innerText();
-          assert(crossings.includes('100 ms across two equal round trips'));
+          assert(crossings.includes('That takes at least 100 ms'));
           assert(crossings.includes('100 requests in flight'));
           assert((await traffic('stream-limit').innerText()).includes('640 requests/s per exit'));
           const timeBudget = await traffic('time-budget').innerText();
@@ -1170,14 +1608,23 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
       assert.deepEqual(failures, []);
       await context.close();
     }
-    if (!only || only === 'production') {
-      const { context, page, failures } = await open({ viewport: { width: 320, height: 900 }, javaScriptEnabled: false });
+    for (const width of [320, 1440]) {
+      if (only && only !== 'production') continue;
+      const { context, page, failures } = await open({ viewport: { width, height: 900 }, javaScriptEnabled: false });
       await page.goto(url('/docs/production#replay-cost'), { waitUntil: 'networkidle' });
       assert(await page.locator('.replay-cost p').first().isVisible(), 'Shared link opens the explanation without JavaScript');
       assert(await page.locator('[data-traffic]').isHidden());
       assert(await page.locator('[data-fleet]').isHidden());
       assert(await page.locator('[data-fleet-run]').isHidden());
       assert.equal(await page.locator('[data-fleet-sample]:visible').count(), 2);
+      await page.locator('#direct-transports > summary').click();
+      assert(await page.locator('[data-direct-run]').isHidden());
+      assert.equal(await page.locator('[data-direct-case]:visible').count(), 7);
+      await page.locator('[data-direct-packets] > summary').click();
+      const directData = await fs.readFile(path.join(__dirname, '..', 'docs', 'http-distance.md'), 'utf8');
+      await checkPacketTable(page.locator('#direct-transports'), directData, width, false);
+      await page.locator('[data-direct-packets] > summary').click();
+      await page.locator('#direct-transports > summary').click();
       assert.equal(await page.locator('[data-fleet-aws] tbody tr:visible').count(), 8);
       assert(await page.locator('[data-fleet-match]').isHidden());
       assert.match(await page.locator('h2#fleet + p').innerText(), /40,000 WebSockets/);
@@ -1202,7 +1649,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
       assert(await fits(page), 'AWS measurements without JavaScript overflow');
       assert.deepEqual(failures, []);
       await context.close();
-      console.log('PASS measured AWS rates remain visible without JavaScript at 320px');
+      console.log('PASS measured rates remain visible without JavaScript at ' + width + 'px');
     }
     if (only) return;
 

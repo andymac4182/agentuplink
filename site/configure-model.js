@@ -18,6 +18,8 @@
   const FS_CAPABILITIES = ['read', 'write', 'list', 'delete'];
   const FS_FEATURES = ['atomicRename', 'exclusiveCreate', 'symlinks', 'hardLinks'];
   const HTTP_WINDOW_KIB = [128, 512, 1024];
+  const EXIT_TRANSPORTS = ['websocket', 'masque-h2', 'masque', 'auto'];
+  const HTTP_OPEN_PROFILES = ['ordinary', 'bulk-64', 'small-256'];
   const RELAY_HTTP_QUEUE_BYTES = 67108864;
   const EXIT_HTTP_QUEUE_BYTES = 134217728;
 
@@ -34,6 +36,8 @@
     deviceAuth: 'mtls',
     keyPolicy: 'software',
     httpWindowKib: 128,
+    httpOpenProfile: 'ordinary',
+    httpOpenReservations: false,
     demo: true,
     services: {
       http: {
@@ -345,13 +349,53 @@
     return HTTP_WINDOW_KIB.find(kib => value === kib || value === String(kib)) ?? null;
   }
 
+  function parseHttpOpenProfile(value) {
+    return HTTP_OPEN_PROFILES.includes(value) ? value : null;
+  }
+
   function enabledHttpProfile(state) {
     return state.entries.some(entry => entry.kind === 'http' && entry.enabled);
   }
 
-  function selfHostedHttpWindow(state) {
-    if (state.demo || !enabledHttpProfile(state)) return 128;
-    return parseHttpWindowKib(state.httpWindowKib) || 128;
+  function httpPerformance(input) {
+    const state = normalize(input);
+    if (state.demo || !enabledHttpProfile(state)) {
+      return { profile: 'ordinary', reservations: false, window: 128, largePool: false };
+    }
+    const profile = parseHttpOpenProfile(state.httpOpenProfile) || 'ordinary';
+    const largePool = profile !== 'ordinary';
+    return {
+      profile,
+      reservations: largePool || state.httpOpenReservations === true,
+      window: largePool ? 1024 : parseHttpWindowKib(state.httpWindowKib) || 128,
+      largePool,
+    };
+  }
+
+  function httpPerformanceSummary(input) {
+    const state = normalize(input);
+    const settings = httpPerformance(state);
+    if (state.demo) return 'The hosted demo keeps the ordinary profile and emits no HTTP tuning settings.';
+    if (!enabledHttpProfile(state)) return 'Enable an HTTP export before choosing an HTTP opening profile.';
+    const queues = 'Queue limits are 64 MiB per relay session and 128 MiB on the exit.';
+    if (settings.largePool) {
+      const workload = settings.profile === 'small-256'
+        ? 'Small-256 allows 256 streams with an 84 KiB minimum each. Bodyless GET and HEAD requests and a POST with a single declared length of 1 byte to 64 KiB can take one round trip.'
+        : 'Bulk-64 allows 64 streams. Bodyless GET and HEAD requests can take one round trip.';
+      return `${workload} The call must reach the owning relay directly, and that relay must use a fresh offer within 500 ms of receipt. Each direction shares 32 MiB with a 1 MiB ceiling per stream. ${queues} Both ends must support the profile.`;
+    }
+    const opening = settings.reservations
+      ? 'Eligible GET and HEAD requests can use a warm reservation on the owning relay within 500 ms of receipt.'
+      : 'Each request uses the ordinary challenge.';
+    const window = settings.window === 1024 ? '1 MiB' : `${settings.window} KiB`;
+    return `Up to 64 streams with a ${window} window. ${opening}${settings.window !== 128 ? ' ' + queues : ''}`;
+  }
+
+  // CloudFront distributions receive only WebSocket tunnels here. This
+  // routing constraint is separate from the narrower TLS exception below.
+  function websocketOnly(state) {
+    return Boolean(state.demo)
+      || /(?:^|\.)cloudfront\.net\.?$/i.test(String(state.serverHost).trim());
   }
 
   // Mirrors RuntimeConfig::is_cloudfront_compatibility_profile. TLS port
@@ -375,7 +419,10 @@
     }
     if (!canonicalUuid(state.tenantId)) errors.push('Tenant UUID must be a non-zero canonical UUID.');
     if (!canonicalUuid(state.userId)) errors.push('User UUID must be a non-zero canonical UUID.');
-    if (state.transport !== 'websocket') errors.push('This public helper emits websocket transport only.');
+    if (!EXIT_TRANSPORTS.includes(state.transport)) errors.push('Unknown exit-node transport.');
+    else if (!state.demo && websocketOnly(state) && state.transport !== 'websocket') {
+      errors.push('Use WebSocket for a CloudFront distribution. MASQUE requires a direct relay.');
+    }
     if (state.deviceAuth !== 'mtls') errors.push('This public helper requires mTLS exit-node authentication.');
     if (state.keyPolicy === 'require-hardware' && !cloudfrontProfile(state)) {
       errors.push('Direct connections require ML-DSA-65. The current hardware providers support P-256 only. Choose software or prefer hardware to use a local ML-DSA-65 key.');
@@ -411,6 +458,11 @@
     const httpWindow = parseHttpWindowKib(state.httpWindowKib);
     if (hasHttp && httpWindow === null) errors.push('HTTP window must be exactly 128, 512 or 1024 KiB.');
     if (state.demo && hasHttp && httpWindow !== null && httpWindow !== 128) errors.push('Larger HTTP windows are available only for self-hosted HTTP profiles.');
+    const httpOpenProfile = parseHttpOpenProfile(state.httpOpenProfile);
+    if (httpOpenProfile === null) errors.push('HTTP opening profile must be ordinary, bulk-64 or small-256.');
+    if (typeof state.httpOpenReservations !== 'boolean') errors.push('HTTP opening reservations must be a boolean.');
+    if (!hasHttp && (httpOpenProfile !== 'ordinary' || state.httpOpenReservations === true)) errors.push('HTTP opening settings require an enabled HTTP export.');
+    if (state.demo && (httpOpenProfile !== 'ordinary' || state.httpOpenReservations === true)) errors.push('HTTP opening settings are available only for self-hosted HTTP profiles.');
 
     if (state.demo) {
       const http = entries.find(entry => entry.kind === 'http');
@@ -432,6 +484,31 @@
   function relayUrl(state) { return `wss://${String(state.serverHost).trim()}:${Number(state.serverPort)}/v1/tunnel/control`; }
   function enabledServices(state) { return state.entries.filter(entry => entry.enabled); }
 
+  function httpWindowLines(settings, queueBytes) {
+    if (settings.window === 128) return [];
+    const lines = [`max_queue_bytes = ${queueBytes}`, `http_window_kib = ${settings.window}`];
+    if (settings.largePool) lines.push('http_window_large_pool = true');
+    return lines;
+  }
+
+  function exitHttpLimitLines(settings) {
+    const lines = httpWindowLines(settings, EXIT_HTTP_QUEUE_BYTES);
+    if (settings.profile === 'small-256') {
+      lines.push('http_open_profile = "small-256"', 'max_streams = 256', 'max_queue_frames = 1024');
+    }
+    return lines;
+  }
+
+  function relayHttpLimitLines(settings) {
+    const lines = settings.reservations ? ['http_open_reservations = true'] : [];
+    lines.push(...httpWindowLines(settings, RELAY_HTTP_QUEUE_BYTES));
+    if (settings.profile === 'small-256') {
+      lines.push('http_open_profile = "small-256"', 'max_streams_per_device = 256',
+        'max_pending_operations = 512', 'max_pending_operations_per_owner = 256', 'max_queue_messages = 1024');
+    }
+    return lines;
+  }
+
   function serializeClientToml(input) {
     const state = requireValid(input);
     const lines = [
@@ -441,7 +518,7 @@
       `relay_url = ${tomlString(relayUrl(state))}`,
       '',
       '[connection]',
-      'transport = "websocket"',
+      `transport = ${tomlString(state.transport)}`,
       'device_auth = "mtls"',
       '',
       '[credentials]',
@@ -450,10 +527,9 @@
       `server_ca = ${tomlString(state.serverCa.trim())}`,
     ];
     if (state.keyPolicy !== 'software') lines.push(`key_policy = ${tomlString(state.keyPolicy)}`);
-    const httpWindow = selfHostedHttpWindow(state);
-    if (httpWindow !== 128) {
-      lines.push('', '[limits]', `max_queue_bytes = ${EXIT_HTTP_QUEUE_BYTES}`, `http_window_kib = ${httpWindow}`);
-    }
+    const httpSettings = httpPerformance(state);
+    const exitLimitLines = exitHttpLimitLines(httpSettings);
+    if (exitLimitLines.length) lines.push('', '[limits]', ...exitLimitLines);
     for (const entry of enabledServices(state)) {
       const id = entry.id.trim().toLowerCase();
       lines.push('', `[exports.${tomlString(id)}]`);
@@ -571,11 +647,19 @@
   function serviceRecords(input) { return provisioningSnippets(input).map(snippet => snippet.service); }
   function grantRecords(input) { return provisioningSnippets(input).map(snippet => snippet.grant); }
 
-  function relayHttpWindowToml(input) {
+  function relaySettingsToml(input) {
     const state = requireValid(input);
-    const httpWindow = selfHostedHttpWindow(state);
-    if (httpWindow === 128) return '';
-    return `max_queue_bytes = ${RELAY_HTTP_QUEUE_BYTES}\nhttp_window_kib = ${httpWindow}\n`;
+    const listener = state.transport === 'websocket' ? '' : 'device_masque = true\n';
+    return listener + httpSettingsForRelay(state);
+  }
+
+  function relayHttpWindowToml(input) {
+    return httpSettingsForRelay(requireValid(input));
+  }
+
+  function httpSettingsForRelay(state) {
+    const lines = relayHttpLimitLines(httpPerformance(state));
+    return lines.length ? `${lines.join('\n')}\n` : '';
   }
 
   return {
@@ -588,6 +672,8 @@
     FS_CAPABILITIES,
     FS_FEATURES,
     HTTP_WINDOW_KIB,
+    HTTP_OPEN_PROFILES,
+    EXIT_TRANSPORTS,
     RELAY_HTTP_QUEUE_BYTES,
     EXIT_HTTP_QUEUE_BYTES,
     DEFAULTS,
@@ -596,6 +682,8 @@
     normalize,
     validate,
     cloudfrontProfile,
+    websocketOnly,
+    relaySettingsToml,
     relayUrl,
     serializeClientToml,
     serviceRecord,
@@ -604,6 +692,8 @@
     serviceRecords,
     grantRecords,
     relayHttpWindowToml,
+    httpPerformance,
+    httpPerformanceSummary,
     serviceRecordForEntry,
     grantRecordForEntry,
   };

@@ -119,6 +119,13 @@ portal accepts only its status paths. Keep the signing bundle on the
 operator Mac. Only the synthetic demo at `demo.agentuplink.dev` uses the
 two shared modes.
 
+To [compare WebSocket and MASQUE](../../docs/http-load.md#compare-websocket-with-masque),
+run the local matrix from a checkout with the MASQUE feature enabled.
+The operator bundle includes the local UDP delay helper. The hosted
+AWS and laptop targets use the existing CloudFront WebSocket tunnel.
+[Direct transport measurements](../../docs/http-distance.md) describe
+the separate synthetic tests.
+
 On the existing two-exit demo host, after installing the replica and
 Node runtime, opt in with the two reviewed `scripts/http-load-{origin,demo}.cjs`
 files from the same checkout as the installer. From the checkout run
@@ -584,10 +591,17 @@ python3 -I -B deploy/aws/test-operator.py
 python3 -I -B deploy/aws/test-install-load-fixture.py
 python3 -I -B scripts/test_http_load.py
 python3 -I -B scripts/test_http_load_delay.py
+python3 -I -B scripts/test_http_load_udp.py
+python3 -I -B scripts/test_http_load_transports.py
+python3 -I -B scripts/test_http_load_matrix.py
 python3 -I -B scripts/test_http_load_receipts.py
 python3 -I -B scripts/test_http_load_profile.py
+python3 -I -B scripts/test_http_load_recovery.py
+python3 -I -B scripts/test_http_load_fleet.py
 python3 -I -B scripts/test_http_load_summary.py
 python3 -I -B scripts/test_http_load_sockets.py
+python3 -I -B scripts/test_http_load_replay.py
+python3 -I -B scripts/test_http_load_compare.py
 node --test scripts/test-http-load*.cjs
 python3 -I -B deploy/aws/test-gateway-runtime.py
 python3 -I -B deploy/aws/test-live-status.py

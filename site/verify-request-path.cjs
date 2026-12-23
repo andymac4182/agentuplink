@@ -7,6 +7,12 @@ const assert = require('node:assert/strict');
 module.exports = async function verifyRequestPath(page) {
   const root = page.locator('[data-rp]');
   assert.equal(await root.count(), 1, 'request-path root exists exactly once');
+  assert.equal(await page.locator('#exit-transports').count(), 1);
+  assert.deepEqual(await page.locator('#exit-transports ~ .table-scroll').first().locator('tbody code').allTextContents(),
+    ['websocket', 'masque-h2', 'masque', 'auto']);
+  for (const href of ['/docs/production#direct-transports', '/docs/configure#cfg-connection']) {
+    assert.equal(await page.locator(`a[href="${href}"]`).count(), 1);
+  }
   assert.equal(await root.locator('h1#rp-title').count(), 1, 'request-path owns the architecture hero H1');
   assert.equal(await root.locator('.rp-hero-stage').count(), 1, 'request-path drawing is in the hero');
   assert.match(await root.locator('.rp-hero-stage').textContent(), /Desktop/);
@@ -39,6 +45,18 @@ module.exports = async function verifyRequestPath(page) {
     assert((await panel.textContent()).includes('Terminates at'), `${label} termination is shown`);
     assert((await panel.textContent()).includes('Path'), `${label} path explanation is shown`);
     assert((await panel.textContent()).includes('Tunnel'), `${label} tunnel explanation is shown`);
+    if (label === 'HTTP') {
+      const text = await panel.innerText();
+      assert.match(text, /small-256/);
+      assert.match(text, /one round trip/);
+      assert.match(text, /within 500 ms/);
+      assert.match(text, /after a quiet period/);
+      assert.match(text, /fixed-length POST of 1 byte to 64 KiB/);
+      assert.match(text, /more round trips for flow control/);
+      assert.match(text, /checks the grant, owner and credential in Redis/);
+      assert.match(text, /verifies the request before it calls the service/);
+      assert.match(text, /private HTTP\/3 forwarding, older peers and larger uploads take two round trips/);
+    }
   }
 
   const steps = root.locator('[data-rp-step]');
@@ -76,6 +94,13 @@ module.exports = async function verifyRequestPath(page) {
   await root.locator('[data-rp-step="6"] .rp-step-button').click();
   assert.equal(await root.locator('[data-rp-step-count]').innerText(), 'Step 7 of 8', 'rotation step remains clickable');
   assert((await root.locator('[data-rp-wire="rotation"].is-active').count()) > 0, 'rotation wire is highlighted');
+  const rotation = await root.locator('[data-rp-caption-summary]').innerText();
+  assert.match(rotation, /15 seconds early/);
+  assert.match(rotation, /31 half-second phase choices/);
+  assert.match(rotation, /3 seconds between simultaneous active-active peers/);
+  assert.match(rotation, /no fleet-wide guarantee/);
+  assert.match(rotation, /temporary third socket carries the replacement/);
+  assert.match(rotation, /does not retry a request/);
 
   await play.click();
   assert.equal(await root.getByRole('button', { name: 'Pause request path' }).getAttribute('aria-pressed'), 'true', 'play enters playback');

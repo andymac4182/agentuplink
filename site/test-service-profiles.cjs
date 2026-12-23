@@ -1,6 +1,6 @@
 // Offline compatibility checks for generated service profiles.
 //
-// This intentionally uses only already-built target/debug binaries. It never
+// This uses already-built binaries (target/debug by default). It never
 // starts a relay, exit node, backend, desktop session or network listener.
 const assert = require('node:assert/strict');
 const childProcess = require('node:child_process');
@@ -10,8 +10,7 @@ const path = require('node:path');
 const model = require('./configure-model.js');
 
 const ROOT = path.resolve(__dirname, '..');
-const EXIT_BIN = path.join(ROOT, 'target', 'debug', 'tunnel-exit-node');
-const RELAY_BIN = path.join(ROOT, 'target', 'debug', 'tunnel-relay');
+const DEFAULT_BIN_DIR = path.join(ROOT, 'target', 'debug');
 const DEVICE_ID = '33333333-3333-4333-8333-333333333333';
 const TENANT_ID = '11111111-1111-4111-8111-111111111111';
 const USER_ID = '22222222-2222-4222-8222-222222222222';
@@ -185,7 +184,9 @@ function parseJsonResult(result, command) {
   return json;
 }
 
-async function runOfflineChecks() {
+async function runOfflineChecks({ binDir = DEFAULT_BIN_DIR, masque = false } = {}) {
+  const EXIT_BIN = path.resolve(binDir, 'tunnel-exit-node');
+  const RELAY_BIN = path.resolve(binDir, 'tunnel-relay');
   requireBinary(EXIT_BIN, 'tunnel-exit-node');
   requireBinary(RELAY_BIN, 'tunnel-relay');
   requireBinary('openssl', 'openssl');
@@ -199,19 +200,37 @@ async function runOfflineChecks() {
     const validation = model.validate(state);
     assert.equal(validation.ok, true, validation.errors.join('; '));
     const http = exportEntries.find(entry => entry.kind === 'http');
-    for (const httpWindowKib of model.HTTP_WINDOW_KIB) {
-      const profile = { ...state, httpWindowKib };
+    const variants = [
+      ...model.HTTP_WINDOW_KIB.map(httpWindowKib => ({ httpWindowKib })),
+      { httpOpenReservations: true },
+      { httpOpenProfile: 'bulk-64' },
+      { httpOpenProfile: 'small-256' },
+    ];
+    if (masque) {
+      variants.push(
+        { transport: 'masque-h2' },
+        { transport: 'masque', httpOpenProfile: 'small-256' },
+        { transport: 'auto', httpOpenProfile: 'bulk-64' },
+      );
+    }
+    for (const variant of variants) {
+      const profile = model.normalize({ ...state, ...variant });
+      assert.equal(model.validate(profile).ok, true, JSON.stringify(variant));
       const exitPath = path.join(directory, 'client.toml');
       fs.writeFileSync(exitPath, model.serializeClientToml(profile));
       parseJsonResult(run(EXIT_BIN, ['config', 'check', '--config', exitPath, '--json'], directory), 'tunnel-exit-node config check');
-      const settings = model.relayHttpWindowToml(profile);
-      if (!settings) continue;
+      const settings = model.relaySettingsToml(profile);
+      if (variant.transport) assert.match(settings, /^device_masque = true/m);
+      if (!settings) {
+        assert.equal(variant.httpWindowKib, 128, 'missing relay settings for a tuned profile');
+        continue;
+      }
       const relayPath = path.join(directory, 'relay.toml');
       const recordsPath = path.join(directory, 'records.toml');
       fs.writeFileSync(relayPath, settings + relayConfig(directory, relayProfile(http)));
       fs.writeFileSync(recordsPath, catalogRecords(http));
       const check = run(RELAY_BIN, ['provision-catalog', '--config', relayPath, '--records', recordsPath, '--dry-run'], directory);
-      assert.equal(check.status, 0, `relay refused ${httpWindowKib} KiB settings\n${check.stderr}`);
+      assert.equal(check.status, 0, `relay refused ${JSON.stringify(variant)} settings\n${check.stderr}`);
     }
 
     for (const entry of exportEntries) {
@@ -246,8 +265,12 @@ async function runOfflineChecks() {
 }
 
 if (require.main === module) {
-  runOfflineChecks().then(result => {
-    console.log(`service profile compatibility checks: ok (${result.entries} exports, offline target/debug CLIs)`);
+  const { values } = require('node:util').parseArgs({
+    options: { 'bin-dir': { type: 'string' }, masque: { type: 'boolean' } },
+  });
+  runOfflineChecks({ binDir: values['bin-dir'], masque: values.masque }).then(result => {
+    const targets = values.masque ? 'all four exit transports' : 'WebSocket';
+    console.log(`service profile compatibility checks: ok (${result.entries} exports, ${targets}, offline CLIs)`);
   }).catch(error => {
     console.error(error.stack || error);
     process.exitCode = 1;

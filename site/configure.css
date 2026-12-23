@@ -43,7 +43,7 @@
   background: var(--bg-raised);
   font: 500 var(--fs-sm)/1.35 var(--font-sans);
 }
-.cfg-panel input:disabled { color: var(--text-muted); background: var(--bg-sunken); cursor: not-allowed; }
+.cfg-panel input:disabled, .cfg-panel select:disabled { color: var(--text-muted); background: var(--bg-sunken); cursor: not-allowed; }
 .cfg-input-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; min-width: 0; }
 .cfg-input-row input { min-width: 0; }
 .cfg-label-note { color: var(--text-muted); font-size: var(--fs-xs); font-weight: 500; }
@@ -60,8 +60,10 @@
 .cfg-secondary:hover:enabled, .cfg-actions button:hover:enabled, .cfg-output header button:hover:enabled { background: var(--bg-sunken); }
 .cfg-secondary:disabled, .cfg-actions button:disabled, .cfg-output header button:disabled { opacity: .48; cursor: default; }
 .cfg-static-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-3); margin-top: var(--sp-4); }
-.cfg-static-grid > div { display: grid; gap: 2px; padding: 11px 12px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); }
+.cfg-static-grid > div { min-width: 0; display: grid; gap: 2px; padding: 11px 12px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); }
 .cfg-static-grid span, .cfg-static-grid small { color: var(--text-muted); font-size: var(--fs-xs); }
+.cfg-static-grid label { align-content: start; }
+.cfg-static-grid + .cfg-help { margin-top: var(--sp-2); }
 .cfg-static-grid strong { font-size: var(--fs-sm); }
 .cfg-http-performance { display: grid; gap: 8px; margin-top: var(--sp-4); padding: 12px; border: 1px solid var(--cfg-accent); border-radius: 6px; background: var(--cfg-accent-bg); }
 .cfg-http-performance .cfg-help { margin: 0; }

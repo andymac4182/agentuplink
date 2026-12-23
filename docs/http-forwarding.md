@@ -368,7 +368,7 @@ older binary. A normal socket rotation keeps the negotiated session.
 Changing settings requires a new session.
 
 The relay assigns each new HTTP stream the same starting credit in
-both directions. Each direction has a 20 MiB allowance, including
+both directions. The ordinary extended profile has a 20 MiB allowance per direction, including
 128 KiB reserved for each of 64 possible slots. The relay shares the
 remaining 12 MiB among streams and keeps the grants of existing streams
 fixed. With a 1 MiB ceiling, the first 13 simultaneous streams can
@@ -388,10 +388,144 @@ as well. A larger window can let a bulk transfer finish sooner while
 increasing the wait for a short reply.
 
 Rust applications using struct literals for `ServeConfig`, `RelayLimits`
-or `LimitsConfig` need `http_window_kib: HttpWindow::Standard` for the
-existing behavior. Both relay and exit libraries export `HttpWindow`.
+or `LimitsConfig` can use the type's defaults for the new fields.
+The ordinary choices are `http_window_kib: HttpWindow::Standard`,
+`http_window_large_pool: false` and `http_open_profile: HttpOpenProfile::Standard`.
+The relay also defaults `http_open_reservations` to `false`. Both
+libraries export `HttpWindow` and `HttpOpenProfile`.
 Use `HttpWindow::KiB512` or `HttpWindow::MiB1` with the matching
 `HttpWindow::RELAY_QUEUE_BYTES` or `HttpWindow::EXIT_QUEUE_BYTES`.
+
+### Long-distance HTTP profiles
+
+Choose the setting for the wait you measured. All three options preserve
+one control and one data connection in steady state. They take effect on
+a new session. A scheduled rotation preserves the inner HTTP settings.
+With [direct MASQUE](device-transports.md#credit-for-busy-exits), each
+new connection negotiates its own transport credit separately.
+
+| Goal | Selection | What changes |
+| --- | --- | --- |
+| Reduce the wait for a small GET or HEAD | `http_open_reservations = true` on the relay | A matching exit offers slots on `OPENED`. The next eligible read can complete in one tunnel round trip. |
+| Move more bytes on a long link | `http_window_large_pool = true` on both peers with the larger queues and `http_window_kib = 512` or `1024` | 32 MiB of shared credit in each direction. The ordinary 64 slots each have a 256 KiB floor. |
+| Keep enough small calls in flight at 200 ms | `http_open_profile = "small-256"` on both peers with all settings below | Up to 256 simultaneous local proxy calls and a compact rotation roster. The same 32 MiB pool is split across more streams. |
+
+**Opening reservations.** The relay verifies the caller and reads fresh
+authorization from Redis on each request. On the owner relay, only a
+dedicated proxy GET or HEAD already known to have ended can consume a
+[reservation](protocol.md#reserved-http-openings) on the 64-stream
+profile. The exit checks the method and empty body again before calling
+the handler. Opening reservations work independently of the window size.
+The owner can use an offer for less than 500 ms after receiving it.
+The exit independently enforces up to two seconds from issuing it,
+including time spent in queues. The first request after a quiet period
+or socket change, requests through another owner and unbounded uploads
+use the ordinary challenge.
+
+The matched `small-256` profile also allows a POST with one declared
+length from 1 byte through 64 KiB to a configured HTTP proxy. The exit
+checks the actual method, both declared lengths, every body byte count
+and the clean end of input before invoking the handler once. A short,
+oversized or cancelled request cannot pass that check. The staged body
+costs up to 64 KiB per active POST. Larger writes keep streaming.
+A timeout after dispatch still has an unknown outcome. Never retry a
+write solely because the connection closed.
+
+**Bulk transfers.** Start with these fragments on a dedicated test pair.
+Use the top level of the relay TOML file and the existing `[limits]`
+table on the exit. Replace existing keys in place.
+
+```toml
+# Relay
+http_open_reservations = true
+http_window_kib = 1024
+http_window_large_pool = true
+max_queue_bytes = 67108864
+```
+
+```toml
+# Exit node
+[limits]
+http_window_kib = 1024
+http_window_large_pool = true
+max_queue_bytes = 134217728
+```
+
+**Scheduled rotations.** The owner can hold a new local HTTP proxy
+admission while it commits a scheduled data connection. Bulk-64 is the
+combination of a standard relay profile, negotiated opening reservations,
+the 1 MiB stream window and the 32 MiB pool. It holds metadata for up to
+`max_streams_per_device` requests, at most 64 per exit. A fully matched
+`small-256` session can hold 256. Both profiles use one budget of 256
+per tenant and 512 per relay. Each request already occupies its ingress
+permit. Neither profile extends the 1.5-second hold deadline. No body
+is copied into the hold. The request still goes through normal admission
+and authorization after the freeze. A large upload never becomes
+eligible for early DATA just because it can wait here.
+
+Ordinary sessions, incomplete `small-256` negotiations, peer-forwarded
+requests and other adapters keep the separate ordinary allowance of up to
+eight per exit. See the [outcomes and limits](protocol.md#scheduled-handover-prepare-fence-drain-commit-retire).
+
+**High concurrency.** On a matched `small-256` session, current peers
+automatically [report freed exit slots](protocol.md#http-exit-capacity-feedback).
+If all 512 journal slots might still be in use, a local proxy request
+can wait up to one second for capacity before the owner sends an OPEN.
+The relay prefers a ready sibling for group calls. Older peers can
+still use the profile without this feedback. Update both ends together
+when tuning a slow link.
+
+For `small-256`, add the following settings to
+the fragments above. Use this profile for a busy exit when the stream
+count is the limiting factor. The 32 MiB per direction and the 1 MiB
+per-stream ceiling stay fixed, so increasing concurrency can make large
+transfers slower. The 84 KiB floor per slot leaves room for a framed
+64 KiB body with a 16 KiB head. Together the floors reserve 21 MiB and
+leave 11 MiB to share. The owner shares that original surplus across the
+active streams including the new one. It caps the new stream's extra
+credit at one eighth of the remaining surplus and rounds the grant
+down to a power of two, subject to the floor.
+
+On an idle exit, if no streams close during a burst, streams 1–4 can
+start with 1 MiB each, 5–14 with 512 KiB, 15–25 with 256 KiB, 26–48
+with 128 KiB and the rest with 84 KiB. When a transfer ends, later
+arrivals can use the freed credit. An existing grant never shrinks.
+See [measured transfer times](http-distance.md#sharing-the-spare-11-mib).
+
+Admission on this relay still has a shared ceiling. One tenant can have many independent exits without allocating a full
+queue of payloads for every idle connection.
+
+```toml
+# Relay, top level
+http_open_profile = "small-256"
+max_streams_per_device = 256
+max_pending_operations = 512
+max_pending_operations_per_owner = 256
+max_queue_messages = 1024
+```
+
+```toml
+# Exit node, inside [limits]
+http_open_profile = "small-256"
+max_streams = 256
+max_queue_frames = 1024
+```
+
+When the last available stream is still closing, a local proxy call can
+wait for its retirement for up to one second. The caller keeps its
+ingress permits and its original request. No stream ID is allocated.
+The relay checks the same session and the normal admission conditions
+again once capacity is available. A timeout returns `STREAM_LIMIT`.
+This wait cannot replay an operation already sent to an exit.
+
+The queue ceilings apply per session. For a process memory budget, include
+TLS, caller buffers, services and the number of simultaneously busy exits
+in memory planning. Check the [local load test](http-load.md#test-a-distant-exit-at-200-ms)
+for pressure, latency and origin receipts before increasing concurrency.
+On a group, each member negotiates its own session. A standard peer
+keeps its lower limits. To roll back, remove the added keys on both
+sides, restore the previous queue and admission settings and reconnect.
+Start an older binary only after removing settings it cannot parse.
 
 ### Response-head bound and long-lived streams (M4-71)
 
@@ -436,7 +570,7 @@ See [how to test a loss during upload or download](http-load.md#interrupt-one-da
 
 During scheduled handover, freeze old-generation DATA/FIN/RESET assignment, retain partial codec state and bounded pending bytes, drain through the immutable per-stream fences, commit the replacement, and resume the same stream/counters. HEAD does not repeat. BODY may resume partway through a record. END, FIN, and RESET queued during quiescence wait behind their preceding sequences and are sent only on activation or an explicit coordinated abort. Local cancellation and bounded control CANCEL/RESULT_STATUS remain available during freeze; closing the old physical socket has no HTTP completion meaning.
 
-**A new exchange that arrives during a freeze is held, not refused** (task row M3-15; owner decision, 2026-09-25). New stream admission is paused from QUIESCE until COMMITTED or the attempt's end ([protocol.md, "Quiesce admission"](protocol.md#scheduled-handover-prepare-fence-drain-commit-retire)). The owner holds the new exchange's OPEN, with no request bytes, for at most 1.5 s (never more than the handshake budget, half the operation timeout or half the peer idle timeout) and at most 8 per device, 64 per tenant and 256 per relay, then admits it on the committed carrier, or on the old carrier after a completed abort. The consumer sees an ordinary response, a little later. Only a freeze that outlasts the hold, or a full hold, reaches the consumer, and it does so as its own answer:
+**Admission during a freeze** (task row M3-15; owner decision, 2026-09-25). New stream admission is paused from QUIESCE until COMMITTED or the attempt's end ([protocol.md, "Quiesce admission"](protocol.md#scheduled-handover-prepare-fence-drain-commit-retire)). The owner holds the new exchange's OPEN, with no request bytes, for at most 1.5 s (never more than the handshake budget, half the operation timeout or half the peer idle timeout) with ordinary limits of 8 per device, 64 per tenant and 256 per relay. [Negotiated local HTTP proxy holds](#long-distance-http-profiles) have their own metadata budget. The owner resumes admission on the committed carrier or on the old carrier after a completed abort. The consumer sees an ordinary response, a little later. Only a freeze that outlasts the hold, or a full hold, reaches the consumer, and it does so as its own answer:
 
 ```
 503 Service Unavailable

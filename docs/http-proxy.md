@@ -179,7 +179,7 @@ uses its local session state or a verified peer route, and rechecks the
 selected service and grant before opening a stream. During a scheduled
 handover, the relay first tries every eligible ready sibling. When
 all their per-owner slots are taken, a locally frozen exit with the
-negotiated [small-256 profile](http-forwarding.md#long-distance-http-profiles)
+negotiated [Bulk-64 or small-256 settings](http-forwarding.md#long-distance-http-profiles)
 can hold a new proxy admission for at most 1.5 seconds. The relay reserves
 one permit before reading the body. The owner enforces the existing
 per-exit, tenant, relay and deadline limits. If every eligible exit is

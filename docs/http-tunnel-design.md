@@ -6,17 +6,17 @@ A second socket can help only if the socket or its reader is the limit.
 
 [Compare the network waits](https://agentuplink.dev/docs/production#round-trips)
 or [reproduce the timings](http-load.md#decide-where-to-optimize).
-The experiments and protocol proposals below do not change the
-[shipping socket limit](protocol.md#testable-invariants). The target
-is **1,000 successful requests/s per exit for every size**. The two
-bulk profiles remain below it.
+The [negotiated opening](#one-round-trip-for-a-small-request) and larger
+windows preserve the [socket limit](protocol.md#testable-invariants). The target
+is **1,000 successful requests/s per exit for every size**. A pass on
+small reads alone does not establish that target.
 
 ## Which change belongs where?
 
 | Observation | First change to try | How to decide |
 | --- | --- | --- |
 | The origin sees a small request late | Keep the relay near the authoritative Redis primary. Measure one pinned exit and a group on warm connections. | Compare time to the origin, identity, group selection, grant time and Redis round trips. |
-| One tunnel round trip costs about twice that in call latency | Move the owning relay closer to the exit. Evaluate the [one-round-trip design](#one-round-trip-for-a-small-request) if distance is unavoidable. | Change only tunnel delay. Check the slope of time to the origin and run revocation and replay tests. |
+| One tunnel round trip costs about twice that in call latency | Move the owning relay closer to the exit. Test [one-round-trip reads](#one-round-trip-for-a-small-request) if distance is unavoidable. | Change only tunnel delay. Check the slope of time to the origin and run revocation and replay tests. |
 | Responses wait for the receiver to make room | Check the caller's two HTTP/2 windows, then try 512 KiB on both tunnel peers. Bound concurrent bulk calls. | Compare actual starting credit, p95 completion time and bytes/s at the same queue sizes. |
 | CPU is busy and credit is available | Compare [one and two data sockets](#parallel-data-sockets) and time the shared actor. | A second socket has to beat the normal build on the complete HTTP path. Include CPU per good call and latency for a competing small request. |
 | Both exits disappear together | Check relay readiness, Redis persistence latency and the common failure domain. | Lose one exit and then stall the authority separately. A stale grant must never restore availability. |
@@ -33,18 +33,21 @@ blocked on the receiver. The sample excluded CloudFront and Envoy.
 
 For **one** exit at 1,000/s, before any overhead, the body alone needs the following capacity.
 
-| Body | Throughput | In flight at 5 ms | At 10 ms | At 50 ms |
-| --- | ---: | ---: | ---: | ---: |
-| 1 MiB upload | 8.39 Gbit/s | 5 MiB | 10 MiB | 50 MiB |
-| 4 MiB reply | 33.55 Gbit/s | 20 MiB | 40 MiB | 200 MiB |
+| Body | Throughput | In flight at 5 ms | At 10 ms | At 50 ms | At 200 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 MiB upload | 8.39 Gbit/s | 5 MiB | 10 MiB | 50 MiB | 200 MiB |
+| 4 MiB reply | 33.55 Gbit/s | 20 MiB | 40 MiB | 200 MiB | 800 MiB |
 
-The extended HTTP budget allows **20 MiB per direction per exit**.
-Adding sockets while sharing that budget leaves the byte ceiling in
-place. At 50 ms, credit alone limits a 4 MiB reply to at most 100/s.
+The extended HTTP budget allows **20 MiB per direction per exit** or
+**32 MiB** with the separate pool capability. At 200 ms the latter can
+return at most 160 MiB/s of credit, or 40 four-MiB replies/s, even with
+a perfect network and no overhead. More sockets sharing that budget
+would still face the same ceiling.
 [Stream slots are a second limit](http-load.md#account-for-tunnel-latency).
-Two round trips keep at least 100 requests in flight at the target.
-The current limit is 64. Splitting a group over more exits can raise
-group throughput without meeting the per-exit requirement.
+At 200 ms, 1,000/s needs at least 400 ordinary calls or 200 eligible
+one-round-trip reads in progress. A 256-stream exit has some headroom
+for those reads. Measure the actual tunnel RTT from the laptop or server,
+including CloudFront, and add origin, caller, Redis and processing time.
 
 ## Where the request waits today
 
@@ -71,10 +74,22 @@ sequenceDiagram
     end
     K-->>R: Exact service and grant
 
-    R->>E: OPEN on control
-    E->>R: OPENED and fresh challenge
-    R->>K: Check grant, owner and exit credential
-    R->>E: Confirm on control, send request on data
+    alt Warm bodyless proxy read on the owner with a valid offer
+        R->>E: OPEN on control naming a slot in an earlier OPENED
+        par Independent sockets and fresh decision
+            R->>E: Bounded request on data
+        and Authorization
+            R->>K: Check grant, owner and exit credential
+            R->>E: Confirm this exact OPEN on control
+        and Admission
+            E->>R: OPENED with a new offer
+        end
+    else Ordinary opening
+        R->>E: OPEN on control
+        E->>R: OPENED and fresh challenge
+        R->>K: Check grant, owner and exit credential
+        R->>E: Confirm on control, send request on data
+    end
     E->>E: Check grant, owner deadline and local policy
     E->>S: Forward HTTP request
     S-->>E: HTTP reply
@@ -132,40 +147,75 @@ between calls cannot be recovered by presenting the same bearer.
 
 ## One round trip for a small request
 
-This requires a new negotiated protocol. The exit creates today's
-challenge **after** it sees the stream context. Moving the existing
-message earlier would lose that binding. Confirming earlier in isolation
-would still leave the relay waiting for `OPENED` before sending the head.
+Enable [opening reservations](http-forwarding.md#long-distance-http-profiles)
+on the owner to negotiate `http-open-v1`. The first eligible request uses the
+ordinary challenge. A later owner-local proxy request can use the earlier
+`OPENED` as the seed for a fresh challenge. The relay overlaps the Redis
+check and the two sockets. It still waits for a real response from the
+service. The exit waits for its own admission and a matching confirmation
+before it can use the request.
 
-1. The exit offers a small bounded set of single-use opening reservations
-   on the authenticated control connection. Each has a fresh random
-   identifier, a byte limit and a short lifetime measured on the exit.
-   It grants no access by itself.
-2. For a small, bodyless request the owner consumes a reservation and
+1. The exit offers an unpredictable `OPENED` identifier for the next
+   512 higher stream IDs in the same session and data generation.
+   Each stream ID consumes one slot once. The owner can select the
+   latest offer for 500 ms after receipt. The exit limits its life to
+   two seconds from creation, including both network flights.
+2. For an eligible request the owner consumes a reservation and
    performs the same authoritative grant, current owner and device
    credential check. Bind the answer to the tenant, principal, owner,
    session, epoch, stream, service, operation, grant revision and permission
    digest. Keep the original read start and remaining lifetime.
-3. Send the opening proof and the bounded request in the same flight.
-   Keep HTTP bytes off the control channel. A data record arriving first
-   must have a valid outstanding reservation and fit its byte allowance.
-   Account for these bytes before accepting them. Drop unclaimed records
-   at expiry. Reserve control and cancellation capacity throughout.
+3. Keep HTTP bytes on the data socket. Before `OPENED` the relay can
+   queue up to 16 KiB in six DATA frames, leaving two positions for
+   FIN and RESET. A matched 256-stream pair allows up to 84 KiB in
+   ten DATA frames for a declared small POST, plus the two terminal
+   slots. The exit charges out-of-order input against its
+   queue budget. It checks the exact offer when OPEN arrives and drops
+   unclaimed input at expiry.
 4. The exit consumes the reservation once, journals the opening and checks
    the exact context, local policy, owner lease and authorization deadline
    before dispatch. Bound the deadline from reservation creation on the
    exit, including elapsed queue and network time. Recheck after waits and
    keep ordinary challenges for refresh. A duplicate cannot dispatch again.
 5. Retire unused reservations on freeze, reconnect or owner change.
-   Use today's path when the feature is absent or no reservation is ready.
+   Use ordinary admission when the feature is absent or no reservation is ready.
    After a send with an uncertain result, never retry on another stream
    or sibling. A transport ACK cannot confirm a service side effect.
 
-A 50 ms tunnel could save at most one 50 ms round trip from this change.
-The [serial measurements](production-readiness.md#how-many-round-trips-does-a-small-reply-need)
-show why it is worth testing. Roll it out only after reordered arrivals,
-repeated openings, suspension, expiry, credential and grant revocation,
-owner loss, cross-tenant isolation and rotation pass with counted dispatches.
+The ordinary reservation covers a GET or HEAD whose input has ended.
+The matched `small-256` profile can also carry a declared proxy POST
+up to 64 KiB. The exit checks the complete body against the declared
+length before dispatch. Larger uploads, unknown-length input, a private
+HTTP/3 hop, an old peer or an expired offer use ordinary opening.
+A head that exceeds the early allowance waits for `OPENED` to send the rest. Compare the
+[ordinary measurements](production-readiness.md#how-many-round-trips-does-a-small-reply-need)
+with a [200 ms local test](http-load.md#test-a-distant-exit-at-200-ms).
+Check the count of early DATA and reconcile every origin receipt. A
+reservation alone cannot prove a one-round-trip response.
+
+## When the exit can take more work
+
+A completed HTTP reply can outlive the caller in two places. The owner
+holds stream state until it can queue a final `STREAM_FORGET`. The
+exit checks that proof against its data socket before freeing the
+corresponding OPEN journal entry. On a long path, new control messages
+can arrive while hundreds of those checks are pending.
+
+On a matching `small-256` session, the exit [batches capacity
+notices](protocol.md#http-exit-capacity-feedback) for the owner. The
+owner holds only the retired stream IDs and admits work while the sum
+of retained streams and unconfirmed IDs is below 512. This overlaps
+cleanup with later traffic. It adds no new socket or round trip to the
+response. Only a full table makes a caller wait for releases.
+
+The relay's last data ACK can wait behind request bodies. Peers that
+also negotiate [HTTP terminal acknowledgements](protocol.md#final-http-response-acknowledgement)
+can include a copy in the control proof for a clean HTTP close. The
+exit matches the generation, operation, FIN sequence and byte count
+against its own records. The ordinary ACK still travels on data.
+The response can leave replay earlier, but the exit waits for every
+writer barrier before reporting the slot free. Neither message is a
+receipt from the service.
 
 ## Parallel data sockets
 

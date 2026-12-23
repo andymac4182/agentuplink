@@ -254,6 +254,28 @@ A later grant failure can also return `AUTHORIZATION_UNAVAILABLE`.
 Compare [the timed Redis interruption](production-readiness.md#when-authorization-stalls)
 with the corresponding [local load counters](http-load.md#read-the-evidence).
 
+The owner counts the first matching refusal of each pending HTTP OPEN
+separately. Check the five-minute change across the relays that own exits.
+
+```promql
+sum by (reason) (increase(tunnel_relay_http_open_refusals_total[5m]))
+```
+
+| Reason | What to check |
+| --- | --- |
+| `authorization_window_expired` | Look at delay in both directions, queued OPENs, host suspension and wall clock corrections. The count alone cannot identify the cause. |
+| `stream_limit` | Compare concurrent requests with the exit's active and retained streams. |
+| `admission_full` | Check the exit's bounded OPEN queue and how fast it can process offers. |
+| `retention_full` | Check progress of the exit's retained OPENs and idempotency records. |
+| `other` | Check the exit's export policy, shutdown state and protocol compatibility. Unrecognized code and reason pairs also land here. |
+
+The labels are fixed. The owner excludes stale, unmatched and duplicate
+messages and refusals for other protocols. The counters represent OPEN
+decisions across all exits on that owner. A caller may already have
+disconnected. Keep caller errors, refusals and origin receipts separate.
+In particular, the totals cannot decide whether to retry an interrupted
+write.
+
 `grant` refusals are normally authorization policy and should be investigated
 with the catalog and caller identity, not turned into a generic outage page.
 The relay does not expose per-service, per-exit-node or per-group labels;

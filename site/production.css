@@ -72,6 +72,48 @@
 }
 .fleet-evidence tbody th { background: none; color: inherit; font-size: inherit; font-weight: 500; }
 .fleet-evidence tr > :not(:first-child) { text-align: right; }
+.direct-comparison thead span { display: block; font-weight: 400; }
+.direct-comparison table { table-layout: fixed; }
+.direct-comparison th:first-child { width: 30%; }
+.direct-comparison tbody td { font-weight: 620; white-space: nowrap; }
+.direct-comparison td svg {
+  display: block;
+  width: 100%;
+  height: 5px;
+  margin-top: 6px;
+  background: var(--line);
+  fill: var(--text-muted);
+}
+.direct-comparison td:nth-child(2) svg { fill: var(--accent-text); }
+.direct-comparison .direct-key { color: var(--text-muted); font-size: var(--fs-sm); }
+.direct-comparison details { border-top: 1px solid var(--line); }
+@media (max-width: 480px) {
+  .direct-comparison :is(th, td) { padding: 10px 4px; }
+  .direct-comparison table { font-size: 13px; }
+  .direct-comparison th:first-child { width: 32%; }
+}
+.direct-comparison .packet-comparison {
+  margin: var(--sp-4) 0;
+  padding-block: var(--sp-3);
+  border-block: 1px solid var(--line);
+}
+.packet-comparison th:first-child { width: 17%; }
+#packet-windows th:first-child { width: 32%; }
+.packet-comparison td svg { fill: var(--accent-text); }
+.packet-comparison caption {
+  padding-bottom: var(--sp-2);
+  text-align: left;
+  font-weight: 620;
+}
+/* With scripting the adjacent selector already names the visible measure. */
+.packet-comparison .fleet-run:not([hidden]) + div caption { display: none; }
+.packet-comparison td span { font-size: inherit; }
+.packet-comparison p:last-child { margin-bottom: 0; }
+@media (max-width: 420px) {
+  .packet-comparison table { font-size: 12px; }
+  .packet-comparison :is(th, td) { padding: 9px 2px; overflow-wrap: anywhere; }
+}
+.direct-comparison summary:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
 .fleet-evidence td span { display: block; color: var(--text-muted); font-size: 0.9em; }
 .fleet-evidence td[aria-current] { background: var(--bg-sunken); }
 .fleet-evidence td[aria-current] strong { color: var(--accent-text); }
@@ -167,23 +209,33 @@
 .trip-case [data-trip-tunnel] { fill: var(--accent-text); }
 .trip-case [data-trip-redis] { fill: var(--text-muted); }
 .trip-case [data-trip-time] { font-size: 16px; font-weight: 650; }
-.replay-cost {
+:is(.replay-cost, .fleet-pauses) {
   background: var(--bg-raised);
   border: 1px solid var(--line);
   border-radius: var(--radius);
   margin-block: var(--sp-4);
   padding-inline: var(--sp-4);
 }
-.replay-cost summary {
+:is(.replay-cost, .fleet-pauses) summary {
   cursor: pointer;
   padding-block: var(--sp-3);
   font-weight: 620;
 }
-.replay-cost summary:is(:hover, :focus-visible) { color: var(--accent-text); }
-.replay-cost summary:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
-.replay-cost[open] summary { border-bottom: 1px solid var(--line); }
+:is(.replay-cost, .fleet-pauses) summary:is(:hover, :focus-visible) { color: var(--accent-text); }
+:is(.replay-cost, .fleet-pauses) summary:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+:is(.replay-cost, .fleet-pauses)[open] summary { border-bottom: 1px solid var(--line); }
 /* Link inside the disclosure so the browser opens it and keeps the title in view. */
-#replay-cost { scroll-margin-block-start: 6rem; }
+#replay-cost, #fleet-pauses { scroll-margin-block-start: 6rem; }
+.fleet-pauses summary + p, .fleet-samples + p { margin-block-start: var(--sp-4); }
+.fleet-samples { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); gap: var(--sp-5); }
+.fleet-samples table { margin: 0; min-width: 0; width: 100%; font-size: 14px; font-variant-numeric: tabular-nums; }
+.fleet-samples caption { font-weight: 620; text-align: left; padding-block: var(--sp-2); }
+.fleet-samples :is(th, td) { padding: 7px 3px; text-align: right; white-space: nowrap; vertical-align: middle; }
+.fleet-samples tr th:first-child { text-align: left; }
+.fleet-samples td:first-of-type { width: 36%; }
+.fleet-samples svg { display: block; width: 100%; margin-block-start: 3px; fill: var(--line); }
+.fleet-samples rect + rect { fill: var(--accent-text); }
+.fleet-samples path { stroke: currentColor; stroke-width: 2; }
 .load-results table { min-width: 0; margin-bottom: var(--sp-4); font-variant-numeric: tabular-nums; }
 .load-results td { white-space: nowrap; }
 .load-results :is(th, td) { padding: clamp(7px, 1.4vw, 14px); vertical-align: middle; }

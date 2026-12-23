@@ -11,6 +11,8 @@ on:
       - 'deploy/monitoring/**'
       - 'deploy/docker/verify-http-proxy.py'
       - 'deploy/docker/test_verify_http_proxy.py'
+      - 'deploy/docker/packet-test.stages'
+      - 'deploy/docker/build-source-image.sh'
       - 'docs/http-proxy.md'
       - 'docs/http-load.md'
       - 'docs/http-distance.md'
@@ -21,6 +23,8 @@ on:
       - 'site/production.js'
       - 'site/production.css'
       - 'site/configure-model.js'
+      - 'site/configure.js'
+      - 'site/configure.css'
       - 'site/docs/*.html'
       - 'scripts/http-production-check.py'
       - 'scripts/http-load*'
@@ -59,6 +63,8 @@ on:
       - 'deploy/monitoring/**'
       - 'deploy/docker/verify-http-proxy.py'
       - 'deploy/docker/test_verify_http_proxy.py'
+      - 'deploy/docker/packet-test.stages'
+      - 'deploy/docker/build-source-image.sh'
       - 'docs/http-proxy.md'
       - 'docs/http-load.md'
       - 'docs/http-distance.md'
@@ -69,6 +75,8 @@ on:
       - 'site/production.js'
       - 'site/production.css'
       - 'site/configure-model.js'
+      - 'site/configure.js'
+      - 'site/configure.css'
       - 'site/docs/*.html'
       - 'scripts/http-production-check.py'
       - 'scripts/http-load*'
@@ -146,6 +154,8 @@ jobs:
           python3 -I -B scripts/test_http_load.py
           python3 -I -B scripts/test_http_load_delay.py
           python3 -I -B scripts/test_http_load_udp.py
+          python3 -I -B scripts/test_http_load_redis_probe.py
+          python3 -I -B scripts/test_http_load_packets.py
           python3 -I -B scripts/test_http_load_transports.py
           python3 -I -B scripts/test_http_load_matrix.py
           python3 -I -B scripts/test_http_load_receipts.py
@@ -245,6 +255,37 @@ jobs:
               assert sample["establishedDeviceSockets"] == 24
               assert sample["session_changes"] == sample["recoveries_sum"] == 0
           assert "idleSdk" in fleet["idleProcesses"]
+          PY
+          python3 -I -B scripts/http-load.py fleet --bin-dir target/debug --selector a \
+            --registered 32 --connected 12 --connect-rate 20 --connect-concurrency 4 \
+            --idle-seconds 1 --payload small --seconds 3 --concurrency 8 --rate 20 \
+            --tunnel-rtt-ms 200 --http-open-profile small-256 --min-rps 1 --min-exit-rps 1 \
+            --redis-probe --out "$RUNNER_TEMP/http-fleet-delay"
+          python3 -I -B - "$RUNNER_TEMP/http-fleet-delay" <<'PY'
+          from pathlib import Path
+          import json, sys
+          directory = Path(sys.argv[1])
+          data = json.loads((directory / "report.json").read_bytes())
+          assert data["fleet"]["delayScope"] == "active_exits"
+          assert data["fleet"]["after"]["leases"]["verified"] == 10
+          assert data["tunnelDelay"]["profiles"]["small"]["connections"] == 4
+          assert data["redisProbe"] and "http_load_redis_probe.py" in data["scriptSha256"]
+          step, = data["steps"]
+          assert step["metrics"]["rotationWindows"] == []
+          for exit_name in ("a", "b"):
+              receipts = step["originReceipts"][exit_name]
+              assert receipts == step["exits"][exit_name]
+              assert step["originResponses"][exit_name] == dict(
+                  heads=receipts, finished=receipts, closedBeforeHead=0, closedAfterHead=0)
+          assert step["originDroppedConnections"] == {"a": 0, "b": 0}
+          probe = step["redisProbe"]
+          assert [row["second"] for row in probe["intervals"]] == [0, 1, 2]
+          assert probe["pingCount"] > 0 and probe["timerCount"] > 0
+          assert 0 <= probe["startUncertaintyMs"] <= 50
+          html = (directory / "report.html").read_text()
+          assert "200 ms added tunnel RTT on A and B only" in html
+          assert "Redis timing probe" in html and "Redis probe was unavailable" not in html
+          assert "Responses finished · A / B" in html
           PY
           for payload in upload download; do
             python3 -I -B scripts/http-load.py fleet recovery --bin-dir target/debug --payload "$payload" \
@@ -373,6 +414,7 @@ jobs:
           tar -xzf "$temp/playwright-core.tgz" -C "$temp/playwright-core" --strip-components=1
           export NODE_PATH="$temp"
           SITE_ONLY=production node site/verify.cjs
+          SITE_ONLY=configure node site/verify.cjs
           node deploy/aws/verify-phone.cjs
           node deploy/aws/verify-enrollment.cjs
       - name: Run lightweight script fixture checks
@@ -385,3 +427,7 @@ jobs:
           for script in scripts/adapters-demo.sh scripts/m5-cua-demo.sh scripts/demo/up.sh; do
             bash -n "$script"
           done
+      - name: Check optional direct mTLS transport profiles offline
+        run: |
+          cargo build --locked -p tunnel-relay -p tunnel-exit-node --bins --features tunnel-exit-node/masque
+          node site/test-service-profiles.cjs --masque

@@ -8,7 +8,25 @@
   const rate = find('rps');
   const rtt = find('rtt');
   const profile = find('profile');
-  const streams = 64;
+  const policy = find('policy');
+  const requestPath = find('path');
+  const ordinaryStreams = 64;
+  const small256Streams = 256;
+  function selectComparison(name) {
+    const picker = document.querySelector(`[data-${name}-run]`);
+    if (!picker) return;
+    const cases = document.querySelectorAll(`[data-${name}-case]`);
+    function showSelection() {
+      for (const item of cases) item.hidden = item.getAttribute(`data-${name}-case`) !== picker.value;
+    }
+    picker.addEventListener('change', showSelection);
+    window.addEventListener('pageshow', showSelection);
+    showSelection();
+    picker.parentElement.hidden = false;
+  }
+  selectComparison('direct');
+  selectComparison('packet');
+  selectComparison('buffers');
   const measured = document.querySelectorAll('.load-results [data-result]');
   const breakdowns = document.querySelectorAll('.load-results [data-breakdown]');
   const hint = document.querySelector('[data-select-hint]');
@@ -92,9 +110,33 @@
     field('fleet-result').hidden = Boolean(problem);
     compareFleet(problem, online, mode, total / active);
     if (problem) return;
-    field('overlap').textContent = number.format(online * 2 + Math.min(online, 8));
+    const slots = 8;
+    const overlapping = online * 2 + Math.min(online, slots);
+    field('overlap').textContent = number.format(overlapping);
+    field('masque-cost').textContent =
+      `Steady state needs ${number.format(online * 2)} slots and ${number.format(online * 4)} local UDP ports. ` +
+      `Scheduled replacements can bring that to ${number.format(overlapping)} slots and ${number.format(overlapping * 2)} ports.`;
+    let warning = 'This count fits within the default 64 slots. Check other traffic on the same listener.';
+    if (overlapping > 4096) warning = 'That exceeds the 4,096-slot limit for one listener. Distribute the connections across relays.';
+    else if (overlapping === 4096) warning = 'All 4,096 slots would be in use. Spread exits across relays to leave room for reconnects.';
+    else if (overlapping > 64) warning = 'That exceeds the default 64 slots. Review listener_max_connections and available ports before sizing this relay.';
+    else if (overlapping === 64) warning = 'All 64 default slots would be in use. Allow room for reconnects.';
+    field('masque-limit').textContent = warning;
     field('steady').textContent = number.format(online * 2);
-    field('rotations').textContent = number.format(online / 300);
+    const cycleMs = 300_000;
+    field('rotations').textContent = online < 3 ? '<0.01' : number.format(online / 300);
+    const allowed = slots * cycleMs / online;
+    field('prep-budget').textContent = online <= slots
+      ? 'This fleet fits in one wave of scheduled preparations. Each exit still needs to meet its handshake deadline.'
+      : `To rotate every exit in five minutes, preparation must average at most ${number.format(allowed)} ms. ` +
+        (allowed <= 200
+          ? 'A 200 ms round trip leaves no time for the rest of the handshake. Spread the exits across relays.'
+          : 'A slower link can delay scheduled replacements.');
+    const duration = field('prep-ms');
+    const needed = Math.ceil(online / Math.floor(slots * cycleMs / duration.valueAsNumber));
+    field('prep-count').textContent = duration.validity.valid
+      ? `At least ${number.format(needed)} ${needed === 1 ? 'relay' : 'relays'} for preparation alone.`
+      : 'Enter a whole number from 1 to 300,000 ms.';
     field('renewals').textContent = number.format(online / 10);
     const checks = Math.min(online, Math.max(64, Math.ceil(online / 4)));
     field('rechecks').textContent = number.format(checks);
@@ -138,13 +180,15 @@
   // ResponseBudget::grant for consecutive OPENs on an idle exit, in KiB.
   // Reserve every slot's minimum before sharing the rest. Existing streams
   // keep their grants even when they haven't received any response bytes.
-  function lastGrant(active, pool, ceiling) {
-    const floor = 2 ** Math.floor(Math.log2(pool / (2 * streams)));
-    let remaining = pool - streams * floor;
+  function lastGrant(active, pool, ceiling, streamLimit, reservedFloor) {
+    const floor = reservedFloor ?? 2 ** Math.floor(Math.log2(pool / (2 * streamLimit)));
+    let remaining = pool - streamLimit * floor;
     let grant = 0;
     for (let i = 1; i <= active; i++) {
-      const share = Math.max(floor, Math.min(pool / i, remaining + floor));
-      grant = Math.min(ceiling, 2 ** Math.floor(Math.log2(share)));
+      const share = reservedFloor === undefined
+        ? Math.min(pool / i, remaining + floor)
+        : floor + Math.floor(Math.min((pool - streamLimit * floor) / i, remaining / 8));
+      grant = Math.min(ceiling, Math.max(floor, 2 ** Math.floor(Math.log2(share))));
       remaining -= grant - floor;
     }
     return grant * 1024;
@@ -169,7 +213,7 @@
   // Isolate network waits for one small reply on one local owner.
   // In the earlier design concurrent member reads shared a wait. The
   // bandwidth and slot calculations above the comparison stay independent.
-  function compareTrips(ms) {
+  function compareTrips(ms, floorTrips) {
     const redis = Number(find('catalog-delay').value);
     const whole = 2 * ms + 5 * redis;
     for (const row of find('trip-results').querySelectorAll('[data-tunnel-trips]')) {
@@ -187,7 +231,10 @@
       second.setAttribute('width', ratio(catalog));
     }
     find('trip-summary').textContent =
-      `Combining group checks saves ${number.format(2 * redis)} ms of network waits in this model. Removing one tunnel round trip could save another ${number.format(ms)} ms.`;
+      `Combining group checks saves ${number.format(2 * redis)} ms of network waits in this model. ` +
+      (floorTrips === 1
+        ? 'This eligible warm owner request can open in one round trip.'
+        : `This request uses two round trips before the reply starts. An eligible warm request would save another ${number.format(ms)} ms.`);
   }
   function estimate() {
     for (const row of measured) {
@@ -206,25 +253,51 @@
     const perExit = rate.valueAsNumber;
     const total = perExit * nodes;
     const [request, reply] = sizes[profile.value];
+    const legacy = requestPath.value === 'legacy';
+    const forwarded = requestPath.value === 'private-h3';
+    const ordinaryPolicy = legacy || policy.value === 'ordinary';
+    const bulk64Policy = policy.value === 'bulk-64';
+    const small256Policy = !legacy && policy.value === 'small-256';
+    const streams = small256Policy && !forwarded ? small256Streams : ordinaryStreams;
+    const bodylessProxyRead = request === 0 && (profile.value === 'small' || profile.value === 'download');
+    const warmRead = requestPath.value === 'warm-local' && bodylessProxyRead;
+    const fixedPost = profile.value === 'medium' && requestPath.value === 'warm-local';
+    const oneRttFloor = !ordinaryPolicy && (warmRead || (small256Policy && fixedPost));
+    const floorTrips = oneRttFloor ? 1 : 2;
+    const poolBytes = ordinaryPolicy ? 20 * 2 ** 20 : 32 * 2 ** 20;
+    const responseCredit = ordinaryPolicy ? 2560 * 1024 : 32 * 2 ** 20;
+    const requestCredit = ordinaryPolicy ? 64 * 128 * 1024 : 32 * 2 ** 20;
+    const policyNote = find('policy-note');
+    let policyText = ordinaryPolicy
+      ? 'Ordinary uses 64 streams. This request uses two round trips before the reply starts. An optional increase to a 1 MiB window uses a 20 MiB shared pool per direction.'
+      : bulk64Policy
+        ? 'Bulk-64 uses 64 streams with opening reservations, a 32 MiB pool per direction and a 1 MiB per-stream ceiling. Bodyless GET and HEAD requests on a warm connection to the owner can start in one round trip.'
+        : 'Small-256 uses 256 streams per dedicated proxy exit with an 84 KiB floor per slot, a 32 MiB pool per direction and a 1 MiB per-stream ceiling. Bodyless GET and HEAD requests on a warm connection to the owner can start in one round trip. A fixed-length POST of 1 byte to 64 KiB can use the same opening path.';
+    if (oneRttFloor) policyText += ' The owner must use the offer within 500 ms of receiving it. A connected exit can need two round trips after a quiet period.';
+    if (!ordinaryPolicy && !oneRttFloor) policyText += ' This request uses two round trips before the reply starts.';
+    if (legacy && policy.value !== 'ordinary') policyText = 'This peer did not negotiate the requested features. ' + policyText;
+    if (forwarded && !ordinaryPolicy) {
+      policyText = 'A private HTTP/3 forward uses the ordinary opening and a 64-stream limit. The owner still uses the selected 32 MiB tunnel pool per direction. Allow two round trips on the tunnel plus time on the private hop.';
+    }
+    policyNote.textContent = policyText;
     find('total').textContent = number.format(total) + ' req/s';
     find('up').textContent = bandwidth(request * perExit);
     find('down').textContent = bandwidth(reply * perExit);
     const ms = rtt.valueAsNumber;
     compareWindows(request, reply, ms);
-    compareTrips(ms);
+    compareTrips(ms, floorTrips);
     const callsPerRoundTrip = perExit * ms / 1000;
     const directions = request
       ? `receive ${volume(request * callsPerRoundTrip)} and send ${volume(reply * callsPerRoundTrip)}`
       : `send ${volume(reply * callsPerRoundTrip)} in replies`;
-    // One round trip determines the body bandwidth-delay product. A
-    // successful proxy stream also needs its own grant confirmation.
-    // OPEN → challenge → confirmation → reply crosses four one-way legs.
-    const setupAndReply = 2 * ms;
+    // One round trip determines the body bandwidth-delay product. Opening
+    // reservations remove one round trip only for the eligible paths above.
+    const setupAndReply = floorTrips * ms;
     const concurrent = Math.ceil(perExit * setupAndReply / 1000);
     const needed = concurrent === 1 ? '1 request' : number.format(concurrent) + ' requests';
     find('flight').textContent = `In one ${number.format(ms)} ms round trip, each exit would ${directions} on average.`;
     find('crossings').textContent =
-      `Opening a stream, confirming its grant and returning a reply take at least ${number.format(setupAndReply)} ms across two equal round trips. Allow for at least ${needed} in flight per exit, before service time.`;
+      `${floorTrips === 1 ? 'The reply can start after one round trip.' : 'The reply can start after two round trips.'} That takes at least ${number.format(setupAndReply)} ms. Allow for at least ${needed} in flight per exit before service time. Complete response transfer can take many more round trips as the window advances.`;
     const slots = find('stream-limit');
     slots.hidden = concurrent <= streams;
     slots.textContent = slots.hidden ? '' :
@@ -234,26 +307,30 @@
     find('time-budget').textContent =
       `At the benchmark’s 12 calls in flight across the group, this rate allows ${time.format(budget)} ms per call on average. ` +
       (setupAndReply >= budget
-        ? `Two tunnel round trips use the entire budget or more. At this distance, even an instant service could handle at most ${time.format(12_000 / (setupAndReply * nodes))} requests/s per exit at that concurrency.`
+        ? `${floorTrips === 1 ? 'One round trip uses' : 'Two round trips use'} the entire budget or more. At this distance, even an instant service could handle at most ${time.format(12_000 / (setupAndReply * nodes))} requests/s per exit at that concurrency.`
         : `That leaves up to ${time.format(budget - setupAndReply)} ms for every other stage, including any waits for more credit.`);
     // Compare body demand with the upper bounds across all active HTTP
     // streams. Credit is shared, and smaller queues can lower these limits.
     const credit = find('credit');
-    const responseCredit = 2560 * 1024;
-    const requestCredit = 64 * 128 * 1024;
-    // Two trips keep streams open. One trip determines the byte rate below.
+    // Ordinary keeps its existing 2.5/8 MiB model. Both opt-in profiles use
+    // the 32 MiB pool. One trip determines the byte rate below.
     const active = Math.min(concurrent, streams);
     const grants = find('grants');
-    const ordinary = lastGrant(active, responseCredit / 1024, 128);
-    const extended = lastGrant(active, 20 * 1024, 1024);
+    const reservedFloorKiB = small256Policy ? 84 : undefined;
+    const ordinary = lastGrant(active, responseCredit / 1024, 128, streams, reservedFloorKiB);
+    const extended = lastGrant(active, poolBytes / 1024, 1024, small256Policy ? small256Streams : streams, reservedFloorKiB);
     // An exactly window-sized body also needs space for the HTTP records.
-    grants.hidden = ordinary === 128 * 1024 || Math.max(request, reply) < ordinary;
+    grants.hidden = ordinaryPolicy
+      ? ordinary === 128 * 1024 || Math.max(request, reply) < ordinary
+      : Math.max(request, reply) < extended;
     grants.textContent = '';
-    if (!grants.hidden) {
+    if (!grants.hidden && !ordinaryPolicy) {
+      grants.textContent = `If ${active} streams open on an idle exit before any close, the last starts with ${volume(extended)} each way. A body that fills its grant still needs credit for framing.`;
+    } else if (!grants.hidden) {
       const initial = request > reply ? '128 KiB of upload credit' : volume(ordinary) + ' of reply credit';
       const demand = Math.min(reply, 128 * 1024) * active;
       const pressure = demand > responseCredit
-        ? ` Covering the first ${volume(Math.min(reply, 128 * 1024))} of every reply at once would need ${volume(demand)} against a 2.5 MiB pool.` : '';
+        ? ` Covering the first ${volume(Math.min(reply, 128 * 1024))} of every reply at once would need ${volume(demand)} against a ${volume(responseCredit)} pool.` : '';
       grants.textContent = `Each active stream reserves credit before the reply arrives. If ${active} streams open on an idle exit before any close, the last starts with ${initial} by default.`
         + pressure + ` With a 1 MiB ceiling on both ends, the last starts with ${volume(extended)} each way. Actual grants depend on which streams are still present.`;
     }
@@ -269,10 +346,10 @@
     const replyLimited = reply * bodiesPerRoundTrip > responseCredit;
     const uploadLimited = request * bodiesPerRoundTrip > requestCredit;
     if (replyLimited) {
-      limits.push('Replies in one round trip would exceed the 2.5 MiB of response credit shared by streams on one exit.',
+      limits.push(`Replies in one round trip would exceed the ${volume(responseCredit)} of response credit shared by streams on one exit.`,
         `Moving that many bytes per round trip corresponds to about ${creditRate(responseCredit, reply)} replies/s per exit before overhead.`);
     } else if (uploadLimited) {
-      limits.push('Uploads in one round trip would exceed 8 MiB of request credit, even with all 64 streams using 128 KiB each.',
+      limits.push(`Uploads in one round trip would exceed ${volume(requestCredit)} of request credit shared by streams on one exit.`,
         `Moving that many bytes per round trip corresponds to about ${creditRate(requestCredit, request)} uploads/s per exit before overhead.`);
     }
     credit.hidden = !limits.length;
@@ -284,11 +361,12 @@
     comparison.textContent = '';
     if (!comparison.hidden) {
       const body = replyLimited ? reply : request;
-      const pool = 20 * 2 ** 20;
+      const pool = poolBytes;
       const usable = Math.min(pool, streams * Math.min(body, 2 ** 20));
       const units = replyLimited ? 'replies' : 'uploads';
-      const bound = usable < pool ? ` The 64 active streams can carry only ${volume(usable)} of these ${units} at once.` : '';
-      comparison.textContent = 'Across all 64 slots, a 1 MiB window on both ends allows up to 20 MiB shared per direction.' + bound
+      const bound = usable < pool ? ` The ${streams} active streams can carry only ${volume(usable)} of these ${units} at once.` : '';
+      const slotsText = streams === small256Streams ? 'Across all 256 slots' : 'Across all 64 slots';
+      comparison.textContent = `${slotsText}, a 1 MiB window on both ends allows up to ${volume(pool)} shared per direction.` + bound
         + ` Credit alone allows at most ${creditRate(usable, body)} ${units}/s per exit. The stream and latency limits still apply.`;
     }
     // Count bodies once at the receiving end, before framing and retries.
@@ -303,9 +381,15 @@
   estimate();
   plan.hidden = false;
   function revealComparison() {
-    if (location.hash !== '#round-trips') return;
-    find('trip-model').open = true;
-    find('trip-model').scrollIntoView({block: 'start'});
+    const key = location.hash.slice(1);
+    const section = key === 'round-trips' ? find('trip-model')
+      : ['direct-transports', 'packet-concurrency', 'packet-windows'].includes(key)
+        ? document.getElementById(key) : null;
+    if (!section) return;
+    for (let parent = section; parent; parent = parent.parentElement) {
+      if (parent.tagName === 'DETAILS') parent.open = true;
+    }
+    section.scrollIntoView({block: 'start'});
   }
   window.addEventListener('hashchange', revealComparison);
   revealComparison();

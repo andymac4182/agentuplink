@@ -31,6 +31,9 @@ descriptor sizing, the Redis index upgrade and a reproducible load test.
 covers a disposable two-exit stack, the hosted AWS group and a tunnel back
 to the operator laptop. Use the [latency breakdown](docs/http-load.md#decide-where-to-optimize)
 to choose between tuning the caller, catalog, tunnel or service.
+[Compare WebSocket and MASQUE](https://agentuplink.dev/docs/production#direct-transports)
+on a local network and at 200 ms RTT. The [measurement guide](docs/http-distance.md)
+shows when overlapping authorization and data saves a round trip.
 The [round-trip comparison](docs/http-load.md#measure-the-cost-of-each-round-trip)
 measures the cost of caller, tunnel and Redis delays on a warm connection.
 For 1 MiB uploads and 4 MiB replies, [compare concurrency levels](docs/http-load.md#how-many-requests-should-run-at-once)
@@ -42,8 +45,14 @@ exit for each payload size**. Every profile runs for 335 seconds,
 including a data-socket rotation.
 The [traffic calculator](https://agentuplink.dev/docs/production#load)
 estimates how much bandwidth and failover capacity to test.
-The [HTTP design review](docs/http-tunnel-design.md) explains which waits
-can overlap and how a faster protocol would preserve replay and revocation.
+For distant laptops or servers, try the [200 ms test](docs/http-load.md#test-a-distant-exit-at-200-ms).
+The [opt-in HTTP settings](docs/http-forwarding.md#long-distance-http-profiles)
+let a warm GET or HEAD overlap a fresh authorization check with the first
+data flight. You can also give bulk transfers more credit or configure a
+busy proxy for up to 256 concurrent calls. That profile also accepts a
+fixed POST of up to 64 KiB in the first flight. The exit checks the
+complete request and current grant before dispatch. The [design review](docs/http-tunnel-design.md)
+covers the limits, replay and revocation.
 
 **Upgrade notice.** The former `tunnel-client` binary and crate are now
 `tunnel-exit-node` and `tunnel_exit_node` in Rust code. On the dedicated

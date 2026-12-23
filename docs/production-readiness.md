@@ -115,6 +115,14 @@ still failed on 20 December 2026 UTC. Use the individual rates when sizing a
 deployment. The 4 MiB target alone needs 33.55 Gbit/s per exit for the
 response bodies, before accounting for headers and encryption.
 
+For distant exits, see the [200 ms tunnel measurements](http-distance.md).
+They separate the direct transport, warm HTTP opening, transfer windows
+and scheduled rotation. [Delaying packets on Linux](http-distance.md#packet-delay-on-linux)
+also exposed refusals under pressure. Recheck all four payloads with
+the intended link, concurrency, authorization path and storage before setting
+a rate commitment. The public CloudFront deployment uses WebSocket.
+The fixed four-size capacity gate remains a separate release check.
+
 **Timing correction for simulated links.** Earlier Python forwarders
 could add their own TCP delays on top of configured latency. The current
 scripts set `TCP_NODELAY` on both legs. For [48 concurrent interrupted
@@ -213,8 +221,17 @@ It omits HTTP routing, application work, replay recovery and rotation.
 
 ##### How many round trips does a small reply need?
 
-On a warm tunnel, every successful HTTP proxy request still crosses
-the link four times.
+By default, an HTTP proxy request crosses the warm tunnel four times.
+The [optional opening protocol](protocol.md#reserved-http-openings)
+lets the owning relay send a new authorization and the request together.
+A bodyless GET or HEAD can then return a small reply in **one tunnel
+round trip**. A matched `small-256` exit can also take a declared
+1–65,536 byte POST this way. Every call needs a fresh Redis decision.
+A new connection, an expired offer, a private HTTP/3 forward or a larger
+upload follows the ordinary four crossings below. A large reply can
+require additional credit even with a fast opening.
+
+The following measurements used ordinary openings.
 
 1. The relay sends `OPEN` for the selected exit and service.
 2. The exit queues [`OPENED` and a fresh authorization challenge](protocol.md#control-messages).
@@ -330,7 +347,7 @@ stage. A larger body window cannot remove this cost. Use a pinned exit
 for diagnosis. Keep the group when you need failover.
 
 [Check how many calls can fit](http-load.md#size-the-group-and-its-failover-path)
-before increasing concurrency. At 50 ms tunnel RTT the 64-stream
+before increasing concurrency. At 50 ms tunnel RTT the ordinary 64-stream
 maximum gives a ceiling of 640 requests/s per exit, even with a tiny
 reply and no other delays.
 

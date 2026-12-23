@@ -33,6 +33,13 @@ Neither the group nor an incoming Host header changes the authorized origin.
 
 ## Plan the relay budget
 
+The fleet results below use WebSocket. A direct MASQUE session keeps
+two listener slots in steady state and needs four loopback UDP ports
+on the receiving relay. With one carrier, 20,000 exits would require
+40,000 slots, beyond one listener's 4,096 ceiling. Use separate relay
+capacity for that case and measure it independently. See
+[MASQUE capacity](device-transports.md#size-a-direct-masque-listener).
+
 The standalone and cluster relay files accept these top-level settings.
 The existing configuration names use “device” for an exit. Put the lines
 before any TOML table.
@@ -67,7 +74,7 @@ acknowledgement cannot prove that an origin completed an HTTP operation.
 | --- | ---: | ---: |
 | Steady upgraded sockets | 40,000 | 50,000 |
 | Upgraded socket budget including eight replacement slots | 40,008 | 50,008 |
-| Average data replacements per second at a 300 s interval | 66.7 | 83.3 |
+| Data replacements needed per second for a 300 s interval | 66.7 | 83.3 |
 | Approximate owner renewals per second with 30 s leases renewed at one third | 2,000 | 2,500 |
 | Maximum additional identity checks selected per 500 ms tick | 5,000 | 6,250 |
 
@@ -141,6 +148,47 @@ origin receipts. The two builds traded places on download speed. A
 separate comparison reducing the data reader to 16 KiB as well slowed
 4 MiB downloads in all four pairs. Neither comparison met the large
 payload throughput target on that host.
+
+### Size replacement capacity for distant exits
+
+Count **exits on each owning relay**. The [fleet calculator](https://agentuplink.dev/docs/production#fleet)
+uses a five-minute target. Eight preparations at once allow at most
+2,400 seconds of preparation time during those five minutes. Divide
+that by the number of exits on the relay.
+
+| Online exits on one relay | Replacements needed per second | Mean preparation time available |
+| ---: | ---: | ---: |
+| 1,024 | 3.41 | 2,344 ms |
+| 2,400 | 8.00 | 1,000 ms |
+| 12,000 | 40.00 | 200 ms |
+| 20,000 | 66.67 | 120 ms |
+| 25,000 | 83.33 | 96 ms |
+
+Time each attempt from `ROTATE_PREPARE` until the owner accepts
+`DATA_READY` or leaves preparation on failure. Include the time to
+reach the exit, connect, prove identity and return the readiness
+message. Measure this separately from how long application traffic
+pauses during cutover. A scheduled exit can keep serving on the old
+connection while waiting for a preparation slot. The relay runtime
+exposes `scheduled_rotations_deferred` for episodes of deferral and
+`scheduled_rotation_deferred_ms` for the current wait of a session.
+Readiness can also delay a rotation.
+
+At **200 ms RTT**, even one network round trip exceeds the 120 ms
+budget for 20,000 exits. The additional handshake work takes longer.
+The [EC2 test with 20,000 exits](#20000-online-exits-on-ec2) used
+loopback. It cannot establish a five-minute refresh interval for
+20,000 distant laptops on one relay. Staggering the first rotation
+spreads out the starts. It does not increase sustained capacity.
+
+For example, if preparation averages one second, one relay can prepare
+at most 2,400 replacements per five minutes, assuming every attempt
+succeeds. This alone calls for at least nine relays for 20,000 exits.
+Place relays closer to the exits and distribute sessions across them.
+Leave additional room for retries, deferred starts, the old data socket
+draining, Redis, peer traffic and losing a relay. Check descriptor and
+listener limits separately, especially for MASQUE. Rehearse several
+rotation cycles with representative latency before relying on the result.
 
 ## How Redis narrows a group lookup
 
@@ -726,6 +774,268 @@ python3 -IB scripts/http-load.py recovery --payload download \
   --concurrency 48 --after-kib 4096
 ```
 
+### Delay only the two active exits
+
+Use this test to answer a narrower question. Can one distant exit
+handle requests while the same relay also has to renew leases and
+replace sockets for many nearby exits? Start with the [local load
+tools](http-load.md) and the Rust fleet worker. Run the following
+from the checkout, with a fresh output directory.
+
+```sh
+python3 -IB scripts/http-load.py fleet --registered 25000 --connected 1024 \
+  --connect-rate 90 --connect-concurrency 32 --idle-seconds 10 \
+  --selector a --payload small --rate 1120 --concurrency 232 --generator-workers 4 \
+  --tunnel-rtt-ms 200 --http-open-profile small-256 --min-early-percent 99 \
+  --min-rps 1000 --min-exit-rps 1000 --seconds 335 --require-rotation \
+  --observe --rebuild-index --check-catalog-routes --out target/fleet-200ms
+```
+
+* **Exit A receives the timed calls.** A and B both establish their
+  control, data and replacement WebSockets through the delay process.
+  For two busy exits use `--selector group`. Check each exit's
+  rate over the entire measurement, including the time to drain.
+* **The other 1,022 exits stay on direct loopback.** They keep their
+  own IDs, credentials and leases. The 23,976 offline registrations
+  still participate in the catalog and group checks.
+* **Delay applies to the encrypted byte stream.** At 200 ms round trip,
+  each direction adds 100 ms. TCP acknowledgements stay local.
+  The [packet test](http-load.md#delay-packets-and-acknowledgements-in-docker)
+  separately delays acknowledgements for one selected exit.
+
+In the saved JSON, check `fleet.delayScope` for `active_exits`,
+`tunnelDelay.profiles.small` for traffic in both directions and
+`fleet.after` for leases and rotations. For `--payload all` the
+observations span the single shared stack under `tunnelDelay.profiles.all`.
+Preflight adds up to 768 MiB of queue headroom for six simultaneous
+sockets across A and B, with 64 MiB in each direction per socket.
+The idle SDK exits do not allocate delay queues.
+
+For 64 KiB in each direction try `--payload medium --rate 1100
+--concurrency 240`. For large bodies use `--payload upload` or
+`--payload download`, set `--concurrency 16` and replace the profile
+and early-opening threshold with `--http-window-kib 1024
+--http-window-large-pool --http-open-reservations`. The
+[measured bulk rates](http-distance.md#bulk-requests-during-rotation)
+are well below 1,000/s. Use the zero-delay `fleet recovery` test for
+an interrupted transfer while the SDK exits remain connected.
+
+#### One delayed exit with 1,022 idle SDK exits
+
+In a 335-second run on the M1 Pro, **one exit verified all 363,597
+small GETs** on a 200 ms tunnel. It beat the average target by 8.5%.
+It fell below 1,000/s in 19 of the 335 seconds. One full second
+had just 232 verified replies. Four consecutive seconds below target
+was the longest stretch. The first test used a tenant with 25,000
+exits registered. The second created a fresh tenant of the same size.
+
+| Request | In flight | Verified / attempted | Verified/s | p95 ms | p99 ms | Seconds at 1,000/s | Lowest second |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GET with 256 B reply | 232 | 363,597 / 363,597 | 1,084.71 | 207.74 | 236.80 | 316 of 335 | 232 |
+| POST with 64 KiB each way | 240 | 351,849 / 351,882 | 1,049.66 | 229.12 | 360.45 | 289 of 335 | 3 |
+
+Both tests used the same relay and exit code as `e2385339`. The caller
+selected A, and the load process added 100 ms in each direction to
+A and B on the same computer. The other 1,022 exits used direct
+loopback for their control and data sockets. These measurements cover
+a busy exit alongside local idle exits. A fleet of distant exits has a
+separate [preparation budget](#size-replacement-capacity-for-distant-exits).
+
+During the GET run the relay sent data early for 363,120 calls
+(99.87%). It held 231 requests while the data connection rotated
+and admitted all 231 afterwards. A and B opened their replacement
+connections 2.98 seconds apart. All 1,022 idle exits also rotated.
+The three ownership checks verified each idle lease. The relay
+sampled 2,048–2,049 live sockets. Its high-water counter reached
+2,056, including all eight replacement slots. Peak sampled memory was 179 MiB
+on the relay, 106 MiB on the combined SDK worker, 31 MiB on the busy
+exit and 38 MiB on Redis. The exit and relay together used about
+1.64 ms of process CPU per verified reply.
+
+**The POST run failed.** The generator reported 16 interrupted
+streams and another 17 interruptions after dispatch. Keep all 33
+outcomes unknown. They occurred in second 158 (31) and second 272
+(two), counting the first second as zero. The origin accepted
+351,849 requests and reported no rejected or aborted bodies.
+This does not establish whether an individual write can be retried.
+Both named exits rotated once, all 1,022 idle SDK sessions rotated
+and all 233 held calls were admitted. No lease renewal failed.
+
+In the GET test, the slowest full second had a p95 of 1,712 ms.
+Redis recorded a 1,299 ms file sync. In the POST test the slowest
+second had only three verified calls and the Redis file sync
+peak was 967 ms. These peaks cover each step including warm-up.
+They cannot locate a specific pause in the request timeline.
+
+#### Comparing the slow seconds with Redis
+
+We repeated the two delayed tests with
+[`--redis-probe`](http-load.md#compare-a-slow-second-with-redis).
+The observer sent PINGs over a separate local TLS connection to the
+same Redis process. We used each complete second, including second
+zero, with 1,000 verified replies as the throughput threshold.
+
+The GET run verified all 364,672 replies at 1,087.92/s. Its p99 was
+239 ms. It met the target in 323 of 335 seconds. All 1,024 exits
+rotated and all 232 calls held during the swap were admitted. There
+were 6,404 PING samples and 13,409 timer samples. The possible start
+times spanned 38.5 ms.
+
+* Seven of the 25 seconds overlapping a PING of at least 20 ms
+  fell below target. Five of the other 310 seconds fell below it.
+* The longest PING took 441 ms in second 145. The caller verified
+  575 replies with a p95 of 762 ms. The timer was at most 10.1 ms late.
+* Second 271 had just 241 replies. The longest overlapping PING took
+  12.1 ms and the timer was at most 10.1 ms late. The p95 was 203 ms
+  in that second and 999 ms in the next one. Latency percentiles
+  appear when requests finish, which can be after the pause.
+
+A second GET run with the start marker verified 361,882 of 361,882
+replies at 1,079.60/s with a 262 ms p99. The start bracket was
+0.471 ms wide. The caller reached 1,000/s in 312 of 335 seconds.
+Fourteen of the 23 slower seconds overlapped a PING of at least
+20 ms. All 230 held requests were admitted.
+
+The first observed 64 KiB POST run lost an owner and stopped after
+52.56 seconds. The caller verified 52,196 of 52,461 attempts. The
+origin recorded 52,196 receipts. Authorization was unavailable for 264 calls and one
+interrupted POST had an unknown outcome. Redis recorded a 3,978 ms
+file sync including warm-up. The probe could not produce an aligned
+series, so the peak cannot be tied to a specific failure. We kept
+this run and changed the diagnostic to record its own failure reason.
+
+The next repeat verified all 359,204 POSTs at 1,071.58/s. The p99
+was 254 ms. All 1,024 exits rotated and the owner admitted all 238
+calls held through rotation. There were 6,314 PING samples and 13,409
+timer samples with 0.388 ms of start uncertainty. The caller reached
+1,000 verified responses in 319 of 335 full seconds. Seven of the
+17 seconds with at least a 20 ms PING missed the target. So did
+nine of the other 318 seconds.
+
+These excerpts use the same exit, caller and run. Times in the first
+column count from the start of measurement. The p95 belongs to replies
+that finished in that second. A blank second has no latency percentile.
+
+| Second | Verified POSTs | p95 ms | Peak PING ms |
+| ---: | ---: | ---: | ---: |
+| 57 | 983 | 279 | 29.1 |
+| 58 | 581 | 260 | 1,605.5 |
+| 59 | 0 | — | 1,605.5 |
+| 60 | 640 | 2,040 | 1,605.5 |
+| 61 | 1,080 | 230 | 24.2 |
+| 267 | 1,095 | 212 | 0.4 |
+| 268 | 552 | 213 | 1.4 |
+| 269 | 700 | 1,229 | 2.1 |
+| 270 | 1,095 | 214 | 1.1 |
+| 271 | 1,051 | 240 | 10.9 |
+
+A single PING spanned seconds 58 through 60. The timer was at most
+14.9 ms late in those seconds. Seconds 268 and 269 also lost throughput
+with all PINGs below 3 ms. Neither episode produced a request error.
+The clean repeat does not resolve the 33 interrupted writes in the
+original run or the failure of the first observed run.
+
+Another full repeat verified all 351,148 POSTs at 1,047.57/s with
+a 391 ms p99. All 1,024 exits rotated. All 236 held requests were
+admitted. The start bracket was 0.945 ms. The caller reached 1,000/s
+in 291 of 335 seconds. Of the 44 slower seconds, 29 overlapped
+a PING of at least 20 ms. The lowest count was 370 in second 32,
+with an overlapping 545 ms PING and a p95 of 872 ms. Second 272
+had 538 verified POSTs and a p95 of 1,196 ms with no PING over 9 ms.
+
+##### When did the relay hold new requests?
+
+In a further 335-second run on the same binaries, the
+[timing probe](http-load.md#compare-a-slow-second-with-redis)
+also marked changes to the two hold counters using the existing
+metrics polls. The 1,024 connected exits all rotated. All 357,514
+requests verified at 1,066.56/s. The p99 was 276 ms. The service
+accepted 357,514 requests and handed that many responses to the OS.
+
+The only pair of polls that registered a change bracketed 271.163
+through 272.166 seconds from the scheduled start. The relay held
+239 calls and admitted all 239 on commit. This range bounds the
+observation. It does not measure the time each request spent waiting.
+
+| Second | Verified POSTs | p95 ms | Peak PING ms | Hold counter change possible |
+| ---: | ---: | ---: | ---: | --- |
+| 269 | 1,080 | 214 | 9.02 | No |
+| 270 | 1,098 | 211 | 0.95 | No |
+| 271 | 531 | 208 | 10.96 | Yes |
+| 272 | 573 | 1,237 | 5.04 | Yes |
+| 273 | 1,092 | 207 | 0.44 | No |
+| 274 | 1,099 | 209 | 5.18 | No |
+
+The caller reached 1,000/s in 309 of 335 full seconds. The two
+slowest seconds touched the hold range. Another 13 slow seconds
+overlapped a PING of 20 ms or more. The remaining 11 were outside
+both groups. Count each second once, even when two poll ranges
+overlap. These observations narrow the search. They cannot apportion
+time between Redis, scheduling and handover for an individual call.
+
+##### What the interrupted POSTs tell us
+
+A separate diagnostic kept failure phases at the exit and relay. It
+verified 89,701 of 89,974 POSTs before losing an owner at 87.87 seconds.
+The 271 failed authorizations and two interrupted calls all happened
+before rotation. On both interrupted calls the relay recorded an
+authorization failure and reset the stream. The exit reported that it
+had not dispatched the request. The caller lacked this proof at the
+time, so it correctly reported two uncertain outcomes. The origin
+counted 89,701 receipts and no aborted or rejected requests. There
+were also 55 timed-out identity checks and 55 renewal writes with
+unknown outcomes. There was no complete PING series in this run.
+
+A second diagnostic ran for all 335 seconds. It matched 23 more
+interruptions to individual exit and relay failures. The caller
+verified 356,786 of 356,809 POSTs. The origin accepted exactly 356,786
+requests and reported no aborted or rejected bodies.
+
+* The replacement connections opened about 268.25 and 271.20 seconds
+  after the scheduled start. Both named exits rotated without recovery.
+  All 234 held requests were admitted. Second 269 had just 278
+  completions with a 1,204 ms p95.
+* All 23 interruptions occurred in second 323, over 51 seconds after
+  the last replacement connection opened. The peak PING in that
+  second was 350 ms. There were no failed owner renewals.
+* For each of the 23, the exit’s bridge had received the request END
+  and FIN and recorded one grant confirmation. It reported
+  `HTTP_STREAM_INTERRUPTED` with execution `dispatched`. The owner
+  had sent all 65,536 body bytes and received reset `4004`
+  (`ADAPTER_FAILURE`) without a response head or body.
+
+Bridge dispatch starts the exit handler. A reserved POST still needs
+body validation, a fresh grant check and a connection to the origin.
+An origin receipt establishes that the request was accepted. A caller
+success also needs the complete verified reply. The test never retries
+an uncertain POST.
+
+Three more runs recorded the handler stage for any adapter error.
+None reproduced the 23 adapter failures.
+
+* The first stopped after 26.56 seconds. A PING took 3.39 seconds.
+  Of 24,574 requests, 24,334 verified and 240 failed authorization.
+  Three owner renewal writes returned unknown outcomes.
+* The second verified all 352,800 requests in 335 seconds. Seconds
+  268 and 269 near rotation delivered 495 and 692 replies. Their peak
+  PING times were 4.14 and 4.03 ms. All 239 held calls got through.
+  The slowest full second was earlier, with 29 completions and a
+  962 ms PING in second 101.
+* The third stopped after 128.24 seconds, before rotation. It verified
+  133,065 of 133,305 requests. A PING took 2.19 seconds. There were 185
+  unavailable authorization results and 55 uncertain POSTs. The relay
+  attributed all 55 resets to unavailable authorization. The exit
+  recorded zero grant confirmations and no dispatch on those streams.
+  An identity check timed out and 53 renewal writes had unknown outcomes.
+
+In each run the origin’s accepted and locally finished counts matched
+the caller’s verified count. The two stopped runs show why a healthy
+rotation alone cannot guarantee throughput during an authority delay.
+
+The PING observations can highlight a pause. They cannot tell whether
+it happened inside Redis, on its connection or in the observer. Look
+at tunnel handovers and application queues too.
+
 ### One busy exit among 1,024 online
 
 On an Apple M1 Pro the fixture registered 25,000 exits and connected
@@ -807,7 +1117,39 @@ of rates. Only the small reply averaged at least 1,000/s in both runs.
 
 ### Why an average can miss a pause
 
-We separately measured a small request stream alongside an
+Add [`--redis-probe`](http-load.md#compare-a-slow-second-with-redis) to
+a timed `fleet` command to compare each full second with a separate
+Redis PING and host timer. Use the same command without the flag as
+a baseline. The additional observations stay on the local fixture.
+
+We checked the packaged observer with a separate 32-exit control.
+In a 13-second GET test we used `CLIENT PAUSE` on the disposable Redis
+instance to pause command processing for 450 ms at 3.2 and 8.2 s. The longest
+PINGs were 427 and 443 ms. The independent timer was at most 17 ms
+late in those seconds. Those were the only full seconds with fewer
+than 1,000 replies (643 and 667). All 15,000 calls verified. The
+driver never inserts pauses on a normal run. The test used 12 calls
+in flight and no added network delay.
+
+With the new start marker and independent observer timeout we repeated
+the control. All 14,934 replies verified. Only seconds 3 and 8 missed
+the target, with 664 and 649 replies and peak PINGs of 453 and 448 ms.
+In a separate test we paused the disposable server once for 3.5 s.
+One PING took 3,509 ms and overlapped seconds 4–7. The caller saw
+126, 0, 0 and 425 good replies in those seconds. It recorded no
+completions in second 5 and only errors in second 6. The report kept
+both seconds. Authorization was unavailable 12 times and 12 other calls
+never dispatched. The origin confirmed the 11,785 successes. The test
+failed as expected even though the observer finished normally.
+
+A 5.4-second pause in a separate control started near the end of
+measurement. The last PING was still waiting at the stop signal.
+The final observer reported at least 3,970 ms in progress. The same
+wait overlapped seconds 9–12, including three seconds with zero valid
+replies. The report retained all 24 request failures and excluded
+time spent waiting for the reply after the stop signal.
+
+In an earlier experiment we measured a small request stream alongside an
 independent TLS connection to the fixture Redis. The observer waited
 50 ms between PING replies and its next probe. Another thread checked
 how late it woke after a 25 ms timer. We marked any second overlapping

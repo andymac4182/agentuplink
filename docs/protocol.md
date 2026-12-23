@@ -130,6 +130,8 @@ Control messages use bounded UTF-8 JSON WebSocket messages for initial inspectab
 | `CAPABILITIES` | Advertise adapter identifiers and supported operations, subject to relay authorization. |
 | `OPEN`, `OPENED`, `REJECTED` | Admit a stream with its adapter, operation identity, metadata and initial flow-control windows. |
 | `STREAM_FORGET` | Owner-ordered reclamation of terminal stream/tombstone state, serialized with drain snapshots. |
+| `HTTP_STREAM_FORGET` | Negotiated FIN/FIN variant with the exact HTTP response ACK, serialized at the same point. |
+| `STREAM_RECLAIMED` | Negotiated post-barrier notice that releases only the owner's reserved capacity. |
 | `CANCEL`, `CANCELLED`, `RESULT_STATUS` | Best-effort cancellation and explicit operation lifecycle status. |
 | `PING`, `PONG` | Check control health independently of data traffic. |
 | WebSocket Ping/Pong (transport frames, not control messages) | Relay liveness check on the device control socket (M6-C68). The relay sends a WebSocket Ping every 10 s (`DEVICE_CONTROL_PING_INTERVAL`). **Device obligation:** answer each WebSocket Ping with a Pong, or send some other frame, so that at least one inbound frame reaches the relay every 30 s (`DEVICE_CONTROL_IDLE_TIMEOUT`). Otherwise the relay ends the session and records closure cause `liveness_timeout`, releasing the owner slot as a device close does. The relay sends the same Ping on every data socket, a rotation's candidate included. **The device's own bound:** on a control or data socket that has delivered one Ping, no frame of any kind for 25 s (`DEVICE_SOCKET_RECEIVE_TIMEOUT`, two and a half intervals) means the path is dead; the device ends the control socket's session as a retryable transport failure and reconnects, and treats a data socket as closed. A socket that never delivered a Ping is not timed out, so a relay that sends none on data sockets is still served. |
@@ -199,16 +201,18 @@ Control-plane state changes are idempotent for an identical `message_id` within 
 An identical pending `OPEN` coalesces with the original request and retains its
 original operation and authorization deadlines. After admission, an identical
 retry replays only the exact retained `OPENED`; a refused request replays its
-retained `REJECTED`. The first admission queues `OPENED` and its independent
-authorization challenge atomically. Retrying `OPEN` never issues or replays an
+retained `REJECTED`. Ordinary first admission queues `OPENED` and its independent
+authorization challenge atomically. A [reserved opening](#reserved-http-openings)
+already has an exact first challenge. Retrying `OPEN` never issues or replays an
 authorization challenge and never refreshes a grant. A new message ID cannot
 replace an existing stream or reuse a forgotten stream ID.
 
 The connector's OPEN journal is separate from the data replay budget. Its
 canonical requests and retained wire replies have explicit byte charges, at
 most the smaller of the configured queue budget and 4 MiB; its total active
-entries and tombstones are limited to 128. Uncompacted journal entries also obey the retained stream-table limit of
-twice the negotiated active stream limit, capped at128. Nonterminal streams
+entries and tombstones are limited to 128 by default or 512 for a negotiated
+`small-256` session. Uncompacted journal entries also obey the retained
+stream-table limit of twice the negotiated active stream count. Nonterminal streams
 separately obey the negotiated active limit. The connector counts a stream
 against that limit until it has ended its own direction, which it does only
 after processing the owner's terminal frame. That frame travels on the data
@@ -227,6 +231,64 @@ horizon defined below. The journal
 never evicts a known ID to admit a new one; exhaustion requires an explicit
 resource-exhausted/fresh-session outcome. A permanent retention failure must
 not wait indefinitely as if it were temporary writer backpressure.
+
+### Reserved HTTP openings
+
+An M2 exit advertises `http-open-v1`. The relay selects it only when
+configured for reservations and able to preserve the two-second window.
+The first eligible OPEN carries `http_read=bodyless-v1`. This hint is
+specific to the owner relay's HTTP proxy GET and HEAD paths with input
+already complete. The ordinary `body_length` field describes inline
+bytes and is insufficient to make this decision. A matched
+`http-open-256-v1` session can instead carry `http_post_bytes` with
+one canonical decimal length in 1–65,536 for a configured proxy POST.
+The two hints are mutually exclusive. The POST requires at least
+84 KiB of initial receive credit at the exit.
+
+1. In the authenticated `OPENED` reply the exit can include
+   `http_open_generation`, a decimal string naming the data generation.
+   Its random reply ID is an offer for the next 512 higher stream IDs.
+   Stream IDs increase and are never reused, so overlapping offers cannot
+   make the same stream fresh twice. The exit retains at most 512 offers.
+2. The relay accepts only a newer matching reply to a live OPEN. For
+   500 ms from receipt it can name that reply in `http_open_reservation`
+   on a later eligible OPEN in the same owner session and generation.
+   Without a usable offer, send an ordinary OPEN. The relay never retries a
+   request whose dispatch is uncertain.
+3. Both sides derive a challenge nonce with `tunnel_protocol::http_open::nonce`.
+   The transcript binds the owner, epoch, session, generation, stream,
+   operation and service, exact windows and sorted metadata, including
+   the offer, principal scope, permission digest and revision.
+   `AUTHORIZATION_CONFIRMED` answers the offer and names the new OPEN
+   as the challenge. The same atomic [catalog check](cluster.md#device-authorization-confirmation)
+   and later refresh checks apply. The exit starts its monotonic and wall
+   deadlines at offer creation, capped by two seconds and any shorter
+   grant lifetime. Neither a delayed confirmation nor a duplicate restarts
+   these clocks.
+4. The relay can queue up to 16 KiB of ordered request data before the
+   matching `OPENED`. At most eight early frames include two places reserved
+   for FIN and RESET. A fixed POST on the matched 256-stream profile
+   allows 84 KiB across twelve frames including the same two terminal
+   slots. The exit charges input arriving before control to a bounded
+   holding area keyed by session, generation and stream. The OPEN
+   must identify a valid offer. The exit still journals admission, verifies
+   the confirmation, current owner, grant, actual method and clean end of
+   input before the HTTP handler runs. Reads require an empty body.
+   For POST the typed request length, OPEN hint and staged byte count
+   must all agree. The exit rechecks both clocks after the final read.
+   A pending refresh pauses dispatch until confirmation. The handler
+   receives the verified bytes once. Cancellation, refusal and expiry
+   discard unconsumed data. ACK reports transport state only.
+   While bytes are waiting for OPEN, the exit retains all possible
+   offers covering the stream ID. An offer created after that first
+   input cannot be its source. A rejected ID stays unusable even when
+   the exact refusal table fills. The exit folds older IDs into a
+   monotonic lower bound for new admissions, preserving exact refusal
+   checks for live streams.
+5. Freeze, recovery or session change retire unused offers. A late
+   pre-freeze reply cannot re-enable them. Already admitted streams keep
+   their sequence and replay state. A new-generation request first uses
+   ordinary admission to obtain a fresh offer.
 
 ### OPEN retry horizon and journal reclamation
 
@@ -257,6 +319,41 @@ A session's journal is then bounded by its unreclaimed entries
 rather than by the number of streams it has ever admitted, which is what makes
 "idempotent for an identical `message_id` within a bounded retention period"
 an explicit period for `OPEN` rather than the whole session lifetime.
+
+#### HTTP exit capacity feedback
+
+A busy owner can publish `STREAM_FORGET` faster than the exit clears
+its journal. When both ends select `http-open-256-v1` and the exit
+offers exactly one `http-open-reclaim-v1` in HELLO, the relay echoes
+that feature in WELCOME. The ordinary profile and older peers keep
+the existing protocol.
+
+1. The owner counts retained streams plus the IDs of admitted HTTP
+   streams it has forgotten locally but the exit may still retain.
+   Publishing a matched `STREAM_FORGET` transfers one charge to this
+   second set. A refused OPEN with no admitted stream has no such charge.
+   At 512 the owner stops allocating new stream IDs. Local proxy callers
+   can wait using their existing permits and deadline. Group selection
+   prefers another ready sibling before holding an undispatched call.
+2. Only after checking the exact operation, terminal proof and carrier
+   barriers, the exit removes the admitted HTTP stream and journal entry.
+   It batches the released IDs on authenticated control. `STREAM_RECLAIMED`
+   has `message_id`, `session_id`, decimal-string `epoch` and `stream_ids`,
+   an array of 1–32 strictly increasing, nonzero decimal-string IDs.
+   IDs need not be contiguous. A short batch goes on the next maintenance
+   tick, including on a quiet connection. Writer pressure retains the IDs
+   for a bounded retry behind critical traffic.
+3. The owner validates the negotiated session and epoch, removes only
+   IDs already waiting in that set and wakes blocked admission if it
+   released capacity. Duplicates, live IDs, future IDs and gaps convey
+   no credit. Changing the data generation preserves these charges.
+   A new control session starts empty.
+
+This feedback releases capacity only. It cannot release a live stream,
+advance an ACK, authorize a request, change the retry horizon or prove
+an application outcome. The 256 active limit, byte budgets, sequence
+fences and absolute request deadlines apply independently. There is no
+per-request wait for the notice while capacity remains.
 
 Releasing the entry does not weaken the guarantees the journal exists for:
 
@@ -300,6 +397,45 @@ control queue can discard the message — so an ID below the watermark was
 allocated by this owner in this session even when the connector never saw it.
 A `STREAM_FORGET` naming an ID **above** the watermark that this session never
 retained remains the protocol error it is.
+
+#### Final HTTP response acknowledgement
+
+When a busy data connection carries many request bodies, the last
+acknowledgement for a response can sit behind them. A separate control
+connection can deliver the retirement proof several seconds earlier.
+An owner that received and delivered that response can repeat its actual
+acknowledgement on control.
+
+For this extension the exit must advertise exactly one
+`http-terminal-ack-v1` alongside the complete [capacity feedback
+profile](#http-exit-capacity-feedback). The owner echoes the feature
+only when selecting that profile. Absence keeps the original messages.
+The exit refuses duplicate selections and a selection without its parents.
+
+* The owner queues the ordinary data ACK as usual. Only after the existing
+  checks on both directions, replay, delivery, outstanding ACKs, admission
+  and rotation can it publish `HTTP_STREAM_FORGET`. This message takes
+  the place of that stream's `STREAM_FORGET` in the same control order.
+  It contains `forget`, the complete original proof, and `ack`, with
+  decimal-string `generation`, `sequence` and `received_bytes`. The
+  generation names the active carrier at publication. The last two
+  values are the owner's contiguous, delivered response FIN and the
+  cumulative DATA bytes it received. Only admitted HTTP forwarding
+  streams with FIN in both directions qualify. A RESET, refusal, echo
+  or filesystem stream uses ordinary retirement.
+* The exit verifies session, epoch, stream, operation, generation,
+  direction and both terminal records before applying a new ACK. The
+  response sequence and byte count must exactly match its own sender.
+  The owner must independently prove the request direction. Pending
+  duplicates must match the entire envelope. An already retired ID can
+  never affect another stream. A delayed data ACK adds no credit.
+* This ACK can release previously sent response bytes from replay.
+  All ordinary proof checks, local debt, immutable rotation fences,
+  carrier barriers and post-barrier capacity notices still apply.
+  It cannot confirm a side effect, permit a dispatch or make a failed
+  write safe to retry. There is no additional exchange on the request path.
+
+#### Incomplete retirement proofs
 
 The control and data sockets are independent, so an owner's `STREAM_FORGET`
 can legally overtake the owner's final data-channel ACK for the connector's
@@ -634,6 +770,17 @@ stateDiagram-v2
   Recovering --> Closed: state unavailable or deadline
 ```
 
+### Scheduling the first handover
+
+At the default 300-second cadence, the owner chooses the first due time
+from 31 half-second phases, up to 15 seconds early. It compares absolute
+deadlines on a fixed ring, aiming for roughly three seconds between a
+sparse pair. A reconnect releases the prior assignment. Dense fleets can
+share phases. This spreads starts on one owner without guaranteeing a
+group-wide gap across relays or eliminating later drift. After the first
+handover the normal timer applies. Custom intervals are unchanged.
+The scheduler still limits simultaneous preparing candidates to eight.
+
 ### Scheduled handover: prepare, fence, drain, commit, retire
 
 The reader tags each event with the physical connection it came from.
@@ -648,7 +795,18 @@ apply.
 1. **Prepare.** The owner issues `ROTATE_PREPARE` with one fresh generation, connection ID and single-use ticket. Repeated requests coalesce. Old data remains active while the candidate completes mTLS, attachment and readiness. Candidate readiness alone never authorizes DATA/FIN/RESET.
 2. **Quiesce admission.** The owner's session state machine serializes `OPEN` admission with `ROTATE_QUIESCE`. It pauses new OPEN requests and fixes a `snapshot_id` and bounded stream roster containing all live, pending-admission and unreclaimed terminal entries. OPEN already sent is ordered before QUIESCE on control; the connector must account for it even if OPENED is in flight. The connector accounts for every roster entry: a stream it holds is fenced at its emitted sequence, and an entry it does not hold -- an OPEN it refused whose refusal crossed QUIESCE, or an OPEN still waiting in its bounded deferred-admission queue, which it will refuse or admit only after the freeze -- is fenced at zero on its side. Such an entry drains at zero when the owner's fence for it is zero, because nothing was emitted on it (task row M6-C195; see step 4 below). A roster OPEN the connector refuses `GOAWAY` "connector is draining" because QUIESCE stopped its admission never ran, so the owner answers a unary echo refused that way `503 ROTATION_FREEZE` `not_dispatched` with its retry hint, the same answer a new request refused by the same freeze gets, not `DEVICE_REJECTED` (task row M6-C204). A consumer **stream** OPEN (the echo stream, `http-forward/1`, the filesystem upgrade) refused the same way is answered at once, with the same mapping, although its roster entry and no-stream FORGET still wait for the attempt (task row M6-C210): every record the consumer wrote is answered `ROTATION_FREEZE` `not_dispatched`, a local `http-forward/1` request gets the same `503 ROTATION_FREEZE` body and `Retry-After`, and a local echo stream WebSocket, already upgraded because the 101 precedes the connector's admission, closes 1013 (Try Again Later) with reason `ROTATION_FREEZE`. A local filesystem session closes 1013 (Try Again Later, which the filesystem contract maps to the retryable `RESOURCE_EXHAUSTED`) with reason `ROTATION_FREEZE`. A refused stream's answer was measured before M6-C210: the consumer heard nothing until the attempt ended, then each parked record got `REVERSE_CHANNEL_INTERRUPTED` `unknown`, and the echo stream and filesystem sessions closed with no code (1005) while `http-forward/1` answered `502 HTTP_STREAM_INTERRUPTED` `unknown`. A stream OPEN the connector refuses outside a freeze is answered the same way with the unary mapping's code (task row M6-C215): `RESOURCE_EXHAUSTED` (the connector's capacity) is the retryable `503 RESOURCE_EXHAUSTED` `not_dispatched` with its retry hint for `http-forward/1` and a 1013 close with reason `RESOURCE_EXHAUSTED` for an echo stream or filesystem session; every other refusal (`DEVICE_REJECTED`) is `503 DEVICE_REJECTED` `not_dispatched` without a hint, and a 1011 close with reason `DEVICE_REJECTED` (the filesystem contract's `SESSION_LOST`; 1008 would claim an expired credential). Before M6-C215 these answered `502 HTTP_STREAM_INTERRUPTED` `unknown` and closed with no code. A stream that reached the owner through a peer hop gets the same answer on the ingress (task row M6-C213): for an echo stream the owner sends a peer `Close` record carrying the close code and reason before its request ends, and the ingress closes its consumer with exactly that close (any other `Close` body keeps the codeless close); for `http-forward/1` the owner sends a hop `REFUSED` record (tag 6, one byte indexing `ROTATION_FREEZE`, `RESOURCE_EXHAUSTED`, `DEVICE_REJECTED`) before the RESET that ends its direction, only before any DATA, and the ingress answers its consumer as the owner's local route does. Both are backward compatible: a relay built before M6-C213 ends its consumer's socket on any `Close` record with no code and treats an undecodable hop record as a lost hop, which is the answer it gave a refused stream anyway. Measured before M6-C213 through two in-process relays: the ingress's echo stream closed with no code and its `http-forward/1` request answered `502 HTTP_STREAM_INTERRUPTED` `unknown`, for a freeze refusal and a device refusal alike. A stream OPEN forwarded from another relay of a cluster is not yet covered (task row M6-C213). A `GOAWAY` outside a frozen attempt (the connector shutting down) and every other connector refusal stay `DEVICE_REJECTED` (or `RESOURCE_EXHAUSTED` for its capacity refusals, M6-C120) for a unary echo. For a stream refused that way, the owner answers each record the consumer had already written with that code and `not_dispatched`, and releases the stream at once, but the adapters do not yet carry the code to the consumer: an `http-forward/1` request still gets `502 HTTP_STREAM_INTERRUPTED` `unknown` and an echo stream or filesystem session still closes with no code (task row M6-C215). A roster entry the owner fenced above zero that the connector does not hold cannot be proved: the connector withholds its drain proof and the attempt fails at the overlap deadline (recovery or session failure). New requests wait in the owner's bounded admission hold described below; nothing is sent to the connector for them until the freeze ends.
 
-   **Admission hold across the freeze** (task row M3-15; owner decision, 2026-09-25). A new request that reaches the owner while an attempt is frozen (`Quiescing`, `Draining`, `Committing` or `Aborting`) is held by the owner and runs ordinary admission once the freeze ends, so a scheduled rotation is invisible to a consumer that does not retry. Two kinds are held: a consumer stream OPEN (the echo stream, `http-forward/1` and the filesystem upgrade) and a finite unary echo. The hold is a bounded FIFO, not an open-ended queue. It lasts at most 1.5 s, never more than the negotiated rotation handshake budget, and never more than half of any deadline that waits on the held request: the relay's operation timeout, on a cluster relay the peer idle timeout, and for the filesystem upgrade the client's handshake budget (the descriptor's `requestTimeoutSeconds`). It holds at most 8 requests per device (never more than the device's stream limit), 64 per tenant and 256 per relay. A held stream OPEN carries no request bytes. A held unary echo carries its body, at most 64 KiB. Those bytes are **not** charged to the session's `queue_budget`: the echo is charged only when it is dispatched. Instead they are bounded by the hold's fixed ceilings, at most 512 KiB per device, 4 MiB per tenant and 16 MiB per relay. Nothing held is in the roster or reaches the device, so the roster fixed at QUIESCE and the two-socket steady state are unchanged. Each held request leaves the hold once, with an explicit outcome:
+   **Admission hold across the freeze** (task row M3-15; owner decision, 2026-09-25). A new request that reaches the owner while an attempt is frozen (`Quiescing`, `Draining`, `Committing` or `Aborting`) is held by the owner and runs ordinary admission once the freeze ends, so a scheduled rotation is invisible to a consumer that does not retry. Two kinds are held: a consumer stream OPEN (the echo stream, `http-forward/1` and the filesystem upgrade) and a finite unary echo. The hold is a bounded FIFO, not an open-ended queue. It lasts at most 1.5 s, never more than the negotiated rotation handshake budget, and never more than half of any deadline that waits on the held request: the relay's operation timeout, on a cluster relay the peer idle timeout, and for the filesystem upgrade the client's handshake budget (the descriptor's `requestTimeoutSeconds`). The ordinary hold admits at most 8 requests per device (never more than the device's stream limit), 64 per tenant and 256 per relay. A separate budget covers only local proxy requests on the relay that owns the exit. With negotiated reservations, a 1 MiB stream ceiling and a 32 MiB pool, a standard relay can hold metadata for up to the exit's configured stream limit, at most 64 (Bulk-64). A negotiated `small-256` session can hold up to 256. These two profiles **share** the same 256 entries per tenant and 512 per relay. An incomplete `small-256` negotiation, forwarded HTTP and non-proxy calls use ordinary capacity. Both classes use the same FIFO and time, cancellation, session and revocation fences. A held stream OPEN carries no request bytes. A held unary echo carries its body, at most 64 KiB. Those bytes are **not** charged to the session's `queue_budget`: the echo is charged only when it is dispatched. Instead they are bounded by the hold's fixed ceilings, at most 512 KiB per device, 4 MiB per tenant and 16 MiB per relay. Nothing held is in the roster or reaches the device, so the roster fixed at QUIESCE and the two-socket steady state are unchanged. Each held request leaves the hold once, with an explicit outcome:
+
+   After a busy rotation some completed replies can still be waiting for
+   FIN and FORGET. On `small-256` a local proxy caller that encounters a
+   full active or retained table can wait off the actor for a retirement.
+   The original ingress permits bound these waits. A single one-second
+   deadline covers repeated wakes. Queuing FORGET wakes the callers
+   when there is room. With [exit feedback](#http-exit-capacity-feedback)
+   a full journal waits for a matching release. Session replacement
+   also wakes the callers and fails the
+   original session check. Only the same authorized session can admit a
+   request after this wait. No ID, OPEN or body is sent while waiting.
 
    | End of the hold | Consumer outcome |
    | --- | --- |
@@ -719,7 +877,16 @@ All stream entries, including cancelled/reset tombstones, stay in the drain rost
 - **Committed replacement fails:** retire the old transport within the deadline; never promote it again. Recover with a fresh greater generation and retained stream cursors, or fail explicitly.
 - **Absolute overlap deadline:** after commit, forcibly close any old transport still lingering. An unfinished abort or drain cannot resume old at timeout: force-close both attempt data transports and enter retained-state recovery with a fresh greater generation, or fail. No slow stream, retransmission, close handshake or duplicate message extends the budget. A candidate attachment failure before this deadline may still complete a safe coordinated abort.
 
-Retained-state recovery exchanges two fixed `RESUME` messages, one for each logical direction, before enabling payload admission. Each message carries at most 128 stream entries with decimal `stream_id`, `last_emitted`, `peer_acked`, `recv_contiguous`, `delivered_contiguous`, `sent_bytes`, `received_bytes`, `send_credit`, `receive_credit`, and compact FIN/RESET terminal evidence. Terminal sequence numbers are derived from `last_emitted` and `recv_contiguous`; a terminal without its corresponding nonzero cursor is invalid. The retained replay floor is derived as `peer_acked + 1` exactly when `last_emitted > peer_acked`, and is absent after all emitted sequences are acknowledged, so a missing retained prefix cannot be hidden by an omitted counter. Receiver progress must not be lower than any ACK the sender has already observed; missing receipt/deduplication state prevents safe resume. Replay **only** the missing range above the reconciled contiguous receive cursor through the sender's last emitted sequence, from retained bounded buffers, using original stream IDs/sequences and the new carrier epoch/generation. Duplicate arrivals never dispatch an adapter record again and replay consumes no new logical credit. Missing retained bytes, conflicting terminal state or exhausted recovery deadlines fail affected streams, with `outcome_unknown` where side effects may have occurred. Both direction messages and every roster entry remain within the 32 KiB control bound; recovery does not use unbounded snapshot pagination.
+Retained-state recovery exchanges two fixed `RESUME` messages, one for each logical direction, before enabling payload admission. Under the ordinary profile each message carries at most 128 stream entries with decimal `stream_id`, `last_emitted`, `peer_acked`, `recv_contiguous`, `delivered_contiguous`, `sent_bytes`, `received_bytes`, `send_credit`, `receive_credit`, and compact FIN/RESET terminal evidence. Terminal sequence numbers are derived from `last_emitted` and `recv_contiguous`; a terminal without its corresponding nonzero cursor is invalid. The retained replay floor is derived as `peer_acked + 1` exactly when `last_emitted > peer_acked`, and is absent after all emitted sequences are acknowledged, so a missing retained prefix cannot be hidden by an omitted counter. Receiver progress must not be lower than any ACK the sender has already observed; missing receipt/deduplication state prevents safe resume. Replay **only** the missing range above the reconciled contiguous receive cursor through the sender's last emitted sequence, from retained bounded buffers, using original stream IDs/sequences and the new carrier epoch/generation. Duplicate arrivals never dispatch an adapter record again and replay consumes no new logical credit. Missing retained bytes, conflicting terminal state or exhausted recovery deadlines fail affected streams, with `outcome_unknown` where side effects may have occurred. Both direction messages and every roster entry remain within the 32 KiB control bound; recovery does not use unbounded snapshot pagination.
+
+**Compact rotation records.** Both peers must select `rotation-roster-256-v1`
+along with `http-open-256-v1` before using a 256-entry immutable roster.
+The default codec remains capped at 128. Larger rosters, fences, ACKs,
+resume states and replay ranges use the bounded compact encoding in
+`rotation_control.rs`. It validates canonical base64, lengths, ordering,
+direction and terminal evidence. Every control message still fits within
+32 KiB. Unrelated lists retain their original bounds. A peer cannot
+increase a session limit by sending a larger record.
 
 #### Recovery control handshake
 
@@ -733,6 +900,27 @@ When a non-owner relay terminates the data carrier, the physical close reaches
 the owner through a peer hop and the request can arrive first (task row
 M7-C178). A close observed after the request names a carrier the owner already
 released and changes nothing.
+
+**An OPEN crossing a loss.** The owner freezes new admissions and
+sequenced writes immediately. It starts the absolute episode deadline
+and releases the lost carrier and any abandoned candidate. An OPEN on
+the surviving control socket can still be waiting for the exit's answer.
+Even DATA and FIN can have left the owner by then under a reserved HTTP
+opening. Neither transmission nor a missing ACK establishes admission.
+
+Before fixing its first recovery roster the owner waits for those OPENs
+to settle. A matching OPENED retains the stream and its exact sequence
+state. The ordinary first authorization challenge can also establish
+admission. A reservation alone cannot. Only a REJECTED for that session,
+epoch, stream, operation and OPEN message permits the owner to queue a
+no-stream STREAM_FORGET and remove the refused entry. The consumer gets
+the pre-dispatch outcome. That FORGET must precede RECOVERY_BEGIN on the
+same control FIFO. Other terminal entries remain frozen. The owner reserves
+space for both RECOVERY_BEGIN and RECOVERY_CLOSED before committing the
+roster. Neither a full queue nor a silent peer extends the deadline.
+Losing control or running out of time ends the session. Every retry
+keeps the same roster and the exit still rejects unknown streams
+([M6-C749](tasks.md)).
 
 A final inbound frame can reach the session actor before the message that
 reports the same socket's loss. The relay marks that exact data writer
@@ -981,8 +1169,13 @@ credit. Only `http-forward` can use a larger grant. Above 128 KiB,
 the two initial windows must be equal and each must be 256, 512 or
 1,024 KiB within the selected maximum. The owner reserves at most
 20 MiB in each direction across active HTTP grants and accounts for
-retained state when sizing new grants. The exit independently checks
-the limit above the 64 reserved floors. A 256 KiB grant is a possible
+retained state when sizing new grants. A separate, unambiguous
+`http-window-pool-32m-v1` selected by both peers raises that pool to
+32 MiB per direction. This requires the extended queues and windows.
+The independently selected `http-open-256-v1` profile also requires
+the larger pool, 1 MiB ceiling, opening reservations, an expanded
+rotation roster and the [explicit admission budgets](http-forwarding.md#long-distance-http-profiles).
+Both peers charge the reserved floors and enforce the pool independently. A 256 KiB grant is a possible
 share under pressure, not a configuration value. DATA framing,
 duplicate checks, control reservations, ACK, WINDOW_UPDATE and
 rotation or recovery fences are unchanged.
@@ -1031,8 +1224,8 @@ Proposed starting limits, to validate through load testing:
 | --- | ---: |
 | Data frame payload | 64 KiB |
 | Control message | 32 KiB |
-| Concurrent streams per connector session | 64 |
-| Tracked stream entries, including pending admission and terminal tombstones | 128, also subject to the control-message byte cap |
+| Concurrent streams per connector session | 64 by default, up to 256 for a negotiated local HTTP proxy |
+| Tracked stream entries, including pending admission and terminal tombstones | 128 by default, 512 on the 256-stream profile, subject to the separate roster and byte caps |
 | Per-stream outstanding payload | 1 MiB |
 | Session-wide outstanding payload across both directions | 8 MiB |
 | Simultaneous rotation candidates per connector | 1 |

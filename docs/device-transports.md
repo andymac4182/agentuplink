@@ -1,31 +1,51 @@
 # Device connections over WebSockets and MASQUE
 
-An enrolled computer opens **one control connection and one data connection**
+An exit node on a desktop or server opens **one control connection and one data connection**
 to the same relay service. The relay can accept three ways of reaching it.
 The device picks one for the session. During a data rotation it can open
 one temporary replacement on that same transport.
 
-| Client setting | What crosses the network | When to use it |
+| Exit setting | What crosses the network | When to use it |
 | --- | --- | --- |
-| `websocket` (default) | WebSocket over HTTP/1.1 and TLS on TCP | Existing clients, explicit HTTP proxies and embedded relays |
+| `websocket` (default) | WebSocket over HTTP/1.1 and TLS on TCP | CloudFront, large fleets, explicit HTTP proxies and embedded relays |
 | `masque` | CONNECT-UDP over HTTP/3 and QUIC on UDP | Direct mTLS with an end-to-end UDP path |
 | `masque-h2` | CONNECT-UDP over HTTP/2 and TLS on TCP | Direct mTLS where UDP is unavailable and Extended CONNECT works |
 | `auto` | Try HTTP/3, then HTTP/2, then WebSocket | Direct mTLS on networks where reachability varies |
 
 For a [CloudFront distribution](cloudfront.md) use `websocket` and
-`device_auth = "mtls"`. Its device origin accepts HTTP/1.1 upgrades only.
+`device_auth = "mtls"`. CloudFront supports the
+[HTTP/1.1 WebSocket upgrade](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/distribution-working-with.websockets.html).
+Both MASQUE modes use [Extended CONNECT](https://www.rfc-editor.org/rfc/rfc9298.html#section-3.4).
+CloudFront's [allowed origin methods](https://docs.aws.amazon.com/cloudfront/latest/APIReference/API_AllowedMethods.html)
+exclude CONNECT. Enabling viewer HTTP/3 alone cannot carry that tunnel.
+
 The MASQUE choices below are for direct connections. Direct device WebSocket
 and MASQUE profiles use the AWS-LC provider, TLS 1.3, a strict ML-DSA-65
 device certificate chain, and only the `X25519MLKEM768` hybrid key exchange.
-CloudFront's classical mTLS viewer/origin path is an explicit compatibility
-exception, not a direct-device or private-peer security profile.
+The classical mTLS certificate exception applies only to the CloudFront
+viewer and origin path. Direct devices and private peers retain their
+separate certificate policies.
 
-**Recommendation.** Enable the relay first. Use `auto` on direct clients
-that move between networks. Keep the explicit settings for diagnosis or
-networks with a known policy. For a site that always drops UDP, choosing
-`masque-h2` or `websocket` saves the initial UDP probe. No performance
-advantage is assumed. Both MASQUE modes carry ordered records and incur
-additional negotiation and framing work.
+Start with `websocket` for throughput and large fleets. When a direct
+exit must switch between networks, size the [MASQUE listener](#size-a-direct-masque-listener)
+and enable it on the relay first. Then use `auto` to try each route in order.
+This tests reachability. It does not race transports or pick the fastest
+one. If UDP is always blocked, `masque-h2` and `websocket` both skip the UDP probe.
+
+## How fast is each transport?
+
+See the [side-by-side measurements](http-distance.md) and
+[repeat the comparison](http-load.md#compare-websocket-with-masque).
+The HTTP caller can use HTTP/2 in all three tests. Its connection ends
+at the relay. Changing the exit transport changes the next leg.
+
+Warm requests on each transport use the same authorization checks and
+can use the same [one-round-trip opening](http-forwarding.md#long-distance-http-profiles).
+The data connection multiplexes application streams in order. Even on
+HTTP/3, the exit carries those streams together in one reliable CONNECT-UDP
+stream. A missing part of that stream can delay later requests. MASQUE
+also has its own flow control and capsule framing. Compare valid requests
+per second and CPU at the same concurrency before changing transport.
 
 ## What UDP and TCP mean here
 
@@ -38,10 +58,11 @@ the reliable HTTP request stream in both cases. The device protocol needs
 ordered, bounded delivery even when a record exceeds the network MTU.
 
 The relay implements both the MASQUE endpoint and the destination UDP
-service in the same process. Each request gets its own connected pair of
-loopback UDP sockets, released with that association. These use local file
+service in the same process. Each CONNECT-UDP association gets one connected
+pair of loopback UDP sockets. Many proxied HTTP requests can use that pair
+until the association closes. These use local file
 descriptors and ephemeral ports. There is **no third deployment**, public
-destination port or client-selected forwarding target. The desktop opens
+destination port or caller-selected forwarding target. The exit node opens
 outbound connections only. This profile cannot route arbitrary UDP, TCP
 or IP traffic.
 
@@ -82,15 +103,41 @@ WebSocket and HTTP/2 traffic. UDP carries HTTP/3. A load balancer must
 pass the device TLS handshake through to the relay and keep each QUIC
 connection on its selected backend. Control and data may reach different
 members of the same cluster. Plan capacity for both listeners and the
-local UDP sockets per association. With default listener limits, the
-[descriptor warning threshold](operator.md) rises from 160 to 417.
-Reserve a different address or port
+local UDP sockets per association. Reserve a different address or port
 for the private UDP peer listener.
 
 The switch defaults to `false`. An enabled relay fails startup if the
 UDP bind fails. The direct listener requires device mTLS on every
 connection. An `[embedded]` deployment terminates TLS upstream and uses
 the WebSocket key-proof flow. It rejects `device_masque = true`.
+
+### Size a direct MASQUE listener
+
+A WebSocket upgrade releases its listener slot and moves to the device
+pool. A MASQUE CONNECT keeps a slot for the whole association. HTTP/2
+shares the device TCP pool with incoming WebSocket handshakes. HTTP/3
+has a separate QUIC pool. Each pool has `listener_max_connections`
+slots (64 by default, at most 4,096).
+
+For a fleet using one carrier and one ingress per exit, allow two
+slots per steady exit. Add one for every replacement in progress,
+then headroom for handshakes, reconnects and failover. A 64-slot
+pool could hold 32 steady exits with **no** room for a rotation.
+Even 4,096 slots can only hold 2,048 before headroom. Budget against
+the actual ingress when control and data reach different relays.
+Increasing `max_devices` alone does not expand these pools.
+
+Each association also binds two local UDP sockets on the relay.
+That is four UDP ports per steady exit and two more per replacement,
+including for HTTP/2. Leave room for other users of the ephemeral
+port range. The [open-file warning](operator.md) includes room for
+upgraded WebSockets as well. With the defaults the warning threshold
+is 2,216 descriptors, or 2,473 with MASQUE enabled.
+
+The [20,000-exit trial](exit-fleets.md#20000-online-exits-on-ec2) used
+WebSockets. To use either MASQUE mode at this scale, distribute ingress
+across relays and test capacity, replacement and loss of a relay with
+the intended carrier. No such MASQUE fleet result is available yet.
 
 ## Configure the client
 
@@ -104,6 +151,14 @@ apply the [root overrides](reusable-crates.md#distribution).
 cargo build --locked -p tunnel-relay --bin tunnel-relay
 cargo build --locked -p tunnel-exit-node --bin tunnel-exit-node --features masque
 ```
+
+To [generate a profile](https://agentuplink.dev/docs/configure#cfg-connection),
+turn off the HTTP-only CloudFront preset and enter a direct relay hostname.
+Select the exit transport separately from any MCP backend transport. For
+`masque`, `masque-h2` or `auto` the helper generates `device_masque = true`
+together with any HTTP tuning. Merge the top-level relay keys once and
+enable the listener before starting the exits. Use WebSocket for custom
+domains pointing to CloudFront, which the browser cannot detect.
 
 In a copy of the [enrolled client profile](../examples/m1-client.toml),
 keep the existing credentials, device UUID and exports. Use the canonical
@@ -184,6 +239,77 @@ reasons, and pass only complete messages to the existing actors.
 [The codec](../crates/tunnel-masque/src/codec.rs) bounds reassembly
 and skips unknown capsule types and contexts without allocating their
 declared payload sizes.
+
+### A full send window
+
+On an owner-local MASQUE data connection the relay keeps reading while
+a send waits for HTTP/2 or HTTP/3 credit. An incoming record can release
+receive credit or let the peer make progress. The relay charges the
+outgoing message to its queue until the send finishes or the task ends.
+The next message and any rotation barrier stay behind the pending send.
+
+The relay keeps at most one unsent Pong while the writer is blocked.
+It answers the most recent pending Ping, following the same rule as
+[WebSocket Pong](https://www.rfc-editor.org/rfc/rfc6455.html#section-5.5.3).
+The [wire tests](../crates/tunnel-relay/src/http/masque/duplex/wire.rs)
+fill the standard 256 KiB stream on both carriers. The peer withholds
+reads until its own message arrives. Reading only after a completed
+send would leave both sides waiting.
+
+On the exit node, the receive task answers Pings on the same writer
+that carries replies. If a Ping arrives during a blocked write, either
+task can finish the write. The adapter keeps at most one waiting task
+per half and wakes both when the carrier resumes. It sends one Pong and
+delivers the original Ping to the liveness check after the Pong flushes.
+Cancelling one read cannot discard that Ping. See the
+[stalled exit measurements](http-distance.md#why-a-ping-could-stop-a-busy-exit)
+and [split socket test](../crates/tunnel-masque/tests/device.rs).
+
+## Credit for busy exits
+
+The [large pool settings](http-forwarding.md#long-distance-http-profiles)
+also opt direct MASQUE peers into larger **transport** windows. The
+tunnel's own grants and replay limits still apply. WebSocket has no
+CONNECT stream window to negotiate.
+
+* The exit asks for `agent-tunnel-flow: large-v1` on CONNECT. Only the
+  matching success response activates it on the client. An absent or
+  duplicate field never enables it. The HTTP caller cannot request it.
+* A relay requires direct device mTLS, its normal socket permit, its own
+  large-pool setting and available transport credit. An ordinary HTTP/2
+  carrier has a 256 KiB connection and stream window. Ordinary HTTP/3
+  starts with a 256 KiB stream and 512 KiB connection window. On a
+  large-capable HTTP/3 endpoint the stream ceiling must be advertised
+  during QUIC setup, so its aggregate connection credit starts at just
+  256 KiB until admission. If the other peer declines or the listener
+  has no spare budget, this endpoint keeps the 256 KiB aggregate cap
+  for that connection. Its one CONNECT stream still fits the ordinary
+  256 KiB stream budget. HTTP/2 can increase both windows later using
+  its connection update and stream SETTINGS.
+* Keep the HTTP/2 offer exchange before CONNECT. Each side
+  [acknowledges the initial SETTINGS](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.5.3)
+  before processing subsequent frames. The client waits for the offer
+  response before sending CONNECT. By the time the relay receives
+  CONNECT and the client receives its response, each can issue its
+  own window update. A transport error after admission cannot trigger
+  an automatic retry on another carrier.
+* An accepted large carrier has up to 1 MiB for the control connection
+  or 32 MiB for the data connection in each direction. One relay listener
+  shares a 512 MiB budget per direction across both MASQUE modes. The
+  budget includes the temporary replacement. Credit is an upper bound
+  on in-flight data, separate from heap allocation, application queues
+  and socket buffers.
+* An older peer, a smaller configuration or an exhausted budget leaves
+  the carrier on ordinary credit. A replacement can have different
+  transport credit from its predecessor. No request or attachment
+  ticket is retried to obtain more credit. SDK callers can inspect
+  `tunnel_masque::Socket::window_profile()` on the accepted carrier.
+  This reports the negotiated setting. A sender still waits for actual
+  transport credit before it can write.
+* Each direction still delivers one local UDP datagram at a time.
+  After checking delivery of every fragment in one message, the relay
+  can submit their capsules together to the HTTP writer. It never waits
+  for a second message to form a batch.
 
 ## Verify
 

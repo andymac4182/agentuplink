@@ -1427,9 +1427,14 @@ cheaper for clients that resume.
 
 **Open-file limit (M6-C155).** The two public TCP listeners can hold
 `2 x (listener_max_connections + listener_refusal_margin)` sockets
-(160 with the defaults). Enabling MASQUE adds `1 + 4 x listener_max_connections`
-descriptors for one shared QUIC socket and a UDP pair per pending or active
-HTTP/2 and HTTP/3 association. That raises the default floor to 417. Allow
+(160 with the defaults). The startup check also reserves
+`2 x max_devices + 8` for upgraded sockets, including scheduled replacements.
+At the default 1,024 devices this adds 2,056, for a total of **2,216**.
+Enabling MASQUE adds `1 + 4 x listener_max_connections` descriptors for
+one shared QUIC socket and a UDP pair per pending or active HTTP/2 and
+HTTP/3 association. The default warning threshold becomes **2,473**.
+[MASQUE listener capacity](device-transports.md#size-a-direct-masque-listener)
+also constrains the number of concurrent sessions. Allow
 extra capacity for Redis, private peers, metrics and open files. At startup the relay prints `tunnel-relay
 warning: open-file soft limit N is below the M descriptors ...` when the soft
 `RLIMIT_NOFILE` is lower. Raise it before raising `listener_max_connections`:

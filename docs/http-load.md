@@ -15,9 +15,12 @@ origin writes large replies in 64 KiB slices and waits for the socket to
 drain under backpressure. Record the script digests when comparing runs.
 A change to the origin can affect latency independently of the tunnel.
 
-For many mostly idle connections, use the [fleet fixture](exit-fleets.md#run-the-disposable-test).
-It measures one busy exit or a small group in a much larger tenant, with
-separate limits for registered and connected exits.
+The [fleet fixture](exit-fleets.md#run-the-disposable-test) measures
+one busy exit or a small group in a much larger tenant, with separate
+limits for registered and connected exits.
+You can [add tunnel delay to the two active exits](exit-fleets.md#delay-only-the-two-active-exits)
+and leave the idle SDK exits on loopback. Keep those results separate
+from a fleet spread across many distant networks.
 
 ## Choose the route
 
@@ -41,6 +44,311 @@ The Mac shortcut supplies the installed binaries or private operator bundle.
 Run it from a writable directory. It prints the path of a new
 `target/http-load/<time>/report.html` and writes `report.json` beside it.
 Pass `--out <new-directory>` for a stable name. Existing directories are refused.
+
+### Compare WebSocket with MASQUE
+
+Use the [direct device listener](device-transports.md) on the local
+fixture. The normal exit binary omits the optional MASQUE client. Build
+one pair of release binaries. Use a new output directory and leave
+the host free of other work for the comparison. Keep the computer awake
+throughout the run. On macOS, prefix the Python command with `caffeinate -i`
+to prevent idle sleep while the test runs.
+
+```sh
+cargo build --release --locked -p tunnel-relay -p tunnel-exit-node --bins \
+  --features tunnel-exit-node/masque
+python3 -IB scripts/http-load-matrix.py target/http-load/transports --rounds 3
+```
+
+The matrix tests the same busy exit with an HTTP/2 caller. Each trial
+starts a fresh local stack, selects one transport explicitly and waits
+for teardown before starting another. The transport order rotates.
+Omit `--rounds 3` for one pass. Each pass has 12 trials.
+
+| Directory prefix | Added tunnel RTT | Profile and payload | Concurrent calls | Start limit/s | Timed seconds |
+| --- | ---: | --- | ---: | ---: | ---: |
+| `loopback` | 0 ms | small-256, 256 B reply | 32 | 10,000 | 20 |
+| `distant` | 200 ms | small-256, 256 B reply | 232 | 1,120 | 30 |
+| `post` | 200 ms | small-256, 64 KiB each way | 240 | 1,100 | 30 |
+| `bulk` | 200 ms | Bulk-64, 64 KiB each way then 1 MiB upload then 4 MiB reply | 16 | 1,200 | 12 per size |
+
+Open `comparison.md` for medians. Each trial keeps its own `report.html`
+and `report.json`. The matrix records the two binaries, load drivers and
+local setup scripts in `fixture.sha256`. It checks those files again
+after each trial, outside the timed interval. Use a separate build
+directory if you plan to rebuild while the comparison runs.
+
+The two high-concurrency, delayed workloads require
+1,000 valid requests/s and 99% early DATA. A threshold miss keeps the
+measurements and returns status 1. An invalid comparison, incomplete
+fixture or setup error returns 2. This is a short comparison. Use the
+[335-second test](#test-a-distant-exit-at-200-ms) for rotation and the
+fixed capacity suite for its separate release criteria.
+
+To run just the delayed 256-byte comparison, use these commands.
+
+```sh
+for transport in websocket masque-h2 masque; do
+  python3 -I -B scripts/http-load.py local --connection h2 --selector a \
+    --tunnel-transport "$transport" --tunnel-rtt-ms 200 --path-timing \
+    --profiles small --http-open-profile small-256 --steps 232 --warmup 64 \
+    --generator-workers 4 --rate 1120 --seconds 30 \
+    --min-early-percent 99 --min-exit-rps 1000 \
+    --out "target/http-load/$transport"
+done
+```
+
+`--connection h2` sets the caller leg. `--tunnel-transport` pins the
+exit leg without fallback. Use `--steps 1 --warmup 6 --requests 28`
+instead of the timed worker, pacing and threshold options to compare
+one warm call at a time. For an occasional GET on a connected exit,
+use `--steps 1 --warmup 0 --seconds 15 --rate 1` and remove both
+thresholds and `--generator-workers`. Compare `metrics.httpOpenings`
+with the warm run. The owning relay can use an offer for less than
+500 ms after it arrives, so a call every second should normally need two
+round trips. Repeat with `--tunnel-rtt-ms 0` to remove the delay fixture.
+For clean loopback 64 KiB POSTs, use `--profiles medium --steps 32`
+with `--generator-workers 3 --seconds 20 --rate 10000 --warmup 64`,
+`--http-open-profile small-256` and `--tunnel-rtt-ms 0`. Omit both
+thresholds. Rotate the order of the transports between trials.
+Check each report even if the command fails. A rate miss with all
+receipts verified means something different from a failed request.
+
+The direct fixture applies half the requested delay each way. WebSockets
+and HTTP/2 use a TCP forwarder. HTTP/3 uses an IPv4 loopback UDP forwarder
+with a distinct upstream socket for each association. It caps the number
+of live associations at six and the queue in each direction at 64 MiB or
+65,536 datagrams across the associations. A reported UDP drop or fewer
+than four established forwarding paths fails the profile. Proxy counters
+cannot detect kernel packet loss or measure QUIC retransmissions. Treat
+high queue delays, CPU saturation and a slow generator as limitations of
+the experiment. The [results and interpretation](http-distance.md) cover
+the differences between these fixtures. The TCP forwarder acknowledges
+bytes on each local TCP connection. It delays application traffic and
+HTTP/2 credit updates. The UDP forwarder delays every QUIC packet,
+including acknowledgements. To compare congestion control, use
+separate hosts with a measured RTT or an isolated test network
+with delay on the receiving side for both protocols. Do not combine it
+with `--tunnel-rtt-ms`. [The Linux trials](http-distance.md#packet-delay-on-linux)
+show why position matters. A delay queue with zero drops can still
+coincide with kernel UDP buffer errors or application refusals.
+
+**Allow idle UDP mappings to expire between accelerated rotations.**
+Each UDP source port keeps a mapping in the local delay fixture until
+it has been quiet for 30 seconds. Two exits use four steady connections.
+After both rotate, two retired mappings can occupy the other slots even
+when both exits have closed their old data sockets. Another rotation
+inside that interval can drop candidate packets with almost empty byte
+queues. Keep the normal 300-second interval for acceptance. For the
+[accelerated comparison](http-distance.md#bulk-requests-during-rotation)
+we allowed 45 seconds between rotations. Exclude profiles marked
+`TUNNEL_DELAY_INVALID` from clean throughput comparisons and keep the
+failure counts in the report.
+
+To find where more concurrent requests stop helping, [increase the load in
+steps](http-distance.md#increasing-the-load-gradually). On the same
+exit and transport, watch the last step that still raises verified
+throughput without pushing p99 outside your latency budget. A high
+rate with interrupted calls is a failed test. For example, increasing
+64 KiB POST concurrency from 64 to 128 in the receiver-side VM trial
+reduced throughput on all three transports. Compare the [TCP limits](http-distance.md#raising-the-tcp-ceilings-in-the-test-container)
+and [UDP receive counters](http-distance.md#does-http3-need-more-udp-receive-space)
+before raising session budgets.
+
+Compare either three JSON reports (one of each transport) or nine
+(three of each) without sending traffic. Use one workload at a time.
+The checker accepts timed `small-256` GETs, timed `small-256` 64 KiB
+POSTs or the ordered three-payload Bulk-64 workload above.
+
+```sh
+python3 -I -B scripts/http-load-transports.py \
+  target/http-load/websocket/report.json \
+  target/http-load/masque-h2/report.json \
+  target/http-load/masque/report.json
+```
+
+Use the paths printed by your runs. The comparison requires matching
+binaries, host, runtime, driver, delay and workload. It accepts a missed
+rate or early-data floor only when all responses match their receipts
+and marks the miss in the table. The summary gives median rates, p50, p95 and p99 latency
+and per-process CPU per correct reply. For each payload, check whole-host CPU
+use, actual peak concurrency and the worst delay beyond the configured one-way
+wait. On the 64 KiB and larger payloads, a writer can pause for credit
+and still complete. The tables report those waits. Timeouts invalidate
+a comparison at every size. The checker rejects failed requests, duplicate
+runs, proxy drops and handovers. Test rotations separately.
+
+Use `--path-timing` for all comparison runs. The caller and sampler use the
+same start and end signals. They can read different clocks across sleep.
+A sample shorter than the measured requests, or a difference of more than
+one second between the two timer windows, invalidates the comparison.
+A new local run marks this as `RESOURCE_WINDOW_MISMATCH`. Check for sleep
+or CPU contention and repeat the whole affected trial.
+
+Shared AWS and laptop routes through CloudFront, the fixed capacity
+test, the fleet test and injected socket cuts retain their WebSocket path.
+
+### Delay packets and acknowledgements in Docker
+
+Use this test when the exit will be far from the relay. It delays
+packets on the receiving side by 100 ms each way, including TCP and
+QUIC acknowledgements. Compare it with the [application-delay
+fixture](#compare-websocket-with-masque), which keeps TCP acknowledgements
+local. Both run on one computer. Only the device port sees packet
+delay. The HTTP/2 caller, Redis, local UDP handoff and origins stay on
+the undelayed path.
+
+From a trusted checkout on a laptop or server, use Python 3.11 or
+later and Docker with Buildx and a Linux kernel with `netem`, `veth`,
+`u32`, `mirred` and `skbedit`. The build needs network access for its
+dependencies. The tests use a separate offline container for each
+network configuration. Choose a new output directory for each run.
+
+```sh
+python3 -IB scripts/http-load-packets.py smoke --plan
+bash deploy/docker/build-source-image.sh --component packet-test --tag agentuplink-packets:local
+python3 -IB scripts/http-load-packets.py smoke --out target/packets-smoke
+python3 -IB scripts/http-load-packets.py post --out target/packets-post
+```
+
+The smoke test runs a small GET over each direct transport. For the
+other suites, replace `post` and the output path. Use `--plan` instead of
+`--out` to check every trial in order without starting Docker.
+
+| Suite | Trials | Test |
+| --- | ---: | --- |
+| `smoke` | 3 | Eight concurrent GETs for three seconds per carrier |
+| `smoke-wide`, `smoke-access`, `smoke-loss` | 3 each | Repeat the quick check under the chosen TCP, bandwidth or loss settings |
+| `post` | 9 | 240 concurrent 64 KiB POSTs over all three carriers |
+| `concurrency` | 36 | Repeat the same POSTs with 24, 64, 128 and 240 in flight, varying trial order |
+| `tcp` | 12 | Profile TCP senders with 240 concurrent POSTs over WebSocket and HTTP/2 MASQUE at the original and 64 MiB ceilings |
+| `tcp-limits` | 24 | Profile the same TCP senders with all four send and receive ceiling combinations |
+| `wide` | 6 | Same POSTs over WebSocket and HTTP/2 MASQUE with 64 MiB TCP buffer ceilings |
+| `edge` | 6 | Same higher TCP ceilings with 252 concurrent POSTs |
+| `rotate` | 3 | 248 concurrent GETs for 335 seconds with a required rotation |
+| `wide-rotate` | 4 | Both TCP concurrency levels for 335 seconds each with a required rotation |
+| `access` | 36 | All four payloads at 20 Mbit/s from exit to relay and 100 Mbit/s in the other direction |
+| `loss` | 36 | Three paired rounds at 0% and 0.1% random loss for 48 GETs and 16 POSTs in flight |
+
+**Reading the result.** Open `comparison.md` first. A row includes
+all matching trials with one link, payload, concurrency and transport.
+If any trial stopped early, the row keeps every attempt and omits the
+median performance figures. A complete run can miss its throughput target
+or return errors. Check both the passed and complete columns.
+
+In `summary.csv`, compare verified replies, attempts, uncertain writes,
+p99 latency and throughput per trial. `journalWaits` counts times
+the relay waited for room in the exit's retained stream journal.
+It can include multiple waits on one request. `streamLimits` counts
+the caller's final stream limit responses. Compare `originReceipts`
+with `originFinished` and the [response counters](#what-an-origin-count-means).
+Check `httpOpenRefusals`
+in the full report for explicit exit refusals. Process CPU time per verified
+reply includes work spent on failed calls. A sampled resident memory
+peak may miss a short spike between samples.
+The first second counts. A missing interval counts as zero and
+late completions count toward overall throughput only. Incomplete
+runs have empty rate and p99 cells. Each line of
+`reports.jsonl` holds the trial name and its full local load report.
+Check `packetDelay` for measured echo times, TCP settings, packet
+counters, clock changes and input digests. Each clock check's `atMs`
+starts at process launch. Compare it with `resourceStartMs` to exclude
+setup and warm-up. The parallel generator schedules its first call
+about 100 ms after that resource sample. TCP retransmissions and
+UDP errors cover the entire namespace. The delay queue alone cannot
+measure all losses. The packet reports have zero application delay and
+are excluded from `http-load-transports.py`.
+
+Exit status 1 retains results for request or target failures. A
+profile can miss 1,000/s even when every response verifies. Status 2
+means a setup or measurement problem. Keep any completed results and
+check Docker support and calibration before comparing. The
+[measured results](http-distance.md#packet-delay-on-linux) include
+stopped trials and show why bandwidth and buffer limits matter.
+
+**TCP waits.** Use `tcp` to check whether a sender spent much of
+its busy time waiting for its peer's receive window or its own send
+buffer. The three rounds alternate which buffer setting and which
+carrier runs first. These tests add a sampler. Compare them with
+each other. Use `post` and `wide` for unprofiled rates.
+
+Use `tcp-limits` to isolate the two ceilings. Each round tests all four
+combinations of a 4 or 64 MiB send ceiling and a 6 or 64 MiB receive
+ceiling. We set the same limits at both ends in a fresh network
+namespace for each pair of carriers. The runner checks the minimum,
+initial and maximum values in `tcp_wmem` and `tcp_rmem` at calibration,
+after each step and when reading the report. It leaves host settings
+unchanged. A larger ceiling allows growth under load. It also raises
+the potential memory cost of many simultaneous busy exits.
+
+Once per second, the unprivileged runner samples
+[`ss`](https://man7.org/linux/man-pages/man8/ss.8.html) for established
+TCP connections on the isolated device port. For the aggregate, it uses samples
+entirely inside the first 30 seconds of the resource interval, excluding the
+first 250 ms for worker alignment. The same socket must account for
+more than half the acknowledged bytes in both directions. If the set
+of connections changes, the counters go backwards or fewer than three
+samples qualify, the runner keeps the HTTP results, leaves the TCP
+columns blank and exits with status 1. No socket addresses, per-socket
+IDs or packet contents appear in the TCP summary.
+
+In `summary.csv`, `toExit` is the relay sending the request and
+`toRelay` is the exit sending the response. Each direction reports
+acknowledged bytes, retransmissions, peak sampled unsent bytes, median
+congestion window in bytes and the median advertised window if
+available. The Markdown table sums the
+[Linux TCP counters](https://github.com/torvalds/linux/blob/master/include/uapi/linux/tcp.h)
+across complete trials with valid samples. It divides `ReceiveLimitedMs`
+and `SendLimitedMs` separately by `BusyMs`. A share describes the
+sender over the sampled interval. It cannot identify why an individual
+request failed or how much faster a larger buffer would make it.
+
+**Finding a pause.** For a profiled trial, compare the caller's
+one-second completion counts in `steps[0].intervals` with
+`packetDelay.tcpProgress` in `reports.jsonl`. A quiet second may
+have no caller entry. The two sample lists use the same time origin.
+`timed` covers the test. `drain` covers outstanding calls after the
+start limit ends. The drain never contributes to the TCP percentages.
+
+* `offsetMs` counts from the start of resource sampling. Allow for
+  sample spacing and worker alignment when comparing events.
+* Each direction reports acknowledged bytes, retransmissions, busy
+  time and both limit times since the **first timed sample**. Subtract
+  two samples to examine the intervening gap. Compare those changes
+  with the sender's queued and unsent bytes, the peer's unread queue
+  and the advertised window at each observation. A missing window
+  value means Linux did not report one.
+* The sampler keeps at most 220 observations across both phases. A
+  sample crossing the boundary belongs to neither. A changed socket
+  set, a counter reversal or overlapping samples stop the drain trace.
+  `drainStop` reports why or gives `no_sample` if no complete observation
+  fits a short drain. The earlier timed aggregate remains available.
+
+For example, list the timed samples and the drain in order for one
+HTTP/2 trial. The output shows elapsed milliseconds, bytes acknowledged
+toward the relay, bytes queued at the exit and unread bytes at the relay.
+Use [Linux socket queue definitions](https://man7.org/linux/man-pages/man8/netstat.8.html)
+when interpreting a backlog. TCP progress alone says nothing about
+whether the service acted on a POST.
+
+```sh
+results=target/packets-tcp  # The --out directory from tcp or tcp-limits
+jq -r 'select(.[0] == "tcp-wide-1-masque-h2") |
+  .[1].packetDelay.tcpProgress | (.timed[]?, .drain[]?) |
+  [.offsetMs, .toRelay.ackedBytes, .toRelay.sendQBytes,
+   .toRelay.peerRecvQBytes] | @tsv' "$results/reports.jsonl"
+```
+
+**Isolation.** Use only the local test image. The driver resolves its
+image ID once. The startup shell uses network administration and UID
+and GID changes inside the disposable namespace. It switches to UID
+65534 with no effective capabilities before reading the test inputs.
+The run uses a read-only image and memory-backed temporary files, no
+host volumes, no published ports and no external network. The local
+load option `--device-port 26318` reserves the listener number for
+the packet filter and rejects simultaneous `--tunnel-rtt-ms` delay.
+The TCP ceilings apply only to that namespace. This test exercises
+neither durable disk writes nor the public AWS demo.
 
 ### Open saved results offline
 
@@ -157,6 +465,32 @@ To run the same workload on a disposable Graviton host, follow the
 [isolated EC2 runbook](http-load-ec2.md). The `aws` command below uses
 the low-rate shared demo and does not provision a test host.
 
+## Hold the final data acknowledgement
+
+This disposable WebSocket test checks [HTTP terminal
+acknowledgements](protocol.md#final-http-response-acknowledgement) using
+the same local mTLS, TLS Redis and caller tools as the load fixture.
+Run it with matching relay and exit binaries and a curl build that can
+verify the local ML-DSA certificate. On macOS both drivers prefer Homebrew
+curl. If the readiness check times out with `client a did not connect`,
+check the TLS backend reported by `curl --version` as well as the exit.
+With an older curl the HTTPS probe can fail after the exit connects.
+
+```sh
+cargo build --locked --bins -p tunnel-relay -p tunnel-exit-node
+python3 -I -B scripts/http-load-retirement.py --bin-dir target/debug
+```
+
+After both warm-up calls retire, the service signals the loopback
+forwarder before writing its response. Only data moving from the relay
+to exit A pauses. The reverse direction and control remain live. The
+test checks the exit's slot release at the relay while the data is still
+held. It waits six seconds, releases the original bytes and sends one
+more request. Both sessions, their rotation and recovery counts and
+exit A's two socket connections must stay unchanged. The service must
+have exactly two additional receipts and the relay must count exactly
+two additional releases. No TLS data is decrypted by the forwarder.
+
 ## Interrupt one data socket during a transfer
 
 Build both executables as above. These checks create their own local stack.
@@ -166,6 +500,9 @@ They never connect to the AWS demo.
 python3 -I -B scripts/http-load.py recovery --payload upload
 python3 -I -B scripts/http-load.py recovery --payload download \
   --concurrency 48 --after-kib 8192 --http-window-kib 1024
+python3 -I -B scripts/http-load.py recovery --payload download \
+  --concurrency 48 --after-kib 8192 --tunnel-rtt-ms 200 \
+  --http-window-kib 1024 --http-window-large-pool --http-open-reservations
 ```
 
 The caller sends one request per worker with no warm-up. A loopback
@@ -175,6 +512,23 @@ It counts from the exit towards the relay for a download and in the
 opposite direction for an upload. The threshold is shared by all calls
 on that socket and includes TLS overhead. Downloads have a 250 ms origin
 delay so the requests can reach the service together.
+
+The last command uses the Bulk-64 settings and adds 100 ms each way
+between the exits and the relay. For a matching upload test, change
+`--payload download` to `--payload upload`. To isolate the effect of
+distance, repeat with `--tunnel-rtt-ms 0` and leave the other settings
+alone. The local WebSocket recovery command accepts 0–350 ms. The
+fleet recovery command keeps its original loopback path.
+
+The interruption point sits on A's side of the delay. Both exits
+use the same delay settings for control and data, including the
+replacement data connection. A download crosses the interruption
+point before the simulated network, an upload after it. Bytes can
+still be in flight when the connection breaks. The recovery timer
+starts at the cut. Its first TCP timestamp measures when the exit
+connects to the local forwarder. Look at the next byte milestones
+and the caller's largest response gap to see how long traffic took
+to resume. A successful recovery never counts as a scheduled rotation.
 
 The local delay and interruption forwarders set `TCP_NODELAY` on both
 legs. Earlier scripts could delay small credit updates. A [matched
@@ -265,8 +619,8 @@ concurrently through one relay for 335 seconds per profile. It uses
 rotation on each exit without a session change for every profile.
 All three use HTTP/2 and 64 warm-ups before each measurement. Allow
 about 31 minutes plus fixture startup for the three commands together.
-The relay can hold eight new requests on each exit during scheduled
-rotation. Twelve group workers leave headroom in the combined hold if
+The ordinary settings in these commands can hold eight new requests
+on each exit during scheduled rotation. Twelve group workers leave headroom in the combined hold if
 both exits rotate at once. At higher concurrency or with only one
 exit online, monitor `ROTATION_FREEZE` and the hold-full counter.
 The [24- and 32-request trials](production-readiness.md#caller-concurrency-during-rotation)
@@ -359,14 +713,23 @@ can pass the per-exit gate.
 
 ### Compare simultaneous and staggered rotations
 
-When both exits connect together their 300-second rotations can overlap.
-The relay prefers a ready authorized member over one in a scheduled freeze.
-If both freeze, each owner can [hold up to eight calls per exit](protocol.md#scheduled-handover-prepare-fence-drain-commit-retire)
-within the tenant, relay, stream and time limits. Extra calls can get
+Start both exits together first. The owner now
+[spaces their first replacement sockets](protocol.md#scheduling-the-first-handover)
+automatically on the normal five-minute policy. A sparse pair usually
+starts a few seconds apart. A long freeze, a busy fleet or different
+owners can still produce overlap. The relay prefers a ready authorized
+member with a free permit over one in a scheduled freeze. If all ready
+members are full, a matched local Bulk-64 or `small-256` exit can hold
+the call through its scheduled freeze. If both freeze, each uses its
+own [hold](protocol.md#scheduled-handover-prepare-fence-drain-commit-retire).
+The ordinary limit is eight calls per exit. Negotiated local proxy limits
+are up to 64 on Bulk-64 and 256 on `small-256`. Together these two
+profiles can hold at most 256 admissions per tenant and 512 per relay.
+Stream limits and the original hold deadline still apply. Additional calls can get
 `503 ROTATION_FREEZE` before dispatch.
 
 Run these two diagnostics separately on an isolated test machine. Both
-exercise 32 concurrent requests, well above the combined hold limit.
+exercise 32 concurrent requests, above the ordinary combined hold limit.
 
 ```bash
 python3 -I -B scripts/http-load.py local --selector group --profiles medium \
@@ -381,7 +744,8 @@ The second command waits ten seconds after a direct readiness probe of A
 before launching B. Setup finishes before warm-up and timing. Compare the
 one-second counts near 290 and 300 seconds, the two completed rotations,
 held calls, refusals, unknown POSTs and origin receipts. Repeat in reverse
-order. A reconnect can bring the clocks together again.
+order. A reconnect assigns a fresh initial phase. The manual wait
+changes when the exits connect, without disabling automatic spacing.
 
 The option accepts 1–30 seconds for a local group with `--require-rotation`.
 The JSON report records `exitStartGapSeconds` and the HTML report labels
@@ -429,13 +793,21 @@ budget for **one** round trip.
 | 4 MiB reply | 0 | 200 MiB |
 
 **Count stream slots separately.** Every proxy call needs a fresh grant
-even on a warm tunnel. The relay sends OPEN, the exit sends its
+even on a warm tunnel. By default the relay sends OPEN, the exit sends its
 authorization challenge, the relay confirms the grant and the exit can
 return the service reply. With equal one-way delays, these four legs
 take at least **two** round trips. See the
 [serial measurements](production-readiness.md#how-many-round-trips-does-a-small-reply-need).
 
-At 50 ms tunnel RTT a successful call therefore needs at least 100 ms.
+With [opening reservations](http-forwarding.md#long-distance-http-profiles)
+the exit can offer a slot for a later call to the owner. Each call
+still uses a distinct challenge and a fresh grant check. A warm GET or
+HEAD can fit in one round trip if the owner has an unused offer and
+the reply fits the initial credit. The `small-256` profile also allows
+a fixed POST up to 64 KiB. A cold opening, larger upload or request
+through another owner still needs the second round trip.
+
+At 50 ms tunnel RTT an ordinary call therefore needs at least 100 ms.
 At 1,000 requests/s each exit would need at least 100 simultaneous
 streams. The limit of 64 allows at most 640 requests/s per exit under
 these assumptions. With 12 active calls shared across two exits the
@@ -444,12 +816,23 @@ ceiling is 60 requests/s per exit. At 1,000 requests/s and 64 slots,
 relay location with a shorter path to the exits. Allow additional time
 for the caller, Redis, service work, queueing, transfer and credit.
 
+**Can the exit clear its journal in time?** On a matched `small-256`
+session the owner tracks [actual slot releases](protocol.md#http-exit-capacity-feedback).
+At 1,000 requests/s, every additional 100 ms before the owner sees the
+exit release consumes roughly 100 slots in steady traffic. The 512
+slots have to cover active calls as well as cleanup. For example, a
+200 ms request plus a further 200 ms for cleanup and feedback occupies
+about 400 slots. A burst or a congested data socket can consume the
+remainder. Check both admission time and verified completions. A
+bounded wait can increase latency while reducing refusals.
+
 **How many grants overlap?** The relay reserves response credit when
 it opens a stream, even before any reply arrives. For 1,000 calls/s at
 25 ms tunnel RTT, one round trip carries 25 replies. With 64 KiB replies
 that is 1.56 MiB. Two round trips keep at least 50 calls active.
 Granting all 50 a full 64 KiB at once would require 3.125 MiB. The
-planner models consecutive opens on an idle exit, up to 64 streams.
+planner models consecutive opens on an idle exit, up to 64 streams
+normally or 256 on a matching `small-256` exit at the owner.
 Under the default settings the 50th gets 16 KiB to start. It can proceed
 in smaller pieces as the reader consumes data. Stream turnover, retained
 replay and smaller queues can change the grants. Check the initial
@@ -471,16 +854,24 @@ gives 12.5 replies/s per exit. At 30 ms, it gives 20.83. The actual
 amount available depends on the active streams and their individual
 limits. See [the measured window comparison](production-readiness.md#credit-on-a-delayed-tunnel).
 
-With [larger HTTP windows](http-forwarding.md#larger-http-windows), the
-corresponding ceiling across 64 slots is 20 MiB per direction, with
+With [larger HTTP windows](http-forwarding.md#larger-http-windows) and
+the ordinary pool, the ceiling across 64 slots is 20 MiB per direction, with
 at most 1 MiB per stream. At 50 ms that allows
 at most 100 replies/s for 4 MiB bodies or 400 uploads/s for 1 MiB bodies
 from credit alone. Fewer active streams can have less credit. At
 1,000/s, even a full 20 MiB allowance covers only 5 ms for replies or
 20 ms for uploads before overhead. Measure the actual network.
 
-For smaller bodies, compare the credit allowance to the amount that
-64 active streams can carry. For example, a 64 KiB reply needs only
+The [long-distance profiles](http-forwarding.md#long-distance-http-profiles)
+raise this to 32 MiB per direction. At 200 ms that could move up to
+160 MiB/s. Even ideally this limits throughput to 160 one-MiB uploads
+or 40 four-MiB replies per second. For 1,000 replies/s of 64 KiB each
+the body needs just 12.5 MiB in flight. Here a limit of 64 simultaneous
+calls matters more. Even one round trip per call would allow only
+320/s. The 256-slot profile makes room for those 200 or more calls.
+
+For smaller bodies on an ordinary exit, compare the credit allowance
+to the amount that 64 active streams can carry. For example, a 64 KiB reply needs only
 one stream, and 64 such replies total 4 MiB. At 50 ms per round trip
 the default 2.5 MiB response allowance gives an upper bound of 800
 replies/s. With the larger settings the 64 streams limit the estimate
@@ -843,6 +1234,120 @@ it can interrupt many replies while both exit sessions stay up.
 Record [incomplete bursts](production-readiness.md#what-happens-in-a-synchronized-burst)
 separately from requests refused before dispatch.
 
+### Test a distant exit at 200 ms
+
+Build the release relay and exit from the same revision. Run each
+command separately. The fixture creates a disposable local stack with
+two authenticated exits. It adds 100 ms each way to both WebSockets and
+their replacements. Caller, Redis and origin connections stay local.
+This isolates tunnel distance. It does not model CloudFront, packet
+loss, Wi-Fi, or limited uplink bandwidth. For a direct MASQUE rotation
+use the [feature-enabled build](#compare-websocket-with-masque) and run
+the pinned 335-second check with `--tunnel-transport masque-h2` or
+`--tunnel-transport masque`. The caller still uses HTTP/2.
+
+```bash
+cargo build --release --locked -p tunnel-relay -p tunnel-exit-node --bins
+
+# Compare cold and warm openings. Repeat with --http-open-reservations.
+python3 -I -B scripts/http-load.py local --connection h2 --selector a --profiles small \
+  --tunnel-rtt-ms 200 --steps 1,16,48,64 --seconds 12 --warmup 8 --rate 1500 --path-timing
+
+# Count validated calls to one exit, including a scheduled handover.
+python3 -I -B scripts/http-load.py local --connection h2 --selector a --profiles small \
+  --http-open-profile small-256 --tunnel-rtt-ms 200 --steps 232 --seconds 335 \
+  --generator-workers 4 --warmup 64 --rate 1120 --require-rotation --path-timing \
+  --min-exit-rps 1000 --min-early-percent 99
+
+# Exercise two busy exits at once. Each must satisfy the rate independently.
+python3 -I -B scripts/http-load.py local --connection h2 --selector group --profiles small \
+  --http-open-profile small-256 --tunnel-rtt-ms 200 --steps 464 --seconds 335 \
+  --generator-workers 6 --warmup 128 --rate 2240 --require-rotation --path-timing \
+  --min-exit-rps 1000 --min-early-percent 99
+
+# Start both members together. Verify the automatic stagger at the usual cadence.
+python3 -I -B scripts/http-load.py local --connection h2 --selector group --profiles small \
+  --http-open-reservations --tunnel-rtt-ms 200 --steps 56 --rate 110 --warmup 16 \
+  --seconds 335 --require-rotation --min-rps 100 --path-timing
+
+# Measure the bulk profile independently of the high stream count.
+python3 -I -B scripts/http-load.py local --connection h2 --selector a \
+  --http-window-kib 1024 --http-window-large-pool --http-open-reservations \
+  --profiles medium,upload,download --steps 8,24,48 --generator-workers 3 \
+  --tunnel-rtt-ms 200 --warmup 8 --seconds 10 --rate 1200 --path-timing
+
+# Check bulk admission across a full rotation. Repeat with --profiles download.
+python3 -I -B scripts/http-load.py local --connection h2 --selector a \
+  --http-window-kib 1024 --http-window-large-pool --http-open-reservations \
+  --profiles upload --steps 16 --warmup 8 --rate 1200 --tunnel-rtt-ms 200 \
+  --seconds 335 --require-rotation --path-timing --min-exit-rps 1000
+```
+
+To increase pressure during [bulk rotation](http-distance.md#bulk-requests-during-rotation),
+change `--steps 16` to `--steps 48 --generator-workers 3`. Both sizes
+missed the throughput target here. A rate miss alone returns status 1.
+Check `metrics.counters.rotation` in each report. Compare `freezeHoldHeld`
+and `freezeHoldAdmitted` with the refusal counts. A full queue can
+reject new calls even when every call that entered it was admitted.
+
+`--steps` sets total concurrency across the group. A limit of 256 shared
+between two busy exits leaves about 128 per exit. Only the local, matched
+`small-256` group allows up to 512, with at least six HTTP/2 generator
+workers above 256. A pinned exit allows up to 256, with at least three
+workers above 128. Each paced step must fit within one million starts.
+The local origin still limits concurrent handlers, so `--delay-ms 200`
+tests a slow service and can produce 429 responses. Use `--tunnel-rtt-ms 200`
+to test distance.
+
+At 1,000 calls/s, 200 ms of tunnel RTT requires at least 200 calls in
+flight for a warm one-round-trip exchange, or 400 for two. Leave room
+for processing and queueing. With `small-256`, repeat the pinned GET check
+with `--profiles medium --steps 240 --rate 1100` for the measured 64 KiB
+fixed POST and reply. Replace the original values for those options. Run the
+bulk ramp again with `--http-open-profile small-256` in place of the
+three independent HTTP flags to see the cost of reserving more slots.
+Check `httpInitialResponseWindows`, `originAborted` and the request
+body timing. A service can time out a slow upload before the caller
+gets a response. Compare the [48-stream stress test](http-distance.md#contention-between-uploads-on-a-small-request-exit).
+A POST with an uncertain outcome must not be retried automatically.
+The [profile guide](http-forwarding.md#long-distance-http-profiles)
+lists the queue ceilings and rollout steps. These options are local
+diagnostics. The fixed `capacity` gate and shared AWS demo use their
+own limits.
+
+Count only valid responses with matching origin receipts. Rates include
+the drain after the final start. Check full one-second buckets separately.
+On updated relays `metrics.httpReclamation` reports `released` slots,
+`batches` that released at least one ID and `waits` at a full exit
+journal. Waits include repeated checks by the same caller. Releases
+can arrive in a later measurement interval. A zero count can also
+mean an older exit did not negotiate capacity feedback. These counts
+give no evidence of application success. Compare them with
+`originReceipts` and the end-to-end latency distribution.
+
+`httpOpenings` splits ordinary and reserved openings. Its `early_data`
+counter counts the subset where the relay queued DATA before OPENED.
+`--min-early-percent` subtracts failures before comparing this count with
+the number of valid responses. It does not prove that the whole body fit
+in one flight. Check the measured time to origin and end-to-end latency.
+
+New relays also expose `metrics.httpOpenRefusals` on local tests. The
+[five reason counters](production-monitoring.md#http-proxy-cloudfront-and-exit-groups)
+separate authorization expiry from stream, admission and retention
+limits. The HTML report shows refusals when present. The direct
+transport comparison accepts complete zero counts across all runs
+or older reports that all lack this family. It rejects partial
+coverage and nonzero counts, even if the caller reported no errors.
+
+In `report.json`, `tunnelDelay.profiles` covers setup, warm-up and the
+measured steps. Each delayed socket holds at most 4,096 chunks of up to
+64 KiB each and 64 MiB total per direction. Check `fullEvents` and
+`maxLateMs` before ascribing delays to the tunnel. Caller and Redis delays retain their separate
+32-chunk queues. The first six socket starts are recorded relative to
+the first connection. With exactly six sockets, one rotation per exit
+and no recovery, compare the last two times to measure the stagger.
+A socket opening alone cannot prove a completed rotation.
+
 ### Separate caller delay from tunnel delay
 
 Use the same exit, workload and concurrency while moving the delay
@@ -879,6 +1384,82 @@ shows the configured delay (`redisRttMs`, up to 20 ms). Schedulers and
 the forwarding process can add time, especially on a busy laptop. These
 options simulate delay without modeling packet loss, bandwidth limits
 or managed Valkey. The fixed capacity check excludes all four delays.
+
+### Compare a slow second with Redis
+
+Use two otherwise identical runs. The second opens one additional TLS
+connection directly to the temporary Redis instance. It adds a small
+amount of work to the host and the server.
+
+```bash
+for mode in baseline observed; do
+  set --
+  if [ "$mode" = observed ]; then set -- --redis-probe; fi
+  python3 -I -B scripts/http-load.py local --connection h2 --selector a \
+    --profiles small --steps 232 --http-open-profile small-256 \
+    --generator-workers 4 --warmup 64 --seconds 30 --rate 1120 \
+    --tunnel-rtt-ms 200 --path-timing "$@"
+done
+```
+
+`--redis-probe` enables path timing and works only on timed local
+HTTP/2 caller runs or [timed fleets](exit-fleets.md#why-an-average-can-miss-a-pause).
+It is off by default. The driver excludes live targets, packet-delay
+experiments, recovery checks and profiles. Compare the same transport
+in both runs. The offline transport matrix excludes observed runs.
+
+Find **Redis timing probe** under the measured payload. The two observer
+threads start sampling at the caller's first measurement signal.
+One waits 50 ms after each PING reply. The other checks how late a
+25 ms timer wakes. The PING goes directly to Redis even with
+`--redis-rtt-ms`. If a PING is still outstanding at the end signal,
+the observer records only the time already waited. A peak from that
+sample has `pingLowerBound: true` in JSON and a ≥ in the report.
+Each such row can refer to the same wait. This includes no time spent
+shutting down and does not assume a reply arrived. Only the observer
+socket uses an eight-second read timeout. Application deadlines stay unchanged.
+The caller sends one local byte just after reading its start clock.
+This bounds the possible start interval even if a worker takes time
+to stop. The report stores its width, sample counts and per-second
+maxima. It stores no socket addresses or raw clock readings.
+
+Read `steps[].redisProbe.intervals` alongside `steps[].intervals`, joining
+by the zero-based `second`. Include every full second up to the planned
+duration. A second without completions has zero verified calls. The
+observer assigns each PING and late wakeup to every second it could
+have overlapped. One long event can therefore appear in several rows.
+Expand **Compare low throughput and failures with Redis timing** to see
+up to five seconds with the fewest valid calls and up to five with the
+most errors. A second without a valid response has no latency percentile.
+Twenty milliseconds marks a slow PING or timer for the summary. The
+1,000/s comparison is a fixed reference across the selected exits.
+It does not change any requested pass threshold.
+
+When a rotation holds requests, the same report shows **Rotation hold
+windows**. Each range starts just before a relay metrics poll and ends
+just after the following poll. A counter changed somewhere in that
+range. The range length includes the polling interval. It cannot tell
+how long a particular request waited. Times are relative to the
+scheduled caller start. The first range can begin before zero and
+the last can extend past the final full second.
+
+The table lists up to eight ranges and compares each with the lowest
+verified count and peak PING in the full seconds it touches. The JSON
+keeps the full list in `steps[].metrics.rotationWindows`. A poll can
+end one range and start the next. Read the counts separately to avoid
+counting the same second twice. There is no extra polling. A missing
+field means the timing was unavailable. An empty list means neither
+counter changed.
+
+When the start uncertainty exceeds 50 ms, coverage is incomplete or
+the observer fails during a step, the driver marks
+`REDIS_PROBE_UNAVAILABLE`. Look for `redisProbeFailure` on that step.
+`alignment` and `coverage` identify clock or sampling problems.
+`ping_timeout`, `ping_response`, `timer` and `collector` identify
+an observer failure. The driver preserves request failures and reconciles
+receipts before stopping. The separate command and file-sync peaks
+include warm-up. A peak alone cannot identify the time or cause of a
+drop in throughput.
 
 ## Follow a call from the generator to the origin and back
 
@@ -1247,7 +1828,28 @@ agentuplink-load profile --mode alloc-exit --payload upload
 ```
 
 These three modes pin requests to exit A. All four modes start a private
-loopback stack. Only newly launched child processes are eligible. Choose
+loopback stack.
+
+To compare the direct device carriers, use the same release build with
+[MASQUE enabled](#compare-websocket-with-masque) for every trial. The
+caller stays on HTTP/2. The profiler accepts the same explicit
+`--tunnel-transport` choices and optional `--http-open-profile small-256`
+as the local load driver. It keeps its fixed workloads on loopback
+without the delay simulator.
+
+```sh
+for transport in websocket masque-h2 masque; do
+  python3 -I -B scripts/http-load.py profile --mode alloc-relay --payload small \
+    --tunnel-transport "$transport" --http-open-profile small-256
+done
+```
+
+Repeat with `--mode alloc-exit` for exit A and `--mode cpu` to sample
+the relay and exit A together. Use the same binary directory and profile
+settings on every run. The 16-call allocation trial starts cold. Its
+totals include setup and an ordinary first flight.
+
+Only newly launched child processes are eligible. Choose
 `small`, `medium`, `upload` or `download`. The commands have no endpoint
 or PID option. They cannot profile the AWS guest site or an existing
 installation. Run them on a dedicated test machine.
@@ -1688,6 +2290,15 @@ are null if none could be confirmed. Every original mismatch still fails
 the step. A warm-up, live route, older report or interrupted response
 may have no offsets.
 
+With local `--path-timing`, `bodyMismatches.repeatedResponseHeads`
+counts confirmed mismatches that begin with a complete HTTP/1.1
+success header containing that reply's timing ETag, followed by its
+own receipt. The caller checks at most 1,024 bytes in the same chunk
+and reports only positive counts. A header split across chunks can
+go undetected. This pattern [appeared in earlier local origin
+reads](production-readiness.md#why-the-synthetic-origin-sends-bounded-writes).
+The caller alone cannot tell where the bytes changed.
+
 A catalog lookup can fail before the relay knows which caller is
 making the request. On local runs, check
 `metrics.counters.requestRefusalsByStage.identity_lookup_unavailable`.
@@ -1734,6 +2345,8 @@ pre-dispatch refusal, including resets and timeouts. A request can reach
 the origin even if its response is lost. An uncertain warm-up POST has
 the separate failure `WARMUP_POST_UNKNOWN`. No POST is retried.
 
+### What an origin count means
+
 Local reports preserve the number of fully validated requests at each
 origin even if another upload stopped early. `originAborted` counts
 incomplete requests observed by the origin and `originRejected` counts
@@ -1742,6 +2355,33 @@ warm-up and any late events when the origin closes. A nonzero count fails
 the check. A request can fail before the origin sees it, so these totals
 can differ from the caller's failure count. Missing counters in older
 reports mean the measurement was unavailable.
+
+Local `--path-timing` runs also distinguish delivery stages. Each
+`originReceipts` entry counts requests after body validation, before
+sending a response. Compare it with the same exit in `originResponses`.
+These counts cover measured traffic only.
+
+| Field | What happened at the synthetic origin |
+| --- | --- |
+| `heads` | The origin queued response headers. This includes both finished and interrupted replies. |
+| `finished` | [Node handed the reply to the OS](https://nodejs.org/api/http.html#event-finish_1). Only the caller checks that the complete reply arrived. |
+| `closedBeforeHead` | The connection ended after a valid request but before response headers. |
+| `closedAfterHead` | The connection ended after headers and before the response finished. |
+
+The last three counts are mutually exclusive. After shutdown their
+sum must equal the accepted requests per exit. A live snapshot can
+still have replies in flight. The local driver rejects a missing or
+regressing counter from an instrumented origin. The packet CSV sums
+the two exits and leaves unavailable fields blank.
+
+`originClientErrors` counts the HTTP server's client error events.
+`originDroppedConnections` counts connections [dropped at the origin's
+connection limit](https://nodejs.org/api/net.html#event-drop). Both use
+the interval between snapshots, which can include readiness checks,
+warm-ups and finalization. A connection event cannot identify a
+specific POST. If the origin accepted more bodies than the caller
+verified replies, reconcile the operations with the service before
+considering any retry.
 
 If setup stops before the first request, the JSON can have an empty
 `steps` list. For a local relay setup failure, check the operation in
@@ -1763,8 +2403,12 @@ kernel, processor, available logical CPUs and Redis, Rust, Python and
 Node versions. The image and available resources can change between runs.
 
 Select `throughput`, `rotation`, `latency`,
-`path`, `capacity`, `caller`, `http-windows`, `concurrency`, `replay`,
-`sockets` or `all`. The `path` suite saves local
+`path`, `capacity`, `caller`, `http-windows`, `concurrency`, `transports`,
+`replay`, `sockets` or `all`. Select `transports` separately to run three
+rounds of the [direct comparison](#compare-websocket-with-masque). Only
+this suite builds the exit with the optional MASQUE carrier. It keeps
+`transports/comparison.md` and the individual HTML and JSON reports.
+The `path` suite saves local
 timing reports for the group and exit A without requiring `perf` access.
 Use `caller` for the [direct control](#check-the-caller-without-the-tunnel)
 alone. The `capacity` and `all` suites also save `caller/direct.jsonl`

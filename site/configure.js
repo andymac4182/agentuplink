@@ -14,6 +14,9 @@
   const clientOutput = byId('cfg-client-output');
   let latest = null;
   let statusTimer;
+  let lastHttpOpenProfile = model.DEFAULTS.httpOpenProfile;
+  let savedOrdinaryHttpWindow = String(model.DEFAULTS.httpWindowKib);
+  let savedOrdinaryReservations = model.DEFAULTS.httpOpenReservations;
 
   function value(id) {
     const control = byId(id);
@@ -59,10 +62,12 @@
       clientCertificate: value('cfg-device-cert'),
       clientKey: value('cfg-device-key'),
       serverCa: value('cfg-server-ca'),
-      transport: 'websocket',
+      transport: value('cfg-transport'),
       deviceAuth: 'mtls',
       keyPolicy: value('cfg-key-policy'),
       httpWindowKib: value('cfg-http-window-kib'),
+      httpOpenProfile: value('cfg-http-open-profile'),
+      httpOpenReservations: Boolean(byId('cfg-http-open-reservations')?.checked),
       demo: demo.checked,
       entries,
     });
@@ -120,16 +125,64 @@
     syncEntryControls();
   }
 
+  function syncTransport() {
+    const control = byId('cfg-transport');
+    const locked = model.websocketOnly({ demo: demo.checked, serverHost: value('cfg-server-host') });
+    if (locked) control.value = 'websocket';
+    control.disabled = locked;
+    const help = byId('cfg-transport-help');
+    if (locked) {
+      help.textContent = demo.checked
+        ? 'The demo uses WebSocket. Turn off the CloudFront preset to configure a direct relay.'
+        : 'Use WebSocket for CloudFront. To choose MASQUE, enter the hostname of a direct relay.';
+      return;
+    }
+    const advice = {
+      websocket: 'Works over TCP. Use this for CloudFront, including distributions with a custom domain.',
+      'masque-h2': 'CONNECT-UDP runs over TCP. Choose this when UDP is blocked and the direct relay accepts HTTP/2 Extended CONNECT.',
+      masque: 'CONNECT-UDP runs over QUIC. Allow UDP to the direct relay on the port above.',
+      auto: 'The exit tries HTTP/3, HTTP/2 and then WebSocket when a route is unavailable. The first usable transport stays selected for the session. Authentication failures stop the attempt.',
+    };
+    help.textContent = advice[control.value] + (control.value === 'websocket' ? ''
+      : ' Use an exit build with the masque feature. Enable the direct listener on the relay before connecting.');
+  }
+
   function syncHttpPerformance() {
     const panel = byId('cfg-http-performance');
     const control = byId('cfg-http-window-kib');
-    if (!panel || !control) return;
+    const profile = byId('cfg-http-open-profile');
+    const reservations = byId('cfg-http-open-reservations');
+    if (!panel || !control || !profile || !reservations) return;
     const hasHttp = [...entriesHost.querySelectorAll('[data-entry][data-kind="http"]')]
       .some(card => cardField(card, 'enabled')?.checked);
     const available = !demo.checked && hasHttp;
     panel.hidden = !available;
-    control.disabled = !available;
-    if (!available) control.value = String(model.DEFAULTS.httpWindowKib);
+    if (!available) {
+      control.value = String(model.DEFAULTS.httpWindowKib);
+      profile.value = model.DEFAULTS.httpOpenProfile;
+      reservations.checked = model.DEFAULTS.httpOpenReservations;
+      savedOrdinaryHttpWindow = String(model.DEFAULTS.httpWindowKib);
+      savedOrdinaryReservations = model.DEFAULTS.httpOpenReservations;
+      lastHttpOpenProfile = model.DEFAULTS.httpOpenProfile;
+    } else if (profile.value === 'ordinary' && lastHttpOpenProfile !== 'ordinary') {
+      control.value = savedOrdinaryHttpWindow;
+      reservations.checked = savedOrdinaryReservations;
+    } else if (profile.value === 'bulk-64' || profile.value === 'small-256') {
+      if (lastHttpOpenProfile === 'ordinary') {
+        savedOrdinaryHttpWindow = control.value;
+        savedOrdinaryReservations = reservations.checked;
+      }
+      control.value = '1024';
+      reservations.checked = true;
+    }
+    if (profile.value === 'ordinary') {
+      savedOrdinaryHttpWindow = control.value;
+      savedOrdinaryReservations = reservations.checked;
+    }
+    lastHttpOpenProfile = profile.value;
+    control.disabled = !available || profile.value === 'bulk-64' || profile.value === 'small-256';
+    profile.disabled = !available;
+    reservations.disabled = !available || profile.value === 'bulk-64' || profile.value === 'small-256';
   }
 
   function setActionState(enabled) {
@@ -200,12 +253,17 @@
   function renderRelayBlock(state) {
     if (!relayOutput) return;
     relayOutput.replaceChildren();
-    const content = model.relayHttpWindowToml(state);
+    const content = model.relaySettingsToml(state);
     relayOutput.hidden = !content;
     if (!content) return;
+    const direct = state.transport !== 'websocket';
+    const token = direct ? 'relay-settings' : 'relay-http-window';
+    const help = direct
+      ? 'Use a dedicated mTLS listener. The relay must bind both TCP and UDP on device_bind, even for HTTP/2.'
+      : model.httpPerformanceSummary(state);
     const article = outputBlock(
-      'relay-http-window', 'relay-http-window.toml', 'Relay HTTP settings',
-      'Set these keys once at the top of relay.toml, before the first table. Replace any existing values.', content,
+      token, `${token}.toml`, direct ? 'Direct relay settings' : 'Relay HTTP settings',
+      `${help} Set these keys once at the top of relay.toml, before the first table. Replace any existing values.`, content,
     );
     article.classList.add('cfg-relay-output');
     relayOutput.append(article);
@@ -213,8 +271,11 @@
 
   function render() {
     syncDemo();
+    syncTransport();
     syncHttpPerformance();
     const state = readState();
+    const profileHelp = byId('cfg-http-profile-help');
+    if (profileHelp) profileHelp.textContent = model.httpPerformanceSummary(state);
     byId('cfg-key-policy-help').textContent = model.cloudfrontProfile(state)
       ? 'CloudFront compatibility uses a P-256 client certificate. Prefer hardware tries Secure Enclave or a TPM first. Require hardware stops enrollment when the provider is unavailable. The issuer cannot infer hardware use from the CSR.'
       : 'Direct connections require ML-DSA-65. Current hardware providers only support P-256. Software and Prefer hardware both create a local software ML-DSA-65 key. Require hardware stops enrollment.';

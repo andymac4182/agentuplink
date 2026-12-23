@@ -115,6 +115,15 @@ session and the frozen stream context before confirming. A script cache
 miss keeps the original read start and deadline. Embedded catalogs that
 implement the individual reads can use the sequential trait default.
 
+On a negotiated [HTTP opening](protocol.md#reserved-http-openings), the exit
+can supply the random challenge seed on an earlier authenticated `OPENED`.
+The owner still executes this same atomic read for the new stream. It
+checks the exact principal, constraints, grant and session before it can
+confirm. The exit counts from the original offer, including the time
+spent waiting for the new OPEN, and applies the shorter two-second
+ceiling. Ownership confirmation, later refresh challenges, failure on an
+unavailable catalog and the private HTTP/3 path keep their existing rules.
+
 The device enforces this five-second authorization deadline independently of the longer ownership confirmation. A grant revision alone is insufficient. Each admitted logical stream has one frozen authorization context containing its principal, tenant/device/service, mount or capability scope, effective permission digest, and authorization revision. The initial `OPEN` may allocate a bounded pending context, but the device cannot dispatch an adapter request until that context receives the following confirmation.
 
 1. The device creates `AUTHORIZATION_CHALLENGE` with the current owner token, context ID, frozen permission digest/revision, and a fresh 128-bit nonce. Record local monotonic `challenge_started_at` when creating the challenge, before any control queue wait. Keep at most one outstanding nonce per context; replacement retires the previous nonce permanently.
@@ -245,6 +254,16 @@ check the volume shared by the relays before tuning the Redis pool.
 The [online authority](authority.md#diagnose-a-failed-authority-write)
 reports its own state writes separately.
 
+The [Redis lease-expiry drill](m7-edge-cases.md#redis-owner-renewal-bounds-m6-c775)
+on `e5a52278` showed the same storage pattern. Two membership saves
+took 2,555 and 3,008 ms. Timed local file operations accounted for
+2,552 and 3,005 ms respectively. The writer queue measured under
+1 ms for both. The relay refused both late results. A stale release
+could neither change the successor token nor stop the successor’s echo.
+These timings do not measure the cost of a Redis command.
+Three independent repeats on fresh Redis instances passed with no
+slow membership saves. See [M6-C789](tasks.md) for the rerun details.
+
 Pub/Sub events are invalidation hints, followed by authenticated reads and signature checks. Reconcile all active peers at least every five seconds and revalidate before each new request. Redis Pub/Sub can lose messages, so a missed event cannot indefinitely preserve authorization. [Redis Pub/Sub delivery semantics](https://redis.io/docs/latest/develop/pubsub/)
 
 Do not renew trust freshness simply because a Redis read succeeds. The signed expiry remains the upper bound when the registry is stale or maliciously replaying still-valid records. Clock rollback, excessive skew, and an unreadable local checkpoint mark the node unready and stop new dispatch until verified recovery.
@@ -304,6 +323,15 @@ The device catalog, certificate registry, and grant versions are durable authori
 The data attachment ticket additionally binds the validated device SPKI digest, tenant/device, owner token, data generation, audience, one-use nonce, and expiry. A device with a different valid certificate cannot consume it. Existing sessions freeze their authenticated key binding: key renewal requiring a changed SPKI starts a new control session and invalidates previous attachments after the documented handover.
 
 Terminate device mTLS in the Rust device listener in the initial deployment. A public load balancer passes TLS through to that listener. The [CloudFront WebSocket profile](cloudfront.md) terminates viewer TLS at CloudFront. Each receiving relay authenticates the pinned origin key and independently verifies the viewer certificate before each upgrade. Ordinary forwarded headers carry no authority. Separate hostnames/listeners may be needed for ordinary consumer HTTPS and mandatory device mTLS.
+
+Remove stopped relays from the device load balancer's target set. A fresh
+session needs two successful connections, one for control and one for
+data. They can use different live relays. A session with a surviving
+control connection can replace just its data connection. Check both
+paths when testing failover. A ready survivor alone cannot restore
+service if the load balancer still sends one socket of every new pair
+to a stopped listener. Keep the relay's peer checks in place while it
+confirms a failed peer is absent.
 
 ### Embedded profile: TLS ends before the relay
 
@@ -401,6 +429,13 @@ Scheduled data rotation stays under the same owner and follows [protocol.md](pro
 ### Scheduled data rotation and the admission hold
 
 **The owner, not the ingress, decides what a new request sees during a rotation freeze** (task row M3-15). Only the owner knows its session's rotation phase. So the owner holds a new request that lands between QUIESCE and COMMIT and admits it after the commit. The ingress just waits for the owner's response head, as it would for any admission. If the freeze outlasts the hold, the owner refuses with the private peer admission marker `rotation_freeze`, which the ingress turns into the consumer's `503 ROTATION_FREEZE` `not_dispatched`. The owner-not-ready fault states keep the `owner_not_ready` marker and the consumer's `503 PEER_UNAVAILABLE`. See [protocol.md, "Quiesce admission"](protocol.md#scheduled-handover-prepare-fence-drain-commit-retire).
+
+A forwarded request always uses the ordinary hold on the owner. Only
+a caller admitted to the HTTP proxy on that owner can use the larger
+[negotiated hold](http-forwarding.md#long-distance-http-profiles).
+A group tries a ready member with an available permit before a local
+member offering that hold. No body or stream OPEN crosses the tunnel
+until the request is admitted.
 
 **This requires every relay in a cluster to run the same version, with identical `operation_timeout` and `cluster.peer_idle_timeout_seconds`.** There is no version negotiation for it, deliberately:
 

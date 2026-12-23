@@ -69,6 +69,37 @@ assert.doesNotMatch(demo, /Authorization|Bearer|BEGIN [A-Z ]+ KEY|password|invit
 assert.doesNotMatch(demo, /\[limits\]|http_window_kib|max_queue_bytes/);
 assert.equal(model.relayHttpWindowToml(defaults), '');
 
+assert.match(page, /id="cfg-transport"[^>]*disabled/);
+assert.match(page, /href="\/docs\/production#direct-transports"/);
+assert.equal(model.relaySettingsToml(defaults), '');
+assert.deepEqual(model.EXIT_TRANSPORTS, ['websocket', 'masque-h2', 'masque', 'auto']);
+for (const transport of model.EXIT_TRANSPORTS) {
+  const direct = { demo: false, transport };
+  const client = model.serializeClientToml(direct);
+  assert(client.includes(`[connection]\ntransport = "${transport}"\ndevice_auth = "mtls"`));
+  assert.doesNotMatch(client, /device_masque/);
+  const listener = transport === 'websocket' ? '' : 'device_masque = true\n';
+  assert.equal(model.relaySettingsToml(direct), listener);
+  const http = { ...direct, httpOpenProfile: 'small-256' };
+  assert.equal(model.relaySettingsToml(http), listener + model.relayHttpWindowToml(http));
+  const echo = { ...direct, entries: [model.newEntry('echo')] };
+  assert.equal(model.relaySettingsToml(echo), listener);
+  assert.deepEqual(model.provisioningSnippets(direct), model.provisioningSnippets({ demo: false }));
+  if (!listener) continue;
+  for (const bad of [
+    { ...direct, demo: true },
+    { ...direct, serverHost: 'dexample.cloudfront.net' },
+    { ...direct, serverHost: 'DEXAMPLE.CLOUDFRONT.NET', serverPort: 9443 },
+    { ...direct, deviceAuth: 'key-proof' },
+    { ...direct, keyPolicy: 'require-hardware' },
+  ]) {
+    assert.equal(model.validate(bad).ok, false);
+    assert.throws(() => model.serializeClientToml(bad));
+    assert.throws(() => model.relaySettingsToml(bad));
+  }
+}
+assert.throws(() => model.serializeClientToml({ demo: false, transport: 'quic' }), /Unknown exit-node transport/);
+assert.equal(model.websocketOnly({ demo: false, serverHost: 'dexample.cloudfront.net.example.test' }), false);
 const demoSnippets = model.provisioningSnippets(defaults);
 assert.deepEqual(demoSnippets.map(snippet => snippet.key), ['http']);
 assert.match(demoSnippets[0].service, /tenant = "11111111-1111-4111-8111-111111111111"/);
@@ -131,6 +162,82 @@ const noHttpWindow = model.normalize({ demo: false, httpWindowKib: 1024, entries
 assert.equal(model.validate(noHttpWindow).ok, true);
 assert.doesNotMatch(model.serializeClientToml(noHttpWindow), /\[limits\]|http_window_kib|max_queue_bytes/);
 assert.equal(model.relayHttpWindowToml(noHttpWindow), '');
+assert.deepEqual(model.HTTP_OPEN_PROFILES, ['ordinary', 'bulk-64', 'small-256']);
+assert.match(page, /id="cfg-http-open-profile"/);
+assert.match(page, /id="cfg-http-open-reservations"/);
+assert.match(page, /value="bulk-64"/);
+assert.match(page, /value="small-256"/);
+assert.match(page, /Warm GET\/HEAD reservations/);
+assert.match(page, /falls back to ordinary admission/);
+
+const warmReservations = model.normalize({ demo: false, httpOpenReservations: true });
+assert.equal(model.validate(warmReservations).ok, true);
+assert.equal(model.relayHttpWindowToml(warmReservations), 'http_open_reservations = true\n');
+assert.doesNotMatch(model.serializeClientToml(warmReservations), /http_open_reservations|http_open_profile/);
+
+const warmLargeWindow = model.normalize({ demo: false, httpOpenReservations: true, httpWindowKib: 512 });
+assert.equal(model.validate(warmLargeWindow).ok, true);
+assert.equal(model.relayHttpWindowToml(warmLargeWindow), 'http_open_reservations = true\nmax_queue_bytes = 67108864\nhttp_window_kib = 512\n');
+assert.equal((model.serializeClientToml(warmLargeWindow).match(/^\[limits\]$/gm) || []).length, 1);
+
+const bulk64 = model.normalize({ demo: false, httpOpenProfile: 'bulk-64' });
+assert.equal(model.validate(bulk64).ok, true);
+assert.equal(model.httpPerformance(bulk64).window, 1024);
+assert.equal(model.httpPerformance(bulk64).reservations, true);
+const bulkRelay = model.relayHttpWindowToml(bulk64);
+assert.match(bulkRelay, /http_open_reservations = true/);
+assert.match(bulkRelay, /http_window_kib = 1024/);
+assert.match(bulkRelay, /http_window_large_pool = true/);
+assert.match(bulkRelay, /max_queue_bytes = 67108864/);
+assert.equal((bulkRelay.match(/^http_window_kib = /gm) || []).length, 1);
+assert.equal((bulkRelay.match(/^max_queue_bytes = /gm) || []).length, 1);
+const bulkClient = model.serializeClientToml(bulk64);
+assert.match(bulkClient, /^\[limits\]$/m);
+assert.match(bulkClient, /http_window_large_pool = true/);
+assert.match(bulkClient, /max_queue_bytes = 134217728/);
+assert.doesNotMatch(bulkClient, /http_open_profile|max_streams = 256|max_pending_operations/);
+
+const small256 = model.normalize({ demo: false, httpOpenProfile: 'small-256' });
+assert.equal(model.validate(small256).ok, true);
+assert.deepEqual(model.httpPerformance(small256), { profile: 'small-256', reservations: true, window: 1024, largePool: true });
+const smallRelay = model.relayHttpWindowToml(small256);
+for (const line of [
+  'http_open_profile = "small-256"',
+  'http_open_reservations = true',
+  'max_streams_per_device = 256',
+  'max_pending_operations = 512',
+  'max_pending_operations_per_owner = 256',
+  'max_queue_messages = 1024',
+  'max_queue_bytes = 67108864',
+  'http_window_kib = 1024',
+  'http_window_large_pool = true',
+]) assert.match(smallRelay, new RegExp(line.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+for (const key of ['http_open_profile', 'max_streams_per_device', 'max_pending_operations', 'max_pending_operations_per_owner', 'max_queue_messages', 'max_queue_bytes', 'http_window_kib', 'http_window_large_pool']) {
+  assert.equal((smallRelay.match(new RegExp(`^${key} =`, 'gm')) || []).length, 1, `${key} appears once in relay output`);
+}
+const smallClient = model.serializeClientToml(small256);
+assert.equal((smallClient.match(/^\[limits\]$/gm) || []).length, 1);
+for (const line of ['http_open_profile = "small-256"', 'max_streams = 256', 'max_queue_frames = 1024', 'http_window_kib = 1024', 'http_window_large_pool = true', 'max_queue_bytes = 134217728']) assert.match(smallClient, new RegExp(line.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+for (const key of ['http_open_profile', 'max_streams', 'max_queue_frames', 'http_window_kib', 'http_window_large_pool', 'max_queue_bytes']) {
+  assert.equal((smallClient.match(new RegExp(`^${key} =`, 'gm')) || []).length, 1, `${key} appears once in exit output`);
+}
+assert.match(model.httpPerformanceSummary(small256), /Small-256 allows 256 streams/);
+assert.match(model.httpPerformanceSummary(small256), /Both ends must support the profile/);
+assert.match(model.httpPerformanceSummary(small256), /Queue limits are 64 MiB per relay session/);
+
+for (const patch of [{ httpOpenProfile: 'fast' }, { httpOpenProfile: null },
+  { httpOpenReservations: 'true' }, { httpOpenProfile: 'bulk-64', httpOpenReservations: 1 }]) {
+  const invalid = model.normalize({ demo: false, ...patch });
+  assert.equal(model.validate(invalid).ok, false);
+  assert.throws(() => model.relayHttpWindowToml(invalid));
+}
+
+const demoSmall = model.normalize({ httpOpenProfile: 'small-256' });
+assert.equal(model.validate(demoSmall).ok, false);
+assert.throws(() => model.serializeClientToml(demoSmall), /HTTP opening settings are available only for self-hosted/);
+const noHttpProfile = model.normalize({ demo: false, httpOpenProfile: 'small-256', entries: [model.newEntry('echo')] });
+assert.equal(model.validate(noHttpProfile).ok, false);
+assert.throws(() => model.relayHttpWindowToml(noHttpProfile), /HTTP opening settings require an enabled HTTP export/);
 const generalSnippets = model.provisioningSnippets(general);
 assert.deepEqual(generalSnippets.map(snippet => snippet.key), ['http', 'echo']);
 assert.match(generalSnippets[0].service, /exit_node_group_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"/);
@@ -209,6 +316,12 @@ assert.match(multiSnippets.find(snippet => snippet.kind === 'acp').service, /htt
 assert.match(multiSnippets.find(snippet => snippet.kind === 'cua').service, /http_forward_profile = "computer-v1"/);
 assert.match(multiSnippets.find(snippet => snippet.kind === 'files').service, /fs_case_sensitivity = "insensitive-preserving"/);
 assert.match(multiSnippets.find(snippet => snippet.kind === 'files').grant, /operations = \["fs:connect", "fs:read", "fs:list"\]/);
+
+const multiSmall = model.normalize({ ...multi, httpOpenProfile: 'small-256' });
+assert.equal(model.validate(multiSmall).ok, true);
+const multiSmallToml = model.serializeClientToml(multiSmall);
+assert.equal((multiSmallToml.match(/^\[limits\]$/gm) || []).length, 1);
+for (const entry of multiEntries) assert.match(multiSmallToml, new RegExp(`exports\\."${entry.id}`));
 
 const duplicateId = model.normalize({ demo: false, entries: [model.newEntry('mcp', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'), model.newEntry('acp', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')] });
 assert.equal(model.validate(duplicateId).ok, false);

@@ -69,7 +69,7 @@ function timeSeries(heading, labels, values) {
 }
 
 const nextChecks = {
-  small: ['Time exit selection', 'Compare a group with one pinned exit at the same load. Keep Redis close to the relay. A warm request still needs <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#how-many-round-trips-does-a-small-reply-need">two tunnel round trips</a> to open the stream, confirm access and return the reply.'],
+  small: ['Time exit selection', 'Compare a group with one pinned exit at the same load. Keep Redis close to the relay. With reservations enabled, a fresh offer at the owning relay can save one round trip for a bodyless GET or HEAD.'],
   medium: ['Check the path to the origin', 'Compare time to origin with time to transfer each body. Check relay authentication, selection and grant times before increasing the tunnel window.'],
   upload: ['Time the upload', 'If one upload is fast but several slow down together, <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#how-many-http2-connections-should-a-caller-open">compare one, three and six caller connections</a> at the same concurrency. Each has its own upload credit. Then vary the tunnel window at a fixed delay.'],
   download: ['Check response credit', 'Check <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#which-caller-receive-window-matters">both HTTP/2 receive windows</a> on the caller first. Then compare tunnel grants and gaps between chunks at a fixed tunnel delay. If a larger window stops helping, check CPU and bandwidth.'],
@@ -253,7 +253,7 @@ function fleetSample(sample) {
 function fleetMeasurement() {
   return `<section class="fleet-evidence" data-fleet-aws aria-labelledby="fleet-aws">
       <h3 id="fleet-aws">Measured with 20,000 exits online</h3>
-      <p>One relay served a tenant with 25,000 registered exits on a 64-core EC2 host. All 20,000 connected exits rotated their data sockets. Each column shows verified <strong>requests/s per exit</strong> and p95 latency. For the pair, the rate is the slower member’s average and latency covers the whole group.</p>
+      <p>One relay served a tenant with 25,000 registered exits on a 64-core EC2 host using WebSockets. All 20,000 connected exits rotated their data sockets. Each column shows verified <strong>requests/s per exit</strong> and p95 latency. For the pair, the rate is the slower member’s average and latency covers the whole group.</p>
       <label class="fleet-run" hidden>Maximum calls in flight
         <select data-fleet-run>
           ${fleetResults.map(s => `<option value="${s.name}">${s.pinned} pinned · ${s.pair} for the pair</option>`).join('')}
@@ -264,6 +264,205 @@ function fleetMeasurement() {
       <p data-fleet-cut><strong>When a data socket dropped</strong>, the busy exit recovered once and all 48 concurrent 4 MiB downloads matched their receipts. The replacement carried 1 MiB in 12.89 ms. Caller p95 was 654.85 ms, including 250 ms at the test service.</p>
       <p>All traffic stayed on this host with disk-backed Redis. Test CloudFront and your own network separately. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/exit-fleets.md#20000-online-exits-on-ec2">See the setup, per-second results and limits</a>.</p>
     </section>`;
+}
+
+// Values are checked against docs/http-distance.md in verify.cjs.
+// Columns are successful requests/s, p99 latency in ms and relay CPU in µs/call.
+const directResults = [
+  {
+    id: 'distant', label: '200 ms · 256 B reply',
+    setup: 'Up to 232 calls in flight and 1,120 starts/s. All nine runs averaged over 1,000/s. WebSocket and HTTP/2 MASQUE were within 0.4%. HTTP/3 had the highest p99 and CPU cost.',
+    rows: [[1105, 214, 836], [1101, 229, 1339], [1057, 401, 1712]],
+  },
+  {
+    id: 'loopback', label: 'Local · 256 B reply',
+    setup: '32 calls in flight with up to 10,000 starts/s. Both ends ran on one laptop without simulated delay.',
+    rows: [[5631, 11.4, 572], [2117, 23.4, 1208], [1671, 31.5, 1567]],
+  },
+  {
+    id: 'post', label: '200 ms · 64 KiB each way',
+    setup: 'Up to 240 calls in flight and 1,100 starts/s. Only WebSocket exceeded 1,000/s. After the service prepared the reply, the caller waited 101 ms for headers on WebSocket, 185 ms on HTTP/2 and 288 ms on HTTP/3.',
+    rows: [[1088, 218, 1227], [820, 357, 2314], [457, 990, 4053]],
+  },
+  {
+    id: 'cleanpost', label: 'Local · 64 KiB each way',
+    setup: 'Up to 32 calls in flight and 10,000 starts/s. All services shared the same laptop, with no artificial delay.',
+    rows: [[2789, 23, 956], [847, 55, 2258], [500, 88, 4086]],
+  },
+  {
+    id: 'normal', label: '200 ms · 64 KiB, Bulk-64',
+    setup: 'Up to 16 calls in flight with Bulk-64. Every POST used the ordinary two-round-trip opening. The 240-call test also changes the profile.',
+    rows: [[37.57, 444, 1552], [37.55, 441, 3103], [36.6, 820, 6410]],
+  },
+  {
+    id: 'upload', label: '200 ms · 1 MiB upload',
+    setup: 'Up to 16 concurrent uploads with Bulk-64. The exit returned a 256 B reply. This upload uses the ordinary opening and needs more credit to finish.',
+    rows: [[25.27, 643, 4309], [25.29, 820, 8864], [24.26, 974, 15948]],
+  },
+  {
+    id: 'download', label: '200 ms · 4 MiB reply',
+    setup: 'Up to 16 concurrent downloads with Bulk-64. Most openings used the ordinary path. Each large reply needs several credit updates.',
+    rows: [[12.71, 1298, 14500], [12.89, 1285, 26625], [12.64, 1494, 67188]],
+  },
+];
+
+// Three Linux packet trials per cell on e5a52278. Rows are ordered by
+// WebSocket, HTTP/2 MASQUE and HTTP/3 MASQUE. Null marks an incomplete set.
+const busyExit = [
+  {width:24, rows:[[114.83, 284, 14], [114.59, 306, 0], [65.61, 503, 0]]},
+  {width:64, rows:[[209.77, 492, 0], [175.39, 1780, 0], [71.22, 1369, 0]]},
+  {width:128, rows:[[189.58, 2552, 0], [200.80, 2585, 1], [75.25, 2732, 0]]},
+  {width:240, rows:[[179.06, 3310, 49], [null, null, 311], [59.72, 7520, 1]]},
+];
+
+// Same build and payload, at 240 in flight. Rates and p99 require all
+// three trials. Count every timed attempt even when a run ended early.
+const tcpLimits = [
+  {width:'4 / 6',   rows:[[183.97, 3166, 27], [null, null, 137]]},
+  {width:'64 / 6',  rows:[[94.18, 9150, 0], [99.01, 9822, 0]]},
+  {width:'4 / 64',  rows:[[225.27, 2093, 47], [null, null, 197]]},
+  {width:'64 / 64', rows:[[828.79, 762, 1], [871.98, 741, 0]]},
+];
+
+function comparisonViews(kind, tests, firstColumn, axis, includeQuic) {
+  const measures = [
+    ['rate', 'Verified calls per second'],
+    ['p99', 'p99 latency in milliseconds'],
+    ['errors', 'Failed calls across three trials'],
+  ];
+  const options = measures.map(([key, label]) => `<option value="${key}">${label}</option>`).join('');
+  const views = measures.map(([name, label], column) => {
+    const peak = Math.max(1, ...tests.flatMap(test => test.rows.map(row => row[column] ?? 0)));
+    const rows = tests.map(({width, rows}) => {
+      const cells = rows.map(row => {
+        const value = row[column];
+        if (value === null) return '<td><span aria-label="Incomplete trials">—</span></td>';
+        const bar = (100 * value / peak).toFixed(2);
+        const number = value.toLocaleString('en-US', {maximumFractionDigits:column === 0 ? 2 : 0});
+        return `<td>${number}<svg aria-hidden="true" focusable="false" viewBox="0 0 100 4" preserveAspectRatio="none"><rect width="${bar}" height="4"/></svg></td>`;
+      });
+      return `<tr><th scope="row">${width}</th>${cells.join('')}</tr>`;
+    });
+    return `<div data-${kind}-case="${name}">
+      <table aria-label="${label} by ${axis} and transport">
+        <caption>${label}</caption>
+        <thead><tr><th scope="col">${firstColumn}</th><th scope="col">Web<wbr>Socket</th><th scope="col">MASQUE<span>HTTP/2</span></th>${includeQuic ? '<th scope="col">MASQUE<span>HTTP/3</span></th>' : ''}</tr></thead>
+        <tbody>${rows.join('')}</tbody>
+      </table>
+    </div>`;
+  });
+  return `<label class="fleet-run" hidden>Compare by<select data-${kind}-run>${options}</select></label>
+    <div aria-live="polite">${views.join('')}</div>`;
+}
+
+function packetComparison() {
+  return `<div class="packet-comparison" id="packet-concurrency">
+    <p><strong>How many requests at once?</strong> We sent 64 KiB each way with 200 ms round trip on Linux. The TCP limits were 4 MiB for sending and 6 MiB for receiving. HTTP/3 used UDP.</p>
+    ${comparisonViews('packet', busyExit, 'In flight', 'concurrent requests', true)}
+    <p class="direct-key">Bars share one scale across the table. Rates and p99 show the middle result of three 30-second runs. A dash means a run stopped early. Failure counts include all timed attempts. One HTTP/2 run at 240 stopped during warm-up.</p>
+    <p>At 64 in flight, all 42,682 POSTs succeeded across the three transports. WebSocket led at 210/s. Raising it to 240 cut throughput by 15% and pushed p99 above three seconds. At 240, no HTTP/2 run finished and one HTTP/3 POST had an uncertain outcome. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#concurrency-after-the-masque-change">See the counts and test settings</a>.</p>
+  </div>`;
+}
+
+function windowComparison() {
+  return `<div class="packet-comparison" id="packet-windows">
+    <p><strong>Which TCP limit matters?</strong> We repeated the 64 KiB POSTs with 240 calls in flight at 200 ms round trip. We changed the Linux send and receive limits separately. HTTP/3 uses UDP.</p>
+    ${comparisonViews('buffers', tcpLimits, 'Send / receive<span>MiB</span>', 'TCP limits', false)}
+    <p class="direct-key">The first number is the send limit, the second is the receive limit. Rates and p99 use the median of three 30-second runs. A dash means an early stop. Failures include partial runs.</p>
+    <p>Increasing only the send limit slowed both transports in <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#what-changed-when-the-relay-kept-reading">these 24 trials</a>. With both limits at 64 MiB, the two TCP transports came closest to 1,000/s. Neither sustained it.</p>
+  </div>`;
+}
+
+function directComparison() {
+  const names = ['WebSocket', 'MASQUE HTTP/2', 'MASQUE HTTP/3'];
+  const options = directResults.map(item => `<option value="${item.id}">${item.label}</option>`).join('');
+  function table(item) {
+    const maxima = item.rows[0].map((_, j) => Math.max(...item.rows.map(row => row[j])));
+    const body = item.rows.map((row, i) => {
+      const cells = row.map((value, j) => {
+        const digits = j === 0 && value < 100 ? 2 : j === 1 && item.id === 'loopback' ? 1 : 0;
+        const label = value.toLocaleString('en-US', {minimumFractionDigits: digits});
+        const width = (100 * value / maxima[j]).toFixed(2);
+        return `<td>${label}<svg aria-hidden="true" focusable="false" viewBox="0 0 100 4" preserveAspectRatio="none"><rect width="${width}" height="4"/></svg></td>`;
+      });
+      return `<tr><th scope="row">${names[i]}</th>${cells.join('')}</tr>`;
+    });
+    return `<div data-direct-case="${item.id}">
+      <p><strong>${item.label}.</strong> ${item.setup}</p>
+      <table aria-label="Direct transport results for ${item.label}">
+        <thead><tr><th scope="col">Tunnel</th><th scope="col">Calls/s<span>verified</span></th><th scope="col">p99<span>ms</span></th><th scope="col">Relay CPU<span>µs/call</span></th></tr></thead>
+        <tbody>${body.join('')}</tbody>
+      </table>
+    </div>`;
+  }
+  return `<details class="credit-model fleet-evidence direct-comparison" id="direct-transports">
+    <summary>Compare WebSocket and MASQUE</summary>
+    <p>These tables show local macOS tests on one M1 Pro laptop. The caller used HTTP/2 and pinned every request to the same exit. Each value is the median of three runs per transport on <code>e5a52278</code>. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#measurements-with-the-duplex-relay">All 1,330,802 replies</a> matched the origin counts.</p>
+    <label class="fleet-run" hidden>Test conditions<select data-direct-run>${options}</select></label>
+    <div aria-live="polite">${directResults.map(table).join('')}</div>
+    <p class="direct-key">Each column starts at zero and scales to its largest value. Look for more verified calls per second, lower p99 latency and less CPU time per call. At p99, 99% of calls finished in the time shown or less.</p>
+    <p>For CloudFront, use WebSocket. On a direct connection with <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#when-the-link-loses-packets">0.1% simulated loss</a>, MASQUE HTTP/2 delivered 37% more small GETs/s and 47% more 64 KiB POSTs/s than WebSocket at moderate concurrency. Test the intended route.</p>
+    <p>These runs exclude CloudFront, Wi-Fi loss and Internet bandwidth limits. At 200 ms the simulator delays each direction by 100 ms. It delays QUIC acknowledgements but handles TCP acknowledgements locally.</p>
+    <details data-direct-changes>
+      <summary>How did the MASQUE fixes affect performance?</summary>
+      <p><strong>What changed in the relay?</strong> It now keeps reading a direct MASQUE connection while waiting to send. In <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#what-changed-when-we-switched-only-the-relay">24 trials alternating relay versions</a>, all 539,142 POSTs succeeded. Median gains across pairs were 28.8% for HTTP/2 MASQUE, 13.7% for HTTP/3 MASQUE and 0.2% for WebSocket. The exit binary stayed the same.</p>
+      <p><strong>What changed at the exit?</strong> A Ping could leave a busy MASQUE writer asleep after space became available. With the <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#why-a-ping-could-stop-a-busy-exit">wakeup fix on <code>18ca9a87</code></a>, the same pause appeared in 0 of 18 diagnostic runs, down from 15 of 18. The <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#tcp-progress-after-the-split-socket-repair">24 Linux packet tests</a> on the release build verified 230,470 of 230,640 POSTs. With 64 MiB TCP limits in both directions, HTTP/2 MASQUE delivered a median 858/s and WebSocket 669/s. Neither sustained 1,000/s.</p>
+    </details>
+    <details data-direct-rotation>
+      <summary>What failed during the tests and tunnel rotations?</summary>
+      <p><strong>Can I retry an interrupted POST?</strong> A write can succeed even if its reply is lost. When the relay reports <code>unknown</code>, check the operation at the destination first. Retry only if the service can deduplicate the request or you know it never ran. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#when-the-exit-never-saw-the-request-head">See what the relay and exit each knew</a> when authorization expired.</p>
+      <p>We repeated both high-concurrency tests in full. In an earlier build, one HTTP/3 GET trial had inconsistent timers. A separate HTTP/3 POST trial recovered its data connection and refused 84 calls before dispatch. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#websocket-and-masque-on-the-same-host">See the original failures and the repeat results</a>.</p>
+      <p>A longer <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#staying-connected-through-rotation">335-second run through handover</a> verified every small GET on all three transports. A separate WebSocket test averaged 1,083 verified 64 KiB POSTs/s but failed with 52 unknown writes. A repeat stopped early. Reconcile interrupted writes before retrying them.</p>
+      <p>The <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#matched-posts-across-a-normal-rotation">full repeats with 64 KiB each way</a> verified every response. WebSocket returned 363,865 at 1,085/s, HTTP/2 MASQUE returned 215,718 at 643/s and HTTP/3 MASQUE returned 135,180 at 403/s. The mean wait for response headers after the service had a reply ready was 101, 268 and 481 ms in the same order.</p>
+      <p>At 16 concurrent transfers, the earlier relay refused 26 uploads on HTTP/2 and 47 downloads on HTTP/3 before dispatch. All eight waiting slots had filled during rotation. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#bulk-requests-during-rotation">See the original bulk tests</a>.</p>
+      <p>During rotation, the relay can now queue up to 64 openings for a directly connected Bulk-64 exit. With <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#bulk-requests-after-the-queue-change">45 seconds between swaps</a>, all 16,674 transfers completed across the three transports. The relay admitted all 93 queued calls. Two earlier HTTP/3 tests at 12 seconds filled the UDP simulator's six mappings and failed the delay check.</p>
+      <p>At 48 calls in flight, one WebSocket download <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#a-failed-4-mib-response">failed a byte check</a>. The cause is still open. The repeat verified all 7,894 downloads at 23.53/s. A separate run verified all 18,043 uploads at 53.71/s. Both completed a scheduled rotation and missed 1,000/s.</p>
+    </details>
+    <details data-direct-packets>
+      <summary>What changes when TCP acknowledgements cross the link?</summary>
+      <p>A separate Linux VM delayed TCP and QUIC acknowledgements. One warm GET took about 214 ms on each transport. At 16 simultaneous 64 KiB POSTs, WebSocket and MASQUE HTTP/2 delivered about 76 calls/s.</p>
+      <p>At 248 simultaneous small GETs, <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#small-gets-across-a-scheduled-rotation-with-packet-delay">an earlier 335-second test</a> measured 1,058/s on WebSocket and 904/s on MASQUE HTTP/3. Their p99 latencies were 359 and 425 ms. Both admitted all requests held during rotation. They still missed 63 and 61 requests respectively. MASQUE HTTP/2 stopped after 25.84 seconds.</p>
+      ${packetComparison()}
+      ${windowComparison()}
+      <p><strong>Does that ranking hold up?</strong> We ran three more rounds. Across <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#which-direction-slowed-down">all six runs at 64 MiB</a>, HTTP/2 MASQUE verified 161,927 of 161,933 POSTs at a median 891/s. WebSocket verified 138,666 of 138,667 POSTs at a median 855/s. The 4.2% difference was smaller than the variation within each transport. One HTTP/2 POST had an uncertain outcome.</p>
+      <p>Check both ends. In one slow WebSocket trial the exit recorded 53 retransmissions and the reply headers took 315 ms to reach the caller. In another the relay recorded 66 and the request took 288 ms to reach the service. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#packet-delay-on-linux">See the packet tests and failure counts</a>.</p>
+      <p>Leave room for streams to close before admitting more. In earlier tests some calls were refused before reaching the service. An HTTP/2 run with a higher receive limit <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#the-stalled-http2-profile">stalled with 13 uncertain POSTs</a>. Increasing to <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#increasing-concurrency-from-240-to-252">252 simultaneous calls</a> left 39 uncertain HTTP/2 writes in another test.</p>
+      <p>Over <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#through-one-scheduled-rotation-with-the-higher-tcp-ceilings">335 seconds with 240 calls in flight</a>, WebSocket averaged 860 verified POSTs/s and MASQUE HTTP/2 averaged 905/s. Both missed 1,000/s. All 830 held calls were admitted across the 240 and 252 tests. Eight HTTP/2 writes still had uncertain outcomes. In a separate WebSocket diagnostic the origin accepted 154 more POSTs than the caller verified. Check the destination before repeating an interrupted write.</p>
+      <p>On a <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#how-a-20-mbits-exit-uplink-changes-the-result">simulated 20 Mbit/s exit uplink</a>, median small GET rates were 954/s on WebSocket, 992/s on MASQUE HTTP/2 and 917/s on MASQUE HTTP/3. Across three rounds each, 0, 14 and 44 calls failed respectively. A 64 KiB reply uses that same uplink, which can carry at most 38.15 such replies/s before overhead.</p>
+      <p>In the earlier Linux tests with 248 small GETs in flight, WebSocket reached 1,000/s in 953 of 1,005 seconds and MASQUE HTTP/3 in 320. Both complete HTTP/2 runs averaged over 1,000/s, but the third stopped after 126 seconds. All nine runs had errors. The VM clock also moved backwards. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#scheduled-handovers-at-248-requests-in-flight">Check pauses and rotation outcomes</a> before sizing a deployment.</p>
+    </details>
+    <p>MASQUE carries tunnel messages in order on a shared CONNECT stream. Even over HTTP/3, each call can wait for earlier data. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#compare-websocket-with-masque">Run the application comparison</a>, <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#delay-packets-and-acknowledgements-in-docker">delay packets in Docker</a> or <a href="/docs/configure#cfg-connection">generate a connection profile</a>.</p>
+  </details>`;
+}
+
+function fleetPauses() {
+  // One 335-second POST run from docs/exit-fleets.md. Keep gaps explicit.
+  const rows = [
+    [57, 983, 279, 29.1], [58, 581, 260, 1605.5], [59, 0, null, 1605.5],
+    [60, 640, 2040, 1605.5], [61, 1080, 230, 24.2],
+    [267, 1095, 212, 0.4], [268, 552, 213, 1.4], [269, 700, 1229, 2.1],
+    [270, 1095, 214, 1.1], [271, 1051, 240, 10.9],
+  ];
+  const number = value => value === null ? '—' : value.toLocaleString('en-US');
+  function period(caption, entries) {
+    return `<table><caption>${caption}</caption>
+      <thead><tr><th scope="col">Sec</th><th scope="col">Replies</th><th scope="col">p95<br>ms</th><th scope="col">PING<br>ms</th></tr></thead>
+      <tbody>${entries.map(([second, ok, p95, ping]) => `<tr>
+        <th scope="row">${second}</th><td>${number(ok)}<svg viewBox="0 0 120 6" aria-hidden="true">
+          <rect width="120" height="6"/><rect width="${ok / 10}" height="6"/><path d="M100 0v6"/>
+        </svg></td><td>${number(p95)}</td><td>${number(ping)}</td></tr>`).join('')}</tbody></table>`;
+  }
+  return `<details class="fleet-pauses">
+    <summary id="fleet-pauses">How can 1,072 replies/s include a second with zero?</summary>
+    <p>In a repeat with a separate Redis timing probe, all 359,204 POSTs verified. Only 319 of 335 seconds reached 1,000 replies. The earlier probe run stopped after 52.56 seconds with 265 failed calls.</p>
+    <p>The line marks 1,000 replies. Each row shows the p95 latency of replies that finished in that second and the longest overlapping Redis PING. With no replies there is no p95.</p>
+    <div class="fleet-samples">
+      ${period('One PING spanned seconds 58–60', rows.slice(0, 5))}
+      ${period('Throughput fell with fast PINGs too', rows.slice(5))}
+    </div>
+    <p>Look at seconds 59 and 60 together. Delayed calls only show up in p95 after they finish. In seconds 268 and 269 the probe stayed below 3 ms. Check the tunnel and relay queues alongside Redis. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/exit-fleets.md#comparing-the-slow-seconds-with-redis">Read the full comparison</a>.</p>
+    <p><strong>What about rotation?</strong> In a separate repeat, the two slowest seconds delivered 531 and 573 replies. They overlapped the <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/exit-fleets.md#when-did-the-relay-hold-new-requests">measured rotation interval</a>. All 239 held calls got through. Redis PING stayed below 11 ms in those two seconds. The caller verified all 357,514 POSTs, averaging 1,067/s.</p>
+  </details>`;
 }
 
 function fleetPlanner() {
@@ -286,7 +485,7 @@ function fleetPlanner() {
         <div data-fleet-result>
           <dl>
             <div><dt>Steady WebSockets</dt><dd data-steady></dd></div>
-            <div><dt>Data rotations/s</dt><dd data-rotations></dd></div>
+            <div><dt>Rotations needed/s</dt><dd data-rotations></dd></div>
             <div><dt>Lease renewals/s</dt><dd data-renewals></dd></div>
           </dl>
           <div class="fleet-split">
@@ -296,6 +495,23 @@ function fleetPlanner() {
           <p data-outcome></p>
           <p><span data-owners></span> The relay setting <code>max_devices_per_user</code> defaults to 16.</p>
           <p>With scheduled data replacements, these exits can use up to <strong data-overlap></strong> simultaneous WebSockets. Allow extra connections for handshakes and callers.</p>
+          <p data-prep-budget></p>
+          <details class="credit-model" data-prep-plan>
+            <summary>Can this relay keep up with rotations?</summary>
+            <p>One relay can prepare up to eight scheduled replacements at once. Time each one from the relay’s request to the exit’s confirmation that the replacement is ready. Include connection setup, authentication and failed attempts.</p>
+            <div class="traffic-controls">
+              <label>Mean time per attempt (ms)<input data-prep-ms type="number" min="1" max="300000" value="1000" required inputmode="numeric"></label>
+              <p data-prep-count></p>
+            </div>
+            <p>One second is an example. Allow room for bursts, failed attempts and draining the old data connection. The original tunnel can keep serving while a scheduled rotation waits. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/exit-fleets.md#size-replacement-capacity-for-distant-exits">Check the assumptions</a></p>
+          </details>
+          <details class="credit-model" data-masque-plan>
+            <summary>What would direct MASQUE need?</summary>
+            <p>Each exit holds two CONNECT slots and four local UDP ports on the relay. WebSockets release their listener slots after upgrade.</p>
+            <p data-masque-cost></p>
+            <p data-masque-limit></p>
+            <p>Assume all exits use the same carrier. HTTP/2 uses the device TCP pool. HTTP/3 uses a separate QUIC pool. Allow additional room for handshakes, reconnects and failover. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/device-transports.md#size-a-direct-masque-listener">Check MASQUE capacity</a></p>
+          </details>
           <p>Every 500 ms the relay can schedule up to <strong data-rechecks></strong> identity checks in Redis, plus checks during lease renewal. It runs up to 64 maintenance operations at once.</p>
         </div>
       </div>
@@ -303,6 +519,8 @@ function fleetPlanner() {
     </section>
     ${fleetMeasurement()}
     <p data-fleet-measured><strong>What we measured on a laptop.</strong> With 25,000 exits registered and 1,024 online, every connected exit rotated its data socket. One exit served 1,145.06 requests/s with 256 B replies and 130.97/s with 4 MiB replies. All 399,084 responses matched across four sizes. Only the smallest averaged over 1,000/s. It reached that rate in 260 of 335 full seconds. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/exit-fleets.md#one-busy-exit-among-1024-online">Repeat the direct loopback test</a>.</p>
+    <p data-fleet-delay><strong>What if the busy exit is far away?</strong> We added 200 ms round trip to exits A and B and kept 1,022 idle exits on loopback. A verified all 363,597 small GETs at 1,084.71/s. With 64 KiB each way it verified 351,849 of 351,882 POSTs at 1,049.66/s. <strong>33 POSTs had uncertain outcomes.</strong> All 1,024 exits rotated in both runs. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/exit-fleets.md#one-delayed-exit-with-1022-idle-sdk-exits">Check the slowest seconds and the failed requests</a>.</p>
+    ${fleetPauses()}
     <p><strong>A connected exit can be unavailable.</strong> If an idle exit’s identity lookup times out, the relay blocks requests to it while it checks the credential and owner again. Both reads share two seconds. A group can use a healthy sibling. A pinned request cannot switch exits. If Redis stays unavailable, both exits can lose their sessions.</p>
     <p>Set <code>max_devices</code> above the expected simultaneous sessions. Its default is 1,024 per relay. Allow eight additional sockets for staggered replacement on the device listener, plus headroom for handshakes, callers and monitoring. Use the <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/exit-fleets.md">fleet test and upgrade guide</a> to check the catalog, leases and rotations with real connections.</p>`;
 }
@@ -327,6 +545,8 @@ function render() {
     <aside class="note">The shared demo uses synthetic identities on one host. Use your own issuer, keys, durable catalog, monitoring and recovery procedure for production.</aside>
     ${fleetPlanner()}
     <h2 id="load">Plan and measure traffic</h2>
+    <p>Use WebSocket through CloudFront. For direct connections, <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md">compare WebSocket and both MASQUE transports at 200 ms</a>. In the <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#occasional-and-back-to-back-requests">single-request test</a>, the median GET took about 208 ms on all three when calls ran back to back. At one request per second the previous offer expired and the median rose to about 418 ms. When hundreds overlap, check the connection windows and CPU on both sides.</p>
+    ${directComparison()}
     <section class="traffic-plan" data-traffic hidden aria-labelledby="traffic-title">
       <h3 id="traffic-title">Estimate your tunnel traffic</h3>
       <div class="traffic-controls">
@@ -339,7 +559,19 @@ function render() {
           <option value="upload">1 MiB up, 256 B back</option>
           <option value="download">4 MiB reply</option>
         </select></label>
+        <label>Opening policy<select data-policy>
+          <option value="ordinary" selected>Ordinary · 64 streams</option>
+          <option value="bulk-64">Bulk-64 · 64 streams + reservations</option>
+          <option value="small-256">Small-256 · 256 streams</option>
+        </select></label>
+        <label>Request path<select data-path>
+          <option value="warm-local" selected>Owner with a fresh offer</option>
+          <option value="cold-read">First request or expired offer</option>
+          <option value="private-h3">Private HTTP/3 forward</option>
+          <option value="legacy">Legacy profile</option>
+        </select></label>
       </div>
+      <p class="traffic-note">Try a 200 ms round trip and 1,000 requests per second. Compare the time to first byte, then switch to a 4 MiB reply to see how much data the exit must keep in flight.</p>
       <div aria-live="polite" aria-atomic="true">
         <p data-invalid hidden>Enter 1 to 32 busy exits, 1 to 100,000 requests per second per exit and a 1 to 2,000 ms round trip. Use whole numbers.</p>
         <div data-estimate>
@@ -350,6 +582,8 @@ function render() {
           </dl>
           <p data-flight></p>
           <p data-crossings></p>
+          <p data-policy-note></p>
+          <p class="traffic-note" data-rotation-policy>An exit keeps one control socket and one data socket open. A bounded temporary third socket takes over during rotation. At the default interval the relay can start the first handover up to 15 seconds early. It has 31 half-second phase choices and aims for 3 seconds between simultaneous active-active peers. Larger fleets can share slots. There is no fleet-wide guarantee. Subsequent rotations follow the 300-second interval. If the new socket fails before commit, the exit keeps the old one or reconnects. It does not replay a request just because the socket changed.</p>
           <p data-stream-limit hidden></p>
           <p data-time-budget></p>
           <p data-grants hidden></p>
@@ -400,10 +634,10 @@ function render() {
           </div>`).join('')}
           <p data-trip-summary role="status"></p>
         </div>
-        <p class="traffic-note">The group now needs three Redis reads even on the first call. A hit on the experimental cache also needed three. A miss needed four. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#does-caching-the-caller-help">Compare the cache tests</a>.</p>
-        <p class="traffic-note">This model excludes the caller, service, queues, processing and body transfer. The proposed opening would need an unused reservation from the exit and a fresh grant, owner and certificate check. It is not a configuration option. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-tunnel-design.md">Review the design and its failure cases</a>.</p>
+        <p class="traffic-note">Historical comparison: the group needed three Redis reads even on the first call. A hit on the experimental cache also needed three; a miss needed four. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#does-caching-the-caller-help">Compare the cache tests</a>.</p>
+        <p class="traffic-note">The relay still checks the grant, owner and credential in Redis on every request. A recent offer lets it send the new authorization with the request. The exit verifies both before it calls the service. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-tunnel-design.md">Review the opening protocol and failure cases</a>.</p>
       </details>
-      <p class="traffic-note">The relay opens a stream, the exit challenges it, the relay confirms the grant, then the exit can return a service reply. The <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#how-many-round-trips-does-a-small-reply-need">timing estimate</a> assumes equal one-way delays and an even split. Add caller, Redis, service and queue time. Bandwidth counts HTTP bodies only. This calculator runs in your browser and sends no traffic. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#size-the-group-and-its-failover-path">See the calculation</a> or <a href="#replay-cost">learn why the receiver hashes each chunk</a>.</p>
+      <p class="traffic-note">This browser calculator sends no traffic. Its <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#how-many-round-trips-does-a-small-reply-need">timing model</a> assumes equal one-way delays and an even load split. Add caller, Redis, service and queue time. Bandwidth includes HTTP bodies only. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#size-the-group-and-its-failover-path">See the calculation</a> or <a href="#replay-cost">learn why the receiver hashes each chunk</a>.</p>
     </section>
     <section class="load-results" aria-labelledby="aws-results">
       <h3 id="aws-results">What two exits delivered on AWS</h3>
@@ -475,7 +709,11 @@ python3 -I -B scripts/http-load-round-trips.py target/http-round-trips</code></p
     <p>On macOS, replace <code>cpu</code> with <code>alloc-relay</code> or <code>alloc-exit</code> to measure bytes allocated per successful call. That total includes memory freed during the run. Timed runs also report the highest resident memory observed at roughly one-second intervals.</p>
     <p>Each HTTP stream can send up to its credit limit. For a download, the relay acknowledges received frames with <code>ACK</code>. As its reader consumes data, the relay raises the byte limit with <code>WINDOW_UPDATE</code>. The exit can keep sending until it reaches that limit.</p>
     <p>With the default 4 MiB relay queue and 8 MiB exit queue, a request starts with 128 KiB. The relay gives new responses smaller windows as more streams open. With the minimum 256 KiB relay queue, each direction starts at up to 8 KiB. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-forwarding.md#http-windows-on-smaller-relays">Check how credit works</a>.</p>
-    <p>For long round trips, <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#measure-larger-http-windows">compare larger windows</a> with the defaults. To try 512 KiB or 1 MiB per stream, the relay and exit both need to opt in. They select the lower ceiling and share up to 20 MiB per direction across that exit’s streams. The <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-forwarding.md#larger-http-windows">settings</a> require 64 MiB of relay queue per exit and a 128 MiB exit queue. Keep the fields out of the older pinned build.</p>
+    <p>For long round trips, <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-load.md#measure-larger-http-windows">compare larger windows</a> with the defaults. To try 512 KiB or 1 MiB per stream, the relay and exit both need to opt in. They select the lower ceiling. With the standard pool these larger windows share up to 20 MiB per direction across that exit’s streams. The large pool raises that budget to 32 MiB when both peers opt in. The <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-forwarding.md#larger-http-windows">settings</a> require 64 MiB of relay queue per exit and a 128 MiB exit queue. Keep the fields out of the older pinned build.</p>
+    <p><strong>Choosing a profile.</strong> Ordinary keeps the existing limits. Bulk-64 is the calculator’s name for 64 streams with <code>http_open_reservations = true</code> on the relay and a 1 MiB window and 32 MiB pool on both peers. Use <code>small-256</code> for many overlapping short requests on a dedicated proxy exit. Its 256 slots each reserve 84 KiB, which leaves less credit for large transfers. In a <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#choosing-a-profile-for-48-transfers">48-way WebSocket test at 200 ms</a>, switching from <code>small-256</code> to Bulk-64 raised 1 MiB uploads from 16.74 to 52.71/s and 4 MiB downloads from 11.67 to 23.13/s. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-forwarding.md#long-distance-http-profiles">Match the relay and exit settings</a> before enabling either option.</p>
+    <p><strong>When requests wait to start.</strong> A busy exit can still be clearing completed calls. With matching <code>small-256</code> builds it tells the relay which slots it freed. If all 512 journal slots are accounted for, the relay prefers a ready sibling for group traffic. A pinned call can wait up to one second before opening. Check <strong>Exit journal capacity</strong> in the local report and <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/protocol.md#http-exit-capacity-feedback">see how the exit confirms cleanup</a>. On a clean HTTP close, matching peers can also <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/protocol.md#final-http-response-acknowledgement">repeat the final response acknowledgement over control</a> so it can get past queued uploads. The exit still waits for its writers to drain.</p>
+    <p><strong>During rotation.</strong> The relay spreads the first handovers of exits that connected together. It tracks recent starts locally, so two relays can still rotate exits at the same time. In one <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#two-active-websocket-exits">335-second WebSocket group test</a>, each exit averaged about 1,059 successful GETs per second. Both reached 1,000 in 289 of 334 complete seconds. Check the slowest seconds and any failures alongside the average.</p>
+    <p>For a group, the relay tries a ready exit first. While a tunnel switches over, the ordinary queue can hold up to eight requests per exit. A local HTTP proxy that negotiated Bulk-64 can hold up to 64, and a fully matched <code>small-256</code> pair can hold up to 256. Both profiles share a limit of 256 per tenant and 512 per relay. Only opening metadata waits in this queue, for at most 1.5 seconds. A <code>ROTATION_FREEZE</code> refusal here means the relay has yet to dispatch that request.</p>
     <p>In a <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#how-the-negotiated-window-changes-the-wait">local test with 10 ms of added round-trip time</a>, two exits shared 12 concurrent requests for 4 MiB replies. Raising the window from 128 KiB to 512 KiB cut the time an exit spent waiting to write from 414 ms to 116 ms per reply. At 1 MiB it fell to 71 ms. The test used direct mTLS on one laptop. Check the actual grants, p95 latency and peak memory on your own path.</p>
     <p><a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#which-window-should-i-test-first">Start with 512 KiB if a delayed tunnel runs out of credit.</a> With queue sizes fixed, p95 for 12 concurrent 4 MiB downloads fell from 472 ms to 143 ms at 10 ms of added tunnel delay. At 1 MiB it fell to 119 ms, but 1 MiB uploads took longer than at 512 KiB. On local links, larger windows sometimes increased latency.</p>
     <p data-mixed-windows><strong>Do small requests share this exit?</strong> Check their latency during downloads. In <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/production-readiness.md#what-happens-when-small-calls-share-a-busy-exit">a laptop test with 10 ms of added tunnel delay</a>, moving from 128 to 512 KiB with matching queue limits raised 4 MiB throughput from 25.31 to 86.24 replies/s. Small-request p95 rose from 27.14 to 31.29 ms. At 1 MiB it reached 39.52 ms. Keep the 128 KiB default if small requests take priority.</p>

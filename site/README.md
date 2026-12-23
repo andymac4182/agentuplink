@@ -18,6 +18,16 @@ bandwidth, bytes in flight and replay hashing per receiver at desktop
 and phone widths. It also checks the expandable SHA-256 explanation and
 verifies that the measured rates remain visible with JavaScript disabled.
 
+`/docs/production#direct-transports` compares direct WebSocket, HTTP/2
+MASQUE and HTTP/3 MASQUE. The browser test checks the three numeric columns and bar lengths
+against [the measured results](../docs/http-distance.md). When refreshing
+the comparison, rerun the [local matrix](../docs/http-load.md#compare-websocket-with-masque)
+and the separate 32-concurrent local POST trials. Update the guide and
+`directResults` in `build-production.cjs` together.
+Keep the native macOS comparison, [Linux packet tests](../docs/http-distance.md#packet-delay-on-linux)
+and CloudFront deployment figures separate. Include refused calls when
+refreshing the Linux note.
+
 ## Design system and themes
 
 `theme.css` is the single token file for the home page, the docs, the
@@ -76,6 +86,25 @@ separate AWS tester. The browser checks read the button labels from
 Edit `build-configure.cjs` for the form, `configure-model.js` for validation
 and output, and `configure.js` for the interactive controls. Regenerate the
 pages and run `node site/test-configure.cjs` before browser verification.
+
+The demo and CloudFront hostnames use WebSocket. Other hostnames can
+select a direct MASQUE carrier in the self-hosted form. The generated
+`relay-settings.toml` contains top-level keys to merge into the existing
+relay config. The listener must support TCP and UDP on its device port.
+For a custom domain in front of CloudFront choose WebSocket explicitly.
+
+Check the generated direct profiles with an opt-in exit build and
+OpenSSL 3.5 or later. No listeners are started by this check.
+
+```sh
+cargo build --locked -p tunnel-relay -p tunnel-exit-node --bins --features tunnel-exit-node/masque
+node site/test-service-profiles.cjs --masque
+SITE_ONLY=configure node site/verify.cjs
+```
+
+Pass `--bin-dir target/release` to the profile check to test already-built
+release binaries. The browser test verifies downloaded relay settings,
+both CloudFront resets and copy actions on phone and desktop layouts.
 
 ## Documentation publishing
 

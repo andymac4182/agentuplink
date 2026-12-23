@@ -500,7 +500,44 @@ CONNECT-UDP or HTTP/2 CONNECT-UDP. This adds device coverage to EC-019,
 EC-023, EC-025 and EC-056. The 98 original peer cases keep their original
 completion dates. The inter-relay protocol and trust remain separate.
 
-Verified locally. Completed at 2026-12-17T02:04:36+10:00. The mixed, fallback, quiet, three-relay and TCP fault gates passed, as did M7. Both direct MASQUE carriers passed three 300-second rotations. Hosted checks are separate.
+[M6-C794](tasks.md) covers the exit side of a saturated CONNECT
+stream. When an automatic Pong and an application write share the
+same writer, either task can finish the pending operation. Both
+must resume as soon as capacity returns, including after a cancelled
+read. Re-verified locally on `18ca9a87`. The six split tests and
+real mTLS stalls on HTTP/2 and HTTP/3 passed in 25 consecutive runs.
+The mixed, split, fault and payload gates, three 300 s rotations
+per transport and full M7 suite passed. WebSocket verified 100,595
+records and each MASQUE mode verified 3,492, all without replay.
+Completed at 2026-12-24T07:33:48+10:00.
+
+[M6-C786](tasks.md) adds a real HTTP/2 and HTTP/3 CONNECT test for
+a saturated data stream. The owner must process an inbound record
+while a previous outbound message waits for credit. No barrier can
+complete before the write, even during rotation. The WebSocket and
+forwarded paths keep their own pumps.
+
+Re-verified locally on `e5a52278`. Both real CONNECT tests passed in
+25 repeats. The mixed, split, fallback, fault and payload checks passed.
+Across three 300-second rotations WebSocket verified 92,280 records
+and each MASQUE mode verified 3,495 with no replay. The WebSocket
+proxy logged one connection reset. The full M7 suite passed with
+185 tests and 92 checks. Two late membership saves during the lease
+drill are recorded in [M6-C789](tasks.md). Completed at 2026-12-24T01:03:07+10:00.
+
+Re-verified locally for [M0-23 and M2-08](tasks.md) on `e2385339` with
+the full M7 suite on `2f6a2c58`. The relay and exit sources match.
+Each carrier completed three real 300-second rotations, with 103,989
+WebSocket records and 3,523 per MASQUE mode, no replay and two sockets
+in steady state. Mixed connections, fallback, split ownership, fault
+handling and both payload scans passed. Completed at 2026-12-23T16:53:45+10:00.
+
+Earlier local evidence on `9ef8a154`. The large and ordinary
+carrier configurations, mixed and fallback connections, quiet and
+fault paths, three-relay forwarding and full M7 rerun passed. Both
+direct MASQUE modes completed three default 300-second rotations.
+The WebSocket rotation and the concurrent opening checks are recorded
+in [M6-C684 and M6-C712](tasks.md). Hosted checks are separate.
 
 ## CloudFront device ingress (M0-24)
 
@@ -540,6 +577,93 @@ Reject caller-supplied destinations. Verify that a denied exchange makes
 no downstream call and a permitted exchange uses the configured host.
 
 Verified locally. Completed at 2026-12-17T02:04:36+10:00. The proxy and M7 tests passed. All four exit-node to Envoy paths succeeded and denied workload credentials reached no backend.
+
+## Long-distance HTTP openings (M6-C680)
+
+Extend EC-003, EC-008, EC-019, EC-023, EC-025 and EC-028. The owner must
+still authorize each operation against the exact tenant, caller, exit,
+credential, lease and grant. A negotiated opening may race its data carrier.
+No data can reach the adapter before the authorization and local policy
+checks. Verify refusal, expiry, cross-session replay, unknown outcomes,
+freeze, recovery and compatibility. Keep the ordinary path for peers
+without the feature. M6-C711, M6-C714 and M6-C715 cover bounded group
+holds, late confirmations after reset and classifying failed exchanges
+without redispatch. [M6-C737](tasks.md) adds exit capacity feedback.
+Only a negotiated, exact session can release a previously retired slot.
+Check both carrier orders, unsolicited, stale, duplicate and future IDs,
+batch pressure, quiet flush and session teardown. Group selection must
+prefer a ready sibling and a notice must never unfreeze a carrier.
+
+[M6-C741](tasks.md) covers the work done while the exit is waiting
+for the owner's last data ACK. An unrelated frame may wake the actor.
+Check that ready proofs still make progress independently, an invalid
+proof still ends the session, the deadline is absolute and reclamation
+requires full proof and all live carrier barriers through rotation.
+
+[M6-C742](tasks.md) covers delivery of the owner's final HTTP ACK
+under pressure. The control connection can deliver a retirement proof
+several seconds ahead of its data ACK. Preserve exact terminal evidence,
+the absolute proof deadline, all carrier barriers, admission charges,
+legacy peers, rotation ordering and explicit outcomes on loss.
+
+[M6-C743](tasks.md) adds a [real-socket test](http-load.md#hold-the-final-data-acknowledgement).
+One service receipt must trigger a six-second downstream data hold while
+the other direction and control remain live. Check the exit's confirmed
+slot release and the next call on the original session.
+
+[M6-C749](tasks.md) covers the interval between losing a data carrier
+and fixing the first retained-recovery roster. Check both loss orders,
+unresolved admissions, exact refusals and accepted streams. Verify
+that the original timeout, held writes and admission freeze still apply.
+
+[M6-C755](tasks.md) checks the local proxy hold during a scheduled
+freeze. Compare a negotiated 1 MiB window, 32 MiB pool and reservations
+on a standard owner with a partial negotiation, a matched `small-256`
+exit and a request forwarded across the private peer link. Only local
+proxy calls on a complete profile can use the shared metadata budget.
+Preserve FIFO order, grant checks, the existing deadline, pre-dispatch
+outcomes, per-exit and tenant limits, and preference for ready siblings.
+
+[M6-C758](tasks.md) adds bounded counters for refused HTTP openings.
+Only the first exact match on a pending HTTP operation may increment a
+bucket. Neither device text nor identifiers can enter a metric label.
+A known code with the wrong reason belongs to the fallback bucket.
+Other protocols, delayed duplicates and unrelated controls must not
+increment HTTP counters or change an execution outcome.
+
+Re-verified locally for [M6-C749, M6-C755 and M6-C758](tasks.md) on
+`e5a52278`. The 22 hold and five group tests passed alongside the
+HTTP proxy gate, both default rotation plans, receipt ordering,
+catalog checks, payload scans and full M7 suite. Completed at 2026-12-24T01:03:07+10:00.
+
+Earlier local evidence on `9ef8a154`. The reserved opening,
+authorization, ordering, capacity feedback, cancellation, recovery and
+compatibility checks, the six-second hold,
+the dedicated HTTP proxy gate and the full M7 run passed. The
+[load results](http-distance.md) cover scheduled replacement and
+held admission for two exits. Three earlier unclassified responses
+outside rotation remain open in [M6-C715](tasks.md).
+
+## Redis owner renewal bounds (M6-C775)
+
+Extend the owner checks in EC-020, EC-026 and EC-027 with the
+[isolated Redis test](../crates/tunnel-catalog/tests/redis_cluster.rs)
+`m6c767_owner_renewal_bounds_leave_the_lease_unchanged`. Verify the exact
+owner and expiry after both refused timestamps, a valid renewal and
+a takeover by a new boot. An old token must leave its successor intact.
+The caller supplies test timestamps without changing the host clock.
+
+[M6-C775](tasks.md) passed all 18 cases of the Redis catalog gate at
+`f519c05e`. On `e5a52278` all 18 catalog cases and the full M7 suite
+passed, including the exact owner and expiry assertions.
+Completed at 2026-12-24T01:03:07+10:00.
+
+[M6-C789](tasks.md) checks slow local writes observed during
+`verify-m7-owner-lease-expiry`. At `e5a52278` two saves spent over
+2.5 s in [local file operations](cluster.md). Both late results failed
+closed. All three isolated repeats passed with no slow membership
+saves. Stale releases preserved the successor token and traffic.
+Completed at 2026-12-24T01:10:23+10:00.
 
 ## M7 completion rule
 
@@ -802,3 +926,39 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-12-21T15:03:57+10:00 — M6-C677 records a new observation during [M6-C243](tasks.md). The canary returned 503 while waiting for the next publication after actual recovery. This was the separate online authority failure, with no relay membership-save timeout recorded. Retain the failed run and require the full M7 suite and EC-014 and EC-020 checks after the diagnostics work.
 - 2026-12-21T17:37:24+10:00 — EC-014 re-verification. Previous verification 2026-09-10T13:23:37+10:00. [M6-C658](tasks.md) on the local grouped renewal build based on `184360ae`. Concurrent catalog, lease and ticket use passed against one Redis authority. A committed write with the reply withheld was observed once. The grouped renewals retained independent exact results and neither a lost nor malformed group reply caused replay.
 - 2026-12-21T17:37:24+10:00 — EC-020 re-verification. Previous verification 2026-09-12T04:31:10+10:00. [M6-C658](tasks.md) on the local grouped renewal build based on `184360ae`. The relay checks kept a session unready after an unknown renewal until the exact owner was read back, including fencing on token mismatch. The real Redis tests verified committed renewal readback after reply loss and independent outcomes for grouped rows.
+- 2026-12-22T09:38:50+10:00 — [M6-C680 and M6-C684](tasks.md) new scope. Check fresh authorization, bounded early data and handover on the negotiated HTTP path. The earlier M7 results remain specific to their original revisions.
+- 2026-12-22T12:48:41+10:00 — [M0-23 and M2-08](tasks.md) reopened. Previous completion 2026-12-17T02:04:36+10:00. M6-C712 adds bounded negotiated carrier windows to the [device checks](#device-transports-m0-23-and-m2-08). The separate original peer rows retain their historical dates.
+- 2026-12-22T12:48:41+10:00 — [M6-C711, M6-C714 and M6-C715](tasks.md) extend [long-distance HTTP](#long-distance-http-openings-m6-c680) to group rotation, terminal resets and outcome accounting.
+
+- 2026-12-22T13:55:01+10:00 — [M6-C724](tasks.md) adds phase-specific, redacted admission diagnostics after a concurrent local run stopped at the peer-capacity check with HTTP 503. Recheck the existing canary, saturation and recovery gates without changing the capacity contract. The original verified matrix dates remain historical.
+- 2026-12-22T16:30:30+10:00 — [M6-C737](tasks.md) adds negotiated HTTP capacity feedback and its mixed-peer, ordering and rotation cases to [long-distance HTTP](#long-distance-http-openings-m6-c680). Verification pending.
+- 2026-12-22T17:46:56+10:00 — [M6-C741](tasks.md) adds bounded FORGET refresh work to [long-distance HTTP](#long-distance-http-openings-m6-c680). Recheck late ACKs, contradictory evidence, rotation and owner forwarding.
+
+- 2026-12-22T18:03:58+10:00 — [M6-C742](tasks.md) adds delayed final HTTP acknowledgement coverage to [long-distance HTTP](#long-distance-http-openings-m6-c680) following two direct MASQUE reproductions. No closure yet.
+- 2026-12-22T18:20:12+10:00 — [M6-C743](tasks.md) adds the isolated HTTP retirement gate to [long-distance HTTP](#long-distance-http-openings-m6-c680). Rerun against the checked-in revision alongside the reconnect gate.
+- 2026-12-22T21:01:19+10:00 — [M0-23, M2-08 and M6-C712](tasks.md) re-verified locally. Both MASQUE transports passed compatibility, admission, three default rotations and the complete M7 gate with the negotiated windows. Earlier peer dates are unchanged.
+- 2026-12-22T21:01:19+10:00 — [M6-C680, M6-C684 and M6-C737](tasks.md) first completion of the local opening and regression scope. The proxy tests and M7 gate passed, including owner loss, forwarding, feedback and rotation. This does not close the older unclassified group errors in M6-C715.
+- 2026-12-22T21:01:19+10:00 — [M6-C741, M6-C742 and M6-C743](tasks.md) first local completion for [long-distance HTTP](#long-distance-http-openings-m6-c680). Verified immutable barriers, repeated and reordered ACKs, mixed builds, the six-second downstream hold, scheduled handovers and full M7. Keep unresolved load outcomes separate.
+
+- 2026-12-23T08:08:54+10:00 — [M6-C749](tasks.md) adds recovery across in-flight OPENs. Reopened the [device transports](#device-transports-m0-23-and-m2-08) and [long-distance HTTP](#long-distance-http-openings-m6-c680) extensions for M0-23, M2-06, M2-08, M6-C680 and M6-C684. Their previous local completion was 2026-12-22T21:01:19+10:00. The original 98 cases retain their historical evidence.
+- 2026-12-23T09:44:50+10:00 — [M6-C751](tasks.md) adds failure evidence to the forwarded control liveness checks. The idle connection closed after 41,103 ms in one run, before the planned fault. Keep the same 70-second healthy interval and 35-second owner release limit. Repeat the [full suite](#long-distance-http-openings-m6-c680).
+- 2026-12-23T12:31:39+10:00 — [M6-C755](tasks.md) expands the [long-distance HTTP](#long-distance-http-openings-m6-c680) verification scope. Reopened M6-C691 and M6-C711 for scheduled local proxy admission, sibling preference and legacy limits. Check all three exit transports and forwarded calls.
+- 2026-12-23T13:20:28+10:00 — [M6-C758](tasks.md) expands [HTTP opening coverage](#long-distance-http-openings-m6-c680) with fixed refusal metrics and exact matching. Keep both rerun scopes open pending the full acceptance commands.
+- 2026-12-23T14:40:40+10:00 — [M6-C759](tasks.md) adds fixed diagnostics for the disposable Redis command wait in the online authority gate. The first M7 run at `e2385339` stopped here. The two tests passed in isolation. Keep the full M7 rerun open and preserve the original failure.
+- 2026-12-23T15:23:49+10:00 — Reopened [M6-C663](tasks.md). A repeat of the graceful stop and kill sequence at `0b0bfcdb` found the survivor ready but the exit still offline. Check the path of new attachments, keep the original deadlines and repeat the full suite. Completed at —.
+- 2026-12-23T15:35:05+10:00 — [M6-C663](tasks.md) diagnostic evidence. In 12 independent traces of the three-relay departure on `0b0bfcdb`, the control socket survived and the first replacement data socket reached the survivor 4–13 ms after the kill began. The repeating A/B/C/B/C/B/C fixture cannot attach both sockets of a fresh session to C. Two extra diagnostic trials closed the live pair on the first unready observation. Both ended with five disconnects and no owner after 488 and 489 consumer attempts. In each, the first two dials after the survivor became ready went to stopped A and B. This reproduces the timeout under the extra fault. The earlier failure has no socket trace to identify the original trigger. Change only the departure fixture, require the forwarded loss, report recent targets and retry metadata on timeout and repeat the full locked gate. Completed at —.
+- 2026-12-23T15:38:28+10:00 — [M6-C663](tasks.md) change and diagnostic replay. The diagnostic fixture that removed stopped targets after the first two pairs passed the extra double disconnect three times. Both sockets attached to C and carried a fresh record 1.6–2.2 s after C was ready. The checked-in change at `f9f4687b` uses the same routing for the ordinary gate, requires the forwarded socket to be lost on B, checks for schedule wrap and preserves the original consumer deadline. It reports the last eight socket indices with node labels, the last retry delay and one count per successful reconnect. All 15 held-cut unit tests passed, including schedule and diagnostic checks. The next runs use the ordinary fixture and original supervisor. Completed at —.
+- 2026-12-23T16:04:10+10:00 — [M6-C751](tasks.md) additional scope. The full M7 run on `f9f4687b` passed the 120.555-second older-backup recovery drill and the quiet forwarded-control check. The next case, an actual CLI cut after 70 seconds of healthy idleness, failed after 77.99 seconds because the old owner did not renew its lease twice. The new local diagnostics showed `persistence_unavailable` with empty pins and unready bindings on the owner and ingress. Both still had two current reachable routes. The third member remained ready. No re-signer failed. The library test has no timing subscriber, so that snapshot cannot prove a storage timeout. Capture the existing fixed save-watchdog fields in both isolated tests, verify the log filter and repeat the full gate. No change to leases, persistence or liveness. Completed at —.
+- 2026-12-23T16:50:08+10:00 — [M6-C663](tasks.md) re-verified locally. Four standard three-relay cases passed on `f9f4687b`, including loss of the forwarded data path. The complete [M7 acceptance](m7-edge-cases.md) then passed on `2f6a2c58` in 1,964.4 seconds. E1-33 reattached, echoed, refused an unsafe admission while the killed peer still had a beacon and completed a second fresh echo after two confirmations 6,073 ms after expiry. The whole case took 31.028 seconds. The additional forced full reconnect reproduced the old schedule defect twice and passed three times with the stopped targets removed. The trigger of the original untraced disconnect is unknown. Completed at 2026-12-23T16:50:08+10:00.
+- 2026-12-23T16:50:08+10:00 — [M6-C759](tasks.md) first local completion for the diagnostic scope. The diagnostic test rejects Docker arguments and error text. Both actual restart and committed-write tests and the 116.154-second older-backup recovery passed in the complete locked [M7 suite](m7-edge-cases.md) on `2f6a2c58`. All nine recovery phases passed and both owned containers were removed. No timeout or cleanup bound changed. The earlier generic command error cannot be classified retrospectively. Completed at 2026-12-23T16:50:08+10:00.
+- 2026-12-23T16:50:08+10:00 — [M6-C751 and M6-C684](tasks.md) local rerun. Locked acceptance on `2f6a2c58` passed all 92 checks including 184 Rust tests, all eight C11 captures and 10 of 10 OG-02 correlation cases. The runtime binaries match the sources at `e2385339`. The intervening changes affect the test harness only. The seven prior stopped runs remain failures. The independent default Rust run passed 4,365 tests and ignored 190 with both strict Clippy configurations and formatting passing. The original early control closure is still unexplained.
+- 2026-12-23T16:53:45+10:00 — [M0-23, M2-06 and M2-08](tasks.md) re-verified locally. The [device gates](m7-edge-cases.md#device-transports-m0-23-and-m2-08) passed on `e2385339`, with the complete M7 run on the same relay and exit sources at `2f6a2c58`. WebSocket completed 103,989 records and each MASQUE carrier completed 3,523 across three scheduled 300-second rotations. Each returned to two steady sockets with no replay. Both actual CLI and partial-response forwarding completed three rotations. Completed at 2026-12-23T16:53:45+10:00.
+- 2026-12-23T16:53:45+10:00 — [M6-C684](tasks.md) re-verified locally on `2f6a2c58`. The full locked M7 suite passed in 1,964.4 s with 184 Rust tests, eight C11 captures and all 10 OG-02 correlations. The seven prior failures are retained in the tracker. Completed at 2026-12-23T16:53:45+10:00.
+- 2026-12-23T20:06:48+10:00 — [M6-C775](tasks.md) adds a [Redis renewal check](#redis-owner-renewal-bounds-m6-c775) for the replacement and timestamp cases. The catalog gate passed on `f519c05e`. Full M7 rerun pending.
+- 2026-12-23T22:52:24+10:00 — Reopened [device transport coverage](#device-transports-m0-23-and-m2-08) for [M6-C786](tasks.md) pending the owner-local duplex tests and full rerun.
+- 2026-12-24T01:03:07+10:00 — Re-verified [device transports](#device-transports-m0-23-and-m2-08) on `e5a52278` with [M6-C786](tasks.md), both default rotation plans, two full-window CONNECT cases, fault checks and full M7.
+- 2026-12-24T01:03:07+10:00 — Re-verified [long-distance HTTP openings](#long-distance-http-openings-m6-c680) on `e5a52278` with M6-C749, M6-C755 and M6-C758, including the full M7 run in 2082.2 s.
+- 2026-12-24T01:03:07+10:00 — First local completion of [Redis owner renewal bounds](#redis-owner-renewal-bounds-m6-c775) with all 18 catalog cases and the full M7 suite.
+- 2026-12-24T01:10:23+10:00 — First local completion of the [M6-C789](tasks.md) slow-write check in the owner expiry drill. Three fresh Redis repeats passed.
+- 2026-12-24T03:32:07+10:00 — Reopened [device transports](#device-transports-m0-23-and-m2-08) for [M6-C794](tasks.md) to check automatic Pong progress with separate reader and writer tasks. Previous completion 2026-12-24T01:03:07+10:00.
+- 2026-12-24T07:33:48+10:00 — Re-verified [device transports](#device-transports-m0-23-and-m2-08) after [M6-C794](tasks.md) with both stalled-writer tests, mixed carriers, split ownership, three actual 300 s rotations per transport, faults, payload checks and the complete M7 suite on `18ca9a87`.
