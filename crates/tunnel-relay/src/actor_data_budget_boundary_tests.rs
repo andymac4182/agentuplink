@@ -34,6 +34,8 @@ use super::{
 
 #[path = "actor_http_open_tests.rs"]
 mod reserved_open_tests;
+#[path = "actor_response_handoff_tests.rs"]
+mod response_handoff_tests;
 
 const STREAM_COUNT: usize = 33;
 const SLOW_STREAMS: usize = 10;
