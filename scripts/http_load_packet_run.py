@@ -1,4 +1,5 @@
 """Run one fixed batch after the container has handed off to the unprivileged user."""
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -14,9 +15,10 @@ from http_load_packet_plan import SOURCES, plan  # noqa: E402
 from http_load_packet_probe import (  # noqa: E402
     PORT, calibrate, clock_observer, counters, require, tcp_settings,
 )
+from http_load_packet_tcp import observe_tcp, reduce_samples  # noqa: E402
 
 
-def measure(mode, args, observed, digests):
+def measure(mode, args, observed, digests, *, tcp=False):
     before = counters(mode)
     with tempfile.TemporaryDirectory(dir="/tmp") as root:
         path = Path(root) / "trial"
@@ -26,7 +28,8 @@ def measure(mode, args, observed, digests):
             "--device-port", str(PORT), *args,
         ]
         seconds = int(args[args.index("--seconds") + 1])
-        with clock_observer() as (clock_start, jumps):
+        monitor = observe_tcp() if tcp else nullcontext()
+        with monitor as snapshots, clock_observer() as (clock_start, jumps):
             result = subprocess.run(command, stdout=sys.stderr, timeout=seconds + 180)
         require(result.returncode in (0, 1), "Local packet workload could not run")
         row = json.loads((path / "report.json").read_bytes())
@@ -51,6 +54,16 @@ def measure(mode, args, observed, digests):
         if resource_start is not None:
             require(clock_start <= resource_start <= time.monotonic_ns(), "Invalid sample boundary")
             delay["resourceStartMs"] = (resource_start - clock_start) // 1_000_000
+            if tcp:
+                # Discard the first 250 ms for parallel worker alignment and
+                # use only the interior of the timed workload, excluding drain.
+                elapsed_ms = min(1000 * seconds, row["steps"][0]["elapsedMs"])
+                try:
+                    delay["tcpInfo"] = reduce_samples(
+                        snapshots, resource_start + 250_000_000, resource_start + int(elapsed_ms * 1e6))
+                except RuntimeError as error:
+                    print(str(error), file=sys.stderr)
+                    delay["tcpInfo"] = None
     row["packetDelay"] = delay
     return row
 
@@ -62,7 +75,7 @@ def main(suite, batch):
     digests = {f: hashlib.sha256(Path(f).read_bytes()).hexdigest() for f in SOURCES}
     for tag, args in trials:
         print("Running", tag, file=sys.stderr, flush=True)
-        row = measure(mode, args, calibration, digests)
+        row = measure(mode, args, calibration, digests, tcp=suite == "tcp")
         print(json.dumps([tag, row], separators=(",", ":"), allow_nan=False), flush=True)
 
 

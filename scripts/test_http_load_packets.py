@@ -22,13 +22,14 @@ def module(name):
 
 packets = module("http-load-packets")
 load = module("http-load")
+import http_load_packet_tcp as tcp  # noqa: E402
 import http_load_packet_probe as probe  # noqa: E402
 from http_load_packet_plan import SMOKE_LINKS, SOURCES, SUITES, TRANSPORTS, plan  # noqa: E402
 
 
 class PacketPlans(unittest.TestCase):
     def test_all_trials_pass_the_real_local_parser_and_keep_delay_outside_the_load_driver(self):
-        counts = dict(post=9, concurrency=36, wide=6, edge=6, rotate=3, access=36, loss=36)
+        counts = dict(post=9, concurrency=36, tcp=12, wide=6, edge=6, rotate=3, access=36, loss=36)
         counts.update(dict.fromkeys(SMOKE_LINKS, 3))
         counts["wide-rotate"] = 4
         self.assertEqual(set(SUITES), set(counts))
@@ -221,6 +222,106 @@ class PacketIsolation(unittest.TestCase):
         self.assertEqual(history, [dict(atMs=8, elapsedUs=8000, wallStepUs=-46000, backward=True)])
 
 
+
+class TcpObservations(unittest.TestCase):
+    @staticmethod
+    def rows(tick, port=31001):
+        socket = "127.0.0.1:26318"
+        other = f"127.0.0.1:{port}"
+        stats = (f" bytes_acked:{tick * 1000} busy:{tick * 700}ms"
+                 f" rwnd_limited:{tick * 25}ms(3.6%) sndbuf_limited:{tick * 400}ms(57.1%)"
+                 f" retrans:0/{tick} notsent:{100 * tick} mss:64000 cwnd:20 snd_wnd:5242880")
+        return (f"ESTAB 0 42 {socket} {other} cubic {stats}\n"
+                f"0 32 {other} {socket} cubic {stats}\n").encode()
+
+    def test_fixed_local_filter_and_no_raw_identifiers(self):
+        with patch.object(subprocess, "check_output", return_value=self.rows(1)) as run:
+            _, _, rows = tcp.read_sample()
+        self.assertEqual(set(rows), {(31001, "toRelay"), (31001, "toExit")})
+        self.assertEqual(run.call_args.args[0][-5:],
+                         ["src", "127.0.0.1:26318", "or", "dst", "127.0.0.1:26318"])
+        self.assertEqual(run.call_args.kwargs["timeout"], 3)
+        self.assertIs(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
+        self.assertNotIn("shell", run.call_args.kwargs)
+
+    def test_largest_bidirectional_data_flow_excludes_setup_and_teardown(self):
+        times = [(i * 10**9, i * 10**9 + 5, tcp.snapshot(self.rows(i) + self.rows(0, 31002)))
+                 for i in range(5)]
+        result = tcp.reduce_samples(times, 1, 4 * 10**9)
+        self.assertEqual(result["samples"], 3)
+        for direction in ("toRelay", "toExit"):
+            self.assertEqual(result[direction], {
+                "ackedBytes": 2000, "busyMs": 1400, "receiveLimitedMs": 50,
+                "sendLimitedMs": 800, "retransmits": 2, "peakUnsentBytes": 300,
+                "medianCongestionBytes": 1280000, "medianSendWindowBytes": 5242880})
+        self.assertNotIn("31001", repr(result))
+        self.assertNotIn("127.0.0.1", repr(result))
+        flat = packets.tcp_summary("tcp-delay-1-websocket", {"tcpInfo": result})
+        self.assertEqual(flat["toRelaySendLimitedMs"], 800)
+        self.assertEqual(flat["toExitReceiveLimitedMs"], 50)
+        missing = packets.tcp_summary("tcp-delay-1-websocket", {})
+        self.assertEqual(set(flat), set(missing))
+        row = dict(mode="delay", profile="medium", concurrent=240, transport="websocket",
+                   complete=True, status="fail", verified=1, attempted=2, unknownPosts=0)
+        view = packets.comparison([{**row, **flat}, {**row, **missing}, {**row, **flat, "complete": False}])
+        self.assertIn("Relay | 1/3 | 1.40 | 3.6% | 57.1%", view)
+        self.assertIn("Exit | 1/3 | 1.40 | 3.6% | 57.1%", view)
+        self.assertIn("3 / 6", view)
+        self.assertIn("Relay | 0/1 | — | — | —", packets.comparison([{**row, **missing}]))
+        with self.assertRaises(RuntimeError):
+            packets.tcp_summary("post-1-websocket", {"tcpInfo": result})
+
+    def test_no_counter_reversal_socket_change_tie_or_missing_direction(self):
+        frames = [self.rows(1), self.rows(2), self.rows(3)]
+        for samples in (frames[:2], frames[::-1], [*frames[:2], self.rows(3, 31003)],
+                        [frame + self.rows(i + 1, 31002) for i, frame in enumerate(frames)],
+                        [frame.splitlines()[0] for frame in frames]):
+            with self.assertRaises(RuntimeError):
+                tcp.reduce_samples([(i, i, tcp.snapshot(v)) for i,v in enumerate(samples)], 0, 5)
+
+    def test_strict_parser_rejects_unrelated_or_malformed_observations(self):
+        sample = self.rows(1)
+        for data in (sample + sample, b"bad private row", sample.replace(b"127.0.0.1", b"192.0.2.1"),
+                     sample.replace(b"mss:64000", b"mss:private"),
+                     sample.replace(b"25ms", b"25bytes"), b"\xff", b"z" * (tcp.MAX_OUTPUT + 1)):
+            with self.assertRaises((ValueError, RuntimeError)) as error:
+                tcp.snapshot(data)
+            self.assertNotIn("private", str(error.exception))
+
+    def test_rejects_nonsequential_samples_or_opposite_direction_winners(self):
+        views = [(i, i, tcp.snapshot(self.rows(i))) for i in range(3)]
+        with self.assertRaisesRegex(RuntimeError, "sequential"):
+            tcp.reduce_samples([views[0], (1, 2, views[1][2]), views[2]], 0, 5)
+        shifted = []
+        for i, _, fields in views:
+            fields.update(tcp.snapshot(self.rows(i, 31002)))
+            fields[31001, "toExit"]["bytes_acked"] = 0
+            fields[31002, "toRelay"]["bytes_acked"] = 0
+            shifted.append((i, i, fields))
+        with self.assertRaisesRegex(RuntimeError, "Ambiguous"):
+            tcp.reduce_samples(shifted, 0, 5)
+
+    def test_missing_optional_send_window_and_invalid_counts(self):
+        views = [(i, i, tcp.snapshot(self.rows(i).replace(b"snd_wnd:5242880", b""))) for i in range(3)]
+        info = tcp.reduce_samples(views, 0, 5)
+        info["spanMs"] = 2000
+        tag = "tcp-wide-2-masque-h2"
+        self.assertEqual(packets.tcp_summary(tag, {"tcpInfo": info})["toExitMedianSendWindowBytes"], "")
+        for key, value in (("busyMs", 0), ("receiveLimitedMs", False), ("retransmits", 1.2),
+                           ("ackedBytes", -1), ("medianCongestionBytes", float("inf"))):
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                packets.tcp_summary(tag, {"tcpInfo": dict(info, toRelay={**info["toRelay"], key: value})})
+
+    def test_profile_changes_only_the_tcp_settings_and_order(self):
+        reference = dict(plan("post")[0][1])
+        trials = plan("tcp")
+        self.assertEqual([mode for mode, _ in trials], ["delay", "wide", "wide", "delay", "delay", "wide"])
+        for mode, batch in trials:
+            for label, args in batch:
+                self.assertTrue(label.startswith(f"tcp-{mode}-"))
+                self.assertEqual(args, reference["post-1-" + args[1]])
+
+
 class PacketResults(unittest.TestCase):
     def setUp(self):
         self.mode, self.trials = plan("smoke")[0]
@@ -243,6 +344,35 @@ class PacketResults(unittest.TestCase):
         stream = io.BytesIO(json.dumps([self.tag, self.report]).encode() + b"\n" + trailing)
         with redirect_stdout(io.StringIO()):
             return packets.consume(stream, self.trials[:1], self.mode, {}, "image", raw, table)
+
+    def test_accepted_requests_do_not_prove_origin_responses_finished(self):
+        row = dict(originReceipts={"a": 4, "b": 1})
+        legacy = packets.origin_summary(row)
+        self.assertEqual(legacy["originReceipts"], 5)
+        self.assertEqual(legacy["originFinished"], "")
+        a = dict(heads=3, finished=2, closedBeforeHead=1, closedAfterHead=1)
+        b = dict(heads=1, finished=1, closedBeforeHead=0, closedAfterHead=0)
+        row.update(originResponses={"a": a, "b": b}, originClientErrors={"a": 1, "b": 0},
+                   originDroppedConnections={"a": 2, "b": 1})
+        self.assertEqual(packets.origin_summary(row), dict(
+            originReceipts=5, originHeads=4, originFinished=3, originClosedBeforeHead=1, originClosedAfterHead=1,
+            originClientErrors=1, originDroppedConnections=3))
+        for values in (dict(a, heads=4), dict(a, finished=3), dict(a, finished=True), dict(a, extra="invalid"), {}):
+            with self.subTest(values=values):
+                result = packets.origin_summary(dict(row, originResponses={"a": values, "b": b}))
+                self.assertEqual((result["originReceipts"], result["originFinished"]), (5, ""))
+                self.assertNotIn("invalid", str(result))
+
+    def test_missing_tcp_measurement_retains_the_call_results_and_fails(self):
+        self.tag = "tcp-delay-1-websocket"
+        self.trials = [(self.tag, self.args)]
+        self.report["packetDelay"]["tcpInfo"] = None
+        raw, table = io.StringIO(), io.StringIO()
+        with patch("sys.stderr", new=io.StringIO()) as log:
+            self.assertEqual(self.consume(raw, table), 1)
+            self.assertIn("TCP profile unavailable", log.getvalue())
+        result, = csv.DictReader(io.StringIO(table.getvalue()))
+        self.assertEqual((result["status"], result["verified"], result["tcpSamples"]), ("pass", "18", ""))
 
     def test_status_and_incomplete_rates(self):
         raw, table = io.StringIO(), io.StringIO()

@@ -163,6 +163,65 @@ def process_summary(row, complete):
                 relayPeakRssKiB=sampled_peak(relay), exitPeakRssKiB=sampled_peak(exit_a))
 
 
+def origin_summary(step):
+    """Count accepted requests separately from locally finished replies."""
+    def pair_total(values):
+        if (isinstance(values, dict) and values.keys() == {"a", "b"}
+                and all(exact_count(n) is not None and n <= 1_000_000 for n in values.values())):
+            return sum(values.values())
+        return ""
+
+    receipts = step.get("originReceipts")
+    total = pair_total(receipts)
+    responses = step.get("originResponses")
+    result = dict(originReceipts=total, originHeads="", originFinished="",
+                  originClosedBeforeHead="", originClosedAfterHead="",
+                  originClientErrors=pair_total(step.get("originClientErrors")),
+                  originDroppedConnections=pair_total(step.get("originDroppedConnections")))
+    if total == "" or not isinstance(responses, dict) or responses.keys() != {"a", "b"}:
+        return result
+    keys = ("heads", "finished", "closedBeforeHead", "closedAfterHead")
+    for name, values in responses.items():
+        if (not isinstance(values, dict) or set(values) != set(keys)
+                or any(exact_count(n) is None for n in values.values())
+                or values["heads"] + values["closedBeforeHead"] > receipts[name]
+                or values["finished"] + values["closedAfterHead"] > values["heads"]):
+            return result
+    for key in keys:
+        result["origin" + key[0].upper() + key[1:]] = responses["a"][key] + responses["b"][key]
+    return result
+
+
+def tcp_summary(name, delay):
+    if not name.startswith("tcp-"):
+        require("tcpInfo" not in delay, "Unexpected TCP profiling")
+        return {}
+    data = delay.get("tcpInfo")
+    keys = ("ackedBytes", "busyMs", "receiveLimitedMs", "sendLimitedMs", "retransmits",
+            "peakUnsentBytes", "medianCongestionBytes", "medianSendWindowBytes")
+    row = {"tcpSamples": "", "tcpSpanMs": ""}
+    for direction in ("toExit", "toRelay"):
+        for field in keys:
+            column = direction + field[0].upper() + field[1:]
+            row[column] = ""
+            if data is not None:
+                number = data[direction][field]
+                if field == "medianSendWindowBytes" and number is None:
+                    continue
+                if field.startswith("median"):
+                    require(finite_number(number) is not None, "Invalid TCP observation")
+                else:
+                    require(exact_count(number) is not None, "Invalid TCP count")
+                if field in ("ackedBytes", "busyMs", "medianCongestionBytes"):
+                    require(number > 0, "Empty TCP observation")
+                row[column] = number
+    if data is not None:
+        require(3 <= (exact_count(data["samples"]) or 0) <= 220 and
+                0 < (finite_number(data["spanMs"]) or 0) <= 30000, "Invalid TCP sample span")
+        row.update(tcpSamples=data["samples"], tcpSpanMs=data["spanMs"])
+    return row
+
+
 def summary(name, args, mode, report, digests):
     stage, = report["plan"]
     row, = report["steps"]
@@ -198,7 +257,6 @@ def summary(name, args, mode, report, digests):
     require(report["status"] == "fail" or (complete and row["ok"] > 0 and not row["failures"] and not row["failed"]),
             "Passing report contains a failed or incomplete measurement")
     network = delay["counters"]
-    receipts = row.get("originReceipts")
     metrics = row.get("metrics") or {}
     expired = metrics.get("httpOpenRefusals", {}).get("authorization_window_expired")
     waits = metrics.get("httpReclamation", {}).get("waits")
@@ -210,7 +268,7 @@ def summary(name, args, mode, report, digests):
                 concurrent=stage["concurrency"], status=report["status"], complete=complete,
                 verified=row["ok"], attempted=row["attempted"], unknownPosts=row["unknownPosts"],
                 failed=row["failed"],
-                originCompleted=sum(receipts.values()) if receipts else "", expiredOpenings=expired,
+                **origin_summary(row), expiredOpenings=expired,
                 streamLimits=exact_count(limits), journalWaits=exact_count(waits),
                 verifiedRps=round(row["ok"] * 1000 / row["elapsedMs"], 3) if complete else "",
                 p99Ms=finite_number(row["latencyMs"].get("p99")) if complete and row["ok"] else "",
@@ -219,7 +277,7 @@ def summary(name, args, mode, report, digests):
                 udpReceiveErrors=network["UdpInErrors"], clockChanges=len(delay["clockChecks"]),
                 rotationsA=exact_count(rotations.get("a")) if isinstance(rotations, dict) else "",
                 recoveriesA=exact_count(recoveries.get("a")) if isinstance(recoveries, dict) else "",
-                **process_summary(row, complete))
+                **process_summary(row, complete), **tcp_summary(name, delay))
 
 
 def comparison(rows):
@@ -243,6 +301,10 @@ def comparison(rows):
         "| Verified/s | p99 (ms) | Relay CPU (µs/reply) | Exit CPU (µs/reply) |",
         "| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
+    if rows and "tcpSamples" in rows[0]:
+        lines[2:2] = ["This diagnostic samples the data socket once per second. Compare its own TCP runs only.",
+                      "See `summary.csv` for each sender’s receive-window and send-buffer waits.",
+                      "Passed covers the HTTP checks. A blank sample count fails the separate TCP diagnostic.", ""]
     for (mode, profile, concurrent, transport), trials in groups.items():
         completed = sum(row["complete"] for row in trials)
         passed = sum(row["status"] == "pass" for row in trials)
@@ -254,6 +316,20 @@ def comparison(rows):
         lines.append(f"| {links[mode]} | {payloads[profile]} | {concurrent} | {carriers[transport]} "
                      f"| {passed}/{len(trials)} | {completed}/{len(trials)} | {ok:,} / {attempted:,} | {unknown:,} "
                      f"| {' | '.join(estimates)} |")
+    if rows and "tcpSamples" in rows[0]:
+        lines += ["", "## Where the TCP sender waited", "",
+                  "Each share divides the total time waiting on that limit by the total TCP busy time.",
+                  "Only stable connections with complete workloads enter this table. Other attempts remain above.", "",
+                  "| Link | Transport | Sender | Included | Busy (s) | Receive window | Send buffer |",
+                  "| --- | --- | --- | ---: | ---: | ---: | ---: |"]
+        for (mode, _, _, transport), trials in groups.items():
+            included = [r for r in trials if r.get("tcpSamples") and r["complete"]]
+            for direction, sender in (("toExit", "Relay"), ("toRelay", "Exit")):
+                busy = sum(r[direction + "BusyMs"] for r in included)
+                totals = [sum(r[direction + k] for r in included) for k in ("ReceiveLimitedMs", "SendLimitedMs")]
+                stats = [f"{busy / 1000:.2f}", *(f"{100 * n / busy:.1f}%" for n in totals)] if busy else ["—"] * 3
+                lines.append(f"| {links[mode]} | {carriers[transport]} | {sender} | {len(included)}/{len(trials)} "
+                             f"| {' | '.join(stats)} |")
     lines += ["", "CPU covers each process during the timed workload, including any failed calls.",
               "See `summary.csv` for individual trials and `reports.jsonl` for receipt and failure details.", ""]
     return "\n".join(lines)
@@ -278,7 +354,10 @@ def consume(stream, trials, mode, digests, image, raw, table, *, rows=None):
         table.flush()
         if rows is not None:
             rows.append(result)
-        failed += result["status"] == "fail"
+        missing_profile = result.get("tcpSamples") == ""
+        if missing_profile:
+            print(tag, "TCP profile unavailable", file=sys.stderr)
+        failed += result["status"] == "fail" or missing_profile
         print(tag, result["status"], result["verified"], "verified of", result["attempted"],
               result["verifiedRps"] if result["complete"] else "incomplete", flush=True)
     require(not stream.read(1), "Unexpected extra packet report")

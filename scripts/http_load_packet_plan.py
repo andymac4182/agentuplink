@@ -1,14 +1,14 @@
 """Matched direct HTTP trials, grouped by the network namespace they share."""
 
 SMOKE_LINKS = {"smoke": "delay", "smoke-wide": "wide", "smoke-access": "access", "smoke-loss": "loss"}
-SUITES = (*SMOKE_LINKS, "post", "concurrency", "wide", "edge", "rotate", "wide-rotate", "access", "loss")
+SUITES = (*SMOKE_LINKS, "post", "concurrency", "tcp", "wide", "edge", "rotate", "wide-rotate", "access", "loss")
 SOURCES = (
     "scripts/http-load.py", "scripts/http-load.cjs", "scripts/http-load-metrics.cjs",
     "scripts/http-load-report.cjs", "scripts/http-load-origin.cjs", "scripts/http-load-demo.cjs",
     "scripts/http_load_udp.py", "scripts/http_load_packet_run.py", "scripts/http_load_packet_plan.py",
-    "scripts/http_load_packet_probe.py", "deploy/aws/local_demo.py", "deploy/aws/prepare.py",
-    "deploy/aws/status.py", "examples/cloudfront-relay.toml", "examples/http-proxy-client.toml",
-    "examples/m6-catalog-proxy.toml",
+    "scripts/http_load_packet_probe.py", "scripts/http_load_packet_tcp.py", "deploy/aws/local_demo.py",
+    "deploy/aws/prepare.py", "deploy/aws/status.py", "examples/cloudfront-relay.toml",
+    "examples/http-proxy-client.toml", "examples/m6-catalog-proxy.toml",
 )
 TRANSPORTS = ("websocket", "masque-h2", "masque")
 SMALL = ["--http-open-profile", "small-256"]
@@ -57,6 +57,12 @@ def access_trials():
 def plan(suite: str) -> list[tuple[str, list[Trial]]]:
     if suite in SMOKE_LINKS:
         return [(SMOKE_LINKS[suite], series(suite, TRANSPORTS, SMALL + calls("small", 8, 3, 4, 100, 1)))]
+    if suite == "tcp":
+        # Match the POST work across TCP buffer settings. Alternate which
+        # network and carrier starts each round. Sampling is opt-in.
+        args = SMALL + calls("medium", 240, 30, 64, 1100) + EARLY + TARGET
+        return [(mode, series(f"tcp-{mode}-{i+1}", order(i, TRANSPORTS[:2]), args))
+                for i in range(3) for mode in order(i, ("delay", "wide"))]
     if suite == "concurrency":
         # Each width sees all three carrier orders and a different position
         # in every round. Keep payload, target, caller and TCP limits fixed.
