@@ -17,9 +17,11 @@ use futures_util::{SinkExt, Stream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tunnel_masque::WindowProfile;
 
+mod duplex;
+
 use super::{
-    DeviceAuthentication, DeviceSocketAdmission, HttpState, MAX_CONTROL_BYTES, cluster_is_ready,
-    handle_control_ingress, handle_data_ingress,
+    DeviceAuthentication, DeviceSocketAdmission, HttpState, MAX_CONTROL_BYTES, RelayHandle,
+    TaskClosureCause, cluster_is_ready, handle_control_ingress, handle_data_ingress,
 };
 
 /// A device carrier after its authentication profile has been selected.
@@ -40,6 +42,28 @@ impl DeviceSocket {
         match self {
             Self::WebSocket(socket) => socket.send(message).await.is_ok(),
             Self::Masque(socket) => socket.send(to_masque_message(message)).await.is_ok(),
+        }
+    }
+
+    /// A flow-controlled data send must leave the inbound direction live.
+    /// Control and forwarded pumps use their own delivery rules.
+    pub(super) async fn send_data(
+        &mut self,
+        message: Message,
+        carrier: &crate::actor::CarrierKey,
+        handle: &RelayHandle,
+    ) -> Result<(), TaskClosureCause> {
+        match self {
+            Self::WebSocket(socket) => socket
+                .send(message)
+                .await
+                .map_err(|_| TaskClosureCause::WriteFailed),
+            Self::Masque(socket) => {
+                duplex::send_with_reads(socket, to_masque_message(message), |bytes| async move {
+                    let _ = handle.inbound_data(carrier.clone(), bytes).await;
+                })
+                .await
+            }
         }
     }
 }

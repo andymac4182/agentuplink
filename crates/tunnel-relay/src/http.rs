@@ -5477,7 +5477,14 @@ async fn handle_data(
                     Some(Ok(Message::Binary(bytes))) if bytes.len() <= tunnel_protocol::frame::MAX_FRAME_LEN => {
                         let _ = handle.inbound_data(carrier.clone(), bytes).await;
                     }
-                    Some(Ok(Message::Ping(payload))) => { if !send_device_socket(&mut socket, Message::Pong(payload)).await { closure_cause = TaskClosureCause::WriteFailed; break; } }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if let Err(cause) =
+                            socket.send_data(Message::Pong(payload), &carrier, &handle).await
+                        {
+                            closure_cause = cause;
+                            break;
+                        }
+                    }
                     // The answer to a keepalive Ping; it carries nothing.
                     Some(Ok(Message::Pong(_))) => {}
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => { closure_cause = TaskClosureCause::PeerClosed; break; }
@@ -5491,9 +5498,16 @@ async fn handle_data(
                 match outbound {
                     Some(crate::actor::DataOutbound::Binary(bytes)) => {
                         let (bytes, mut charge) = bytes.into_parts();
-                        let sent = send_device_socket(&mut socket, Message::Binary(bytes.into())).await;
+                        let sent = socket.send_data(
+                            Message::Binary(bytes.into()),
+                            &carrier,
+                            &handle,
+                        ).await;
                         charge.release();
-                        if !sent { closure_cause = TaskClosureCause::WriteFailed; break; }
+                        if let Err(cause) = sent {
+                            closure_cause = cause;
+                            break;
+                        }
                     }
                     Some(crate::actor::DataOutbound::Barrier(done)) => {
                         handle.complete_writer_barrier(&carrier, done);
@@ -5502,7 +5516,12 @@ async fn handle_data(
                 }
             }
             _ = pings.tick() => {
-                if !send_device_socket(&mut socket, Message::Ping(Default::default())).await { closure_cause = TaskClosureCause::WriteFailed; break; }
+                if let Err(cause) =
+                    socket.send_data(Message::Ping(Default::default()), &carrier, &handle).await
+                {
+                    closure_cause = cause;
+                    break;
+                }
             }
         }
     }
