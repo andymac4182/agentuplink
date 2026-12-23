@@ -5,12 +5,17 @@
 use crate::{Error, Message, Role, WindowProfile, client::ClientGuard, codec, target::Association};
 use bytes::{Buf, Bytes};
 use futures_util::{Sink, Stream, sink, stream};
+use progress::{Half, Progress};
 use std::{
     net::SocketAddr,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
 };
+
+mod progress;
+#[cfg(test)]
+mod tests;
 
 pub(crate) type ClientStream = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 pub(crate) type ServerStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
@@ -150,6 +155,28 @@ enum Heartbeat {
     Listening,
     Queued(Bytes),
     Flushing(Bytes),
+    Delivered(Bytes),
+}
+
+impl Heartbeat {
+    /// Either half may complete a Pong. Keep the Ping for the stream and
+    /// finish the reply before accepting another application message.
+    fn poll_reply(
+        &mut self,
+        mut writer: Pin<&mut (dyn Sink<Message, Error = Error> + Send)>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Error>> {
+        if let Self::Queued(bytes) = self {
+            std::task::ready!(writer.as_mut().poll_ready(cx))?;
+            writer.as_mut().start_send(Message::Pong(bytes.clone()))?;
+            *self = Self::Flushing(std::mem::take(bytes));
+        }
+        if let Self::Flushing(bytes) = self {
+            std::task::ready!(writer.poll_flush(cx))?;
+            *self = Self::Delivered(std::mem::take(bytes));
+        }
+        Poll::Ready(Ok(()))
+    }
 }
 
 /// One authenticated control or data association. There is no independent
@@ -162,6 +189,7 @@ pub struct Socket {
     _client: Option<Box<dyn Send>>,
     close_sent: bool,
     heartbeat: Heartbeat,
+    progress: Progress,
 }
 
 impl Socket {
@@ -327,6 +355,7 @@ impl Socket {
             _client: guard,
             close_sent: false,
             heartbeat: Heartbeat::Manual,
+            progress: Progress::default(),
         }
     }
 }
@@ -346,15 +375,12 @@ impl Stream for Socket {
                     }
                     other => return Poll::Ready(other),
                 },
-                Heartbeat::Queued(bytes) => {
-                    ready!(this.writer.as_mut().poll_ready(cx))?;
-                    this.writer
-                        .as_mut()
-                        .start_send(Message::Pong(bytes.clone()))?;
-                    this.heartbeat = Heartbeat::Flushing(bytes.clone());
+                Heartbeat::Queued(_) | Heartbeat::Flushing(_) => {
+                    ready!(this.progress.poll(Half::Stream, cx, |cx| {
+                        this.heartbeat.poll_reply(this.writer.as_mut(), cx)
+                    }))?;
                 }
-                Heartbeat::Flushing(bytes) => {
-                    ready!(this.writer.as_mut().poll_flush(cx))?;
+                Heartbeat::Delivered(bytes) => {
                     let ping = Message::Ping(bytes.clone());
                     this.heartbeat = Heartbeat::Listening;
                     return Poll::Ready(Some(Ok(ping)));
@@ -367,23 +393,31 @@ impl Stream for Socket {
 impl Sink<Message> for Socket {
     type Error = Error;
 
-    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
+    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         if self.close_sent {
             return Poll::Ready(Err(Error::Closed));
         }
-        self.writer.as_mut().poll_ready(cx)
+        let this = self.get_mut();
+        this.progress.poll(Half::Sink, cx, |cx| {
+            std::task::ready!(this.heartbeat.poll_reply(this.writer.as_mut(), cx))?;
+            this.writer.as_mut().poll_ready(cx)
+        })
     }
 
     fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Error> {
-        if self.close_sent {
+        if self.close_sent || !matches!(self.progress, Progress::Idle) {
             return Err(Error::Closed);
         }
         self.close_sent = matches!(item, Message::Close(_));
         self.writer.as_mut().start_send(item)
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
-        self.writer.as_mut().poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
+        let this = self.get_mut();
+        this.progress.poll(Half::Sink, cx, |cx| {
+            std::task::ready!(this.heartbeat.poll_reply(this.writer.as_mut(), cx))?;
+            this.writer.as_mut().poll_flush(cx)
+        })
     }
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
@@ -392,6 +426,8 @@ impl Sink<Message> for Socket {
             std::task::ready!(self.as_mut().poll_ready(cx))?;
             self.as_mut().start_send(Message::Close(None))?;
         }
-        self.writer.as_mut().poll_close(cx)
+        let this = self.get_mut();
+        this.progress
+            .poll(Half::Sink, cx, |cx| this.writer.as_mut().poll_close(cx))
     }
 }

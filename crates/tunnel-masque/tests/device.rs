@@ -4,14 +4,21 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, SanType};
 use std::{
+    future::{Future, poll_fn},
     net::Ipv4Addr,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
-use tokio::{net::TcpListener, task::JoinSet, time::timeout};
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, oneshot},
+    task::JoinSet,
+    time::timeout,
+};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tunnel_identity::{
@@ -336,6 +343,117 @@ async fn closing_the_sink_sends_one_terminal_message() {
     })
     .await
     .expect("close timed out");
+}
+
+const SATURATED_PACKET_BYTES: usize = 64 * 1024;
+const TAIL_PACKET_TAG: u8 = 0xee;
+
+fn saturated_packet(tag: u8) -> Message {
+    Message::Binary(Bytes::from(vec![tag; SATURATED_PACKET_BYTES]))
+}
+
+#[tokio::test]
+async fn split_auto_pong_survives_a_stalled_data_write_on_both_carriers() {
+    for carrier in [Carrier::H2, Carrier::H3] {
+        timeout(Duration::from_secs(12), async {
+            // Let the handler hand the accepted socket to this test. The
+            // server side deliberately does not poll it until the client has
+            // observed a real Pending send below.
+            let (accepted_tx, mut accepted_rx) = mpsc::channel::<(Socket, oneshot::Sender<()>)>(1);
+            let handler: Handler = Arc::new(move |incoming| {
+                let accepted_tx = accepted_tx.clone();
+                Box::pin(async move {
+                    let (done_tx, done_rx) = oneshot::channel();
+                    let socket = incoming.accept(MAX_FRAME_LEN).await.unwrap();
+                    accepted_tx.send((socket, done_tx)).await.unwrap();
+                    // H2 closes the carrier when its handler returns.
+                    done_rx.await.unwrap();
+                })
+            });
+            let fixture = Fixture::start("device", handler).await;
+            let (stalled_tx, stalled_rx) = oneshot::channel::<()>();
+            let (resume_tx, resume_rx) = oneshot::channel::<()>();
+            let mut client = dial(
+                carrier,
+                fixture.port,
+                fixture.client.clone(),
+                Role::Data,
+                Some("fixture"),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{carrier:?} handshake failed: {error}"));
+            let (mut server, done_tx) = timeout(Duration::from_secs(2), accepted_rx.recv())
+                .await
+                .expect("server admission timed out")
+                .expect("server admission channel closed");
+
+            client.enable_auto_pong();
+            let (mut writer, mut reader) = client.split();
+            let ping = Bytes::from_static(b"overlap");
+            let reader_ping = ping.clone();
+
+            let mut reader_task = tokio::spawn(async move {
+                assert_eq!(
+                    reader.next().await.unwrap().unwrap(),
+                    Message::Ping(reader_ping)
+                );
+                reader
+            });
+
+            let writer_task = tokio::spawn(async move {
+                for tag in 1..=3 {
+                    writer.send(saturated_packet(tag)).await.unwrap();
+                }
+                // Four 64 KiB payloads plus framing exceed the 256 KiB
+                // stream window. Observe Pending without a timer that
+                // might itself wake a writer stranded by a missing signal.
+                {
+                    let mut fourth = std::pin::pin!(writer.send(saturated_packet(4)));
+                    let initial = poll_fn(|cx| Poll::Ready(fourth.as_mut().poll(cx))).await;
+                    assert!(initial.is_pending());
+                    stalled_tx.send(()).unwrap();
+                    fourth.await.unwrap();
+                }
+
+                // The server releases this tail only after seeing the Pong.
+                resume_rx.await.unwrap();
+                writer
+                    .send(saturated_packet(TAIL_PACKET_TAG))
+                    .await
+                    .unwrap();
+                writer.send(Message::Close(None)).await.unwrap();
+            });
+
+            stalled_rx.await.unwrap();
+            server.send(Message::Ping(ping.clone())).await.unwrap();
+            // The stream reports the Ping only after its Pong has flushed.
+            // Time the join handle, so neither socket task inherits a timer.
+            assert!(
+                timeout(Duration::from_millis(50), &mut reader_task)
+                    .await
+                    .is_err(),
+                "Ping completed while both the data and Pong were still blocked"
+            );
+            for tag in 1..=4 {
+                assert_eq!(server.next().await.unwrap().unwrap(), saturated_packet(tag));
+            }
+            assert_eq!(server.next().await.unwrap().unwrap(), Message::Pong(ping));
+            resume_tx.send(()).unwrap();
+            assert_eq!(
+                server.next().await.unwrap().unwrap(),
+                saturated_packet(TAIL_PACKET_TAG)
+            );
+            assert_eq!(server.next().await.unwrap().unwrap(), Message::Close(None));
+            server.send(Message::Close(None)).await.unwrap();
+            writer_task.await.unwrap();
+            let mut reader = reader_task.await.unwrap();
+            assert_eq!(reader.next().await.unwrap().unwrap(), Message::Close(None));
+            done_tx.send(()).unwrap();
+            fixture.shutdown().await;
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{carrier:?} split auto-Pong case timed out"));
+    }
 }
 
 #[tokio::test]
