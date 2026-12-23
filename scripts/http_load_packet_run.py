@@ -58,11 +58,13 @@ def measure(mode, args, observed, digests, *, tcp=False):
             delay["resourceStartMs"] = (resource_start - clock_start) // 1_000_000
             if tcp:
                 # Discard the first 250 ms for parallel worker alignment and
-                # use only the interior of the timed workload, excluding drain.
+                # keep the timed aggregate separate from the final drain.
                 elapsed_ms = min(1000 * seconds, row["steps"][0]["elapsedMs"])
                 try:
-                    delay["tcpInfo"] = reduce_samples(
-                        snapshots, resource_start + 250_000_000, resource_start + int(elapsed_ms * 1e6))
+                    delay["tcpInfo"], delay["tcpProgress"] = reduce_samples(
+                        snapshots, resource_start + 250_000_000, resource_start + int(elapsed_ms * 1e6),
+                        origin_ns=resource_start,
+                        drain_end_ns=resource_start + int(row["steps"][0]["elapsedMs"] * 1e6))
                 except RuntimeError as error:
                     print(str(error), file=sys.stderr)
                     delay["tcpInfo"] = None

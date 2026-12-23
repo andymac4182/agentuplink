@@ -300,7 +300,7 @@ class TcpObservations(unittest.TestCase):
     def test_largest_bidirectional_data_flow_excludes_setup_and_teardown(self):
         times = [(i * 10**9, i * 10**9 + 5, tcp.snapshot(self.rows(i) + self.rows(0, 31002)))
                  for i in range(5)]
-        result = tcp.reduce_samples(times, 1, 4 * 10**9)
+        result, _ = tcp.reduce_samples(times, 1, 4 * 10**9)
         self.assertEqual(result["samples"], 3)
         for direction in ("toRelay", "toExit"):
             self.assertEqual(result[direction], {
@@ -323,6 +323,75 @@ class TcpObservations(unittest.TestCase):
         self.assertIn("Relay | 0/1 | — | — | —", packets.comparison([{**row, **missing}]))
         with self.assertRaises(RuntimeError):
             packets.tcp_summary("post-1-websocket", {"tcpInfo": result})
+
+    def test_progress_has_redacted_directional_timed_and_drain_samples(self):
+        samples = [(i * 10**9, i * 10**9 + 5, tcp.snapshot(self.rows(i)))
+                   for i in range(1, 7)]
+        info, progress = tcp.reduce_samples(samples, 10**9, 3 * 10**9 + 5, drain_end_ns=7 * 10**9)
+        self.assertEqual(info, tcp.reduce_samples(samples, 10**9, 3 * 10**9 + 5)[0])
+        timed = progress["timed"]
+        drain = progress["drain"]
+        self.assertEqual([row["offsetMs"] for row in timed], [0, 1000, 2000])
+        self.assertEqual(timed[-1]["toExit"]["ackedBytes"], 2000)
+        self.assertEqual(timed[-1]["toExit"]["busyMs"], 1400)
+        self.assertEqual(timed[-1]["toExit"]["sendQBytes"], 42)
+        self.assertEqual(timed[-1]["toExit"]["peerRecvQBytes"], 0)
+        self.assertNotIn("drainStop", progress)
+        self.assertEqual([row["offsetMs"] for row in drain], [3000, 4000, 5000])
+        self.assertEqual(drain[-1]["toRelay"]["ackedBytes"], 5000)
+        self.assertEqual(drain[-1]["toRelay"]["notsentBytes"], 600)
+        self.assertEqual(drain[-1]["toRelay"]["sendWindowBytes"], 5242880)
+        self.assertNotIn("31001", repr(progress))
+        self.assertNotIn("127.0.0.1", repr(progress))
+
+    def test_progress_stops_drain_at_socket_change_or_counter_regression(self):
+        changed = [(i * 10**9, i * 10**9 + 5,
+                    tcp.snapshot(self.rows(i) if i < 5 else self.rows(i) + self.rows(0, 31002)))
+                   for i in range(1, 7)]
+        _, progress = tcp.reduce_samples(changed, 10**9, 3 * 10**9 + 5, drain_end_ns=7 * 10**9)
+        self.assertEqual(len(progress["drain"]), 1)
+        self.assertEqual(progress["drainStop"], "socket_change")
+        self.assertNotIn("31002", repr(progress))
+
+        regression = [(i * 10**9, i * 10**9 + 5,
+                       tcp.snapshot(self.rows(i if i < 4 else 2)))
+                      for i in range(1, 6)]
+        _, progress = tcp.reduce_samples(regression, 10**9, 3 * 10**9 + 5, drain_end_ns=6 * 10**9)
+        self.assertEqual(progress["drain"], [])
+        self.assertEqual(progress["drainStop"], "counter_regression")
+
+    def test_progress_reports_missing_drain_and_rejects_missing_timed_samples(self):
+        samples = [(i * 10**9, i * 10**9 + 5, tcp.snapshot(self.rows(i)))
+                   for i in range(1, 4)]
+        _, progress = tcp.reduce_samples(samples, 10**9, 3 * 10**9 + 5, drain_end_ns=6 * 10**9)
+        self.assertEqual(progress["drain"], [])
+        self.assertEqual(progress["drainStop"], "no_sample")
+        with self.assertRaisesRegex(RuntimeError, "Too few TCP samples"):
+            tcp.reduce_samples(samples[:2], 1 * 10**9, 3 * 10**9 + 5)
+
+    def test_trace_alignment_crossing_missing_window_and_bounds(self):
+        def sample(i, start, end):
+            raw = self.rows(i).replace(b" snd_wnd:5242880", b"").replace(b"0 32 ", b"100 32 ")
+            return start * 10**6, end * 10**6, tcp.snapshot(raw)
+
+        samples = [sample(i, i * 1000, i * 1000 + 5) for i in range(5)]
+        info, result = tcp.reduce_samples(samples, 250 * 10**6, 4002 * 10**6,
+                                          origin_ns=0, drain_end_ns=6000 * 10**6)
+        self.assertEqual(info["samples"], 3)
+        self.assertEqual(result["timed"][0]["offsetMs"], 1000)
+        self.assertEqual(result["drainStop"], "no_sample")
+        self.assertIsNone(result["timed"][0]["toExit"]["sendWindowBytes"])
+        self.assertEqual(result["timed"][0]["toExit"]["peerRecvQBytes"], 100)
+        samples += [sample(5, 5000, 5003), sample(6, 5002, 5006)]
+        _, result = tcp.reduce_samples(samples, 250 * 10**6, 4002 * 10**6,
+                                       origin_ns=0, drain_end_ns=6000 * 10**6)
+        self.assertEqual(result["drainStop"], "nonsequential")
+        self.assertEqual([s["offsetMs"] for s in result["drain"]], [5000])
+        self.assertEqual(result["drain"][0]["toExit"]["ackedBytes"], 4000)
+        with self.assertRaisesRegex(RuntimeError, "Too many TCP samples"):
+            tcp.reduce_samples(samples * 32, 0, 10**9)
+        with self.assertRaisesRegex(RuntimeError, "boundaries"):
+            tcp.reduce_samples(samples, 0, 10**9, drain_end_ns=0)
 
     def test_no_counter_reversal_socket_change_tie_or_missing_direction(self):
         frames = [self.rows(1), self.rows(2), self.rows(3)]
@@ -356,7 +425,7 @@ class TcpObservations(unittest.TestCase):
 
     def test_missing_optional_send_window_and_invalid_counts(self):
         views = [(i, i, tcp.snapshot(self.rows(i).replace(b"snd_wnd:5242880", b""))) for i in range(3)]
-        info = tcp.reduce_samples(views, 0, 5)
+        info, _ = tcp.reduce_samples(views, 0, 5)
         info["spanMs"] = 2000
         tag = "tcp-wide-2-masque-h2"
         self.assertEqual(packets.tcp_summary(tag, {"tcpInfo": info})["toExitMedianSendWindowBytes"], "")

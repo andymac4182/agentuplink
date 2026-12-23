@@ -12,13 +12,15 @@ from http_load_packet_probe import LOOPBACK, PORT, require
 
 
 DIRECTIONS = ("toExit", "toRelay")
-CUMULATIVE = ("bytes_acked", "busy", "rwnd_limited", "sndbuf_limited", "retrans")
-METRICS = (*CUMULATIVE, "notsent", "cwnd", "mss", "snd_wnd")
+COUNTERS = {"bytes_acked": "ackedBytes", "busy": "busyMs", "rwnd_limited": "receiveLimitedMs",
+            "sndbuf_limited": "sendLimitedMs", "retrans": "retransmits"}
+METRICS = (*COUNTERS, "notsent", "cwnd", "mss", "snd_wnd")
 MAX_OUTPUT = 128 * 1024
+MAX_PROGRESS_SAMPLES = 220
 
 
 def snapshot(output):
-    """Index the two directions in memory. Only aggregates leave the fixture."""
+    """Index the two directions in memory. Only numeric counters leave the fixture."""
     require(len(output) <= MAX_OUTPUT, "TCP sample too large")
     records = {}
     require(output.isascii(), "Invalid TCP sample")
@@ -28,7 +30,8 @@ def snapshot(output):
             continue
         if parts[0] == "ESTAB":
             parts.pop(0)
-        require(len(parts) >= 4 and len(line) <= 8192 and all(q.isdecimal() for q in parts[:2]),
+        require(len(parts) >= 4 and len(line) <= 8192
+                and all(q.isdecimal() and len(q) <= 18 for q in parts[:2]),
                 "Invalid TCP sample")
         local, peer = parts[2:4]
         endpoint = f"{LOOPBACK}:{PORT}"
@@ -36,8 +39,8 @@ def snapshot(output):
         other = peer if local == endpoint else local
         host, _, port = other.rpartition(":")
         require((local == endpoint) != (peer == endpoint) and host == LOOPBACK
-                and port.isdecimal() and 0 < int(port) <= 65535, "Unexpected TCP sample")
-        fields = {}
+                and port.isdecimal() and len(port) <= 5 and 0 < int(port) <= 65535, "Unexpected TCP sample")
+        fields = {"_recv_q": int(parts[0]), "_send_q": int(parts[1])}
         for token in parts[4:]:
             name, sep, value = token.partition(":")
             if not sep or name not in METRICS:
@@ -69,9 +72,58 @@ def read_sample():
     return before, after, snapshot(raw)
 
 
-def reduce_samples(samples, start_ns, end_ns):
+def _delta(row, baseline):
+    return {label: row.get(key, 0) - baseline.get(key, 0) for key, label in COUNTERS.items()}
+
+
+def _progress(timed, tail, selected, origin_ns, end_ns, drain_end_ns):
+    # Reuse the selected data connection and the first timed counters as a
+    # single baseline. An ACK is TCP progress only, never an origin receipt.
+    baseline = timed[0][2]
+
+    def point(at, values):
+        record = {"offsetMs": round((at - origin_ns) / 1e6, 3)}
+        for side, peer in (("toExit", "toRelay"), ("toRelay", "toExit")):
+            current = values[selected, side]
+            record[side] = dict(
+                **_delta(current, baseline[selected, side]),
+                notsentBytes=current.get("notsent", 0),
+                sendWindowBytes=current.get("snd_wnd"),
+                sendQBytes=current["_send_q"],
+                peerRecvQBytes=values[selected, peer]["_recv_q"],
+            )
+        return record
+
+    progress = {"timed": [point(a, values) for a, _, values in timed], "drain": []}
+    # Teardown must never erase or extend the timed aggregate. Stop at
+    # the first ambiguous transition, including one across the boundary.
+    _, previous_end, previous = timed[-1]
+    for a, b, values in tail:
+        if a <= previous_end or a > b:
+            progress["drainStop"] = "nonsequential"
+            break
+        if values.keys() != baseline.keys():
+            progress["drainStop"] = "socket_change"
+            break
+        if any(values[selected, side].get(key, 0) < previous[selected, side].get(key, 0)
+               for side in DIRECTIONS for key in COUNTERS):
+            progress["drainStop"] = "counter_regression"
+            break
+        previous_end, previous = b, values
+        if a >= end_ns:  # Keep samples straddling the boundary out of both phases.
+            progress["drain"].append(point(a, values))
+    if drain_end_ns > end_ns and not progress["drain"]:
+        progress.setdefault("drainStop", "no_sample")
+    return progress
+
+
+def reduce_samples(samples, start_ns, end_ns, *, drain_end_ns=None, origin_ns=None):
     # Discard snapshots that touch setup or teardown. The 30 s POST workload
     # has no planned rotation. A changed socket set invalidates the sample.
+    require(len(samples) <= MAX_PROGRESS_SAMPLES, "Too many TCP samples")
+    origin_ns = start_ns if origin_ns is None else origin_ns
+    drain_end_ns = end_ns if drain_end_ns is None else drain_end_ns
+    require(origin_ns <= start_ns <= end_ns <= drain_end_ns, "Invalid TCP sample boundaries")
     timed = [(a, b, rows) for a, b, rows in samples if start_ns <= a <= b <= end_ns]
     require(len(timed) >= 3, "Too few TCP samples")
     require(all(b < c for (_, b, _), (c, _, _) in zip(timed, timed[1:])),
@@ -95,22 +147,20 @@ def reduce_samples(samples, start_ns, end_ns):
                 "Ambiguous TCP data connection")
         selected = port
         rows = [values[port, direction] for _, _, values in timed]
-        for name in CUMULATIVE:
+        for name in COUNTERS:
             require(all(a.get(name, 0) <= b.get(name, 0) for a, b in zip(rows, rows[1:])),
                     "TCP counter moved backwards")
 
-        def diff(name):
-            return rows[-1].get(name, 0) - rows[0].get(name, 0)
-
-        require(diff("busy") > 0 and all(r.get("cwnd") and r.get("mss") for r in rows),
+        delta = _delta(rows[-1], rows[0])
+        require(delta["busyMs"] > 0 and all(r.get("cwnd") and r.get("mss") for r in rows),
                 "Incomplete TCP diagnostics")
-        result[direction] = dict(ackedBytes=diff("bytes_acked"), busyMs=diff("busy"),
-                                 receiveLimitedMs=diff("rwnd_limited"), sendLimitedMs=diff("sndbuf_limited"),
-                                 retransmits=diff("retrans"), peakUnsentBytes=max(r.get("notsent", 0) for r in rows),
+        result[direction] = dict(**delta,
+                                 peakUnsentBytes=max(r.get("notsent", 0) for r in rows),
                                  medianCongestionBytes=median(r["cwnd"] * r["mss"] for r in rows),
                                  medianSendWindowBytes=median(r.get("snd_wnd", 0) for r in rows)
                                  if any("snd_wnd" in r for r in rows) else None)
-    return result
+    tail = ((a, b, rows) for a, b, rows in samples if end_ns < b <= drain_end_ns)
+    return result, _progress(timed, tail, selected, origin_ns, end_ns, drain_end_ns)
 
 
 @contextmanager
@@ -120,7 +170,7 @@ def observe_tcp():
 
     def collect():
         # Each 30 s run has an additional 180 s process timeout.
-        while len(samples) < 220 and not stop.wait(1):
+        while len(samples) < MAX_PROGRESS_SAMPLES and not stop.wait(1):
             try:
                 samples.append(read_sample())
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
