@@ -58,6 +58,95 @@ const PHASE: Duration = Duration::from_secs(10);
 // finish inside the client's 60 s OWNER_BUSY window.
 const RELEASE_BOUND: Duration = Duration::from_secs(DEVICE_CONTROL_IDLE_TIMEOUT.as_secs() + 5);
 
+// These two ignored gates run in their own test processes. Unlike the
+// harness binary, a library test has no subscriber on the relay workers.
+// Capture only the save watchdog's fixed fields. A post-failure snapshot
+// cannot separate slow file I/O from a delayed worker or an earlier pass.
+fn membership_save_event(meta: &tracing::Metadata<'_>) -> bool {
+    let fields = meta.fields();
+    meta.is_event()
+        && meta.target() == "tunnel_relay::membership_runtime"
+        && meta.level() == &tracing::Level::WARN
+        && ["phase", "outcome", "elapsed_ms"]
+            .iter()
+            .all(|name| fields.field(name).is_some())
+        && fields.iter().all(|field| {
+            matches!(
+                field.name(),
+                "message"
+                    | "phase"
+                    | "outcome"
+                    | "elapsed_ms"
+                    | "spawn_to_start_ms"
+                    | "writer_queue_ms"
+                    | "read_ms"
+                    | "file_write_ms"
+                    | "file_sync_ms"
+                    | "rename_ms"
+                    | "parent_sync_ms"
+                    | "completion_scheduling_ms"
+            )
+        })
+}
+
+fn membership_deadline_log<W>(writer: W) -> impl tracing::Subscriber + Send + Sync
+where
+    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+{
+    use tracing_subscriber::{filter::filter_fn, prelude::*};
+    let timings = tracing_subscriber::fmt::layer()
+        .json()
+        .with_current_span(false)
+        .with_span_list(false)
+        .with_writer(writer)
+        .with_filter(filter_fn(membership_save_event));
+    tracing_subscriber::registry().with(timings)
+}
+
+fn observe_membership_save_timeouts() {
+    // Keep an existing host subscriber if the gates share a test process.
+    let _ = tracing::subscriber::set_global_default(membership_deadline_log(std::io::stderr));
+}
+
+#[test]
+fn forwarded_gate_logs_only_membership_watchdog_fields() {
+    let writes = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&writes);
+    let log = membership_deadline_log(move || {
+        seen.fetch_add(1, Ordering::Relaxed);
+        std::io::sink()
+    });
+    tracing::subscriber::with_default(log, || {
+        const TARGET: &str = "tunnel_relay::membership_runtime";
+        tracing::warn!(phase = "other", outcome = "ok", elapsed_ms = 2200);
+        tracing::warn!(target: TARGET, error = "unrelated");
+        tracing::warn!(
+            target: TARGET,
+            phase = "membership_version_state_save",
+            outcome = "error",
+            elapsed_ms = 2200,
+            path = "omitted"
+        );
+        assert_eq!(writes.load(Ordering::Relaxed), 0);
+        tracing::warn!(
+            target: TARGET,
+            phase = "membership_version_state_save",
+            outcome = "ok",
+            elapsed_ms = 2200,
+            file_sync_ms = 2100,
+            "late save"
+        );
+        tracing::warn!(
+            target: TARGET,
+            phase = "membership_version_state_save",
+            outcome = "join_failed",
+            elapsed_ms = 2201,
+            "join failed"
+        );
+        assert_eq!(writes.load(Ordering::Relaxed), 2);
+    });
+}
+
 // Observe only after the scenario has already failed, before shutdown
 // withdraws trust. These are local snapshots and may postdate the cause.
 // Do not probe the route, wait for another refresh or print backend errors.
@@ -88,6 +177,7 @@ fn report_forwarded_failure(cluster: &ProductionCluster) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires TEST_REDIS_URL; real three-relay device-control liveness acceptance"]
 async fn m6c68_forwarded_control_releases_a_blackholed_device_and_reconnects() {
+    observe_membership_save_timeouts();
     let mut harness = Harness::start(
         HarnessOptions::from_env()
             .expect("harness options")
