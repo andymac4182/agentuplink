@@ -2,6 +2,7 @@
 //! Advance the clocks independently without relying on a short real-time race.
 
 use super::*;
+use tunnel_protocol::MAX_AUTHORIZATION_MESSAGE_BYTES;
 
 #[test]
 fn http_refreshes_spread_across_five_ticks_without_moving_either_expiry() {
@@ -262,4 +263,273 @@ async fn http_refreshes_prioritize_earliest_dual_clock_deadline() {
     let mut expected = vec![63, 62, 64];
     expected.extend(1..=13);
     assert_eq!(queued_ids, expected);
+}
+
+// A shared deadline orders the whole batch by stream ID. No timer needs
+// to fire while a test drains the writer.
+fn add_due_http(actor: &mut M2Actor, ids: std::ops::RangeInclusive<u64>) {
+    let start = Instant::now();
+    let wall = SystemTime::now();
+    let grant = DualDeadline::new(start, wall, Duration::from_millis(1_400)).unwrap();
+    let operation = DualDeadline::new(start, wall, Duration::from_secs(60)).unwrap();
+    for id in ids {
+        let mut stream = http_stream_with_request_fin(id);
+        stream.auth.transition(AuthEvent::Confirm).unwrap();
+        stream.auth.deadline = grant;
+        stream.auth.operation_deadline = operation;
+        actor.streams.insert(id, stream);
+    }
+}
+
+fn take_challenge(control: &mut mpsc::Receiver<crate::QueuedMessage>) -> AuthorizationChallenge {
+    let item = control.try_recv().expect("queued challenge");
+    let Message::Text(text) = &item.message else {
+        panic!("text control")
+    };
+    let ControlMessage::AuthorizationChallenge(challenge) =
+        decode_control(text.as_bytes()).unwrap()
+    else {
+        panic!("authorization challenge")
+    };
+    challenge
+}
+
+#[tokio::test]
+async fn http_writer_capacity_drains_only_the_current_batch_in_order() {
+    use futures_util::FutureExt as _;
+    let (mut actor, _key, _carrier, mut control) =
+        test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+    actor.http_open_256_enabled = true;
+    add_due_http(&mut actor, 1..=240);
+    actor.refresh_authorizations().await.unwrap();
+    let first = actor.pending_authorization_refresh.as_ref().unwrap();
+    assert_eq!(first.challenge.stream_id, 17);
+    let nonce = first.challenge.nonce.clone();
+    let deadline = first.auth_deadline;
+    let operation = actor.streams[&17].auth.operation_deadline;
+    // A newly due grant must wait for the next maintenance pass, even
+    // when a renewal unblocks many times before that pass.
+    add_due_http(&mut actor, 241..=241);
+    let writer = actor.control_queue.sender.clone();
+    let mut id = 1;
+    for _ in 0..28 {
+        assert_eq!(control.len(), 16);
+        assert!(actor.refresh_wake_eligible());
+        {
+            let mut wait = std::pin::pin!(wait_for_refresh_capacity(&writer));
+            for _ in 0..8 {
+                assert!(wait.as_mut().now_or_never().is_none());
+                let next = take_challenge(&mut control);
+                assert_eq!(next.stream_id, id);
+                if id == 17 {
+                    let auth = &actor.streams[&id].auth;
+                    assert_eq!(next.nonce, nonce);
+                    assert_eq!(auth.nonce, nonce);
+                    assert_eq!(auth.deadline.monotonic, deadline.monotonic);
+                    assert_eq!(auth.deadline.wall, deadline.wall);
+                    assert_eq!(auth.operation_deadline.monotonic, operation.monotonic);
+                    assert_eq!(auth.operation_deadline.wall, operation.wall);
+                }
+                id += 1;
+            }
+            assert_eq!(wait.as_mut().now_or_never(), Some(true));
+        }
+        assert_eq!(writer.capacity(), 8);
+        actor.resume_http_refreshes().await.unwrap();
+    }
+    for wanted in id..=240 {
+        assert_eq!(take_challenge(&mut control).stream_id, wanted);
+    }
+    assert!(control.is_empty());
+    assert_eq!(actor.control_queue.budget.current(), 0);
+    assert!(!actor.refresh_wake_eligible());
+    assert!(actor.pending_authorization_refresh.is_none());
+    assert!(actor.streams[&241].auth.is_current());
+    actor.refresh_authorizations().await.unwrap();
+    assert_eq!(take_challenge(&mut control).stream_id, 241);
+    assert!(control.is_empty());
+}
+
+#[tokio::test]
+async fn next_tick_reorders_the_tail_but_keeps_the_prepared_http_challenge_first() {
+    let (mut actor, _key, _carrier, mut control) =
+        test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 2);
+    actor.http_open_256_enabled = true;
+    add_due_http(&mut actor, 1..=5);
+    actor.refresh_authorizations().await.unwrap();
+    let nonce = actor
+        .pending_authorization_refresh
+        .as_ref()
+        .unwrap()
+        .challenge
+        .nonce
+        .clone();
+    // An earlier deadline appeared while the writer stayed full across
+    // a tick. The pending challenge takes precedence even over that one.
+    add_due_http(&mut actor, 6..=6);
+    let original = actor.streams[&4].auth.deadline;
+    actor.streams.get_mut(&6).unwrap().auth.deadline =
+        original.shorten(Duration::from_millis(1_200)).unwrap();
+    actor.refresh_authorizations().await.unwrap();
+    drain_control_messages(&mut control);
+    assert!(actor.refresh_wake_eligible());
+    actor.resume_http_refreshes().await.unwrap();
+    let first = take_challenge(&mut control);
+    assert_eq!(first.stream_id, 3);
+    assert_eq!(first.nonce, nonce);
+    assert_eq!(take_challenge(&mut control).stream_id, 6);
+    actor
+        .streams
+        .get_mut(&4)
+        .unwrap()
+        .auth
+        .transition(AuthEvent::Invalidate)
+        .unwrap();
+    assert!(!actor.refresh_wake_eligible());
+    actor.refresh_authorizations().await.unwrap();
+    assert_eq!(take_challenge(&mut control).stream_id, 5);
+    assert!(control.is_empty());
+    assert!(actor.pending_authorization_refresh.is_none());
+}
+
+#[tokio::test]
+async fn http_capacity_wait_yields_to_prior_controls_and_cancellation() {
+    use futures_util::FutureExt as _;
+    let (mut actor, _key, _carrier, mut control) =
+        test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 3);
+    actor.http_open_256_enabled = true;
+    add_due_http(&mut actor, 1..=6);
+    actor.refresh_authorizations().await.unwrap();
+    let writer = &actor.control_queue.sender;
+    assert_eq!(take_challenge(&mut control).stream_id, 1);
+    assert!(wait_for_refresh_capacity(writer).now_or_never().is_none());
+    assert_eq!(writer.capacity(), 1, "cancelled wait must return its slot");
+    drain_control_messages(&mut control);
+    assert!(actor.refresh_wake_eligible());
+    let budget = actor.control_queue.budget.clone();
+    let charge = budget.maximum - MAX_AUTHORIZATION_MESSAGE_BYTES + 1;
+    budget.reserve(charge).unwrap();
+    assert!(!actor.refresh_wake_eligible());
+    budget.release(charge);
+    let open = test_open(7);
+    let reservation = actor.reserve_pending_open(&open).unwrap();
+    actor.pending_open = Some(actor.prepare_pending_open(open, reservation).unwrap());
+    assert!(!actor.refresh_wake_eligible());
+    actor.pending_open = None;
+    actor
+        .defer_critical_control(
+            Message::Text("critical".into()),
+            actor.streams[&4].auth.deadline,
+        )
+        .unwrap();
+    assert!(!actor.refresh_wake_eligible());
+    actor.flush_pending_critical_controls().unwrap();
+    assert!(actor.refresh_wake_eligible());
+    actor.resume_http_refreshes().await.unwrap();
+    assert_eq!(
+        control.try_recv().unwrap().message,
+        Message::Text("critical".into())
+    );
+    assert_eq!(take_challenge(&mut control).stream_id, 4);
+    assert_eq!(take_challenge(&mut control).stream_id, 5);
+    assert!(actor.refresh_wake_eligible());
+    control.close();
+    assert!(!actor.refresh_wake_eligible());
+}
+
+#[tokio::test]
+async fn http_capacity_resume_skips_stale_ids_and_stops_at_other_operations() {
+    for other in ["echo_stream", FS_STREAM_OPERATION] {
+        let (mut actor, _key, _carrier, mut control) =
+            test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 3);
+        actor.http_open_256_enabled = true;
+        add_due_http(&mut actor, 1..=11);
+        actor.streams.get_mut(&10).unwrap().operation = other.to_owned();
+        actor.refresh_authorizations().await.unwrap();
+        drain_control_messages(&mut control);
+        actor.streams.remove(&5);
+        actor
+            .streams
+            .get_mut(&6)
+            .unwrap()
+            .auth
+            .transition(AuthEvent::Invalidate)
+            .unwrap();
+        actor
+            .streams
+            .get_mut(&7)
+            .unwrap()
+            .output
+            .transition(OutputEvent::FinSequenced)
+            .unwrap();
+        actor
+            .streams
+            .get_mut(&8)
+            .unwrap()
+            .auth
+            .operation_deadline
+            .wall = SystemTime::now();
+        assert!(actor.refresh_wake_eligible());
+        actor.resume_http_refreshes().await.unwrap();
+        assert_eq!(take_challenge(&mut control).stream_id, 4);
+        assert_eq!(take_challenge(&mut control).stream_id, 9);
+        assert!(control.is_empty());
+        assert!(!actor.refresh_wake_eligible());
+        assert!(actor.streams[&10].auth.is_current());
+        assert!(actor.streams[&11].auth.is_current());
+        actor.refresh_authorizations().await.unwrap();
+        assert!(actor.streams[&8].auth.invalidated());
+        assert_eq!(take_challenge(&mut control).stream_id, 10);
+        assert_eq!(take_challenge(&mut control).stream_id, 11);
+        assert!(control.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn capacity_wake_expires_a_blocked_challenge_on_either_clock() {
+    for wall in [true, false] {
+        let (mut actor, _key, _carrier, mut control) =
+            test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 1);
+        actor.http_open_256_enabled = true;
+        add_due_http(&mut actor, 1..=3);
+        actor.refresh_authorizations().await.unwrap();
+        assert_eq!(take_challenge(&mut control).stream_id, 1);
+        if wall {
+            actor
+                .pending_authorization_refresh
+                .as_mut()
+                .unwrap()
+                .auth_deadline
+                .wall = SystemTime::now();
+        } else {
+            actor.streams.get_mut(&2).unwrap().auth.deadline.monotonic = Instant::now();
+        }
+        assert!(actor.refresh_wake_eligible());
+        actor.resume_http_refreshes().await.unwrap();
+        assert!(actor.streams[&2].auth.invalidated());
+        assert_eq!(actor.auth_expired_streams, 1);
+        assert_eq!(take_challenge(&mut control).stream_id, 3);
+        assert!(!actor.refresh_wake_eligible());
+        assert!(control.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn refresh_wake_leaves_legacy_and_non_http_grants_on_the_timer() {
+    for (wide, operation) in [
+        (false, HTTP_FORWARD_OPERATION),
+        (true, "echo_stream"),
+        (true, FS_STREAM_OPERATION),
+    ] {
+        let (mut actor, _key, _carrier, mut control) =
+            test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 1);
+        actor.http_open_256_enabled = wide;
+        add_due_http(&mut actor, 1..=3);
+        actor.streams.get_mut(&2).unwrap().operation = operation.to_owned();
+        actor.refresh_authorizations().await.unwrap();
+        assert_eq!(take_challenge(&mut control).stream_id, 1);
+        assert!(!actor.refresh_wake_eligible());
+        actor.refresh_authorizations().await.unwrap();
+        assert_eq!(take_challenge(&mut control).stream_id, 2);
+    }
 }

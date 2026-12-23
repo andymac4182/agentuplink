@@ -2442,6 +2442,8 @@ struct M2Actor {
     // Keep only the first challenge blocked by the writer. Other streams
     // keep their existing deadlines and get a nonce when space returns.
     pending_authorization_refresh: Option<PendingAuthorizationRefresh>,
+    // Reuse the sorted batch only while the control writer is blocked.
+    remaining_http_refreshes: Option<DueRefreshes>,
     admission: Admission,
     /// Streams ended because their operation authorization lapsed.
     auth_expired_streams: u64,
@@ -2522,6 +2524,8 @@ struct PendingCriticalControl {
 }
 
 mod admission;
+mod authorization_refresh;
+use authorization_refresh::{DueRefreshes, wait_for_refresh_capacity};
 mod reserved_openings;
 use admission::{Admission, AdmissionEvent};
 mod recovery_state;
@@ -2722,6 +2726,7 @@ async fn run_m2_session(
         pending_open_queue: VecDeque::new(),
         openings: HttpOpenings::default(),
         pending_authorization_refresh: None,
+        remaining_http_refreshes: None,
         admission: Admission::Open,
         auth_expired_streams: 0,
         open_refusals_sent: crate::OpenRefusalCounts::default(),
@@ -2876,6 +2881,13 @@ async fn run_m2_session(
                     // The relay's keepalive stopped arriving and nothing
                     // else did: the path is dead and no close will come.
                     Received::Silent => break Err(actor.control_silent_error()),
+                }
+            }
+            // Critical control reads and the deadline tick stay ahead of
+            // this optional continuation of the current HTTP refresh batch.
+            true = wait_for_refresh_capacity(&actor.control_queue.sender), if actor.refresh_wake_eligible() => {
+                if let Err(error) = actor.resume_http_refreshes().await {
+                    break Err(error);
                 }
             }
             Some(request) = http_requests_rx.recv() => {
@@ -3393,6 +3405,7 @@ impl M2Actor {
             && self.openings.ready.is_empty()
             && self.openings.pending_auth.is_empty()
             && self.pending_authorization_refresh.is_none()
+            && self.remaining_http_refreshes.is_none()
             && self.pending_http_reclaims.is_empty()
             && self.open_retention_exhausted_since.is_none()
             && self.open_retention_paused_at.is_none()
@@ -6541,179 +6554,6 @@ impl M2Actor {
             self.start_authorization_refresh(stream_id, Instant::now(), SystemTime::now())?;
         }
         Ok(())
-    }
-
-    /// Keep long-lived streams authorized without extending either the
-    /// operation deadline or a prior authorization confirmation. Each refresh
-    /// gets a fresh challenge and nonce, and dispatch remains buffered while
-    /// the bounded confirmation window is in flight.
-    async fn refresh_authorizations(&mut self) -> Result<(), ClientError> {
-        let now = Instant::now();
-        let wall_now = SystemTime::now();
-        self.flush_pending_authorization_refresh(now, wall_now)
-            .await?;
-        // A stream `expire_stream` already invalidated is not selected again
-        // (task row M6-C88): before this, every tick re-ran the expiry for
-        // it until the stream was forgotten.
-        let expired_ids: Vec<u64> = self
-            .streams
-            .iter()
-            .filter_map(|(&stream_id, stream)| {
-                (!stream.auth.invalidated()
-                    && (stream.auth.deadline.expired_at(now, wall_now)
-                        || stream.auth.operation_deadline.expired_at(now, wall_now)))
-                .then_some(stream_id)
-            })
-            .collect();
-        for stream_id in expired_ids {
-            self.expire_stream(stream_id).await?;
-        }
-        // A stream waiting for the relay's terminal frame after a refused
-        // refresh waits no longer than that challenge's deadline.
-        let overdue_closes: Vec<u64> = self
-            .streams
-            .iter()
-            .filter_map(|(&stream_id, stream)| {
-                (stream.peer_close_awaited
-                    && (stream.auth.deadline.expired_at(now, wall_now)
-                        || stream.auth.operation_deadline.expired_at(now, wall_now)))
-                .then_some(stream_id)
-            })
-            .collect();
-        for stream_id in overdue_closes {
-            self.reset_stream_awaiting_peer_close(stream_id).await?;
-        }
-        // A full writer keeps at most one prepared challenge. A later
-        // attempt must retry that nonce before selecting another stream.
-        if self.pending_authorization_refresh.is_some() {
-            return Ok(());
-        }
-        // Several replies delayed by the same catalog stall can become
-        // due together. Use the next bounded writer slots for the grants
-        // that expire first. Ties stay in stream order. A previously
-        // prepared challenge above always keeps its nonce and priority.
-        let mut refreshes: Vec<_> = self
-            .streams
-            .iter()
-            .filter_map(|(&stream_id, stream)| {
-                if !stream.can_refresh_authorization() {
-                    return None;
-                }
-                let deadline = stream.auth.deadline;
-                let remaining = deadline
-                    .remaining(now)
-                    .min(deadline.wall.duration_since(wall_now).unwrap_or_default());
-                (remaining <= refresh_lead(stream_id, &stream.operation, deadline))
-                    .then_some((remaining, stream_id))
-            })
-            .collect();
-        refreshes.sort_unstable();
-
-        for (_, stream_id) in refreshes {
-            self.start_authorization_refresh(stream_id, now, wall_now)?;
-            if self.pending_authorization_refresh.is_some() {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    fn start_authorization_refresh(
-        &mut self,
-        stream_id: u64,
-        now: Instant,
-        wall_now: SystemTime,
-    ) -> Result<(), ClientError> {
-        let Some(stream) = self.streams.get(&stream_id) else {
-            return Ok(());
-        };
-        if !stream.can_refresh_authorization()
-            || stream.auth.deadline.expired_at(now, wall_now)
-            || stream.auth.operation_deadline.expired_at(now, wall_now)
-            || self.http_stream_settled(stream_id)
-        {
-            return Ok(());
-        }
-        let Some(auth_deadline) = DualDeadline::new(
-            now,
-            wall_now,
-            Duration::from_millis(self.config.limits.grant_timeout_ms),
-        ) else {
-            return Err(ClientError::Protocol(
-                "authorization refresh deadline overflow".to_owned(),
-            ));
-        };
-        let challenge = AuthorizationChallenge::new(
-            message_id(),
-            self.session.session_id.clone(),
-            self.session.epoch,
-            stream_id,
-            message_id(),
-            message_id(),
-            stream.service_id.clone(),
-            stream.auth.permission_digest.clone(),
-            stream.auth.grant_revision,
-        );
-        self.admit_authorization_refresh(PendingAuthorizationRefresh {
-            challenge,
-            auth_deadline,
-        })
-    }
-
-    /// Queue pressure must not change a confirmed stream to refreshing
-    /// before its challenge has actually entered the writer queue.
-    fn admit_authorization_refresh(
-        &mut self,
-        pending: PendingAuthorizationRefresh,
-    ) -> Result<(), ClientError> {
-        let stream_id = pending.challenge.stream_id;
-        match self.send_control(
-            ControlMessage::AuthorizationChallenge(pending.challenge.clone()),
-            Some(pending.auth_deadline),
-        ) {
-            Ok(()) => {
-                if let Some(stream) = self.streams.get_mut(&stream_id)
-                    && stream.auth.transition(AuthEvent::Refresh).is_ok()
-                {
-                    stream.auth.challenge_id = pending.challenge.challenge_id;
-                    stream.auth.nonce = pending.challenge.nonce;
-                    stream.auth.deadline = pending.auth_deadline;
-                    if let Some(http) = stream.http.as_mut() {
-                        http.pause_dispatch_for_refresh();
-                    }
-                }
-            }
-            Err(ClientError::QueueLimit) => {
-                self.pending_authorization_refresh = Some(pending);
-            }
-            Err(error) => return Err(error),
-        }
-        Ok(())
-    }
-
-    /// Retry the original challenge without changing the nonce or deadline.
-    async fn flush_pending_authorization_refresh(
-        &mut self,
-        now: Instant,
-        wall_now: SystemTime,
-    ) -> Result<(), ClientError> {
-        let Some(pending) = self.pending_authorization_refresh.take() else {
-            return Ok(());
-        };
-        let stream_id = pending.challenge.stream_id;
-        let Some(stream) = self.streams.get(&stream_id) else {
-            return Ok(());
-        };
-        if !stream.can_refresh_authorization() || self.http_stream_settled(stream_id) {
-            return Ok(());
-        }
-        if stream.auth.deadline.expired_at(now, wall_now)
-            || stream.auth.operation_deadline.expired_at(now, wall_now)
-            || pending.auth_deadline.expired_at(now, wall_now)
-        {
-            return self.expire_stream(stream_id).await;
-        }
-        self.admit_authorization_refresh(pending)
     }
 
     async fn handle_authorization_invalidated(
@@ -12242,6 +12082,7 @@ mod tests {
             pending_open_queue: VecDeque::new(),
             openings: HttpOpenings::default(),
             pending_authorization_refresh: None,
+            remaining_http_refreshes: None,
             admission: Admission::Open,
             auth_expired_streams: 0,
             open_refusals_sent: crate::OpenRefusalCounts::default(),

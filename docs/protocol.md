@@ -711,6 +711,16 @@ the HTTP reader holds queued bytes, their receive credit and any FIN.
 Confirmation wakes a waiting reader even if no more frames arrive. A
 reset discards the queue and wakes the reader with the reset reason.
 
+On a negotiated `small-256` connection, the exit can resume the current
+HTTP batch between ticks. It waits for at least half the control writer
+slots and room for a maximum-size challenge. Cancellation, writer
+failure, the maintenance timer, inbound control messages and queued
+OPEN or critical replies take priority. The exit retries the prepared
+challenge first, then checks the remaining due HTTP streams in order.
+It skips closed streams, checks both clocks again and stops at a
+different operation. A new tick rebuilds the order. This changes
+neither the grant lifetime nor the operation deadline.
+
 An [HTTP exit](http-forwarding.md#pinned-in-code-gate-3) can report
 `not_dispatched` separately when the **first** grant lapses before
 dispatch. A 4006 reset on its own gives no execution guarantee.
