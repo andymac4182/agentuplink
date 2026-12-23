@@ -272,6 +272,23 @@ class LocalProfileStops(unittest.TestCase):
         self.assertEqual(self.origins["a"].finishes, 1)
         self.assertEqual(self.origins["b"].finishes, 1)
 
+    def test_probe_failure_retains_request_failures_and_finalizes_origins(self):
+        first = dict(step(failures=["REQUEST_ERRORS"]), elapsedMs=1100)
+        self.report["redisProbe"] = True
+        with patch("http_load_redis_probe.RedisProbe") as constructor:
+            probe = constructor.return_value.__enter__.return_value
+            probe.summary.side_effect = RuntimeError("private observation")
+            result = self.run_profile([first, step(phase=1)], [dict(self.stage_one, seconds=1), self.stage_two])
+        self.assertFalse(result)
+        constructor.assert_called_once()
+        probe.summary.assert_called_once_with(1100, 1, 1)
+        self.assertEqual(self.report["steps"], [first])
+        self.assertIn("REQUEST_ERRORS", first["failures"])
+        self.assertIn("REDIS_PROBE_UNAVAILABLE", first["failures"])
+        self.assertEqual(first["redisProbeFailure"], "collector")
+        self.assertNotIn("private observation", repr(self.report))
+        self.assertEqual([self.origins[x].finishes for x in "ab"], [1, 1])
+
     def test_threshold_failure_continues(self):
         first = step(failures=["ABOVE_MAX_P95"])
         second = step(phase=1)

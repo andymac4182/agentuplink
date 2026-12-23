@@ -95,8 +95,15 @@ class TerminalShortcuts(unittest.TestCase):
         self.assertEqual(old.read_text(), "keep")
         self.assertEqual((self.bin / "agentuplink-load").stat().st_mode & 0o777, 0o700)
         script = self.bundle / "app/http-load/scripts/http-load.py"
+        # Help does not load optional fixtures. Check the upgraded bundle
+        # contains the same modules outside the source checkout.
+        for name in ("http_load_udp.py", "http_load_redis_probe.py"):
+            helper = script.with_name(name)
+            self.assertEqual(helper.read_bytes(), (ROOT.parents[1] / "scripts" / name).read_bytes())
         help_text = subprocess.check_output([sys.executable, "-IB", str(script), "--help"], text=True)
         self.assertIn("local,aws,laptop", help_text)
+        self.assertIn("--tunnel-transport", help_text)
+        self.assertIn("--redis-probe", help_text)
         self.assertIn("capacity", help_text)
         self.assertIn("recovery --help", help_text)
         command = [sys.executable, "-IB", str(script)]

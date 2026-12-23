@@ -756,6 +756,7 @@ async function runSingleStep(c, resources) {
     nextStart = undefined;
     resources?.begin();
     const started = performance.now();
+    if (c.redisProbe === true) resources.started();
     const ceiling = c.requests || (local ? maxLocalCalls : c.rate * c.seconds);
     const cpu = process.cpuUsage();
     let lastCompletion = started;
@@ -1325,6 +1326,7 @@ async function runParallelStep(c, sizes, callerOnly, resources) {
       await sample();
       resources?.begin();
       startNs = process.hrtime.bigint() + 100_000_000n;
+      if (c.redisProbe === true) resources.started();
       deadlineNs = startNs + BigInt(c.seconds) * 1_000_000_000n;
       Atomics.store(sharedClock(state), 0, startNs);
       cpu = process.cpuUsage();
@@ -1456,6 +1458,11 @@ function resourceWindow(c, fd) {
       this.before = hostTicks();
       started = performance.now();
       cpu = process.cpuUsage();
+    },
+    started() {
+      // Bound the Redis probe's clock uncertainty independently of worker
+      // teardown. This marker does not wait for an acknowledgement.
+      if (fs.writeSync(fd, 'S') !== 1) throw Error('resource marker');
     },
     end() {
       const spent = process.cpuUsage(cpu);

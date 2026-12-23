@@ -345,6 +345,7 @@ def _validate_report(report):
     # Netem delays the transport ACKs too. A zero application delay in such a
     # report must never be presented as a clean loopback comparison.
     check("packetDelay" not in report and "testDevicePort" not in report and "fleet" not in report)
+    check("redisProbe" not in report)
     check(report["selector"] == "a" and report["connection"] == "h2")
     check(report["status"] in ("pass", "fail"))
     check(report["tunnelTransport"] in TRANSPORTS)
@@ -353,6 +354,7 @@ def _validate_report(report):
     check(profiles in PROFILE_SETS)
     check(report["requestedSteps"] == len(profiles))
     check(isinstance(report["steps"], list) and len(report["steps"]) == len(profiles))
+    check(all("redisProbe" not in mapping(step) and "redisProbeFailure" not in step for step in report["steps"]))
     check(report["requireRotation"] is False)
     check("interruptAfterKiB" not in report)
     check(report["observer"] is None)

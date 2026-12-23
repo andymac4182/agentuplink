@@ -116,6 +116,8 @@ def cli():
     p.add_argument("--delay-ms", type=int, default=0, help="local origin delay, 0 to 2000")
     p.add_argument("--path-timing", action="store_true",
                    help="break down each successful call using same-host synthetic origin timings (local only)")
+    p.add_argument("--redis-probe", action="store_true",
+                   help="time direct fixture Redis PINGs and timer wakeups during local HTTP/2 steps with --seconds")
     p.add_argument("--caller-rtt-ms", type=int, default=0, help="add 0 to 350 ms round-trip to local HTTP/2 callers")
     p.add_argument("--tunnel-rtt-ms", type=int, default=0, help="add 0 to 350 ms round-trip to local exit sockets")
     p.add_argument("--device-port", type=int,
@@ -251,6 +253,11 @@ def plan(args):
         args.http_open_reservations = True
     require(args.tunnel_transport == "websocket" or local and args.interrupt_kib is None and not args.fleet,
             "MASQUE transport comparisons require direct local exits without the WebSocket interruption proxy.")
+    if args.redis_probe:
+        require(local and os.name == "posix" and args.connection == "h2" and args.seconds is not None
+                and args.observer is None and args.interrupt_kib is None and args.device_port is None,
+                "Use --redis-probe only with timed local HTTP/2 loads outside profiling and packet tests.")
+        args.path_timing = True
     require(local or not args.path_timing, "Path timing requires the same-host local fixture.")
     require(args.relay_queue_kib is None or local and 256 <= args.relay_queue_kib <= 65536,
             "Use --relay-queue-kib only on a local stack, with 256 to 65536 KiB.")
@@ -993,7 +1000,7 @@ def report_step(args, stage, step=None):
         "FLEET_MAINTENANCE_FAILED", "FLEET_CHECKPOINT_FAILED", "TUNNEL_DELAY_INVALID",
         "RECEIPT_SNAPSHOT_UNAVAILABLE", "RECEIPT_FINALIZATION_UNAVAILABLE",
         "RECEIPT_RECONCILIATION_FAILED", "POSTFLIGHT_FAILED", "CLEANUP_FAILED",
-        "INTERRUPTION_MISMATCH", "RECOVERY_MISMATCH", "REDIS_COUNTERS_UNAVAILABLE",
+        "INTERRUPTION_MISMATCH", "RECOVERY_MISMATCH", "REDIS_COUNTERS_UNAVAILABLE", "REDIS_PROBE_UNAVAILABLE",
     }
 
     def integer(value):
@@ -1097,6 +1104,8 @@ def measure(args, stage, config, token, caller_observer=None, timing_fd=None):
     options = {}
     if timing_fd is not None:
         require(args.path_timing and args.target == "local", "Resource timing requires a local path test.")
+        if args.redis_probe:
+            request["redisProbe"] = True
         command.extend(["--resource-window", str(timing_fd)])
         options["pass_fds"] = (timing_fd,)
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -1362,11 +1371,12 @@ def record_process_usage(step, before, after, samples, observer):
 
 
 @contextmanager
-def measurement_boundaries(stack, enabled):
+def measurement_boundaries(stack, enabled, probe=None):
     """Bracket the measured calls, outside warm-up and final summary work.
 
-    A private socketpair exchanges just two single-byte barriers with the
-    caller. Neither the request path nor worker threads send any signals.
+    A private socketpair exchanges two single-byte barriers with the
+    caller. The Redis probe also receives a one-way start marker.
+    Neither the request path nor worker threads send any signals.
     """
     if not enabled or os.name != "posix":
         yield None, []
@@ -1376,12 +1386,20 @@ def measurement_boundaries(stack, enabled):
 
     def observe():
         with parent:
-            for expected in (b"B", b"E"):
+            for expected in ((b"B", b"S", b"E") if probe is not None else (b"B", b"E")):
                 request = parent.recv(1)
                 if not request:  # The child failed or stopped during warm-up.
                     break
                 require(request == expected, "Unexpected resource timing signal.")
+                if expected == b"S":
+                    probe.started()
+                    continue
+                # Keep process snapshot overhead outside the start bracket.
+                if probe is not None and expected == b"E":
+                    probe.end()
                 snapshots.append(endpoint_snapshot(stack))
+                if probe is not None and expected == b"B":
+                    probe.begin()
                 parent.sendall(expected)
 
     with child, ThreadPoolExecutor(max_workers=1) as pool:
@@ -1444,25 +1462,31 @@ def process_usage(before, after, samples=()):
     return usage
 
 
-def redis_sample(layout, *, start):
-    """Observe only the disposable mTLS Redis created for this local profile."""
+@contextmanager
+def fixture_redis(layout):
+    """Open only the disposable mTLS Redis created for this local profile."""
     directory = layout.root / "relay/redis"
     context = ssl.create_default_context(cafile=str(directory / "redis-ca.pem"))
     context.load_cert_chain(str(directory / "redis-client-cert.pem"), str(directory / "redis-client-key.pem"))
     with socket.create_connection(("127.0.0.1", layout.redis_port), timeout=2) as conn:
         with context.wrap_socket(conn, server_hostname="127.0.0.1") as tls, tls.makefile("rb") as reader:
-            # Reuse the commandstats round trip. Clear only the fixture's
-            # diagnostic history so provisioning and earlier steps don't
-            # contribute peaks. Never change persistence or script counters.
-            action = b"$5\r\nRESET" if start else b"$6\r\nLATEST"
-            tls.sendall(b"*2\r\n$4\r\nINFO\r\n$12\r\ncommandstats\r\n"
-                        b"*2\r\n$7\r\nLATENCY\r\n" + action + b"\r\n")
-            scripts = parse_script_counts(reader)
-            if start:
-                require(re.fullmatch(rb":[0-9]{1,6}\r\n", reader.readline(16)),
-                        "Redis latency monitor could not start a fresh sample.")
-                return scripts, None
-            return scripts, parse_redis_peaks(reader)
+            yield tls, reader
+
+
+def redis_sample(layout, *, start):
+    with fixture_redis(layout) as (tls, reader):
+        # Reuse the commandstats round trip. Clear only the fixture's
+        # diagnostic history so provisioning and earlier steps don't
+        # contribute peaks. Never change persistence or script counters.
+        action = b"$5\r\nRESET" if start else b"$6\r\nLATEST"
+        tls.sendall(b"*2\r\n$4\r\nINFO\r\n$12\r\ncommandstats\r\n"
+                    b"*2\r\n$7\r\nLATENCY\r\n" + action + b"\r\n")
+        scripts = parse_script_counts(reader)
+        if start:
+            require(re.fullmatch(rb":[0-9]{1,6}\r\n", reader.readline(16)),
+                    "Redis latency monitor could not start a fresh sample.")
+            return scripts, None
+        return scripts, parse_redis_peaks(reader)
 
 
 def parse_redis_peaks(reader):
@@ -1749,14 +1773,19 @@ def local_profile(args, stages, report, profile, layout, *, udp_stats=None):
                     raise
                 if observer:
                     observer.start(stack)
-                # Keep Redis queries outside the measured traffic. This
-                # window includes warm-up and background authority work.
+                # INFO and LATENCY stay outside the measured traffic. Only
+                # the explicit diagnostic sends PINGs during measurement.
                 scripts_before = redis_sample(layout, start=True)[0] if args.path_timing else None
+                monitor = nullcontext()
+                if report.get("redisProbe"):
+                    from http_load_redis_probe import RedisProbe, failure_reason
+                    monitor = RedisProbe(fixture_redis(layout))
                 # One HTTP/2 connection per caller thread. Keep probes and
                 # metrics direct, and close all delayed links between stages.
                 with delayed_port(layout.consumer_port, args.caller_rtt_ms, args.generator_workers) as port:
-                    with sample_processes(stack, stage.get("seconds", 0) > 0) as samples, \
-                            measurement_boundaries(stack, args.path_timing) as (fd, boundaries):
+                    with (monitor as probe,
+                          sample_processes(stack, stage.get("seconds", 0) > 0) as samples,
+                          measurement_boundaries(stack, args.path_timing, probe) as (fd, boundaries)):
                         if fd is None:
                             boundaries.append(endpoint_snapshot(stack))
                         step = measure(args, stage, dict(config, port=port), token,
@@ -1765,6 +1794,14 @@ def local_profile(args, stages, report, profile, layout, *, udp_stats=None):
                             boundaries.append(endpoint_snapshot(stack))
                 report["steps"].append(step)
                 current.append(step)
+                if probe is not None:
+                    try:
+                        step["redisProbe"] = probe.summary(step["elapsedMs"], stage["seconds"], args.generator_workers)
+                    except RuntimeError as error:
+                        # Keep the caller result and origin receipts, even
+                        # when the observation cannot be aligned safely.
+                        step["redisProbeFailure"] = failure_reason(error)
+                        mark(step, "REDIS_PROBE_UNAVAILABLE")
                 try:
                     require((fd is not None) == ("cpuWindowMs" in step) and len(boundaries) == 2,
                             "Missing resource timing signals.")
@@ -2084,6 +2121,8 @@ def main(argv=None):
         stages = plan(args)
         runtime = prerequisites(args.target)
         scripts = source_digests()
+        if args.redis_probe:
+            scripts["http_load_redis_probe.py"] = fingerprint(HERE / "http_load_redis_probe.py")
         if args.tunnel_transport == "masque" and args.tunnel_rtt_ms:
             scripts["http_load_udp.py"] = fingerprint(HERE / "http_load_udp.py")
         if args.observer:
@@ -2110,6 +2149,8 @@ def main(argv=None):
                   warmup=args.warmup, requestedSteps=len(stages), plan=stages, requireRotation=args.require_rotation,
                   maxP95Ms=args.max_p95_ms, maxIntervalP95Ms=args.max_interval_p95_ms,
                   minRps=args.min_rps, minExitRps=args.min_exit_rps, steps=[])
+    if args.redis_probe:
+        report["redisProbe"] = True
     if args.interrupt_kib is not None:
         report["interruptAfterKiB"] = args.interrupt_kib
     if args.target == "local":

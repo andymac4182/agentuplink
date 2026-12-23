@@ -71,6 +71,8 @@ def parse(parser, argv):
                          help="request single-round-trip openings for warm bodyless proxy reads")
     command.add_argument("--min-early-percent", type=int,
                          help="minimum percentage of eligible requests with DATA before OPENED")
+    command.add_argument("--redis-probe", action="store_true",
+                         help="time direct fixture Redis PINGs and timer wakeups during measurements")
     command.add_argument("--tunnel-rtt-ms", type=int, default=0,
                          help="add 0 to 350 ms round-trip to local busy exit sockets")
     command.add_argument("--bin-dir", type=Path)
@@ -97,6 +99,7 @@ def parse(parser, argv):
     args.http_open_reservations = fleet.http_open_reservations
     args.min_early_percent = fleet.min_early_percent
     args.tunnel_rtt_ms = fleet.tunnel_rtt_ms
+    args.redis_probe = fleet.redis_probe
     args.require_rotation, args.bin_dir, args.out = fleet.require_rotation, fleet.bin_dir, fleet.out
     return args
 

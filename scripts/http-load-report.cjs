@@ -120,6 +120,7 @@ const FAILURE_LABELS = Object.freeze({
   INCOMPLETE_RUN: 'step was incomplete',
   METRICS_UNAVAILABLE: 'metrics were unavailable',
   REDIS_COUNTERS_UNAVAILABLE: 'Redis timing or script counters were unavailable',
+  REDIS_PROBE_UNAVAILABLE: 'Redis probe was unavailable',
   MISSING_EXIT: 'an expected exit was not observed',
   RECEIPTS_UNAVAILABLE: 'exit receipts were unavailable',
   RECEIPT_SNAPSHOT_UNAVAILABLE: 'receipt snapshot was unavailable',
@@ -166,6 +167,16 @@ const MAX_DURATION_MS = 86_400_000
 const MAX_LATENCY_MS = 86_400_000
 const MAX_CONCURRENCY = 1_000_000
 const MAX_ORIGIN_COUNT = 1_000_000
+const REDIS_PROBE_MAX_SECONDS = 600
+const REDIS_PROBE_FAILURES = new Map([
+  ['ping_timeout', 'Diagnostic PING timed out'],
+  ['ping_response', 'Unexpected diagnostic PING reply or duration'],
+  ['timer', 'Diagnostic timer failed'],
+  ['alignment', 'Could not align the observation clocks'],
+  ['coverage', 'Incomplete observation coverage'],
+  ['collector', 'Diagnostic collector failed'],
+])
+const REDIS_PROBE_MAX_TIMING_MS = 700_000
 const HTTP_WINDOW_KIB = Object.freeze([128, 512, 1024])
 const HTTP_WINDOW_RELAY_QUEUE_KIB = 65_536
 const HTTP_WINDOW_EXIT_QUEUE_KIB = 131_072
@@ -544,6 +555,70 @@ function safeIntervals(input) {
     .sort((left, right) => (left.second ?? Number.MAX_SAFE_INTEGER) - (right.second ?? Number.MAX_SAFE_INTEGER))
 }
 
+function safeRedisProbe(input, stage, elapsedMs, generatorWorkers, pathTiming) {
+  const attempted = count(input.attempted)
+  const ok = count(input.ok)
+  const failed = count(input.failed)
+  const concurrency = count(stage?.concurrency, MAX_CONCURRENCY)
+  // No successful requests means there was no validated path to time.
+  // The independent PING and timer observations can still be complete.
+  const noSuccesses = ok === 0 && input.pathTiming?.count === 0 &&
+    PATH_TIMING_STAGES.every(({key}) => PATH_TIMING_STATS.every(stat => input.pathTiming[key]?.[stat] === null))
+  if (!stage || stage.requests !== 0 ||
+      count(stage.seconds, REDIS_PROBE_MAX_SECONDS) === null ||
+      input.phase !== stage.phase || input.profile !== stage.profile ||
+      !concurrency || input.concurrency !== concurrency || generatorWorkers > concurrency ||
+      (own(input, 'generatorWorkers') ? count(input.generatorWorkers, 8) : 1) !== generatorWorkers ||
+      (!pathTiming && !noSuccesses) ||
+      attempted === null || ok === null || failed === null ||
+      attempted !== failed + ok || !Array.isArray(input.intervals)) return null
+  const seconds = Math.min(stage.seconds, Math.floor(elapsedMs / 1000))
+  if (seconds < 1 || seconds > REDIS_PROBE_MAX_SECONDS) return null
+
+  const source = input.redisProbe
+  const sourceKeys = ['startUncertaintyMs', 'pingCount', 'timerCount', 'intervals']
+  if (!source || typeof source !== 'object' || Array.isArray(source) ||
+      Object.keys(source).length !== sourceKeys.length ||
+      sourceKeys.some(key => !own(source, key))) return null
+  const startUncertaintyMs = finiteNumber(source.startUncertaintyMs, 0, 50)
+  const pingCount = count(source.pingCount, 16_000)
+  const timerCount = count(source.timerCount, 32_000)
+  if (startUncertaintyMs === null || pingCount === null || pingCount < 1 ||
+      timerCount === null || timerCount < 1 || !Array.isArray(source.intervals) ||
+      source.intervals.length !== seconds) return null
+
+  const intervalKeys = ['second', 'pingMs', 'timerLateMs']
+  const probeIntervals = []
+  for (let second = 0; second < seconds; second += 1) {
+    const interval = source.intervals[second]
+    if (!interval || typeof interval !== 'object' || Array.isArray(interval) ||
+        Object.keys(interval).length !== intervalKeys.length ||
+        intervalKeys.some(key => !own(interval, key)) ||
+        count(interval.second, seconds - 1) !== second) return null
+    const pingMs = finiteNumber(interval.pingMs, 0, REDIS_PROBE_MAX_TIMING_MS)
+    const timerLateMs = finiteNumber(interval.timerLateMs, 0, REDIS_PROBE_MAX_TIMING_MS)
+    if (pingMs === null || timerLateMs === null) return null
+    probeIntervals.push({second, pingMs, timerLateMs})
+  }
+
+  // Gaps mean zero completed calls only when the full totals reconcile.
+  if (input.intervals.length > MAX_INTERVALS) return null
+  const seen = new Set()
+  let verified = 0, failures = 0
+  for (const interval of input.intervals) {
+    if (!interval || typeof interval !== 'object' || Array.isArray(interval)) return null
+    const second = count(interval.second, MAX_DURATION_MS / 1000)
+    if (second === null || count(interval.ok) === null ||
+        count(interval.failed) === null || seen.has(second)) return null
+    if (second * 1000 > elapsedMs) return null
+    seen.add(second)
+    verified += interval.ok
+    failures += interval.failed
+  }
+  if (verified !== ok || failures !== failed) return null
+  return {startUncertaintyMs, pingCount, timerCount, intervals:probeIntervals}
+}
+
 function safePercentiles(input) {
   const source = input && typeof input === 'object' && !Array.isArray(input) ? input : {}
   return {
@@ -774,6 +849,19 @@ function normalizeStep(input, index, context) {
     const span = input.processes?.[name]?.sampleElapsedMs
     return Number.isFinite(span) && (span + 0.001 < elapsedMs || Math.abs(span - cpuWindowMs) > 1000)
   })) failures = appendFailure(failures, 'RESOURCE_WINDOW_MISMATCH')
+  const pathTiming = target === 'local' ? safePathTiming(input.pathTiming, ok) : null
+  const probeFailed = own(input, 'redisProbeFailure')
+  const redisProbe = context.redisProbeSupported && plannedSeconds !== null && !probeFailed
+    ? safeRedisProbe(input, stage, elapsedMs, context.generatorWorkers, pathTiming)
+    : null
+  if ((context.redisProbeRequested || own(input, 'redisProbe') || probeFailed) && redisProbe === null) {
+    failures = appendFailure(failures, 'REDIS_PROBE_UNAVAILABLE')
+    const reason = context.redisProbeSupported && REDIS_PROBE_FAILURES.get(input.redisProbeFailure)
+    if (reason) failures = appendFailure(failures, reason)
+  }
+  if (redisProbe && elapsedMs < plannedSeconds * 1000) {
+    failures = appendFailure(failures, 'INCOMPLETE_RUN')
+  }
   const complete = ok > 0 && failed === 0 && attempted === ok && elapsedMs > 0
   const measuredOnly = complete && target === 'local' && !interrupted &&
     reconciledMiss(input, selector, exits, intervals, failures, elapsedMs)
@@ -822,7 +910,8 @@ function normalizeStep(input, index, context) {
     recoveryTimingMs: safeRecoveryTiming(input.recoveryTimingMs),
     processes: Object.fromEntries(context.processKeys.map(name => [name, safeProcess(input.processes?.[name])])),
     callerProcess: generator,
-    pathTiming: target === 'local' ? safePathTiming(input.pathTiming, ok) : null,
+    pathTiming,
+    redisProbe,
     httpOpenings,
     httpOpenRefusals: target === 'local'
       ? safeCounterSet(input?.metrics?.httpOpenRefusals, HTTP_OPEN_REFUSALS) : null,
@@ -1238,8 +1327,15 @@ function normalizeReport(report) {
     ? count(input.minEarlyPercent, 100) || null : null
   const small256 = target === 'local' && input.httpWindowKiB === 1024 && input.httpOpenReservations === true &&
     input.httpWindowLargePool === true && input.httpOpenProfile === 'small-256'
+  const generatorWorkers = count(input.generatorWorkers, 8)
+  const redisProbeRequested = own(input, 'redisProbe')
+  const redisProbeSupported = input.redisProbe === true && target === 'local' && connection === 'h2' &&
+    input.pathTiming === true && generatorWorkers !== null && generatorWorkers >= 1 &&
+    !own(input, 'interruptAfterKiB') && input.observer == null && !own(input, 'testDevicePort') &&
+    Array.isArray(input.plan)
   const context = {target, selector, minExitRps, minEarlyPercent, small256, plan:input.plan, requestedHttpWindowKiB:input.httpWindowKiB,
     hostCpus:input.host?.cpus, interrupted:input.interruptAfterKiB !== undefined,
+    generatorWorkers, redisProbeRequested, redisProbeSupported,
     processKeys:target === 'local' && input.fleet !== undefined ? [...PROCESS_KEYS, 'idleSdk'] : PROCESS_KEYS}
   const steps = Array.isArray(input.steps)
     ? input.steps.slice(0, MAX_STEPS).map((step, i) => normalizeStep(step, i, context)).filter(Boolean)
@@ -1840,6 +1936,77 @@ function renderCancelRefusals(steps, headings) {
   One such failure can interrupt several requests. Check the origin before repeating a request with side effects.</p>`
 }
 
+function redisProbeSummary(step) {
+  if (!step.redisProbe) return null
+  const seconds = step.redisProbe.intervals.length
+  const bySecond = new Map(step.intervals.map(interval => [interval.second, interval.ok]))
+  const verified = Array.from({length:seconds}, (_, second) => bySecond.get(second) ?? 0)
+  const quiet = verified.map(value => value < 1_000)
+  let fewestSecond = 0
+  for (let second = 1; second < seconds; second += 1) {
+    if (verified[second] < verified[fewestSecond]) fewestSecond = second
+  }
+  return {
+    startUncertaintyMs: step.redisProbe.startUncertaintyMs,
+    peakPingMs: Math.max(...step.redisProbe.intervals.map(interval => interval.pingMs)),
+    peakTimerLateMs: Math.max(...step.redisProbe.intervals.map(interval => interval.timerLateMs)),
+    quietSeconds: quiet.filter(Boolean).length,
+    quietPingSeconds: quiet.reduce((total, isQuiet, second) =>
+      total + (isQuiet && step.redisProbe.intervals[second].pingMs >= 20 ? 1 : 0), 0),
+    quietTimerSeconds: quiet.reduce((total, isQuiet, second) =>
+      total + (isQuiet && step.redisProbe.intervals[second].timerLateMs >= 20 ? 1 : 0), 0),
+    fewestSecond,
+    fewestCalls: verified[fewestSecond],
+    slowest: step.redisProbe.intervals[fewestSecond],
+  }
+}
+
+function renderProbeSeconds(steps) {
+  const tables = []
+  for (const step of steps) {
+    if (!step.redisProbe) continue
+    const completed = new Map(step.intervals.map(v => [v.second, v]))
+    const samples = step.redisProbe.intervals.map(probe => {
+      const interval = completed.get(probe.second)
+      return {...probe, ok:interval?.ok ?? 0, failed:interval?.failed ?? 0, p95Ms:interval?.p95Ms ?? null}
+    })
+    // A second with no completions cannot appear in the p95 ranking.
+    // Include it even if successful traffic was high in the adjacent seconds.
+    const fewest = [...samples].sort((a,b) => a.ok - b.ok || a.second - b.second).slice(0, 5)
+    const errors = samples.filter(v => v.failed).sort((a,b) => b.failed - a.failed || a.second - b.second).slice(0, 5)
+    const selected = [...new Set([...fewest, ...errors])].sort((a,b) => a.second - b.second)
+    const rows = selected.map(v => [formatCount(v.second), formatCount(v.ok), formatCount(v.failed),
+      formatMs(v.p95Ms), formatMs(v.pingMs), formatMs(v.timerLateMs)])
+    tables.push(table(`Completions and observer timing · ${formatCount(step.concurrency)} workers`,
+      ['Second', 'Valid', 'Failed', 'p95', 'Peak PING', 'Largest timer delay'], rows))
+  }
+  return `<details><summary>Compare low throughput and failures with Redis timing</summary>
+    <p class="muted">Up to five full seconds with the fewest valid replies and five with the most failures per step, in time order from second zero. A long observation can overlap more than one second. Seconds without completions have no p95.</p>
+    ${tables.join('')}</details>`
+}
+
+function renderRedisProbe(steps, headings) {
+  const summaries = steps.map(redisProbeSummary)
+  if (!summaries.some(Boolean)) return ''
+  const value = (summary, read) => summary ? read(summary) : null
+  const rows = [
+    ['Start uncertainty', ...summaries.map(summary => formatMs(value(summary, s => s.startUncertaintyMs)))],
+    ['Peak PING', ...summaries.map(summary => formatMs(value(summary, s => s.peakPingMs)))],
+    ['Largest timer delay', ...summaries.map(summary => formatMs(value(summary, s => s.peakTimerLateMs)))],
+    ['Full seconds below 1,000 verified', ...summaries.map(summary => formatCount(value(summary, s => s.quietSeconds)))],
+    ['Below 1,000 with PING ≥20 ms', ...summaries.map(summary => formatCount(value(summary, s => s.quietPingSeconds)))],
+    ['Below 1,000 with timer ≥20 ms late', ...summaries.map(summary => formatCount(value(summary, s => s.quietTimerSeconds)))],
+    ['Fewest validated calls', ...summaries.map(summary => summary
+      ? `${formatCount(summary.fewestSecond)} s (zero-based) · ${formatCount(summary.fewestCalls)} valid`
+      : 'Unavailable')],
+    ['PING in that second', ...summaries.map(summary => formatMs(value(summary, s => s.slowest.pingMs)))],
+    ['Timer delay in that second', ...summaries.map(summary => formatMs(value(summary, s => s.slowest.timerLateMs)))],
+  ]
+  return `${table('Redis timing probe', ['Measure', ...headings], rows)}
+  <p class="muted">Observational only. The probe includes process scheduling, the Redis socket and Redis. A slow PING cannot distinguish a blocked server from a delayed observer.</p>
+  ${renderProbeSeconds(steps)}`
+}
+
 function renderMetrics(steps, target, selector, requestedHttpWindowKiB) {
   if (target !== 'local') return ''
   const headings = steps.map(s => `${formatCount(s.concurrency)} workers`)
@@ -1904,7 +2071,7 @@ function renderMetrics(steps, target, selector, requestedHttpWindowKiB) {
       ]) + '<p class="muted">100% here means all cores busy. The host reading includes other applications. Where available, the estimate adds CPU time divided by sample duration across the caller, relay, Redis, both exits and both origins, then divides by the host CPU count. Fleet runs also include the idle SDK worker in this estimate. Counters are read in sequence, so the gap is approximate.</p>'
     : ''
   return `<details><summary>Optional local diagnostics</summary>
-  ${origin}${renderHttpOpenings(steps, headings)}${renderHttpOpenRefusals(steps, headings)}${renderHttpReclamation(steps, headings)}${renderHttpInitialResponseWindows(steps, requestedHttpWindowKiB)}${renderDelayedCredit(steps, headings)}${renderCancelRefusals(steps, headings)}${relay}${host}${cpu}${costs}</details>`
+  ${origin}${renderRedisProbe(steps, headings)}${renderHttpOpenings(steps, headings)}${renderHttpOpenRefusals(steps, headings)}${renderHttpReclamation(steps, headings)}${renderHttpInitialResponseWindows(steps, requestedHttpWindowKiB)}${renderDelayedCredit(steps, headings)}${renderCancelRefusals(steps, headings)}${relay}${host}${cpu}${costs}</details>`
 }
 
 function renderTimeline(s) {

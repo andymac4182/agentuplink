@@ -582,6 +582,155 @@ test('shows unavailable numeric measurements instead of inventing values', () =>
   assert.doesNotMatch(html, /NaN|Infinity/)
 })
 
+test('renders a bounded local Redis timing probe with zero-filled quiet seconds', () => {
+  const stats = (mean) => ({mean, p50:mean, p95:mean, p99:mean, max:mean})
+  const plan = [{phase:0, profile:'small', concurrency:4, requests:0, rate:1000, seconds:3}]
+  const pathTiming = {
+    count:2500, toOriginMs:stats(1), uploadMs:stats(1), originMs:stats(1),
+    toHeadersMs:stats(1), receiveMs:stats(1), totalMs:stats(5),
+  }
+  const probe = {
+    startUncertaintyMs:7.5, pingCount:10, timerCount:20,
+    intervals:[
+      {second:0, pingMs:21, timerLateMs:5},
+      {second:1, pingMs:19, timerLateMs:20},
+      {second:2, pingMs:30, timerLateMs:25},
+    ],
+  }
+  const timed = step({phase:0, generatorWorkers:1, elapsedMs:3400,
+    attempted:2600, ok:2500, failed:100, errors:{TIMEOUT:100}, failures:['REQUEST_ERRORS'],
+    intervals:[
+      {second:0, ok:900, failed:50, p95Ms:1},
+      {second:2, ok:1100, failed:50, p95Ms:1},
+      {second:3, ok:500, failed:0, p95Ms:1},
+    ], pathTiming, redisProbe:probe})
+  const html = render(report({connection:'h2', pathTiming:true, redisProbe:true, generatorWorkers:1,
+    warmup:64, plan, requestedSteps:1, steps:[timed]}))
+  assert.match(html, /Redis timing probe/)
+  assert.match(html, /Completions and observer timing · 4 workers/)
+  const section = html.split('<caption>Completions and observer timing · 4 workers')[1].split('</table>')[0]
+  assert.match(section, /row">0<\/th><td>900<\/td><td>50<\/td><td>1 ms<\/td><td>21 ms/)
+  assert.match(section, /row">1<\/th><td>0<\/td><td>0<\/td><td>Unavailable<\/td><td>19 ms<\/td><td>20 ms/)
+  assert.match(section, /row">2<\/th><td>1,100<\/td><td>50<\/td><td>1 ms<\/td><td>30 ms/)
+  assert.doesNotMatch(section, /row">3<\/th>/)
+  assert.match(html, /PING in that second<\/th><td>19 ms/)
+  assert.match(html, /Timer delay in that second<\/th><td>20 ms/)
+  assert.match(html, /Start uncertainty<\/th><td>7\.5 ms/)
+  assert.match(html, /Peak PING<\/th><td>30 ms/)
+  assert.match(html, /Largest timer delay<\/th><td>25 ms/)
+  assert.match(html, /Full seconds below 1,000 verified<\/th><td>2/)
+  assert.match(html, /Below 1,000 with PING ≥20 ms<\/th><td>1/)
+  assert.match(html, /Below 1,000 with timer ≥20 ms late<\/th><td>1/)
+  assert.match(html, /Fewest validated calls<\/th><td>1 s \(zero-based\) · 0 valid/)
+  assert.match(html, /Observational only/)
+  assert.match(html, /process scheduling/)
+  assert.match(html, /class="fail">Fail/)
+  assert.doesNotMatch(html, /Redis probe was unavailable/)
+})
+
+test('rejects malformed, missing, remote and unsupported Redis probes without raw data', () => {
+  const stats = {mean:1, p50:1, p95:1, p99:1, max:1}
+  const plan = [{phase:0, profile:'small', concurrency:4, requests:0, rate:1000, seconds:2}]
+  const pathTiming = {count:100, toOriginMs:stats, uploadMs:stats, originMs:stats,
+    toHeadersMs:stats, receiveMs:stats, totalMs:{...stats, mean:5, max:5}}
+  const probe = {startUncertaintyMs:1, pingCount:1, timerCount:1,
+    intervals:[{second:0, pingMs:1, timerLateMs:1}, {second:1, pingMs:1, timerLateMs:1}]}
+  const timed = step({phase:0, generatorWorkers:1, elapsedMs:2100, attempted:100, ok:100, failed:0,
+    errors:{}, failures:[], intervals:[{second:0, ok:100, failed:0}], pathTiming, redisProbe:probe})
+  const view = (changes = {}, extra = {}) => render(report({connection:'h2', pathTiming:true,
+    redisProbe:true, generatorWorkers:1, plan, requestedSteps:1, steps:[{...timed, ...changes}], ...extra}))
+  assert.match(view(), /Redis timing probe/)
+  assert.match(view({redisProbe:undefined, redisProbeFailure:'ping_timeout'}), /Diagnostic PING timed out/)
+  assert.match(view({redisProbeFailure:'alignment'}), /Could not align the observation clocks/)
+  assert.match(view({}, {observer:null}), /Redis timing probe/)
+  assert.match(view({elapsedMs:4200, intervals:[{second:4, ok:100, failed:0}]}), /Redis timing probe/)
+  // Only parallel workers repeat the generator count on the step.
+  const single = {...timed}
+  delete single.generatorWorkers
+  assert.match(view({}, {steps:[single]}), /Redis timing probe/)
+  assert.doesNotMatch(view({}, {generatorWorkers:2, steps:[single]}), /Redis timing probe/)
+  const short = view({elapsedMs:1200, redisProbe:{...probe, intervals:probe.intervals.slice(0,1)}})
+  assert.match(short, /Redis timing probe/)
+  assert.match(short, /step was incomplete/)
+  assert.match(short, /class="fail">Fail/)
+  const empty = {mean:null, p50:null, p95:null, p99:null, max:null}
+  const none = view({attempted:1, ok:0, failed:1, failures:['REQUEST_ERRORS'],
+    intervals:[{second:1, ok:0, failed:1, p95Ms:null}], pathTiming:{
+      count:0, toOriginMs:empty, uploadMs:empty, originMs:empty, toHeadersMs:empty,
+      receiveMs:empty, totalMs:empty, slowest:null}})
+  assert.match(none, /Redis timing probe/)
+  assert.match(none, /row">1<\/th><td>0<\/td><td>1<\/td><td>Unavailable/)
+  assert.match(none, /class="fail">Fail/)
+  const invalid = [
+    {redisProbe:undefined},
+    {redisProbeFailure:'not-rendered'},
+    {attempted:101},
+    {concurrency:8},
+    {intervals:[]},
+    {intervals:[{second:0, ok:50, failed:0}, {second:0, ok:50, failed:0}]},
+    {intervals:[{second:3, ok:100, failed:0}]},
+    {intervals:[{second:0, ok:99, failed:0}]},
+    {redisProbe:{...probe, startUncertaintyMs:51}},
+    {redisProbe:{...probe, timerCount:32001}},
+    {redisProbe:{...probe, extra:'not-rendered'}},
+    {redisProbe:{...probe, pingCount:0}},
+    {redisProbe:{...probe, intervals:[{...probe.intervals[0], extra:'not-rendered'}, probe.intervals[1]]}},
+    {redisProbe:{...probe, intervals:probe.intervals.slice(0, 1)}},
+    {redisProbe:{...probe, intervals:[{...probe.intervals[0], pingMs:'not-rendered'}, probe.intervals[1]]}},
+    {phase:1},
+  ]
+  for (const changes of invalid) {
+    const html = view(changes)
+    assert.match(html, /class="fail">Fail/)
+    assert.match(html, /Redis probe was unavailable/)
+    assert.doesNotMatch(html, /Redis timing probe|not-rendered/)
+  }
+  const remote = view({}, {target:'aws'})
+  assert.match(remote, /class="fail">Fail/)
+  assert.doesNotMatch(remote, /Redis timing probe|not-rendered/)
+  for (const extra of [{observer:'cpu-path'}, {testDevicePort:1234}, {testDevicePort:null},
+    {interruptAfterKiB:512}, {pathTiming:false}, {connection:'reuse'},
+    {generatorWorkers:9}]) {
+    const html = view({}, extra)
+    assert.match(html, /class="fail">Fail/)
+    assert.match(html, /Redis probe was unavailable/)
+    assert.doesNotMatch(html, /Redis timing probe/)
+  }
+})
+
+test('probe highlights errors outside the five quietest seconds and keeps the detail view bounded', () => {
+  const stats = {mean:1, p50:1, p95:1, p99:1, max:1}
+  const pathTiming = {count:78, toOriginMs:stats, uploadMs:stats, originMs:stats,
+    toHeadersMs:stats, receiveMs:stats, totalMs:{...stats, mean:5, max:5}}
+  const intervals = Array.from({length:12}, (_, second) => ({second, ok:second+1, failed:second, p95Ms:10}))
+  const timed = step({phase:0, generatorWorkers:1, elapsedMs:12100, attempted:144, ok:78, failed:66,
+    errors:{TIMEOUT:66}, failures:['REQUEST_ERRORS'], intervals, pathTiming,
+    redisProbe:{startUncertaintyMs:4, pingCount:240, timerCount:480,
+      intervals:intervals.map(({second}) => ({second, pingMs:second, timerLateMs:1}))}})
+  const html = render(report({connection:'h2', pathTiming:true, redisProbe:true, generatorWorkers:1,
+    plan:[{phase:0, profile:'small', concurrency:4, requests:0, rate:1000, seconds:12}],
+    requestedSteps:1, steps:[timed]}))
+  const section = html.split('<caption>Completions and observer timing · 4 workers')[1].split('</table>')[0]
+  const seconds = Array.from(section.matchAll(/<th scope="row">(\d+)<\/th>/g), match => Number(match[1]))
+  assert.deepEqual(seconds, [0,1,2,3,4,7,8,9,10,11])
+})
+
+test('allows a short failed run when its probe covers one full second', () => {
+  const stats = {mean:1, p50:1, p95:1, p99:1, max:1}
+  const pathTiming = {count:10, toOriginMs:stats, uploadMs:stats, originMs:stats,
+    toHeadersMs:stats, receiveMs:stats, totalMs:{...stats, mean:5, max:5}}
+  const timed = step({phase:0, generatorWorkers:1, elapsedMs:1200, attempted:13, ok:10, failed:3,
+    errors:{TIMEOUT:3}, failures:['REQUEST_ERRORS'], intervals:[{second:0, ok:10, failed:3, p95Ms:1}], pathTiming,
+    redisProbe:{startUncertaintyMs:2, pingCount:1, timerCount:1,
+      intervals:[{second:0, pingMs:25, timerLateMs:30}]}})
+  const html = render(report({connection:'h2', pathTiming:true, redisProbe:true, generatorWorkers:1,
+    plan:[{phase:0, profile:'small', concurrency:4, requests:0, rate:1000, seconds:3}],
+    requestedSteps:1, steps:[timed]}))
+  assert.match(html, /Redis timing probe/)
+  assert.match(html, /Full seconds below 1,000 verified<\/th><td>1/)
+  assert.match(html, /class="fail">Fail/)
+})
+
 test('caller, Redis, tunnel and origin delays stay distinct in local HTTP/2 reports', () => {
   const base = {connection:'h2', callerRttMs:50, redisRttMs:2, tunnelRttMs:100, delayMs:10}
   const html = render(report(base))

@@ -923,6 +923,27 @@ class Plans(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaises(load.LoadError):
                 load.plan(parse("local", *extra.split()))
 
+    @unittest.skipUnless(os.name == "posix", "uses local measurement barriers")
+    def test_redis_probe_is_optional_and_only_for_local_timed_http2_calls(self):
+        opts = ["--profiles", "small", "--steps", "8", "--connection", "h2", "--seconds", "3"]
+        self.assertFalse(parse("local", *opts).redis_probe)
+        args = parse("local", *opts, "--redis-probe")
+        self.assertTrue(args.redis_probe)
+        self.assertTrue(load.plan(args))
+        self.assertTrue(args.path_timing)
+        fleet = load.parse_command(["fleet", "--connected", "12", "--redis-probe"])
+        self.assertTrue(fleet.redis_probe and fleet.path_timing)
+        self.assertTrue(load.plan(fleet))
+        for target, options in (("aws", opts), ("laptop", opts), ("local", opts[:-2]),
+                                ("local", opts + ["--device-port", "26318"]),
+                                ("local", opts + ["--connection", "reuse"])):
+            with self.subTest(target=target, options=options), self.assertRaisesRegex(load.LoadError, "redis-probe"):
+                load.plan(parse(target, *options, "--redis-probe"))
+        for mode in (["recovery"], ["fleet", "recovery", "--connected", "3"], ["profile", "--mode", "cpu"]):
+            with self.subTest(mode=mode), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                load.parse_command([*mode, "--payload", "download", "--redis-probe"])
+        self.assertTrue(load.failure_stops_load({"failures": ["REDIS_PROBE_UNAVAILABLE"]}))
+
     def test_fixed_device_port_is_bounded_and_only_for_timed_local_loads(self):
         args = parse("local", "--profiles", "small", "--seconds", "1", "--device-port", "26318")
         self.assertEqual(args.device_port, 26318)
@@ -1135,6 +1156,24 @@ class Plans(unittest.TestCase):
                 with load.measurement_boundaries(None, True) as (fd, snapshots):
                     os.write(fd, b"E")
             self.assertEqual(sample.call_count, 2)
+
+    @unittest.skipUnless(os.name == "posix", "uses a private socketpair")
+    def test_redis_probe_excludes_endpoint_snapshots_and_aborted_warmup(self):
+        events = []
+        probe = SimpleNamespace(begin=lambda: events.append("begin"), started=lambda: events.append("started"),
+                                end=lambda: events.append("end"))
+        with patch.object(load, "endpoint_snapshot", side_effect=lambda _: events.append("snapshot")):
+            with load.measurement_boundaries(None, True, probe):
+                pass
+            self.assertEqual(events, [])
+            with load.measurement_boundaries(None, True, probe) as (fd, _):
+                for signal in (b"B", b"E"):
+                    os.write(fd, signal)
+                    self.assertEqual(os.read(fd, 1), signal)
+                    if signal == b"B":
+                        self.assertEqual(events, ["snapshot", "begin"])
+                        os.write(fd, b"S")  # One-way marker, no response.
+                self.assertEqual(events, ["snapshot", "begin", "started", "end", "snapshot"])
 
     @unittest.skipUnless(os.name == "posix", "uses a private socketpair")
     def test_parallel_caller_coordinates_snapshots_before_returning_its_summary(self):
