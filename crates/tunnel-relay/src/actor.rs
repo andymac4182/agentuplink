@@ -17051,6 +17051,7 @@ impl RelayActor {
                         // FORGET was published, and then each parked record
                         // was answered `REVERSE_CHANNEL_INTERRUPTED`/`unknown`
                         // and the stream closed with no cause.
+                        let mut rejected_http = false;
                         if let Some(session) = self.session_mut(&key) {
                             let code = connector_open_refusal_code(
                                 &rejected.code,
@@ -17058,7 +17059,13 @@ impl RelayActor {
                             );
                             let queue_budget = session.queue_budget.clone();
                             if let Some(stream) = session.streams.get_mut(&rejected.stream_id) {
-                                let _ = stream.open_refusal.set(code);
+                                // The operation ID correlates the request. The raw
+                                // stream state distinguishes HTTP from echo and 9P.
+                                rejected_http = stream.open_refusal.set(code).is_ok()
+                                    && stream
+                                        .http
+                                        .as_ref()
+                                        .is_some_and(HttpStreamState::is_http_forward);
                                 for (_, waiter) in stream.pending_records.drain(..) {
                                     let _ = waiter.send(Err(EchoOutcome::Failure {
                                         code,
@@ -17070,6 +17077,10 @@ impl RelayActor {
                                 // charge stays until the FORGET removes it.
                                 Self::release_echo_stream_state(stream, &queue_budget, false);
                             }
+                        }
+                        if rejected_http {
+                            self.http_maintenance
+                                .note_open_refusal(&rejected.code, &rejected.reason);
                         }
                         let final_state = ResumeDirectionState {
                             stream_id: rejected.stream_id,
@@ -21768,6 +21779,7 @@ impl RelayActor {
             http_cancel_refusals: self.http_maintenance.cancel_refusals,
             http_initial_response_windows: self.http_maintenance.initial_response_windows,
             http_openings: self.http_maintenance.openings,
+            http_open_refusals: self.http_maintenance.open_refusals,
             http_reclamation: self.http_maintenance.reclamation,
             http_delayed_credit_bytes: [
                 self.http_maintenance.delayed_credit_on_read,
@@ -22006,6 +22018,7 @@ impl RelayActor {
             http_cancel_refusals: self.http_maintenance.cancel_refusals,
             http_initial_response_windows: self.http_maintenance.initial_response_windows,
             http_openings: self.http_maintenance.openings,
+            http_open_refusals: self.http_maintenance.open_refusals,
             http_reclamation: self.http_maintenance.reclamation,
             http_delayed_credit_bytes: [
                 self.http_maintenance.delayed_credit_on_read,

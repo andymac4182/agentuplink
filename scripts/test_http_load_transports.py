@@ -299,6 +299,28 @@ class TransportComparisonTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     COMPARE.compare(paths)
 
+    def test_http_open_refusals_must_be_consistently_absent_or_complete_and_zero(self):
+        data = [multi_profile_report(transport, ("medium", "upload", "download"))
+                for transport in COMPARE.TRANSPORTS]
+        zero = dict(authorization_window_expired=0, stream_limit=0, admission_full=0, retention_full=0, other=0)
+        for item in data:
+            for step in item["steps"]:
+                step["metrics"]["httpOpenRefusals"] = zero.copy()
+        temporary, paths = save_reports(data)
+        self.addCleanup(temporary.cleanup)
+        self.assertIn("### upload:", COMPARE.compare(paths))
+        metrics = data[-1]["steps"][1]["metrics"]
+        for invalid in [None, {}, {**zero, "other": False}, {**zero, "unexpected": 0},
+                        *({**zero, key: 1} for key in zero)]:
+            with self.subTest(refusals=invalid):
+                if invalid is None:
+                    del metrics["httpOpenRefusals"]
+                else:
+                    metrics["httpOpenRefusals"] = invalid
+                paths[-1].write_text(json.dumps(data[-1]), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    COMPARE.compare(paths)
+
     def test_accepts_zero_rtt_without_threshold_fields(self):
         data = [report("websocket"), report("masque-h2"), report("masque")]
         for item in data:

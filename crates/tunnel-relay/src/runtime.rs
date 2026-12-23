@@ -548,6 +548,16 @@ pub(crate) fn terminal_close_reason(reason: &str) -> &'static str {
 pub(crate) const HTTP_CANCEL_REFUSALS: [&str; 4] =
     ["encoding", "byte_budget", "writer_full", "writer_closed"];
 
+/// Fixed order of the HTTP OPEN refusal counters on the private diagnostics
+/// surface. These labels describe only bounded refusal classes.
+pub(crate) const HTTP_OPEN_REFUSALS: [&str; 5] = [
+    "authorization_window_expired",
+    "stream_limit",
+    "admission_full",
+    "retention_full",
+    "other",
+];
+
 /// Redacted relay diagnostic payload returned only through the typed handle.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct RelaySnapshot {
@@ -590,6 +600,10 @@ pub struct RelaySnapshot {
     /// of reserved OPENs with a first DATA frame queued before OPENED.
     /// These counters give no evidence of dispatch at the origin.
     pub http_openings: [u64; 3],
+    /// First matched HTTP OPEN refusals, ordered by authorization expiry,
+    /// stream limit, admission full, retention full, then all other pairs.
+    /// Excludes filesystem, echo, late and unmatched REJECTED messages.
+    pub http_open_refusals: [u64; 5],
     /// Released HTTP journal slots, batches releasing at least one slot,
     /// and waits for remote capacity. Waits count repeated admission checks.
     pub http_reclamation: [u64; 3],

@@ -108,6 +108,11 @@ def _validate_rotation_counters(step):
 
 def _validate_request_counters(step, *, allow_writer_backpressure=False):
     metrics = mapping(step.get("metrics"))
+    if "httpOpenRefusals" in metrics:
+        refusals = exact_keys(metrics["httpOpenRefusals"], (
+            "authorization_window_expired", "stream_limit", "admission_full", "retention_full", "other",
+        ))
+        check(all(integer(count) == 0 for count in refusals.values()))
     counters = mapping(metrics.get("counters"))
     check(integer(counters.get("consumerCapacityRefusals")) == 0)
     check(_zero_tree(mapping(counters.get("requestRefusalsByStage"))))
@@ -385,6 +390,9 @@ def _validate_report(report):
 
 def _validate_identity(reports):
     first = reports[0]
+    # Previous relay versions have no refusal counters. Keep historical
+    # comparisons readable, but require identical coverage in every step.
+    check(len({"httpOpenRefusals" in step["metrics"] for report in reports for step in report["steps"]}) == 1)
     for report in reports[1:]:
         check(report["host"] == first["host"])
         check(report["runtime"] == first["runtime"])

@@ -67,6 +67,13 @@ function httpWindowSeries(values = {le128:1, '256':2, '512':3, '1024':4}) {
     `tunnel_relay_http_initial_response_windows_total{window_kib="${window}"} ${value}`).join('\n') + '\n';
 }
 
+function httpOpenRefusalSeries(values = {
+  authorization_window_expired: 1, stream_limit: 2, admission_full: 3, retention_full: 4, other: 5,
+}) {
+  return Object.entries(values).map(([reason, value]) =>
+    `tunnel_relay_http_open_refusals_total{reason="${reason}"} ${value}`).join('\n') + '\n';
+}
+
 function listen(handler) {
   return new Promise((resolve, reject) => {
     const server = http.createServer(handler);
@@ -261,6 +268,85 @@ test('opening counters distinguish the first early DATA from a reserved OPEN', a
     assert.deepEqual(summarize([first, second]).httpOpenings, {ordinary:6, reserved:22, early_data:20});
   } finally {
     await close(server);
+  }
+});
+
+test('HTTP OPEN refusal counters are optional, fixed-label and delta-based', async () => {
+  let calls = 0;
+  const server = await listen((_request, response) => {
+    const counts = calls++
+      ? {authorization_window_expired:7, stream_limit:11, admission_full:13, retention_full:17, other:19}
+      : {authorization_window_expired:2, stream_limit:3, admission_full:5, retention_full:7, other:11};
+    response.end(SERIES + httpOpenRefusalSeries(counts));
+  });
+  try {
+    const first = await sample(server.address().port);
+    const second = await sample(server.address().port);
+    second.at = first.at + 1_000;
+    assert.deepEqual(first.metrics.httpOpenRefusals,
+      {authorization_window_expired:2, stream_limit:3, admission_full:5, retention_full:7, other:11});
+    assert.deepEqual(summarize([first, second]).httpOpenRefusals,
+      {authorization_window_expired:5, stream_limit:8, admission_full:8, retention_full:10, other:8});
+
+    const reset = structuredClone(second);
+    reset.metrics.httpOpenRefusals.other = 0;
+    assert.throws(() => summarize([first, reset]), /invalid relay metrics evidence/);
+  } finally {
+    await close(server);
+  }
+});
+
+test('historic relays may omit HTTP OPEN refusal counters', async () => {
+  const server = await listen((_request, response) => response.end(SERIES));
+  try {
+    const first = await sample(server.address().port);
+    const second = await sample(server.address().port);
+    second.at = first.at + 1_000;
+    assert.equal(first.metrics.httpOpenRefusals, undefined);
+    assert.equal(summarize([first, second]).httpOpenRefusals, undefined);
+  } finally {
+    await close(server);
+  }
+});
+
+test('HTTP OPEN refusal counters reject partial, duplicate and unknown evidence', async () => {
+  const valid = httpOpenRefusalSeries();
+  const server = await listen((_request, response) => response.end(SERIES + valid));
+  try {
+    const first = await sample(server.address().port);
+    const partial = structuredClone(first);
+    delete partial.metrics.httpOpenRefusals.other;
+    partial.at += 1_000;
+    assert.throws(() => summarize([first, partial]), /invalid relay metrics evidence/);
+  } finally {
+    await close(server);
+  }
+
+  for (const suffix of [
+    valid.split('\n')[0] + '\n',
+    valid + valid,
+    valid.replace('stream_limit', 'unrecognized'),
+    valid.replace('{reason="other"}', '{reason="other",extra="x"}'),
+    valid.replace(' 2\n', ' -1\n'),
+  ]) {
+    const invalid = await listen((_request, response) => response.end(SERIES + suffix));
+    try {
+      await assert.rejects(sample(invalid.address().port), /invalid relay metrics evidence/);
+    } finally {
+      await close(invalid);
+    }
+  }
+
+  let suffix = valid;
+  const changing = await listen((_request, response) => response.end(SERIES + suffix));
+  try {
+    const first = await sample(changing.address().port);
+    suffix = '';
+    const second = await sample(changing.address().port);
+    second.at = first.at + 1_000;
+    assert.throws(() => summarize([first, second]), /invalid relay metrics evidence/);
+  } finally {
+    await close(changing);
   }
 });
 

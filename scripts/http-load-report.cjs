@@ -191,6 +191,13 @@ const HTTP_OPENINGS = Object.freeze([
   { key: 'reserved', label: 'Reserved openings' },
   { key: 'early_data', label: 'First DATA before OPENED' },
 ])
+const HTTP_OPEN_REFUSALS = Object.freeze([
+  { key: 'authorization_window_expired', label: 'Authorization window expired' },
+  { key: 'stream_limit', label: 'Stream limit' },
+  { key: 'admission_full', label: 'Admission full' },
+  { key: 'retention_full', label: 'Retention full' },
+  { key: 'other', label: 'Other' },
+])
 const HTTP_RECLAMATION = Object.freeze([
   { key: 'released', label: 'Slots released' },
   { key: 'batches', label: 'Release batches' },
@@ -809,6 +816,8 @@ function normalizeStep(input, index, context) {
     callerProcess: generator,
     pathTiming: target === 'local' ? safePathTiming(input.pathTiming, ok) : null,
     httpOpenings,
+    httpOpenRefusals: target === 'local'
+      ? safeCounterSet(input?.metrics?.httpOpenRefusals, HTTP_OPEN_REFUSALS) : null,
     httpReclamation: context.small256 ? safeHttpReclamation(input) : null,
     httpInitialResponseWindows: target === 'local'
       ? safeHttpInitialResponseWindows(input, requestedHttpWindowKiB, ok, attempted) : null,
@@ -1767,6 +1776,15 @@ function renderHttpReclamation(steps, headings) {
     '<p class="muted">Releases can cross a measurement boundary. Waits include repeated checks before opening a stream. A release does not confirm application completion.</p>'
 }
 
+function renderHttpOpenRefusals(steps, headings) {
+  if (!steps.some(step => step.httpOpenRefusals &&
+      Object.values(step.httpOpenRefusals).some(value => value > 0))) return ''
+  const rows = HTTP_OPEN_REFUSALS.map(({key, label}) => [label, ...steps.map(step =>
+    formatCount(step.httpOpenRefusals?.[key] ?? null))])
+  return `${table('HTTP OPEN refusals', ['Reason', ...headings], rows)}
+  <p class="muted">Each count is the first matched exit refusal of a pending HTTP OPEN. Compare these totals across the relay with caller errors and origin receipts separately. For expired authorization, check queue delays and clock changes. The counters contain no identities.</p>`
+}
+
 function renderHttpInitialResponseWindows(steps, requested) {
   if (!HTTP_WINDOW_KIB.includes(requested) || !steps.some(step => step.httpInitialResponseWindows !== null)) return ''
   const headings = steps.map(step => `${formatCount(step.concurrency)} workers`)
@@ -1859,7 +1877,7 @@ function renderMetrics(steps, target, selector, requestedHttpWindowKiB) {
       ]) + '<p class="muted">100% here means all cores busy. The host reading includes other applications. Where available, the estimate adds CPU time divided by sample duration across the caller, relay, Redis, both exits and both origins, then divides by the host CPU count. Fleet runs also include the idle SDK worker in this estimate. Counters are read in sequence, so the gap is approximate.</p>'
     : ''
   return `<details><summary>Optional local diagnostics</summary>
-  ${origin}${renderHttpOpenings(steps, headings)}${renderHttpReclamation(steps, headings)}${renderHttpInitialResponseWindows(steps, requestedHttpWindowKiB)}${renderDelayedCredit(steps, headings)}${renderCancelRefusals(steps, headings)}${relay}${host}${cpu}${costs}</details>`
+  ${origin}${renderHttpOpenings(steps, headings)}${renderHttpOpenRefusals(steps, headings)}${renderHttpReclamation(steps, headings)}${renderHttpInitialResponseWindows(steps, requestedHttpWindowKiB)}${renderDelayedCredit(steps, headings)}${renderCancelRefusals(steps, headings)}${relay}${host}${cpu}${costs}</details>`
 }
 
 function renderTimeline(s) {

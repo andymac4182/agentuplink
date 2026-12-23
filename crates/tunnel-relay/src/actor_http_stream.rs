@@ -664,6 +664,9 @@ pub(crate) struct HttpMaintenance {
     pub(super) initial_response_windows: [u64; 4],
     /// Ordinary and reserved OPENs, then reserved first DATA before OPENED.
     pub(super) openings: [u64; 3],
+    /// Matched HTTP-forward OPEN refusals by fixed protocol pair class, in
+    /// the order of `runtime::HTTP_OPEN_REFUSALS`.
+    pub(super) open_refusals: [u64; 5],
     /// Matched slots, batches releasing at least one slot, full-journal waits.
     pub(super) reclamation: [u64; 3],
     /// Only previously unadvertised bytes on HTTP and 9P streams. Each
@@ -688,6 +691,26 @@ impl CancelRefusal {
 }
 
 impl HttpMaintenance {
+    /// Only exact pairs get a specific label. Several distinct refusal
+    /// reasons use the same RESOURCE_EXHAUSTED code.
+    pub(super) fn note_open_refusal(&mut self, code: &str, reason: &str) {
+        use tunnel_protocol::open_refusal as refusal;
+        let exact = |item: refusal::OpenRefusal| item.code() == code && item.reason() == reason;
+        let index = if exact(refusal::AUTHORIZATION_WINDOW_EXPIRED) {
+            0
+        } else if exact(refusal::STREAM_LIMIT) {
+            1
+        } else if exact(refusal::OPEN_ADMISSION_FULL) {
+            2
+        } else if exact(refusal::OPEN_RETENTION_FULL) || exact(refusal::OPEN_IDEMPOTENCY_FULL) {
+            3
+        } else {
+            4
+        };
+        let count = &mut self.open_refusals[index];
+        *count = count.saturating_add(1);
+    }
+
     pub(super) fn note_initial_response_window(&mut self, window: u64) {
         let index = match window {
             ..=131_072 => 0,
@@ -2776,5 +2799,37 @@ mod tests {
         let (mut finished, _) = state();
         finished.accept_fin();
         assert!(!finished.cancel_needed());
+    }
+
+    #[test]
+    fn http_open_refusal_counter_uses_exact_protocol_pairs_and_saturates() {
+        let mut maintenance = HttpMaintenance::default();
+        let exact = [
+            tunnel_protocol::open_refusal::AUTHORIZATION_WINDOW_EXPIRED,
+            tunnel_protocol::open_refusal::STREAM_LIMIT,
+            tunnel_protocol::open_refusal::OPEN_ADMISSION_FULL,
+            tunnel_protocol::open_refusal::OPEN_RETENTION_FULL,
+            tunnel_protocol::open_refusal::OPEN_IDEMPOTENCY_FULL,
+        ];
+        for refusal in exact {
+            maintenance.note_open_refusal(refusal.code(), refusal.reason());
+        }
+        assert_eq!(maintenance.open_refusals, [1, 1, 1, 2, 0]);
+
+        // A known code paired with the wrong reason, and a known reason paired
+        // with the wrong code, are both deliberately opaque `other` events.
+        maintenance.note_open_refusal(
+            tunnel_protocol::open_refusal::AUTHORIZATION_WINDOW_EXPIRED.code(),
+            tunnel_protocol::open_refusal::OPEN_ADMISSION_FULL.reason(),
+        );
+        maintenance.note_open_refusal(
+            "not-a-protocol-code",
+            tunnel_protocol::open_refusal::AUTHORIZATION_WINDOW_EXPIRED.reason(),
+        );
+        assert_eq!(maintenance.open_refusals, [1, 1, 1, 2, 2]);
+
+        maintenance.open_refusals[4] = u64::MAX;
+        maintenance.note_open_refusal("unknown", "unknown");
+        assert_eq!(maintenance.open_refusals[4], u64::MAX);
     }
 }

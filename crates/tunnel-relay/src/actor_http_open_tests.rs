@@ -2,7 +2,9 @@
 //! the same actor and catalog lookup used by the ordinary HTTP fixture.
 
 use super::*;
-use crate::actor::{Command, HttpAdmission, Reservations, TERMINAL_STREAM_CHALLENGE_REASON};
+use crate::actor::{
+    Command, FS_STREAM_OPERATION, HttpAdmission, Reservations, TERMINAL_STREAM_CHALLENGE_REASON,
+};
 use tunnel_protocol::{Open, Rejected, http_open};
 
 impl HttpFixture {
@@ -235,12 +237,16 @@ async fn recovery_keeps_acknowledged_reads_and_forgets_only_exact_refusals_after
                 open.stream_id,
                 open.operation_id.clone(),
                 tunnel_protocol::open_refusal::AUTHORIZATION_WINDOW_EXPIRED.code(),
-                "expired",
+                tunnel_protocol::open_refusal::AUTHORIZATION_WINDOW_EXPIRED.reason(),
             );
             fixture
                 .actor
                 .inbound_control(fixture.key.clone(), ControlMessage::Rejected(refusal))
                 .await;
+            assert_eq!(
+                fixture.actor.http_maintenance.open_refusals,
+                [1, 0, 0, 0, 0]
+            );
             let ControlMessage::StreamForget(forget) = fixture.recv_control().await else {
                 panic!("the exact refusal must precede the roster");
             };
@@ -410,12 +416,16 @@ async fn reserved_rejection_releases_replay_without_reissuing_the_operation() {
             2,
             open.operation_id,
             refusal.code(),
-            "busy",
+            refusal.reason(),
         );
         fixture
             .actor
             .inbound_control(fixture.key.clone(), ControlMessage::Rejected(rejected))
             .await;
+        assert_eq!(
+            fixture.actor.http_maintenance.open_refusals,
+            [0, 0, 1, 0, 0]
+        );
         if let Some(read) = read {
             fixture.actor.handle(read).await;
         }
@@ -430,6 +440,101 @@ async fn reserved_rejection_releases_replay_without_reissuing_the_operation() {
         assert_eq!(fixture.session_budget().0, 0);
         let session = fixture.actor.session_mut(&fixture.key).unwrap();
         assert_eq!(session.http_reclaim.release(&[2]), 0, "no admitted stream");
+    }
+}
+
+fn stream_limit(open: &Open) -> Rejected {
+    let refusal = tunnel_protocol::open_refusal::STREAM_LIMIT;
+    Rejected::new(
+        "full",
+        &open.message_id,
+        &open.session_id,
+        EPOCH,
+        open.stream_id,
+        &open.operation_id,
+        refusal.code(),
+        refusal.reason(),
+    )
+}
+
+#[tokio::test]
+async fn http_open_refusal_counts_only_the_first_exact_pending_match() {
+    let (mut fixture, open, _read) = HttpFixture::reserved_read().await;
+    let refusal = stream_limit(&open);
+    for wrong in [
+        Rejected {
+            session_id: "different".to_owned(),
+            ..refusal.clone()
+        },
+        Rejected {
+            epoch: EPOCH + 1,
+            ..refusal.clone()
+        },
+        Rejected {
+            stream_id: open.stream_id + 1,
+            ..refusal.clone()
+        },
+        Rejected {
+            operation_id: "different".to_owned(),
+            ..refusal.clone()
+        },
+        Rejected {
+            reply_to: "different".to_owned(),
+            ..refusal.clone()
+        },
+    ] {
+        fixture
+            .actor
+            .inbound_control(fixture.key.clone(), ControlMessage::Rejected(wrong))
+            .await;
+    }
+    assert_eq!(fixture.actor.http_maintenance.open_refusals, [0; 5]);
+    // Keep the matching tombstone through a freeze to exercise duplicates
+    // even when the stream can still be found by its ID.
+    fixture.actor.enter_rotation_freeze_for_test(&fixture.key);
+    for _ in 0..2 {
+        fixture
+            .actor
+            .inbound_control(
+                fixture.key.clone(),
+                ControlMessage::Rejected(refusal.clone()),
+            )
+            .await;
+        assert_eq!(
+            fixture.actor.http_maintenance.open_refusals,
+            [0, 1, 0, 0, 0]
+        );
+    }
+}
+
+#[tokio::test]
+async fn late_and_non_http_refusals_do_not_increment_http_counters() {
+    let (mut fixture, open, _read) = HttpFixture::reserved_read().await;
+    fixture.acknowledge_read(&open).await;
+    fixture
+        .actor
+        .inbound_control(
+            fixture.key.clone(),
+            ControlMessage::Rejected(stream_limit(&open)),
+        )
+        .await;
+    assert_eq!(fixture.actor.http_maintenance.open_refusals, [0; 5]);
+
+    for raw in [
+        None,
+        Some(crate::actor::HttpStreamState::new(false, 4096, FS_STREAM_OPERATION).0),
+    ] {
+        let (mut fixture, open, _read) = HttpFixture::reserved_read().await;
+        let session = fixture.actor.session_mut(&fixture.key).unwrap();
+        session.streams.get_mut(&open.stream_id).unwrap().http = raw;
+        fixture
+            .actor
+            .inbound_control(
+                fixture.key.clone(),
+                ControlMessage::Rejected(stream_limit(&open)),
+            )
+            .await;
+        assert_eq!(fixture.actor.http_maintenance.open_refusals, [0; 5]);
     }
 }
 

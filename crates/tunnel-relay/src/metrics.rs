@@ -253,6 +253,7 @@ pub(crate) struct ActorMetrics {
     pub(crate) http_cancel_refusals: [u64; 4],
     pub(crate) http_initial_response_windows: [u64; 4],
     pub(crate) http_openings: [u64; 3],
+    pub(crate) http_open_refusals: [u64; 5],
     pub(crate) http_reclamation: [u64; 3],
     pub(crate) http_delayed_credit_bytes: [u64; 3],
     pub(crate) rotation_freeze_hold: crate::RotationFreezeHoldSnapshot,
@@ -287,6 +288,7 @@ impl From<&crate::RelaySnapshot> for ActorMetrics {
             http_cancel_refusals: full.http_cancel_refusals,
             http_initial_response_windows: full.http_initial_response_windows,
             http_openings: full.http_openings,
+            http_open_refusals: full.http_open_refusals,
             http_reclamation: full.http_reclamation,
             http_delayed_credit_bytes: full.http_delayed_credit_bytes,
             rotation_freeze_hold: full.rotation_freeze_hold,
@@ -979,6 +981,21 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
         .zip(snapshot.http_openings)
     {
         out.sample("tunnel_relay_http_openings_total", &[("mode", mode)], total);
+    }
+    out.family(
+        "tunnel_relay_http_open_refusals_total",
+        "counter",
+        "Matched HTTP-forward OPEN refusals by fixed protocol refusal class.",
+    );
+    for (reason, total) in crate::runtime::HTTP_OPEN_REFUSALS
+        .into_iter()
+        .zip(snapshot.http_open_refusals)
+    {
+        out.sample(
+            "tunnel_relay_http_open_refusals_total",
+            &[("reason", reason)],
+            total,
+        );
     }
     out.family(
         "tunnel_relay_http_reclamation_total",

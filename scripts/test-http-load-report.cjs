@@ -790,6 +790,39 @@ test('shows refused cancellations only on complete local samples with at least o
   }
 })
 
+test('shows nonzero HTTP OPEN refusals for every supported local profile', () => {
+  const values = {
+    authorization_window_expired: 4,
+    stream_limit: 3,
+    admission_full: 2,
+    retention_full: 1,
+    other: 0,
+  }
+  const local = render(report({steps:[
+    step({metrics:{...step().metrics, httpOpenRefusals:values}}),
+    step({profile:'medium', metrics:{...step().metrics, httpOpenRefusals:values}}),
+  ]}))
+  assert.equal((local.match(/<caption>HTTP OPEN refusals<\/caption>/g) || []).length, 2)
+  assert.equal((local.match(/aria-label="HTTP OPEN refusals"/g) || []).length, 2)
+  assert.match(local, /Authorization window expired<[^>]*>\s*<td[^>]*>4</)
+  assert.match(local, /Stream limit<[^>]*>\s*<td[^>]*>3</)
+  assert.match(local, /first matched exit refusal of a pending HTTP OPEN/)
+  assert.match(local, /queue delays and clock changes/)
+  assert.doesNotMatch(local, /authorization_window_expired|admission_full|retention_full/)
+
+  const page = (httpOpenRefusals, target = 'local') => render(report({target,
+    steps:[step({metrics:{...step().metrics, httpOpenRefusals}})],
+  }))
+  assert.doesNotMatch(page({authorization_window_expired:0, stream_limit:0, admission_full:0,
+    retention_full:0, other:0}), /HTTP OPEN refusals/)
+  assert.doesNotMatch(page(values, 'aws'), /HTTP OPEN refusals|Authorization window expired/)
+  for (const invalid of [undefined, {stream_limit:1}, {...values, extra:1},
+    {...values, authorization_window_expired:'secret'}, {...values, other:-1}]) {
+    const html = page(invalid)
+    assert.doesNotMatch(html, /HTTP OPEN refusals|secret/)
+  }
+})
+
 test('a partial run or invalid step cannot display a passing report', () => {
   const good = step({ attempted:18, ok:18, failed:0, exits:{a:9,b:9,l:0}, errors:{}, failures:[] })
   const full = report({ connection:'h2', h2WindowKiB:5120, requestedSteps:1, steps:[good] })
