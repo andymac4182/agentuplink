@@ -282,8 +282,8 @@ impl Candidates {
 
     fn tiers(self) -> [Vec<Uuid>; 2] {
         // Prefer ready siblings over a freeze or a full exit journal.
-        // If ready siblings run out of permits, only the large profile
-        // supports bounded overflow. No ingress wait queue is added.
+        // If ready siblings run out of permits, only matched proxy profiles
+        // support bounded overflow. No ingress wait queue is added.
         let no_ready = self.ready.is_empty();
         let held = self
             .deferred

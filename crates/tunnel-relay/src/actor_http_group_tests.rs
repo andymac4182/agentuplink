@@ -413,3 +413,50 @@ async fn scheduled_rotation_is_a_distinct_bounded_admission_hint() {
         HttpGroupAvailability::Offline
     );
 }
+
+/// Group overflow must make the same decision as the owner's hold.
+/// A high-profile relay talking to an older exit keeps the legacy hint.
+#[tokio::test]
+async fn only_a_matched_bulk_session_offers_group_overflow_during_rotation() {
+    use super::http_stream::HttpWindows;
+    use tunnel_protocol::HttpWindow;
+
+    let mut fixture = ActorFixture::new();
+    let features = [
+        tunnel_protocol::HTTP_WINDOW_SPLIT_FEATURE.to_owned(),
+        HttpWindow::MiB1.feature().unwrap().to_owned(),
+        tunnel_protocol::HTTP_WINDOW_LARGE_POOL_FEATURE.to_owned(),
+    ];
+    let session = fixture.actor.session_mut(&fixture.key).unwrap();
+    session.http_windows = HttpWindows::negotiate_configured_with_pool(
+        &session.queue_budget,
+        &features,
+        HttpWindow::MiB1,
+        true,
+        false,
+    );
+    session.http_openings = super::Reservations::negotiated(true);
+    assert!(fixture.ready());
+    fixture.actor.enter_rotation_freeze_for_test(&fixture.key);
+    assert_eq!(
+        fixture.actor.http_group_availability(&fixture.owner),
+        HttpGroupAvailability::ProxyHold
+    );
+    fixture.actor.options.limits.http_open_profile = crate::HttpOpenProfile::Small256;
+    assert_eq!(
+        fixture.actor.http_group_availability(&fixture.owner),
+        HttpGroupAvailability::ScheduledFreeze,
+        "a partial small-256 negotiation cannot expand the hold"
+    );
+    fixture.actor.options.limits.http_open_profile = crate::HttpOpenProfile::Standard;
+    fixture
+        .actor
+        .session_mut(&fixture.key)
+        .unwrap()
+        .http_openings = super::Reservations::negotiated(false);
+    assert_eq!(
+        fixture.actor.http_group_availability(&fixture.owner),
+        HttpGroupAvailability::ScheduledFreeze,
+        "large windows alone do not expand the hold"
+    );
+}

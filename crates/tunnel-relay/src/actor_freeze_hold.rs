@@ -24,10 +24,12 @@
 //! - **Count per tenant.** [`MAX_HELD_PER_TENANT`] (64) across that tenant's
 //!   devices, so one tenant cannot take the whole relay's hold.
 //! - **Count per relay.** [`MAX_HELD_TOTAL`] (256) across every tenant.
-//! - The negotiated small-256 proxy has an independent metadata-only
-//!   allowance of 256 per device, 256 per tenant and 512 across the relay.
-//!   These callers already occupy bounded HTTP admission permits. They
-//!   cannot consume the ordinary hold or extend the hold deadline.
+//! - A local proxy with negotiated reservations and the 1 MiB/32 MiB HTTP
+//!   pool has an independent metadata-only allowance. Standard sessions use
+//!   their configured stream limit, up to 64 per exit. Matched small-256
+//!   sessions use 256. They share 256 per tenant and 512 across the
+//!   relay. These callers already occupy bounded HTTP admission permits.
+//!   They cannot consume the ordinary hold or extend the hold deadline.
 //! - **Bytes.** A held stream OPEN carries no request bytes: its body is still
 //!   with the consumer (or the ingress, behind HTTP/3 flow control). A held
 //!   unary echo carries its body, at most the relay's `max_body_bytes`
@@ -91,7 +93,7 @@ use crate::runtime::RotationFreezeHoldSnapshot;
 /// and may retry.
 pub(super) const MAX_HOLD: Duration = Duration::from_millis(1_500);
 
-/// The most OPENs one device may have held at once.
+/// The most ordinary OPENs one device may have held at once.
 ///
 /// An MCP consumer usually has one POST and one standalone GET in flight; a
 /// burst of concurrent tool calls in the tens of milliseconds a healthy
@@ -99,10 +101,10 @@ pub(super) const MAX_HOLD: Duration = Duration::from_millis(1_500);
 /// explicit, retryable refusal rather than joining a queue.
 pub(super) const MAX_HELD_PER_DEVICE: usize = 8;
 
-/// The most requests one tenant may have held at once, across its devices.
+/// The most ordinary requests one tenant may have held across its devices.
 pub(super) const MAX_HELD_PER_TENANT: usize = 64;
 
-/// The most requests the relay holds across every tenant.
+/// The most ordinary requests the relay holds across every tenant.
 pub(super) const MAX_HELD_TOTAL: usize = 256;
 
 const BUSY_PROXY_PER_TENANT: usize = crate::HTTP_OPEN_SMALL_256_STREAMS;
@@ -240,8 +242,8 @@ pub(crate) const ROTATION_FREEZE_ECHO_CODE: &str = "ROTATION_FREEZE";
 #[derive(Default)]
 pub(super) struct FreezeHold {
     queues: HashMap<DeviceScope, VecDeque<HeldOpen>>,
-    // Ordinary and large-profile requests keep their relative FIFO order.
-    // Account them separately so one large exit cannot fill the legacy hold.
+    // Ordinary and matched local proxy requests keep their relative FIFO order.
+    // Account them separately so one busy exit cannot fill the ordinary hold.
     budgets: [HoldBudget; 2],
     counters: RotationFreezeHoldSnapshot,
 }
@@ -359,7 +361,7 @@ impl FreezeHold {
         &mut self,
         scope: DeviceScope,
         held: HeldOpen,
-        per_device_cap: usize,
+        device_cap: usize,
     ) -> Option<HeldOpen> {
         self.sweep_cancelled(&scope);
         let class = usize::from(held.busy_proxy);
@@ -371,12 +373,16 @@ impl FreezeHold {
         let tenant_held = budget.tenants.get(&scope.tenant_id).copied().unwrap_or(0);
         let (device_cap, tenant_cap, total_cap) = if held.busy_proxy {
             (
-                crate::HTTP_OPEN_SMALL_256_STREAMS,
+                device_cap.min(crate::HTTP_OPEN_SMALL_256_STREAMS),
                 BUSY_PROXY_PER_TENANT,
                 BUSY_PROXY_TOTAL,
             )
         } else {
-            (per_device_cap, MAX_HELD_PER_TENANT, MAX_HELD_TOTAL)
+            (
+                per_device_cap(device_cap),
+                MAX_HELD_PER_TENANT,
+                MAX_HELD_TOTAL,
+            )
         };
         if device_held >= device_cap || tenant_held >= tenant_cap || budget.total >= total_cap {
             self.counters.refused_hold_full += 1;
@@ -440,6 +446,24 @@ pub(super) enum Admission {
 }
 
 impl RelayActor {
+    /// Group selection and local admission use the same eligibility rule.
+    /// Only try_hold reserves space. A partial small-256 negotiation
+    /// always keeps the ordinary hold, even if both window options matched.
+    pub(super) fn busy_proxy_hold_cap(&self, session: &DeviceSession) -> Option<usize> {
+        let negotiated_standard_pool = self.options.limits.http_open_profile
+            == crate::HttpOpenProfile::Standard
+            && session.http_openings.enabled()
+            && session.http_windows.has_large_proxy_pool();
+        if !session.http_openings.large_profile() && !negotiated_standard_pool {
+            return None;
+        }
+        Some(Self::stream_limit_for_session(
+            self.options.limits.max_streams_per_device,
+            session,
+            true,
+        ))
+    }
+
     /// Service every device with held OPENs. Called after every actor command,
     /// on the maintenance tick and when the earliest hold deadline passes.
     pub(super) fn service_held_opens(&mut self, now: Instant) {
@@ -603,21 +627,25 @@ impl RelayActor {
             waiting.push(Duration::from_secs(cluster.peer_idle_timeout_seconds));
         }
         waiting.extend(fs_handshake);
-        let busy_proxy = matches!(&kind, HeldKind::Stream {
-            request_id: None, response, ..
-        } if response.is_local_proxy())
-            && self
+        let busy_cap = match &kind {
+            HeldKind::Stream {
+                request_id: None,
+                response,
+                ..
+            } if response.is_local_proxy() => self
                 .session_for(&session_key)
-                .is_some_and(|session| session.http_openings.large_profile());
+                .and_then(|session| self.busy_proxy_hold_cap(session)),
+            _ => None,
+        };
+        let device_cap = busy_cap.unwrap_or(self.options.limits.max_streams_per_device);
         let held = HeldOpen {
-            busy_proxy,
+            busy_proxy: busy_cap.is_some(),
             key: session_key,
             kind,
             held_at: now,
             deadline: now + hold_bound(handshake_timeout_ms, &waiting),
         };
-        let cap = per_device_cap(self.options.limits.max_streams_per_device);
-        match self.freeze_hold.try_hold(scope, held, cap) {
+        match self.freeze_hold.try_hold(scope, held, device_cap) {
             None => Admission::Held,
             Some(refused) => {
                 refused.refuse(HoldRefusal::RotationFreeze);

@@ -251,6 +251,9 @@ pub(super) enum HttpWindows {
     /// symmetric, and remain reserved until the stream is forgotten.
     Large {
         selected: HttpWindow,
+        /// A 512 or 1024 KiB window can also use the original 20 MiB pool.
+        /// Record whether both peers selected the 32 MiB pool.
+        large_pool: bool,
         response_pool: tunnel_http_bridge::stream::ResponseBudget,
     },
 }
@@ -339,6 +342,7 @@ impl HttpWindows {
         if !selected.is_standard() && selected.select(features) == selected {
             return Self::Large {
                 selected,
+                large_pool,
                 response_pool: if large_pool {
                     if large_profile_256 {
                         tunnel_http_bridge::stream::ResponseBudget::extended_large_256()
@@ -356,6 +360,18 @@ impl HttpWindows {
     /// Whether this session has selected the opt-in symmetric profile.
     pub(super) const fn is_extended(self) -> bool {
         matches!(self, Self::Large { .. })
+    }
+
+    /// Both window capabilities are required for the larger local proxy hold.
+    pub(super) const fn has_large_proxy_pool(self) -> bool {
+        matches!(
+            self,
+            Self::Large {
+                selected: HttpWindow::MiB1,
+                large_pool: true,
+                ..
+            }
+        )
     }
 
     pub(super) fn reserve(&mut self, http: &HttpStreamState) {
@@ -413,6 +429,7 @@ impl HttpWindows {
             Self::Large {
                 selected,
                 response_pool,
+                ..
             } => {
                 let grant = response_pool.grant(selected.bytes());
                 (grant, grant)

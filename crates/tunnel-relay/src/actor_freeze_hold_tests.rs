@@ -25,9 +25,13 @@ use super::super::freeze_hold::{
 };
 use super::super::{Command, DeviceScope, DispatchRequest, EchoOutcome};
 use super::{FreezeFixture, Observed, STREAM_ID, drain_data, sequenced};
-use crate::actor::{ConsumerStreamRegistration, RelayError};
+use crate::HttpOpenProfile;
+use crate::actor::{
+    ConsumerStreamRegistration, HttpAdmission, HttpOpening, RelayError, Reservations,
+    StreamAdmissionReply,
+};
 use crate::runtime::RotationFreezeHoldSnapshot;
-use tunnel_protocol::{ControlMessage, FrameKind};
+use tunnel_protocol::{ControlMessage, FrameKind, HttpWindow};
 
 type Admission = oneshot::Receiver<Result<ConsumerStreamRegistration, RelayError>>;
 
@@ -757,51 +761,131 @@ fn scope(tenant: u128, device: u128) -> DeviceScope {
     }
 }
 
+type HttpAdmissionReply = oneshot::Receiver<Result<HttpAdmission, RelayError>>;
+
+#[derive(Clone, Copy, Debug)]
+enum SelectedHttp {
+    Legacy,
+    NoReservations,
+    SmallerWindow,
+    StandardPool,
+    Bulk,
+    Small,
+}
+
+/// Install the result of negotiation, including the window agreed by both peers.
+fn configure_http_session(
+    fixture: &mut FreezeFixture,
+    profile: HttpOpenProfile,
+    configured: usize,
+    selection: SelectedHttp,
+) {
+    use SelectedHttp::*;
+    let selected = match selection {
+        Legacy => HttpWindow::Standard,
+        SmallerWindow => HttpWindow::KiB512,
+        _ => HttpWindow::MiB1,
+    };
+    let large_pool = !matches!(selection, Legacy | StandardPool);
+    let reservations = !matches!(selection, Legacy | NoReservations);
+    let large_profile = matches!(selection, Small);
+    fixture.actor.options.limits.http_open_profile = profile;
+    fixture.actor.options.limits.max_streams_per_device = configured;
+    let mut features = Vec::new();
+    if let Some(feature) = selected.feature() {
+        features.push(tunnel_protocol::HTTP_WINDOW_SPLIT_FEATURE.to_owned());
+        features.push(feature.to_owned());
+    }
+    if large_pool {
+        features.push(tunnel_protocol::HTTP_WINDOW_LARGE_POOL_FEATURE.to_owned());
+    }
+    if large_profile {
+        features.push(tunnel_protocol::http_open::PROFILE_256_FEATURE.to_owned());
+    }
+    let session = fixture
+        .actor
+        .session_mut(&fixture.key)
+        .expect("fixture session");
+    session.http_windows = super::super::http_stream::HttpWindows::negotiate_configured_with_pool(
+        &session.queue_budget,
+        &features,
+        selected,
+        large_pool,
+        large_profile,
+    );
+    session.http_openings = Reservations::negotiated_profile(reservations, large_profile);
+}
+
+fn hold_http_request(
+    fixture: &mut FreezeFixture,
+    opening: HttpOpening,
+    request_id: Option<&str>,
+) -> (freeze_hold::Admission, HttpAdmissionReply) {
+    let (response, receiver) = oneshot::channel();
+    let result = fixture.actor.hold_request(
+        fixture.key.scope(),
+        fixture.key.clone(),
+        10_000,
+        HeldKind::Stream {
+            consumer: fixture.consumer.clone(),
+            device_id: fixture.device_id,
+            service_id: fixture.service_id,
+            grant: fixture.grant.clone(),
+            consumer_expires_at: fixture.consumer_expires_at,
+            request_id: request_id.map(str::to_owned),
+            response: StreamAdmissionReply::Http { response, opening },
+        },
+        None,
+    );
+    (result, receiver)
+}
+
 #[tokio::test]
-async fn only_negotiated_local_proxy_metadata_can_use_the_larger_hold() {
-    use crate::actor::{HttpOpening, Reservations, StreamAdmissionReply};
-    for (large, opening, remote, limit) in [
-        (false, HttpOpening::BodylessRead, false, MAX_HELD_PER_DEVICE),
-        (true, HttpOpening::Ordinary, false, MAX_HELD_PER_DEVICE),
-        (true, HttpOpening::BodylessRead, true, MAX_HELD_PER_DEVICE),
-        (true, HttpOpening::BodylessRead, false, 256),
-        (true, HttpOpening::Proxy, false, 256),
+async fn negotiated_http_hold_caps_cover_profiles_routes_fallbacks_and_limits() {
+    use crate::HttpOpenProfile::{Small256, Standard};
+    use HttpOpening::{BodylessRead, FixedPost, Ordinary, Proxy};
+    use SelectedHttp::*;
+    let forwarded = Some("forwarded");
+    for (profile, configured, selected, opening, request_id, cap) in [
+        (Standard, 64, Bulk, BodylessRead, None, 64),
+        (Standard, 64, Bulk, Proxy, None, 64),
+        (Standard, 3, Bulk, Proxy, None, 3),
+        (Standard, 12, Bulk, Proxy, None, 12),
+        (Standard, 128, Bulk, Proxy, None, 64),
+        (Standard, 64, Bulk, Ordinary, None, 8),
+        (Standard, 64, Bulk, BodylessRead, forwarded, 8),
+        (Standard, 64, NoReservations, BodylessRead, None, 8),
+        (Standard, 64, SmallerWindow, BodylessRead, None, 8),
+        (Standard, 64, StandardPool, Proxy, None, 8),
+        (Small256, 256, Legacy, Proxy, None, 8),
+        (Small256, 256, Bulk, BodylessRead, None, 8),
+        (Small256, 256, Small, Ordinary, None, 8),
+        (Small256, 256, Small, BodylessRead, forwarded, 8),
+        (Small256, 256, Small, BodylessRead, None, 256),
+        (Small256, 256, Small, FixedPost(1024), None, 256),
+        (Small256, 256, Small, Proxy, None, 256),
     ] {
         let mut fixture = FreezeFixture::new("hold-busy", false);
+        configure_http_session(&mut fixture, profile, configured, selected);
         fixture.quiesce();
-        fixture.actor.options.limits.max_streams_per_device = 256;
-        fixture
-            .actor
-            .session_mut(&fixture.key)
-            .unwrap()
-            .http_openings = Reservations::negotiated_profile(true, large);
-        let mut replies = Vec::new();
-        for index in 0..=limit {
-            let (response, receiver) = oneshot::channel();
-            replies.push(receiver);
-            let result = fixture.actor.hold_request(
-                fixture.key.scope(),
-                fixture.key.clone(),
-                10_000,
-                HeldKind::Stream {
-                    consumer: fixture.consumer.clone(),
-                    device_id: fixture.device_id,
-                    service_id: fixture.service_id,
-                    grant: fixture.grant.clone(),
-                    consumer_expires_at: fixture.consumer_expires_at,
-                    request_id: remote.then(|| "forwarded".to_owned()),
-                    response: StreamAdmissionReply::Http { response, opening },
-                },
-                None,
-            );
-            assert_eq!(
+        let mut replies = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            let (result, receiver) = hold_http_request(&mut fixture, opening, request_id);
+            assert!(
                 matches!(result, freeze_hold::Admission::Held),
-                index < limit
+                "{profile:?} {configured} {selected:?} {opening:?} {request_id:?}"
             );
+            replies.push(receiver);
         }
-        assert_eq!(fixture.hold().currently_held, limit as u64);
+        let (_, mut excess) = hold_http_request(&mut fixture, opening, request_id);
+        assert!(matches!(
+            excess.try_recv(),
+            Ok(Err(RelayError::RotationFreeze))
+        ));
+        assert_eq!(fixture.hold().currently_held, cap as u64);
         assert_eq!(fixture.hold().refused_hold_full, 1);
         assert_eq!(fixture.opens_sent(), 0);
+
         replies.remove(0);
         fixture.actor.service_held_opens(Instant::now());
         assert_eq!(fixture.hold().cancelled, 1);
@@ -812,10 +896,17 @@ async fn only_negotiated_local_proxy_metadata_can_use_the_larger_hold() {
                 fixture.consumer.principal_id,
                 Instant::now()
             ),
-            limit as u64 - 1
+            cap as u64 - 1
         );
+        for mut receiver in replies {
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(Err(RelayError::Forbidden))
+            ));
+        }
         assert_eq!(fixture.hold().currently_held, 0);
         assert!(fixture.actor.freeze_hold.is_empty());
+        assert_eq!(fixture.opens_sent(), 0);
     }
 }
 
@@ -824,23 +915,35 @@ async fn busy_holds_are_tenant_bounded_and_leave_room_for_legacy_callers() {
     let fixture = FreezeFixture::new("separate-holds", false);
     let mut hold = freeze_hold::FreezeHold::default();
     let mut replies = Vec::new();
-    let mut enqueue = |tenant, device, busy_proxy| {
+    let mut enqueue = |tenant, device, busy_proxy, device_cap| {
         let mut held = synthetic_held(&fixture, &mut replies);
         held.busy_proxy = busy_proxy;
-        hold.try_hold(scope(tenant, device), held, MAX_HELD_PER_DEVICE)
+        hold.try_hold(scope(tenant, device), held, device_cap)
             .is_none()
     };
-    for tenant in 1..=2 {
-        for _ in 0..256 {
-            assert!(enqueue(tenant, 1, true));
-        }
-        assert!(!enqueue(tenant, 2, true), "tenant limit");
+    // A Bulk-64 exit and a small-256 exit share the same tenant budget.
+    for _ in 0..64 {
+        assert!(enqueue(1, 0, true, 64));
     }
-    assert!(!enqueue(3, 1, true), "global limit");
+    assert!(!enqueue(1, 0, true, 64), "Bulk-64 device limit");
+    for _ in 0..192 {
+        assert!(enqueue(1, 1, true, crate::HTTP_OPEN_SMALL_256_STREAMS));
+    }
+    assert!(
+        !enqueue(1, 2, true, crate::HTTP_OPEN_SMALL_256_STREAMS),
+        "tenant limit"
+    );
+    for _ in 0..crate::HTTP_OPEN_SMALL_256_STREAMS {
+        assert!(enqueue(2, 1, true, crate::HTTP_OPEN_SMALL_256_STREAMS));
+    }
+    assert!(
+        !enqueue(3, 1, true, crate::HTTP_OPEN_SMALL_256_STREAMS),
+        "global limit"
+    );
     for _ in 0..MAX_HELD_PER_DEVICE {
-        assert!(enqueue(1, 1, false));
+        assert!(enqueue(1, 1, false, MAX_HELD_PER_DEVICE));
     }
-    assert!(!enqueue(1, 1, false));
+    assert!(!enqueue(1, 1, false, MAX_HELD_PER_DEVICE));
     assert_eq!(
         hold.snapshot().currently_held,
         512 + MAX_HELD_PER_DEVICE as u64

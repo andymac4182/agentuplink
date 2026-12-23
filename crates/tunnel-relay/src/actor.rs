@@ -10804,7 +10804,7 @@ impl RelayActor {
         }
         match (
             Self::rotation_frozen(session),
-            session.http_openings.large_profile(),
+            self.busy_proxy_hold_cap(session).is_some(),
         ) {
             (false, _) => HttpGroupAvailability::Ready,
             (true, true) => HttpGroupAvailability::ProxyHold,
