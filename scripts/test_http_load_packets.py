@@ -28,7 +28,7 @@ from http_load_packet_plan import SMOKE_LINKS, SOURCES, SUITES, TRANSPORTS, plan
 
 class PacketPlans(unittest.TestCase):
     def test_all_trials_pass_the_real_local_parser_and_keep_delay_outside_the_load_driver(self):
-        counts = dict(post=9, wide=6, edge=6, rotate=3, access=36, loss=36)
+        counts = dict(post=9, concurrency=36, wide=6, edge=6, rotate=3, access=36, loss=36)
         counts.update(dict.fromkeys(SMOKE_LINKS, 3))
         counts["wide-rotate"] = 4
         self.assertEqual(set(SUITES), set(counts))
@@ -67,6 +67,33 @@ class PacketPlans(unittest.TestCase):
                 for pos in range(3):
                     firsts = [trials[offset + pos + j * len(trials) // 3][1][1] for j in range(3)]
                     self.assertCountEqual(firsts, TRANSPORTS)
+
+    def test_concurrency_changes_only_the_width_and_balances_every_order(self):
+        (mode, trials), = plan("concurrency")
+        self.assertEqual(mode, "delay")
+        reference = plan("post")[0][1][0][1]
+        orders = {width: [] for width in ("24", "64", "128", "240")}
+        positions = {width: set() for width in orders}
+        for start in range(0, len(trials), 3):
+            carriers = []
+            width = None
+            for _, args in trials[start:start + 3]:
+                current = args[args.index("--steps") + 1]
+                if width is None:
+                    width = current
+                self.assertEqual(current, width)
+                expected = reference.copy()
+                expected[1] = args[1]
+                expected[expected.index("--steps") + 1] = width
+                self.assertEqual(args, expected)
+                carriers.append(args[1])
+            orders[width].append(carriers)
+            positions[width].add(start // 3 % 4)
+        for width, rounds in orders.items():
+            self.assertEqual(len(rounds), 3)
+            self.assertEqual(len(positions[width]), 3)
+            for column in zip(*rounds, strict=True):
+                self.assertCountEqual(column, TRANSPORTS)
 
     def test_offline_plan_never_contacts_docker(self):
         output = io.StringIO()
@@ -207,7 +234,8 @@ class PacketResults(unittest.TestCase):
         self.report = dict(target="local", connection="h2", selector="a", testDevicePort=26318, tunnelRttMs=0,
                            tunnelTransport="websocket", status="pass", steps=[self.row],
                            plan=[dict(profile="small", concurrency=8, seconds=3, warmup=4, rate=100)],
-                           requireRotation=False, generatorWorkers=1,
+                           requireRotation=False, generatorWorkers=1, pathTiming=True, httpOpenProfile="small-256",
+                           httpOpenReservations=True, httpWindowLargePool=True, httpWindowKiB=1024,
                            packetDelay=dict(mode=self.mode, sourceSha256={}, oneWayMs=100, clockChecks=[],
                                counters={"drops": 0, "TcpRetransSegs": 1, "UdpInErrors": 0}))
 
@@ -260,16 +288,34 @@ class PacketResults(unittest.TestCase):
     def test_rejects_double_delay_inconsistent_counts_and_extra_output(self):
         with self.assertRaises(RuntimeError):
             self.consume(io.StringIO(), io.StringIO(), b"extra")
-        for field, value in (("target", "aws"), ("tunnelRttMs", 200), ("testDevicePort", 443),
+        for field, value in (("target", "aws"), ("tunnelRttMs", 200), ("testDevicePort", 443), ("redisProbe", True),
+                             ("minExitRps", 1000), ("httpOpenProfile", None), ("httpWindowKiB", 512),
+                             ("httpOpenReservations", False), ("httpWindowLargePool", False), ("minEarlyPercent", 99),
                              ("tunnelDelay", {}), ("fleet", {}), ("requireRotation", True), ("generatorWorkers", 2)):
             with patch.dict(self.report, {field: value}), self.assertRaises(RuntimeError):
                 self.consume(io.StringIO(), io.StringIO())
         for field, value in (("warmup", 0), ("rate", 200)):
             with patch.dict(self.report["plan"][0], {field: value}), self.assertRaises(RuntimeError):
                 self.consume(io.StringIO(), io.StringIO())
-        for field, value in (("attempted", 11), ("elapsedMs", 500), ("failures", ["REQUEST_ERRORS"])):
+        for field, value in (("attempted", 11), ("elapsedMs", 500), ("failures", ["REQUEST_ERRORS"]),
+                             ("redisProbe", {}), ("redisProbeFailure", "coverage"), ("generatorWorkers", 4)):
             with patch.dict(self.row, {field: value}), self.assertRaises(RuntimeError):
                 self.consume(io.StringIO(), io.StringIO())
+
+    def test_capacity_counters_require_real_counts_and_separate_waits_from_refusals(self):
+        def collect():
+            result = packets.summary(self.tag, self.args, self.mode, self.report, {})
+            return result["streamLimits"], result["journalWaits"]
+
+        self.assertEqual(collect(), (None, None))
+        self.row.update(errors={}, metrics={"httpReclamation": {"waits": 7}})
+        self.assertEqual(collect(), (0, 7))
+        self.report["status"] = "fail"
+        self.row.update(errors={"STREAM_LIMIT": 2}, attempted=20, failed=2)
+        self.row["intervals"][0]["failed"] = 2
+        self.assertEqual(collect(), (2, 7))
+        self.row.update(errors={"STREAM_LIMIT": "private"}, metrics={"httpReclamation": {"waits": True}})
+        self.assertEqual(collect(), (None, None))
 
     def test_missing_second_is_zero_and_drain_is_excluded(self):
         def bucket(i, n):

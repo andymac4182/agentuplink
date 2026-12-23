@@ -1,7 +1,7 @@
 """Matched direct HTTP trials, grouped by the network namespace they share."""
 
 SMOKE_LINKS = {"smoke": "delay", "smoke-wide": "wide", "smoke-access": "access", "smoke-loss": "loss"}
-SUITES = (*SMOKE_LINKS, "post", "wide", "edge", "rotate", "wide-rotate", "access", "loss")
+SUITES = (*SMOKE_LINKS, "post", "concurrency", "wide", "edge", "rotate", "wide-rotate", "access", "loss")
 SOURCES = (
     "scripts/http-load.py", "scripts/http-load.cjs", "scripts/http-load-metrics.cjs",
     "scripts/http-load-report.cjs", "scripts/http-load-origin.cjs", "scripts/http-load-demo.cjs",
@@ -57,6 +57,15 @@ def access_trials():
 def plan(suite: str) -> list[tuple[str, list[Trial]]]:
     if suite in SMOKE_LINKS:
         return [(SMOKE_LINKS[suite], series(suite, TRANSPORTS, SMALL + calls("small", 8, 3, 4, 100, 1)))]
+    if suite == "concurrency":
+        # Each width sees all three carrier orders and a different position
+        # in every round. Keep payload, target, caller and TCP limits fixed.
+        trials = []
+        for i in range(3):
+            for width in order(i, (24, 64, 128, 240)):
+                args = SMALL + calls("medium", width, 30, 64, 1100) + EARLY + TARGET
+                trials += series(f"concurrency-{width}-{i+1}", order(i), args)
+        return [("delay", trials)]
     if suite in ("post", "wide", "edge"):
         carriers = TRANSPORTS if suite == "post" else TRANSPORTS[:2]
         args = SMALL + calls("medium", 252 if suite == "edge" else 240, 30, 64, 1100) + EARLY + TARGET

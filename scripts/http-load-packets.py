@@ -168,12 +168,20 @@ def summary(name, args, mode, report, digests):
     row, = report["steps"]
     delay = report["packetDelay"]
     generators = int(args[args.index("--generator-workers") + 1]) if "--generator-workers" in args else 1
+    profile = args[args.index("--http-open-profile") + 1] if "--http-open-profile" in args else None
+    early = int(args[args.index("--min-early-percent") + 1]) if "--min-early-percent" in args else None
+    target = int(args[args.index("--min-exit-rps") + 1]) if "--min-exit-rps" in args else None
     require(report["status"] in ("pass", "fail") and report["target"] == "local"
             and report["connection"] == "h2" and report["selector"] == "a"
             and report["tunnelRttMs"] == 0 and report["testDevicePort"] == PORT
             and "tunnelDelay" not in report and "fleet" not in report
+            and "redisProbe" not in report and "redisProbe" not in row and "redisProbeFailure" not in row
+            and report.get("observer") is None and report.get("pathTiming") is True
+            and report.get("httpOpenProfile") == profile and report.get("httpOpenReservations") is True
+            and report.get("httpWindowLargePool") is True and report.get("httpWindowKiB") == 1024
+            and report.get("minEarlyPercent") == early and report.get("minExitRps") == target
             and report["requireRotation"] == ("--require-rotation" in args)
-            and report["generatorWorkers"] == generators
+            and report["generatorWorkers"] == row.get("generatorWorkers", 1) == generators
             and report["tunnelTransport"] == args[args.index("--tunnel-transport") + 1]
             and stage["profile"] == row["profile"] == args[args.index("--profiles") + 1]
             and stage["seconds"] == int(args[args.index("--seconds") + 1])
@@ -191,7 +199,11 @@ def summary(name, args, mode, report, digests):
             "Passing report contains a failed or incomplete measurement")
     network = delay["counters"]
     receipts = row.get("originReceipts")
-    expired = (row.get("metrics") or {}).get("httpOpenRefusals", {}).get("authorization_window_expired")
+    metrics = row.get("metrics") or {}
+    expired = metrics.get("httpOpenRefusals", {}).get("authorization_window_expired")
+    waits = metrics.get("httpReclamation", {}).get("waits")
+    errors = row.get("errors")
+    limits = errors.get("STREAM_LIMIT", 0) if isinstance(errors, dict) else None
     rotations = row.get("rotations")
     recoveries = row.get("recoveries")
     return dict(trial=name, mode=mode, transport=report["tunnelTransport"], profile=stage["profile"],
@@ -199,6 +211,7 @@ def summary(name, args, mode, report, digests):
                 verified=row["ok"], attempted=row["attempted"], unknownPosts=row["unknownPosts"],
                 failed=row["failed"],
                 originCompleted=sum(receipts.values()) if receipts else "", expiredOpenings=expired,
+                streamLimits=exact_count(limits), journalWaits=exact_count(waits),
                 verifiedRps=round(row["ok"] * 1000 / row["elapsedMs"], 3) if complete else "",
                 p99Ms=finite_number(row["latencyMs"].get("p99")) if complete and row["ok"] else "",
                 **per_second(stage, row),
