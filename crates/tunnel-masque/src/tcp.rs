@@ -24,6 +24,14 @@ const H1_ALPN: &[u8] = b"http/1.1";
 const CONNECT_PROTOCOL: &str = "connect-udp";
 const PROBE: Duration = Duration::from_secs(3);
 const H2_WINDOW: u32 = 256 * 1024;
+/// The standard connection limit. The stream limit above is still what bounds
+/// the one association until a larger profile is negotiated.
+///
+/// `h2` closes a connection when buffered DATA frames below 256 bytes exceed
+/// half of this window, 256 KiB here. That allowance follows the negotiated
+/// window, because a busy distant tunnel delivers its acknowledgements and
+/// credit updates in bursts. Do not replace it with a fixed budget.
+const H2_CONNECTION_WINDOW: u32 = 512 * 1024;
 const H2_BUFFER: usize = 256 * 1024;
 const MAX_STREAMS: u32 = 2;
 const DRAIN: Duration = Duration::from_secs(1);
@@ -188,12 +196,11 @@ pub async fn connect_h2_with_profile(
     let mut h2_builder = h2::client::Builder::new();
     h2_builder
         .initial_window_size(H2_WINDOW)
-        .initial_connection_window_size(H2_WINDOW)
+        .initial_connection_window_size(H2_CONNECTION_WINDOW)
         .max_header_list_size(crate::HEADER_LIMIT as u32)
         .max_concurrent_streams(MAX_STREAMS)
         .max_send_buffer_size(H2_BUFFER)
         .max_pending_accept_reset_streams(MAX_STREAMS as usize)
-        .data_frame_budget(H2_BUFFER)
         .enable_push(false);
     let (sender, connection) = match timeout_at(deadline, h2_builder.handshake(tls_stream)).await {
         Ok(Ok(parts)) => parts,
@@ -304,12 +311,11 @@ where
     let mut h2_builder = h2::server::Builder::new();
     h2_builder
         .initial_window_size(H2_WINDOW)
-        .initial_connection_window_size(H2_WINDOW)
+        .initial_connection_window_size(H2_CONNECTION_WINDOW)
         .max_header_list_size(crate::HEADER_LIMIT as u32)
         .max_concurrent_streams(MAX_STREAMS)
         .max_send_buffer_size(H2_BUFFER)
         .max_pending_accept_reset_streams(MAX_STREAMS as usize)
-        .data_frame_budget(H2_BUFFER)
         .enable_connect_protocol();
 
     let mut connection = timeout(crate::SETUP, h2_builder.handshake::<IO, Bytes>(io))

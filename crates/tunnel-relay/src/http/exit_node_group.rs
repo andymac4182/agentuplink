@@ -350,7 +350,13 @@ async fn select(
         }
         let candidate = if state.peer.is_some() {
             catalog
-                .authorize(consumer, device, scope.service, started, Utc::now())
+                .authorize(
+                    consumer,
+                    device,
+                    scope.service,
+                    started,
+                    tunnel_catalog::wall_clock_since(started),
+                )
                 .await
                 .map_err(catalog_error)?
                 .map(|grant| (grant, None))

@@ -350,6 +350,31 @@ async fn a_reserved_read_rechecks_the_exact_fence_and_principal() {
 }
 
 #[tokio::test]
+async fn a_wall_clock_step_back_does_not_refuse_a_reserved_read() {
+    let (mut fixture, _open, read) = HttpFixture::reserved_read().await;
+    let Command::ChallengeAuthorized { key, challenge, .. } = read else {
+        unreachable!()
+    };
+    let stream = fixture.stream(2);
+    let (consumer, service_id) = (stream.consumer.clone(), stream.service_id);
+    let session = fixture.actor.session_for(&key).unwrap();
+    let spki = session.identity.spki_fingerprint.clone();
+    // The actor read the clock just before it stepped back.
+    let before = Utc::now() + chrono::Duration::seconds(1);
+    fixture
+        .actor
+        .spawn_challenge_read(key, challenge, consumer, service_id, before, spki);
+    let command = tokio::time::timeout(StdDuration::from_secs(2), fixture.actor.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let Command::ChallengeAuthorized { result, .. } = command else {
+        panic!("expected the catalog result");
+    };
+    assert!(result.is_ok(), "{:?}", result.as_ref().as_ref().err());
+}
+
+#[tokio::test]
 async fn reserved_data_is_bounded_then_resumes_only_on_matching_opened() {
     for bytes in [1, http_open::EARLY_BYTES] {
         let (mut fixture, open, read) = HttpFixture::reserved_read().await;
@@ -441,6 +466,52 @@ async fn reserved_rejection_releases_replay_without_reissuing_the_operation() {
         let session = fixture.actor.session_mut(&fixture.key).unwrap();
         assert_eq!(session.http_reclaim.release(&[2]), 0, "no admitted stream");
     }
+}
+
+/// The exit resets early DATA on one socket and refuses the OPEN on the
+/// other. The refusal must still name the outcome when the reset wins, even
+/// after the failed write has closed the consumer side.
+#[tokio::test]
+async fn a_reset_that_beats_its_refusal_still_reports_not_dispatched() {
+    let (mut fixture, open, read) = HttpFixture::reserved_read().await;
+    fixture.actor.handle(read).await;
+    let _ = fixture.recv_control().await;
+    fixture.write_request(2).await;
+    assert_eq!(fixture.drain_data().len(), 1);
+    let refusal = fixture.registration(2).base.open_refusal_handle();
+    fixture
+        .inbound(tunnel_protocol::Frame::reset(
+            EPOCH,
+            GENERATION,
+            2,
+            1,
+            0,
+            tunnel_protocol::reset_reason::PROTOCOL,
+        ))
+        .await;
+    assert!(fixture.stream(2).terminal);
+    assert!(fixture.stream(2).admission.open_pending());
+    assert!(refusal.get().is_none());
+    assert!(fixture.actor.close_echo_stream_with_cause(
+        &fixture.key.clone(),
+        2,
+        &open.operation_id,
+        None
+    ));
+    let (code, ()) = tokio::join!(refusal.wait(StdDuration::from_secs(5)), async {
+        tokio::task::yield_now().await;
+        fixture
+            .actor
+            .inbound_control(
+                fixture.key.clone(),
+                ControlMessage::Rejected(stream_limit(&open)),
+            )
+            .await;
+    });
+    assert_eq!(code, Some("RESOURCE_EXHAUSTED"));
+    // Without a refusal the wait is bounded and invents nothing.
+    let silent = crate::actor::StreamOpenRefusal::default();
+    assert_eq!(silent.wait(StdDuration::from_millis(1)).await, None);
 }
 
 fn stream_limit(open: &Open) -> Rejected {

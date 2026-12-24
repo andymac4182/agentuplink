@@ -1481,6 +1481,67 @@ impl RelayActor {
         false
     }
 
+    /// Raise one reply's window once its head declares a large body. The
+    /// exit then sends the rest without waiting for each window to return.
+    pub(super) fn grow_http_response(
+        &mut self,
+        key: &SessionKey,
+        stream_id: u64,
+        operation_id: &str,
+        declared: u64,
+    ) {
+        let Some(session) = self.session_mut(key) else {
+            return;
+        };
+        if !session.http_response_growth || Self::rotation_frozen(session) {
+            return;
+        }
+        let HttpWindows::Large {
+            mut response_pool, ..
+        } = session.http_windows
+        else {
+            return;
+        };
+        for stream in session.streams.values() {
+            if let Some(http) = stream.http.as_ref().filter(|http| http.is_http_forward()) {
+                response_pool.reserve(http.receive_window);
+            }
+        }
+        let (Some(carrier), Some(stream)) =
+            (&session.active_carrier, session.streams.get_mut(&stream_id))
+        else {
+            return;
+        };
+        if stream.operation_id != operation_id || stream.terminal {
+            return;
+        }
+        let Some(http) = stream.http.as_ref().filter(|http| http.is_http_forward()) else {
+            return;
+        };
+        let window = http.receive_window;
+        let target = usize::try_from(declared)
+            .unwrap_or(usize::MAX)
+            .min(HttpWindow::GROWN_BYTES);
+        let grown = response_pool.grow(window, target);
+        if grown == window {
+            return;
+        }
+        let owed = http.credit_owed().saturating_add((grown - window) as u64);
+        // A refused update changes neither the credit nor the reservation.
+        if Self::advertise_receive_credit(
+            stream,
+            stream_id,
+            owed,
+            &carrier.tx,
+            &session.queue_budget,
+            session.key.epoch,
+            session.generation,
+        ) && let Some(http) = stream.http.as_mut()
+        {
+            http.receive_window = grown;
+        }
+    }
+
     /// Pay every receive-credit debt this session's streams hold: credit a
     /// consumer read released but could not advertise (M4-29), and a whole
     /// stream's credit marked for reissue on rotation or recovery (M4-52).

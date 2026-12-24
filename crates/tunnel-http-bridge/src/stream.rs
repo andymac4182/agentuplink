@@ -167,6 +167,24 @@ impl ResponseBudget {
         self.capped(negotiated, fair)
     }
 
+    /// Raise one already reserved window toward `target`. A new stream can
+    /// use an eighth of the spare bytes, so keep enough for that eighth to
+    /// be a whole first window. A large reply then never adds a round trip
+    /// to the next request. Further requests opened while it runs can start
+    /// with 512 KiB. Refuse an increase too small to save a round trip.
+    #[must_use]
+    pub fn grow(self, window: usize, target: usize) -> usize {
+        const STEP: usize = 64 * 1024;
+        let first = tunnel_protocol::HttpWindow::FRAMED_MIB1_BYTES;
+        let kept = first.saturating_sub(self.floor).saturating_mul(8);
+        let spare = self.remaining.saturating_sub(kept);
+        let extra = target.saturating_sub(window).min(spare) / STEP * STEP;
+        if extra < 4 * STEP {
+            return window;
+        }
+        window + extra
+    }
+
     fn extra(pool: usize, floor: usize, slots: usize) -> usize {
         pool.saturating_sub(slots.saturating_mul(floor))
     }
@@ -808,6 +826,21 @@ mod tests {
     fn large_extended_pool_keeps_one_megabyte_grants_bounded_at_sixty_four_slots() {
         assert_eq!(ResponseBudget::EXTENDED_POOL_BYTES, 20 * 1024 * 1024);
         assert_eq!(ResponseBudget::EXTENDED_LARGE_POOL_BYTES, 32 * 1024 * 1024);
+        // One reply can grow. The next stream still gets a whole window,
+        // and a second reply cannot take the room kept for others.
+        let first = tunnel_protocol::HttpWindow::FRAMED_MIB1_BYTES;
+        let target = tunnel_protocol::HttpWindow::GROWN_BYTES;
+        let mut budget = ResponseBudget::extended_large_256();
+        budget.reserve(first);
+        assert_eq!(budget.grant(first), first);
+        let grown = budget.grow(first, target);
+        assert!((3 * 1024 * 1024..=target).contains(&grown));
+        assert_eq!(budget.grow(first, first + 1), first);
+        let mut budget = ResponseBudget::extended_large_256();
+        budget.reserve(grown);
+        assert_eq!(budget.grant(first), first);
+        budget.reserve(first);
+        assert_eq!(budget.grow(first, target), first);
         let mut budget = ResponseBudget::extended_large();
         assert_eq!(budget.slots, 64);
         assert!(budget.pool < tunnel_protocol::HttpWindow::RELAY_QUEUE_BYTES);

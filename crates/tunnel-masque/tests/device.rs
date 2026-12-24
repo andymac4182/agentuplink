@@ -24,7 +24,10 @@ use tokio_util::sync::CancellationToken;
 use tunnel_identity::{
     load_client_config_from_pem, load_server_config_from_pem, parse_leaf_identity,
 };
-use tunnel_masque::{Error, Handler, Message, Role, Server, Socket, connect, connect_h2, serve_h2};
+use tunnel_masque::{
+    Error, Handler, Message, Role, Server, Socket, WindowProfile, connect, connect_h2,
+    connect_h2_with_profile, serve_h2,
+};
 use tunnel_protocol::{MAX_CONTROL_MESSAGE_BYTES, MAX_FRAME_LEN};
 
 fn certificates(role: &str) -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
@@ -228,6 +231,88 @@ async fn authenticated_carriers_preserve_boundaries_and_close_reasons() {
     })
     .await
     .expect("wire exchanges timed out");
+}
+
+/// Send many small messages, then read as many from the peer. Neither side
+/// reads until everything has arrived.
+async fn exchange_unread_burst(socket: &mut Socket, count: u32) -> Result<u32, Error> {
+    let body = |index: u32| {
+        let mut body = vec![0; 40];
+        body[..4].copy_from_slice(&index.to_be_bytes());
+        Message::Binary(body.into())
+    };
+    for index in 0..count {
+        socket.send(body(index)).await?;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for index in 0..count {
+        match socket.next().await {
+            Some(message) => assert_eq!(message?, body(index)),
+            None => return Ok(index),
+        }
+    }
+    Ok(count)
+}
+
+/// Busy tunnels carry many acknowledgements and credit updates. On a distant
+/// link they arrive together, so the HTTP/2 allowance for small frames has to
+/// follow the negotiated window. A standard connection keeps its small one.
+#[tokio::test]
+async fn h2_small_message_allowance_follows_the_negotiated_window() {
+    const BURST: u32 = 4_000;
+    timeout(Duration::from_secs(20), async {
+        for profile in [WindowProfile::Large, WindowProfile::Standard] {
+            let (result, mut results) = mpsc::channel(1);
+            let fixture = Fixture::start(
+                "device",
+                Arc::new(move |incoming| {
+                    let result = result.clone();
+                    Box::pin(async move {
+                        let mut socket = incoming
+                            .accept_with_profile(MAX_FRAME_LEN, profile)
+                            .await
+                            .expect("accept");
+                        // Data flows only once both ends have their window.
+                        socket.next().await.expect("open").expect("ready");
+                        let _ = result
+                            .send(exchange_unread_burst(&mut socket, BURST).await)
+                            .await;
+                        // Keep the stream until the client has read its burst.
+                        let _ = socket.next().await;
+                    })
+                }),
+            )
+            .await;
+            let mut socket = connect_h2_with_profile(
+                "127.0.0.1",
+                fixture.h2_port,
+                fixture.client.clone(),
+                Role::Data,
+                Some("fixture"),
+                MAX_FRAME_LEN,
+                profile,
+            )
+            .await
+            .expect("dial");
+            let ready = Message::Binary(Bytes::from_static(b"ready"));
+            socket.send(ready).await.expect("ready");
+            let client = exchange_unread_burst(&mut socket, BURST).await;
+            if profile == WindowProfile::Large {
+                assert_eq!(client.expect("client keeps the connection"), BURST);
+                let server = results.recv().await.expect("server result");
+                assert_eq!(server.expect("server keeps the connection"), BURST);
+            } else {
+                assert!(
+                    !matches!(client, Ok(BURST)),
+                    "the small bound still applies"
+                );
+            }
+            drop(socket);
+            fixture.shutdown().await;
+        }
+    })
+    .await
+    .expect("burst timed out");
 }
 
 #[tokio::test]

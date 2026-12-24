@@ -4318,6 +4318,7 @@ struct M2Stream {
 pub(crate) struct StreamOpenRefusalState {
     open: std::sync::OnceLock<&'static str>,
     terminal: std::sync::OnceLock<StreamTerminalCause>,
+    refused: tokio::sync::Notify,
 }
 
 impl StreamOpenRefusalState {
@@ -4329,7 +4330,23 @@ impl StreamOpenRefusalState {
     }
 
     pub(crate) fn set(&self, code: &'static str) -> Result<(), &'static str> {
-        self.open.set(code)
+        self.open.set(code)?;
+        self.refused.notify_waiters();
+        Ok(())
+    }
+
+    /// Wait a bounded time for a refusal still in flight on the control
+    /// socket. The exit resets held early DATA on the other socket, and
+    /// that reset can arrive first.
+    pub(crate) async fn wait(&self, grace: Duration) -> Option<&'static str> {
+        let refused = self.refused.notified();
+        tokio::pin!(refused);
+        // Register before the check, so a refusal between them is not lost.
+        refused.as_mut().enable();
+        if self.open.get().is_none() {
+            let _ = tokio::time::timeout(grace, refused).await;
+        }
+        self.open.get().copied()
     }
 
     /// Publish an admitted stream's first typed terminal cause.  It is set
@@ -4845,6 +4862,8 @@ struct DeviceSession {
     /// a protocol violation.
     candidate_failure_reports: bool,
     http_openings: Reservations,
+    /// Both peers allow one large reply to use more of the shared pool.
+    http_response_growth: bool,
     /// Survives data rotation, discarded with this exact control session.
     http_reclaim: ReclaimWindow,
     /// Only allocated when a negotiated busy proxy reaches its slot cap.
@@ -5086,6 +5105,13 @@ enum Command {
         operation_id: String,
         response: oneshot::Sender<bool>,
     },
+    /// The reply head declared a body larger than its window.
+    GrowHttpResponse {
+        key: SessionKey,
+        stream_id: u64,
+        operation_id: String,
+        declared: u64,
+    },
     ResetHttpStream {
         key: SessionKey,
         stream_id: u64,
@@ -5153,6 +5179,7 @@ impl Command {
             | Self::CloseEchoStream { key, .. }
             | Self::ReadHttpStream { key, .. }
             | Self::FinishHttpStream { key, .. }
+            | Self::GrowHttpResponse { key, .. }
             | Self::ResetHttpStream { key, .. } => HttpMaintenanceScope::Session(key.scope()),
             Self::WatchPrincipalSessions { .. } | Self::PrincipalWatchChecked { .. } => {
                 HttpMaintenanceScope::None
@@ -6240,6 +6267,23 @@ impl RelayHandle {
             return false;
         }
         self.reply(receiver).await.unwrap_or(false)
+    }
+
+    /// Ask for more reply credit. This is only a hint: a busy actor or a
+    /// session without the capability keeps the ordinary window.
+    pub(crate) fn grow_http_response(
+        &self,
+        key: SessionKey,
+        stream_id: u64,
+        operation_id: String,
+        declared: u64,
+    ) {
+        let _ = self.tx.try_send(Command::GrowHttpResponse {
+            key,
+            stream_id,
+            operation_id,
+            declared,
+        });
     }
 
     /// Queue the owner's RESET on an HTTP stream.
@@ -7520,6 +7564,12 @@ impl RelayActor {
             } => {
                 let _ = response.send(self.finish_http_stream(&key, stream_id, &operation_id));
             }
+            Command::GrowHttpResponse {
+                key,
+                stream_id,
+                operation_id,
+                declared,
+            } => self.grow_http_response(&key, stream_id, &operation_id, declared),
             Command::ResetHttpStream {
                 key,
                 stream_id,
@@ -8280,6 +8330,16 @@ impl RelayActor {
                 &hello.features,
                 tunnel_protocol::ROTATION_ROSTER_256_FEATURE,
             );
+        let http_open_uploads = http_open_256
+            && tunnel_protocol::http_open::advertised_once(
+                &hello.features,
+                tunnel_protocol::http_open::UPLOAD_FEATURE,
+            );
+        let http_response_growth = http_open_256
+            && tunnel_protocol::http_open::advertised_once(
+                &hello.features,
+                tunnel_protocol::HTTP_RESPONSE_GROWTH_FEATURE,
+            );
         let http_reclaim = ReclaimWindow::negotiate(http_open_256, &hello.features);
         // A high-profile relay may still accept an old or incompatible exit.
         // Keep that session's queue shape and aggregate budget at the
@@ -8334,10 +8394,12 @@ impl RelayActor {
                 candidate_failure_reports: advertises_candidate_failure,
                 http_open_reservations,
                 http_open_256,
+                http_open_uploads,
                 http_open_reclaim: http_reclaim.enabled(),
                 http_terminal_ack: http_reclaim.terminal_ack_enabled(),
                 http_window_feature: selected_http_window.feature(),
                 http_window_large_pool,
+                http_response_growth,
                 http_window_framing: http_stream::HttpWindows::framing_selected(
                     http_open_256,
                     &hello.features,
@@ -8532,10 +8594,15 @@ impl RelayActor {
                     http_open_256,
                 ),
                 http_retirement: None,
+                http_response_growth,
                 http_reclaim,
                 http_openings: Reservations::negotiated_profile(
                     http_open_reservations,
-                    http_open_256,
+                    if http_open_uploads {
+                        tunnel_protocol::http_open::Profile::Small256Uploads
+                    } else {
+                        http_open_256.into()
+                    },
                 ),
                 max_roster_entries,
                 // Only the M2 WELCOME lists the feature back.
@@ -9687,7 +9754,7 @@ impl RelayActor {
             1
         };
         let per_stream_frames = (queue_messages / stream_slots).max(frame_floor);
-        let limits = tunnel_protocol::sequence::SequenceLimits::new(
+        let mut limits = tunnel_protocol::sequence::SequenceLimits::new(
             tunnel_protocol::sequence::DEFAULT_MAX_REPLAY_FRAMES,
             tunnel_protocol::sequence::DEFAULT_MAX_REPLAY_BYTES
                 .max(actual_http_window)
@@ -9697,6 +9764,11 @@ impl RelayActor {
                 .max(actual_http_window)
                 .min(per_stream_queue),
         );
+        if large_http && session.http_response_growth {
+            // Credit, not this table, bounds a stream that never grows.
+            limits.max_reorder_frames = tunnel_protocol::sequence::MAX_REORDER_FRAMES;
+            limits.max_reorder_bytes = tunnel_protocol::HttpWindow::GROWN_BYTES;
+        }
         let sequence = match StreamState::with_credits_and_limits(
             stream_id,
             send_window,
@@ -17692,7 +17764,7 @@ impl RelayActor {
         self.spawn_background(async move {
             let result = async {
                 let started = Instant::now();
-                let at = Utc::now();
+                let at = tunnel_catalog::wall_clock_since(read_started_at);
                 let snapshot = catalog
                     .authorize_device_challenge(
                         &consumer,
@@ -18560,7 +18632,7 @@ impl RelayActor {
                         key.device_id,
                         service_id,
                         read_started_at,
-                        Utc::now(),
+                        tunnel_catalog::wall_clock_since(read_started_at),
                     )
                     .await
                     .map(|grant| {
@@ -25126,6 +25198,7 @@ mod stream_identity_tests {
             ),
             candidate_failure_reports: false,
             http_openings: Default::default(),
+            http_response_growth: false,
             http_reclaim: Default::default(),
             http_retirement: None,
             max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
@@ -27258,6 +27331,7 @@ mod stream_identity_tests {
                     ),
                     candidate_failure_reports: false,
                     http_openings: Default::default(),
+                    http_response_growth: false,
                     http_reclaim: Default::default(),
                     http_retirement: None,
                     max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
@@ -31603,6 +31677,7 @@ mod stream_identity_tests {
             ),
             candidate_failure_reports: false,
             http_openings: Default::default(),
+            http_response_growth: false,
             http_reclaim: Default::default(),
             http_retirement: None,
             max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,

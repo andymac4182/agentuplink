@@ -74,7 +74,7 @@ function validate(c) {
   const local = c.target === 'local';
   const generatorWorkers = c.generatorWorkers === undefined ? 1 : c.generatorWorkers;
   const selectors = { local: ['group', 'a', 'b'], aws: ['group'], laptop: ['l'] };
-  const localConcurrency = c.httpOpenProfile ? (c.selector === 'group' ? 512 : 256) : 128;
+  const localConcurrency = c.httpOpenProfile ? (c.selector === 'group' || c.callerRttMs ? 512 : 256) : 128;
   if (!Object.hasOwn(selectors, c.target) || !selectors[c.target].includes(c.selector) ||
       !profiles.has(c.profile) || !['reuse', 'fresh', 'h2'].includes(c.connection) ||
       (c.h2WindowKiB != null && (c.connection !== 'h2' ||
@@ -83,6 +83,7 @@ function validate(c) {
       !uuid.test(c.id) || !uuid.test(c.service) || !/^[A-Za-z0-9._-]{1,8192}$/.test(c.bearer) ||
       (c.pathTiming !== undefined && typeof c.pathTiming !== 'boolean') ||
       (c.pathTiming === true && !local) ||
+      (c.callerRttMs !== undefined && !(local && c.connection === 'h2' && limit(c.callerRttMs, 1, 350))) ||
       (c.fleetRecovery !== undefined && !(c.fleetRecovery === true && c.expectedSessions !== undefined &&
         c.selector === 'a' && ['upload','download'].includes(c.profile) && generatorWorkers === 1 &&
         c.seconds === 0 && c.requests === c.concurrency && c.concurrency <= 48 && !c.warmup && !c.rate)) ||

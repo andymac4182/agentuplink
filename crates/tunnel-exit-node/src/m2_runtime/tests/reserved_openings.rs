@@ -63,6 +63,17 @@ fn http_open_fixed_post_requires_a_configured_proxy_and_a_matched_session() {
         .insert(http_open::POST_BYTES_KEY.into(), "65536".into());
     actor.http_open_256_enabled = true;
     assert!(!actor.http_open_eligible(&open));
+    // An in-process handler streams an upload just as a proxy does. It
+    // worked without an offer, so an offer must not refuse it.
+    let mut upload = open.clone();
+    upload.metadata.remove(http_open::POST_BYTES_KEY);
+    upload
+        .metadata
+        .insert(http_open::UPLOAD_BYTES_KEY.into(), "65537".into());
+    assert!(!actor.http_open_eligible(&upload));
+    actor.http_open_uploads = true;
+    assert!(actor.http_open_eligible(&upload));
+    actor.http_open_uploads = false;
     actor.config.exports.get_mut("http-svc").unwrap().proxy = Some(crate::HttpProxyConfig {
         upstream: "http://127.0.0.1:1234".to_owned(),
         ..Default::default()
@@ -70,6 +81,86 @@ fn http_open_fixed_post_requires_a_configured_proxy_and_a_matched_session() {
     assert!(actor.http_open_eligible(&open));
     actor.http_open_256_enabled = false;
     assert!(!actor.http_open_eligible(&open));
+}
+
+/// The first flight of an upload can be as large as its grant. It may all
+/// arrive before OPEN, and none of it may reach the exchange before the
+/// owner confirms this exact stream.
+#[tokio::test]
+async fn a_whole_granted_upload_waits_for_its_open_and_confirmation() {
+    use tunnel_protocol::{HttpWindow, http_open};
+    const FRAMES: u64 = 68;
+    let window = HttpWindow::FRAMED_MIB1_BYTES as u64;
+    for negotiated in [true, false] {
+        let (mut actor, key, mut carrier, mut control) =
+            test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+        register_http_test_export(&mut actor);
+        actor.config.exports.get_mut("http-svc").unwrap().proxy = Some(crate::HttpProxyConfig {
+            upstream: "http://127.0.0.1:1234".to_owned(),
+            ..Default::default()
+        });
+        actor.config.limits.max_queue_bytes = HttpWindow::EXIT_QUEUE_BYTES;
+        actor.data_budget = Arc::new(QueueBudget::new(HttpWindow::EXIT_QUEUE_BYTES));
+        actor.http_open_enabled = true;
+        actor.http_open_256_enabled = true;
+        actor.http_window = HttpWindow::MiB1;
+        actor.http_window_large_pool = true;
+        actor.http_window_framing = true;
+        actor.http_open_uploads = negotiated;
+        let expires = actor.new_http_open_deadline().unwrap();
+        actor.offer_http_open_anchor("anchor".into(), 1, 1, expires);
+        for sequence in 1..=FRAMES {
+            actor
+                .handle_frame(
+                    key.clone(),
+                    Frame::data(1, 1, 2, sequence, 0, vec![7; 16 * 1024]),
+                )
+                .await
+                .unwrap();
+        }
+        let mut open = http_open(2, window);
+        open.metadata.remove(http_open::BODYLESS_READ_KEY);
+        open.metadata
+            .insert(http_open::UPLOAD_BYTES_KEY.into(), "5000000".into());
+        open.metadata
+            .insert(http_open::RESERVATION.into(), "anchor".into());
+        actor
+            .handle_control(ControlMessage::Open(open.clone()))
+            .await
+            .unwrap();
+        if !negotiated {
+            // An older session keeps the 84 KiB bound and refuses the shape.
+            assert!(actor.streams.is_empty() && actor.openings.escrow.is_empty());
+            continue;
+        }
+        actor.progress_http_openings().await.unwrap();
+        let held = &actor.streams[&2];
+        assert!(!held.auth.confirmed());
+        assert_eq!(held.pending_bytes as u64, window);
+        assert_eq!(actor.openings.escrow_bytes, 0);
+        while carrier.try_recv().is_ok() {}
+        let _ = drain_control_messages(&mut control);
+
+        let confirmation = AuthorizationConfirmed::new(
+            "confirmation",
+            "anchor",
+            open.session_id.clone(),
+            open.epoch,
+            open.stream_id,
+            open.message_id.clone(),
+            http_open::nonce(&open, &actor.owner_id, 1),
+            "m2-echo",
+            0,
+            1_000,
+        );
+        actor
+            .handle_authorization_confirmed(confirmation)
+            .await
+            .unwrap();
+        let live = &actor.streams[&2];
+        assert!(live.auth.confirmed() && !live.input.reset());
+        assert!(live.pending.is_empty());
+    }
 }
 
 #[test]

@@ -1859,6 +1859,87 @@ async fn extended_http_actor_admission_is_symmetric_and_raises_reorder_floor() {
 }
 
 #[tokio::test]
+async fn a_large_reply_grows_once_inside_the_pool_only_when_negotiated() {
+    use tunnel_protocol::HttpWindow;
+    let updates = |fixture: &mut HttpFixture| {
+        fixture
+            .drain_data()
+            .into_iter()
+            .filter(|frame| frame.kind == FrameKind::WindowUpdate)
+            .map(|frame| frame.window)
+            .collect::<Vec<_>>()
+    };
+    for negotiated in [false, true] {
+        let mut fixture = HttpFixture::with_extended_window(HttpWindow::MiB1).await;
+        let features = [
+            tunnel_protocol::HTTP_WINDOW_SPLIT_FEATURE,
+            HttpWindow::MiB1.feature().unwrap(),
+            tunnel_protocol::HTTP_WINDOW_LARGE_POOL_FEATURE,
+            tunnel_protocol::http_open::PROFILE_256_FEATURE,
+        ]
+        .map(str::to_owned);
+        let session = fixture.actor.session_mut(&fixture.key).unwrap();
+        session.http_windows = super::http_stream::HttpWindows::negotiate_configured_with_pool(
+            &session.queue_budget,
+            &features,
+            HttpWindow::MiB1,
+            true,
+            true,
+        );
+        session.http_response_growth = negotiated;
+        let registration = fixture.admit_http(0).await;
+        let id = registration.base.stream_id;
+        let operation = registration.base.operation_id.clone();
+        fixture.registrations.push(registration);
+        let _ = fixture.drain_data();
+        let key = fixture.key.clone();
+        let direction = Direction::ConnectorToRelay;
+        let first = fixture
+            .stream(id)
+            .sequence
+            .direction(direction)
+            .receive_credit();
+        assert_eq!(first, 1024 * 1024);
+        fixture
+            .actor
+            .grow_http_response(&key, id, "another-operation", 1 << 30);
+        assert!(updates(&mut fixture).is_empty());
+        fixture
+            .actor
+            .grow_http_response(&key, id, &operation, 1 << 30);
+        if !negotiated {
+            assert!(updates(&mut fixture).is_empty());
+            let state = fixture.stream(id).sequence.direction(direction);
+            assert_eq!(state.receive_credit(), first);
+            continue;
+        }
+        let published = updates(&mut fixture);
+        let [grown] = published[..] else {
+            panic!("expected one credit update, got {published:?}");
+        };
+        assert!((3 * 1024 * 1024..=HttpWindow::GROWN_BYTES as u64).contains(&grown));
+        let state = fixture.stream(id).sequence.direction(direction);
+        assert_eq!(state.receive_credit(), grown);
+        assert!(state.limits().max_reorder_bytes as u64 >= grown);
+        // A repeated hint cannot raise the credit again.
+        fixture
+            .actor
+            .grow_http_response(&key, id, &operation, 1 << 30);
+        assert!(updates(&mut fixture).is_empty());
+        // The next upload and reply still get a whole first window.
+        let (next, _) = {
+            let session = fixture.actor.session_mut(&key).unwrap();
+            let mut windows = session.http_windows;
+            for stream in session.streams.values() {
+                windows.reserve(stream.http.as_ref().unwrap());
+            }
+            windows.for_open()
+        };
+        assert_eq!(next, 1024 * 1024);
+    }
+}
+
+#[tokio::test]
 async fn extended_http_keeps_excess_reserved_after_peer_reset_until_the_last_ack() {
     let mut fixture = HttpFixture::with_extended_window(tunnel_protocol::HttpWindow::KiB512).await;
     // At 512 KiB the first 32 streams consume exactly the 12 MiB above

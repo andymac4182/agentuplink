@@ -9,6 +9,14 @@ const HTTP_OPEN_ANCHOR_LIFETIME: Duration = tunnel_protocol::http_open::MAX_LIFE
 const HTTP_OPEN_MAX_ANCHORS: usize = tunnel_protocol::http_open::SLOTS as usize;
 
 impl M2Actor {
+    pub(super) fn http_open_profile(&self) -> tunnel_protocol::http_open::Profile {
+        if self.http_open_uploads {
+            tunnel_protocol::http_open::Profile::Small256Uploads
+        } else {
+            self.http_open_256_enabled.into()
+        }
+    }
+
     fn expected_http_grant_fields(&self, open: &Open) -> (String, u64) {
         (
             open.metadata
@@ -105,9 +113,12 @@ impl M2Actor {
             return false;
         }
         use tunnel_protocol::http_open::InitialRequest;
-        match InitialRequest::from_open(open, self.http_open_256_enabled) {
+        match InitialRequest::from_open(open, self.http_open_profile()) {
             Some(InitialRequest::BodylessRead) => true,
             Some(InitialRequest::FixedPost(_)) => export.proxy.is_some(),
+            // An upload streams under a live grant, exactly as it does
+            // without an offer, so an in-process handler can also serve it.
+            Some(InitialRequest::Upload { .. }) => true,
             None => false,
         }
     }
@@ -665,7 +676,12 @@ impl M2Actor {
         let stream_limit = self.stream_limit().max(1);
         // DATA can arrive before the request shape. Use the negotiated
         // profile ceiling here, then enforce the exact shape at OPEN.
-        let (max_bytes, max_frames) = if self.http_open_256_enabled {
+        let (max_bytes, max_frames) = if self.http_open_uploads {
+            (
+                self.http_window.ceiling(self.http_window_framing),
+                tunnel_protocol::http_open::UPLOAD_EARLY_FRAMES,
+            )
+        } else if self.http_open_256_enabled {
             (
                 tunnel_protocol::http_open::POST_EARLY_BYTES,
                 tunnel_protocol::http_open::POST_EARLY_FRAMES,
@@ -677,7 +693,10 @@ impl M2Actor {
             )
         };
         let aggregate_frame_limit = stream_limit.saturating_mul(max_frames);
-        let aggregate_byte_limit = stream_limit.saturating_mul(max_bytes);
+        // The owner's grants for all streams already share this pool.
+        let aggregate_byte_limit = stream_limit
+            .saturating_mul(max_bytes)
+            .min(tunnel_protocol::HttpWindow::LARGE_POOL_BYTES);
         if (existing_frames == 0 && self.openings.escrow.len() >= stream_limit)
             || existing_frames >= max_frames
             || existing_bytes.saturating_add(payload_bytes) > max_bytes

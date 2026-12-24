@@ -275,7 +275,10 @@ CONNECT stream window to negotiate.
   duplicate field never enables it. The HTTP caller cannot request it.
 * A relay requires direct device mTLS, its normal socket permit, its own
   large-pool setting and available transport credit. An ordinary HTTP/2
-  carrier has a 256 KiB connection and stream window. Ordinary HTTP/3
+  carrier has a 256 KiB stream and 512 KiB connection window. The
+  stream limit bounds its one CONNECT stream. The receiver closes a
+  connection when buffered DATA frames under 256 bytes use more than
+  half of the connection window, so this allowance grows with it. Ordinary HTTP/3
   starts with a 256 KiB stream and 512 KiB connection window. On a
   large-capable HTTP/3 endpoint the stream ceiling must be advertised
   during QUIC setup, so its aggregate connection credit starts at just

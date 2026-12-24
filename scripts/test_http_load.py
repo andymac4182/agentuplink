@@ -635,6 +635,14 @@ class Plans(unittest.TestCase):
         self.assertEqual(load.plan(args)[0]["concurrency"], 256)
         self.assertEqual(args.http_window_kib, 1024)
         self.assertTrue(args.http_window_large_pool and args.http_open_reservations)
+        # Only a distant caller can keep more calls than one exit has slots.
+        pinned = ["local", *high, "--steps", "448", "--selector", "a", "--generator-workers", "6"]
+        args = parse(*pinned, "--caller-rtt-ms", "200")
+        self.assertEqual(load.plan(args)[0]["concurrency"], 448)
+        for argv in [pinned, [*pinned, "--caller-rtt-ms", "200", "--generator-workers", "5"],
+                     [*pinned, "--caller-rtt-ms", "200", "--steps", "513"]]:
+            with self.assertRaises(load.LoadError):
+                load.plan(parse(*argv))
         for argv in [["aws", *opts], ["laptop", *opts], ["local", *high],
                      ["local", *high, "--generator-workers", "2"], ["local", *opts, "--match-http-queues"],
                      ["local", *opts, "--http-window-kib", "512"], ["local", *opts, "--relay-queue-kib", "256"]]:
@@ -669,6 +677,8 @@ class Plans(unittest.TestCase):
         step = dict(result(), metrics={"httpOpenings": counters}, uploadBytes=65536, profile="medium")
         load.check_http_openings(args, step)
         self.assertFalse(step["failures"])
+        # Current peers can also start a declared 1 MiB POST on a reservation.
+        load.check_http_openings(args, dict(step, profile="upload", uploadBytes=1048576))
         for bad in [dict(step, profile="upload"), dict(step, uploadBytes=65537)]:
             with self.assertRaises(load.LoadError):
                 load.check_http_openings(args, bad)

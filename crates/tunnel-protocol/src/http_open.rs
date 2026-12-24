@@ -20,6 +20,10 @@ pub const RECLAIM_FEATURE: &str = "http-open-reclaim-v1";
 /// `STREAM_FORGET`. This is a sub-capability of the exact small-256 plus
 /// reclaim profile; it must never be selected on an ordinary HTTP session.
 pub const TERMINAL_ACK_FEATURE: &str = "http-terminal-ack-v1";
+/// The owner can start a larger declared POST in the opening flight. Its
+/// body streams to the service after the same confirmation and dispatch
+/// checks. This is a sub-capability of the exact small-256 profile.
+pub const UPLOAD_FEATURE: &str = "http-open-upload-v1";
 /// Maximum stream IDs carried by one post-barrier reclamation advisory.
 pub const MAX_RECLAIM_IDS: usize = 32;
 /// Maximum number of post-barrier IDs an owner may keep unconfirmed for
@@ -54,6 +58,11 @@ pub const POST_EARLY_BYTES: usize = 84 * 1024;
 /// Several HTTP/2 reads can supply one body. Allow ten data fragments and
 /// leave room for FIN and RESET without enlarging the read-only profile.
 pub const POST_EARLY_FRAMES: usize = 12;
+/// Canonical length of a declared POST above [`MAX_POST_BODY`].
+pub const UPLOAD_BYTES_KEY: &str = "http_upload_bytes";
+/// Early frames for an upload, including FIN and RESET. This matches the
+/// replay table, so the opening flight never exceeds ordinary retention.
+pub const UPLOAD_EARLY_FRAMES: usize = crate::sequence::MAX_REPLAY_FRAMES;
 /// OPEN metadata naming an earlier OPENED on this same session and generation.
 pub const RESERVATION: &str = "http_open_reservation";
 /// An offer covers strictly later, never-reused stream IDs in this range.
@@ -72,13 +81,58 @@ pub const EARLY_FRAMES: usize = 8;
 pub enum InitialRequest {
     BodylessRead,
     FixedPost(usize),
+    /// Only the head and the already granted credit can precede OPENED.
+    Upload {
+        bytes: u64,
+        early: usize,
+    },
+}
+
+/// The opening shapes that both peers selected for this session.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Profile {
+    #[default]
+    Standard,
+    Small256,
+    Small256Uploads,
+}
+
+impl Profile {
+    #[must_use]
+    pub const fn small_256(self) -> bool {
+        matches!(self, Self::Small256 | Self::Small256Uploads)
+    }
+}
+
+impl From<bool> for Profile {
+    fn from(small_256: bool) -> Self {
+        if small_256 {
+            Self::Small256
+        } else {
+            Self::Standard
+        }
+    }
 }
 
 impl InitialRequest {
     #[must_use]
-    pub fn from_open(open: &Open, small_256: bool) -> Option<Self> {
+    pub fn from_open(open: &Open, profile: impl Into<Profile>) -> Option<Self> {
+        let profile = profile.into();
         if open.metadata.get("body_length")?.as_str() != "0" {
             return None;
+        }
+        if let Some(text) = open.metadata.get(UPLOAD_BYTES_KEY) {
+            let bytes = text.parse::<u64>().ok()?;
+            let early = usize::try_from(open.initial_receive_window)
+                .ok()?
+                .min(crate::HttpWindow::FRAMED_MIB1_BYTES);
+            return (profile == Profile::Small256Uploads
+                && !open.metadata.contains_key(BODYLESS_READ_KEY)
+                && !open.metadata.contains_key(POST_BYTES_KEY)
+                && early >= POST_EARLY_BYTES
+                && bytes > MAX_POST_BODY as u64
+                && bytes.to_string() == *text)
+                .then_some(Self::Upload { bytes, early });
         }
         match (
             open.metadata.get(BODYLESS_READ_KEY),
@@ -86,7 +140,8 @@ impl InitialRequest {
         ) {
             (Some(read), None) if read == BODYLESS_READ => Some(Self::BodylessRead),
             (None, Some(text))
-                if small_256 && open.initial_receive_window >= POST_EARLY_BYTES as u64 =>
+                if profile.small_256()
+                    && open.initial_receive_window >= POST_EARLY_BYTES as u64 =>
             {
                 let bytes = text.parse::<usize>().ok()?;
                 ((1..=MAX_POST_BODY).contains(&bytes) && bytes.to_string() == *text)
@@ -101,6 +156,7 @@ impl InitialRequest {
         match self {
             Self::BodylessRead => (EARLY_BYTES, EARLY_FRAMES),
             Self::FixedPost(_) => (POST_EARLY_BYTES, POST_EARLY_FRAMES),
+            Self::Upload { early, .. } => (early, UPLOAD_EARLY_FRAMES),
         }
     }
 }
@@ -215,6 +271,43 @@ mod tests {
         open.metadata.remove(BODYLESS_READ_KEY);
         open.initial_receive_window -= 1;
         assert_eq!(InitialRequest::from_open(&open, true), None);
+    }
+
+    #[test]
+    fn only_the_upload_profile_allows_one_canonical_larger_post() {
+        let window = 512 * 1024;
+        let mut open = Open::new("id", "s", 1, 2, "op", "svc", "http_forward", window, window);
+        open.metadata.insert("body_length".into(), "0".into());
+        for text in ["", "0", "65536", "065537", "+65537", "18446744073709551616"] {
+            open.metadata.insert(UPLOAD_BYTES_KEY.into(), text.into());
+            assert_eq!(
+                InitialRequest::from_open(&open, Profile::Small256Uploads),
+                None
+            );
+        }
+        for bytes in [65_537, u64::MAX] {
+            open.metadata
+                .insert(UPLOAD_BYTES_KEY.into(), bytes.to_string());
+            for profile in [Profile::Standard, Profile::Small256] {
+                assert_eq!(InitialRequest::from_open(&open, profile), None);
+            }
+            let shape = InitialRequest::from_open(&open, Profile::Small256Uploads).unwrap();
+            // Credit bounds the early flight, never the declared length.
+            assert_eq!(shape.limits(), (window as usize, 128));
+        }
+        for (key, value) in [(BODYLESS_READ_KEY, BODYLESS_READ), (POST_BYTES_KEY, "1")] {
+            open.metadata.insert(key.into(), value.into());
+            assert_eq!(
+                InitialRequest::from_open(&open, Profile::Small256Uploads),
+                None
+            );
+            open.metadata.remove(key);
+        }
+        open.initial_receive_window = POST_EARLY_BYTES as u64 - 1;
+        assert_eq!(
+            InitialRequest::from_open(&open, Profile::Small256Uploads),
+            None
+        );
     }
 
     #[test]

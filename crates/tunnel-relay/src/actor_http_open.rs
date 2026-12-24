@@ -27,7 +27,12 @@ pub(crate) enum HttpOpening {
 impl HttpOpening {
     /// Only the busy profile has enough guaranteed credit to allow an
     /// entire bounded POST. Leave every other write on ordinary admission.
-    fn set_hint(self, open: &mut Open, small_256: bool) -> Option<http_open::InitialRequest> {
+    fn set_hint(
+        self,
+        open: &mut Open,
+        profile: impl Into<http_open::Profile>,
+    ) -> Option<http_open::InitialRequest> {
+        let profile = profile.into();
         match self {
             Self::BodylessRead => {
                 open.metadata.insert(
@@ -36,16 +41,23 @@ impl HttpOpening {
                 );
             }
             Self::FixedPost(len)
-                if small_256
+                if profile.small_256()
                     && (1..=http_open::MAX_POST_BODY as u64).contains(&len)
                     && open.initial_receive_window >= http_open::POST_EARLY_BYTES as u64 =>
             {
                 open.metadata
                     .insert(http_open::POST_BYTES_KEY.into(), len.to_string());
             }
+            Self::FixedPost(len)
+                if profile == http_open::Profile::Small256Uploads
+                    && len > http_open::MAX_POST_BODY as u64 =>
+            {
+                open.metadata
+                    .insert(http_open::UPLOAD_BYTES_KEY.into(), len.to_string());
+            }
             _ => return None,
         }
-        http_open::InitialRequest::from_open(open, small_256)
+        http_open::InitialRequest::from_open(open, profile)
     }
 }
 
@@ -60,26 +72,32 @@ pub(super) enum Reservations {
     Disabled,
     Waiting {
         first: u64,
-        large: bool,
+        profile: http_open::Profile,
     },
     Offered {
         stream_id: u64,
         generation: u64,
         anchor: String,
         received: Instant,
-        large: bool,
+        profile: http_open::Profile,
     },
 }
 
 impl Reservations {
     #[cfg(test)]
-    pub(super) const fn negotiated(enabled: bool) -> Self {
+    pub(super) fn negotiated(enabled: bool) -> Self {
         Self::negotiated_profile(enabled, false)
     }
 
-    pub(super) const fn negotiated_profile(enabled: bool, large: bool) -> Self {
+    pub(super) fn negotiated_profile(
+        enabled: bool,
+        profile: impl Into<http_open::Profile>,
+    ) -> Self {
         if enabled {
-            Self::Waiting { first: 1, large }
+            Self::Waiting {
+                first: 1,
+                profile: profile.into(),
+            }
         } else {
             Self::Disabled
         }
@@ -89,25 +107,29 @@ impl Reservations {
         !matches!(self, Self::Disabled)
     }
 
-    pub(super) const fn large_profile(&self) -> bool {
+    const fn profile(&self) -> http_open::Profile {
         match self {
-            Self::Disabled => false,
-            Self::Waiting { large, .. } | Self::Offered { large, .. } => *large,
+            Self::Disabled => http_open::Profile::Standard,
+            Self::Waiting { profile, .. } | Self::Offered { profile, .. } => *profile,
         }
+    }
+
+    pub(super) const fn large_profile(&self) -> bool {
+        self.profile().small_256()
     }
 
     /// This barrier also covers an aborted handover on the same generation.
     /// A late reply for a stream declared before the barrier cannot re-arm it.
     pub(super) fn retire(&mut self, first: u64) {
         if !matches!(self, Self::Disabled) {
-            let large = self.large_profile();
-            *self = Self::Waiting { first, large };
+            let profile = self.profile();
+            *self = Self::Waiting { first, profile };
         }
     }
 
     /// Called only for the first matching OPENED of a pending HTTP stream.
     pub(super) fn observe(&mut self, reply: &Opened, generation: u64, received: Instant) {
-        let large = self.large_profile();
+        let profile = self.profile();
         let newer = match self {
             Self::Disabled => false,
             Self::Waiting { first, .. } => reply.stream_id >= *first,
@@ -119,7 +141,7 @@ impl Reservations {
                 generation,
                 anchor: reply.message_id.clone(),
                 received,
-                large,
+                profile,
             };
         }
     }
@@ -236,7 +258,7 @@ impl DeviceSession {
         }
         // The ordinary first OPEN also needs this hint so its OPENED can
         // offer slots. Other routes and unbounded uploads get no hint.
-        let shape = opening.set_hint(open, self.http_openings.large_profile())?;
+        let shape = opening.set_hint(open, self.http_openings.profile())?;
         let (anchor, received) =
             self.http_openings
                 .offer(open.stream_id, self.generation, Instant::now())?;
@@ -430,6 +452,31 @@ mod tests {
             );
             assert!(!open.metadata.contains_key(http_open::BODYLESS_READ_KEY));
         }
+    }
+
+    #[test]
+    fn larger_posts_need_the_upload_profile_and_keep_it_across_rotation() {
+        use http_open::Profile::{Small256, Small256Uploads, Standard};
+        let window = 1024 * 1024;
+        for (len, profile, allowed) in [
+            (1 << 20, Standard, false),
+            (1 << 20, Small256, false),
+            (65_537, Small256Uploads, true),
+            (1 << 30, Small256Uploads, true),
+        ] {
+            let mut open = Open::new("id", "s", 1, 2, "op", "svc", "http_forward", window, window);
+            open.metadata.insert("body_length".into(), "0".into());
+            let shape = HttpOpening::FixedPost(len).set_hint(&mut open, profile);
+            assert_eq!(shape.is_some(), allowed);
+            assert_eq!(
+                open.metadata.contains_key(http_open::UPLOAD_BYTES_KEY),
+                allowed
+            );
+            assert!(!open.metadata.contains_key(http_open::POST_BYTES_KEY));
+        }
+        let mut offers = Reservations::negotiated_profile(true, Small256Uploads);
+        offers.retire(10);
+        assert_eq!(offers.profile(), Small256Uploads);
     }
 
     #[test]

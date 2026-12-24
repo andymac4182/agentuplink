@@ -173,6 +173,8 @@ pub(crate) struct WelcomeM2Params<'a> {
     /// capability is listed only with the base reservation capability so an
     /// older exit cannot accidentally enlarge its session.
     pub http_open_256: bool,
+    /// Larger declared POSTs can use an opening, inside small-256 only.
+    pub http_open_uploads: bool,
     /// The exit can signal post-FORGET capacity on a busy HTTP session.
     pub http_open_reclaim: bool,
     /// The exit can carry an authenticated HTTP terminal ACK in the nested
@@ -187,6 +189,8 @@ pub(crate) struct WelcomeM2Params<'a> {
     pub http_window_large_pool: bool,
     /// Framing room on the 1 MiB grant, inside the small-256 profile only.
     pub http_window_framing: bool,
+    /// One large reply can grow inside the same pool, in small-256 only.
+    pub http_response_growth: bool,
 }
 
 pub fn welcome_m2(params: WelcomeM2Params<'_>) -> ControlMessage {
@@ -222,6 +226,16 @@ pub fn welcome_m2(params: WelcomeM2Params<'_>) -> ControlMessage {
             welcome
                 .supported_features
                 .push(tunnel_protocol::ROTATION_ROSTER_256_FEATURE.to_owned());
+            if params.http_open_uploads {
+                welcome
+                    .supported_features
+                    .push(tunnel_protocol::http_open::UPLOAD_FEATURE.to_owned());
+            }
+            if params.http_response_growth {
+                welcome
+                    .supported_features
+                    .push(tunnel_protocol::HTTP_RESPONSE_GROWTH_FEATURE.to_owned());
+            }
             if params.http_open_reclaim {
                 welcome
                     .supported_features

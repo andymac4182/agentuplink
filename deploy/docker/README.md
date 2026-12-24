@@ -158,6 +158,10 @@ bind mount owned by UID 65532; keep the configuration and trust material
 read-only. A standalone profile with no such path does not need a writable
 application directory.
 
+If exits are far from the relay, [raise the TCP buffer
+ceilings](../../docs/long-distance-links.md#docker) with `--sysctl` on both
+containers.
+
 ## Exit node on a desktop or server
 
 The exit-node image has a safe `--help` default. Start the enrolled profile

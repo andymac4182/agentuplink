@@ -211,6 +211,10 @@ python3 -IB scripts/http-load-packets.py smoke --out target/packets-smoke
 python3 -IB scripts/http-load-packets.py post --out target/packets-post
 ```
 
+Add `--mtu 1500` to use normal network packet sizes. The default loopback
+size packs many TCP segments into one delayed packet, which favors TCP over
+HTTP/3 when packets are lost at random.
+
 The smoke test runs a small GET over each direct transport. For the
 other suites, replace `post` and the output path. Use `--plan` instead of
 `--out` to check every trial in order without starting Docker.
@@ -1293,7 +1297,8 @@ reject new calls even when every call that entered it was admitted.
 
 `--steps` sets total concurrency across the group. A limit of 256 shared
 between two busy exits leaves about 128 per exit. Only the local, matched
-`small-256` group allows up to 512, with at least six HTTP/2 generator
+`small-256` group, or one exit with `--caller-rtt-ms`, allows up to
+512, with at least six HTTP/2 generator
 workers above 256. A pinned exit allows up to 256, with at least three
 workers above 128. Each paced step must fit within one million starts.
 The local origin still limits concurrent handlers, so `--delay-ms 200`
