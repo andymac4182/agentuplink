@@ -639,6 +639,67 @@ async fn m6c31_day2_additions_are_atomic_refuse_duplicates_and_keep_the_authorit
         "a refused user writes nothing"
     );
 
+    // A second tenant comes with its first member, or not at all.
+    {
+        let tenant = TenantRecord {
+            tenant_id: Uuid::new_v4(),
+            display_name: "second tenant".into(),
+            active: true,
+        };
+        let member = Uuid::new_v4();
+        let of_tenant = |subject: &str| {
+            (
+                UserRecord {
+                    user_id: member,
+                    display_name: "first member".into(),
+                },
+                PrincipalIdentity {
+                    issuer: ISSUER.into(),
+                    subject: subject.into(),
+                    user_id: member,
+                },
+                MembershipRecord {
+                    tenant_id: tenant.tenant_id,
+                    user_id: member,
+                    role: MembershipRole::Member,
+                    active: true,
+                },
+            )
+        };
+        let before = keys(&namespace).await;
+        let (user, taken, membership) = of_tenant("m6c31-second-user");
+        match catalog
+            .add_tenant(&tenant, &user, &taken, &membership)
+            .await
+        {
+            Err(CatalogError::Conflict(message)) => {
+                assert!(message.contains("already bound"), "{message}");
+            }
+            other => panic!("expected an identity refusal, got {other:?}"),
+        }
+        assert_eq!(keys(&namespace).await, before, "nothing was written");
+        let (user, identity, membership) = of_tenant("first-member");
+        catalog
+            .add_tenant(&tenant, &user, &identity, &membership)
+            .await
+            .expect("add a tenant");
+        match catalog
+            .add_tenant(&tenant, &user, &identity, &membership)
+            .await
+        {
+            Err(CatalogError::Conflict(message)) => assert_eq!(message, "tenant already exists"),
+            other => panic!("expected a duplicate refusal, got {other:?}"),
+        }
+        let principal = catalog
+            .resolve_consumer(&identity.issuer, &identity.subject, None)
+            .await
+            .expect("resolve the member");
+        assert_eq!(
+            principal.map(|found| found.tenant_id),
+            Some(tenant.tenant_id)
+        );
+    }
+
     // A second device, owned by the second user.
     let second_device = Uuid::new_v4();
     let now = Utc::now();
@@ -794,7 +855,7 @@ async fn m6c31_day2_additions_are_atomic_refuse_duplicates_and_keep_the_authorit
     );
     assert_eq!(
         generation(get(&namespace, "meta:catalog_generation").await),
-        provisioned_generation + 4
+        provisioned_generation + 5
     );
     let epoch = get(
         &namespace,

@@ -10,7 +10,7 @@ use crate::{
     CredentialRecord, DeviceChallengeSnapshot, DeviceIdentity, DeviceListFilter, DeviceSummary,
     FixtureDevice, GrantSnapshot, GrantSpec, MAX_SIGNED_MEMBERSHIP_RECORDS, MembershipRecord,
     OwnerClaim, OwnerClaimRequest, OwnerToken, PrincipalIdentity, ServiceRecord, ServiceSpec,
-    SignedMembershipRecord, UserRecord,
+    SignedMembershipRecord, TenantRecord, UserRecord,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -1228,6 +1228,39 @@ impl RedisCatalog {
         let reply: Vec<String> = self
             .eval(
                 &format!("{LUA_DECIMAL_HELPERS}{LUA_DAY2_PRECONDITIONS}{SCRIPT_ADD_USER_BODY}"),
+                &keys,
+                &args,
+            )
+            .await?;
+        day2_reply(&reply)
+    }
+
+    /// Day-2 catalog change: add one tenant together with its first user.
+    ///
+    /// The tenant and everything [`Self::add_user`] writes are one script
+    /// with that method's preconditions, so a tenant without a member cannot
+    /// be left behind.  The tenant must be new: an existing one, active or
+    /// not, is refused and never changed.
+    pub async fn add_tenant(
+        &self,
+        tenant: &TenantRecord,
+        user: &UserRecord,
+        identity: &PrincipalIdentity,
+        membership: &MembershipRecord,
+    ) -> Result<(), CatalogError> {
+        if tenant.tenant_id.is_nil() || membership.tenant_id != tenant.tenant_id || !tenant.active {
+            return Err(CatalogError::InvalidInput("tenant addition"));
+        }
+        let (keys, args) = self.add_user_call(user, identity, membership)?;
+        let mut keys = keys.to_vec();
+        keys.push(self.tenants_index());
+        let mut args = args.to_vec();
+        args.push(tenant.display_name.clone());
+        let reply: Vec<String> = self
+            .eval(
+                &format!(
+                    "{LUA_DECIMAL_HELPERS}{LUA_DAY2_PRECONDITIONS}{SCRIPT_ADD_TENANT_BODY}{SCRIPT_ADD_USER_BODY}"
+                ),
                 &keys,
                 &args,
             )
@@ -5299,6 +5332,18 @@ local next_generation, group_index = advance_generation(KEYS[4])
 if not next_generation then return {'overflow'} end
 "#;
 
+/// `KEYS[13]` tenants index, `ARGV[10]` the tenant's display name, and the rest
+/// as [`SCRIPT_ADD_USER_BODY`].  Runs before it, whose refusals it repeats: nothing
+/// may be refused once the tenant is written.
+const SCRIPT_ADD_TENANT_BODY: &str = r#"
+if redis.call('EXISTS', KEYS[5]) == 1 then return {'tenant_exists'} end
+if redis.call('EXISTS', KEYS[6]) == 1 then return {'user_exists'} end
+if redis.call('EXISTS', KEYS[7]) == 1 then return {'identity_exists'} end
+if redis.call('EXISTS', KEYS[8]) == 1 then return {'membership_exists'} end
+redis.call('HSET', KEYS[5], 'tenant_id', ARGV[3], 'display_name', ARGV[10], 'active', '1')
+redis.call('SADD', KEYS[13], ARGV[3])
+"#;
+
 /// KEYS[5] tenant, [6] user, [7] identity, [8] membership, [9] users index,
 /// [10] identities index, [11] tenant memberships index, [12] user tenants
 /// index.  ARGV[3] tenant, [4] user, [5] display name, [6] issuer,
@@ -5608,6 +5653,7 @@ fn day2_reply(reply: &[String]) -> Result<(), CatalogError> {
         Some("device") => Err(CatalogError::Conflict(
             "device does not exist or is inactive",
         )),
+        Some("tenant_exists") => Err(CatalogError::Conflict("tenant already exists")),
         Some("user_exists") => Err(CatalogError::Conflict("user already exists")),
         Some("identity_exists") => Err(CatalogError::Conflict(
             "the issuer subject is already bound to a user",
