@@ -409,7 +409,12 @@ pub(super) async fn connect_m2(
     // profile. Validate it before opening the data socket so a peer cannot
     // make an impossible or ambiguous selection look like a legacy session.
     accepted_http_retirement(negotiated_small_256, &welcome)?;
-    accepted_http_window_framing(negotiated_small_256, &welcome)?;
+    for feature in [
+        tunnel_protocol::HTTP_WINDOW_FRAMING_FEATURE,
+        tunnel_protocol::http_open::UPLOAD_FEATURE,
+    ] {
+        accepted_small_256_extension(negotiated_small_256, &welcome, feature)?;
+    }
     let owner_id = welcome
         .owner_id
         .clone()
@@ -525,6 +530,7 @@ fn m2_hello(config: &RuntimeConfig) -> ControlMessage {
         features.push(tunnel_protocol::http_open::RECLAIM_FEATURE.to_owned());
         features.push(tunnel_protocol::http_open::TERMINAL_ACK_FEATURE.to_owned());
         features.push(tunnel_protocol::HTTP_WINDOW_FRAMING_FEATURE.to_owned());
+        features.push(tunnel_protocol::http_open::UPLOAD_FEATURE.to_owned());
     }
     // M3-16: this connector handles `PRINCIPAL_SESSIONS_END`; a relay sends
     // it only to connectors that say so.
@@ -667,18 +673,19 @@ fn accepted_http_retirement(
     Ok((reclaim, ack))
 }
 
-/// An older relay omits the capability and keeps the exact 1 MiB grant.
-fn accepted_http_window_framing(
+/// A capability that only means something inside the small-256 profile. An
+/// older relay omits it and keeps the profile's original behavior.
+fn accepted_small_256_extension(
     small_256: bool,
     welcome: &tunnel_protocol::Welcome,
+    feature: &str,
 ) -> Result<bool, ClientError> {
-    let feature = tunnel_protocol::HTTP_WINDOW_FRAMING_FEATURE;
     let features = &welcome.supported_features;
     let selected = features.iter().any(|value| value == feature);
     if selected && (!small_256 || !tunnel_protocol::http_open::advertised_once(features, feature)) {
-        return Err(ClientError::Protocol(
-            "WELCOME selected duplicate or unsupported HTTP window framing".to_owned(),
-        ));
+        return Err(ClientError::Protocol(format!(
+            "WELCOME selected a duplicate or unsupported {feature}"
+        )));
     }
     Ok(selected)
 }
@@ -2380,6 +2387,8 @@ struct M2Actor {
     /// profile. This is separate from the v1 reservation capability so a
     /// standard session never inherits the larger actor tables.
     http_open_256_enabled: bool,
+    /// Whether larger declared POSTs can also use an opening offer.
+    http_open_uploads: bool,
     /// Whether the owner selected the HTTP stream-reclaim notice as part of
     /// the exact small-256 profile. Legacy sessions never emit it.
     http_reclaim_enabled: bool,
@@ -2586,7 +2595,16 @@ async fn run_m2_session(
         accepted_small_256(&config, &welcome, http_window, http_window_large_pool);
     let (http_reclaim_enabled, http_terminal_ack_enabled) =
         accepted_http_retirement(http_open_256_enabled, &welcome)?;
-    let http_window_framing = accepted_http_window_framing(http_open_256_enabled, &welcome)?;
+    let http_window_framing = accepted_small_256_extension(
+        http_open_256_enabled,
+        &welcome,
+        tunnel_protocol::HTTP_WINDOW_FRAMING_FEATURE,
+    )?;
+    let http_open_uploads = accepted_small_256_extension(
+        http_open_256_enabled,
+        &welcome,
+        tunnel_protocol::http_open::UPLOAD_FEATURE,
+    )?;
     let stream_limit = if http_open_256_enabled {
         config.limits.max_streams
     } else {
@@ -2694,6 +2712,7 @@ async fn run_m2_session(
         http_window_framing,
         http_open_enabled,
         http_open_256_enabled,
+        http_open_uploads,
         http_reclaim_enabled,
         http_terminal_ack_enabled,
         max_roster_entries: if http_open_256_enabled {
@@ -5730,7 +5749,7 @@ impl M2Actor {
                 .is_some_and(|escrow| {
                     let Some(shape) = tunnel_protocol::http_open::InitialRequest::from_open(
                         &open,
-                        self.http_open_256_enabled,
+                        self.http_open_profile(),
                     ) else {
                         return false;
                     };
@@ -12067,6 +12086,7 @@ mod tests {
             http_window: tunnel_protocol::HttpWindow::Standard,
             http_window_large_pool: false,
             http_window_framing: false,
+            http_open_uploads: false,
             http_open_enabled: false,
             http_open_256_enabled: false,
             http_reclaim_enabled: false,
@@ -14810,15 +14830,22 @@ mod tests {
     }
 
     #[test]
-    fn http_window_framing_needs_one_offer_inside_the_small_256_profile() {
-        let feature = tunnel_protocol::HTTP_WINDOW_FRAMING_FEATURE.to_owned();
+    fn small_256_extensions_need_one_selection_inside_their_profile() {
+        let feature = tunnel_protocol::http_open::UPLOAD_FEATURE.to_owned();
+        let accepted = |small_256, welcome: &tunnel_protocol::Welcome| {
+            accepted_small_256_extension(
+                small_256,
+                welcome,
+                tunnel_protocol::http_open::UPLOAD_FEATURE,
+            )
+        };
         let mut welcome = owner_fence_welcome();
-        assert!(!accepted_http_window_framing(true, &welcome).unwrap());
+        assert!(!accepted(true, &welcome).unwrap());
         welcome.supported_features.push(feature.clone());
-        assert!(accepted_http_window_framing(true, &welcome).unwrap());
-        assert!(accepted_http_window_framing(false, &welcome).is_err());
+        assert!(accepted(true, &welcome).unwrap());
+        assert!(accepted(false, &welcome).is_err());
         welcome.supported_features.push(feature);
-        assert!(accepted_http_window_framing(true, &welcome).is_err());
+        assert!(accepted(true, &welcome).is_err());
     }
 
     #[test]

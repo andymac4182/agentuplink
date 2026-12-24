@@ -1275,8 +1275,8 @@ def check_http_openings(args, step):
     require(step["ok"] <= counters["ordinary"] + counters["reserved"] <= step["attempted"]
             and counters["early_data"] <= counters["reserved"]
             and (not step["uploadBytes"] or not counters["reserved"]
-                 or (args.http_open_profile == "small-256" and step["uploadBytes"] == 65536
-                     and step["profile"] == "medium")), error)
+                 or (args.http_open_profile == "small-256" and (step["profile"], step["uploadBytes"])
+                     in (("medium", 65536), ("upload", 1048576)))), error)
     if args.min_early_percent is not None:
         # Counters include failed requests. Attribute those to early DATA
         # first so an ordinary-only successful run can never satisfy a gate.

@@ -443,6 +443,52 @@ async fn reserved_rejection_releases_replay_without_reissuing_the_operation() {
     }
 }
 
+/// The exit resets early DATA on one socket and refuses the OPEN on the
+/// other. The refusal must still name the outcome when the reset wins, even
+/// after the failed write has closed the consumer side.
+#[tokio::test]
+async fn a_reset_that_beats_its_refusal_still_reports_not_dispatched() {
+    let (mut fixture, open, read) = HttpFixture::reserved_read().await;
+    fixture.actor.handle(read).await;
+    let _ = fixture.recv_control().await;
+    fixture.write_request(2).await;
+    assert_eq!(fixture.drain_data().len(), 1);
+    let refusal = fixture.registration(2).base.open_refusal_handle();
+    fixture
+        .inbound(tunnel_protocol::Frame::reset(
+            EPOCH,
+            GENERATION,
+            2,
+            1,
+            0,
+            tunnel_protocol::reset_reason::PROTOCOL,
+        ))
+        .await;
+    assert!(fixture.stream(2).terminal);
+    assert!(fixture.stream(2).admission.open_pending());
+    assert!(refusal.get().is_none());
+    assert!(fixture.actor.close_echo_stream_with_cause(
+        &fixture.key.clone(),
+        2,
+        &open.operation_id,
+        None
+    ));
+    let (code, ()) = tokio::join!(refusal.wait(StdDuration::from_secs(5)), async {
+        tokio::task::yield_now().await;
+        fixture
+            .actor
+            .inbound_control(
+                fixture.key.clone(),
+                ControlMessage::Rejected(stream_limit(&open)),
+            )
+            .await;
+    });
+    assert_eq!(code, Some("RESOURCE_EXHAUSTED"));
+    // Without a refusal the wait is bounded and invents nothing.
+    let silent = crate::actor::StreamOpenRefusal::default();
+    assert_eq!(silent.wait(StdDuration::from_millis(1)).await, None);
+}
+
 fn stream_limit(open: &Open) -> Rejected {
     let refusal = tunnel_protocol::open_refusal::STREAM_LIMIT;
     Rejected::new(

@@ -4318,6 +4318,7 @@ struct M2Stream {
 pub(crate) struct StreamOpenRefusalState {
     open: std::sync::OnceLock<&'static str>,
     terminal: std::sync::OnceLock<StreamTerminalCause>,
+    refused: tokio::sync::Notify,
 }
 
 impl StreamOpenRefusalState {
@@ -4329,7 +4330,23 @@ impl StreamOpenRefusalState {
     }
 
     pub(crate) fn set(&self, code: &'static str) -> Result<(), &'static str> {
-        self.open.set(code)
+        self.open.set(code)?;
+        self.refused.notify_waiters();
+        Ok(())
+    }
+
+    /// Wait a bounded time for a refusal still in flight on the control
+    /// socket. The exit resets held early DATA on the other socket, and
+    /// that reset can arrive first.
+    pub(crate) async fn wait(&self, grace: Duration) -> Option<&'static str> {
+        let refused = self.refused.notified();
+        tokio::pin!(refused);
+        // Register before the check, so a refusal between them is not lost.
+        refused.as_mut().enable();
+        if self.open.get().is_none() {
+            let _ = tokio::time::timeout(grace, refused).await;
+        }
+        self.open.get().copied()
     }
 
     /// Publish an admitted stream's first typed terminal cause.  It is set
@@ -8280,6 +8297,11 @@ impl RelayActor {
                 &hello.features,
                 tunnel_protocol::ROTATION_ROSTER_256_FEATURE,
             );
+        let http_open_uploads = http_open_256
+            && tunnel_protocol::http_open::advertised_once(
+                &hello.features,
+                tunnel_protocol::http_open::UPLOAD_FEATURE,
+            );
         let http_reclaim = ReclaimWindow::negotiate(http_open_256, &hello.features);
         // A high-profile relay may still accept an old or incompatible exit.
         // Keep that session's queue shape and aggregate budget at the
@@ -8334,6 +8356,7 @@ impl RelayActor {
                 candidate_failure_reports: advertises_candidate_failure,
                 http_open_reservations,
                 http_open_256,
+                http_open_uploads,
                 http_open_reclaim: http_reclaim.enabled(),
                 http_terminal_ack: http_reclaim.terminal_ack_enabled(),
                 http_window_feature: selected_http_window.feature(),
@@ -8535,7 +8558,11 @@ impl RelayActor {
                 http_reclaim,
                 http_openings: Reservations::negotiated_profile(
                     http_open_reservations,
-                    http_open_256,
+                    if http_open_uploads {
+                        tunnel_protocol::http_open::Profile::Small256Uploads
+                    } else {
+                        http_open_256.into()
+                    },
                 ),
                 max_roster_entries,
                 // Only the M2 WELCOME lists the feature back.

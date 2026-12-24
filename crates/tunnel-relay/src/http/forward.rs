@@ -2850,11 +2850,7 @@ async fn http_forward_route_inner(
                 {
                     HttpOpening::BodylessRead
                 }
-                (true, &http::Method::POST, Some(len))
-                    if (1..=tunnel_protocol::http_open::MAX_POST_BODY as u64).contains(&len) =>
-                {
-                    HttpOpening::FixedPost(len)
-                }
+                (true, &http::Method::POST, Some(len @ 1..)) => HttpOpening::FixedPost(len),
                 _ => HttpOpening::Proxy,
             };
             let registration = match timeout(
@@ -2960,7 +2956,16 @@ async fn http_forward_route_inner(
             });
             let response = head.await;
             let _ = body_stats_tx.send(response.body().stats());
-            if let Some(refused) = refused_open_response(open_refusal.get().copied()) {
+            // Early DATA can be reset on the data socket before the refusal
+            // arrives on control. Only that failure is worth a short wait.
+            let refusal = if matches!(opening, HttpOpening::FixedPost(_))
+                && interrupted_with_unknown_outcome(&response)
+            {
+                open_refusal.wait(RESULT_STATUS_GRACE).await
+            } else {
+                open_refusal.get().copied()
+            };
+            if let Some(refused) = refused_open_response(refusal) {
                 return refused;
             }
             // A bridge failure has a GatewayError extension. Count only
@@ -2993,6 +2998,15 @@ fn refused_open_response(open_refusal: Option<&'static str>) -> Option<Response>
         crate::metrics::count_local_rotation_freeze("http-forward");
     }
     Some(response)
+}
+
+fn interrupted_with_unknown_outcome<B>(response: &axum::http::Response<B>) -> bool {
+    response
+        .extensions()
+        .get::<GatewayError>()
+        .is_some_and(|error| {
+            error.code == HttpErrorCode::StreamInterrupted && error.execution == Execution::Unknown
+        })
 }
 
 /// The `http-forward/1` answer for a stream whose OPEN the connector refused,

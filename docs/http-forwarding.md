@@ -434,7 +434,18 @@ length from 1 byte through 64 KiB to a configured HTTP proxy. The exit
 checks the actual method, both declared lengths, every body byte count
 and the clean end of input before invoking the handler once. A short,
 oversized or cancelled request cannot pass that check. The staged body
-costs up to 64 KiB per active POST. Larger writes keep streaming.
+costs up to 64 KiB per active POST.
+
+Current peers can also start a larger POST with a declared length on a
+reservation. The relay sends as much of it as the stream's granted credit
+allows, without first waiting a round trip for the exit's reply. The exit
+holds those bytes until the owner confirms the caller's access. It then
+streams the body to the service without staging it. As for reads, the
+offer lasts two seconds from its creation. If the control connection
+stalls past that, the exit refuses the upload before dispatch and the
+caller gets `503` with `not_dispatched`. An upload with no
+declared length, any other method and an older peer use the ordinary
+opening.
 A timeout after dispatch still has an unknown outcome. Never retry a
 write solely because the connection closed.
 
@@ -467,8 +478,9 @@ the 1 MiB stream window and the 32 MiB pool. It holds metadata for up to
 per tenant and 512 per relay. Each request already occupies its ingress
 permit. Neither profile extends the 1.5-second hold deadline. No body
 is copied into the hold. The request still goes through normal admission
-and authorization after the freeze. A large upload never becomes
-eligible for early DATA just because it can wait here.
+and authorization after the freeze. The freeze retires every earlier
+opening offer, so waiting here never makes an upload eligible for
+early DATA.
 
 Ordinary sessions, incomplete `small-256` negotiations, peer-forwarded
 requests and other adapters keep the separate ordinary allowance of up to

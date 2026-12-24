@@ -104,6 +104,22 @@ async fn verify_fixed_post(
     Ok(())
 }
 
+/// A larger write keeps streaming, as it does without a reservation. Check
+/// the declared shape here. The caller then waits for a live grant, so no
+/// byte reaches the service on the strength of the reservation alone.
+fn verify_upload(
+    request: &http::Request<tunnel_http_bridge::ChannelBody>,
+    expected: u64,
+) -> Result<(), crate::http_forward::HttpHandlerError> {
+    use http_body::Body as _;
+    if request.method() != http::Method::POST
+        || request.body().size_hint().exact() != Some(expected)
+    {
+        return Err(crate::http_forward::HttpHandlerError);
+    }
+    Ok(())
+}
+
 /// A reserved request can finish buffering just as the actor pauses for
 /// renewal. Recheck the actor's live grant *after* the last body await, so
 /// suspension, cancellation or a queued END cannot stretch authorization.
@@ -719,7 +735,7 @@ impl M2Actor {
         use tunnel_protocol::http_open::{InitialRequest, RESERVATION};
         let (dispatch_grant, reserved) = if open.metadata.contains_key(RESERVATION) {
             let (publisher, grant) = tokio::sync::watch::channel(None);
-            let shape = InitialRequest::from_open(open, self.http_open_256_enabled);
+            let shape = InitialRequest::from_open(open, self.http_open_profile());
             (Some(publisher), Some((shape, grant)))
         } else {
             (None, None)
@@ -780,6 +796,9 @@ impl M2Actor {
                                 }
                                 InitialRequest::FixedPost(bytes) => {
                                     verify_fixed_post(&mut request, bytes).await?
+                                }
+                                InitialRequest::Upload { bytes, .. } => {
+                                    verify_upload(&request, bytes)?
                                 }
                             }
                             check_reserved_dispatch(grant, &request).await?;
@@ -1868,6 +1887,23 @@ mod tests {
             .extensions_mut()
             .insert(HandlerCancellation(token));
         assert!(verify_fixed_post(&mut cancelled, 3).await.is_err());
+    }
+
+    #[test]
+    fn a_reserved_upload_must_match_its_method_and_declared_length() {
+        use tunnel_http_bridge::ChannelBody;
+        const LEN: u64 = 1 << 20;
+        for (method, declared, expected, allowed) in [
+            ("POST", Some(LEN), LEN, true),
+            ("PUT", Some(LEN), LEN, false),
+            ("POST", Some(LEN - 1), LEN, false),
+            ("POST", None, LEN, false),
+        ] {
+            // Nothing has arrived yet, so this also shows it never buffers.
+            let (_sender, body) = ChannelBody::channel(1, declared, None);
+            let request = http::Request::builder().method(method).body(body).unwrap();
+            assert_eq!(verify_upload(&request, expected).is_ok(), allowed);
+        }
     }
 
     #[test]

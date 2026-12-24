@@ -242,8 +242,10 @@ already complete. The ordinary `body_length` field describes inline
 bytes and is insufficient to make this decision. A matched
 `http-open-256-v1` session can instead carry `http_post_bytes` with
 one canonical decimal length in 1–65,536 for a configured proxy POST.
-The two hints are mutually exclusive. The POST requires at least
-84 KiB of initial receive credit at the exit.
+Inside that profile, a session that also selects `http-open-upload-v1`
+can carry `http_upload_bytes` with the canonical length of a larger
+declared POST. The three hints are mutually exclusive. Both POST forms
+require at least 84 KiB of initial receive credit at the exit.
 
 1. In the authenticated `OPENED` reply the exit can include
    `http_open_generation`, a decimal string naming the data generation.
@@ -276,6 +278,10 @@ The two hints are mutually exclusive. The POST requires at least
    input before the HTTP handler runs. Reads require an empty body.
    For POST the typed request length, OPEN hint and staged byte count
    must all agree. The exit rechecks both clocks after the final read.
+   An upload can send up to its initial receive credit early, across at
+   most 128 frames including the two terminal slots. The exit checks its
+   method and declared length, waits for the same confirmation and live
+   grant, then streams the body to the handler as an ordinary upload does.
    A pending refresh pauses dispatch until confirmation. The handler
    receives the verified bytes once. Cancellation, refusal and expiry
    discard unconsumed data. ACK reports transport state only.

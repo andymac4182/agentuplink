@@ -669,6 +669,8 @@ class Plans(unittest.TestCase):
         step = dict(result(), metrics={"httpOpenings": counters}, uploadBytes=65536, profile="medium")
         load.check_http_openings(args, step)
         self.assertFalse(step["failures"])
+        # Current peers can also start a declared 1 MiB POST on a reservation.
+        load.check_http_openings(args, dict(step, profile="upload", uploadBytes=1048576))
         for bad in [dict(step, profile="upload"), dict(step, uploadBytes=65537)]:
             with self.assertRaises(load.LoadError):
                 load.check_http_openings(args, bad)
