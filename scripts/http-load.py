@@ -491,7 +491,9 @@ def delayed_port(destination, rtt_ms, maximum, *, tunnel_stats=None):
             if len(starts) < 6:
                 starts.append(round((now - first_ns) / 1_000_000, 3))
         async with asyncio.TaskGroup() as directions:
-            stats = tunnel_stats or {}
+            # Every leg needs a byte-bounded flight. The fallback queue holds
+            # 32 reads, which caps a distant caller well below its window.
+            stats = tunnel_stats if tunnel_stats is not None else tunnel_delay_stats()
             directions.create_task(delayed_direction(reader, outbound, rtt_ms / 2000, stats.get("toRelay")))
             directions.create_task(delayed_direction(back, writer, rtt_ms / 2000, stats.get("toExit")))
 
