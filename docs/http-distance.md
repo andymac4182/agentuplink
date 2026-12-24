@@ -3610,10 +3610,59 @@ better starting point for bulk transfers at this latency. In a separate
 12-second step with the same 48-way load and three connections,
 Bulk-64 completed 610 uploads at 47.17/s and 306 downloads at 22.03/s.
 
+### When the caller is also far away
+
+The other tests on this page delay the exit. Here the caller and the exit
+are both 200 ms from the relay, like a caller and an exit in Australia
+with the relay in us-east-1. The 200 ms is an assumed value. No reply can
+arrive in less than 400 ms.
+
+Three changes were tested together against the previous release build:
+
+* With `--http-window-large-pool`, up to 32 caller HTTP/2 connections
+  each get 8 MiB of upload credit instead of 1 MiB. With `small-256` they
+  can also hold 256 requests instead of 100. Later connections keep the
+  ordinary limits.
+* A 1 MiB transfer window has 64 KiB of extra room for framing when both
+  the relay and exit support it.
+* HTTP/2 and HTTP/3 MASQUE pass datagrams to the relay's own device
+  endpoint in process instead of through a loopback UDP socket.
+
+| Pinned exit, `small-256` | In flight | Before | After | p50 before | p50 after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 64 KiB each way, WebSocket | 240 | 249/s | 548/s | 847 ms | 410 ms |
+| 64 KiB each way, HTTP/2 MASQUE | 240 | 261/s | 552/s | 832 ms | 410 ms |
+| 256 B reply, WebSocket | 240 | 580/s | 581/s | 411 ms | 410 ms |
+| 1 MiB upload, WebSocket | 2 | 2.3/s | 3.1/s | 841 ms | 639 ms |
+
+Relay CPU for each 64 KiB call fell from 1.51 to 1.03 ms on WebSocket and
+from 2.05 to 1.03 ms on HTTP/2 MASQUE. Every measured call verified and
+matched a service receipt.
+
+* **These are short checks.** Each cell is one trial of about eight
+  seconds on an Apple M1 Pro. Application delay was used, without packet
+  loss, TCP congestion or a scheduled rotation.
+* **1,000/s was not reached.** At 400 ms, 240 requests in flight can give
+  at most 600/s. About 415 are needed for 1,000/s, and the load tool
+  stops at 256.
+* **A 1 MiB upload still takes three round trips.** One of them opens the
+  request before the body can leave the relay.
+
+To repeat the 64 KiB check, use a new output directory:
+
+```sh
+python3 -IB scripts/http-load.py local --connection h2 --path-timing \
+  --bin-dir target/release --selector a --profiles medium --steps 240 \
+  --warmup 48 --seconds 8 --generator-workers 4 \
+  --http-open-profile small-256 --caller-rtt-ms 200 --tunnel-rtt-ms 200 \
+  --out target/http-load/both-legs
+```
+
 ### Caller connection credit
 
-The public HTTP/2 connection has a separate 1 MiB receive window.
-A paused stream can use all of it. To measure the effect, one test build
+These trials predate the [larger caller credit](#when-the-caller-is-also-far-away).
+The public HTTP/2 connection had a separate 1 MiB receive window.
+A paused stream could use all of it. To measure the effect, one test build
 based on `52b80413` varied the HTTP/2 stream window while keeping the
 connection limit and the tunnel settings fixed. These are experimental
 settings. The exit used WebSocket and `small-256` at 200 ms RTT.
