@@ -1,0 +1,106 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: DNS, one inbound port and certificate issuance for T3 Connect on an existing Agent Uplink demo host.
+Metadata:
+  com.aws.cloudformation.Context:
+    ref:
+      - at: deploy/aws/t3-connect.md
+        has: The runbook, its costs and the way back.
+    must:
+      - Stay apart from the demo stack. Updating that one can resolve a newer image and replace the host with its catalog.
+      - Never put a private key, client secret or token in this stack.
+
+Parameters:
+  HostedZoneId:
+    Type: AWS::Route53::HostedZone::Id
+    Description: The public Route 53 zone the demo host's name is in.
+  T3Domain:
+    Type: String
+    MinLength: 3
+    MaxLength: 180
+    AllowedPattern: '([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}'
+    Description: Unused name whose wildcard every tenant and tunnel is under, for example t3.example.com.
+  RelayIPv4:
+    Type: String
+    AllowedPattern: '((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
+    Description: RelayIPv4 output of the demo stack.
+  RelaySecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: RelaySecurityGroup resource of the demo stack.
+  HostRoleName:
+    Type: String
+    Description: HostRole resource of the demo stack.
+  Port:
+    Type: Number
+    Default: 8444
+    MinValue: 1024
+    MaxValue: 65535
+    Description: 443 is the phone portal's.
+  IssueCertificate:
+    Type: String
+    Default: 'yes'
+    AllowedValues: ['yes', 'no']
+    Description: Lets the host write the one TXT record that proves the wildcard name. Set to no once the certificate is there.
+
+Conditions:
+  Issuing: !Equals [!Ref IssueCertificate, 'yes']
+
+Resources:
+  WildcardRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub '*.${T3Domain}'
+      Type: A
+      TTL: '60'
+      ResourceRecords: [!Ref RelayIPv4]
+
+  T3Ingress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Browsers, phones, T3 Code hosts and webhooks reach every tenant and tunnel on one port. Sign-in and key proofs are checked behind it.
+    Properties:
+      GroupId: !Ref RelaySecurityGroupId
+      Description: T3 Connect HTTPS
+      IpProtocol: tcp
+      FromPort: !Ref Port
+      ToPort: !Ref Port
+      CidrIp: 0.0.0.0/0
+
+  CertificateChallenge:
+    Type: AWS::IAM::Policy
+    Condition: Issuing
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: A wildcard certificate needs a DNS challenge, and its key should never leave the host.
+        must:
+          - Limit DNS changes to the challenge TXT record.
+    Properties:
+      PolicyName: IssueT3ConnectCertificate
+      Roles: [!Ref HostRoleName]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: OnlyTheCertificateChallenge
+            Effect: Allow
+            Action: route53:ChangeResourceRecordSets
+            Resource: !Sub 'arn:${AWS::Partition}:route53:::hostedzone/${HostedZoneId}'
+            Condition:
+              ForAllValues:StringEquals:
+                route53:ChangeResourceRecordSetsNormalizedRecordNames:
+                  - !Sub '_acme-challenge.${T3Domain}'
+                route53:ChangeResourceRecordSetsRecordTypes: [TXT]
+                route53:ChangeResourceRecordSetsActions: [CREATE, DELETE]
+              'Null':
+                route53:ChangeResourceRecordSetsNormalizedRecordNames: 'false'
+                route53:ChangeResourceRecordSetsRecordTypes: 'false'
+                route53:ChangeResourceRecordSetsActions: 'false'
+          - Sid: CheckPropagation
+            Effect: Allow
+            Action: route53:GetChange
+            Resource: !Sub 'arn:${AWS::Partition}:route53:::change/*'
+
+Outputs:
+  Origin:
+    Description: A tenant's address, with its label in place of TENANT.
+    Value: !Sub 'https://TENANT.${T3Domain}:${Port}'
