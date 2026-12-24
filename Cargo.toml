@@ -1,5 +1,7 @@
 [workspace]
 members = [
+    "crates/t3-connect-connector",
+    "crates/t3-connect-tunnel",
     "crates/tunnel-acp",
     "crates/tunnel-acp-export",
     "crates/tunnel-acp-fixture",

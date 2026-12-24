@@ -1,0 +1,31 @@
+[package]
+name = "t3-connect-connector"
+description = "Agent Uplink connector that T3 Code runs in place of cloudflared"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes = "1.12.2"
+chrono = { version = "0.4.46", features = ["clock"] }
+http = "1.6.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+rustls.workspace = true
+serde_json = "1.0.157"
+t3-connect-tunnel = { path = "../t3-connect-tunnel" }
+tokio = { version = "1.54.2", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time", "fs", "io-util"] }
+tokio-rustls.workspace = true
+tokio-util = { version = "0.7.20", features = ["rt"] }
+tunnel-exit-node = { path = "../tunnel-exit-node" }
+tunnel-http-bridge = { path = "../tunnel-http-bridge" }
+tunnel-identity = { path = "../tunnel-identity" }
+url = "2.5.9"
+uuid = { version = "1.29.3", features = ["v4"] }
+webpki-root-certs = "1.0.12"
+
+[lints]
+workspace = true

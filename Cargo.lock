@@ -2712,6 +2712,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "t3-connect-connector"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "chrono",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustls",
+ "serde_json",
+ "t3-connect-tunnel",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tunnel-exit-node",
+ "tunnel-http-bridge",
+ "tunnel-identity",
+ "url",
+ "uuid",
+ "webpki-root-certs",
+]
+
+[[package]]
+name = "t3-connect-tunnel"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "rcgen",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tunnel-http-bridge",
+ "tunnel-http-forward",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
