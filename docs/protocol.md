@@ -1185,6 +1185,13 @@ retained state when sizing new grants. A separate, unambiguous
 The independently selected `http-open-256-v1` profile also requires
 the larger pool, 1 MiB ceiling, opening reservations, an expanded
 rotation roster and the [explicit admission budgets](http-forwarding.md#long-distance-http-profiles).
+Inside that complete profile, an exit can also offer exactly one
+`http-window-framing-64k-v1`. An owner that echoes it can replace a
+1,024 KiB grant with 1,088 KiB in both directions. The extra 64 KiB lets
+a 1 MiB body, its head and its record framing cross without waiting a
+round trip for more credit. The pool and every reserved floor stay the
+same. An older peer omits the capability and keeps 1,024 KiB. An exit
+rejects a duplicate selection or one outside this profile.
 Both peers charge the reserved floors and enforce the pool independently. A 256 KiB grant is a possible
 share under pressure, not a configuration value. DATA framing,
 duplicate checks, control reservations, ACK, WINDOW_UPDATE and

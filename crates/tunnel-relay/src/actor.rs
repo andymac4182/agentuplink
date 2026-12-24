@@ -8338,6 +8338,10 @@ impl RelayActor {
                 http_terminal_ack: http_reclaim.terminal_ack_enabled(),
                 http_window_feature: selected_http_window.feature(),
                 http_window_large_pool,
+                http_window_framing: http_stream::HttpWindows::framing_selected(
+                    http_open_256,
+                    &hello.features,
+                ),
             }),
         };
         let welcome = match wire::encode_control_message(&welcome) {
@@ -9685,9 +9689,13 @@ impl RelayActor {
         let per_stream_frames = (queue_messages / stream_slots).max(frame_floor);
         let limits = tunnel_protocol::sequence::SequenceLimits::new(
             tunnel_protocol::sequence::DEFAULT_MAX_REPLAY_FRAMES,
-            tunnel_protocol::sequence::DEFAULT_MAX_REPLAY_BYTES.min(per_stream_queue),
+            tunnel_protocol::sequence::DEFAULT_MAX_REPLAY_BYTES
+                .max(actual_http_window)
+                .min(per_stream_queue),
             tunnel_protocol::sequence::DEFAULT_MAX_REORDER_FRAMES.min(per_stream_frames),
-            tunnel_protocol::sequence::DEFAULT_MAX_REORDER_BYTES.min(per_stream_queue),
+            tunnel_protocol::sequence::DEFAULT_MAX_REORDER_BYTES
+                .max(actual_http_window)
+                .min(per_stream_queue),
         );
         let sequence = match StreamState::with_credits_and_limits(
             stream_id,

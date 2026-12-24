@@ -701,7 +701,7 @@ impl M2Actor {
         // charge beyond the immutable profile selected for this session.
         let negotiated = usize::try_from(send_window)
             .unwrap_or(usize::MAX)
-            .min(self.http_window.bytes());
+            .min(self.http_window.ceiling(self.http_window_framing));
         budget.local_replay_limit(negotiated)
     }
 

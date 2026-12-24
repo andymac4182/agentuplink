@@ -76,11 +76,11 @@ pub const DEFAULT_MAX_REORDER_BYTES: usize = 1024 * 1024;
 /// Hard maximum negotiated replay frame count per direction.
 pub const MAX_REPLAY_FRAMES: usize = 128;
 /// Hard maximum negotiated replay payload bytes per direction.
-pub const MAX_REPLAY_BYTES: usize = 1024 * 1024;
+pub const MAX_REPLAY_BYTES: usize = crate::HttpWindow::FRAMED_MIB1_BYTES;
 /// Hard maximum negotiated receive-side frame count per direction.
 pub const MAX_REORDER_FRAMES: usize = 128;
 /// Hard maximum negotiated receive-side payload bytes per direction.
-pub const MAX_REORDER_BYTES: usize = 1024 * 1024;
+pub const MAX_REORDER_BYTES: usize = crate::HttpWindow::FRAMED_MIB1_BYTES;
 
 impl Default for SequenceLimits {
     fn default() -> Self {

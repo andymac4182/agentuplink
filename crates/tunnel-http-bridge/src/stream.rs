@@ -180,6 +180,12 @@ impl ResponseBudget {
         if share == 0 {
             return 0;
         }
+        // The one grant that is not a power of two. Only a session that
+        // negotiated the framing capability can request it.
+        let framed = tunnel_protocol::HttpWindow::FRAMED_MIB1_BYTES;
+        if requested == framed && (framed..2 * 1024 * 1024).contains(&share) {
+            return framed;
+        }
         requested.min((1_usize << share.ilog2()).max(self.floor.min(share)))
     }
 }
@@ -944,6 +950,40 @@ mod tests {
             let reserved = idle * tunnel_protocol::http_open::POST_EARLY_BYTES;
             assert!(
                 windows.iter().sum::<usize>() + reserved
+                    <= ResponseBudget::EXTENDED_LARGE_POOL_BYTES
+            );
+        }
+    }
+
+    #[test]
+    fn framed_grants_keep_four_large_streams_and_every_idle_floor() {
+        const FRAMED: usize = tunnel_protocol::HttpWindow::FRAMED_MIB1_BYTES;
+        let mut windows = Vec::<usize>::new();
+        for turn in 0..2_048 {
+            if windows.len() == ResponseBudget::LARGE_PROFILE_SLOTS {
+                windows.swap_remove((turn * 13) % ResponseBudget::LARGE_PROFILE_SLOTS);
+            }
+            let mut budget = ResponseBudget::extended_large_256();
+            for &window in &windows {
+                budget.reserve(window);
+            }
+            let grant = budget.grant(FRAMED);
+            if turn < 4 {
+                assert_eq!(grant, FRAMED);
+                assert_eq!(budget.local_replay_limit(FRAMED), FRAMED);
+            } else if turn < 48 {
+                assert!((128 * 1024..FRAMED).contains(&grant));
+            }
+            assert!(budget.can_reserve(grant));
+            assert!(tunnel_protocol::HttpWindow::MiB1.allows_open_with(
+                true,
+                grant as u64,
+                grant as u64
+            ));
+            windows.push(grant);
+            let idle = ResponseBudget::LARGE_PROFILE_SLOTS - windows.len();
+            assert!(
+                windows.iter().sum::<usize>() + idle * tunnel_protocol::http_open::POST_EARLY_BYTES
                     <= ResponseBudget::EXTENDED_LARGE_POOL_BYTES
             );
         }

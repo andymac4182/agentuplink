@@ -15,6 +15,10 @@ const MAX_1024K_FEATURE: &str = "http-window-max-1024k-v2";
 /// orthogonal to the per-stream ceiling: existing 512/1024 KiB peers keep the
 /// 20 MiB pool unless both sides explicitly advertise this capability.
 pub const HTTP_WINDOW_LARGE_POOL_FEATURE: &str = "http-window-pool-32m-v1";
+/// Separate opt-in for [`HttpWindow::FRAMED_MIB1_BYTES`]. It is valid only
+/// inside the complete small-256 profile. Its name is outside the `max` family
+/// because older peers treat an unknown ceiling there as a conflict.
+pub const HTTP_WINDOW_FRAMING_FEATURE: &str = "http-window-framing-64k-v1";
 
 /// One of the bounded HTTP forwarding window profiles.
 ///
@@ -40,6 +44,10 @@ impl HttpWindow {
     /// profile.  The ordinary extended profile remains at 20 MiB.
     pub const LARGE_POOL_BYTES: usize = 32 * 1024 * 1024;
 
+    /// A 1 MiB grant with room for the head, record headers and END. At
+    /// exactly 1 MiB a 1 MiB body always waits one more round trip for credit.
+    pub const FRAMED_MIB1_BYTES: usize = Self::MIB1_BYTES + 64 * 1024;
+
     const STANDARD_BYTES: usize = 128 * 1024;
     const KIB512_BYTES: usize = 512 * 1024;
     const MIB1_BYTES: usize = 1024 * 1024;
@@ -57,6 +65,15 @@ impl HttpWindow {
             Self::Standard => Self::STANDARD_BYTES,
             Self::KiB512 => Self::KIB512_BYTES,
             Self::MiB1 => Self::MIB1_BYTES,
+        }
+    }
+
+    /// The largest grant once the framing capability has been settled.
+    #[must_use]
+    pub const fn ceiling(self, framing: bool) -> usize {
+        match self {
+            Self::MiB1 if framing => Self::FRAMED_MIB1_BYTES,
+            _ => self.bytes(),
         }
     }
 
@@ -152,6 +169,17 @@ impl HttpWindow {
             return false;
         }
         send.is_power_of_two() && send <= self.bytes() as u64
+    }
+
+    /// [`Self::allows_open`] for a session that settled the framing
+    /// capability. It adds exactly one symmetric grant.
+    #[must_use]
+    pub fn allows_open_with(self, framing: bool, send: u64, receive: u64) -> bool {
+        self.allows_open(send, receive)
+            || (framing
+                && self == Self::MiB1
+                && send == receive
+                && send == Self::FRAMED_MIB1_BYTES as u64)
     }
 
     const fn from_kib(kib: u16) -> Option<Self> {
@@ -394,5 +422,24 @@ mod tests {
         }
         assert!(!HttpWindow::MiB1.allows_open(1024 * 1024, 512 * 1024));
         assert!(!HttpWindow::MiB1.allows_open(2 * 1024 * 1024, 2 * 1024 * 1024));
+
+        let framed = HttpWindow::FRAMED_MIB1_BYTES as u64;
+        assert_eq!(framed, 1088 * 1024);
+        assert!(HttpWindow::MiB1.allows_open_with(true, framed, framed));
+        assert!(HttpWindow::MiB1.allows_open_with(true, 1024 * 1024, 1024 * 1024));
+        assert!(!HttpWindow::MiB1.allows_open_with(false, framed, framed));
+        assert!(!HttpWindow::MiB1.allows_open_with(true, framed, 1024 * 1024));
+        assert!(!HttpWindow::MiB1.allows_open_with(true, framed - 1, framed - 1));
+        assert!(!HttpWindow::KiB512.allows_open_with(true, framed, framed));
+        assert_eq!(HttpWindow::KiB512.ceiling(true), 512 * 1024);
+        assert_eq!(HttpWindow::MiB1.ceiling(false), 1024 * 1024);
+        assert_eq!(HttpWindow::MiB1.ceiling(true) as u64, framed);
+        // Older peers must keep recognising the 1 MiB ceiling beside it.
+        let offer = features(&[
+            HTTP_WINDOW_SPLIT_FEATURE,
+            "http-window-max-1024k-v2",
+            HTTP_WINDOW_FRAMING_FEATURE,
+        ]);
+        assert_eq!(HttpWindow::MiB1.select(&offer), HttpWindow::MiB1);
     }
 }

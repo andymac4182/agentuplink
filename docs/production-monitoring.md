@@ -325,7 +325,7 @@ sum by (window_kib) (rate(tunnel_relay_http_initial_response_windows_total[5m]))
 
 Each HTTP OPEN queued by the owner increments one counter. The
 `le128` label includes the standard 128 KiB grant and anything smaller.
-The remaining labels are exact grants of 256, 512 and 1,024 KiB.
+The remaining labels are grants of 256, 512 and 1,024 KiB. The last also counts the negotiated 1,088 KiB grant.
 These counts are disjoint and exclude filesystem streams. Under load,
 [configured ceilings](http-forwarding.md#larger-http-windows) can be
 higher than the grants. A queued OPEN does not establish execution,

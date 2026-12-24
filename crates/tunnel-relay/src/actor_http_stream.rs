@@ -254,6 +254,8 @@ pub(super) enum HttpWindows {
         /// A 512 or 1024 KiB window can also use the original 20 MiB pool.
         /// Record whether both peers selected the 32 MiB pool.
         large_pool: bool,
+        /// Both peers allow the 1 MiB grant to include framing room.
+        framing: bool,
         response_pool: tunnel_http_bridge::stream::ResponseBudget,
     },
 }
@@ -354,6 +356,7 @@ impl HttpWindows {
             return Self::Large {
                 selected,
                 large_pool,
+                framing: Self::framing_selected(large_pool && large_profile_256, features),
                 response_pool: if large_pool {
                     if large_profile_256 {
                         tunnel_http_bridge::stream::ResponseBudget::extended_large_256()
@@ -366,6 +369,15 @@ impl HttpWindows {
             };
         }
         Self::negotiate(budget, features)
+    }
+
+    /// The WELCOME and the grants must agree, so both ask here.
+    pub(super) fn framing_selected(small_256: bool, features: &[String]) -> bool {
+        small_256
+            && tunnel_protocol::http_open::advertised_once(
+                features,
+                tunnel_protocol::HTTP_WINDOW_FRAMING_FEATURE,
+            )
     }
 
     /// Whether this session has selected the opt-in symmetric profile.
@@ -439,10 +451,11 @@ impl HttpWindows {
             } => (request, response_pool.grant(request)),
             Self::Large {
                 selected,
+                framing,
                 response_pool,
                 ..
             } => {
-                let grant = response_pool.grant(selected.bytes());
+                let grant = response_pool.grant(selected.ceiling(framing));
                 (grant, grant)
             }
         }
@@ -727,7 +740,7 @@ impl HttpMaintenance {
             ..=131_072 => 0,
             262_144 => 1,
             524_288 => 2,
-            1_048_576 => 3,
+            1_048_576 | 1_114_112 => 3,
             _ => return,
         };
         let count = &mut self.initial_response_windows[index];
@@ -2433,6 +2446,40 @@ mod tests {
         assert!(selected.is_standard());
         assert!(!policy.is_extended());
         assert_eq!(policy.for_open(), (WINDOW, WINDOW));
+    }
+
+    #[test]
+    fn framing_room_needs_the_small_256_profile_and_one_peer_offer() {
+        use tunnel_protocol::HttpWindow;
+        let framing = tunnel_protocol::HTTP_WINDOW_FRAMING_FEATURE.to_owned();
+        let base = vec![
+            tunnel_protocol::HTTP_WINDOW_SPLIT_FEATURE.to_owned(),
+            HttpWindow::MiB1.feature().unwrap().to_owned(),
+            tunnel_protocol::HTTP_WINDOW_LARGE_POOL_FEATURE.to_owned(),
+            tunnel_protocol::http_open::PROFILE_256_FEATURE.to_owned(),
+        ];
+        let budget = QueueBudget::new(HttpWindow::RELAY_QUEUE_BYTES);
+        for (offers, small_256, expected) in [
+            (0, true, HttpWindow::MiB1.bytes()),
+            (1, true, HttpWindow::FRAMED_MIB1_BYTES),
+            (2, true, HttpWindow::MiB1.bytes()),
+            (1, false, HttpWindow::MiB1.bytes()),
+        ] {
+            let mut features = base.clone();
+            features.extend(std::iter::repeat_n(framing.clone(), offers));
+            let policy = HttpWindows::negotiate_configured_with_pool(
+                &budget,
+                &features,
+                HttpWindow::MiB1,
+                true,
+                small_256,
+            );
+            assert_eq!(policy.for_open(), (expected, expected));
+            assert_eq!(
+                HttpWindows::framing_selected(small_256, &features),
+                expected == HttpWindow::FRAMED_MIB1_BYTES
+            );
+        }
     }
 
     #[test]

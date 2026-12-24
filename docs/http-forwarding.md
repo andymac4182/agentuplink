@@ -251,7 +251,14 @@ HTTP 429 `STREAM_LIMIT` before dispatch. Pressure that develops
 individual stream. No POST is replayed.
 
 The relay advertises 1 MiB of [HTTP/2 connection credit](https://www.rfc-editor.org/rfc/rfc9113.html#section-5.2)
-to callers. A single upload can use all of it by default. With a relay
+to callers. A single upload can use all of it by default. At 200 ms RTT
+that carries about 5 MiB/s of uploads on one connection, whatever its
+concurrency. A relay with `http_window_large_pool = true` instead gives
+its first 32 simultaneous HTTP/2 caller connections 8 MiB each. Later
+ones get 1 MiB until a slot is returned, so the listener promises at
+most 224 MiB more than before. Each request can still use 1 MiB. The
+`small-256` profile also raises those connections from 100 streams to
+256. Without the large pool and with a relay
 queue **below 1,152 KiB**, the data budget divided by 16 is less than
 one full record. A request may have to wait for the legacy slot above.
 The listener then limits each HTTP/2 upload to 128 KiB, leaving room
@@ -378,7 +385,7 @@ starting a handler. The physical queue still bounds queued data, replay
 and retained bytes after a stream closes. Acknowledgements and reads
 release different reservations, as in the default profile.
 
-The setting leaves frame size, caller HTTP/2 windows, the private HTTP/3
+The window size leaves frame size, caller HTTP/2 windows, the private HTTP/3
 hop, authorization and rotation fences unchanged. There is still one
 control and one data socket per exit in steady state. Compare the
 [same workload with and without the setting](http-load.md#measure-larger-http-windows)
@@ -407,7 +414,7 @@ new connection negotiates its own transport credit separately.
 | Goal | Selection | What changes |
 | --- | --- | --- |
 | Reduce the wait for a small GET or HEAD | `http_open_reservations = true` on the relay | A matching exit offers slots on `OPENED`. The next eligible read can complete in one tunnel round trip. |
-| Move more bytes on a long link | `http_window_large_pool = true` on both peers with the larger queues and `http_window_kib = 512` or `1024` | 32 MiB of shared credit in each direction. The ordinary 64 slots each have a 256 KiB floor. |
+| Move more bytes on a long link | `http_window_large_pool = true` on both peers with the larger queues and `http_window_kib = 512` or `1024` | 32 MiB of shared credit in each direction. The ordinary 64 slots each have a 256 KiB floor. Up to 32 caller connections get 8 MiB of upload credit. |
 | Keep enough small calls in flight at 200 ms | `http_open_profile = "small-256"` on both peers with all settings below | Up to 256 simultaneous local proxy calls and a compact rotation roster. The same 32 MiB pool is split across more streams. |
 
 **Opening reservations.** The relay verifies the caller and reads fresh
@@ -477,17 +484,20 @@ when tuning a slow link.
 
 For `small-256`, add the following settings to
 the fragments above. Use this profile for a busy exit when the stream
-count is the limiting factor. The 32 MiB per direction and the 1 MiB
+count is the limiting factor. The 32 MiB per direction and the
 per-stream ceiling stay fixed, so increasing concurrency can make large
 transfers slower. The 84 KiB floor per slot leaves room for a framed
 64 KiB body with a 16 KiB head. Together the floors reserve 21 MiB and
 leave 11 MiB to share. The owner shares that original surplus across the
 active streams including the new one. It caps the new stream's extra
 credit at one eighth of the remaining surplus and rounds the grant
-down to a power of two, subject to the floor.
+down to a power of two, subject to the floor. Current peers add 64 KiB
+to a 1 MiB grant. A 1 MiB body and its framing then fit without another
+round trip for credit. A peer without
+[that capability](protocol.md#flow-control-and-fairness) keeps 1 MiB.
 
 On an idle exit, if no streams close during a burst, streams 1–4 can
-start with 1 MiB each, 5–14 with 512 KiB, 15–25 with 256 KiB, 26–48
+start with 1,088 KiB each, 5–13 with 512 KiB, 14–25 with 256 KiB, 26–48
 with 128 KiB and the rest with 84 KiB. When a transfer ends, later
 arrivals can use the freed credit. An existing grant never shrinks.
 See [measured transfer times](http-distance.md#sharing-the-spare-11-mib).

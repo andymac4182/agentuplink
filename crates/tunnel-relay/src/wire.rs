@@ -185,6 +185,8 @@ pub(crate) struct WelcomeM2Params<'a> {
     /// The separately negotiated aggregate pool capability. It is listed
     /// only alongside an extended per-stream ceiling.
     pub http_window_large_pool: bool,
+    /// Framing room on the 1 MiB grant, inside the small-256 profile only.
+    pub http_window_framing: bool,
 }
 
 pub fn welcome_m2(params: WelcomeM2Params<'_>) -> ControlMessage {
@@ -246,6 +248,11 @@ pub fn welcome_m2(params: WelcomeM2Params<'_>) -> ControlMessage {
             welcome
                 .supported_features
                 .push(tunnel_protocol::HTTP_WINDOW_LARGE_POOL_FEATURE.to_owned());
+            if params.http_window_framing {
+                welcome
+                    .supported_features
+                    .push(tunnel_protocol::HTTP_WINDOW_FRAMING_FEATURE.to_owned());
+            }
         }
     }
     welcome.owner_id = Some(owner_id(params.owner));

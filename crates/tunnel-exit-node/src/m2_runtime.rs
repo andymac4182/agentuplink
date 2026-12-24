@@ -409,6 +409,7 @@ pub(super) async fn connect_m2(
     // profile. Validate it before opening the data socket so a peer cannot
     // make an impossible or ambiguous selection look like a legacy session.
     accepted_http_retirement(negotiated_small_256, &welcome)?;
+    accepted_http_window_framing(negotiated_small_256, &welcome)?;
     let owner_id = welcome
         .owner_id
         .clone()
@@ -523,6 +524,7 @@ fn m2_hello(config: &RuntimeConfig) -> ControlMessage {
         features.push(tunnel_protocol::ROTATION_ROSTER_256_FEATURE.to_owned());
         features.push(tunnel_protocol::http_open::RECLAIM_FEATURE.to_owned());
         features.push(tunnel_protocol::http_open::TERMINAL_ACK_FEATURE.to_owned());
+        features.push(tunnel_protocol::HTTP_WINDOW_FRAMING_FEATURE.to_owned());
     }
     // M3-16: this connector handles `PRINCIPAL_SESSIONS_END`; a relay sends
     // it only to connectors that say so.
@@ -663,6 +665,22 @@ fn accepted_http_retirement(
         ));
     }
     Ok((reclaim, ack))
+}
+
+/// An older relay omits the capability and keeps the exact 1 MiB grant.
+fn accepted_http_window_framing(
+    small_256: bool,
+    welcome: &tunnel_protocol::Welcome,
+) -> Result<bool, ClientError> {
+    let feature = tunnel_protocol::HTTP_WINDOW_FRAMING_FEATURE;
+    let features = &welcome.supported_features;
+    let selected = features.iter().any(|value| value == feature);
+    if selected && (!small_256 || !tunnel_protocol::http_open::advertised_once(features, feature)) {
+        return Err(ClientError::Protocol(
+            "WELCOME selected duplicate or unsupported HTTP window framing".to_owned(),
+        ));
+    }
+    Ok(selected)
 }
 
 fn owner_fencing_selected(welcome: &tunnel_protocol::Welcome) -> bool {
@@ -2354,6 +2372,8 @@ struct M2Actor {
     http_window: tunnel_protocol::HttpWindow,
     /// Whether both sides selected the separately negotiated 32 MiB pool.
     http_window_large_pool: bool,
+    /// Whether both sides allow framing room on the 1 MiB grant.
+    http_window_framing: bool,
     /// Whether both sides selected the additive one-RTT HTTP opening profile.
     http_open_enabled: bool,
     /// Whether both sides selected the explicit owner-local 256-stream
@@ -2566,6 +2586,7 @@ async fn run_m2_session(
         accepted_small_256(&config, &welcome, http_window, http_window_large_pool);
     let (http_reclaim_enabled, http_terminal_ack_enabled) =
         accepted_http_retirement(http_open_256_enabled, &welcome)?;
+    let http_window_framing = accepted_http_window_framing(http_open_256_enabled, &welcome)?;
     let stream_limit = if http_open_256_enabled {
         config.limits.max_streams
     } else {
@@ -2670,6 +2691,7 @@ async fn run_m2_session(
         config,
         http_window,
         http_window_large_pool,
+        http_window_framing,
         http_open_enabled,
         http_open_256_enabled,
         http_reclaim_enabled,
@@ -5465,10 +5487,11 @@ impl M2Actor {
     /// OPENED/challenge pair is enqueued.  Standard-sized fallback siblings
     /// remain admissible even when elevated grants occupy the reservation.
     fn http_open_within_window_policy(&self, open: &Open) -> bool {
-        if !self
-            .http_window
-            .allows_open(open.initial_send_window, open.initial_receive_window)
-        {
+        if !self.http_window.allows_open_with(
+            self.http_window_framing,
+            open.initial_send_window,
+            open.initial_receive_window,
+        ) {
             return false;
         }
         if self.http_window.is_standard() {
@@ -6105,8 +6128,14 @@ impl M2Actor {
         // An HTTP response is written independently of the request, so its
         // replay and reorder capacity must cover the whole window (the owner
         // acknowledges on receipt); credit alone then parks a write.
+        let window = usize::try_from(initial_credit.max(receive_credit)).unwrap_or(usize::MAX);
+        // Policy has already checked an HTTP grant against this session.
+        let framed = if http_export.is_some() && self.http_window_framing {
+            window.min(self.http_window.ceiling(true))
+        } else {
+            0
+        };
         let (replay_bytes, replay_frames) = if http_export.is_some() || fs_export.is_some() {
-            let window = usize::try_from(initial_credit.max(receive_credit)).unwrap_or(usize::MAX);
             (
                 replay_bytes.max(window),
                 replay_frames.max(window.div_ceil(MAX_PAYLOAD_LEN).saturating_add(2)),
@@ -6116,9 +6145,13 @@ impl M2Actor {
         };
         let limits = SequenceLimits::new(
             tunnel_protocol::sequence::DEFAULT_MAX_REPLAY_FRAMES.min(replay_frames),
-            tunnel_protocol::sequence::DEFAULT_MAX_REPLAY_BYTES.min(replay_bytes),
+            tunnel_protocol::sequence::DEFAULT_MAX_REPLAY_BYTES
+                .max(framed)
+                .min(replay_bytes),
             tunnel_protocol::sequence::DEFAULT_MAX_REORDER_FRAMES.min(replay_frames),
-            tunnel_protocol::sequence::DEFAULT_MAX_REORDER_BYTES.min(replay_bytes),
+            tunnel_protocol::sequence::DEFAULT_MAX_REORDER_BYTES
+                .max(framed)
+                .min(replay_bytes),
         );
         let sequence = StreamState::with_credits_and_limits(
             open.stream_id,
@@ -12033,6 +12066,7 @@ mod tests {
             config,
             http_window: tunnel_protocol::HttpWindow::Standard,
             http_window_large_pool: false,
+            http_window_framing: false,
             http_open_enabled: false,
             http_open_256_enabled: false,
             http_reclaim_enabled: false,
@@ -14773,6 +14807,18 @@ mod tests {
             ));
             welcome.supported_features.push(feature.into());
         }
+    }
+
+    #[test]
+    fn http_window_framing_needs_one_offer_inside_the_small_256_profile() {
+        let feature = tunnel_protocol::HTTP_WINDOW_FRAMING_FEATURE.to_owned();
+        let mut welcome = owner_fence_welcome();
+        assert!(!accepted_http_window_framing(true, &welcome).unwrap());
+        welcome.supported_features.push(feature.clone());
+        assert!(accepted_http_window_framing(true, &welcome).unwrap());
+        assert!(accepted_http_window_framing(false, &welcome).is_err());
+        welcome.supported_features.push(feature);
+        assert!(accepted_http_window_framing(true, &welcome).is_err());
     }
 
     #[test]
