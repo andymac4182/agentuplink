@@ -271,57 +271,58 @@ function fleetMeasurement() {
 const directResults = [
   {
     id: 'distant', label: '200 ms · 256 B reply',
-    setup: 'Up to 232 calls in flight and 1,120 starts/s. All nine runs averaged over 1,000/s. WebSocket and HTTP/2 MASQUE were within 0.4%. HTTP/3 had the highest p99 and CPU cost.',
-    rows: [[1105, 214, 836], [1101, 229, 1339], [1057, 401, 1712]],
+    setup: 'Up to 232 calls in flight and 1,120 starts/s. All nine runs averaged over 1,000/s. WebSocket and HTTP/2 MASQUE were within 0.3%. HTTP/3 had the highest p99 and relay CPU cost.',
+    rows: [[1097, 213, 843], [1100, 221, 1329], [1061, 401, 1708]],
   },
   {
     id: 'loopback', label: 'Local · 256 B reply',
     setup: '32 calls in flight with up to 10,000 starts/s. Both ends ran on one laptop without simulated delay.',
-    rows: [[5631, 11.4, 572], [2117, 23.4, 1208], [1671, 31.5, 1567]],
+    rows: [[5184, 13.8, 560], [2042, 27.7, 1221], [1643, 32.6, 1568]],
   },
   {
     id: 'post', label: '200 ms · 64 KiB each way',
-    setup: 'Up to 240 calls in flight and 1,100 starts/s. Only WebSocket exceeded 1,000/s. After the service prepared the reply, the caller waited 101 ms for headers on WebSocket, 185 ms on HTTP/2 and 288 ms on HTTP/3.',
-    rows: [[1088, 218, 1227], [820, 357, 2314], [457, 990, 4053]],
+    setup: 'Up to 240 calls in flight and 1,100 starts/s. Only WebSocket exceeded 1,000/s. From reply preparation to caller headers, the median of three run averages was 101 ms on WebSocket, 175 ms on HTTP/2 and 319 ms on HTTP/3.',
+    rows: [[1081, 256, 1235], [816, 391, 2312], [453, 1048, 3926]],
   },
   {
     id: 'cleanpost', label: 'Local · 64 KiB each way',
     setup: 'Up to 32 calls in flight and 10,000 starts/s. All services shared the same laptop, with no artificial delay.',
-    rows: [[2789, 23, 956], [847, 55, 2258], [500, 88, 4086]],
+    rows: [[2833, 22, 948], [852, 50, 2199], [501, 92, 4071]],
   },
   {
     id: 'normal', label: '200 ms · 64 KiB, Bulk-64',
     setup: 'Up to 16 calls in flight with Bulk-64. Every POST used the ordinary two-round-trip opening. The 240-call test also changes the profile.',
-    rows: [[37.57, 444, 1552], [37.55, 441, 3103], [36.6, 820, 6410]],
+    rows: [[37.47, 449, 1487], [37.65, 453, 2823], [36.07, 844, 5336]],
   },
   {
     id: 'upload', label: '200 ms · 1 MiB upload',
     setup: 'Up to 16 concurrent uploads with Bulk-64. The exit returned a 256 B reply. This upload uses the ordinary opening and needs more credit to finish.',
-    rows: [[25.27, 643, 4309], [25.29, 820, 8864], [24.26, 974, 15948]],
+    rows: [[25.15, 649, 4079], [25.43, 831, 8396], [24.58, 1056, 15691]],
   },
   {
     id: 'download', label: '200 ms · 4 MiB reply',
     setup: 'Up to 16 concurrent downloads with Bulk-64. Most openings used the ordinary path. Each large reply needs several credit updates.',
-    rows: [[12.71, 1298, 14500], [12.89, 1285, 26625], [12.64, 1494, 67188]],
+    rows: [[12.76, 1426, 14062], [12.92, 1296, 27375], [12.5, 1494, 70750]],
   },
 ];
 
-// Three Linux packet trials per cell on e5a52278. Rows are ordered by
-// WebSocket, HTTP/2 MASQUE and HTTP/3 MASQUE. Null marks an incomplete set.
+// Three Linux packet trials per cell on 0dcfb6aa. Rows are ordered by
+// WebSocket, HTTP/2 MASQUE and HTTP/3 MASQUE. Each cell shows verified/s,
+// p99 ms, failures and uncertain POSTs. Null marks an incomplete set.
 const busyExit = [
-  {width:24, rows:[[114.83, 284, 14], [114.59, 306, 0], [65.61, 503, 0]]},
-  {width:64, rows:[[209.77, 492, 0], [175.39, 1780, 0], [71.22, 1369, 0]]},
-  {width:128, rows:[[189.58, 2552, 0], [200.80, 2585, 1], [75.25, 2732, 0]]},
-  {width:240, rows:[[179.06, 3310, 49], [null, null, 311], [59.72, 7520, 1]]},
+  {width:24, rows:[[114.71, 404, 0, 0], [115.52, 227, 0, 0], [74.68, 493, 0, 0]]},
+  {width:64, rows:[[209.47, 426, 0, 0], [186, 3047, 0, 0], [78.81, 1285, 0, 0]]},
+  {width:128, rows:[[171.01, 2589, 0, 0], [160.25, 5624, 0, 0], [65.62, 2843, 0, 0]]},
+  {width:240, rows:[[185.87, 3308, 37, 0], [160.01, 6681, 67, 2], [95.52, 3715, 0, 0]]},
 ];
 
 // Same build and payload, at 240 in flight. Rates and p99 require all
 // three trials. Count every timed attempt even when a run ended early.
 const tcpLimits = [
-  {width:'4 / 6',   rows:[[183.97, 3166, 27], [null, null, 137]]},
-  {width:'64 / 6',  rows:[[94.18, 9150, 0], [99.01, 9822, 0]]},
-  {width:'4 / 64',  rows:[[225.27, 2093, 47], [null, null, 197]]},
-  {width:'64 / 64', rows:[[828.79, 762, 1], [871.98, 741, 0]]},
+  {width:'4 / 6', rows:[[177.65, 2957, 3, 0], [null, null, 216, 0]]},
+  {width:'64 / 6', rows:[[50.21, 11993, 58, 0], [68.01, 12722, 21, 0]]},
+  {width:'4 / 64', rows:[[220.7, 2107, 37, 1], [247.31, 1966, 45, 0]]},
+  {width:'64 / 64', rows:[[880.07, 780, 0, 0], [887.81, 629, 0, 0]]},
 ];
 
 function comparisonViews(kind, tests, firstColumn, axis, includeQuic) {
@@ -329,6 +330,7 @@ function comparisonViews(kind, tests, firstColumn, axis, includeQuic) {
     ['rate', 'Verified calls per second'],
     ['p99', 'p99 latency in milliseconds'],
     ['errors', 'Failed calls across three trials'],
+    ['unknown', 'Uncertain POSTs'],
   ];
   const options = measures.map(([key, label]) => `<option value="${key}">${label}</option>`).join('');
   const views = measures.map(([name, label], column) => {
@@ -359,8 +361,8 @@ function packetComparison() {
   return `<div class="packet-comparison" id="packet-concurrency">
     <p><strong>How many requests at once?</strong> We sent 64 KiB each way with 200 ms round trip on Linux. The TCP limits were 4 MiB for sending and 6 MiB for receiving. HTTP/3 used UDP.</p>
     ${comparisonViews('packet', busyExit, 'In flight', 'concurrent requests', true)}
-    <p class="direct-key">Bars share one scale across the table. Rates and p99 show the middle result of three 30-second runs. A dash means a run stopped early. Failure counts include all timed attempts. One HTTP/2 run at 240 stopped during warm-up.</p>
-    <p>At 64 in flight, all 42,682 POSTs succeeded across the three transports. WebSocket led at 210/s. Raising it to 240 cut throughput by 15% and pushed p99 above three seconds. At 240, no HTTP/2 run finished and one HTTP/3 POST had an uncertain outcome. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#concurrency-after-the-masque-change">See the counts and test settings</a>.</p>
+    <p class="direct-key">Bars share one scale across the table. Each rate and p99 is the median of three 30-second runs. A dash means a run stopped early. Failures include every timed attempt that missed verification. An uncertain POST may have reached the service, so check the destination before retrying it.</p>
+    <p>At 64 in flight, all 41,209 POSTs verified. WebSocket led at 209/s and had the lowest p99 at 426 ms. At 240, WebSocket hit 37 stream limits and HTTP/2 had 67 failures, including two uncertain POSTs. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#concurrency-after-the-renewal-change">See the counts and settings</a>.</p>
   </div>`;
 }
 
@@ -368,8 +370,8 @@ function windowComparison() {
   return `<div class="packet-comparison" id="packet-windows">
     <p><strong>Which TCP limit matters?</strong> We repeated the 64 KiB POSTs with 240 calls in flight at 200 ms round trip. We changed the Linux send and receive limits separately. HTTP/3 uses UDP.</p>
     ${comparisonViews('buffers', tcpLimits, 'Send / receive<span>MiB</span>', 'TCP limits', false)}
-    <p class="direct-key">The first number is the send limit, the second is the receive limit. Rates and p99 use the median of three 30-second runs. A dash means an early stop. Failures include partial runs.</p>
-    <p>Increasing only the send limit slowed both transports in <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#what-changed-when-the-relay-kept-reading">these 24 trials</a>. With both limits at 64 MiB, the two TCP transports came closest to 1,000/s. Neither sustained it.</p>
+    <p class="direct-key">The first number is the send limit and the second is the receive limit. Rates and p99 use the median of three 30-second runs. A dash means an early stop. Failures and uncertain writes include partial runs.</p>
+    <p>Increasing only the send limit produced the lowest rates. With both ceilings at 64 MiB, all 151,994 calls verified. HTTP/2 reached 888/s and WebSocket 880/s. They met the 1,000/s target in 19 and 18 of 90 full seconds respectively. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#tcp-ceilings-after-the-renewal-change">Compare all 24 TCP trials</a>.</p>
   </div>`;
 }
 
@@ -397,16 +399,19 @@ function directComparison() {
   }
   return `<details class="credit-model fleet-evidence direct-comparison" id="direct-transports">
     <summary>Compare WebSocket and MASQUE</summary>
-    <p>These tables show local macOS tests on one M1 Pro laptop. The caller used HTTP/2 and pinned every request to the same exit. Each value is the median of three runs per transport on <code>e5a52278</code>. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#measurements-with-the-duplex-relay">All 1,330,802 replies</a> matched the origin counts.</p>
+    <p><strong>Choosing a transport for a distant laptop?</strong> Start with WebSocket. On a direct 200 ms link with 64 concurrent POSTs, it delivered 209/s at 426 ms p99. <a href="#packet-concurrency">Compare all three with packet delay</a> or <a href="#packet-windows">check the TCP limits</a>.</p>
+    <p>These tables show local macOS tests on one M1 Pro laptop. The caller used HTTP/2 and pinned every request to the same exit. Each value is the median of three runs per transport on <code>0dcfb6aa</code>. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#measurements-with-the-duplex-relay">All 1,307,201 replies</a> matched the origin counts.</p>
     <label class="fleet-run" hidden>Test conditions<select data-direct-run>${options}</select></label>
     <div aria-live="polite">${directResults.map(table).join('')}</div>
     <p class="direct-key">Each column starts at zero and scales to its largest value. Look for more verified calls per second, lower p99 latency and less CPU time per call. At p99, 99% of calls finished in the time shown or less.</p>
-    <p>For CloudFront, use WebSocket. On a direct connection with <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#when-the-link-loses-packets">0.1% simulated loss</a>, MASQUE HTTP/2 delivered 37% more small GETs/s and 47% more 64 KiB POSTs/s than WebSocket at moderate concurrency. Test the intended route.</p>
+    <p>For CloudFront, use WebSocket. In earlier tests on a direct connection with <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#when-the-link-loses-packets">0.1% simulated loss</a>, MASQUE HTTP/2 delivered 37% more small GETs/s and 47% more 64 KiB POSTs/s than WebSocket at moderate concurrency. Test the intended route.</p>
     <p>These runs exclude CloudFront, Wi-Fi loss and Internet bandwidth limits. At 200 ms the simulator delays each direction by 100 ms. It delays QUIC acknowledgements but handles TCP acknowledgements locally.</p>
     <details data-direct-changes>
       <summary>How did the MASQUE fixes affect performance?</summary>
       <p><strong>What changed in the relay?</strong> It now keeps reading a direct MASQUE connection while waiting to send. In <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#what-changed-when-we-switched-only-the-relay">24 trials alternating relay versions</a>, all 539,142 POSTs succeeded. Median gains across pairs were 28.8% for HTTP/2 MASQUE, 13.7% for HTTP/3 MASQUE and 0.2% for WebSocket. The exit binary stayed the same.</p>
       <p><strong>What changed at the exit?</strong> A Ping could leave a busy MASQUE writer asleep after space became available. With the <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#why-a-ping-could-stop-a-busy-exit">wakeup fix on <code>18ca9a87</code></a>, the same pause appeared in 0 of 18 diagnostic runs, down from 15 of 18. The <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#tcp-progress-after-the-split-socket-repair">24 Linux packet tests</a> on the release build verified 230,470 of 230,640 POSTs. With 64 MiB TCP limits in both directions, HTTP/2 MASQUE delivered a median 858/s and WebSocket 669/s. Neither sustained 1,000/s.</p>
+      <p><strong>Where did HTTP/3 calls wait?</strong> The tunnel carries requests together on one ordered data stream. With 240 POSTs in flight, the exit read the <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#when-the-first-data-frame-reached-the-exit">first frame</a> a median of almost two seconds after the relay finished its local send. Control messages took about 100 ms.</p>
+      <p>The exit now <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#renewals-on-a-busy-http-exit">resumes a due authorization batch</a> when the control queue has room. Median queue wait fell from 300 ms to under 1 ms. The <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#release-results-with-the-renewal-change">paired release tests</a> did not show a consistent speedup. One HTTP/3 session ended early with 183 uncertain POSTs.</p>
     </details>
     <details data-direct-rotation>
       <summary>What failed during the tests and tunnel rotations?</summary>
@@ -420,11 +425,11 @@ function directComparison() {
     </details>
     <details data-direct-packets>
       <summary>What changes when TCP acknowledgements cross the link?</summary>
-      <p>A separate Linux VM delayed TCP and QUIC acknowledgements. One warm GET took about 214 ms on each transport. At 16 simultaneous 64 KiB POSTs, WebSocket and MASQUE HTTP/2 delivered about 76 calls/s.</p>
+      <p>A separate Linux VM delayed TCP and QUIC acknowledgements. The interactive tables use <code>0dcfb6aa</code> with a 200 ms round trip. One warm GET took about 214 ms on each transport. At 16 simultaneous 64 KiB POSTs, WebSocket and MASQUE HTTP/2 delivered about 76 calls/s.</p>
       <p>At 248 simultaneous small GETs, <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#small-gets-across-a-scheduled-rotation-with-packet-delay">an earlier 335-second test</a> measured 1,058/s on WebSocket and 904/s on MASQUE HTTP/3. Their p99 latencies were 359 and 425 ms. Both admitted all requests held during rotation. They still missed 63 and 61 requests respectively. MASQUE HTTP/2 stopped after 25.84 seconds.</p>
       ${packetComparison()}
       ${windowComparison()}
-      <p><strong>Does that ranking hold up?</strong> We ran three more rounds. Across <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#which-direction-slowed-down">all six runs at 64 MiB</a>, HTTP/2 MASQUE verified 161,927 of 161,933 POSTs at a median 891/s. WebSocket verified 138,666 of 138,667 POSTs at a median 855/s. The 4.2% difference was smaller than the variation within each transport. One HTTP/2 POST had an uncertain outcome.</p>
+      <p><strong>How much do results vary?</strong> In an earlier comparison on <code>e5a52278</code>, we ran three more rounds. Across <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#which-direction-slowed-down">all six runs at 64 MiB</a>, HTTP/2 MASQUE verified 161,927 of 161,933 POSTs at a median 891/s. WebSocket verified 138,666 of 138,667 POSTs at a median 855/s. The 4.2% difference was smaller than the variation within each transport. One HTTP/2 POST had an uncertain outcome.</p>
       <p>Check both ends. In one slow WebSocket trial the exit recorded 53 retransmissions and the reply headers took 315 ms to reach the caller. In another the relay recorded 66 and the request took 288 ms to reach the service. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#packet-delay-on-linux">See the packet tests and failure counts</a>.</p>
       <p>Leave room for streams to close before admitting more. In earlier tests some calls were refused before reaching the service. An HTTP/2 run with a higher receive limit <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#the-stalled-http2-profile">stalled with 13 uncertain POSTs</a>. Increasing to <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#increasing-concurrency-from-240-to-252">252 simultaneous calls</a> left 39 uncertain HTTP/2 writes in another test.</p>
       <p>Over <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#through-one-scheduled-rotation-with-the-higher-tcp-ceilings">335 seconds with 240 calls in flight</a>, WebSocket averaged 860 verified POSTs/s and MASQUE HTTP/2 averaged 905/s. Both missed 1,000/s. All 830 held calls were admitted across the 240 and 252 tests. Eight HTTP/2 writes still had uncertain outcomes. In a separate WebSocket diagnostic the origin accepted 154 more POSTs than the caller verified. Check the destination before repeating an interrupted write.</p>

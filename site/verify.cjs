@@ -60,24 +60,29 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
     if (interactive) await packetMode.waitFor({state:'visible'});
     else {
       assert(await packetMode.isHidden());
-      assert.equal(await limits.locator('[' + caseAttr + ']:visible').count(), 3);
+      assert.equal(await limits.locator('[' + caseAttr + ']:visible').count(), 4);
     }
-    const heading = buffers ? 'What changed when the relay kept reading?' : 'Concurrency after the MASQUE change';
-    const target = buffers ? 'what-changed-when-the-relay-kept-reading' : 'concurrency-after-the-masque-change';
-    const lines = directData.split('##### ' + heading + '\n')[1].split('\n#')[0]
-      .split('\n').filter(line => /^\| (WebSocket|MASQUE HTTP\/[23]) \|/.test(line))
+    const heading = buffers ? 'TCP ceilings after the renewal change' : 'Concurrency after the renewal change';
+    const target = buffers ? 'tcp-ceilings-after-the-renewal-change' : 'concurrency-after-the-renewal-change';
+    const sections = directData.split('##### ' + heading + '\n');
+    assert.equal(sections.length, 2, heading);
+    const tables = sections[1].split('\n#')[0].trim().split(/\n\n+/)
+      .filter(block => block.startsWith('| Transport |') && block.includes('| Full runs |'));
+    assert.equal(tables.length, 1, heading);
+    const lines = tables[0].split('\n').slice(2)
       .map(line => line.slice(1, -1).split('|').map(value => value.trim()));
     assert.equal(lines.length, count * 4);
     assert.equal(await limits.locator('a[href$="http-distance.md#' + target + '"]').count(), 1);
-    if (buffers) {
-      for (const fields of lines) {
-        const [ok, attempts] = fields[3].replaceAll(',', '').split(' / ').map(Number);
-        assert(attempts >= ok && ok > 0);
-        fields[6] = String(attempts - ok);
-        fields[1] = fields[1].replace(/ MiB$/, '');
-      }
+    for (const fields of lines) {
+      const [ok, attempts] = fields[3].replaceAll(',', '').split(' / ').map(Number);
+      const failures = Number(fields[6].replaceAll(',', ''));
+      const unknown = Number(fields[7].replaceAll(',', ''));
+      assert(attempts >= ok && ok > 0);
+      assert.equal(failures, attempts - ok, 'Count every attempt that missed verification');
+      assert(Number.isSafeInteger(unknown) && unknown >= 0 && unknown <= failures,
+        'Uncertain POSTs cannot exceed failures');
     }
-    for (const [view, column] of [['rate',4],['p99',5],['errors',6]]) {
+    for (const [view, column] of [['rate',4],['p99',5],['errors',6],['unknown',7]]) {
       if (interactive) {
         await packetMode.selectOption(view);
         assert.equal(await limits.locator('[' + caseAttr + ']:visible').count(), 1);
@@ -607,10 +612,11 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert.equal(await notes.count(), 3);
         for (const note of await notes.all()) await note.click();
         const sourceNote = await directView.innerText();
-        assert(sourceNote.includes('e5a52278') && sourceNote.includes('All 1,330,802 replies'));
-        assert(directData.includes('origin recorded 1,330,802 requests'));
+        assert(sourceNote.includes('0dcfb6aa') && sourceNote.includes('All 1,307,201 replies'));
+        assert(directData.includes('origin recorded 1,307,201 requests'));
         assert.equal(await directView.locator('a[href$="http-distance.md#what-changed-when-we-switched-only-the-relay"]').count(), 1);
-        for (const suffix of ['why-a-ping-could-stop-a-busy-exit','tcp-progress-after-the-split-socket-repair','when-the-exit-never-saw-the-request-head']) {
+        for (const suffix of ['why-a-ping-could-stop-a-busy-exit','tcp-progress-after-the-split-socket-repair','when-the-exit-never-saw-the-request-head',
+          'when-the-first-data-frame-reached-the-exit','renewals-on-a-busy-http-exit','release-results-with-the-renewal-change']) {
           assert.equal(await directView.locator('a[href$="http-distance.md#'+suffix+'"]').count(), 1);
         }
         assert(sourceNote.includes('18ca9a87') && sourceNote.includes('0 of 18 diagnostic runs, down from 15 of 18'));
@@ -653,8 +659,8 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         for (const n of ['363,865', '215,718', '135,180']) {
           assert(sourceNote.includes(n) && directData.includes('| ' + n + ' |'));
         }
-        assert(sourceNote.includes('42,682 POSTs') && directData.includes('42,682 of 42,682'));
-        assert(sourceNote.includes('one HTTP/3 POST had an uncertain outcome'));
+        assert(sourceNote.includes('At 64 in flight, all 41,209 POSTs verified') && directData.includes('**41,209 POSTs**'));
+        assert(sourceNote.includes('183 uncertain POSTs') && directData.includes('All 183 outcomes remain uncertain'));
         await checkPacketTable(directView, directData, width, true);
         for (const note of await notes.all()) await note.click();
         assert(sourceNote.includes('local macOS tests') && sourceNote.includes('TCP acknowledgements locally'));
@@ -663,7 +669,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert.equal(packetAnchor, 1);
         assert(directData.includes('## Packet delay on Linux'));
         assert.equal(await directView.locator('a[href$="http-distance.md#small-gets-across-a-scheduled-rotation-with-packet-delay"]').count(), 1);
-        assert(sourceNote.includes('Increasing only the send limit slowed both transports'));
+        assert(sourceNote.includes('Increasing only the send limit produced the lowest rates') && directData.includes('**151,994 POSTs**'));
         assert(sourceNote.includes('stalled with 13 uncertain POSTs') && directData.includes('| 10,881 / 11,145 | — | — | 13 |'));
         assert.equal(await directView.locator('a[href$="http-distance.md#the-stalled-http2-profile"]').count(), 1);
         assert.equal(await directView.locator('a[href$="http-distance.md#increasing-concurrency-from-240-to-252"]').count(), 1);

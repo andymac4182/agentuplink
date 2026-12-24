@@ -637,7 +637,13 @@ current maintenance batch when writer slots return. Check priority for
 OPEN and critical controls, nonce and deadline continuity, both clocks,
 expiry, revocation, reset, settled streams, mixed operations and older
 peers. Repeat the HTTP proxy and payload gates, reconnect, faults,
-rotations and full M7 suite. Completed at —.
+rotations and full M7 suite. On `0dcfb6aa` the 11 authorization
+tests included a full writer with 240 due streams, admission behind
+critical traffic and expiry on either clock. The HTTP and fault
+checks, 24+5 payload checks, Redis restart, reconnect, three
+300 s rotations per carrier and full local M7 suite passed.
+WebSocket verified 91,319 records, each MASQUE mode 3,495,
+all with zero replay. Completed at 2026-12-24T11:35:46+10:00.
 
 Re-verified locally for [M6-C749, M6-C755 and M6-C758](tasks.md) on
 `e5a52278`. The 22 hold and five group tests passed alongside the
@@ -971,3 +977,4 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-12-24T03:32:07+10:00 — Reopened [device transports](#device-transports-m0-23-and-m2-08) for [M6-C794](tasks.md) to check automatic Pong progress with separate reader and writer tasks. Previous completion 2026-12-24T01:03:07+10:00.
 - 2026-12-24T07:33:48+10:00 — Re-verified [device transports](#device-transports-m0-23-and-m2-08) after [M6-C794](tasks.md) with both stalled-writer tests, mixed carriers, split ownership, three actual 300 s rotations per transport, faults, payload checks and the complete M7 suite on `18ca9a87`.
 - 2026-12-24T09:19:55+10:00 — Reopened [long-distance HTTP openings](#long-distance-http-openings-m6-c680) for [M6-C801](tasks.md) to verify HTTP renewal under writer pressure. Previous completion 2026-12-24T01:03:07+10:00.
+- 2026-12-24T11:35:46+10:00 — Re-verified [long-distance HTTP openings](#long-distance-http-openings-m6-c680) for [M6-C801](tasks.md) on `0dcfb6aa` with focused writer admission and deadline tests, all default rotation plans, the HTTP proxy, faults, payload checks and full M7. The separate rate comparisons remain in [M6-C801](tasks.md).

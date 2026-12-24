@@ -14,43 +14,57 @@ which connections can be made.
 
 ## Which transport should I use?
 
-**Choose WebSocket for CloudFront.** For a direct link, measure your
-exit under packet delay. The exit [wakeup fix](#why-a-ping-could-stop-a-busy-exit)
-on `18ca9a87` removed a recurring MASQUE stall. In
-[24 release tests](#tcp-progress-after-the-split-socket-repair) at 200 ms, the caller
-verified 230,470 of 230,640 POSTs. With 64 MiB TCP limits at both ends
-and 240 calls in flight, HTTP/2 MASQUE reached a median 858/s and
-WebSocket 669/s. Neither sustained 1,000/s. The earlier comparison
-below used `e5a52278`, before the exit change.
+**Use WebSocket through CloudFront.** On a direct laptop connection
+with 200 ms round-trip delay, start with WebSocket and measure before
+increasing concurrency. With 64 simultaneous 64 KiB POSTs it delivered
+**209 verified replies/s**, versus **186/s** for HTTP/2 MASQUE and
+**79/s** for HTTP/3 MASQUE. All 41,209 calls verified. WebSocket also
+had the lowest p99 at that setting.
 
-**For a laptop 200 ms from the relay, check the link and the buffer
-limits first.** The direct transport comparison changes when the
-network also delays TCP acknowledgements.
+| Direct link, 64 KiB each way | WebSocket | MASQUE HTTP/2 | MASQUE HTTP/3 |
+| --- | ---: | ---: | ---: |
+| [64 in flight, 4 / 6 MiB TCP limits](#concurrency-after-the-renewal-change) | 209/s | 186/s | 79/s |
+| p99 at 64 in flight | 426 ms | 3,047 ms | 1,285 ms |
+| [240 in flight, 4 / 6 MiB TCP limits](#concurrency-after-the-renewal-change) | 186/s | 160/s | 96/s |
+| [240 in flight, 64 / 64 MiB TCP limits](#tcp-ceilings-after-the-renewal-change) | 880/s | 888/s | UDP, outside this test |
+| Full seconds at 1,000/s with both limits raised | 18 / 90 | 19 / 90 | — |
 
-| Conditions on a direct link | What we measured | Where to start |
-| --- | --- | --- |
-| [Linux packet delay, 4 MiB send and 6 MiB receive ceilings](#concurrency-after-the-masque-change) | At 64 concurrent POSTs, WebSocket verified 210/s, HTTP/2 MASQUE 175/s and HTTP/3 MASQUE 71/s. | Start with 64 on a similar link. At 240 all three transports had errors. |
-| [Linux packet delay, 64 MiB ceilings](#which-direction-slowed-down) | At 240 concurrent POSTs, HTTP/2 MASQUE verified 891/s and WebSocket 855/s. HTTP/2 had six failures, including one uncertain POST. WebSocket had one refusal. | Measure both directions and check failed writes before ranking by speed. |
-| [Linux packet delay through a rotation](#rotation-with-the-duplex-relay) | WebSocket averaged 1,076 small GETs/s in the first run. All three transports missed calls. | Budget for the slow seconds and check the caller's recovery behavior. |
+These are medians of three Linux runs per transport on `0dcfb6aa`,
+except the last row, which counts whole seconds. The simulator delayed
+packets in both directions, including acknowledgements. The two TCP
+limits are the send and receive ceilings. The 64 / 64 MiB comparison
+sampled socket state separately. Neither transport sustained 1,000/s.
+No test in this table used CloudFront.
 
-The POSTs on `e5a52278` sent 64 KiB each way. The 64 MiB comparison
-sampled TCP state, so it covered the two TCP transports. None of
-the tests used CloudFront.
+* **Check failures alongside speed.** At 240 in flight with the original
+  limits, WebSocket had 37 stream limits and HTTP/2 had 67 failures,
+  including two uncertain POSTs. HTTP/3 completed those three runs but
+  [lost a session](#release-results-with-the-renewal-change) in another
+  trial at the same load. Check the destination before retrying a write.
+* **Check the link before increasing concurrency.** With 64 MiB ceilings
+  on both ends the two TCP transports delivered similar rates. Raising
+  only the send ceiling produced the lowest rates. A 20 Mbit/s uplink
+  can carry at most 38 replies/s of 64 KiB before overhead.
+* **Distinguish control delay from data delay.** The exit now [renews
+  busy streams sooner](#renewals-on-a-busy-http-exit) when its control
+  writer drains. HTTP/3 data still [waited seconds](#when-the-first-data-frame-reached-the-exit)
+  in a separate diagnostic. The renewal change did not demonstrate
+  a consistent increase in end-to-end throughput.
 
 ### When TCP acknowledgements stay local
 
-At 200 ms of application delay on the Mac, WebSocket handled 33%
-more 64 KiB POSTs per second than HTTP/2 MASQUE and 2.38 times as
-many as HTTP/3 MASQUE. Small GETs were close. With larger bodies
-and the same number of calls in flight, switching transports had
-little effect on throughput.
+With 200 ms added at the application layer on the Mac, WebSocket
+handled 32% more 64 KiB POSTs per second than HTTP/2 MASQUE and
+2.39 times as many as HTTP/3 MASQUE. Small GETs were close. For
+larger transfers at 16 in flight, all three fell far short of 1,000/s.
+The Linux packet tests above are a better guide for a distant laptop.
 
 | Request and reply | In flight | WebSocket | MASQUE HTTP/2 | MASQUE HTTP/3 |
 | --- | ---: | ---: | ---: | ---: |
-| [GET, 256 B reply](#small-gets-over-200-ms) | 232 | 1,105/s | 1,101/s | 1,057/s |
-| [POST, 64 KiB each way](#64-kib-posts-over-200-ms) | 240 | 1,088/s | 820/s | 457/s |
-| [POST, 1 MiB request](#1-mib-posts-on-bulk-64) | 16 | 25.27/s | 25.29/s | 24.26/s |
-| [GET, 4 MiB reply](#4-mib-replies-on-bulk-64) | 16 | 12.71/s | 12.89/s | 12.64/s |
+| [GET, 256 B reply](#small-gets-over-200-ms) | 232 | 1,097/s | 1,100/s | 1,061/s |
+| [POST, 64 KiB each way](#64-kib-posts-over-200-ms) | 240 | 1,081/s | 816/s | 453/s |
+| [POST, 1 MiB request](#1-mib-posts-on-bulk-64) | 16 | 25.15/s | 25.43/s | 24.58/s |
+| [GET, 4 MiB reply](#4-mib-replies-on-bulk-64) | 16 | 12.76/s | 12.92/s | 12.50/s |
 
 These are medians of three completed trials on macOS at 200 ms added
 tunnel RTT, with no bandwidth cap. TCP acknowledgements stayed local.
@@ -156,14 +170,14 @@ warm-up calls contribute successes. Reported rates include drain time.
 
 ## Measurements with the duplex relay
 
-All three transports used the same `e5a52278` release binaries. The
-HTTP/2 caller selected exit A by ID. We rotated the order so each
-transport ran first, second and third once. The [36-trial matrix](http-load.md#compare-websocket-with-masque)
-covered 54 steps and verified all 1,080,996 replies. Nine more POST
-runs with no artificial delay verified all 249,806.
-Across the 63 steps, the origin recorded 1,330,802 requests.
-No writes had uncertain outcomes. Passing the content checks does
-not mean every trial met its rate target.
+All three transports used the same `0dcfb6aa` release binaries.
+An HTTP/2 caller selected exit A by ID. Each transport ran first,
+second and third once per workload. The [36-trial matrix](http-load.md#compare-websocket-with-masque)
+covered 54 steps and verified all 1,051,810 replies. Nine more POST
+runs with no artificial delay verified all 255,391.
+Across the 63 steps, the origin recorded 1,307,201 requests.
+Every trial had matching receipt, completion and verified reply
+counts. Some missed the rate target.
 
 Rates, latency percentiles and CPU time are medians of three trials
 per transport. The counts combine all three. The [Linux packet
@@ -174,23 +188,22 @@ when TCP acknowledgements cross the delay too.
 
 | Transport | Verified/s | p50 | p95 | p99 | Relay CPU/call | Exit CPU/call | Verified / attempted | Uncertain POSTs | Origin receipts |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| WebSocket | 1,105 | 202 ms | 204 ms | 214 ms | 836 µs | 776 µs | 100,115 / 100,115 | 0 | 100,115 |
-| MASQUE HTTP/2 | 1,101 | 202 ms | 206 ms | 229 ms | 1,339 µs | 845 µs | 99,723 / 99,723 | 0 | 99,723 |
-| MASQUE HTTP/3 | 1,057 | 203 ms | 224 ms | 401 ms | 1,712 µs | 1,136 µs | 95,728 / 95,728 | 0 | 95,728 |
+| WebSocket | 1,097 | 202 ms | 204 ms | 213 ms | 843 µs | 779 µs | 98,090 / 98,090 | 0 | 98,090 |
+| MASQUE HTTP/2 | 1,100 | 202 ms | 206 ms | 221 ms | 1,329 µs | 847 µs | 99,654 / 99,654 | 0 | 99,654 |
+| MASQUE HTTP/3 | 1,061 | 203 ms | 221 ms | 401 ms | 1,708 µs | 1,129 µs | 96,090 / 96,090 | 0 | 96,090 |
 
 We allowed 232 concurrent GETs, starting at most 1,120/s for 30 seconds.
-Each reply carried 256 bytes. WebSocket and HTTP/2 were within 0.4%
-of each other at this cap. The relay CPU cost per verified call on
-HTTP/2 was about 60% higher than on WebSocket. HTTP/3 used about
-twice the WebSocket CPU and took 401 ms at p99.
+Each reply carried 256 bytes. WebSocket and HTTP/2 were within 0.3%
+of each other at this cap. The relay used 58% more CPU per verified
+call on HTTP/2 and 103% more on HTTP/3 than on WebSocket.
 
 ### Small GETs on loopback
 
 | Transport | Verified/s | p50 | p95 | p99 | Relay CPU/call | Exit CPU/call | Verified / attempted | Uncertain POSTs | Origin receipts |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| WebSocket | 5,631 | 5.0 ms | 8.0 ms | 11.4 ms | 572 µs | 420 µs | 332,690 / 332,690 | 0 | 332,690 |
-| MASQUE HTTP/2 | 2,117 | 14.5 ms | 19.0 ms | 23.4 ms | 1,208 µs | 723 µs | 127,864 / 127,864 | 0 | 127,864 |
-| MASQUE HTTP/3 | 1,671 | 18.1 ms | 24.9 ms | 31.5 ms | 1,567 µs | 967 µs | 101,772 / 101,772 | 0 | 101,772 |
+| WebSocket | 5,184 | 5.3 ms | 9.3 ms | 13.8 ms | 560 µs | 405 µs | 312,342 / 312,342 | 0 | 312,342 |
+| MASQUE HTTP/2 | 2,042 | 14.8 ms | 20.8 ms | 27.7 ms | 1,221 µs | 726 µs | 122,967 / 122,967 | 0 | 122,967 |
+| MASQUE HTTP/3 | 1,643 | 18.4 ms | 25.7 ms | 32.6 ms | 1,568 µs | 963 µs | 100,512 / 100,512 | 0 | 100,512 |
 
 With no injected delay the caller used 32 concurrent requests and at
 most 10,000 starts/s for 20 seconds. All components ran on one laptop.
@@ -199,19 +212,19 @@ most 10,000 starts/s for 20 seconds. All components ran on one laptop.
 
 | Transport | Verified/s | p50 | p95 | p99 | Relay CPU/call | Exit CPU/call | Verified / attempted | Uncertain POSTs | Origin receipts |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| WebSocket | 1,088 | 202 ms | 206 ms | 218 ms | 1,227 µs | 1,114 µs | 98,694 / 98,694 | 0 | 98,694 |
-| MASQUE HTTP/2 | 820 | 287 ms | 324 ms | 357 ms | 2,314 µs | 1,366 µs | 74,600 / 74,600 | 0 | 74,600 |
-| MASQUE HTTP/3 | 457 | 504 ms | 599 ms | 990 ms | 4,053 µs | 3,097 µs | 41,488 / 41,488 | 0 | 41,488 |
+| WebSocket | 1,081 | 202 ms | 210 ms | 256 ms | 1,235 µs | 1,113 µs | 97,991 / 97,991 | 0 | 97,991 |
+| MASQUE HTTP/2 | 816 | 276 ms | 326 ms | 391 ms | 2,312 µs | 1,354 µs | 74,991 / 74,991 | 0 | 74,991 |
+| MASQUE HTTP/3 | 453 | 515 ms | 578 ms | 1,048 ms | 3,926 µs | 3,059 µs | 40,829 / 40,829 | 0 | 40,829 |
 
 For this 30-second test, up to 240 requests were in flight at a
 starting limit of 1,100/s. Each POST sent and received 64 KiB. All
-214,782 replies were verified. Only WebSocket reached 1,000/s.
+213,811 replies were verified. Only WebSocket reached 1,000/s.
 
 | Median of the three trial means | Caller to service | Upload | Service work | Reply ready to headers | Read reply body |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| WebSocket | 102 ms | <1 ms | <1 ms | 101 ms | 0.59 ms |
-| MASQUE HTTP/2 | 103 ms | <1 ms | <1 ms | 185 ms | 0.97 ms |
-| MASQUE HTTP/3 | 238 ms | <1 ms | <1 ms | 288 ms | 2.54 ms |
+| WebSocket | 103 ms | <1 ms | <1 ms | 101 ms | 0.85 ms |
+| MASQUE HTTP/2 | 103 ms | <1 ms | <1 ms | 175 ms | 1.09 ms |
+| MASQUE HTTP/3 | 231 ms | <1 ms | <1 ms | 319 ms | 2.67 ms |
 
 The biggest difference for HTTP/2 was on the return leg before
 headers reached the caller. HTTP/3 also took longer to reach the
@@ -223,9 +236,9 @@ protocol's contribution to the wait.
 
 | Transport | Verified/s | p50 | p95 | p99 | Relay CPU/call | Exit CPU/call | Verified / attempted | Uncertain POSTs | Origin receipts |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| WebSocket | 2,789 | 10 ms | 17 ms | 23 ms | 956 µs | 711 µs | 168,956 / 168,956 | 0 | 168,956 |
-| MASQUE HTTP/2 | 847 | 37 ms | 44 ms | 55 ms | 2,258 µs | 1,302 µs | 50,731 / 50,731 | 0 | 50,731 |
-| MASQUE HTTP/3 | 500 | 63 ms | 73 ms | 88 ms | 4,086 µs | 2,942 µs | 30,119 / 30,119 | 0 | 30,119 |
+| WebSocket | 2,833 | 10 ms | 17 ms | 22 ms | 948 µs | 702 µs | 174,504 / 174,504 | 0 | 174,504 |
+| MASQUE HTTP/2 | 852 | 37 ms | 45 ms | 50 ms | 2,199 µs | 1,267 µs | 50,415 / 50,415 | 0 | 50,415 |
+| MASQUE HTTP/3 | 501 | 62 ms | 75 ms | 92 ms | 4,071 µs | 2,908 µs | 30,472 / 30,472 | 0 | 30,472 |
 
 The same 64 KiB POSTs used 32 concurrent calls and a 10,000/s start
 limit for 20 seconds without simulated delay.
@@ -234,9 +247,9 @@ limit for 20 seconds without simulated delay.
 
 | Transport | Verified/s | p50 | p95 | p99 | Relay CPU/call | Exit CPU/call | Verified / attempted | Uncertain POSTs | Origin receipts |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| WebSocket | 37.57 | 420 ms | 433 ms | 444 ms | 1,552 µs | 1,228 µs | 1,376 / 1,376 | 0 | 1,376 |
-| MASQUE HTTP/2 | 37.55 | 426 ms | 437 ms | 441 ms | 3,103 µs | 1,616 µs | 1,392 / 1,392 | 0 | 1,392 |
-| MASQUE HTTP/3 | 36.60 | 417 ms | 440 ms | 820 ms | 6,410 µs | 5,000 µs | 1,359 / 1,359 | 0 | 1,359 |
+| WebSocket | 37.47 | 420 ms | 434 ms | 449 ms | 1,487 µs | 1,250 µs | 1,376 / 1,376 | 0 | 1,376 |
+| MASQUE HTTP/2 | 37.65 | 425 ms | 439 ms | 453 ms | 2,823 µs | 1,509 µs | 1,392 / 1,392 | 0 | 1,392 |
+| MASQUE HTTP/3 | 36.07 | 425 ms | 447 ms | 844 ms | 5,336 µs | 4,086 µs | 1,338 / 1,338 | 0 | 1,338 |
 
 The three Bulk-64 cases each ran for 12 seconds with up to 16
 simultaneous calls at 200 ms. The 64 KiB POSTs used the ordinary
@@ -246,23 +259,23 @@ opening. The 240-call test above changes the profile and concurrency.
 
 | Transport | Verified/s | p50 | p95 | p99 | Relay CPU/call | Exit CPU/call | Verified / attempted | Uncertain POSTs | Origin receipts |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| WebSocket | 25.27 | 628 ms | 638 ms | 643 ms | 4,309 µs | 4,145 µs | 912 / 912 | 0 | 912 |
-| MASQUE HTTP/2 | 25.29 | 616 ms | 645 ms | 820 ms | 8,864 µs | 4,637 µs | 952 / 952 | 0 | 952 |
-| MASQUE HTTP/3 | 24.26 | 617 ms | 900 ms | 974 ms | 15,948 µs | 13,856 µs | 891 / 891 | 0 | 891 |
+| WebSocket | 25.15 | 631 ms | 642 ms | 649 ms | 4,079 µs | 4,062 µs | 928 / 928 | 0 | 928 |
+| MASQUE HTTP/2 | 25.43 | 615 ms | 649 ms | 831 ms | 8,396 µs | 4,465 µs | 956 / 956 | 0 | 956 |
+| MASQUE HTTP/3 | 24.58 | 614 ms | 901 ms | 1,056 ms | 15,691 µs | 13,454 µs | 914 / 914 | 0 | 914 |
 
 The exit returned 256 bytes. Large requests required further
-upload credit. All three median rates fell within 1.1 calls/s.
+upload credit. All three median rates fell within 0.9 calls/s.
 
 ### 4 MiB replies on Bulk-64
 
 | Transport | Verified/s | p50 | p95 | p99 | Relay CPU/call | Exit CPU/call | Verified / attempted | Uncertain POSTs | Origin receipts |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| WebSocket | 12.71 | 1,253 ms | 1,295 ms | 1,298 ms | 14,500 µs | 9,625 µs | 480 / 480 | 0 | 480 |
-| MASQUE HTTP/2 | 12.89 | 1,235 ms | 1,257 ms | 1,285 ms | 26,625 µs | 10,938 µs | 480 / 480 | 0 | 480 |
-| MASQUE HTTP/3 | 12.64 | 1,233 ms | 1,391 ms | 1,494 ms | 67,188 µs | 51,438 µs | 480 / 480 | 0 | 480 |
+| WebSocket | 12.76 | 1,244 ms | 1,271 ms | 1,426 ms | 14,062 µs | 9,250 µs | 480 / 480 | 0 | 480 |
+| MASQUE HTTP/2 | 12.92 | 1,232 ms | 1,261 ms | 1,296 ms | 27,375 µs | 11,500 µs | 480 / 480 | 0 | 480 |
+| MASQUE HTTP/3 | 12.50 | 1,250 ms | 1,375 ms | 1,494 ms | 70,750 µs | 53,125 µs | 480 / 480 | 0 | 480 |
 
 A 4 MiB reply needs multiple credit updates. The three median
-rates were within 0.3 calls/s. The [bandwidth and credit needed
+rates were within 0.5 calls/s. The [bandwidth and credit needed
 for 1,000/s](#what-changed-for-bulk-websocket-calls) exceed this
 test profile.
 
@@ -1593,6 +1606,116 @@ queue drop explains the interruption. The caller must treat the
 POST as uncertain. A successful final probe cannot prove what
 happened to that operation. Track it under M6-C791 in [tasks](tasks.md).
 
+##### Concurrency after the exit change
+
+All 36 [concurrency trials](http-load.md#delay-packets-and-acknowledgements-in-docker)
+on `18ca9a87` completed. At 64 in flight the caller verified
+**38,956 of 38,957** POSTs. Raising concurrency to 240 reduced
+WebSocket throughput by 16% and raised p99 from 1.36 to 5.74 seconds.
+HTTP/2 MASQUE delivered the highest median at 240, with 80 failures.
+Each 30-second trial used a 200 ms round trip, 64 KiB each way and
+4 / 6 MiB TCP limits. The rows show medians and combined counts for
+three trials. The journal waits count waits for a retired stream slot.
+
+| Transport | In flight | Full runs | Verified / attempted | Median verified/s | Median p99 ms | Errors | Uncertain POSTs | Journal waits |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| WebSocket | 24 | 3 / 3 | 10,321 / 10,321 | 114.56 | 295 | 0 | 0 | 0 |
+| MASQUE HTTP/2 | 24 | 3 / 3 | 10,457 / 10,458 | 115.46 | 241 | 1 | 0 | 0 |
+| MASQUE HTTP/3 | 24 | 3 / 3 | 5,803 / 5,803 | 64.30 | 538 | 0 | 0 | 0 |
+| WebSocket | 64 | 3 / 3 | 17,955 / 17,955 | 197.62 | 1,365 | 0 | 0 | 0 |
+| MASQUE HTTP/2 | 64 | 3 / 3 | 15,248 / 15,248 | 156.52 | 2,497 | 0 | 0 | 0 |
+| MASQUE HTTP/3 | 64 | 3 / 3 | 5,753 / 5,754 | 68.51 | 1,804 | 1 | 0 | 0 |
+| WebSocket | 128 | 3 / 3 | 17,858 / 17,858 | 192.94 | 1,391 | 0 | 0 | 572 |
+| MASQUE HTTP/2 | 128 | 3 / 3 | 13,358 / 13,368 | 150.81 | 3,449 | 10 | 0 | 91 |
+| MASQUE HTTP/3 | 128 | 3 / 3 | 7,790 / 7,790 | 74.84 | 2,865 | 0 | 0 | 0 |
+| WebSocket | 240 | 3 / 3 | 15,861 / 16,001 | 165.57 | 5,743 | 140 | 0 | 11,986 |
+| MASQUE HTTP/2 | 240 | 3 / 3 | 16,937 / 17,017 | 189.19 | 3,652 | 80 | 0 | 9,865 |
+| MASQUE HTTP/3 | 240 | 3 / 3 | 7,891 / 7,919 | 80.28 | 4,846 | 28 | 28 | 0 |
+
+Of 145,492 attempts, 145,232 returned a verified reply. The origin
+accepted and finished 145,232. There were 220 stream capacity refusals,
+nine expired openings and three confirmed non-dispatches. No connection
+rotated or recovered. No delay queue dropped packets.
+
+**One HTTP/3 trial had 28 uncertain POSTs.** All 28 failed in second
+two with 240 calls in flight. The service finished 2,276 requests
+and the caller verified 2,276 of 2,304 attempts. There was no
+backward clock reading in that trial. The [separate diagnostic
+runs](#when-the-exit-never-saw-the-request-head) also had 28 uncertain
+HTTP/3 calls, split across two trials. Those were different requests.
+No automatic retry is safe on the strength of matching counts alone.
+
+##### Concurrency after the renewal change
+
+**Start with 64 in flight on a link like this one.** On the Linux VM
+with 200 ms of round-trip packet delay and 64 KiB each way, the caller
+verified all **41,209 POSTs** at that setting. WebSocket delivered
+13% more replies per second than MASQUE over HTTP/2 and 2.66 times
+as many as MASQUE over HTTP/3. Its three rates were 209–211/s.
+HTTP/2 varied from 114 to 192/s. At 24 in flight HTTP/2 had the
+lowest p99. At 128, all three were slower than at 64.
+
+These are release binaries at `0dcfb6aa`, with Small-256, one exit
+selected by ID, four HTTP/2 generators and up to 1,100 starts/s.
+Both ends had 4 MiB send and 6 MiB receive ceilings for TCP. Each row
+combines three 30-second runs, changing transport order each time.
+Rates and p99 are medians. The other columns count all attempts.
+Journal waits count waits for a retired stream slot.
+
+| Transport | In flight | Full runs | Verified / attempted | Median verified/s | Median p99 ms | Errors | Uncertain POSTs | Journal waits |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| WebSocket | 24 | 3 / 3 | 10,368 / 10,368 | 114.71 | 404 | 0 | 0 | 0 |
+| MASQUE HTTP/2 | 24 | 3 / 3 | 10,393 / 10,393 | 115.52 | 227 | 0 | 0 | 0 |
+| MASQUE HTTP/3 | 24 | 3 / 3 | 6,517 / 6,517 | 74.68 | 493 | 0 | 0 | 0 |
+| WebSocket | 64 | 3 / 3 | 19,078 / 19,078 | 209.47 | 426 | 0 | 0 | 0 |
+| MASQUE HTTP/2 | 64 | 3 / 3 | 14,936 / 14,936 | 186.00 | 3,047 | 0 | 0 | 0 |
+| MASQUE HTTP/3 | 64 | 3 / 3 | 7,195 / 7,195 | 78.81 | 1,285 | 0 | 0 | 0 |
+| WebSocket | 128 | 3 / 3 | 14,833 / 14,833 | 171.01 | 2,589 | 0 | 0 | 190 |
+| MASQUE HTTP/2 | 128 | 3 / 3 | 14,576 / 14,576 | 160.25 | 5,624 | 0 | 0 | 0 |
+| MASQUE HTTP/3 | 128 | 3 / 3 | 6,237 / 6,237 | 65.62 | 2,843 | 0 | 0 | 0 |
+| WebSocket | 240 | 3 / 3 | 17,254 / 17,291 | 185.87 | 3,308 | 37 | 0 | 10,519 |
+| MASQUE HTTP/2 | 240 | 3 / 3 | 15,693 / 15,760 | 160.01 | 6,681 | 67 | 2 | 5,800 |
+| MASQUE HTTP/3 | 240 | 3 / 3 | 8,552 / 8,552 | 95.52 | 3,715 | 0 | 0 | 0 |
+
+The caller verified **145,632 of 145,736** responses. Each trial
+had matching counts of verified replies, origin receipts and responses
+finished at the origin. No full second reached 1,000 verified calls.
+There were no shaper drops, rotations or data connection recoveries.
+
+All 104 failures occurred at 240 calls in flight. WebSocket hit 37
+stream limits. One HTTP/2 trial verified 5,039 of 5,106. It saw 38
+failures in second four and 29 in second eight. The VM clock stepped
+backwards by about 15 ms in the first interval. We counted 29 stream
+limits, 36 confirmed non-dispatches and two uncertain writes in that
+trial. Timing alone cannot establish the cause. The three HTTP/3
+runs here completed with no errors. A [separate comparison](#release-results-with-the-renewal-change)
+at this load lost an HTTP/3 session.
+
+**Where did the time go?** The first four timings below follow verified
+calls from the generator to the service handler, through upload, from
+reply preparation to caller headers, and from headers through body
+validation. They include time in the queues. Each cell is the median
+of three run means, so the columns need not sum to one run's mean.
+The service itself prepared a reply in under 0.01 ms by that measure.
+CPU is process time per verified reply.
+
+| Transport | In flight | To service ms | Upload ms | To headers ms | Read and check ms | Relay CPU µs | Exit CPU µs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| WebSocket | 64 | 132.3 | 0.1 | 151.8 | 8.4 | 1,711.5 | 1,712.8 |
+| MASQUE HTTP/2 | 64 | 174.3 | 0.1 | 153.4 | 9.9 | 2,338.7 | 1,642.1 |
+| MASQUE HTTP/3 | 64 | 297.3 | 0.2 | 437.7 | 10.8 | 5,030.6 | 4,487.5 |
+| WebSocket | 240 | 641.1 | 0.6 | 417.0 | 192.1 | 2,058.9 | 2,383.6 |
+| MASQUE HTTP/2 | 240 | 926.3 | 6.3 | 298.6 | 152.8 | 2,671.4 | 1,983.1 |
+| MASQUE HTTP/3 | 240 | 277.8 | 0.2 | 1,993.1 | 31.2 | 5,837.7 | 4,992.1 |
+
+At 240 in flight HTTP/2 spent about 926 ms reaching the service.
+HTTP/3 spent about 1,993 ms returning headers. The latter recorded
+8,538 early sends for 8,552 calls. A [one-round-trip opening](#what-one-round-trip-means)
+can still take seconds when earlier calls occupy the data connection.
+This [MASQUE implementation](device-transports.md) carries the
+requests together on a single ordered data stream. Do not generalize
+these figures to HTTP/3 clients that open a QUIC stream per request.
+
 #### How long the TCP sender waited
 
 On the same Linux VM, the [tcp suite](http-load.md#delay-packets-and-acknowledgements-in-docker)
@@ -2065,6 +2188,68 @@ the verified count. Another 27 openings expired in one 64 / 64 MiB
 run. None of 29 observed Pings matched the earlier pause. No POST
 had an uncertain outcome. See M6-C796 in the [task tracker](tasks.md).
 
+##### TCP ceilings after the renewal change
+
+**Raising both ceilings mattered more than switching transports.**
+With 64 MiB for both sending and receiving, HTTP/2 MASQUE and
+WebSocket were within 1% on median throughput. All **151,994 POSTs**
+at that setting verified. Neither sustained 1,000/s.
+
+The [TCP profile](http-load.md#delay-packets-and-acknowledgements-in-docker)
+sampled the busy connection once a second. Both hosts in the
+test used the same TCP auto-tuning ceilings, in send / receive order.
+Each row uses three attempts at 240 concurrent POSTs, 64 KiB in each
+direction over 200 ms of packet delay, on `0dcfb6aa`. We changed
+which transport went first. A dash means a trial stopped early. Counts
+still include the partial trial. Rates and p99 are medians. The last
+column counts full seconds with at least 1,000 verified calls.
+
+| Transport | TCP MiB | Full runs | Verified / attempted | Verified/s | p99 ms | Errors | Uncertain POSTs | Seconds at 1,000/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| WebSocket | 4 / 6 | 3 / 3 | 14,804 / 14,807 | 177.65 | 2,957 | 3 | 0 | 0 / 90 |
+| MASQUE HTTP/2 | 4 / 6 | 2 / 3 | 15,208 / 15,424 | — | — | 216 | 0 | 0 / 82 |
+| WebSocket | 64 / 6 | 3 / 3 | 6,696 / 6,754 | 50.21 | 11,993 | 58 | 0 | 0 / 90 |
+| MASQUE HTTP/2 | 64 / 6 | 3 / 3 | 6,687 / 6,708 | 68.01 | 12,722 | 21 | 0 | 0 / 90 |
+| WebSocket | 4 / 64 | 3 / 3 | 20,654 / 20,691 | 220.70 | 2,107 | 37 | 1 | 0 / 90 |
+| MASQUE HTTP/2 | 4 / 64 | 3 / 3 | 22,953 / 22,998 | 247.31 | 1,966 | 45 | 0 | 0 / 90 |
+| WebSocket | 64 / 64 | 3 / 3 | 71,912 / 71,912 | 880.07 | 780 | 0 | 0 | 18 / 90 |
+| MASQUE HTTP/2 | 64 / 64 | 3 / 3 | 80,082 / 80,082 | 887.81 | 629 | 0 | 0 | 19 / 90 |
+
+* **64 / 6 MiB.** Increasing only the send ceiling produced the
+  lowest rates. Across both directions on six data connections the
+  samples counted 3,313 retransmissions. The median advertised
+  window was about 3 MiB per direction. No shaper drops were
+  recorded. Retransmissions alone cannot identify packet loss.
+  Two HTTP/2 data connections recovered. One trial verified 2,379
+  of 2,379 calls, the other 2,605 of 2,626. Its 21 failed calls
+  were confirmed undelivered.
+* **4 / 64 MiB.** We observed zero data connection retransmissions.
+  The exit sending replies still spent 70% of its busy TCP time
+  limited by the send buffer on WebSocket and 33% on HTTP/2.
+* **64 / 64 MiB.** Each direction spent less than 0.2% of aggregate
+  busy time waiting on either buffer limit. WebSocket ranged from
+  562 to 928/s. The slowest trial accounted for all 83 observed
+  retransmissions, on the return path. HTTP/2 ranged from 815 to
+  915/s. The caller reached the service in 128 ms on WebSocket and
+  130 ms on HTTP/2. Reply preparation to headers took 112 and
+  113 ms, respectively, using the median of each set of run means.
+
+Across the 24 attempts the caller verified **238,996 of 239,376**.
+The service received and finished 238,996. There were 292 stream
+limits, eight expired openings, 79 confirmed non-dispatches and one
+uncertain write. With 4 / 6 MiB the second HTTP/2 attempt ended at
+22.13 seconds with 202 stream limits. The [generator](../scripts/http-load.cjs)
+stops scheduling after 24 consecutive errors on a worker. In this run
+the exit remained available and there was no connection recovery.
+With 4 / 64 MiB, a WebSocket trial saw a 65 ms backward clock
+correction, six expired openings and an interrupted POST. Matching
+service and caller totals cannot settle an individual write.
+
+These limits applied to the isolated test network. A ceiling is
+different from the memory a busy socket actually uses. Measure
+both directions and budget for active connections before changing
+the limits on a shared relay.
+
 ##### When the exit never saw the request head
 
 On `18ca9a87` we enabled the existing failure logs on both sides and
@@ -2109,6 +2294,165 @@ The origin received and finished 217,320. These diagnostics do not
 classify earlier incidents on different builds. Keep the caller's
 uncertain result and check the destination's operation record before
 submitting a write again.
+
+##### When the first DATA frame reached the exit
+
+We repeated the 64 KiB POSTs using a diagnostic build of `18ca9a87`.
+Both processes shared one Linux monotonic clock. We matched the first
+request DATA frame on each stream to the control confirmation on that
+stream. The only new measurements were fixed event labels, stream
+numbers and times. A local send completing means the transport accepted
+the message. QUIC can still have data queued or awaiting retransmission.
+
+On 17 complete 30-second trials with a 200 ms round trip, the caller
+verified **39,398 of 39,409** timed attempts. In each completed trial the origin's
+receipt and completion totals matched the number of verified replies.
+Pooled timings below use those verified calls. Values are medians in milliseconds
+except for the nearest-rank p95 column.
+
+| In flight | Full runs | Verified / attempted | Relay queue | Local send | Send to exit read | p95 send to read | Read to actor | Control confirmation |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 3 / 3 | 5,926 / 5,926 | 0.051 | 0.014 | 149.5 | 1,147.4 | 0.060 | 100.2 |
+| 128 | 3 / 3 | 6,635 / 6,640 | 0.054 | 0.015 | 259.4 | 2,062.1 | 0.077 | 100.3 |
+| 240 | 11 / 12 | 26,837 / 26,843 | 0.053 | 0.014 | 1,972.7 | 3,936.6 | 0.102 | 100.2 |
+
+At 240 in flight the median delay **after the relay finished its local
+send** was almost two seconds. The actor usually handled the first
+frame within a fraction of a millisecond once the exit read it.
+The control confirmation took about 100 ms at the median on all
+three workloads. It travels on a separate connection. These measurements
+include the transport buffers on both sides, packet delivery and the
+exit reader's scheduling. They cannot separate those costs.
+
+Three interrupted POSTs in a single 240-call run had the same sequence.
+
+1. The first frame waited 51.7–53.2 ms in the relay queue. Its local
+   send took less than 0.05 ms.
+2. The exit accepted one confirmation. It queued no renewal on these
+   streams before their grants expired 772–775 ms after confirmation.
+3. The first frame reached the exit reader 6.35–6.56 s after the send
+   finished, already 4.86–5.07 s past invalidation. The exit processed
+   the frame within 0.36 ms of reading it. No request head reached the
+   HTTP adapter on any of those streams.
+
+The exit logged no dispatch and the owner received `4006`. The caller
+correctly retained three uncertain outcomes. The run had no recorded
+clock jump, simulated queue drop or kernel UDP receive-buffer error.
+Seven other attempts were refused and one was confirmed undelivered.
+An eighteenth trial stopped during warm-up with a 121 ms clock
+correction and no timed requests. A separate repeat verified all
+2,744 requests at 80.46/s. Keep that result outside the table.
+
+The timing build changes the work per request. Compare throughput on
+the [release build](#concurrency-after-the-exit-change). For a busy
+direct exit, reduce concurrent POSTs first if the control path is
+healthy and the first data frame is arriving seconds later.
+
+##### Renewals on a busy HTTP exit
+
+On a busy exit, many grants can become due at the same 100 ms check.
+The control writer has 16 slots. If the next renewal cannot enter
+the queue, the exit keeps its challenge. Previously it waited for
+another tick. The writer could already have room a fraction of a
+millisecond later.
+
+With [Small-256](protocol.md#authorization-deadlines-during-transfer)
+the exit can resume the batch when half the slots are free. The
+prepared challenge retains its nonce and deadline. Each later stream
+must still be eligible on both clocks. A critical reply takes priority.
+The next tick replaces the list. All other profiles keep the timer.
+
+Each comparison used 12 pairs of 30-second trials at 200 ms of packet
+delay round trip. We alternated which arm ran first. Each trial sent
+64 KiB each way with 240 calls in flight and up to 1,100 starts/s on
+one HTTP/3 MASQUE exit. A diagnostic build marked the first tick
+where a stream needed renewal and its first successful enqueue.
+Wait percentiles pool streams with both markers in that
+order. Streams whose grants expired before enqueue are absent from
+those percentiles and included in the outcome counts.
+
+| Diagnostic build | Schedule | Verified / attempted | Uncertain POSTs | Timed enqueues | Median wait ms | p95 wait ms | Median verified/s | Median p99 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Prototype | Timer | 27,578 / 27,595 | 17 | 10,784 | 200.338 | 799.243 | 70.06 | 5,034 |
+| Prototype | Writer capacity | 29,860 / 29,862 | 1 | 10,922 | 0.060 | 0.985 | 74.02 | 5,120 |
+| `0dcfb6aa` | Timer | 29,444 / 29,451 | 6 | 15,428 | 300.109 | 799.817 | 76.80 | 5,151 |
+| `0dcfb6aa` | Writer capacity | 27,714 / 27,715 | 0 | 14,586 | 0.072 | 1.022 | 72.87 | 5,331 |
+
+The prototype rescanned every stream on a wake. In the timer arm
+17 uncertain calls came from two trials. Their renewals were due
+for at least 700 ms and never entered the writer. With wakeups one
+POST was uncertain and one was confirmed undelivered. Neither had
+become due. The first was invalidated 8 ms after confirmation in
+a trial with a backward clock step. None of these 19 calls reached the
+test service. That observation was available to the diagnostic build.
+It does not let a caller replay an uncertain POST.
+
+On `0dcfb6aa` the wake continues only the original sorted batch.
+The timer control uses the same binary with the wake disabled.
+The first 24 trials verified 25,711 of 25,712 with the timer and
+26,420 of 26,421 with wakeups. Timer runs five and eleven stopped
+during warm-up before timed requests. We repeated both pairs in
+the same order and used the replacements for the balanced table.
+In the initial ten complete pairs each schedule led five times.
+
+The six uncertain writes in the balanced table came from the two
+timer repeats. No renewal for those calls reached the writer in
+the 700–800 ms between first eligibility and invalidation. Their
+first DATA arrived 441–1,626 ms after invalidation. Each schedule
+also had one rejection. Neither schedule reached 1,000/s in any
+run. The wake led seven pairs on rate, but its median across runs
+was lower. Median combined relay and exit CPU was 11.33 ms per
+reply with wakeups and 11.11 ms with the timer. Median Redis
+script counts were 3.69 and 2.89 per verified reply.
+
+The queue wait shrank consistently. The experiment does not
+establish that the wake alone prevents failed writes or raises
+throughput. The VM recorded UDP receive errors and clock changes
+in both arms. Compare release binaries separately.
+
+##### Release results with the renewal change
+
+We then switched between two release builds. The relay binaries
+matched byte for byte. Only the exit binary changed. We kept the
+same 240 concurrent POSTs, HTTP/3 MASQUE, 200 ms packet delay and
+alternating order as in the timing experiment.
+
+**All first attempts count for reliability.** The timer on `18ca9a87`
+verified 27,245 of 27,265. Three calls were rejected and 17 writes
+had uncertain outcomes. The wake on `0dcfb6aa` verified 27,341 of
+27,660. Seven calls were rejected. One session ended early at
+26.87 seconds and accounted for the other 312 failures.
+
+In that run the caller verified 597 of 909 POSTs. The relay reported
+129 as undelivered. There were 182 interrupted streams and one
+caller-side HTTP/2 internal error. The origin received and finished
+598 POSTs. At least one operation reached the service without a
+verified reply. The caller cannot identify that operation from
+aggregate counts. All 183 outcomes remain uncertain. The last
+session snapshot was unavailable. There were no recorded shaper
+drops or UDP receive buffer errors in that run. We have not
+identified the cause. Check the destination before resubmitting
+any of these writes.
+
+We repeated the fourth pair in its original order with fresh requests.
+The timer verified 2,606 of 2,606 and the wake verified
+3,277 of 3,277. The table uses those two runs in place of the
+incomplete pair. Counts are totals for 12 complete pairs. The other
+columns are medians across trials. CPU sums the relay and the exit
+per verified reply.
+
+| Schedule | Verified / attempted | Uncertain POSTs | Verified/s | p99 | CPU per reply | Redis scripts per reply |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Timer | 27,381 / 27,398 | 17 | 68.9 | 5.04 s | 11.35 ms | 3.00 |
+| Writer wake | 30,021 / 30,028 | 0 | 71.6 | 5.00 s | 10.91 ms | 2.80 |
+
+The writer wake led on rate in 5 of 12 pairs. Calculating the
+percentage change inside each pair first gives a median change of
+-1.4% in verified rate and -10.2% in p99. Both arms recorded UDP
+receive buffer errors. Neither reached 1,000/s. A shorter renewal
+queue wait does not establish an end-to-end throughput gain or
+safe operation at this concurrency. Keep the failed trial in the
+deployment decision.
 
 ##### Timing checks on the test VM
 
