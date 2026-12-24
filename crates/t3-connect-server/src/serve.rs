@@ -63,7 +63,7 @@ impl fmt::Display for StartError {
         match self {
             Self::Keys(error) => error.fmt(formatter),
             Self::NotInitialized => formatter.write_str(
-                "Redis does not hold this server's tunnels; run `t3-connect-server init` once",
+                "this server has no keys or no records in this Redis; run `t3-connect-server init` once",
             ),
             Self::RedisRestarted => formatter.write_str(
                 "Redis restarted since this server last ran; if it kept all its data, run `t3-connect-server accept-redis-restart` once",
@@ -224,6 +224,9 @@ impl Server {
     pub async fn start(config: Config) -> Result<Self, StartError> {
         // The other provider in the graph may be installed already.
         let _ = tunnel_identity::install_process_crypto_provider();
+        if !Keys::exist(&config.state_dir) {
+            return Err(StartError::NotInitialized);
+        }
         let keys = Keys::load(&config.state_dir)?;
         let redis = Redis::read(&config)?;
         let store = redis.store(&config).await?;

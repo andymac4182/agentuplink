@@ -5,7 +5,7 @@ or Cargo patches.** Enabling the [MASQUE client](device-transports.md)
 or embedding a relay requires [three root overrides](#distribution). To build a smaller endpoint, start with
 `tunnel-protocol` and choose the supporting libraries below.
 
-The workspace has 33 members. Six libraries separate device signing, identity,
+The workspace has 38 members. Six libraries separate device signing, identity,
 authority values, device-side computer-use dispatch, CONNECT-UDP and direct
 service calling
 from the runtimes and fixtures. HTTP profiles and filesystem records now
@@ -28,6 +28,7 @@ fit together and where each service crosses the private HTTP/3 link.
 | A custom device | [`tunnel-exit-node`](../crates/tunnel-exit-node/src/lib.rs) with `ConnectOptions`, [`HttpHandlers::with_export`](../crates/tunnel-exit-node/src/http_forward.rs) and `connect_with_http_handlers` | Configure the matching local export, identity and cancellation. M2 is the default. Built-in exporters still compile. |
 | A direct HTTPS service caller | [`tunnel-caller`](../crates/tunnel-caller/src/lib.rs) for bounded origins, service routes, target IDs, authorization and response collection | Choose the origin trust roots, target and service route. For repeated proxy calls, share a [bounded HTTP/2 caller](sdks.md#reuse-a-connection-for-repeated-http-requests) within one tenant. The caller uses AWS-LC server-auth TLS and does not open device sockets or link the relay runtime. |
 | A server embedding a relay | [`tunnel-relay`](../crates/tunnel-relay/src/lib.rs) and its `EmbeddedIngress` API, or the [Node bindings](embedding.md) | Supply the cluster, Redis, trust and lifecycle configuration. An embedded relay is a full participant. |
+| A T3 Connect server or client | [`t3-connect-core`](../crates/t3-connect-core/src/lib.rs) for the contract, signed tokens and DPoP proofs. [`t3-connect-server`](../crates/t3-connect-server/src/lib.rs) is the whole [server](t3-connect.md), with an embedded relay. | Supply Redis, an identity provider, public names and certificates. |
 
 [`tunnel-core`](../crates/tunnel-core/src/lib.rs) is a small configuration
 library. It holds the bootstrap `ClientConfig` and `RelayConfig`, rotation

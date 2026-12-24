@@ -355,7 +355,10 @@ async fn activity_is_replaced_removed_and_never_replayed() {
     let publish = |state, jti| store.publish_activity(identity, "t", state, jti, expires, at);
     assert!(publish(Some(&state), "one").await.unwrap());
     assert!(!publish(None, "one").await.unwrap());
-    assert_eq!(store.activity(identity).await.unwrap(), [state]);
+    assert_eq!(
+        store.activity(identity).await.unwrap(),
+        std::slice::from_ref(&state)
+    );
     assert!(publish(None, "two").await.unwrap());
     assert!(store.activity(identity).await.unwrap().is_empty());
 }
