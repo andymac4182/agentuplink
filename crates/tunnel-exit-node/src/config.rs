@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use tunnel_core::{ConfigError as CoreConfigError, RotationConfig};
-use tunnel_protocol::HttpWindow;
+use tunnel_protocol::{HttpWindow, congestion::MasqueCongestion};
 use url::Url;
 
 const MAX_DEVICE_ID_LEN: usize = 128;
@@ -170,6 +170,16 @@ impl RuntimeConfig {
 
         self.credentials.validate()?;
         self.connection.proxy_address()?;
+        if self.connection.masque_congestion != MasqueCongestion::Cubic
+            && !matches!(
+                self.connection.transport,
+                ConnectionTransport::Masque | ConnectionTransport::Auto
+            )
+        {
+            return Err(RuntimeConfigError::Invalid(
+                "connection.masque_congestion requires connection.transport = \"masque\" or \"auto\"",
+            ));
+        }
         if self.connection.transport != ConnectionTransport::WebSocket {
             if self.connection.device_auth != DeviceAuth::Mtls {
                 return Err(RuntimeConfigError::Invalid(
@@ -553,6 +563,10 @@ pub struct ConnectionConfig {
     /// `"websocket"` (default), `"masque"`, `"masque-h2"`, or `"auto"`
     /// (the latter three require the non-default `masque` Cargo feature).
     pub transport: ConnectionTransport,
+    /// How this exit paces HTTP/3 MASQUE uploads to the relay: `"cubic"`
+    /// (default) or the opt-in `"bbr"`.
+    #[serde(skip_serializing_if = "is_cubic")]
+    pub masque_congestion: MasqueCongestion,
     /// `"mtls"` (default) or `"key-proof"`.
     pub device_auth: DeviceAuth,
     /// An HTTP proxy to reach the relay through, `http://host:port`.  The
@@ -561,6 +575,10 @@ pub struct ConnectionConfig {
     /// authentication is not supported, and no environment variable is read:
     /// the proxy is used only when it is named here.
     pub proxy: Option<String>,
+}
+
+fn is_cubic(value: &MasqueCongestion) -> bool {
+    *value == MasqueCongestion::Cubic
 }
 
 impl ConnectionConfig {
@@ -1477,6 +1495,28 @@ device_canary = "fixture-one"
                 );
             }
         }
+    }
+
+    #[test]
+    fn masque_congestion_is_opt_in_and_needs_http3() {
+        let parse = |transport: &str| {
+            RuntimeConfig::parse(&format!(
+                "{}\n[connection]\ntransport = \"{transport}\"\nmasque_congestion = \"bbr\"\n",
+                valid_toml()
+            ))
+        };
+        for transport in ["websocket", "masque-h2"] {
+            let error = parse(transport).expect_err("BBR without HTTP/3");
+            assert!(error.to_string().contains("masque_congestion"), "{error}");
+        }
+        if cfg!(feature = "masque") {
+            let connection = parse("masque").expect("BBR over HTTP/3").connection;
+            assert_eq!(connection.masque_congestion, MasqueCongestion::Bbr);
+        }
+        assert_eq!(
+            ConnectionConfig::default().masque_congestion,
+            MasqueCongestion::Cubic
+        );
     }
 
     #[test]

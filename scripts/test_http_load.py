@@ -124,6 +124,7 @@ class Plans(unittest.TestCase):
                     self.assertEqual(tomllib.loads(path.read_text())["connection"],
                                      {"transport": mode, "device_auth": "mtls"})
                 self.assertIs(tomllib.loads(relay.read_text())["device_masque"], True)
+                self.assertNotIn("congestion", relay.read_text())
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             parse("local", "--tunnel-transport", "auto")
 

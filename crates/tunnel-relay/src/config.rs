@@ -11,7 +11,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{OidcVerifier, validate_redis_namespace};
 use tunnel_core::{ConfigError as CoreConfigError, RotationConfig};
-use tunnel_protocol::HttpWindow;
+use tunnel_protocol::{HttpWindow, congestion::MasqueCongestion};
 
 use crate::redis_connection::RedisTlsMaterialPaths;
 
@@ -817,6 +817,10 @@ pub struct ServeConfig {
     /// Requires the relay's own mTLS listener.
     #[serde(default)]
     pub device_masque: bool,
+    /// How the relay paces HTTP/3 MASQUE replies to exits: `"cubic"`
+    /// (default) or the opt-in `"bbr"`.
+    #[serde(default)]
+    pub device_masque_congestion: MasqueCongestion,
     /// Opt in to CloudFront viewer mTLS passthrough on the device listener.
     /// The origin connection uses a second, pinned client identity.
     #[serde(default)]
@@ -1417,6 +1421,11 @@ impl ServeConfig {
                 "device_masque requires the relay's own mTLS device listener",
             ));
         }
+        if !self.device_masque && self.device_masque_congestion != MasqueCongestion::Cubic {
+            return Err(ConfigError::Invalid(
+                "device_masque_congestion requires device_masque = true",
+            ));
+        }
         if self.oidc_issuer.trim().is_empty()
             || self.oidc_audience.is_empty()
             || self.redis_namespace.trim().is_empty()
@@ -1696,6 +1705,7 @@ impl ServeConfig {
         let capacity = self.listener_capacity();
         Ok(crate::ListenerSocketOptions {
             device_masque: self.device_masque,
+            device_masque_congestion: self.device_masque_congestion,
             // M6-C193: only consumer HTTP connections turn over; device
             // control and data sockets never do.
             consumer: tunnel_transport::AcceptedSocketOptions {
@@ -2419,6 +2429,19 @@ consumer_tls_private_key = "consumer-key.pem"
         let enabled =
             ServeConfig::parse(&format!("device_masque = true\n{}", valid_toml())).unwrap();
         assert!(enabled.listener_options().unwrap().device_masque);
+        assert_eq!(enabled.device_masque_congestion, MasqueCongestion::Cubic);
+        let bbr = format!("device_masque_congestion = \"bbr\"\n{}", valid_toml());
+        assert!(
+            ServeConfig::parse(&bbr)
+                .unwrap_err()
+                .to_string()
+                .contains("device_masque_congestion")
+        );
+        let bbr = ServeConfig::parse(&format!("device_masque = true\n{bbr}")).unwrap();
+        assert_eq!(
+            bbr.listener_options().unwrap().device_masque_congestion,
+            MasqueCongestion::Bbr
+        );
         let embedded = embedded_toml("relay_hostnames = [\"relay.example.test\"]");
         let rejected =
             ServeConfig::parse(&format!("device_masque = true\n{embedded}")).unwrap_err();

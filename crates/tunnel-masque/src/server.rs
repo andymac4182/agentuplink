@@ -2,8 +2,8 @@
 //! connection. The public WebSocket and MASQUE paths share relay admission.
 
 use crate::{
-    Error, HEADER_LIMIT, Role, SETUP, Socket, WindowProfile, WindowSettings, apply_quic_window,
-    handshake, quic_config, socket::ServerStream, target::offer_port, tcp,
+    Error, HEADER_LIMIT, QuicProfile, Role, SETUP, Socket, WindowProfile, WindowSettings,
+    apply_quic_window, handshake, quic_config, socket::ServerStream, target::offer_port, tcp,
 };
 use bytes::Bytes;
 use http::Response;
@@ -202,8 +202,9 @@ impl Server {
         addr: SocketAddr,
         tls: Arc<rustls::ServerConfig>,
         limit: usize,
-        profile: WindowProfile,
+        profile: impl Into<QuicProfile>,
     ) -> Result<Self, Error> {
+        let quic = profile.into();
         if !(1..=4096).contains(&limit) {
             return Err(Error::Limit);
         }
@@ -214,7 +215,7 @@ impl Server {
         let config = QuicServerConfig::try_from(tls).map_err(|_| Error::Protocol)?;
         let mut server = quinn::ServerConfig::with_crypto(Arc::new(config));
         server
-            .transport_config(quic_config(profile))
+            .transport_config(quic_config(quic))
             .max_incoming(limit)
             .migration(false);
         let endpoint = Endpoint::server(server, addr).map_err(|_| Error::Transport)?;
@@ -223,7 +224,7 @@ impl Server {
             endpoint,
             local,
             limit,
-            profile,
+            profile: quic.windows,
         })
     }
 

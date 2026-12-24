@@ -25,10 +25,10 @@ use tunnel_identity::{
     load_client_config_from_pem, load_server_config_from_pem, parse_leaf_identity,
 };
 use tunnel_masque::{
-    Error, Handler, Message, Role, Server, Socket, WindowProfile, connect, connect_h2,
-    connect_h2_with_profile, serve_h2,
+    Error, Handler, Message, QuicProfile, Role, Server, Socket, WindowProfile, connect, connect_h2,
+    connect_h2_with_profile, connect_with_profile, serve_h2,
 };
-use tunnel_protocol::{MAX_CONTROL_MESSAGE_BYTES, MAX_FRAME_LEN};
+use tunnel_protocol::{MAX_CONTROL_MESSAGE_BYTES, MAX_FRAME_LEN, congestion::MasqueCongestion};
 
 fn certificates(role: &str) -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
     let _ = tunnel_identity::install_process_crypto_provider();
@@ -88,13 +88,18 @@ struct Fixture {
 
 impl Fixture {
     async fn start(role: &str, handler: Handler) -> Self {
+        Self::start_quic(role, handler, WindowProfile::Standard.into()).await
+    }
+
+    async fn start_quic(role: &str, handler: Handler, quic: QuicProfile) -> Self {
         let (server, client) = certificates(role);
         let stop = CancellationToken::new();
         let mut tasks = JoinSet::new();
         // Explicit dials need no shared port. A UDP port can be reserved
         // for TCP on Windows, or already in use by another test.
-        let udp = Server::bind((Ipv4Addr::LOCALHOST, 0).into(), server.clone(), 8)
-            .expect("bind UDP MASQUE test listener");
+        let udp =
+            Server::bind_with_profile((Ipv4Addr::LOCALHOST, 0).into(), server.clone(), 8, quic)
+                .expect("bind UDP MASQUE test listener");
         let h3_port = udp.local_addr().port();
         let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
@@ -252,6 +257,60 @@ async fn exchange_unread_burst(socket: &mut Socket, count: u32) -> Result<u32, E
         }
     }
     Ok(count)
+}
+
+/// Both ends choose their own sender, so a BBR pair must carry the same bytes
+/// in the same order as the default.
+#[tokio::test]
+async fn h3_carries_bulk_messages_with_bbr_on_both_ends() {
+    const COUNT: usize = 64;
+    let bbr = QuicProfile {
+        windows: WindowProfile::Large,
+        congestion: MasqueCongestion::Bbr,
+    };
+    timeout(Duration::from_secs(20), async {
+        let fixture = Fixture::start_quic(
+            "device",
+            Arc::new(|incoming| {
+                Box::pin(async move {
+                    let mut socket = incoming
+                        .accept_with_profile(MAX_FRAME_LEN, WindowProfile::Large)
+                        .await
+                        .expect("accept");
+                    while let Some(Ok(message)) = socket.next().await {
+                        if !matches!(message, Message::Binary(_))
+                            || socket.send(message).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+            }),
+            bbr,
+        )
+        .await;
+        let mut socket = connect_with_profile(
+            "127.0.0.1",
+            fixture.h3_port,
+            fixture.client.clone(),
+            Role::Data,
+            Some("fixture"),
+            MAX_FRAME_LEN,
+            bbr,
+        )
+        .await
+        .expect("dial");
+        for index in 0..COUNT {
+            let sent = Bytes::from(vec![index as u8; 60_000]);
+            socket.send(Message::Binary(sent.clone())).await.unwrap();
+            let received = socket.next().await.expect("open").expect("echo");
+            assert_eq!(received, Message::Binary(sent));
+        }
+        drop(socket);
+        fixture.shutdown().await;
+    })
+    .await
+    .expect("BBR echo timed out");
 }
 
 /// Busy tunnels carry many acknowledgements and credit updates. On a distant
