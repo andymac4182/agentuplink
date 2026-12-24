@@ -682,8 +682,12 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert.match(csv.headers()['content-type'], /^text\/csv/);
         const steps = (await csv.text()).trim().split('\n').length - 1;
         assert(sourceNote.includes(`Download all ${steps} measured steps`));
-        for (const suffix of ['two-busy-exits-after-the-renewal-change', 'rotation-after-the-renewal-change', 'packet-loss-after-the-renewal-change', 'rotation-with-the-higher-ceilings-after-the-renewal-change']) {
+        for (const suffix of ['two-busy-exits-after-the-renewal-change', 'rotation-after-the-renewal-change', 'packet-loss-with-1500-byte-packets', 'tcp-ceilings-for-a-distant-exit', 'rotation-with-the-higher-ceilings-after-the-renewal-change']) {
           assert.equal(await directView.locator('a[href$="http-distance.md#' + suffix + '"]').count(), 1);
+        }
+        assert(sourceNote.includes('from about 229/s to 103/s on WebSocket, 123/s on MASQUE HTTP/2 and 136/s on MASQUE HTTP/3'));
+        for (const row of ['| WebSocket | 229 | 111, 102, 103 |', '| MASQUE HTTP/2 | 229 | 107, 136, 123 |', '| MASQUE HTTP/3 | 227 | 136, 114, 149 |']) {
+          assert(directData.includes(row));
         }
         for (const n of ['363,865', '215,718', '135,180']) {
           assert(sourceNote.includes(n) && directData.includes('| ' + n + ' |'));
@@ -730,9 +734,9 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert(sourceNote.includes('76 calls/s') && directData.includes('4,187 / 4,187'));
         assert(sourceNote.includes('953 of 1,005 seconds') && directData.includes('953 of 1,005 seconds'));
         assert(sourceNote.includes('third stopped after 126 seconds') && directData.includes('126.01 seconds'));
-        assert(sourceNote.includes('0.1% simulated loss') && directData.includes('#### Packet loss after the renewal change'));
-        assert(sourceNote.includes('47% more small GETs/s') && directData.includes('47% more small GETs'));
-        assert(sourceNote.includes('34% more 64 KiB POSTs/s') && directData.includes('34% more 64 KiB'));
+        assert(sourceNote.includes('cut 64 KiB POSTs from 69–77/s to about 10/s on all three') && directData.includes('### Packet loss with 1,500-byte packets'));
+        // The large-packet loss test flattered TCP. Keep its ranking out of the guide.
+        assert(!sourceNote.includes('47% more small GETs/s') && directData.includes('**These rates favor TCP.'));
         assert.equal(await directView.locator('a[href$="http-distance.md#scheduled-handovers-at-248-requests-in-flight"]').count(), 1);
         for (const [key, title] of [
           ['distant', 'Small GETs over 200 ms'],
