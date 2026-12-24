@@ -1430,9 +1430,8 @@ cheaper for clients that resume.
 (160 with the defaults). The startup check also reserves
 `2 x max_devices + 8` for upgraded sockets, including scheduled replacements.
 At the default 1,024 devices this adds 2,056, for a total of **2,216**.
-Enabling MASQUE adds `1 + 4 x listener_max_connections` descriptors for
-one shared QUIC socket and a UDP pair per pending or active HTTP/2 and
-HTTP/3 association. The default warning threshold becomes **2,473**.
+Enabling MASQUE adds one shared QUIC socket. Its HTTP/2 connections use
+the device TCP pool. The default warning threshold becomes **2,217**.
 [MASQUE listener capacity](device-transports.md#size-a-direct-masque-listener)
 also constrains the number of concurrent sessions. Allow
 extra capacity for Redis, private peers, metrics and open files. At startup the relay prints `tunnel-relay

@@ -7,7 +7,7 @@ has loopback fleet evidence. For 20,000 exits rotating every five
 minutes, a single owner has only [120 ms of preparation time per exit](exit-fleets.md#size-replacement-capacity-for-distant-exits)
 on average. At 200 ms RTT, distribute sessions across multiple relays.
 A single direct MASQUE listener
-cannot hold that many exits. [Count listener slots and UDP ports](device-transports.md#size-a-direct-masque-listener)
+cannot hold that many exits. [Count listener slots](device-transports.md#size-a-direct-masque-listener)
 when planning a cluster. The [transport guide](device-transports.md) explains when
 HTTPS proxies, UDP reachability and the client certificate determine
 which connections can be made.

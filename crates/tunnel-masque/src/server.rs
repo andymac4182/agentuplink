@@ -3,7 +3,7 @@
 
 use crate::{
     Error, HEADER_LIMIT, Role, SETUP, Socket, WindowProfile, WindowSettings, apply_quic_window,
-    handshake, quic_config, socket::ServerStream, target::Association, tcp,
+    handshake, quic_config, socket::ServerStream, target::offer_port, tcp,
 };
 use bytes::Bytes;
 use http::Response;
@@ -35,7 +35,6 @@ pub struct Incoming {
     ticket: Option<String>,
     identity: TlsIdentity,
     addr: SocketAddr,
-    target: Association,
     stream: Pending,
     large_windows: bool,
 }
@@ -46,7 +45,6 @@ impl Incoming {
         ticket: Option<String>,
         identity: TlsIdentity,
         addr: SocketAddr,
-        target: Association,
         stream: Pending,
         large_windows: bool,
     ) -> Self {
@@ -55,7 +53,6 @@ impl Incoming {
             ticket,
             identity,
             addr,
-            target,
             stream,
             large_windows,
         }
@@ -106,7 +103,6 @@ impl Incoming {
         let Incoming {
             role,
             addr,
-            target,
             stream,
             large_windows,
             ..
@@ -135,7 +131,7 @@ impl Incoming {
                     .await
                     .map_err(|_| Error::Transport)?
                     .map_err(|_| Error::Closed)?;
-                let mut socket = Socket::server(*stream, role, max_message, addr, target);
+                let mut socket = Socket::server(*stream, role, max_message, addr);
                 if large {
                     socket.set_window_profile(profile);
                 }
@@ -150,7 +146,7 @@ impl Incoming {
                     .await?;
                 }
                 let mut socket =
-                    Socket::h2_server(stream.accept(response)?, role, max_message, addr, target);
+                    Socket::h2_server(stream.accept(response)?, role, max_message, addr);
                 if large {
                     socket.set_window_profile(profile);
                 }
@@ -331,14 +327,14 @@ async fn connection(
         {
             return Err(Error::Protocol);
         }
-        let target = Association::reserve().await?;
-        respond(&mut offer, handshake::offer_response(target.port)).await?;
+        let port = offer_port();
+        respond(&mut offer, handshake::offer_response(port)).await?;
         drop(offer);
         let (request, mut stream) = next(&mut driver).await?;
         let params = if request.extensions().get::<h3::ext::Protocol>()
             == Some(&h3::ext::Protocol::CONNECT_UDP)
         {
-            handshake::admit(&request, &authority, target.port)
+            handshake::admit(&request, &authority, port)
         } else {
             Err(Error::Protocol)
         };
@@ -348,7 +344,6 @@ async fn connection(
                 ticket,
                 identity,
                 local,
-                target,
                 Pending::H3 {
                     stream: Box::new(stream),
                     connection: quic.clone(),

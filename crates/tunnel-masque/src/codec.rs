@@ -169,7 +169,8 @@ impl Capsules {
 ///
 /// `payload` includes the fragment flag and therefore must contain at least
 /// one byte and at most one flag plus the 8 KiB fragment limit.
-pub(crate) fn append_capsule(output: &mut Vec<u8>, payload: &[u8]) -> Result<(), Error> {
+#[cfg(test)]
+fn append_capsule(output: &mut Vec<u8>, payload: &[u8]) -> Result<(), Error> {
     append_header(output, payload.len())?;
     output.extend_from_slice(payload);
     Ok(())
@@ -488,7 +489,6 @@ impl Fragments {
     }
 
     /// Reserve the exact wire size once for the validated fragments.
-    /// The service hop must preserve their lengths and contents.
     pub(crate) fn capsule_buffer(&self) -> Result<Vec<u8>, Error> {
         let total = self.iter().try_fold(0usize, |total, (_, data)| {
             total
@@ -501,8 +501,7 @@ impl Fragments {
     }
 }
 
-/// Encode straight into the outgoing HTTP buffer. Only the server,
-/// which actually forwards UDP, needs separate raw datagram storage.
+/// Encode one bounded message straight into the outgoing HTTP buffer.
 pub(crate) fn encode(role: Role, max_message: usize, message: Message) -> Result<Bytes, Error> {
     let fragments = Fragments::new(role, max_message, message)?;
     let mut output = fragments.capsule_buffer()?;

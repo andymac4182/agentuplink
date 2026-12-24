@@ -2,14 +2,13 @@
 //! lives in the stream between polls, so cancellation of a single next()
 //! cannot lose the first half of a capsule.
 
-use crate::{Error, Message, Role, WindowProfile, client::ClientGuard, codec, target::Association};
+use crate::{Error, Message, Role, WindowProfile, client::ClientGuard, codec};
 use bytes::{Buf, Bytes};
 use futures_util::{Sink, Stream, sink, stream};
 use progress::{Half, Progress};
 use std::{
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -106,8 +105,6 @@ impl Reader {
 
 struct Input {
     reader: Reader,
-    target: Option<Arc<Association>>,
-    capsules: codec::Capsules,
     decoder: codec::Decoder,
     pending: Bytes,
     ended: bool,
@@ -118,28 +115,15 @@ impl Input {
         if self.ended {
             return Ok(None);
         }
-        // Reuse one scratch buffer for this message's actual service
-        // deliveries. An idle association retains no completed buffer.
-        let mut received = Vec::new();
         loop {
             if self.pending.is_empty() {
                 let Some(chunk) = self.reader.receive().await? else {
-                    self.capsules.finish()?;
                     self.decoder.finish()?;
                     return Ok(None);
                 };
                 self.pending = chunk;
             }
-            let message = match &self.target {
-                None => self.decoder.push(&mut self.pending)?,
-                Some(target) => {
-                    let Some(payload) = self.capsules.push(&mut self.pending)? else {
-                        continue;
-                    };
-                    target.to_service(&payload, &mut received).await?;
-                    self.decoder.datagram(&received)?
-                }
-            };
+            let message = self.decoder.push(&mut self.pending)?;
             if let Some(message) = message {
                 self.ended = matches!(message, Message::Close(_));
                 return Ok(Some((message, self)));
@@ -232,18 +216,11 @@ impl Socket {
             role,
             limit,
             addr,
-            None,
             Some(Box::new(guard)),
         )
     }
 
-    pub(crate) fn server(
-        stream: ServerStream,
-        role: Role,
-        limit: usize,
-        addr: SocketAddr,
-        target: Association,
-    ) -> Self {
+    pub(crate) fn server(stream: ServerStream, role: Role, limit: usize, addr: SocketAddr) -> Self {
         let (tx, rx) = stream.split();
         Self::new(
             Writer::Server(tx),
@@ -251,7 +228,6 @@ impl Socket {
             role,
             limit,
             addr,
-            Some(target),
             None,
         )
     }
@@ -261,7 +237,6 @@ impl Socket {
         role: Role,
         limit: usize,
         addr: SocketAddr,
-        target: Association,
     ) -> Self {
         Self::new(
             Writer::H2(stream.tx),
@@ -269,7 +244,6 @@ impl Socket {
             role,
             limit,
             addr,
-            Some(target),
             None,
         )
     }
@@ -287,7 +261,6 @@ impl Socket {
             role,
             limit,
             addr,
-            None,
             Some(guard),
         )
     }
@@ -298,49 +271,19 @@ impl Socket {
         role: Role,
         limit: usize,
         local_addr: SocketAddr,
-        target: Option<Association>,
         guard: Option<Box<dyn Send>>,
     ) -> Self {
-        let target = target.map(Arc::new);
-        let outbound = target.clone();
-        let writer = sink::unfold(Some(writer), move |writer, message| {
-            let outbound = outbound.clone();
-            async move {
-                let mut writer = writer.ok_or(Error::Closed)?;
-                let close = matches!(message, Message::Close(_));
-                if let Some(target) = outbound {
-                    // Keep the service hop datagram-by-datagram. Only the
-                    // reliable CONNECT write is shared, and only within
-                    // one bounded logical message. Nothing is buffered
-                    // across flushes or across a Close.
-                    let fragments = codec::Fragments::new(role, limit, message)?;
-                    let mut capsules = fragments.capsule_buffer()?;
-                    let mut request = Vec::new();
-                    let mut response = Vec::new();
-                    for (flag, data) in fragments.iter() {
-                        request.clear();
-                        request
-                            .try_reserve_exact(data.len() + 1)
-                            .map_err(|_| Error::Limit)?;
-                        request.push(flag);
-                        request.extend_from_slice(data);
-                        target.deliver_response(&request, &mut response).await?;
-                        codec::append_capsule(&mut capsules, &response)?;
-                    }
-                    writer.write(Bytes::from(capsules), close).await?;
-                } else {
-                    writer
-                        .write(codec::encode(role, limit, message)?, close)
-                        .await?;
-                }
-                Ok::<_, Error>((!close).then_some(writer))
-            }
+        let writer = sink::unfold(Some(writer), move |writer, message| async move {
+            let mut writer = writer.ok_or(Error::Closed)?;
+            let close = matches!(message, Message::Close(_));
+            writer
+                .write(codec::encode(role, limit, message)?, close)
+                .await?;
+            Ok::<_, Error>((!close).then_some(writer))
         });
         let reader = stream::try_unfold(
             Input {
                 reader,
-                target,
-                capsules: Default::default(),
                 decoder: codec::Decoder::new(role, limit),
                 pending: Bytes::new(),
                 ended: false,

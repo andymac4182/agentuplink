@@ -1612,8 +1612,8 @@ impl ServeConfig {
 
     /// Descriptor floor for the public listeners and upgraded device sockets
     /// (M6-C155/M6-C601). Each TCP listener has a serving pool and refusal
-    /// margin. MASQUE needs one shared QUIC socket plus a loopback UDP pair for
-    /// each H2 or H3 offer, including offers awaiting application admission.
+    /// margin. MASQUE adds one shared QUIC socket. Its HTTP/2 connections use
+    /// the device TCP pool.
     /// Every admitted device holds one control and one data WebSocket, and
     /// scheduled rotation can hold a bounded extra data socket. Redis, peer
     /// and metrics connections need additional descriptors.
@@ -1626,7 +1626,7 @@ impl ServeConfig {
     pub fn listener_descriptor_demand(&self) -> u64 {
         let limit = self.listener_max_connections as u64;
         let tcp = 2 * (limit + self.listener_refusal_margin as u64);
-        let udp = if self.device_masque { 1 + 4 * limit } else { 0 };
+        let udp = u64::from(self.device_masque);
         tcp.saturating_add(udp)
             .saturating_add(self.upgraded_device_descriptor_demand())
     }
@@ -1639,7 +1639,7 @@ impl ServeConfig {
         let soft = soft_limit?;
         (soft < demand).then(|| {
             let extra = if self.device_masque {
-                " + MASQUE (1 + 4 x listener_max_connections)"
+                " + 1 MASQUE QUIC socket"
             } else {
                 ""
             };
@@ -2715,16 +2715,16 @@ consumer_tls_private_key = "consumer-key.pem"
 
         let mut masque = config;
         masque.device_masque = true;
-        assert_eq!(masque.listener_descriptor_demand(), 2_473);
+        assert_eq!(masque.listener_descriptor_demand(), 2_217);
         let warning = masque
-            .descriptor_limit_warning(Some(2_472))
+            .descriptor_limit_warning(Some(2_216))
             .expect("UDP descriptors counted");
-        assert!(warning.contains("2472") && warning.contains("2473") && warning.contains("MASQUE"));
-        assert!(masque.descriptor_limit_warning(Some(2_473)).is_none());
+        assert!(warning.contains("2216") && warning.contains("2217") && warning.contains("MASQUE"));
+        assert!(masque.descriptor_limit_warning(Some(2_217)).is_none());
         assert!(masque.descriptor_limit_warning(None).is_none());
         masque.listener_max_connections = 1;
         masque.listener_refusal_margin = 0;
-        assert_eq!(masque.listener_descriptor_demand(), 2_063);
+        assert_eq!(masque.listener_descriptor_demand(), 2_059);
     }
 
     /// M6-C153: the listener limit and refusal margin are configurable,

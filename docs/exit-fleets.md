@@ -34,8 +34,7 @@ Neither the group nor an incoming Host header changes the authorized origin.
 ## Plan the relay budget
 
 The fleet results below use WebSocket. A direct MASQUE session keeps
-two listener slots in steady state and needs four loopback UDP ports
-on the receiving relay. With one carrier, 20,000 exits would require
+two listener slots in steady state on the receiving relay. With one carrier, 20,000 exits would require
 40,000 slots, beyond one listener's 4,096 ceiling. Use separate relay
 capacity for that case and measure it independently. See
 [MASQUE capacity](device-transports.md#size-a-direct-masque-listener).

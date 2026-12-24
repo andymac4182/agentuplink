@@ -58,11 +58,11 @@ the reliable HTTP request stream in both cases. The device protocol needs
 ordered, bounded delivery even when a record exceeds the network MTU.
 
 The relay implements both the MASQUE endpoint and the destination UDP
-service in the same process. Each CONNECT-UDP association gets one connected
-pair of loopback UDP sockets. Many proxied HTTP requests can use that pair
-until the association closes. These use local file
-descriptors and ephemeral ports. There is **no third deployment**, public
-destination port or caller-selected forwarding target. The exit node opens
+service in the same process. It checks each datagram and passes it straight
+to the device session, without a socket. Many proxied HTTP requests share
+the association until it closes. The port in the CONNECT path only names
+that association on its own connection. There is **no third deployment**,
+public destination port or caller-selected forwarding target. The exit node opens
 outbound connections only. This profile cannot route arbitrary UDP, TCP
 or IP traffic.
 
@@ -102,8 +102,7 @@ Serve the device hostname on TCP and UDP at the same port. TCP carries
 WebSocket and HTTP/2 traffic. UDP carries HTTP/3. A load balancer must
 pass the device TLS handshake through to the relay and keep each QUIC
 connection on its selected backend. Control and data may reach different
-members of the same cluster. Plan capacity for both listeners and the
-local UDP sockets per association. Reserve a different address or port
+members of the same cluster. Plan capacity for both listeners. Reserve a different address or port
 for the private UDP peer listener.
 
 The switch defaults to `false`. An enabled relay fails startup if the
@@ -127,12 +126,10 @@ Even 4,096 slots can only hold 2,048 before headroom. Budget against
 the actual ingress when control and data reach different relays.
 Increasing `max_devices` alone does not expand these pools.
 
-Each association also binds two local UDP sockets on the relay.
-That is four UDP ports per steady exit and two more per replacement,
-including for HTTP/2. Leave room for other users of the ephemeral
-port range. The [open-file warning](operator.md) includes room for
-upgraded WebSockets as well. With the defaults the warning threshold
-is 2,216 descriptors, or 2,473 with MASQUE enabled.
+An association uses no UDP port of its own. HTTP/3 connections share
+the listener's one UDP socket. The [open-file warning](operator.md)
+includes room for upgraded WebSockets as well. With the defaults the
+warning threshold is 2,216 descriptors, or 2,217 with MASQUE enabled.
 
 The [20,000-exit trial](exit-fleets.md#20000-online-exits-on-ec2) used
 WebSockets. To use either MASQUE mode at this scale, distribute ingress
@@ -213,8 +210,9 @@ the dial to the next option. The offer is a GET and contains no ticket.
    TLS 1.3 through AWS-LC, with strict ML-DSA-65 chain validation and the
    `X25519MLKEM768` hybrid group only. The client disables TLS resumption and
    early data. The relay verifies the device role.
-2. `GET /v1/tunnel/masque` reserves a relay-local UDP destination. A
-   non-cacheable response contains its ephemeral `agent-tunnel-udp-port`.
+2. `GET /v1/tunnel/masque` asks for a relay-local destination. A
+   non-cacheable response names it with an `agent-tunnel-udp-port` value.
+   The relay binds no socket for it.
 3. After Extended CONNECT support is advertised, send one CONNECT with
    `:protocol = connect-udp` and `capsule-protocol: ?1`. Its authority and
    `/.well-known/masque/udp/127.0.0.1/{port}/` path must match that exact
@@ -233,7 +231,7 @@ the dial to the next option. The offer is a GET and contains no ticket.
    bytes for a complete tunnel frame. Ping, pong and close use one
    fragment of at most 125 bytes.
 
-Both HTTP paths apply flow control. A local UDP delivery failure ends the
+Both HTTP paths apply flow control. An invalid datagram ends the
 association. The adapters preserve heartbeat responses and typed close
 reasons, and pass only complete messages to the existing actors.
 [The codec](../crates/tunnel-masque/src/codec.rs) bounds reassembly
@@ -306,10 +304,8 @@ CONNECT stream window to negotiate.
   `tunnel_masque::Socket::window_profile()` on the accepted carrier.
   This reports the negotiated setting. A sender still waits for actual
   transport credit before it can write.
-* Each direction still delivers one local UDP datagram at a time.
-  After checking delivery of every fragment in one message, the relay
-  can submit their capsules together to the HTTP writer. It never waits
-  for a second message to form a batch.
+* The relay submits all the capsules of one message together to the
+  HTTP writer. It never waits for a second message to form a batch.
 
 ## Verify
 

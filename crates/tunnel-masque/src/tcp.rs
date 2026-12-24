@@ -1,7 +1,7 @@
 //! The TCP/TLS HTTP/2 MASQUE carrier.
 //!
 //! This module deliberately implements only the device profile used by this
-//! crate.  The first request negotiates the relay's loopback UDP association;
+//! crate.  The first request obtains the relay's label for this association;
 //! the second request is the one and only extended CONNECT stream carrying the
 //! device messages.  It is not a general HTTP/2 proxy.
 
@@ -17,7 +17,7 @@ use tokio::{
 };
 use tokio_rustls::TlsConnector;
 
-use crate::{Error, Role, Socket, WindowProfile, WindowSettings, handshake, target::Association};
+use crate::{Error, Role, Socket, WindowProfile, WindowSettings, handshake, target::offer_port};
 
 const H2_ALPN: &[u8] = b"h2";
 const H1_ALPN: &[u8] = b"http/1.1";
@@ -327,9 +327,9 @@ where
     }
     let offer_request = Request::from_parts(offer_parts, ());
     let authority = crate::handshake::offer_authority(&offer_request)?;
-    let target = Association::reserve().await?;
+    let port = offer_port();
     offer_response
-        .send_response(crate::handshake::offer_response(target.port), true)
+        .send_response(crate::handshake::offer_response(port), true)
         .map_err(|_| Error::Transport)?;
 
     let (connect_request, mut response) = next_request(&mut connection).await?;
@@ -343,7 +343,7 @@ where
         let _ = response.send_response(status_response(StatusCode::BAD_REQUEST), true);
         return finish_connection(connection).await;
     }
-    let (role, ticket) = match crate::handshake::admit(&connect_request, &authority, target.port) {
+    let (role, ticket) = match crate::handshake::admit(&connect_request, &authority, port) {
         Ok(admission) => admission,
         Err(error) => {
             let status = match error {
@@ -365,7 +365,6 @@ where
         ticket,
         identity,
         local_addr,
-        target,
         crate::server::Pending::H2 {
             stream: pending,
             upgrade: upgrade_tx,
