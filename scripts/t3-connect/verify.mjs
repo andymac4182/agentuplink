@@ -228,6 +228,10 @@ try {
     assert.ok(output.includes(`Authorized as ${EMAIL}`), output);
   });
 
+  await step("T3 Code's client is told this server's tunnel limit", async () => {
+    assert.equal(await client("limit"), 16);
+  });
+
   await step("t3 serve links itself and comes online", async () => {
     await host.start();
     const [environment] = await until("the environment is listed", 60, async () => {

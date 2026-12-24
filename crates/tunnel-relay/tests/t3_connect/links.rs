@@ -6,7 +6,7 @@ use futures_util::{SinkExt, StreamExt};
 use http::{Request, StatusCode};
 use serde_json::{Value, json};
 use t3_connect_core::{
-    jwt::{ACTIVITY_PUBLISH_TYP, HOST_REQUEST_TYP, TUNNEL_RECOVERY_TYP},
+    jwt::{ACTIVITY_PUBLISH_TYP, HOST_REQUEST_TYP, LINK_PROOF_TYP, TUNNEL_RECOVERY_TYP},
     time::iso,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -220,6 +220,58 @@ async fn a_linked_host_is_reached_through_its_tunnel() {
         .logged("Unauthorized: Invalid tunnel secret")
         .await;
     connector.stop().await;
+    host.stop();
+    deployment.stop().await;
+}
+
+/// Link `host` as if it were another of the same person's machines.
+async fn link_as(tenant: &Tenant<'_>, session: &str, host: &Host, environment_id: &str) -> Answer {
+    let challenge = challenge(tenant, session, true).await;
+    let mut claims = host.link_claims(&challenge);
+    claims["iss"] = format!("t3-env:{environment_id}").into();
+    for id in ["sub", "environmentId"] {
+        claims[id] = environment_id.into();
+    }
+    claims["descriptor"]["environmentId"] = environment_id.into();
+    let mut body = capabilities(true);
+    body["proof"] = host.sign(LINK_PROOF_TYP, &claims).into();
+    tenant
+        .api("POST", "/v1/client/environment-links", session, body)
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn an_app_is_told_the_limit_that_links_are_held_to() {
+    let deployment = Deployment::start().await;
+    let home = deployment.tenant("home");
+    let session = home.session("ann").await;
+    let host = Host::start(&home.relay_url).await;
+    let told = async || {
+        home.api("GET", "/v1/client/t3chat-link", &session, json!({}))
+            .await
+            .ok()
+    };
+
+    let answer = told().await;
+    assert_eq!(
+        answer,
+        json!({"available": false, "link": null, "maxTunnelsOverride": 2})
+    );
+    link(&home, &session, &host).await;
+    link_as(&home, &session, &host, "env-second").await.ok();
+    let refused = link_as(&home, &session, &host, "env-third")
+        .await
+        .refused(403);
+    assert_eq!(refused["maxTunnels"], answer["maxTunnelsOverride"]);
+
+    // An operator raises it while the relay runs.
+    let file = deployment.settings("home", "");
+    let raised = file.replace("max_tunnels_per_user = 2", "max_tunnels_per_user = 3");
+    deployment.update(&raised).await;
+    assert_eq!(told().await["maxTunnelsOverride"], 3);
+    link_as(&home, &session, &host, "env-third").await.ok();
+
     host.stop();
     deployment.stop().await;
 }

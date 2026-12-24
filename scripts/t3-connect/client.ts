@@ -138,6 +138,14 @@ const commands: Record<string, () => unknown> = {
     Effect.flatMap(relay.ManagedRelayClient, (service: any) =>
       service.listEnvironments({ clerkToken: session }),
     ),
+  /** The account's tunnel limit, where T3 Code's apps read it. */
+  limit: () =>
+    Effect.map(
+      Effect.flatMap(relay.ManagedRelayClient, (service: any) =>
+        service.getT3ChatLink({ clerkToken: session }),
+      ),
+      (link: any) => link.maxTunnelsOverride ?? null,
+    ),
   status: () =>
     Effect.flatMap(relay.ManagedRelayClient, (service: any) =>
       service.getEnvironmentStatus({

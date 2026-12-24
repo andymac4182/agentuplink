@@ -103,7 +103,7 @@ One is enough for a household or a team. Write a file for it:
 ```toml
 label = "home"                  # https://home.t3.example.com; never changes
 name = "Our machines"           # what people see when they sign in
-# max_tunnels_per_user = 16
+# max_tunnels_per_user = 16      # machines an account may link; the apps show it
 # session_days = 90
 # web_origins = ["https://code.example.com"]   # web apps that may sign in here
 
@@ -469,7 +469,7 @@ row in [the task tracker](tasks.md).
 | Part | What happens |
 | --- | --- |
 | Push notifications, Live Activities | Devices register and activity is kept and shown in the app, but nothing is sent to Apple or Google. That needs T3's app signing keys, or yours in your own build. |
-| T3 Chat link | 501. It is a private agreement between T3's services. |
+| T3 Chat link | 501. It is a private agreement between T3's services. An app that is refused a machine at the limit still suggests a paid T3 Chat plan, which changes nothing here. |
 | Mobile telemetry, Clerk's account-deletion webhook | 501. Unlink a deleted user's machines first. |
 | Moving hosts to a new mint key | No manifests. |
 | A clustered relay | `[t3_connect]` and `[cluster]` together are refused at startup. T3 Connect keeps nothing in memory that matters, but a cluster's relays pass each other only requests that their one OIDC provider and one set of profiles know, and the edge's are neither. |

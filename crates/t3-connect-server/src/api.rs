@@ -793,9 +793,14 @@ async fn reject_host_request(
     ))
 }
 
-/// Clients hide the feature when it is not available.
-async fn t3chat_link(_: User) -> Json<Value> {
-    Json(json!({ "available": false, "link": null }))
+/// Clients hide T3 Chat when it is not available.  They read their account's
+/// tunnel limit here too, and assume T3's own when there is none.
+async fn t3chat_link(State(app): AppState, _: User) -> Json<Value> {
+    Json(json!({
+        "available": false,
+        "link": null,
+        "maxTunnelsOverride": app.settings.max_tunnels_per_user,
+    }))
 }
 
 async fn unlink_t3chat(_: User) -> Json<Value> {
