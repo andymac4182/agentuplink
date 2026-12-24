@@ -90,7 +90,18 @@ pub const DEFAULT_MAX_HTTP2_STREAMS: u32 = 100;
 
 const H2_CONNECTION_WINDOW: u32 = 1024 * 1024;
 
-/// Initial HTTP/2 receive credit per request. Both choices keep total
+/// Receive credit for one connection on [`Http2RequestWindow::Distant`].
+/// At 200 ms RTT 1 MiB allows about 5 MiB/s of request bodies, 8 MiB
+/// about 40 MiB/s.
+const H2_DISTANT_CONNECTION_WINDOW: u32 = 8 * 1024 * 1024;
+/// Connections that may hold the larger credit at once. This caps what the
+/// listener promises beyond 1 MiB each at 224 MiB. Hyper fixes the credit
+/// before a request authenticates, so the bound cannot depend on the caller.
+const H2_DISTANT_CONNECTIONS: usize = 32;
+/// Most streams a listener may advertise with the larger credit.
+const H2_DISTANT_MAX_STREAMS: u32 = 256;
+
+/// Initial HTTP/2 receive credit per request. `Full` and `Shared` keep total
 /// connection credit at 1 MiB. This does not affect response windows.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Http2RequestWindow {
@@ -99,13 +110,88 @@ pub enum Http2RequestWindow {
     Full,
     /// Limit a paused upload to 128 KiB so another request can make progress.
     Shared,
+    /// Keep the 1 MiB request window and give a bounded number of connections
+    /// 8 MiB of total credit. Later connections get `Full`. Streams beyond
+    /// the advertised count wait at the caller, so the count must not exceed
+    /// what the router admits: an admission refusal does not wait.
+    Distant {
+        /// Streams to advertise with the larger credit, at most 256.
+        max_streams: u32,
+    },
 }
 
 impl Http2RequestWindow {
     fn bytes(self) -> u32 {
         match self {
-            Self::Full => H2_CONNECTION_WINDOW,
+            Self::Full | Self::Distant { .. } => H2_CONNECTION_WINDOW,
             Self::Shared => H2_CONNECTION_WINDOW / 8,
+        }
+    }
+}
+
+/// The listener's HTTP/2 credit policy. Clones share one bounded pool.
+#[derive(Clone)]
+struct Http2Credit {
+    window: Http2RequestWindow,
+    distant: Arc<tokio::sync::Semaphore>,
+}
+
+impl From<Http2RequestWindow> for Http2Credit {
+    fn from(window: Http2RequestWindow) -> Self {
+        Self {
+            window,
+            distant: Arc::new(tokio::sync::Semaphore::new(H2_DISTANT_CONNECTIONS)),
+        }
+    }
+}
+
+impl Http2Credit {
+    /// Choose the credit for one accepted connection. Only negotiated HTTP/2
+    /// takes a slot, and an empty pool never refuses or delays a caller.
+    fn connection(&self, alpn: Option<&[u8]>) -> ConnectionCredit {
+        let distant = match self.window {
+            Http2RequestWindow::Distant { .. } if alpn == Some(b"h2") => {
+                self.distant.clone().try_acquire_owned().ok()
+            }
+            _ => None,
+        };
+        ConnectionCredit {
+            request: self.window,
+            distant,
+        }
+    }
+}
+
+/// Held until its connection ends, which returns the slot.
+struct ConnectionCredit {
+    request: Http2RequestWindow,
+    distant: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl From<Http2RequestWindow> for ConnectionCredit {
+    fn from(request: Http2RequestWindow) -> Self {
+        Self {
+            request,
+            distant: None,
+        }
+    }
+}
+
+impl ConnectionCredit {
+    fn window(&self) -> u32 {
+        if self.distant.is_some() {
+            H2_DISTANT_CONNECTION_WINDOW
+        } else {
+            H2_CONNECTION_WINDOW
+        }
+    }
+
+    fn streams(&self) -> u32 {
+        match self.request {
+            Http2RequestWindow::Distant { max_streams } if self.distant.is_some() => {
+                max_streams.clamp(1, H2_DISTANT_MAX_STREAMS)
+            }
+            _ => DEFAULT_MAX_HTTP2_STREAMS,
         }
     }
 }
@@ -587,7 +673,7 @@ pub async fn serve_with_http2_window(
         cancel,
         socket_options,
         ListenerTimeouts::default(),
-        ListenerRouteMode::Direct(None, request_window),
+        ListenerRouteMode::Direct(None, request_window.into()),
     )
     .await
 }
@@ -616,7 +702,7 @@ pub async fn serve_with_authenticated_h2(
         cancel,
         socket_options,
         ListenerTimeouts::default(),
-        ListenerRouteMode::Direct(h2, Http2RequestWindow::Full),
+        ListenerRouteMode::Direct(h2, Http2RequestWindow::Full.into()),
     )
     .await
 }
@@ -676,14 +762,14 @@ pub async fn serve_with_listener_options(
         cancel,
         socket_options,
         timeouts,
-        ListenerRouteMode::Direct(None, Http2RequestWindow::Full),
+        ListenerRouteMode::Direct(None, Http2RequestWindow::Full.into()),
     )
     .await
 }
 
 #[derive(Clone)]
 enum ListenerRouteMode {
-    Direct(Option<AuthenticatedH2>, Http2RequestWindow),
+    Direct(Option<AuthenticatedH2>, Http2Credit),
     PinnedOrigin(Arc<[SpkiSha256]>),
 }
 
@@ -1328,7 +1414,7 @@ async fn serve_connection(
     // Keep the authenticated H2 callback's concrete TcpStream and the
     // pinned origin path intact. Use the peer from accept, never a header.
     #[cfg(target_os = "macos")]
-    if let ListenerRouteMode::Direct(None, window) = &route_mode
+    if let ListenerRouteMode::Direct(None, credit) = &route_mode
         && loopback::is_consumer(listener, socket.1)
     {
         let stream = loopback::Loopback::new(socket.0);
@@ -1336,10 +1422,11 @@ async fn serve_connection(
             return Ok(());
         };
         let identity = verified_identity(&tls)?;
+        let credit = credit.connection(tls.get_ref().1.alpn_protocol());
         return serve_authenticated_io(
             tls,
             router,
-            HttpPeer::Direct(identity, *window),
+            HttpPeer::Direct(identity, credit),
             cancel,
             timeouts,
             turnover,
@@ -1379,7 +1466,7 @@ async fn serve_connection(
             )
             .await
         }
-        ListenerRouteMode::Direct(h2, request_window) => {
+        ListenerRouteMode::Direct(h2, credit) => {
             let identity = verified_identity(&tls_stream)?;
             if tls_stream
                 .get_ref()
@@ -1402,10 +1489,11 @@ async fn serve_connection(
                 }
                 return Ok(());
             }
+            let credit = credit.connection(tls_stream.get_ref().1.alpn_protocol());
             serve_authenticated_io(
                 tls_stream,
                 router,
-                HttpPeer::Direct(identity, request_window),
+                HttpPeer::Direct(identity, credit),
                 cancel,
                 timeouts,
                 turnover,
@@ -1488,7 +1576,7 @@ where
     serve_authenticated_io(
         io,
         router,
-        HttpPeer::Direct(identity, Http2RequestWindow::Full),
+        HttpPeer::Direct(identity, Http2RequestWindow::Full.into()),
         cancel,
         timeouts,
         None,
@@ -1500,7 +1588,7 @@ where
 // A pinned intermediary authenticates the origin hop only. Its identity
 // must never be installed as a device identity on a pooled connection.
 enum HttpPeer {
-    Direct(Option<TlsIdentity>, Http2RequestWindow),
+    Direct(Option<TlsIdentity>, ConnectionCredit),
     PinnedOrigin(VerifiedOrigin),
 }
 
@@ -1517,15 +1605,15 @@ where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let io = TokioIo::new(io);
-    let (router, http1_only, request_window) = match peer {
-        HttpPeer::Direct(Some(identity), window) => {
-            (router.layer(Extension(identity)), false, window)
+    let (router, http1_only, credit) = match peer {
+        HttpPeer::Direct(Some(identity), credit) => {
+            (router.layer(Extension(identity)), false, credit)
         }
-        HttpPeer::Direct(None, window) => (router, false, window),
+        HttpPeer::Direct(None, credit) => (router, false, credit),
         HttpPeer::PinnedOrigin(origin) => (
             router.layer(Extension(origin)),
             true,
-            Http2RequestWindow::Full,
+            Http2RequestWindow::Full.into(),
         ),
     };
     let router = if options.single_request {
@@ -1557,9 +1645,9 @@ where
     builder
         .http2()
         .timer(TokioTimer::new())
-        .initial_stream_window_size(request_window.bytes())
-        .initial_connection_window_size(H2_CONNECTION_WINDOW)
-        .max_concurrent_streams(DEFAULT_MAX_HTTP2_STREAMS)
+        .initial_stream_window_size(credit.request.bytes())
+        .initial_connection_window_size(credit.window())
+        .max_concurrent_streams(credit.streams())
         .max_header_list_size(DEFAULT_MAX_HTTP2_HEADER_LIST_BYTES);
     if options.single_request || http1_only {
         // Hyper's HTTP/1 server is used directly when the caller requests a
@@ -1960,19 +2048,25 @@ mod tests {
     const TEST_SEND_BUFFER_BYTES: u32 = 16 * 1024;
 
     #[tokio::test]
-    async fn http2_request_windows_keep_the_same_connection_credit() {
+    async fn http2_windows_advertise_bounded_connection_credit() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         const MIB: u32 = 1024 * 1024;
-        for (window, expected) in [
-            (Http2RequestWindow::default(), MIB),
-            (Http2RequestWindow::Shared, MIB / 8),
+        let distant = Http2RequestWindow::Distant { max_streams: 256 };
+        let pool = Http2Credit::from(distant);
+        let slot = pool.connection(Some(b"h2"));
+        for (credit, expected) in [
+            (Http2RequestWindow::default().into(), (MIB, MIB, 100)),
+            (Http2RequestWindow::Shared.into(), (MIB / 8, MIB, 100)),
+            (slot, (MIB, 8 * MIB, 256)),
+            // The pool was empty when this connection arrived.
+            (distant.into(), (MIB, MIB, 100)),
         ] {
             let (mut client, server) = tokio::io::duplex(4096);
             let task = tokio::spawn(serve_authenticated_io(
                 server,
                 Router::new(),
-                HttpPeer::Direct(None, window),
+                HttpPeer::Direct(None, credit),
                 CancellationToken::new(),
                 ListenerTimeouts::default(),
                 None,
@@ -1984,7 +2078,7 @@ mod tests {
                 .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
                 .await
                 .unwrap();
-            let (mut stream, mut connection) = (None, None);
+            let (mut stream, mut connection, mut streams) = (None, None, None);
             timeout(Duration::from_secs(5), async {
                 for _ in 0..3 {
                     let mut header = [0; 9];
@@ -1999,6 +2093,10 @@ mod tests {
                             let (settings, trailing) = body.as_chunks::<6>();
                             assert!(trailing.is_empty());
                             for setting in settings {
+                                if setting[..2] == [0, 3] {
+                                    streams =
+                                        Some(u32::from_be_bytes(setting[2..].try_into().unwrap()));
+                                }
                                 if setting[..2] == [0, 4] {
                                     stream =
                                         Some(u32::from_be_bytes(setting[2..].try_into().unwrap()));
@@ -2018,10 +2116,40 @@ mod tests {
             })
             .await
             .unwrap();
-            assert_eq!((stream, connection), (Some(expected), Some(MIB)));
+            assert_eq!(
+                (stream, connection, streams),
+                (Some(expected.0), Some(expected.1), Some(expected.2))
+            );
             drop(client);
             let _ = task.await.unwrap();
         }
+        // Serving returned the slot with the connection.
+        assert_eq!(pool.distant.available_permits(), H2_DISTANT_CONNECTIONS);
+    }
+
+    #[test]
+    fn distant_credit_is_bounded_and_only_for_negotiated_http2() {
+        let pool = Http2Credit::from(Http2RequestWindow::Distant { max_streams: 256 });
+        for alpn in [None, Some(&b"http/1.1"[..])] {
+            assert_eq!(pool.connection(alpn).window(), H2_CONNECTION_WINDOW);
+        }
+        let mut held = (0..H2_DISTANT_CONNECTIONS)
+            .map(|_| pool.clone().connection(Some(b"h2")))
+            .collect::<Vec<_>>();
+        assert!(
+            held.iter()
+                .all(|credit| credit.window() == 8 << 20 && credit.streams() == 256)
+        );
+        let late = pool.connection(Some(b"h2"));
+        assert_eq!((late.window(), late.streams()), (1 << 20, 100));
+        held.pop();
+        assert_eq!(pool.connection(Some(b"h2")).window(), 8 << 20);
+        // The credit and the stream count are separate choices.
+        let bulk = Http2Credit::from(Http2RequestWindow::Distant { max_streams: 100 });
+        let bulk = bulk.connection(Some(b"h2"));
+        assert_eq!((bulk.window(), bulk.streams()), (8 << 20, 100));
+        let ordinary = Http2Credit::from(Http2RequestWindow::Full);
+        assert_eq!(ordinary.connection(Some(b"h2")).window(), 1 << 20);
     }
 
     #[tokio::test]
@@ -2053,7 +2181,7 @@ mod tests {
         let task = tokio::spawn(serve_authenticated_io(
             server,
             app,
-            HttpPeer::Direct(None, Http2RequestWindow::Shared),
+            HttpPeer::Direct(None, Http2RequestWindow::Shared.into()),
             cancel.clone(),
             ListenerTimeouts::default(),
             None,

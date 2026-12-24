@@ -24063,8 +24063,7 @@ impl Relay {
                 let mut device_socket_options = listener_options.device;
                 device_socket_options.listener.get_or_insert("device");
                 device_socket_options.stop_accepting = Some(stop_accepting.clone());
-                let request_window =
-                    http_stream::HttpWindows::caller_window(options.limits.max_queue_bytes);
+                let request_window = http_stream::HttpWindows::caller_window(&options.limits);
                 let consumer_task = spawn_transport_listener(cancel.clone(), async move {
                     tunnel_transport::serve_with_http2_window(
                         consumer_listener,

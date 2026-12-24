@@ -277,9 +277,20 @@ impl HttpWindows {
     /// HTTP/2 settings are advertised before the caller selects an exit.
     /// Reserve connection credit for siblings only on relays small enough
     /// that a whole response record exceeds the request window.
-    pub(super) fn caller_window(max_queue_bytes: usize) -> tunnel_transport::Http2RequestWindow {
-        let budget = QueueBudget::new(max_queue_bytes);
-        if Self::needs_whole_record_headroom(Self::request_limit(&budget)) {
+    /// The long-distance pool also opts callers into its larger, separately
+    /// bounded connection credit. Only the 256-stream profile raises the
+    /// relay-wide admission limit above 128, so only it advertises more
+    /// than the ordinary 100 streams.
+    pub(super) fn caller_window(limits: &RelayLimits) -> tunnel_transport::Http2RequestWindow {
+        let budget = QueueBudget::new(limits.max_queue_bytes);
+        if limits.http_window_large_pool {
+            tunnel_transport::Http2RequestWindow::Distant {
+                max_streams: match limits.http_open_profile {
+                    crate::HttpOpenProfile::Small256 => 256,
+                    crate::HttpOpenProfile::Standard => 100,
+                },
+            }
+        } else if Self::needs_whole_record_headroom(Self::request_limit(&budget)) {
             tunnel_transport::Http2RequestWindow::Shared
         } else {
             tunnel_transport::Http2RequestWindow::Full
@@ -2245,7 +2256,7 @@ mod tests {
 
     #[test]
     fn caller_window_is_shared_only_when_requests_are_smaller_than_a_legacy_record() {
-        use tunnel_transport::Http2RequestWindow::{Full, Shared};
+        use tunnel_transport::Http2RequestWindow::{Distant, Full, Shared};
         let boundary = super::RESERVED_CONTROL_BYTES + 16 * tunnel_http_forward::MAX_RECORD_LEN;
         assert_eq!(boundary, 1152 * 1024);
         for (limit, expected) in [
@@ -2255,7 +2266,21 @@ mod tests {
             (4 * 1024 * 1024, Full),
             (64 * 1024 * 1024, Full),
         ] {
-            assert_eq!(HttpWindows::caller_window(limit), expected);
+            let mut limits = RelayLimits {
+                max_queue_bytes: limit,
+                ..RelayLimits::default()
+            };
+            assert_eq!(HttpWindows::caller_window(&limits), expected);
+            limits.http_window_large_pool = true;
+            assert_eq!(
+                HttpWindows::caller_window(&limits),
+                Distant { max_streams: 100 }
+            );
+            limits.http_open_profile = crate::HttpOpenProfile::Small256;
+            assert_eq!(
+                HttpWindows::caller_window(&limits),
+                Distant { max_streams: 256 }
+            );
         }
     }
 
