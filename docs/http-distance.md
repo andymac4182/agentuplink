@@ -1199,7 +1199,8 @@ can delay unrelated calls queued on that same stream.
 
 #### Packet loss after the renewal change
 
-**HTTP/2 again delivered the most under loss.** On `0dcfb6aa` with 0.1%
+**These rates favor TCP. Use the [1,500-byte repeat](#packet-loss-with-1500-byte-packets) instead.**
+On `0dcfb6aa` with 0.1%
 random loss it verified 47% more small GETs and 34% more 64 KiB
 POSTs per second than WebSocket. HTTP/3 POSTs fell from 67.3 to 6.7/s.
 All 76,532 calls in the 36 trials verified.
@@ -1223,8 +1224,9 @@ All 76,532 calls in the 36 trials verified.
 MTU let queued packets average 4,334 bytes on WebSocket and 5,904 on
 HTTP/2 in the POST trials with loss. HTTP/3 averaged 1,318. Loss
 applies per packet, so HTTP/3 lost 877 packets per GB sent, versus 229
-on WebSocket and 155 on HTTP/2. Repeat this with a 1,500-byte MTU
-([M6-C809](tasks.md)) before choosing a transport from these rates.
+on WebSocket and 155 on HTTP/2. The
+[1,500-byte repeat](#packet-loss-with-1500-byte-packets) removed most of
+the TCP advantage.
 
 ### An exit lost during HTTP/2 recovery
 
@@ -3671,7 +3673,25 @@ and a 32 MiB pool. The changes since the previous build are:
   checked on every request. This saved about 3% of relay CPU on 256 B
   replies.
 
-**These are short local checks.** They ran on an Apple M1 Pro with
+**Expect less on a real network until the TCP limits are raised.** This
+fixture delays application data, so TCP and QUIC never have to grow
+their congestion windows over 200 ms. We repeated the 64 KiB test on
+Linux with [real packet delay](#packet-delay-on-linux) on the exit side
+only, 240 calls in flight and the default 4 / 6 MiB TCP ceilings. Three
+30-second rounds per build:
+
+| Tunnel | Current, verified/s by round | Previous, verified/s by round |
+| --- | --- | --- |
+| WebSocket | 105, 126, stopped | stopped, 121, 181 |
+| MASQUE HTTP/2 | 178, 99, 205 | 199, 155, 164 |
+| MASQUE HTTP/3 | 88, 62, 62 | 106, 83, 73 |
+
+The rounds overlap, so this shows no gain or loss from the changes. The
+network limits the rate here, not relay CPU. The stopped runs hit
+`STREAM_LIMIT`. [Raise the TCP ceilings](long-distance-links.md) on both
+hosts first. The next section shows the effect.
+
+**The first tables are short local checks.** They ran on an Apple M1 Pro with
 application delay and without packet loss, TCP congestion or a scheduled
 rotation. The caller, relay, exit and service shared the machine. At
 1,042/s the relay used about 1.2 cores and the exit about 1.2. Two busy
@@ -3686,6 +3706,81 @@ python3 -IB scripts/http-load.py local --connection h2 --path-timing \
   --http-open-profile small-256 --caller-rtt-ms 200 --tunnel-rtt-ms 200 \
   --out target/http-load/both-legs
 ```
+
+### TCP ceilings for a distant exit
+
+**With 64 MiB ceilings and 1,500-byte packets, HTTP/2 MASQUE held about
+1,050 calls/s in all three 30-second runs.** These used the
+[Linux packet delay](#packet-delay-on-linux) on `dcaec646`, 200 ms round
+trip on the exit side, 64 KiB each way, 240 calls in flight and up to
+1,100 starts/s.
+
+| Tunnel | Verified / attempted | Verified/s by round | p99 ms by round | Full seconds at 1,000/s |
+| --- | ---: | --- | --- | --- |
+| MASQUE HTTP/2 | 95,498 / 95,498 | 1,057, 1,052, 1,053 | 356, 397, 402 | 28, 28, 28 of 30 |
+| WebSocket | 82,973 / 82,974 | 1,045, 1,051, 651 | 281, 366, 4,678 | 28, 28, 13 of 30 |
+
+* **The first two seconds are slow.** Each new connection has to grow its
+  congestion window. HTTP/2 delivered 65 to 98 calls in the first second
+  and 786 to 942 in the second. A data socket that replaces another during
+  rotation starts the same way.
+* **WebSocket had one slow run.** It needed more than 12 seconds to ramp up
+  and counted 201 TCP retransmissions. We do not know what triggered it.
+* **One WebSocket POST has an uncertain outcome.** The caller saw
+  `HTTP_STREAM_INTERRUPTED`. The service received and finished exactly the
+  31,571 verified calls and aborted none, so its counts show no trace of
+  that call. [M6-C821](tasks.md) tracks the cause.
+
+A shorter sweep compared ceilings with 15-second runs. Send and receive
+used the same value except in the default row.
+
+| Ceiling, MiB | Packet size | WebSocket, verified/s by run | HTTP/2 MASQUE, verified/s by run |
+| --- | ---: | --- | --- |
+| 4 / 6 (default) | 65,536 | 172, 149 | 204, 202 |
+| 16 | 65,536 | 200, 127 | 422, 118 |
+| 32 | 65,536 | 548, 595 | 930, 997 |
+| 64 | 65,536 | 454, 1,014, 412, 997 | 619, 1,020, 1,026, 1,027 |
+| 64 | 1,500 | 1,009, 998 | 1,009, 1,015 |
+
+The sweep had 31 refused calls in total, all at the default ceilings, and
+no uncertain writes. The two 64 MiB pairs ran at different times. The
+caller had no network delay in these tests, and one laptop ran everything.
+
+**A rotation with packet delay lost no calls on WebSocket or HTTP/2.** At
+the default ceilings, 248 small GETs in flight ran for 335 seconds through
+one scheduled handover:
+
+| Tunnel | Verified / attempted | Verified/s | p99 | Full seconds at 1,000/s | Slowest second |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MASQUE HTTP/2 | 370,618 / 370,618 | 1,106 | 208 ms | 328 of 335 | 134 |
+| WebSocket | 369,566 / 369,566 | 1,102 | 209 ms | 326 of 335 | 43 |
+| MASQUE HTTP/3 | 309,649 / 309,651 | 924 | 378 ms | 95 of 335 | 114 |
+
+### Packet loss with 1,500-byte packets
+
+**With normal packet sizes, 0.1% random loss cut 64 KiB POSTs to about
+10/s on every transport.** The [earlier loss tests](#when-the-link-loses-packets)
+packed several TCP segments into each delayed packet, which hid most of
+this from WebSocket and HTTP/2. Do not use those to choose a transport for
+a lossy link. Here the delayed packets in the lossy POST trials averaged
+1,182 bytes on WebSocket, 1,228 on HTTP/2 and 1,320 on HTTP/3.
+
+These are 36 trials of 18 seconds on `dcaec646`, three per row, with 200 ms
+round trip on the exit side and the default TCP ceilings. All 71,670 calls
+verified and no write was uncertain.
+
+| Workload | Tunnel | No loss, median/s | 0.1% loss, by round | p99 with loss |
+| --- | --- | ---: | --- | ---: |
+| 256 B GET, 48 in flight | WebSocket | 229 | 111, 102, 103 | 732 ms |
+| 256 B GET, 48 in flight | MASQUE HTTP/2 | 229 | 107, 136, 123 | 696 ms |
+| 256 B GET, 48 in flight | MASQUE HTTP/3 | 227 | 136, 114, 149 | 594 ms |
+| 64 KiB each way, 16 in flight | WebSocket | 77 | 9, 10, 31 | 3,013 ms |
+| 64 KiB each way, 16 in flight | MASQUE HTTP/2 | 77 | 34, 8, 10 | 2,090 ms |
+| 64 KiB each way, 16 in flight | MASQUE HTTP/3 | 69 | 8, 11, 9 | 2,523 ms |
+
+CUBIC treats each lost packet as congestion and recovers slowly over a
+long round trip. Real paths rarely lose packets this evenly, so measure
+your own. To repeat this, run the `loss` suite with `--mtu 1500`.
 
 ### Caller connection credit
 
