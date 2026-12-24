@@ -140,6 +140,11 @@ test('parallel generator mode is bounded to timed local HTTP/2 plans', () => {
   assert.throws(() => validate({...timedH2, concurrency:129, generatorWorkers:8}));
   const high = {...timedH2, httpOpenProfile:'small-256', concurrency:256, generatorWorkers:3};
   assert.doesNotThrow(() => validate(high));
+  const distant = {...high, selector:'a', concurrency:512, generatorWorkers:6, callerRttMs:200};
+  assert.doesNotThrow(() => validate(distant));
+  for (const change of [{callerRttMs:undefined}, {callerRttMs:351}, {callerRttMs:0}, {concurrency:513}, {generatorWorkers:5}]) {
+    assert.throws(() => validate({...distant, ...change}));
+  }
   const group = {...high, concurrency:512, generatorWorkers:6};
   assert.doesNotThrow(() => validate(group));
   for (const change of [{selector:'a'}, {selector:'b'}, {generatorWorkers:5}, {concurrency:513}]) {

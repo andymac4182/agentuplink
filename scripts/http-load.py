@@ -286,14 +286,15 @@ def plan(args):
             "Use up to 12 positive concurrency levels.")
     levels = list(map(int, text.split(",")))
     # Concurrency is the whole caller pool, while small-256 is per exit.
-    # A group may use both local exits. Leave the live demo ceiling alone.
+    # A group may use both local exits. A delayed caller leg also keeps calls
+    # in flight that hold no exit slot. Leave the live demo ceiling alone.
     local_max = 128
     if args.http_open_profile:
-        local_max = 512 if args.selector in (None, "group") else 256
+        local_max = 512 if args.selector in (None, "group") or args.caller_rtt_ms else 256
     require(len(set(levels)) == len(levels) and max(levels) <= (local_max if local else 4),
             f"Use unique concurrency levels up to {local_max if local else 4} for this target and selector.")
     require(max(levels) <= 256 or args.generator_workers >= 6,
-            "Over 256 group calls use at least six local HTTP/2 generators.")
+            "Over 256 calls use at least six local HTTP/2 generators.")
     require(max(levels) <= 128 or args.generator_workers >= 3,
             "Over 128 concurrent calls use at least three generators with local timed HTTP/2.")
     require(1 <= args.generator_workers <= min(8, min(levels)) and
@@ -1197,6 +1198,8 @@ def measure(args, stage, config, token, caller_observer=None, timing_fd=None):
                "generatorWorkers": args.generator_workers, "h2WindowKiB": h2_window(args), "bearer": token.decode("ascii")}
     command = ["node", str(HERE / "http-load.cjs")]
     options = {}
+    if args.caller_rtt_ms:
+        request["callerRttMs"] = args.caller_rtt_ms
     if timing_fd is not None:
         require(args.path_timing and args.target == "local", "Resource timing requires a local path test.")
         if args.redis_probe:

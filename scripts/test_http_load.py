@@ -635,6 +635,14 @@ class Plans(unittest.TestCase):
         self.assertEqual(load.plan(args)[0]["concurrency"], 256)
         self.assertEqual(args.http_window_kib, 1024)
         self.assertTrue(args.http_window_large_pool and args.http_open_reservations)
+        # Only a distant caller can keep more calls than one exit has slots.
+        pinned = ["local", *high, "--steps", "448", "--selector", "a", "--generator-workers", "6"]
+        args = parse(*pinned, "--caller-rtt-ms", "200")
+        self.assertEqual(load.plan(args)[0]["concurrency"], 448)
+        for argv in [pinned, [*pinned, "--caller-rtt-ms", "200", "--generator-workers", "5"],
+                     [*pinned, "--caller-rtt-ms", "200", "--steps", "513"]]:
+            with self.assertRaises(load.LoadError):
+                load.plan(parse(*argv))
         for argv in [["aws", *opts], ["laptop", *opts], ["local", *high],
                      ["local", *high, "--generator-workers", "2"], ["local", *opts, "--match-http-queues"],
                      ["local", *opts, "--http-window-kib", "512"], ["local", *opts, "--relay-queue-kib", "256"]]:
