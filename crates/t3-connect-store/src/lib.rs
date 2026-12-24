@@ -197,3 +197,11 @@ pub(crate) fn digest(parts: &[&str]) -> String {
 pub(crate) fn encode<T: Serialize>(value: &T) -> Result<String, StoreError> {
     serde_json::to_string(value).map_err(|_| StoreError::Corrupt("new"))
 }
+
+/// What a client hears about any store failure.  The cause goes to the log.
+impl From<StoreError> for t3_connect_core::error::ApiError {
+    fn from(error: StoreError) -> Self {
+        eprintln!("t3-connect-store: {error}");
+        Self::Store
+    }
+}

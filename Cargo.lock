@@ -2770,6 +2770,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "t3-connect-server"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jsonwebtoken",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "t3-connect-connector",
+ "t3-connect-core",
+ "t3-connect-store",
+ "t3-connect-tunnel",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.29.0",
+ "tokio-util",
+ "toml",
+ "tower",
+ "tunnel-catalog",
+ "tunnel-identity",
+ "tunnel-relay",
+ "url",
+ "uuid",
+ "webpki-root-certs",
+ "zeroize",
+]
+
+[[package]]
 name = "t3-connect-store"
 version = "0.1.0"
 dependencies = [

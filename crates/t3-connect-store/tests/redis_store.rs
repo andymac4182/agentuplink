@@ -265,7 +265,7 @@ async fn a_host_request_is_reused_replaced_and_decided_once() {
     assert_eq!(first.status, HostRequestStatus::Cancelled);
     assert!(
         store
-            .active_host_requests(&["ann".into()], at)
+            .active_host_requests(&[String::from("ann")], at)
             .await
             .unwrap()
             .is_empty()
@@ -328,7 +328,7 @@ async fn one_network_cannot_fill_an_address() {
         );
     }
     let active = store
-        .active_host_requests(&["ann".into()], at)
+        .active_host_requests(&[String::from("ann")], at)
         .await
         .unwrap();
     assert_eq!(active.len(), 10);
@@ -355,7 +355,7 @@ async fn activity_is_replaced_removed_and_never_replayed() {
     let publish = |state, jti| store.publish_activity(identity, "t", state, jti, expires, at);
     assert!(publish(Some(&state), "one").await.unwrap());
     assert!(!publish(None, "one").await.unwrap());
-    assert_eq!(store.activity(identity).await.unwrap(), [state.clone()]);
+    assert_eq!(store.activity(identity).await.unwrap(), [state]);
     assert!(publish(None, "two").await.unwrap());
     assert!(store.activity(identity).await.unwrap().is_empty());
 }

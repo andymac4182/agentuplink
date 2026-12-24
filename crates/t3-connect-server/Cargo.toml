@@ -1,0 +1,48 @@
+[package]
+name = "t3-connect-server"
+description = "Self-hosted T3 Connect server whose tunnels run over Agent Uplink"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aws-lc-rs = "1.20.0"
+axum = "0.8.9"
+base64 = "0.23.1"
+bytes = "1.12.2"
+chrono = { version = "0.4.46", features = ["clock"] }
+http = "1.6.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "service", "tokio"] }
+jsonwebtoken = { version = "12.0.0", features = ["aws_lc_rs"] }
+rcgen.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json = "1.0.157"
+serde_urlencoded = "0.7.1"
+t3-connect-core = { path = "../t3-connect-core" }
+t3-connect-store = { path = "../t3-connect-store" }
+t3-connect-tunnel = { path = "../t3-connect-tunnel" }
+tokio = { version = "1.54.2", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls.workspace = true
+tokio-util = { version = "0.7.20", features = ["rt"] }
+toml.workspace = true
+tower = { version = "0.5.3", features = ["util"] }
+tunnel-catalog = { path = "../tunnel-catalog" }
+tunnel-identity = { path = "../tunnel-identity" }
+tunnel-relay = { path = "../tunnel-relay" }
+url = "2.5.9"
+uuid = { version = "1.29.3", features = ["v4"] }
+webpki-root-certs = "1.0.12"
+zeroize = "1.9.2"
+
+[dev-dependencies]
+t3-connect-connector = { path = "../t3-connect-connector" }
+tokio-tungstenite = "0.29"
+futures-util = "0.3"
+
+[lints]
+workspace = true
