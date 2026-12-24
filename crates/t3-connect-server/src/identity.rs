@@ -204,6 +204,12 @@ impl Identity {
         if self.is_allowed(&subject) {
             Ok(subject)
         } else {
+            // What an operator needs to add the user.  The provider vouched
+            // for the value, but it still reaches a terminal.
+            eprintln!(
+                "t3-connect-server: refused {}: not an identity.user",
+                subject.escape_debug()
+            );
             Err(ApiError::Auth(AuthReason::NotAuthorized))
         }
     }

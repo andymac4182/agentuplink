@@ -417,7 +417,8 @@ async fn refusal(tunnel_id: Uuid, response: http::Response<Body>) -> TunnelError
             code.as_str().map(str::to_owned)
         })
         .unwrap_or_default();
-    if code != "DEVICE_OFFLINE" {
+    // A tunnel no connector has used yet is not in the catalog.
+    if !matches!(code.as_str(), "DEVICE_OFFLINE" | "DEVICE_NOT_FOUND") {
         eprintln!("t3-connect-server: tunnel {tunnel_id}: relay refused {status} {code}");
     }
     TunnelError::Down
