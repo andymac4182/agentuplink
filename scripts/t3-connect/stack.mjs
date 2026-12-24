@@ -1,29 +1,44 @@
-// A T3 Connect server built from this checkout, on localhost, with a stand-in
-// for Clerk: its keys, its device sign-in (approved at once) and its tokens.
-import { execFileSync, spawn } from "node:child_process";
+// A relay built from this checkout that serves T3 Connect to one tenant, on
+// loopback, and a real OpenID provider its people sign in with: the
+// `oidc-provider` package, which knows nothing of T3 Connect.
+import { execFile, execFileSync, spawn } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as https from "node:https";
 import * as net from "node:net";
 import * as path from "node:path";
+import * as tls from "node:tls";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 
-export const TUNNEL_DOMAIN = "tunnels.t3-connect.test";
-export const USER = "user_check";
-const EMAIL = "check@example.test";
-const CLI_CLIENT = "check-cli";
-const AUDIENCE = "t3-code-relay";
+import { Browser, signInAtProvider } from "./browser.mjs";
 
-const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
-const now = () => Math.floor(Date.now() / 1000);
+export const EMAIL = "check@example.test";
+const DOMAIN = "t3-connect.test";
+const TENANT = "home";
+const REDIRECTS = {
+  "t3-web": "http://localhost:3773/connect/callback",
+  "t3-mobile": "dev.agentuplink.t3code:/oauth/callback",
+};
 
-const freePort = () =>
+const listen = (server) =>
   new Promise((resolve, reject) => {
-    const server = net.createServer().once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address();
-      server.close(() => resolve(port));
-    });
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve(server.address().port));
   });
+
+async function freePort() {
+  const server = net.createServer();
+  const port = await listen(server);
+  await new Promise((resolve) => server.close(resolve));
+  return port;
+}
+
+function join(one, other) {
+  one.pipe(other).pipe(one);
+  one.on("error", () => other.destroy());
+  other.on("error", () => one.destroy());
+}
 
 function certificates(directory) {
   const openssl = (...args) => execFileSync("openssl", args, { cwd: directory, stdio: "pipe" });
@@ -38,7 +53,7 @@ function certificates(directory) {
   );
   fs.writeFileSync(
     path.join(directory, "names.cnf"),
-    `subjectAltName=DNS:localhost,DNS:*.${TUNNEL_DOMAIN}\nextendedKeyUsage=serverAuth\n`,
+    `subjectAltName=DNS:localhost,DNS:*.${DOMAIN}\nextendedKeyUsage=serverAuth\n`,
   );
   openssl(
     ...["x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca-key.pem"],
@@ -46,129 +61,149 @@ function certificates(directory) {
   );
 }
 
-class IdentityProvider {
-  #keys = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
-  #server;
-
-  async start(directory) {
-    this.#server = https.createServer(
-      {
-        cert: fs.readFileSync(path.join(directory, "server.pem")),
-        key: fs.readFileSync(path.join(directory, "server-key.pem")),
-      },
-      (request, response) => {
-        request.resume();
-        const body = this.#answer(new URL(request.url, this.issuer).pathname);
-        response.writeHead(body ? 200 : 404, { "content-type": "application/json" });
-        response.end(JSON.stringify(body ?? { error: "not_found" }));
-      },
-    );
-    await new Promise((resolve) => this.#server.listen(0, "127.0.0.1", resolve));
-    this.host = `localhost:${this.#server.address().port}`;
-    this.issuer = `https://${this.host}`;
-  }
-
-  #answer(pathname) {
-    switch (pathname) {
-      case "/.well-known/jwks.json": {
-        const jwk = this.#keys.publicKey.export({ format: "jwk" });
-        return { keys: [{ ...jwk, kid: "check", alg: "RS256", use: "sig" }] };
-      }
-      case "/oauth/device_authorization":
-        return {
-          device_code: "check",
-          user_code: "CHECK",
-          verification_uri: `${this.issuer}/device`,
-          expires_in: 600,
-          interval: 1,
-        };
-      case "/oauth/token":
-        return {
-          access_token: this.#sign("at+jwt", { client_id: CLI_CLIENT, scope: "openid" }),
-          refresh_token: "check",
-          id_token: this.#sign("JWT", { aud: CLI_CLIENT, email: EMAIL }),
-          token_type: "Bearer",
-          expires_in: 3600,
-        };
-      default:
-        return undefined;
-    }
-  }
-
-  #sign(typ, claims) {
-    const input = `${encode({ alg: "RS256", kid: "check", typ })}.${encode({
-      iss: this.issuer,
-      sub: USER,
-      iat: now(),
-      exp: now() + 3600,
-      ...claims,
-    })}`;
-    const signature = crypto.sign("sha256", Buffer.from(input), this.#keys.privateKey);
-    return `${input}.${signature.toString("base64url")}`;
-  }
-
-  /** What a signed-in app gets from Clerk. */
-  session() {
-    return this.#sign("JWT", { aud: AUDIENCE, sid: "sess_check" });
-  }
-
-  stop() {
-    this.#server.closeAllConnections();
-    this.#server.close();
-  }
-}
-
 export class Stack {
-  constructor({ directory, binaries, redis }) {
-    this.directory = directory;
-    this.binaries = binaries;
-    this.redis = redis;
-    this.provider = new IdentityProvider();
+  #servers = [];
+  #secret = crypto.randomUUID();
+
+  constructor({ directory, binaries, redis, provider }) {
+    Object.assign(this, { directory, binaries, redis, provider });
     this.namespace = `t3-connect-check-${crypto.randomUUID()}`;
   }
 
   async start() {
     certificates(this.directory);
-    await this.provider.start(this.directory);
     this.port = await freePort();
-    this.relayUrl = `https://localhost:${this.port}`;
-    this.config = path.join(this.directory, "server.toml");
-    fs.writeFileSync(
-      this.config,
-      `relay_url = "${this.relayUrl}"
-tunnel_domain = "${TUNNEL_DOMAIN}"
-state_dir = "${this.directory}/state"
-[listen]
-address = "127.0.0.1:${this.port}"
-tls_cert_chain = "${this.directory}/server.pem"
-tls_private_key = "${this.directory}/server-key.pem"
-[redis]
-namespace = "${this.namespace}"
-[identity]
-issuer = "${this.provider.issuer}"
-ca_file = "${this.directory}/ca.pem"
-oauth_client_ids = ["${CLI_CLIENT}"]
-[[identity.user]]
-subject = "${USER}"
-emails = ["${EMAIL}"]
-`,
-    );
-    this.#server("init", { stdio: "inherit" });
+    this.relayUrl = `https://${TENANT}.${DOMAIN}:${this.port}`;
+    this.config = this.#write("relay.toml", await this.#relay());
+    const issuer = await this.#startProvider();
+    this.proxy = `http://127.0.0.1:${await this.#serve(this.#proxy())}`;
+    await this.#operate("init");
+    fs.mkdirSync(path.join(this.directory, "state/secrets"), { recursive: true });
+    this.#write("state/secrets/client", this.#secret);
+    fs.copyFileSync(this.ca, path.join(this.directory, "state/secrets/ca.pem"));
     await this.serve();
+    // While the relay serves, as an operator would.
+    const added = await this.#operate("add", "--tenant", this.#write("home.toml", this.#tenant(issuer)));
+    if (added.includes("Warning")) throw new Error(added);
+    this.settings = Object.fromEntries(
+      [...added.matchAll(/^\s*(T3CODE_\w+)=(\S+)$/gm)].map(([, name, value]) => [name, value]),
+    );
+    for (let attempt = 0; ; attempt += 1) {
+      const { status } = await this.browser().visit(`${this.relayUrl}/health`);
+      if (status === 200) return;
+      if (attempt === 50) throw new Error(`the tenant is not served: ${status}`);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
   }
 
-  #server(command, options) {
-    const file = path.join(this.binaries, "t3-connect-server");
-    const args = [command, "--config", this.config];
-    const env = { ...process.env, T3_CONNECT_REDIS_URL: this.redis };
-    return command === "serve"
-      ? spawn(file, args, { ...options, env })
-      : execFileSync(file, args, { ...options, env });
+  get ca() {
+    return path.join(this.directory, "ca.pem");
+  }
+
+  get #tls() {
+    const read = (name) => fs.readFileSync(path.join(this.directory, name));
+    return { cert: read("server.pem"), key: read("server-key.pem") };
+  }
+
+  #write(name, content) {
+    const file = path.join(this.directory, name);
+    fs.writeFileSync(file, content, { mode: 0o600 });
+    return file;
+  }
+
+  async #serve(server) {
+    this.#servers.push(server);
+    return await listen(server);
+  }
+
+  /** The relay takes a Redis over TLS only, and the one for tests is plain. */
+  async #relay() {
+    const { hostname, port, pathname } = new URL(this.redis);
+    const front = tls.createServer(this.#tls, (client) =>
+      join(client, net.connect(Number(port || 6379), hostname)),
+    );
+    return `redis_url = "rediss://localhost:${await this.#serve(front)}${pathname}"
+redis_tls_root_ca_path = "${this.ca}"
+redis_namespace = "${this.namespace}"
+deployment_incarnation = "check-1"
+[t3_connect]
+domain = "${DOMAIN}"
+bind = "127.0.0.1:${this.port}"
+public_port = ${this.port}
+tls_cert_chain = "${this.directory}/server.pem"
+tls_private_key = "${this.directory}/server-key.pem"
+state_dir = "${this.directory}/state"
+`;
+  }
+
+  #tenant(issuer) {
+    return `label = "${TENANT}"
+name = "The check's server"
+[provider]
+issuer = "${issuer}"
+client_id = "agentuplink"
+client_secret_file = "client"
+ca_file = "ca.pem"
+[access]
+emails = ["${EMAIL}"]
+`;
+  }
+
+  async #startProvider() {
+    const { Provider } = await import(pathToFileURL(path.join(this.provider, "lib/index.js")).href);
+    const port = await freePort();
+    const issuer = `https://localhost:${port}`;
+    const provider = new Provider(issuer, {
+      clients: [
+        {
+          client_id: "agentuplink",
+          client_secret: this.#secret,
+          redirect_uris: [`${this.relayUrl}/oauth/callback`],
+        },
+      ],
+      claims: { openid: ["sub"], email: ["email", "email_verified"], profile: ["name"] },
+      cookies: { keys: [crypto.randomUUID()] },
+      findAccount: (_, id) => ({
+        accountId: id,
+        claims: () => ({ sub: id, email: id, email_verified: true, name: "Check" }),
+      }),
+    });
+    const server = https.createServer(this.#tls, provider.callback());
+    this.#servers.push(server);
+    await new Promise((resolve) => server.listen(port, "127.0.0.1", resolve));
+    return issuer;
+  }
+
+  /** Leads the connector, which asks DNS, to names that no DNS has. */
+  #proxy() {
+    return net.createServer((client) => {
+      client.once("data", () => {
+        const relay = net.connect(this.port, "127.0.0.1", () => {
+          client.write("HTTP/1.1 200 OK\r\n\r\n");
+          join(client, relay);
+        });
+        relay.on("error", () => client.destroy());
+      });
+      client.on("error", () => {});
+    });
+  }
+
+  get #program() {
+    return path.join(this.binaries, "tunnel-relay");
+  }
+
+  /** `tunnel-relay t3-connect …` */
+  async #operate(command, ...options) {
+    const args = ["t3-connect", command, "--config", this.config, ...options];
+    const { stdout } = await promisify(execFile)(this.#program, args);
+    return stdout;
   }
 
   async serve() {
-    const log = fs.openSync(path.join(this.directory, "server.log"), "a");
-    this.child = this.#server("serve", { stdio: ["ignore", log, log] });
+    const log = fs.openSync(path.join(this.directory, "relay.log"), "a");
+    this.child = spawn(this.#program, ["serve", "--config", this.config], {
+      stdio: ["ignore", log, log],
+    });
     fs.closeSync(log);
     for (let attempt = 0; attempt < 100; attempt += 1) {
       if (this.child.exitCode !== null) break;
@@ -180,21 +215,55 @@ emails = ["${EMAIL}"]
       if (open) return;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    throw new Error("t3-connect-server did not start; see server.log");
+    throw new Error("the relay did not start; see relay.log");
   }
 
   /** T3 Code's settings for this server, for a host and for the checks. */
   environment() {
     return {
-      T3CODE_RELAY_URL: this.relayUrl,
-      T3CODE_CLERK_PUBLISHABLE_KEY: `pk_test_${Buffer.from(`${this.provider.host}$`).toString("base64")}`,
-      T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: CLI_CLIENT,
+      ...this.settings,
       T3CODE_CLOUDFLARED_PATH: path.join(this.binaries, "t3-connect-connector"),
-      NODE_EXTRA_CA_CERTS: path.join(this.directory, "ca.pem"),
+      T3_CONNECT_PROXY: this.proxy,
+      NODE_EXTRA_CA_CERTS: this.ca,
       NODE_OPTIONS: `--require ${path.join(import.meta.dirname, "route-tunnels.cjs")}`,
       T3_CONNECT_CHECK_PORT: String(this.port),
-      T3_CONNECT_CHECK_DOMAIN: TUNNEL_DOMAIN,
+      T3_CONNECT_CHECK_DOMAIN: DOMAIN,
     };
+  }
+
+  browser() {
+    const toRelay = (hostname) => (hostname.endsWith(DOMAIN) ? this.port : undefined);
+    return new Browser({ ca: fs.readFileSync(this.ca), toRelay });
+  }
+
+  /** Sign in as one of T3 Code's apps does, up to its access token. */
+  async signIn(client) {
+    const verifier = crypto.randomBytes(32).toString("base64url");
+    const state = crypto.randomUUID();
+    const query = new URLSearchParams({
+      response_type: "code",
+      client_id: client,
+      redirect_uri: REDIRECTS[client],
+      scope: "openid profile email offline_access",
+      state,
+      code_challenge: crypto.createHash("sha256").update(verifier).digest("base64url"),
+      code_challenge_method: "S256",
+    });
+    const browser = this.browser();
+    const page = await browser.visit(`${this.relayUrl}/oauth/authorize?${query}`);
+    const asked = await signInAtProvider(browser, page, EMAIL);
+    const back = new URL(await browser.leave(asked, { answer: "yes" }));
+    if (back.searchParams.get("state") !== state) throw new Error(`answered with ${back}`);
+    const answer = await browser.post(`${this.relayUrl}/oauth/token`, {
+      grant_type: "authorization_code",
+      client_id: client,
+      redirect_uri: REDIRECTS[client],
+      code: back.searchParams.get("code"),
+      code_verifier: verifier,
+    });
+    const { access_token: session } = JSON.parse(answer.body);
+    const { sub: account } = JSON.parse(Buffer.from(session.split(".")[1], "base64url"));
+    return { session, account };
   }
 
   async stopServer() {
@@ -205,7 +274,10 @@ emails = ["${EMAIL}"]
   }
 
   async stop() {
-    await this.stopServer();
-    this.provider.stop();
+    if (this.child) await this.stopServer();
+    for (const server of this.#servers) {
+      server.close();
+      server.closeAllConnections?.();
+    }
   }
 }

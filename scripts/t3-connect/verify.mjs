@@ -1,10 +1,14 @@
-// Runs T3 Code itself against a T3 Connect server built from this checkout:
-// its relay test, its host (`t3 serve`) and its client library, unmodified.
+// Runs T3 Code itself against a relay built from this checkout, with people
+// who sign in at a real OpenID provider: T3 Code's relay test, its host
+// (`t3 serve`) and its client library, unmodified.
 //
-//   node scripts/t3-connect/verify.mjs T3CODE_CHECKOUT
+//   node scripts/t3-connect/verify.mjs T3CODE_CHECKOUT OIDC_PROVIDER
 //
-// Needs the Node version T3 Code pins, its dependencies installed, openssl,
-// `cargo build -p t3-connect-server -p t3-connect-connector`, and a Redis at
+// OIDC_PROVIDER is an installed `oidc-provider` package (tried with 9.16.3):
+// `npm install oidc-provider` in a directory of its own, then
+// `node_modules/oidc-provider` there.  Also needs the Node version T3 Code
+// pins, its dependencies installed, openssl, `script`,
+// `cargo build -p tunnel-relay -p t3-connect-connector`, and a Redis at
 // TUNNEL_CATALOG_REDIS_URL.  See docs/t3-connect.md.
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
@@ -14,19 +18,20 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
 
-import { Stack } from "./stack.mjs";
+import { signInAtProvider } from "./browser.mjs";
+import { EMAIL, Stack } from "./stack.mjs";
 
 const run = promisify(execFile);
-const t3code = path.resolve(process.argv[2] ?? "");
+const [t3code, provider] = process.argv.slice(2).map((argument) => path.resolve(argument));
 const root = path.resolve(import.meta.dirname, "../..");
 const redis = process.env.TUNNEL_CATALOG_REDIS_URL;
-if (!process.argv[2] || !redis) {
-  console.error("usage: TUNNEL_CATALOG_REDIS_URL=redis://... verify.mjs T3CODE_CHECKOUT");
+if (!provider || !redis) {
+  console.error("usage: TUNNEL_CATALOG_REDIS_URL=redis://... verify.mjs T3CODE_CHECKOUT OIDC_PROVIDER");
   process.exit(2);
 }
 const binaries = process.env.T3_CONNECT_CHECK_BINARIES ?? path.join(root, "target/debug");
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), "t3-connect-check-"));
-const stack = new Stack({ directory, binaries, redis });
+const stack = new Stack({ directory, binaries, redis, provider });
 const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
 /** The environment of a T3 Code process: no telemetry, and its own home. */
@@ -39,9 +44,12 @@ const environment = (extra = {}) => ({
   ...extra,
 });
 
+let session;
+let account;
+
 async function client(command, environmentId = "") {
   const file = path.join(import.meta.dirname, "client.ts");
-  const args = [file, t3code, command, stack.relayUrl, stack.provider.session(), environmentId];
+  const args = [file, t3code, command, stack.relayUrl, session, account, environmentId];
   const { stdout } = await run(process.execPath, args, { env: environment(), timeout: 60_000 });
   return JSON.parse(stdout.trim().split("\n").at(-1));
 }
@@ -72,6 +80,41 @@ class T3Host {
       timeout: 60_000,
     });
     return stdout;
+  }
+
+  /** Run a command that waits for a person, and be that person. */
+  async signIn(args, act) {
+    const command = [process.execPath, this.#entry, ...args, ...this.#base];
+    // It reads keys, so it wants a terminal.
+    const child = spawn("script", ["-qec", command.join(" "), "/dev/null"], {
+      env: environment({ TERM: "dumb", COLUMNS: "1000" }),
+      cwd: directory,
+    });
+    let output = "";
+    const ended = new Promise((resolve) => child.once("exit", resolve));
+    const done = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`${args}: no end: ${output}`)), 60_000);
+      let address;
+      child.stdout.on("data", (text) => {
+        output += text;
+        address ??= output.match(/https:\/\/home\.[^\s\u001b]+(?=\s)/)?.[0];
+        if (!address) return;
+        child.stdout.removeAllListeners("data").on("data", (more) => (output += more));
+        act(address).catch(reject);
+      });
+      child.once("exit", (code) => {
+        clearTimeout(timer);
+        if (code === 0) resolve();
+        else reject(new Error(`${args} ended with ${code}: ${output}`));
+      });
+    });
+    try {
+      await done;
+    } finally {
+      child.kill();
+      await ended;
+    }
+    return output;
   }
 
   async start() {
@@ -115,10 +158,11 @@ const online = (environmentId) =>
 let failed = false;
 try {
   await stack.start();
+  ({ session, account } = await stack.signIn("t3-web"));
   let environmentId;
   let endpoint;
 
-  await step("the server has every operation of T3 Code's contract", async () => {
+  await step("the relay has every operation of T3 Code's contract", async () => {
     const { operations, missing, unknown } = await client("contract");
     assert.deepEqual({ missing, unknown }, { missing: [], unknown: [] });
     return `${operations} operations`;
@@ -127,13 +171,14 @@ try {
   await step("T3 Code's own live relay test passes", async () => {
     const file = "stories/LiveStage.e2e.test.ts";
     const args = ["test", "run", "--config", "../../vite.config.ts", file];
+    const phone = await stack.signIn("t3-mobile");
     const vp = path.join(t3code, "infra/relay/node_modules/.bin/vp");
     const { stdout } = await run(vp, args, {
       cwd: path.join(t3code, "infra/relay"),
       env: environment({
         PATH: `${path.dirname(process.execPath)}:${process.env.PATH}`,
         RELAY_LIVE_URL: stack.relayUrl,
-        RELAY_LIVE_CLERK_TOKEN: stack.provider.session(),
+        RELAY_LIVE_CLERK_TOKEN: phone.session,
       }),
       timeout: 120_000,
     });
@@ -141,10 +186,46 @@ try {
     assert.match(summary ?? stdout, /1 passed/);
   });
 
-  await step("t3 connect link signs in and accepts the connector", async () => {
-    const output = await host.cli("connect", "link", "--headless");
+  await step("t3 connect login signs in with a browser on the same machine", async () => {
+    const output = await host.signIn(["connect", "login"], async (address) => {
+      // What the script on this page does with what follows the `#`.
+      const page = new URL(address);
+      const browser = stack.browser();
+      const { body } = await browser.visit(page.href);
+      assert.match(body, /location\.replace\('\/oauth\/authorize\?'/);
+      const asked = new URLSearchParams(page.hash.slice(1));
+      const query = new URLSearchParams({
+        response_type: "code",
+        client_id: "t3-code-cli",
+        redirect_uri: `http://127.0.0.1:${asked.get("port")}/callback`,
+        scope: "openid profile email offline_access",
+        state: asked.get("state"),
+        code_challenge: asked.get("challenge"),
+        code_challenge_method: "S256",
+      });
+      const first = await browser.visit(`${stack.relayUrl}/oauth/authorize?${query}`);
+      const question = await signInAtProvider(browser, first, EMAIL);
+      const answer = await fetch(await browser.leave(question, { answer: "yes" }));
+      assert.equal(answer.status, 200);
+    });
+    assert.ok(output.includes(EMAIL), output);
+    await host.cli("connect", "logout");
+  });
+
+  await step("t3 connect link signs in from another machine and accepts the connector", async () => {
+    const link = ["connect", "link", "--headless"];
+    const output = await host.signIn(link, async (address) => {
+      const browser = stack.browser();
+      const page = await browser.visit(address);
+      const first = await browser.submit(page, {
+        user_code: page.body.match(/value="([A-Z]{4}-[A-Z]{4})"/)[1],
+      });
+      const question = await signInAtProvider(browser, first, EMAIL);
+      const answer = await browser.submit(question, { answer: "yes" });
+      assert.match(answer.body, /The machine is signed in/);
+    });
     assert.match(output, /Relay client ready/);
-    assert.match(output, /Authorized as check@example\.test/);
+    assert.ok(output.includes(`Authorized as ${EMAIL}`), output);
   });
 
   await step("t3 serve links itself and comes online", async () => {
@@ -168,7 +249,14 @@ try {
   };
   await step("T3 Code's client signs in to the host and calls it over WebSocket", connects);
 
-  await step("the host's connector comes back after a server restart", async () => {
+  await step("an app pairs with the host by its tunnel address and a code", async () => {
+    const create = ["auth", "pairing", "create", "--base-url", endpoint, "--json"];
+    const { pairUrl } = JSON.parse(await host.cli(...create));
+    assert.ok(pairUrl.startsWith(`${endpoint}pair#token=`), pairUrl);
+    assert.deepEqual(await client("pair", pairUrl), { answer: "Success", environmentId });
+  });
+
+  await step("the host's connector comes back after a relay restart", async () => {
     await stack.stopServer();
     await stack.serve();
     await online(environmentId);
@@ -188,6 +276,24 @@ try {
     await client("unlink", environmentId);
     assert.deepEqual(await client("list"), []);
     await assert.rejects(client("connect", environmentId));
+  });
+
+  await step("t3 connect --for is approved by a signed-in person", async () => {
+    await host.cli("connect", "unlink");
+    const filed = await host.cli("connect", "--for", EMAIL, "--json");
+    const api = async (method, route, body) => {
+      const headers = { authorization: `Bearer ${session}`, "content-type": "application/json" };
+      const answer = await stack.browser().send(`${stack.relayUrl}${route}`, method, headers, body);
+      assert.equal(answer.status, 200, `${route}: ${answer.body} ${filed}`);
+      return JSON.parse(answer.body);
+    };
+    const route = "/v1/client/host-requests";
+    const { requests } = await api("GET", route);
+    assert.equal(requests.length, 1);
+    const [{ requestId, hostKeyThumbprint }] = requests;
+    await api("POST", `${route}/${requestId}/approve`, JSON.stringify({ hostKeyThumbprint }));
+    await online(environmentId);
+    return await connects();
   });
 } catch (error) {
   failed = true;

@@ -1,4 +1,4 @@
-// T3 Code's own client library against a T3 Connect server: what its web,
+// T3 Code's own client library against T3 Connect: what its web,
 // desktop and mobile apps run once the user is signed in.  `verify.mjs`
 // starts it; it prints one JSON value.
 import { webcrypto } from "node:crypto";
@@ -6,7 +6,7 @@ import { createRequire } from "node:module";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 
-const [, , t3code, command, relayUrl, session, environmentId] = process.argv;
+const [, , t3code, command, relayUrl, session, accountId, environmentId] = process.argv;
 const runtime = path.join(t3code, "packages/client-runtime");
 const require = createRequire(path.join(runtime, "package.json"));
 const load = (file: string) => import(pathToFileURL(file).href);
@@ -22,7 +22,17 @@ const [Effect, Layer, Option, Clock, FetchHttpClient, Digest, SecureRandom] = aw
   effect("crypto/Digest"),
   effect("crypto/SecureRandom"),
 ]);
-const [relay, proof, authorization, tokens, credentials, capabilities, protocol] = await Promise.all([
+const [
+  relay,
+  proof,
+  authorization,
+  tokens,
+  credentials,
+  capabilities,
+  protocol,
+  pairing,
+  endpoints,
+] = await Promise.all([
   source("relay/managedRelay.ts"),
   source("relay/dpopProof.ts"),
   source("authorization/service.ts"),
@@ -30,6 +40,8 @@ const [relay, proof, authorization, tokens, credentials, capabilities, protocol]
   source("connection/credentialStore.ts"),
   source("platform/capabilities.ts"),
   source("connection/compatibility.ts"),
+  source("authorization/remote.ts"),
+  source("environment/endpoint.ts"),
 ]);
 const contract = await load(path.join(t3code, "packages/contracts/src/relay.ts"));
 
@@ -51,7 +63,7 @@ const signer = proof.layerSigner({
 const remembered = new Map<string, unknown>();
 const platform = Layer.mergeAll(
   Layer.succeed(capabilities.CloudSession, {
-    identity: Effect.succeed(Option.some({ accountId: "user_check" })),
+    identity: Effect.succeed(Option.some({ accountId })),
     clerkToken: Effect.succeed(session),
   }),
   Layer.succeed(capabilities.RelayDeviceIdentity, { deviceId: Effect.succeedNone }),
@@ -138,6 +150,22 @@ const commands: Record<string, () => unknown> = {
     Effect.flatMap(relay.ManagedRelayClient, (service: any) =>
       service.unlinkEnvironment({ clerkToken: session, environmentId }),
     ),
+  /** With an address and a code alone, as an app does without T3 Connect. */
+  pair: () =>
+    Effect.gen(function* () {
+      const link = new URL(environmentId);
+      const httpBaseUrl = `${link.origin}/`;
+      const credential = new URLSearchParams(link.hash.slice(1)).get("token");
+      const paired: any = yield* pairing.bootstrapRemoteBearerSession({ httpBaseUrl, credential });
+      const url: any = yield* pairing.resolveRemoteWebSocketConnectionUrl({
+        httpBaseUrl,
+        wsBaseUrl: endpoints.deriveWsBaseUrl(httpBaseUrl),
+        bearerToken: paired.access_token,
+      });
+      const socket = protocol.appendOrchestrationProtocol(url);
+      const exit: any = yield* Effect.promise(() => call(socket, "server.getConfig"));
+      return { answer: exit._tag, environmentId: exit.value?.environment?.environmentId };
+    }),
   connect: () =>
     Effect.gen(function* () {
       const service: any = yield* authorization.RemoteEnvironmentAuthorization;
