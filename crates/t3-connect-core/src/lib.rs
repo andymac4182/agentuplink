@@ -27,4 +27,4 @@ pub mod wire;
 
 mod digest;
 
-pub use digest::{base64url, sha256};
+pub use digest::{base64url, from_base64url, sha256};

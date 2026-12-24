@@ -1,5 +1,5 @@
-// Preloaded into every Node process of the check: sends the test's tunnel
-// names, which no DNS has, to the server under test.  Everything above the
+// Preloaded into every Node process of the check: sends the test's
+// names, which no DNS has, to the relay under test.  Everything above the
 // socket (TLS, certificate names, HTTP, WebSockets) stays as it is.
 "use strict";
 

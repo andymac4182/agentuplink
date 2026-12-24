@@ -48,7 +48,7 @@ pub(crate) async fn link(
     wanted: LinkCapabilities,
 ) -> Result<LinkResponse, ApiError> {
     let now = Utc::now();
-    let issuer = &app.config.relay_url;
+    let issuer = &app.origin;
     let bad_proof = |_| refused(LinkProofReason::InvalidSignatureOrScope);
     // The key is in the proof itself.  What makes it this user's machine is
     // the challenge, which only this user was given.
@@ -145,7 +145,7 @@ pub(crate) async fn link(
             }),
             credential: stored,
             now,
-            max_tunnels: app.config.max_tunnels_per_user,
+            max_tunnels: app.settings.max_tunnels_per_user,
         })
         .await?;
     // An account switch or a link without a tunnel leaves one to revoke.
@@ -155,7 +155,7 @@ pub(crate) async fn link(
         LinkOutcome::OtherKey => return Err(refused(LinkProofReason::EnvironmentKeyMismatch)),
         LinkOutcome::TunnelLimit => {
             return Err(ApiError::LinkLimit {
-                max_tunnels: app.config.max_tunnels_per_user,
+                max_tunnels: app.settings.max_tunnels_per_user,
             });
         }
     };
@@ -182,7 +182,7 @@ fn endpoint_runtime(app: &App, tunnel: &Tunnel) -> EndpointRuntime {
     EndpointRuntime {
         provider_kind: ProviderKind::CloudflareTunnel,
         connector_token: ConnectorToken {
-            server: app.config.relay_url.clone(),
+            server: app.origin.clone(),
             tunnel_id: tunnel.id,
             secret: app.keys.connector_secret(tunnel.id),
         }
@@ -229,7 +229,7 @@ pub(crate) async fn authenticate_environment(
     let presented = base64url(&sha256(secret.as_bytes()));
     verify_slices_are_equal(presented.as_bytes(), owner.credential.0.as_bytes())
         .map_err(|_| invalid)?;
-    if owner.environment_id != environment_id || !app.identity.is_allowed(&owner.user_id) {
+    if owner.environment_id != environment_id || !app.identity.is_allowed(&owner.user_id).await? {
         return Err(ApiError::Auth(AuthReason::NotAuthorized));
     }
     Ok(owner)
@@ -259,7 +259,7 @@ async fn verify_tunnel_claim(
             key: PublicKey::from_pem(&owner.public_key).map_err(|_| DENIED)?,
             typ: TUNNEL_RECOVERY_TYP,
             issuer: &environment_principal(&owner.environment_id),
-            audience: &app.config.relay_url,
+            audience: &app.origin,
             max_age_seconds: Some(MAX_TOKEN_AGE_SECONDS),
             now_seconds: now.timestamp(),
         },
@@ -302,7 +302,9 @@ pub(crate) async fn register_tunnel(
         .store
         .update_environment(&owner.user_id, &owner.environment_id, |environment| {
             let current = environment.tunnel.as_mut().filter(|tunnel| {
-                !tunnel.released && Some(tunnel.id.to_string().as_str()) == claim.tunnel_id
+                !tunnel.released
+                    && app.is_current(&owner.user_id, &owner.environment_id, tunnel)
+                    && Some(tunnel.id.to_string().as_str()) == claim.tunnel_id
             });
             ready = current.is_some();
             match current {
@@ -329,10 +331,12 @@ pub(crate) async fn recover_tunnel(
     claim: &TunnelClaim<'_>,
 ) -> Result<TunnelRecoveryResponse, ApiError> {
     verify_tunnel_claim(app, owner, claim, Utc::now()).await?;
+    let is_current =
+        |tunnel: &Tunnel| app.is_current(&owner.user_id, &owner.environment_id, tunnel);
     let environment = app
         .store
         .update_environment(&owner.user_id, &owner.environment_id, |environment| {
-            let Some(tunnel) = &mut environment.tunnel else {
+            let Some(tunnel) = environment.tunnel.as_mut().filter(|it| is_current(it)) else {
                 return false;
             };
             let changed = tunnel.released || tunnel.origin != *claim.origin;
@@ -344,6 +348,7 @@ pub(crate) async fn recover_tunnel(
         .ok_or(ApiError::Auth(AuthReason::NotAuthorized))?;
     let tunnel = environment
         .tunnel
+        .filter(is_current)
         .ok_or(ApiError::Auth(AuthReason::NotAuthorized))?;
     announce_origin(app, tunnel.clone());
     Ok(TunnelRecoveryResponse {

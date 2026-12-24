@@ -111,6 +111,11 @@ to toggle B. Type `q` to stop the temporary exit nodes, relay and Redis.
 This exercise runs entirely on loopback. Use the phone test to demonstrate
 the real CloudFront connection.
 
+## T3 Connect
+
+To let this host serve [T3 Connect](../../docs/t3-connect.md) as well, follow
+[the runbook](t3-connect.md). It adds a small stack of its own and no fixed cost.
+
 ## Operator load tests
 
 Use the [HTTP load guide](../../docs/http-load.md) for repeatable tests

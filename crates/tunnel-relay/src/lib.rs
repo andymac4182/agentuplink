@@ -40,6 +40,8 @@ pub mod relay_beacon;
 pub mod routing;
 mod runtime;
 pub mod startup;
+#[cfg(feature = "t3-connect")]
+pub mod t3_connect;
 mod wire;
 
 pub use actor::{

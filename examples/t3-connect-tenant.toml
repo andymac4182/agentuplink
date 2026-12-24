@@ -1,0 +1,19 @@
+# One T3 Connect tenant. See docs/t3-connect.md. Use it with
+# tunnel-relay t3-connect add --config relay.toml --tenant t3-connect-tenant.toml
+
+# Its address, https://home.<domain>. It never changes.
+label = "home"
+# What people see when they sign in.
+name = "Our machines"
+
+[provider]
+# Any OpenID Connect issuer. Register https://home.<domain>/oauth/callback
+# there as the redirect address.
+issuer = "https://login.example.test"
+client_id = "replace-with-client-id"
+# A file in the relay's secrets directory.
+client_secret_file = "home-client-secret"
+
+[access]
+# Who may sign in. Addresses count when the provider calls them verified.
+emails = ["you@example.test"]

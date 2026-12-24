@@ -89,7 +89,7 @@ pub(crate) async fn create(
         .within_rate("host-request-total", "", CREATES_IN_TOTAL_PER_DAY, DAY)
         .await?
     {
-        eprintln!("t3-connect-server: refusing host requests: too many in one day");
+        tracing::warn!("t3-connect: refusing host requests: too many in one day");
         return Err(ApiError::HostRequestRateLimited);
     }
     let address_digest = address_digest(&proof.address);
@@ -138,11 +138,11 @@ pub(crate) async fn poll(
     let challenge = match &request.approver {
         Some(approver)
             if request.status_at(now) == HostRequestStatus::Approved
-                && app.identity.is_allowed(approver) =>
+                && app.identity.is_allowed(approver).await? =>
         {
             let (challenge, _) = tokens::issue_challenge(
                 &app.keys.mint,
-                &app.config.relay_url,
+                &app.origin,
                 approver,
                 capabilities(&request),
                 now,
@@ -187,11 +187,16 @@ pub(crate) async fn link(
     let request = find(app, request_id).await?;
     let now = Utc::now();
     let status = request.status_at(now);
-    let Some(approver) = request.approver.clone().filter(|approver| {
-        status == HostRequestStatus::Approved && app.identity.is_allowed(approver)
-    }) else {
+    let Some(approver) = request
+        .approver
+        .clone()
+        .filter(|_| status == HostRequestStatus::Approved)
+    else {
         return Err(ApiError::HostRequestConflict(status));
     };
+    if !app.identity.is_allowed(&approver).await? {
+        return Err(ApiError::HostRequestConflict(status));
+    }
     // Everything the claim rests on is checked before it is spent, so a
     // stranger who knows the request id cannot burn the approval.
     let claimed: LinkProof = decode_unverified(proof).map_err(|_| INVALID_PROOF)?;
@@ -211,7 +216,7 @@ pub(crate) async fn link(
     let wanted = capabilities(&request);
     tokens::verify_challenge(
         &app.keys.mint,
-        &app.config.relay_url,
+        &app.origin,
         &signed.challenge,
         &approver,
         wanted,
@@ -374,7 +379,7 @@ fn verified<T: DeserializeOwned>(
             key: PublicKey::from_pem(public_key).map_err(|_| INVALID_PROOF)?,
             typ,
             issuer: &environment_principal(environment_id),
-            audience: &app.config.relay_url,
+            audience: &app.origin,
             max_age_seconds: Some(MAX_TOKEN_AGE_SECONDS),
             now_seconds: now.timestamp(),
         },

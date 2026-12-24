@@ -1,10 +1,13 @@
-//! The embedded Agent Uplink relay and the byte streams it carries.
+//! The relay's side of a tunnel, and the byte streams it carries.
 //!
-//! In the relay's terms there is one tenant.  Each T3 Connect account is a
-//! user that owns its hosts, and one more user, the edge, is the only
-//! consumer.  Which account may reach which host is decided before a stream
-//! is opened, from the T3 Connect state; the catalog only has to say that a
-//! device is genuine and not revoked.
+//! A T3 Connect tenant is a tenant of the relay's catalog.  Each account is
+//! a user there that owns its hosts, and one more user, the tenant's edge,
+//! is the only consumer.  Which account may reach which host is decided
+//! before a stream is opened, from the T3 Connect state; the catalog says
+//! that a device is genuine, not revoked and of this tenant.
+//!
+//! The edge calls the relay's own consumer routes in this process, with a
+//! token only this process and its peers can make and only those routes take.
 
 use std::{collections::BTreeSet, fmt, sync::Arc, time::Duration};
 
@@ -13,42 +16,39 @@ use bytes::Bytes;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use http::{Request, StatusCode, header};
 use http_body_util::{BodyExt, Full, Limited};
-use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde_json::json;
-use t3_connect_core::wire::Origin;
+use t3_connect_core::{jwt::SigningKey, sha256, wire::Origin};
 use t3_connect_store::Tunnel;
 use t3_connect_tunnel::{
-    ConnectorConfiguration, LoopbackOrigin, ORIGIN_PATH, PROFILE_ID, SERVER_PATH_PREFIX,
-    STREAM_PATH, TunnelIo, bridge_config, certificate_pem, profile, write_channel,
+    ConnectorConfiguration, LoopbackOrigin, ORIGIN_PATH, PROFILE_ID, STREAM_PATH, TunnelIo,
+    bridge_config, certificate_pem, profile, write_channel,
 };
 use tokio::sync::watch;
 use tower::ServiceExt;
 use tunnel_catalog::{
-    ApprovedJwk, Catalog, CatalogError, CatalogFixture, CredentialRecord, FixtureDevice, GrantSpec,
+    ApprovedJwk, Catalog, CatalogError, CredentialRecord, FixtureDevice, GrantSpec,
     MembershipRecord, MembershipRole, OidcConfig, OidcVerifier, PermissionSet, PrincipalIdentity,
     RedisCatalog, ServiceSpec, TenantRecord, UserRecord,
 };
-use tunnel_relay::{
-    DeviceKeyProofConfig, EmbeddedIngress, EmbeddedOptions, HTTP_FORWARD_PROFILE_CAPABILITY,
-    HTTP_OPEN_SMALL_256_PENDING_OPERATIONS, HTTP_OPEN_SMALL_256_PENDING_PER_OWNER,
-    HTTP_OPEN_SMALL_256_STREAMS, HttpForwardExport, HttpForwardExports, HttpOpenProfile,
-    HttpWindow, ListenerSocketOptions, Relay, RelayLimits, RelayOptions, RunningRelay,
-};
+use tunnel_http_bridge::BridgeConfig;
+use tunnel_http_forward::Profile;
 use uuid::Uuid;
 
-use crate::keys::Keys;
+use crate::keys::{Keys, State};
 
-const TENANT: Uuid = Uuid::from_u128(0x7433_636f_6e6e_4563_8000_0000_0000_0001);
-const EDGE_USER: Uuid = Uuid::from_u128(0x7433_636f_6e6e_4563_8000_0000_0000_0002);
 const EDGE_ISSUER: &str = "https://edge.t3-connect.invalid";
-/// Accounts sign in to T3 Connect, never to the relay; the verifier does
-/// not know this issuer.
+/// Accounts sign in to T3 Connect, never to the relay; no verifier knows
+/// this issuer.
 const ACCOUNT_ISSUER: &str = "https://accounts.t3-connect.invalid";
-const EDGE_SUBJECT: &str = "edge";
 const EDGE_AUDIENCE: &str = "t3-connect-relay";
-const EDGE_KEY_ID: &str = "edge";
 const OPERATION: &str = "http:invoke";
 const SERVICE_TYPE: &str = "http-forward";
+/// The capability by which a service of the relay names its profile.
+const PROFILE_CAPABILITY: &str = "http_forward_profile";
+
+/// The relay's device sockets, and the one a connector opens first.
+pub(crate) const DEVICE_SOCKETS: &str = "/v1/tunnel/";
+pub(crate) const CONTROL_PATH: &str = "/v1/tunnel/control";
 
 /// A stream outlives the token it was opened with only until the token's
 /// expiry, so a token must outlast the longest stream by its own refresh.
@@ -57,8 +57,6 @@ const TOKEN_REFRESH_MINUTES: i64 = 30;
 /// Until the connector has dialed T3 Code.  Its own dial gives up at five
 /// seconds.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(7);
-/// Device connections at once in their HTTP phase.
-const MAX_CONNECTIONS: usize = 256;
 const CREDENTIAL_YEARS: i64 = 30;
 /// The most the relay takes.
 pub(crate) const MAX_TUNNELS_PER_USER: usize = 64;
@@ -88,119 +86,111 @@ impl fmt::Display for TunnelError {
 
 impl std::error::Error for TunnelError {}
 
+/// The verifier for the token the edge calls the relay's consumer routes
+/// with.  It knows no other issuer, and no other verifier knows this one.
+///
+/// # Errors
+/// Keys that cannot be used.
+pub fn edge_verifier(state: &State) -> Result<OidcVerifier, String> {
+    let key = state.edge_key().map_err(|error| error.to_string())?;
+    let jwk = ApprovedJwk::from_ed25519_der(key.key_id(), key.public().as_bytes())
+        .map_err(|error| error.to_string())?;
+    OidcConfig::new(EDGE_ISSUER, [EDGE_AUDIENCE.to_owned()], vec![jwk])
+        .and_then(OidcVerifier::new)
+        .map_err(|error| error.to_string())
+}
+
+/// The `http-forward/1` profile the relay's consumer routes must serve.
+///
+/// # Errors
+/// Never for the profile as it is written.
+pub fn edge_profile() -> Result<(&'static str, Profile, BridgeConfig), String> {
+    let policies = profile().map_err(|error| format!("tunnel profile: {error:?}"))?;
+    let config = bridge_config().map_err(|error| format!("tunnel limits: {error:?}"))?;
+    Ok((PROFILE_ID, policies, config))
+}
+
+/// What every tenant's edge shares of the relay.
+pub(crate) struct Relay {
+    pub(crate) catalog: Arc<RedisCatalog>,
+    /// Consumer routes that take [`edge_verifier`]'s tokens.
+    pub(crate) consumer: Router,
+    pub(crate) edge_key: SigningKey,
+}
+
+/// One tenant's view of the relay.  Nothing here can name another tenant.
 pub(crate) struct Tunnels {
-    catalog: Arc<RedisCatalog>,
-    ingress: EmbeddedIngress,
-    router: Router,
-    signer: EncodingKey,
+    relay: Arc<Relay>,
+    tenant: Uuid,
     token: watch::Sender<Option<(Arc<str>, DateTime<Utc>)>>,
 }
 
-/// What a fresh catalog namespace starts with.
-pub(crate) fn initial_records() -> CatalogFixture {
-    CatalogFixture {
-        tenants: vec![TenantRecord {
-            tenant_id: TENANT,
-            display_name: "T3 Connect".to_owned(),
-            active: true,
-        }],
-        users: vec![UserRecord {
-            user_id: EDGE_USER,
-            display_name: "T3 Connect edge".to_owned(),
-        }],
-        identities: vec![PrincipalIdentity {
-            issuer: EDGE_ISSUER.to_owned(),
-            subject: EDGE_SUBJECT.to_owned(),
-            user_id: EDGE_USER,
-        }],
-        memberships: vec![MembershipRecord {
-            tenant_id: TENANT,
-            user_id: EDGE_USER,
-            role: MembershipRole::Member,
-            active: true,
-        }],
-        ..CatalogFixture::default()
+/// The catalog's user for a tenant's edge.
+fn edge_user(tenant: Uuid) -> Uuid {
+    let digest = sha256(format!("t3-connect-edge:{tenant}").as_bytes());
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_custom_bytes(id).into_uuid()
+}
+
+/// Make a tenant known to the relay's catalog.
+pub(crate) async fn add_tenant(
+    catalog: &RedisCatalog,
+    tenant: Uuid,
+    name: &str,
+) -> Result<(), CatalogError> {
+    let user_id = edge_user(tenant);
+    catalog
+        .add_tenant(
+            &TenantRecord {
+                tenant_id: tenant,
+                display_name: name.to_owned(),
+                active: true,
+            },
+            &UserRecord {
+                user_id,
+                display_name: "T3 Connect edge".to_owned(),
+            },
+            &PrincipalIdentity {
+                issuer: EDGE_ISSUER.to_owned(),
+                subject: tenant.to_string(),
+                user_id,
+            },
+            &MembershipRecord {
+                tenant_id: tenant,
+                user_id,
+                role: MembershipRole::Member,
+                active: true,
+            },
+        )
+        .await
+}
+
+/// End a tunnel for good.  Its sessions and streams end with it.
+pub(crate) async fn revoke(
+    catalog: &RedisCatalog,
+    tenant: Uuid,
+    tunnel_id: Uuid,
+) -> Result<(), CatalogError> {
+    match catalog.revoke_device(tenant, tunnel_id, Utc::now()).await {
+        // The host never enrolled.
+        Ok(_) | Err(CatalogError::NotFound) => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
 impl Tunnels {
-    pub(crate) async fn start(
-        catalog: Arc<RedisCatalog>,
-        keys: &Keys,
-        relay_host: &str,
-    ) -> Result<(Self, RunningRelay), Box<dyn std::error::Error + Send + Sync>> {
-        // The edge's key lives and dies with this process: nothing outside
-        // it ever sees a token.
-        let edge_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)?;
-        let jwk = ApprovedJwk::from_ed25519_der(EDGE_KEY_ID, edge_key.public_key_raw())?;
-        let verifier = OidcVerifier::new(OidcConfig::new(
-            EDGE_ISSUER,
-            [EDGE_AUDIENCE.to_owned()],
-            vec![jwk],
-        )?)?;
-        let mut options = RelayOptions::new(Arc::new(verifier));
-        options.deployment_incarnation.clone_from(&keys.incarnation);
-        // The profile for 512 streams on one relay, which comes with these
-        // window sizes.  A connector does not ask for its other half, so a
-        // host stays at 64.
-        options.limits = RelayLimits {
-            max_devices_per_user: MAX_TUNNELS_PER_USER,
-            max_streams_per_device: HTTP_OPEN_SMALL_256_STREAMS,
-            max_pending_operations: HTTP_OPEN_SMALL_256_PENDING_OPERATIONS,
-            max_pending_operations_per_owner: HTTP_OPEN_SMALL_256_PENDING_PER_OWNER,
-            max_queue_messages: 512,
-            max_queue_bytes: HttpWindow::RELAY_QUEUE_BYTES,
-            http_window_kib: HttpWindow::MiB1,
-            http_window_large_pool: true,
-            http_open_reservations: true,
-            http_open_profile: HttpOpenProfile::Small256,
-            ..RelayLimits::default()
-        };
-        let profile = profile().map_err(|error| format!("tunnel profile: {error:?}"))?;
-        let config = bridge_config().map_err(|error| format!("tunnel limits: {error:?}"))?;
-        let running = Relay::start_embedded(
-            options,
-            catalog.clone(),
-            None,
-            ListenerSocketOptions {
-                http_forward: Some(HttpForwardExports::new().with_profile(
-                    PROFILE_ID,
-                    HttpForwardExport::new(Arc::new(profile), config),
-                )?),
-                ..ListenerSocketOptions::default()
-            },
-            EmbeddedOptions {
-                device_key_proof: DeviceKeyProofConfig::new(
-                    keys.device_ca_pem.as_bytes(),
-                    [relay_host],
-                )?,
-                path_prefix: Some(SERVER_PATH_PREFIX.to_owned()),
-                max_connections: MAX_CONNECTIONS,
-                drop_request_headers: Vec::new(),
-            },
-        )
-        .await?;
-        let ingress = running
-            .embedded()
-            .ok_or("the relay did not start embedded")?
-            .clone();
-        let tunnels = Self {
-            catalog,
-            router: ingress.router(),
-            ingress,
-            signer: EncodingKey::from_ed_der(&edge_key.serialize_der()),
+    pub(crate) fn new(relay: Arc<Relay>, tenant: Uuid) -> Self {
+        Self {
+            relay,
+            tenant,
             token: watch::Sender::new(None),
-        };
-        Ok((tunnels, running))
-    }
-
-    pub(crate) fn ingress(&self) -> &EmbeddedIngress {
-        &self.ingress
+        }
     }
 
     /// Whether the relay can authorize against its catalog.
     pub(crate) async fn catalog_answers(&self) -> bool {
-        self.catalog.ensure_provisioned().await.is_ok()
+        self.relay.catalog.ensure_provisioned().await.is_ok()
     }
 
     /// Make a tunnel's device known to the relay and describe it to its
@@ -208,23 +198,31 @@ impl Tunnels {
     /// connector tries again.
     pub(crate) async fn enroll(
         &self,
+        state: &State,
         keys: &Keys,
         account: &str,
         tunnel: &Tunnel,
         hostname: String,
+        control_url: String,
     ) -> Result<ConnectorConfiguration, Box<dyn std::error::Error + Send + Sync>> {
         let now = Utc::now();
-        let certificate = keys.device_certificate(tunnel.id, now)?;
-        match self.catalog.device_active(TENANT, tunnel.id).await? {
+        let certificate = state.device_certificate(keys, tunnel.id, now)?;
+        match self
+            .relay
+            .catalog
+            .device_active(self.tenant, tunnel.id)
+            .await?
+        {
             Some(true) => {}
             Some(false) => return Err("the tunnel was revoked".into()),
             None => {
                 let owner = self.owner(keys, account).await?;
                 let fingerprint = tunnel_identity::spki_sha256_from_der(certificate.der())?;
-                self.catalog
+                self.relay
+                    .catalog
                     .add_device(
                         &FixtureDevice {
-                            tenant_id: TENANT,
+                            tenant_id: self.tenant,
                             device_id: tunnel.id,
                             owner_user_id: owner,
                             display_name: "T3 Code host".to_owned(),
@@ -232,7 +230,7 @@ impl Tunnels {
                             last_seen_at: None,
                         },
                         &CredentialRecord {
-                            tenant_id: TENANT,
+                            tenant_id: self.tenant,
                             device_id: tunnel.id,
                             credential_id: tunnel.id,
                             spki_fingerprint: fingerprint.to_hex(),
@@ -246,13 +244,17 @@ impl Tunnels {
                     .await?;
             }
         }
-        let service = self.catalog.read_service(TENANT, tunnel.id, tunnel.id);
+        let service = self
+            .relay
+            .catalog
+            .read_service(self.tenant, tunnel.id, tunnel.id);
         if service.await?.is_none() {
             let mut capabilities = serde_json::Map::new();
-            capabilities.insert(HTTP_FORWARD_PROFILE_CAPABILITY.into(), PROFILE_ID.into());
-            self.catalog
+            capabilities.insert(PROFILE_CAPABILITY.into(), PROFILE_ID.into());
+            self.relay
+                .catalog
                 .add_service(&ServiceSpec {
-                    tenant_id: TENANT,
+                    tenant_id: self.tenant,
                     device_id: tunnel.id,
                     service_id: tunnel.id,
                     service_type: SERVICE_TYPE.to_owned(),
@@ -263,10 +265,11 @@ impl Tunnels {
                 })
                 .await?;
         }
-        self.catalog
+        self.relay
+            .catalog
             .upsert_grant(&GrantSpec {
-                tenant_id: TENANT,
-                principal_id: EDGE_USER,
+                tenant_id: self.tenant,
+                principal_id: edge_user(self.tenant),
                 device_id: tunnel.id,
                 service_id: tunnel.id,
                 permissions: PermissionSet {
@@ -281,7 +284,7 @@ impl Tunnels {
             device_id: tunnel.id,
             service_id: tunnel.id,
             certificate_pem: certificate_pem(certificate.der()),
-            control_path: format!("{SERVER_PATH_PREFIX}/v1/tunnel/control"),
+            control_url,
             hostname,
             origin: loopback(&tunnel.origin).ok_or("the tunnel's origin is not loopback")?,
         })
@@ -295,6 +298,7 @@ impl Tunnels {
         id.copy_from_slice(&digest[..16]);
         let user_id = uuid::Builder::from_custom_bytes(id).into_uuid();
         let added = self
+            .relay
             .catalog
             .add_user(
                 &UserRecord {
@@ -307,7 +311,7 @@ impl Tunnels {
                     user_id,
                 },
                 &MembershipRecord {
-                    tenant_id: TENANT,
+                    tenant_id: self.tenant,
                     user_id,
                     role: MembershipRole::Member,
                     active: true,
@@ -322,17 +326,9 @@ impl Tunnels {
         }
     }
 
-    /// End a tunnel for good.  Its sessions and streams end with it.
+    /// End a tunnel for good.
     pub(crate) async fn revoke(&self, tunnel_id: Uuid) -> Result<(), CatalogError> {
-        match self
-            .catalog
-            .revoke_device(TENANT, tunnel_id, Utc::now())
-            .await
-        {
-            // The host never enrolled.
-            Ok(_) | Err(CatalogError::NotFound) => Ok(()),
-            Err(error) => Err(error),
-        }
+        revoke(&self.relay.catalog, self.tenant, tunnel_id).await
     }
 
     /// Open one byte stream to T3 Code on a host.
@@ -375,13 +371,14 @@ impl Tunnels {
     ) -> Result<http::Response<Body>, TunnelError> {
         let token = self.token().ok_or(TunnelError::Down)?;
         let request = Request::post(format!(
-            "{SERVER_PATH_PREFIX}/v1/devices/{tunnel_id}/services/{tunnel_id}/http{path}"
+            "/v1/devices/{tunnel_id}/services/{tunnel_id}/http{path}"
         ))
         .header(header::HOST, "relay")
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .body(body)
         .map_err(|_| TunnelError::Down)?;
-        match tokio::time::timeout(OPEN_TIMEOUT, self.router.clone().oneshot(request)).await {
+        match tokio::time::timeout(OPEN_TIMEOUT, self.relay.consumer.clone().oneshot(request)).await
+        {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(never)) => match never {},
             Err(_) => Err(TunnelError::Timeout),
@@ -395,20 +392,16 @@ impl Tunnels {
         {
             return Some(token.clone());
         }
-        let mut header = Header::new(Algorithm::EdDSA);
-        header.kid = Some(EDGE_KEY_ID.to_owned());
         let claims = json!({
             "iss": EDGE_ISSUER,
             "aud": EDGE_AUDIENCE,
-            "sub": EDGE_SUBJECT,
+            "sub": self.tenant.to_string(),
             "scope": OPERATION,
             "iat": now.timestamp(),
             "nbf": now.timestamp(),
             "exp": (now + ChronoDuration::hours(TOKEN_HOURS)).timestamp(),
         });
-        let token: Arc<str> = jsonwebtoken::encode(&header, &claims, &self.signer)
-            .ok()?
-            .into();
+        let token: Arc<str> = self.relay.edge_key.sign("JWT", &claims).ok()?.into();
         self.token.send_replace(Some((token.clone(), now)));
         Some(token)
     }
@@ -438,7 +431,7 @@ async fn refusal(tunnel_id: Uuid, response: http::Response<Body>) -> TunnelError
     }
     // A tunnel no connector has used yet is not in the catalog.
     if !matches!(code.as_str(), "DEVICE_OFFLINE" | "DEVICE_NOT_FOUND") {
-        eprintln!("t3-connect-server: tunnel {tunnel_id}: relay refused {status} {code}");
+        tracing::warn!("t3-connect: tunnel {tunnel_id}: relay refused {status} {code}");
     }
     TunnelError::Down
 }

@@ -25,6 +25,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
 };
 use t3_connect_tunnel::TunnelIo;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use uuid::Uuid;
 
 use crate::{
@@ -49,13 +50,14 @@ pub(crate) struct Edge {
 }
 
 impl Edge {
-    pub(crate) fn new(tunnels: Arc<Tunnels>) -> Self {
+    /// Every connection ends when `streams` is cancelled.
+    pub(crate) fn new(tunnels: Arc<Tunnels>, streams: CancellationToken) -> Self {
         Self {
             client: Client::builder(TokioExecutor::new())
                 .pool_idle_timeout(IDLE_TIMEOUT)
                 .pool_timer(hyper_util::rt::TokioTimer::new())
                 .pool_max_idle_per_host(MAX_IDLE_PER_HOST)
-                .build(TunnelConnector(tunnels)),
+                .build(TunnelConnector { tunnels, streams }),
         }
     }
 
@@ -89,7 +91,7 @@ impl Edge {
     pub(crate) async fn forward(
         &self,
         tunnel_id: Uuid,
-        hostname: &str,
+        public_host: &str,
         mut request: Request<Body>,
         client: IpAddr,
         trace_id: &str,
@@ -104,7 +106,7 @@ impl Edge {
         headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
         // The name that was routed, not what the client wrote beside it: T3
         // Code checks what a client signed against this.
-        if let Ok(host) = HeaderValue::try_from(hostname) {
+        if let Ok(host) = HeaderValue::try_from(public_host) {
             headers.insert("x-forwarded-host", host.clone());
             headers.insert(header::HOST, host);
         }
@@ -234,7 +236,10 @@ pub(crate) fn strip_hop_by_hop(headers: &mut HeaderMap) {
 }
 
 #[derive(Clone)]
-struct TunnelConnector(Arc<Tunnels>);
+struct TunnelConnector {
+    tunnels: Arc<Tunnels>,
+    streams: CancellationToken,
+}
 
 impl tower::Service<Uri> for TunnelConnector {
     type Response = TokioIo<TunnelConnection>;
@@ -246,22 +251,27 @@ impl tower::Service<Uri> for TunnelConnector {
     }
 
     fn call(&mut self, uri: Uri) -> Self::Future {
-        let tunnels = self.0.clone();
+        let Self { tunnels, streams } = self.clone();
         Box::pin(async move {
             let id = uri
                 .authority()
                 .map(Authority::host)
                 .and_then(|host| host.parse().ok())
                 .ok_or(TunnelError::Down)?;
-            tunnels
-                .open(id)
-                .await
-                .map(|io| TokioIo::new(TunnelConnection(io)))
+            tunnels.open(id).await.map(|io| {
+                TokioIo::new(TunnelConnection {
+                    io,
+                    ended: Box::pin(streams.cancelled_owned()),
+                })
+            })
         })
     }
 }
 
-struct TunnelConnection(TunnelIo);
+struct TunnelConnection {
+    io: TunnelIo,
+    ended: Pin<Box<WaitForCancellationFutureOwned>>,
+}
 
 impl Connection for TunnelConnection {
     fn connected(&self) -> Connected {
@@ -275,7 +285,11 @@ impl tokio::io::AsyncRead for TunnelConnection {
         cx: &mut Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
+        // Both ways of an HTTP exchange or a WebSocket hang on this one.
+        if self.ended.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(std::io::ErrorKind::ConnectionAborted.into()));
+        }
+        Pin::new(&mut self.io).poll_read(cx, buf)
     }
 }
 
@@ -285,15 +299,15 @@ impl tokio::io::AsyncWrite for TunnelConnection {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
+        Pin::new(&mut self.io).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
+        Pin::new(&mut self.io).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
+        Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
 

@@ -139,7 +139,7 @@ pub(crate) async fn receive(app: &App, client: IpAddr, request: Request<Body>) -
     match accept(app, client, &hook, parts.method, parts.headers, body).await {
         Ok(response) => response,
         Err(failure) => {
-            eprintln!("t3-connect-server: webhook: {failure:?}");
+            tracing::warn!("t3-connect: webhook: {failure:?}");
             error(StatusCode::SERVICE_UNAVAILABLE, "relay_unavailable")
         }
     }
@@ -190,7 +190,11 @@ async fn accept(
     let Some(tunnel) = &environment.tunnel else {
         return Ok(error(StatusCode::NOT_FOUND, "hook_not_found"));
     };
-    let Some(_held) = app.shares.stream(client, &owner.user_id, tunnel.id) else {
+    let held = app
+        .service
+        .shares
+        .stream(client, app.tenant, &owner.user_id, tunnel.id);
+    let Some(_held) = held else {
         return Ok(error(StatusCode::SERVICE_UNAVAILABLE, "relay_busy"));
     };
     let body = if method == Method::GET {
@@ -253,7 +257,7 @@ async fn deliver(
         .sign(
             HOOK_DELIVERY_TYP,
             &HookDelivery {
-                iss: app.config.relay_url.clone(),
+                iss: app.origin.clone(),
                 aud: environment_principal(&owner.environment_id),
                 sub: owner.environment_id.clone(),
                 jti: Uuid::new_v4().to_string(),
@@ -269,7 +273,7 @@ async fn deliver(
     let mut request = Request::builder()
         .method(hook.method.as_str())
         .uri(format!("/api/hooks/{}", hook.path_and_query))
-        .header(header::HOST, app.hostname(&tunnel.endpoint_key));
+        .header(header::HOST, app.public_host(&tunnel.endpoint_key));
     for (name, value) in &hook.headers {
         request = request.header(name, value);
     }
@@ -350,7 +354,7 @@ pub(crate) async fn keep_draining(app: Arc<App>) {
         let endpoints = match app.store.holding().await {
             Ok(endpoints) => endpoints,
             Err(error) => {
-                eprintln!("t3-connect-server: held webhooks: {error}");
+                tracing::warn!("t3-connect: held webhooks: {error}");
                 continue;
             }
         };
@@ -384,7 +388,7 @@ async fn drain(app: &App, endpoint_key: &str) {
             Ok(Some(next)) => next,
             Ok(None) => return,
             Err(error) => {
-                eprintln!("t3-connect-server: held webhooks: {error}");
+                tracing::warn!("t3-connect: held webhooks: {error}");
                 return;
             }
         };
@@ -401,7 +405,7 @@ async fn drain(app: &App, endpoint_key: &str) {
             continue;
         }
         if let Err(error) = app.store.hook_done(endpoint_key, &queued).await {
-            eprintln!("t3-connect-server: held webhooks: {error}");
+            tracing::warn!("t3-connect: held webhooks: {error}");
             return;
         }
     }

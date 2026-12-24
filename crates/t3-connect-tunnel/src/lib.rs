@@ -26,12 +26,9 @@ pub use profile::{
 };
 pub use token::{ConnectorToken, ConnectorTokenError, LoopbackOrigin, OriginError, SECRET_LEN};
 
-/// Prefix of the routes a connector uses to reach its server.  Everything
-/// below it belongs to Agent Uplink; T3 Connect defines nothing there.
-pub const SERVER_PATH_PREFIX: &str = "/agentuplink";
-
 /// `POST`: a connector exchanges its enrollment credential for
-/// [`ConnectorConfiguration`].  `{tunnel_id}` follows.
+/// [`ConnectorConfiguration`].  `{tunnel_id}` follows.  T3 Connect defines
+/// nothing below `/agentuplink`.
 pub const ENROLL_PATH: &str = "/agentuplink/connectors";
 
 /// What a server tells an enrolled connector.
@@ -44,8 +41,8 @@ pub struct ConnectorConfiguration {
     pub service_id: uuid::Uuid,
     /// The device certificate chain for the key both ends derive.
     pub certificate_pem: String,
-    /// The path of the relay's control endpoint on the server's origin.
-    pub control_path: String,
+    /// The relay's control endpoint, a `wss` URL.
+    pub control_url: String,
     /// The public hostname this tunnel serves.
     pub hostname: String,
     pub origin: LoopbackOrigin,

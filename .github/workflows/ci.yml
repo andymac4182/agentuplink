@@ -351,8 +351,10 @@ jobs:
         run: cargo +1.100.1 build --workspace --bins --locked
       - name: Test authoritative Redis catalog and disposable fleet loader
         run: cargo +1.100.1 test -p tunnel-catalog --features fleet-fixture --test redis_catalog --locked -- --ignored
-      - name: Verify the T3 Connect server and its host connector
-        run: cargo +1.100.1 test -p t3-connect-store -p t3-connect-server --locked -- --ignored
+      - name: Verify T3 Connect in the relay, with its host connector
+        run: |
+          cargo +1.100.1 test -p t3-connect-store --locked -- --ignored
+          cargo +1.100.1 test -p tunnel-relay --test t3_connect --locked -- --ignored
       - name: Verify concurrent credential replacement and the shipped CLI handoff
         shell: bash
         env:

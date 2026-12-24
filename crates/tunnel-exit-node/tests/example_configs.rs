@@ -54,6 +54,8 @@ const CLASSIFIED_EXAMPLES: &[(&str, ExampleParser)] = &[
     ("m6-catalog-proxy.toml", ExampleParser::Relay),
     ("m7-cluster-relay.toml", ExampleParser::Relay),
     ("relay.toml", ExampleParser::Relay),
+    ("t3-connect-relay.toml", ExampleParser::Relay),
+    ("t3-connect-tenant.toml", ExampleParser::Relay),
 ];
 
 fn examples_dir() -> PathBuf {

@@ -1,5 +1,9 @@
-//! What the server must keep secret and keep: a lost mint key unlinks every
-//! environment, and a lost connector secret stops every connector.
+//! What the relay must keep secret and keep.
+//!
+//! Every key of every tenant comes from one root secret, so there is one
+//! thing to back up and every relay with it agrees.  A lost root secret
+//! unlinks every environment.  The device authority is beside it: connectors
+//! of all tenants open their sessions at one name.
 
 use std::{
     fmt,
@@ -19,11 +23,9 @@ use t3_connect_tunnel::{SECRET_LEN, device_key_pem};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-const MINT_KEY: &str = "mint-key.pem";
 const DEVICE_CA_KEY: &str = "device-ca-key.pem";
 const DEVICE_CA: &str = "device-ca.pem";
-const SERVER_SECRET: &str = "server-secret";
-const INCARNATION: &str = "deployment-incarnation";
+const ROOT_SECRET: &str = "root-secret";
 
 const CA_YEARS: i32 = 30;
 /// A connector enrolls before every session, so a certificate only has to
@@ -44,7 +46,7 @@ impl fmt::Display for KeysError {
             Self::Io(path, error) => write!(formatter, "{}: {error}", path.display()),
             Self::Exists(path) => write!(
                 formatter,
-                "{} already exists; a new key would unlink every environment",
+                "{} already exists; new keys would unlink every environment",
                 path.display()
             ),
             Self::Invalid(what) => write!(formatter, "the {what} cannot be used"),
@@ -54,31 +56,33 @@ impl fmt::Display for KeysError {
 
 impl std::error::Error for KeysError {}
 
-pub struct Keys {
-    pub(crate) mint: SigningKey,
-    pub(crate) device_ca_pem: String,
+/// The files of `t3_connect.state_dir`.
+pub struct State {
+    root: hmac::Key,
+    device_ca_pem: String,
     device_ca_key: KeyPair,
-    secret: hmac::Key,
-    pub(crate) incarnation: String,
 }
 
-impl fmt::Debug for Keys {
+impl fmt::Debug for State {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("Keys").finish_non_exhaustive()
+        formatter.debug_struct("State").finish_non_exhaustive()
     }
 }
 
-impl Keys {
-    /// Whether a directory already holds this server's keys.
-    pub fn exist(directory: &Path) -> bool {
-        directory.join(MINT_KEY).exists()
+impl State {
+    /// Whether a directory already holds a relay's keys.
+    #[must_use]
+    pub fn exists(directory: &Path) -> bool {
+        directory.join(ROOT_SECRET).exists()
     }
 
     /// Create every file.  Nothing is overwritten.
+    ///
+    /// # Errors
+    /// A file that exists or cannot be written.
     pub fn create(directory: &Path) -> Result<(), KeysError> {
         std::fs::create_dir_all(directory)
             .map_err(|error| KeysError::Io(directory.to_owned(), error))?;
-        let mint = SigningKey::generate_pem().map_err(|_| KeysError::Invalid("new mint key"))?;
         let ca_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65)
             .map_err(|_| KeysError::Invalid("new device authority"))?;
         let now = Utc::now();
@@ -98,14 +102,14 @@ impl Keys {
         let mut secret = Zeroizing::new([0_u8; SECRET_LEN]);
         aws_lc_rs::rand::fill(&mut *secret).map_err(|_| KeysError::Invalid("random source"))?;
 
-        write_new(directory, SERVER_SECRET, &URL_SAFE_NO_PAD.encode(*secret))?;
-        write_new(directory, INCARNATION, &Uuid::new_v4().to_string())?;
         write_new(directory, DEVICE_CA_KEY, &ca_key.serialize_pem())?;
         write_new(directory, DEVICE_CA, &ca.pem())?;
-        // Last, because `exist` looks for it.
-        write_new(directory, MINT_KEY, &mint)
+        // Last, because `exists` looks for it.
+        write_new(directory, ROOT_SECRET, &URL_SAFE_NO_PAD.encode(*secret))
     }
 
+    /// # Errors
+    /// A file that is missing or is not what [`Self::create`] wrote.
     pub fn load(directory: &Path) -> Result<Self, KeysError> {
         let read = |name: &str| {
             let path = directory.join(name);
@@ -115,59 +119,49 @@ impl Keys {
         };
         let secret = Zeroizing::new(
             URL_SAFE_NO_PAD
-                .decode(read(SERVER_SECRET)?.trim())
+                .decode(read(ROOT_SECRET)?.trim())
                 .ok()
                 .filter(|secret| secret.len() == SECRET_LEN)
-                .ok_or(KeysError::Invalid("server secret"))?,
+                .ok_or(KeysError::Invalid("root secret"))?,
         );
         Ok(Self {
-            mint: SigningKey::from_pem(&read(MINT_KEY)?)
-                .map_err(|_| KeysError::Invalid("mint key"))?,
+            root: hmac::Key::new(hmac::HMAC_SHA256, &secret),
             device_ca_key: KeyPair::from_pem(&read(DEVICE_CA_KEY)?)
                 .map_err(|_| KeysError::Invalid("device authority key"))?,
             device_ca_pem: read(DEVICE_CA)?.to_string(),
-            secret: hmac::Key::new(hmac::HMAC_SHA256, &secret),
-            incarnation: read(INCARNATION)?.trim().to_owned(),
         })
     }
 
-    /// A keyed digest for one purpose.
-    pub(crate) fn derive(&self, purpose: &str, value: &str) -> [u8; SECRET_LEN] {
-        let mut context = hmac::Context::with_key(&self.secret);
-        context.update(&(purpose.len() as u64).to_be_bytes());
-        context.update(purpose.as_bytes());
-        context.update(value.as_bytes());
-        let mut digest = [0; SECRET_LEN];
-        digest.copy_from_slice(context.sign().as_ref());
-        digest
+    /// What device certificates chain to.
+    #[must_use]
+    pub fn device_ca_pem(&self) -> &str {
+        &self.device_ca_pem
     }
 
-    /// The secret of a tunnel's connector.  It is not stored: whoever holds
-    /// Redis but not this directory cannot impersonate a host.
-    pub(crate) fn connector_secret(&self, tunnel_id: Uuid) -> Zeroizing<[u8; SECRET_LEN]> {
-        Zeroizing::new(self.derive("connector", &tunnel_id.simple().to_string()))
+    /// The key the edge proves itself to the relay with.
+    pub(crate) fn edge_key(&self) -> Result<SigningKey, KeysError> {
+        signing_key(&derive(&self.root, "edge", ""))
     }
 
-    /// 16 hex characters that name an environment's public endpoint.
-    pub(crate) fn endpoint_key(&self, user_id: &str, environment_id: &str) -> String {
-        let digest = self.derive(
-            "endpoint",
-            &format!("{}:{user_id}{environment_id}", user_id.len()),
-        );
-        digest[..8]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+    pub(crate) fn tenant(&self, tenant: Uuid, generation: u32) -> Result<Keys, KeysError> {
+        let secret = derive(&self.root, "tenant", &format!("{tenant}:{generation}"));
+        let secret = hmac::Key::new(hmac::HMAC_SHA256, &*secret);
+        Ok(Keys {
+            mint: signing_key(&derive(&secret, "mint", ""))?,
+            sign_in: signing_key(&derive(&secret, "sign-in", ""))?,
+            secret,
+        })
     }
 
     /// A certificate for the key a tunnel's connector derives.
     pub(crate) fn device_certificate(
         &self,
+        keys: &Keys,
         tunnel_id: Uuid,
         now: DateTime<Utc>,
     ) -> Result<rcgen::Certificate, KeysError> {
         const FAILED: KeysError = KeysError::Invalid("device certificate");
-        let key = KeyPair::from_pem(&device_key_pem(&self.connector_secret(tunnel_id)))
+        let key = KeyPair::from_pem(&device_key_pem(&keys.connector_secret(tunnel_id)))
             .map_err(|_| FAILED)?;
         let mut params = CertificateParams::default();
         params
@@ -188,6 +182,54 @@ impl Keys {
             .map_err(|_| FAILED)?;
         params.signed_by(&key, &issuer).map_err(|_| FAILED)
     }
+}
+
+/// One tenant's keys.  None of them is any other tenant's.
+pub(crate) struct Keys {
+    /// Signs what environments and clients check.
+    pub(crate) mint: SigningKey,
+    /// Signs ID tokens and nothing an environment would take.
+    pub(crate) sign_in: SigningKey,
+    secret: hmac::Key,
+}
+
+impl Keys {
+    /// A keyed digest for one purpose.
+    pub(crate) fn derive(&self, purpose: &str, value: &str) -> [u8; SECRET_LEN] {
+        *derive(&self.secret, purpose, value)
+    }
+
+    /// The secret of a tunnel's connector.  It is not stored: whoever holds
+    /// Redis but not the state directory cannot impersonate a host.
+    pub(crate) fn connector_secret(&self, tunnel_id: Uuid) -> Zeroizing<[u8; SECRET_LEN]> {
+        derive(&self.secret, "connector", &tunnel_id.simple().to_string())
+    }
+
+    /// 16 hex characters that name an environment's public endpoint.
+    pub(crate) fn endpoint_key(&self, user_id: &str, environment_id: &str) -> String {
+        let digest = self.derive(
+            "endpoint",
+            &format!("{}:{user_id}{environment_id}", user_id.len()),
+        );
+        digest[..8]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+}
+
+fn derive(key: &hmac::Key, purpose: &str, value: &str) -> Zeroizing<[u8; SECRET_LEN]> {
+    let mut context = hmac::Context::with_key(key);
+    context.update(&(purpose.len() as u64).to_be_bytes());
+    context.update(purpose.as_bytes());
+    context.update(value.as_bytes());
+    let mut digest = Zeroizing::new([0; SECRET_LEN]);
+    digest.copy_from_slice(context.sign().as_ref());
+    digest
+}
+
+fn signing_key(seed: &[u8; SECRET_LEN]) -> Result<SigningKey, KeysError> {
+    SigningKey::from_seed(seed).map_err(|_| KeysError::Invalid("derived key"))
 }
 
 /// Whole days, starting yesterday so that a host whose clock is behind
@@ -228,36 +270,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keys_are_created_once_and_read_back() {
+    fn one_secret_gives_every_tenant_its_own_keys() {
         let directory = std::env::temp_dir().join(format!("t3-connect-keys-{}", Uuid::new_v4()));
-        assert!(!Keys::exist(&directory));
-        Keys::create(&directory).unwrap();
-        assert!(Keys::exist(&directory));
+        assert!(!State::exists(&directory));
+        State::create(&directory).unwrap();
+        assert!(State::exists(&directory));
         assert!(matches!(
-            Keys::create(&directory),
+            State::create(&directory),
             Err(KeysError::Exists(_))
         ));
-        let (first, second) = (
-            Keys::load(&directory).unwrap(),
-            Keys::load(&directory).unwrap(),
-        );
-        let id = Uuid::new_v4();
-        assert_eq!(*first.connector_secret(id), *second.connector_secret(id));
-        assert_ne!(
-            *first.connector_secret(id),
-            *first.connector_secret(Uuid::new_v4())
-        );
+        let state = State::load(&directory).unwrap();
+        let (ann, bob, id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let keys = |tenant, generation| state.tenant(tenant, generation).unwrap();
+        let first = keys(ann, 1);
+        let again = State::load(&directory).unwrap().tenant(ann, 1).unwrap();
+        assert_eq!(first.mint.public(), again.mint.public());
+        assert_eq!(first.connector_secret(id), again.connector_secret(id));
+        assert_ne!(first.mint.public(), first.sign_in.public());
+        for other in [keys(bob, 1), keys(ann, 2)] {
+            assert_ne!(first.mint.public(), other.mint.public());
+            assert_ne!(first.sign_in.public(), other.sign_in.public());
+            assert_ne!(first.connector_secret(id), other.connector_secret(id));
+            assert_ne!(first.endpoint_key("u", "e"), other.endpoint_key("u", "e"));
+        }
         assert_eq!(first.endpoint_key("u", "e").len(), 16);
         assert_ne!(first.endpoint_key("u", "e"), first.endpoint_key("ue", ""));
-        first.device_certificate(id, Utc::now()).unwrap();
+        state.device_certificate(&first, id, Utc::now()).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(directory.join(MINT_KEY))
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o600);
+            let file = std::fs::metadata(directory.join(ROOT_SECRET)).unwrap();
+            assert_eq!(file.permissions().mode() & 0o777, 0o600);
         }
         std::fs::remove_dir_all(&directory).unwrap();
     }

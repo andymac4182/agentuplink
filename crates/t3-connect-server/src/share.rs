@@ -1,9 +1,11 @@
 //! How much one client, account or host may hold at once.
 //!
-//! The relay under the edge carries a fixed number of streams for everyone,
-//! and anyone who knows a host name can open one.  Each holder counts
-//! against every share it is part of, so no single one can use up what the
-//! others need.
+//! The edge carries a fixed number of streams for everyone, and anyone who
+//! knows a host name can open one.  Each holder counts against every share
+//! it is part of, so no single one can use up what the others need.
+//!
+//! Tenants share one pool, and each has a few places in it that no other
+//! tenant can take.
 
 use std::{
     collections::HashMap,
@@ -18,9 +20,12 @@ use http_body_util::BodyExt;
 use tokio::{sync::watch, time::Instant};
 use uuid::Uuid;
 
-/// Streams for clients of the edge, of the relay's 512.  The rest is for
+/// Streams for clients of the edge, of the 512 its routes admit.  The rest is for
 /// idle connections and for the server's own requests to hosts.
 const PUBLIC: usize = 384;
+/// The most of them that are kept for tenants that hold none.
+const RESERVED: usize = PUBLIC / 2;
+const RESERVED_PER_TENANT: usize = 32;
 const PER_ACCOUNT: usize = 128;
 /// Of the 64 streams a host takes.
 const PER_TUNNEL: usize = 48;
@@ -33,6 +38,10 @@ const CONNECTIONS_PER_CLIENT: usize = 256;
 /// connector enrolled from, and every other network together.
 const SOCKETS_PER_KNOWN: usize = 16;
 const SOCKETS_OF_OTHERS: usize = 8;
+/// One for control and one for data.
+const SOCKETS_PER_CONNECTOR: usize = 2;
+/// A connector has a second data socket for a moment when it changes them.
+const SOCKETS_TO_SPARE: usize = 16;
 /// The relay closes a socket that takes longer to prove its key.
 const PROOF_TIME: Duration = Duration::from_secs(10);
 /// Longer than any session goes without a new data socket.
@@ -62,14 +71,19 @@ impl fmt::Display for Network {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum Share {
-    Public,
-    Account(Arc<str>),
+    /// A place that only this tenant can have.
+    Reserved(Uuid),
+    /// A place that any tenant can have.
+    Common,
+    Account(Uuid, Arc<str>),
     Tunnel(Uuid),
     Client(Network),
     ClientOfTunnel(Network, Uuid),
     Connections(Network),
     /// `None` is every network no connector enrolled from.
     Sockets(Option<Network>),
+    /// A connector's socket for as long as it lasts.
+    Connectors,
 }
 
 #[derive(Debug)]
@@ -111,16 +125,26 @@ impl Drop for Held {
 
 pub(crate) struct Shares {
     counts: Arc<Counts>,
+    tenants: watch::Sender<usize>,
     /// Networks with a connector, and when it was last heard of.
     known: watch::Sender<HashMap<Network, Instant>>,
+    connectors: usize,
 }
 
 impl Shares {
-    pub(crate) fn new() -> Self {
+    /// With room for the sockets of this many connectors.
+    pub(crate) fn new(connectors: usize) -> Self {
         Self {
+            connectors: connectors * SOCKETS_PER_CONNECTOR + SOCKETS_TO_SPARE,
             counts: Arc::new(Counts(watch::Sender::new(HashMap::new()))),
+            tenants: watch::Sender::new(1),
             known: watch::Sender::new(HashMap::new()),
         }
+    }
+
+    /// How many tenants there are to keep places for.
+    pub(crate) fn divide_between(&self, tenants: usize) {
+        self.tenants.send_replace(tenants.max(1));
     }
 
     /// Take one of each, or nothing.
@@ -143,15 +167,27 @@ impl Shares {
     }
 
     /// One request of a client to a host, WebSockets included.
-    pub(crate) fn stream(&self, client: IpAddr, account: &str, tunnel: Uuid) -> Option<Held> {
+    pub(crate) fn stream(
+        &self,
+        client: IpAddr,
+        tenant: Uuid,
+        account: &str,
+        tunnel: Uuid,
+    ) -> Option<Held> {
         let client = Network::of(client);
-        self.take(vec![
-            (Share::Public, PUBLIC),
-            (Share::Account(account.into()), PER_ACCOUNT),
-            (Share::Tunnel(tunnel), PER_TUNNEL),
-            (Share::Client(client), PER_CLIENT),
-            (Share::ClientOfTunnel(client, tunnel), PER_CLIENT_AND_TUNNEL),
-        ])
+        let tenants = *self.tenants.borrow();
+        let reserved = (RESERVED / tenants).min(RESERVED_PER_TENANT);
+        let common = PUBLIC - reserved * tenants;
+        let place = |place| {
+            self.take(vec![
+                place,
+                (Share::Account(tenant, account.into()), PER_ACCOUNT),
+                (Share::Tunnel(tunnel), PER_TUNNEL),
+                (Share::Client(client), PER_CLIENT),
+                (Share::ClientOfTunnel(client, tunnel), PER_CLIENT_AND_TUNNEL),
+            ])
+        };
+        place((Share::Reserved(tenant), reserved)).or_else(|| place((Share::Common, common)))
     }
 
     pub(crate) fn connection(&self, peer: IpAddr) -> Option<Held> {
@@ -169,8 +205,8 @@ impl Shares {
         });
     }
 
-    /// Whether a connector's socket may start to prove its key.
-    pub(crate) fn device_socket(&self, client: IpAddr) -> bool {
+    /// A place for a connector's socket that may start to prove its key.
+    pub(crate) fn device_socket(&self, client: IpAddr) -> Option<Held> {
         let network = Network::of(client);
         let known = self.known.send_if_modified(|known| {
             known
@@ -184,14 +220,13 @@ impl Shares {
         } else {
             (Share::Sockets(None), SOCKETS_OF_OTHERS)
         };
-        let Some(held) = self.take(vec![share]) else {
-            return false;
-        };
+        let socket = self.take(vec![(Share::Connectors, self.connectors)])?;
+        let unproven = self.take(vec![share])?;
         tokio::spawn(async move {
             tokio::time::sleep(PROOF_TIME).await;
-            drop(held);
+            drop(unproven);
         });
-        true
+        Some(socket)
     }
 }
 
@@ -213,9 +248,10 @@ mod tests {
 
     #[test]
     fn one_client_leaves_a_host_and_the_server_room() {
-        let shares = Shares::new();
+        let shares = Shares::new(100);
         let (one, two) = (Uuid::new_v4(), Uuid::new_v4());
-        let take = |client, account, tunnel| shares.stream(ip(client), account, tunnel);
+        let tenant = Uuid::new_v4();
+        let take = |client, account, tunnel| shares.stream(ip(client), tenant, account, tunnel);
         let mut held: Vec<_> = (0..PER_CLIENT_AND_TUNNEL)
             .map(|_| take("203.0.113.9", "ann", one).unwrap())
             .collect();
@@ -232,16 +268,51 @@ mod tests {
         assert!(take("203.0.113.9", "ann", one).is_some());
     }
 
+    #[test]
+    fn a_greedy_tenant_leaves_every_other_one_its_places() {
+        let shares = Shares::new(100);
+        shares.divide_between(3);
+        let (greedy, modest) = (Uuid::new_v4(), Uuid::new_v4());
+        let client = |n: usize| IpAddr::from([10, 0, u8::try_from(n % 250).unwrap(), 1]);
+        let open = |tenant, n: usize| {
+            shares.stream(
+                client(n),
+                tenant,
+                &format!("account {}", n / 40),
+                Uuid::new_v4(),
+            )
+        };
+        let held: Vec<_> = (0..PUBLIC * 2).filter_map(|n| open(greedy, n)).collect();
+        assert_eq!(held.len(), PUBLIC - 2 * RESERVED_PER_TENANT);
+        let kept: Vec<_> = (0..PUBLIC).filter_map(|n| open(modest, n)).collect();
+        assert_eq!(kept.len(), RESERVED_PER_TENANT);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn strangers_cannot_take_the_sockets_of_connectors() {
-        let shares = Shares::new();
+        let shares = Shares::new(100);
+        let open = |client| shares.device_socket(ip(client)).is_some();
         for _ in 0..SOCKETS_OF_OTHERS {
-            assert!(shares.device_socket(ip("203.0.113.1")));
+            assert!(open("203.0.113.1"));
         }
-        assert!(!shares.device_socket(ip("203.0.113.2")));
+        assert!(!open("203.0.113.2"));
         shares.enrolled(ip("203.0.113.3"));
-        assert!(shares.device_socket(ip("203.0.113.3")));
+        assert!(open("203.0.113.3"));
         tokio::time::sleep(PROOF_TIME * 2).await;
-        assert!(shares.device_socket(ip("203.0.113.2")));
+        assert!(open("203.0.113.2"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connectors_leave_the_relay_room_for_other_devices() {
+        let shares = Shares::new(1);
+        shares.enrolled(ip("203.0.113.3"));
+        let mut open = Vec::new();
+        while let Some(held) = shares.device_socket(ip("203.0.113.3")) {
+            open.push(held);
+            tokio::time::sleep(PROOF_TIME * 2).await;
+        }
+        assert_eq!(open.len(), SOCKETS_PER_CONNECTOR + SOCKETS_TO_SPARE);
+        open.pop();
+        assert!(shares.device_socket(ip("203.0.113.3")).is_some());
     }
 }
