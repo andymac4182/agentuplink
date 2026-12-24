@@ -1198,6 +1198,16 @@ a 1 MiB body, its head and its record framing cross without waiting a
 round trip for more credit. The pool and every reserved floor stay the
 same. An older peer omits the capability and keeps 1,024 KiB. An exit
 rejects a duplicate selection or one outside this profile.
+The complete profile can also select one `http-response-growth-4m-v1`.
+When a local proxy reply declares more than 1 MiB, the owner can raise
+that stream's credit once with an ordinary WINDOW_UPDATE. The new window
+is at most 4 MiB and the declared length. Growth uses only the pool's
+bytes beyond those that let the next stream open with a whole first
+window, so usually one reply at a time can grow. Further streams opened
+beside it can start with 512 KiB. The exit raises its own replay limit
+under the same rule, from the credit beyond acknowledged bytes. The
+32 MiB pool, the reserved floors and the 128-frame replay table do not
+change. The owner does not raise credit during a freeze or recovery.
 Both peers charge the reserved floors and enforce the pool independently. A 256 KiB grant is a possible
 share under pressure, not a configuration value. DATA framing,
 duplicate checks, control reservations, ACK, WINDOW_UPDATE and
@@ -1249,7 +1259,7 @@ Proposed starting limits, to validate through load testing:
 | Control message | 32 KiB |
 | Concurrent streams per connector session | 64 by default, up to 256 for a negotiated local HTTP proxy |
 | Tracked stream entries, including pending admission and terminal tombstones | 128 by default, 512 on the 256-stream profile, subject to the separate roster and byte caps |
-| Per-stream outstanding payload | 1 MiB |
+| Per-stream outstanding payload | 1 MiB; 4 MiB for one negotiated large reply |
 | Session-wide outstanding payload across both directions | 8 MiB |
 | Simultaneous rotation candidates per connector | 1 |
 

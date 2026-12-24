@@ -2843,6 +2843,7 @@ async fn http_forward_route_inner(
         _ => {
             let watch = watches_principal_sessions(&export)
                 .then(|| (validated.consumer.clone(), grant.tenant_id));
+            let bodyless_reply = request.method() == http::Method::HEAD;
             let opening = match (is_http_proxy, request.method(), declared) {
                 (false, _, _) => HttpOpening::Ordinary,
                 (true, &http::Method::GET | &http::Method::HEAD, None | Some(0))
@@ -2890,6 +2891,7 @@ async fn http_forward_route_inner(
             let key = registration.base.key.clone();
             let stream_id = registration.base.stream_id;
             let operation_id = registration.base.operation_id.clone();
+            let growth = (key.clone(), operation_id.clone());
             let mut cleanup =
                 state
                     .handle
@@ -2968,6 +2970,15 @@ async fn http_forward_route_inner(
             if let Some(refused) = refused_open_response(refusal) {
                 return refused;
             }
+            if is_http_proxy
+                && !bodyless_reply
+                && let Some(declared) = large_reply_length(&response)
+            {
+                let (key, operation_id) = growth;
+                state
+                    .handle
+                    .grow_http_response(key, stream_id, operation_id, declared);
+            }
             // A bridge failure has a GatewayError extension. Count only
             // completed origin heads, including application error statuses.
             if is_http_proxy && response.extensions().get::<GatewayError>().is_none() {
@@ -2998,6 +3009,18 @@ fn refused_open_response(open_refusal: Option<&'static str>) -> Option<Response>
         crate::metrics::count_local_rotation_freeze("http-forward");
     }
     Some(response)
+}
+
+/// The declared body length, when it is larger than any first window.
+fn large_reply_length<B>(response: &axum::http::Response<B>) -> Option<u64> {
+    response
+        .headers()
+        .get(http::header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()
+        .filter(|&len| len > tunnel_protocol::HttpWindow::MiB1.bytes() as u64)
 }
 
 fn interrupted_with_unknown_outcome<B>(response: &axum::http::Response<B>) -> bool {

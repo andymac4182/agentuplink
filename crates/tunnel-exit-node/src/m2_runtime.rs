@@ -412,6 +412,7 @@ pub(super) async fn connect_m2(
     for feature in [
         tunnel_protocol::HTTP_WINDOW_FRAMING_FEATURE,
         tunnel_protocol::http_open::UPLOAD_FEATURE,
+        tunnel_protocol::HTTP_RESPONSE_GROWTH_FEATURE,
     ] {
         accepted_small_256_extension(negotiated_small_256, &welcome, feature)?;
     }
@@ -531,6 +532,7 @@ fn m2_hello(config: &RuntimeConfig) -> ControlMessage {
         features.push(tunnel_protocol::http_open::TERMINAL_ACK_FEATURE.to_owned());
         features.push(tunnel_protocol::HTTP_WINDOW_FRAMING_FEATURE.to_owned());
         features.push(tunnel_protocol::http_open::UPLOAD_FEATURE.to_owned());
+        features.push(tunnel_protocol::HTTP_RESPONSE_GROWTH_FEATURE.to_owned());
     }
     // M3-16: this connector handles `PRINCIPAL_SESSIONS_END`; a relay sends
     // it only to connectors that say so.
@@ -2389,6 +2391,8 @@ struct M2Actor {
     http_open_256_enabled: bool,
     /// Whether larger declared POSTs can also use an opening offer.
     http_open_uploads: bool,
+    /// Whether the owner can raise a large reply's credit after its head.
+    http_response_growth: bool,
     /// Whether the owner selected the HTTP stream-reclaim notice as part of
     /// the exact small-256 profile. Legacy sessions never emit it.
     http_reclaim_enabled: bool,
@@ -2600,6 +2604,11 @@ async fn run_m2_session(
         &welcome,
         tunnel_protocol::HTTP_WINDOW_FRAMING_FEATURE,
     )?;
+    let http_response_growth = accepted_small_256_extension(
+        http_open_256_enabled,
+        &welcome,
+        tunnel_protocol::HTTP_RESPONSE_GROWTH_FEATURE,
+    )?;
     let http_open_uploads = accepted_small_256_extension(
         http_open_256_enabled,
         &welcome,
@@ -2713,6 +2722,7 @@ async fn run_m2_session(
         http_open_enabled,
         http_open_256_enabled,
         http_open_uploads,
+        http_response_growth,
         http_reclaim_enabled,
         http_terminal_ack_enabled,
         max_roster_entries: if http_open_256_enabled {
@@ -6162,7 +6172,7 @@ impl M2Actor {
         } else {
             (replay_bytes, replay_frames)
         };
-        let limits = SequenceLimits::new(
+        let mut limits = SequenceLimits::new(
             tunnel_protocol::sequence::DEFAULT_MAX_REPLAY_FRAMES.min(replay_frames),
             tunnel_protocol::sequence::DEFAULT_MAX_REPLAY_BYTES
                 .max(framed)
@@ -6172,6 +6182,11 @@ impl M2Actor {
                 .max(framed)
                 .min(replay_bytes),
         );
+        if http_export.is_some() && self.http_response_growth {
+            // The stream's own response limit still applies until it grows.
+            limits.max_replay_frames = tunnel_protocol::sequence::MAX_REPLAY_FRAMES;
+            limits.max_replay_bytes = tunnel_protocol::HttpWindow::GROWN_BYTES;
+        }
         let sequence = StreamState::with_credits_and_limits(
             open.stream_id,
             initial_credit,
@@ -8384,6 +8399,9 @@ impl M2Actor {
                 self.http_abort(stream_id, peer_reset_reason.unwrap_or(M2_RESET_PROTOCOL));
             }
             self.handle_peer_reset(stream_id).await?;
+        }
+        if http_stream && frame_kind == FrameKind::WindowUpdate {
+            self.grow_response_limit(stream_id);
         }
         if http_stream && matches!(frame_kind, FrameKind::Ack | FrameKind::WindowUpdate) {
             self.retry_http_parked(stream_id).await?;
@@ -12087,6 +12105,7 @@ mod tests {
             http_window_large_pool: false,
             http_window_framing: false,
             http_open_uploads: false,
+            http_response_growth: false,
             http_open_enabled: false,
             http_open_256_enabled: false,
             http_reclaim_enabled: false,

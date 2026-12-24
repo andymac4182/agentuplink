@@ -721,6 +721,47 @@ impl M2Actor {
         budget.local_replay_limit(negotiated)
     }
 
+    /// Follow the owner's larger credit for one reply, within this exit's
+    /// own replay pool.
+    ///
+    /// Growth usually arrives while the whole first window is in flight, so
+    /// bytes already sent must not count against it. The owner consumes no
+    /// byte before acknowledging it, so credit beyond acknowledged bytes
+    /// never exceeds the owner's window. It reaches that window as the
+    /// owner's acknowledgements and returned credit meet.
+    pub(super) fn grow_response_limit(&mut self, stream_id: u64) {
+        if !self.http_response_growth {
+            return;
+        }
+        let Some((current, window)) = self.streams.get(&stream_id).and_then(|stream| {
+            let sent = stream.sequence.direction(Direction::ConnectorToRelay);
+            let acknowledged = sent.sent_bytes().saturating_sub(sent.replay_bytes() as u64);
+            let window = sent.send_credit().saturating_sub(acknowledged);
+            let limit = stream.http.as_ref()?.response_limit?;
+            (!stream.terminal()).then_some((limit, usize::try_from(window).unwrap_or(usize::MAX)))
+        }) else {
+            return;
+        };
+        if window <= current {
+            return;
+        }
+        let mut budget = tunnel_http_bridge::stream::ResponseBudget::extended_large_256();
+        for stream in self.streams.values().filter(|stream| !stream.terminal()) {
+            if let Some(limit) = stream.http.as_ref().and_then(|http| http.response_limit) {
+                budget.reserve(limit);
+            }
+        }
+        let target = window.min(tunnel_protocol::HttpWindow::GROWN_BYTES);
+        let grown = budget.grow(current, target);
+        if let Some(http) = self
+            .streams
+            .get_mut(&stream_id)
+            .and_then(|stream| stream.http.as_mut())
+        {
+            http.response_limit = Some(grown);
+        }
+    }
+
     /// Build the HTTP state for an admitted stream and start its exchange
     /// task.  The handler is only invoked after a validated request head,
     /// which can only arrive after the stream's authorization is confirmed.
@@ -3859,6 +3900,100 @@ mod tests {
 
         actor.http_window = tunnel_protocol::HttpWindow::MiB1;
         assert_eq!(actor.response_limit(1024 * 1024), 1024 * 1024);
+    }
+
+    #[test]
+    fn a_response_limit_follows_only_negotiated_credit_beyond_the_window() {
+        let (mut actor, ..) = super::super::tests::test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let window = 1024 * 1024;
+        let direction = Direction::ConnectorToRelay;
+        for id in 1..=4 {
+            let mut http = state().0;
+            // One large reply beside smaller ones.
+            http.response_limit = Some(if id == 1 { window } else { 84 * 1024 });
+            actor.streams.insert(id, http_stream(Some(http)));
+        }
+        let limit =
+            |actor: &M2Actor, id: u64| actor.streams[&id].http.as_ref().unwrap().response_limit;
+        let credit = |actor: &mut M2Actor, id: u64, bytes: usize| {
+            let update = Frame::window_update(1, 1, 1, bytes as u64);
+            let sequence = &mut actor.streams.get_mut(&id).unwrap().sequence;
+            sequence
+                .receive_frame(Direction::RelayToConnector, &update)
+                .expect("credit update");
+            assert_eq!(sequence.direction(direction).send_credit(), bytes as u64);
+            actor.grow_response_limit(id);
+        };
+        credit(&mut actor, 1, 1 << 30);
+        assert_eq!(limit(&actor, 1), Some(window), "not negotiated");
+        actor.http_response_growth = true;
+        credit(&mut actor, 2, 84 * 1024);
+        assert_eq!(
+            limit(&actor, 2),
+            Some(84 * 1024),
+            "ordinary returned credit"
+        );
+        // An owner that raises every stream still meets the exit's pool.
+        for id in 1..=4 {
+            credit(&mut actor, id, (1 << 30) + id as usize);
+        }
+        let limits: Vec<_> = (1..=4).map(|id| limit(&actor, id).unwrap()).collect();
+        assert!(limits[0] > window && limits[0] <= tunnel_protocol::HttpWindow::GROWN_BYTES);
+        let floors = 252 * tunnel_protocol::http_open::POST_EARLY_BYTES;
+        assert!(
+            limits.iter().sum::<usize>() + floors <= tunnel_protocol::HttpWindow::LARGE_POOL_BYTES
+        );
+    }
+
+    #[test]
+    fn a_response_limit_grows_while_the_whole_first_window_is_in_flight() {
+        use tunnel_protocol::HttpWindow;
+        let first = HttpWindow::FRAMED_MIB1_BYTES;
+        let direction = Direction::ConnectorToRelay;
+        for others in 0..=1 {
+            let (mut actor, ..) =
+                super::super::tests::test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+            actor.http_response_growth = true;
+            let mut owner = tunnel_http_bridge::stream::ResponseBudget::extended_large_256();
+            for id in 1..=1 + others {
+                let mut http = state().0;
+                http.response_limit = Some(first);
+                actor.streams.insert(id, http_stream(Some(http)));
+                owner.reserve(first);
+            }
+            let limits = tunnel_protocol::SequenceLimits::new(
+                128,
+                HttpWindow::GROWN_BYTES,
+                128,
+                HttpWindow::GROWN_BYTES,
+            );
+            let sequence = &mut actor.streams.get_mut(&1).unwrap().sequence;
+            *sequence = tunnel_protocol::StreamState::with_credits_and_limits(
+                1,
+                first as u64,
+                first as u64,
+                limits,
+            )
+            .expect("sequence");
+            let mut sent = 0;
+            while sent < first {
+                let size = (first - sent).min(MAX_PAYLOAD_LEN);
+                let next = sequence.direction(direction).last_emitted() + 1;
+                let frame = Frame::data(1, 1, 1, next, 0, vec![0; size]);
+                sequence.send_frame(direction, &frame).expect("in flight");
+                sent += size;
+            }
+            // The owner raised its window when it saw the reply head.
+            let grown = owner.grow(first, HttpWindow::GROWN_BYTES);
+            assert!(grown > first);
+            let update = Frame::window_update(1, 1, 1, grown as u64);
+            sequence
+                .receive_frame(Direction::RelayToConnector, &update)
+                .expect("growth credit");
+            actor.grow_response_limit(1);
+            let limit = actor.streams[&1].http.as_ref().unwrap().response_limit;
+            assert_eq!(limit, Some(grown), "{others} other streams");
+        }
     }
 
     #[tokio::test]

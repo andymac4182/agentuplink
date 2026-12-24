@@ -189,6 +189,8 @@ pub(crate) struct WelcomeM2Params<'a> {
     pub http_window_large_pool: bool,
     /// Framing room on the 1 MiB grant, inside the small-256 profile only.
     pub http_window_framing: bool,
+    /// One large reply can grow inside the same pool, in small-256 only.
+    pub http_response_growth: bool,
 }
 
 pub fn welcome_m2(params: WelcomeM2Params<'_>) -> ControlMessage {
@@ -228,6 +230,11 @@ pub fn welcome_m2(params: WelcomeM2Params<'_>) -> ControlMessage {
                 welcome
                     .supported_features
                     .push(tunnel_protocol::http_open::UPLOAD_FEATURE.to_owned());
+            }
+            if params.http_response_growth {
+                welcome
+                    .supported_features
+                    .push(tunnel_protocol::HTTP_RESPONSE_GROWTH_FEATURE.to_owned());
             }
             if params.http_open_reclaim {
                 welcome

@@ -19,6 +19,9 @@ pub const HTTP_WINDOW_LARGE_POOL_FEATURE: &str = "http-window-pool-32m-v1";
 /// inside the complete small-256 profile. Its name is outside the `max` family
 /// because older peers treat an unknown ceiling there as a conflict.
 pub const HTTP_WINDOW_FRAMING_FEATURE: &str = "http-window-framing-64k-v1";
+/// The owner can raise one reply's credit to [`HttpWindow::GROWN_BYTES`]
+/// after its head declares a larger body. Valid only inside small-256.
+pub const HTTP_RESPONSE_GROWTH_FEATURE: &str = "http-response-growth-4m-v1";
 
 /// One of the bounded HTTP forwarding window profiles.
 ///
@@ -47,6 +50,10 @@ impl HttpWindow {
     /// A 1 MiB grant with room for the head, record headers and END. At
     /// exactly 1 MiB a 1 MiB body always waits one more round trip for credit.
     pub const FRAMED_MIB1_BYTES: usize = Self::MIB1_BYTES + 64 * 1024;
+
+    /// The most unacknowledged reply bytes one grown stream can hold. At
+    /// 64 KiB per frame this is half of the replay table.
+    pub const GROWN_BYTES: usize = 4 * Self::MIB1_BYTES;
 
     const STANDARD_BYTES: usize = 128 * 1024;
     const KIB512_BYTES: usize = 512 * 1024;

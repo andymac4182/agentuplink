@@ -25,7 +25,10 @@ pub const HTTP_WINDOW_CAPS: [(&str, usize); 4] = [
 
 pub mod http_open;
 pub mod http_window;
-pub use http_window::{HTTP_WINDOW_FRAMING_FEATURE, HTTP_WINDOW_LARGE_POOL_FEATURE, HttpWindow};
+pub use http_window::{
+    HTTP_RESPONSE_GROWTH_FEATURE, HTTP_WINDOW_FRAMING_FEATURE, HTTP_WINDOW_LARGE_POOL_FEATURE,
+    HttpWindow,
+};
 
 /// The canonical 64 lowercase hex digits of a wire digest or proof nonce.
 /// Write straight into the final string without formatting each byte into
