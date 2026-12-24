@@ -1293,7 +1293,8 @@ reject new calls even when every call that entered it was admitted.
 
 `--steps` sets total concurrency across the group. A limit of 256 shared
 between two busy exits leaves about 128 per exit. Only the local, matched
-`small-256` group allows up to 512, with at least six HTTP/2 generator
+`small-256` group, or one exit with `--caller-rtt-ms`, allows up to
+512, with at least six HTTP/2 generator
 workers above 256. A pinned exit allows up to 256, with at least three
 workers above 128. Each paced step must fit within one million starts.
 The local origin still limits concurrent handlers, so `--delay-ms 200`

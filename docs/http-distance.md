@@ -3617,43 +3617,70 @@ are both 200 ms from the relay, like a caller and an exit in Australia
 with the relay in us-east-1. The 200 ms is an assumed value. No reply can
 arrive in less than 400 ms.
 
-Three changes were tested together against the previous release build:
+**One exit completed 1,000 calls/s in every full second of a 60-second
+run**, with 64 KiB in each direction. Starts were paced at 1,050/s.
 
-* With `--http-window-large-pool`, up to 32 caller HTTP/2 connections
-  each get 8 MiB of upload credit instead of 1 MiB. With `small-256` they
-  can also hold 256 requests instead of 100. Later connections keep the
-  ordinary limits.
-* A 1 MiB transfer window has 64 KiB of extra room for framing when both
-  the relay and exit support it.
-* HTTP/2 and HTTP/3 MASQUE pass datagrams to the relay's own device
-  endpoint in process instead of through a loopback UDP socket.
+| Pinned exit, 1,050 starts/s | Build | Verified/s | p50 | p99 | Refused |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 64 KiB each way, WebSocket, 60 s | Current | 1,042 | 403 ms | 417 ms | 4 of 62,927 |
+| 64 KiB each way, HTTP/2 MASQUE, 60 s | Current | 1,043 | 403 ms | 408 ms | 0 of 63,000 |
+| 64 KiB each way, WebSocket, 15 s | Previous | 497 | 671 ms | 962 ms | 7,840 of 15,747 |
+| 64 KiB each way, HTTP/2 MASQUE, 15 s | Previous | 490 | 670 ms | 977 ms | 7,869 of 15,750 |
+| 256 B reply, WebSocket, 15 s | Current | 1,023 | 402 ms | 403 ms | 0 of 15,750 |
+| 256 B reply, HTTP/2 MASQUE, 15 s | Current | 1,022 | 402 ms | 403 ms | 2 of 15,748 |
+| 256 B reply, HTTP/3 MASQUE | Current | Not sustained | 1,113 ms | 1,459 ms | 339 of 621 |
 
-| Pinned exit, `small-256` | In flight | Before | After | p50 before | p50 after |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 64 KiB each way, WebSocket | 240 | 249/s | 548/s | 847 ms | 410 ms |
-| 64 KiB each way, HTTP/2 MASQUE | 240 | 261/s | 552/s | 832 ms | 410 ms |
-| 256 B reply, WebSocket | 240 | 580/s | 581/s | 411 ms | 410 ms |
-| 1 MiB upload, WebSocket | 2 | 2.3/s | 3.1/s | 841 ms | 639 ms |
+The average includes the partial first and last seconds. Every refusal
+was `ADMISSION_LIMIT`, before dispatch. Previous builds could already
+carry the 256 B load.
 
-Relay CPU for each 64 KiB call fell from 1.51 to 1.03 ms on WebSocket and
-from 2.05 to 1.03 ms on HTTP/2 MASQUE. Every measured call verified and
-matched a service receipt.
+**The caller needs about 415 calls in flight, but the exit does not.** A
+call holds one of the exit's 256 slots only while it crosses the tunnel.
+The relay held at most 216 streams in these runs. If calls arrive
+together instead of spread out, the slots run out and the relay refuses
+the rest. Spread the starts, and retry a refusal that was not dispatched.
 
-* **These are short checks.** Each cell is one trial of about eight
-  seconds on an Apple M1 Pro. Application delay was used, without packet
-  loss, TCP congestion or a scheduled rotation.
-* **1,000/s was not reached.** At 400 ms, 240 requests in flight can give
-  at most 600/s. About 415 are needed for 1,000/s, and the load tool
-  stops at 256.
-* **A 1 MiB upload still takes three round trips.** One of them opens the
-  request before the body can leave the relay.
+**Larger transfers save round trips.** Closed-loop runs at fixed
+concurrency, two eight-second trials per build in ABBA order:
 
-To repeat the 64 KiB check, use a new output directory:
+| Pinned exit | In flight | Previous median | Current median |
+| --- | ---: | ---: | ---: |
+| 1 MiB upload, WebSocket | 2 | 641 ms | 431 ms |
+| 1 MiB upload, HTTP/2 MASQUE | 2 | 643 ms | 432 ms |
+| 1 MiB upload, WebSocket | 16 | 1,070 ms | 860 ms |
+| 4 MiB reply, WebSocket | 1 | 1,485 ms | 858 ms |
+
+Here the previous build is `9d22473f`, which already includes the first
+three changes below. Before them a 1 MiB upload took 841 ms.
+Eight simultaneous 4 MiB replies gained little, from 4.0 to 4.2/s,
+because they share one 32 MiB pool.
+
+These changes apply with `--http-window-large-pool` and `small-256`:
+
+* Up to 32 caller HTTP/2 connections each get 8 MiB of upload credit and
+  256 requests. Later connections keep 1 MiB and 100 requests.
+* A 1 MiB transfer window has 64 KiB of extra room for framing.
+* MASQUE passes datagrams to the relay's own device endpoint in process
+  instead of through a loopback UDP socket.
+* A large declared upload starts in the [opening flight](protocol.md).
+* One large reply at a time can use up to 4 MiB of credit.
+* A repeated access token has its signature checked once per worker
+  thread and key set. Expiry, scopes, identity and grants are still
+  checked on every request. This saved about 3% of relay CPU on 256 B
+  replies.
+
+**These are short local checks.** They ran on an Apple M1 Pro with
+application delay and without packet loss, TCP congestion or a scheduled
+rotation. The caller, relay, exit and service shared the machine. At
+1,042/s the relay used about 1.2 cores and the exit about 1.2. Two busy
+exits, 1 MiB uploads and 4 MiB replies were not shown at 1,000/s.
+
+To repeat the 60-second check, use a new output directory:
 
 ```sh
 python3 -IB scripts/http-load.py local --connection h2 --path-timing \
-  --bin-dir target/release --selector a --profiles medium --steps 240 \
-  --warmup 48 --seconds 8 --generator-workers 4 \
+  --bin-dir target/release --selector a --profiles medium --steps 512 \
+  --warmup 48 --seconds 60 --rate 1050 --generator-workers 8 \
   --http-open-profile small-256 --caller-rtt-ms 200 --tunnel-rtt-ms 200 \
   --out target/http-load/both-legs
 ```
