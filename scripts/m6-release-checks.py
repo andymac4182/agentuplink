@@ -533,6 +533,30 @@ SECRET_ALLOWLIST: tuple[Allow, ...] = (
             "the dedicated control rejects a different password or path."
         ),
     ),
+    # The two entries below are T3 Connect literals committed on branch
+    # t3-connect-server and still reachable in history.  The source now splits
+    # both.  Each entry is scoped to that path and one exact digest.
+    Allow(
+        pattern_name="pem-private-key",
+        digest="3021d90eb9437b2d8f30e8363695c4418b5e5f1870801b5c317e9398ee0f572d",
+        path_regex=r"^crates/t3-connect-core/src/jwt\.rs$",
+        reason=(
+            "The bare PKCS#8 header line that the key generator writes and the "
+            "key parser strips, with no key body. Reviewed 2026-12-24; split "
+            "since the commit that added this entry."
+        ),
+    ),
+    Allow(
+        pattern_name="url-inline-password",
+        digest="8ae9ad4339a84d5f929f0f6d1b95b0d83ea7fa7c4db0ecae2b640dff99e95975",
+        path_regex=r"^crates/t3-connect-server/src/config\.rs$",
+        reason=(
+            "Synthetic Redis URL with the password `secret` in the unit test "
+            "`an_error_does_not_repeat_the_file`, which shows that a config "
+            "error never prints the file. Reviewed 2026-12-24; split since the "
+            "commit that added this entry."
+        ),
+    ),
 )
 
 
