@@ -3756,6 +3756,87 @@ one scheduled handover:
 | WebSocket | 369,566 / 369,566 | 1,102 | 209 ms | 326 of 335 | 43 |
 | MASQUE HTTP/3 | 309,649 / 309,651 | 924 | 378 ms | 95 of 335 | 114 |
 
+### Packet delay on both legs
+
+**With 200 ms of packet delay on the caller leg and on the exit leg, one exit
+held 1,000 calls/s once its connections were warm. A cold start or a
+rotation at that load did not hold.** Each call carried 64 KiB each way. The
+floor is 400 ms. Both hosts used 64 MiB TCP ceilings and 1,500-byte packets.
+These are local Linux runs with no packet loss or bandwidth limit.
+
+Load rose over ten seconds to 1,050 starts/s, with up to 512 in flight.
+
+| Tunnel | Reached 1,000/s | Rate in the 27 steady seconds of each 40 s run that did | Median call |
+| --- | ---: | --- | ---: |
+| WebSocket | 2 of 3 | 1,000/s or more in all 27, twice | 416–417 ms |
+| MASQUE HTTP/2 | 2 of 3 | 1,000/s or more in all 27, twice | 411–412 ms |
+| MASQUE HTTP/3, CUBIC | 0 of 3 | — | — |
+| MASQUE HTTP/3, BBR | 0 of 3 | — | — |
+
+Eight more WebSocket and HTTP/2 runs of 18 seconds reached the rate seven
+times.
+
+**Why some runs stopped.** A new connection sends slowly until several round
+trips have passed. Calls then hold their exit slots for seconds, all 256
+slots fill and the relay refuses more calls with `ADMISSION_LIMIT` and a
+retry hint. The load tool stops after 24 refusals in a row. With no ramp,
+all 12 runs stopped this way. No write was uncertain.
+
+**Refusals also occur at the steady rate.** 1,050 calls/s needs about 210 of
+the 256 slots, so a short delay can use up the rest. The four 40-second runs
+refused 74 to 765 calls each, and most of the WebSocket refusals came after
+the ramp. Callers should honor `Retry-After`.
+
+**A rotation at this load is not solved.** One WebSocket run held 1,000/s or
+more in 268 of 270 steady seconds and verified 288,380 of 289,656 calls. Refusals
+jumped at 280 seconds and stopped it at 283. The report counted one
+rotation, so the likely cause is the cold replacement connection.
+The HTTP/2 run stopped during its ramp and never reached a rotation. See
+[M6-C824](tasks.md).
+
+Turning off `tcp_slow_start_after_idle` made no clear difference. Seven of
+eight runs reached the rate with it on, and seven of eight with it off.
+
+Large bodies on the same two legs, median of three 30-second runs. All
+5,758 calls verified:
+
+| Tunnel | 1 MiB uploads/s, 16 in flight | Median upload | 4 MiB replies/s, 4 in flight | Median reply |
+| --- | ---: | ---: | ---: | ---: |
+| WebSocket | 18.0 | 818–824 ms | 3.2 | 1,042–1,257 ms |
+| MASQUE HTTP/2 | 14.8 | 819–903 ms | 3.1 | 1,254–1,284 ms |
+| MASQUE HTTP/3, CUBIC | 7.5 | 2,218–2,296 ms | 1.6 | 2,363–2,726 ms |
+| MASQUE HTTP/3, BBR | 11.8 | 1,232–1,300 ms | 2.1 | 1,714–1,909 ms |
+
+To repeat these, run the `far`, `far-rotate` and `far-bulk` suites with
+`--mtu 1500`.
+
+### HTTP/3 with BBR
+
+**If you use HTTP/3 to a distant exit, try [BBR](device-transports.md#choose-the-http3-congestion-controller).**
+It was faster than CUBIC on every workload here. These are 24 paired trials
+of 18 seconds with 200 ms on the exit leg only and 1,500-byte packets. Rates
+are the median of three.
+
+| Workload | Loss | CUBIC, calls/s | BBR, calls/s | CUBIC p99 | BBR p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 256 B GET, 48 in flight | 0% | 227 | 234 | 378 ms | 204 ms |
+| 256 B GET, 48 in flight | 0.1% | 120 | 171 | 777 ms | 489 ms |
+| 64 KiB each way, 64 in flight | 0% | 86 | 263 | 1,222 ms | 704 ms |
+| 64 KiB each way, 64 in flight | 0.1% | 6.5 | 113 | 11,543 ms | 1,119 ms |
+
+All 42,609 BBR calls verified. One CUBIC trial with loss failed 53 of 171
+calls and left 10 writes uncertain.
+
+Across one rotation of 335 seconds with 248 small GETs in flight, BBR
+verified 374,117 of 374,121 calls at 1,116/s with a 210 ms p99. The other
+four were refused. CUBIC reached 924/s in the
+[same test](#tcp-ceilings-for-a-distant-exit), with 65,536-byte packets.
+
+**CUBIC stays the default.** Quinn marks its BBR as experimental. We have not
+tested how BBR shares a link with other traffic, and it can take more than
+its share. The kernel also dropped some incoming UDP packets in the 64 KiB
+BBR runs, so a larger receive buffer may help.
+
 ### Packet loss with 1,500-byte packets
 
 **With normal packet sizes, 0.1% random loss cut 64 KiB POSTs to about

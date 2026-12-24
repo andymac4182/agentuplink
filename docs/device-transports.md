@@ -212,6 +212,10 @@ controller. Validation rejects `masque_congestion` with those transports,
 and `device_masque_congestion` without `device_masque = true`. With `auto`,
 it takes effect if HTTP/3 is selected.
 
+In [paired tests at 200 ms](http-distance.md#http3-with-bbr), BBR carried three
+times the 64 KiB calls of CUBIC on a clean link. We have not tested how it
+shares a link with other traffic.
+
 ### When auto can switch
 
 The first control dial uses one handshake budget. An unanswered QUIC
