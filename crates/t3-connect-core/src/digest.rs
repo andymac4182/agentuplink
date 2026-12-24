@@ -10,6 +10,6 @@ pub fn base64url(input: &[u8]) -> String {
 }
 
 /// Unpadded base64url whose spelling is the only one for its bytes.
-pub(crate) fn from_base64url(input: &str) -> Option<Vec<u8>> {
+pub fn from_base64url(input: &str) -> Option<Vec<u8>> {
     URL_SAFE_NO_PAD.decode(input).ok()
 }

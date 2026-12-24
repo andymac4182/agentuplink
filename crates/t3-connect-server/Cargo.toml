@@ -1,6 +1,6 @@
 [package]
 name = "t3-connect-server"
-description = "Self-hosted T3 Connect server whose tunnels run over Agent Uplink"
+description = "T3 Connect for many tenants inside an Agent Uplink relay"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -26,24 +26,23 @@ serde_urlencoded = "0.7.1"
 t3-connect-core = { path = "../t3-connect-core" }
 t3-connect-store = { path = "../t3-connect-store" }
 t3-connect-tunnel = { path = "../t3-connect-tunnel" }
-tokio = { version = "1.54.2", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1.54.2", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
 tokio-util = { version = "0.7.20", features = ["rt"] }
 toml.workspace = true
 tower = { version = "0.5.3", features = ["util"] }
 tunnel-catalog = { path = "../tunnel-catalog" }
+tracing = "0.1.45"
+tunnel-http-bridge = { path = "../tunnel-http-bridge" }
+tunnel-http-forward = { path = "../tunnel-http-forward" }
 tunnel-identity = { path = "../tunnel-identity" }
-tunnel-relay = { path = "../tunnel-relay" }
 url = "2.5.9"
 uuid = { version = "1.29.3", features = ["v4"] }
 webpki-root-certs = "1.0.12"
 zeroize = "1.9.2"
 
 [dev-dependencies]
-t3-connect-connector = { path = "../t3-connect-connector" }
 tokio = { version = "1.54.2", features = ["test-util"] }
-tokio-tungstenite = "0.29"
-futures-util = "0.3"
 
 [lints]
 workspace = true

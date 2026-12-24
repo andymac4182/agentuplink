@@ -259,7 +259,16 @@ impl Store {
 
             let tunnel = match &change.tunnel {
                 Some(wanted) => {
-                    let id = had_tunnel.as_ref().map_or_else(Uuid::new_v4, |had| had.id);
+                    // Under another name it is another tunnel: the keys that
+                    // made both the name and its connector's are not in use
+                    // any more, and that connector must not go on.
+                    let kept = had_tunnel
+                        .as_ref()
+                        .filter(|had| had.endpoint_key == wanted.endpoint_key);
+                    if kept.is_none() {
+                        self.forget_tunnel(&mut batch, had_tunnel.as_ref());
+                    }
+                    let id = kept.map_or_else(Uuid::new_v4, |had| had.id);
                     let index = encode(&TunnelOwner {
                         user_id: change.user_id.to_owned(),
                         environment_id: change.identity.environment_id.to_owned(),

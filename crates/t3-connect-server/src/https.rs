@@ -1,12 +1,12 @@
-//! The few outgoing HTTPS calls: the identity provider's keys and API.
+//! The few outgoing HTTPS calls, all of them to identity providers.
 
-use std::{fmt, sync::Arc, time::Duration};
+use std::{fmt, path::Path, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use http::{Request, header};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, de::DeserializeOwned};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use url::Url;
@@ -17,7 +17,8 @@ const MAX_BODY: usize = 1024 * 1024;
 #[derive(Debug)]
 pub(crate) enum FetchError {
     Unreachable(String),
-    Status(u16),
+    /// The status and, when the answer is an OAuth error, its code.
+    Status(u16, String),
     Body,
 }
 
@@ -25,7 +26,9 @@ impl fmt::Display for FetchError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unreachable(reason) => write!(formatter, "unreachable: {reason}"),
-            Self::Status(status) => write!(formatter, "answered {status}"),
+            Self::Status(status, code) => {
+                write!(formatter, "answered {status} {}", code.escape_debug())
+            }
             Self::Body => formatter.write_str("answered something unexpected"),
         }
     }
@@ -35,6 +38,14 @@ impl fmt::Display for FetchError {
 pub(crate) struct HttpsClient(Arc<rustls::ClientConfig>);
 
 impl HttpsClient {
+    /// As [`Self::new`], with the CAs in a file when there is one.
+    pub(crate) fn from_file(ca: Option<&Path>) -> Result<Self, String> {
+        let pem = ca
+            .map(|path| std::fs::read(path).map_err(|error| format!("{}: {error}", path.display())))
+            .transpose()?;
+        Self::new(pem.as_deref())
+    }
+
     /// Trust the public CAs, or only `ca_pem` when given.
     pub(crate) fn new(ca_pem: Option<&[u8]>) -> Result<Self, String> {
         let public;
@@ -96,6 +107,8 @@ impl HttpsClient {
             .uri(target)
             .header(header::HOST, authority)
             .header(header::ACCEPT, "application/json")
+            // GitHub refuses a request without one.
+            .header(header::USER_AGENT, "agentuplink")
             .body(Full::new(body))
             .map_err(|error| unreachable(&error))?;
         let response = sender
@@ -110,7 +123,14 @@ impl HttpsClient {
             .to_bytes();
         driver.abort();
         if !status.is_success() {
-            return Err(FetchError::Status(status.as_u16()));
+            #[derive(Deserialize)]
+            struct Refusal {
+                error: String,
+            }
+            let code = serde_json::from_slice::<Refusal>(&body)
+                .map(|refusal| refusal.error.chars().take(64).collect())
+                .unwrap_or_default();
+            return Err(FetchError::Status(status.as_u16(), code));
         }
         Ok(body)
     }

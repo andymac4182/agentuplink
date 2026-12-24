@@ -54,9 +54,13 @@ toml.workspace = true
 # 3), and the device-to-relay record framing that carries a close code.
 tunnel-fs-core = { path = "../tunnel-fs-core" }
 tunnel-fs-ninep = { path = "../tunnel-fs-ninep" }
+t3-connect-server = { path = "../t3-connect-server", optional = true }
 
 [features]
-default = []
+default = ["t3-connect"]
+# The `[t3_connect]` table and `tunnel-relay t3-connect` (docs/t3-connect.md).
+# The addon does without: an embedded relay cannot serve it.
+t3-connect = ["dep:t3-connect-server"]
 # E1-33: compiles in `DepartureBarrier`, a hold inside the graceful-departure
 # publication that the harness gate uses to sample what is true at the marker
 # (`src/relay_beacon.rs`).  Enabled only by `tunnel-test-harness`; never by a
@@ -95,6 +99,16 @@ tokio-tungstenite = { version = "0.30.0", default-features = false, features = [
 # M6-C57: the ACP profile is HTTP/2 only, so the gate's ACP consumer is too.
 hyper = { version = "1.13.1", features = ["http1", "http2", "client"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
+
+# T3 Connect's end-to-end tests: a host's connector and T3 Code's side of the
+# contract.
+rustls.workspace = true
+serde_urlencoded = "0.7.1"
+t3-connect-connector = { path = "../t3-connect-connector" }
+t3-connect-core = { path = "../t3-connect-core" }
+t3-connect-server = { path = "../t3-connect-server" }
+t3-connect-tunnel = { path = "../t3-connect-tunnel" }
+tunnel-identity = { path = "../tunnel-identity" }
 
 [lints]
 workspace = true

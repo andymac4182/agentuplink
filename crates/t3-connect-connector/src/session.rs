@@ -15,7 +15,7 @@ use tunnel_exit_node::{
     LocalExportKind, credentials::PinnedCredentials,
 };
 
-use crate::enroll::{EnrollError, enroll, server_address};
+use crate::enroll::{EnrollError, enroll};
 use crate::handler;
 use crate::log::Log;
 use crate::metrics;
@@ -36,6 +36,8 @@ pub struct ConnectorOptions {
     /// PEM trusted besides them.  As in Node, a file that cannot be read is
     /// only worth a warning.
     pub extra_ca_file: Option<PathBuf>,
+    /// An HTTP proxy, `http://host:port`, to reach the server through.
+    pub proxy: Option<String>,
 }
 
 /// The public CAs as one PEM bundle.
@@ -94,7 +96,7 @@ pub async fn run(
     let mut backoff = BACKOFF_BASE;
     while !stop.is_cancelled() {
         let started = Instant::now();
-        let session = one_session(&options.token, &ca_pem, tls.clone(), &state, &log, &stop).await;
+        let session = one_session(&options, &ca_pem, tls.clone(), &state, &log, &stop).await;
         if state.connected() {
             state.set_connected(false);
             log.unregistered();
@@ -153,19 +155,27 @@ fn failed(error: impl std::fmt::Display) -> SessionError {
 }
 
 async fn one_session(
-    token: &ConnectorToken,
+    options: &ConnectorOptions,
     ca_pem: &[u8],
     tls: Arc<rustls::ClientConfig>,
     state: &ConnectorState,
     log: &Log,
     stop: &CancellationToken,
 ) -> Result<(), SessionError> {
+    let ConnectorOptions { token, proxy, .. } = options;
+    let connection = ConnectionConfig {
+        device_auth: DeviceAuth::KeyProof,
+        proxy: proxy.clone(),
+        ..ConnectionConfig::default()
+    };
+    let through = connection.proxy_address().map_err(failed)?;
     let configuration = tokio::select! {
         () = stop.cancelled() => return Ok(()),
-        configuration = enroll(token, tls) => configuration?,
+        configuration = enroll(token, tls, through) => configuration?,
     };
     state.configure(&configuration.hostname, configuration.origin);
-    let mut options = ConnectOptions::new(client_config(token, ca_pem, &configuration)?);
+    let mut options =
+        ConnectOptions::new(client_config(token, ca_pem, &configuration, connection)?);
     options.cancellation = stop.child_token();
     let export = HttpExport {
         profile: Arc::new(profile().map_err(|_| failed("tunnel profile"))?),
@@ -206,8 +216,8 @@ fn client_config(
     token: &ConnectorToken,
     ca_pem: &[u8],
     configuration: &ConnectorConfiguration,
+    connection: ConnectionConfig,
 ) -> Result<ConnectConfig, SessionError> {
-    let (authority, _, _) = server_address(&token.server)?;
     let key = device_key_pem(&token.secret);
     let pinned = PinnedCredentials::from_pem(
         configuration.certificate_pem.as_bytes(),
@@ -217,7 +227,7 @@ fn client_config(
     .map_err(failed)?;
     let config = ConnectConfig {
         device_id: configuration.device_id.to_string(),
-        relay_url: format!("wss://{authority}{}", configuration.control_path),
+        relay_url: configuration.control_url.clone(),
         credentials: CredentialConfig {
             pinned: Some(pinned),
             ..CredentialConfig::default()
@@ -236,10 +246,7 @@ fn client_config(
         )]
         .into_iter()
         .collect(),
-        connection: ConnectionConfig {
-            device_auth: DeviceAuth::KeyProof,
-            ..ConnectionConfig::default()
-        },
+        connection,
         ..ConnectConfig::default()
     };
     config.validate().map_err(failed)?;

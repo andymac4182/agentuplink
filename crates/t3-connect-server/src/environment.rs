@@ -56,9 +56,11 @@ async fn managed(app: &App, user_id: &str, environment_id: &str) -> Result<Manag
     if environment.endpoint.provider_kind != ProviderKind::CloudflareTunnel {
         return refused(ConnectReason::EndpointProviderNotManaged);
     }
-    let Some(tunnel) = environment.tunnel.clone() else {
+    let Some(mut tunnel) = environment.tunnel.clone() else {
         return refused(ConnectReason::ManagedEndpointAllocationNotFound);
     };
+    // One of earlier keys is as good as given back.
+    tunnel.released |= !app.is_current(user_id, environment_id, &tunnel);
     // After the operator changes `tunnel_domain`, a link made before still
     // names the old host, and its environment expects that one.
     let expected = app.endpoint(&tunnel.endpoint_key)?;
@@ -115,7 +117,7 @@ async fn call<T: DeserializeOwned>(
 ) -> Result<T, CallError> {
     let send = async {
         let request = Request::post(path)
-            .header(header::HOST, app.hostname(&managed.tunnel.endpoint_key))
+            .header(header::HOST, app.public_host(&managed.tunnel.endpoint_key))
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, "application/json")
             .header("x-forwarded-proto", "https")
@@ -157,7 +159,7 @@ fn answer<T: DeserializeOwned>(
             key,
             typ,
             issuer: &environment_principal(environment_id),
-            audience: &app.config.relay_url,
+            audience: &app.origin,
             max_age_seconds: Some(MAX_TOKEN_AGE_SECONDS),
             now_seconds: now.timestamp(),
         },
@@ -187,7 +189,7 @@ pub(crate) async fn connect(
         .sign(
             MINT_REQUEST_TYP,
             &MintRequest {
-                iss: app.config.relay_url.clone(),
+                iss: app.origin.clone(),
                 aud: environment_principal(environment_id),
                 sub: user_id.to_owned(),
                 jti: Uuid::new_v4().to_string(),
@@ -268,7 +270,7 @@ pub(crate) async fn status(
         .sign(
             HEALTH_REQUEST_TYP,
             &HealthRequest {
-                iss: app.config.relay_url.clone(),
+                iss: app.origin.clone(),
                 aud: environment_principal(environment_id),
                 sub: user_id.to_owned(),
                 jti: Uuid::new_v4().to_string(),

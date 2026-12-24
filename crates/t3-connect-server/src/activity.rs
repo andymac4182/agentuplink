@@ -52,7 +52,7 @@ pub(crate) async fn publish(
             key: PublicKey::from_pem(&owner.public_key).map_err(|_| INVALID)?,
             typ: ACTIVITY_PUBLISH_TYP,
             issuer: &environment_principal(&owner.environment_id),
-            audience: &app.config.relay_url,
+            audience: &app.origin,
             max_age_seconds: Some(MAX_TOKEN_AGE_SECONDS),
             now_seconds: now.timestamp(),
         },

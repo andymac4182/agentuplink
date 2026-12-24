@@ -25,7 +25,7 @@ tokio = { version = "1.54.2", features = ["io-util", "macros", "rt", "sync"] }
 tower = { version = "0.5.3", features = ["util"] }
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
 axum = { version = "0.8.9" }
-tunnel-relay = { path = "../tunnel-relay" }
+tunnel-relay = { path = "../tunnel-relay", default-features = false }
 serde = { workspace = true, optional = true }
 tokio-util = "0.7.20"
 tracing = "0.1.45"

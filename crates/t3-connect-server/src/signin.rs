@@ -1,0 +1,1347 @@
+//! Signing in: the relay is an OAuth server to T3 Code and a client of the
+//! tenant's own provider.
+//!
+//! ```text
+//! app -> /oauth/authorize -> provider -> /oauth/callback -> consent -> app
+//! terminal -> /oauth/device_authorization, person -> /device -> provider ...
+//! ```
+//!
+//! The apps never see the provider, so none of them needs its settings, and
+//! whatever the provider lacks (a device flow, public clients, OpenID) is
+//! made up for here.  Every app is a public client with PKCE, and every
+//! answer goes to an address this file knows.
+
+use std::{sync::Arc, time::Duration};
+
+use axum::{
+    Extension, Form, Json, Router,
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, Query, State, rejection::QueryRejection},
+    middleware::{Next, from_fn},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use chrono::Utc;
+use http::{HeaderMap, HeaderValue, Request, StatusCode, header};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use t3_connect_core::{
+    base64url,
+    error::ApiError,
+    from_base64url, sha256,
+    wire::{MOBILE_CLIENT_ID, WEB_CLIENT_ID},
+};
+use t3_connect_store::{Change, Record, StoreError};
+use url::Url;
+
+use crate::{
+    api::{App, ClientAddress},
+    grants::{ACCESS_SECONDS, Issued, random_id},
+    identity::Person,
+    pages::{CONNECT_SCRIPT, Page, escape, message, source_of},
+    provider::{Attempt, Provider},
+    share::Network,
+};
+
+/// The T3 Code host's command line, which signs its machine in.
+const CLI_CLIENT_ID: &str = "t3-code-cli";
+const DESKTOP_CLIENT_ID: &str = "t3-desktop";
+const WEB_CALLBACK: &str = "/connect/callback";
+const MOBILE_REDIRECT: &str = "dev.agentuplink.t3code:/oauth/callback";
+const SCOPES: [&str; 4] = ["openid", "profile", "email", "offline_access"];
+const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+
+/// From the first page to the last.
+const ATTEMPT_SECONDS: i64 = 10 * 60;
+const CODE_SECONDS: i64 = 60;
+const DEVICE_SECONDS: i64 = 15 * 60;
+const DEVICE_INTERVAL: i64 = 5;
+/// No vowels, so no words, and nothing that looks like something else.
+const USER_CODE_ALPHABET: &[u8; 20] = b"BCDFGHJKLMNPQRSTVWXZ";
+const COOKIE: &str = "__Host-t3-connect";
+const MAX_BODY: usize = 16 * 1024;
+const FORM_TIMEOUT: Duration = Duration::from_secs(9);
+
+/// Per network and five minutes.  A code from a terminal is one of 20^8.
+const ATTEMPTS_PER_WINDOW: u32 = 60;
+const USER_CODES_PER_WINDOW: u32 = 20;
+const WINDOW_SECONDS: u32 = 5 * 60;
+
+/// Whom a sign-in is for.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+enum Purpose {
+    App {
+        client_id: String,
+        redirect_uri: String,
+        state: String,
+        challenge: String,
+        nonce: Option<String>,
+        scope: String,
+    },
+    Device {
+        id: String,
+        user_code: String,
+    },
+}
+
+/// A browser that was sent to the provider.
+#[derive(Debug, Deserialize, Serialize)]
+struct Sent {
+    browser: String,
+    nonce: String,
+    verifier: String,
+    purpose: Purpose,
+}
+
+/// A person who came back and is asked whether to go on.
+#[derive(Debug, Deserialize, Serialize)]
+struct Asked {
+    browser: String,
+    person: Person,
+    purpose: Purpose,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Code {
+    client_id: String,
+    redirect_uri: String,
+    challenge: String,
+    nonce: Option<String>,
+    scope: String,
+    account: String,
+    /// Set by the first use.  A second one ends that sign-in.
+    grant: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Device {
+    client_id: String,
+    scope: String,
+    user_code: String,
+    expires_at: i64,
+    interval: i64,
+    asked_at: i64,
+    answer: Option<Answer>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+enum Answer {
+    Approved(String),
+    Denied,
+}
+
+/// What a person types leads to the device that shows it.
+#[derive(Debug, Deserialize, Serialize)]
+struct UserCode {
+    device: String,
+}
+
+macro_rules! records {
+    ($($record:ty => $kind:literal),*) => {$(
+        impl Record for $record { const KIND: &'static str = $kind; }
+    )*};
+}
+records!(Sent => "sent", Asked => "asked", Code => "code", Device => "device-code", UserCode => "user-code");
+
+/// An OAuth error (RFC 6749, 5.2).
+#[derive(Debug)]
+struct Refusal(StatusCode, &'static str);
+
+impl From<StoreError> for Refusal {
+    fn from(error: StoreError) -> Self {
+        tracing::warn!("t3-connect: sign-in: {error}");
+        Self(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
+    }
+}
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+impl From<ApiError> for Refusal {
+    fn from(error: ApiError) -> Self {
+        match error {
+            ApiError::Store => Self(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable"),
+            _ => Self(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+        }
+    }
+}
+
+const fn refusal(error: &'static str) -> Refusal {
+    Refusal(StatusCode::BAD_REQUEST, error)
+}
+
+/// What apps fetch.  Nothing there is authenticated by a cookie, so any web
+/// page may ask; what it needs to know is what it does not have.
+pub(crate) fn token_routes() -> Router<Arc<App>> {
+    Router::new()
+        .route("/.well-known/openid-configuration", get(discovery))
+        .route("/oauth/jwks", get(keys))
+        .route("/oauth/token", post(token))
+        .route("/oauth/revoke", post(revoke))
+        .route("/oauth/userinfo", get(user_information))
+        .route("/oauth/device_authorization", post(device_authorization))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+}
+
+/// What people visit.
+pub(crate) fn page_routes() -> Router<Arc<App>> {
+    Router::new()
+        .route("/connect", get(connect))
+        .route("/oauth/authorize", get(authorize))
+        .route("/oauth/callback", get(callback))
+        .route("/oauth/consent", post(consent))
+        .route("/device", get(device_page).post(device_submit))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(from_fn(read_form))
+}
+
+/// Have the whole form before anything is done with it, or give up on
+/// whoever sends it.  The pages have no other deadline: the provider's answers
+/// take the time they take.
+async fn read_form(request: Request<Body>, next: Next) -> Response {
+    let (parts, body) = request.into_parts();
+    let body = tokio::time::timeout(FORM_TIMEOUT, axum::body::to_bytes(body, MAX_BODY));
+    match body.await {
+        Ok(Ok(body)) => next.run(Request::from_parts(parts, body.into())).await,
+        Ok(Err(_)) => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
+    }
+}
+
+type AppState = State<Arc<App>>;
+
+async fn discovery(State(app): AppState) -> Json<Value> {
+    let issuer = &app.origin;
+    Json(json!({
+        "issuer": issuer,
+        "authorization_endpoint": format!("{issuer}/oauth/authorize"),
+        "token_endpoint": format!("{issuer}/oauth/token"),
+        "device_authorization_endpoint": format!("{issuer}/oauth/device_authorization"),
+        "revocation_endpoint": format!("{issuer}/oauth/revoke"),
+        "userinfo_endpoint": format!("{issuer}/oauth/userinfo"),
+        "jwks_uri": format!("{issuer}/oauth/jwks"),
+        "scopes_supported": SCOPES,
+        "response_types_supported": ["code"],
+        "response_modes_supported": ["query"],
+        "grant_types_supported": ["authorization_code", "refresh_token", DEVICE_GRANT],
+        "subject_types_supported": ["public"],
+        "id_token_signing_alg_values_supported": ["EdDSA"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "code_challenge_methods_supported": ["S256"],
+        "authorization_response_iss_parameter_supported": true,
+        "claims_supported": ["sub", "email", "email_verified", "name", "picture"],
+        "t3_connect": { "version": 1, "name": app.settings.name, "push_notifications": false },
+    }))
+}
+
+async fn keys(State(app): AppState) -> Json<Value> {
+    let key = &app.keys.sign_in;
+    Json(json!({ "keys": [{
+        "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig",
+        "kid": key.key_id(), "x": key.public().x(),
+    }] }))
+}
+
+async fn connect() -> Response {
+    Page {
+        title: "T3 Connect",
+        body: "<p>This page continues a sign-in that T3 Code started. If nothing happens, start \
+               again with <b>t3 connect login</b>.</p>"
+            .to_owned(),
+        script: Some(CONNECT_SCRIPT),
+        ..Page::default()
+    }
+    .into_response()
+}
+
+/// Where an app may be answered.  A loopback port is the app's own choice
+/// (RFC 8252, 7.3); everything else is compared as a whole.
+fn may_answer_at(client_id: &str, redirect_uri: &str, web_origins: &[String]) -> bool {
+    let loopback = |host: &str, path: &str| {
+        redirect_uri
+            .strip_prefix("http://")
+            .and_then(|rest| rest.strip_prefix(host))
+            .and_then(|rest| rest.strip_prefix(':'))
+            .and_then(|rest| rest.strip_suffix(path))
+            .is_some_and(|port| {
+                !port.starts_with('0')
+                    && port.bytes().all(|b| b.is_ascii_digit())
+                    && port.parse::<u16>().is_ok()
+            })
+    };
+    match client_id {
+        CLI_CLIENT_ID | DESKTOP_CLIENT_ID => loopback("127.0.0.1", "/callback"),
+        MOBILE_CLIENT_ID => redirect_uri == MOBILE_REDIRECT,
+        // T3 Code's host serves the web app itself, on loopback.
+        WEB_CLIENT_ID => {
+            loopback("127.0.0.1", WEB_CALLBACK)
+                || loopback("localhost", WEB_CALLBACK)
+                || redirect_uri
+                    .strip_suffix(WEB_CALLBACK)
+                    .is_some_and(|origin| web_origins.iter().any(|known| known == origin))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a sign-in's token may be exchanged by this client of T3 Connect's
+/// own contract, which knows two.  The desktop app is the web app there, and
+/// a machine's command line is nobody.
+pub(crate) fn may_act_as(signed_in: &str, client_id: &str) -> bool {
+    match signed_in {
+        MOBILE_CLIENT_ID => client_id == MOBILE_CLIENT_ID,
+        WEB_CLIENT_ID | DESKTOP_CLIENT_ID => client_id == WEB_CLIENT_ID,
+        _ => false,
+    }
+}
+
+/// The scopes to grant, or `None` for one that does not exist.
+fn scopes(asked: Option<&str>) -> Option<String> {
+    let asked = asked.unwrap_or_default();
+    if asked
+        .split_whitespace()
+        .any(|scope| !SCOPES.contains(&scope))
+    {
+        return None;
+    }
+    if asked.trim().is_empty() {
+        return Some(SCOPES.join(" "));
+    }
+    let granted = SCOPES
+        .into_iter()
+        .filter(|scope| asked.split_whitespace().any(|wanted| wanted == *scope));
+    Some(granted.collect::<Vec<_>>().join(" "))
+}
+
+fn is_challenge(text: &str) -> bool {
+    text.len() == 43 && from_base64url(text).is_some_and(|digest| digest.len() == 32)
+}
+
+fn is_verifier(text: &str) -> bool {
+    (43..=128).contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+}
+
+#[derive(Deserialize)]
+struct AuthorizeRequest {
+    #[serde(default)]
+    response_type: String,
+    #[serde(default)]
+    response_mode: Option<String>,
+    #[serde(default)]
+    client_id: String,
+    #[serde(default)]
+    redirect_uri: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    code_challenge: String,
+    #[serde(default)]
+    code_challenge_method: String,
+    #[serde(default)]
+    nonce: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
+}
+
+fn try_again() -> Response {
+    message(
+        StatusCode::BAD_REQUEST,
+        "This sign-in has ended",
+        "It took too long, was already used, or began in another browser. Go back to the app and start again.",
+    )
+}
+
+fn too_many() -> Response {
+    message(
+        StatusCode::TOO_MANY_REQUESTS,
+        "Too many attempts",
+        "Wait a few minutes and start again.",
+    )
+}
+
+fn unavailable() -> Response {
+    message(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Signing in does not work right now",
+        "Start again in a minute. If it goes on, whoever runs this server can see the reason in its log.",
+    )
+}
+
+fn store_failed(error: &StoreError) -> Response {
+    tracing::warn!("t3-connect: sign-in: {error}");
+    unavailable()
+}
+
+/// The provider, on a route that exists only with one.
+fn provider(app: &App) -> Result<&Provider, Response> {
+    app.provider
+        .as_ref()
+        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())
+}
+
+pub(crate) async fn within_rate(
+    app: &App,
+    limiter: &str,
+    client: ClientAddress,
+    limit: u32,
+) -> Result<bool, StoreError> {
+    let network = base64url(
+        &app.keys
+            .derive("network", &Network::of(client.0).to_string()),
+    );
+    app.store
+        .within_rate(limiter, &network, limit, WINDOW_SECONDS)
+        .await
+}
+
+async fn authorize(
+    State(app): AppState,
+    Extension(client): Extension<ClientAddress>,
+    headers: HeaderMap,
+    query: Result<Query<AuthorizeRequest>, QueryRejection>,
+) -> Response {
+    let refused = |text: &str| {
+        message(
+            StatusCode::BAD_REQUEST,
+            "This app cannot sign in here",
+            text,
+        )
+    };
+    let Ok(Query(asked)) = query else {
+        return refused("Its request cannot be read.");
+    };
+    // Until these two are known to belong together, nobody is sent anywhere.
+    if !may_answer_at(
+        &asked.client_id,
+        &asked.redirect_uri,
+        &app.settings.web_origins,
+    ) {
+        let address: String = asked.redirect_uri.chars().take(200).collect();
+        return refused(&format!(
+            "It wants its answer at {address}, which this server does not allow. For a web app, whoever runs the server adds its origin to web_origins."
+        ));
+    }
+    let answer = |error| back_to_app(&app, &asked.redirect_uri, &asked.state, &[("error", error)]);
+    if asked.response_type != "code"
+        || asked
+            .response_mode
+            .as_deref()
+            .is_some_and(|mode| mode != "query")
+    {
+        return answer("unsupported_response_type");
+    }
+    if asked.state.is_empty()
+        || asked.state.len() > 1024
+        || asked.nonce.as_ref().is_some_and(|nonce| nonce.len() > 1024)
+        || asked.code_challenge_method != "S256"
+        || !is_challenge(&asked.code_challenge)
+    {
+        return answer("invalid_request");
+    }
+    let Some(scope) = scopes(asked.scope.as_deref()) else {
+        return answer("invalid_scope");
+    };
+    let prompt = match asked.prompt.as_deref() {
+        Some("none") => return answer("login_required"),
+        prompt => prompt.filter(|prompt| matches!(*prompt, "login" | "select_account")),
+    };
+    match within_rate(&app, "sign-in", client, ATTEMPTS_PER_WINDOW).await {
+        Ok(true) => {}
+        Ok(false) => return too_many(),
+        Err(error) => return store_failed(&error),
+    }
+    let purpose = Purpose::App {
+        client_id: asked.client_id,
+        redirect_uri: asked.redirect_uri,
+        state: asked.state,
+        challenge: asked.code_challenge,
+        nonce: asked.nonce,
+        scope,
+    };
+    match send_to_provider(&app, &headers, purpose, prompt).await {
+        Ok((url, cookie)) => (
+            StatusCode::FOUND,
+            [(header::LOCATION, url), (header::SET_COOKIE, cookie)],
+        )
+            .into_response(),
+        Err(response) => response,
+    }
+}
+
+/// Remember an attempt and say where its browser goes, and with which
+/// cookie.
+async fn send_to_provider(
+    app: &App,
+    headers: &HeaderMap,
+    purpose: Purpose,
+    prompt: Option<&str>,
+) -> Result<(String, String), Response> {
+    let provider = provider(app)?;
+    // One browser may have several attempts open.
+    let browser = browser(headers).map_or_else(random_id, str::to_owned);
+    let (state, nonce, verifier) = (random_id(), random_id(), random_id());
+    let url = provider
+        .authorization_url(
+            &Attempt {
+                redirect_uri: &callback_address(app),
+                state: &state,
+                nonce: &nonce,
+                verifier: &verifier,
+            },
+            prompt,
+        )
+        .await
+        .map_err(|error| {
+            tracing::warn!("t3-connect: {}: sign-in: {error}", app.settings.label);
+            unavailable()
+        })?;
+    let sent = Sent {
+        browser: base64url(&sha256(browser.as_bytes())),
+        nonce,
+        verifier,
+        purpose,
+    };
+    app.store
+        .save(&state, &sent, Some(ATTEMPT_SECONDS))
+        .await
+        .map_err(|error| store_failed(&error))?;
+    Ok((
+        url,
+        format!("{COOKIE}={browser}; Path=/; Secure; HttpOnly; SameSite=Lax"),
+    ))
+}
+
+pub(crate) fn callback_address(app: &App) -> String {
+    format!("{}/oauth/callback", app.origin)
+}
+
+/// The secret that names a browser, from its cookie.
+fn browser(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|cookie| cookie.trim().split_once('='))
+        .find(|(name, value)| *name == COOKIE && value.len() == random_id().len())
+        .map(|(_, value)| value)
+}
+
+fn is_same_browser(headers: &HeaderMap, digest: &str) -> bool {
+    browser(headers).is_some_and(|browser| base64url(&sha256(browser.as_bytes())) == digest)
+}
+
+/// Whether a form was sent by a page of this very origin.  The other tenants
+/// are neighbours a cookie rule does not keep out.
+fn is_own_form(app: &App, headers: &HeaderMap) -> bool {
+    let is = |name: &str, wanted: &str| {
+        headers
+            .get(name)
+            .is_none_or(|value| value.as_bytes() == wanted.as_bytes())
+    };
+    let named = headers.contains_key(header::ORIGIN) || headers.contains_key("sec-fetch-site");
+    named && is("origin", &app.origin) && is("sec-fetch-site", "same-origin")
+}
+
+fn back_to_app(app: &App, redirect_uri: &str, state: &str, answer: &[(&str, &str)]) -> Response {
+    let location = answer_address(app, redirect_uri, state, answer);
+    (StatusCode::SEE_OTHER, [(header::LOCATION, location)]).into_response()
+}
+
+fn answer_address(app: &App, redirect_uri: &str, state: &str, answer: &[(&str, &str)]) -> String {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(answer)
+        .append_pair("state", state)
+        .append_pair("iss", &app.origin)
+        .finish();
+    format!("{redirect_uri}?{query}")
+}
+
+#[derive(Deserialize)]
+struct ProviderAnswer {
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    iss: Option<String>,
+}
+
+async fn callback(
+    State(app): AppState,
+    headers: HeaderMap,
+    query: Result<Query<ProviderAnswer>, QueryRejection>,
+) -> Response {
+    let provider = match provider(&app) {
+        Ok(provider) => provider,
+        Err(response) => return response,
+    };
+    let Ok(Query(answer)) = query else {
+        return try_again();
+    };
+    let sent = match app.store.take::<Sent>(&answer.state).await {
+        Ok(Some(sent)) => sent,
+        Ok(None) => return try_again(),
+        Err(error) => return store_failed(&error),
+    };
+    // Someone else's answer in this browser would sign this person in as
+    // them.
+    if !is_same_browser(&headers, &sent.browser) {
+        return try_again();
+    }
+    let failed = |reason: &dyn std::fmt::Display| {
+        tracing::warn!("t3-connect: {}: sign-in: {reason}", app.settings.label);
+    };
+    match provider.answered(answer.iss.as_deref()).await {
+        Ok(true) => {}
+        Ok(false) => {
+            failed(&"the answer names another provider");
+            return try_again();
+        }
+        Err(error) => {
+            failed(&error);
+            return unavailable();
+        }
+    }
+    let Some(code) = answer.code else {
+        let error = answer.error.unwrap_or_default();
+        failed(&format!("the provider said {}", error.escape_debug()));
+        return decline(&app, sent.purpose, error == "access_denied").await;
+    };
+    let attempt = Attempt {
+        redirect_uri: &callback_address(&app),
+        state: &answer.state,
+        nonce: &sent.nonce,
+        verifier: &sent.verifier,
+    };
+    let person = match provider.person(&code, &attempt).await {
+        Ok(person) => person,
+        Err(error) => {
+            failed(&error);
+            return unavailable();
+        }
+    };
+    if !app.identity.admits(&person) {
+        // What an operator needs to let the person in.
+        failed(&format!(
+            "{} {} is not let in",
+            person.subject.escape_debug(),
+            person.email.as_deref().unwrap_or_default().escape_debug()
+        ));
+        return not_let_in(&app, &person, sent.purpose).await;
+    }
+    ask(&app, person, sent).await
+}
+
+fn describe(person: &Person) -> String {
+    let who = person.email.as_ref().or(person.name.as_ref());
+    escape(who.unwrap_or(&person.subject))
+}
+
+/// The page that says who signs in to what, and waits for a yes.
+async fn ask(app: &App, person: Person, sent: Sent) -> Response {
+    let who = describe(&person);
+    let server = escape(&app.settings.name);
+    let (what, leads_to) = match &sent.purpose {
+        Purpose::App {
+            client_id,
+            redirect_uri,
+            ..
+        } => {
+            let client = match client_id.as_str() {
+                CLI_CLIENT_ID => "T3 Code on this computer".to_owned(),
+                MOBILE_CLIENT_ID => "the T3 Code app on this device".to_owned(),
+                DESKTOP_CLIENT_ID => "the T3 Code app on this computer".to_owned(),
+                _ => escape(&source_of(redirect_uri).unwrap_or_default()),
+            };
+            (
+                format!(
+                    "<p>Sign in to <b>{client}</b> as <b>{who}</b>? It can then reach the machines linked to your account on {server}.</p>"
+                ),
+                source_of(redirect_uri),
+            )
+        }
+        Purpose::Device { user_code, .. } => (
+            format!(
+                "<p>Sign a machine in as <b>{who}</b>? It becomes part of your account on {server}.</p>\
+                 <p>Its terminal shows this code:</p><p class=\"code\">{}</p>\
+                 <p><small>If someone sent you this code, or you did not start this, choose No.</small></p>",
+                escape(user_code)
+            ),
+            None,
+        ),
+    };
+    let id = random_id();
+    let asked = Asked {
+        browser: sent.browser,
+        person,
+        purpose: sent.purpose,
+    };
+    if let Err(error) = app.store.save(&id, &asked, Some(ATTEMPT_SECONDS)).await {
+        return store_failed(&error);
+    }
+    Page {
+        title: "Sign in",
+        body: format!(
+            "{what}<form method=\"post\" action=\"/oauth/consent\">\
+             <input type=\"hidden\" name=\"id\" value=\"{id}\"><div class=\"actions\">\
+             <button class=\"main\" name=\"answer\" value=\"yes\">Yes, sign in</button>\
+             <button name=\"answer\" value=\"no\">No</button></div></form>"
+        ),
+        form_leads_to: leads_to.as_deref(),
+        ..Page::default()
+    }
+    .into_response()
+}
+
+async fn not_let_in(app: &App, person: &Person, purpose: Purpose) -> Response {
+    let mut body = format!(
+        "<p><b>{}</b> may not use {}. Whoever runs this server can let you in.</p>",
+        describe(person),
+        escape(&app.settings.name)
+    );
+    match purpose {
+        Purpose::App {
+            redirect_uri,
+            state,
+            ..
+        } => {
+            let address = answer_address(app, &redirect_uri, &state, &[("error", "access_denied")]);
+            body += &format!(
+                "<div class=\"actions\"><a class=\"button\" href=\"{}\">Back to the app</a></div>",
+                escape(&address)
+            );
+        }
+        Purpose::Device { id, .. } => {
+            if let Err(error) = answer_device(app, &id, Answer::Denied).await {
+                return store_failed(&error);
+            }
+        }
+    }
+    Page {
+        status: StatusCode::FORBIDDEN,
+        title: "This account is not let in",
+        body,
+        ..Page::default()
+    }
+    .into_response()
+}
+
+async fn decline(app: &App, purpose: Purpose, by_person: bool) -> Response {
+    match purpose {
+        Purpose::App {
+            redirect_uri,
+            state,
+            ..
+        } => {
+            let error = if by_person {
+                "access_denied"
+            } else {
+                "server_error"
+            };
+            back_to_app(app, &redirect_uri, &state, &[("error", error)])
+        }
+        Purpose::Device { id, .. } => match answer_device(app, &id, Answer::Denied).await {
+            Ok(_) => message(
+                StatusCode::OK,
+                "Nothing was signed in",
+                "You can close this page.",
+            ),
+            Err(error) => store_failed(&error),
+        },
+    }
+}
+
+#[derive(Deserialize)]
+struct Consent {
+    id: String,
+    answer: String,
+}
+
+async fn consent(State(app): AppState, headers: HeaderMap, Form(form): Form<Consent>) -> Response {
+    if !is_own_form(&app, &headers) {
+        return try_again();
+    }
+    let asked = match app.store.take::<Asked>(&form.id).await {
+        Ok(Some(asked)) if is_same_browser(&headers, &asked.browser) => asked,
+        Ok(_) => return try_again(),
+        Err(error) => return store_failed(&error),
+    };
+    if form.answer != "yes" {
+        return decline(&app, asked.purpose, true).await;
+    }
+    // The settings may have changed while the page was open.
+    if !app.identity.admits(&asked.person) {
+        return not_let_in(&app, &asked.person, asked.purpose).await;
+    }
+    match approve(&app, asked).await {
+        Ok(response) => response,
+        Err(error) => store_failed(&error),
+    }
+}
+
+async fn approve(app: &App, asked: Asked) -> Result<Response, StoreError> {
+    let account = app.identity.account_of(&asked.person);
+    app.identity.remember(&account, &asked.person).await?;
+    match asked.purpose {
+        Purpose::App {
+            client_id,
+            redirect_uri,
+            state,
+            challenge,
+            nonce,
+            scope,
+        } => {
+            let code = random_id();
+            let record = Code {
+                client_id,
+                redirect_uri: redirect_uri.clone(),
+                challenge,
+                nonce,
+                scope,
+                account,
+                grant: None,
+            };
+            app.store.save(&code, &record, Some(CODE_SECONDS)).await?;
+            Ok(back_to_app(app, &redirect_uri, &state, &[("code", &code)]))
+        }
+        Purpose::Device { id, .. } => {
+            if answer_device(app, &id, Answer::Approved(account)).await? {
+                Ok(message(
+                    StatusCode::OK,
+                    "The machine is signed in",
+                    "Go back to its terminal. You can close this page.",
+                ))
+            } else {
+                Ok(try_again())
+            }
+        }
+    }
+}
+
+/// Answer a waiting machine once.
+async fn answer_device(app: &App, id: &str, answer: Answer) -> Result<bool, StoreError> {
+    let now = Utc::now().timestamp();
+    let answered = app
+        .store
+        .change(id, |device: &mut Device| {
+            if device.answer.is_some() || device.expires_at <= now {
+                return (Change::Keep, false);
+            }
+            device.answer = Some(answer.clone());
+            (Change::Write(device.expires_at - now), true)
+        })
+        .await?;
+    Ok(answered.unwrap_or(false))
+}
+
+/// A form body with one of each member.
+fn form<T: DeserializeOwned>(body: &Bytes) -> Result<T, Refusal> {
+    serde_urlencoded::from_bytes(body).map_err(|_| refusal("invalid_request"))
+}
+
+#[derive(Deserialize)]
+struct TokenRequest {
+    grant_type: String,
+    #[serde(default)]
+    client_id: String,
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    redirect_uri: String,
+    #[serde(default)]
+    code_verifier: String,
+    #[serde(default)]
+    refresh_token: String,
+    #[serde(default)]
+    device_code: String,
+}
+
+async fn token(State(app): AppState, body: Bytes) -> Result<Json<Value>, Refusal> {
+    let request: TokenRequest = form(&body)?;
+    let (issued, nonce) = match request.grant_type.as_str() {
+        "authorization_code" => redeem_code(&app, &request).await?,
+        "refresh_token" => {
+            let refreshed = app
+                .identity
+                .grants()
+                .refresh(&request.refresh_token, &request.client_id)
+                .await?;
+            (refreshed.ok_or(refusal("invalid_grant"))?, None)
+        }
+        DEVICE_GRANT => (redeem_device(&app, &request).await?, None),
+        _ => return Err(refusal("unsupported_grant_type")),
+    };
+    let person = app.identity.person(&issued.grant.account).await?;
+    let person = person
+        .filter(|person| app.identity.admits(person))
+        .ok_or(refusal("invalid_grant"))?;
+    let has = |scope: &str| {
+        issued
+            .grant
+            .scope
+            .split(' ')
+            .any(|granted| granted == scope)
+    };
+    let mut answer = json!({
+        "access_token": issued.access_token,
+        "token_type": "Bearer",
+        "expires_in": ACCESS_SECONDS,
+        "scope": issued.grant.scope,
+    });
+    if has("offline_access") {
+        answer["refresh_token"] = issued.refresh_token.into();
+    }
+    if has("openid") {
+        let now = Utc::now().timestamp();
+        let mut claims = describe_person(&issued.grant.account, &issued.grant.scope, &person);
+        claims["iss"] = app.origin.clone().into();
+        claims["aud"] = issued.grant.client_id.clone().into();
+        claims["iat"] = now.into();
+        claims["exp"] = (now + ACCESS_SECONDS).into();
+        claims["auth_time"] = issued.grant.created_at.into();
+        if let Some(nonce) = nonce {
+            claims["nonce"] = nonce.into();
+        }
+        let token = app
+            .keys
+            .sign_in
+            .sign("JWT", &claims)
+            .map_err(|_| Refusal(StatusCode::INTERNAL_SERVER_ERROR, "server_error"))?;
+        answer["id_token"] = token.into();
+    }
+    Ok(Json(answer))
+}
+
+fn describe_person(account: &str, scope: &str, person: &Person) -> Value {
+    let has = |scope_name: &str| scope.split(' ').any(|granted| granted == scope_name);
+    let mut claims = json!({ "sub": account });
+    if has("email")
+        && let Some(email) = &person.email
+    {
+        claims["email"] = email.clone().into();
+        claims["email_verified"] = person.verified.contains(&email.to_ascii_lowercase()).into();
+    }
+    if has("profile") {
+        for (name, value) in [("name", &person.name), ("picture", &person.picture)] {
+            if let Some(value) = value {
+                claims[name] = value.clone().into();
+            }
+        }
+    }
+    claims
+}
+
+async fn redeem_code(
+    app: &App,
+    request: &TokenRequest,
+) -> Result<(Issued, Option<String>), Refusal> {
+    if !is_verifier(&request.code_verifier) {
+        return Err(refusal("invalid_grant"));
+    }
+    let meant = |code: &Code| {
+        code.client_id == request.client_id
+            && code.redirect_uri == request.redirect_uri
+            && base64url(&sha256(request.code_verifier.as_bytes())) == code.challenge
+    };
+    // The sign-in is there before the code says so, so that a second use of
+    // the code always finds one to end.
+    let id = random_id();
+    let code = app.store.read::<Code>(&request.code).await?;
+    let made = match code.filter(|code| code.grant.is_none() && meant(code)) {
+        Some(code) => Some(
+            app.identity
+                .grants()
+                .create(&id, code.account, code.client_id, code.scope)
+                .await?,
+        ),
+        None => None,
+    };
+    let redeemed = app
+        .store
+        .change(&request.code, |code: &mut Code| {
+            if let Some(earlier) = &code.grant {
+                return (Change::Delete, Err(Some(earlier.clone())));
+            }
+            if !meant(code) || made.is_none() {
+                return (Change::Delete, Err(None));
+            }
+            code.grant = Some(id.clone());
+            (Change::Write(CODE_SECONDS), Ok(code.nonce.clone()))
+        })
+        .await?;
+    let earlier = match (redeemed, made) {
+        (Some(Ok(nonce)), Some(issued)) => return Ok((issued, nonce)),
+        (Some(Err(earlier)), _) => earlier,
+        _ => None,
+    };
+    app.identity.grants().end(&id).await?;
+    // Whoever came first may not have been the app.
+    if let Some(earlier) = earlier {
+        app.identity.grants().end(&earlier).await?;
+    }
+    Err(refusal("invalid_grant"))
+}
+
+async fn redeem_device(app: &App, request: &TokenRequest) -> Result<Issued, Refusal> {
+    enum Next {
+        Wait(&'static str),
+        Go(String, String),
+    }
+    let now = Utc::now().timestamp();
+    let next = app
+        .store
+        .change(&request.device_code, |device: &mut Device| {
+            if device.client_id != request.client_id {
+                return (Change::Keep, Next::Wait("invalid_grant"));
+            }
+            let left = device.expires_at - now;
+            if left <= 0 {
+                return (Change::Delete, Next::Wait("expired_token"));
+            }
+            match device.answer.clone() {
+                Some(Answer::Approved(account)) => {
+                    (Change::Delete, Next::Go(account, device.scope.clone()))
+                }
+                Some(Answer::Denied) => (Change::Delete, Next::Wait("access_denied")),
+                None => {
+                    let early = now - device.asked_at < device.interval;
+                    device.asked_at = now;
+                    let error = if early {
+                        device.interval += DEVICE_INTERVAL;
+                        "slow_down"
+                    } else {
+                        "authorization_pending"
+                    };
+                    (Change::Write(left), Next::Wait(error))
+                }
+            }
+        })
+        .await?;
+    match next {
+        Some(Next::Go(account, scope)) => Ok(app
+            .identity
+            .grants()
+            .create(&random_id(), account, request.client_id.clone(), scope)
+            .await?),
+        Some(Next::Wait(error)) => Err(refusal(error)),
+        None => Err(refusal("expired_token")),
+    }
+}
+
+async fn revoke(State(app): AppState, body: Bytes) -> Result<StatusCode, Refusal> {
+    #[derive(Deserialize)]
+    struct Revocation {
+        token: String,
+    }
+    let request: Revocation = form(&body)?;
+    app.identity.grants().revoke(&request.token).await?;
+    Ok(StatusCode::OK)
+}
+
+async fn user_information(State(app): AppState, headers: HeaderMap) -> Response {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map_or("", |(_, token)| token.trim());
+    let found = async {
+        let Some(grant) = app.identity.grants().by_access_token(token).await? else {
+            return Ok(None);
+        };
+        let person = app.identity.person(&grant.account).await?;
+        Ok::<_, StoreError>(
+            person
+                .filter(|person| app.identity.admits(person))
+                .map(|person| describe_person(&grant.account, &grant.scope, &person)),
+        )
+    };
+    match found.await {
+        Ok(Some(claims)) => Json(claims).into_response(),
+        Ok(None) => (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer error=\"invalid_token\"")],
+        )
+            .into_response(),
+        Err(error) => Refusal::from(error).into_response(),
+    }
+}
+
+async fn device_authorization(
+    State(app): AppState,
+    Extension(client): Extension<ClientAddress>,
+    body: Bytes,
+) -> Result<Json<Value>, Refusal> {
+    #[derive(Deserialize)]
+    struct DeviceRequest {
+        #[serde(default)]
+        client_id: String,
+        #[serde(default)]
+        scope: Option<String>,
+    }
+    let request: DeviceRequest = form(&body)?;
+    if request.client_id != CLI_CLIENT_ID {
+        return Err(refusal("unauthorized_client"));
+    }
+    let scope = scopes(request.scope.as_deref()).ok_or(refusal("invalid_scope"))?;
+    if !within_rate(&app, "device-sign-in", client, ATTEMPTS_PER_WINDOW).await? {
+        return Err(Refusal(StatusCode::TOO_MANY_REQUESTS, "slow_down"));
+    }
+    let id = random_id();
+    let now = Utc::now().timestamp();
+    let pointer = UserCode { device: id.clone() };
+    let mut user_code = new_user_code();
+    while !app
+        .store
+        .save_new(&user_code, &pointer, DEVICE_SECONDS)
+        .await?
+    {
+        user_code = new_user_code();
+    }
+    let device = Device {
+        client_id: request.client_id,
+        scope,
+        user_code: user_code.clone(),
+        expires_at: now + DEVICE_SECONDS,
+        interval: DEVICE_INTERVAL,
+        asked_at: 0,
+        answer: None,
+    };
+    app.store.save(&id, &device, Some(DEVICE_SECONDS)).await?;
+    let address = format!("{}/device", app.origin);
+    Ok(Json(json!({
+        "device_code": id,
+        "user_code": user_code,
+        "verification_uri": address,
+        "verification_uri_complete": format!("{address}?user_code={user_code}"),
+        "expires_in": DEVICE_SECONDS,
+        "interval": DEVICE_INTERVAL,
+    })))
+}
+
+fn new_user_code() -> String {
+    let random = uuid::Uuid::new_v4().as_u128();
+    let base = USER_CODE_ALPHABET.len() as u128;
+    // The bits of a UUID that are fixed are above the ones used here.
+    let mut rest = (random & ((1 << 62) - 1)) | ((random >> 80) << 62);
+    let mut code = String::with_capacity(9);
+    for at in 0..8 {
+        if at == 4 {
+            code.push('-');
+        }
+        code.push(char::from(
+            USER_CODE_ALPHABET[usize::try_from(rest % base).unwrap_or(0)],
+        ));
+        rest /= base;
+    }
+    code
+}
+
+/// A code as it was shown, however it was typed.
+fn read_user_code(typed: &str) -> Option<String> {
+    let letters: String = typed
+        .chars()
+        .filter(char::is_ascii_alphabetic)
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    (letters.len() == 8).then(|| format!("{}-{}", &letters[..4], &letters[4..]))
+}
+
+#[derive(Deserialize)]
+struct DeviceForm {
+    #[serde(default)]
+    user_code: String,
+}
+
+async fn device_page(query: Result<Query<DeviceForm>, QueryRejection>) -> Response {
+    let typed = query.map(|Query(form)| form.user_code).unwrap_or_default();
+    code_page(&read_user_code(&typed).unwrap_or_default(), None)
+}
+
+fn code_page(user_code: &str, problem: Option<&str>) -> Response {
+    let problem = problem
+        .map(|problem| format!("<p><b>{}</b></p>", escape(problem)))
+        .unwrap_or_default();
+    Page {
+        title: "Sign a machine in",
+        body: format!(
+            "{problem}<p>Enter the code that T3 Code shows in the terminal of the machine.</p>\
+             <form method=\"post\" action=\"/device\"><input type=\"text\" name=\"user_code\" \
+             value=\"{}\" autocomplete=\"off\" autocapitalize=\"characters\" spellcheck=\"false\" \
+             aria-label=\"Code\" required><div class=\"actions\">\
+             <button class=\"main\">Go on</button></div></form>",
+            escape(user_code)
+        ),
+        ..Page::default()
+    }
+    .into_response()
+}
+
+async fn device_submit(
+    State(app): AppState,
+    Extension(client): Extension<ClientAddress>,
+    headers: HeaderMap,
+    Form(form): Form<DeviceForm>,
+) -> Response {
+    if !is_own_form(&app, &headers) {
+        return try_again();
+    }
+    let unknown = || code_page("", Some("That code is not known here, or it has run out."));
+    let Some(user_code) = read_user_code(&form.user_code) else {
+        return unknown();
+    };
+    let found = async {
+        if !within_rate(&app, "user-code", client, USER_CODES_PER_WINDOW).await? {
+            return Ok(Err(too_many()));
+        }
+        let Some(pointer) = app.store.read::<UserCode>(&user_code).await? else {
+            return Ok(Err(unknown()));
+        };
+        let device = app.store.read::<Device>(&pointer.device).await?;
+        Ok::<_, StoreError>(match device {
+            Some(device) if device.answer.is_none() => Ok(pointer.device),
+            _ => Err(unknown()),
+        })
+    };
+    let id = match found.await {
+        Ok(Ok(id)) => id,
+        Ok(Err(response)) => return response,
+        Err(error) => return store_failed(&error),
+    };
+    let purpose = Purpose::Device { id, user_code };
+    match send_to_provider(&app, &headers, purpose, None).await {
+        Ok((url, cookie)) => {
+            // A redirect would hold the provider's own redirects to this
+            // page's form policy.
+            let name = app
+                .provider
+                .as_ref()
+                .map(Provider::name)
+                .unwrap_or_default();
+            let mut response = Page {
+                title: "Sign in",
+                body: format!(
+                    "<p><a class=\"button main\" href=\"{}\">Go on to {}</a></p>",
+                    escape(&url),
+                    escape(&name)
+                ),
+                go_on_to: Some(&url),
+                ..Page::default()
+            }
+            .into_response();
+            if let Ok(cookie) = HeaderValue::try_from(cookie) {
+                response.headers_mut().insert(header::SET_COOKIE, cookie);
+            }
+            response
+        }
+        Err(response) => response,
+    }
+}
+
+/// Where a page of T3 Code's hosted app is, when the tenant named a web app.
+pub(crate) fn hosted_page(web_app: Option<&str>, uri: &http::Uri) -> Option<String> {
+    let mut url = Url::parse(web_app?).ok()?;
+    url.set_path(uri.path());
+    url.set_query(uri.query());
+    Some(url.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_app_is_answered_only_where_it_is_known_to_listen() {
+        let web = ["https://app.example.test".to_owned()];
+        let may = |client, uri| may_answer_at(client, uri, &web);
+        assert!(may(CLI_CLIENT_ID, "http://127.0.0.1:34338/callback"));
+        assert!(may(MOBILE_CLIENT_ID, MOBILE_REDIRECT));
+        assert!(may(
+            WEB_CLIENT_ID,
+            "https://app.example.test/connect/callback"
+        ));
+        assert!(may(WEB_CLIENT_ID, "http://localhost:3773/connect/callback"));
+        for (client, uri) in [
+            (CLI_CLIENT_ID, "http://127.0.0.1/callback"),
+            (CLI_CLIENT_ID, "http://127.0.0.1:/callback"),
+            (CLI_CLIENT_ID, "http://127.0.0.1:99999/callback"),
+            (
+                CLI_CLIENT_ID,
+                concat!("http://127.0.0.1:80", "@evil.test/callback"),
+            ),
+            (CLI_CLIENT_ID, "http://127.0.0.1:80/x/callback"),
+            (CLI_CLIENT_ID, "http://127.0.0.1:80/callback?x=1"),
+            (CLI_CLIENT_ID, "https://app.example.test/connect/callback"),
+            (MOBILE_CLIENT_ID, "http://127.0.0.1:80/oauth/callback"),
+            (MOBILE_CLIENT_ID, "dev.agentuplink.t3code:/oauth/callback#x"),
+            (
+                WEB_CLIENT_ID,
+                "https://app.example.test.evil.test/connect/callback",
+            ),
+            (WEB_CLIENT_ID, "https://evil.test/connect/callback"),
+            (WEB_CLIENT_ID, MOBILE_REDIRECT),
+            (
+                WEB_CLIENT_ID,
+                "http://localhost.evil.test:80/connect/callback",
+            ),
+            (WEB_CLIENT_ID, "http://127.0.0.1:80/callback"),
+            (DESKTOP_CLIENT_ID, "http://localhost:80/callback"),
+            ("other", "http://127.0.0.1:34338/callback"),
+        ] {
+            assert!(!may(client, uri), "{client} {uri}");
+        }
+    }
+
+    #[test]
+    fn a_machine_cannot_act_as_an_app() {
+        assert!(may_act_as(DESKTOP_CLIENT_ID, WEB_CLIENT_ID));
+        assert!(may_act_as(MOBILE_CLIENT_ID, MOBILE_CLIENT_ID));
+        assert!(!may_act_as(WEB_CLIENT_ID, MOBILE_CLIENT_ID));
+        for client in [CLI_CLIENT_ID, WEB_CLIENT_ID, MOBILE_CLIENT_ID] {
+            assert!(!may_act_as(CLI_CLIENT_ID, client));
+        }
+    }
+
+    #[test]
+    fn a_code_is_read_however_it_was_typed() {
+        let code = new_user_code();
+        assert_eq!(code.len(), 9);
+        let typed = code.replace('-', " ").to_lowercase();
+        assert_eq!(read_user_code(&typed), Some(code.clone()));
+        assert_ne!(code, new_user_code());
+        assert_eq!(read_user_code("BCDF"), None);
+        assert_eq!(read_user_code("éééé-BCDF"), None);
+    }
+
+    #[test]
+    fn a_scope_is_known_or_refused() {
+        assert_eq!(scopes(None).unwrap(), SCOPES.join(" "));
+        assert_eq!(scopes(Some("email openid email")).unwrap(), "openid email");
+        assert!(scopes(Some("openid admin")).is_none());
+    }
+
+    #[test]
+    fn a_hosted_page_stays_on_the_web_app() {
+        let page = |uri: &str| hosted_page(Some("https://app.example.test"), &uri.parse().unwrap());
+        assert_eq!(
+            page("/approve-agent?id=1").unwrap(),
+            "https://app.example.test/approve-agent?id=1"
+        );
+        assert_eq!(
+            page("//evil.test/x").unwrap(),
+            "https://app.example.test//evil.test/x"
+        );
+        assert_eq!(hosted_page(None, &"/x".parse().unwrap()), None);
+    }
+}

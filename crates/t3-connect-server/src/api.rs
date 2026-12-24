@@ -28,21 +28,25 @@ use t3_connect_core::{
         TunnelRegistrationRequest,
     },
 };
-use t3_connect_store::{Environment, EnvironmentOwner, Store, StoreError, TunnelOwner};
+use t3_connect_store::{Environment, EnvironmentOwner, Store, StoreError, Tunnel, TunnelOwner};
 use t3_connect_tunnel::{ENROLL_PATH, enrollment_bearer};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::{
     activity,
-    config::Config,
+    clerk::OPAQUE_PREFIX,
+    config::TUNNEL_PREFIX,
     edge::Edge,
     environment, hooks, host_requests,
     identity::Identity,
     keys::Keys,
     link::{self, TunnelClaim, authenticate_environment},
-    openapi,
-    share::Shares,
+    openapi, pages,
+    provider::Provider,
+    service::Shared,
+    signin::{self, within_rate},
+    tenant::TenantSettings,
     tokens,
     tunnels::Tunnels,
 };
@@ -51,38 +55,54 @@ const DEADLINE: Duration = Duration::from_secs(9);
 const MAX_BODY: usize = 256 * 1024;
 /// Anyone may send one, and it is kept for weeks.
 const MAX_HOST_REQUEST: usize = 16 * 1024;
-/// A tunnel's DNS label is this and its endpoint key.  T3 Code reads the key
-/// back from the end of the label for webhook addresses.
-const LABEL_PREFIX: &str = "t3-";
 
-/// Everything a request needs.
+/// Everything a request to one tenant needs.  A request finds its tenant by
+/// the address it was sent to, and from there on nothing else.
 pub(crate) struct App {
-    pub(crate) config: Config,
-    pub(crate) keys: Keys,
+    pub(crate) service: Arc<Shared>,
+    pub(crate) settings: TenantSettings,
+    pub(crate) tenant: Uuid,
+    /// The tenant's address: the relay URL, and the issuer of its tokens.
+    pub(crate) origin: String,
+    pub(crate) keys: Arc<Keys>,
+    /// Holds this tenant's records and cannot name another's.
     pub(crate) store: Store,
     pub(crate) identity: Identity,
+    pub(crate) provider: Option<Provider>,
     pub(crate) tunnels: Arc<Tunnels>,
     pub(crate) edge: Edge,
     /// Woken when a tunnel waits to be revoked.
     pub(crate) teardown: Notify,
-    pub(crate) shares: Shares,
+}
+
+/// 8 hex characters that name a tenant in its tunnels' host names.
+pub(crate) fn tag_of(tenant: Uuid) -> String {
+    tenant.simple().to_string()[..8].to_owned()
+}
+
+/// The tenant tag and the endpoint key in a tunnel's label.
+pub(crate) fn tunnel_label(label: &str) -> Option<(&str, &str)> {
+    let (tag, key) = label.strip_prefix(TUNNEL_PREFIX)?.split_once('-')?;
+    (tag.len() == 8 && key.len() == 16).then_some((tag, key))
 }
 
 impl App {
+    /// A tunnel's DNS label.  T3 Code reads the endpoint key back from what
+    /// follows the last hyphen, for webhook addresses.
     pub(crate) fn label(&self, endpoint_key: &str) -> String {
-        format!("{LABEL_PREFIX}{endpoint_key}")
+        format!("{TUNNEL_PREFIX}{}-{endpoint_key}", tag_of(self.tenant))
     }
 
-    pub(crate) fn hostname(&self, endpoint_key: &str) -> String {
-        format!("{}.{}", self.label(endpoint_key), self.config.tunnel_domain)
+    /// The host, and the port if clients need one, of a tunnel.
+    pub(crate) fn public_host(&self, endpoint_key: &str) -> String {
+        let origin = self.service.config.origin(&self.label(endpoint_key));
+        origin.trim_start_matches("https://").to_owned()
     }
 
-    /// The endpoint key in one of this server's tunnel host names.
-    pub(crate) fn endpoint_key_of<'a>(&self, host: &'a str) -> Option<&'a str> {
-        host.strip_suffix(self.config.tunnel_domain.as_str())?
-            .strip_suffix('.')?
-            .strip_prefix(LABEL_PREFIX)
-            .filter(|key| key.len() == 16 && !key.contains('.'))
+    /// Whether a tunnel is of the tenant's present keys.  Its host must be
+    /// linked again when it is not.
+    pub(crate) fn is_current(&self, user_id: &str, environment_id: &str, tunnel: &Tunnel) -> bool {
+        tunnel.endpoint_key == self.keys.endpoint_key(user_id, environment_id)
     }
 
     /// The environment behind a tunnel's host name.  A user taken off the
@@ -92,11 +112,22 @@ impl App {
         endpoint_key: &str,
     ) -> Result<Option<(TunnelOwner, Environment)>, StoreError> {
         let found = self.store.environment_at(endpoint_key).await?;
-        Ok(found.filter(|(owner, _)| self.identity.is_allowed(&owner.user_id)))
+        match found {
+            Some((owner, _))
+                if self
+                    .keys
+                    .endpoint_key(&owner.user_id, &owner.environment_id)
+                    != endpoint_key
+                    || !self.identity.is_allowed(&owner.user_id).await? =>
+            {
+                Ok(None)
+            }
+            found => Ok(found),
+        }
     }
 
     pub(crate) fn endpoint(&self, endpoint_key: &str) -> Result<ManagedEndpoint, ApiError> {
-        ManagedEndpoint::for_hostname(&self.hostname(endpoint_key)).ok_or(ApiError::Internal)
+        ManagedEndpoint::for_hostname(&self.public_host(endpoint_key)).ok_or(ApiError::Internal)
     }
 }
 
@@ -197,6 +228,9 @@ fn bearer(headers: &HeaderMap) -> Result<&str, ApiError> {
     authorization(headers, "bearer").ok_or(ApiError::Auth(AuthReason::InvalidBearer))
 }
 
+/// How often one network may show a token that only Clerk's API can check.
+const OPAQUE_TOKENS_PER_WINDOW: u32 = 100;
+
 /// A signed-in user.
 struct User(String);
 
@@ -205,6 +239,15 @@ impl FromRequestParts<Arc<App>> for User {
 
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, Failure> {
         let token = bearer(&parts.headers)?;
+        // Every one of these is a question to Clerk's API, junk included.
+        if token.starts_with(OPAQUE_PREFIX)
+            && let Some(client) = parts.extensions.get::<ClientAddress>()
+            && !within_rate(app, "opaque-token", *client, OPAQUE_TOKENS_PER_WINDOW)
+                .await
+                .map_err(ApiError::from)?
+        {
+            return Err(ApiError::Upstream.into());
+        }
         Ok(Self(app.identity.authenticate(token).await?))
     }
 }
@@ -236,7 +279,7 @@ impl FromRequestParts<Arc<App>> for Client {
         let token = authorization(&parts.headers, "dpop")
             .ok_or(ApiError::Auth(AuthReason::InvalidBearer))?;
         let now = Utc::now();
-        let claims = tokens::verify_access_token(&app.keys.mint, &app.config.relay_url, token, now)
+        let claims = tokens::verify_access_token(&app.keys.mint, &app.origin, token, now)
             .ok_or(ApiError::Auth(AuthReason::InvalidBearer))?;
         let verified = check_proof(
             app,
@@ -248,7 +291,8 @@ impl FromRequestParts<Arc<App>> for Client {
         .await?;
         // The token was allowed when it was issued; the operator may have
         // taken the user off the list since.
-        if !app.identity.is_allowed(&claims.sub) {
+        let allowed = app.identity.is_allowed(&claims.sub).await;
+        if !allowed.map_err(ApiError::from)? {
             return Err(ApiError::Auth(AuthReason::NotAuthorized).into());
         }
         Ok(Self {
@@ -277,7 +321,7 @@ async fn check_proof(
         proof,
         method: method.as_str(),
         // The configured origin, not the `Host` a client could choose.
-        url: &format!("{}{}", app.config.relay_url, uri.path()),
+        url: &format!("{}{}", app.origin, uri.path()),
         now_seconds: now,
         thumbprint: bound.map(|(thumbprint, _)| thumbprint),
         access_token: bound.map(|(_, token)| token),
@@ -419,10 +463,13 @@ pub(crate) fn router(app: Arc<App>) -> Router {
         )
         .route("/v1/webhooks/clerk", post(not_supported))
         .route("/openapi.json", get(openapi_document))
-        .route("/", get(front_page))
-        .layer(DefaultBodyLimit::max(MAX_BODY))
-        .layer(from_fn(finish))
-        .with_state(app.clone());
+        .layer(DefaultBodyLimit::max(MAX_BODY));
+    // The tokens' routes are fetched like the rest; the pages are visited.
+    let (api, pages) = if app.provider.is_some() {
+        (api.merge(signin::token_routes()), signin::page_routes())
+    } else {
+        (api, Router::new())
+    };
     // Webhooks have their own limits and no CORS: no browser sends one.
     Router::new()
         .route("/v1/hooks/{*path}", any(receive_hook))
@@ -430,8 +477,11 @@ pub(crate) fn router(app: Arc<App>) -> Router {
             &format!("{ENROLL_PATH}/{{tunnel_id}}"),
             post(enroll_connector),
         )
+        .route("/", get(front_page))
+        .merge(pages)
+        .merge(api.layer(from_fn(finish)))
+        .fallback(elsewhere)
         .with_state(app.clone())
-        .merge(api)
         .layer(from_fn_with_state(app, trace))
 }
 
@@ -441,7 +491,7 @@ async fn trace(State(_): AppState, mut request: Request<Body>, next: Next) -> Re
     let mut response = next.run(request).await;
     if let Some(error) = response.extensions_mut().remove::<ApiError>() {
         if response.status().is_server_error() {
-            eprintln!("t3-connect-server: {}: {error:?}", trace.0);
+            tracing::warn!("t3-connect: {}: {error:?}", trace.0);
         }
         let (mut parts, _) = response.into_parts();
         parts.headers.insert(
@@ -494,7 +544,9 @@ async fn finish(request: Request<Body>, next: Next) -> Response {
         );
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("authorization, b3, traceparent, content-type, dpop"),
+            HeaderValue::from_static(
+                "authorization, b3, traceparent, tracestate, content-type, dpop",
+            ),
         );
         headers.insert(
             header::ACCESS_CONTROL_MAX_AGE,
@@ -507,12 +559,26 @@ async fn finish(request: Request<Body>, next: Next) -> Response {
     response
 }
 
-async fn front_page() -> &'static str {
-    "T3 Connect server on Agent Uplink\n"
+async fn front_page(State(app): AppState) -> Response {
+    pages::message(
+        StatusCode::OK,
+        &app.settings.name,
+        "This is a T3 Connect server on Agent Uplink. Enter this page's address in a T3 Code app to use it.",
+    )
+}
+
+/// T3 Code links to pages of its hosted app at this address.  A tenant with
+/// a web app has them there.
+async fn elsewhere(State(app): AppState, method: Method, uri: Uri) -> Response {
+    let page = signin::hosted_page(app.settings.web_app_url.as_deref(), &uri);
+    match page.filter(|_| method == Method::GET) {
+        Some(page) => (StatusCode::FOUND, [(header::LOCATION, page)]).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response(),
+    }
 }
 
 async fn openapi_document(State(app): AppState) -> Json<Value> {
-    Json(openapi::document(&app.config.relay_url))
+    Json(openapi::document(&app.origin))
 }
 
 async fn health(State(app): AppState) -> Result<Json<Value>, Failure> {
@@ -529,7 +595,7 @@ async fn no_manifests() -> Json<Value> {
 }
 
 async fn authorization_server(State(app): AppState) -> Json<Value> {
-    let issuer = &app.config.relay_url;
+    let issuer = &app.origin;
     Json(json!({
         "issuer": issuer,
         "token_endpoint": format!("{issuer}/v1/client/dpop-token"),
@@ -541,7 +607,7 @@ async fn authorization_server(State(app): AppState) -> Json<Value> {
 }
 
 async fn protected_resource(State(app): AppState) -> Json<Value> {
-    let issuer = &app.config.relay_url;
+    let issuer = &app.origin;
     Json(json!({
         "resource": issuer,
         "authorization_servers": [issuer],
@@ -571,9 +637,9 @@ async fn exchange_token(
     // may be anyone.
     let user_id = app
         .identity
-        .authenticate_session(&request.subject_token)
+        .authenticate_app(&request.subject_token, &request.client_id)
         .await?;
-    if t3_connect_core::jwt::normalize_issuer(&request.resource) != app.config.relay_url {
+    if t3_connect_core::jwt::normalize_issuer(&request.resource) != app.origin {
         return Err(ApiError::Auth(AuthReason::NotAuthorized).into());
     }
     let scope = tokens::grant_scope(&request.client_id, &request.scope)
@@ -581,7 +647,7 @@ async fn exchange_token(
     let proof = check_proof(&app, &method, &uri, &headers, None).await?;
     let access_token = tokens::issue_access_token(
         &app.keys.mint,
-        &app.config.relay_url,
+        &app.origin,
         &user_id,
         &request.client_id,
         &scope,
@@ -618,13 +684,8 @@ async fn create_challenge(
     User(user_id): User,
     Payload(wanted): Payload<LinkCapabilities>,
 ) -> ApiResult<LinkChallengeResponse> {
-    let (challenge, expires_at) = tokens::issue_challenge(
-        &app.keys.mint,
-        &app.config.relay_url,
-        &user_id,
-        wanted,
-        Utc::now(),
-    )?;
+    let (challenge, expires_at) =
+        tokens::issue_challenge(&app.keys.mint, &app.origin, &user_id, wanted, Utc::now())?;
     Ok(Json(LinkChallengeResponse {
         challenge,
         expires_at: iso(expires_at),
@@ -1004,7 +1065,7 @@ async fn enroll_connector(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let failed = |error: &dyn std::fmt::Display| {
-        eprintln!("t3-connect-server: enroll {tunnel_id}: {error}");
+        tracing::warn!("t3-connect: enroll {tunnel_id}: {error}");
         StatusCode::SERVICE_UNAVAILABLE.into_response()
     };
     let found = match app.store.environment_of_tunnel(tunnel_id).await {
@@ -1017,13 +1078,21 @@ async fn enroll_connector(
     let Some((account, tunnel)) = found else {
         return StatusCode::GONE.into_response();
     };
-    if !app.identity.is_allowed(&account) {
-        return StatusCode::GONE.into_response();
+    match app.identity.is_allowed(&account).await {
+        Ok(true) => {}
+        Ok(false) => return StatusCode::GONE.into_response(),
+        Err(error) => return failed(&error),
     }
-    let hostname = app.hostname(&tunnel.endpoint_key);
     let enrolled = app
         .tunnels
-        .enroll(&app.keys, &account, &tunnel, hostname)
+        .enroll(
+            &app.service.state,
+            &app.keys,
+            &account,
+            &tunnel,
+            app.public_host(&tunnel.endpoint_key),
+            app.service.config.control_url(),
+        )
         .await;
     let configuration = match enrolled {
         Ok(configuration) => configuration,
@@ -1040,7 +1109,7 @@ async fn enroll_connector(
         }
         Err(error) => return failed(&error),
     }
-    app.shares.enrolled(client);
+    app.service.shares.enrolled(client);
     Json(configuration).into_response()
 }
 

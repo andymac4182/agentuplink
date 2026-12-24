@@ -1,15 +1,12 @@
-//! A whole deployment in one process: the server on real sockets with TLS,
-//! an identity provider, T3 Code's side of the contract on a loopback
-//! listener, and the connector between them.
+//! A relay with T3 Connect in this process, on real sockets with TLS; T3
+//! Code's side of the contract on a loopback listener; and the connector
+//! between them.
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use aws_lc_rs::{
     rand::SystemRandom,
-    rsa::KeySize,
-    signature::{
-        ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _, RSA_PKCS1_SHA256, RsaKeyPair,
-    },
+    signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _},
 };
 use axum::{
     Router,
@@ -20,7 +17,7 @@ use axum::{
     },
     http::HeaderMap,
     response::{IntoResponse, Json, Response},
-    routing::{any, get, post},
+    routing::{any, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
@@ -38,30 +35,37 @@ use t3_connect_core::{
     sha256,
     time::iso,
 };
-use t3_connect_server::{Config, Server, initialize};
+use t3_connect_server::{Operator, Service, Store, StoreTls};
 use t3_connect_tunnel::ConnectorToken;
 use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::{mpsc, watch},
 };
 use tokio_util::sync::CancellationToken;
+use tunnel_catalog::{CatalogFixture, RedisCatalog};
+use tunnel_relay::{RunningRelay, ServeConfig, t3_connect};
 use uuid::Uuid;
 
-pub const TUNNEL_DOMAIN: &str = "tunnels.test";
+use crate::provider::Provider;
+
+pub const DOMAIN: &str = "t3.test";
 pub const ENVIRONMENT_ID: &str = "env-one";
+const INCARNATION: &str = "test-1";
 
+/// A relay that serves nothing but T3 Connect, and who runs it.
 pub struct Deployment {
-    pub server: Option<Server>,
-    pub address: SocketAddr,
-    pub relay_url: String,
     pub directory: PathBuf,
-    provider: Provider,
+    pub provider: Provider,
+    pub operator: Operator,
+    address: SocketAddr,
+    /// Leads to the relay whatever name is asked for, so that no test name
+    /// has to resolve.
+    proxy: String,
+    running: Option<(Service, RunningRelay)>,
+    config: ServeConfig,
+    redis: String,
     client_tls: Arc<rustls::ClientConfig>,
-}
-
-struct Provider {
-    issuer: String,
-    key: RsaKeyPair,
 }
 
 fn free_port() -> u16 {
@@ -72,13 +76,55 @@ fn free_port() -> u16 {
         .port()
 }
 
+async fn start_proxy(to: u16) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(client.read_u8().await?);
+                }
+                assert!(head.starts_with(b"CONNECT "));
+                let mut relay = TcpStream::connect(("127.0.0.1", to)).await?;
+                client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await?;
+                tokio::io::copy_bidirectional(&mut client, &mut relay).await
+            });
+        }
+    });
+    format!("http://{address}")
+}
+
+async fn open(redis: &str, namespace: &str) -> (RedisCatalog, Store) {
+    let catalog = RedisCatalog::connect_with_deployment_incarnation(redis, namespace, INCARNATION)
+        .await
+        .expect("catalog");
+    let store = Store::connect(redis, namespace, StoreTls::default())
+        .await
+        .expect("store");
+    (catalog, store)
+}
+
 impl Deployment {
+    /// With one tenant, `home`, which lets Ann and Bob in.
     pub async fn start() -> Self {
+        let deployment = Self::empty().await;
+        deployment.add("home", "").await;
+        deployment
+    }
+
+    pub async fn empty() -> Self {
+        Self::with("").await
+    }
+
+    /// With more settings at the top of the relay's configuration.
+    pub async fn with(settings: &str) -> Self {
         let _ = tunnel_identity::install_process_crypto_provider();
         let redis = std::env::var("TUNNEL_CATALOG_REDIS_URL")
-            .expect("deployment tests require TUNNEL_CATALOG_REDIS_URL");
+            .expect("these tests require TUNNEL_CATALOG_REDIS_URL");
         let directory = std::env::temp_dir().join(format!("t3-connect-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&directory).expect("directory");
+        std::fs::create_dir_all(directory.join("state/secrets")).expect("directory");
         let ca_key = rcgen::KeyPair::generate().expect("CA key");
         let mut ca = rcgen::CertificateParams::default();
         ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -87,88 +133,185 @@ impl Deployment {
         let ca = ca.self_signed(&ca_key).expect("CA");
         let issuer = rcgen::Issuer::from_ca_cert_der(ca.der(), &ca_key).expect("issuer");
         let key = rcgen::KeyPair::generate().expect("server key");
-        let certificate = rcgen::CertificateParams::new(vec![
-            "localhost".to_owned(),
-            format!("*.{TUNNEL_DOMAIN}"),
-        ])
-        .expect("names")
-        .signed_by(&key, &issuer)
-        .expect("server certificate");
-        std::fs::write(directory.join("ca.pem"), ca.pem()).expect("write");
-        std::fs::write(directory.join("server.pem"), certificate.pem()).expect("write");
-        std::fs::write(directory.join("server-key.pem"), key.serialize_pem()).expect("write");
+        let certificate =
+            rcgen::CertificateParams::new(vec!["localhost".to_owned(), format!("*.{DOMAIN}")])
+                .expect("names")
+                .signed_by(&key, &issuer)
+                .expect("server certificate");
+        let write = |name: &str, content: &str| {
+            std::fs::write(directory.join(name), content).expect("write");
+        };
+        write("ca.pem", &ca.pem());
+        write("state/secrets/ca.pem", &ca.pem());
+        write("state/secrets/client", "s3cret\n");
+        write("server.pem", &certificate.pem());
+        write("server-key.pem", &key.serialize_pem());
 
         let provider = Provider::start(&certificate.pem(), &key.serialize_pem()).await;
         let port = free_port();
-        let relay_url = format!("https://localhost:{port}");
-        let config = Config::parse(&format!(
+        let namespace = format!("test-{}", Uuid::new_v4().simple());
+        let config = ServeConfig::parse(&format!(
             r#"
-relay_url = "{relay_url}"
-tunnel_domain = "{TUNNEL_DOMAIN}"
-state_dir = "{directory}/state"
-max_tunnels_per_user = 2
-[listen]
-address = "127.0.0.1:{port}"
+{settings}
+redis_url = "rediss://not-used.invalid/"
+redis_namespace = "{namespace}"
+deployment_incarnation = "{INCARNATION}"
+[t3_connect]
+domain = "{DOMAIN}"
+bind = "127.0.0.1:{port}"
+public_port = {port}
 tls_cert_chain = "{directory}/server.pem"
 tls_private_key = "{directory}/server-key.pem"
-[redis]
-url = "{redis}"
-namespace = "test-{namespace}"
-[identity]
-issuer = "{issuer}"
-ca_file = "{directory}/ca.pem"
-oauth_client_ids = ["cli"]
-[[identity.user]]
-subject = "ann"
-emails = ["Ann@example.test"]
-[[identity.user]]
-subject = "bob"
+state_dir = "{directory}/state"
 "#,
             directory = directory.display(),
-            namespace = Uuid::new_v4().simple(),
-            issuer = provider.issuer,
         ))
         .expect("configuration");
-        initialize(&config).await.expect("init");
-        initialize(&config).await.expect("init is repeatable");
-        let server = Server::start(config).await.expect("server");
+        let t3_connect = config.t3_connect.clone().expect("table");
+        t3_connect_server::State::create(&t3_connect.state_dir).expect("state");
+        let mut first = RedisCatalog::connect(&redis, &namespace)
+            .await
+            .expect("catalog");
+        first
+            .configure_deployment_incarnation(INCARNATION)
+            .expect("incarnation");
+        first
+            .activate_first_deployment_incarnation()
+            .await
+            .expect("activate");
+        first
+            .provision_initial_catalog(&CatalogFixture::default())
+            .await
+            .expect("provision");
+        let (catalog, store) = open(&redis, &namespace).await;
         let client_tls = tunnel_identity::load_server_auth_client_config_from_pem_with_alpn(
             ca.pem().as_bytes(),
             &[b"http/1.1"],
         )
         .expect("client TLS");
-        Self {
-            address: server.address(),
-            server: Some(server),
-            relay_url,
+        let mut deployment = Self {
             directory,
             provider,
+            operator: Operator::new(t3_connect, store, catalog),
+            proxy: start_proxy(port).await,
+            address: SocketAddr::from(([127, 0, 0, 1], port)),
+            running: None,
+            config,
+            redis,
             client_tls,
+        };
+        deployment.start_relay().await;
+        deployment
+    }
+
+    async fn start_relay(&mut self) {
+        let (catalog, store) = open(&self.redis, &self.config.redis_namespace).await;
+        let catalog = Arc::new(catalog);
+        let relay = if self.config.has_own_listeners() {
+            crate::beside::start_relay(&self.config, catalog.clone()).await
+        } else {
+            t3_connect::start_relay(&self.config, catalog.clone())
+                .await
+                .expect("relay")
+        };
+        let service = t3_connect::start_with_store(&self.config, &relay, catalog, store)
+            .await
+            .expect("T3 Connect");
+        self.running = Some((service, relay));
+    }
+
+    pub fn relay(&self) -> &RunningRelay {
+        &self.running.as_ref().expect("it runs").1
+    }
+
+    async fn stop_relay(&mut self) {
+        if let Some((service, relay)) = self.running.take() {
+            service.shutdown().await;
+            relay.shutdown().await.expect("relay stops");
         }
+    }
+
+    pub async fn restart(&mut self) {
+        self.stop_relay().await;
+        self.start_relay().await;
     }
 
     pub async fn stop(mut self) {
-        if let Some(server) = self.server.take() {
-            server.shutdown().await;
-        }
+        self.stop_relay().await;
         std::fs::remove_dir_all(&self.directory).expect("clean up");
     }
 
-    /// A signed-in user's session token.
-    pub fn session(&self, subject: &str) -> String {
-        self.provider.token(
-            json!({"alg": "RS256", "typ": "JWT", "kid": "one"}),
-            json!({"sub": subject, "aud": "t3-code-relay"}),
+    /// The file of a tenant that lets Ann and Bob in from the usual
+    /// provider.
+    pub fn settings(&self, label: &str, extra: &str) -> String {
+        format!(
+            r#"
+label = "{label}"
+name = "The {label} server"
+max_tunnels_per_user = 2
+web_origins = ["https://app.example.test"]
+{extra}
+[provider]
+issuer = "{issuer}"
+client_id = "agentuplink"
+client_secret_file = "client"
+ca_file = "ca.pem"
+[access]
+subjects = ["ann", "bob"]
+"#,
+            issuer = self.provider.issuer,
         )
     }
 
-    pub fn token(&self, header: Value, claims: Value) -> String {
-        self.provider.token(header, claims)
+    pub async fn add(&self, label: &str, extra: &str) {
+        self.add_file(label, &self.settings(label, extra)).await;
+    }
+
+    /// Add a tenant and wait until the relay serves it.
+    pub async fn add_file(&self, label: &str, file: &str) {
+        self.operator.add(file).await.expect("add");
+        self.until_status(label, StatusCode::OK).await;
+    }
+
+    pub async fn update(&self, file: &str) {
+        self.operator.update(file).await.expect("update");
+        // The relay looks every two seconds.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+
+    /// Wait until a tenant's address answers like this.
+    pub async fn until_status(&self, label: &str, status: StatusCode) {
+        let tenant = self.tenant(label);
+        let answers = async {
+            while tenant.get("/health").await.status != status {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), answers)
+            .await
+            .unwrap_or_else(|_| panic!("{label} never answers {status}"));
+    }
+
+    pub fn tenant(&self, label: &str) -> Tenant<'_> {
+        let host = format!("{label}.{DOMAIN}");
+        Tenant {
+            relay_url: format!("https://{host}:{}", self.address.port()),
+            host,
+            deployment: self,
+        }
     }
 
     /// TLS to the server under any of its names.
     pub async fn dial(&self, name: &str) -> tokio_rustls::client::TlsStream<TcpStream> {
-        let tcp = TcpStream::connect(self.address).await.expect("dial");
+        self.dial_at(self.address, name).await
+    }
+
+    async fn dial_at(
+        &self,
+        address: SocketAddr,
+        name: &str,
+    ) -> tokio_rustls::client::TlsStream<TcpStream> {
+        let tcp = TcpStream::connect(address).await.expect("dial");
         tokio_rustls::TlsConnector::from(self.client_tls.clone())
             .connect(name.to_owned().try_into().expect("name"), tcp)
             .await
@@ -176,13 +319,24 @@ subject = "bob"
     }
 
     pub async fn send(&self, host: &str, request: http::request::Builder, body: &str) -> Answer {
-        let (mut sender, connection) =
-            hyper::client::conn::http1::handshake(TokioIo::new(self.dial(host).await))
-                .await
-                .expect("HTTP");
+        let request = request.header(header::HOST, host);
+        self.send_to(self.address, host, request, body).await
+    }
+
+    /// Send a request, with the `Host` it already has, to any listener.
+    pub async fn send_to(
+        &self,
+        address: SocketAddr,
+        name: &str,
+        request: http::request::Builder,
+        body: &str,
+    ) -> Answer {
+        let stream = TokioIo::new(self.dial_at(address, name).await);
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(stream)
+            .await
+            .expect("HTTP");
         let driver = tokio::spawn(connection);
         let request: Request<Full<Bytes>> = request
-            .header(header::HOST, host)
             .body(Full::new(Bytes::from(body.to_owned())))
             .expect("request");
         let response = sender.send_request(request).await.expect("response");
@@ -196,16 +350,6 @@ subject = "bob"
         }
     }
 
-    /// A request to the relay API with a bearer token.
-    pub async fn api(&self, method: &str, path: &str, token: &str, body: Value) -> Answer {
-        let request = Request::builder()
-            .method(method)
-            .uri(path)
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .header(header::CONTENT_TYPE, "application/json");
-        self.send("localhost", request, &body.to_string()).await
-    }
-
     /// Start the connector with a token the server gave out.
     pub fn connect_host(&self, token: &str) -> Connector {
         let state = ConnectorState::default();
@@ -216,6 +360,7 @@ subject = "bob"
             metrics: "127.0.0.1:0".parse().expect("address"),
             ca_file: Some(self.directory.join("ca.pem")),
             extra_ca_file: None,
+            proxy: Some(self.proxy.clone()),
         };
         let running = t3_connect_connector::run(
             options,
@@ -234,6 +379,41 @@ subject = "bob"
     }
 }
 
+/// One tenant's address.
+#[derive(Clone)]
+pub struct Tenant<'a> {
+    pub deployment: &'a Deployment,
+    pub host: String,
+    pub relay_url: String,
+}
+
+impl Tenant<'_> {
+    pub async fn send(&self, request: http::request::Builder, body: &str) -> Answer {
+        self.deployment.send(&self.host, request, body).await
+    }
+
+    pub async fn get(&self, path: &str) -> Answer {
+        self.send(Request::get(path), "").await
+    }
+
+    /// A request to the relay API with a bearer token.
+    pub async fn api(&self, method: &str, path: &str, token: &str, body: Value) -> Answer {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json");
+        self.send(request, &body.to_string()).await
+    }
+
+    pub async fn form(&self, path: &str, fields: &[(&str, &str)]) -> Answer {
+        let request =
+            Request::post(path).header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        let body = serde_urlencoded::to_string(fields).expect("form");
+        self.send(request, &body).await
+    }
+}
+
 #[derive(Debug)]
 pub struct Answer {
     pub status: StatusCode,
@@ -242,6 +422,10 @@ pub struct Answer {
 }
 
 impl Answer {
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
     pub fn json(&self) -> Value {
         serde_json::from_slice(&self.body)
             .unwrap_or_else(|_| panic!("not JSON: {} {:?}", self.status, self.body))
@@ -296,81 +480,6 @@ impl Connector {
     pub async fn stop(self) {
         self.stop.cancel();
         self.task.await.expect("join").expect("connector");
-    }
-}
-
-impl Provider {
-    async fn start(certificate: &str, key: &str) -> Self {
-        let signing = RsaKeyPair::generate(KeySize::Rsa2048).expect("RSA key");
-        let public = signing.public_key();
-        let part = |bytes: &[u8]| base64url(bytes);
-        let jwks = json!({"keys": [{
-            "kty": "RSA", "kid": "one", "use": "sig", "alg": "RS256",
-            "n": part(public.modulus().big_endian_without_leading_zero()),
-            "e": part(public.exponent().big_endian_without_leading_zero()),
-        }]});
-        let tls = tunnel_identity::load_server_config_from_pem_with_alpn(
-            certificate.as_bytes(),
-            key.as_bytes(),
-            None,
-            &[b"http/1.1"],
-        )
-        .expect("provider TLS");
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let port = listener.local_addr().expect("address").port();
-        let app = Router::new().route(
-            "/.well-known/jwks.json",
-            get(move || {
-                let jwks = jwks.clone();
-                async move { Json(jwks) }
-            }),
-        );
-        tokio::spawn(async move {
-            loop {
-                let (socket, _) = listener.accept().await.expect("accept");
-                let (tls, app) = (tls.clone(), app.clone());
-                tokio::spawn(async move {
-                    if let Ok(stream) = tokio_rustls::TlsAcceptor::from(tls).accept(socket).await {
-                        let service = hyper_util::service::TowerToHyperService::new(app);
-                        let _ = hyper::server::conn::http1::Builder::new()
-                            .serve_connection(TokioIo::new(stream), service)
-                            .await;
-                    }
-                });
-            }
-        });
-        Self {
-            issuer: format!("https://localhost:{port}"),
-            key: signing,
-        }
-    }
-
-    fn token(&self, header: Value, mut claims: Value) -> String {
-        let now = Utc::now().timestamp();
-        for (name, value) in [
-            ("iss", json!(self.issuer)),
-            ("iat", json!(now)),
-            ("exp", json!(now + 60)),
-        ] {
-            if claims.get(name).is_none() {
-                claims[name] = value;
-            }
-        }
-        let signed = format!(
-            "{}.{}",
-            base64url(header.to_string().as_bytes()),
-            base64url(claims.to_string().as_bytes())
-        );
-        let mut signature = vec![0; self.key.public_modulus_len()];
-        self.key
-            .sign(
-                &RSA_PKCS1_SHA256,
-                &SystemRandom::new(),
-                signed.as_bytes(),
-                &mut signature,
-            )
-            .expect("sign");
-        format!("{signed}.{}", base64url(&signature))
     }
 }
 

@@ -14,6 +14,7 @@ serde.workspace = true
 serde_json = "1.0.157"
 sha2 = "0.11.3"
 t3-connect-core = { path = "../t3-connect-core" }
+tracing = "0.1.45"
 uuid = { version = "1.29.3", features = ["serde", "v4"] }
 
 [dev-dependencies]

@@ -112,6 +112,15 @@ impl PublicKey {
         )
     }
 
+    /// base64url of the 32 bytes, as a JWK's `x`.
+    pub fn x(self) -> String {
+        base64url(&self.0)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
     /// The RFC 7638 thumbprint, which tokens carry as `kid`.
     pub fn key_id(self) -> String {
         let jwk = format!(
@@ -175,7 +184,18 @@ impl SigningKey {
             .split_whitespace()
             .collect();
         let der = STANDARD.decode(body).map_err(|_| JwtError::Key)?;
-        let pair = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der).map_err(|_| JwtError::Key)?;
+        Self::from_pair(
+            Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der).map_err(|_| JwtError::Key)?,
+        )
+    }
+
+    /// The key whose private half is `seed`.
+    pub fn from_seed(seed: &[u8; 32]) -> Result<Self, JwtError> {
+        let pair = Ed25519KeyPair::from_seed_unchecked(seed).map_err(|_| JwtError::Key)?;
+        Self::from_pair(pair)
+    }
+
+    fn from_pair(pair: Ed25519KeyPair) -> Result<Self, JwtError> {
         let public = PublicKey(
             pair.public_key()
                 .as_ref()
@@ -385,6 +405,15 @@ mod tests {
         ] {
             assert!(check(&key, &sign(LINK_PROOF_TYP, claims(iat, exp))).is_ok());
         }
+    }
+
+    #[test]
+    fn a_seed_is_always_the_same_key() {
+        let key = |seed: u8| SigningKey::from_seed(&[seed; 32]).unwrap();
+        assert_eq!(key(1).public(), key(1).public());
+        assert_ne!(key(1).public(), key(2).public());
+        let token = key(1).sign(LINK_PROOF_TYP, &claims(NOW, NOW + 60)).unwrap();
+        assert!(check(&key(1), &token).is_ok());
     }
 
     #[test]

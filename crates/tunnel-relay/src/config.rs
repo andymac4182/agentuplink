@@ -792,6 +792,12 @@ pub enum OidcJwksSource {
     Urls(Vec<String>),
 }
 
+impl Default for OidcJwksSource {
+    fn default() -> Self {
+        Self::One(PathBuf::new())
+    }
+}
+
 impl From<PathBuf> for OidcJwksSource {
     fn from(path: PathBuf) -> Self {
         Self::One(path)
@@ -821,9 +827,14 @@ pub struct ServeConfig {
     /// The origin connection uses a second, pinned client identity.
     #[serde(default)]
     pub cloudfront: Option<crate::CloudFrontConfig>,
+    /// This and the other settings of the relay's own listeners are required
+    /// unless `[t3_connect]` is present and none of them is
+    /// ([`Self::has_own_listeners`]).
+    #[serde(default)]
     pub oidc_issuer: String,
+    #[serde(default)]
     pub oidc_audience: Vec<String>,
-    #[serde(alias = "oidc_jwks_urls", alias = "jwks_path")]
+    #[serde(default, alias = "oidc_jwks_urls", alias = "jwks_path")]
     pub oidc_jwks_path: OidcJwksSource,
     #[serde(default)]
     pub redis_url: String,
@@ -844,9 +855,10 @@ pub struct ServeConfig {
     /// The device listener's private key; as `device_tls_cert_chain`.
     #[serde(default)]
     pub device_tls_private_key: PathBuf,
-    /// The device certificate authority.  Always required: the mTLS listener
-    /// uses it as its client CA, and an embedded relay verifies key proofs
-    /// against it. With `[cloudfront]` it verifies each viewer chain.
+    /// The device certificate authority: the mTLS listener uses it as its
+    /// client CA, and an embedded relay verifies key proofs against it. With
+    /// `[cloudfront]` it verifies each viewer chain.
+    #[serde(default)]
     pub device_tls_client_ca: PathBuf,
     /// The consumer listener's certificate chain; as `device_tls_cert_chain`.
     #[serde(default)]
@@ -921,6 +933,11 @@ pub struct ServeConfig {
     /// Absent, the public HTTP route answers 404 as before.
     #[serde(default)]
     pub http_forward: Option<HttpForwardServeConfig>,
+    /// T3 Connect for the tenants in its directory, on a listener of its own
+    /// (docs/t3-connect.md).  Absent, nothing of it runs.
+    #[cfg(feature = "t3-connect")]
+    #[serde(default)]
+    pub t3_connect: Option<t3_connect_server::ServiceConfig>,
     /// Task row M6-C65: seconds between a single relay's Redis continuity
     /// tokens, `1..=60`.  Absent, a Redis restart leaves the namespace
     /// refused until an operator runs `tunnel-relay rebind-redis-run`.
@@ -1332,7 +1349,27 @@ impl std::fmt::Debug for ServeConfig {
 }
 
 impl ServeConfig {
-    fn apply_limits(&self, limits: &mut RelayLimits) {
+    /// This configuration's identity, limits and rotation, as every start
+    /// applies them.
+    #[cfg(feature = "t3-connect")]
+    pub(crate) fn apply_to(&self, options: &mut RelayOptions) {
+        for (name, option) in [
+            (&self.node_id, &mut options.node_id),
+            (&self.boot_id, &mut options.boot_id),
+            (
+                &self.deployment_incarnation,
+                &mut options.deployment_incarnation,
+            ),
+        ] {
+            if !name.is_empty() {
+                option.clone_from(name);
+            }
+        }
+        self.apply_limits(&mut options.limits);
+        options.rotation = self.rotation.clone();
+    }
+
+    pub(crate) fn apply_limits(&self, limits: &mut RelayLimits) {
         limits.max_devices = self.max_devices;
         limits.max_devices_per_user = self.max_devices_per_user;
         // Older embedders set these caps directly in RelayOptions. A
@@ -1410,15 +1447,77 @@ impl ServeConfig {
         Ok(config)
     }
 
+    /// Whether this relay serves consumers and devices on listeners of its
+    /// own, or as `[embedded]` hands them in.  Only a relay with
+    /// `[t3_connect]` may do without, by setting none of what they need.
+    #[must_use]
+    pub fn has_own_listeners(&self) -> bool {
+        #[cfg(feature = "t3-connect")]
+        if self.t3_connect.is_some() {
+            let jwks = match &self.oidc_jwks_path {
+                OidcJwksSource::One(path) => !path.as_os_str().is_empty(),
+                OidcJwksSource::Urls(_) => true,
+            };
+            return jwks
+                || !self.oidc_issuer.is_empty()
+                || !self.oidc_audience.is_empty()
+                || self.consumer_tls_client_ca.is_some()
+                || [
+                    &self.device_tls_cert_chain,
+                    &self.device_tls_private_key,
+                    &self.device_tls_client_ca,
+                    &self.consumer_tls_cert_chain,
+                    &self.consumer_tls_private_key,
+                ]
+                .iter()
+                .any(|path| !path.as_os_str().is_empty());
+        }
+        true
+    }
+
+    #[cfg(feature = "t3-connect")]
+    fn validate_t3_connect(&self) -> Result<(), ConfigError> {
+        let Some(t3_connect) = &self.t3_connect else {
+            return Ok(());
+        };
+        t3_connect
+            .validate()
+            .map_err(|error| ConfigError::Invalid(error.0))?;
+        if self.embedded.is_some() {
+            return Err(ConfigError::Invalid(
+                "[t3_connect] opens a listener, and [embedded] is for a relay that opens none",
+            ));
+        }
+        if self.cluster.is_some() {
+            return Err(ConfigError::Invalid(
+                "[t3_connect] is for a single relay and cannot be combined with [cluster]",
+            ));
+        }
+        if self.has_own_listeners() {
+            if t3_connect.bind == self.consumer_bind || t3_connect.bind == self.device_bind {
+                return Err(ConfigError::Invalid(
+                    "t3_connect.bind must differ from consumer_bind and device_bind",
+                ));
+            }
+        } else if self.device_masque || self.cloudfront.is_some() || self.http_forward.is_some() {
+            return Err(ConfigError::Invalid(
+                "device_masque, [cloudfront] and [http_forward] need the relay's own listeners",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
+        #[cfg(feature = "t3-connect")]
+        self.validate_t3_connect()?;
         self.cloudfront_pins()?;
         if self.device_masque && self.embedded.is_some() {
             return Err(ConfigError::Invalid(
                 "device_masque requires the relay's own mTLS device listener",
             ));
         }
-        if self.oidc_issuer.trim().is_empty()
-            || self.oidc_audience.is_empty()
+        let own_listeners = self.has_own_listeners();
+        if own_listeners && (self.oidc_issuer.trim().is_empty() || self.oidc_audience.is_empty())
             || self.redis_namespace.trim().is_empty()
             || self.deployment_incarnation.trim().is_empty()
         {
@@ -1464,11 +1563,13 @@ impl ServeConfig {
                 "redis_namespace must contain 1..=96 ASCII letters, digits, dots, hyphens, or underscores",
             )
         })?;
-        self.oidc_jwks_path
-            .resolve()
-            .map_err(ConfigError::Invalid)?;
-        if self.device_tls_client_ca.as_os_str().is_empty() {
-            return Err(ConfigError::Invalid("TLS and OIDC paths must not be empty"));
+        if own_listeners {
+            self.oidc_jwks_path
+                .resolve()
+                .map_err(ConfigError::Invalid)?;
+            if self.device_tls_client_ca.as_os_str().is_empty() {
+                return Err(ConfigError::Invalid("TLS and OIDC paths must not be empty"));
+            }
         }
         let listener_tls = [
             &self.device_tls_cert_chain,
@@ -1478,7 +1579,7 @@ impl ServeConfig {
         ];
         match &self.embedded {
             None => {
-                if listener_tls.iter().any(|path| path.as_os_str().is_empty()) {
+                if own_listeners && listener_tls.iter().any(|path| path.as_os_str().is_empty()) {
                     return Err(ConfigError::Invalid("TLS and OIDC paths must not be empty"));
                 }
             }

@@ -8,6 +8,9 @@
 //! again and decides again, so every rule lives in Rust and Lua only
 //! compares and writes.
 //!
+//! [`Directory`] lists the tenants.  Everything else belongs to one tenant
+//! and is reached through [`Store::of_tenant`], whose keys are its own.
+//!
 //! Keys name accounts, environments and addresses by digest.  No bearer
 //! secret is stored: credentials are kept as SHA-256 digests, connector
 //! secrets are derived, and signing keys never reach Redis.
@@ -15,9 +18,11 @@
 mod account;
 mod activity;
 mod batch;
+mod directory;
 mod held;
 mod host_request;
 mod limits;
+mod record;
 
 pub use account::{
     Account, Credential, Environment, EnvironmentIdentity, EnvironmentOwner, LinkChange,
@@ -25,12 +30,17 @@ pub use account::{
 };
 pub use activity::Device;
 pub use batch::Batch;
+pub use directory::{Directory, TenantEntry, TenantState};
 pub use held::{HeldHook, HoldOutcome, MAX_HELD_BYTES, MAX_HELD_HOOKS, MAX_HELD_PER_HOOK, Queued};
 pub use host_request::{CreateOutcome, HostRequest, NewHostRequest, TransitionOutcome};
+pub use record::{Change, Record};
 
 use std::time::Duration;
 
-use redis::aio::{ConnectionManager, ConnectionManagerConfig};
+use redis::{
+    IntoConnectionInfo,
+    aio::{ConnectionManager, ConnectionManagerConfig},
+};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
@@ -84,6 +94,9 @@ pub struct StoreTls {
 pub struct Store {
     connection: ConnectionManager,
     prefix: String,
+    /// What every tenant's prefix begins with.  Without the brace that opens
+    /// it, so that each tenant is one cluster slot.
+    namespace: String,
 }
 
 /// A document and the exact text it was read as.
@@ -96,21 +109,24 @@ pub struct Loaded<T> {
 impl Store {
     pub async fn connect(url: &str, namespace: &str, tls: StoreTls) -> Result<Self, StoreError> {
         if namespace.is_empty()
-            || namespace.len() > 64
+            || namespace.len() > 96
             || !namespace
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         {
             return Err(StoreError::Config(
-                "a namespace is 1 to 64 letters, digits, '.', '_' or '-'",
+                "a namespace is 1 to 96 letters, digits, '.', '_' or '-'",
             ));
         }
+        let server = url.into_connection_info()?;
+        let settings = server.tcp_settings().clone().set_nodelay(true);
+        let server = server.set_tcp_settings(settings);
         let client = if tls.root_cert_pem.is_some() || tls.client_identity_pem.is_some() {
             if !url.starts_with("rediss://") {
                 return Err(StoreError::Config("Redis TLS files need a rediss:// URL"));
             }
             redis::Client::build_with_tls(
-                url,
+                server,
                 redis::TlsCertificates {
                     client_tls: tls.client_identity_pem.map(|(client_cert, client_key)| {
                         redis::ClientTlsConfig {
@@ -122,7 +138,7 @@ impl Store {
                 },
             )?
         } else {
-            redis::Client::open(url)?
+            redis::Client::open(server)?
         };
         let config = ConnectionManagerConfig::new()
             .set_response_timeout(Some(RESPONSE_TIMEOUT))
@@ -132,6 +148,7 @@ impl Store {
             // The braces keep every key of a namespace in one cluster slot,
             // which the scripts need.
             prefix: format!("{{t3-connect:{namespace}}}:"),
+            namespace: format!("t3-connect:{namespace}"),
         })
     }
 
@@ -201,7 +218,7 @@ pub(crate) fn encode<T: Serialize>(value: &T) -> Result<String, StoreError> {
 /// What a client hears about any store failure.  The cause goes to the log.
 impl From<StoreError> for t3_connect_core::error::ApiError {
     fn from(error: StoreError) -> Self {
-        eprintln!("t3-connect-store: {error}");
+        tracing::warn!("t3-connect: {error}");
         Self::Store
     }
 }

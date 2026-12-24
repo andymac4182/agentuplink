@@ -1,52 +1,38 @@
-//! The operator's TOML file.
+//! The `[t3_connect]` table of a relay's configuration.
 
 use std::{fmt, net::SocketAddr, path::PathBuf};
 
 use serde::Deserialize;
-use t3_connect_core::jwt::normalize_issuer;
-use url::Url;
 
-use crate::tunnels::MAX_TUNNELS_PER_USER;
+/// The name connectors open their sessions at, for every tenant: a device
+/// proves its key to a name the relay knows from its configuration.
+const RELAY_LABEL: &str = "relay";
+/// A tunnel's DNS label starts with this, and a tenant's must not.
+pub(crate) const TUNNEL_PREFIX: &str = "t3-";
+const HTTPS: u16 = 443;
 
-/// The audience T3 Code's clients ask their identity provider for.
-const T3_CODE_AUDIENCE: &str = "t3-code-relay";
-
-#[derive(Debug)]
-pub struct ConfigError(String);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConfigError(pub &'static str);
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(self.0)
     }
 }
 
 impl std::error::Error for ConfigError {}
 
-fn invalid(message: impl Into<String>) -> ConfigError {
-    ConfigError(message.into())
-}
-
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct Config {
-    /// The server's own origin, `https://connect.example.com`: what T3 Code
-    /// calls the relay URL.
-    pub relay_url: String,
-    /// Each tunnel is `t3-<key>.<tunnel_domain>`.
-    pub tunnel_domain: String,
-    /// Holds the signing key, the device authority and the connector secret.
-    pub state_dir: PathBuf,
-    #[serde(default = "default_max_tunnels")]
-    pub max_tunnels_per_user: u32,
-    pub listen: ListenConfig,
-    pub redis: RedisConfig,
-    pub identity: IdentityConfig,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ListenConfig {
-    pub address: SocketAddr,
+pub struct ServiceConfig {
+    /// Everything has a name one label below it: `<tenant>.<domain>`,
+    /// `t3-<tunnel>.<domain>` and `relay.<domain>`.
+    pub domain: String,
+    #[serde(default = "default_bind")]
+    pub bind: SocketAddr,
+    /// The port clients use, when a forwarder changes it.
+    #[serde(default = "default_public_port")]
+    pub public_port: u16,
     /// Both or neither.  Without them the listener speaks plain HTTP and a
     /// TLS terminator must stand in front of it.
     pub tls_cert_chain: Option<PathBuf>,
@@ -54,248 +40,159 @@ pub struct ListenConfig {
     /// The header whose last value the terminator sets to the client's
     /// address.  Only for a listener nothing but the terminator can reach.
     pub client_ip_header: Option<String>,
+    /// Holds the root secret and the device authority.
+    pub state_dir: PathBuf,
+    /// Holds the files that tenants name.  Defaults to `secrets` in
+    /// `state_dir`.
+    pub secrets_dir: Option<PathBuf>,
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RedisConfig {
-    /// `redis://` or `rediss://`.  `T3_CONNECT_REDIS_URL` replaces it, so a
-    /// password need not be in the file.
-    #[serde(default)]
-    pub url: String,
-    #[serde(default = "default_namespace")]
-    pub namespace: String,
-    pub root_ca: Option<PathBuf>,
-    pub client_cert: Option<PathBuf>,
-    pub client_key: Option<PathBuf>,
-    /// Lets the relay catalog follow a restart of a Redis that lost nothing.
-    /// Needs `appendonly yes` and `appendfsync always`.
-    pub restart_continuity_seconds: Option<u64>,
+fn default_bind() -> SocketAddr {
+    SocketAddr::from(([0, 0, 0, 0], HTTPS))
 }
 
-impl fmt::Debug for RedisConfig {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RedisConfig")
-            .field("namespace", &self.namespace)
-            .finish_non_exhaustive()
-    }
+const fn default_public_port() -> u16 {
+    HTTPS
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct IdentityConfig {
-    /// The identity provider's issuer, for Clerk its Frontend API URL.
-    pub issuer: String,
-    /// Defaults to `<issuer>/.well-known/jwks.json`.
-    pub jwks_url: Option<String>,
-    /// PEM trusted in place of the public CAs, for a private provider.
-    pub ca_file: Option<PathBuf>,
-    #[serde(default = "default_audience")]
-    pub audience: String,
-    /// OAuth clients whose access tokens are accepted, the T3 Code CLI's.
-    /// Empty accepts none.
-    #[serde(default)]
-    pub oauth_client_ids: Vec<String>,
-    /// A Clerk secret key.  Lets the server check opaque Clerk tokens and
-    /// look up the verified addresses of users not listed here.
-    pub clerk_secret_key_file: Option<PathBuf>,
-    /// Accept every account the identity provider signs in.
-    #[serde(default)]
-    pub allow_any_user: bool,
-    #[serde(default, rename = "user")]
-    pub users: Vec<UserConfig>,
+/// Lower-case letters, digits and inner hyphens.
+pub(crate) fn is_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UserConfig {
-    /// The token's `sub`.
-    pub subject: String,
-    /// Addresses a machine may name to ask this user for approval.
-    #[serde(default)]
-    pub emails: Vec<String>,
+/// Whether a tenant may have this label.
+pub(crate) fn is_tenant_label(label: &str) -> bool {
+    is_label(label) && label != RELAY_LABEL && !label.starts_with(TUNNEL_PREFIX)
 }
 
-fn default_max_tunnels() -> u32 {
-    16
-}
-
-fn default_namespace() -> String {
-    "t3-connect".to_owned()
-}
-
-fn default_audience() -> String {
-    T3_CODE_AUDIENCE.to_owned()
-}
-
-impl Config {
-    pub fn parse(text: &str) -> Result<Self, ConfigError> {
-        // The message can quote a line of the file, which may hold a URL
-        // with a password.
-        let mut config: Self = toml::from_str(text).map_err(|error| {
-            let at = error.span().map_or(0, |span| {
-                text.as_bytes()[..span.start.min(text.len())]
-                    .iter()
-                    .filter(|byte| **byte == b'\n')
-                    .count()
-                    + 1
-            });
-            invalid(format!("line {at}: {}", error.message()))
-        })?;
-        config.normalize()?;
-        Ok(config)
-    }
-
-    fn normalize(&mut self) -> Result<(), ConfigError> {
-        self.relay_url = https_origin(&self.relay_url, "relay_url")?;
-        self.tunnel_domain = self.tunnel_domain.trim_end_matches('.').to_lowercase();
-        let labels_are_valid = self.tunnel_domain.contains('.')
-            && self.tunnel_domain.len() <= 200
-            && self.tunnel_domain.split('.').all(|label| {
-                !label.is_empty()
-                    && label.len() <= 63
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            });
-        if !labels_are_valid {
-            return Err(invalid("tunnel_domain must be a domain name"));
-        }
-        let most = u32::try_from(MAX_TUNNELS_PER_USER).unwrap_or(u32::MAX);
-        if !(1..=most).contains(&self.max_tunnels_per_user) {
-            return Err(invalid(format!("max_tunnels_per_user must be 1 to {most}")));
-        }
-        if self.listen.tls_cert_chain.is_some() != self.listen.tls_private_key.is_some() {
-            return Err(invalid(
-                "listen.tls_cert_chain and listen.tls_private_key go together",
+impl ServiceConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.domain.len() > 180
+            || !self.domain.contains('.')
+            || !self.domain.split('.').all(is_label)
+        {
+            return Err(ConfigError(
+                "t3_connect.domain must be a lower-case domain name",
             ));
         }
-        if self.listen.tls_cert_chain.is_some() && self.listen.client_ip_header.is_some() {
-            return Err(invalid(
-                "listen.client_ip_header is for a listener behind a TLS terminator",
+        if self.public_port == 0 {
+            return Err(ConfigError("t3_connect.public_port must not be 0"));
+        }
+        if self.tls_cert_chain.is_some() != self.tls_private_key.is_some() {
+            return Err(ConfigError(
+                "t3_connect.tls_cert_chain and t3_connect.tls_private_key go together",
             ));
         }
-        if let Some(header) = &mut self.listen.client_ip_header {
-            header.make_ascii_lowercase();
-            http::HeaderName::try_from(header.as_str())
-                .map_err(|_| invalid("listen.client_ip_header is not a header name"))?;
-        }
-        if self.redis.client_cert.is_some() != self.redis.client_key.is_some() {
-            return Err(invalid(
-                "redis.client_cert and redis.client_key go together",
-            ));
-        }
-        self.identity.issuer = normalize_issuer(&self.identity.issuer);
-        let issuer = Url::parse(&self.identity.issuer)
-            .map_err(|_| invalid("identity.issuer must be a URL"))?;
-        let jwks = match &self.identity.jwks_url {
-            Some(url) => Url::parse(url).map_err(|_| invalid("identity.jwks_url must be a URL"))?,
-            None => Url::parse(&format!("{}/.well-known/jwks.json", self.identity.issuer))
-                .map_err(|_| invalid("identity.issuer must be a URL"))?,
-        };
-        if issuer.scheme() != "https" || jwks.scheme() != "https" {
-            return Err(invalid("the identity provider must be reached by https"));
-        }
-        self.identity.jwks_url = Some(jwks.into());
-        if self.identity.audience.is_empty() {
-            return Err(invalid("identity.audience must not be empty"));
-        }
-        if self.identity.users.is_empty() && !self.identity.allow_any_user {
-            return Err(invalid(
-                "list who may use this server as [[identity.user]], or set identity.allow_any_user",
-            ));
+        if let Some(header) = &self.client_ip_header {
+            if self.tls_cert_chain.is_some() {
+                return Err(ConfigError(
+                    "t3_connect.client_ip_header is for a listener behind a TLS terminator",
+                ));
+            }
+            if http::HeaderName::from_lowercase(header.as_bytes()).is_err() {
+                return Err(ConfigError(
+                    "t3_connect.client_ip_header must be a lower-case header name",
+                ));
+            }
         }
         Ok(())
     }
 
-    /// The host name of [`Self::relay_url`].
-    pub(crate) fn relay_host(&self) -> String {
-        Url::parse(&self.relay_url)
-            .ok()
-            .and_then(|url| url.host_str().map(str::to_owned))
-            .unwrap_or_default()
+    #[must_use]
+    pub fn secrets_dir(&self) -> PathBuf {
+        self.secrets_dir
+            .clone()
+            .unwrap_or_else(|| self.state_dir.join("secrets"))
     }
-}
 
-/// `https://host[:port]` and nothing else.
-fn https_origin(value: &str, what: &str) -> Result<String, ConfigError> {
-    let refused = || invalid(format!("{what} must be an https origin without a path"));
-    let url = Url::parse(value.trim()).map_err(|_| refused())?;
-    if url.scheme() != "https"
-        || url.host_str().is_none()
-        || !matches!(url.path(), "" | "/")
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return Err(refused());
+    /// The name device keys are proven to.
+    #[must_use]
+    pub fn relay_host(&self) -> String {
+        format!("{RELAY_LABEL}.{}", self.domain)
     }
-    Ok(normalize_issuer(url.as_str()))
+
+    fn authority(&self, host: &str) -> String {
+        if self.public_port == HTTPS {
+            host.to_owned()
+        } else {
+            format!("{host}:{}", self.public_port)
+        }
+    }
+
+    /// Where connectors open their sessions.
+    pub(crate) fn control_url(&self) -> String {
+        format!(
+            "wss://{}{}",
+            self.authority(&self.relay_host()),
+            crate::tunnels::CONTROL_PATH
+        )
+    }
+
+    /// The origin of a name below the domain, `https://home.t3.example.com`.
+    pub(crate) fn origin(&self, label: &str) -> String {
+        format!(
+            "https://{}",
+            self.authority(&format!("{label}.{}", self.domain))
+        )
+    }
+
+    /// The label of a name one below the domain.
+    pub(crate) fn label_of<'a>(&self, host: &'a str) -> Option<&'a str> {
+        host.strip_suffix(self.domain.as_str())?
+            .strip_suffix('.')
+            .filter(|label| !label.contains('.'))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const GOOD: &str = r#"
-relay_url = "https://connect.example.com/"
-tunnel_domain = "Connect.example.com."
-state_dir = "/var/lib/t3-connect"
-[listen]
-address = "127.0.0.1:8443"
-[redis]
-url = "redis://127.0.0.1/"
-[identity]
-issuer = "https://clerk.example.com/"
-[[identity.user]]
-subject = "user_1"
-"#;
-
-    #[test]
-    fn origins_and_domains_are_normalised() {
-        let config = Config::parse(GOOD).unwrap();
-        assert_eq!(config.relay_url, "https://connect.example.com");
-        assert_eq!(config.tunnel_domain, "connect.example.com");
-        assert_eq!(config.relay_host(), "connect.example.com");
-        assert_eq!(config.identity.audience, "t3-code-relay");
-        assert_eq!(
-            config.identity.jwks_url.as_deref(),
-            Some("https://clerk.example.com/.well-known/jwks.json")
-        );
+    fn config(extra: &str) -> ServiceConfig {
+        toml::from_str(&format!(
+            "domain = \"t3.example.com\"\nstate_dir = \"/s\"\n{extra}"
+        ))
+        .unwrap()
     }
 
     #[test]
-    fn unsafe_or_ambiguous_files_are_refused() {
-        for (from, to) in [
-            ("https://connect.example.com/", "http://connect.example.com"),
-            (
-                "https://connect.example.com/",
-                "https://connect.example.com/relay",
-            ),
-            ("Connect.example.com.", "localhost"),
-            ("https://clerk.example.com/", "http://clerk.example.com"),
-            ("[[identity.user]]\nsubject = \"user_1\"", ""),
-            ("state_dir", "unknown = 1\nstate_dir"),
-            (
-                "address = \"127.0.0.1:8443\"",
-                "address = \"127.0.0.1:8443\"\ntls_cert_chain = \"c\"",
-            ),
+    fn a_domain_and_a_directory_are_enough() {
+        let config = config("");
+        config.validate().unwrap();
+        assert_eq!(config.origin("home"), "https://home.t3.example.com");
+        assert_eq!(config.label_of("home.t3.example.com"), Some("home"));
+        for foreign in [
+            "t3.example.com",
+            "a.home.t3.example.com",
+            "home.example.com",
         ] {
-            assert!(GOOD.contains(from), "{from}");
-            assert!(Config::parse(&GOOD.replace(from, to)).is_err(), "{to}");
+            assert_eq!(config.label_of(foreign), None, "{foreign}");
         }
     }
 
     #[test]
-    fn an_error_does_not_repeat_the_file() {
-        // Split so the source holds no URL password for a secret scan to report.
-        let url = concat!("url = redis://", ":secret@h");
-        let file = GOOD.replace("url = \"redis://127.0.0.1/\"", url);
-        let error = Config::parse(&file).unwrap_err().to_string();
-        assert!(!error.contains("secret"), "{error}");
+    fn half_a_setting_is_refused() {
+        for extra in [
+            "tls_cert_chain = \"/c\"",
+            "tls_cert_chain = \"/c\"\ntls_private_key = \"/k\"\nclient_ip_header = \"x-ip\"",
+            "client_ip_header = \"X-Ip\"",
+            "public_port = 0",
+        ] {
+            assert!(config(extra).validate().is_err(), "{extra}");
+        }
+    }
+
+    #[test]
+    fn a_tenant_cannot_take_a_name_that_is_not_a_tenants() {
+        assert!(is_tenant_label("home"));
+        for label in ["relay", "t3-0000", "Home", "a.b", "-a", ""] {
+            assert!(!is_tenant_label(label), "{label}");
+        }
     }
 }

@@ -58,6 +58,9 @@ async fn main() -> ExitCode {
         ca_file: file("T3_CONNECT_CA_FILE"),
         // T3 Code trusts these too, and passes its environment on.
         extra_ca_file: file("NODE_EXTRA_CA_CERTS"),
+        proxy: std::env::var("T3_CONNECT_PROXY")
+            .ok()
+            .filter(|proxy| !proxy.is_empty()),
     };
     match run(options, ConnectorState::default(), log.clone(), stop).await {
         Ok(()) => ExitCode::SUCCESS,

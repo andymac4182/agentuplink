@@ -23,7 +23,7 @@ pub fn key_thumbprint(public_key_pem: &str) -> Option<String> {
 
 /// The recipient as stored: a digest, never the address.
 pub fn address_digest(address: &str) -> String {
-    let normalized = address.trim().to_lowercase();
+    let normalized = address.trim().to_ascii_lowercase();
     base64url(&sha256(
         format!("t3-host-request-address-v1:{normalized}").as_bytes(),
     ))

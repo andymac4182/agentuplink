@@ -1,36 +1,53 @@
 #![forbid(unsafe_code)]
-//! A T3 Connect server for one operator's own machines and people
-//! (docs/t3-connect.md).
+//! T3 Connect for the people and machines of many tenants, inside an Agent
+//! Uplink relay (docs/t3-connect.md).
 //!
 //! T3 Connect's hosted relay is a control plane beside Cloudflare's
-//! tunnels.  This server is both halves:
+//! tunnels.  Here both are one relay:
 //!
-//! * the **relay API** ([`api`]) links environments to accounts, tells
-//!   clients which are online and has environments mint credentials;
-//! * the **edge** ([`edge`]) serves `t3-<key>.<tunnel domain>` and carries
-//!   each connection to T3 Code through an embedded Agent Uplink relay;
-//! * **`/agentuplink`** is where the connector on a host enrolls and keeps
-//!   its session.
+//! * a tenant's **address**, `<tenant>.<domain>`, is a T3 Connect server
+//!   ([`api`]) and the place its people sign in ([`signin`]), with whatever
+//!   provider the tenant has ([`provider`]);
+//! * the **edge** ([`edge`]) serves `t3-<tenant tag>-<key>.<domain>` and
+//!   carries each connection to T3 Code over the relay;
+//! * **`relay.<domain>`** is where the connector on a host keeps its
+//!   session, whichever tenant it is of.
 //!
-//! One listener serves all three and tells them apart by host name and path.
+//! The crate does not know the relay's crate.  The relay lends it two
+//! routers and its catalog ([`RelayAccess`]), and everything else is built
+//! on those.
 
 mod activity;
 mod api;
+mod cached;
+mod clerk;
 mod config;
 mod edge;
 mod environment;
+mod grants;
 mod hooks;
 mod host_requests;
 mod https;
 mod identity;
+mod jwks;
 mod keys;
 mod link;
 mod openapi;
-mod serve;
+mod operator;
+mod pages;
+mod provider;
+mod registry;
+mod service;
 mod share;
+mod signin;
+mod tenant;
 mod tokens;
 mod tunnels;
 
-pub use config::{Config, ConfigError};
-pub use keys::{Keys, KeysError};
-pub use serve::{Server, StartError, accept_redis_restart, initialize};
+pub use config::{ConfigError, ServiceConfig};
+pub use keys::{KeysError, State};
+pub use operator::Operator;
+pub use service::{RelayAccess, Service, StartError};
+pub use t3_connect_store::{Store, StoreError, StoreTls};
+pub use tenant::{AccessSettings, ClerkSettings, ClientAuth, ProviderSettings, TenantSettings};
+pub use tunnels::{edge_profile, edge_verifier};

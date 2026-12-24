@@ -9,12 +9,14 @@ use http::{Request, StatusCode, header};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
 use t3_connect_tunnel::{ConnectorConfiguration, ConnectorToken, ENROLL_PATH, enrollment_bearer};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use url::Url;
 
 const ENROLL_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_CONFIGURATION_BYTES: usize = 64 * 1024;
+const MAX_PROXY_HEAD: usize = 8 * 1024;
 
 #[derive(Debug)]
 pub enum EnrollError {
@@ -57,18 +59,47 @@ pub(crate) fn server_address(server: &str) -> Result<(String, String, u16), Enro
 pub(crate) async fn enroll(
     token: &ConnectorToken,
     tls: Arc<rustls::ClientConfig>,
+    proxy: Option<(String, u16)>,
 ) -> Result<ConnectorConfiguration, EnrollError> {
-    tokio::time::timeout(ENROLL_TIMEOUT, request(token, tls))
+    tokio::time::timeout(ENROLL_TIMEOUT, request(token, tls, proxy))
         .await
         .map_err(|_| EnrollError::Unavailable("the server did not answer in time".into()))?
+}
+
+/// A connection to `host`, through the proxy when there is one.
+async fn dial(host: &str, port: u16, proxy: Option<(String, u16)>) -> Result<TcpStream, String> {
+    let Some(proxy) = proxy else {
+        return TcpStream::connect((host.trim_matches(['[', ']']), port))
+            .await
+            .map_err(|error| error.to_string());
+    };
+    let through = async {
+        let mut stream = TcpStream::connect(proxy).await?;
+        let request = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
+        stream.write_all(request.as_bytes()).await?;
+        // Byte by byte, because what follows the head is TLS.
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") && head.len() < MAX_PROXY_HEAD {
+            head.push(stream.read_u8().await?);
+        }
+        Ok::<_, std::io::Error>((stream, head))
+    };
+    let (stream, head) = through.await.map_err(|error| format!("proxy: {error}"))?;
+    let status = head.split(|byte| *byte == b' ').nth(1);
+    if status == Some(b"200") {
+        Ok(stream)
+    } else {
+        Err("the proxy refused CONNECT".to_owned())
+    }
 }
 
 async fn request(
     token: &ConnectorToken,
     tls: Arc<rustls::ClientConfig>,
+    proxy: Option<(String, u16)>,
 ) -> Result<ConnectorConfiguration, EnrollError> {
     let (authority, host, port) = server_address(&token.server)?;
-    let tcp = TcpStream::connect((host.trim_matches(['[', ']']), port))
+    let tcp = dial(&host, port, proxy)
         .await
         .map_err(|error| unavailable("dial the server", error))?;
     let name = rustls::pki_types::ServerName::try_from(host.trim_matches(['[', ']']).to_owned())

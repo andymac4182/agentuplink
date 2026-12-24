@@ -6409,6 +6409,7 @@ async fn start_relay(
         cluster: Some(cluster_config),
         recovery: None,
         http_forward: None,
+        t3_connect: None,
         redis_restart_continuity_seconds: None,
         metrics_bind: None,
         listener_max_connections: tunnel_transport::DEFAULT_MAX_CONCURRENT_HANDSHAKES,
