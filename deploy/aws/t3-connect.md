@@ -37,6 +37,10 @@ public address for port 443 is 730 hours of
 
 - The pull request is merged, its release is published, and `main`'s checks
   passed.
+- The release has the fix for exits that drop their own data connection under
+  many large HTTP/2 MASQUE calls (close reason `too_many_data_frames`). `main`
+  at `9d22473f` does not have it. Look for the fix in `git log` between that
+  commit and the release's, and wait for a later release if it is not there.
 - `agentuplink-check` passes on the operator Mac.
 - An OAuth client at the provider people will sign in with. For GitHub, that
   is an OAuth app (Settings → Developer settings) with the callback
