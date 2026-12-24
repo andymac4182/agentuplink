@@ -332,7 +332,7 @@ const partlyReviewed = {};
 for (const slug of ['downloads', 'setup', 'support', 'join', 'cua', 'sdks', 'http-proxy']) {
   reviewed[slug] = { revision: 'dcd40ed9a7706d0dba30673d35e8a20333d6c851', date: '2026-12-17' };
 }
-for (const slug of ['production', 'architecture', 'configure']) reviewed[slug] = { revision: 'b53919efb3877dae3cd33a4b98eba7c085135ffa', date: '2026-12-24' };
+for (const slug of ['production', 'architecture', 'configure']) reviewed[slug] = { revision: 'd1189386164982b389bca6c3c3067434ca35a723', date: '2026-12-24' };
 const siteNav = '<nav class="site-nav" aria-label="Site"><a href="/docs/">Documentation</a><a href="/docs/architecture">Architecture</a><a href="/docs/setup">Setup</a><a href="/docs/configure">Configure</a><a href="/docs/support">Support</a><a href="https://demo.agentuplink.dev/">Live demo</a></nav>';
 for (const [slug, label, title, body, sources] of pages) {
   const nav = pages.map(([id, name]) => `<a href="/docs/${id === 'index' ? '' : id}"${id === slug ? ' aria-current="page"' : ''}>${name}</a>`).join('');
