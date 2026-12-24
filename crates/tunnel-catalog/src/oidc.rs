@@ -4,7 +4,8 @@ use jsonwebtoken::{
     Algorithm, AlgorithmFamily, DecodingKey, DecodingKeyKind, Validation, decode, decode_header,
 };
 use serde::Deserialize;
-use std::{collections::BTreeSet, error::Error, fmt, sync::Arc, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{cell::RefCell, collections::BTreeSet, error::Error, fmt, sync::Arc, time::Duration};
 use tokio::{sync::watch, time::Instant};
 use uuid::Uuid;
 
@@ -232,6 +233,62 @@ impl OidcKeyPublisher {
     }
 }
 
+/// Verified tokens one worker thread remembers. The table is direct-mapped,
+/// so a new token replaces the old one in its slot and memory stays bounded.
+const VERIFIED_SLOTS: usize = 128;
+/// Claims with more scopes, or a longer token, are verified every time. Each
+/// scope is its own allocation, so both limits are needed to keep one entry
+/// within about 16 KiB and one thread's table within about 2 MiB.
+const VERIFIED_MAX_TOKEN_BYTES: usize = 8 * 1024;
+const VERIFIED_MAX_SCOPES: usize = 64;
+
+/// The claims of a token whose signature, issuer, audience and `nbf` this
+/// thread already checked. The entry holds a digest, never the token.
+struct VerifiedToken {
+    digest: [u8; 32],
+    /// The exact key set of the exact verifier. Holding it keeps its address
+    /// from being reused, so a refresh or another verifier never matches.
+    snapshot: Arc<OidcKeySnapshot>,
+    verified_at: DateTime<Utc>,
+    claims: ValidatedClaims,
+}
+
+thread_local! {
+    static VERIFIED: RefCell<Vec<Option<VerifiedToken>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn verified_slot(digest: &[u8; 32]) -> usize {
+    usize::from(digest[0]) % VERIFIED_SLOTS
+}
+
+impl VerifiedToken {
+    /// Only the fixed facts are reused. A clock that moved back repeats the
+    /// whole check, and `exp` is compared again on every call.
+    fn find(digest: &[u8; 32], snapshot: &Arc<OidcKeySnapshot>) -> Option<ValidatedClaims> {
+        VERIFIED.with_borrow(|slots| {
+            slots
+                .get(verified_slot(digest))?
+                .as_ref()
+                .filter(|entry| {
+                    entry.digest == *digest
+                        && Arc::ptr_eq(&entry.snapshot, snapshot)
+                        && Utc::now() >= entry.verified_at
+                })
+                .map(|entry| entry.claims.clone())
+        })
+    }
+
+    fn remember(self) {
+        VERIFIED.with_borrow_mut(|slots| {
+            if slots.is_empty() {
+                slots.resize_with(VERIFIED_SLOTS, || None);
+            }
+            let slot = verified_slot(&self.digest);
+            slots[slot] = Some(self);
+        });
+    }
+}
+
 #[derive(Clone)]
 pub struct OidcVerifier {
     config: Arc<OidcConfig>,
@@ -331,10 +388,42 @@ impl OidcVerifier {
     /// [`OidcVerifier::validate_token`] without the configured-scope check,
     /// so [`OidcVerifier::authenticate_access`] can defer scope refusals until
     /// the identity and expiry checks have completed.
+    ///
+    /// A caller usually sends one token with many requests. The signature is
+    /// verified once per thread and key set. Expiry is checked here on every
+    /// call. The caller still resolves the user and grant in the catalog.
     fn validate_token_claims(&self, token: &str) -> Result<ValidatedClaims, OidcError> {
         if token.is_empty() || token.len() > self.config.max_token_bytes {
             return Err(OidcError::InvalidToken);
         }
+        let Ok(snapshot) = self.current_key_snapshot() else {
+            // Name a malformed token before the missing keys.
+            self.signing_key_id(token)?;
+            return Err(OidcError::UnknownKey);
+        };
+        let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        if let Some(claims) = VerifiedToken::find(&digest, &snapshot) {
+            if claims.expires_at <= Utc::now() {
+                return Err(OidcError::ClaimsRejected);
+            }
+            return Ok(claims);
+        }
+        let verified_at = Utc::now();
+        let claims = self.verify_token_claims(token, &snapshot)?;
+        if token.len() <= VERIFIED_MAX_TOKEN_BYTES && claims.scopes.len() <= VERIFIED_MAX_SCOPES {
+            VerifiedToken {
+                digest,
+                snapshot,
+                verified_at,
+                claims: claims.clone(),
+            }
+            .remember();
+        }
+        Ok(claims)
+    }
+
+    /// The key and algorithm an unverified token header names.
+    fn signing_key_id(&self, token: &str) -> Result<(String, Algorithm), OidcError> {
         let header = decode_header(token).map_err(|_| OidcError::InvalidToken)?;
         if !matches!(header.alg, Algorithm::RS256 | Algorithm::EdDSA) {
             return Err(OidcError::DisallowedAlgorithm);
@@ -343,11 +432,19 @@ impl OidcVerifier {
             return Err(OidcError::DisallowedAlgorithm);
         }
         let kid = header.kid.ok_or(OidcError::MissingKeyId)?;
-        let snapshot = self.current_key_snapshot()?;
+        Ok((kid, header.alg))
+    }
+
+    fn verify_token_claims(
+        &self,
+        token: &str,
+        snapshot: &OidcKeySnapshot,
+    ) -> Result<ValidatedClaims, OidcError> {
+        let (kid, algorithm) = self.signing_key_id(token)?;
         let approved = snapshot
             .keys
             .iter()
-            .find(|key| key.kid == kid && key.algorithm == header.alg)
+            .find(|key| key.kid == kid && key.algorithm == algorithm)
             .ok_or(OidcError::UnknownKey)?;
 
         let mut validation = Validation::new(approved.algorithm);
@@ -832,6 +929,7 @@ mod tests {
     use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, encode};
     use ring::signature::{Ed25519KeyPair, KeyPair as _};
     use serde_json::{Value, json};
+    use sha2::Digest as _;
     use std::{
         fs,
         path::PathBuf,
@@ -1670,6 +1768,70 @@ MCowBQYDK2VwAyEA+0dizco+FMBvifqw1ZUJzKYN5gspRlxsvm+MudOfijQ=
         );
     }
 
+    #[test]
+    fn a_remembered_token_still_meets_expiry_and_its_exact_verifier_and_keys() {
+        let remembered = |verifier: &OidcVerifier, token: &str| {
+            let digest: [u8; 32] = super::Sha256::digest(token.as_bytes()).into();
+            let snapshot = verifier.current_key_snapshot().expect("fresh keys");
+            super::VerifiedToken::find(&digest, &snapshot).is_some()
+        };
+        let key = EdKey::generate();
+        let mut header = Header::new(Algorithm::EdDSA);
+        header.kid = Some(ED_KID.to_owned());
+        let verifier = OidcVerifier::new(config(vec![key.approved(ED_KID)])).expect("verifier");
+
+        let mut short = claims();
+        short["exp"] = json!(Utc::now().timestamp() + 2);
+        let short = key.sign(&header, &short);
+        let first = verifier.validate_token(&short).expect("still valid");
+        assert!(remembered(&verifier, &short));
+        assert_eq!(verifier.validate_token(&short).expect("reused"), first);
+        std::thread::sleep(Duration::from_millis(2_100));
+        assert!(
+            remembered(&verifier, &short),
+            "the entry outlives the token"
+        );
+        rejects(verifier.validate_token(&short), claims_rejected);
+
+        // Neither another key under the same ID nor another audience can
+        // reuse this verifier's answer, even on the same thread.
+        let token = key.sign(&header, &claims());
+        verifier.validate_token(&token).expect("valid");
+        let replaced = OidcVerifier::new(config(vec![EdKey::generate().approved(ED_KID)]))
+            .expect("replacement key");
+        rejects(replaced.validate_token(&token), invalid_token);
+        let elsewhere = OidcConfig::new(
+            ISSUER,
+            ["another-audience".to_owned()],
+            vec![key.approved(ED_KID)],
+        )
+        .expect("other audience");
+        let elsewhere = OidcVerifier::new(elsewhere).expect("other verifier");
+        rejects(elsewhere.validate_token(&token), claims_rejected);
+        assert!(!remembered(&replaced, &token) && !remembered(&elsewhere, &token));
+        // Many scopes cost far more memory than their token.
+        let mut many = claims();
+        many["scope"] = json!(
+            (0..=64)
+                .map(|n| format!("s{n}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let many = key.sign(&header, &many);
+        assert_eq!(
+            verifier.validate_token(&many).expect("valid").scopes.len(),
+            65
+        );
+        assert!(!remembered(&verifier, &many));
+        // A changed signature is a different token.
+        let mut forged = token.clone().into_bytes();
+        let middle = forged.len() - 20;
+        forged[middle] = if forged[middle] == b'A' { b'B' } else { b'A' };
+        let forged = String::from_utf8(forged).expect("ASCII token");
+        rejects(verifier.validate_token(&forged), invalid_token);
+        assert!(!remembered(&verifier, &forged));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn refreshable_rsa_snapshot_replaces_as_one_set_and_expires_absolutely() {
         // Snapshot freshness uses Tokio's monotonic clock. Exercise the exact
@@ -1705,6 +1867,13 @@ MCowBQYDK2VwAyEA+0dizco+FMBvifqw1ZUJzKYN5gspRlxsvm+MudOfijQ=
         // freshness.
         tokio::time::advance(lifetime / 2).await;
         rejects(verifier.validate_token(&old_token), unknown_key);
+        // Missing keys do not hide what is wrong with the token itself.
+        rejects(verifier.validate_token("garbage"), invalid_token);
+        let other_algorithm = ed25519.sign(&header(Algorithm::EdDSA, ED_KID), &claims());
+        rejects(
+            verifier.validate_token(&other_algorithm),
+            disallowed_algorithm,
+        );
 
         publisher
             .replace(vec![fixture.approved("new-kid")])
