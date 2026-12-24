@@ -45,16 +45,19 @@ async fn main() -> ExitCode {
         }
         return ExitCode::FAILURE;
     };
-    let ca_file = std::env::var_os("T3_CONNECT_CA_FILE")
-        .or_else(|| std::env::var_os("NODE_EXTRA_CA_CERTS"))
-        .filter(|path| !path.is_empty())
-        .map(Into::into);
+    let file = |name| {
+        std::env::var_os(name)
+            .filter(|path| !path.is_empty())
+            .map(Into::into)
+    };
     let stop = CancellationToken::new();
     tokio::spawn(stop_on_signal(stop.clone()));
     let options = ConnectorOptions {
         token,
         metrics,
-        ca_file,
+        ca_file: file("T3_CONNECT_CA_FILE"),
+        // T3 Code trusts these too, and passes its environment on.
+        extra_ca_file: file("NODE_EXTRA_CA_CERTS"),
     };
     match run(options, ConnectorState::default(), log.clone(), stop).await {
         Ok(()) => ExitCode::SUCCESS,

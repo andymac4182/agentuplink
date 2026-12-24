@@ -27,6 +27,8 @@ use crate::{api::App, tokens, tunnels::loopback};
 
 const CREDENTIAL_PREFIX: &str = "t3env_";
 const CREDENTIAL_SECRET_BYTES: usize = 48;
+/// T3 Code's own ids are UUIDs.
+pub(crate) const MAX_ENVIRONMENT_ID: usize = 128;
 
 fn refused(reason: LinkProofReason) -> ApiError {
     ApiError::LinkProofInvalid(reason)
@@ -54,10 +56,13 @@ pub(crate) async fn link(
     if claimed.exp <= now.timestamp() {
         return Err(ApiError::LinkProofExpired);
     }
+    let key = PublicKey::from_pem(&claimed.environment_public_key).map_err(bad_proof)?;
+    // One spelling, so that one key is one identity.
+    let public_key = key.to_pem();
     let proof: LinkProof = verify(
         proof,
         &Expected {
-            key: PublicKey::from_pem(&claimed.environment_public_key).map_err(bad_proof)?,
+            key,
             typ: LINK_PROOF_TYP,
             issuer: &environment_principal(&claimed.environment_id),
             audience: issuer,
@@ -68,6 +73,7 @@ pub(crate) async fn link(
     .map_err(bad_proof)?;
     let publishes = wanted.notifications_enabled || wanted.live_activities_enabled;
     if proof.sub != proof.environment_id
+        || proof.environment_id.len() > MAX_ENVIRONMENT_ID
         || (publishes
             && !proof
                 .scopes
@@ -90,7 +96,7 @@ pub(crate) async fn link(
     .ok_or(refused(LinkProofReason::ChallengeInvalid))?;
     let identity = EnvironmentIdentity {
         environment_id: &proof.environment_id,
-        public_key: &proof.environment_public_key,
+        public_key: &public_key,
     };
     let seconds = now.timestamp();
     if !app
@@ -223,7 +229,7 @@ pub(crate) async fn authenticate_environment(
     let presented = base64url(&sha256(secret.as_bytes()));
     verify_slices_are_equal(presented.as_bytes(), owner.credential.0.as_bytes())
         .map_err(|_| invalid)?;
-    if owner.environment_id != environment_id {
+    if owner.environment_id != environment_id || !app.identity.is_allowed(&owner.user_id) {
         return Err(ApiError::Auth(AuthReason::NotAuthorized));
     }
     Ok(owner)
@@ -346,21 +352,13 @@ pub(crate) async fn recover_tunnel(
     })
 }
 
-/// A host that shuts down gives its tunnel back.  `false` when it has none.
+/// A host that shuts down gives its tunnel back, and its token with it.
 pub(crate) async fn release_tunnel(
     app: &App,
     user_id: &str,
     environment_id: &str,
-) -> Result<bool, ApiError> {
-    let environment = app
-        .store
-        .update_environment(user_id, environment_id, |environment| {
-            environment
-                .tunnel
-                .as_mut()
-                .is_some_and(|tunnel| !std::mem::replace(&mut tunnel.released, true))
-        })
-        .await?;
-    Ok(environment
-        .is_none_or(|environment| environment.tunnel.is_none_or(|tunnel| tunnel.released)))
+) -> Result<(), ApiError> {
+    app.store.release_tunnel(user_id, environment_id).await?;
+    app.teardown.notify_one();
+    Ok(())
 }

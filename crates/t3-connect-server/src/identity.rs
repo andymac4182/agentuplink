@@ -16,7 +16,10 @@ use t3_connect_core::{
     error::{ApiError, AuthReason},
     host_request::address_digest,
 };
-use tokio::{sync::watch, time::Instant};
+use tokio::{
+    sync::{Semaphore, watch},
+    time::Instant,
+};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -25,8 +28,8 @@ use crate::{
 };
 
 const KEYS_TTL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
-/// How soon an unknown key id may fetch the keys again.
-const UNKNOWN_KEY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+/// The least time between two fetches.
+const FETCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 const LEEWAY_SECONDS: u64 = 5;
 const CLERK_API: &str = "https://api.clerk.com";
 /// Clerk's marks for a session token and a templated session token.
@@ -44,6 +47,9 @@ pub(crate) struct Identity {
     clerk_secret: Option<Zeroizing<String>>,
     client: HttpsClient,
     keys: watch::Sender<Option<Fetched>>,
+    /// One fetch at a time, and when the last one began.
+    fetching: Semaphore,
+    tried: watch::Sender<Option<Instant>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -81,6 +87,8 @@ impl Identity {
             clerk_secret,
             client,
             keys: watch::Sender::new(None),
+            fetching: Semaphore::new(1),
+            tried: watch::Sender::new(None),
         }
     }
 
@@ -282,19 +290,30 @@ impl Identity {
             .collect())
     }
 
+    /// The provider's keys, fetched again when they are old or lack this
+    /// one.  Anyone can name a key, so fetches are rare whoever asks, and a
+    /// provider that is down does not hold up keys that are known.
     async fn keys_with(&self, key_id: &str) -> Result<Arc<JwkSet>, ApiError> {
+        let knows = |fetched: &Fetched| fetched.keys.find(key_id).is_some();
+        let fresh = |fetched: &Fetched| knows(fetched) && fetched.at.elapsed() < KEYS_TTL;
         let stored = self.keys.borrow().clone();
-        if let Some(stored) = &stored {
-            let known = stored.keys.find(key_id).is_some();
-            let limit = if known {
-                KEYS_TTL
-            } else {
-                UNKNOWN_KEY_INTERVAL
-            };
-            if stored.at.elapsed() < limit {
-                return Ok(stored.keys.clone());
-            }
+        if let Some(stored) = stored.filter(fresh) {
+            return Ok(stored.keys);
         }
+        let _turn = self
+            .fetching
+            .acquire()
+            .await
+            .map_err(|_| ApiError::Upstream)?;
+        // Whoever had the turn before may have brought what is needed.
+        let stored = self.keys.borrow().clone();
+        let tried = *self.tried.borrow();
+        if stored.as_ref().is_some_and(fresh)
+            || tried.is_some_and(|tried| tried.elapsed() < FETCH_INTERVAL)
+        {
+            return stored.map(|stored| stored.keys).ok_or(ApiError::Upstream);
+        }
+        self.tried.send_replace(Some(Instant::now()));
         let url = self.config.jwks_url.as_deref().unwrap_or_default();
         let fetched = self
             .client
@@ -311,9 +330,8 @@ impl Identity {
             }
             Err(error) => {
                 eprintln!("t3-connect-server: identity provider keys: {error}");
-                // A known key outlives a provider that is down for a while.
                 stored
-                    .filter(|stored| stored.keys.find(key_id).is_some())
+                    .filter(knows)
                     .map(|stored| stored.keys)
                     .ok_or(ApiError::Upstream)
             }

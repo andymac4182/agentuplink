@@ -89,7 +89,8 @@ subject = "user_..."                 # Clerk's user ID
 emails = ["you@example.com"]         # optional; see "Approving a machine"
 ```
 
-Only the users listed here can use the server. When someone else signs in, the
+Only the users listed here can use the server. Taking one off the list and
+restarting the server also cuts off that user's machines. When someone else signs in, the
 log names the user ID it refused, which is also how to find your own.
 `allow_any_user = true` accepts everyone your Clerk application signs in.
 
@@ -118,6 +119,7 @@ export T3CODE_RELAY_URL=https://connect.example.com
 export T3CODE_CLERK_PUBLISHABLE_KEY=pk_live_...
 export T3CODE_CLERK_CLI_OAUTH_CLIENT_ID=...
 export T3CODE_CLOUDFLARED_PATH=/usr/local/bin/t3-connect-connector
+# For a certificate of a private CA: NODE_EXTRA_CA_CERTS
 
 t3 connect link --headless
 t3 serve
@@ -204,8 +206,12 @@ tunnel.
 - **Unlink.** The account's record goes first, which stops the name at once.
   The tunnel's device is then revoked; a revocation that fails is kept and
   retried every minute.
-- **Release and recovery.** A host that stops releases its tunnel. When it
-  comes back it proves its key and gets the same name with a fresh token.
+- **Release and recovery.** A host that stops releases its tunnel, which
+  revokes its connector token. When it comes back it proves its key and gets
+  the same name with a new token.
+- **Webhooks.** A host can ask to have webhooks held while it is offline. They
+  wait for up to a day, 100 for each webhook, and one that the host has no room
+  for keeps its place.
 
 ### The data path
 
@@ -218,6 +224,26 @@ answer 502, as T3 Code expects of Cloudflare.
 The edge sets `x-forwarded-for`, `x-forwarded-proto`, `x-forwarded-host` and
 `cf-ray` and removes any the client sent. T3 Code treats a request from
 loopback without them as local, which none of these is.
+
+### Shares
+
+The relay carries 512 streams for everyone, and anyone who knows a tunnel's
+name can open one, because T3 Code signs users in behind it. So every open
+request counts against several shares, and one over any of them gets 503:
+
+| Share | Streams |
+| --- | --- |
+| All clients | 384 |
+| One account's hosts | 128 |
+| One host, of the 64 it takes | 48 |
+| One client, an IPv4 address or an IPv6 /64 | 96 |
+| One client at one host | 32 |
+
+What is left over is for the server's own requests to hosts, so a host that is
+busy still counts as online. A client also gets 256 connections. A socket that
+says it is a connector and has not proved a key counts against its network's
+share when a connector has enrolled from there, and against one small share for
+all other networks when none has.
 
 The provider kind stays `cloudflare_tunnel`. The contract has others, but T3
 Code's host and apps refuse them.
@@ -274,7 +300,7 @@ row in [the task tracker](tasks.md).
 Limits to know:
 
 - a WebSocket or other stream closes after 24 hours, and T3 Code reconnects;
-- a host takes 64 streams at once, and an account has at most 64 tunnels;
+- the numbers under [Shares](#shares), and at most 64 tunnels for an account;
 - clients reach the edge over HTTP/1.1.
 
 ## How it is tested

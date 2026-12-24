@@ -33,6 +33,9 @@ pub struct ConnectorOptions {
     pub metrics: SocketAddr,
     /// PEM trusted in place of the public CAs.
     pub ca_file: Option<PathBuf>,
+    /// PEM trusted besides them.  As in Node, a file that cannot be read is
+    /// only worth a warning.
+    pub extra_ca_file: Option<PathBuf>,
 }
 
 /// The public CAs as one PEM bundle.
@@ -55,12 +58,21 @@ pub async fn run(
     log: Log,
     stop: CancellationToken,
 ) -> Result<(), String> {
-    let ca_pem = match &options.ca_file {
+    let mut ca_pem = match &options.ca_file {
         Some(path) => tokio::fs::read(path)
             .await
             .map_err(|error| format!("read {}: {error}", path.display()))?,
         None => public_ca_pem().into_bytes(),
     };
+    if let Some(path) = &options.extra_ca_file {
+        match tokio::fs::read(path).await {
+            Ok(extra) => {
+                ca_pem.push(b'\n');
+                ca_pem.extend(extra);
+            }
+            Err(error) => log.error(&format!("read {}: {error}", path.display())),
+        }
+    }
     let tls =
         tunnel_identity::load_server_auth_client_config_from_pem_with_alpn(&ca_pem, &[b"http/1.1"])
             .map_err(|error| format!("trusted CAs: {error}"))?;

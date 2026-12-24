@@ -91,7 +91,7 @@ impl From<TunnelError> for CallError {
                 failure: EndpointFailure::OriginUnreachable,
                 status: None,
             },
-            TunnelError::Timeout => Self::TimedOut,
+            TunnelError::Timeout | TunnelError::Busy => Self::TimedOut,
         }
     }
 }

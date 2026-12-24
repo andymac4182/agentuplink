@@ -15,7 +15,7 @@ use axum::{
     Router,
     body::Bytes,
     extract::{
-        State, WebSocketUpgrade,
+        Path, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::HeaderMap,
@@ -42,7 +42,7 @@ use t3_connect_server::{Config, Server, initialize};
 use t3_connect_tunnel::ConnectorToken;
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{mpsc, watch},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -215,6 +215,7 @@ subject = "bob"
             token: ConnectorToken::decode(token).expect("connector token"),
             metrics: "127.0.0.1:0".parse().expect("address"),
             ca_file: Some(self.directory.join("ca.pem")),
+            extra_ca_file: None,
         };
         let running = t3_connect_connector::run(
             options,
@@ -377,6 +378,8 @@ impl Provider {
 pub struct Host {
     pub key: Arc<SigningKey>,
     pub port: u16,
+    /// Hook ids in the order they arrived.
+    pub hooks: watch::Sender<Vec<String>>,
     relay_url: String,
     task: tokio::task::JoinHandle<()>,
 }
@@ -385,6 +388,7 @@ pub struct Host {
 struct HostState {
     key: Arc<SigningKey>,
     relay_url: String,
+    hooks: watch::Sender<Vec<String>>,
 }
 
 impl Host {
@@ -396,7 +400,9 @@ impl Host {
     pub async fn with_key(relay_url: &str, key: Arc<SigningKey>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("address").port();
+        let hooks = watch::Sender::new(Vec::new());
         let state = HostState {
+            hooks: hooks.clone(),
             key: key.clone(),
             relay_url: relay_url.to_owned(),
         };
@@ -406,7 +412,7 @@ impl Host {
             .route("/ws", any(socket))
             .route("/seen", any(seen))
             .route("/large", post(|body: Bytes| async move { body }))
-            .route("/api/hooks/{hook}/{token}", any(seen))
+            .route("/api/hooks/{hook}/{token}", any(hook))
             .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
             .with_state(state);
         let task = tokio::spawn(async move {
@@ -415,6 +421,7 @@ impl Host {
         Self {
             key,
             port,
+            hooks,
             relay_url: relay_url.to_owned(),
             task,
         }
@@ -545,6 +552,20 @@ async fn socket(upgrade: WebSocketUpgrade) -> Response {
             }
         }
     })
+}
+
+/// A webhook.  The one called `busy` has no room.
+async fn hook(
+    State(state): State<HostState>,
+    Path((id, _)): Path<(String, String)>,
+    request: axum::extract::Request,
+) -> Response {
+    let busy = id == "busy";
+    state.hooks.send_modify(|hooks| hooks.push(id));
+    if busy {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    seen(request).await
 }
 
 /// Repeat what arrived.

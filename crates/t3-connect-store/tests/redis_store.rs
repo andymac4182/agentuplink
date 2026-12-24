@@ -392,14 +392,32 @@ async fn held_webhooks_leave_in_order_and_are_bounded() {
             .unwrap(),
         HoldOutcome::Full
     );
+    // Another webhook of the same environment has its own hundred.
+    let mut other = hook(100, String::new());
+    other.hook_id = "other".into();
+    other.received_at = now() + Duration::hours(1);
+    assert_eq!(
+        store.hold_hook("e", &other).await.unwrap(),
+        HoldOutcome::Held
+    );
+    let later = store.held_hook("e", 100, now()).await.unwrap().unwrap();
+    assert_eq!(later.hook.hook_id, "other");
+    store.hook_done("e", &later).await.unwrap();
     assert_eq!(store.holding().await.unwrap(), ["e"]);
     for id in 0..100 {
-        let next = store.next_held_hook("e").await.unwrap().unwrap();
-        assert_eq!(next.delivery_id, id.to_string());
+        let next = store.held_hook("e", 0, now()).await.unwrap().unwrap();
+        assert_eq!(next.hook.delivery_id, id.to_string());
         store.hook_done("e", &next).await.unwrap();
     }
-    assert!(store.next_held_hook("e").await.unwrap().is_none());
+    assert!(store.held_hook("e", 0, now()).await.unwrap().is_none());
     assert!(store.holding().await.unwrap().is_empty());
+
+    // A day later it is gone, however recent the ones behind it are.
+    store.hold_hook("g", &hook(0, String::new())).await.unwrap();
+    store.hold_hook("g", &other).await.unwrap();
+    let day_later = now() + Duration::hours(24) + Duration::minutes(1);
+    let left = store.held_hook("g", 0, day_later).await.unwrap().unwrap();
+    assert_eq!(left.hook.hook_id, "other");
 
     let megabyte = "a".repeat(4 * 1024 * 1024);
     assert_eq!(

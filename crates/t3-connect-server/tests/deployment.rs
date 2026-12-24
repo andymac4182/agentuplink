@@ -14,6 +14,7 @@ use t3_connect_core::{
     jwt::{ACTIVITY_PUBLISH_TYP, HOST_REQUEST_TYP, TUNNEL_RECOVERY_TYP},
     time::iso,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::Message;
 
 const TUNNELS: &str = "managedTunnelsEnabled";
@@ -311,6 +312,11 @@ async fn a_host_that_restarts_keeps_its_name() {
     let path = format!("/v1/environments/{ENVIRONMENT_ID}/tunnel");
     let recovered = deployment.api("POST", &path, &credential, body).await.ok();
     assert_eq!(recovered["endpoint"], linked["endpoint"]);
+    // The name is the same, and the old token is of no use.
+    assert_ne!(recovered["endpointRuntime"]["tunnelId"], tunnel_id);
+    let mut outdated = connector(&deployment, &linked);
+    outdated.logged("Unauthorized: Invalid tunnel secret").await;
+    outdated.stop().await;
     let running = connector(&deployment, &recovered);
     running.ready().await;
     assert_eq!(app.status(&deployment).await["status"], "online");
@@ -560,6 +566,27 @@ async fn a_machine_without_an_account_is_approved_from_another() {
     let requests = "/v1/host-requests".to_owned();
     let refused = send(requests.clone(), ask("nobody")).await;
     assert_eq!(refused.refused(400)["reason"], "invalid_address");
+    // Anyone may ask, so a request is small and kept small.
+    let mut padded = host.claims(json!({
+        "action": "create", "address": "ann@example.test", "managedTunnelsEnabled": true,
+        "environmentPublicKey": host.key.public().to_pem() + &" ".repeat(1000),
+        "reported": {"hostName": "build box", "platform": "linux", "arch": "x64", "version": "1"},
+    }));
+    send(requests.clone(), host.sign(HOST_REQUEST_TYP, &padded))
+        .await
+        .ok();
+    let seen = deployment
+        .api("GET", "/v1/client/host-requests", &ann, json!({}))
+        .await
+        .ok();
+    assert_eq!(
+        seen["requests"][0]["environmentPublicKey"],
+        host.key.public().to_pem()
+    );
+    padded["environmentPublicKey"] = (host.key.public().to_pem() + &" ".repeat(20_000)).into();
+    let refused = send(requests.clone(), host.sign(HOST_REQUEST_TYP, &padded)).await;
+    assert_eq!(refused.status, StatusCode::PAYLOAD_TOO_LARGE);
+
     let created = send(requests, ask("ann@Example.test")).await.ok();
     let id = created["requestId"].as_str().expect("id").to_owned();
     assert_eq!(created["status"], "pending");
@@ -666,6 +693,89 @@ async fn a_webhook_waits_for_a_host_that_asked_for_it() {
     assert_eq!(seen["headers"]["x-hub-signature-256"], "sha256=1");
     assert_ne!(seen["headers"]["x-t3-relay-delivery"], "forged");
     assert_eq!(seen["body"], "payload");
+
+    // One webhook T3 Code has no room for keeps its place and no other's.
+    running.stop().await;
+    let hold = |id: &str| {
+        let request = Request::post(format!("/v1/hooks/{key}/{id}/token"));
+        deployment.send("localhost", request, "")
+    };
+    assert_eq!(hold("busy").await.status, StatusCode::ACCEPTED);
+    assert_eq!(hold("after").await.status, StatusCode::ACCEPTED);
+    let running = connector(&deployment, &linked);
+    running.ready().await;
+    deployment
+        .api("POST", &wake, credential, json!({}))
+        .await
+        .ok();
+    let mut hooks = host.hooks.subscribe();
+    let after = hooks.wait_for(|hooks| hooks.iter().any(|id| id == "after"));
+    tokio::time::timeout(Duration::from_secs(10), after)
+        .await
+        .expect("the other webhook arrives")
+        .expect("host");
+    let waiting = deployment.api("POST", &wake, credential, json!({})).await;
+    assert_eq!(waiting.ok()["pending"], true);
+    running.stop().await;
+    host.stop();
+    deployment.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_stranger_leaves_room_for_everyone_else() {
+    let deployment = Deployment::start().await;
+    let session = deployment.session("ann");
+    let host = Host::start(&deployment.relay_url).await;
+    let linked = link(&deployment, &session, &host).await;
+    let name = hostname(&linked);
+
+    // Sockets that pretend to be connectors and prove nothing.
+    let mut silent = Vec::new();
+    for _ in 0..40 {
+        let stream = deployment.dial("localhost").await;
+        let url = "wss://localhost/agentuplink/v1/tunnel/control";
+        silent.push(tokio_tungstenite::client_async(url, stream).await);
+    }
+    let running = connector(&deployment, &linked);
+    tokio::time::timeout(Duration::from_secs(5), running.ready())
+        .await
+        .expect("a real connector still connects");
+
+    // One client's sockets to one host.
+    let open = || async {
+        let stream = deployment.dial(&name).await;
+        tokio_tungstenite::client_async(format!("wss://{name}/ws"), stream).await
+    };
+    let mut sockets = Vec::new();
+    while let Ok((socket, _)) = open().await {
+        sockets.push(socket);
+        assert!(sockets.len() < 64, "no limit");
+    }
+    let refused = deployment.send(&name, Request::get("/seen"), "").await;
+    assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+    let app = App::sign_in(&deployment, &session, "t3-web", WEB_SCOPES).await;
+    assert_eq!(app.status(&deployment).await["status"], "online");
+    drop(sockets);
+    let freed = async {
+        while open().await.is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), freed)
+        .await
+        .expect("what was closed is free again");
+
+    // The host sees the name that was routed, whatever the client says.
+    let mut raw = deployment.dial(&name).await;
+    let request =
+        format!("GET https://{name}/seen HTTP/1.1\r\nhost: evil.test\r\nconnection: close\r\n\r\n");
+    raw.write_all(request.as_bytes()).await.expect("write");
+    let mut answer = Vec::new();
+    let _ = raw.read_to_end(&mut answer).await;
+    let answer = String::from_utf8_lossy(&answer);
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(!answer.contains("evil.test"), "{answer}");
     running.stop().await;
     host.stop();
     deployment.stop().await;

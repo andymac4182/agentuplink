@@ -25,7 +25,7 @@ pub use account::{
 };
 pub use activity::Device;
 pub use batch::Batch;
-pub use held::{HeldHook, HoldOutcome, MAX_HELD_BYTES, MAX_HELD_HOOKS};
+pub use held::{HeldHook, HoldOutcome, MAX_HELD_BYTES, MAX_HELD_HOOKS, MAX_HELD_PER_HOOK, Queued};
 pub use host_request::{CreateOutcome, HostRequest, NewHostRequest, TransitionOutcome};
 
 use std::time::Duration;

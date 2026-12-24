@@ -5,7 +5,7 @@ use std::{net::IpAddr, sync::Arc, time::Duration};
 use axum::{
     Router,
     body::{Body, Bytes},
-    extract::{Extension, FromRequestParts, Path, State},
+    extract::{DefaultBodyLimit, Extension, FromRequestParts, Path, State},
     middleware::{Next, from_fn, from_fn_with_state},
     response::{IntoResponse, Json, Response},
     routing::{any, delete, get, post},
@@ -28,7 +28,7 @@ use t3_connect_core::{
         TunnelRegistrationRequest,
     },
 };
-use t3_connect_store::{EnvironmentOwner, Store};
+use t3_connect_store::{Environment, EnvironmentOwner, Store, StoreError, TunnelOwner};
 use t3_connect_tunnel::{ENROLL_PATH, enrollment_bearer};
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -41,12 +41,16 @@ use crate::{
     identity::Identity,
     keys::Keys,
     link::{self, TunnelClaim, authenticate_environment},
-    openapi, tokens,
+    openapi,
+    share::Shares,
+    tokens,
     tunnels::Tunnels,
 };
 
 const DEADLINE: Duration = Duration::from_secs(9);
 const MAX_BODY: usize = 256 * 1024;
+/// Anyone may send one, and it is kept for weeks.
+const MAX_HOST_REQUEST: usize = 16 * 1024;
 /// A tunnel's DNS label is this and its endpoint key.  T3 Code reads the key
 /// back from the end of the label for webhook addresses.
 const LABEL_PREFIX: &str = "t3-";
@@ -61,6 +65,7 @@ pub(crate) struct App {
     pub(crate) edge: Edge,
     /// Woken when a tunnel waits to be revoked.
     pub(crate) teardown: Notify,
+    pub(crate) shares: Shares,
 }
 
 impl App {
@@ -78,6 +83,16 @@ impl App {
             .strip_suffix('.')?
             .strip_prefix(LABEL_PREFIX)
             .filter(|key| key.len() == 16 && !key.contains('.'))
+    }
+
+    /// The environment behind a tunnel's host name.  A user taken off the
+    /// operator's list has none.
+    pub(crate) async fn environment_at(
+        &self,
+        endpoint_key: &str,
+    ) -> Result<Option<(TunnelOwner, Environment)>, StoreError> {
+        let found = self.store.environment_at(endpoint_key).await?;
+        Ok(found.filter(|(owner, _)| self.identity.is_allowed(&owner.user_id)))
     }
 
     pub(crate) fn endpoint(&self, endpoint_key: &str) -> Result<ManagedEndpoint, ApiError> {
@@ -382,7 +397,10 @@ pub(crate) fn router(app: Arc<App>) -> Router {
             "/v1/environments/{environment_id}/hooks/wake",
             post(wake_hooks),
         )
-        .route("/v1/host-requests", post(create_host_request))
+        .route(
+            "/v1/host-requests",
+            post(create_host_request).layer(DefaultBodyLimit::max(MAX_HOST_REQUEST)),
+        )
         .route(
             "/v1/host-requests/{request_id}/poll",
             post(poll_host_request),
@@ -402,7 +420,7 @@ pub(crate) fn router(app: Arc<App>) -> Router {
         .route("/v1/webhooks/clerk", post(not_supported))
         .route("/openapi.json", get(openapi_document))
         .route("/", get(front_page))
-        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(from_fn(finish))
         .with_state(app.clone());
     // Webhooks have their own limits and no CORS: no browser sends one.
@@ -549,7 +567,8 @@ async fn exchange_token(
     if !is_exchange {
         return Ok(invalid_request());
     }
-    let proof = check_proof(&app, &method, &uri, &headers, None).await?;
+    // The proof is spent last: spending writes, and until here the caller
+    // may be anyone.
     let user_id = app
         .identity
         .authenticate_session(&request.subject_token)
@@ -559,6 +578,7 @@ async fn exchange_token(
     }
     let scope = tokens::grant_scope(&request.client_id, &request.scope)
         .ok_or(ApiError::Auth(AuthReason::NotAuthorized))?;
+    let proof = check_proof(&app, &method, &uri, &headers, None).await?;
     let access_token = tokens::issue_access_token(
         &app.keys.mint,
         &app.config.relay_url,
@@ -640,8 +660,8 @@ async fn release_tunnel(
     User(user_id): User,
     Path(environment_id): Path<String>,
 ) -> ApiResult<Value> {
-    let released = link::release_tunnel(&app, &user_id, &environment_id).await?;
-    Ok(Json(json!({ "ok": released })))
+    link::release_tunnel(&app, &user_id, &environment_id).await?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn device_records(app: &App, user_id: &str) -> Result<Vec<DeviceRecord>, ApiError> {
@@ -951,8 +971,12 @@ async fn link_host_request(
     ))
 }
 
-async fn receive_hook(State(app): AppState, request: Request<Body>) -> Response {
-    hooks::receive(&app, request).await
+async fn receive_hook(
+    State(app): AppState,
+    Extension(ClientAddress(client)): Extension<ClientAddress>,
+    request: Request<Body>,
+) -> Response {
+    hooks::receive(&app, client, request).await
 }
 
 /// App telemetry and Clerk account events, which this server has no use for.
@@ -968,6 +992,7 @@ async fn not_supported() -> Response {
 /// its session.  401 and 410 tell it that only T3 Code can help.
 async fn enroll_connector(
     State(app): AppState,
+    Extension(ClientAddress(client)): Extension<ClientAddress>,
     Path(tunnel_id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Response {
@@ -978,31 +1003,45 @@ async fn enroll_connector(
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let failed = |error: &dyn std::fmt::Display| {
+        eprintln!("t3-connect-server: enroll {tunnel_id}: {error}");
+        StatusCode::SERVICE_UNAVAILABLE.into_response()
+    };
     let found = match app.store.environment_of_tunnel(tunnel_id).await {
         Ok(found) => found.and_then(|(owner, environment)| {
             let tunnel = environment.tunnel.filter(|tunnel| !tunnel.released)?;
             Some((owner.user_id, tunnel))
         }),
-        Err(error) => {
-            eprintln!("t3-connect-server: enroll {tunnel_id}: {error}");
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
+        Err(error) => return failed(&error),
     };
     let Some((account, tunnel)) = found else {
         return StatusCode::GONE.into_response();
     };
+    if !app.identity.is_allowed(&account) {
+        return StatusCode::GONE.into_response();
+    }
     let hostname = app.hostname(&tunnel.endpoint_key);
     let enrolled = app
         .tunnels
         .enroll(&app.keys, &account, &tunnel, hostname)
         .await;
-    match enrolled {
-        Ok(configuration) => Json(configuration).into_response(),
-        Err(error) => {
-            eprintln!("t3-connect-server: enroll {tunnel_id}: {error}");
-            StatusCode::SERVICE_UNAVAILABLE.into_response()
+    let configuration = match enrolled {
+        Ok(configuration) => configuration,
+        Err(error) => return failed(&error),
+    };
+    // An unlink in the meantime found no device to revoke.
+    match app.store.environment_of_tunnel(tunnel_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            if let Err(error) = app.tunnels.revoke(tunnel_id).await {
+                return failed(&error);
+            }
+            return StatusCode::GONE.into_response();
         }
+        Err(error) => return failed(&error),
     }
+    app.shares.enrolled(client);
+    Json(configuration).into_response()
 }
 
 #[cfg(test)]

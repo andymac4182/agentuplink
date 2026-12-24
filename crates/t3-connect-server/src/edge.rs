@@ -27,7 +27,10 @@ use hyper_util::{
 use t3_connect_tunnel::TunnelIo;
 use uuid::Uuid;
 
-use crate::tunnels::{TunnelError, Tunnels};
+use crate::{
+    share::Held,
+    tunnels::{TunnelError, Tunnels},
+};
 
 /// Below the five seconds after which Node closes an idle connection.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(4);
@@ -67,7 +70,7 @@ impl Edge {
             .path_and_query()
             .cloned()
             .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/"));
-        // The authority names the connection pool; `Host` stays the client's.
+        // The authority names the connection pool; `Host` stays as it is.
         *request.uri_mut() = Uri::builder()
             .scheme("http")
             .authority(tunnel_id.simple().to_string())
@@ -81,13 +84,16 @@ impl Edge {
         }
     }
 
-    /// Forward a client's request, upgrades included.
+    /// Forward a client's request, upgrades included.  `held` is given back
+    /// when the exchange is over.
     pub(crate) async fn forward(
         &self,
         tunnel_id: Uuid,
+        hostname: &str,
         mut request: Request<Body>,
         client: IpAddr,
         trace_id: &str,
+        held: Held,
     ) -> Response {
         let upgrade = upgrade_protocol(request.headers());
         sanitize(request.headers_mut());
@@ -96,8 +102,11 @@ impl Edge {
             headers.insert("x-forwarded-for", address);
         }
         headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
-        if let Some(host) = headers.get(header::HOST).cloned() {
-            headers.insert("x-forwarded-host", host);
+        // The name that was routed, not what the client wrote beside it: T3
+        // Code checks what a client signed against this.
+        if let Ok(host) = HeaderValue::try_from(hostname) {
+            headers.insert("x-forwarded-host", host.clone());
+            headers.insert(header::HOST, host);
         }
         if let Ok(ray) = HeaderValue::try_from(trace_id) {
             headers.insert(RAY, ray);
@@ -120,6 +129,7 @@ impl Edge {
             };
             let upstream = hyper::upgrade::on(&mut response);
             tokio::spawn(async move {
+                let _held = held;
                 if let Ok((downstream, upstream)) = tokio::try_join!(downstream, upstream) {
                     let _ = tokio::io::copy_bidirectional(
                         &mut TokioIo::new(downstream),
@@ -128,10 +138,10 @@ impl Edge {
                     .await;
                 }
             });
-        } else {
-            strip_hop_by_hop(response.headers_mut());
+            return response;
         }
-        response
+        strip_hop_by_hop(response.headers_mut());
+        held.until_sent(response)
     }
 }
 
@@ -144,6 +154,7 @@ pub(crate) fn unavailable(error: TunnelError) -> Response {
         ),
         TunnelError::OriginUnreachable => (StatusCode::BAD_GATEWAY, "error code: 502"),
         TunnelError::Timeout => (StatusCode::GATEWAY_TIMEOUT, "error code: 504"),
+        TunnelError::Busy => (StatusCode::SERVICE_UNAVAILABLE, "error code: 503"),
     };
     (
         status,

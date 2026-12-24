@@ -30,8 +30,9 @@ use tunnel_catalog::{
 };
 use tunnel_relay::{
     DeviceKeyProofConfig, EmbeddedIngress, EmbeddedOptions, HTTP_FORWARD_PROFILE_CAPABILITY,
-    HttpForwardExport, HttpForwardExports, ListenerSocketOptions, Relay, RelayLimits, RelayOptions,
-    RunningRelay,
+    HTTP_OPEN_SMALL_256_PENDING_OPERATIONS, HTTP_OPEN_SMALL_256_PENDING_PER_OWNER,
+    HTTP_OPEN_SMALL_256_STREAMS, HttpForwardExport, HttpForwardExports, HttpOpenProfile,
+    HttpWindow, ListenerSocketOptions, Relay, RelayLimits, RelayOptions, RunningRelay,
 };
 use uuid::Uuid;
 
@@ -70,6 +71,8 @@ pub(crate) enum TunnelError {
     /// The connector is there and T3 Code behind it does not accept.
     OriginUnreachable,
     Timeout,
+    /// Someone holds every stream this request could have had.
+    Busy,
 }
 
 impl fmt::Display for TunnelError {
@@ -78,6 +81,7 @@ impl fmt::Display for TunnelError {
             Self::Down => "the host is not connected",
             Self::OriginUnreachable => "T3 Code on the host does not answer",
             Self::Timeout => "the host did not answer in time",
+            Self::Busy => "too many connections",
         })
     }
 }
@@ -136,8 +140,20 @@ impl Tunnels {
         )?)?;
         let mut options = RelayOptions::new(Arc::new(verifier));
         options.deployment_incarnation.clone_from(&keys.incarnation);
+        // The profile for 512 streams on one relay, which comes with these
+        // window sizes.  A connector does not ask for its other half, so a
+        // host stays at 64.
         options.limits = RelayLimits {
             max_devices_per_user: MAX_TUNNELS_PER_USER,
+            max_streams_per_device: HTTP_OPEN_SMALL_256_STREAMS,
+            max_pending_operations: HTTP_OPEN_SMALL_256_PENDING_OPERATIONS,
+            max_pending_operations_per_owner: HTTP_OPEN_SMALL_256_PENDING_PER_OWNER,
+            max_queue_messages: 512,
+            max_queue_bytes: HttpWindow::RELAY_QUEUE_BYTES,
+            http_window_kib: HttpWindow::MiB1,
+            http_window_large_pool: true,
+            http_open_reservations: true,
+            http_open_profile: HttpOpenProfile::Small256,
             ..RelayLimits::default()
         };
         let profile = profile().map_err(|error| format!("tunnel profile: {error:?}"))?;
@@ -417,6 +433,9 @@ async fn refusal(tunnel_id: Uuid, response: http::Response<Body>) -> TunnelError
             code.as_str().map(str::to_owned)
         })
         .unwrap_or_default();
+    if matches!(code.as_str(), "ADMISSION_LIMIT" | "STREAM_LIMIT") {
+        return TunnelError::Busy;
+    }
     // A tunnel no connector has used yet is not in the catalog.
     if !matches!(code.as_str(), "DEVICE_OFFLINE" | "DEVICE_NOT_FOUND") {
         eprintln!("t3-connect-server: tunnel {tunnel_id}: relay refused {status} {code}");

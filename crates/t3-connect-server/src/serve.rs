@@ -31,6 +31,7 @@ use crate::{
     https::HttpsClient,
     identity::Identity,
     keys::{Keys, KeysError},
+    share::Shares,
     tunnels::{TunnelError, Tunnels, initial_records},
 };
 
@@ -39,7 +40,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Requests still running when the server stops get this long.
 const DRAIN: Duration = Duration::from_secs(5);
-/// How often leftovers are looked for: tunnels to revoke, held webhooks.
+/// How often tunnels that wait to be revoked are looked for.
 const UPKEEP: Duration = Duration::from_secs(60);
 /// How often renewed certificate files are picked up.
 const CERTIFICATE_CHECK: Duration = Duration::from_secs(60 * 60);
@@ -284,12 +285,14 @@ impl Server {
             store,
             keys,
             teardown: Notify::new(),
+            shares: Shares::new(),
             config,
         });
 
         let stop = CancellationToken::new();
         let tasks = TaskTracker::new();
         tasks.spawn(stopping(&stop, upkeep(app.clone())));
+        tasks.spawn(stopping(&stop, hooks::keep_draining(app.clone())));
         if let Some((catalog, interval)) = continuity {
             tasks.spawn(stopping(&stop, keep_continuity(catalog, interval)));
         }
@@ -364,7 +367,7 @@ async fn upkeep(app: Arc<App>) {
         }
         tokio::select! {
             () = app.teardown.notified() => {}
-            () = tokio::time::sleep(UPKEEP) => hooks::drain_all(&app).await,
+            () = tokio::time::sleep(UPKEEP) => {}
         }
     }
 }
@@ -445,13 +448,21 @@ async fn accept(
                 continue;
             }
         };
+        // Behind a terminator every connection is the terminator's.
+        let held = match &front.app.config.listen.client_ip_header {
+            None => match front.app.shares.connection(peer.ip()) {
+                Some(held) => Some(held),
+                None => continue,
+            },
+            Some(_) => None,
+        };
         let _ = socket.set_nodelay(true);
         let front = front.clone();
         let tls = tls.as_ref().map(|tls| tls.borrow().clone());
         let stop = stop.clone();
         tasks.spawn(async move {
             connection(socket, peer, tls, front, stop).await;
-            drop(permit);
+            drop((permit, held));
         });
     }
 }
@@ -524,6 +535,9 @@ impl Front {
         let client = self.client_address(peer, &request);
         if host == self.relay_host {
             if request.uri().path().starts_with(DEVICE_SOCKETS) {
+                if !self.app.shares.device_socket(client.0) {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
                 return match self.app.tunnels.ingress().admit_request() {
                     Ok(admitted) => admitted
                         .router()
@@ -544,20 +558,26 @@ impl Front {
         let Some(endpoint_key) = self.app.endpoint_key_of(&host) else {
             return StatusCode::MISDIRECTED_REQUEST.into_response();
         };
-        let tunnel = match self.app.store.environment_at(endpoint_key).await {
-            Ok(found) => found.and_then(|(_, environment)| environment.tunnel),
+        let found = match self.app.environment_at(endpoint_key).await {
+            Ok(found) => found.and_then(|(owner, environment)| {
+                let tunnel = environment.tunnel.filter(|tunnel| !tunnel.released)?;
+                Some((owner.user_id, tunnel.id))
+            }),
             Err(error) => {
                 eprintln!("t3-connect-server: edge: {error}");
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
         };
-        let Some(tunnel) = tunnel.filter(|tunnel| !tunnel.released) else {
+        let Some((account, tunnel_id)) = found else {
             return unavailable(TunnelError::Down);
+        };
+        let Some(held) = self.app.shares.stream(client.0, &account, tunnel_id) else {
+            return unavailable(TunnelError::Busy);
         };
         let trace = TraceId::of(request.headers());
         self.app
             .edge
-            .forward(tunnel.id, request, client.0, &trace.0)
+            .forward(tunnel_id, &host, request, client.0, &trace.0, held)
             .await
     }
 

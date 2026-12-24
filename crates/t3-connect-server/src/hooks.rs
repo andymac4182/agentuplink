@@ -4,7 +4,7 @@
 //! carries the request, bounds it, and keeps it for a day when the
 //! environment is offline and asked for that.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, net::IpAddr, sync::Arc, time::Duration};
 
 use axum::{
     body::Body,
@@ -25,6 +25,7 @@ use t3_connect_core::{
     time::iso,
 };
 use t3_connect_store::{Environment, EnvironmentOwner, HeldHook, HoldOutcome, TunnelOwner};
+use tokio::{task::JoinSet, time::Instant};
 use uuid::Uuid;
 
 use crate::{api::App, edge::strip_hop_by_hop, tunnels::TunnelError};
@@ -34,6 +35,12 @@ const MAX_ANSWER: usize = 64 * 1024;
 const PER_HOOK_PER_MINUTE: u32 = 60;
 const PER_ENDPOINT_PER_MINUTE: u32 = 600;
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(8);
+const BODY_TIMEOUT: Duration = Duration::from_secs(8);
+/// How often held requests are tried without being asked for.
+const DRAIN_INTERVAL: Duration = Duration::from_secs(60);
+/// Environments drained at once, and how long one may take of a round.
+const DRAINS: usize = 8;
+const DRAIN_BUDGET: Duration = Duration::from_secs(60);
 /// Outlives the longest hold, so a clock that runs fast still accepts it.
 const PROOF_SECONDS: i64 = 25 * 60 * 60;
 const DELIVERY_PROOF: HeaderName = HeaderName::from_static("x-t3-relay-delivery");
@@ -112,7 +119,7 @@ fn forwarded(mut headers: HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
-pub(crate) async fn receive(app: &App, request: Request<Body>) -> Response {
+pub(crate) async fn receive(app: &App, client: IpAddr, request: Request<Body>) -> Response {
     let (parts, body) = request.into_parts();
     if !matches!(
         parts.method,
@@ -129,7 +136,7 @@ pub(crate) async fn receive(app: &App, request: Request<Body>) -> Response {
     let Some(hook) = parse(&uri) else {
         return error(StatusCode::NOT_FOUND, "hook_not_found");
     };
-    match accept(app, &hook, parts.method, parts.headers, body).await {
+    match accept(app, client, &hook, parts.method, parts.headers, body).await {
         Ok(response) => response,
         Err(failure) => {
             eprintln!("t3-connect-server: webhook: {failure:?}");
@@ -140,6 +147,7 @@ pub(crate) async fn receive(app: &App, request: Request<Body>) -> Response {
 
 async fn accept(
     app: &App,
+    client: IpAddr,
     hook: &HookPath<'_>,
     method: Method,
     headers: HeaderMap,
@@ -176,18 +184,26 @@ async fn accept(
             .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
         return Ok(refused);
     }
-    let Some((owner, environment)) = app.store.environment_at(hook.endpoint_key).await? else {
+    let Some((owner, environment)) = app.environment_at(hook.endpoint_key).await? else {
         return Ok(error(StatusCode::NOT_FOUND, "hook_not_found"));
+    };
+    let Some(tunnel) = &environment.tunnel else {
+        return Ok(error(StatusCode::NOT_FOUND, "hook_not_found"));
+    };
+    let Some(_held) = app.shares.stream(client, &owner.user_id, tunnel.id) else {
+        return Ok(error(StatusCode::SERVICE_UNAVAILABLE, "relay_busy"));
     };
     let body = if method == Method::GET {
         Bytes::new()
     } else {
-        match Limited::new(body, MAX_BODY).collect().await {
-            Ok(body) => body.to_bytes(),
-            Err(failure) if failure.is::<http_body_util::LengthLimitError>() => {
+        let body = Limited::new(body, MAX_BODY).collect();
+        match tokio::time::timeout(BODY_TIMEOUT, body).await {
+            Ok(Ok(body)) => body.to_bytes(),
+            Ok(Err(failure)) if failure.is::<http_body_util::LengthLimitError>() => {
                 return Ok(error(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"));
             }
-            Err(_) => return Ok(error(StatusCode::BAD_REQUEST, "invalid_body")),
+            Ok(Err(_)) => return Ok(error(StatusCode::BAD_REQUEST, "invalid_body")),
+            Err(_) => return Ok(error(StatusCode::REQUEST_TIMEOUT, "body_timeout")),
         }
     };
     let held = HeldHook {
@@ -315,7 +331,11 @@ pub(crate) async fn wake(app: &Arc<App>, owner: &EnvironmentOwner) -> Result<boo
     else {
         return Ok(false);
     };
-    let pending = app.store.next_held_hook(&endpoint_key).await?.is_some();
+    let pending = app
+        .store
+        .held_hook(&endpoint_key, 0, Utc::now())
+        .await?
+        .is_some();
     if pending {
         let app = Arc::clone(app);
         tokio::spawn(async move { drain(&app, &endpoint_key).await });
@@ -323,42 +343,66 @@ pub(crate) async fn wake(app: &Arc<App>, owner: &EnvironmentOwner) -> Result<boo
     Ok(pending)
 }
 
-/// Deliver what is held for every environment that answers.
-pub(crate) async fn drain_all(app: &App) {
-    match app.store.holding().await {
-        Ok(endpoints) => {
-            for endpoint_key in endpoints {
-                drain(app, &endpoint_key).await;
+/// Deliver what is held for every environment that answers, again and again.
+pub(crate) async fn keep_draining(app: Arc<App>) {
+    loop {
+        tokio::time::sleep(DRAIN_INTERVAL).await;
+        let endpoints = match app.store.holding().await {
+            Ok(endpoints) => endpoints,
+            Err(error) => {
+                eprintln!("t3-connect-server: held webhooks: {error}");
+                continue;
             }
+        };
+        let mut drains = JoinSet::new();
+        for endpoint_key in endpoints {
+            if drains.len() >= DRAINS {
+                drains.join_next().await;
+            }
+            let app = app.clone();
+            drains.spawn(async move { drain(&app, &endpoint_key).await });
         }
-        Err(error) => eprintln!("t3-connect-server: held webhooks: {error}"),
+        while drains.join_next().await.is_some() {}
     }
 }
 
 /// Deliver in order until the queue is empty or the environment is gone.
 /// Two drains may overlap; the environment recognises a delivery id it saw.
 async fn drain(app: &App, endpoint_key: &str) {
-    loop {
+    let started = Instant::now();
+    // T3 Code is there but has no room for these webhooks now.  They keep
+    // their place, and the ones behind them are for other webhooks.
+    let mut later = HashSet::new();
+    let mut index = 0;
+    while started.elapsed() < DRAIN_BUDGET {
         let next = async {
-            let hook = app.store.next_held_hook(endpoint_key).await?;
-            let target = app.store.environment_at(endpoint_key).await?;
-            Ok::<_, t3_connect_store::StoreError>(hook.zip(target))
+            let queued = app.store.held_hook(endpoint_key, index, Utc::now()).await?;
+            let target = app.environment_at(endpoint_key).await?;
+            Ok::<_, t3_connect_store::StoreError>(queued.zip(target))
         };
-        match next.await {
-            Ok(Some((hook, (owner, environment)))) => {
-                if deliver(app, &owner, &environment, &hook).await.is_err() {
-                    return;
-                }
-                if let Err(error) = app.store.hook_done(endpoint_key, &hook).await {
-                    eprintln!("t3-connect-server: held webhooks: {error}");
-                    return;
-                }
-            }
+        let (queued, (owner, environment)) = match next.await {
+            Ok(Some(next)) => next,
             Ok(None) => return,
             Err(error) => {
                 eprintln!("t3-connect-server: held webhooks: {error}");
                 return;
             }
+        };
+        if later.contains(&queued.hook.hook_id) {
+            index += 1;
+            continue;
+        }
+        let Ok(answer) = deliver(app, &owner, &environment, &queued.hook).await else {
+            return;
+        };
+        if matches!(answer.status().as_u16(), 429 | 500) {
+            later.insert(queued.hook.hook_id);
+            index += 1;
+            continue;
+        }
+        if let Err(error) = app.store.hook_done(endpoint_key, &queued).await {
+            eprintln!("t3-connect-server: held webhooks: {error}");
+            return;
         }
     }
 }

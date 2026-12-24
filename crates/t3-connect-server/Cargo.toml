@@ -41,6 +41,7 @@ zeroize = "1.9.2"
 
 [dev-dependencies]
 t3-connect-connector = { path = "../t3-connect-connector" }
+tokio = { version = "1.54.2", features = ["test-util"] }
 tokio-tungstenite = "0.29"
 futures-util = "0.3"
 

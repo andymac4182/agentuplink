@@ -37,8 +37,8 @@ pub struct Tunnel {
     /// The part of the public hostname that is this tunnel's.
     pub endpoint_key: String,
     pub origin: Origin,
-    /// The host shut down and gave the tunnel back.  Its hostname and id
-    /// stay reserved, and nothing is served until the host asks again.
+    /// The host shut down and gave the tunnel back.  Its hostname stays
+    /// reserved, and nothing is served until the host asks again.
     pub released: bool,
 }
 
@@ -386,6 +386,46 @@ impl Store {
             batch.set(&key, &encode(&account)?);
             if self.commit(batch).await? {
                 return Ok(Some(changed));
+            }
+        }
+        Err(StoreError::Contended)
+    }
+
+    /// Take a tunnel out of use.  Its host name stays, and its id does not:
+    /// a connector token names the id, so the next one is a new token.
+    pub async fn release_tunnel(
+        &self,
+        user_id: &str,
+        environment_id: &str,
+    ) -> Result<(), StoreError> {
+        let key = self.account_key(user_id);
+        for _ in 0..ATTEMPTS {
+            let loaded = self.load_account(user_id).await?;
+            let mut account = loaded.value.clone().unwrap_or_default();
+            let Some(tunnel) = account
+                .environments
+                .get_mut(environment_id)
+                .and_then(|environment| environment.tunnel.as_mut())
+                .filter(|tunnel| !tunnel.released)
+            else {
+                return Ok(());
+            };
+            let old = std::mem::replace(&mut tunnel.id, Uuid::new_v4());
+            tunnel.released = true;
+            let mut batch = Batch::default();
+            batch.unchanged(&key, &loaded);
+            batch.delete(&self.tunnel_key(old));
+            batch.add_member(&self.teardown_key(), &old.to_string());
+            batch.set(
+                &self.tunnel_key(tunnel.id),
+                &encode(&TunnelOwner {
+                    user_id: user_id.to_owned(),
+                    environment_id: environment_id.to_owned(),
+                })?,
+            );
+            batch.set(&key, &encode(&account)?);
+            if self.commit(batch).await? {
+                return Ok(());
             }
         }
         Err(StoreError::Contended)

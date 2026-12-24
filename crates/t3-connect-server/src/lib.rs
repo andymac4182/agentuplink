@@ -27,6 +27,7 @@ mod keys;
 mod link;
 mod openapi;
 mod serve;
+mod share;
 mod tokens;
 mod tunnels;
 

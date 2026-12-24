@@ -24,11 +24,16 @@ use t3_connect_store::{CreateOutcome, HostRequest, NewHostRequest, TransitionOut
 
 use crate::{
     api::App,
-    link::{self, replay_horizon},
+    link::{self, MAX_ENVIRONMENT_ID, replay_horizon},
+    share::Network,
     tokens,
 };
 
 const CREATES_PER_MINUTE: u32 = 20;
+const CREATES_PER_DAY: u32 = 100;
+/// Bounds what strangers can make the server keep.
+const CREATES_IN_TOTAL_PER_DAY: u32 = 5000;
+const DAY: u32 = 24 * 60 * 60;
 const INVALID_PROOF: ApiError = ApiError::HostRequestInvalid(HostRequestReason::InvalidProof);
 const KEY_MISMATCH: ApiError = ApiError::HostRequestInvalid(HostRequestReason::KeyMismatch);
 
@@ -37,13 +42,19 @@ pub(crate) async fn create(
     client: IpAddr,
     proof: &str,
 ) -> Result<HostRequestView, ApiError> {
-    let network = network(client);
-    if !app
-        .store
-        .within_rate("host-request", &network, CREATES_PER_MINUTE, 60)
-        .await?
-    {
-        return Err(ApiError::HostRequestRateLimited);
+    let network = Network::of(client).to_string();
+    let limits = [
+        ("host-request", CREATES_PER_MINUTE, 60),
+        ("host-request-day", CREATES_PER_DAY, DAY),
+    ];
+    for (limiter, limit, seconds) in limits {
+        if !app
+            .store
+            .within_rate(limiter, &network, limit, seconds)
+            .await?
+        {
+            return Err(ApiError::HostRequestRateLimited);
+        }
     }
     let now = Utc::now();
     let claimed: HostRequestCreateProof = decode_unverified(proof).map_err(|_| INVALID_PROOF)?;
@@ -55,8 +66,12 @@ pub(crate) async fn create(
         &claimed.environment_id,
         now,
     )?;
-    let thumbprint = key_thumbprint(&proof.environment_public_key).ok_or(INVALID_PROOF)?;
+    let public_key = PublicKey::from_pem(&proof.environment_public_key)
+        .map_err(|_| INVALID_PROOF)?
+        .to_pem();
+    let thumbprint = key_thumbprint(&public_key).ok_or(INVALID_PROOF)?;
     if proof.sub != proof.environment_id
+        || proof.environment_id.len() > MAX_ENVIRONMENT_ID
         || proof.action.as_str() != "create"
         || !reported_is_valid(&proof.reported)
     {
@@ -68,6 +83,15 @@ pub(crate) async fn create(
             HostRequestReason::InvalidAddress,
         ));
     }
+    // Counted here, so only well-formed requests use it up.
+    if !app
+        .store
+        .within_rate("host-request-total", "", CREATES_IN_TOTAL_PER_DAY, DAY)
+        .await?
+    {
+        eprintln!("t3-connect-server: refusing host requests: too many in one day");
+        return Err(ApiError::HostRequestRateLimited);
+    }
     let address_digest = address_digest(&proof.address);
     let mut id = [0_u8; 16];
     aws_lc_rs::rand::fill(&mut id).map_err(|_| ApiError::Internal)?;
@@ -77,7 +101,7 @@ pub(crate) async fn create(
             &NewHostRequest {
                 request_id: format!("hr_{}", base64url(&id)),
                 environment_id: &proof.environment_id,
-                environment_public_key: &proof.environment_public_key,
+                environment_public_key: &public_key,
                 key_thumbprint: thumbprint,
                 network_digest: base64url(&app.keys.derive(
                     "host-request-network",
@@ -112,7 +136,10 @@ pub(crate) async fn poll(
         })
         .await?;
     let challenge = match &request.approver {
-        Some(approver) if request.status_at(now) == HostRequestStatus::Approved => {
+        Some(approver)
+            if request.status_at(now) == HostRequestStatus::Approved
+                && app.identity.is_allowed(approver) =>
+        {
             let (challenge, _) = tokens::issue_challenge(
                 &app.keys.mint,
                 &app.config.relay_url,
@@ -160,11 +187,9 @@ pub(crate) async fn link(
     let request = find(app, request_id).await?;
     let now = Utc::now();
     let status = request.status_at(now);
-    let Some(approver) = request
-        .approver
-        .clone()
-        .filter(|_| status == HostRequestStatus::Approved)
-    else {
+    let Some(approver) = request.approver.clone().filter(|approver| {
+        status == HostRequestStatus::Approved && app.identity.is_allowed(approver)
+    }) else {
         return Err(ApiError::HostRequestConflict(status));
     };
     // Everything the claim rests on is checked before it is spent, so a
@@ -387,17 +412,6 @@ fn capabilities(request: &HostRequest) -> LinkCapabilities {
     }
 }
 
-/// One IPv4 address or one IPv6 /64: what one sender has.
-fn network(client: IpAddr) -> String {
-    match client.to_canonical() {
-        IpAddr::V4(address) => address.to_string(),
-        IpAddr::V6(address) => {
-            let [a, b, c, d, ..] = address.segments();
-            format!("{a:x}:{b:x}:{c:x}:{d:x}::/64")
-        }
-    }
-}
-
 fn view(request: &HostRequest, now: DateTime<Utc>, challenge: Option<String>) -> HostRequestView {
     HostRequestView {
         request_id: request.request_id.clone(),
@@ -421,19 +435,5 @@ fn record(request: &HostRequest, now: DateTime<Utc>) -> HostRequestRecord {
         last_seen_at: iso(request.last_seen_at),
         expires_at: iso(request.expires_at),
         decided_at: request.decided_at.map(iso),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn one_household_is_one_network() {
-        let network = |ip: &str| network(ip.parse().unwrap());
-        assert_eq!(network("203.0.113.9"), "203.0.113.9");
-        assert_eq!(network("::ffff:203.0.113.9"), "203.0.113.9");
-        assert_eq!(network("2001:db8:1:2::1"), network("2001:db8:1:2:ffff::9"));
-        assert_ne!(network("2001:db8:1:2::1"), network("2001:db8:1:3::1"));
     }
 }
