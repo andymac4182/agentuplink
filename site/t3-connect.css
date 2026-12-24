@@ -1,0 +1,28 @@
+/* /docs/t3-connect. The diagram's own styles are in architecture.css; this adds
+   the two frames, the line on T3's own setup and the switch between the names. */
+
+.tc-frame { fill: var(--bg-sunken); stroke: var(--dg-zone); stroke-width: 1.5; stroke-dasharray: 2 6; }
+.ax-svg .tc-zone-end { text-anchor: end; }
+.ax-narrow .ax-zone { font-size: 14px; }
+
+.tc-theirs { display: block; margin-top: var(--sp-2); padding-left: var(--sp-3); border-left: 2px solid var(--dg-ok); }
+.tc-theirs b { color: var(--dg-ok); font-weight: 650; }
+
+/* These captions hold two paragraphs, so they need more room than the shared
+   ones for the diagram to stay in place between steps. */
+.tc .ax-caption { min-height: 25em; }
+@container (min-width: 480px) { .tc .ax-caption { min-height: 16.5em; } }
+@container (min-width: 760px) { .tc .ax-caption { min-height: 13.5em; } }
+
+/* Created by t3-connect.js */
+.tc-switch { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); margin: 0 0 var(--sp-4); }
+.tc-switch-label { font-size: var(--fs-sm); color: var(--text-muted); margin-right: var(--sp-1); }
+.tc-btn {
+  font: 600 var(--fs-sm)/1.2 var(--font-sans); color: var(--text); background: var(--bg-raised); cursor: pointer;
+  border: 1px solid var(--line-strong); border-radius: var(--radius); padding: var(--sp-2) var(--sp-4); min-height: 44px;
+}
+.tc-btn:hover { background: var(--bg-sunken); }
+.tc-btn[aria-pressed="true"] { border-color: var(--dg-ok); background: var(--dg-ok-bg); box-shadow: inset 0 -3px 0 var(--dg-ok); }
+/* T3's own setup has nothing for a second tenant, so its box and lines fade. */
+.tc-view-theirs .ax-n-work rect { stroke-dasharray: 6 5; }
+.tc-view-theirs :is([data-link="app-work"], [data-link="work-idp"], [data-link="work-core"]) .ax-link-line { stroke-opacity: 0.25; }

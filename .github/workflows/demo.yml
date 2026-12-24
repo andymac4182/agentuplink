@@ -20,6 +20,13 @@ on:
       - 'site/build-*.cjs'
       - 'site/test-*.cjs'
       - 'site/verify.cjs'
+      - 'site/verify-t3-connect.cjs'
+      - 'site/t3-connect.js'
+      - 'site/t3-connect.css'
+      - 'site/architecture.js'
+      - 'site/architecture.css'
+      - 'site/index.html'
+      - 'site/style.css'
       - 'site/production.js'
       - 'site/production.css'
       - 'site/configure-model.js'
@@ -72,6 +79,13 @@ on:
       - 'site/build-*.cjs'
       - 'site/test-*.cjs'
       - 'site/verify.cjs'
+      - 'site/verify-t3-connect.cjs'
+      - 'site/t3-connect.js'
+      - 'site/t3-connect.css'
+      - 'site/architecture.js'
+      - 'site/architecture.css'
+      - 'site/index.html'
+      - 'site/style.css'
       - 'site/production.js'
       - 'site/production.css'
       - 'site/configure-model.js'
@@ -415,6 +429,7 @@ jobs:
           export NODE_PATH="$temp"
           SITE_ONLY=production node site/verify.cjs
           SITE_ONLY=configure node site/verify.cjs
+          SITE_ONLY=t3-connect node site/verify.cjs
           node deploy/aws/verify-phone.cjs
           node deploy/aws/verify-enrollment.cjs
       - name: Run lightweight script fixture checks

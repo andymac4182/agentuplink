@@ -62,6 +62,20 @@ JavaScript the section is the static diagram, the shared rule and all four
 pairings as text. Each pairing says what exercises it; keep those statements
 in step with `../docs/embedding.md` and the E1 rows of `../docs/tasks.md`.
 
+## T3 Connect page
+
+`/docs/t3-connect` shows T3 Connect on a relay beside T3's own setup: four views
+to step through, details for every part, a comparison, and what has no
+equivalent. Its content and geometry are plain data in `build-t3-connect.cjs`.
+The page runs the architecture page's engine, `architecture.js`, and styles;
+`t3-connect.js` only adds the switch that renames the parts, and holds no names.
+Every step has a `theirs` line, so the comparison is there without JavaScript.
+Keep it in step with `../docs/t3-connect.md` and the T3C rows of
+`../docs/tasks.md`. T3's side was read at the T3 Code commit in `T3_REVISION`;
+read it again before you move that. T3 Code is another company's product: name
+it, and leave out its logo and artwork. The home page links here from its T3
+Connect section. `SITE_ONLY=t3-connect node site/verify.cjs` checks all of it.
+
 ## Interactive HTTP proxy page
 
 `/docs/http-proxy` follows an outbound connection and a request in eight

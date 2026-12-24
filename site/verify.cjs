@@ -11,7 +11,7 @@ const path = require('node:path');
 const { chromium } = (() => { try { return require('playwright'); } catch { return require('playwright-core'); } })();
 
 const TOKENS = { light: 'rgb(251, 248, 242)', dark: 'rgb(11, 23, 36)' };
-const DOCS = ['', 'production', 'downloads', 'join', 'setup', 'architecture', 'http-proxy', 'tenant-routing', 'organization', 'sdks', 'containers', 'configure', 'mcp', 'acp', 'cua', 'filesystems', 'support'];
+const DOCS = ['', 'production', 'downloads', 'join', 'setup', 'architecture', 'http-proxy', 'tenant-routing', 'organization', 'sdks', 'containers', 'configure', 't3-connect', 'mcp', 'acp', 'cua', 'filesystems', 'support'];
 const shots = process.env.SITE_SHOTS || os.tmpdir();
 
 (async () => {
@@ -28,7 +28,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
     files['/deployments.js'] = 'deployments.js';
     files['/http-proxy.css'] = 'http-proxy.css';
     files['/http-proxy.js'] = 'http-proxy.js';
-    for (const asset of ['request-path.js', 'request-path.css', 'tenant-routing.js', 'tenant-routing.css', 'configure.js', 'configure.css', 'configure-model.js']) files['/' + asset] = asset;
+    for (const asset of ['request-path.js', 'request-path.css', 'tenant-routing.js', 'tenant-routing.css', 'configure.js', 'configure.css', 'configure-model.js', 't3-connect.js', 't3-connect.css']) files['/' + asset] = asset;
     files['/phone-qr.png'] = 'phone-qr.png';
     files['/agent-uplink-demo.pdf'] = 'agent-uplink-demo.pdf';
     files['/transport-measurements-0dcfb6aa.csv'] = 'transport-measurements-0dcfb6aa.csv';
@@ -554,6 +554,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
       await context.close();
     }
     if (!only || only === 'http-proxy') await verifyHttpProxy();
+    if (!only || only === 't3-connect') await require('./verify-t3-connect.cjs')({ open, url, shots, fits, background, tokens: TOKENS });
     for (const width of [1440, 390, 320]) {
       const { context, page, failures } = await open({ viewport: { width, height: 920 } });
       if (!only || only === 'production') {
