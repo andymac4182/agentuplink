@@ -126,6 +126,30 @@ class LoopbackPortTests(unittest.TestCase):
                     self.assertEqual(observed.result(timeout=TIMEOUT), (True, True))
 
 
+    def test_every_leg_has_a_byte_bound_even_without_requested_stats(self):
+        # A caller leg passes no stats. The 32-read fallback would cap a
+        # distant caller far below its flow-control window.
+        for requested in (None, load.tunnel_delay_stats()):
+            seen = []
+
+            async def direction(reader, writer, one_way, stats=None):
+                seen.append(stats)
+
+            with socket.socket() as listener, patch.object(load, "delayed_direction", direction):
+                listener.bind((HOST, 0))
+                listener.listen(1)
+                listener.settimeout(TIMEOUT)
+                port = load.delayed_port(listener.getsockname()[1], 2, 1, tunnel_stats=requested)
+                with port as local, socket.create_connection((HOST, local), timeout=TIMEOUT):
+                    listener.accept()[0].close()
+                    deadline = time.monotonic() + TIMEOUT
+                    while len(seen) < 2 and time.monotonic() < deadline:
+                        time.sleep(0.001)
+            self.assertEqual(len(seen), 2)
+            self.assertTrue(all(stats is not None for stats in seen))
+            if requested is not None:
+                self.assertIs(seen[0], requested["toRelay"])
+
     def test_only_first_six_delayed_socket_starts_are_kept(self):
         stats = load.tunnel_delay_stats()
         with socket.socket() as listener:
