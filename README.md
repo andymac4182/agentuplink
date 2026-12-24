@@ -146,6 +146,7 @@ restoration of arbitrary backups.
 | [Relay, exit-node and caller SDKs](docs/sdks.md) | Embed Rust or Node components, or send authenticated HTTP requests |
 | [Distroless images](deploy/docker/README.md) | Run the relay and exit node in non-root Linux containers |
 | [Tunnel protocol](docs/protocol.md) | Pairing, rotation, replay, failure semantics, limits |
+| [T3 Connect server](docs/t3-connect.md) | Reach T3 Code on your machines through your own server and Agent Uplink tunnels |
 | [Join an existing relay](docs/join-relay.md) | Testers: download a release, get a device certificate from an operator, connect, and call the echo |
 | [Operator guide](docs/operator.md) | Download, verify, credentials, deployment, readiness and diagnostics, executed by a docs check; what the alpha cannot do yet |
 | [Production deployment goal](docs/production-readiness.md) | Current readiness review, release-blocking work, candidate checks and deployment completion criteria |

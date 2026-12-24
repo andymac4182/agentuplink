@@ -1,0 +1,207 @@
+#![forbid(unsafe_code)]
+//! T3 Connect state in Redis (docs/t3-connect.md, "Redis model").
+//!
+//! Redis is the only authority; nothing here is cached.  State that must
+//! change together is one JSON document, or several changed by one script:
+//! [`Store::commit`] writes a [`Batch`] only if every document it was
+//! computed from is still what it was.  A caller that loses the race reads
+//! again and decides again, so every rule lives in Rust and Lua only
+//! compares and writes.
+//!
+//! Keys name accounts, environments and addresses by digest.  No bearer
+//! secret is stored: credentials are kept as SHA-256 digests, connector
+//! secrets are derived, and signing keys never reach Redis.
+
+mod account;
+mod activity;
+mod batch;
+mod held;
+mod host_request;
+mod limits;
+
+pub use account::{
+    Account, Credential, Environment, EnvironmentIdentity, EnvironmentOwner, LinkChange,
+    LinkOutcome, LinkTunnel, Tunnel, TunnelOwner,
+};
+pub use activity::Device;
+pub use batch::Batch;
+pub use held::{HeldHook, HoldOutcome, MAX_HELD_BYTES, MAX_HELD_HOOKS, MAX_HELD_PER_HOOK, Queued};
+pub use host_request::{CreateOutcome, HostRequest, NewHostRequest, TransitionOutcome};
+
+use std::time::Duration;
+
+use redis::aio::{ConnectionManager, ConnectionManagerConfig};
+use serde::{Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+
+/// One command must answer within this.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Optimistic attempts before a change gives up.
+const ATTEMPTS: usize = 16;
+
+#[derive(Debug)]
+pub enum StoreError {
+    /// The namespace or URL cannot be used.
+    Config(&'static str),
+    Redis(redis::RedisError),
+    /// A stored document this version cannot read.
+    Corrupt(&'static str),
+    /// Other writers won every attempt.
+    Contended,
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Config(reason) => write!(formatter, "store configuration: {reason}"),
+            // The kind only: a server reply can repeat part of a command.
+            Self::Redis(error) => write!(formatter, "Redis failed: {:?}", error.kind()),
+            Self::Corrupt(what) => write!(formatter, "unreadable {what} record"),
+            Self::Contended => formatter.write_str("too many concurrent changes"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<redis::RedisError> for StoreError {
+    fn from(error: redis::RedisError) -> Self {
+        Self::Redis(error)
+    }
+}
+
+/// TLS material for a private Redis.
+#[derive(Clone, Default)]
+pub struct StoreTls {
+    pub root_cert_pem: Option<Vec<u8>>,
+    pub client_identity_pem: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+/// A handle to one namespace.  Cloning shares the connection, which
+/// reconnects by itself.
+#[derive(Clone)]
+pub struct Store {
+    connection: ConnectionManager,
+    prefix: String,
+}
+
+/// A document and the exact text it was read as.
+#[derive(Clone, Debug)]
+pub struct Loaded<T> {
+    pub value: Option<T>,
+    pub(crate) raw: Option<String>,
+}
+
+impl Store {
+    pub async fn connect(url: &str, namespace: &str, tls: StoreTls) -> Result<Self, StoreError> {
+        if namespace.is_empty()
+            || namespace.len() > 64
+            || !namespace
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(StoreError::Config(
+                "a namespace is 1 to 64 letters, digits, '.', '_' or '-'",
+            ));
+        }
+        let client = if tls.root_cert_pem.is_some() || tls.client_identity_pem.is_some() {
+            if !url.starts_with("rediss://") {
+                return Err(StoreError::Config("Redis TLS files need a rediss:// URL"));
+            }
+            redis::Client::build_with_tls(
+                url,
+                redis::TlsCertificates {
+                    client_tls: tls.client_identity_pem.map(|(client_cert, client_key)| {
+                        redis::ClientTlsConfig {
+                            client_cert,
+                            client_key,
+                        }
+                    }),
+                    root_cert: tls.root_cert_pem,
+                },
+            )?
+        } else {
+            redis::Client::open(url)?
+        };
+        let config = ConnectionManagerConfig::new()
+            .set_response_timeout(Some(RESPONSE_TIMEOUT))
+            .set_connection_timeout(Some(CONNECT_TIMEOUT));
+        Ok(Self {
+            connection: ConnectionManager::new_with_config(client, config).await?,
+            // The braces keep every key of a namespace in one cluster slot,
+            // which the scripts need.
+            prefix: format!("{{t3-connect:{namespace}}}:"),
+        })
+    }
+
+    /// Whether Redis answers.
+    pub async fn ping(&self) -> Result<(), StoreError> {
+        let _: String = self.query(&redis::cmd("PING")).await?;
+        Ok(())
+    }
+
+    pub(crate) fn key(&self, kind: &str, parts: &[&str]) -> String {
+        format!("{}{kind}:{}", self.prefix, digest(parts))
+    }
+
+    /// A key with a fixed name.
+    pub(crate) fn singleton(&self, kind: &str) -> String {
+        format!("{}{kind}", self.prefix)
+    }
+
+    pub(crate) async fn query<T: redis::FromRedisValue>(
+        &self,
+        command: &redis::Cmd,
+    ) -> Result<T, StoreError> {
+        Ok(command.query_async(&mut self.connection.clone()).await?)
+    }
+
+    pub(crate) async fn load<T: DeserializeOwned>(
+        &self,
+        key: &str,
+        what: &'static str,
+    ) -> Result<Loaded<T>, StoreError> {
+        let raw: Option<String> = self.query(redis::cmd("GET").arg(key)).await?;
+        let value = raw
+            .as_deref()
+            .map(|raw| serde_json::from_str(raw).map_err(|_| StoreError::Corrupt(what)))
+            .transpose()?;
+        Ok(Loaded { value, raw })
+    }
+
+    /// Write a batch.  `false` when a document it was computed from changed;
+    /// nothing is written then.
+    pub async fn commit(&self, batch: Batch) -> Result<bool, StoreError> {
+        batch.run(&mut self.connection.clone()).await
+    }
+}
+
+/// Hex SHA-256 over length-prefixed parts, so no two part lists collide.
+pub(crate) fn digest(parts: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    hasher
+        .finalize()
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            use std::fmt::Write;
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+pub(crate) fn encode<T: Serialize>(value: &T) -> Result<String, StoreError> {
+    serde_json::to_string(value).map_err(|_| StoreError::Corrupt("new"))
+}
+
+/// What a client hears about any store failure.  The cause goes to the log.
+impl From<StoreError> for t3_connect_core::error::ApiError {
+    fn from(error: StoreError) -> Self {
+        eprintln!("t3-connect-store: {error}");
+        Self::Store
+    }
+}

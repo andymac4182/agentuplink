@@ -1,0 +1,333 @@
+//! The public side of a tunnel: HTTP in, HTTP over a tunnel stream out.
+//!
+//! T3 Code sees ordinary requests for its public host name.  What the edge
+//! adds is what T3 Code reads from any proxy: who the client is and that it
+//! came by https.  What a client claims about that itself is removed.
+
+use std::{
+    net::IpAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
+
+use axum::{
+    body::Body,
+    response::{IntoResponse, Response},
+};
+use http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri, header, uri::Authority};
+use hyper_util::{
+    client::legacy::{
+        Client,
+        connect::{Connected, Connection},
+    },
+    rt::{TokioExecutor, TokioIo},
+};
+use t3_connect_tunnel::TunnelIo;
+use uuid::Uuid;
+
+use crate::{
+    share::Held,
+    tunnels::{TunnelError, Tunnels},
+};
+
+/// Below the five seconds after which Node closes an idle connection.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_IDLE_PER_HOST: usize = 8;
+/// Marks requests that came through a tunnel.  T3 Code treats a request with
+/// this header as public even when the client's address is a private one.
+pub(crate) const RAY: HeaderName = HeaderName::from_static("cf-ray");
+
+/// The status Cloudflare answers with when no connector is connected.  T3
+/// Code's host and clients recognise it together with the body's code.
+const TUNNEL_DOWN: u16 = 530;
+
+#[derive(Clone)]
+pub(crate) struct Edge {
+    client: Client<TunnelConnector, Body>,
+}
+
+impl Edge {
+    pub(crate) fn new(tunnels: Arc<Tunnels>) -> Self {
+        Self {
+            client: Client::builder(TokioExecutor::new())
+                .pool_idle_timeout(IDLE_TIMEOUT)
+                .pool_timer(hyper_util::rt::TokioTimer::new())
+                .pool_max_idle_per_host(MAX_IDLE_PER_HOST)
+                .build(TunnelConnector(tunnels)),
+        }
+    }
+
+    /// Send a request to T3 Code behind a tunnel as it stands.
+    pub(crate) async fn send(
+        &self,
+        tunnel_id: Uuid,
+        mut request: Request<Body>,
+    ) -> Result<Response, TunnelError> {
+        let path = request
+            .uri()
+            .path_and_query()
+            .cloned()
+            .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/"));
+        // The authority names the connection pool; `Host` stays as it is.
+        *request.uri_mut() = Uri::builder()
+            .scheme("http")
+            .authority(tunnel_id.simple().to_string())
+            .path_and_query(path)
+            .build()
+            .map_err(|_| TunnelError::Down)?;
+        *request.version_mut() = http::Version::HTTP_11;
+        match self.client.request(request).await {
+            Ok(response) => Ok(response.map(Body::new)),
+            Err(error) => Err(tunnel_error(&error)),
+        }
+    }
+
+    /// Forward a client's request, upgrades included.  `held` is given back
+    /// when the exchange is over.
+    pub(crate) async fn forward(
+        &self,
+        tunnel_id: Uuid,
+        hostname: &str,
+        mut request: Request<Body>,
+        client: IpAddr,
+        trace_id: &str,
+        held: Held,
+    ) -> Response {
+        let upgrade = upgrade_protocol(request.headers());
+        sanitize(request.headers_mut());
+        let headers = request.headers_mut();
+        if let Ok(address) = HeaderValue::try_from(client.to_canonical().to_string()) {
+            headers.insert("x-forwarded-for", address);
+        }
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        // The name that was routed, not what the client wrote beside it: T3
+        // Code checks what a client signed against this.
+        if let Ok(host) = HeaderValue::try_from(hostname) {
+            headers.insert("x-forwarded-host", host.clone());
+            headers.insert(header::HOST, host);
+        }
+        if let Ok(ray) = HeaderValue::try_from(trace_id) {
+            headers.insert(RAY, ray);
+        }
+        let downstream = match upgrade {
+            Some(protocol) => {
+                headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+                headers.insert(header::UPGRADE, protocol);
+                Some(hyper::upgrade::on(&mut request))
+            }
+            None => None,
+        };
+        let mut response = match self.send(tunnel_id, request).await {
+            Ok(response) => response,
+            Err(error) => return unavailable(error),
+        };
+        if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+            let Some(downstream) = downstream else {
+                return StatusCode::BAD_GATEWAY.into_response();
+            };
+            let upstream = hyper::upgrade::on(&mut response);
+            tokio::spawn(async move {
+                let _held = held;
+                if let Ok((downstream, upstream)) = tokio::try_join!(downstream, upstream) {
+                    let _ = tokio::io::copy_bidirectional(
+                        &mut TokioIo::new(downstream),
+                        &mut TokioIo::new(upstream),
+                    )
+                    .await;
+                }
+            });
+            return response;
+        }
+        strip_hop_by_hop(response.headers_mut());
+        held.until_sent(response)
+    }
+}
+
+/// The answer for a host that cannot be reached, as T3 Code knows it.
+pub(crate) fn unavailable(error: TunnelError) -> Response {
+    let (status, body) = match error {
+        TunnelError::Down => (
+            StatusCode::from_u16(TUNNEL_DOWN).unwrap_or(StatusCode::BAD_GATEWAY),
+            "error code: 1033",
+        ),
+        TunnelError::OriginUnreachable => (StatusCode::BAD_GATEWAY, "error code: 502"),
+        TunnelError::Timeout => (StatusCode::GATEWAY_TIMEOUT, "error code: 504"),
+        TunnelError::Busy => (StatusCode::SERVICE_UNAVAILABLE, "error code: 503"),
+    };
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=UTF-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+fn tunnel_error(error: &(dyn std::error::Error + 'static)) -> TunnelError {
+    let mut source = Some(error);
+    while let Some(error) = source {
+        if let Some(tunnel) = error.downcast_ref::<TunnelError>() {
+            return *tunnel;
+        }
+        source = error.source();
+    }
+    // The stream opened and T3 Code closed it without an HTTP answer.
+    TunnelError::OriginUnreachable
+}
+
+fn upgrade_protocol(headers: &HeaderMap) -> Option<HeaderValue> {
+    let asked = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
+    asked.then(|| headers.get(header::UPGRADE).cloned())?
+}
+
+/// Remove what only a proxy may say.
+fn sanitize(headers: &mut HeaderMap) {
+    strip_hop_by_hop(headers);
+    let claimed: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| {
+            let name = name.as_str();
+            name.starts_with("cf-")
+                || name.starts_with("x-forwarded-")
+                || matches!(name, "forwarded" | "x-real-ip" | "true-client-ip")
+        })
+        .cloned()
+        .collect();
+    for name in claimed {
+        headers.remove(name);
+    }
+}
+
+pub(crate) fn strip_hop_by_hop(headers: &mut HeaderMap) {
+    let nominated: Vec<HeaderName> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|name| HeaderName::try_from(name.trim()).ok())
+        .collect();
+    for name in nominated {
+        headers.remove(name);
+    }
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        headers.remove(name);
+    }
+}
+
+#[derive(Clone)]
+struct TunnelConnector(Arc<Tunnels>);
+
+impl tower::Service<Uri> for TunnelConnector {
+    type Response = TokioIo<TunnelConnection>;
+    type Error = TunnelError;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, TunnelError>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), TunnelError>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let tunnels = self.0.clone();
+        Box::pin(async move {
+            let id = uri
+                .authority()
+                .map(Authority::host)
+                .and_then(|host| host.parse().ok())
+                .ok_or(TunnelError::Down)?;
+            tunnels
+                .open(id)
+                .await
+                .map(|io| TokioIo::new(TunnelConnection(io)))
+        })
+    }
+}
+
+struct TunnelConnection(TunnelIo);
+
+impl Connection for TunnelConnection {
+    fn connected(&self) -> Connected {
+        Connected::new()
+    }
+}
+
+impl tokio::io::AsyncRead for TunnelConnection {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for TunnelConnection {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_client_cannot_speak_for_the_proxy() {
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("x-forwarded-for", "100.64.0.1"),
+            ("cf-ray", "x"),
+            ("forwarded", "for=127.0.0.1"),
+            ("connection", "keep-alive, x-secret"),
+            ("x-secret", "1"),
+            ("authorization", "DPoP t"),
+        ] {
+            headers.append(name, HeaderValue::from_static(value));
+        }
+        sanitize(&mut headers);
+        assert_eq!(headers.len(), 1);
+        assert!(headers.contains_key("authorization"));
+    }
+
+    #[test]
+    fn an_upgrade_needs_both_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("upgrade", HeaderValue::from_static("websocket"));
+        assert!(upgrade_protocol(&headers).is_none());
+        headers.insert(
+            "connection",
+            HeaderValue::from_static("keep-alive, Upgrade"),
+        );
+        assert_eq!(upgrade_protocol(&headers).unwrap(), "websocket");
+    }
+}
