@@ -55,6 +55,7 @@ pub mod rotation;
 mod rotation_attempt;
 pub mod rotation_control;
 pub mod sequence;
+pub mod tcp_ceiling;
 
 pub use control::{
     AuthorizationChallenge, AuthorizationConfirmed, AuthorizationInvalidated,

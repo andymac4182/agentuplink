@@ -903,6 +903,11 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
     if let Some(warning) = config.descriptor_limit_warning(soft_descriptor_limit()) {
         eprintln!("{warning}");
     }
+    if config.http_window_large_pool
+        && let Some(warning) = tunnel_protocol::tcp_ceiling::warning("tunnel-relay")
+    {
+        eprintln!("{warning}");
+    }
     // M6-C24: the private metrics listener, bound with the others so a busy
     // or refused address stops startup before anything serves.
     let metrics_listener = match config.metrics_bind {

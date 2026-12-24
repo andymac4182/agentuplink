@@ -902,6 +902,11 @@ async fn run_connect(path: PathBuf, json: bool, no_reconnect: bool) -> Result<()
     // inherited disposition.
     let stop = StopSignals::install()?;
     let config = load_runtime_config(&path)?;
+    if config.limits.http_window_large_pool
+        && let Some(warning) = tunnel_protocol::tcp_ceiling::warning("tunnel-exit-node")
+    {
+        eprintln!("{warning}");
+    }
     connect_profile(config, json, no_reconnect, stop).await
 }
 
