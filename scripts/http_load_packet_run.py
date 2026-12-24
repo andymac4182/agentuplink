@@ -13,7 +13,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from http_load_packet_plan import SOURCES, plan  # noqa: E402
 from http_load_packet_probe import (  # noqa: E402
-    PORT, calibrate, check_tcp_defaults, clock_observer, counters, require, tcp_settings,
+    CALLER_PORT, PORT, calibrate, check_tcp_defaults, clock_observer, counters, require, tcp_settings,
 )
 from http_load_packet_tcp import observe_tcp, reduce_samples  # noqa: E402
 
@@ -25,7 +25,8 @@ def measure(mode, args, observed, digests, *, tcp=False):
         command = [
             sys.executable, "-IB", "scripts/http-load.py", "local", "--bin-dir", "/usr/local/bin",
             "--out", str(path), "--connection", "h2", "--selector", "a", "--path-timing",
-            "--device-port", str(PORT), *args,
+            "--device-port", str(PORT),
+            *(["--caller-port", str(CALLER_PORT)] if mode == "far" else []), *args,
         ]
         seconds = int(args[args.index("--seconds") + 1])
         monitor = observe_tcp() if tcp else nullcontext()
@@ -34,7 +35,8 @@ def measure(mode, args, observed, digests, *, tcp=False):
         require(result.returncode in (0, 1), "Local packet workload could not run")
         row = json.loads((path / "report.json").read_bytes())
     require(row["target"] == "local" and row["selector"] == "a" and row["connection"] == "h2"
-            and row["testDevicePort"] == PORT and row["tunnelRttMs"] == 0 and "tunnelDelay" not in row,
+            and row["testDevicePort"] == PORT
+            and row.get("testCallerPort") == (CALLER_PORT if mode == "far" else None) and row["tunnelRttMs"] == 0 and "tunnelDelay" not in row,
             "Unexpected local packet workload")
     require(row["status"] == ("fail" if result.returncode else "pass"), "Workload status mismatch")
     time.sleep(.6)  # Include late packets from connection shutdown.

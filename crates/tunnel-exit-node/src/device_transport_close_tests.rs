@@ -280,6 +280,8 @@ fn key_proof_transport() -> super::DeviceTransport {
         transport: crate::ConnectionTransport::WebSocket,
         #[cfg(feature = "masque")]
         masque_windows: tunnel_masque::WindowProfile::Standard,
+        #[cfg(feature = "masque")]
+        masque_congestion: Default::default(),
         auto_selected: std::sync::Arc::new(std::sync::OnceLock::new()),
     }
 }

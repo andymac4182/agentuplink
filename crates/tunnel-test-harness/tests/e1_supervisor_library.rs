@@ -229,6 +229,7 @@ impl Deployment {
             .into_iter()
             .collect(),
             connection: ConnectionConfig {
+                masque_congestion: Default::default(),
                 transport: Default::default(),
                 device_auth: DeviceAuth::KeyProof,
                 proxy: None,

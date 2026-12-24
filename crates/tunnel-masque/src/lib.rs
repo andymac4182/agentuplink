@@ -21,6 +21,7 @@ pub use tcp::{connect_h2, connect_h2_with_profile, serve_h2};
 
 use bytes::Bytes;
 use std::{sync::Arc, time::Duration};
+use tunnel_protocol::congestion::MasqueCongestion;
 
 /// A device keeps independent connections for control and data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -189,8 +190,29 @@ fn target(port: u16) -> String {
     format!("/.well-known/masque/udp/127.0.0.1/{port}/")
 }
 
-fn quic_config(profile: WindowProfile) -> Arc<quinn::TransportConfig> {
+/// How one HTTP/3 endpoint sends and receives. A plain [`WindowProfile`]
+/// keeps the default congestion controller.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QuicProfile {
+    pub windows: WindowProfile,
+    pub congestion: MasqueCongestion,
+}
+
+impl From<WindowProfile> for QuicProfile {
+    fn from(windows: WindowProfile) -> Self {
+        Self {
+            windows,
+            congestion: MasqueCongestion::default(),
+        }
+    }
+}
+
+fn quic_config(quic: QuicProfile) -> Arc<quinn::TransportConfig> {
+    let profile = quic.windows;
     let mut config = quinn::TransportConfig::default();
+    if quic.congestion == MasqueCongestion::Bbr {
+        config.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    }
     let initial_connection_window = profile.initial_connection_window();
     config
         .max_concurrent_bidi_streams(2u32.into())

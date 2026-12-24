@@ -471,7 +471,8 @@ operations = ["http:invoke"]
 
 def _build_layout(root: Path, *, bin_dir: Path | None = None,
                   consumer_algorithm: str = prepare.CLASSICAL_P256,
-                  device_port: int | None = None) -> Layout:
+                  device_port: int | None = None,
+                  consumer_port: int | None = None) -> Layout:
     if os.name != "posix":
         _fail("the local demo requires a Mac or Unix process environment")
     relay = bin_dir / "tunnel-relay" if bin_dir else RELAY_BINARY
@@ -499,7 +500,10 @@ def _build_layout(root: Path, *, bin_dir: Path | None = None,
     used: set[int] = set()
     if device_port is not None:
         _reserve_device_port(device_port, used)
-    consumer_port = _free_port(used)
+    if consumer_port is None:
+        consumer_port = _free_port(used)
+    else:
+        _reserve_device_port(consumer_port, used)
     if device_port is None:
         device_port = _free_port(used)
     redis_port = _free_port(used)

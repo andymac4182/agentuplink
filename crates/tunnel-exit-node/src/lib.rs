@@ -1167,7 +1167,10 @@ async fn try_open_masque_socket(
                 role,
                 ticket,
                 max_message_size,
-                transport.masque_windows,
+                tunnel_masque::QuicProfile {
+                    windows: transport.masque_windows,
+                    congestion: transport.masque_congestion,
+                },
             )
             .await
         };

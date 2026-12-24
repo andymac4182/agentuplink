@@ -44,6 +44,7 @@ pub fn encode_hex_32(bytes: &[u8; 32]) -> String {
     output
 }
 
+pub mod congestion;
 pub mod control;
 pub mod control_journal;
 pub mod device_proof;

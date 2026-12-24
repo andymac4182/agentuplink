@@ -18,8 +18,13 @@ Each range covers two to four 15-second runs with 65,536-byte packets. See
 [the measurements](http-distance.md#tcp-ceilings-for-a-distant-exit) for
 1,500-byte packets, longer runs and limits.
 
+**Is the caller far away too?** With 200 ms on both legs and 64 MiB ceilings,
+one exit held 1,000 such calls/s once warm. [Cold starts and rotations at that
+load refused calls](http-distance.md#packet-delay-on-both-legs), so raise the
+load gradually and retry on `429`.
+
 These settings help WebSocket and HTTP/2 MASQUE. HTTP/3 MASQUE runs over
-UDP and does not use them.
+UDP and does not use them. [Try BBR](device-transports.md#choose-the-http3-congestion-controller) there.
 
 ## Linux host
 

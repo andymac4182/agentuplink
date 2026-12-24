@@ -16,8 +16,8 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from http_load_packet_plan import SOURCES, SUITES, TCP_LIMITS, plan  # noqa: E402
-from http_load_packet_probe import PORT, check_tcp_defaults, require  # noqa: E402
+from http_load_packet_plan import SOURCES, SUITES, TCP_LIMIT_MODES, TCP_LIMITS, plan  # noqa: E402
+from http_load_packet_probe import CALLER_PORT, PORT, check_tcp_defaults, require  # noqa: E402
 
 IMAGE = "agentuplink-packets:local"
 MAX_LINE = 2 * 1024 * 1024
@@ -45,18 +45,20 @@ pair() {
     tc qdisc add dev "$receive" clsact
     for proto in 6 17; do
         for side in $selectors; do
-            tc filter add dev lo ingress protocol ip pref 10 u32 match ip protocol "$proto" 0xff \
-                match ip "$side" "$port" 0xffff action mirred egress redirect dev "$send"
+            for number in $ports; do
+                tc filter add dev lo ingress protocol ip pref 10 u32 match ip protocol "$proto" 0xff \
+                    match ip "$side" "$number" 0xffff action mirred egress redirect dev "$send"
+            done
         done
     done
     tc filter add dev "$receive" ingress protocol ip u32 match u32 0 0 action skbedit ptype host
 }
-port=$1
+ports=$1
 # Loopback sets the TCP segment size. Its default packs many segments into
 # one delayed packet, which also makes random loss cheaper for TCP.
 ip link set lo mtu "$5"
 case "$2" in
-    delay|base|send|receive|wide) pair aubuf auin 'sport dport' ;;
+    delay|base|send|receive|wide|far) pair aubuf auin 'sport dport' ;;
     loss) pair aubuf auin 'sport dport' loss random 0.1% ;;
     access) pair aubuf auin dport rate 20mbit
             pair auback aubackin sport rate 100mbit ;;
@@ -101,7 +103,7 @@ def command(image, suite, batch, mtu=DEFAULT_MTU):
         "--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777,size=768m", "--pids-limit", "1024",
         *(arg for k, v in settings.items() for arg in ("--sysctl", f"{k}={v}")),
         "-i", "--entrypoint", "/bin/sh", image, "-ec", SETUP, "packet-test",
-        str(PORT), mode, suite, str(batch), str(mtu),
+        f"{PORT} {CALLER_PORT}" if mode == "far" else str(PORT), mode, suite, str(batch), str(mtu),
     ]
 
 
@@ -234,10 +236,13 @@ def summary(name, args, mode, report, digests):
     generators = int(args[args.index("--generator-workers") + 1]) if "--generator-workers" in args else 1
     profile = args[args.index("--http-open-profile") + 1] if "--http-open-profile" in args else None
     early = int(args[args.index("--min-early-percent") + 1]) if "--min-early-percent" in args else None
+    congestion = args[args.index("--masque-congestion") + 1] if "--masque-congestion" in args else "cubic"
     target = int(args[args.index("--min-exit-rps") + 1]) if "--min-exit-rps" in args else None
     require(report["status"] in ("pass", "fail") and report["target"] == "local"
             and report["connection"] == "h2" and report["selector"] == "a"
             and report["tunnelRttMs"] == 0 and report["testDevicePort"] == PORT
+            and report.get("testCallerPort") == (CALLER_PORT if mode == "far" else None)
+            and report.get("masqueCongestion", "cubic") == congestion
             and "tunnelDelay" not in report and "fleet" not in report
             and "redisProbe" not in report and "redisProbe" not in row and "redisProbeFailure" not in row
             and report.get("observer") is None and report.get("pathTiming") is True
@@ -245,6 +250,8 @@ def summary(name, args, mode, report, digests):
             and report.get("httpWindowLargePool") is True and report.get("httpWindowKiB") == 1024
             and report.get("minEarlyPercent") == early and report.get("minExitRps") == target
             and report["requireRotation"] == ("--require-rotation" in args)
+            and report.get("rampSeconds") == (int(args[args.index("--ramp-seconds") + 1])
+                                              if "--ramp-seconds" in args else None)
             and report["generatorWorkers"] == row.get("generatorWorkers", 1) == generators
             and report["tunnelTransport"] == args[args.index("--tunnel-transport") + 1]
             and stage["profile"] == row["profile"] == args[args.index("--profiles") + 1]
@@ -269,7 +276,7 @@ def summary(name, args, mode, report, digests):
     limits = errors.get("STREAM_LIMIT", 0) if isinstance(errors, dict) else None
     rotations = row.get("rotations")
     recoveries = row.get("recoveries")
-    return dict(trial=name, mode=mode, transport=report["tunnelTransport"], profile=stage["profile"],
+    return dict(trial=name, mode=mode, transport=report["tunnelTransport"] + ("-bbr" if congestion == "bbr" else ""), profile=stage["profile"],
                 concurrent=stage["concurrency"], status=report["status"], complete=complete,
                 verified=row["ok"], attempted=row["attempted"], unknownPosts=row["unknownPosts"],
                 failed=row["failed"],
@@ -287,14 +294,17 @@ def summary(name, args, mode, report, digests):
 
 def comparison(rows):
     """Summarize just the current pinned image, workload plan and source snapshot."""
-    links = dict(delay="200 ms", wide="64 MiB TCP", access="20/100 Mbit/s", loss="0.1% loss")
+    links = dict(delay="200 ms", wide="64 MiB TCP", access="20/100 Mbit/s", loss="0.1% loss",
+                 far="200 ms on both legs, 64 MiB TCP")
     explicit = any(row["mode"] in ("base", "send", "receive") for row in rows)
     if explicit:
-        for mode, settings in TCP_LIMITS.items():
+        for mode in TCP_LIMIT_MODES:
+            settings = TCP_LIMITS[mode]
             send, receive = (settings[key][-1] // (1024 * 1024) for key in ("tcp_wmem", "tcp_rmem"))
             links[mode] = f"TCP {send} / {receive} MiB"
     payloads = dict(small="256 B GET", medium="64 KiB each way", upload="1 MiB upload", download="4 MiB reply")
-    carriers = {"websocket": "WebSocket", "masque-h2": "MASQUE HTTP/2", "masque": "MASQUE HTTP/3"}
+    carriers = {"websocket": "WebSocket", "masque-h2": "MASQUE HTTP/2", "masque": "MASQUE HTTP/3",
+                "masque-bbr": "MASQUE HTTP/3 with BBR"}
     groups = {}
     for row in rows:
         key = (row["mode"], row["profile"], row["concurrent"], row["transport"])

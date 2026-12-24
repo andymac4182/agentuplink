@@ -2,8 +2,8 @@
 //! negotiated away only before an extended CONNECT has been attempted.
 
 use crate::{
-    Error, HEADER_LIMIT, Role, SETUP, Socket, WindowProfile, apply_quic_window, handshake,
-    quic_config,
+    Error, HEADER_LIMIT, QuicProfile, Role, SETUP, Socket, WindowProfile, apply_quic_window,
+    handshake, quic_config,
 };
 use bytes::Bytes;
 use h3::ConnectionState;
@@ -144,7 +144,7 @@ pub async fn connect_with_profile(
     role: Role,
     ticket: Option<&str>,
     max_message: usize,
-    profile: WindowProfile,
+    profile: impl Into<QuicProfile>,
 ) -> Result<Socket, Error> {
     let host = host
         .strip_prefix('[')
@@ -160,7 +160,7 @@ pub async fn connect_with_profile(
     role.check_limit(max_message)?;
     timeout(
         SETUP,
-        dial(host, port, tls, role, ticket, max_message, profile),
+        dial(host, port, tls, role, ticket, max_message, profile.into()),
     )
     .await
     .map_err(|_| Error::Transport)?
@@ -173,15 +173,16 @@ async fn dial(
     role: Role,
     ticket: Option<&str>,
     limit: usize,
-    profile: WindowProfile,
+    quic: QuicProfile,
 ) -> Result<Socket, Error> {
+    let profile = quic.windows;
     let mut tls = (*tls).clone();
     tls.alpn_protocols = vec![b"h3".to_vec()];
     tls.enable_early_data = false;
     tls.resumption = rustls::client::Resumption::disabled();
     let crypto = QuicClientConfig::try_from(tls).map_err(|_| Error::Protocol)?;
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
-    config.transport_config(quic_config(profile));
+    config.transport_config(quic_config(quic));
     let authority = if host.contains(':') {
         format!("[{host}]:{port}")
     } else {

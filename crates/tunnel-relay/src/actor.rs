@@ -23642,6 +23642,8 @@ pub struct ListenerSocketOptions {
     /// Admit the MASQUE device carriers over HTTP/3 and HTTP/2 on the mTLS
     /// device listener's address. WebSockets remain available on TCP.
     pub device_masque: bool,
+    /// The relay's HTTP/3 MASQUE sender. The exit chooses its own.
+    pub device_masque_congestion: tunnel_protocol::congestion::MasqueCongestion,
     /// Require a pinned CloudFront TLS peer and authenticate the viewer
     /// certificate on every device WebSocket request.
     pub cloudfront: Option<crate::CloudFrontOptions>,
@@ -23974,10 +23976,13 @@ impl Relay {
                     device_addr,
                     device_tls.clone(),
                     listener_options.device.capacity.max_connections,
-                    if options.limits.http_window_large_pool {
-                        tunnel_masque::WindowProfile::Large
-                    } else {
-                        tunnel_masque::WindowProfile::Standard
+                    tunnel_masque::QuicProfile {
+                        windows: if options.limits.http_window_large_pool {
+                            tunnel_masque::WindowProfile::Large
+                        } else {
+                            tunnel_masque::WindowProfile::Standard
+                        },
+                        congestion: listener_options.device_masque_congestion,
                     },
                 )
                 .map_err(|error| {

@@ -74,7 +74,7 @@ function validate(c) {
   const local = c.target === 'local';
   const generatorWorkers = c.generatorWorkers === undefined ? 1 : c.generatorWorkers;
   const selectors = { local: ['group', 'a', 'b'], aws: ['group'], laptop: ['l'] };
-  const localConcurrency = c.httpOpenProfile ? (c.selector === 'group' || c.callerRttMs ? 512 : 256) : 128;
+  const localConcurrency = c.httpOpenProfile ? (c.selector === 'group' || c.callerRttMs || c.callerPort ? 512 : 256) : 128;
   if (!Object.hasOwn(selectors, c.target) || !selectors[c.target].includes(c.selector) ||
       !profiles.has(c.profile) || !['reuse', 'fresh', 'h2'].includes(c.connection) ||
       (c.h2WindowKiB != null && (c.connection !== 'h2' ||
@@ -83,6 +83,8 @@ function validate(c) {
       !uuid.test(c.id) || !uuid.test(c.service) || !/^[A-Za-z0-9._-]{1,8192}$/.test(c.bearer) ||
       (c.pathTiming !== undefined && typeof c.pathTiming !== 'boolean') ||
       (c.pathTiming === true && !local) ||
+      (c.rampSeconds !== undefined && !(local && c.rate && generatorWorkers > 1 && c.seconds > 0 && limit(c.rampSeconds, 1, Math.min(60, c.seconds - 1)))) ||
+      (c.callerPort !== undefined && !(local && c.connection === 'h2' && c.callerRttMs === undefined && limit(c.callerPort, 1024, 65535))) ||
       (c.callerRttMs !== undefined && !(local && c.connection === 'h2' && limit(c.callerRttMs, 1, 350))) ||
       (c.fleetRecovery !== undefined && !(c.fleetRecovery === true && c.expectedSessions !== undefined &&
         c.selector === 'a' && ['upload','download'].includes(c.profile) && generatorWorkers === 1 &&
@@ -944,7 +946,15 @@ function sharedClock(state) {
 
 // Claim only due start times. A slow request, a GC pause or a rotation must
 // not accumulate a backlog of starts to be replayed at line rate.
-function parallelPacer(state, rate, deadline) {
+// With a ramp, starts climb in a straight line from 5% of the rate. A cold
+// distant connection needs several round trips before it carries full load.
+function rampPeriod(period, elapsedNs, rampNs) {
+  const floor = rampNs / 20n;
+  const progress = elapsedNs < floor ? floor : elapsedNs;
+  return progress >= rampNs ? period : period * rampNs / progress;
+}
+
+function parallelPacer(state, rate, deadline, ramp) {
   const clock = sharedClock(state);
   const period = rate ? (1_000_000_000n + BigInt(rate) - 1n) / BigInt(rate) : 0n;
   const maxLag = period * BigInt(Math.max(1, Math.ceil(rate / 1000)));
@@ -959,7 +969,8 @@ function parallelPacer(state, rate, deadline) {
       }
       if (!period) return true;
       const slot = now - next >= maxLag ? now : next;
-      if (Atomics.compareExchange(clock, 0, next, slot + period) === next) return true;
+      const step = ramp ? rampPeriod(period, slot - ramp.startNs, ramp.lengthNs) : period;
+      if (Atomics.compareExchange(clock, 0, next, slot + step) === next) return true;
     }
     return false;
   };
@@ -1063,7 +1074,8 @@ async function performWorkerMeasurement(workerId, c, sizes, state, request, comm
     }
   };
 
-  const pace = parallelPacer(state, c.rate, deadlineNs);
+  const pace = parallelPacer(state, c.rate, deadlineNs,
+    c.rampSeconds && {startNs, lengthNs:BigInt(c.rampSeconds) * 1_000_000_000n});
   while (process.hrtime.bigint() < startNs) {
     await delay(Math.max(1, Number((startNs - process.hrtime.bigint()) / 1_000_000n)));
   }

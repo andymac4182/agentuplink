@@ -65,6 +65,8 @@ def require(ok, message):
 def add_tunnel_transport(parser):
     parser.add_argument("--tunnel-transport", choices=["websocket", "masque", "masque-h2"], default="websocket",
                         help="exit-to-relay transport on the direct local fixture, pinned without fallback")
+    parser.add_argument("--masque-congestion", choices=["cubic", "bbr"], default="cubic",
+                        help="congestion controller on both ends of the masque transport")
 
 
 def cli():
@@ -120,6 +122,10 @@ def cli():
                    help="time direct fixture Redis PINGs and timer wakeups during local HTTP/2 steps with --seconds")
     p.add_argument("--caller-rtt-ms", type=int, default=0, help="add 0 to 350 ms round-trip to local HTTP/2 callers")
     p.add_argument("--tunnel-rtt-ms", type=int, default=0, help="add 0 to 350 ms round-trip to local exit sockets")
+    p.add_argument("--ramp-seconds", type=int,
+                   help="raise a timed --rate step to full speed over this many seconds")
+    p.add_argument("--caller-port", type=int,
+                   help="fixed caller port beside --device-port, for a delayed network test")
     p.add_argument("--device-port", type=int,
                    help="fixed device listener port for a timed local packet-delay fixture, 1024 to 65535")
     p.add_argument("--redis-rtt-ms", type=int, default=0, help="add 0 to 20 ms round-trip to local relay catalog calls")
@@ -218,6 +224,7 @@ def parse_command(argv):
             workload = ["--selector", "a", "--steps", "4", "--requests", "16", "--warmup", "0"]
         args = parser.parse_args(["local", "--connection", "h2", "--profiles", options.payload, *workload])
         args.tunnel_transport = options.tunnel_transport
+        args.masque_congestion = options.masque_congestion
         args.http_open_profile = options.http_open_profile
         args.observer, args.bin_dir, args.out = options.mode, options.bin_dir, options.out
         return args
@@ -251,6 +258,8 @@ def plan(args):
         args.http_window_kib = 1024
         args.http_window_large_pool = True
         args.http_open_reservations = True
+    require(args.masque_congestion == "cubic" or args.tunnel_transport == "masque",
+            "--masque-congestion requires --tunnel-transport masque.")
     require(args.tunnel_transport == "websocket" or local and args.interrupt_kib is None and not args.fleet,
             "MASQUE transport comparisons require direct local exits without the WebSocket interruption proxy.")
     if args.redis_probe:
@@ -290,7 +299,7 @@ def plan(args):
     # in flight that hold no exit slot. Leave the live demo ceiling alone.
     local_max = 128
     if args.http_open_profile:
-        local_max = 512 if args.selector in (None, "group") or args.caller_rtt_ms else 256
+        local_max = 512 if args.selector in (None, "group") or args.caller_rtt_ms or args.caller_port else 256
     require(len(set(levels)) == len(levels) and max(levels) <= (local_max if local else 4),
             f"Use unique concurrency levels up to {local_max if local else 4} for this target and selector.")
     require(max(levels) <= 256 or args.generator_workers >= 6,
@@ -311,6 +320,12 @@ def plan(args):
     require(0 <= args.caller_rtt_ms <= (350 if local and args.connection == "h2" else 0),
             "Caller delay requires local --connection h2, up to 350 ms.")
     require(0 <= args.tunnel_rtt_ms <= (350 if local else 0), "Tunnel delay is local only, up to 350 ms.")
+    require(args.ramp_seconds is None or local and args.rate and args.seconds and args.generator_workers > 1
+            and 1 <= args.ramp_seconds <= min(60, args.seconds - 1),
+            "Use --ramp-seconds up to 60, under --seconds, with a local --rate and multiple generators.")
+    require(args.caller_port is None or type(args.caller_port) is int and 1024 <= args.caller_port <= 65535
+            and args.device_port not in (None, args.caller_port) and not args.caller_rtt_ms,
+            "Use --caller-port from 1024 to 65535 with another --device-port and no --caller-rtt-ms.")
     require(args.device_port is None or type(args.device_port) is int and 1024 <= args.device_port <= 65535,
             "Use --device-port from 1024 to 65535.")
     require(args.device_port is None or
@@ -612,7 +627,7 @@ def delayed_recovery(layout, profile, after_kib, rtt_ms):
                 demo.prepare._write(path, source)
 
 
-def configure_local_transport(layout, transport):
+def configure_local_transport(layout, transport, congestion="cubic"):
     """Pin the synthetic exits to a direct transport. Do not permit auto fallback."""
     if transport == "websocket":
         return
@@ -626,10 +641,17 @@ def configure_local_transport(layout, transport):
                 and source.splitlines().count('transport = "websocket"') == 1,
                 "Transport selection requires the direct local mTLS fixture.")
         parsed["connection"]["transport"] = transport
-        updated = source.replace('transport = "websocket"', f'transport = "{transport}"')
+        selected = f'transport = "{transport}"'
+        if congestion != "cubic":
+            parsed["connection"]["masque_congestion"] = congestion
+            selected += f'\nmasque_congestion = "{congestion}"'
+        updated = source.replace('transport = "websocket"', selected)
         require(tomllib.loads(updated) == parsed, "Unexpected local transport configuration.")
         updates.append((path, updated))
-    _apply_http_window_config(layout.root / "relay/relay.toml", {"device_masque": True},
+    relay = {"device_masque": True}
+    if congestion != "cubic":
+        relay["device_masque_congestion"] = congestion
+    _apply_http_window_config(layout.root / "relay/relay.toml", relay,
                               section=None, label="relay")
     for path, updated in updates:
         demo.prepare._write(path, updated)
@@ -1200,6 +1222,10 @@ def measure(args, stage, config, token, caller_observer=None, timing_fd=None):
     options = {}
     if args.caller_rtt_ms:
         request["callerRttMs"] = args.caller_rtt_ms
+    if args.ramp_seconds is not None:
+        request["rampSeconds"] = args.ramp_seconds
+    if args.caller_port is not None:
+        request["callerPort"] = args.caller_port
     if timing_fd is not None:
         require(args.path_timing and args.target == "local", "Resource timing requires a local path test.")
         if args.redis_probe:
@@ -1754,9 +1780,11 @@ def local(args, stages, report):
     for profile in profiles:
         with tempfile.TemporaryDirectory(prefix="au-http-load-", dir="/tmp") as temp:
             options = {"device_port": args.device_port} if args.device_port is not None else {}
+            if args.caller_port is not None:
+                options["consumer_port"] = args.caller_port
             layout = demo._build_layout(Path(temp), bin_dir=binary_dir,
                                         consumer_algorithm=demo.prepare.ML_DSA_65, **options)
-            configure_local_transport(layout, args.tunnel_transport)
+            configure_local_transport(layout, args.tunnel_transport, args.masque_congestion)
             if args.path_timing:
                 with (layout.root / "relay/redis/redis.conf").open("a", encoding="utf-8") as config:
                     config.write("\nlatency-monitor-threshold 5\n")
@@ -2257,6 +2285,8 @@ def main(argv=None):
         report["interruptAfterKiB"] = args.interrupt_kib
     if args.target == "local":
         report["tunnelTransport"] = args.tunnel_transport
+        if args.masque_congestion != "cubic":
+            report["masqueCongestion"] = args.masque_congestion
     if args.http_open_profile:
         report["httpOpenProfile"] = args.http_open_profile
     if args.min_early_percent is not None:
@@ -2271,6 +2301,10 @@ def main(argv=None):
                       exitQueueKiB=HTTP_WINDOW_EXIT_QUEUE_KIB)
     if args.device_port is not None:
         report["testDevicePort"] = args.device_port
+    if args.ramp_seconds is not None:
+        report["rampSeconds"] = args.ramp_seconds
+    if args.caller_port is not None:
+        report["testCallerPort"] = args.caller_port
     try:
         (local if args.target == "local" else live)(args, stages, report)
         if len(report["steps"]) == len(stages) and not any(x["failures"] for x in report["steps"]):
