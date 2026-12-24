@@ -128,6 +128,26 @@ class Plans(unittest.TestCase):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             parse("local", "--tunnel-transport", "auto")
 
+    def test_bbr_selects_both_ends_and_requires_http3(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            layout = SimpleNamespace(root=root, device_port=8443, client_a_config=root / "a.toml",
+                                     client_b_config=root / "b.toml")
+            (root / "relay").mkdir()
+            relay = root / "relay/relay.toml"
+            relay.write_text('consumer_bind = "127.0.0.1:1"\n')
+            for path in (layout.client_a_config, layout.client_b_config):
+                path.write_text('relay_url = "wss://127.0.0.1:8443/v1/tunnel/control"\n'
+                                '[connection]\ntransport = "websocket"\ndevice_auth = "mtls"\n')
+            load.configure_local_transport(layout, "masque", "bbr")
+            for path in (layout.client_a_config, layout.client_b_config):
+                self.assertEqual(tomllib.loads(path.read_text())["connection"],
+                                 {"transport": "masque", "masque_congestion": "bbr", "device_auth": "mtls"})
+            self.assertEqual(tomllib.loads(relay.read_text())["device_masque_congestion"], "bbr")
+        for transport in ("websocket", "masque-h2"):
+            with self.assertRaises(load.LoadError):
+                load.plan(parse("local", "--tunnel-transport", transport, "--masque-congestion", "bbr"))
+
     def test_recovery_is_one_bounded_local_burst(self):
         for payload in ("upload", "download"):
             cmd = ["recovery", "--payload", payload]

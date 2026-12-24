@@ -233,6 +233,11 @@ other suites, replace `post` and the output path. Use `--plan` instead of
 | `wide-rotate` | 4 | Both TCP concurrency levels for 335 seconds each with a required rotation |
 | `access` | 36 | All four payloads at 20 Mbit/s from exit to relay and 100 Mbit/s in the other direction |
 | `loss` | 36 | Three paired rounds at 0% and 0.1% random loss for 48 GETs and 16 POSTs in flight |
+| `h3` | 24 | HTTP/3 MASQUE with CUBIC and BBR, at 0% and 0.1% random loss |
+| `h3-rotate` | 1 | The `rotate` GETs over HTTP/3 MASQUE with BBR |
+| `far` | 12 | Up to 512 concurrent 64 KiB POSTs with 200 ms of packet delay on the caller leg and on the exit leg, 64 MiB TCP ceilings and a 10 second ramp |
+| `far-bulk` | 24 | The same two delayed legs with 1 MiB uploads and 4 MiB replies |
+| `far-rotate` | 2 | The `far` POSTs over WebSocket and HTTP/2 MASQUE for 335 seconds with a required rotation |
 
 **Reading the result.** Open `comparison.md` first. A row includes
 all matching trials with one link, payload, concurrency and transport.

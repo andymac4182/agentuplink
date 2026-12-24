@@ -186,6 +186,32 @@ target/debug/tunnel-exit-node config check --config client.toml
 target/debug/tunnel-exit-node connect --config client.toml
 ```
 
+### Choose the HTTP/3 congestion controller
+
+CUBIC is the default. It treats each lost packet as congestion, which is
+slow to recover over a long round trip. BBR estimates the link's bandwidth
+instead. It is an opt-in, and the Quinn version we use calls it
+experimental. Each end controls only what it sends, so set both:
+
+```toml
+# relay.toml, top level: replies to the exits
+device_masque = true
+device_masque_congestion = "bbr"
+```
+
+```toml
+# client.toml: uploads to the relay
+[connection]
+transport = "masque"
+masque_congestion = "bbr"
+```
+
+The two ends do not negotiate this, so you can change one at a time. It
+applies to HTTP/3 only. WebSocket and HTTP/2 use the operating system's TCP
+controller. Validation rejects `masque_congestion` with those transports,
+and `device_masque_congestion` without `device_masque = true`. With `auto`,
+it takes effect if HTTP/3 is selected.
+
 ### When auto can switch
 
 The first control dial uses one handshake budget. An unanswered QUIC

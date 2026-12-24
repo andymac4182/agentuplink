@@ -61,7 +61,7 @@ class PacketPlans(unittest.TestCase):
             counts["tcp"] = 12
         counts["tcp-limits"] = 24
         counts.update(dict.fromkeys(SMOKE_LINKS, 3))
-        counts["wide-rotate"] = 4
+        counts.update({"wide-rotate": 4, "h3": 24, "h3-rotate": 1, "far": 12, "far-bulk": 24, "far-rotate": 2})
         self.assertEqual(set(SUITES), set(counts))
         for suite, expected in counts.items():
             tags = set()
@@ -70,12 +70,15 @@ class PacketPlans(unittest.TestCase):
                     with self.subTest(tag=tag):
                         self.assertNotIn(tag, tags)
                         tags.add(tag)
-                        parsed = load.parse_command(["local", "--device-port", "26318",
+                        caller = ["--caller-port", "26319"] if mode == "far" else []
+                        parsed = load.parse_command(["local", "--device-port", "26318", *caller,
                             "--connection", "h2", "--selector", "a", "--path-timing", *args])
                         stage, = load.plan(parsed)
                         self.assertEqual((parsed.target, parsed.device_port, parsed.tunnel_rtt_ms),
                                          ("local", 26318, 0))
-                        self.assertEqual(parsed.require_rotation, suite in ("rotate", "wide-rotate"))
+                        self.assertEqual(parsed.require_rotation, suite in ("rotate", "wide-rotate", "far-rotate", "h3-rotate"))
+                        self.assertEqual(parsed.caller_rtt_ms, 0)
+                        self.assertEqual(parsed.masque_congestion, "bbr" if tag.endswith("-bbr") else "cubic")
                         if mode == "wide" and suite not in SMOKE_LINKS:
                             self.assertNotEqual(parsed.tunnel_transport, "masque")
                         if suite in SMOKE_LINKS:
@@ -103,6 +106,13 @@ class PacketPlans(unittest.TestCase):
                     (f"tcp-{mode}-{i+1}-{carrier}", ["--tunnel-transport", carrier, *expected_tail])
                     for carrier in order
                 ])
+
+    def test_congestion_pairs_change_only_the_controller(self):
+        for mode, trials in plan("h3"):
+            self.assertIn(mode, ("delay", "loss"))
+            for pair in zip(trials[::2], trials[1::2], strict=True):
+                args = sorted((args for _, args in pair), key=len)
+                self.assertEqual(args[1], [*args[0][:2], "--masque-congestion", "bbr", *args[0][2:]])
 
     def test_balanced_order_and_loss_pairs(self):
         groups = plan("loss")
@@ -163,12 +173,13 @@ class PacketIsolation(unittest.TestCase):
                 self.assertFalse({"--privileged", "--volume", "-v", "--mount", "-p", "--publish"} & set(cmd))
                 self.assertEqual([cmd[i+1] for i, k in enumerate(cmd) if k == "--cap-add"],
                                  ["SETUID", "SETGID", "NET_ADMIN"])
-                self.assertEqual(cmd[-5:], ["26318", mode, suite, str(batch), "65536"])
+                ports = "26318 26319" if mode == "far" else "26318"
+                self.assertEqual(cmd[-5:], [ports, mode, suite, str(batch), "65536"])
                 self.assertEqual(packets.command("image", suite, batch, 1500), [*cmd[:-1], "1500"])
                 sysctls = [cmd[i+1] for i, key in enumerate(cmd[:-1]) if key == "--sysctl"]
                 tcp_sysctls = dict(item.split("=", 1) for item in sysctls
                                    if item.startswith("net.ipv4.tcp_"))
-                self.assertEqual(tcp_sysctls, TCP_LIMITS.get(mode, {}))
+                self.assertEqual(tcp_sysctls, TCP_LIMITS.get("wide" if mode == "far" else mode, {}))
         self.assertLess(packets.SETUP.index("exec setpriv"), packets.SETUP.index("tar xf -"))
         subprocess.run(["sh", "-n"], input=packets.SETUP, text=True, check=True)
 

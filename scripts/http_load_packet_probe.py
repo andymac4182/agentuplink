@@ -13,6 +13,7 @@ import time
 from http_load_packet_plan import TCP_LIMITS
 
 PORT = 26318
+CALLER_PORT = PORT + 1
 LOOPBACK = "127.0.0.1"
 LINKS = ("lo", "aubuf", "auin")
 EXTRA_LINKS = ("auback", "aubackin")
@@ -147,7 +148,7 @@ def echo_samples(port, protocol, *, allow_loss):
                 if len(samples) == 3:
                     break
     observed = median(samples) if samples else 0
-    ok = 195 <= observed <= 260 if port == PORT else 0 < observed < 20
+    ok = 195 <= observed <= 260 if port in (PORT, CALLER_PORT) else 0 < observed < 20
     require(len(samples) == 3 and ok, "Check the delayed and undelayed echo round trips")
     return samples
 
@@ -192,7 +193,8 @@ def calibrate(mode):
     if mode in TCP_LIMITS:
         check_tcp_defaults(mode, tcp_settings())
     timings = {}
-    for port, path in ((PORT - 1, "Control"), (PORT, "Delayed")):
+    for port, path in ((PORT - 1, "Control"), (PORT, "Delayed"),
+                       *(((CALLER_PORT, "Caller"),) if mode == "far" else ())):
         for kind, protocol in (("udp", socket.SOCK_DGRAM), ("tcp", socket.SOCK_STREAM)):
             timings[kind + path + "Ms"] = echo_samples(
                 port, protocol, allow_loss=mode == "loss" and port == PORT)

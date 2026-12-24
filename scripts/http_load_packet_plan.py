@@ -15,8 +15,10 @@ TCP_LIMITS = {
              "tcp_rmem": [4096, 131072, 64 * 1024 * 1024]},
 }
 TCP_LIMIT_MODES = tuple(TCP_LIMITS)
+# The relay is far from both the caller and the exit. Delay each leg.
+TCP_LIMITS["far"] = TCP_LIMITS["wide"]
 SUITES = (*SMOKE_LINKS, "post", "concurrency", "tcp", "tcp-limits", "wide", "edge", "rotate",
-          "wide-rotate", "access", "loss")
+          "wide-rotate", "access", "loss", "h3", "h3-rotate", "far", "far-bulk", "far-rotate")
 SOURCES = (
     "scripts/http-load.py", "scripts/http-load.cjs", "scripts/http-load-metrics.cjs",
     "scripts/http-load-report.cjs", "scripts/http-load-origin.cjs", "scripts/http-load-demo.cjs",
@@ -29,6 +31,7 @@ TRANSPORTS = ("websocket", "masque-h2", "masque")
 SMALL = ["--http-open-profile", "small-256"]
 BULK = ["--http-window-kib", "1024", "--http-window-large-pool", "--http-open-reservations"]
 TARGET = ["--min-exit-rps", "1000"]
+RAMP = ["--ramp-seconds", "10"]
 EARLY = ["--min-early-percent", "99"]
 Trial = tuple[str, list[str]]
 
@@ -44,7 +47,10 @@ def calls(profile, steps, seconds, warmup, rate, generators=4):
 
 
 def series(label, transports, args):
-    return [(f"{label}-{mode}", ["--tunnel-transport", mode, *args]) for mode in transports]
+    # "masque-bbr" is HTTP/3 with the opt-in congestion controller.
+    return [(f"{label}-{mode}", [*(["--tunnel-transport", "masque", "--masque-congestion", "bbr"]
+                                   if mode == "masque-bbr" else ["--tunnel-transport", mode]), *args])
+            for mode in transports]
 
 
 def access_trials():
@@ -114,4 +120,33 @@ def plan(suite: str) -> list[tuple[str, list[Trial]]]:
                 trials += series(f"{label}-post", order(i + 1), SMALL + calls("medium", 16, 18, 12, 100))
                 groups.append((mode, trials))
         return groups
+    if suite == "h3-rotate":
+        args = SMALL + calls("small", 248, 335, 128, 1120) + EARLY + TARGET + ["--require-rotation"]
+        return [("delay", series(suite, ("masque-bbr",), args))]
+    if suite == "h3":
+        groups = []
+        for i in range(3):
+            for mode in order(i, ("delay", "loss")):
+                carriers = order(i, ("masque", "masque-bbr"))
+                label = f"h3-{mode}-{i+1}"
+                trials = series(f"{label}-get", carriers, SMALL + calls("small", 48, 18, 12, 280))
+                trials += series(f"{label}-post", carriers, SMALL + calls("medium", 64, 18, 12, 1100))
+                groups.append((mode, trials))
+        return groups
+    if suite.startswith("far"):
+        carriers = (*TRANSPORTS, "masque-bbr")
+        if suite == "far-rotate":
+            args = SMALL + calls("medium", 512, 335, 128, 1050, 8) + RAMP + ["--require-rotation"]
+            return [("far", series(suite, TRANSPORTS[:2], args))]
+        cases = [("medium", 512, 128, 1050, 8)] if suite == "far" else [
+            ("upload", 16, 8, 1200, 4), ("download", 4, 4, 1200, 4)]
+        trials = []
+        for i in range(3):
+            for profile, width, warmup, rate, workers in cases:
+                # Refusals during a cold start are a separate question from
+                # the steady rate. The ramp seconds count toward the average.
+                ramp = RAMP if profile == "medium" else []
+                args = SMALL + calls(profile, width, 40 if ramp else 30, warmup, rate, workers) + ramp
+                trials += series(f"{suite}-{profile}-{i+1}", order(i, carriers), args)
+        return [("far", trials)]
     raise ValueError("Unknown packet test suite")
