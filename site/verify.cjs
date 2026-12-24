@@ -656,11 +656,34 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert(sourceNote.includes('154 more POSTs') && directData.includes('12,263 request bodies'));
         assert.equal(await directView.locator('a[href$="http-load.md#delay-packets-and-acknowledgements-in-docker"]').count(), 1);
         assert(sourceNote.includes('101, 268 and 481 ms'));
+        assert.equal(await directView.locator('a[href$="http-distance.md#pinned-exit-after-the-renewal-change"]').count(), 1);
+        const currentRotations = directData.split('### Pinned exit after the renewal change')[1].split('###')[0];
+        const verified = currentRotations.split('\n').filter(line => /^\| (?:256 B|64 KiB|1 MiB|4 MiB) /.test(line))
+          .map(line => line.split('|')[3].trim().split(' / ').map(value => Number(value.replaceAll(',', ''))));
+        assert.equal(verified.length, 12);
+        assert(verified.every(([ok, attempted]) => ok === attempted && ok > 0));
+        const rotationTotal = verified.reduce((sum, [ok]) => sum + ok, 0).toLocaleString('en-US');
+        assert(sourceNote.includes('all ' + rotationTotal + ' replies verified'));
+        assert(sourceNote.includes('102, 196 and 432 ms') && currentRotations.includes('432 ms on HTTP/3'));
         for (const n of ['363,865', '215,718', '135,180']) {
           assert(sourceNote.includes(n) && directData.includes('| ' + n + ' |'));
         }
         assert(sourceNote.includes('At 64 in flight, all 41,209 POSTs verified') && directData.includes('**41,209 POSTs**'));
         assert(sourceNote.includes('183 uncertain POSTs') && directData.includes('All 183 outcomes remain uncertain'));
+        assert(sourceNote.includes('simulated direct 200 ms link with 64 concurrent 64 KiB POSTs'));
+        for (const suffix of ['repeating-the-64-mib-comparison', 'what-limited-the-quic-data-connection', 'changing-only-http3-congestion-control']) {
+          assert.equal(await directView.locator('a[href$="http-distance.md#' + suffix + '"]').count(), 1);
+        }
+        assert(sourceNote.includes('median 894/s and WebSocket 629/s') && sourceNote.includes('39 and 18 of 180 seconds'));
+        assert(directData.includes('628.64 | 186.5–928.3 | 868 | 18 / 180') && directData.includes('893.81 | 814.8–917.2 | 631 | 39 / 180'));
+        assert(sourceNote.includes('10,346 samples') && directData.includes('All 10,346 samples had positive write'));
+        assert(sourceNote.includes('244,229 UDP receive buffer errors') && directData.includes('326.8 | 1,412 | 6.30 | 244,229'));
+        assert(sourceNote.includes('27 writes uncertain') && directData.includes('27 uncertain writes'));
+        assert(sourceNote.includes('The release uses CUBIC'));
+        assert.equal(await directView.locator('a[href$="http-distance.md#allocation-costs-after-the-renewal-change"]').count(), 1);
+        for (const size of ['30.2 MiB', '51.9 MiB', '45.7 MiB']) {
+          assert(sourceNote.includes(size) && directData.includes(size));
+        }
         await checkPacketTable(directView, directData, width, true);
         for (const note of await notes.all()) await note.click();
         assert(sourceNote.includes('local macOS tests') && sourceNote.includes('TCP acknowledgements locally'));
@@ -1130,6 +1153,23 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert.deepEqual(fleetRows.map(row => count(row[3]) >= 1000), [true, false, false, false]);
         assert.equal(await fleetEvidence.locator('a').getAttribute('href'),
           repository + 'exit-fleets.md#one-busy-exit-among-1024-online');
+        const renewal = await page.locator('[data-fleet-renewal]').innerText();
+        const handover = page.locator('[data-fleet-swap]');
+        const swapText = await handover.innerText();
+        const renewalRows = guide.split('#### One busy exit after the renewal change')[1].split('###')[0]
+          .split('\n').filter(line => /^\| (?:GET|POST),/.test(line))
+          .map(line => line.split('|').slice(1, -1).map(cell => cell.trim()));
+        assert.equal(renewalRows.length, 2);
+        for (const row of renewalRows) {
+          const [verified, attempts] = row[2].split(' / ');
+          const method = row[0].split(',')[0];
+          assert.equal(verified, attempts);
+          assert(renewal.includes(verified + ' ' + method + 's at ' + row[3] + '/s'));
+          assert(swapText.includes(row[6]) && swapText.includes(row[7] + ' ' + method + 's'));
+        }
+        assert(renewal.includes('200 ms round trip') && renewal.includes('TCP acknowledgements stayed local'));
+        assert.equal(await handover.locator('a').getAttribute('href'),
+          repository + 'exit-fleets.md#one-busy-exit-after-the-renewal-change');
         const delayedFleet = page.locator('[data-fleet-delay]');
         const delayedFleetText = await delayedFleet.innerText();
         const delayedRows = guide.split('#### One delayed exit with 1,022 idle SDK exits')[1].split('###')[0]

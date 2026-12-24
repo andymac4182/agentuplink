@@ -26,11 +26,12 @@ had the lowest p99 at that setting.
 | [64 in flight, 4 / 6 MiB TCP limits](#concurrency-after-the-renewal-change) | 209/s | 186/s | 79/s |
 | p99 at 64 in flight | 426 ms | 3,047 ms | 1,285 ms |
 | [240 in flight, 4 / 6 MiB TCP limits](#concurrency-after-the-renewal-change) | 186/s | 160/s | 96/s |
-| [240 in flight, 64 / 64 MiB TCP limits](#tcp-ceilings-after-the-renewal-change) | 880/s | 888/s | UDP, outside this test |
-| Full seconds at 1,000/s with both limits raised | 18 / 90 | 19 / 90 | — |
+| [240 in flight, 64 / 64 MiB TCP limits](#repeating-the-64-mib-comparison) | 629/s | 894/s | UDP, outside this test |
+| Full seconds at 1,000/s with both limits raised | 18 / 180 | 39 / 180 | — |
 
-These are medians of three Linux runs per transport on `0dcfb6aa`,
-except the last row, which counts whole seconds. The simulator delayed
+These are medians of three Linux runs per transport at the original
+limits and six with both limits raised on `0dcfb6aa`. The final row
+counts whole seconds. The simulator delayed
 packets in both directions, including acknowledgements. The two TCP
 limits are the send and receive ceilings. The 64 / 64 MiB comparison
 sampled socket state separately. Neither transport sustained 1,000/s.
@@ -42,8 +43,9 @@ No test in this table used CloudFront.
   [lost a session](#release-results-with-the-renewal-change) in another
   trial at the same load. Check the destination before retrying a write.
 * **Check the link before increasing concurrency.** With 64 MiB ceilings
-  on both ends the two TCP transports delivered similar rates. Raising
-  only the send ceiling produced the lowest rates. A 20 Mbit/s uplink
+  on both ends HTTP/2 led by 42% across six trials. The first three
+  were within 1% on median rate. Raising only the send ceiling
+  produced the lowest rates. A 20 Mbit/s uplink
   can carry at most 38 replies/s of 64 KiB before overhead.
 * **Distinguish control delay from data delay.** The exit now [renews
   busy streams sooner](#renewals-on-a-busy-http-exit) when its control
@@ -68,6 +70,8 @@ The Linux packet tests above are a better guide for a distant laptop.
 
 These are medians of three completed trials on macOS at 200 ms added
 tunnel RTT, with no bandwidth cap. TCP acknowledgements stayed local.
+The [335-second tests through rotation](#pinned-exit-after-the-renewal-change)
+show how often each exit actually met the per-second target.
 Use the [interactive comparison](https://agentuplink.dev/docs/production#direct-transports)
 to check p99 latency and relay CPU. See [the matched application tests](#measurements-with-the-duplex-relay)
 and [how the tests account for failed calls](#what-the-tests-measure).
@@ -84,6 +88,8 @@ and [how the tests account for failed calls](#what-the-tests-measure).
 * For [large transfers](#choosing-a-profile-for-48-transfers), start with Bulk-64.
   Check transfer credit and the service's request timeout. No transport
   reached the [1,000/s bulk target](#what-changed-for-bulk-websocket-calls).
+  WebSocket also [allocated fewer bytes](#allocation-costs-after-the-renewal-change)
+  in a separate local profile.
 * The [Linux packet tests](#packet-delay-on-linux) also delayed TCP
   acknowledgements. They exposed refused requests under pressure. The
   laptop's application-delay rates do not establish WAN capacity.
@@ -2193,7 +2199,8 @@ had an uncertain outcome. See M6-C796 in the [task tracker](tasks.md).
 **Raising both ceilings mattered more than switching transports.**
 With 64 MiB for both sending and receiving, HTTP/2 MASQUE and
 WebSocket were within 1% on median throughput. All **151,994 POSTs**
-at that setting verified. Neither sustained 1,000/s.
+at that setting verified. The [next three runs](#repeating-the-64-mib-comparison)
+changed the ranking. Neither sustained 1,000/s.
 
 The [TCP profile](http-load.md#delay-packets-and-acknowledgements-in-docker)
 sampled the busy connection once a second. Both hosts in the
@@ -2249,6 +2256,36 @@ These limits applied to the isolated test network. A ceiling is
 different from the memory a busy socket actually uses. Measure
 both directions and budget for active connections before changing
 the limits on a shared relay.
+
+##### Repeating the 64 MiB comparison
+
+A second set of three trials changed the ranking. With all six runs
+per transport, **HTTP/2 MASQUE delivered 42% more verified POSTs/s**
+at the median. Neither transport sustained 1,000/s. Each trial used
+240 concurrent 64 KiB POSTs over a 200 ms round trip, with the send
+and receive ceilings both at 64 MiB. The last column counts whole
+seconds that reached 1,000 verified replies.
+
+| Transport | Verified / attempted | Median verified/s | Range per second | Median p99 ms | Seconds at 1,000/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| WebSocket | 115,830 / 115,842 | 628.64 | 186.5–928.3 | 868 | 18 / 180 |
+| MASQUE HTTP/2 | 159,700 / 159,756 | 893.81 | 814.8–917.2 | 631 | 39 / 180 |
+
+The slowest WebSocket trial had 572 retransmissions towards the
+exit and 1,209 towards the relay. These were samples from the two
+ends of the data connection. The median congestion window on the
+return path was 3.6 MiB. It took 301 ms on average to reach the
+service and 883 ms to get headers back after the reply was ready.
+The six HTTP/2 trials recorded no data connection retransmissions.
+
+The [12-run TCP repeat](http-load.md#delay-packets-and-acknowledgements-in-docker)
+also measured the 4 / 6 MiB setting. It verified 156,899 of 157,155
+across both settings. The service received and finished 156,899.
+At 4 / 6 MiB, 188 calls hit stream limits. At 64 / 64 MiB, 12
+WebSocket and 56 HTTP/2 openings expired. Both affected runs
+recorded a backward clock adjustment. No POST had an uncertain
+outcome. The observations do not separate transport effects from
+the VM's clock and TCP behavior.
 
 ##### When the exit never saw the request head
 
@@ -2453,6 +2490,133 @@ receive buffer errors. Neither reached 1,000/s. A shorter renewal
 queue wait does not establish an end-to-end throughput gain or
 safe operation at this concurrency. Keep the failed trial in the
 deployment decision.
+
+##### What limited the QUIC data connection?
+
+In all 18 HTTP/3 trials the slower direction also had more bytes
+retained by its sender. At 240 concurrent POSTs, **five runs slowed
+on replies and one on requests**. A larger connection window alone
+would have left the observed congestion window unchanged.
+
+A local diagnostic build of `0dcfb6aa` recorded Quinn's transport
+counters at most once every 100 ms while polling the data connection.
+We used six 30-second runs at each concurrency, with 200 ms of packet
+delay, 64 KiB each way and a 32 MiB local QUIC send window. We
+excluded the first second and the drain from the transport samples.
+These timing probes are absent from the release.
+
+| In flight | Sender | Congestion window MiB | Data in flight MiB | Retained MiB | Write credit MiB | Near congestion window | Data queued |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | Relay | 1.24 | 0.84 | 2.44 | 27.72 | 59.3% | 82.3% |
+| 64 | Exit | 1.12 | 0.84 | 3.09 | 27.31 | 66.8% | 87.2% |
+| 128 | Relay | 0.96 | 0.77 | 7.01 | 23.66 | 72.9% | 86.4% |
+| 128 | Exit | 0.88 | 0.72 | 1.75 | 27.58 | 61.2% | 88.0% |
+| 240 | Relay | 1.55 | 0.75 | 0.84 | 28.76 | 11.0% | 56.0% |
+| 240 | Exit | 0.82 | 0.76 | 15.21 | 15.30 | 89.6% | 99.7% |
+
+The byte columns show the median of six run medians. Write credit is
+the smaller of remaining peer connection credit and available local
+send space. Retained data includes some acknowledged bytes awaiting
+reclamation. The last two columns give the median percentages of
+samples with at least 95% of the congestion window in flight and with
+pending stream data, respectively. They describe active samples.
+They cannot measure time spent blocked.
+
+* **Connection credit.** All 10,346 samples had positive write
+  credit. The largest observed retained buffer was 17.34 MiB. Brief
+  stalls between samples and limits on an individual stream remain
+  possible.
+* **Congestion and pacing.** The run medians for bytes in flight
+  ranged from 0.55 to 1.14 MiB. At 1,000 replies/s, 64 KiB each way
+  and 200 ms RTT the bodies alone need 12.5 MiB in flight **each
+  way**. The sampled senders encountered both congestion and pacing
+  limits. The VM counted 2,954 UDP receive buffer errors and 17 clock
+  corrections, four backwards. The delay queues recorded zero drops.
+  The counters do not identify which datagram caused a slowdown.
+* **Direction.** We compared each sender's median retained bytes to
+  the mean time from caller to service or from reply preparation to
+  caller headers. In the fourth 240-call run, the exit retained
+  15.25 MiB, the relay 0.70 MiB. Headers took 3,865 ms and the
+  request took 207 ms to reach the service. In the fifth trial the
+  relay retained 15.06 MiB and the exit 0.77 MiB. The request took
+  3,827 ms and headers took 105 ms. This association cannot prove
+  which buffer or network event caused the delay.
+
+Across the three concurrency levels, the median confirmation time
+on the separate control connection stayed near 100 ms. For verified
+requests, the median from the relay finishing its local send to the
+exit reading the first DATA frame was 183, 894 and 101 ms at 64,
+128 and 240 calls. The median queue wait for that frame was below
+0.06 ms and its local send below 0.02 ms at each level. These are
+pooled per-request measurements. A fast first request frame can
+coexist with a long delay on the reply.
+
+The caller verified **39,775 of 39,783** requests. The service accepted
+and finished 39,775. We counted seven expired openings and one confirmed
+non-dispatch. No uncertain write or data recovery occurred here.
+The [interrupted release session](#release-results-with-the-renewal-change)
+remains unexplained. Use the [release results](#concurrency-after-the-renewal-change)
+for throughput comparisons.
+
+##### Changing only HTTP/3 congestion control
+
+**A controller change helped on this VM. It did not reach 1,000/s.**
+At 240 simultaneous POSTs, median verified throughput rose from
+69/s to 327/s. Within each pair, we calculated the percentage
+change and then took the median across six pairs. At that load
+the median rate change was +377%, p99 fell 78%, and combined
+CPU per verified reply fell 40%.
+
+For a separate test build of `0dcfb6aa`, we changed one setting in
+[the MASQUE transport](../crates/tunnel-masque/src/lib.rs).
+We added `.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()))`
+to `quic_config`. This selected Quinn's BBR on the exit and relay
+endpoints for setup, control and data. The [shipped default](../vendor/quinn-proto/src/config/transport.rs)
+is CUBIC. There is no BBR setting in the production profiles. This
+experiment excluded the private HTTP/3 relay link and used no timing
+probe. The application, credentials policy, queues, deadlines and
+window sizes were unchanged.
+
+The 24 original trials alternated controller order at each concurrency
+and interleaved the two loads. A fresh Linux network for each run
+delayed packets by 100 ms in each direction. Four generators used
+one exit, Small-256, 64 warm-up requests, 64 KiB each way and a
+ceiling of 1,100 starts/s for 30 seconds. No loss was injected.
+
+**Keep the failed run.** At 64 in flight the initial CUBIC attempts
+verified 14,234 of 14,239. BBR verified 25,275 of 25,413. One BBR
+trial stopped at 10.96 seconds. A backward clock adjustment of
+40 ms occurred at 9.85 seconds. The next second had 111 expired
+openings and 27 interrupted POSTs. All 1,416 verified replies had
+matching aggregate service counts. The clock adjustment cannot
+establish the cause or settle those 27 uncertain writes. We repeated
+both members of that pair in the original order with fresh requests.
+BBR verified 5,141 of 5,141 and CUBIC verified 2,313 of 2,313.
+
+The table uses six complete pairs at each load, including the
+replacement pair. Rates, p99 and combined CPU time are medians of
+per-run values. Other columns are totals. Each row had matching counts
+of verified replies, receipts and responses finished at the origin.
+
+| In flight | Controller | Verified / attempted | Verified/s | p99 ms | CPU ms/reply | UDP receive buffer errors |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 64 | CUBIC | 14,178 / 14,183 | 77.4 | 1,227 | 9.61 | 28 |
+| 64 | BBR | 29,000 / 29,000 | 155.7 | 923 | 6.20 | 69,379 |
+| 240 | CUBIC | 13,453 / 13,455 | 68.6 | 6,158 | 10.69 | 1,202 |
+| 240 | BBR | 60,533 / 60,533 | 326.8 | 1,412 | 6.30 | 244,229 |
+
+BBR increased verified throughput and reduced p99 in all 12 complete
+pairs. It also had far more UDP receive buffer errors. These counters
+cover the entire isolated network including setup. Several datagrams
+can carry parts of one call. A buffer error need not cause a failed
+request. Both controllers recorded zero drops at the delay queue.
+
+At 64 in flight, the separate release tests of [WebSocket and HTTP/2](#concurrency-after-the-renewal-change)
+were still faster. At 240, BBR beat those two rates under the original
+TCP limits but fell well short of either with [both ceilings raised](#tcp-ceilings-after-the-renewal-change).
+Only the two HTTP/3 builds were paired in this experiment. Keep
+CUBIC as the default until the receive pressure, uncertain writes,
+loss, long rotations and fairness on a shared link have been tested.
 
 ##### Timing checks on the test VM
 
@@ -2664,7 +2828,55 @@ the application delay fixture off when using packet delay.
 
 ## Staying connected through rotation
 
-The 335-second macOS trials used 200 ms of added RTT and `small-256`.
+### Pinned exit after the renewal change
+
+**All 1,913,692 replies verified through scheduled rotation.**
+All three transports averaged over 1,000/s on small GETs. Only
+WebSocket cleared that average with 64 KiB each way. All six bulk
+runs and both MASQUE 64 KiB runs missed the rate target. No test
+held 1,000/s for every second.
+
+We ran one 335-second trial per cell on `0dcfb6aa`. The caller selected
+exit A by ID. Both exits rotated once in each test, with replacement
+connections starting 2.96 to 3.00 seconds apart. No recovery occurred.
+The relay admitted all 1,393 held calls on commit and refused none.
+The service receipt and completion counts matched the verified replies
+for every run.
+
+| Workload | Transport | Verified / attempted | Verified/s | p99 ms | At 1,000/s | Admitted / held | Uncertain POSTs |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 B reply | WebSocket | 371,552 / 371,552 | 1,108.44 | 214 | 327 / 335 | 232 / 232 | 0 |
+| 256 B reply | MASQUE HTTP/2 | 369,227 / 369,227 | 1,101.51 | 225 | 326 / 335 | 211 / 211 | 0 |
+| 256 B reply | MASQUE HTTP/3 | 365,154 / 365,154 | 1,089.36 | 258 | 317 / 335 | 227 / 227 | 0 |
+| 64 KiB each way | WebSocket | 362,010 / 362,010 | 1,079.98 | 254 | 322 / 335 | 231 / 231 | 0 |
+| 64 KiB each way | MASQUE HTTP/2 | 265,438 / 265,438 | 791.81 | 405 | 0 / 335 | 240 / 240 | 0 |
+| 64 KiB each way | MASQUE HTTP/3 | 141,852 / 141,852 | 423.01 | 726 | 0 / 335 | 235 / 235 | 0 |
+| 1 MiB upload | WebSocket | 8,416 / 8,416 | 25.08 | 695 | 0 / 335 | 4 / 4 | 0 |
+| 1 MiB upload | MASQUE HTTP/2 | 8,701 / 8,701 | 25.93 | 642 | 0 / 335 | 0 / 0 | 0 |
+| 1 MiB upload | MASQUE HTTP/3 | 8,468 / 8,468 | 25.23 | 742 | 0 / 335 | 13 / 13 | 0 |
+| 4 MiB reply | WebSocket | 4,429 / 4,429 | 13.18 | 1,423 | 0 / 335 | 0 / 0 | 0 |
+| 4 MiB reply | MASQUE HTTP/2 | 4,349 / 4,349 | 12.96 | 1,394 | 0 / 335 | 0 / 0 | 0 |
+| 4 MiB reply | MASQUE HTTP/3 | 4,096 / 4,096 | 12.21 | 1,827 | 0 / 335 | 0 / 0 | 0 |
+
+The first two workloads used Small-256 with 232 and 240 calls in
+flight respectively. The last two used Bulk-64 with 16 in flight.
+The target column counts all 335 full seconds including second zero.
+Seconds with no completions count as misses. Rates include the drain.
+The Mac added 100 ms of delay each way,
+keeping TCP acknowledgements local. See the [packet delay comparison](#concurrency-after-the-renewal-change)
+for a different view of remote throughput.
+
+**Where did the POSTs wait?** Across 769,300 verified 64 KiB POSTs,
+the mean wait from service reply preparation to caller headers was
+102 ms on WebSocket, 196 ms on HTTP/2 and 432 ms on HTTP/3. Total
+mean latency was 206, 302 and 567 ms respectively. Most of the
+difference was on that return path. By contrast, for the 1 MiB
+uploads all three spent 310–320 ms getting to the service and
+another 205–211 ms delivering the request body.
+
+### Earlier trial settings
+
+The earlier 335-second macOS trials used 200 ms of added RTT and `small-256`.
 Both exits started online. A pinned caller used one exit and four
 generator workers. Each steady session has one control and one data
 connection. During a swap, one additional data connection carries the
@@ -3354,6 +3566,42 @@ These counts describe the cryptographic subset of the wall samples.
 They cannot establish the fraction of CPU taken by hashing. The
 [return path](#matched-posts-across-a-normal-rotation) still deserves
 attention even when hashing a small body costs very little.
+
+### Allocation costs after the renewal change
+
+On `0dcfb6aa` a 4 MiB reply used **30.2 MiB of combined allocations**
+on WebSocket, 51.9 MiB on MASQUE HTTP/2 and 45.7 MiB on MASQUE
+HTTP/3. Those totals include allocations freed while the request
+runs. They measure traffic through the allocator. To size memory,
+use peak resident memory under the intended load.
+
+| Allocated per call | WS relay | WS exit | H2 relay | H2 exit | H3 relay | H3 exit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 B reply, KiB | 201 | 88 | 213 | 94 | 213 | 94 |
+| 64 KiB each way, KiB | 853 | 689 | 1,280 | 1,186 | 1,151 | 923 |
+| 1 MiB upload, MiB | 7.2 | 2.1 | 8.3 | 7.7 | 8.5 | 5.4 |
+| 4 MiB reply, MiB | 13.1 | 17.1 | 31.1 | 20.8 | 24.0 | 21.6 |
+
+The 24 [allocation checks](http-load.md#locate-cpu-and-allocation-costs)
+used one process at a time, four concurrent calls, 16 requests and
+no warm-up. The 12 wall profiles used 12 concurrent calls for
+12 seconds after 16 warm-up requests. The origin receipt counts matched
+all 384 replies in the allocation checks and all 106,065 timed replies.
+Both sets used Small-256 and no artificial delay.
+
+**Is SHA-256 the bottleneck?** These profiles show where hashing
+runs. For WebSocket downloads the relay had 395 SHA-256 samples
+among 625 cryptographic samples and 12,202 total wall samples.
+On uploads the exit had 304 among 377 and 10,298 respectively.
+Waiting threads count towards these totals, so a wall sample share
+cannot establish CPU share or the speedup from changing a digest.
+
+For [4 MiB replies on Bulk-64](#4-mib-replies-on-bulk-64), separate
+uninstrumented tests show the relay used 14.1, 27.4 and 70.8 ms of
+CPU per verified call in the same transport order. The HTTP/3 relay
+issued about 10,549 allocations per download here, compared with
+5,894 on HTTP/2 and 3,381 on WebSocket. Compare both the number
+of operations and the bytes moved when profiling the data path.
 
 ### What changed for bulk WebSocket calls?
 

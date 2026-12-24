@@ -820,6 +820,43 @@ and early-opening threshold with `--http-window-kib 1024
 are well below 1,000/s. Use the zero-delay `fleet recovery` test for
 an interrupted transfer while the SDK exits remain connected.
 
+#### One busy exit after the renewal change
+
+**One exit averaged more than 1,000 verified calls/s in both runs.**
+During a scheduled rotation it still fell as low as 181 POSTs in
+one second. The service accepted and finished every request. The caller
+verified every reply, including those held through the swap.
+
+| Workload on exit A | In flight | Verified / attempted | Verified/s | p95 ms | p99 ms | Seconds at 1,000/s | Lowest second |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GET, 256 B reply | 232 | 360,848 / 360,848 | 1,076.51 | 208.13 | 317.44 | 311 of 335 | 280 |
+| POST, 64 KiB each way | 240 | 354,034 / 354,034 | 1,056.18 | 227.71 | 365.82 | 299 of 335 | 181 |
+
+Each run used a new tenant with 25,000 registered exits in 6,250
+groups on an M1 Pro. Of 1,024 connected WebSocket exits, A and B
+had 100 ms of added application delay each way. We pinned all calls
+to A. The other 1,022 exits used the SDK on loopback. TCP
+acknowledgements stayed local. Compare the [packet delay tests](http-distance.md#concurrency-after-the-renewal-change)
+before sizing a remote exit. The release used `0dcfb6aa` with
+[the authorization renewal change](http-distance.md#renewals-on-a-busy-http-exit).
+
+* **Rotation.** A and B started their replacements 2.96 seconds
+  apart in both tests. All 1,022 idle exits also rotated and passed
+  all three lease checks. The relay admitted all 232 held GETs and
+  237 held POSTs on commit. The lowest seconds, 269 and 271 counting
+  from zero, overlapped those holds. The longest stretches below
+  target were three seconds for GET and four for POST.
+* **Other delays.** In second 11 the caller verified just 286 GETs
+  and a separate Redis PING took 647 ms. A 419 ms PING overlapped
+  seconds 305 and 306 of the POST test, with 567 and 517 replies.
+  These observations show pauses outside handover. They cannot
+  attribute a particular request delay to Redis.
+* **Resources.** Peak sampled relay memory was 170 MiB for GET
+  and 193 MiB for POST. The busy exit peaked at 31 and 64 MiB.
+  Combined relay and busy exit CPU cost was 1.62 and 2.28 ms per
+  verified reply respectively. Neither test recorded a lease
+  renewal error or an uncertain ownership write.
+
 #### One delayed exit with 1,022 idle SDK exits
 
 In a 335-second run on the M1 Pro, **one exit verified all 363,597
