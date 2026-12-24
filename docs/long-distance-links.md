@@ -24,7 +24,8 @@ load refused calls](http-distance.md#packet-delay-on-both-legs), so raise the
 load gradually and retry on `429`.
 
 These settings help WebSocket and HTTP/2 MASQUE. HTTP/3 MASQUE runs over
-UDP and does not use them. [Try BBR](device-transports.md#choose-the-http3-congestion-controller) there.
+UDP and does not use them. It asks for 4 MiB UDP buffers, which Linux limits to
+`net.core.rmem_max` and `net.core.wmem_max`. [Try BBR](device-transports.md#choose-the-http3-congestion-controller) there.
 
 ## Linux host
 

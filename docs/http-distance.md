@@ -3834,8 +3834,23 @@ four were refused. CUBIC reached 924/s in the
 
 **CUBIC stays the default.** Quinn marks its BBR as experimental. We have not
 tested how BBR shares a link with other traffic, and it can take more than
-its share. The kernel also dropped some incoming UDP packets in the 64 KiB
-BBR runs, so a larger receive buffer may help.
+its share.
+
+**Larger UDP buffers carried about a quarter more calls.** The kernel dropped
+incoming packets in those 64 KiB BBR runs. The relay and the exit now ask for
+4 MiB socket buffers, and the kernel grants what its ceiling allows. These are
+three alternating rounds per build at the default Linux ceiling, with 200 ms on
+the exit leg and no added loss. Rates and p99 are medians. Every call verified.
+
+| 64 KiB each way with BBR | Before, calls/s | After, calls/s | p99 before / after | Dropped packets before / after |
+| --- | ---: | ---: | ---: | ---: |
+| 64 in flight | 239 | 295 | 777 / 505 ms | 1,141–2,468 / 0–47 |
+| 200 in flight | 328 | 421 | 1,042 / 919 ms | 7,993–11,152 / 3,641–5,988 |
+
+Relay CPU per call rose 15% at 64 in flight and did not change at 200. Small
+GETs did not change. CUBIC varied too much between rounds to compare. A higher
+`net.core.rmem_max` should let the kernel grant the full 4 MiB, but we have not
+measured that.
 
 ### Packet loss with 1,500-byte packets
 
