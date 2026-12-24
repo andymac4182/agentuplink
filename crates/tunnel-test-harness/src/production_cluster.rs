@@ -6366,6 +6366,7 @@ async fn start_relay(
         consumer_bind,
         device_bind,
         device_masque: harness.device_masque,
+        device_masque_congestion: Default::default(),
         cloudfront: None,
         oidc_issuer: harness.oidc.issuer.clone(),
         oidc_audience: vec![harness.oidc.audience.clone()],
@@ -6483,6 +6484,7 @@ async fn start_relay(
             Arc::clone(&peer_runtime),
             ListenerSocketOptions {
                 device_masque: config.device_masque,
+                device_masque_congestion: config.device_masque_congestion,
                 cloudfront: None,
                 consumer: AcceptedSocketOptions {
                     send_buffer_bytes: consumer_send_buffer_bytes,
