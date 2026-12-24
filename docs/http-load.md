@@ -211,6 +211,10 @@ python3 -IB scripts/http-load-packets.py smoke --out target/packets-smoke
 python3 -IB scripts/http-load-packets.py post --out target/packets-post
 ```
 
+Add `--mtu 1500` to use normal network packet sizes. The default loopback
+size packs many TCP segments into one delayed packet, which favors TCP over
+HTTP/3 when packets are lost at random.
+
 The smoke test runs a small GET over each direct transport. For the
 other suites, replace `post` and the output path. Use `--plan` instead of
 `--out` to check every trial in order without starting Docker.

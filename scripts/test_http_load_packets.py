@@ -163,7 +163,8 @@ class PacketIsolation(unittest.TestCase):
                 self.assertFalse({"--privileged", "--volume", "-v", "--mount", "-p", "--publish"} & set(cmd))
                 self.assertEqual([cmd[i+1] for i, k in enumerate(cmd) if k == "--cap-add"],
                                  ["SETUID", "SETGID", "NET_ADMIN"])
-                self.assertEqual(cmd[-4:], ["26318", mode, suite, str(batch)])
+                self.assertEqual(cmd[-5:], ["26318", mode, suite, str(batch), "65536"])
+                self.assertEqual(packets.command("image", suite, batch, 1500), [*cmd[:-1], "1500"])
                 sysctls = [cmd[i+1] for i, key in enumerate(cmd[:-1]) if key == "--sysctl"]
                 tcp_sysctls = dict(item.split("=", 1) for item in sysctls
                                    if item.startswith("net.ipv4.tcp_"))

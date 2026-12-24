@@ -22,6 +22,7 @@ from http_load_packet_probe import PORT, check_tcp_defaults, require  # noqa: E4
 IMAGE = "agentuplink-packets:local"
 MAX_LINE = 2 * 1024 * 1024
 
+DEFAULT_MTU = 65536
 # Only this fixed shell fragment has NET_ADMIN. It runs inside a new Docker
 # network namespace with only lo up. The test inputs arrive
 # over stdin after dropping privileges. No host volume or published port.
@@ -51,6 +52,9 @@ pair() {
     tc filter add dev "$receive" ingress protocol ip u32 match u32 0 0 action skbedit ptype host
 }
 port=$1
+# Loopback sets the TCP segment size. Its default packs many segments into
+# one delayed packet, which also makes random loss cheaper for TCP.
+ip link set lo mtu "$5"
 case "$2" in
     delay|base|send|receive|wide) pair aubuf auin 'sport dport' ;;
     loss) pair aubuf auin 'sport dport' loss random 0.1% ;;
@@ -78,7 +82,7 @@ def image_id(name):
     return item["Id"]
 
 
-def command(image, suite, batch):
+def command(image, suite, batch, mtu=DEFAULT_MTU):
     mode, _ = plan(suite)[batch]
     settings = {
         # Keep loopback IPv6. The IPv4-only veth pair must stay unnumbered
@@ -97,7 +101,7 @@ def command(image, suite, batch):
         "--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777,size=768m", "--pids-limit", "1024",
         *(arg for k, v in settings.items() for arg in ("--sysctl", f"{k}={v}")),
         "-i", "--entrypoint", "/bin/sh", image, "-ec", SETUP, "packet-test",
-        str(PORT), mode, suite, str(batch),
+        str(PORT), mode, suite, str(batch), str(mtu),
     ]
 
 
@@ -343,7 +347,7 @@ def comparison(rows):
     return "\n".join(lines)
 
 
-def consume(stream, trials, mode, digests, image, raw, table, *, rows=None):
+def consume(stream, trials, mode, digests, image, raw, table, *, rows=None, mtu=DEFAULT_MTU):
     failed = 0
     for tag, args in trials:
         line = stream.readline(MAX_LINE + 1)
@@ -351,7 +355,7 @@ def consume(stream, trials, mode, digests, image, raw, table, *, rows=None):
         require(len(line) <= MAX_LINE, "Oversized packet report")
         name, report = json.loads(line)
         require(tag == name, "Unexpected order of packet reports")
-        report["packetDelay"]["imageId"] = image
+        report["packetDelay"].update(imageId=image, loopbackMtu=mtu)
         raw.write(json.dumps([name, report], allow_nan=False, separators=(",", ":")) + "\n")
         raw.flush()
         result = summary(tag, args, mode, report, digests)
@@ -389,16 +393,17 @@ def run(options):
         digests = inputs(archive)
         for batch, (mode, trials) in enumerate(groups):
             archive.seek(0)
-            with subprocess.Popen(command(image, options.suite, batch), stdin=archive,
+            with subprocess.Popen(command(image, options.suite, batch, options.mtu), stdin=archive,
                                   stdout=subprocess.PIPE) as process:
                 try:
-                    failed += consume(process.stdout, trials, mode, digests, image, raw, table, rows=rows)
+                    failed += consume(process.stdout, trials, mode, digests, image, raw, table, rows=rows,
+                                      mtu=options.mtu)
                     require(process.wait(timeout=60) == 0, "Packet container exited with an error")
                 finally:
                     if process.poll() is None:
                         process.terminate()
     with (output / "comparison.md").open("x", encoding="utf-8") as overview:
-        overview.write(comparison(rows))
+        overview.write(comparison(rows) + f"\nPackets used a {options.mtu:,}-byte MTU.\n")
     print(f"Saved {output} with {failed} failed trials")
     return int(failed > 0)
 
@@ -407,6 +412,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("suite", choices=SUITES)
     parser.add_argument("--image", default=IMAGE, help="trusted local packet-test image")
+    parser.add_argument("--mtu", type=int, choices=(1500, DEFAULT_MTU), default=DEFAULT_MTU,
+                        help="loopback packet size, 1500 to match most networks")
     selection = parser.add_mutually_exclusive_group(required=True)
     selection.add_argument("--plan", action="store_true", help="list workloads offline")
     selection.add_argument("--out", type=Path, help="new directory for comparison.md, reports.jsonl and summary.csv")
