@@ -3,7 +3,7 @@
 
 use crate::{
     Error, HEADER_LIMIT, QuicProfile, Role, SETUP, Socket, WindowProfile, apply_quic_window,
-    handshake, quic_config,
+    handshake, quic_config, udp,
 };
 use bytes::Bytes;
 use h3::ConnectionState;
@@ -84,7 +84,7 @@ async fn open_quic(
         } else {
             (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
         };
-        let endpoint = match Endpoint::client(bind) {
+        let endpoint = match udp::client(bind) {
             Ok(endpoint) => endpoint,
             Err(error)
                 if matches!(

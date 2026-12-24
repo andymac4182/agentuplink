@@ -3,7 +3,7 @@
 
 use crate::{
     Error, HEADER_LIMIT, QuicProfile, Role, SETUP, Socket, WindowProfile, WindowSettings,
-    apply_quic_window, handshake, quic_config, socket::ServerStream, target::offer_port, tcp,
+    apply_quic_window, handshake, quic_config, socket::ServerStream, target::offer_port, tcp, udp,
 };
 use bytes::Bytes;
 use http::Response;
@@ -218,7 +218,7 @@ impl Server {
             .transport_config(quic_config(quic))
             .max_incoming(limit)
             .migration(false);
-        let endpoint = Endpoint::server(server, addr).map_err(|_| Error::Transport)?;
+        let endpoint = udp::server(server, addr).map_err(|_| Error::Transport)?;
         let local = endpoint.local_addr().map_err(|_| Error::Transport)?;
         Ok(Self {
             endpoint,

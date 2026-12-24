@@ -13,6 +13,7 @@ mod server;
 mod socket;
 mod target;
 mod tcp;
+mod udp;
 
 pub use client::{connect, connect_with_profile};
 pub use server::{Handler, Incoming, Server};
