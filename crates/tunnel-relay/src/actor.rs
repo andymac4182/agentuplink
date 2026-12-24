@@ -17764,7 +17764,7 @@ impl RelayActor {
         self.spawn_background(async move {
             let result = async {
                 let started = Instant::now();
-                let at = Utc::now();
+                let at = tunnel_catalog::wall_clock_since(read_started_at);
                 let snapshot = catalog
                     .authorize_device_challenge(
                         &consumer,
@@ -18632,7 +18632,7 @@ impl RelayActor {
                         key.device_id,
                         service_id,
                         read_started_at,
-                        Utc::now(),
+                        tunnel_catalog::wall_clock_since(read_started_at),
                     )
                     .await
                     .map(|grant| {

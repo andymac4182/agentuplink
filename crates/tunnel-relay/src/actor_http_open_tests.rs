@@ -350,6 +350,31 @@ async fn a_reserved_read_rechecks_the_exact_fence_and_principal() {
 }
 
 #[tokio::test]
+async fn a_wall_clock_step_back_does_not_refuse_a_reserved_read() {
+    let (mut fixture, _open, read) = HttpFixture::reserved_read().await;
+    let Command::ChallengeAuthorized { key, challenge, .. } = read else {
+        unreachable!()
+    };
+    let stream = fixture.stream(2);
+    let (consumer, service_id) = (stream.consumer.clone(), stream.service_id);
+    let session = fixture.actor.session_for(&key).unwrap();
+    let spki = session.identity.spki_fingerprint.clone();
+    // The actor read the clock just before it stepped back.
+    let before = Utc::now() + chrono::Duration::seconds(1);
+    fixture
+        .actor
+        .spawn_challenge_read(key, challenge, consumer, service_id, before, spki);
+    let command = tokio::time::timeout(StdDuration::from_secs(2), fixture.actor.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let Command::ChallengeAuthorized { result, .. } = command else {
+        panic!("expected the catalog result");
+    };
+    assert!(result.is_ok(), "{:?}", result.as_ref().as_ref().err());
+}
+
+#[tokio::test]
 async fn reserved_data_is_bounded_then_resumes_only_on_matching_opened() {
     for bytes in [1, http_open::EARLY_BYTES] {
         let (mut fixture, open, read) = HttpFixture::reserved_read().await;

@@ -50,6 +50,15 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+/// The wall clock for a read that started at `started`. The host can step
+/// its clock back between two readings. A catalog refuses a read that ends
+/// before it starts, so never report earlier than the start. A later time
+/// can only shorten the life of a grant.
+#[must_use]
+pub fn wall_clock_since(started: DateTime<Utc>) -> DateTime<Utc> {
+    Utc::now().max(started)
+}
+
 /// A shared, object-safe catalog used by Axum handlers and owner actors.
 ///
 /// Methods intentionally return typed, bounded records rather than backend
@@ -148,7 +157,7 @@ pub trait Catalog: Send + Sync {
                 device_id,
                 service_id,
                 read_started_at,
-                Utc::now(),
+                wall_clock_since(read_started_at),
             )
             .await?
             .filter(|g| g.permits(principal, device_id, service_id, operation, Utc::now()))
@@ -268,7 +277,7 @@ pub trait Catalog: Send + Sync {
                 device_id,
                 service_id,
                 read_started_at,
-                Utc::now(),
+                wall_clock_since(read_started_at),
             )
             .await?
         } else {
