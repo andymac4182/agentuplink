@@ -31,6 +31,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
     for (const asset of ['request-path.js', 'request-path.css', 'tenant-routing.js', 'tenant-routing.css', 'configure.js', 'configure.css', 'configure-model.js']) files['/' + asset] = asset;
     files['/phone-qr.png'] = 'phone-qr.png';
     files['/agent-uplink-demo.pdf'] = 'agent-uplink-demo.pdf';
+    files['/transport-measurements-0dcfb6aa.csv'] = 'transport-measurements-0dcfb6aa.csv';
     files['/production.css'] = 'production.css';
     files['/production.js'] = 'production.js';
     const doc = route.match(/^\/docs(?:\/([\w-]+))?\/?$/);
@@ -39,6 +40,7 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
     for (const { key, value } of headers) res.setHeader(key, value);
     res.setHeader('Content-Type', route.endsWith('.svg') ? 'image/svg+xml' : route.endsWith('.css') ? 'text/css' : route.endsWith('.js') ? 'text/javascript' : route.endsWith('.jpg') ? 'image/jpeg' : route.endsWith('.png') ? 'image/png' : 'text/html');
     if (route.endsWith('.pdf')) res.setHeader('Content-Type', 'application/pdf');
+    if (route.endsWith('.csv')) res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.end(await fs.readFile(path.join(root, files[route])));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -665,6 +667,24 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         const rotationTotal = verified.reduce((sum, [ok]) => sum + ok, 0).toLocaleString('en-US');
         assert(sourceNote.includes('all ' + rotationTotal + ' replies verified'));
         assert(sourceNote.includes('102, 196 and 432 ms') && currentRotations.includes('432 ms on HTTP/3'));
+        const pairRows = directData.split('### Two busy exits after the renewal change')[1].split('\n###')[0].split('\n')
+          .filter(line => /^\| (?:256 B|64 KiB|1 MiB|4 MiB) /.test(line)).map(line => line.split('|').map(cell => cell.trim()));
+        assert.equal(pairRows.length, 12);
+        const pairTotal = pairRows.reduce((sum, row) => sum + Number(row[3].split(' / ')[0].replaceAll(',', '')), 0).toLocaleString('en-US');
+        assert(sourceNote.includes('all ' + pairTotal + ' replies verified'));
+        const slower = pairRows.filter(row => row[1] === '64 KiB each way').map(row => Math.round(Math.min(...row[4].split(' / ').map(n => Number(n.replaceAll(',', ''))))));
+        assert(sourceNote.includes(`WebSocket averaged ${slower[0].toLocaleString('en-US')}/s on the slower exit, HTTP/2 MASQUE ${slower[1]}/s and HTTP/3 MASQUE ${slower[2]}/s`));
+        assert(sourceNote.includes('3,182,631 of 3,182,643 GETs') && directData.includes('3,182,631 of 3,182,643 calls'));
+        assert(sourceNote.includes('1,026 and 1,089 POSTs/s') && directData.includes('| 1,026.22 |') && directData.includes('| 1,088.96 |'));
+        assert(sourceNote.includes('512 and 502/s') && directData.includes('| 511.85 |') && directData.includes('| 501.81 |'));
+        const csv = await page.request.get(url('/transport-measurements-0dcfb6aa.csv'));
+        assert.equal(csv.status(), 200);
+        assert.match(csv.headers()['content-type'], /^text\/csv/);
+        const steps = (await csv.text()).trim().split('\n').length - 1;
+        assert(sourceNote.includes(`Download all ${steps} measured steps`));
+        for (const suffix of ['two-busy-exits-after-the-renewal-change', 'rotation-after-the-renewal-change', 'packet-loss-after-the-renewal-change', 'rotation-with-the-higher-ceilings-after-the-renewal-change']) {
+          assert.equal(await directView.locator('a[href$="http-distance.md#' + suffix + '"]').count(), 1);
+        }
         for (const n of ['363,865', '215,718', '135,180']) {
           assert(sourceNote.includes(n) && directData.includes('| ' + n + ' |'));
         }
@@ -701,18 +721,18 @@ const shots = process.env.SITE_SHOTS || os.tmpdir();
         assert(sourceNote.includes('stopped after 25.84 seconds') && directData.includes('after 25.84 seconds'));
         assert(directData.includes('| WebSocket | 354,780 / 354,843 | 1,058.38 | 359 | 298 / 335 | 231 / 231 |'));
         assert(directData.includes('| MASQUE HTTP/3 | 303,271 / 303,332 | 904.41 | 425 | 102 / 335 | 241 / 241 |'));
-        assert.equal(await directView.locator('a[href$="http-distance.md#how-a-20-mbits-exit-uplink-changes-the-result"]').count(), 1);
+        assert.equal(await directView.locator('a[href$="http-distance.md#the-20-mbits-link-after-the-renewal-change"]').count(), 1);
         assert(sourceNote.includes('simulated 20 Mbit/s exit uplink') && sourceNote.includes('38.15 such replies/s'));
-        assert(sourceNote.includes('954/s on WebSocket, 992/s on MASQUE HTTP/2 and 917/s on MASQUE HTTP/3'));
-        assert(sourceNote.includes('0, 14 and 44 calls failed'));
-        assert(directData.includes('| 256 B reply | 232 | 954 (0) | 992 (14) | 917 (44) |'));
+        assert(sourceNote.includes('1,009/s on WebSocket, 1,040/s on MASQUE HTTP/2 and 971/s on MASQUE HTTP/3'));
+        assert(sourceNote.includes('0, 0 and 5 calls failed'));
+        assert(directData.includes('| 256 B reply | 232 | 1,009 (0) | 1,040 (0) | 971 (5) |'));
         assert.equal(await page.locator('a[href$="protocol.md#http-exit-capacity-feedback"]').count(), 1);
         assert(sourceNote.includes('76 calls/s') && directData.includes('4,187 / 4,187'));
         assert(sourceNote.includes('953 of 1,005 seconds') && directData.includes('953 of 1,005 seconds'));
         assert(sourceNote.includes('third stopped after 126 seconds') && directData.includes('126.01 seconds'));
-        assert(sourceNote.includes('0.1% simulated loss') && directData.includes('### When the link loses packets'));
-        assert(sourceNote.includes('37% more small GETs/s') && directData.includes('37% more small GETs'));
-        assert(sourceNote.includes('47% more 64 KiB POSTs/s') && directData.includes('47% more 64 KiB POSTs'));
+        assert(sourceNote.includes('0.1% simulated loss') && directData.includes('#### Packet loss after the renewal change'));
+        assert(sourceNote.includes('47% more small GETs/s') && directData.includes('47% more small GETs'));
+        assert(sourceNote.includes('34% more 64 KiB POSTs/s') && directData.includes('34% more 64 KiB'));
         assert.equal(await directView.locator('a[href$="http-distance.md#scheduled-handovers-at-248-requests-in-flight"]').count(), 1);
         for (const [key, title] of [
           ['distant', 'Small GETs over 200 ms'],

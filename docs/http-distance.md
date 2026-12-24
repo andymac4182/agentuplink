@@ -42,6 +42,12 @@ No test in this table used CloudFront.
   including two uncertain POSTs. HTTP/3 completed those three runs but
   [lost a session](#release-results-with-the-renewal-change) in another
   trial at the same load. Check the destination before retrying a write.
+* **Check a full rotation.** In single 335-second trials with 64 MiB
+  ceilings, HTTP/2 averaged [1,026 and 1,089/s](#rotation-with-the-higher-ceilings-after-the-renewal-change)
+  at 240 and 252 in flight. WebSocket averaged 512 and 502/s. With both
+  exits busy on the Mac and TCP acknowledgements local, WebSocket was the
+  only transport to average [1,000/s per exit](#two-busy-exits-after-the-renewal-change)
+  at this size.
 * **Check the link before increasing concurrency.** With 64 MiB ceilings
   on both ends HTTP/2 led by 42% across six trials. The first three
   were within 1% on median rate. Raising only the send ceiling
@@ -1191,6 +1197,35 @@ loss cannot establish comparable capacity. MASQUE delivers tunnel data
 in order within one CONNECT stream even over QUIC. Packet loss
 can delay unrelated calls queued on that same stream.
 
+#### Packet loss after the renewal change
+
+**HTTP/2 again delivered the most under loss.** On `0dcfb6aa` with 0.1%
+random loss it verified 47% more small GETs and 34% more 64 KiB
+POSTs per second than WebSocket. HTTP/3 POSTs fell from 67.3 to 6.7/s.
+All 76,532 calls in the 36 trials verified.
+
+| Workload | Tunnel | Configured loss | Valid / attempted | Valid/s | p99 | Queue drops |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| GET | WebSocket | 0% | 12,412 / 12,412 | 228.2 | 322 ms | 0 |
+| GET | WebSocket | 0.1% | 5,763 / 5,763 | 103.1 | 709 ms | 78 |
+| GET | MASQUE HTTP/2 | 0% | 12,519 / 12,519 | 229.3 | 303 ms | 0 |
+| GET | MASQUE HTTP/2 | 0.1% | 8,260 / 8,260 | 151.2 | 551 ms | 103 |
+| GET | MASQUE HTTP/3 | 0% | 12,437 / 12,437 | 227.9 | 373 ms | 0 |
+| GET | MASQUE HTTP/3 | 0.1% | 7,627 / 7,627 | 135.8 | 564 ms | 63 |
+| POST | WebSocket | 0% | 4,200 / 4,200 | 76.9 | 212 ms | 0 |
+| POST | WebSocket | 0.1% | 2,165 / 2,165 | 37.1 | 709 ms | 70 |
+| POST | MASQUE HTTP/2 | 0% | 4,200 / 4,200 | 76.9 | 210 ms | 0 |
+| POST | MASQUE HTTP/2 | 0.1% | 2,767 / 2,767 | 49.5 | 578 ms | 60 |
+| POST | MASQUE HTTP/3 | 0% | 3,643 / 3,643 | 67.3 | 413 ms | 0 |
+| POST | MASQUE HTTP/3 | 0.1% | 539 / 539 | 6.7 | 3,461 ms | 74 |
+
+**This setup is harder on HTTP/3 than a normal link.** The 65,535-byte
+MTU let queued packets average 4,334 bytes on WebSocket and 5,904 on
+HTTP/2 in the POST trials with loss. HTTP/3 averaged 1,318. Loss
+applies per packet, so HTTP/3 lost 877 packets per GB sent, versus 229
+on WebSocket and 155 on HTTP/2. Repeat this with a 1,500-byte MTU
+([M6-C809](tasks.md)) before choosing a transport from these rates.
+
 ### An exit lost during HTTP/2 recovery
 
 We added test-only counters to `9ef8a154` and repeated the 248-call
@@ -1437,6 +1472,36 @@ openings, 59 other requests never dispatched and one recovery.
 The last 242 replies arrived in seconds 51 and 52. The final probe
 passed, but the scheduled rotation never started. This is a
 separate observation from the [earlier HTTP/2 failure](#scheduled-handovers-at-248-requests-in-flight).
+
+#### Rotation after the renewal change
+
+**WebSocket and HTTP/2 averaged over 1,000/s in all three rounds.
+HTTP/3 missed in all three.** On `0dcfb6aa` we repeated the 335-second
+plan three times with 248 GETs in flight and 100 ms of packet delay each
+way. The caller verified 3,182,631 of 3,182,643 calls.
+
+| Round | Transport | Verified / attempted | Verified/s | p99 ms | Full seconds at 1,000/s | Admitted / held | Failed |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | WebSocket | 371,680 / 371,681 | 1,108.81 | 209 | 329 / 335 | 246 / 246 | 1 |
+| 1 | MASQUE HTTP/2 | 370,160 / 370,160 | 1,104.28 | 210 | 328 / 335 | 246 / 246 | 0 |
+| 1 | MASQUE HTTP/3 | 313,104 / 313,104 | 934.01 | 397 | 123 / 335 | 243 / 243 | 0 |
+| 2 | WebSocket | 371,547 / 371,552 | 1,108.42 | 209 | 329 / 335 | 244 / 244 | 5 |
+| 2 | MASQUE HTTP/2 | 367,168 / 367,169 | 1,095.35 | 210 | 324 / 335 | 246 / 246 | 1 |
+| 2 | MASQUE HTTP/3 | 322,122 / 322,125 | 960.92 | 368 | 147 / 335 | 247 / 247 | 3 |
+| 3 | WebSocket | 371,109 / 371,109 | 1,107.12 | 209 | 329 / 335 | 247 / 247 | 0 |
+| 3 | MASQUE HTTP/2 | 371,745 / 371,745 | 1,109.01 | 208 | 329 / 335 | 243 / 243 | 0 |
+| 3 | MASQUE HTTP/3 | 323,996 / 323,998 | 966.56 | 353 | 154 / 335 | 181 / 181 | 2 |
+
+Both exits rotated once per trial without recovery. All 2,143 held calls
+were admitted. Receipts and finished responses matched the verified
+replies. The queues dropped no packets and the VM recorded no UDP receive
+errors. Six clock changes were recorded, none of them backwards.
+
+**Twelve GETs failed** across five of the nine trials. The exit rejected
+five, four never dispatched and three streams were interrupted. One
+failure came within ten seconds of a rotation. The cause is open in
+[M6-C807](tasks.md). HTTP/3 fell below 1,000/s in more than half of the
+seconds in every round, so the rotation alone does not explain its rate.
 
 ### How much of the POST rate depends on TCP buffers?
 
@@ -2726,6 +2791,32 @@ replies in each run. The VM recorded 39 clock changes, 17 backward
 readings and 36,898 TCP retransmissions, with no delay queue drops.
 None of these four trials met the goal.
 
+##### Rotation with the higher ceilings after the renewal change
+
+**HTTP/2 averaged over 1,000/s at both settings. WebSocket averaged
+about half that.** We repeated the four trials on `0dcfb6aa` with
+64 MiB send and receive ceilings and 64 KiB each way.
+
+| Transport | Concurrent | Verified / attempted | Valid/s | p99 ms | Seconds at 1,000/s | Uncertain POSTs | Admitted / held |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| WebSocket | 240 | 171,874 / 171,874 | 511.85 | 815 | 0/335 | 0 | 240 / 240 |
+| MASQUE HTTP/2 | 240 | 344,047 / 344,047 | 1,026.22 | 559 | 291/335 | 0 | 232 / 232 |
+| MASQUE HTTP/2 | 252 | 365,028 / 365,028 | 1,088.96 | 224 | 330/335 | 0 | 236 / 236 |
+| WebSocket | 252 | 168,208 / 168,225 | 501.81 | 2,255 | 36/335 | 0 | 36 / 53 |
+
+All 1,049,157 verified replies matched service receipts. Each exit
+rotated once without recovery. At 252 in flight, 17 WebSocket calls
+waited past the hold limit and were refused with `ROTATION_FREEZE`
+before dispatch. The WebSocket trials used under 30% of the VM's CPU,
+so processing capacity does not explain their rate. The kernel counted
+972 and 2,074 TCP retransmissions on WebSocket and 1,015 and 1,002 on
+HTTP/2, with no drops at the delay queue.
+
+This is one trial per setting. WebSocket varied between 186.5 and
+928.3/s in the [shorter runs](#repeating-the-64-mib-comparison), so
+these four trials cannot establish a fixed gap. [M6-C810](tasks.md)
+tracks the slow WebSocket trials and the refused calls.
+
 #### An interrupted session with 252 calls in flight
 
 One separate WebSocket diagnostic with the higher ceilings verified
@@ -2826,6 +2917,33 @@ downstream UDP datagrams of 1,200 bytes, excluding 50 at each end
 and counting 28 bytes of IPv4 and UDP headers per packet. Keep
 the application delay fixture off when using packet delay.
 
+#### The 20 Mbit/s link after the renewal change
+
+We repeated all 36 trials on `0dcfb6aa`. The calibration measured
+19.78 Mbit/s from the exit and 100.0 Mbit/s towards it. Entries are
+median verified replies/s, with failed calls across three rounds in
+parentheses.
+
+| Body | In flight | WebSocket | MASQUE HTTP/2 | MASQUE HTTP/3 |
+| --- | ---: | ---: | ---: | ---: |
+| 256 B reply | 232 | 1,009 (0) | 1,040 (0) | 971 (5) |
+| 64 KiB each way | 16 | 35.50 (0) | 35.50 (0) | 28.01 (0) |
+| 1 MiB request | 8 | 7.709 (0) | 8.212 (0) | 8.422 (2) |
+| 4 MiB reply | 2 | 0.538 (0) | 0.535 (0) | 0.515 (0) |
+
+The caller verified 283,844 of 283,851 calls. All seven failures were on
+HTTP/3 and no POST had an unknown outcome. Five of the nine small GET
+trials averaged over 1,000/s: all three on HTTP/2 and two on WebSocket.
+The link cannot carry 1,000/s at the other three sizes.
+
+**Keep one stalled trial in view.** The first HTTP/3 upload verified
+30 of 32 calls at 0.854/s. Its two repeats reached 8.644 and 8.422/s,
+so the median hides it. The relay held up to 7.95 MB in its queue while
+the link carried 40.3 MB in 35 seconds. The network recorded no drops,
+UDP receive errors or clock changes, and the VM was 4% busy. A sender
+holding back would fit those counts, but the reports do not record
+congestion state. [M6-C808](tasks.md) tracks the cause.
+
 ## Staying connected through rotation
 
 ### Pinned exit after the renewal change
@@ -2873,6 +2991,50 @@ mean latency was 206, 302 and 567 ms respectively. Most of the
 difference was on that return path. By contrast, for the 1 MiB
 uploads all three spent 310–320 ms getting to the service and
 another 205–211 ms delivering the request body.
+
+### Two busy exits after the renewal change
+
+**All 3,651,261 replies verified with both exits busy.** Four of the
+twelve trials averaged 1,000/s on each exit. WebSocket did so for
+256 B replies and 64 KiB each way. Both MASQUE transports did so for
+256 B replies only. No pair held 1,000/s on both exits for all 335
+seconds.
+
+We ran one 335-second trial per cell on `0dcfb6aa`. The caller selected
+the group and the relay split the calls between A and B. Each exit
+rotated once in every trial. There were no recoveries, refused openings
+or uncertain POSTs. The relay admitted all 2,620 held calls. Service
+receipts and finished responses matched the verified replies on each
+exit.
+
+| Workload | Transport | Verified / attempted | A / B verified/s | p99 ms | Both at 1,000/s | Admitted / held | CPU ms/reply |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 B reply | WebSocket | 741,755 / 741,755 | 1,106.44 / 1,106.42 | 219 | 322 / 335 | 443 / 443 | 1.76 |
+| 256 B reply | MASQUE HTTP/2 | 747,060 / 747,060 | 1,114.34 / 1,114.34 | 208 | 331 / 335 | 443 / 443 | 2.28 |
+| 256 B reply | MASQUE HTTP/3 | 702,659 / 702,659 | 1,048.13 / 1,047.90 | 245 | 324 / 335 | 404 / 404 | 2.65 |
+| 64 KiB each way | WebSocket | 732,893 / 732,893 | 1,093.61 / 1,092.80 | 217 | 330 / 335 | 466 / 466 | 2.23 |
+| 64 KiB each way | MASQUE HTTP/2 | 448,471 / 448,471 | 669.17 / 668.61 | 401 | 0 / 335 | 417 / 417 | 3.90 |
+| 64 KiB each way | MASQUE HTTP/3 | 204,646 / 204,646 | 281.09 / 327.83 | 1,444 | 0 / 335 | 447 / 447 | 6.84 |
+| 1 MiB upload | WebSocket | 16,934 / 16,934 | 25.25 / 25.21 | 652 | 0 / 335 | 0 / 0 | 10.76 |
+| 1 MiB upload | MASQUE HTTP/2 | 17,396 / 17,396 | 25.92 / 25.92 | 626 | 0 / 335 | 0 / 0 | 14.16 |
+| 1 MiB upload | MASQUE HTTP/3 | 15,338 / 15,338 | 22.86 / 22.84 | 1,071 | 0 / 335 | 0 / 0 | 31.53 |
+| 4 MiB reply | WebSocket | 8,888 / 8,888 | 13.26 / 13.22 | 1,277 | 0 / 335 | 0 / 0 | 24.00 |
+| 4 MiB reply | MASQUE HTTP/2 | 8,964 / 8,964 | 13.33 / 13.35 | 1,251 | 0 / 335 | 0 / 0 | 40.04 |
+| 4 MiB reply | MASQUE HTTP/3 | 6,257 / 6,257 | 9.31 / 9.29 | 2,109 | 0 / 335 | 0 / 0 | 118.97 |
+
+The 256 B test used 464 calls in flight across the pair and the 64 KiB
+test 480, both on Small-256. The last two sizes used Bulk-64 with 32 in
+flight. A second counts only when both exits reached 1,000/s in it.
+CPU adds the relay and both exits. The Mac added 100 ms of delay each
+way and kept TCP acknowledgements local.
+
+* **The bulk trials could not have met the target.** Each exit had
+  about 16 calls in flight. At 200 ms that allows at most 80 calls/s
+  even when every call takes one round trip. Test the target at a higher
+  concurrency before drawing a conclusion about capacity.
+* **These are single trials on a shared Mac.** macOS file syncing used
+  about one core during much of the series. Treat small differences
+  between transports as noise. A busy pair does not test failover.
 
 ### Earlier trial settings
 
