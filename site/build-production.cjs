@@ -401,6 +401,7 @@ function directComparison() {
   return `<details class="credit-model fleet-evidence direct-comparison" id="direct-transports">
     <summary>Compare WebSocket and MASQUE</summary>
     <p><strong>Choosing a transport for a distant laptop?</strong> Start with WebSocket. On a simulated direct 200 ms link with 64 concurrent 64 KiB POSTs, it delivered 209/s at 426 ms p99. <a href="#packet-concurrency">Compare all three with packet delay</a> or <a href="#packet-windows">check the TCP limits</a>.</p>
+    <p><strong>Are the caller and the exit both far from the relay?</strong> With 200 ms on each side, one exit <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#when-the-caller-is-also-far-away">completed 1,000 calls/s in every full second</a> of a 60-second local run over WebSocket and over HTTP/2 MASQUE. Each call carried 64 KiB each way and the median was 403 ms. HTTP/3 did not hold that rate with 256 B replies. The test had no packet loss and no rotation.</p>
     <p>The first comparison shows local macOS tests on one M1 Pro laptop. The caller used HTTP/2 and pinned every request to the same exit. Each value is the median of three runs per transport on <code>0dcfb6aa</code>. <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/http-distance.md#measurements-with-the-duplex-relay">All 1,307,201 replies</a> matched the origin counts.</p>
     <label class="fleet-run" hidden>Test conditions<select data-direct-run>${options}</select></label>
     <div aria-live="polite">${directResults.map(table).join('')}</div>

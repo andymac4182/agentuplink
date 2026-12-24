@@ -3630,7 +3630,8 @@ run**, with 64 KiB in each direction. Starts were paced at 1,050/s.
 | 256 B reply, HTTP/2 MASQUE, 15 s | Current | 1,022 | 402 ms | 403 ms | 2 of 15,748 |
 | 256 B reply, HTTP/3 MASQUE | Current | Not sustained | 1,113 ms | 1,459 ms | 339 of 621 |
 
-The average includes the partial first and last seconds. Every refusal
+The previous build has none of the changes listed below. The average
+includes the partial first and last seconds. Every refusal
 was `ADMISSION_LIMIT`, before dispatch. Previous builds could already
 carry the 256 B load.
 
@@ -3650,12 +3651,13 @@ concurrency, two eight-second trials per build in ABBA order:
 | 1 MiB upload, WebSocket | 16 | 1,070 ms | 860 ms |
 | 4 MiB reply, WebSocket | 1 | 1,485 ms | 858 ms |
 
-Here the previous build is `9d22473f`, which already includes the first
+In this table the previous build is `9d22473f`, which already includes the first
 three changes below. Before them a 1 MiB upload took 841 ms.
 Eight simultaneous 4 MiB replies gained little, from 4.0 to 4.2/s,
 because they share one 32 MiB pool.
 
-These changes apply with `--http-window-large-pool` and `small-256`:
+All runs used the matched `small-256` profile, which sets 1 MiB windows
+and a 32 MiB pool. The changes since the previous build are:
 
 * Up to 32 caller HTTP/2 connections each get 8 MiB of upload credit and
   256 requests. Later connections keep 1 MiB and 100 requests.
