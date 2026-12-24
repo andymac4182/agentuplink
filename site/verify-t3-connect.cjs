@@ -29,8 +29,8 @@ module.exports = async ({ open, url, shots, fits, background, tokens }) => {
       assert.equal(await tabs.count(), scenes.length);
 
       // Every step names both sides, marks something and leaves the diagram in place.
-      const tops = new Set();
       for (const [index, scene] of scenes.entries()) {
+        const tops = new Set();
         await tabs.nth(index).click();
         for (const seq of ['main', 'alt']) {
           const buttons = page.locator(`.ax-scene:visible [data-seq="${seq}"] .ax-step-btn`);
@@ -51,9 +51,9 @@ module.exports = async ({ open, url, shots, fits, background, tokens }) => {
             tops.add(report.top);
           }
         }
+        assert.equal(tops.size, 1, `diagram moved between steps of ${scene.id} at ${width}: ${[...tops]}`);
         assert(await fits(page), `T3 Connect ${scene.id} overflows at ${width}`);
       }
-      assert.equal(tops.size, 1, `diagram moved between steps at ${width}: ${[...tops]}`);
 
       // The switch renames the parts and nothing else.
       await tabs.nth(2).click();

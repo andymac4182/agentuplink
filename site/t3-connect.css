@@ -14,6 +14,9 @@
 @container (min-width: 480px) { .tc .ax-caption { min-height: 16.5em; } }
 @container (min-width: 760px) { .tc .ax-caption { min-height: 13.5em; } }
 
+/* Two views have no control of their own, so their row closes up. */
+.tc .ax-controls:not(:has(> :not([hidden]))) { display: none; }
+
 /* Created by t3-connect.js */
 .tc-switch { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); margin: 0 0 var(--sp-4); }
 .tc-switch-label { font-size: var(--fs-sm); color: var(--text-muted); margin-right: var(--sp-1); }

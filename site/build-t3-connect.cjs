@@ -370,7 +370,7 @@ function render({ code, table, note }) {
   return `
     <p class="lede">T3 Connect lets you use T3 Code from your other devices. An Agent Uplink relay can be the server behind it. People sign in with your provider, your Redis keeps the records, and your relay carries the traffic.</p>
     ${note('<strong>New, and early.</strong> T3 Connect is off until you turn it on in the relay\'s configuration. Releases made before 25 December 2026 don\'t have it, the connector is built from source, and the live demo doesn\'t run it.')}
-    <p>T3 Code is made by T3 Tools, Inc. Agent Uplink is a separate project that implements T3 Connect's public contract. T3 doesn't run or endorse it.</p>
+    <p>T3 Code is made by T3 Tools Inc. Agent Uplink is a separate project that implements T3 Connect's public contract. T3 doesn't run or endorse it.</p>
     ${diagram()}
     <h2 id="compare">What replaces what</h2>
     <p>T3's own setup is built from hosted services, mostly Cloudflare's. On Agent Uplink one relay does those jobs.</p>
