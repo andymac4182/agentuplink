@@ -3225,7 +3225,8 @@ async fn m6c31_day2_catalog_changes_take_effect_on_a_serving_relay() {
 // ---------------------------------------------------------------------------
 
 /// The Redis image the gate runs (the Fly Redis image's base), pinned by
-/// digest as the M1 and M7 restart gates pin it.
+/// digest as the M1 and M7 restart gates pin it.  CI names the registry that
+/// served it in `TUNNEL_TEST_REDIS_IMAGE`.
 const M6C65_REDIS_IMAGE: &str = "public.ecr.aws/docker/library/redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798";
 /// Continuity interval the gate configures (`redis_restart_continuity_seconds`).
 const M6C65_CONTINUITY_SECONDS: u64 = 1;
@@ -3300,6 +3301,7 @@ impl DockerRedis {
             self.generation
         );
         let publish = format!("127.0.0.1:{}:6379/tcp", self.port);
+        let image = std::env::var("TUNNEL_TEST_REDIS_IMAGE");
         let mut args = vec![
             "create",
             "--name",
@@ -3310,7 +3312,7 @@ impl DockerRedis {
             &publish,
             "--memory",
             "256m",
-            M6C65_REDIS_IMAGE,
+            image.as_deref().unwrap_or(M6C65_REDIS_IMAGE),
             "redis-server",
             "--protected-mode",
             "no",

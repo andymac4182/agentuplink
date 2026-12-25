@@ -323,19 +323,6 @@ jobs:
     runs-on: ubuntu-latest
     # The M6-C65 restart gate adds a test build and about five minutes.
     timeout-minutes: 40
-    # A registry quota can fail container startup before the first step.
-    # On reruns use the same digest from Docker Hub for this service.
-    services: &redis-services
-      redis:
-        image: ${{ github.run_attempt == '1' && 'public.ecr.aws/docker' || 'docker.io' }}/library/redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 2s
-          --health-timeout 2s
-          --health-retries 20
-          --memory 256m
     env:
       RUST_LOG: info
       TEST_REDIS_URL: redis://127.0.0.1:6379/
@@ -345,6 +332,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - uses: ./.github/actions/start-redis
       - name: Install Rust 1.100.1
         run: rustup toolchain install 1.100.1 --profile minimal
       - name: Build runnable workspace binaries
@@ -438,7 +426,6 @@ jobs:
     name: M2 rotation and recovery (Redis)
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    services: *redis-services
     env:
       RUST_LOG: info
       TEST_REDIS_URL: redis://127.0.0.1:6379/
@@ -447,6 +434,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - uses: ./.github/actions/start-redis
       - name: Install Rust 1.100.1
         run: rustup toolchain install 1.100.1 --profile minimal
       - name: Verify accelerated rotations and transport faults
@@ -458,7 +446,6 @@ jobs:
     name: Device MASQUE over UDP and TCP (Redis)
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    services: *redis-services
     env:
       RUST_LOG: info
       TEST_REDIS_URL: redis://127.0.0.1:6379/
@@ -467,6 +454,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - uses: ./.github/actions/start-redis
       - name: Install Rust 1.100.1
         run: rustup toolchain install 1.100.1 --profile minimal
       - name: Build the device transport harness
@@ -490,7 +478,6 @@ jobs:
     name: M7 integration and Redis acceptance (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    services: *redis-services
     env:
       RUST_LOG: info
       TEST_REDIS_URL: redis://127.0.0.1:6379/
@@ -499,6 +486,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - uses: ./.github/actions/start-redis
       - name: Install Rust 1.100.1
         run: rustup toolchain install 1.100.1 --profile minimal
       - name: Run M7 harness and Redis acceptance gates
@@ -519,7 +507,6 @@ jobs:
     name: M3 MCP and http-forward acceptance (Linux, Redis)
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    services: *redis-services
     env:
       # `rmcp`, the MCP SDK the cloud-client gate drives as its consumer, logs
       # every notification it receives in full at `info`, which printed the
@@ -532,6 +519,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - uses: ./.github/actions/start-redis
       - name: Bootstrap pinned OpenSSL 3.5.10 for ML-DSA fixtures
         uses: ./.github/actions/setup-openssl-35
       - name: Install Rust 1.100.1
@@ -577,7 +565,6 @@ jobs:
     name: M4 filesystem harness gates (Linux, Redis)
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    services: *redis-services
     env:
       RUST_LOG: info
       TEST_REDIS_URL: redis://127.0.0.1:6379/
@@ -587,6 +574,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - uses: ./.github/actions/start-redis
       - name: Bootstrap pinned OpenSSL 3.5.10 for ML-DSA fixtures
         uses: ./.github/actions/setup-openssl-35
       - name: Install Rust 1.100.1
@@ -671,7 +659,6 @@ jobs:
     name: M0 cross-milestone payload scan (Linux, Redis)
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    services: *redis-services
     env:
       TEST_REDIS_URL: redis://127.0.0.1:6379/
       TUNNEL_CATALOG_REDIS_URL: redis://127.0.0.1:6379/
@@ -680,6 +667,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - uses: ./.github/actions/start-redis
       - name: Install Rust 1.100.1
         run: rustup toolchain install 1.100.1 --profile minimal
       # verify-m4-fs-client-e2e runs the shared TypeScript client's sources
@@ -793,7 +781,6 @@ jobs:
     # About four minutes of scenario (bounded at 15 by the harness) after a
     # cold build of the relay, the authority, both addons and the test.
     timeout-minutes: 45
-    services: *redis-services
     env:
       TEST_REDIS_URL: redis://127.0.0.1:6379/
       CARGO_PROFILE_DEV_STRIP: none
@@ -802,6 +789,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - uses: ./.github/actions/start-redis
       - name: Install Rust 1.100.1
         run: rustup toolchain install 1.100.1 --profile minimal
       - name: Install Node 24

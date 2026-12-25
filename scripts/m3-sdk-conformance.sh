@@ -51,7 +51,7 @@ REFERENCE_COMMIT=21a9a2febd7100d7c17ac1021ee7f2ed9f66a1e0   # conformance 0.1.16
 REFERENCE_SHA256=1b81d249da3ac9261980fc76401585446325f5a77e393fd87646f1d8bbfea680
 REFERENCE_URL=https://raw.githubusercontent.com/modelcontextprotocol/conformance/$REFERENCE_COMMIT/examples/servers/typescript/everything-server.ts
 # The CI Redis image, by digest.
-REDIS_IMAGE=${M3SC_REDIS_IMAGE:-public.ecr.aws/docker/library/redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798}
+REDIS_IMAGE=${M3SC_REDIS_IMAGE:-${TUNNEL_TEST_REDIS_IMAGE:-public.ecr.aws/docker/library/redis:8.4.0-alpine@sha256:6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798}}
 # Fewer active scenarios than this means the suite did not really run. The
 # stable CLI lists two additional pending scenarios; the gate invokes the
 # active suite explicitly below.
