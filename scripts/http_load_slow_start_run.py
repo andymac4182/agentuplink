@@ -16,7 +16,7 @@ from http_load_packet_probe import (
     CALLER_PORT, LOOPBACK, PORT, calibrate, check_namespace, check_tcp_defaults, counters, echo_samples,
     query, require, tcp_settings,
 )
-from http_load_slow_start_plan import FAR, FLOW_PORT, JITTER_MS, LINKS, load_args
+from http_load_slow_start_plan import FAR, FLOW_PORT, JITTER_MS, LINKS, STARTED, load_args
 
 ALGORITHMS = ("cubic", "reno", "bbr")
 HYSTART = ("TCPHystartTrainDetect", "TCPHystartTrainCwnd", "TCPHystartDelayDetect", "TCPHystartDelayCwnd")
@@ -267,12 +267,18 @@ def summarize_calls(trial, report):
                 recoveries=(step.get("recoveries") or {}).get("a"), tcpStart=step.get("tcpStart"))
 
 
-def measure(trial):
+class Broken(Exception):
+    """The trial started and then failed. The setting may be the reason, so the trial counts."""
+
+    def __init__(self, reason, calls=None):
+        super().__init__(reason)
+        self.result = dict(broken=reason, calls=calls)
+
+
+def measure(trial, calibration, before):
     link = trial["link"]
-    calibration = prepare(link)
     shape = LINKS.get(link)
-    before = counters("far") if link == FAR else shape_counters(shape)
-    flow = None
+    flow, stopped = None, False
     with tempfile.TemporaryDirectory(dir="/tmp") as root, observe() as raw:
         if shape and shape.flow:
             flow = subprocess.Popen([sys.executable, "-IB", "scripts/http_load_packet_run.py", "slow-start-flow", "-"],
@@ -283,26 +289,53 @@ def measure(trial):
                        "--out", str(path), "--connection", "h2", "--selector", "a", "--path-timing",
                        "--device-port", str(PORT), *(["--caller-port", str(CALLER_PORT)] if link == FAR else []),
                        *load_args(trial)]
-            result = subprocess.run(command, stdout=sys.stderr, timeout=trial["seconds"] + 180)
-            require(result.returncode in (0, 1), "The load could not run")
-            report = json.loads((path / "report.json").read_bytes())
-            require(flow is None or flow.poll() is None, "The other flow stopped early")
+            try:
+                code = subprocess.run(command, stdout=sys.stderr, timeout=trial["seconds"] + 180).returncode
+                report = json.loads((path / "report.json").read_bytes())
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                raise Broken("LOAD_UNFINISHED") from error
+            stopped = flow is not None and flow.poll() is not None
         finally:
             if flow:
                 flow.kill()
                 flow.wait()
+    if code not in (0, 1) or not report["steps"]:
+        raise Broken("NO_LOAD")
+    calls = None
+    try:
+        calls = summarize_calls(trial, report)
+        if "WARMUP" in report["steps"][0]["failures"]:
+            raise Broken("WARMUP", calls)
+        if stopped:
+            raise Broken("FLOW_STOPPED", calls)
+        return dict(calls=calls, **figures(trial, report, raw, before, flow is not None), calibration=calibration)
+    except (OSError, LookupError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        print(str(error) if isinstance(error, RuntimeError) else "Could not read the measurement", file=sys.stderr)
+        raise Broken("MEASUREMENT", calls) from error
+
+
+def figures(trial, report, raw, before, flow):
     require(len(report["steps"]) == 1 and report["tcpSlowStart"] == trial["arm"]
             and report["tunnelTransport"] == trial["transport"], "Unexpected load report")
     step = report["steps"][0]
     start = step["testResourceStartNs"]
     end = start + min(trial["seconds"] * 10**9, int(step["elapsedMs"] * 1e6))
     samples = [(when, parse_sockets(sockets)) for when, sockets, _ in raw]
-    return dict(calls=summarize_calls(trial, report), sockets=reduce_sockets(samples, start, end, flow=flow is not None),
+    return dict(sockets=reduce_sockets(samples, start, end, flow=flow),
                 kernel=kernel_delta([(when, parse_kernel(text)) for when, _, text in raw], start, end),
-                link=drops(link, before), samples=len(raw), calibration=calibration,
-                binarySha256=report["binarySha256"])
+                link=drops(trial["link"], before), samples=len(raw), binarySha256=report["binarySha256"])
 
 
 def main(text):
+    """Print one line when the link is ready, and one with the result. Only what comes before is setup."""
+    def say(value):
+        print(json.dumps([trial["tag"], value], separators=(",", ":"), allow_nan=False), flush=True)
+
     trial = json.loads(text)
-    print(json.dumps([trial["tag"], measure(trial)], separators=(",", ":"), allow_nan=False), flush=True)
+    calibration = prepare(trial["link"])
+    before = counters("far") if trial["link"] == FAR else shape_counters(LINKS[trial["link"]])
+    say(STARTED)
+    try:
+        say(measure(trial, calibration, before))
+    except Broken as error:
+        say(error.result)

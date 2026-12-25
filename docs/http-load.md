@@ -467,7 +467,8 @@ python3 -IB scripts/http-load-packets.py slow-start report target/slow-start-mai
 `main` takes about 75 minutes, `confirm` about 95, and each link of `harm`
 about 28. Use `--links 100m-deep,1g-deep` to run some links only, each time with a
 new `--out`. `--minutes 60` starts no trial after an hour. `--resume` with the
-same `--out` continues, and repeats trials whose setup failed. Choose
+same `--out` continues, and runs again every trial that has no result. It
+refuses a changed image or script, so do not edit the scripts in between. Choose
 `--blocks` before the first trial, never after seeing results.
 
 Run nothing else on the host. Do not use `--cpus` for a comparison: with
@@ -486,7 +487,8 @@ three CPUs the load itself is the limit.
 Only the exit's leg is shaped, except on `far`. Every packet is one segment of
 at most 1,500 bytes, so each loss and each place in a queue is one real packet.
 
-**What decides.** A trial fails when it refuses more than 1,000 calls.
+**What decides.** A trial fails when it refuses more than 1,000 calls. With the
+setting on it also fails when it breaks.
 
 - `main` passes with a two-sided Fisher p under 0.05, fewer failures with the
   setting on, and at most one of them.
@@ -497,8 +499,23 @@ at most 1,500 bytes, so each loss and each place in a queue is one real packet.
   the whole run, before the return to CUBIC and after it.
 
 An `ssthresh` under 2,000 packets is counted on its own. It is the suspected
-cause, not a failure. There is no verdict with a missing trial, one that was cut short, or fewer
-blocks than the stage has.
+cause, not a failure. There is no verdict with a missing trial or fewer blocks
+than the stage has.
+
+**When a trial goes wrong.** The setting may be the reason, so doubt counts
+against it. The run prints `BROKEN` or `VOID` with one of these reasons:
+
+| Reason | Meaning | What happens |
+| --- | --- | --- |
+| `SETUP` | Docker or the link failed before the relay started | No result. `--resume` runs the trial again |
+| `STOPPED`, `TIMEOUT`, `UNREADABLE` | The container started the trial and then gave no usable result | `--resume` runs it again. With the setting on, that case gets no verdict any more |
+| `NO_LOAD`, `LOAD_UNFINISHED`, `WARMUP` | An exit was not ready, the load did not finish, or an untimed first call failed | A broken trial. It is not run again |
+| `CUT_SHORT` | A fatal error ended the load early | The same |
+| `MEASUREMENT`, `FLOW_STOPPED` | The figures could not be read, or the other flow ended early | The same |
+
+A broken trial has no figures in the medians. With the setting off it does not
+count as a failure, because that would favour the setting. A `harm` case
+leaves out its pair, and allows two such pairs.
 
 **What is saved.** `trials.jsonl` has one line per trial. It holds refused and
 other failed calls, answers in each second, p50 and p99, retransmits, queue

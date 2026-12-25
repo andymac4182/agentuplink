@@ -245,6 +245,55 @@ class Observations(unittest.TestCase):
                          (4, 2, [1, 0, 2], ["REQUEST_ERRORS"]))
 
 
+class Failures(unittest.TestCase):
+    """What a trial inside the container prints when something goes wrong."""
+
+    STEP = dict(attempted=0, ok=0, elapsedMs=.001, errors={}, intervals=[], latencyMs=dict(p50=None, p99=None),
+                failures=["WARMUP", "STREAM_LIMIT", "INCOMPLETE_RUN"], recoveries=dict(a=0))
+
+    def lines(self, *, prepare=lambda _: {}, report=None, code=1, error=None):
+        trial = plan.trials("harm", 1, links=["clean-200"])[0]
+
+        def fake(command, **_):
+            if error:
+                raise error
+            if report is not None:
+                out = Path(command[command.index("--out") + 1])
+                out.mkdir()
+                (out / "report.json").write_text(json.dumps(dict(
+                    tcpSlowStart=trial["arm"], tunnelTransport=trial["transport"], binarySha256={}, steps=report)))
+            return SimpleNamespace(returncode=code)
+        output = io.StringIO()
+        with patch.object(run, "prepare", side_effect=prepare), patch.object(run, "shape_counters", return_value={}), \
+                patch.object(run, "read_sample", side_effect=OSError), patch.object(run.subprocess, "run", fake), \
+                redirect_stdout(output), redirect_stderr(io.StringIO()):
+            try:
+                run.main(json.dumps(trial))
+            except RuntimeError:
+                pass
+        found = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertTrue(all(tag == trial["tag"] for tag, _ in found))
+        return [value for _, value in found]
+
+    def test_a_bad_link_prints_nothing(self):
+        def bad(_):
+            raise RuntimeError("Incorrect link delay")
+        self.assertEqual(self.lines(prepare=bad), [])
+
+    def test_every_failure_after_the_start_is_a_result(self):
+        late = dict(self.STEP, attempted=5, ok=3, errors=dict(STREAM_LIMIT=2), failures=["REQUEST_ERRORS"])
+        for options, reason, refused in (
+                (dict(report=[self.STEP]), "WARMUP", 0), (dict(report=[]), "NO_LOAD", None),
+                (dict(report=[late], code=2), "NO_LOAD", None), (dict(code=2), "LOAD_UNFINISHED", None),
+                (dict(error=subprocess.TimeoutExpired("x", 1)), "LOAD_UNFINISHED", None),
+                # The load is complete, but its start is missing.
+                (dict(report=[late]), "MEASUREMENT", 2)):
+            with self.subTest(reason=reason):
+                started, found = self.lines(**options)
+                self.assertEqual((started, found["broken"]), (plan.STARTED, reason))
+                self.assertEqual(found["calls"] and found["calls"]["refused"], refused)
+
+
 def result(trial, *, refused=0, rate=1050, p99=700.0, ssthresh=None, algorithms=None, failures=(), short=False,
            flow=None):
     seconds = trial["seconds"]
@@ -303,16 +352,65 @@ class Reports(unittest.TestCase):
             with self.subTest(old=old, new=new):
                 self.assertEqual("**PASS.**" in self.saved("main", failing(old, new)), passed)
 
-    def test_no_verdict_from_missing_or_short_trials(self):
+    def test_no_verdict_from_missing_trials(self):
         listed = plan.trials("main", 1)
-        void = [dict(tag=listed[0]["tag"], result=None)]
-        for text in (self.saved("main", result, skip=1, extra=void),
-                     self.saved("main", lambda t: result(t, short=t["block"] == 1))):
-            self.assertIn("**No verdict yet.**", text)
-            self.assertNotIn("PASS", text)
-        self.assertIn(f"{listed[0]['arm']} 1", self.saved("main", result, skip=1, extra=void))
+        void = [dict(tag=listed[0]["tag"], result=None, void="SETUP")]
+        text = self.saved("main", result, skip=1, extra=void)
+        self.assertIn("**No verdict yet.** 1 planned", text)
+        self.assertNotIn("PASS", text)
+        self.assertIn(f"{listed[0]['arm']}: SETUP 1", text)
         with self.assertRaises(RuntimeError):
             self.saved("main", result, extra=[dict(tag=listed[0]["tag"], result=result(listed[0]))])
+
+    def test_a_trial_that_started_and_left_no_result_withholds_the_verdict(self):
+        def voids(stage, arm, reason, **options):
+            tag = next(t["tag"] for t in plan.trials(stage, 1, **options) if t["arm"] == arm)
+            return self.saved(stage, self.better, extra=[dict(tag=tag, result=None, **reason)] * 40, **options)
+        for stage in ("main", "confirm"):
+            for reason in (dict(void="STOPPED"), dict(void="TIMEOUT"), {}):
+                text = voids(stage, "until-loss", reason)
+                self.assertIn("**No verdict.** Trials with until-loss started and left no result", text)
+                self.assertNotIn("PASS", text)
+            self.assertIn("**PASS.**", voids(stage, "until-loss", dict(void="SETUP")))
+        self.assertIn("**PASS.**", voids("main", "system", dict(void="STOPPED")))
+        # Only the case of the lost trial has no verdict.
+        text = voids("harm", "until-loss", dict(void="STOPPED"), links=["clean-100", "clean-50"])
+        self.assertEqual((text.count("**No verdict.**"), text.count("**PASS.**")), (1, 1))
+
+    @staticmethod
+    def better(trial):
+        """Ten failures with `system`, none with `until-loss`."""
+        return result(trial, refused=2000 * (trial["arm"] == "system" and trial["block"] <= 10))
+
+    def test_a_broken_trial_counts_against_the_setting_only(self):
+        for bad in (lambda t: result(t, short=True), lambda t: dict(broken="WARMUP", calls=None),
+                    lambda t: dict(broken="MEASUREMENT", calls=dict(refused=5))):
+            def broke(arm, blocks):
+                return lambda t: bad(t) if t["arm"] == arm and t["block"] > 60 - blocks else self.better(t)
+            for blocks, failures, passed in ((1, 1, True), (2, 2, False)):
+                text = self.saved("main", broke("until-loss", blocks))
+                self.assertIn(f"10 of 60 with system, {failures} of 60 with until-loss", text)
+                self.assertEqual("**PASS.**" in text, passed)
+            # Broken trials with `system` must not make the setting look better.
+            text = self.saved("main", lambda t: bad(t) if t["arm"] == "system" else result(t))
+            self.assertIn("0 of 60 with system", text)
+            self.assertIn("NOT PASSED", text)
+            text = self.saved("confirm", lambda t: bad(t) if t["block"] == 9 else result(t))
+            self.assertIn("**NOT PASSED.** 1 of 150 trials failed.", text)
+        refused = self.saved("main", lambda t: result(t, short=True, refused=1001) if t["arm"] == "system" else result(t))
+        self.assertIn("60 of 60 with system", refused)
+
+    def test_a_broken_harm_trial(self):
+        def judged(link, arm, blocks):
+            return self.saved("harm", lambda t: dict(broken="NO_LOAD", calls=None)
+                              if t["arm"] == arm and t["block"] <= blocks else result(t, flow=[50] * 30), links=[link])
+        for link in ("100m-deep", "clean-20", "compete"):
+            text = judged(link, "until-loss", 1)
+            self.assertIn("No broken trial with until-loss: NOT MET (NO_LOAD 1)", text)
+            self.assertIn("**NOT PASSED.**", text)
+            self.assertIn("**PASS", judged(link, "system", 2))
+            self.assertIn("**No verdict.** 3 trials with system broke.", judged(link, "system", 3))
+            self.assertIn("**NOT PASSED.**", judged(link, "until-loss", 20))
 
     def test_no_verdict_from_fewer_blocks_than_the_stage_needs(self):
         for stage, options in (("main", {}), ("confirm", {}), ("harm", dict(links=["clean-200"]))):
@@ -377,18 +475,26 @@ class Runs(unittest.TestCase):
                 return SimpleNamespace(returncode=0)
             trial = json.loads(command[command.index("slow-start") + 1])
             started.append(trial["tag"])
-            code = replies.pop(0) if replies else 0
-            return SimpleNamespace(returncode=code, stdout=json.dumps([trial["tag"], result(trial)]).encode())
+            reply = replies.pop(0) if replies else result(trial)
+            if reply == 2:
+                return SimpleNamespace(returncode=2, stdout=b"")
+            lines = json.dumps([trial["tag"], plan.STARTED]) + "\n"
+            if reply == 3:
+                return SimpleNamespace(returncode=137, stdout=lines.encode())
+            if reply == 4:
+                raise subprocess.TimeoutExpired(command, 1, output=lines.encode())
+            lines += json.dumps([trial["tag"], reply]) + "\n"
+            return SimpleNamespace(returncode=0, stdout=lines.encode())
         started = []
         argv = ["run", "main", "--out", str(out), *extra]
         with patch.object(host.subprocess, "run", side_effect=fake), \
-                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                redirect_stdout(io.StringIO()) as self.printed, redirect_stderr(io.StringIO()):
             return host.main(argv, lambda name: name, packets.container, packets.inputs), started
 
     def test_resume_repeats_only_void_trials_and_keeps_the_plan(self):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory) / "run"
-            code, first = self.execute(out, [0, 2, 0], "--blocks", "2")
+            code, first = self.execute(out, [result(plan.trials("main", 1, 2)[0]), 2], "--blocks", "2")
             self.assertEqual((code, len(first)), (1, 4))
             self.assertEqual(self.execute(out, [])[0], 2)  # Never writes over a saved run.
             self.assertEqual(self.execute(out, [], "--resume"), (0, [first[1]]))
@@ -407,6 +513,33 @@ class Runs(unittest.TestCase):
             code, rest = self.execute(out, [], "--resume")
             self.assertEqual((code, len(rest)), (0, 1))
             self.assertNotEqual(first, rest)
+
+    def test_every_attempt_saves_why_it_has_no_result(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "run"
+            warmup = dict(broken="WARMUP", calls=None)
+            code, tags = self.execute(out, [2, 3, 4, warmup], "--blocks", "3")
+            self.assertEqual((code, len(tags)), (1, 6))
+            rows = [json.loads(line) for line in (out / "trials.jsonl").read_text().splitlines()]
+            self.assertEqual([row.get("void") for row in rows], ["SETUP", "STOPPED", "TIMEOUT", None, None, None])
+            printed = self.printed.getvalue().splitlines()
+            self.assertIn("BROKEN WARMUP", printed[3])
+            arms = {t["tag"]: t["arm"] for t in plan.trials("main", 1, 3)}
+            for tag, line, reason in zip(tags, printed, ("SETUP", "STOPPED", "TIMEOUT")):
+                self.assertIn("VOID " + reason, line)
+                self.assertEqual("no verdict now" in line, reason != "SETUP" and arms[tag] == "until-loss")
+            code, again = self.execute(out, [], "--resume")
+            self.assertEqual((code, again), (0, tags[:3]))
+            table = host.per_trial(out).splitlines()
+            self.assertEqual(len(table), 7)
+            self.assertEqual(sum(",WARMUP,," in line for line in table), 1)
+
+    def test_a_trial_cut_short_is_announced(self):
+        with tempfile.TemporaryDirectory() as directory:
+            short = result(plan.trials("main", 1, 1)[0], short=True)
+            code, _ = self.execute(Path(directory) / "run", [short], "--blocks", "1")
+            self.assertEqual(code, 1)
+            self.assertIn("BROKEN CUT_SHORT", self.printed.getvalue())
 
     def test_plan_and_report_never_start_docker(self):
         with patch.object(subprocess, "run") as start, patch.object(subprocess, "Popen") as launch, \

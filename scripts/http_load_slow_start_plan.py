@@ -16,7 +16,10 @@ SLOW_START_SOURCES = ("scripts/http_load_slow_start_plan.py", "scripts/http_load
 REFUSED_LIMIT = 1000  # A trial fails when it refuses more calls than this.
 LOW_SSTHRESH = 2000  # Reported on its own. It is the mechanism, not the failure.
 REACHED_SHARE = .95
+LEFT_OUT = 2  # A harm case may lose this many pairs to a broken trial with `system`.
 SEGMENT_BYTES = 1500
+# The container prints this once the link is ready, before the relay and the exits start.
+STARTED = "started"
 
 
 class Link(NamedTuple):
