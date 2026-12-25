@@ -18,7 +18,8 @@ TCP_LIMIT_MODES = tuple(TCP_LIMITS)
 # The relay is far from both the caller and the exit. Delay each leg.
 TCP_LIMITS["far"] = TCP_LIMITS["wide"]
 SUITES = (*SMOKE_LINKS, "post", "concurrency", "tcp", "tcp-limits", "wide", "edge", "rotate",
-          "wide-rotate", "access", "loss", "h3", "h3-rotate", "far", "far-bulk", "far-rotate")
+          "wide-rotate", "access", "loss", "h3", "h3-rotate", "far", "far-bulk", "far-cold",
+          "far-rotate")
 SOURCES = (
     "scripts/http-load.py", "scripts/http-load.cjs", "scripts/http-load-metrics.cjs",
     "scripts/http-load-report.cjs", "scripts/http-load-origin.cjs", "scripts/http-load-demo.cjs",
@@ -138,6 +139,12 @@ def plan(suite: str) -> list[tuple[str, list[Trial]]]:
         if suite == "far-rotate":
             args = SMALL + calls("medium", 512, 335, 128, 1050, 8) + RAMP + ["--require-rotation"]
             return [("far", series(suite, TRANSPORTS[:2], args))]
+        if suite == "far-cold":
+            # Full load from the first second, on connections that have not
+            # ramped up yet.
+            args = SMALL + calls("medium", 512, 20, 8, 1050, 8)
+            return [("far", [t for i in range(3) for t in
+                             series(f"{suite}-{i+1}", order(i, TRANSPORTS[:2]), args)])]
         cases = [("medium", 512, 128, 1050, 8)] if suite == "far" else [
             ("upload", 16, 8, 1200, 4), ("download", 4, 4, 1200, 4)]
         trials = []

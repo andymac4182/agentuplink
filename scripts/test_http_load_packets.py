@@ -61,7 +61,7 @@ class PacketPlans(unittest.TestCase):
             counts["tcp"] = 12
         counts["tcp-limits"] = 24
         counts.update(dict.fromkeys(SMOKE_LINKS, 3))
-        counts.update({"wide-rotate": 4, "h3": 24, "h3-rotate": 1, "far": 12, "far-bulk": 24, "far-rotate": 2})
+        counts.update({"wide-rotate": 4, "h3": 24, "h3-rotate": 1, "far": 12, "far-bulk": 24, "far-cold": 6, "far-rotate": 2})
         self.assertEqual(set(SUITES), set(counts))
         for suite, expected in counts.items():
             tags = set()
