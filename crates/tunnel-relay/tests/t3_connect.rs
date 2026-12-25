@@ -9,6 +9,8 @@ mod beside;
 mod config;
 #[path = "t3_connect/links.rs"]
 mod links;
+#[path = "t3_connect/passkeys.rs"]
+mod passkeys;
 #[path = "t3_connect/provider.rs"]
 mod provider;
 #[path = "t3_connect/sign_in.rs"]

@@ -102,6 +102,9 @@ hyper-util = { version = "0.1.22", features = ["tokio"] }
 
 # T3 Connect's end-to-end tests: a host's connector and T3 Code's side of the
 # contract.
+passkey-authenticator = "0.6.1"
+passkey-crypto = "0.1.2"
+passkey-types = "0.6.1"
 rustls.workspace = true
 serde_urlencoded = "0.7.1"
 t3-connect-connector = { path = "../t3-connect-connector" }

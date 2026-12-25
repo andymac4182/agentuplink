@@ -16,6 +16,8 @@ pub enum Change {
     Keep,
     /// Write it back, to live this many seconds.
     Write(i64),
+    /// Write it back, to live until it is deleted.
+    Store,
     Delete,
 }
 
@@ -41,17 +43,22 @@ impl Store {
         self.commit(batch).await.map(drop)
     }
 
-    /// Write a record only if there is none under this id.
+    /// Write a record only if there is none under this id, to live this many
+    /// seconds or until it is deleted.
     pub async fn save_new<R: Record>(
         &self,
         id: &str,
         record: &R,
-        seconds: i64,
+        seconds: Option<i64>,
     ) -> Result<bool, StoreError> {
         let key = self.record_key::<R>(id);
+        let text = encode(record)?;
         let mut batch = Batch::default();
         batch.absent(&key);
-        batch.set_for(&key, &encode(record)?, seconds);
+        match seconds {
+            Some(seconds) => batch.set_for(&key, &text, seconds),
+            None => batch.set(&key, &text),
+        }
         self.commit(batch).await
     }
 
@@ -94,6 +101,11 @@ impl Store {
                     let text = encode(record)?;
                     batch.unchanged(&key, &loaded);
                     batch.set_for(&key, &text, seconds);
+                }
+                Change::Store => {
+                    let text = encode(record)?;
+                    batch.unchanged(&key, &loaded);
+                    batch.set(&key, &text);
                 }
                 Change::Delete => {
                     batch.unchanged(&key, &loaded);

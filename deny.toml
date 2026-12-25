@@ -96,9 +96,9 @@ allow = [
 ]
 confidence-threshold = 0.8
 
-# Per-crate exceptions.  **Empty, and that is a measured result rather than an
-# oversight.**  Every crate in the graph at 6fad2fb satisfies the allowlist
-# above from its own SPDX expression.  In particular:
+# Per-crate exceptions, at the end of this section.  Every crate in the graph
+# at 6fad2fb satisfied the allowlist above from its own SPDX expression.  In
+# particular:
 #
 #   r-efi 5.3.0 and 6.0.0 -- `MIT OR Apache-2.0 OR LGPL-2.1-or-later`.  The
 #   only copyleft branch anywhere in the graph.  No exception is required
@@ -117,7 +117,22 @@ confidence-threshold = 0.8
 # If a future dependency does need an exception, record the reason here in the
 # same shape -- a bare entry with no reason is the failure this row exists to
 # prevent, one level up.
-exceptions = []
+#
+# **MPL-2.0 for webauthn-rs and the crates it is made of, and for nothing
+# else.**  MPL-2.0 is copyleft for each file: it asks for the source of those
+# files, changed or not, and leaves the rest of the program its own licence.
+# They are used unchanged from crates.io.  It is needed by T3 Connect's
+# passkeys (docs/tasks.md T3C-18), where the alternative on the allowlist,
+# `webauthn_rp`, needs an `rsa` with RUSTSEC-2023-0071.  Whoever ships a
+# program built with the `t3-connect` feature has to say where that source is.
+# Proposed with T3C-18; the owner accepts it by merging that change.
+exceptions = [
+    { allow = ["MPL-2.0"], crate = "webauthn-rs" },
+    { allow = ["MPL-2.0"], crate = "webauthn-rs-core" },
+    { allow = ["MPL-2.0"], crate = "webauthn-rs-proto" },
+    { allow = ["MPL-2.0"], crate = "webauthn-attestation-ca" },
+    { allow = ["MPL-2.0"], crate = "crypto-glue" },
+]
 
 [licenses.private]
 # **`false`, deliberately, and this is the second load-bearing setting.**

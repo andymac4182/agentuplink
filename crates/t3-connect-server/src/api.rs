@@ -43,6 +43,7 @@ use crate::{
     keys::Keys,
     link::{self, TunnelClaim, authenticate_environment},
     openapi, pages,
+    passkeys::Passkeys,
     provider::Provider,
     service::Shared,
     signin::{self, within_rate},
@@ -69,6 +70,7 @@ pub(crate) struct App {
     pub(crate) store: Store,
     pub(crate) identity: Identity,
     pub(crate) provider: Option<Provider>,
+    pub(crate) passkeys: Option<Passkeys>,
     pub(crate) tunnels: Arc<Tunnels>,
     pub(crate) edge: Edge,
     /// Woken when a tunnel waits to be revoked.
@@ -290,8 +292,8 @@ impl FromRequestParts<Arc<App>> for Client {
         )
         .await?;
         // The token was allowed when it was issued; the operator may have
-        // taken the user off the list since.
-        let allowed = app.identity.is_allowed(&claims.sub).await;
+        // put the user out since.
+        let allowed = app.identity.is_allowed_since(&claims.sub, claims.iat).await;
         if !allowed.map_err(ApiError::from)? {
             return Err(ApiError::Auth(AuthReason::NotAuthorized).into());
         }
@@ -465,7 +467,7 @@ pub(crate) fn router(app: Arc<App>) -> Router {
         .route("/openapi.json", get(openapi_document))
         .layer(DefaultBodyLimit::max(MAX_BODY));
     // The tokens' routes are fetched like the rest; the pages are visited.
-    let (api, pages) = if app.provider.is_some() {
+    let (api, pages) = if app.provider.is_some() || app.passkeys.is_some() {
         (api.merge(signin::token_routes()), signin::page_routes())
     } else {
         (api, Router::new())

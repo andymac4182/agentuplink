@@ -351,6 +351,7 @@ impl Provider {
             name: claims.name,
             picture: claims.picture,
             seen_at: Utc::now().timestamp(),
+            signed_out_at: 0,
         })
     }
 

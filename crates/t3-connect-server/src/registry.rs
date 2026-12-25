@@ -17,6 +17,7 @@ use crate::{
     grants::Grants,
     hooks,
     identity::Identity,
+    passkeys::Passkeys,
     provider::Provider,
     service::{Shared, until},
     tenant::TenantSettings,
@@ -188,18 +189,21 @@ impl Registry {
             service.config.origin(&settings.label),
             settings.session_days,
         );
-        let identity = Identity::new(
-            store.clone(),
-            settings.access.clone(),
-            settings.provider.as_ref(),
-            grants,
-            clerk,
-        );
+        let identity = Identity::new(store.clone(), &settings, grants, clerk);
+        let passkeys = settings
+            .passkeys
+            .map(|_| {
+                let origin = service.config.origin(&settings.label);
+                Passkeys::new(&origin, &settings.name, store.clone())
+            })
+            .transpose()?;
         // Whoever was let in under the old rules may not be under the new
         // ones, and an open connection does not ask again.
         let streams = match known {
             Some(known)
-                if known.entry.id == entry.id && same_access(&known.app.settings, &settings) =>
+                if known.entry.id == entry.id
+                    && known.entry.put_out == entry.put_out
+                    && same_access(&known.app.settings, &settings) =>
             {
                 known.streams.clone()
             }
@@ -220,6 +224,7 @@ impl Registry {
             store,
             identity,
             provider,
+            passkeys,
             keys,
             settings,
             service,
@@ -275,6 +280,7 @@ fn same_access(one: &TenantSettings, other: &TenantSettings) -> bool {
     };
     one.access == other.access
         && one.clerk == other.clerk
+        && one.passkeys == other.passkeys
         && one.key_generation == other.key_generation
         && provider(one) == provider(other)
 }
