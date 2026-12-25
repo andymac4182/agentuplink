@@ -57,16 +57,16 @@ impl TcpStart {
     }
 
     fn with(process: &'static Process, long_link: std::time::Duration) -> Self {
-        let usable = *process.usable.get_or_init(|| match sys::probe() {
-            Ok(()) => true,
+        process.usable.get_or_init(|| match sys::probe() {
+            Ok(()) => {
+                tracing::info!("tcp_slow_start=until-loss is on for long device links");
+                true
+            }
             Err(error) => {
                 tracing::warn!(%error, "tcp_slow_start=until-loss cannot work here; device sockets are left alone");
                 false
             }
         });
-        if usable {
-            tracing::info!("tcp_slow_start=until-loss is on for long device links");
-        }
         Self(Some(Arc::new(Shared::new(process, long_link))))
     }
 

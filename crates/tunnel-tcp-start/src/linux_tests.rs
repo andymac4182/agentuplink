@@ -1,6 +1,13 @@
 //! Real sockets and the real kernel, as an ordinary user.
 
-use std::{net::Ipv6Addr, time::Instant};
+use std::{
+    net::Ipv6Addr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
+    time::Instant,
+};
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -56,6 +63,38 @@ fn the_startup_check_needs_the_state_of_a_real_socket() {
     for error in [ReplyError::Kernel(2), ReplyError::Short] {
         assert!(probe_with(|_| Ok(Err(error))).is_err(), "{error:?}");
     }
+}
+
+/// Counts the log lines of one thread.
+#[derive(Default)]
+struct Lines(AtomicUsize);
+
+impl tracing::Subscriber for Lines {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {
+        self.0.fetch_add(1, Relaxed);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[test]
+fn the_startup_line_appears_once_for_the_process() {
+    let lines = Arc::new(Lines::default());
+    tracing::subscriber::with_default(lines.clone(), || {
+        let process: &Process = Box::leak(Box::new(Process::new()));
+        for _ in 0..2 {
+            assert!(TcpStart::with(process, Duration::ZERO).is_on());
+        }
+    });
+    assert_eq!(lines.0.load(Relaxed), 1);
 }
 
 #[tokio::test]
