@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{
     AuthenticatedConsumer, DeviceIdentity, GrantSnapshot, OwnerClaim, PermissionSet,
 };
-use tunnel_protocol::rotation::RotationPhase;
+use tunnel_protocol::rotation::{RotationConfig, RotationPhase};
 use tunnel_protocol::rotation_control::{
     DrainProof, FenceSnapshot, ResumeDirectionState, RotateAborted, RotateCommitted, RotateDrained,
     RotateFrozen, RotateRequest, RotateRetired, RotationAttemptIdentity, StreamAck, StreamFence,
@@ -32,6 +32,7 @@ use uuid::Uuid;
 
 use super::stream_identity_tests::{
     admitted_control_actor, session_attempt, test_rotation_runtime,
+    test_rotation_runtime_with_config,
 };
 use super::{
     CarrierKey, ControlOutbound, DataCarrier, DataOutbound, DeviceChallenge, DeviceSession,
@@ -207,6 +208,11 @@ impl FreezeFixture {
     /// candidate readiness recorded, so `begin_rotation_quiesce` is the next
     /// real transition.
     fn new(label: &str, open_pending: bool) -> Self {
+        Self::with_overlap(label, open_pending, None)
+    }
+
+    /// [`Self::new`], with another overlap time for the rotation attempt.
+    fn with_overlap(label: &str, open_pending: bool, overlap_ms: Option<u64>) -> Self {
         let now = Utc::now();
         let tenant_id = Uuid::from_u128(7_001);
         let device_id = Uuid::from_u128(7_002);
@@ -256,7 +262,15 @@ impl FreezeFixture {
             connection_id: attempt.new_connection_id.clone(),
         };
         let now_ms = super::monotonic_millis();
-        let mut rotation = test_rotation_runtime(now_ms, attempt.clone(), now_ms + 60_000);
+        let mut rotation = match overlap_ms {
+            None => test_rotation_runtime(now_ms, attempt.clone(), now_ms + 60_000),
+            Some(overlap_ms) => test_rotation_runtime_with_config(
+                now_ms,
+                attempt.clone(),
+                now_ms + overlap_ms,
+                RotationConfig::new(300_000, overlap_ms - 1, overlap_ms).expect("rotation policy"),
+            ),
+        };
         rotation
             .state
             .prepare(attempt.clone(), now_ms)

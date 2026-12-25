@@ -15173,6 +15173,23 @@ impl RelayActor {
             .complete(request.idempotency_key(), response.as_bytes(), now)
     }
 
+    /// Whether `message` is the ROTATE_RETIRED this session still waits for.
+    /// It is taken after the attempt's journal has expired too: the exit sent
+    /// it in time, and the switch is long done. The attempt then ends without
+    /// the grace for a missing answer.
+    fn is_awaited_retired(&self, key: &SessionKey, message: &ControlMessage) -> bool {
+        let ControlMessage::RotateRetired(retired) = message else {
+            return false;
+        };
+        self.session_for(key)
+            .and_then(|session| session.rotation.as_ref())
+            .is_some_and(|rotation| {
+                Self::attempt_matches(rotation, &retired.attempt)
+                    && !rotation.retire_message_id.is_empty()
+                    && retired.reply_to == rotation.retire_message_id
+            })
+    }
+
     fn attempt_matches(rotation: &RotationRuntime, attempt: &RotationAttemptIdentity) -> bool {
         rotation.attempt.as_ref() == Some(attempt)
     }
@@ -17643,6 +17660,10 @@ impl RelayActor {
                         }
                         return;
                     }
+                    // The handler checks the closed connection, and the first
+                    // answer ends the wait for another one.
+                    RotationJournalDecision::Error(JournalError::Expired)
+                        if self.is_awaited_retired(&key, &message) => {}
                     RotationJournalDecision::Error(error) => {
                         tracing::warn!(
                             device_id = %key.device_id,

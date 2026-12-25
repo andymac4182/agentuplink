@@ -953,14 +953,6 @@ enum CarrierCommand {
     Close(oneshot::Sender<()>),
 }
 
-/// What one deadline-forced closure of the old carrier released: the closed
-/// connection identifier, and the owner `ROTATE_RETIRE` that was still
-/// deferred when the deadline arrived, if any.
-struct ForcedRetirement {
-    old_connection_id: String,
-    deferred_retire: Option<RotateRetire>,
-}
-
 struct QueuedCarrierFrame {
     bytes: Vec<u8>,
     bytes_len: usize,
@@ -4735,16 +4727,28 @@ impl M2Actor {
         Ok(())
     }
 
-    /// ROTATE_COMPLETE only ends an attempt whose switch is long done, so
-    /// one that comes after the attempt's journal has expired is still taken:
-    /// the owner sends it late when it had to force the retirement, or when
-    /// its control queue was full. It cannot be a duplicate. The first one
-    /// ends the attempt, and a second then names no active attempt.
-    fn completes_past_the_deadline(&self, message: &ControlMessage) -> bool {
-        matches!(message, ControlMessage::RotateComplete(_))
-            && self
-                .rotation_journal_deadline_ms
-                .is_some_and(|deadline_ms| self.now_ms() >= deadline_ms)
+    fn rotation_journal_expired(&self) -> bool {
+        self.rotation_journal_deadline_ms
+            .is_some_and(|deadline_ms| self.now_ms() >= deadline_ms)
+    }
+
+    /// Whether a message for the current attempt is still taken after the
+    /// attempt's journal has expired. The switch is long done by then.
+    ///
+    /// * ROTATE_COMPLETE: the owner sends it late when it had to force the
+    ///   retirement, or when its control queue was full. It cannot be a
+    ///   duplicate. The first one ends the attempt, and a second then names
+    ///   no active attempt.
+    /// * ROTATE_RETIRE: it was sent in time and read late. It only closes the
+    ///   old connection, which the deadline does anyway, so a repeat changes
+    ///   nothing.
+    ///
+    /// Their handlers check the attempt, reply target and snapshot as usual.
+    fn is_taken_past_the_deadline(message: &ControlMessage) -> bool {
+        matches!(
+            message,
+            ControlMessage::RotateRetire(_) | ControlMessage::RotateComplete(_)
+        )
     }
 
     async fn handle_rotation_control(
@@ -4752,9 +4756,16 @@ impl M2Actor {
         message: ControlMessage,
     ) -> Result<(), ClientError> {
         let scope = self.rotation_journal_scope(&message)?;
-        if scope == RotationJournalScope::Active && self.completes_past_the_deadline(&message) {
+        if scope == RotationJournalScope::Active
+            && Self::is_taken_past_the_deadline(&message)
+            && self.rotation_journal_expired()
+        {
+            let completes = matches!(message, ControlMessage::RotateComplete(_));
             self.handle_control_unjournaled(message).await?;
-            return self.finish_rotation_tombstone();
+            if completes {
+                self.finish_rotation_tombstone()?;
+            }
+            return Ok(());
         }
         self.validate_rotation_deadline(&message, scope)?;
         let observation = self.observe_rotation_message(&message, scope)?;
@@ -4782,6 +4793,10 @@ impl M2Actor {
             match message {
                 ControlMessage::RotateQuiesce(_) | ControlMessage::RotateFrozen(_) => {}
                 ControlMessage::RotateRetire(_) if self.pending_retire.is_some() => {}
+                // Closing the old connection can take until after the
+                // deadline. The expired journal has nothing to protect.
+                _ if Self::is_taken_past_the_deadline(&message)
+                    && self.rotation_journal_expired() => {}
                 _ => self.complete_rotation_message(&request_id, None)?,
             }
         }
@@ -10316,6 +10331,10 @@ impl M2Actor {
                 "ROTATE_RETIRE snapshot mismatch".to_owned(),
             ));
         }
+        if self.rotation_journal_expired() {
+            self.phase_ids.peer_retire = Some(retire.message_id);
+            return self.force_retire_at_overlap_deadline().await;
+        }
         self.flush_pending_carrier_controls()?;
         self.retry_pending_forget_barriers()?;
         if self.retiring.as_ref().is_some_and(|carrier| {
@@ -10348,6 +10367,12 @@ impl M2Actor {
                 ClientError::Protocol(format!("retirement evidence rejected: {error}"))
             })?;
         self.phase_ids.peer_retire = Some(retire.message_id.clone());
+        if self.rotation_journal_expired() {
+            // The close took until after the deadline: see
+            // `force_retire_at_overlap_deadline`.
+            self.publish_status();
+            return Ok(());
+        }
         let response = ControlMessage::RotateRetired(RotateRetired {
             message_id: message_id(),
             reply_to: retire.message_id.clone(),
@@ -10373,14 +10398,13 @@ impl M2Actor {
     async fn force_close_retiring_carrier(
         &mut self,
         attempt: &RotationAttemptIdentity,
-    ) -> Result<Option<ForcedRetirement>, ClientError> {
+    ) -> Result<(), ClientError> {
         let Some(old) = self.retiring.take() else {
-            return Ok(None);
+            return Ok(());
         };
         // A deferred RETIRE can no longer be answered on the ordinary path;
         // the forced closure replaces it.
-        let deferred_retire = self.pending_retire.take();
-        let old_connection_id = old.key.connection_id.clone();
+        self.pending_retire = None;
         let evidence = close_carrier(old).await;
         if !evidence.is_complete() {
             return Err(ClientError::Transport {
@@ -10392,48 +10416,20 @@ impl M2Actor {
             .retired(attempt, RotationSide::Connector, evidence, self.now_ms())
             .map_err(|error| {
                 ClientError::Protocol(format!("forced retirement evidence rejected: {error}"))
-            })?;
-        Ok(Some(ForcedRetirement {
-            old_connection_id,
-            deferred_retire,
-        }))
-    }
-
-    /// Whether the control writer half is still attached.  A forced closure at
-    /// the deadline must still release the carrier when it is not, so the
-    /// attestation is best effort while the closure is not.
-    fn control_socket_is_live(&self) -> bool {
-        !self.control_queue.sender.is_closed() && !self.cancellation.is_cancelled()
+            })
     }
 
     /// The connector's own arm of the absolute overlap deadline.  The pure
     /// rotation machine latches `deadline_forced_retirement` in `Retiring` and
     /// leaves the phase alone so this runtime can release the old carrier.
-    /// The closure and its evidence are unconditional; the `ROTATE_RETIRED`
-    /// attestation is sent only when there is a live control socket and an
-    /// owner `ROTATE_RETIRE` to correlate to, because the wire requires a
-    /// bound reply target on that message.
+    /// It sends no `ROTATE_RETIRED`, also for a RETIRE that had to wait: that
+    /// reply would come after the deadline, where an owner from before
+    /// M6-C840 ends the session.  The owner completes the attempt without it.
     async fn force_retire_at_overlap_deadline(&mut self) -> Result<(), ClientError> {
         let Some(attempt) = self.rotation.status().attempt else {
             return Ok(());
         };
-        let Some(forced) = self.force_close_retiring_carrier(&attempt).await? else {
-            return Ok(());
-        };
-        if let Some(retire) = forced.deferred_retire
-            && self.control_socket_is_live()
-        {
-            let response = ControlMessage::RotateRetired(RotateRetired {
-                message_id: message_id(),
-                reply_to: retire.message_id.clone(),
-                attempt: retire.attempt,
-                snapshot_id: retire.snapshot_id,
-                closed_connection_id: forced.old_connection_id,
-            });
-            self.phase_ids.local_retired = Some(response.message_id().to_owned());
-            self.phase_ids.peer_retire = Some(retire.message_id.clone());
-            self.send_rotation_reply(&retire.message_id, response)?;
-        }
+        self.force_close_retiring_carrier(&attempt).await?;
         self.publish_status();
         Ok(())
     }

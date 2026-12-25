@@ -4,7 +4,7 @@
 //! send one message, empties it and runs the maintenance tick.
 
 use tunnel_protocol::rotation::RotationPhase;
-use tunnel_protocol::rotation_control::{FenceSnapshot, RotateFrozen, StreamFence};
+use tunnel_protocol::rotation_control::{FenceSnapshot, RotateFrozen, RotateRetired, StreamFence};
 use tunnel_protocol::{ControlMessage, Direction, Frame, FrameKind};
 
 use super::super::{CarrierKey, ControlOutbound, RotationStart, queue_control};
@@ -432,4 +432,70 @@ async fn inbound_frames_do_not_retry_a_refused_message_in_a_full_queue() {
     read_fillers(&mut fixture, fillers);
     fixture.actor.inbound_data(carrier, ack).await;
     assert_eq!(names(&fixture.drain_control()), ["RETIRE"]);
+}
+
+/// An owner whose RETIRE is out and whose attempt's deadline has passed, and
+/// the exit's RETIRED for it. Each connection is closed on the exit's side.
+async fn past_the_deadline(label: &str) -> (FreezeFixture, RotateRetired) {
+    let mut fixture = FreezeFixture::with_overlap(label, false, Some(1_500));
+    fixture.quiesce();
+    assert!(fixture.complete_barrier().is_empty());
+    fixture.connector_frozen(0).await;
+    fixture.connector_drained().await;
+    fixture.connector_committed().await;
+    let deadline_ms = fixture.overlap_deadline_ms();
+    while super::super::monotonic_millis() < deadline_ms {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let retired = RotateRetired {
+        message_id: CONNECTOR_RETIRED_ID.to_owned(),
+        reply_to: fixture.retire_message_id.clone(),
+        attempt: fixture.attempt.clone(),
+        snapshot_id: fixture.snapshot_id.clone(),
+        closed_connection_id: fixture.attempt.old_connection_id.clone(),
+    };
+    (fixture, retired)
+}
+
+/// A RETIRED that crosses the attempt's deadline is still the exit's
+/// evidence. The attempt then ends at once and not after the grace.
+#[tokio::test]
+async fn a_retired_read_past_the_deadline_ends_the_attempt() {
+    for ticked in [false, true] {
+        let (mut fixture, retired) = past_the_deadline("late-retired").await;
+        if ticked {
+            fixture.actor.tick().await;
+            assert_eq!(fixture.phase(), RotationPhase::Retiring);
+        }
+        let key = fixture.key.clone();
+        fixture
+            .actor
+            .inbound_control(key, ControlMessage::RotateRetired(retired))
+            .await;
+        assert!(fixture.session_alive(), "ticked: {ticked}");
+        fixture.actor.tick().await;
+        let sent = fixture.drain_control();
+        assert_eq!(names(&sent), ["COMPLETE"]);
+        let ControlMessage::RotateComplete(complete) = &sent[0] else {
+            unreachable!("checked by name");
+        };
+        assert!(complete.forced);
+        assert_eq!(complete.reply_to, CONNECTOR_RETIRED_ID);
+        assert_eq!(fixture.phase(), RotationPhase::Active);
+        assert_eq!(fixture.session().rotations_completed, 1);
+        assert_eq!(fixture.session().generation, fixture.attempt.new_generation);
+    }
+}
+
+/// Only the answer to this attempt's RETIRE is taken late.
+#[tokio::test]
+async fn a_late_retired_for_another_retire_still_ends_the_session() {
+    let (mut fixture, mut retired) = past_the_deadline("late-foreign-retired").await;
+    retired.reply_to = "another-retire".to_owned();
+    let key = fixture.key.clone();
+    fixture
+        .actor
+        .inbound_control(key, ControlMessage::RotateRetired(retired))
+        .await;
+    assert!(!fixture.session_alive());
 }

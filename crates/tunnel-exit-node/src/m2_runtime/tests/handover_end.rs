@@ -217,3 +217,146 @@ async fn a_retire_deferred_for_an_ack_is_answered_once() {
 async fn a_retire_deferred_for_a_forget_is_answered_once() {
     answered_once(Debt::Barrier).await;
 }
+
+/// The journal of a real session exists from PREPARE on.
+fn open_journal(actor: &mut M2Actor, attempt: &RotationAttemptIdentity, deadline_ms: u64) {
+    actor.rotation_journal_attempt = Some(attempt.clone());
+    actor.rotation_journal_deadline_ms = Some(deadline_ms);
+    actor.rotation_journal = Some(
+        ControlJournal::new(
+            MAX_JOURNAL_ENTRIES,
+            1024 * 1024,
+            actor.now_ms(),
+            deadline_ms,
+        )
+        .expect("journal"),
+    );
+}
+
+/// A RETIRE read after the attempt's deadline closes the old connection and
+/// is not answered. The owner's forced COMPLETE then ends the attempt.
+#[tokio::test]
+async fn a_retire_read_past_the_deadline_keeps_the_session() {
+    for ticked in [false, true] {
+        let (mut actor, attempt, active, old_closed, _old_task, _candidate, mut control) =
+            retiring_connector_actor().await;
+        let deadline_ms = actor.rotation.status().deadline_ms.expect("deadline");
+        open_journal(&mut actor, &attempt, deadline_ms);
+        let _ = drain_control_messages(&mut control);
+        let retire = RotateRetire {
+            message_id: "retire".to_owned(),
+            reply_to: actor.phase_ids.local_committed.clone().expect("COMMITTED"),
+            attempt: attempt.clone(),
+            snapshot_id: "snapshot".to_owned(),
+        };
+        cross_overlap_deadline_and_grace(&mut actor);
+        if ticked {
+            actor.handle_rotation_deadline().await.expect("a tick");
+        }
+
+        let mut foreign = retire.clone();
+        foreign.reply_to = "someone-elses-committed".to_owned();
+        let mut other = retire.clone();
+        other.snapshot_id = "other".to_owned();
+        let mut stranger = retire.clone();
+        stranger.attempt.rotation_id = "another-rotation".to_owned();
+        for wrong in [foreign, other, stranger] {
+            actor
+                .handle_control(ControlMessage::RotateRetire(wrong))
+                .await
+                .expect_err("a RETIRE that is not for this attempt");
+        }
+        assert_eq!(old_closed.load(Ordering::SeqCst), ticked);
+
+        // A repeat changes nothing either.
+        for _ in 0..2 {
+            actor
+                .handle_control(ControlMessage::RotateRetire(retire.clone()))
+                .await
+                .expect("the late RETIRE is accepted");
+        }
+        assert!(old_closed.load(Ordering::SeqCst));
+        assert!(actor.retiring.is_none());
+        assert_eq!(actor.rotation.phase(), RotationPhase::Retiring);
+        assert!(drain_control_messages(&mut control).is_empty());
+
+        actor
+            .handle_control(ControlMessage::RotateComplete(RotateComplete {
+                message_id: "complete".to_owned(),
+                reply_to: String::new(),
+                attempt,
+                snapshot_id: "snapshot".to_owned(),
+                forced: true,
+                reason: Some("connector_retirement_missing".to_owned()),
+            }))
+            .await
+            .expect("the forced COMPLETE");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Active);
+        assert_eq!(actor.active.key, active);
+        assert!(actor.streams.contains_key(&1), "the stream is kept");
+    }
+}
+
+/// The exit still holds a deferred RETIRE at the deadline, whether or not
+/// the old writer has caught up by then.
+#[tokio::test]
+async fn a_retire_deferred_past_the_deadline_keeps_the_session() {
+    for debt in [Debt::Ack, Debt::Barrier] {
+        for settled in [false, true] {
+            let mut f = deferred_retire(debt).await;
+            if settled {
+                f.settle(debt).await;
+            }
+            cross_overlap_deadline_and_grace(&mut f.actor);
+            f.tick().await;
+            assert!(f.old_closed.load(Ordering::SeqCst), "{debt:?} {settled}");
+            assert!(f.actor.pending_retire.is_none());
+            let sent = drain_control_messages(&mut f.control);
+            assert!(
+                !sent
+                    .iter()
+                    .any(|message| matches!(message, ControlMessage::RotateRetired(_))),
+                "an owner refuses a RETIRED after the deadline: {sent:?}"
+            );
+            f.complete(String::new(), true).await;
+        }
+    }
+}
+
+/// The deadline passes while the exit closes the old connection.
+#[tokio::test]
+async fn a_deadline_crossed_by_the_close_keeps_the_session() {
+    let (mut actor, attempt, _active, _closed, _old_task, _candidate, mut control) =
+        retiring_connector_actor().await;
+    let deadline_ms = actor.now_ms() + 500;
+    open_journal(&mut actor, &attempt, deadline_ms);
+    let _ = drain_control_messages(&mut control);
+    // The old writer needs longer than the time that is left.
+    let (tx, mut commands) = mpsc::channel(4);
+    let until_past = actor.rotation_started + Duration::from_millis(deadline_ms + 20);
+    let slow_writer = tokio::spawn(async move {
+        while let Some(command) = commands.recv().await {
+            if let CarrierCommand::Close(reply) = command {
+                tokio::time::sleep_until(until_past.into()).await;
+                let _ = reply.send(());
+                break;
+            }
+        }
+    });
+    actor.retiring.as_mut().expect("the old connection").tx = tx;
+    let retire = RotateRetire {
+        message_id: "retire".to_owned(),
+        reply_to: actor.phase_ids.local_committed.clone().expect("COMMITTED"),
+        attempt,
+        snapshot_id: "snapshot".to_owned(),
+    };
+    assert!(actor.now_ms() < deadline_ms, "RETIRE is read in time");
+    actor
+        .handle_control(ControlMessage::RotateRetire(retire))
+        .await
+        .expect("the session is kept");
+    slow_writer.await.expect("the old writer ends");
+    assert!(actor.retiring.is_none());
+    assert_eq!(actor.rotation.phase(), RotationPhase::Retiring);
+    assert!(drain_control_messages(&mut control).is_empty());
+}
