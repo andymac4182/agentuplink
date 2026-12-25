@@ -15,7 +15,8 @@ there. In the last two, T3 Code's own host and client library run from a checkou
 of [our fork](https://github.com/andymac4182/t3code), and passkeys are made in
 software. No app has a screen there. Results are from 26 December 2026, a relay
 built from `7c38717d` and T3 Code `459857a9`; the copy ran `2bd98b22` and T3 Code
-`71e1e655`.
+`71e1e655`. Line 24 passed the check later that day, with M6-C82 fixed and T3 Code
+`71e1e655`; the copy has yet to try that relay.
 
 T3 Connect answers on the AWS demo, behind the real CloudFront, since 26
 December. The [six questions](../deploy/aws/t3-connect-check.sh) put to it there
@@ -81,7 +82,7 @@ long that took after the fault was over, in the check.
 | 21 | A machine sleeps for 60 s | 3 s | open | open | yes |
 | 22 | A phone changes from Wi-Fi to mobile data, and a laptop's lid is closed | — | open | — | — |
 | 23 | Redis restarts and keeps its data | 3 s | open | yes | yes |
-| 24 | The server restarts: Redis and the relay | never | open | **no** | **no** |
+| 24 | The server restarts: Redis and the relay | 3 s | open | **no** | yes |
 | 25 | An unattended package upgrade on the server | — | open | — | — |
 
 - **Line 23** needs `redis_restart_continuity_seconds` in `relay.toml`. `prepare.py`
