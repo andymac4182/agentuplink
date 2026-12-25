@@ -2540,6 +2540,8 @@ struct M2Actor {
     /// candidate this attempt had already closed
     /// (`is_closed_rotation_candidate_ready`; task row E1-63, item 5).
     late_candidate_readiness_ignored: u64,
+    /// See [`ConnectionStatus::unneeded_resets`].
+    unneeded_resets: u64,
     /// The filesystem mutation ledger, summed over completed exchanges.
     ///
     /// Folded in exactly once from the completed report slot at retirement or
@@ -2808,6 +2810,7 @@ async fn run_m2_session(
         recoveries_completed: 0,
         socket_receive_timeouts: 0,
         late_candidate_readiness_ignored: 0,
+        unneeded_resets: 0,
         fs_counters: crate::FsCounters::default(),
         status,
         cancellation: cancellation.clone(),
@@ -3768,6 +3771,7 @@ impl M2Actor {
             recoveries_completed: self.recoveries_completed,
             socket_receive_timeouts: self.socket_receive_timeouts,
             late_candidate_readiness_ignored: self.late_candidate_readiness_ignored,
+            unneeded_resets: self.unneeded_resets,
             fs: self.fs_counters,
             open_refusals_sent: self.open_refusals_sent,
             recovery_attempt,
@@ -9172,6 +9176,14 @@ impl M2Actor {
         if stream_terminal {
             return Ok(());
         }
+        // Whoever asks for it: an exchange cancelled by the relay's RESET
+        // reports that later, from its own task.  Once both directions have
+        // ended the owner may have reclaimed the stream, and it never
+        // acknowledges a RESET for one, which would end the whole session.
+        if is_reset && self.http_stream_settled(output.stream_id) {
+            self.unneeded_resets = self.unneeded_resets.saturating_add(1);
+            return Ok(());
+        }
         if is_reset {
             let Some(stream) = self.streams.get_mut(&output.stream_id) else {
                 return Ok(());
@@ -9282,7 +9294,7 @@ impl M2Actor {
             (key.generation, key)
         };
         let (sequence, ack) = {
-            let Some(stream) = self.streams.get(&output.stream_id) else {
+            let Some(stream) = self.streams.get_mut(&output.stream_id) else {
                 return Ok(());
             };
             if output_blocked(stream, output.kind) {
@@ -9293,6 +9305,13 @@ impl M2Actor {
                 // which marks it before either immediate send or deferral.
                 // A missing marker means a stale/internal duplicate and is
                 // therefore suppressed rather than allocating a sequence.
+                return Ok(());
+            }
+            if output.kind == FrameKind::Reset && stream.http_exchange_settled(false) {
+                // The relay's terminal arrived while this RESET waited for a
+                // full or frozen writer.  See `emit_or_defer_with`.
+                let _ = stream.output.transition(OutputEvent::ResetUnqueued);
+                self.unneeded_resets = self.unneeded_resets.saturating_add(1);
                 return Ok(());
             }
             let direction = Direction::ConnectorToRelay;
@@ -12185,6 +12204,7 @@ mod tests {
             recoveries_completed: 0,
             socket_receive_timeouts: 0,
             late_candidate_readiness_ignored: 0,
+            unneeded_resets: 0,
             fs_counters: crate::FsCounters::default(),
             status,
             cancellation,
@@ -16037,6 +16057,164 @@ mod tests {
             stream_id,
             format!("http-operation-{stream_id}"),
         )
+    }
+
+    /// The relay's RESET ends the request direction as its FIN does.  With
+    /// the response FIN sequenced both directions have ended, and the owner
+    /// may have forgotten the stream before the cancelled exchange, or a
+    /// CANCEL, asks for a RESET.  Sent, it was never acknowledged: the FORGET
+    /// proof expired after five seconds and took the whole session with it.
+    #[tokio::test]
+    async fn no_reset_follows_a_response_fin_and_the_relays_reset() {
+        let (mut actor, _key, mut carrier_receiver, _control) =
+            test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let stream_id = 11;
+        let mut stream = http_stream_with_request_fin(stream_id);
+        stream.sequence = StreamState::new(stream_id, 1024).expect("test sequence");
+        let reset = Frame::reset(
+            1,
+            1,
+            stream_id,
+            1,
+            0,
+            tunnel_protocol::reset_reason::CANCELLED,
+        );
+        stream
+            .sequence
+            .receive_frame(Direction::RelayToConnector, &reset)
+            .expect("the relay's RESET");
+        stream
+            .output
+            .transition(OutputEvent::FinSequenced)
+            .expect("an open response direction accepts its FIN");
+        actor.streams.insert(stream_id, stream);
+
+        actor
+            .emit_terminal(PendingOutput {
+                stream_id,
+                kind: FrameKind::Reset,
+                payload: Vec::new(),
+                reset_reason: Some(tunnel_protocol::reset_reason::CANCELLED),
+            })
+            .await
+            .expect("nothing is left to reset");
+        actor
+            .handle_cancel(cancel_for(stream_id))
+            .await
+            .expect("cancel is accepted");
+        let stream = actor.streams.get(&stream_id).expect("stream retained");
+        assert!(!stream.output.reset() && !stream.output.reset_queued());
+        assert!(carrier_receiver.try_recv().is_err(), "nothing was queued");
+    }
+
+    /// The same for a RESET that already waits for the writer when the
+    /// relay's FIN or RESET arrives.  The relay is played by a real sequence
+    /// state, so the FORGET completes only if nothing is left unacknowledged.
+    #[tokio::test]
+    async fn a_waiting_reset_is_dropped_when_the_relays_terminal_arrives() {
+        for (frozen, relay_resets) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("frozen {frozen}, relay resets {relay_resets}");
+            let capacity = if frozen { M2_CARRIER_QUEUE_FRAMES } else { 1 };
+            let (mut actor, key, mut carrier_receiver, _control) =
+                test_actor_with_carrier(capacity);
+            let stream_id = 11;
+            let mut stream = http_stream_awaiting_response(stream_id, 1_024);
+            stream.sequence = StreamState::new(stream_id, 1_024).expect("test sequence");
+            actor.streams.insert(stream_id, stream);
+            let mut relay = StreamState::new(stream_id, 1_024).expect("relay sequence");
+            let terminal = |kind| PendingOutput {
+                stream_id,
+                kind,
+                payload: Vec::new(),
+                reset_reason: (kind == FrameKind::Reset)
+                    .then_some(tunnel_protocol::reset_reason::CANCELLED),
+            };
+
+            actor
+                .emit_terminal(terminal(FrameKind::Fin))
+                .await
+                .expect("the response FIN");
+            if frozen {
+                actor.apply_admission(AdmissionEvent::Freeze);
+            }
+            actor
+                .emit_terminal(terminal(FrameKind::Reset))
+                .await
+                .expect("the RESET waits");
+            assert!(actor.streams[&stream_id].output.reset_queued(), "{case}");
+
+            let ending = if relay_resets {
+                Frame::reset(
+                    1,
+                    1,
+                    stream_id,
+                    1,
+                    0,
+                    tunnel_protocol::reset_reason::CANCELLED,
+                )
+            } else {
+                Frame::fin(1, 1, stream_id, 1, 0)
+            };
+            relay
+                .send_frame(Direction::RelayToConnector, &ending)
+                .expect("the relay's terminal");
+            actor
+                .handle_frame(key.clone(), ending)
+                .await
+                .expect("the relay's terminal is accepted");
+
+            if frozen {
+                actor.apply_admission(AdmissionEvent::Resume);
+            }
+            let mut sent = Vec::new();
+            for _ in 0..4 {
+                sent.extend(drain_carrier_frames(&mut carrier_receiver));
+                actor
+                    .flush_pending_carrier_controls()
+                    .expect("controls are flushed");
+                actor
+                    .flush_maintenance_outputs()
+                    .await
+                    .expect("outputs are flushed");
+            }
+            sent.extend(drain_carrier_frames(&mut carrier_receiver));
+            assert!(
+                sent.iter().all(|frame| frame.kind != FrameKind::Reset),
+                "{case}: {sent:?}"
+            );
+            assert!(actor.pending_outputs.is_empty(), "{case}");
+            let stream = actor.streams.get(&stream_id).expect("stream retained");
+            assert_eq!(stream.output, OutputState::Fin, "{case}");
+            assert_eq!(actor.unneeded_resets, 1, "{case}");
+            let sender = stream.sequence.direction(Direction::ConnectorToRelay);
+            assert_eq!(sender.last_emitted(), 1, "{case}: only the FIN");
+
+            for frame in &sent {
+                relay
+                    .receive_frame(Direction::ConnectorToRelay, frame)
+                    .expect("the relay receives it");
+            }
+            actor
+                .handle_frame(key.clone(), Frame::ack(1, 1, stream_id, 1))
+                .await
+                .expect("the relay acknowledges the FIN");
+            let final_state = ResumeDirectionState::from_sequence_snapshot(
+                stream_id,
+                relay.snapshot().direction(Direction::RelayToConnector),
+            )
+            .expect("the relay's final state");
+            actor
+                .handle_stream_forget(http_forget_for(stream_id, final_state))
+                .expect("the FORGET is accepted");
+            assert!(
+                !actor.pending_forgets[&stream_id].proof.pending(),
+                "{case}: nothing is left to prove"
+            );
+            actor
+                .handle_barrier_complete(&key)
+                .expect("the FORGET completes");
+            assert!(!actor.streams.contains_key(&stream_id), "{case}");
+        }
     }
 
     /// Review item 2: an owner CANCEL for an exchange whose response FIN is

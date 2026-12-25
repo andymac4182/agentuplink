@@ -136,6 +136,7 @@ struct ConnectStatusResult {
     /// Late DATA_READY messages ignored for a rotation candidate this
     /// session had already closed.  Added within schema version 1.
     late_candidate_readiness_ignored: u64,
+    unneeded_resets: u64,
     recovery_attempt: Option<u64>,
     recovery_attempt_started_at_ms: Option<u64>,
     recovery_attempt_deadline_ms: Option<u64>,
@@ -1139,6 +1140,7 @@ fn connect_status_result(status: &tunnel_exit_node::ConnectionStatus) -> Connect
         rotations_completed: status.rotations_completed,
         recoveries_completed: status.recoveries_completed,
         late_candidate_readiness_ignored: status.late_candidate_readiness_ignored,
+        unneeded_resets: status.unneeded_resets,
         recovery_attempt: status.recovery_attempt,
         recovery_attempt_started_at_ms: status.recovery_attempt_started_at_ms,
         recovery_attempt_deadline_ms: status.recovery_attempt_deadline_ms,
@@ -1686,6 +1688,7 @@ mod tests {
             "rotations_completed",
             "recoveries_completed",
             "late_candidate_readiness_ignored",
+            "unneeded_resets",
             "recovery_attempt",
             "recovery_attempt_started_at_ms",
             "recovery_attempt_deadline_ms",

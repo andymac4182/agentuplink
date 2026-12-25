@@ -198,6 +198,10 @@ pub struct SessionStatus {
     /// older supervisor omits it.
     #[serde(default)]
     pub late_candidate_readiness_ignored: u64,
+    /// RESETs this session had no need to send.  Added within schema version
+    /// 1; an older supervisor omits it.
+    #[serde(default)]
+    pub unneeded_resets: u64,
     pub streams: usize,
     pub open_journal_entries: usize,
     pub emitted_sequences: u64,
@@ -282,6 +286,7 @@ impl From<&crate::ConnectionStatus> for SessionStatus {
             recoveries_completed: Some(status.recoveries_completed),
             socket_receive_timeouts: status.socket_receive_timeouts,
             late_candidate_readiness_ignored: status.late_candidate_readiness_ignored,
+            unneeded_resets: status.unneeded_resets,
             streams: status.streams,
             open_journal_entries: status.open_journal_entries,
             emitted_sequences: status.emitted_sequences,

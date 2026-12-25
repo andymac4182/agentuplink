@@ -669,8 +669,8 @@ impl M2Stream {
     }
 
     /// An HTTP exchange whose response FIN is sequenced and whose request
-    /// FIN was received in order has nothing left to authorize: no request
-    /// byte can follow, and the handler's response is complete.  Expiring
+    /// FIN or RESET was received in order has nothing left to authorize: no
+    /// request byte can follow, and the handler's response is complete.  Expiring
     /// its authorization would only emit a RESET after the FIN while the
     /// owner, having seen both terminals, is already reclaiming the stream —
     /// a RESET the owner never acknowledges, so the connector could never
@@ -683,10 +683,8 @@ impl M2Stream {
             return false;
         }
         let received = self.sequence.direction(Direction::RelayToConnector);
-        matches!(
-            received.receive_terminal(),
-            Some(tunnel_protocol::Terminal::Fin)
-        ) && received.receive_terminal_sequence() == Some(received.recv_contiguous())
+        received.receive_terminal().is_some()
+            && received.receive_terminal_sequence() == Some(received.recv_contiguous())
     }
 }
 

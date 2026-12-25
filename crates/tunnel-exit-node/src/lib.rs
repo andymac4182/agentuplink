@@ -595,6 +595,9 @@ pub struct ConnectionStatus {
     /// A count only; the message is neither kept nor logged (task row
     /// E1-63, item 5; docs/protocol.md, "Scheduled handover").
     pub late_candidate_readiness_ignored: u64,
+    /// RESETs this session had no need to send, because both directions of
+    /// the HTTP stream had ended (docs/http-forwarding.md; task row T3C-40).
+    pub unneeded_resets: u64,
     /// Current retained-recovery attempt number, or the last completed
     /// attempt carried with a verified successor reset.  This is bounded by
     /// the protocol's maximum recovery attempts and never contains payloads.
@@ -801,6 +804,7 @@ impl Default for ConnectionStatus {
             recoveries_completed: 0,
             socket_receive_timeouts: 0,
             late_candidate_readiness_ignored: 0,
+            unneeded_resets: 0,
             recovery_attempt: None,
             recovery_attempt_started_at_ms: None,
             recovery_attempt_deadline_ms: None,

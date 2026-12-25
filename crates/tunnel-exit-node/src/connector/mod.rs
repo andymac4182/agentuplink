@@ -281,8 +281,12 @@ impl Connector {
 
         let mut readiness = connection.readiness();
         loop {
-            if matches!(&*readiness.borrow_and_update(), Readiness::Closed { .. }) {
-                return Ok(());
+            if let Readiness::Closed { reason } = &*readiness.borrow_and_update() {
+                // The one place this is known: the relay only sees the socket go.
+                return Err(Ended::Disconnected(
+                    Disconnect::SessionEnded,
+                    format!("the session ended: {reason}"),
+                ));
             }
             tokio::select! {
                 () = stop.cancelled() => {
