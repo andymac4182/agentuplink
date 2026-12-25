@@ -358,6 +358,61 @@ response head count, including application errors. Check refusals and
 timeouts separately. To measure a download after headers, use the
 [local caller and origin timing test](http-load.md#follow-a-call-from-the-generator-to-the-origin-and-back).
 
+### Calls that wait for a full exit
+
+A proxy call to a full exit [waits briefly](http-proxy.md#when-an-exit-is-full).
+Each such call adds one to one outcome when its wait ends:
+
+```promql
+sum by (outcome) (increase(tunnel_relay_exit_wait_total[5m]))
+```
+
+| Outcome | What it means | What to do |
+| --- | --- | --- |
+| `admitted` | It got a slot, and its grant still held. | Nothing, unless the wait is long. |
+| `timed_out` | No slot on the exit came free in time. | Add an exit, or raise `exit_wait_ms` for short bursts. |
+| `relay_full` | It got a slot, but the relay ran as many calls as it may until the wait ended. | Raise `max_pending_operations`, or lower `new_call_reserve`. Another exit does not help. |
+| `exit_queue_full`, `tenant_queue_full`, `relay_queue_full` | That limit was reached, so the relay refused the call at once. | Add an exit, or raise `max_waiting_per_exit`. All three limits follow it. |
+| `caller_left` | The caller disconnected first. | Check the caller's timeout. |
+| `access_withdrawn` | The grant, service or token stopped being valid. | Usually policy. Check the catalog. |
+| `waiting_off` | This relay does not let calls wait. | Set `max_waiting_per_exit` and `exit_wait_ms` above zero to turn it on. |
+| `unavailable` | The exits went away or the relay could not check the call. | Check exit connections and relay readiness. |
+
+`admitted` counts the wait only. The call can still fail afterwards. A call
+that names an exit which has just disconnected is `admitted` and then gets
+`503 DEVICE_OFFLINE`.
+
+`tunnel_relay_exit_wait_current` is the number of calls waiting now. The
+histogram `tunnel_relay_exit_wait_milliseconds` holds the time of every call
+that waited. It leaves out calls refused at once. A call that ran out of time
+counts as its configured wait, so with the default limits it falls in the
+`1000` or `2000` bucket.
+
+```promql
+histogram_quantile(0.99,
+  sum by (le) (rate(tunnel_relay_exit_wait_milliseconds_bucket[5m])))
+```
+
+Each refusal also writes a log line with `phase="exit_wait_ended"`, the outcome
+and the tenant and exit ids. The relay limits these lines for each outcome and
+adds the number it left out.
+
+### Replacement connections that were warmed
+
+Before a rotation the owner can [warm the new data connection](protocol.md#control-messages).
+These counters say how that went on this relay:
+
+| Series | Labels |
+| --- | --- |
+| `tunnel_relay_warm_candidates_started_total` | None |
+| `tunnel_relay_warm_candidates_ended_total` | `outcome`: `both_done`, `bound_expired` (time ran out and the rotation went on), `ended_early` |
+| `tunnel_relay_warm_candidates_skipped_total` | `reason`: `not_negotiated`, `forwarded`, `carrier`, `sample`, `quiet`, `time`, `permits`, `control_queue` |
+| `tunnel_relay_warm_candidates_slow_ramps_total` | None |
+| `tunnel_relay_warm_candidates_filler_bytes_total` | `direction`: `sent`, `received` |
+
+`quiet` is normal, because a session with little traffic needs no warming.
+Frequent `permits` skips mean that many busy sessions rotate at the same time.
+
 For CloudFront device WebSockets, the relay metrics show the authenticated
 device listener, sessions and sockets. They do not prove that a viewer
 certificate was accepted at the edge, that the origin mTLS certificate and

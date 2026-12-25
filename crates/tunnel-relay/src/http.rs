@@ -542,6 +542,7 @@ pub(crate) mod cloudfront;
 /// Key proof in protocol on the device routes (task row E1-04).
 pub(crate) mod device_proof;
 mod exit_node_group;
+pub(crate) mod exit_wait;
 pub(crate) mod forward;
 /// The filesystem endpoint: descriptor, WSS upgrade and byte pump.
 pub(crate) mod fs;
@@ -576,6 +577,9 @@ mod warm;
 pub(crate) struct ScopedAdmission {
     permits: usize,
     waits: waiting::WaitLimits,
+    /// Relay-wide permits that calls which waited may hold. The rest stay
+    /// free for calls that did not wait.
+    after_wait: Arc<Semaphore>,
     requests: OnceLock<mpsc::Sender<ScopedAdmissionRequest>>,
     signal: Arc<waiting::Signal>,
 }
@@ -613,10 +617,34 @@ impl ScopedAdmission {
     /// first, so a configured per-owner allowance above the process bound
     /// could never be granted; clamping keeps the refusal attributable to the
     /// bound that actually applies.
+    pub(crate) fn for_limits(limits: &RelayLimits) -> Arc<Self> {
+        Self::build(
+            limits.max_pending_operations_per_owner,
+            limits.max_pending_operations,
+            limits.waiting_per_exit(),
+            limits.permits_after_wait(),
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(per_owner: usize, global: usize) -> Arc<Self> {
+        Self::with_waiting(
+            per_owner,
+            global,
+            crate::config::DEFAULT_MAX_WAITING_PER_EXIT,
+        )
+    }
+
+    #[cfg(test)]
+    fn with_waiting(per_owner: usize, global: usize, per_exit: usize) -> Arc<Self> {
+        Self::build(per_owner, global, per_exit, global)
+    }
+
+    fn build(per_owner: usize, global: usize, per_exit: usize, after_wait: usize) -> Arc<Self> {
         Arc::new(Self {
             permits: per_owner.min(global).max(1),
-            waits: waiting::WaitLimits::new(per_owner.min(global), global),
+            waits: waiting::WaitLimits::new(per_exit),
+            after_wait: Arc::new(Semaphore::new(after_wait.max(1))),
             requests: OnceLock::new(),
             signal: Arc::default(),
         })
@@ -728,6 +756,7 @@ async fn run_scoped_admission(
             Some(ScopedAdmissionPermit {
                 signal: Arc::clone(&signal),
                 permit: Some(permit),
+                after_wait: None,
             })
         };
         // Serve waiting calls first. A slot that none of them needs is then
@@ -779,6 +808,8 @@ async fn run_scoped_admission(
 pub(crate) struct ScopedAdmissionPermit {
     signal: Arc<waiting::Signal>,
     permit: Option<OwnedSemaphorePermit>,
+    /// Held for as long as a call that waited runs.
+    after_wait: Option<OwnedSemaphorePermit>,
 }
 
 impl Drop for ScopedAdmissionPermit {
@@ -933,10 +964,7 @@ pub(crate) fn consumer_router_with_peer_and_barriers(
         catalog: Some(catalog),
         oidc: Some(oidc),
         admission: Arc::new(Semaphore::new(limits.max_pending_operations)),
-        scoped_admission: ScopedAdmission::new(
-            limits.max_pending_operations_per_owner,
-            limits.max_pending_operations,
-        ),
+        scoped_admission: ScopedAdmission::for_limits(&limits),
         limits: limits.clone(),
         peer,
         consumer_upgrade_barrier,
@@ -1169,10 +1197,7 @@ fn device_routes_and_state(
         // Device sockets authenticate with their own mTLS identity and are
         // already bounded per device by the actor; the consumer-side per-owner
         // bound is carried here only so both routers share one state type.
-        scoped_admission: ScopedAdmission::new(
-            limits.max_pending_operations_per_owner,
-            limits.max_pending_operations,
-        ),
+        scoped_admission: ScopedAdmission::for_limits(&limits),
         limits,
         peer,
         consumer_upgrade_barrier: None,
@@ -6305,13 +6330,18 @@ fn rotation_freeze_response(retry_after_ms: u64) -> Response {
 /// bounded retry hint keeps one typed outcome instead of inventing a second
 /// code for the same condition.
 fn admission_limit_response(retry_after_ms: u64) -> Response {
+    admission_limit_message(retry_after_ms, "request capacity exhausted")
+}
+
+/// [`admission_limit_response`] with a message that says which limit it was.
+fn admission_limit_message(retry_after_ms: u64, message: &'static str) -> Response {
     let retry_after_ms = retry_after_ms.clamp(1, MAX_ADMISSION_LIMIT_RETRY_AFTER_MS);
     let mut response = (
         StatusCode::TOO_MANY_REQUESTS,
         Json(ErrorBody {
             code: "ADMISSION_LIMIT",
             execution: "not_dispatched",
-            message: "request capacity exhausted",
+            message,
             retryable: Some(true),
             retry_after_ms: Some(retry_after_ms),
         }),
@@ -8230,3 +8260,10 @@ mod mcp_authorization_tests;
 
 #[cfg(test)]
 mod offline_refusal_tests;
+
+#[cfg(test)]
+mod caller_streams_tests;
+#[cfg(test)]
+mod exit_wait_tests;
+#[cfg(test)]
+mod gated_catalog;

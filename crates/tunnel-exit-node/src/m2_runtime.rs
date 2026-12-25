@@ -79,10 +79,34 @@ use stream_state::{InputEvent, InputState, OutputEvent, OutputState};
 const M2_FEATURE: &str = "ordered-rotation-v1";
 const OWNER_FENCING_FEATURE: &str = "owner-fencing-v1";
 const M1_FEATURES: [&str; 3] = ["m1-control-data", "authorization-challenge", "echo"];
+const M2_CONTROL_QUEUE_FRAMES: usize = 16;
 const M2_CONTROL_QUEUE_BYTES: usize = 64 * 1024;
+/// Control writer bounds for a negotiated `small-256` session. OPENs,
+/// challenges and renewals share these slots, so there is one for each of its
+/// streams. The session's `max_queue_frames` and `max_queue_bytes` can still
+/// lower them.
+const M2_CONTROL_QUEUE_SMALL_256_FRAMES: usize = crate::config::HTTP_OPEN_SMALL_256_STREAMS;
+const M2_CONTROL_QUEUE_SMALL_256_BYTES: usize = 512 * 1024;
+
+/// The control writer's messages and bytes for one session.
+fn control_queue_bounds(limits: &crate::config::LimitsConfig, small_256: bool) -> (usize, usize) {
+    let (frames, bytes) = if small_256 {
+        (
+            M2_CONTROL_QUEUE_SMALL_256_FRAMES,
+            M2_CONTROL_QUEUE_SMALL_256_BYTES,
+        )
+    } else {
+        (M2_CONTROL_QUEUE_FRAMES, M2_CONTROL_QUEUE_BYTES)
+    };
+    (
+        limits.max_queue_frames.min(frames),
+        limits.max_queue_bytes.min(bytes),
+    )
+}
 // Deferred critical replies use a separate, explicit spill bound alongside
 // the fixed writer queue: at most four messages and one maximum protocol
-// control frame (96 KiB aggregate with the 64 KiB writer queue). This is the
+// control frame (96 KiB aggregate with the 64 KiB writer queue, or 544 KiB
+// with the 512 KiB queue of a small-256 session). This is the
 // smallest spill that can retain any valid control response without silently
 // duplicating the full writer queue.
 const M2_PENDING_CRITICAL_CONTROL_FRAMES: usize = 4;
@@ -210,8 +234,8 @@ const M2_PENDING_OPEN_MAX_ESTIMATE: usize = 2 * MAX_CONTROL_MESSAGE_BYTES
 const M2_AUTH_REFRESH_MARGIN: Duration = Duration::from_millis(1_500);
 
 /// Spread HTTP renewals over five maintenance ticks so simultaneous opens
-/// do not all compete for the same 16 control slots. For the usual two-
-/// second grant, start 500–900 ms after the challenge was created. Leave
+/// do not all compete for the control slots at once. There are 16, or 256
+/// for a `small-256` session. For the usual two-second grant, start 500–900 ms after the challenge was created. Leave
 /// at least a second before expiry and keep the usual lead for short grants.
 /// This affects scheduling only. The two expiry clocks never move.
 fn refresh_lead(stream_id: u64, operation: &str, deadline: DualDeadline) -> Duration {
@@ -2414,6 +2438,7 @@ struct M2Actor {
     owner_fence: Option<OwnerFenceState>,
     rotation: RotationState,
     control_queue: OutboundQueue,
+    control_queue_counts: crate::ControlQueueCounts,
     pending_critical_controls: VecDeque<PendingCriticalControl>,
     pending_critical_control_bytes: usize,
     data_budget: Arc<QueueBudget>,
@@ -2661,11 +2686,10 @@ async fn run_m2_session(
     let (http_requests_tx, mut http_requests_rx) =
         mpsc::channel(stream_limit.max(1).saturating_mul(2));
     let (writer_failure_tx, mut writer_failure_rx) = mpsc::channel(2);
-    let (control_queue, control_receiver) = OutboundQueue::new(
-        config.limits.max_queue_frames.min(16),
-        M2_CONTROL_QUEUE_BYTES.min(config.limits.max_queue_bytes),
-        cancellation.clone(),
-    );
+    let (control_frames, control_bytes) =
+        control_queue_bounds(&config.limits, http_open_256_enabled);
+    let (control_queue, control_receiver) =
+        OutboundQueue::new(control_frames, control_bytes, cancellation.clone());
     #[cfg(test)]
     let read_gate_probe = test_writer_gate.clone();
     #[cfg(test)]
@@ -2750,6 +2774,11 @@ async fn run_m2_session(
         owner_fence,
         rotation,
         control_queue,
+        control_queue_counts: crate::ControlQueueCounts {
+            frames: control_frames,
+            bytes: control_bytes,
+            ..Default::default()
+        },
         pending_critical_controls: VecDeque::new(),
         pending_critical_control_bytes: 0,
         data_budget,
@@ -3888,6 +3917,7 @@ impl M2Actor {
             late_candidate_readiness_ignored: self.late_candidate_readiness_ignored,
             unneeded_resets: self.unneeded_resets,
             candidate_warm: self.warm_totals.snapshot(),
+            control_queue: self.control_queue_counts,
             fs: self.fs_counters,
             open_refusals_sent: self.open_refusals_sent,
             recovery_attempt,
@@ -4095,6 +4125,8 @@ impl M2Actor {
                 deadline,
                 bytes,
             });
+        self.control_queue_counts.replies_deferred =
+            self.control_queue_counts.replies_deferred.saturating_add(1);
         Ok(())
     }
 
@@ -12235,6 +12267,18 @@ mod tests {
         mpsc::Receiver<CarrierCommand>,
         mpsc::Receiver<crate::QueuedMessage>,
     ) {
+        test_actor_with_control_bounds(capacity, (control_capacity, M2_CONTROL_QUEUE_BYTES))
+    }
+
+    fn test_actor_with_control_bounds(
+        capacity: usize,
+        (control_capacity, control_bytes): (usize, usize),
+    ) -> (
+        M2Actor,
+        CarrierKey,
+        mpsc::Receiver<CarrierCommand>,
+        mpsc::Receiver<crate::QueuedMessage>,
+    ) {
         let cancellation = CancellationToken::new();
         let config = RuntimeConfig::default();
         let session = SessionInfo {
@@ -12264,11 +12308,8 @@ mod tests {
             RotationConfig::default(),
         )
         .expect("test rotation state");
-        let (control_queue, control_receiver) = OutboundQueue::new(
-            control_capacity,
-            M2_CONTROL_QUEUE_BYTES,
-            cancellation.clone(),
-        );
+        let (control_queue, control_receiver) =
+            OutboundQueue::new(control_capacity, control_bytes, cancellation.clone());
         let data_budget = Arc::new(QueueBudget::new(config.limits.max_queue_bytes));
         let (status, _status_receiver) = watch::channel(ConnectionStatus::default());
         let (events, _event_receiver) = mpsc::channel(M2_EVENT_CAPACITY);
@@ -12297,6 +12338,7 @@ mod tests {
             owner_fence: None,
             rotation,
             control_queue,
+            control_queue_counts: crate::ControlQueueCounts::default(),
             pending_critical_controls: VecDeque::new(),
             pending_critical_control_bytes: 0,
             data_budget,
@@ -13266,6 +13308,81 @@ mod tests {
             );
         }
         assert_eq!(actor.control_queue.budget.current(), 0);
+    }
+
+    #[test]
+    fn only_a_small_256_session_gets_the_larger_control_queue() {
+        let mut limits = crate::config::LimitsConfig::default();
+        assert_eq!(control_queue_bounds(&limits, false), (16, 64 * 1024));
+        limits.max_queue_frames = 1_024;
+        limits.max_queue_bytes = 128 << 20;
+        assert_eq!(control_queue_bounds(&limits, false), (16, 64 * 1024));
+        assert_eq!(control_queue_bounds(&limits, true), (256, 512 * 1024));
+        // A lower configured limit still wins.
+        limits.max_queue_frames = 8;
+        limits.max_queue_bytes = 32 * 1024;
+        assert_eq!(control_queue_bounds(&limits, true), (8, 32 * 1024));
+    }
+
+    /// Every stream of a full session renews its grant while the control
+    /// writer is paused. All of the renewals are queued at once, and a reply
+    /// that must not be lost still goes ahead of the renewals not yet queued.
+    #[tokio::test]
+    async fn every_renewal_of_a_full_session_queues_behind_a_paused_writer() {
+        const STREAMS: usize = crate::config::HTTP_OPEN_SMALL_256_STREAMS;
+        let limits = crate::config::LimitsConfig {
+            max_queue_frames: 1_024,
+            ..Default::default()
+        };
+        for (small_256, slots) in [(true, STREAMS), (false, 16)] {
+            let (mut actor, _key, _carrier, mut control) = test_actor_with_control_bounds(
+                M2_CARRIER_QUEUE_FRAMES,
+                control_queue_bounds(&limits, small_256),
+            );
+            actor.http_open_256_enabled = small_256;
+            let operation_deadline =
+                DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(60))
+                    .expect("test operation deadline");
+            // One renewal more than there are slots.
+            for stream_id in 1..=slots as u64 + 1 {
+                let mut stream = test_stream();
+                stream.sequence = StreamState::new(stream_id, 1_024).expect("sequence");
+                stream.auth.transition(AuthEvent::Confirm).expect("confirm");
+                stream.auth.operation_deadline = operation_deadline;
+                actor.streams.insert(stream_id, stream);
+            }
+            actor.refresh_authorizations().await.expect("deferred");
+            assert_eq!(control.len(), slots);
+            assert!(actor.pending_authorization_refresh.is_some());
+
+            let ping = Ping::new("while-full", "session", 1, 1);
+            actor
+                .handle_control(ControlMessage::Ping(ping))
+                .await
+                .expect("the reply is kept");
+            assert_eq!(actor.pending_critical_controls.len(), 1);
+            // One slot comes free. The renewal may not take it.
+            control.try_recv().expect("the writer takes one");
+            actor.refresh_authorizations().await.expect("still held");
+            assert_eq!(control.len(), slots - 1);
+            actor.flush_pending_critical_controls().expect("reply");
+            assert_eq!(control.len(), slots);
+            control.try_recv().expect("the writer takes one more");
+            actor.refresh_authorizations().await.expect("last renewal");
+            assert!(actor.pending_authorization_refresh.is_none());
+            let queued = drain_control_messages(&mut control);
+            assert!(matches!(
+                &queued[queued.len() - 2..],
+                [
+                    ControlMessage::Pong(pong),
+                    ControlMessage::AuthorizationChallenge(_)
+                ] if pong.reply_to == "while-full"
+            ));
+            assert_eq!(actor.control_queue.budget.current(), 0);
+            // Retries of the same renewal count once.
+            let counts = actor.control_queue_counts;
+            assert_eq!((counts.renewals_deferred, counts.replies_deferred), (1, 1));
+        }
     }
 
     /// Task row M4-55: a filesystem session is not ended at one request's

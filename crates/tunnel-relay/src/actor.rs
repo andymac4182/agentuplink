@@ -9369,12 +9369,10 @@ impl RelayActor {
         let retained_limit = stream_limit
             .max(1)
             .saturating_mul(RETAINED_ECHO_STREAM_FACTOR);
-        let pending_limit =
-            if configured_stream_limit > 64 && !session.http_openings.large_profile() {
-                self.options.limits.max_pending_operations.min(128)
-            } else {
-                self.options.limits.max_pending_operations
-            };
+        let pending_limit = self
+            .options
+            .limits
+            .records_per_stream(session.http_openings.large_profile());
         if session.pending.len() >= pending_limit
             || session.pending.len() >= stream_limit
             || session
@@ -11297,8 +11295,8 @@ impl RelayActor {
             return;
         }
         let now = Utc::now();
-        let configured_streams = self.options.limits.max_streams_per_device;
-        let configured_pending = self.options.limits.max_pending_operations;
+        let [standard_records, large_records] =
+            [false, true].map(|large| self.options.limits.records_per_stream(large));
         let configured_queue_bytes = self.options.limits.max_queue_bytes;
         let Some(session) = self.session_mut(&key) else {
             let _ = response.send(Err(EchoOutcome::Failure {
@@ -11307,12 +11305,11 @@ impl RelayActor {
             }));
             return;
         };
-        let max_pending_operations =
-            if configured_streams > 64 && !session.http_openings.large_profile() {
-                configured_pending.min(128)
-            } else {
-                configured_pending
-            };
+        let max_pending_operations = if session.http_openings.large_profile() {
+            large_records
+        } else {
+            standard_records
+        };
         let max_queue_bytes = configured_queue_bytes.min(session.queue_budget.limit());
         let can_recover = session.supports_data_recovery();
         let carrier = session.active_carrier.as_ref();
@@ -22273,6 +22270,7 @@ impl RelayActor {
                 self.http_maintenance.delayed_credit_on_sweep,
             ],
             rotation_freeze_hold: self.freeze_hold.snapshot(),
+            warm_candidates: self.warm_fleet.counters(),
             stage_counts: faults.stage_counts,
             cause_counts: faults.cause_counts,
         }
@@ -24564,7 +24562,13 @@ impl Relay {
                 let mut device_socket_options = listener_options.device;
                 device_socket_options.listener.get_or_insert("device");
                 device_socket_options.stop_accepting = Some(stop_accepting.clone());
-                let request_window = http_stream::HttpWindows::caller_window(&options.limits);
+                let request_window = http_stream::HttpWindows::caller_window(
+                    &options.limits,
+                    listener_options
+                        .http_forward
+                        .as_ref()
+                        .is_some_and(http::forward::is_http_proxy_only),
+                );
                 let consumer_task = spawn_transport_listener(cancel.clone(), async move {
                     tunnel_transport::serve_with_http2_window(
                         consumer_listener,

@@ -61,6 +61,8 @@ use tunnel_protocol::{ResultDetail, reset_reason};
 use tunnel_http_forward::proxy;
 
 use super::exit_node_group::{Choice, Selection};
+use super::exit_wait::{ExitWait, Target, WaitOutcome};
+use super::waiting::WaitRefusal;
 use super::*;
 use crate::actor::{HttpOpening, HttpPeerReset, HttpRead, HttpRoute, HttpStreamRegistration};
 use crate::http_forward_diagnostics::{
@@ -2511,25 +2513,48 @@ async fn authorize_forward(
     })
 }
 
+/// A call that has its slot and its relay-wide permit back.
+struct Waited {
+    permit: OwnedSemaphorePermit,
+    selection: Selection,
+    wait: ExitWait,
+}
+
 /// Wait briefly for a slot on a full exit instead of refusing at once (task
 /// row M6-C824). Nothing has been read from the body or sent to an exit. The
-/// relay-wide permit is given back for the wait, so waiting calls cannot use
-/// up the capacity of other exits or tenants. The caller must check the grant
-/// again before it dispatches.
+/// relay-wide permit is given back for the wait, so a waiting call does not
+/// use up the capacity of other exits or tenants. The caller must check the
+/// grant again before it dispatches.
+///
+/// The returned wait is still open. The caller ends it after that check.
+///
+/// The wait has a set length and a set number of places. When either is zero,
+/// or no place is left, the call is refused at once.
 async fn wait_for_exit(
     state: &HttpState,
     relay_permit: OwnedSemaphorePermit,
     tenant: Uuid,
     device: Uuid,
-) -> Result<(OwnedSemaphorePermit, Selection), Response> {
+) -> Result<Waited, Response> {
     drop(relay_permit);
-    let deadline = tokio::time::Instant::now() + super::waiting::MAX_WAIT;
+    let limit = state.limits.exit_wait();
+    let deadline = tokio::time::Instant::now() + limit;
+    let mut wait = ExitWait::begin(
+        state.handle.http_forward_diagnostics(),
+        Target {
+            tenant,
+            exit: Some(device),
+            group: None,
+        },
+        limit,
+    );
     let selection = state
         .scoped_admission
         .wait(tenant, vec![device], None, deadline)
         .await
-        .ok_or_else(|| admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS))?;
-    resume_after_wait(state, selection, deadline).await
+        .map_err(|refusal| wait_refused(&mut wait, refusal))?;
+    wait.slot();
+    resume_after_wait(state, selection, deadline, wait).await
 }
 
 /// As [`wait_for_exit`] for the first free slot in a group. An exit that has
@@ -2540,22 +2565,36 @@ async fn wait_for_group(
     consumer: &tunnel_catalog::AuthenticatedConsumer,
     scope: super::exit_node_group::Scope,
     mut exits: Vec<Uuid>,
-) -> Result<(OwnedSemaphorePermit, Selection), Response> {
+) -> Result<Waited, Response> {
     use super::exit_node_group::{select_device, still_available};
 
     drop(relay_permit);
-    let deadline = tokio::time::Instant::now() + super::waiting::MAX_WAIT;
+    let limit = state.limits.exit_wait();
+    let deadline = tokio::time::Instant::now() + limit;
+    let mut wait = ExitWait::begin(
+        state.handle.http_forward_diagnostics(),
+        Target {
+            tenant: scope.tenant,
+            exit: None,
+            group: Some(scope.group),
+        },
+        limit,
+    );
     loop {
         let selection = state
             .scoped_admission
             .wait(scope.tenant, exits, Some(scope), deadline)
             .await
-            .ok_or_else(|| admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS))?;
-        if still_available(state, consumer, scope, selection.device).await? {
-            return resume_after_wait(state, selection, deadline).await;
+            .map_err(|refusal| wait_refused(&mut wait, refusal))?;
+        wait.slot();
+        let available = still_available(state, consumer, scope, selection.device)
+            .await
+            .inspect_err(|response| wait.refused(response.status()))?;
+        if available {
+            return resume_after_wait(state, selection, deadline, wait).await;
         }
         drop(selection);
-        match select_device(
+        let choice = select_device(
             state,
             consumer,
             scope.group,
@@ -2563,33 +2602,47 @@ async fn wait_for_group(
             scope.workload,
             None,
         )
-        .await?
-        {
+        .await
+        .inspect_err(|response| wait.refused(response.status()))?;
+        match choice {
             Choice::Selected(selection) => {
-                return resume_after_wait(state, selection, deadline).await;
+                return resume_after_wait(state, selection, deadline, wait).await;
             }
-            Choice::Full { exits: full, .. } => exits = full,
+            Choice::Full { exits: full, .. } => {
+                wait.requeue();
+                exits = full;
+            }
         }
     }
 }
 
-/// Take a relay-wide permit again. The call has already waited its turn for
-/// the exit, so it also waits for this rather than losing its place.
+fn wait_refused(wait: &mut ExitWait, refusal: WaitRefusal) -> Response {
+    wait.end(refusal);
+    admission_limit_message(ADMISSION_LIMIT_RETRY_AFTER_MS, refusal.message())
+}
+
+/// Take a relay-wide permit again, see [`super::ScopedAdmission::resume`].
 async fn resume_after_wait(
     state: &HttpState,
-    selection: Selection,
+    mut selection: Selection,
     deadline: tokio::time::Instant,
-) -> Result<(OwnedSemaphorePermit, Selection), Response> {
-    let permit = tokio::time::timeout_at(deadline, state.admission.clone().acquire_owned())
+    mut wait: ExitWait,
+) -> Result<Waited, Response> {
+    let permit = state
+        .scoped_admission
+        .resume(&mut selection, &state.admission, deadline)
         .await
-        .ok()
-        .and_then(Result::ok)
-        .ok_or_else(|| admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS))?;
+        .map_err(|refusal| wait_refused(&mut wait, refusal))?;
     // The relay may have lost its cluster membership during the wait.
     if let Some(response) = cluster_unready_response(state) {
+        wait.refused(response.status());
         return Err(response);
     }
-    Ok((permit, selection))
+    Ok(Waited {
+        permit,
+        selection,
+        wait,
+    })
 }
 
 async fn http_forward_route_inner(
@@ -2723,6 +2776,8 @@ async fn http_forward_route_inner(
     };
     let identity_us = proxy_stage_us(&mut stage_start);
     let bearer_token = forwarded_bearer_token(headers).to_owned();
+    // A group call that waited. It ends once the exact service is checked.
+    let mut group_wait: Option<ExitWait> = None;
     let (device_id, service, proxy_path, group, workload) = match target {
         PublicForwardTarget::ServicePath { device, service } => {
             let Ok(id) = parse_uuid(&device) else {
@@ -2758,9 +2813,10 @@ async fn http_forward_route_inner(
                             match wait_for_group(&state, permit, &validated.consumer, scope, exits)
                                 .await
                             {
-                                Ok((relay, selection)) => {
-                                    permit = relay;
-                                    selection
+                                Ok(waited) => {
+                                    permit = waited.permit;
+                                    group_wait = Some(waited.wait);
+                                    waited.selection
                                 }
                                 Err(response) => return response,
                             }
@@ -2800,8 +2856,16 @@ async fn http_forward_route_inner(
     };
     let mut authorized = match authorize_forward(&state, &target, pinned).await {
         Ok(value) => value,
-        Err(response) => return response,
+        Err(response) => {
+            if let Some(wait) = &mut group_wait {
+                wait.refused(response.status());
+            }
+            return response;
+        }
     };
+    if let Some(mut wait) = group_wait {
+        wait.end(WaitOutcome::Admitted);
+    }
     let grant_us = proxy_stage_us(&mut stage_start);
     let scope_permit = match group {
         Some((_, permit)) => permit,
@@ -2815,18 +2879,24 @@ async fn http_forward_route_inner(
                 Some(permit) => permit,
                 None if proxy_path.is_some() => {
                     let waited = wait_for_exit(&state, permit, tenant, device_id).await;
-                    let selection = match waited {
-                        Ok((relay, selection)) => {
-                            permit = relay;
-                            selection
-                        }
+                    let Waited {
+                        permit: relay,
+                        selection,
+                        mut wait,
+                    } = match waited {
+                        Ok(waited) => waited,
                         Err(response) => return response,
                     };
+                    permit = relay;
                     // The grant above is as old as the wait. Read it again.
                     authorized = match authorize_forward(&state, &target, None).await {
                         Ok(value) => value,
-                        Err(response) => return response,
+                        Err(response) => {
+                            wait.refused(response.status());
+                            return response;
+                        }
                     };
+                    wait.end(WaitOutcome::Admitted);
                     selection.permit
                 }
                 None => return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS),

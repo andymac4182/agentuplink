@@ -44,6 +44,7 @@ use tokio::sync::Semaphore;
 use crate::{
     RelayHandle,
     health::ReadinessChecks,
+    http::exit_wait::{ExitWaitTotals, WaitOutcome},
     peer_runtime::PeerRuntime,
     peer_transport_diagnostics::cells::{LabelTable, bump, read},
 };
@@ -287,6 +288,7 @@ pub(crate) struct ActorMetrics {
     pub(crate) http_reclamation: [u64; 3],
     pub(crate) http_delayed_credit_bytes: [u64; 3],
     pub(crate) rotation_freeze_hold: crate::RotationFreezeHoldSnapshot,
+    pub(crate) warm_candidates: crate::actor::WarmCandidateCounters,
     pub(crate) stage_counts: BTreeMap<&'static str, u64>,
     pub(crate) cause_counts: BTreeMap<&'static str, u64>,
 }
@@ -322,6 +324,7 @@ impl From<&crate::RelaySnapshot> for ActorMetrics {
             http_reclamation: full.http_reclamation,
             http_delayed_credit_bytes: full.http_delayed_credit_bytes,
             rotation_freeze_hold: full.rotation_freeze_hold,
+            warm_candidates: full.warm_candidates,
             stage_counts: full.peer_fault_diagnostics.stage_counts.clone(),
             cause_counts: full.peer_fault_diagnostics.cause_counts.clone(),
         }
@@ -345,6 +348,8 @@ pub(crate) struct MetricsInput<'a> {
     pub(crate) local_proxy: crate::http_forward_diagnostics::LocalProxyTotals,
     /// RESETs acknowledged for exit nodes from before task row T3C-40.
     pub(crate) late_resets: u64,
+    /// Proxy calls that found their exit full (M6-C829).
+    pub(crate) exit_waits: ExitWaitTotals,
     pub(crate) consumer_refusals: BTreeMap<(&'static str, &'static str), u64>,
     /// What came of checks for managed devices, by outcome.
     pub(crate) managed_devices: Vec<(&'static str, u64)>,
@@ -609,6 +614,117 @@ fn render_certificates(out: &mut Writer) {
             "tunnel_relay_certificate_not_after_seconds",
             &[("certificate", name)],
             u64::try_from(not_after).unwrap_or(0),
+        );
+    }
+}
+
+/// Proxy calls that found their exit full.  Each ends with one `outcome`.
+/// The histogram leaves out calls that were refused without a wait.
+fn render_exit_waits(out: &mut Writer, waits: &ExitWaitTotals) {
+    gauge(
+        out,
+        "tunnel_relay_exit_wait_current",
+        "HTTP proxy calls waiting for a full exit now.",
+        waits.current,
+    );
+    out.family(
+        "tunnel_relay_exit_wait_total",
+        "counter",
+        "HTTP proxy calls that found their exit full, by how the wait ended.",
+    );
+    for (outcome, total) in WaitOutcome::ALL.into_iter().zip(waits.outcomes) {
+        out.sample(
+            "tunnel_relay_exit_wait_total",
+            &[("outcome", outcome.label())],
+            total,
+        );
+    }
+    out.family(
+        "tunnel_relay_exit_wait_milliseconds",
+        "histogram",
+        "How long HTTP proxy calls waited for a full exit, without calls refused at once.",
+    );
+    let mut count = 0;
+    for (bound, total) in waits.histogram() {
+        out.sample(
+            "tunnel_relay_exit_wait_milliseconds_bucket",
+            &[("le", bound)],
+            total,
+        );
+        count = total;
+    }
+    out.sample(
+        "tunnel_relay_exit_wait_milliseconds_sum",
+        &[],
+        waits.microseconds / 1_000,
+    );
+    out.sample("tunnel_relay_exit_wait_milliseconds_count", &[], count);
+}
+
+/// Replacement data connections that the owner warmed or did not warm.
+fn render_warm_candidates(out: &mut Writer, warm: &crate::actor::WarmCandidateCounters) {
+    counter(
+        out,
+        "tunnel_relay_warm_candidates_started_total",
+        "Replacement data connections this relay began to warm.",
+        warm.started,
+    );
+    out.family(
+        "tunnel_relay_warm_candidates_ended_total",
+        "counter",
+        "Warmed replacement data connections, by what ended the warming.",
+    );
+    for (outcome, total) in [
+        ("both_done", warm.both_done),
+        ("bound_expired", warm.bound_expired),
+        ("ended_early", warm.ended_early),
+    ] {
+        out.sample(
+            "tunnel_relay_warm_candidates_ended_total",
+            &[("outcome", outcome)],
+            total,
+        );
+    }
+    out.family(
+        "tunnel_relay_warm_candidates_skipped_total",
+        "counter",
+        "Replacement data connections this relay did not warm, by reason.",
+    );
+    for (reason, total) in [
+        ("not_negotiated", warm.skipped_not_negotiated),
+        ("forwarded", warm.skipped_forwarded),
+        ("carrier", warm.skipped_carrier),
+        ("sample", warm.skipped_sample),
+        ("quiet", warm.skipped_quiet),
+        ("time", warm.skipped_time),
+        ("permits", warm.skipped_permits),
+        ("control_queue", warm.skipped_control_queue),
+    ] {
+        out.sample(
+            "tunnel_relay_warm_candidates_skipped_total",
+            &[("reason", reason)],
+            total,
+        );
+    }
+    counter(
+        out,
+        "tunnel_relay_warm_candidates_slow_ramps_total",
+        "Relay-to-exit warming ramps that stopped short because rounds were slow.",
+        warm.slow_ramps,
+    );
+    out.family(
+        "tunnel_relay_warm_candidates_filler_bytes_total",
+        "counter",
+        "Filler bytes on replacement data connections. They carry no request data.",
+    );
+    for (direction, total) in [
+        ("sent", warm.filler_bytes_sent),
+        ("received", warm.filler_bytes_received),
+    ] {
+        out.sample(
+            "tunnel_relay_warm_candidates_filler_bytes_total",
+            &[("direction", direction)],
+            total,
         );
     }
 }
@@ -1132,7 +1248,9 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
         );
     }
 
+    render_exit_waits(&mut out, &input.exit_waits);
     render_rotation_freeze_hold(&mut out, &snapshot.rotation_freeze_hold);
+    render_warm_candidates(&mut out, &snapshot.warm_candidates);
 
     out.family(
         "tunnel_relay_consumer_refusals_total",
@@ -1307,6 +1425,11 @@ async fn scrape(State(state): State<MetricsState>) -> Response {
         snapshot: &snapshot,
         local_proxy: state.handle.http_forward_diagnostics().local_proxy_totals(),
         late_resets: state.handle.http_forward_diagnostics().late_resets(),
+        exit_waits: state
+            .handle
+            .http_forward_diagnostics()
+            .exit_waits()
+            .totals(),
         consumer_refusals: consumer_refusals(),
         managed_devices: managed_devices(),
         public_edge: public_edge(),

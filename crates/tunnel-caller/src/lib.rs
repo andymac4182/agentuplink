@@ -46,7 +46,7 @@ use uuid::Uuid;
 
 mod http2;
 
-pub use http2::{HTTP2_MAX_IN_FLIGHT, Http2CallError, Http2Caller};
+pub use http2::{HTTP2_MAX_IN_FLIGHT, HTTP2_MAX_IN_FLIGHT_CEILING, Http2CallError, Http2Caller};
 
 /// The largest request body accepted by the caller configuration.
 pub const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
@@ -76,6 +76,9 @@ pub enum CallerError {
     /// The configured trust bundle could not be used.
     #[error("invalid TLS trust configuration")]
     InvalidTrust,
+    /// [`CallerConfig::http2_max_in_flight`] is out of range.
+    #[error("http2_max_in_flight must be 1..=1024")]
+    InvalidInFlight,
     /// A request method, path, query, header, or identifier is invalid.
     #[error("invalid service request")]
     InvalidRequest,
@@ -150,6 +153,13 @@ pub struct CallerConfig {
     /// key exchange independently of the relay certificate's signature
     /// algorithm.
     pub require_hybrid: bool,
+    /// Calls one [`Http2Caller`] may have in flight across all its
+    /// connections, `1..=1024`. The default is [`HTTP2_MAX_IN_FLIGHT`].
+    ///
+    /// Rate is limited to this many calls for each call's duration: 16 calls
+    /// of 0.4 s are 40 calls/s. Each call can hold one request and one
+    /// response body, so lower those limits when you raise this one.
+    pub http2_max_in_flight: usize,
 }
 
 impl fmt::Debug for CallerConfig {
@@ -161,6 +171,7 @@ impl fmt::Debug for CallerConfig {
             .field("timeout", &self.timeout)
             .field("trust", &self.trust)
             .field("require_hybrid", &self.require_hybrid)
+            .field("http2_max_in_flight", &self.http2_max_in_flight)
             .finish()
     }
 }
@@ -173,6 +184,7 @@ impl Default for CallerConfig {
             timeout: DEFAULT_TIMEOUT,
             trust: Trust::WebPki,
             require_hybrid: false,
+            http2_max_in_flight: HTTP2_MAX_IN_FLIGHT,
         }
     }
 }
@@ -184,6 +196,9 @@ impl CallerConfig {
             || !(Duration::from_millis(1)..=MAX_TIMEOUT).contains(&self.timeout)
         {
             return Err(CallerError::InvalidRequest);
+        }
+        if !(1..=HTTP2_MAX_IN_FLIGHT_CEILING).contains(&self.http2_max_in_flight) {
+            return Err(CallerError::InvalidInFlight);
         }
         if let Trust::CustomPem(pem) = &self.trust
             && (pem.is_empty() || pem.len() > MAX_CUSTOM_ROOT_BYTES)

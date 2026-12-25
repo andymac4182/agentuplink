@@ -5,6 +5,8 @@
 //! call has read no body, opened no stream and holds no relay-wide permit.
 //! It therefore cannot use up capacity that another exit's calls need. The
 //! caller must take a relay-wide permit and check the grant again afterwards.
+//! Calls that waited may hold only part of those permits, see
+//! [`ScopedAdmission::resume`].
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -12,11 +14,10 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
 
 use tokio::{
-    sync::{Notify, oneshot},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot},
     time::Instant,
 };
 use uuid::Uuid;
@@ -25,9 +26,6 @@ use super::{
     OwnerScope, ScopedAdmission, ScopedAdmissionPermit, ScopedAdmissionRequest,
     exit_node_group::{Scope, Selection, Turns},
 };
-
-/// The longest a call waits before the ordinary `ADMISSION_LIMIT` refusal.
-pub(super) const MAX_WAIT: Duration = Duration::from_secs(1);
 
 /// What dropped permits and departed callers tell the admission task.
 #[derive(Default)]
@@ -39,9 +37,9 @@ pub(super) struct Signal {
     pub(super) wake: Notify,
 }
 
-/// How many calls may wait at once. For one exit, half as many may wait as
-/// may run. A tenant gets twice that, so a full exit cannot use up the places
-/// of its other exits, and the relay limit leaves room for other tenants.
+/// How many calls may wait at once. A tenant gets twice the places of one
+/// exit, so a full exit cannot use up the places of its other exits. The
+/// relay gets twice a tenant's, which leaves room for other tenants.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct WaitLimits {
     pub(super) per_exit: usize,
@@ -50,16 +48,62 @@ pub(super) struct WaitLimits {
 }
 
 impl WaitLimits {
-    pub(super) fn new(per_owner: usize, global: usize) -> Self {
-        let per_exit = (per_owner / 2).max(1);
-        let per_tenant = per_exit * 2;
+    /// Zero places for one exit turns waiting off.
+    pub(super) const fn new(per_exit: usize) -> Self {
         Self {
             per_exit,
-            per_tenant,
-            relay: global.max(per_tenant),
+            per_tenant: per_exit.saturating_mul(2),
+            relay: per_exit.saturating_mul(4),
         }
     }
 }
+
+/// Why a call got no slot. The caller gets one of these and nothing else.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum WaitRefusal {
+    /// This relay is configured not to let calls wait.
+    Off,
+    /// Every permitted exit already has all its waiting calls.
+    ExitQueueFull,
+    TenantQueueFull,
+    RelayQueueFull,
+    TimedOut,
+    /// It got a slot, but the relay ran as many calls as it may until the
+    /// deadline.
+    RelayFull,
+    /// The admission task has gone, because the relay is stopping.
+    Stopping,
+}
+
+impl WaitRefusal {
+    /// What the caller reads: what happened, where, and what to do next.
+    pub(super) const fn message(self) -> &'static str {
+        match self {
+            Self::Off => {
+                "every request slot for this exit on this relay is in use; retry after the given delay, or send fewer calls at once"
+            }
+            Self::ExitQueueFull => {
+                "this exit is full and so is its waiting queue on this relay; retry after the given delay, or use another exit"
+            }
+            Self::TenantQueueFull => {
+                "too many of your calls already wait for full exits on this relay; let some finish, then retry"
+            }
+            Self::RelayQueueFull => {
+                "too many calls already wait for full exits on this relay; retry after the given delay, or use another relay"
+            }
+            Self::TimedOut => {
+                "no request slot came free on this relay within its waiting time; retry after the given delay, or add an exit"
+            }
+            Self::RelayFull => {
+                "this exit has room, but this relay runs as many calls as it may; retry after the given delay, or use another relay"
+            }
+            Self::Stopping => "this relay is stopping; retry on another relay or after it restarts",
+        }
+    }
+}
+
+/// The answer to one waiting call.
+pub(super) type Answer = Result<Selection, WaitRefusal>;
 
 /// One call asking to wait for the first free slot on any of `exits`.
 pub(super) struct Wait {
@@ -67,16 +111,19 @@ pub(super) struct Wait {
     pub(super) exits: Vec<Uuid>,
     /// The group whose round-robin position the chosen exit advances.
     pub(super) group: Option<Scope>,
-    pub(super) reply: oneshot::Sender<Selection>,
+    pub(super) reply: oneshot::Sender<Answer>,
 }
 
 /// First come, first served for each exit. Every queued id has an entry in
-/// `calls`, and an exit has a queue only while a call waits for it.
+/// `calls`, and an exit has a queue only while a call waits for it. Ids only
+/// go up, so every queue is sorted.
 #[derive(Default)]
 pub(super) struct Waiters {
     next: u64,
     calls: HashMap<u64, Wait>,
     queues: HashMap<OwnerScope, VecDeque<u64>>,
+    /// Waiting calls of each tenant that has any.
+    tenants: HashMap<Uuid, usize>,
 }
 
 impl Waiters {
@@ -90,15 +137,24 @@ impl Waiters {
         self.calls.len()
     }
 
-    /// Queue the call on each exit that has room. Dropping it refuses it.
+    /// Queue the call on each exit that has room, or refuse it at once.
     pub(super) fn join(&mut self, mut wait: Wait, limits: WaitLimits) {
         let tenant = wait.tenant;
         // A caller that left before now may already have been counted out.
         // One that leaves later signals again.
-        if wait.reply.is_closed()
-            || self.calls.len() >= limits.relay
-            || self.calls.values().filter(|c| c.tenant == tenant).count() >= limits.per_tenant
-        {
+        if wait.reply.is_closed() {
+            return;
+        }
+        let waiting = self.tenants.get(&tenant).copied().unwrap_or_default();
+        let refusal = if self.calls.len() >= limits.relay {
+            Some(WaitRefusal::RelayQueueFull)
+        } else if waiting >= limits.per_tenant {
+            Some(WaitRefusal::TenantQueueFull)
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            let _ = wait.reply.send(Err(refusal));
             return;
         }
         wait.exits.retain(|&exit| {
@@ -107,6 +163,7 @@ impl Waiters {
                 .is_none_or(|queue| queue.len() < limits.per_exit)
         });
         if wait.exits.is_empty() {
+            let _ = wait.reply.send(Err(WaitRefusal::ExitQueueFull));
             return;
         }
         let id = self.next;
@@ -118,6 +175,7 @@ impl Waiters {
                 .push_back(id);
         }
         self.calls.insert(id, wait);
+        self.tenants.insert(tenant, waiting + 1);
     }
 
     /// Forget callers that timed out or disconnected.
@@ -134,10 +192,18 @@ impl Waiters {
 
     fn remove(&mut self, id: u64) -> Option<Wait> {
         let call = self.calls.remove(&id)?;
+        if let Some(waiting) = self.tenants.get_mut(&call.tenant) {
+            *waiting = waiting.saturating_sub(1);
+            if *waiting == 0 {
+                self.tenants.remove(&call.tenant);
+            }
+        }
         for &exit in &call.exits {
             let exit = OwnerScope::new(call.tenant, exit);
             if let Some(queue) = self.queues.get_mut(&exit) {
-                queue.retain(|&queued| queued != id);
+                if let Ok(place) = queue.binary_search(&id) {
+                    queue.remove(place);
+                }
                 if queue.is_empty() {
                     self.queues.remove(&exit);
                 }
@@ -160,7 +226,7 @@ impl Waiters {
                 let device = exit.device_id;
                 // A caller that has just left drops the permit with the
                 // reply, and the next call in the queue takes the slot.
-                if call.reply.send(Selection { device, permit }).is_ok()
+                if call.reply.send(Ok(Selection { device, permit })).is_ok()
                     && let Some(group) = call.group
                 {
                     turns.advance(group, device);
@@ -172,7 +238,7 @@ impl Waiters {
 
 /// The caller's side of one wait. Leaving early frees its place in the queue.
 struct Place {
-    answer: Option<oneshot::Receiver<Selection>>,
+    answer: Option<oneshot::Receiver<Answer>>,
     signal: Arc<Signal>,
 }
 
@@ -187,16 +253,23 @@ impl Drop for Place {
 }
 
 impl ScopedAdmission {
-    /// Wait until `deadline` for a slot on any of `exits`. `None` means the
-    /// queue was full or no slot came free in time.
+    /// Wait until `deadline` for a slot on any of `exits`.
+    ///
+    /// The deadline and a freed slot can meet. Closing the reply decides it:
+    /// a slot sent before that is used, and one sent after goes to the next
+    /// call in the queue. Either way the slot is not lost.
     pub(super) async fn wait(
         &self,
         tenant: Uuid,
         exits: Vec<Uuid>,
         group: Option<Scope>,
         deadline: Instant,
-    ) -> Option<Selection> {
+    ) -> Answer {
+        if self.waits.per_exit == 0 {
+            return Err(WaitRefusal::Off);
+        }
         let (reply, answer) = oneshot::channel();
+        // From here on, leaving early frees the place in the queue.
         let mut place = Place {
             answer: Some(answer),
             signal: Arc::clone(&self.signal),
@@ -207,24 +280,63 @@ impl ScopedAdmission {
             group,
             reply,
         };
-        let selection = tokio::time::timeout_at(deadline, async {
-            self.requests()
-                .send(ScopedAdmissionRequest::Wait(wait))
-                .await
-                .ok()?;
-            place.answer.as_mut()?.await.ok()
-        })
-        .await
-        .ok()
-        .flatten()?;
+        let request = self.requests().send(ScopedAdmissionRequest::Wait(wait));
+        match tokio::time::timeout_at(deadline, request).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return Err(WaitRefusal::Stopping),
+            Err(_) => return Err(WaitRefusal::TimedOut),
+        }
+        let Some(answer) = place.answer.as_mut() else {
+            return Err(WaitRefusal::Stopping);
+        };
+        let result = match tokio::time::timeout_at(deadline, &mut *answer).await {
+            Ok(result) => result.unwrap_or(Err(WaitRefusal::Stopping)),
+            Err(_) => {
+                answer.close();
+                match answer.try_recv() {
+                    Ok(result) => result,
+                    // Dropping the place tells the admission task.
+                    Err(_) => return Err(WaitRefusal::TimedOut),
+                }
+            }
+        };
         place.answer = None;
-        Some(selection)
+        result
+    }
+
+    /// Take a relay-wide permit for a call that got its slot by waiting. It
+    /// waits for this until `deadline` too, rather than losing its place.
+    ///
+    /// Such calls queue for permits, and a queue is always ahead of a new
+    /// call. So they first share a smaller number of permits, which keeps
+    /// their backlog from holding every permit of the relay.
+    pub(super) async fn resume(
+        &self,
+        selection: &mut Selection,
+        relay: &Arc<Semaphore>,
+        deadline: Instant,
+    ) -> Result<OwnedSemaphorePermit, WaitRefusal> {
+        let share = permit_by(&self.after_wait, deadline).await?;
+        let permit = permit_by(relay, deadline).await?;
+        selection.permit.after_wait = Some(share);
+        Ok(permit)
+    }
+}
+
+async fn permit_by(
+    permits: &Arc<Semaphore>,
+    deadline: Instant,
+) -> Result<OwnedSemaphorePermit, WaitRefusal> {
+    match tokio::time::timeout_at(deadline, Arc::clone(permits).acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        Ok(Err(_)) => Err(WaitRefusal::Stopping),
+        Err(_) => Err(WaitRefusal::RelayFull),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::future::Future;
+    use std::{future::Future, time::Duration};
 
     use super::*;
 
@@ -233,6 +345,12 @@ mod tests {
     }
 
     const TENANT: u128 = 1;
+    const MAX_WAIT: Duration = Duration::from_secs(1);
+
+    /// `running` calls may run on each exit and half as many may wait.
+    fn registry(running: usize) -> Arc<ScopedAdmission> {
+        ScopedAdmission::with_waiting(running, 64, (running / 2).max(1))
+    }
 
     fn exit(n: u128) -> OwnerScope {
         OwnerScope::new(id(TENANT), id(n))
@@ -243,7 +361,7 @@ mod tests {
         registry: &Arc<ScopedAdmission>,
         tenant: u128,
         exits: &[u128],
-    ) -> tokio::task::JoinHandle<Option<Selection>> {
+    ) -> tokio::task::JoinHandle<Answer> {
         let before = registry.waiting().await;
         let exits = exits.iter().copied().map(id).collect();
         let call = Arc::clone(registry);
@@ -263,31 +381,38 @@ mod tests {
         panic!("the expected state never arrived");
     }
 
-    async fn wait(registry: &ScopedAdmission, tenant: u128, exit: u128) -> Option<Selection> {
+    async fn wait(registry: &ScopedAdmission, tenant: u128, exit: u128) -> Answer {
         let deadline = Instant::now() + MAX_WAIT;
         registry
             .wait(id(tenant), vec![id(exit)], None, deadline)
             .await
     }
 
+    async fn refused(registry: &ScopedAdmission, tenant: u128, exit: u128) -> WaitRefusal {
+        match wait(registry, tenant, exit).await {
+            Ok(_) => panic!("the call must be refused"),
+            Err(refusal) => refusal,
+        }
+    }
+
     #[test]
-    fn half_as_many_calls_may_wait_as_may_run() {
-        let limits = |a, b| {
+    fn a_tenant_gets_two_exits_places_and_the_relay_two_tenants() {
+        let limits = |per_exit| {
             let WaitLimits {
                 per_exit,
                 per_tenant,
                 relay,
-            } = WaitLimits::new(a, b);
+            } = WaitLimits::new(per_exit);
             (per_exit, per_tenant, relay)
         };
-        assert_eq!(limits(256, 512), (128, 256, 512));
-        assert_eq!(limits(64, 128), (32, 64, 128));
-        assert_eq!(limits(1, 1), (1, 2, 2));
+        assert_eq!(limits(1_024), (1_024, 2_048, 4_096));
+        assert_eq!(limits(32), (32, 64, 128));
+        assert_eq!(limits(0), (0, 0, 0));
     }
 
     #[tokio::test(start_paused = true)]
     async fn released_slots_go_to_waiting_calls_in_order() {
-        let registry = ScopedAdmission::new(4, 64);
+        let registry = registry(4);
         let mut held = Vec::new();
         for _ in 0..4 {
             held.push(registry.try_acquire(exit(1)).await.unwrap());
@@ -309,11 +434,11 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_wait_ends_after_one_second_and_frees_its_place() {
-        let registry = ScopedAdmission::new(1, 64);
+    async fn a_wait_ends_at_its_deadline_and_frees_its_place() {
+        let registry = registry(1);
         let held = registry.try_acquire(exit(1)).await.unwrap();
         let started = Instant::now();
-        assert!(wait(&registry, TENANT, 1).await.is_none());
+        assert_eq!(refused(&registry, TENANT, 1).await, WaitRefusal::TimedOut);
         assert_eq!(started.elapsed(), MAX_WAIT);
         assert_eq!(registry.waiting().await, 0);
         drop(held);
@@ -322,7 +447,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_departed_caller_leaves_no_place_and_takes_no_slot() {
-        let registry = ScopedAdmission::new(4, 64);
+        let registry = registry(4);
         let mut held = Vec::new();
         for _ in 0..4 {
             held.push(registry.try_acquire(exit(1)).await.unwrap());
@@ -342,18 +467,20 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_full_queue_refuses_at_once_and_leaves_other_exits_and_tenants_alone() {
         // Two may run on each exit, so one may wait there and two for a tenant.
-        let registry = ScopedAdmission::new(2, 64);
+        let registry = registry(2);
         let mut held = Vec::new();
         for n in [1, 1, 2, 2, 3, 3] {
             held.push(registry.try_acquire(exit(n)).await.unwrap());
         }
         let a = queued(&registry, TENANT, &[1]).await;
         let started = Instant::now();
-        assert!(wait(&registry, TENANT, 1).await.is_none());
+        let refusal = refused(&registry, TENANT, 1).await;
+        assert_eq!(refusal, WaitRefusal::ExitQueueFull);
         // A second full exit of the same tenant still has its own place.
         let b = queued(&registry, TENANT, &[2]).await;
         // The tenant now has both of its places.
-        assert!(wait(&registry, TENANT, 3).await.is_none());
+        let refusal = refused(&registry, TENANT, 3).await;
+        assert_eq!(refusal, WaitRefusal::TenantQueueFull);
         assert_eq!(started.elapsed(), Duration::ZERO);
         // Another tenant can run and wait, even on the same device id.
         let other = OwnerScope::new(id(9), id(1));
@@ -364,32 +491,77 @@ mod tests {
         let c = queued(&registry, 9, &[1]).await;
         drop((held, running));
         for call in [a, b, c] {
-            assert!(call.await.unwrap().is_some());
+            assert!(call.await.unwrap().is_ok());
         }
     }
 
     #[tokio::test(start_paused = true)]
     async fn the_relay_limit_covers_every_tenant() {
-        let registry = ScopedAdmission::new(2, 2);
+        // One place for each exit gives two for a tenant and four in all.
+        let registry = ScopedAdmission::with_waiting(1, 64, 1);
         let mut held = Vec::new();
-        for tenant in 1..=3 {
-            for _ in 0..2 {
-                let scope = OwnerScope::new(id(tenant), id(1));
-                held.push(registry.try_acquire(scope).await.unwrap());
-            }
+        for tenant in 1..=5 {
+            let scope = OwnerScope::new(id(tenant), id(1));
+            held.push(registry.try_acquire(scope).await.unwrap());
         }
-        let a = queued(&registry, 1, &[1]).await;
-        let b = queued(&registry, 2, &[1]).await;
+        let mut calls = Vec::new();
+        for tenant in 1..=4 {
+            calls.push(queued(&registry, tenant, &[1]).await);
+        }
         let started = Instant::now();
-        assert!(wait(&registry, 3, 1).await.is_none());
+        let refusal = refused(&registry, 5, 1).await;
+        assert_eq!(refusal, WaitRefusal::RelayQueueFull);
         assert_eq!(started.elapsed(), Duration::ZERO);
         drop(held);
-        assert!(a.await.unwrap().is_some() && b.await.unwrap().is_some());
+        for call in calls {
+            assert!(call.await.unwrap().is_ok());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_places_means_a_refusal_at_once() {
+        let registry = ScopedAdmission::with_waiting(1, 64, 0);
+        let held = registry.try_acquire(exit(1)).await.unwrap();
+        let started = Instant::now();
+        assert_eq!(refused(&registry, TENANT, 1).await, WaitRefusal::Off);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        drop(held);
+        assert!(registry.try_acquire(exit(1)).await.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_thousand_places_fill_and_drain_in_order() {
+        const PLACES: usize = 1_024;
+        let registry = ScopedAdmission::with_waiting(1, 8_192, PLACES);
+        let held = registry.try_acquire(exit(1)).await.unwrap();
+        let other = registry.try_acquire(exit(2)).await.unwrap();
+        let (served, mut order) = tokio::sync::mpsc::unbounded_channel();
+        for n in 0..PLACES {
+            let (call, served) = (Arc::clone(&registry), served.clone());
+            tokio::spawn(async move {
+                let slot = wait(&call, TENANT, 1).await.expect("a slot in turn");
+                let _ = served.send(n);
+                drop(slot);
+            });
+            until(|| async { registry.waiting().await == n + 1 }).await;
+        }
+        let refusal = refused(&registry, TENANT, 1).await;
+        assert_eq!(refusal, WaitRefusal::ExitQueueFull);
+        // Another full exit of the same tenant still has its places.
+        let elsewhere = queued(&registry, TENANT, &[2]).await;
+        drop(held);
+        for n in 0..PLACES {
+            assert_eq!(order.recv().await, Some(n));
+        }
+        drop(other);
+        assert!(elsewhere.await.unwrap().is_ok());
+        until(|| async { registry.tracked_scopes().await == 0 }).await;
+        assert_eq!(registry.waiting().await, 0);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_call_that_cannot_wait_gets_a_slot_no_waiting_call_needs() {
-        let registry = ScopedAdmission::new(2, 64);
+        let registry = registry(2);
         let held = [
             registry.try_acquire(exit(1)).await.unwrap(),
             registry.try_acquire(exit(1)).await.unwrap(),
@@ -398,12 +570,12 @@ mod tests {
         // Both slots free at once, before the admission task runs again.
         drop(held);
         assert!(registry.try_acquire(exit(1)).await.is_some());
-        assert!(call.await.unwrap().is_some());
+        assert!(call.await.unwrap().is_ok());
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_caller_that_leaves_before_it_is_queued_takes_no_place() {
-        let registry = ScopedAdmission::new(1, 64);
+        let registry = registry(1);
         let held = registry.try_acquire(exit(1)).await.unwrap();
         let (reply, answer) = oneshot::channel();
         drop(answer);
@@ -422,22 +594,66 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_grant_that_races_the_deadline_returns_its_slot() {
-        let registry = ScopedAdmission::new(1, 64);
-        for early in [0, 1] {
+    async fn a_slot_freed_at_the_deadline_has_one_outcome_and_is_not_lost() {
+        let registry = registry(1);
+        // Free the slot just before, at and just after the deadline.
+        for (offset, certain) in [(999, Some(true)), (1_000, None), (1_001, Some(false))] {
             let held = registry.try_acquire(exit(1)).await.unwrap();
             let call = queued(&registry, TENANT, &[1]).await;
-            tokio::time::sleep(MAX_WAIT - Duration::from_millis(early)).await;
+            tokio::time::sleep(Duration::from_millis(offset)).await;
             drop(held);
-            drop(call.await.unwrap());
+            let result = call.await.unwrap();
+            if let Some(admitted) = certain {
+                assert_eq!(result.is_ok(), admitted, "{offset} ms");
+            }
+            match result {
+                Ok(slot) => {
+                    assert_eq!(registry.in_flight(exit(1)).await, 1);
+                    drop(slot);
+                }
+                Err(refusal) => assert_eq!(refusal, WaitRefusal::TimedOut),
+            }
             until(|| async { registry.in_flight(exit(1)).await == 0 }).await;
             assert_eq!(registry.waiting().await, 0);
         }
     }
 
+    /// The same race with real threads and time, many times over. The one
+    /// slot must still be there at the end of every round.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn racing_deadlines_never_lose_the_slot() {
+        let registry = ScopedAdmission::with_waiting(1, 64, 8);
+        let (mut admitted, mut timed_out) = (0, 0);
+        for round in 0..200_u64 {
+            let held = registry.try_acquire(exit(1)).await.expect("the slot");
+            let deadline = Instant::now() + Duration::from_millis(3);
+            let calls: Vec<_> = (0..8)
+                .map(|_| {
+                    let registry = Arc::clone(&registry);
+                    tokio::spawn(async move {
+                        let call = registry.wait(id(TENANT), vec![id(1)], None, deadline);
+                        call.await.map(drop)
+                    })
+                })
+                .collect();
+            tokio::time::sleep_until(deadline - Duration::from_micros(round * 5)).await;
+            drop(held);
+            for call in calls {
+                match call.await.unwrap() {
+                    Ok(()) => admitted += 1,
+                    Err(WaitRefusal::TimedOut) => timed_out += 1,
+                    Err(other) => panic!("unexpected refusal {other:?}"),
+                }
+            }
+            until(|| async { registry.in_flight(exit(1)).await == 0 }).await;
+            assert_eq!(registry.waiting().await, 0);
+        }
+        assert_eq!(admitted + timed_out, 1_600);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_group_call_takes_the_first_exit_with_a_free_slot() {
-        let registry = ScopedAdmission::new(1, 64);
+        let registry = registry(1);
         let one = registry.try_acquire(exit(1)).await.unwrap();
         let two = registry.try_acquire(exit(2)).await.unwrap();
         let call = queued(&registry, TENANT, &[1, 2]).await;

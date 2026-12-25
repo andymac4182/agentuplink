@@ -91,15 +91,19 @@ pub const DEFAULT_MAX_HTTP2_STREAMS: u32 = 100;
 const H2_CONNECTION_WINDOW: u32 = 1024 * 1024;
 
 /// Receive credit for one connection on [`Http2RequestWindow::Distant`].
-/// At 200 ms RTT 1 MiB allows about 5 MiB/s of request bodies, 8 MiB
-/// about 40 MiB/s.
-const H2_DISTANT_CONNECTION_WINDOW: u32 = 8 * 1024 * 1024;
+/// At 200 ms RTT 1 MiB allows about 5 MiB/s of request bodies, 16 MiB
+/// about 80 MiB/s, which is 1,280 requests/s of 64 KiB each.
+const H2_DISTANT_CONNECTION_WINDOW: u32 = 16 * 1024 * 1024;
 /// Connections that may hold the larger credit at once. This caps what the
-/// listener promises beyond 1 MiB each at 224 MiB. Hyper fixes the credit
+/// listener promises beyond 1 MiB each at 240 MiB. Hyper fixes the credit
 /// before a request authenticates, so the bound cannot depend on the caller.
-const H2_DISTANT_CONNECTIONS: usize = 32;
+const H2_DISTANT_CONNECTIONS: usize = 16;
 /// Most streams a listener may advertise with the larger credit.
-const H2_DISTANT_MAX_STREAMS: u32 = 256;
+const H2_DISTANT_MAX_STREAMS: u32 = 1024;
+/// Response bytes one HTTP/2 stream may hold before they reach the socket.
+/// A caller that stops reading keeps this much memory for each stream. Hyper's
+/// default is 400 KiB.
+const H2_STREAM_SEND_BUFFER: usize = 128 * 1024;
 
 /// Initial HTTP/2 receive credit per request. `Full` and `Shared` keep total
 /// connection credit at 1 MiB. This does not affect response windows.
@@ -111,11 +115,11 @@ pub enum Http2RequestWindow {
     /// Limit a paused upload to 128 KiB so another request can make progress.
     Shared,
     /// Keep the 1 MiB request window and give a bounded number of connections
-    /// 8 MiB of total credit. Later connections get `Full`. Streams beyond
+    /// 16 MiB of total credit. Later connections get `Full`. Streams beyond
     /// the advertised count wait at the caller, so the count must not exceed
     /// what the router admits: an admission refusal does not wait.
     Distant {
-        /// Streams to advertise with the larger credit, at most 256.
+        /// Streams to advertise with the larger credit, at most 1,024.
         max_streams: u32,
     },
 }
@@ -1648,6 +1652,7 @@ where
         .initial_stream_window_size(credit.request.bytes())
         .initial_connection_window_size(credit.window())
         .max_concurrent_streams(credit.streams())
+        .max_send_buf_size(H2_STREAM_SEND_BUFFER)
         .max_header_list_size(DEFAULT_MAX_HTTP2_HEADER_LIST_BYTES);
     if options.single_request || http1_only {
         // Hyper's HTTP/1 server is used directly when the caller requests a
@@ -2052,13 +2057,13 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         const MIB: u32 = 1024 * 1024;
-        let distant = Http2RequestWindow::Distant { max_streams: 256 };
+        let distant = Http2RequestWindow::Distant { max_streams: 1_024 };
         let pool = Http2Credit::from(distant);
         let slot = pool.connection(Some(b"h2"));
         for (credit, expected) in [
             (Http2RequestWindow::default().into(), (MIB, MIB, 100)),
             (Http2RequestWindow::Shared.into(), (MIB / 8, MIB, 100)),
-            (slot, (MIB, 8 * MIB, 256)),
+            (slot, (MIB, 16 * MIB, 1_024)),
             // The pool was empty when this connection arrived.
             (distant.into(), (MIB, MIB, 100)),
         ] {
@@ -2129,7 +2134,7 @@ mod tests {
 
     #[test]
     fn distant_credit_is_bounded_and_only_for_negotiated_http2() {
-        let pool = Http2Credit::from(Http2RequestWindow::Distant { max_streams: 256 });
+        let pool = Http2Credit::from(Http2RequestWindow::Distant { max_streams: 1_024 });
         for alpn in [None, Some(&b"http/1.1"[..])] {
             assert_eq!(pool.connection(alpn).window(), H2_CONNECTION_WINDOW);
         }
@@ -2138,18 +2143,81 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(
             held.iter()
-                .all(|credit| credit.window() == 8 << 20 && credit.streams() == 256)
+                .all(|credit| credit.window() == 16 << 20 && credit.streams() == 1_024)
         );
+        assert_eq!(held.len(), 16);
         let late = pool.connection(Some(b"h2"));
         assert_eq!((late.window(), late.streams()), (1 << 20, 100));
         held.pop();
-        assert_eq!(pool.connection(Some(b"h2")).window(), 8 << 20);
+        assert_eq!(pool.connection(Some(b"h2")).window(), 16 << 20);
         // The credit and the stream count are separate choices.
         let bulk = Http2Credit::from(Http2RequestWindow::Distant { max_streams: 100 });
         let bulk = bulk.connection(Some(b"h2"));
-        assert_eq!((bulk.window(), bulk.streams()), (8 << 20, 100));
+        assert_eq!((bulk.window(), bulk.streams()), (16 << 20, 100));
+        let excess = Http2Credit::from(Http2RequestWindow::Distant { max_streams: 4_096 });
+        assert_eq!(excess.connection(Some(b"h2")).streams(), 1_024);
         let ordinary = Http2Credit::from(Http2RequestWindow::Full);
         assert_eq!(ordinary.connection(Some(b"h2")).window(), 1 << 20);
+    }
+
+    /// A caller opens streams with plenty of credit and never reads its
+    /// socket. Each stream may then hold one send buffer and no more.
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_that_never_reads_holds_one_small_buffer_for_each_stream() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        const STREAMS: usize = 8;
+        const CHUNK: usize = 16 * 1024;
+        const SOCKET: usize = 64 * 1024;
+        let taken = Arc::new(AtomicUsize::new(0));
+        let app = {
+            let taken = Arc::clone(&taken);
+            Router::new().fallback(move || {
+                let taken = Arc::clone(&taken);
+                async move {
+                    axum::body::Body::from_stream(futures_util::stream::repeat_with(move || {
+                        taken.fetch_add(CHUNK, Ordering::Relaxed);
+                        Ok::<_, std::convert::Infallible>(bytes::Bytes::from_static(&[7; CHUNK]))
+                    }))
+                }
+            })
+        };
+        let (mut client, server) = tokio::io::duplex(SOCKET);
+        let task = tokio::spawn(serve_authenticated_io(
+            server,
+            app,
+            HttpPeer::Direct(None, Http2RequestWindow::Full.into()),
+            CancellationToken::new(),
+            ListenerTimeouts::default(),
+            None,
+            ServeIoOptions::default(),
+        ));
+        let mut request = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        // SETTINGS with a 64 MiB window for each stream, then a
+        // WINDOW_UPDATE of 1 GiB for the connection.
+        request.extend(b"\0\0\x06\x04\0\0\0\0\0\0\x04");
+        request.extend((64_u32 << 20).to_be_bytes());
+        request.extend(b"\0\0\x04\x08\0\0\0\0\0");
+        request.extend((1_u32 << 30).to_be_bytes());
+        for stream in 0..STREAMS {
+            // HEADERS: GET, https, / and an authority of one letter.
+            request.extend(b"\0\0\x06\x01\x05");
+            request.extend(u32::try_from(2 * stream + 1).unwrap().to_be_bytes());
+            request.extend(b"\x82\x87\x84\x41\x01a");
+        }
+        client.write_all(&request).await.unwrap();
+        // Paused time moves on only once the server can do nothing more.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let held = taken.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(taken.load(Ordering::Relaxed), held, "it stays bounded");
+        // One chunk more for each stream, and what the socket itself took.
+        let bound = STREAMS * (H2_STREAM_SEND_BUFFER + CHUNK) + SOCKET + CHUNK;
+        assert!(held <= bound, "{held} bytes held, at most {bound} expected");
+        assert!(held >= STREAMS * CHUNK, "every stream started: {held}");
+        drop(client);
+        let _ = task.await.unwrap();
     }
 
     #[tokio::test]

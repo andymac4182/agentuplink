@@ -834,6 +834,7 @@ struct Shared {
     principal_sessions_end_failed: AtomicU64,
     late_resets: AtomicU64,
     principal_sessions_end_unsupported: AtomicU64,
+    exit_waits: crate::http::exit_wait::ExitWaitCounters,
     http_proxy_local_heads: AtomicU64,
     http_proxy_local_stage_microseconds: [AtomicU64; HTTP_PROXY_LOCAL_STAGES.len()],
     hop_aggregate_send_high_water: AtomicU64,
@@ -856,6 +857,7 @@ impl Default for Shared {
             principal_sessions_end_failed: AtomicU64::new(0),
             late_resets: AtomicU64::new(0),
             principal_sessions_end_unsupported: AtomicU64::new(0),
+            exit_waits: crate::http::exit_wait::ExitWaitCounters::default(),
             http_proxy_local_heads: AtomicU64::new(0),
             http_proxy_local_stage_microseconds: [const { AtomicU64::new(0) };
                 HTTP_PROXY_LOCAL_STAGES.len()],
@@ -1056,6 +1058,11 @@ impl HttpForwardDiagnostics {
             });
         }
         bump(&self.inner.http_proxy_local_heads);
+    }
+
+    /// Proxy calls of this relay that found their exit full.
+    pub(crate) fn exit_waits(&self) -> &crate::http::exit_wait::ExitWaitCounters {
+        &self.inner.exit_waits
     }
 
     pub(crate) fn local_proxy_totals(&self) -> LocalProxyTotals {

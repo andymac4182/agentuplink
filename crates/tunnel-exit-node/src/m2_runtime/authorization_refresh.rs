@@ -203,7 +203,14 @@ impl M2Actor {
         self.admit_authorization_refresh(PendingAuthorizationRefresh {
             challenge,
             auth_deadline,
-        })
+        })?;
+        if self.pending_authorization_refresh.is_some() {
+            self.control_queue_counts.renewals_deferred = self
+                .control_queue_counts
+                .renewals_deferred
+                .saturating_add(1);
+        }
+        Ok(())
     }
 
     /// Queue pressure must not change a confirmed stream to refreshing

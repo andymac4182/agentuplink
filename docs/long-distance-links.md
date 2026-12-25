@@ -23,6 +23,24 @@ one exit held 1,000 such calls/s once warm. [Cold starts and rotations at that
 load refused calls](http-distance.md#packet-delay-on-both-legs), so raise the
 load gradually and retry on `429`.
 
+**Check the caller's own limits.** At 200 ms, 1,000 calls/s keep at least 200
+calls in flight, and more while the relay waits for the service.
+
+- One HTTP/2 connection to a `small-256` proxy relay may have 512 requests open
+  and 16 MiB of request bodies on the way. That is about 80 MiB/s at 200 ms.
+  Set `max_pending_operations = 1024` or more on the relay for 1,024 requests.
+  The relay gives this to 16 connections at a time. Later ones get 100 requests
+  and 1 MiB.
+- The Rust caller in `tunnel-caller` allows 16 calls in flight, which is at
+  most 80 calls/s at 200 ms. Set `CallerConfig::http2_max_in_flight`, up to
+  1,024, to raise it. Each call can hold a request and a response body, so
+  lower those limits as you raise it.
+
+**Use `small-256` on both ends** for this rate. The exit then also queues up to
+256 control messages instead of 16, so grant renewals do not wait for each
+other. If `renewals_deferred` in the exit's [status](runtime.md) keeps growing,
+its control connection is too slow.
+
 These settings help WebSocket and HTTP/2 MASQUE. HTTP/3 MASQUE runs over
 UDP and does not use them. It asks for 4 MiB UDP buffers, which Linux limits to
 `net.core.rmem_max` and `net.core.wmem_max`. [Try BBR](device-transports.md#choose-the-http3-congestion-controller) there.
@@ -96,4 +114,5 @@ cat /proc/sys/net/ipv4/tcp_rmem /proc/sys/net/ipv4/tcp_wmem
 
 The last number on each line is the ceiling in bytes. The relay and the
 exit print a warning at startup when `http_window_large_pool` is on and a
-Linux ceiling is below 32 MiB.
+Linux ceiling is below 64 MiB. With 32 MiB, WebSocket stopped at 548 to 595
+calls/s in the table above.

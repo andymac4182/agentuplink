@@ -254,11 +254,19 @@ The relay advertises 1 MiB of [HTTP/2 connection credit](https://www.rfc-editor.
 to callers. A single upload can use all of it by default. At 200 ms RTT
 that carries about 5 MiB/s of uploads on one connection, whatever its
 concurrency. A relay with `http_window_large_pool = true` instead gives
-its first 32 simultaneous HTTP/2 caller connections 8 MiB each. Later
-ones get 1 MiB until a slot is returned, so the listener promises at
-most 224 MiB more than before. Each request can still use 1 MiB. The
-`small-256` profile also raises those connections from 100 streams to
-256. Without the large pool and with a relay
+its first 16 simultaneous HTTP/2 caller connections 16 MiB each, about
+80 MiB/s at 200 ms. Later ones get 1 MiB until a slot is returned, so the
+listener promises at most 240 MiB more than before. Each request can
+still use 1 MiB. The `small-256` profile also raises those connections
+from 100 streams to 256, the calls that one exit runs. A relay with the
+`http-proxy-v1` profile adds the calls that may [wait for an
+exit](http-proxy.md#when-an-exit-is-full), up to 1,024 streams. The count
+is never above `max_pending_operations`, because a call needs one of those
+permits before it can wait. So **1,024 streams need
+`max_pending_operations = 1024` or more**. The minimum of 512 gives 512
+streams, and further calls wait at the caller. The relay
+buffers at most 128 KiB of response for each HTTP/2 stream that the
+caller does not read. Without the large pool and with a relay
 queue **below 1,152 KiB**, the data budget divided by 16 is less than
 one full record. A request may have to wait for the legacy slot above.
 The listener then limits each HTTP/2 upload to 128 KiB, leaving room
@@ -414,7 +422,7 @@ new connection negotiates its own transport credit separately.
 | Goal | Selection | What changes |
 | --- | --- | --- |
 | Reduce the wait for a small GET or HEAD | `http_open_reservations = true` on the relay | A matching exit offers slots on `OPENED`. The next eligible read can complete in one tunnel round trip. |
-| Move more bytes on a long link | `http_window_large_pool = true` on both peers with the larger queues and `http_window_kib = 512` or `1024` | 32 MiB of shared credit in each direction. The ordinary 64 slots each have a 256 KiB floor. Up to 32 caller connections get 8 MiB of upload credit. |
+| Move more bytes on a long link | `http_window_large_pool = true` on both peers with the larger queues and `http_window_kib = 512` or `1024` | 32 MiB of shared credit in each direction. The ordinary 64 slots each have a 256 KiB floor. Up to 16 caller connections get 16 MiB of upload credit. |
 | Keep enough small calls in flight at 200 ms | `http_open_profile = "small-256"` on both peers with all settings below | Up to 256 simultaneous local proxy calls and a compact rotation roster. The same 32 MiB pool is split across more streams. |
 
 **Opening reservations.** The relay verifies the caller and reads fresh
@@ -525,6 +533,10 @@ max_pending_operations = 512
 max_pending_operations_per_owner = 256
 max_queue_messages = 1024
 ```
+
+`max_pending_operations` may be 512 to 8,192. Use a higher value when more than
+two busy exits share the relay, or 1,024 or more to let one proxy caller open
+1,024 HTTP/2 streams on one connection.
 
 ```toml
 # Exit node, inside [limits]

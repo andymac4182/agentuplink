@@ -217,7 +217,7 @@ A round's time runs from when its last message was written in full, so waiting f
 
 *Stopping.* When the owner's own ramp has finished and the connector's `DONE` has arrived, the owner sends `ROTATE_QUIESCE`. It sends it at the end of the warming time in any case; that never aborts the attempt. Neither side starts filler after that, so the last `ACK` or a `DONE` may never be sent. An abort, the loss of either data socket, recovery, session close and shutdown stop filler too. Real frames, control commands and `ACK`s go before `FILL`, and one filler message is written at a time. A filler write may take 2 s at most. If it is given up, the socket is dropped without a WebSocket Close, since part of a message may have been written.
 
-The relay counts attempts, skips by reason, and filler bytes in `warm_candidates` of its snapshot. The connector reports `candidate_warm` ([runtime.md](runtime.md)). Neither holds payloads or identities.
+The relay counts attempts, skips by reason, and filler bytes in `warm_candidates` of its snapshot and [in its metrics](production-monitoring.md#replacement-connections-that-were-warmed). The connector reports `candidate_warm` ([runtime.md](runtime.md)). Neither holds payloads or identities.
 
 *Tested.* Pure tests cover the codec, both state machines and a path with a 200 ms round trip and small send buffers. A test with the real relay and client over a 50 ms loopback path warms a busy session, commits, and keeps its streams. The gain on a real long-distance path has not been measured with this code.
 

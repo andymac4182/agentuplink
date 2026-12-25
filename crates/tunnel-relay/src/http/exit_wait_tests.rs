@@ -1,0 +1,539 @@
+//! Proxy calls that wait for a full exit (task rows M6-C824 and M6-C829).
+//!
+//! Every call crosses the real proxy route on its own loopback socket. The
+//! test itself holds the exit's request slots, and no exit is connected, so a
+//! call that gets a slot finds that the exit has gone. All data is synthetic.
+
+use std::{sync::Arc, time::Duration};
+
+use chrono::Utc;
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use rcgen::KeyPair;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::Semaphore,
+    task::JoinHandle,
+    time::{Instant, timeout},
+};
+use tunnel_catalog::{
+    ApprovedJwk, Catalog, CatalogFixture, FixtureDevice, GrantSpec, MembershipRecord,
+    MembershipRole, MemoryCatalog, OidcConfig, OidcVerifier, PermissionSet, PrincipalIdentity,
+    ServiceSpec, TenantRecord, UserRecord,
+};
+use uuid::Uuid;
+
+use super::{
+    HttpState, OwnerScope, ScopedAdmission, ScopedAdmissionPermit, exit_wait::WaitOutcome,
+    gated_catalog::GatedCatalog,
+};
+use crate::{
+    HttpForwardServeConfig,
+    actor::RelayHandle,
+    config::{RelayLimits, RelayOptions},
+};
+
+const ISSUER: &str = "https://exit-wait-issuer.example";
+const AUDIENCE: &str = "exit-wait-audience";
+const KID: &str = "exit-wait";
+pub(super) const SUBJECT: &str = "exit-wait-caller";
+const BUDGET: Duration = Duration::from_secs(20);
+
+#[derive(serde::Serialize)]
+struct Claims<'a> {
+    iss: &'a str,
+    sub: &'a str,
+    aud: &'a str,
+    exp: i64,
+    scope: &'a str,
+}
+
+/// One relay whose only exit has two request slots, both held by the test.
+struct Stage {
+    limits: RelayLimits,
+    signer: Signer,
+    gate: Arc<GatedCatalog>,
+    address: std::net::SocketAddr,
+    authorization: String,
+    catalog: Arc<MemoryCatalog>,
+    diagnostics: crate::http_forward_diagnostics::HttpForwardDiagnostics,
+    admission: Arc<Semaphore>,
+    scoped: Arc<ScopedAdmission>,
+    held: Vec<ScopedAdmissionPermit>,
+    tenant: Uuid,
+    user: Uuid,
+    device: Uuid,
+    service: Uuid,
+}
+
+type Reply = (u16, serde_json::Value);
+
+impl Stage {
+    async fn start(places: usize, wait: Duration) -> Self {
+        Self::with_limits(RelayLimits {
+            max_pending_operations: 8,
+            max_pending_operations_per_owner: 2,
+            max_waiting_per_exit: Some(places),
+            max_exit_wait: Some(wait),
+            ..RelayLimits::default()
+        })
+        .await
+    }
+
+    async fn with_limits(limits: RelayLimits) -> Self {
+        let [tenant, user, device, service] = std::array::from_fn(|_| Uuid::new_v4());
+        let catalog = Arc::new(MemoryCatalog::new());
+        seed(&catalog, SUBJECT, tenant, user, device, service).await;
+        let (oidc, signer) = Signer::new();
+        let authorization = signer.bearer(SUBJECT);
+        let mut options = RelayOptions::new(Arc::clone(&oidc));
+        options.limits = limits.clone();
+        let gate = Arc::new(GatedCatalog::new(Arc::clone(&catalog)));
+        let shared: tunnel_catalog::SharedCatalog = gate.clone();
+        let handle = RelayHandle::spawn(options, Arc::clone(&shared));
+        let admission = Arc::new(Semaphore::new(limits.max_pending_operations));
+        let scoped = ScopedAdmission::for_limits(&limits);
+        let exports = HttpForwardServeConfig {
+            profiles: vec![tunnel_http_forward::proxy::PROFILE_ID.to_owned()],
+            request_body_bytes: None,
+            response_body_bytes: None,
+            deadline_seconds: Some(60),
+            public_url: None,
+        }
+        .exports()
+        .expect("the proxy profile");
+        let diagnostics = handle.http_forward_diagnostics().clone();
+        let state = HttpState {
+            handle,
+            catalog: Some(shared),
+            oidc: Some(oidc),
+            limits: limits.clone(),
+            admission: Arc::clone(&admission),
+            scoped_admission: Arc::clone(&scoped),
+            peer: None,
+            consumer_upgrade_barrier: None,
+            peer_admission_barrier: None,
+            control_attach_barrier: None,
+            http_forward: Some(exports),
+            device_key_proof: None,
+        };
+        let router = axum::Router::new()
+            .fallback(super::forward::http_proxy_route)
+            .with_state(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            axum::serve(listener, router.into_make_service())
+                .await
+                .expect("proxy route");
+        });
+        let scope = OwnerScope::new(tenant, device);
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            held.push(scoped.try_acquire(scope).await.expect("a free slot"));
+        }
+        Self {
+            limits,
+            signer,
+            gate,
+            address,
+            authorization,
+            catalog,
+            diagnostics,
+            admission,
+            scoped,
+            held,
+            tenant,
+            user,
+            device,
+            service,
+        }
+    }
+
+    async fn connect(&self) -> TcpStream {
+        self.connect_as(&self.authorization, self.device, self.service)
+            .await
+    }
+
+    async fn connect_as(&self, authorization: &str, device: Uuid, service: Uuid) -> TcpStream {
+        let mut socket = TcpStream::connect(self.address).await.expect("connect");
+        let request = format!(
+            "GET /exit-wait HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
+             Authorization: {}\r\nx-exit-node-id: {}\r\nx-service-id: {}\r\n\r\n",
+            authorization, device, service
+        );
+        socket.write_all(request.as_bytes()).await.expect("write");
+        socket
+    }
+
+    async fn call(&self) -> JoinHandle<Reply> {
+        let socket = self.connect().await;
+        tokio::spawn(read(socket))
+    }
+
+    /// Start calls and return once all of them wait.
+    async fn waiting(&self, calls: usize) -> Vec<JoinHandle<Reply>> {
+        let mut started = Vec::new();
+        for _ in 0..calls {
+            // The relay-wide permits also cover the time before the wait, so
+            // start no more calls at once than there are permits.
+            started.push(self.call().await);
+            self.until_waiting(started.len()).await;
+        }
+        started
+    }
+
+    async fn until_waiting(&self, calls: usize) {
+        timeout(BUDGET, async {
+            while self.scoped.waiting().await != calls {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the calls wait");
+    }
+
+    /// Every permit and place is back, and the waits ended in these ways.
+    async fn assert_nothing_is_held(mut self, ended: &[(WaitOutcome, u64)]) {
+        self.held.clear();
+        timeout(BUDGET, async {
+            while self.admission.available_permits() != self.limits.max_pending_operations
+                || self.scoped.tracked_scopes().await != 0
+                || self.scoped.waiting().await != 0
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("every permit and place comes back");
+        let expected = WaitOutcome::ALL.map(|outcome| {
+            let count = ended.iter().find(|(ended, _)| *ended == outcome);
+            count.map_or(0, |(_, count)| *count)
+        });
+        let totals = self.diagnostics.exit_waits().totals();
+        assert_eq!((totals.current, totals.outcomes), (0, expected));
+    }
+}
+
+/// Signs tokens that one verifier accepts.
+struct Signer(KeyPair);
+
+impl Signer {
+    fn new() -> (Arc<OidcVerifier>, Self) {
+        let key = KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("signing key");
+        let approved =
+            ApprovedJwk::from_ed25519_der(KID, key.public_key_raw()).expect("approved key");
+        let config =
+            OidcConfig::new(ISSUER, [AUDIENCE.to_owned()], vec![approved]).expect("config");
+        let verifier = OidcVerifier::new(config).expect("verifier");
+        (Arc::new(verifier), Self(key))
+    }
+
+    fn bearer(&self, subject: &str) -> String {
+        let mut header = Header::new(Algorithm::EdDSA);
+        header.kid = Some(KID.to_owned());
+        let token = encode(
+            &header,
+            &Claims {
+                iss: ISSUER,
+                sub: subject,
+                aud: AUDIENCE,
+                exp: Utc::now().timestamp() + 300,
+                scope: crate::HTTP_FORWARD_OPERATION,
+            },
+            &EncodingKey::from_ed_der(self.0.serialized_der()),
+        )
+        .expect("synthetic token");
+        format!("Bearer {token}")
+    }
+}
+
+pub(super) fn identity() -> (Arc<OidcVerifier>, String) {
+    let (verifier, signer) = Signer::new();
+    (verifier, signer.bearer(SUBJECT))
+}
+
+pub(super) async fn seed(
+    catalog: &MemoryCatalog,
+    subject: &str,
+    tenant_id: Uuid,
+    user_id: Uuid,
+    device_id: Uuid,
+    id: Uuid,
+) {
+    let label = || "exit-wait".to_owned();
+    catalog
+        .seed_fixture(&CatalogFixture {
+            tenants: vec![TenantRecord {
+                tenant_id,
+                display_name: label(),
+                active: true,
+            }],
+            users: vec![UserRecord {
+                user_id,
+                display_name: label(),
+            }],
+            identities: vec![PrincipalIdentity {
+                issuer: ISSUER.to_owned(),
+                subject: subject.to_owned(),
+                user_id,
+            }],
+            memberships: vec![MembershipRecord {
+                tenant_id,
+                user_id,
+                role: MembershipRole::Member,
+                active: true,
+            }],
+            devices: vec![FixtureDevice {
+                tenant_id,
+                device_id,
+                owner_user_id: user_id,
+                display_name: label(),
+                active: true,
+                last_seen_at: None,
+            }],
+            services: vec![ServiceSpec {
+                tenant_id,
+                device_id,
+                service_id: id,
+                service_type: crate::HTTP_FORWARD_SERVICE_TYPE.to_owned(),
+                display_name: label(),
+                capabilities: serde_json::json!({
+                    "operations": [crate::HTTP_FORWARD_OPERATION],
+                    "http_forward_profile": tunnel_http_forward::proxy::PROFILE_ID,
+                }),
+                version: 1,
+                active: true,
+            }],
+            grants: vec![GrantSpec {
+                tenant_id,
+                principal_id: user_id,
+                device_id,
+                service_id: id,
+                permissions: PermissionSet {
+                    operations: [crate::HTTP_FORWARD_OPERATION.to_owned()]
+                        .into_iter()
+                        .collect(),
+                },
+                constraints: serde_json::json!({}),
+                expires_at: None,
+                active: true,
+            }],
+            ..CatalogFixture::default()
+        })
+        .await
+        .expect("seed catalog");
+}
+
+async fn read(mut socket: TcpStream) -> Reply {
+    timeout(BUDGET, async {
+        let mut raw = Vec::new();
+        socket.read_to_end(&mut raw).await.expect("read response");
+        let text = String::from_utf8(raw).expect("UTF-8 response");
+        let (head, body) = text.split_once("\r\n\r\n").expect("response head");
+        let status = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .expect("status");
+        (status, serde_json::from_str(body).expect("a JSON answer"))
+    })
+    .await
+    .expect("answered in time")
+}
+
+/// The answer's status and code. No call here can have reached an exit.
+#[track_caller]
+fn assert_refused(reply: &Reply, status: u16, code: &str, message: &str) {
+    let (got, body) = reply;
+    let body = body.get("error").unwrap_or(body);
+    assert_eq!(
+        (*got, body["code"].as_str()),
+        (status, Some(code)),
+        "{body}"
+    );
+    assert_eq!(body["execution"], "not_dispatched", "{body}");
+    let text = body["message"].as_str().unwrap_or_default();
+    assert!(text.contains(message), "{body}");
+}
+
+#[tokio::test]
+async fn every_call_that_waits_for_an_exit_that_goes_away_gets_an_answer() {
+    const CALLS: usize = 60;
+    let mut stage = Stage::start(64, Duration::from_secs(5)).await;
+    let calls = stage.waiting(CALLS).await;
+    // A waiting call holds none of the eight relay-wide permits.
+    assert_eq!(stage.admission.available_permits(), 8);
+    // The exit's own calls end with it, which frees its slots.
+    stage.held.clear();
+    for call in calls {
+        let reply = call.await.expect("one answer for each call");
+        assert_refused(&reply, 503, "DEVICE_OFFLINE", "did not complete");
+    }
+    let calls = u64::try_from(CALLS).unwrap();
+    stage
+        .assert_nothing_is_held(&[(WaitOutcome::Admitted, calls)])
+        .await;
+}
+
+#[tokio::test]
+async fn a_full_exit_says_which_limit_refused_the_call() {
+    let wait = Duration::from_millis(1_500);
+    let stage = Stage::start(1, wait).await;
+    let started = Instant::now();
+    let first = stage.waiting(1).await.remove(0);
+    let second = stage.call().await.await.expect("an answer");
+    assert!(started.elapsed() < wait, "a full queue refuses at once");
+    assert_refused(&second, 429, "ADMISSION_LIMIT", "so is its waiting queue");
+    let first = first.await.expect("an answer");
+    assert!(started.elapsed() >= wait, "the first call waits its time");
+    assert_refused(&first, 429, "ADMISSION_LIMIT", "within its waiting time");
+    assert_eq!(first.1["retryable"], true);
+    stage
+        .assert_nothing_is_held(&[(WaitOutcome::TimedOut, 1), (WaitOutcome::ExitQueueFull, 1)])
+        .await;
+}
+
+#[tokio::test]
+async fn waiting_can_be_turned_off_with_either_setting() {
+    for (places, wait) in [(0, Duration::from_secs(5)), (64, Duration::ZERO)] {
+        let stage = Stage::start(places, wait).await;
+        let started = Instant::now();
+        let reply = stage.call().await.await.expect("an answer");
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert_refused(&reply, 429, "ADMISSION_LIMIT", "every request slot");
+        stage
+            .assert_nothing_is_held(&[(WaitOutcome::WaitingOff, 1)])
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn a_grant_withdrawn_during_the_wait_stops_the_call() {
+    let mut stage = Stage::start(4, Duration::from_secs(5)).await;
+    let call = stage.waiting(1).await.remove(0);
+    let (tenant, user) = (stage.tenant, stage.user);
+    stage
+        .catalog
+        .revoke_grant(tenant, user, stage.device, stage.service, Utc::now())
+        .await
+        .expect("revoke");
+    stage.held.clear();
+    let (status, body) = call.await.expect("an answer");
+    assert!(matches!(status, 403 | 404), "{status} {body}");
+    stage
+        .assert_nothing_is_held(&[(WaitOutcome::AccessWithdrawn, 1)])
+        .await;
+}
+
+#[tokio::test]
+async fn a_caller_that_leaves_gives_its_place_back() {
+    let stage = Stage::start(1, Duration::from_secs(5)).await;
+    let gone = stage.connect().await;
+    stage.until_waiting(1).await;
+    drop(gone);
+    stage.until_waiting(0).await;
+    // The place is free again.
+    let next = stage.waiting(1).await.remove(0);
+    next.abort();
+    stage.until_waiting(0).await;
+    stage
+        .assert_nothing_is_held(&[(WaitOutcome::CallerLeft, 2)])
+        .await;
+}
+
+/// Tenant A has two full exits with calls waiting for both. Tenant B calls an
+/// idle exit. Calls that waited must leave room for it.
+#[tokio::test]
+async fn a_backlog_of_one_tenant_leaves_room_for_another_tenants_idle_exit() {
+    const PERMITS: usize = 4;
+    for (reserve, status, code) in [(1, 503, "DEVICE_OFFLINE"), (0, 429, "ADMISSION_LIMIT")] {
+        let mut stage = Stage::with_limits(RelayLimits {
+            max_pending_operations: PERMITS,
+            max_pending_operations_per_owner: 2,
+            max_waiting_per_exit: Some(64),
+            max_exit_wait: Some(Duration::from_secs(5)),
+            new_call_reserve: Some(reserve),
+            ..RelayLimits::default()
+        })
+        .await;
+        let [second, other_tenant, other_user, idle] = std::array::from_fn(|_| Uuid::new_v4());
+        let service = stage.service;
+        seed(
+            &stage.catalog,
+            SUBJECT,
+            stage.tenant,
+            stage.user,
+            second,
+            service,
+        )
+        .await;
+        seed(
+            &stage.catalog,
+            "another-caller",
+            other_tenant,
+            other_user,
+            idle,
+            service,
+        )
+        .await;
+        let scope = OwnerScope::new(stage.tenant, second);
+        for _ in 0..2 {
+            let slot = stage.scoped.try_acquire(scope).await;
+            stage.held.push(slot.expect("a free slot"));
+        }
+        // Three calls wait for each exit.
+        let mut backlog = Vec::new();
+        for device in [stage.device, second] {
+            for _ in 0..3 {
+                let socket = stage
+                    .connect_as(&stage.authorization, device, service)
+                    .await;
+                backlog.push(tokio::spawn(read(socket)));
+                stage.until_waiting(backlog.len()).await;
+            }
+        }
+        // The calls that run on both exits have every permit, then end.
+        let running = Arc::clone(&stage.admission)
+            .try_acquire_many_owned(u32::try_from(PERMITS).unwrap())
+            .expect("every permit");
+        stage.gate.hold(stage.tenant);
+        stage.held.clear();
+        stage.until_waiting(2).await;
+        drop(running);
+        stage.gate.until_held(PERMITS - reserve).await;
+
+        let other = stage.signer.bearer("another-caller");
+        let reply = read(stage.connect_as(&other, idle, service).await).await;
+        let body = reply.1.get("error").unwrap_or(&reply.1);
+        assert_eq!((reply.0, body["code"].as_str()), (status, Some(code)));
+
+        stage.gate.release(stage.tenant);
+        for call in backlog {
+            let reply = call.await.expect("an answer");
+            assert_refused(&reply, 503, "DEVICE_OFFLINE", "did not complete");
+        }
+        stage
+            .assert_nothing_is_held(&[(WaitOutcome::Admitted, 6)])
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn a_call_with_a_slot_but_no_relay_permit_says_that_the_relay_is_full() {
+    let wait = Duration::from_millis(500);
+    let mut stage = Stage::start(4, wait).await;
+    let started = Instant::now();
+    let call = stage.waiting(1).await.remove(0);
+    let others = Arc::clone(&stage.admission)
+        .try_acquire_many_owned(8)
+        .expect("every permit");
+    stage.held.clear();
+    let reply = call.await.expect("an answer");
+    assert!(started.elapsed() >= wait, "it waits its time");
+    assert_refused(&reply, 429, "ADMISSION_LIMIT", "this exit has room");
+    drop(others);
+    stage
+        .assert_nothing_is_held(&[(WaitOutcome::RelayFull, 1)])
+        .await;
+}

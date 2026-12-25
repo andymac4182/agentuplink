@@ -600,6 +600,8 @@ pub struct ConnectionStatus {
     pub unneeded_resets: u64,
     /// Filler this session exchanged on rotation candidates.
     pub candidate_warm: CandidateWarmCounts,
+    /// Size and pressure of this session's control writer queue.
+    pub control_queue: ControlQueueCounts,
     /// Current retained-recovery attempt number, or the last completed
     /// attempt carried with a verified successor reset.  This is bounded by
     /// the protocol's maximum recovery attempts and never contains payloads.
@@ -653,6 +655,24 @@ pub struct ConnectionStatus {
     /// Counters only, keyed by the fixed labels of
     /// `tunnel_protocol::open_refusal::CODES`.
     pub open_refusals_sent: OpenRefusalCounts,
+}
+
+/// The bounds of one session's control writer queue, and how often it was
+/// full. Renewals of a grant wait while it is full, and a grant that waits
+/// too long expires.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct ControlQueueCounts {
+    /// Messages the queue holds: 16, or 256 for a `small-256` session, or
+    /// fewer when `limits.max_queue_frames` is lower.
+    pub frames: usize,
+    /// Bytes the queue holds: 64 KiB, or 512 KiB for a `small-256` session,
+    /// or fewer when `limits.max_queue_bytes` is lower.
+    pub bytes: usize,
+    /// Grant renewals that found no room and waited.
+    pub renewals_deferred: u64,
+    /// Replies that must not be lost and were kept aside until there was room.
+    pub replies_deferred: u64,
 }
 
 /// Filler this session exchanged on rotation candidates, which opens up a new
@@ -828,6 +848,7 @@ impl Default for ConnectionStatus {
             late_candidate_readiness_ignored: 0,
             unneeded_resets: 0,
             candidate_warm: CandidateWarmCounts::default(),
+            control_queue: ControlQueueCounts::default(),
             recovery_attempt: None,
             recovery_attempt_started_at_ms: None,
             recovery_attempt_deadline_ms: None,

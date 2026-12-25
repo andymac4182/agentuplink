@@ -976,7 +976,7 @@ from 256 to 8,192 KiB. The exit default is 8,192 KiB. The report records
 an override as `exitQueueKiB`. Set both options to constrain both ends.
 They change [tunnel credit](http-forwarding.md#http-windows-on-smaller-relays).
 The separate `--h2-window-kib` adjusts the HTTP/2 caller's response window.
-For uploads, the relay advertises 1 MiB per HTTP/2 connection, or 8 MiB
+For uploads, the relay advertises 1 MiB per HTTP/2 connection, or 16 MiB
 with the [large pool](http-forwarding.md#backpressure-streaming-and-deadlines). One stream
 can use 1 MiB by default, or 128 KiB when the relay queue is below
 1,152 KiB. Compare one and three `--generator-workers` with the same

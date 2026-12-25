@@ -1,8 +1,9 @@
 //! Startup check for the Linux TCP auto-tuning ceilings that limit one
 //! device connection over a long round trip. See `docs/long-distance-links.md`.
 
-/// Below this a 32 MiB HTTP window pool cannot fill a 200 ms link.
-pub const RECOMMENDED_TCP_CEILING: u64 = 32 * 1024 * 1024;
+/// Below this one exit cannot carry 1,000 calls/s of 64 KiB over a 200 ms
+/// link. WebSocket reached 548 to 595 calls/s with 32 MiB.
+pub const RECOMMENDED_TCP_CEILING: u64 = 64 * 1024 * 1024;
 
 const FILES: [&str; 2] = ["/proc/sys/net/ipv4/tcp_rmem", "/proc/sys/net/ipv4/tcp_wmem"];
 
@@ -43,9 +44,11 @@ mod tests {
         let low = describe("relay", "4096\t131072\t6291456\n", WIDE).unwrap();
         assert!(low.starts_with("relay: warning:") && low.contains("tcp_rmem=6291456"));
         assert!(describe("exit", WIDE, "4096 16384 4194304").is_some());
-        assert!(describe("exit", WIDE, "4096 16384 33554431").is_some());
-        assert!(describe("exit", WIDE, "4096 16384 33554432").is_none());
+        assert!(describe("exit", WIDE, "4096 16384 67108863").is_some());
+        assert!(describe("exit", WIDE, "4096 16384 67108864").is_none());
         assert!(describe("exit", WIDE, WIDE).is_none());
+        // 32 MiB was enough for the earlier threshold.
+        assert!(describe("exit", WIDE, "4096 16384 33554432").is_some());
     }
 
     #[test]

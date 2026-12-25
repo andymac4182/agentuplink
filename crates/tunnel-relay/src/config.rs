@@ -28,11 +28,31 @@ pub const DEFAULT_MAX_PENDING_OPERATIONS_PER_OWNER: usize = 64;
 /// relay-global ceiling so the configuration cannot advertise a per-owner
 /// allowance the process bound could never grant.
 pub const MAX_PENDING_OPERATIONS_PER_OWNER_CEILING: usize = 128;
+/// The ceiling for relay-wide consumer admission permits in every profile.
+pub const MAX_PENDING_OPERATIONS_CEILING: usize = 8_192;
+/// Proxy calls that may wait for one full exit unless configured.
+pub const DEFAULT_MAX_WAITING_PER_EXIT: usize = 32;
+/// As [`DEFAULT_MAX_WAITING_PER_EXIT`] for the `small-256` profile. It covers
+/// about one second of 1,000 calls/s.
+pub const HTTP_OPEN_SMALL_256_WAITING_PER_EXIT: usize = 1_024;
+pub const MAX_WAITING_PER_EXIT_CEILING: usize = 4_096;
+/// How long a proxy call waits for a full exit unless configured.
+pub const DEFAULT_EXIT_WAIT: Duration = Duration::from_secs(1);
+/// As [`DEFAULT_EXIT_WAIT`] for the `small-256` profile.
+pub const HTTP_OPEN_SMALL_256_EXIT_WAIT: Duration = Duration::from_secs(2);
+pub const MAX_EXIT_WAIT: Duration = Duration::from_secs(5);
+/// One part in this many of the relay-wide permits is kept for calls that did
+/// not wait, unless configured.
+const NEW_CALL_RESERVE_PART: usize = 8;
+/// Records one stream may have in flight, or replies one session may await.
+/// These are per-stream bounds and do not follow the relay-wide permits.
+const STANDARD_RECORDS_PER_STREAM: usize = 128;
 /// The opt-in owner-local HTTP profile's stream ceiling.  The ordinary
 /// profile remains capped at 64 even when a relay process is configured to
 /// serve this profile.
 pub const HTTP_OPEN_SMALL_256_STREAMS: usize = 256;
-/// Two busy exits may each consume the full owner-local profile at once.
+/// The fewest relay-wide permits for this profile. Two busy exits may each
+/// consume the full owner-local profile at once.
 pub const HTTP_OPEN_SMALL_256_PENDING_OPERATIONS: usize = 512;
 /// One owner may consume one exit's full stream allowance; the process bound
 /// above still leaves the other busy exit room.
@@ -74,6 +94,18 @@ pub struct RelayLimits {
     /// never be consumed by one tenant/device.  Deployments serving many
     /// concurrent tenants should lower it.
     pub max_pending_operations_per_owner: usize,
+    /// Proxy calls that may wait for one full exit, `0..=4096`. A tenant gets
+    /// twice this and the relay four times this. `None` follows the profile:
+    /// 32, or 1,024 for `small-256`. Zero refuses at once.
+    pub max_waiting_per_exit: Option<usize>,
+    /// How long such a call waits, at most 5 seconds. `None` follows the
+    /// profile: 1 second, or 2 for `small-256`. Zero refuses at once.
+    pub max_exit_wait: Option<Duration>,
+    /// Relay-wide permits that calls which waited for a full exit may not
+    /// take, so their backlog leaves room for calls to other exits and from
+    /// other tenants. Below `max_pending_operations`. `None` keeps one eighth
+    /// of it. Zero turns this off.
+    pub new_call_reserve: Option<usize>,
     pub max_devices: usize,
     pub max_devices_per_user: usize,
     pub max_queue_messages: usize,
@@ -98,6 +130,9 @@ impl Default for RelayLimits {
             max_streams_per_device: 64,
             max_pending_operations: 128,
             max_pending_operations_per_owner: DEFAULT_MAX_PENDING_OPERATIONS_PER_OWNER,
+            max_waiting_per_exit: None,
+            max_exit_wait: None,
+            new_call_reserve: None,
             max_devices: 1_024,
             max_devices_per_user: 16,
             max_queue_messages: 128,
@@ -112,6 +147,47 @@ impl Default for RelayLimits {
 }
 
 impl RelayLimits {
+    /// Proxy calls that may wait for one full exit. Zero when waiting is off.
+    #[must_use]
+    pub fn waiting_per_exit(&self) -> usize {
+        if self.exit_wait().is_zero() {
+            return 0;
+        }
+        self.max_waiting_per_exit
+            .unwrap_or(match self.http_open_profile {
+                HttpOpenProfile::Standard => DEFAULT_MAX_WAITING_PER_EXIT,
+                HttpOpenProfile::Small256 => HTTP_OPEN_SMALL_256_WAITING_PER_EXIT,
+            })
+    }
+
+    /// How long a proxy call waits for a full exit.
+    #[must_use]
+    pub fn exit_wait(&self) -> Duration {
+        self.max_exit_wait.unwrap_or(match self.http_open_profile {
+            HttpOpenProfile::Standard => DEFAULT_EXIT_WAIT,
+            HttpOpenProfile::Small256 => HTTP_OPEN_SMALL_256_EXIT_WAIT,
+        })
+    }
+
+    /// Relay-wide permits that calls which waited may hold at once.
+    #[must_use]
+    pub fn permits_after_wait(&self) -> usize {
+        let reserve = self
+            .new_call_reserve
+            .unwrap_or(self.max_pending_operations / NEW_CALL_RESERVE_PART);
+        self.max_pending_operations.saturating_sub(reserve)
+    }
+
+    /// The most records one stream may have in flight. More relay-wide
+    /// permits must not let one stream or session hold more memory.
+    pub(crate) fn records_per_stream(&self, large_session: bool) -> usize {
+        let ceiling = match self.http_open_profile {
+            HttpOpenProfile::Small256 if large_session => HTTP_OPEN_SMALL_256_PENDING_OPERATIONS,
+            HttpOpenProfile::Standard | HttpOpenProfile::Small256 => STANDARD_RECORDS_PER_STREAM,
+        };
+        self.max_pending_operations.min(ceiling)
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.max_body_bytes == 0 || self.max_body_bytes > 64 * 1024 {
             return Err(ConfigError::Invalid("max_body_bytes must be 1..=65536"));
@@ -126,9 +202,11 @@ impl RelayLimits {
                         "max_streams_per_device must be 1..=64",
                     ));
                 }
-                if self.max_pending_operations == 0 || self.max_pending_operations > 128 {
+                if self.max_pending_operations == 0
+                    || self.max_pending_operations > MAX_PENDING_OPERATIONS_CEILING
+                {
                     return Err(ConfigError::Invalid(
-                        "max_pending_operations must be 1..=128",
+                        "max_pending_operations must be 1..=8192",
                     ));
                 }
                 if self.max_pending_operations_per_owner == 0
@@ -147,13 +225,14 @@ impl RelayLimits {
                     ));
                 }
                 if self.max_streams_per_device != HTTP_OPEN_SMALL_256_STREAMS
-                    || self.max_pending_operations != HTTP_OPEN_SMALL_256_PENDING_OPERATIONS
+                    || !(HTTP_OPEN_SMALL_256_PENDING_OPERATIONS..=MAX_PENDING_OPERATIONS_CEILING)
+                        .contains(&self.max_pending_operations)
                     || self.max_pending_operations_per_owner
                         != HTTP_OPEN_SMALL_256_PENDING_PER_OWNER
                     || self.max_queue_messages < 512
                 {
                     return Err(ConfigError::Invalid(
-                        "http_open_profile = small-256 requires max_streams_per_device = 256, max_pending_operations = 512, max_pending_operations_per_owner = 256, and max_queue_messages >= 512",
+                        "http_open_profile = small-256 requires max_streams_per_device = 256, max_pending_operations = 512..=8192, max_pending_operations_per_owner = 256, and max_queue_messages >= 512",
                     ));
                 }
                 if self.max_control_bytes != tunnel_protocol::control::MAX_CONTROL_MESSAGE_BYTES {
@@ -170,6 +249,27 @@ impl RelayLimits {
                     ));
                 }
             }
+        }
+        if self
+            .max_waiting_per_exit
+            .is_some_and(|places| places > MAX_WAITING_PER_EXIT_CEILING)
+        {
+            return Err(ConfigError::Invalid(
+                "max_waiting_per_exit must be 0..=4096; 0 refuses at once",
+            ));
+        }
+        if self.max_exit_wait.is_some_and(|wait| wait > MAX_EXIT_WAIT) {
+            return Err(ConfigError::Invalid(
+                "exit_wait_ms must be 0..=5000; 0 refuses at once",
+            ));
+        }
+        if self
+            .new_call_reserve
+            .is_some_and(|reserve| reserve >= self.max_pending_operations)
+        {
+            return Err(ConfigError::Invalid(
+                "new_call_reserve must be below max_pending_operations; 0 turns it off",
+            ));
         }
         if self.max_devices == 0 || self.max_devices > 1_000_000 {
             return Err(ConfigError::Invalid("max_devices must be 1..=1000000"));
@@ -911,8 +1011,9 @@ pub struct ServeConfig {
     /// explicit `small-256` owner-local HTTP profile.
     #[serde(default = "default_max_streams_per_device")]
     pub max_streams_per_device: usize,
-    /// Relay-global consumer admission permits. The `small-256` profile uses
-    /// 512 so two busy exits can each reach their owner-local 256-stream cap.
+    /// Relay-global consumer admission permits, `1..=8192`, default 128. The
+    /// `small-256` profile needs 512 or more, so two busy exits can each reach
+    /// their owner-local 256-stream cap.
     #[serde(default = "default_max_pending_operations")]
     pub max_pending_operations: usize,
     /// Per-`(tenant, device)` consumer admission permits, layered under the
@@ -920,6 +1021,20 @@ pub struct ServeConfig {
     /// M1/M2 configuration files stay valid.
     #[serde(default = "default_max_pending_operations_per_owner")]
     pub max_pending_operations_per_owner: usize,
+    /// HTTP proxy calls that may wait for one full exit, `0..=4096`. A tenant
+    /// gets twice this and the relay four times this. Absent, 32, or 1,024
+    /// for `small-256`. Zero turns the wait off.
+    #[serde(default)]
+    pub max_waiting_per_exit: Option<usize>,
+    /// How long such a call waits in milliseconds, `0..=5000`. Absent, 1,000,
+    /// or 2,000 for `small-256`. Zero turns the wait off.
+    #[serde(default)]
+    pub exit_wait_ms: Option<u64>,
+    /// Relay-wide permits that calls which waited for a full exit may not
+    /// take, below `max_pending_operations`. Absent, one eighth of it. Zero
+    /// turns this off.
+    #[serde(default)]
+    pub new_call_reserve: Option<usize>,
     /// Bounded control/data queue slots per device session.
     #[serde(default = "default_max_queue_messages")]
     pub max_queue_messages: usize,
@@ -1453,6 +1568,15 @@ impl ServeConfig {
             defaults.max_pending_operations_per_owner,
             self.max_pending_operations_per_owner,
         );
+        // An embedder's own stricter value stays, as for the caps above.
+        limits.max_waiting_per_exit =
+            stricter(limits.max_waiting_per_exit, self.max_waiting_per_exit);
+        limits.max_exit_wait = stricter(
+            limits.max_exit_wait,
+            self.exit_wait_ms.map(Duration::from_millis),
+        );
+        // Here the larger value is the stricter one.
+        limits.new_call_reserve = limits.new_call_reserve.max(self.new_call_reserve);
         limits.max_queue_messages = bounded(
             limits.max_queue_messages,
             defaults.max_queue_messages,
@@ -2093,6 +2217,14 @@ impl ServeConfig {
             },
         )
         .await
+    }
+}
+
+/// The smaller of two optional limits, or the one that is set.
+fn stricter<T: Ord>(existing: Option<T>, configured: Option<T>) -> Option<T> {
+    match (existing, configured) {
+        (Some(existing), Some(configured)) => Some(existing.min(configured)),
+        (existing, configured) => existing.or(configured),
     }
 }
 
@@ -3333,7 +3465,11 @@ profiles = ["http-proxy-v1"]
                 ..limits.clone()
             },
             RelayLimits {
-                max_pending_operations: 256,
+                max_pending_operations: 511,
+                ..limits.clone()
+            },
+            RelayLimits {
+                max_pending_operations: 8_193,
                 ..limits.clone()
             },
             RelayLimits {
@@ -3360,6 +3496,102 @@ profiles = ["http-proxy-v1"]
         assert_eq!(ordinary.http_open_profile, HttpOpenProfile::Standard);
         assert_eq!(ordinary.max_streams_per_device, 64);
         assert_eq!(ordinary.max_pending_operations, 128);
+    }
+
+    #[test]
+    fn relay_wide_permits_go_up_to_8192_without_growing_one_stream() {
+        for (value, valid) in [(0, false), (1, true), (8_192, true), (8_193, false)] {
+            let input = format!("max_pending_operations = {value}\n{}", valid_toml());
+            assert_eq!(ServeConfig::parse(&input).is_ok(), valid, "{value}");
+        }
+        let mut limits = RelayLimits {
+            max_pending_operations: 8_192,
+            ..RelayLimits::default()
+        };
+        limits.validate().expect("a fleet's permits");
+        assert_eq!(limits.records_per_stream(false), 128);
+        assert_eq!(limits.records_per_stream(true), 128);
+        limits.http_open_profile = HttpOpenProfile::Small256;
+        assert_eq!(limits.records_per_stream(true), 512);
+        assert_eq!(limits.records_per_stream(false), 128);
+        limits.max_pending_operations = 2;
+        assert_eq!(limits.records_per_stream(true), 2);
+    }
+
+    #[test]
+    fn waiting_limits_follow_the_profile_unless_set() {
+        // A file from before these settings still loads.
+        let old = ServeConfig::parse(valid_toml()).expect("an older file");
+        let mut limits = RelayLimits::default();
+        old.apply_limits(&mut limits);
+        let read = |limits: &RelayLimits| (limits.waiting_per_exit(), limits.exit_wait());
+        assert_eq!(read(&limits), (32, Duration::from_secs(1)));
+        limits.http_open_profile = HttpOpenProfile::Small256;
+        assert_eq!(read(&limits), (1_024, Duration::from_secs(2)));
+
+        for (field, value, expected) in [
+            ("max_waiting_per_exit", 4_096, Some((4_096, 1_000))),
+            ("max_waiting_per_exit", 0, Some((0, 1_000))),
+            ("max_waiting_per_exit", 4_097, None),
+            ("exit_wait_ms", 5_000, Some((32, 5_000))),
+            // No time to wait is the same as no place to wait in.
+            ("exit_wait_ms", 0, Some((0, 0))),
+            ("exit_wait_ms", 5_001, None),
+        ] {
+            let config = ServeConfig::parse(&format!("{field} = {value}\n{}", valid_toml()));
+            let Some((places, wait_ms)) = expected else {
+                let error = config.expect_err("out of range").to_string();
+                assert!(error.contains(field) && error.contains("0.."), "{error}");
+                continue;
+            };
+            let mut limits = RelayLimits::default();
+            config.expect("in range").apply_limits(&mut limits);
+            limits.validate().expect("in range");
+            assert_eq!(read(&limits), (places, Duration::from_millis(wait_ms)));
+        }
+        assert!(ServeConfig::parse(&format!("exit_wait_ms = -1\n{}", valid_toml())).is_err());
+
+        // An embedder's stricter value is kept.
+        let config =
+            ServeConfig::parse(&format!("max_waiting_per_exit = 9\n{}", valid_toml())).unwrap();
+        let mut limits = RelayLimits {
+            max_waiting_per_exit: Some(3),
+            max_exit_wait: Some(Duration::from_millis(5)),
+            ..RelayLimits::default()
+        };
+        config.apply_limits(&mut limits);
+        assert_eq!(read(&limits), (3, Duration::from_millis(5)));
+    }
+
+    #[test]
+    fn calls_that_waited_leave_an_eighth_of_the_permits_unless_set() {
+        let mut limits = RelayLimits::default();
+        assert_eq!(limits.permits_after_wait(), 112);
+        limits.max_pending_operations = 512;
+        assert_eq!(limits.permits_after_wait(), 448);
+        limits.max_pending_operations = 1;
+        assert_eq!(limits.permits_after_wait(), 1);
+        for (reserve, expected) in [(0, Some(128)), (127, Some(1)), (128, None)] {
+            let config =
+                ServeConfig::parse(&format!("new_call_reserve = {reserve}\n{}", valid_toml()));
+            let Some(expected) = expected else {
+                let error = config.expect_err("no permit is left").to_string();
+                assert!(error.contains("new_call_reserve must be below"), "{error}");
+                continue;
+            };
+            let mut limits = RelayLimits::default();
+            config.expect("in range").apply_limits(&mut limits);
+            assert_eq!(limits.permits_after_wait(), expected);
+        }
+        // An embedder's larger reserve is kept.
+        let config =
+            ServeConfig::parse(&format!("new_call_reserve = 4\n{}", valid_toml())).unwrap();
+        let mut limits = RelayLimits {
+            new_call_reserve: Some(40),
+            ..RelayLimits::default()
+        };
+        config.apply_limits(&mut limits);
+        assert_eq!(limits.permits_after_wait(), 88);
     }
 
     #[test]

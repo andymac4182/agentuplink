@@ -261,7 +261,7 @@ in-flight response.
 - Before reading the body, the ingress relay reserves one request slot on
   the next eligible exit in turn. If A has reached its per-owner limit on
   this relay, a new group request can go to B. When no permitted
-  candidate has a free slot, the call [waits for up to one second](#when-an-exit-is-full).
+  candidate has a free slot, the call [waits briefly](#when-an-exit-is-full).
   After that the relay returns HTTP 429 with `ADMISSION_LIMIT`
   and `not_dispatched`. A full relay can also reject the request at its
   global limit. Each relay tracks its own slots. This check cannot predict
@@ -272,23 +272,49 @@ in-flight response.
 
 ### When an exit is full
 
-A proxy call to a full exit waits for up to one second for a free slot, first
-come, first served. It then gets the `429 ADMISSION_LIMIT` answer above. A
+A proxy call to a full exit waits briefly for a free slot, first come, first
+served. If no slot comes free in time, it gets the `429 ADMISSION_LIMIT` answer above. A
 call that waits has read no body, reached no exit and holds no relay-wide
-permit, so it cannot take capacity from other exits or tenants. After the wait
+permit, so waiting takes no capacity from other exits or tenants. After the wait
 the relay reads the grant again before it dispatches the call. A group call
 takes the first free slot on any permitted exit, and passes over an exit that
 has gone offline.
 
-| Calls that may wait | Default profile | `small-256` |
-| --- | ---: | ---: |
-| For one exit of a tenant | 32 | 128 |
-| For one tenant | 64 | 256 |
-| On one relay | 128 | 512 |
+| Limit | Default profile | `small-256` | Setting |
+| --- | ---: | ---: | --- |
+| Longest wait | 1 s | 2 s | `exit_wait_ms`, 0 to 5,000 |
+| Calls waiting for one exit of a tenant | 32 | 1,024 | `max_waiting_per_exit`, 0 to 4,096 |
+| Calls waiting for one tenant | 64 | 2,048 | Twice the limit for one exit |
+| Calls waiting on one relay | 128 | 4,096 | Four times the limit for one exit |
+| Relay-wide permits that calls which waited may not take | 16 of 128 | 64 of 512 | `new_call_reserve`, from 0 to below `max_pending_operations`. Default one eighth. |
 
-The relay refuses at once when a limit is reached. The numbers follow
-`max_pending_operations_per_owner` (half of it for each exit) and
-`max_pending_operations`. Other routes, such as MCP, still refuse at once.
+The relay refuses at once when a limit is reached. The `message` in the answer
+says which limit it was. A waiting call holds its request head, at most 32 KiB,
+so 1,024 calls can hold up to 32 MiB.
+
+The relay's metrics [count how each wait ended](production-monitoring.md#calls-that-wait-for-a-full-exit)
+and how long it took.
+
+To turn the wait off, set either setting to `0`. A full exit then refuses at
+once. Other routes, such as MCP, always refuse at once.
+
+`max_pending_operations` limits the running calls on the whole relay. It can be
+1 to 8,192, and at least 512 with `small-256`. Its default stays 128. Raise it
+when several busy exits share one relay. A waiting call does not count.
+
+Once a call gets its slot it needs one of those permits again. Without a limit, a
+long backlog for two exits would take each permit that comes free, and calls to
+an idle exit would get `429`. So calls that waited leave `new_call_reserve`
+permits for calls that did not wait. The cost is that several exits with a
+backlog together run at most the other seven eighths. If one tenant has the
+relay to itself, set the reserve to `0`, or raise `max_pending_operations`.
+
+The reserve is not a limit for each tenant. One tenant can still fill the relay
+with calls to many exits that are not full.
+
+If an exit disconnects while calls wait for it, each call gets an answer. Calls
+that name the exit get `503 DEVICE_OFFLINE` once they reach the front of the
+queue. Group calls go to another permitted exit when there is one.
 
 [Redis](redis-tls.md) remains the authoritative tenant catalog. Group
 membership alone never grants access. The grant is still attached

@@ -140,6 +140,9 @@ struct ConnectStatusResult {
     /// Filler exchanged on rotation candidates.  Added within schema
     /// version 1.
     candidate_warm: tunnel_exit_node::CandidateWarmCounts,
+    /// Size and pressure of the control writer queue.  Added within schema
+    /// version 1.
+    control_queue: tunnel_exit_node::ControlQueueCounts,
     recovery_attempt: Option<u64>,
     recovery_attempt_started_at_ms: Option<u64>,
     recovery_attempt_deadline_ms: Option<u64>,
@@ -1145,6 +1148,7 @@ fn connect_status_result(status: &tunnel_exit_node::ConnectionStatus) -> Connect
         late_candidate_readiness_ignored: status.late_candidate_readiness_ignored,
         unneeded_resets: status.unneeded_resets,
         candidate_warm: status.candidate_warm,
+        control_queue: status.control_queue,
         recovery_attempt: status.recovery_attempt,
         recovery_attempt_started_at_ms: status.recovery_attempt_started_at_ms,
         recovery_attempt_deadline_ms: status.recovery_attempt_deadline_ms,
@@ -1694,6 +1698,7 @@ mod tests {
             "late_candidate_readiness_ignored",
             "unneeded_resets",
             "candidate_warm",
+            "control_queue",
             "recovery_attempt",
             "recovery_attempt_started_at_ms",
             "recovery_attempt_deadline_ms",
