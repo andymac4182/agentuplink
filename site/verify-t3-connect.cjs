@@ -7,7 +7,7 @@ const { scenes, comparison } = require('./build-t3-connect.cjs');
 module.exports = async ({ open, url, shots, fits, background, tokens }) => {
   // One run reports what is wrong at every size.
   const problems = [];
-  for (const [width, height] of [[1440, 1000], [768, 1024], [390, 844], [320, 740]]) {
+  for (const [width, height] of [[1440, 1000], [768, 1024], [460, 900], [390, 844], [320, 740]]) {
     for (const colorScheme of ['light', 'dark']) {
       const { context, page, failures } = await open({ viewport: { width, height }, colorScheme });
       try {
@@ -54,8 +54,20 @@ module.exports = async ({ open, url, shots, fits, background, tokens }) => {
               tops.add(report.top);
             }
           }
+          assert.equal(await diagram.locator('.tc-band:visible').count(), scene.id === 'cdn' ? 2 : 0, `CloudFront is drawn in its own view, not in ${scene.id}`);
           assert.equal(tops.size, 1, `diagram moved between steps of ${scene.id} at ${width}: ${[...tops]}`);
           assert(await fits(page), `T3 Connect ${scene.id} overflows at ${width}`);
+        }
+
+        // The view behind CloudFront is the last one, and the only one with its bands.
+        await shot('t3-connect-cloudfront');
+        const wide = () => diagram.evaluate(svg => [...svg.querySelectorAll('.ax-node')].filter(node => node.getClientRects().length).flatMap(node => {
+          const box = node.querySelector('rect').getBBox();
+          return [...node.querySelectorAll('text')].filter(line => line.getBBox().width > box.width - 4).map(line => line.textContent);
+        }));
+        for (const choice of ['T3\'s own setup', 'Agent Uplink']) {
+          await page.getByRole('button', { name: choice, exact: true }).click();
+          assert.deepEqual(await wide(), [], `text wider than its box behind CloudFront at ${width}`);
         }
 
         // The switch renames the parts and nothing else.
@@ -78,14 +90,10 @@ module.exports = async ({ open, url, shots, fits, background, tokens }) => {
             const scale = svg.getBoundingClientRect().width / svg.viewBox.baseVal.width;
             return {
               smallest: Math.min(...[...svg.querySelectorAll('text')].map(node => Number.parseFloat(getComputedStyle(node).fontSize) * scale)),
-              spilled: [...svg.querySelectorAll('.ax-node')].flatMap(node => {
-                const box = node.querySelector('rect').getBBox();
-                return [...node.querySelectorAll('text')].filter(line => line.getBBox().width > box.width - 4).map(line => line.textContent);
-              }),
             };
           });
           assert(text.smallest >= 12, `diagram text is ${text.smallest.toFixed(1)}px at ${width}`);
-          assert.deepEqual(text.spilled, [], `text wider than its box at ${width}`);
+          assert.deepEqual(await wide(), [], `text wider than its box at ${width}`);
           if (choice !== 'Agent Uplink') await page.locator('.ax-figure').screenshot({ path: path.join(shots, `agentuplink-t3-connect-theirs-${colorScheme}-${width}.png`) });
         }
 

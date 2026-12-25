@@ -64,7 +64,7 @@ in step with `../docs/embedding.md` and the E1 rows of `../docs/tasks.md`.
 
 ## T3 Connect page
 
-`/docs/t3-connect` shows T3 Connect on a relay beside T3's own setup: four views
+`/docs/t3-connect` shows T3 Connect on a relay beside T3's own setup: five views
 to step through, details for every part, a comparison, and what has no
 equivalent. Its content and geometry are plain data in `build-t3-connect.cjs`.
 The page runs the architecture page's engine, `architecture.js`, and styles;
