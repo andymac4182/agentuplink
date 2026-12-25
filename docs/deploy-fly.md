@@ -1211,6 +1211,8 @@ code, not measured:
   secrets again with `fly secrets import -a agentuplink-relay` **without**
   `--stage`. That restarts the relay machine, which ends every device session;
   devices must reconnect. Redis is not touched, so the namespace survives.
+  Section 6.5.2 has the exact steps, measured on 2026-12-25 after this
+  happened for real, and names the daily check that now watches the date.
 - **The Redis server certificate** (`redis-server.pem`) is checked by the
   relay each time it opens a Redis connection. After it expires, a relay that
   (re)connects to Redis fails its TLS handshake. Rotating it means
@@ -1350,6 +1352,80 @@ a different window may therefore not match the record: the record's
 `not_after` still ends the credential, whatever the new certificate says.
 Whether the relay rejects a certificate whose window differs from the record's
 was not checked.
+
+#### 6.5.2 Renewing the relay's server certificate
+
+Use this when only the relay's server certificate is close to expiry. The CAs,
+Redis, the consumer issuer and every device stay as they are, so no device or
+caller has to import anything.
+
+**Measured on Fly on 2026-12-25 (task row M6-C827).** The leaf issued by
+6.5.1's rotation on 2026-09-25 expired on 2026-12-24 at 09:48 UTC with nothing
+watching the date. The demo device was refused on every reconnect, with "the
+relay's certificate is expired on this host's clock", until the renewal below
+about 28 hours later. The renewal took one machine restart; the device
+reconnected by itself and 150 of 150 echoes returned `200` with the canary.
+
+That deployment has one RSA leaf under `relay-ca`, held in both
+`AT_DEVICE_TLS_CERT_CHAIN_B64` and `AT_CONSUMER_TLS_CERT_CHAIN_B64`. A
+deployment issued by section 3.1 as written has two leaves, `relay-server.pem`
+under `relay-ca` and `consumer-server.pem` under `consumer-ca`: do steps 1 and 2
+once for each, with its own CA.
+
+1. Sign the existing request again with the same CA. This keeps the key and the
+   names, so the two key secrets do not change:
+
+   ```sh
+   cd ~/agentuplink-fly && umask 077
+   openssl x509 -req -in relay-server.csr -CA relay-ca.pem -CAkey relay-ca-key.pem \
+     -CAserial relay-ca.srl -days 90 -extfile relay-server.ext -out relay-server.new.pem
+   ```
+
+2. Check it before anything touches Fly: the chain, that it matches the key
+   the relay already holds, and the dates.
+
+   ```sh
+   openssl verify -CAfile relay-ca.pem -purpose sslserver relay-server.new.pem
+   [ "$(openssl x509 -in relay-server.new.pem -noout -pubkey | openssl sha256)" = \
+     "$(openssl pkey -in relay-server-key.pem -pubout | openssl sha256)" ] && echo key-matches
+   python3 scripts/check-cert-expiry.py --pem relay-server.new.pem
+   cp -p relay-server.pem "relay-server.expired-$(date +%F).pem" && mv relay-server.new.pem relay-server.pem
+   ```
+
+3. Import the certificate secrets **without** `--stage`. This restarts the relay
+   machine and ends every device session; devices reconnect by themselves.
+   Import only the names your deployment holds a renewed leaf for:
+
+   ```sh
+   b64() { base64 < "$1" | tr -d '\n'; }
+   {
+     echo "AT_DEVICE_TLS_CERT_CHAIN_B64=$(b64 relay-server.pem)"
+     echo "AT_CONSUMER_TLS_CERT_CHAIN_B64=$(b64 relay-server.pem)"   # consumer-server.pem if yours is separate
+   } | fly secrets import -a agentuplink-relay
+   fly secrets list -a agentuplink-relay   # new digests, Deployed
+   ```
+
+4. Check what is now served, then the service itself:
+
+   ```sh
+   python3 scripts/check-cert-expiry.py agentuplink-relay.fly.dev:443 agentuplink-relay.fly.dev:9443
+   ```
+
+   Both lines must show the new expiry. Then `/readyz`, a device `ready`, and
+   echoes with the canary (section 6.3): a served certificate proves nothing
+   about the device path.
+
+**What watches the date.** The `certificate expiry` workflow
+(`.github/workflows/cert-expiry.yml`) runs that script against both listeners
+every day. It warns when fewer than 30 days are left and fails when fewer than
+7 are. It needs no secret: it reads the certificate any client is sent, and so
+checks the leaf's dates but not that its chain is trusted. A listener it cannot
+read fails the run. Its limits: a warning shows only on the run page, so the
+failed run is the alarm; GitHub mails that to the account on record for the
+schedule; and it watches only the two public listeners, not the Redis
+certificate or the CAs, which are not reachable from outside (6.5 lists their
+expiry). Renew at the warning, not the failure. The relay itself exports no
+expiry metric yet.
 
 ### 6.6 Day-2 catalog changes: onboarding a tester, and revocation
 

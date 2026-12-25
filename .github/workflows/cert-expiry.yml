@@ -1,0 +1,81 @@
+# Task row M6-C827: read the TLS certificate the hosted relay presents on its
+# two public listeners and say how long it has left.
+#
+# Why: the relay's server certificate (90-day life) expired on 2026-12-24 and
+# nothing noticed; every device handshake was refused for a day.
+#
+# Warns below 30 days, fails below 7.  A scheduled run that fails mails the
+# person GitHub has on record for the schedule; a warning shows only on the
+# run page, so the failure is the alarm and the warning is a courtesy.
+#
+# Needs no secret and no Fly access: it only opens a TLS connection, as any
+# client does, and reads the certificate the server sends.  It does not check
+# that the chain is trusted (the relay's CA is private), only the leaf's
+# expiry.  A listener that cannot be read fails the run; it is never a pass.
+#
+# The pinned OpenSSL 3.5 is used because the runner's own OpenSSL cannot
+# negotiate X25519MLKEM768 or parse an ML-DSA leaf, which is what the
+# operator guide issues.
+name: certificate expiry
+
+on:
+  schedule:
+    # Daily at 21:17 UTC (07:17 in Brisbane), off the hour to avoid the
+    # scheduler's busiest minute.
+    - cron: '17 21 * * *'
+  workflow_dispatch:
+    inputs:
+      warn_days:
+        description: Warn when fewer than this many days are left
+        default: "30"
+      fail_days:
+        description: Fail when fewer than this many days are left (set high to rehearse the failure)
+        default: "7"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cert-expiry
+  cancel-in-progress: false
+
+jobs:
+  served-certificates:
+    name: Hosted relay certificates
+    # The endpoints are this project's hosted relay; a fork has no use for it.
+    if: github.repository == 'andymac4182/agentuplink'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Bootstrap pinned OpenSSL 3.5.10
+        uses: ./.github/actions/setup-openssl-35
+      - name: Check the certificates the relay presents
+        env:
+          # Inputs reach the script only through the environment and are
+          # checked to be plain numbers before use.
+          WARN_DAYS: ${{ inputs.warn_days || '30' }}
+          FAIL_DAYS: ${{ inputs.fail_days || '7' }}
+        run: |
+          set -euo pipefail
+          case "$WARN_DAYS$FAIL_DAYS" in
+            ''|*[!0-9]*) echo "warn_days and fail_days must be whole numbers" >&2; exit 64 ;;
+          esac
+          openssl version
+          status=0
+          python3 -I -B scripts/check-cert-expiry.py \
+            --warn-days "$WARN_DAYS" --fail-days "$FAIL_DAYS" \
+            agentuplink-relay.fly.dev:443 \
+            agentuplink-relay.fly.dev:9443 | tee "$RUNNER_TEMP/cert-expiry.txt" || status=$?
+          {
+            echo '### Hosted relay certificates'
+            echo
+            echo '```text'
+            cat "$RUNNER_TEMP/cert-expiry.txt"
+            echo '```'
+            echo
+            echo 'Renewal steps: [docs/deploy-fly.md, section 6.5.2](https://github.com/andymac4182/agentuplink/blob/main/docs/deploy-fly.md#652-renewing-the-relays-server-certificate).'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
