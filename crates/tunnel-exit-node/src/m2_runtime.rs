@@ -3400,6 +3400,15 @@ impl M2Actor {
     /// Every freeze means that the handover has begun, or that the attempt or
     /// the old socket is lost, so it also ends filler on the candidate.
     fn apply_admission(&mut self, event: AdmissionEvent) {
+        // The end of a handover can be read after its connection was lost.
+        // Nothing can carry a write until recovery has a new one.
+        let event = if matches!(event, AdmissionEvent::Resume)
+            && is_recovery_placeholder(&self.active.key)
+        {
+            AdmissionEvent::Freeze
+        } else {
+            event
+        };
         if matches!(event, AdmissionEvent::Freeze)
             && let Some(warm) = self.candidate_warm.as_ref()
         {
@@ -25702,6 +25711,108 @@ mod tests {
         )
         .await;
         assert!(matches!(reply, ControlMessage::RotateRetired(_)));
+    }
+
+    /// The active carrier is lost before the owner's last message of the
+    /// handover is read. A FIN that is waiting must not go to the missing
+    /// connection, and the RECOVERY_BEGIN after it must find every other
+    /// connection released.
+    async fn m6c834_end_read_after_the_loss(
+        mut actor: M2Actor,
+        active: CarrierKey,
+        end: ControlMessage,
+    ) {
+        actor
+            .mark_carrier_closed(&active, true, true)
+            .await
+            .expect("the loss is recorded");
+        actor
+            .emit_or_defer(PendingOutput {
+                stream_id: 1,
+                kind: FrameKind::Fin,
+                payload: Vec::new(),
+                reset_reason: None,
+            })
+            .await
+            .expect("the FIN waits");
+        actor
+            .handle_control(end)
+            .await
+            .expect("the end of the handover is accepted");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Active);
+        assert_eq!(actor.admission, Admission::Frozen);
+        assert_eq!(actor.pending_outputs.len(), 1, "the FIN still waits");
+        let successor = CarrierKey::new(active.generation + 2, "m6c834-successor");
+        c274_begin_recovery(&mut actor, &active, &successor).await;
+        let _receiver = c274_finish_recovery(&mut actor, &successor).await;
+        assert_eq!(actor.admission, Admission::Open);
+        assert!(actor.pending_outputs.is_empty(), "the FIN is sent");
+    }
+
+    #[tokio::test]
+    async fn m6c834_a_complete_read_after_the_loss_lets_recovery_begin() {
+        let (mut actor, attempt, active, _closed, _old, candidate, mut control) =
+            retiring_connector_actor().await;
+        actor
+            .handle_control(ControlMessage::RotateRetire(RotateRetire {
+                message_id: "retire".to_owned(),
+                reply_to: actor.phase_ids.local_committed.clone().expect("COMMITTED"),
+                attempt: attempt.clone(),
+                snapshot_id: "snapshot".to_owned(),
+            }))
+            .await
+            .expect("RETIRE");
+        let retired = drain_control_messages(&mut control)
+            .into_iter()
+            .find_map(|message| match message {
+                ControlMessage::RotateRetired(retired) => Some(retired),
+                _ => None,
+            })
+            .expect("RETIRED");
+        drop(candidate);
+        let complete = ControlMessage::RotateComplete(RotateComplete {
+            message_id: "complete".to_owned(),
+            reply_to: retired.message_id,
+            attempt,
+            snapshot_id: "snapshot".to_owned(),
+            forced: false,
+            reason: None,
+        });
+        m6c834_end_read_after_the_loss(actor, active, complete).await;
+    }
+
+    #[tokio::test]
+    async fn m6c834_a_final_aborted_read_after_the_loss_lets_recovery_begin() {
+        let (mut actor, attempt, old, mut control, candidate) = m6c195_draining_actor(vec![1]);
+        actor.streams.insert(1, test_stream());
+        let active = actor.active.key.clone();
+        drop(candidate);
+        actor
+            .handle_control(ControlMessage::RotateAbort(RotateAbort {
+                message_id: "abort".to_owned(),
+                reply_to: String::new(),
+                attempt: attempt.clone(),
+                reason: "candidate transport lost".to_owned(),
+                remaining_ms: 5_000,
+            }))
+            .await
+            .expect("ABORT");
+        let aborted = drain_control_messages(&mut control)
+            .into_iter()
+            .find_map(|message| match message {
+                ControlMessage::RotateAborted(aborted) => Some(aborted),
+                _ => None,
+            })
+            .expect("ABORTED");
+        drop(old);
+        let end = ControlMessage::RotateAborted(RotateAborted {
+            message_id: "owner-aborted".to_owned(),
+            reply_to: aborted.message_id,
+            attempt: attempt.clone(),
+            reason: aborted.reason,
+            closed_connection_id: attempt.new_connection_id,
+        });
+        m6c834_end_read_after_the_loss(actor, active, end).await;
     }
 
     /// A drain proof can cross the owner's ABORT on the control connection.

@@ -586,6 +586,8 @@ async fn frozen_http_early_reset_moves_to_the_replacement_and_keeps_its_fence() 
         reader: None,
         writer: None,
     };
+    // Writes stay frozen on the placeholder, so recovery resumes them here.
+    actor.apply_admission(AdmissionEvent::Resume);
     actor
         .flush_http_open_pending_resets()
         .expect("replacement carries the deferred reset");
