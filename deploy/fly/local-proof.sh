@@ -59,6 +59,13 @@ trap cleanup EXIT
 
 ok() { echo "ok $*"; }
 fail() { echo "FAILED $*" >&2; exit 1; }
+# Whether a container's log has a line.  The log is captured first: under
+# pipefail, `grep -q` closing a pipe early fails the pipeline at random.
+logged() {
+  local log
+  log=$(docker logs "$1" 2>&1)
+  grep -q -- "$2" <<<"$log"
+}
 b64() { base64 < "$1" | tr -d '\n'; }
 b64url() { base64 | tr -d '\n=' | tr '+/' '-_'; }
 uuid() { python3 -c 'import uuid; print(uuid.uuid4())'; }
@@ -160,10 +167,10 @@ docker volume create "$volume" >/dev/null
 docker run -d --name "$redis" --memory 256m --network "$net" --network-alias agentuplink-redis.internal \
   --env-file "$work/redis.env" -v "$volume:/data" "$redis_image" >/dev/null
 for _ in $(seq 1 50); do
-  docker logs "$redis" 2>&1 | grep -q "Ready to accept connections tls" && break
+  logged "$redis" "Ready to accept connections tls" && break
   sleep 0.2
 done
-docker logs "$redis" 2>&1 | grep -q "Ready to accept connections tls" || { docker logs "$redis"; fail "redis did not start"; }
+logged "$redis" "Ready to accept connections tls" || { docker logs "$redis"; fail "redis did not start"; }
 ok "redis listening with TLS"
 redis_cli() {
   docker exec "$redis" redis-cli --tls --insecure -h 127.0.0.1 -p 6379 "$@" 2>&1
@@ -336,7 +343,7 @@ fi
 # The synthetic certificates last one day, so the relay must already be
 # warning about both listeners' certificates.
 for certificate in device_server consumer_server; do
-  docker logs "$relay" 2>&1 | grep -q "tunnel-relay certificate WARNING: certificate=$certificate .* state=expires_soon days_left=0\." \
+  logged "$relay" "tunnel-relay certificate WARNING: certificate=$certificate .* state=expires_soon days_left=0\." \
     || fail "no expiry warning for the $certificate certificate in the relay's log"
 done
 ok "the relay warns at start that its device and consumer certificates expire within a day"
@@ -582,7 +589,7 @@ state=$(docker inspect -f 'exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' "$
 docker logs "$relay" 2>&1 | grep -E "tunnel-relay (stopping|stopped)" || true
 echo "relay after docker stop: $state after ${elapsed} ms (docker would kill at 60 s)"
 [ "$state" = "exit=0 oom=false" ] || fail "relay did not exit 0 on SIGTERM"
-docker logs "$relay" 2>&1 | grep -q "tunnel-relay stopped: signal=SIGTERM" || fail "no orderly stop line"
+logged "$relay" "tunnel-relay stopped: signal=SIGTERM" || fail "no orderly stop line"
 ok "orderly SIGTERM stop, exit 0, in ${elapsed} ms with one device connected"
 # A tunnel-exit-node with reconnect (M6-C23) does not exit when the relay stops:
 # it backs off and retries. Give it 5 s, then stop it, so this wait is bounded.
@@ -778,10 +785,10 @@ env_with "$work/expired.env" AT_CONSUMER_TLS_CERT_CHAIN_B64 "$(b64 "$pki/consume
 docker run -d --name "$relay" --memory 256m --network "$net" --env-file "$work/expired.env" \
   -p "127.0.0.1:$consumer_port:8443" -p "127.0.0.1:$device_port:9443" "$relay_image" >/dev/null
 for _ in $(seq 1 100); do
-  docker logs "$relay" 2>&1 | grep -q "tunnel-relay listening:" && break
+  logged "$relay" "tunnel-relay listening:" && break
   sleep 0.2
 done
-docker logs "$relay" 2>&1 | grep -q "tunnel-relay certificate ERROR: certificate=consumer_server not_after=2020-01-02T00:00:00Z state=expired" \
+logged "$relay" "tunnel-relay certificate ERROR: certificate=consumer_server not_after=2020-01-02T00:00:00Z state=expired" \
   || { docker logs "$relay" 2>&1 | tail -20; fail "the relay did not report its expired certificate"; }
 set +e
 expired_curl=$(curl -sS --max-time 5 --cacert "$pki/consumer-ca.pem" "https://127.0.0.1:$consumer_port/readyz" 2>&1)
