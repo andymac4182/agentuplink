@@ -4427,6 +4427,7 @@ dependencies = [
  "tunnel-mcp-export",
  "tunnel-protocol",
  "tunnel-sealed",
+ "tunnel-tcp-start",
  "tunnel-transport",
  "url",
  "uuid",
@@ -4524,6 +4525,7 @@ dependencies = [
  "tokio-util",
  "tunnel-identity",
  "tunnel-protocol",
+ "tunnel-tcp-start",
 ]
 
 [[package]]
@@ -4696,6 +4698,7 @@ dependencies = [
  "tunnel-protocol",
  "tunnel-public",
  "tunnel-sealed",
+ "tunnel-tcp-start",
  "tunnel-transport",
  "url",
  "uuid",
@@ -4833,6 +4836,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tunnel-identity",
+ "tunnel-tcp-start",
 ]
 
 [[package]]

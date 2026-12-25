@@ -40,6 +40,12 @@ impl StartStream {
         &self.inner
     }
 
+    /// The wrapper may still read or change the socket's algorithm. It is
+    /// false from the start with [`crate::Mode::System`].
+    pub fn is_watched(&self) -> bool {
+        self.control.is_some()
+    }
+
     fn write_with(
         &mut self,
         write: impl FnOnce(Pin<&mut TcpStream>) -> Poll<io::Result<usize>>,

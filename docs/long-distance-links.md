@@ -92,6 +92,66 @@ macOS has its own ceilings, 4 MiB by default on the Mac we checked. Read
 them with `sysctl net.inet.tcp.autorcvbufmax net.inet.tcp.autosndbufmax`.
 We have not measured a Mac exit with higher values over a long link.
 
+## Keep a cold connection ramping up
+
+A new TCP connection sends slowly and doubles its speed every round trip. This
+is *slow start*. Linux's default controller, CUBIC, has a delay test that can
+end it far too early on a long link. In one recorded run at 200 ms the
+connection then needed 15 to 18 seconds to reach full speed, and the relay
+refused calls until then ([M6-C824](tasks.md)).
+
+`until-loss` is an opt-in that keeps a long connection on Reno, which has no
+such test. After the first confirmed loss it returns to CUBIC. **We have not
+measured yet whether it stops the refusals, or what it does to other traffic on
+a narrow link.** It is off by default. Each end controls only what it sends,
+so set both:
+
+```toml
+# relay.toml, top level: replies to the exits
+device_tcp_slow_start = "until-loss"
+```
+
+```toml
+# client.toml: uploads to the relay
+[connection]
+tcp_slow_start = "until-loss"
+```
+
+The two ends do not negotiate this, so you can change one at a time. Restart
+each end after the change. The default is `"system"`, which leaves every socket
+alone.
+
+- **It needs Linux.** On macOS and Windows the end that sets it prints one
+  warning at startup and changes nothing. The other end can still use it.
+- **It needs a long link.** A socket changes only if the kernel's lowest
+  round-trip time is 50 ms or more and the socket uses CUBIC. The kernel's
+  figure includes timer delay, so a link slightly under 50 ms can count as long.
+- **It can stay on Reno.** Without a loss, a connection keeps Reno until it closes.
+- **If in doubt, it uses CUBIC.** If the system refuses the lookup of a socket's
+  state, the socket stays on CUBIC or goes back to it.
+
+It covers device connections over WebSocket and HTTP/2 MASQUE, also through
+`connection.proxy`. It does not cover:
+
+- HTTP/3, which has [its own setting](device-transports.md#choose-the-http3-congestion-controller).
+  Validation rejects `tcp_slow_start` with `transport = "masque"`
+- connections from callers
+- an `[embedded]` relay, or one with only `[public]`. Validation rejects
+  `device_tcp_slow_start` there, because the relay has no device listener
+- the far side of a proxy that ends TCP, such as Fly's proxy, CloudFront or
+  `connection.proxy`. Each end sees only its own hop to the proxy
+
+**Check it.** On a Linux host, list the connections during a transfer. Use the
+device port of your relay:
+
+```sh
+ss -ti state established '( sport = :9443 or dport = :9443 )'
+```
+
+A connection that it changed shows `reno` in place of `cubic`. Then read the
+counters: [`tcp_start` in the exit's status](runtime.md#reconnecting-connect)
+and [`tunnel_relay_tcp_start` on the relay](production-monitoring.md#how-tcp-device-sockets-started).
+
 ## Choose a size
 
 One connection can keep at most about one buffer in flight per round trip.
