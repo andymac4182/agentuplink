@@ -303,6 +303,22 @@ impl DeviceSession {
 }
 
 impl M2Stream {
+    /// Call once this stream can sequence no more request DATA, and before
+    /// its `closed` token is cancelled. The exit cannot have started a
+    /// handler for a request of which neither a byte nor the FIN was ever
+    /// sequenced, whatever the OPEN's own fate. A filesystem stream has no such status.
+    pub(super) fn publish_if_unsent(&self) {
+        let sent = self
+            .sequence
+            .direction(tunnel_protocol::Direction::RelayToConnector);
+        if sent.sent_bytes() == 0
+            && !matches!(sent.send_terminal(), Some(tunnel_protocol::Terminal::Fin))
+            && let Some(http) = self.http.as_ref().filter(|http| http.is_http_forward())
+        {
+            http.publish_unsent();
+        }
+    }
+
     /// Only this negotiated path can send before OPENED. Keep two frame
     /// positions for an ordered FIN and a following cancellation RESET.
     pub(super) fn early_http_room(&self, bytes: usize) -> bool {

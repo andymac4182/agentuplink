@@ -505,6 +505,21 @@ fn reset_behind_close(peer_reset: &watch::Receiver<Option<HttpPeerReset>>) -> Op
     peer_reset.borrow().map(|peer| peer.reason)
 }
 
+/// The detail of a status that proves no handler ran.
+fn not_dispatched(status: &watch::Receiver<Option<ResultDetail>>) -> Option<ResetDetail> {
+    status
+        .borrow()
+        .as_ref()
+        .and_then(|detail| detail_from_status(&detail.code, &detail.execution))
+        .filter(|detail| detail.execution == Execution::NotDispatched)
+}
+
+/// A stream closed without a RESET. Keep the proof that nothing ran, which a
+/// plain carrier loss would turn into an unknown outcome (task row M6-C821).
+fn closed_event(status: &watch::Receiver<Option<ResultDetail>>) -> CarrierEvent {
+    not_dispatched(status).map_or(CarrierEvent::Closed, CarrierEvent::Reset)
+}
+
 /// Wait for the connector RESET the actor accepted, or for the stream to be
 /// released without one.  A RESET published before the release is always
 /// reported, however the two wakeups are ordered (task row M8-C14).
@@ -569,7 +584,7 @@ impl CarrierReader for ActorReader {
                                 self.pending_reset = Some(reason);
                                 continue;
                             }
-                            None => return CarrierEvent::Closed,
+                            None => return closed_event(&self.status),
                         },
                     }
                 }
@@ -590,7 +605,7 @@ impl CarrierReader for ActorReader {
                     HttpRead::Reset(reason) => self.pending_reset = Some(reason),
                     HttpRead::Closed => match reset_behind_close(&self.peer_reset) {
                         Some(reason) => self.pending_reset = Some(reason),
-                        None => return CarrierEvent::Closed,
+                        None => return closed_event(&self.status),
                     },
                 }
             }
@@ -2897,6 +2912,7 @@ async fn http_forward_route_inner(
                     .handle
                     .echo_cleanup_guard(key.clone(), stream_id, operation_id.clone(), None);
             let open_refusal = registration.base.open_refusal_handle();
+            let mut result_status = registration.result_status.clone();
             let (to_device_tx, to_device_rx, request_handoff) =
                 channel(registration.request_handoff_capacity);
             let (writer, reader, signal_task, freeze) =
@@ -2958,17 +2974,15 @@ async fn http_forward_route_inner(
             });
             let response = head.await;
             let _ = body_stats_tx.send(response.body().stats());
-            // Early DATA can be reset on the data socket before the refusal
-            // arrives on control. Only that failure is worth a short wait.
-            let refusal = if matches!(opening, HttpOpening::FixedPost(_))
-                && interrupted_with_unknown_outcome(&response)
+            if let Some(explained) = explain_interruption(
+                &response,
+                matches!(opening, HttpOpening::FixedPost(_)),
+                &open_refusal,
+                &mut result_status,
+            )
+            .await
             {
-                open_refusal.wait(RESULT_STATUS_GRACE).await
-            } else {
-                open_refusal.get().copied()
-            };
-            if let Some(refused) = refused_open_response(refusal) {
-                return refused;
+                return explained;
             }
             if is_http_proxy
                 && !bodyless_reply
@@ -3021,6 +3035,38 @@ fn large_reply_length<B>(response: &axum::http::Response<B>) -> Option<u64> {
         .parse()
         .ok()
         .filter(|&len| len > tunnel_protocol::HttpWindow::MiB1.bytes() as u64)
+}
+
+/// Replace the bridge's own failure with a more exact answer for the same
+/// stream: the connector's refusal of its OPEN, or proof that nothing ran.
+///
+/// The writer or a bare RESET can end the exchange before that explanation
+/// arrives. Only an uncertain write is worth a short wait for it. Without
+/// proof the answer stays `unknown`, and nothing here retries a call.
+async fn explain_interruption<B>(
+    response: &axum::http::Response<B>,
+    fixed_post: bool,
+    open_refusal: &crate::actor::StreamOpenRefusal,
+    result_status: &mut watch::Receiver<Option<ResultDetail>>,
+) -> Option<Response> {
+    let uncertain = interrupted_with_unknown_outcome(response);
+    let refusal = if uncertain && fixed_post {
+        tokio::select! {
+            refusal = open_refusal.wait(RESULT_STATUS_GRACE) => refusal,
+            _ = result_status.wait_for(Option::is_some) => open_refusal.get().copied(),
+        }
+    } else {
+        open_refusal.get().copied()
+    };
+    if let Some(refused) = refused_open_response(refusal) {
+        return Some(refused);
+    }
+    let detail = not_dispatched(result_status).filter(|_| uncertain)?;
+    Some(gateway_error(
+        response.status(),
+        detail.code.as_str(),
+        detail.execution.as_str(),
+    ))
 }
 
 fn interrupted_with_unknown_outcome<B>(response: &axum::http::Response<B>) -> bool {
@@ -5408,5 +5454,92 @@ mod tests {
             "the peak stays"
         );
         assert_eq!(shared.aggregate.current().1, 2 * hop_cost(5));
+    }
+}
+
+#[cfg(test)]
+mod interruption_tests {
+    use super::*;
+
+    fn interrupted(execution: Execution) -> axum::http::Response<()> {
+        let mut response = axum::http::Response::new(());
+        *response.status_mut() = StatusCode::BAD_GATEWAY;
+        response.extensions_mut().insert(GatewayError {
+            code: HttpErrorCode::StreamInterrupted,
+            execution,
+        });
+        response
+    }
+
+    fn status(execution: Execution) -> Option<ResultDetail> {
+        Some(ResultDetail {
+            code: HttpErrorCode::StreamInterrupted.as_str().to_owned(),
+            execution: execution.as_str().to_owned(),
+        })
+    }
+
+    async fn body(response: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proof_within_the_grace_answers_an_uncertain_write_and_later_proof_does_not() {
+        for (delay_ms, explained) in [(0, true), (100, true), (600, false)] {
+            let refusal = crate::actor::StreamOpenRefusal::default();
+            let (publish, mut result_status) = watch::channel(None);
+            let head = interrupted(Execution::Unknown);
+            let answer = explain_interruption(&head, true, &refusal, &mut result_status);
+            let (answer, ()) = tokio::join!(answer, async {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                publish.send_replace(status(Execution::NotDispatched));
+            });
+            assert_eq!(answer.is_some(), explained, "{delay_ms} ms");
+            if let Some(answer) = answer {
+                assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
+                let body = body(answer).await;
+                assert_eq!(body["code"], "HTTP_STREAM_INTERRUPTED");
+                assert_eq!(body["execution"], "not_dispatched");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_proof_changes_an_uncertain_answer() {
+        let refusal = crate::actor::StreamOpenRefusal::default();
+        for (head, reported) in [
+            // The exit knows no more than the relay does.
+            (interrupted(Execution::Unknown), Execution::Unknown),
+            (interrupted(Execution::Unknown), Execution::Dispatched),
+            // The answer already says that a handler started.
+            (interrupted(Execution::Dispatched), Execution::NotDispatched),
+            // The device's own head is never replaced.
+            (axum::http::Response::new(()), Execution::NotDispatched),
+        ] {
+            let (_publish, mut result_status) = watch::channel(status(reported));
+            assert!(
+                explain_interruption(&head, true, &refusal, &mut result_status)
+                    .await
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn a_closed_stream_keeps_the_proof_that_nothing_ran() {
+        let (publish, result_status) = watch::channel(None);
+        assert_eq!(closed_event(&result_status), CarrierEvent::Closed);
+        publish.send_replace(status(Execution::Unknown));
+        assert_eq!(closed_event(&result_status), CarrierEvent::Closed);
+        publish.send_replace(status(Execution::NotDispatched));
+        assert_eq!(
+            closed_event(&result_status),
+            CarrierEvent::Reset(ResetDetail {
+                code: HttpErrorCode::StreamInterrupted,
+                execution: Execution::NotDispatched,
+            })
+        );
     }
 }
