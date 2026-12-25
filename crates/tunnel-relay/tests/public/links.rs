@@ -709,6 +709,11 @@ async fn a_webhook_waits_for_a_host_that_asked_for_it() {
     let running = connector(&home, &linked);
     running.ready().await;
     let wake = format!("/v1/environments/{ENVIRONMENT_ID}/hooks/wake");
+    // Many say at once that the host is back, and it still arrives once.
+    let wakes = (0..20).map(|_| home.api("POST", &wake, credential, json!({})));
+    for woken in futures_util::future::join_all(wakes).await {
+        woken.ok();
+    }
     let drained = async {
         loop {
             let again = home.api("POST", &wake, credential, json!({})).await;

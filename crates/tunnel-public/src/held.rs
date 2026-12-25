@@ -41,6 +41,8 @@ const DRAIN_INTERVAL: Duration = Duration::from_secs(60);
 /// Addresses drained at once, and how long one may take of a round.
 const DRAINS: usize = 8;
 const DRAIN_BUDGET: Duration = Duration::from_secs(60);
+/// How often a drain looks again at a request that another one delivers.
+const CLAIM_POLL: Duration = Duration::from_millis(200);
 const MAX_PREFIX: usize = 128;
 /// The same for every attempt at one request.
 pub const DELIVERY_ID: &str = "x-agent-uplink-delivery";
@@ -375,7 +377,8 @@ pub(crate) async fn keep_draining(tenant: Arc<Tenant>) {
 }
 
 /// Deliver in order until the queue is empty or the device is gone.  Two
-/// drains may overlap; a service recognises a delivery id it saw.
+/// drains may overlap, on two relays too: each request is claimed by one.  The
+/// other waits for the outcome, because its connection may be the newer one.
 async fn drain(tenant: &Tenant, name: &str) {
     let started = Instant::now();
     // The service is there but does not take these webhooks now.  They keep
@@ -400,14 +403,28 @@ async fn drain(tenant: &Tenant, name: &str) {
         let is_theirs = *owner == address.account || *owner == address.device_id.to_string();
         // What came for whoever had the name before is not for this one.
         if is_theirs {
-            let keeps = match deliver(tenant, Some(&address), &queued.request).await {
+            match tenant.store.claim_held(name, &queued).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    tokio::time::sleep(CLAIM_POLL).await;
+                    continue;
+                }
+                Err(_) => return,
+            }
+            let answer = deliver(tenant, Some(&address), &queued.request).await;
+            let keeps = match &answer {
                 Ok(answer) => {
                     is_away(answer.status()) || matches!(answer.status().as_u16(), 429 | 500)
                 }
-                Err(TunnelError::Timeout) => true,
-                Err(_) => return,
+                Err(_) => true,
             };
             if keeps {
+                if let Err(error) = tenant.store.unclaim_held(name, &queued).await {
+                    tracing::warn!("public: held webhooks: {error}");
+                }
+                if !matches!(answer, Ok(_) | Err(TunnelError::Timeout)) {
+                    return;
+                }
                 later.insert(queued.request.group);
                 index += 1;
                 continue;

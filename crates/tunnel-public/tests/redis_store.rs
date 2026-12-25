@@ -86,6 +86,19 @@ async fn held_webhooks_leave_in_order_and_are_bounded() {
     assert!(store.held_at("e", 0, now()).await.unwrap().is_none());
     assert!(store.holding().await.unwrap().is_empty());
 
+    // Of two that would deliver a request one may, until it gives it back.
+    store.hold("c", &hook(0, String::new())).await.unwrap();
+    store.hold("c", &hook(1, String::new())).await.unwrap();
+    let first = store.held_at("c", 0, now()).await.unwrap().unwrap();
+    let second = store.held_at("c", 1, now()).await.unwrap().unwrap();
+    assert!(store.claim_held("c", &first).await.unwrap());
+    assert!(!store.claim_held("c", &first).await.unwrap());
+    assert!(store.claim_held("c", &second).await.unwrap());
+    store.unclaim_held("c", &first).await.unwrap();
+    assert!(store.claim_held("c", &first).await.unwrap());
+    store.held_done("c", &first).await.unwrap();
+    assert!(!store.claim_held("c", &first).await.unwrap());
+
     // A day later it is gone, however recent the ones behind it are.
     store.hold("g", &hook(0, String::new())).await.unwrap();
     store.hold("g", &other).await.unwrap();

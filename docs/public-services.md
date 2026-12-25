@@ -365,7 +365,8 @@ A `POST` below an address's `--webhooks` path needs no sign-in. While the device
 is away it is answered 202 and kept: for up to a day, 100 for each webhook and
 8 MiB for the address, in order. A webhook is the first part of the path after the prefix. One that the
 service answers with 429, 500 or 502 to 504, or not within 8 seconds, keeps its
-place and is sent again. It holds up no other webhook, and may arrive twice.
+place and is sent again. It holds up no other webhook. One that timed out may arrive twice; relays claim
+each webhook before they send it, so nothing else sends it again.
 Any other answer ends the wait. What waits belongs to the device it was sent to:
 whoever has the name next does not get it.
 Only the method, the path, the body and headers that are safe to repeat are
