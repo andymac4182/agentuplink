@@ -1,0 +1,65 @@
+name: Retry jobs that got no Mac
+
+# GitHub cancels a job that waited 15 minutes for a free Mac, and the run fails
+# with it.  This runs such jobs again, three times at most, and so that a
+# release does not wait for a person to press the button.  A run in which
+# anything else went wrong stays as it is.
+on:
+  workflow_run:
+    workflows: [CI, Main development release]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  retry:
+    if: >-
+      !contains(fromJSON('["success", "skipped"]'), github.event.workflow_run.conclusion) &&
+      github.event.workflow_run.event != 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: repos/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}
+          WORKFLOW: repos/${{ github.repository }}/actions/workflows/${{ github.event.workflow_run.workflow_id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+          leave() { echo "Left alone: $1" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; }
+
+          # A job without a Mac had no runner, and was cancelled after its wait
+          # and not before, as a person would.
+          jobs=$(gh api --paginate "$RUN/attempts/$ATTEMPT/jobs?per_page=100" --jq '.jobs[]' | jq -s '
+            map(select(.conclusion | IN("success", "skipped", "neutral") | not) | {
+              name,
+              no_mac: (
+                .conclusion == "cancelled" and (.runner_id // 0) == 0
+                and any(.labels[]; startswith("macos"))
+                and (.completed_at | fromdate) - (.started_at | fromdate) >= 14 * 60
+              )
+            })')
+          jq -r '.[] | "\(if .no_mac then "no Mac" else "failed" end): \(.name)"' <<<"$jobs"
+          jq -e 'length > 0 and all(.no_mac)' <<<"$jobs" >/dev/null ||
+            leave 'something other than a missing Mac ended this run'
+
+          # Only what this workflow did counts, not a person's reruns.
+          mine=0
+          for ((attempt = 2; attempt <= ATTEMPT; attempt++)); do
+            by=$(gh api "$RUN/attempts/$attempt" --jq .triggering_actor.login)
+            if [ "$by" = 'github-actions[bot]' ]; then mine=$((mine + 1)); fi
+          done
+          [ "$mine" -lt 3 ] || leave 'it was run again three times'
+
+          # On main one run waits behind another, and a later one takes its place.
+          waiting=$(gh api "$WORKFLOW/runs?branch=main&status=pending&per_page=1" --jq .total_count)
+          [ "$waiting" = 0 ] || leave 'a newer commit is waiting for its turn'
+          [ "$(gh api "$RUN" --jq '"\(.run_attempt) \(.status)"')" = "$ATTEMPT completed" ] ||
+            leave 'someone was faster'
+
+          gh api -X POST "$RUN/rerun-failed-jobs" --silent
+          echo "Running again, time $((mine + 1)) of 3" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -168,7 +168,7 @@ ts_sdk=$(node -p 'require(process.argv[1]).version' "$suite/node_modules/@modelc
 [ "$ts_sdk" = 1.32.2 ] || fail "@modelcontextprotocol/sdk is $ts_sdk, not the pinned 1.32.2"
 say "fetch the reference server at $REFERENCE_COMMIT"
 mkdir -p "$suite/.reference"
-curl -sSfL "$REFERENCE_URL" -o "$suite/.reference/everything-server.ts.part" \
+curl -sSfL --retry 5 --retry-all-errors --retry-delay 3 "$REFERENCE_URL" -o "$suite/.reference/everything-server.ts.part" \
   || fail "could not fetch the reference server"
 got=$(openssl dgst -sha256 -r "$suite/.reference/everything-server.ts.part" | cut -d' ' -f1)
 [ "$got" = "$REFERENCE_SHA256" ] || fail "reference server sha256 $got != pinned $REFERENCE_SHA256"
