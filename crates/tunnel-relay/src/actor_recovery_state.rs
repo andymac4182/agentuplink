@@ -17,8 +17,8 @@
 //! | (created)                    |                       | `LocalClosed`                | `begin_recovery_after_loss`'s and `retry_recovery_after_candidate_loss`'s `RecoveryRuntime` literals |
 //! | `LocalClosed`                | `PeerClosureAccepted` | `ClosureAgreed{digest}`      | `handle_recovery_closed`: refused once a peer record was accepted |
 //! | `ClosureAgreed`              | `CandidateAttached`   | `Attached{Resuming}`         | `attach_data_verified`: the ticket's closure digest must equal the agreed digest |
-//! | `Attached{Resuming, ReadySent}` | `SnapshotsSent`    | `Attached{Resuming}`         | `start_recovery_snapshots`: phase `Recovering`, candidate attached and present |
-//! | `Attached{Resuming}`         | `ReadySent`           | `Attached{ReadySent[f,f]}`   | `send_recovery_ready`: both READYs are queued as a pair, once |
+//! | `Attached{Resuming, ReadySent}` | `SnapshotsSent`    | `Attached{Resuming}`         | `start_recovery_snapshots`: phase `Recovering`, candidate attached and present, and both places reserved in the control queue |
+//! | `Attached{Resuming}`         | `ReadySent`           | `Attached{ReadySent[f,f]}`   | `send_recovery_ready`: both READYs are queued as a pair, once, after both places are reserved |
 //! | `Attached{ReadySent}`        | `RemoteReady(i)`      | `Attached{ReadySent}` with bit `i` | `handle_recovery_resumed`: READY `i` was sent and not yet acknowledged |
 //! | `Attached{ReadySent[t,t]}`   | `Activated`           | `Attached{Activated}`        | `activate_recovery`: reached only from the acknowledged READY pair; at most once |
 //! | `Attached{.., retry: None}`  | `RetryScheduled`      | `Attached{.., retry: Some}`  | `schedule_recovery_retry`: candidate attached, no retry pending |

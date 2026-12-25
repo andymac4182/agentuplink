@@ -3,11 +3,19 @@
 //! Each test fills the real control queue at the moment the relay wants to
 //! send one message, empties it and runs the maintenance tick.
 
+use tokio::sync::mpsc;
 use tunnel_protocol::rotation::RotationPhase;
-use tunnel_protocol::rotation_control::{FenceSnapshot, RotateFrozen, RotateRetired, StreamFence};
+use tunnel_protocol::rotation_control::{
+    FenceSnapshot, ResumeDirectionState, ResumeStage, Resumed, RotateFrozen, RotateRetired,
+    StreamFence,
+};
 use tunnel_protocol::{ControlMessage, Direction, Frame, FrameKind};
 
-use super::super::{CarrierKey, ControlOutbound, RotationStart, queue_control};
+use super::super::stream_identity_tests::connector_recovery_closed;
+use super::super::{
+    CarrierKey, ControlOutbound, DataCarrier, DataOutbound, RotationStart, monotonic_millis,
+    queue_control,
+};
 use super::{
     CONNECTOR_ABORTED_ID, CONNECTOR_COMMITTED_ID, CONNECTOR_FROZEN_ID, CONNECTOR_RETIRED_ID,
     FreezeFixture, STREAM_ID, drain_data, sequenced, wire,
@@ -51,6 +59,11 @@ fn names(messages: &[ControlMessage]) -> Vec<&'static str> {
             ControlMessage::Open(_) => "OPEN",
             ControlMessage::RecoveryBegin(_) => "RECOVERY_BEGIN",
             ControlMessage::RecoveryClosed(_) => "RECOVERY_CLOSED",
+            ControlMessage::RotatePrepare(_) => "PREPARE",
+            ControlMessage::Resume(resume) => match resume.stage {
+                ResumeStage::Snapshot => "SNAPSHOT",
+                ResumeStage::Ready => "READY",
+            },
             ControlMessage::Rejected(_) => "session closed",
             other => panic!("unexpected control message: {other:?}"),
         })
@@ -248,7 +261,7 @@ async fn a_refused_complete_is_sent_once_and_holds_back_the_next_rotation() {
     // The exit has not heard that this attempt ended.
     read_fillers(&mut fixture, fillers);
     let key = fixture.key.clone();
-    let now_ms = super::super::monotonic_millis();
+    let now_ms = monotonic_millis();
     assert!(matches!(
         fixture
             .actor
@@ -444,7 +457,7 @@ async fn past_the_deadline(label: &str) -> (FreezeFixture, RotateRetired) {
     fixture.connector_drained().await;
     fixture.connector_committed().await;
     let deadline_ms = fixture.overlap_deadline_ms();
-    while super::super::monotonic_millis() < deadline_ms {
+    while monotonic_millis() < deadline_ms {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     let retired = RotateRetired {
@@ -498,4 +511,199 @@ async fn a_late_retired_for_another_retire_still_ends_the_session() {
         .inbound_control(key, ControlMessage::RotateRetired(retired))
         .await;
     assert!(!fixture.session_alive());
+}
+
+/// An owner that has lost its only data connection, with one DATA frame not
+/// yet acknowledged, and has sent RECOVERY_BEGIN and RECOVERY_CLOSED.
+async fn recovering(label: &str) -> FreezeFixture {
+    let mut fixture = FreezeFixture::new(label, false);
+    let _write = fixture.write(b"before the loss");
+    fixture.quiesce();
+    let _ = fixture.complete_barrier();
+    let old = fixture.old_carrier.clone();
+    fixture.actor.disconnect_data(old).await;
+    assert_eq!(fixture.phase(), RotationPhase::Recovering);
+    assert!(names(&fixture.drain_control()).ends_with(&["RECOVERY_BEGIN", "RECOVERY_CLOSED"]));
+    fixture
+}
+
+/// The exit's candidate for the recovery attaches.
+fn attach_recovery_candidate(fixture: &mut FreezeFixture) -> mpsc::Receiver<DataOutbound> {
+    let session = fixture
+        .actor
+        .sessions
+        .get_mut(&fixture.key.scope())
+        .expect("session");
+    let rotation = session.rotation.as_mut().expect("rotation");
+    let attempt = rotation.attempt.clone().expect("attempt");
+    let (tx, rx) = mpsc::channel(16);
+    let context = CarrierKey {
+        session: fixture.key.clone(),
+        generation: attempt.new_generation,
+        connection_id: attempt.new_connection_id,
+    }
+    .context();
+    rotation
+        .state
+        .reserve_recovery_socket(monotonic_millis())
+        .expect("a socket");
+    rotation
+        .recovery
+        .as_mut()
+        .expect("recovery")
+        .progress
+        .attach_candidate_for_test();
+    rotation.candidate = Some(DataCarrier {
+        context,
+        tx,
+        disconnecting: Default::default(),
+    });
+    rx
+}
+
+/// The exit's answers to the SNAPSHOT pair: it has received all DATA.
+async fn answer_snapshots(fixture: &mut FreezeFixture, snapshots: &[ControlMessage]) {
+    for (index, message) in snapshots.iter().enumerate() {
+        let ControlMessage::Resume(resume) = message else {
+            panic!("a SNAPSHOT: {message:?}");
+        };
+        let entries = resume
+            .entries
+            .iter()
+            .map(|entry| ResumeDirectionState {
+                stream_id: entry.stream_id,
+                last_emitted: entry.recv_contiguous,
+                peer_acked: entry.recv_contiguous,
+                recv_contiguous: entry.last_emitted,
+                delivered_contiguous: entry.last_emitted,
+                sent_bytes: entry.received_bytes,
+                received_bytes: entry.sent_bytes,
+                send_credit: entry.receive_credit,
+                receive_credit: entry.send_credit,
+                ..Default::default()
+            })
+            .collect();
+        let key = fixture.key.clone();
+        fixture
+            .actor
+            .inbound_control(
+                key,
+                ControlMessage::Resumed(Resumed {
+                    message_id: format!("resumed-{index}"),
+                    reply_to: resume.message_id.clone(),
+                    attempt: resume.attempt.clone(),
+                    snapshot_id: resume.snapshot_id.clone(),
+                    stage: ResumeStage::Snapshot,
+                    direction: resume.direction,
+                    entries,
+                    replay: Vec::new(),
+                }),
+            )
+            .await;
+    }
+}
+
+/// The recovery PREPARE waits for a place, also when the exit repeats its
+/// RECOVERY_CLOSED, and its ticket is made once.
+#[tokio::test]
+async fn a_refused_recovery_prepare_is_sent_once_by_the_tick() {
+    let mut fixture = recovering("queue-recovery-prepare").await;
+    let closed = connector_recovery_closed(&fixture.actor, &fixture.key);
+    let tickets = fixture.actor.tickets.len();
+    let fillers = fill_control(&fixture, 0);
+    for _ in 0..2 {
+        let key = fixture.key.clone();
+        fixture
+            .actor
+            .inbound_control(key, ControlMessage::RecoveryClosed(closed.clone()))
+            .await;
+        fixture.actor.tick().await;
+    }
+    assert_eq!(fixture.actor.tickets.len(), tickets);
+
+    read_fillers(&mut fixture, fillers);
+    let sent = tick_sends_once(&mut fixture, &["PREPARE"]).await;
+    let ControlMessage::RotatePrepare(prepare) = &sent[0] else {
+        unreachable!("checked by name");
+    };
+    assert_eq!(prepare.reply_to, closed.message_id);
+    assert!(
+        fixture
+            .actor
+            .tickets
+            .contains_key(&prepare.attachment_ticket)
+    );
+    assert_eq!(fixture.rotation().prepare_message_id, prepare.message_id);
+
+    // A repeat now gets the same PREPARE.
+    let key = fixture.key.clone();
+    fixture
+        .actor
+        .inbound_control(key, ControlMessage::RecoveryClosed(closed))
+        .await;
+    assert_eq!(fixture.drain_control(), sent);
+}
+
+/// One free place is not enough for a pair, so nothing of it goes out.
+#[tokio::test]
+async fn a_refused_snapshot_pair_is_sent_once_by_the_tick() {
+    for free in [0, 1] {
+        let mut fixture = recovering("queue-recovery-snapshot").await;
+        let _candidate = attach_recovery_candidate(&mut fixture);
+        let fillers = fill_control(&fixture, free);
+        let key = fixture.key.clone();
+        fixture.actor.start_recovery_snapshots(&key);
+        fixture.actor.tick().await;
+        read_fillers(&mut fixture, fillers);
+        let sent = tick_sends_once(&mut fixture, &["SNAPSHOT", "SNAPSHOT"]).await;
+        answer_snapshots(&mut fixture, &sent).await;
+        assert_eq!(names(&fixture.drain_control()), ["READY", "READY"]);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_ready_pair_is_sent_once_by_the_tick() {
+    for free in [0, 1] {
+        let mut fixture = recovering("queue-recovery-ready").await;
+        let _candidate = attach_recovery_candidate(&mut fixture);
+        let key = fixture.key.clone();
+        fixture.actor.start_recovery_snapshots(&key);
+        let snapshots = fixture.drain_control();
+        let fillers = fill_control(&fixture, free);
+        answer_snapshots(&mut fixture, &snapshots).await;
+        assert!(fixture.session_alive(), "free places: {free}");
+        // A repeated answer and a full tick change nothing.
+        answer_snapshots(&mut fixture, &snapshots).await;
+        fixture.actor.tick().await;
+        assert!(fixture.session_alive());
+
+        read_fillers(&mut fixture, fillers);
+        let sent = tick_sends_once(&mut fixture, &["READY", "READY"]).await;
+        let recovery = fixture.rotation().recovery.as_ref().expect("recovery");
+        assert!(recovery.progress.ready_sent());
+        for (index, message) in sent.iter().enumerate() {
+            assert_eq!(
+                recovery.ready_message_ids[index].as_deref(),
+                Some(message.message_id())
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_ready_pair_refused_by_the_byte_budget_is_sent_once_by_the_tick() {
+    let mut fixture = recovering("queue-recovery-ready-budget").await;
+    let _candidate = attach_recovery_candidate(&mut fixture);
+    let key = fixture.key.clone();
+    fixture.actor.start_recovery_snapshots(&key);
+    let snapshots = fixture.drain_control();
+    let budget = fixture.session().queue_budget.clone();
+    let mut held = 0;
+    while budget.reserve_control(1) {
+        held += 1;
+    }
+    answer_snapshots(&mut fixture, &snapshots).await;
+    assert!(fixture.session_alive());
+    budget.release(held);
+    tick_sends_once(&mut fixture, &["READY", "READY"]).await;
 }

@@ -4824,6 +4824,10 @@ struct RecoveryRuntime {
     /// this bounded per-attempt wire proof.
     expected_closed_connection_ids: Vec<String>,
     local_closed: Option<RecoveryClosed>,
+    /// The connector's valid closure record while the control queue has no
+    /// place for the `ROTATE_PREPARE` that answers it.  The maintenance tick
+    /// tries again (task row M6-C835).
+    unanswered_closure: Option<Box<RecoveryClosed>>,
     /// Where this attempt is in the closure, candidate, READY and retry
     /// handshake.  Changed only by [`RecoveryProgress::on_event`].
     progress: RecoveryProgress,
@@ -13633,6 +13637,7 @@ impl RelayActor {
             roster,
             expected_closed_connection_ids: local_closed.closed_connection_ids.clone(),
             local_closed: Some(local_closed.clone()),
+            unanswered_closure: None,
             progress: RecoveryProgress::local_closed(),
             resume_message_ids: [None, None],
             snapshot_reply_ids: [None, None],
@@ -13991,6 +13996,7 @@ impl RelayActor {
                 roster,
                 expected_closed_connection_ids: expected,
                 local_closed: Some(local_closed),
+                unanswered_closure: None,
                 progress: RecoveryProgress::local_closed(),
                 resume_message_ids: [None, None],
                 snapshot_reply_ids: [None, None],
@@ -16715,9 +16721,20 @@ impl RelayActor {
             session.control_tx.clone(),
             session.queue_budget.clone(),
         );
+        // The place comes first: a journaled PREPARE that is not in the queue
+        // would never be sent.
+        let Ok(slot) = reserve_control_slot(&control_tx, &budget, encoded) else {
+            if let Some(session) = self.session_mut(key)
+                && let Some(rotation) = session.rotation.as_mut()
+                && let Some(recovery) = rotation.recovery.as_mut()
+            {
+                recovery.unanswered_closure = Some(Box::new(closed));
+            }
+            return;
+        };
         if let Some(session) = self.session_mut(key)
             && let Some(rotation) = session.rotation.as_mut()
-            && Self::complete_rotation_reply(rotation, &prepare, &encoded).is_err()
+            && Self::complete_rotation_reply(rotation, &prepare, slot.text()).is_err()
         {
             tracing::warn!(
                 device_id = %key.device_id,
@@ -16731,9 +16748,7 @@ impl RelayActor {
         let expires_at_wall = issued_at_wall
             + ChronoDuration::from_std(wire::TICKET_TTL)
                 .unwrap_or_else(|_| ChronoDuration::seconds(10));
-        if queue_control(&control_tx, &budget, encoded).is_err() {
-            return;
-        }
+        slot.send();
         self.tickets.insert(
             ticket.clone(),
             Ticket {
@@ -16784,6 +16799,9 @@ impl RelayActor {
     /// Send both immutable relay snapshots after the recovery candidate is
     /// authenticated.  Snapshot construction is bounded by the roster and
     /// happens before any candidate payload can be admitted.
+    /// Send the SNAPSHOT pair for an attached candidate.  Nothing of it goes
+    /// out while the control queue has no room for both; the maintenance tick
+    /// then tries again.
     fn start_recovery_snapshots(&mut self, key: &SessionKey) {
         let prepared = {
             let Some(session) = self.session_for(key) else {
@@ -16816,8 +16834,7 @@ impl RelayActor {
             if remaining_ms == 0 {
                 return;
             }
-            let mut messages = Vec::with_capacity(2);
-            for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
+            let encode = |direction| {
                 let message = wire::resume(
                     &rotation.prepare_message_id,
                     attempt.clone(),
@@ -16827,11 +16844,16 @@ impl RelayActor {
                     relay_entries[direction_index(direction)].clone(),
                     remaining_ms,
                 );
-                let Ok(encoded) = Self::encode_rotation_control(rotation, &message) else {
-                    return;
-                };
-                messages.push((message.message_id().to_owned(), encoded));
-            }
+                let encoded = Self::encode_rotation_control(rotation, &message).ok()?;
+                Some((message.message_id().to_owned(), encoded))
+            };
+            let (Some(relay), Some(connector)) = (
+                encode(Direction::RelayToConnector),
+                encode(Direction::ConnectorToRelay),
+            ) else {
+                return;
+            };
+            let messages = [relay, connector];
             Some((
                 attempt,
                 roster,
@@ -16844,10 +16866,13 @@ impl RelayActor {
         let Some((attempt, roster, relay_entries, messages, control_tx, budget)) = prepared else {
             return;
         };
-        for (_, encoded) in &messages {
-            if queue_control(&control_tx, &budget, encoded.clone()).is_err() {
-                return;
-            }
+        let [(relay_id, relay_text), (connector_id, connector_text)] = messages;
+        let Ok(slots) = reserve_control_pair(&control_tx, &budget, [relay_text, connector_text])
+        else {
+            return;
+        };
+        for slot in slots {
+            slot.send();
         }
         if let Some(session) = self.session_mut(key)
             && let Some(rotation) = session.rotation.as_mut()
@@ -16855,8 +16880,7 @@ impl RelayActor {
             && let Some(recovery) = rotation.recovery.as_mut()
         {
             recovery.local_snapshots = relay_entries;
-            recovery.resume_message_ids =
-                [Some(messages[0].0.clone()), Some(messages[1].0.clone())];
+            recovery.resume_message_ids = [Some(relay_id), Some(connector_id.clone())];
             recovery.snapshot_reply_ids = [None, None];
             recovery.ready_snapshots = [Vec::new(), Vec::new()];
             recovery.ready_message_ids = [None, None];
@@ -16874,7 +16898,7 @@ impl RelayActor {
                     release_m2_bytes(&session.queue_budget, stream, charged);
                 }
             }
-            rotation.last_message_id = messages[1].0.clone();
+            rotation.last_message_id = connector_id;
             rotation.snapshot_id = roster.snapshot_id;
         }
     }
@@ -16929,6 +16953,9 @@ impl RelayActor {
             if rotation.state.phase() != RotationPhase::Recovering
                 || recovery.snapshot_reply_ids.iter().any(Option::is_none)
                 || !recovery.progress.is_resuming()
+                // Do not build the pair for each inbound frame while it cannot
+                // go out.  The maintenance tick looks again.
+                || (session.control_tx.capacity() < 2 && !session.control_tx.is_closed())
             {
                 return Ok(RecoveryReadyProgress::Pending);
             }
@@ -16996,10 +17023,9 @@ impl RelayActor {
             if remaining_ms == 0 {
                 return Err(RelayError::Conflict("recovery deadline elapsed"));
             }
-            let mut messages = Vec::with_capacity(2);
-            for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
+            let ready = |direction| {
                 let index = direction_index(direction);
-                let message = wire::resume(
+                wire::resume(
                     &sources[index],
                     attempt.clone(),
                     &roster.snapshot_id,
@@ -17007,14 +17033,20 @@ impl RelayActor {
                     direction,
                     entries[index].clone(),
                     remaining_ms,
-                );
-                let encoded = Self::encode_rotation_control(rotation, &message)
-                    .map_err(|error| RelayError::Protocol(error.to_string()))?;
-                messages.push((index, message, encoded));
-            }
-            Some((attempt, entries, messages))
+                )
+            };
+            let messages = [
+                ready(Direction::RelayToConnector),
+                ready(Direction::ConnectorToRelay),
+            ];
+            let encode = |message| {
+                Self::encode_rotation_control(rotation, message)
+                    .map_err(|error| RelayError::Protocol(error.to_string()))
+            };
+            let texts = [encode(&messages[0])?, encode(&messages[1])?];
+            Some((attempt, entries, messages, texts))
         };
-        let Some((attempt, entries, messages)) = prepared else {
+        let Some((attempt, entries, messages, texts)) = prepared else {
             return Ok(RecoveryReadyProgress::Pending);
         };
         let Some(session) = self.session_mut(key) else {
@@ -17029,23 +17061,35 @@ impl RelayActor {
         if rotation.recovery.is_none() {
             return Err(RelayError::Conflict("recovery state is unavailable"));
         }
-        for (_, message, encoded) in &messages {
-            Self::complete_rotation_reply(rotation, message, encoded)
+        // Both places come first: a journaled READY that is not in the queue
+        // would never be sent.
+        let slots = match reserve_control_pair(&session.control_tx, &session.queue_budget, texts) {
+            Ok(slots) => slots,
+            Err(QueueRefusal::Closed) => {
+                return Err(RelayError::Overloaded("control queue is closed"));
+            }
+            Err(QueueRefusal::Full | QueueRefusal::Budget) => {
+                return Ok(RecoveryReadyProgress::Pending);
+            }
+        };
+        for (message, slot) in messages.iter().zip(&slots) {
+            Self::complete_rotation_reply(rotation, message, slot.text())
                 .map_err(|error| RelayError::Protocol(error.to_string()))?;
-            queue_control(&session.control_tx, &session.queue_budget, encoded.clone())
-                .map_err(|_| RelayError::Overloaded("control queue is full"))?;
+        }
+        for slot in slots {
+            slot.send();
         }
         let recovery = rotation.recovery.as_mut().expect("recovery checked above");
         recovery.ready_snapshots = entries;
         recovery.ready_message_ids = [
-            Some(messages[0].1.message_id().to_owned()),
-            Some(messages[1].1.message_id().to_owned()),
+            Some(messages[0].message_id().to_owned()),
+            Some(messages[1].message_id().to_owned()),
         ];
         recovery
             .progress
             .on_event(RecoveryEvent::ReadySent)
             .map_err(|_| RelayError::Conflict("recovery state is unavailable"))?;
-        rotation.last_message_id = messages[1].1.message_id().to_owned();
+        rotation.last_message_id = messages[1].message_id().to_owned();
         Ok(RecoveryReadyProgress::Sent)
     }
 
@@ -17342,6 +17386,27 @@ impl RelayActor {
             cursor.advance();
         }
         Ok(cursor.pending().is_none())
+    }
+
+    /// Take the recovery step that a full control queue or candidate held
+    /// back.  Either may drain without new inbound traffic.
+    async fn retry_recovery_step(&mut self, key: &SessionKey) {
+        let Some(recovery) = self
+            .session_mut(key)
+            .and_then(|session| session.rotation.as_mut())
+            .and_then(|rotation| rotation.recovery.as_mut())
+        else {
+            return;
+        };
+        if let Some(closed) = recovery.unanswered_closure.take() {
+            self.handle_recovery_closed(key, *closed).await;
+        } else if !recovery.progress.is_resuming() {
+            // The READY pair is out, or no candidate is attached yet.
+        } else if recovery.resume_message_ids.iter().all(Option::is_none) {
+            self.start_recovery_snapshots(key);
+        } else if recovery.replay.is_some() {
+            self.prepare_recovery_plans(key).await;
+        }
     }
 
     async fn prepare_recovery_plans(&mut self, key: &SessionKey) {
@@ -20989,17 +21054,7 @@ impl RelayActor {
                 Self::prune_owed_acks(session);
             }
             self.retry_owed_acks(key);
-            // A full candidate may drain without new inbound traffic.
-            if self
-                .session_for(key)
-                .and_then(|s| s.rotation.as_ref())
-                .and_then(|r| r.recovery.as_ref())
-                .and_then(|r| r.replay.as_ref())
-                .and_then(ReplayCursor::pending)
-                .is_some()
-            {
-                self.prepare_recovery_plans(key).await;
-            }
+            self.retry_recovery_step(key).await;
             let flow_control_owed_expired = self
                 .session_for(key)
                 .is_some_and(|session| session.flow_control_owed_deadline.expired(now));
@@ -23507,6 +23562,17 @@ fn reserve_control_slot<'a>(
             })
         }
     }
+}
+
+/// Reserve places for both messages of a pair, or for neither.
+fn reserve_control_pair<'a>(
+    sender: &'a mpsc::Sender<ControlOutbound>,
+    budget: &'a QueueBudget,
+    [first, second]: [String; 2],
+) -> Result<[ControlSlot<'a>; 2], QueueRefusal> {
+    let first = reserve_control_slot(sender, budget, first)?;
+    let second = reserve_control_slot(sender, budget, second)?;
+    Ok([first, second])
 }
 
 /// Why a frame could not be put on a carrier's bounded queue.
@@ -32847,6 +32913,7 @@ mod stream_identity_tests {
             roster: StreamRoster::new("recovery-roster", vec![stream_id]),
             expected_closed_connection_ids: Vec::new(),
             local_closed: None,
+            unanswered_closure: None,
             progress: crate::actor::RecoveryProgress::local_closed(),
             resume_message_ids: [None, None],
             snapshot_reply_ids: [None, None],
@@ -33647,7 +33714,10 @@ mod stream_identity_tests {
 
     /// The connector's `RECOVERY_CLOSED` for the session's current recovery
     /// attempt, attesting exactly what the relay expects it to have closed.
-    fn connector_recovery_closed(actor: &RelayActor, key: &SessionKey) -> super::RecoveryClosed {
+    pub(super) fn connector_recovery_closed(
+        actor: &RelayActor,
+        key: &SessionKey,
+    ) -> super::RecoveryClosed {
         let rotation = actor
             .sessions
             .get(&key.scope())

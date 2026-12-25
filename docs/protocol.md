@@ -1014,7 +1014,11 @@ no-stream STREAM_FORGET and remove the refused entry. The consumer gets
 the pre-dispatch outcome. That FORGET must precede RECOVERY_BEGIN on the
 same control FIFO. Other terminal entries remain frozen. The owner reserves
 space for both RECOVERY_BEGIN and RECOVERY_CLOSED before committing the
-roster. Neither a full queue nor a silent peer extends the deadline.
+roster. It does the same later in the episode: `ROTATE_PREPARE`, the SNAPSHOT
+pair and the READY pair are recorded as sent only once each has its place in
+the control queue, a pair both places or none, and the next maintenance tick
+tries again (M6-C835). On a cluster relay a recovery `ROTATE_PREPARE` that is
+refused after its ticket was issued still ends the session (M6-C841). Neither a full queue nor a silent peer extends the deadline.
 Losing control or running out of time ends the session. Every retry
 keeps the same roster and the exit still rejects unknown streams
 ([M6-C749](tasks.md)).
