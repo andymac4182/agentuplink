@@ -7667,5 +7667,7 @@ async fn m4_47_a_unary_request_refused_by_a_full_writer_is_not_dispatched() {
 
 #[path = "actor_rotation_queue_tests.rs"]
 mod queue_tests;
+#[path = "actor_freeze_timing_tests.rs"]
+mod timing_tests;
 #[path = "actor_warm_tests.rs"]
 mod warm_tests;

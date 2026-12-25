@@ -129,6 +129,32 @@ async fn a_busy_session_warms_its_candidate_and_then_commits() {
     assert_eq!(exit.bytes_sent, relay.filler_bytes_received);
     assert_eq!(exit.bytes_received, relay.filler_bytes_sent);
 
+    // The relay also timed the freeze. It adds one once its event is written,
+    // up to two seconds after COMPLETE.
+    let timed = async {
+        loop {
+            let snapshot = deployment.running.snapshot().await.expect("snapshot");
+            let freeze = snapshot.rotation_freeze_times;
+            if freeze.fence.count > 0 {
+                return freeze;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let freeze = timeout(BUDGET, timed).await.expect("a timed freeze");
+    let counts = [
+        freeze.fence.count,
+        freeze.drain.count,
+        freeze.commit.count,
+        freeze.first_reply.count,
+    ];
+    assert_eq!(counts, [1; 4], "{freeze:?}");
+    // COMMIT and COMMITTED each cross the delayed path.
+    assert!(
+        freeze.commit.ms >= 2 * DELAY.as_millis() as u64,
+        "{freeze:?}"
+    );
+
     handle.shutdown().await.expect("client shutdown");
     deployment.running.shutdown().await.expect("relay shutdown");
 }

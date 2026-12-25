@@ -586,6 +586,8 @@ pub struct RelaySnapshot {
     pub candidate_failure_reports: crate::actor::CandidateFailureReports,
     /// How often rotation candidates were warmed, and why not.
     pub warm_candidates: crate::actor::WarmCandidateCounters,
+    /// Time spent in each part of the rotation freezes that have ended.
+    pub rotation_freeze_times: crate::actor::RotationFreezeTimes,
     /// Monotonic count of `http-forward/1` and `fs_9p` chunks a momentarily
     /// full device writer queue parked instead of refusing (M6-C190).  Each
     /// chunk is counted once, however many retries it waited for.

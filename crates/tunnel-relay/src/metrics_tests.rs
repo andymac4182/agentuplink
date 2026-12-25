@@ -96,6 +96,13 @@ fn canary_snapshot() -> RelaySnapshot {
         filler_bytes_sent: 65_536,
         filler_bytes_received: 32_768,
     };
+    let part = |count, ms| crate::actor::FreezePartTotal { count, ms };
+    snapshot.rotation_freeze_times = crate::actor::RotationFreezeTimes {
+        fence: part(81, 91),
+        drain: part(82, 92),
+        commit: part(83, 93),
+        first_reply: part(84, 94),
+    };
     snapshot
         .consumer_write_diagnostics
         .recent_timeouts
@@ -588,7 +595,7 @@ fn m6c24_every_line_is_a_comment_or_a_well_formed_sample() {
 }
 
 #[test]
-fn exit_waits_and_warm_candidates_are_scraped() {
+fn exit_waits_and_rotation_series_are_scraped() {
     let text = rendered();
     for line in [
         "tunnel_relay_exit_wait_current 4",
@@ -624,6 +631,14 @@ fn exit_waits_and_warm_candidates_are_scraped() {
         "tunnel_relay_warm_candidates_slow_ramps_total 9",
         "tunnel_relay_warm_candidates_filler_bytes_total{direction=\"sent\"} 65536",
         "tunnel_relay_warm_candidates_filler_bytes_total{direction=\"received\"} 32768",
+        "tunnel_relay_rotation_freeze_ms_total{part=\"fence\"} 91",
+        "tunnel_relay_rotation_freeze_ms_total{part=\"drain\"} 92",
+        "tunnel_relay_rotation_freeze_ms_total{part=\"commit\"} 93",
+        "tunnel_relay_rotation_freeze_ms_total{part=\"first_reply\"} 94",
+        "tunnel_relay_rotation_freeze_parts_total{part=\"fence\"} 81",
+        "tunnel_relay_rotation_freeze_parts_total{part=\"drain\"} 82",
+        "tunnel_relay_rotation_freeze_parts_total{part=\"commit\"} 83",
+        "tunnel_relay_rotation_freeze_parts_total{part=\"first_reply\"} 84",
     ] {
         assert!(text.lines().any(|l| l == line), "missing {line}:\n{text}");
     }

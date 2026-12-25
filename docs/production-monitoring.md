@@ -413,6 +413,59 @@ These counters say how that went on this relay:
 `quiet` is normal, because a session with little traffic needs no warming.
 Frequent `permits` skips mean that many busy sessions rotate at the same time.
 
+### How long a rotation holds writes
+
+From `ROTATE_QUIESCE` until the exit's `ROTATE_COMMITTED` the owner sends no
+request data. These counters add up the time of each part, over all exits:
+
+| Series | Labels |
+| --- | --- |
+| `tunnel_relay_rotation_freeze_ms_total` | `part` |
+| `tunnel_relay_rotation_freeze_parts_total` | `part`: how many rotations are in the sum |
+
+| `part` | From | To |
+| --- | --- | --- |
+| `fence` | `ROTATE_QUIESCE` queued | Both sides have said where they stopped |
+| `drain` | Then | `ROTATE_COMMIT` queued |
+| `commit` | Then | `ROTATE_COMMITTED` received |
+| `first_reply` | Then | The first reply data on the new connection |
+
+The average for each part:
+
+```promql
+sum by (part) (rate(tunnel_relay_rotation_freeze_ms_total[15m]))
+/
+sum by (part) (rate(tunnel_relay_rotation_freeze_parts_total[15m]))
+```
+
+A rotation is added when its event is written, up to about 2 seconds after it
+completes. One that was aborted or lost adds only the parts it finished. An
+exit without calls has no first reply, or a late one, so read `first_reply`
+only for busy exits.
+
+For a single rotation, log `tunnel_relay=debug` and look for
+`phase="rotation_freeze_ended"`. The event has the device, session, epoch and
+new generation, an `outcome` (`completed`, `aborted`, `recovery` or
+`session_ended`) and these times in milliseconds from `ROTATE_QUIESCE`. A step
+that did not happen is left out:
+
+| Field | Step |
+| --- | --- |
+| `own_barrier_ms` | The owner's old connection has sent everything |
+| `own_frozen_ms`, `exit_frozen_ms` | `ROTATE_FROZEN` queued, and the exit's received |
+| `both_proofs_ms` | Both sides have all old data |
+| `commit_ms`, `committed_ms` | `ROTATE_COMMIT` queued, `ROTATE_COMMITTED` received |
+| `first_opened_ms` | First `OPENED` after the switch |
+| `first_request_body_ms`, `first_reply_ms` | First data on the new connection, of any stream |
+| `first_new_request_body_ms`, `first_new_reply_ms` | The same for a stream opened after `ROTATE_QUIESCE` |
+| `complete_ms` | `ROTATE_COMPLETE` queued |
+| `first_reclaimed_ms` | First `STREAM_RECLAIMED` after that |
+
+`queued_bytes_to_first_new_reply`, `queued_bytes_to_complete` and
+`queued_bytes_to_first_reclaimed` are the bytes the owner queued on the new
+connection from the switch to that step. Queued is not yet sent: some of it can
+still wait in this process or in the kernel.
+
 For CloudFront device WebSockets, the relay metrics show the authenticated
 device listener, sessions and sockets. They do not prove that a viewer
 certificate was accepted at the edge, that the origin mTLS certificate and

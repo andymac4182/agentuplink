@@ -289,6 +289,7 @@ pub(crate) struct ActorMetrics {
     pub(crate) http_delayed_credit_bytes: [u64; 3],
     pub(crate) rotation_freeze_hold: crate::RotationFreezeHoldSnapshot,
     pub(crate) warm_candidates: crate::actor::WarmCandidateCounters,
+    pub(crate) rotation_freeze_times: crate::actor::RotationFreezeTimes,
     pub(crate) stage_counts: BTreeMap<&'static str, u64>,
     pub(crate) cause_counts: BTreeMap<&'static str, u64>,
 }
@@ -325,6 +326,7 @@ impl From<&crate::RelaySnapshot> for ActorMetrics {
             http_delayed_credit_bytes: full.http_delayed_credit_bytes,
             rotation_freeze_hold: full.rotation_freeze_hold,
             warm_candidates: full.warm_candidates,
+            rotation_freeze_times: full.rotation_freeze_times,
             stage_counts: full.peer_fault_diagnostics.stage_counts.clone(),
             cause_counts: full.peer_fault_diagnostics.cause_counts.clone(),
         }
@@ -725,6 +727,41 @@ fn render_warm_candidates(out: &mut Writer, warm: &crate::actor::WarmCandidateCo
             "tunnel_relay_warm_candidates_filler_bytes_total",
             &[("direction", direction)],
             total,
+        );
+    }
+}
+
+/// How long the parts of a rotation freeze took. A sum and a count for each,
+/// so a rate over them is an average.
+fn render_rotation_freeze_times(out: &mut Writer, times: &crate::actor::RotationFreezeTimes) {
+    let parts = [
+        ("fence", times.fence),
+        ("drain", times.drain),
+        ("commit", times.commit),
+        ("first_reply", times.first_reply),
+    ];
+    out.family(
+        "tunnel_relay_rotation_freeze_ms_total",
+        "counter",
+        "Milliseconds that rotations spent in each part of the write freeze, and from the switch to the first reply.",
+    );
+    for (part, total) in parts {
+        out.sample(
+            "tunnel_relay_rotation_freeze_ms_total",
+            &[("part", part)],
+            total.ms,
+        );
+    }
+    out.family(
+        "tunnel_relay_rotation_freeze_parts_total",
+        "counter",
+        "Rotations counted in tunnel_relay_rotation_freeze_ms_total, by part.",
+    );
+    for (part, total) in parts {
+        out.sample(
+            "tunnel_relay_rotation_freeze_parts_total",
+            &[("part", part)],
+            total.count,
         );
     }
 }
@@ -1251,6 +1288,7 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
     render_exit_waits(&mut out, &input.exit_waits);
     render_rotation_freeze_hold(&mut out, &snapshot.rotation_freeze_hold);
     render_warm_candidates(&mut out, &snapshot.warm_candidates);
+    render_rotation_freeze_times(&mut out, &snapshot.rotation_freeze_times);
 
     out.family(
         "tunnel_relay_consumer_refusals_total",

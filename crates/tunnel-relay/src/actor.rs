@@ -81,6 +81,12 @@ pub use candidate_failure::CandidateFailureReports;
 #[path = "actor_warm.rs"]
 mod warm;
 pub use warm::WarmCandidateCounters;
+#[path = "actor_freeze_timing.rs"]
+mod freeze_timing;
+#[cfg(test)]
+pub(crate) use freeze_timing::FreezePartTotal;
+pub use freeze_timing::RotationFreezeTimes;
+use freeze_timing::{DataWay, FreezeEvent, FreezeOutcome, FreezeTiming, Step as FreezeStep};
 pub(crate) use warm::{DataPath, WarmCandidate, WarmLink};
 #[path = "actor_deadline_wake.rs"]
 mod deadline_wake;
@@ -4152,6 +4158,7 @@ impl DeviceSession {
             && !self.terminal_fin_failure_deadline.is_armed()
             && self.rotation_deferred_since.is_none()
             && self.rotation_unready_since.is_none()
+            && self.freeze_timing.is_idle()
             && self.rotation.as_ref().is_none_or(|rotation| {
                 rotation.state.phase() == RotationPhase::Active
                     && rotation.attempt.is_none()
@@ -4162,6 +4169,18 @@ impl DeviceSession {
                     && now.saturating_duration_since(self.last_rotation)
                         < Duration::from_millis(rotation.state.config().rotation_interval_ms)
             })
+    }
+
+    fn mark_freeze(&mut self, step: FreezeStep) {
+        if !self.freeze_timing.is_idle() {
+            let now = self.byte_totals_now();
+            // A step alone never ends a freeze, so there is no report.
+            let _ = self.freeze_timing.on_event(FreezeEvent::Step(step, now));
+        }
+    }
+
+    fn byte_totals_now(&self) -> warm::ByteTotals {
+        self.queue_budget.pressure().byte_totals(monotonic_millis())
     }
 
     /// Until when this session's attached candidate may still warm.
@@ -4920,6 +4939,8 @@ struct DeviceSession {
     candidate_failure_reports: bool,
     /// Warming of this session's rotation candidates.
     warm: warm::SessionWarm,
+    /// When the steps of the current rotation freeze happened.
+    freeze_timing: FreezeTiming,
     http_openings: Reservations,
     /// Both peers allow one large reply to use more of the shared pool.
     http_response_growth: bool,
@@ -5787,6 +5808,7 @@ impl RelayHandle {
             scheduled_rotations_deferred: 0,
             candidate_failure_reports: CandidateFailureReports::default(),
             warm_fleet: warm::WarmFleet::default(),
+            freeze_times: RotationFreezeTimes::default(),
             #[cfg(test)]
             preparing_scan_sessions: 0,
             actor_load,
@@ -7114,6 +7136,8 @@ struct RelayActor {
     candidate_failure_reports: CandidateFailureReports,
     /// Permits and counters for warming rotation candidates.
     warm_fleet: warm::WarmFleet,
+    /// Time spent in each part of the rotation freezes that have ended.
+    freeze_times: RotationFreezeTimes,
     /// Sessions visited by [`RelayActor::rotations_preparing`], so a test
     /// can show the count is taken once a tick and not once a due session.
     #[cfg(test)]
@@ -8715,6 +8739,7 @@ impl RelayActor {
                 // Only the M2 WELCOME lists the feature back.
                 candidate_failure_reports: advertises_candidate_failure
                     && matches!(profile, RuntimeProfile::M2),
+                freeze_timing: FreezeTiming::default(),
                 warm: warm::SessionWarm::new(
                     advertises_warm_candidate && matches!(profile, RuntimeProfile::M2),
                 ),
@@ -11559,6 +11584,7 @@ impl RelayActor {
                     let _ = response.send(Ok(Vec::new()));
                     self.http_maintenance.clear_writer_held(&key, stream_id);
                     self.record_application_dispatch();
+                    self.note_freeze_data(&key, DataWay::Request, generation, stream_id);
                     return;
                 }
                 Err(http_stream::HttpQueueError::WriterFull(body)) => body,
@@ -11748,6 +11774,7 @@ impl RelayActor {
         stream.send_bytes = stream.send_bytes.saturating_add(body.len());
         stream.response_records.push_back(response);
         self.record_application_dispatch();
+        self.note_freeze_data(&key, DataWay::Request, generation, stream_id);
     }
 
     /// Whether one raw HTTP chunk fits the stream's retained replay capacity.
@@ -13422,6 +13449,7 @@ impl RelayActor {
             pending_rotation_attempt.or(abandoned_rotation_attempt)
         };
         self.end_warming(key);
+        self.advance_freeze_timing(key, FreezeEvent::Ended(FreezeOutcome::Recovery));
         // A data loss can coalesce a Preparing rotation into retained
         // recovery. That transition releases the scheduled PREPARING slot.
         self.scheduled_rotation_refill
@@ -14373,15 +14401,80 @@ impl RelayActor {
         rotation.commit_message_id.clear();
         rotation.retire_message_id.clear();
         rotation.barrier_rx = Some(barrier_rx);
+        let quiesced = FreezeEvent::Quiesced {
+            generation: rotation
+                .attempt
+                .as_ref()
+                .map_or(0, |attempt| attempt.new_generation),
+            first_new_stream: session.next_stream_id,
+            now_ms: monotonic_millis(),
+        };
         // The writer is frozen from here: what each HTTP stream sequenced so
         // far is exactly what lies below its fence.
         Self::capture_http_freeze(session);
         let warm_end = session.warm.on_event(warm::WarmEvent::Quiesced);
+        self.advance_freeze_timing(key, quiesced);
         if let Some(end) = warm_end {
             self.finish_warming(key, end);
         }
         self.scheduled_rotation_refill
             .remove_preparing(key, MAX_SCHEDULED_ROTATIONS_PREPARING);
+    }
+
+    /// Apply an event that can end the timing of a freeze, and publish the
+    /// result.
+    fn advance_freeze_timing(&mut self, key: &SessionKey, event: FreezeEvent) {
+        let Some(report) = self
+            .session_mut(key)
+            .and_then(|session| session.freeze_timing.on_event(event))
+        else {
+            return;
+        };
+        self.freeze_times.add(&report);
+        tracing::debug!(
+            device_id = %key.device_id,
+            session_id = %key.session_id,
+            epoch = key.epoch,
+            generation = report.generation(),
+            outcome = report.outcome.as_str(),
+            own_barrier_ms = report.ms(FreezeStep::OwnBarrier),
+            own_frozen_ms = report.ms(FreezeStep::OwnFrozen),
+            exit_frozen_ms = report.ms(FreezeStep::ExitFrozen),
+            both_proofs_ms = report.ms(FreezeStep::BothProofs),
+            commit_ms = report.ms(FreezeStep::CommitSent),
+            committed_ms = report.ms(FreezeStep::Switched),
+            first_opened_ms = report.ms(FreezeStep::FirstOpened),
+            first_request_body_ms = report.ms(FreezeStep::FirstRequestBody),
+            first_new_request_body_ms = report.ms(FreezeStep::FirstNewRequestBody),
+            first_reply_ms = report.ms(FreezeStep::FirstReply),
+            first_new_reply_ms = report.ms(FreezeStep::FirstNewReply),
+            complete_ms = report.ms(FreezeStep::CompleteSent),
+            first_reclaimed_ms = report.ms(FreezeStep::FirstReclaimed),
+            queued_bytes_to_first_new_reply =
+                report.bytes_after_switch(FreezeStep::FirstNewReply),
+            queued_bytes_to_complete = report.bytes_after_switch(FreezeStep::CompleteSent),
+            queued_bytes_to_first_reclaimed =
+                report.bytes_after_switch(FreezeStep::FirstReclaimed),
+            phase = "rotation_freeze_ended",
+        );
+    }
+
+    /// The first DATA frames on the new connection are steps of its freeze.
+    fn note_freeze_data(
+        &mut self,
+        key: &SessionKey,
+        way: DataWay,
+        generation: u64,
+        stream_id: u64,
+    ) {
+        if let Some(session) = self.session_mut(key)
+            && session.freeze_timing.wants_data(way, generation, stream_id)
+        {
+            let now = session.byte_totals_now();
+            session
+                .freeze_timing
+                .note_data(way, generation, stream_id, now);
+        }
     }
 
     /// Ignore wakes from an earlier physical connection, including a
@@ -14513,6 +14606,9 @@ impl RelayActor {
             );
             return;
         }
+        if let Some(session) = self.session_mut(key) {
+            session.mark_freeze(FreezeStep::OwnBarrier);
+        }
         if let Err(error) = self.progress_rotation_drain(key) {
             tracing::warn!(
                 device_id = %key.device_id,
@@ -14570,6 +14666,7 @@ impl RelayActor {
                 Self::complete_rotation_reply(rotation, &message, slot.text())
                     .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
                 slot.send();
+                session.mark_freeze(FreezeStep::OwnFrozen);
                 rotation.frozen_message_id = message.message_id().to_owned();
                 rotation.last_message_id = message.message_id().to_owned();
             }
@@ -14663,6 +14760,7 @@ impl RelayActor {
 
             let status = rotation.state.status();
             if status.phase == RotationPhase::Committing && !status.commit_sent {
+                session.mark_freeze(FreezeStep::BothProofs);
                 let attempt = rotation
                     .attempt
                     .clone()
@@ -14701,6 +14799,7 @@ impl RelayActor {
                     .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
                 rotation.state = committed;
                 slot.send();
+                session.mark_freeze(FreezeStep::CommitSent);
                 rotation.commit_message_id = message.message_id().to_owned();
                 rotation.last_message_id = message.message_id().to_owned();
                 let status_after_commit = rotation.state.status();
@@ -15200,6 +15299,9 @@ impl RelayActor {
             );
             return;
         }
+        if let Some(session) = self.session_mut(key) {
+            session.mark_freeze(FreezeStep::ExitFrozen);
+        }
         if let Err(error) = self.progress_rotation_drain(key) {
             tracing::warn!(
                 device_id = %key.device_id,
@@ -15321,6 +15423,7 @@ impl RelayActor {
             let _ = session.warm.on_event(warm::WarmEvent::Promoted);
             session.generation = committed.attempt.new_generation;
             session.connection_id = committed.attempt.new_connection_id.clone();
+            session.mark_freeze(FreezeStep::Switched);
             Self::prepare_receive_controls_on_commit(session);
             if let Some(old) = old {
                 let _ = old.tx.try_send(DataOutbound::Close);
@@ -15459,6 +15562,7 @@ impl RelayActor {
                 Err(_) => return Err(tunnel_protocol::rotation::RotationError::Closed),
             }
             slot.send();
+            session.mark_freeze(FreezeStep::CompleteSent);
             rotation.last_message_id = message.message_id().to_owned();
             Self::retain_rotation_tombstone(rotation);
             rotation.attempt = None;
@@ -16229,7 +16333,8 @@ impl RelayActor {
         &mut self,
         key: &SessionKey,
     ) -> Result<(), tunnel_protocol::rotation::RotationError> {
-        self.with_rotation_mut(key, |session, rotation| {
+        let mut ended = false;
+        let result = self.with_rotation_mut(key, |session, rotation| {
             if rotation.state.phase() != RotationPhase::Active {
                 return Ok(());
             }
@@ -16267,8 +16372,13 @@ impl RelayActor {
             rotation.fences.clear();
             rotation.barrier_rx = None;
             session.last_rotation = Instant::now();
+            ended = true;
             Ok(())
-        })
+        });
+        if ended {
+            self.advance_freeze_timing(key, FreezeEvent::Ended(FreezeOutcome::Aborted));
+        }
+        result
     }
 
     async fn handle_rotate_aborted(
@@ -17455,6 +17565,7 @@ impl RelayActor {
                 } else {
                     if let Some(session) = self.session_mut(&key) {
                         session.observe_http_offer(&opened);
+                        session.mark_freeze(FreezeStep::FirstOpened);
                     }
                     let detached = self
                         .session_for(&key)
@@ -17873,6 +17984,7 @@ impl RelayActor {
                         let was_full = session.http_reclaim.full(session.streams.len());
                         let count = session.http_reclaim.release(&report.stream_ids);
                         if count > 0 {
+                            session.mark_freeze(FreezeStep::FirstReclaimed);
                             if was_full {
                                 session.wake_http_admission();
                             }
@@ -18713,6 +18825,7 @@ impl RelayActor {
             // prevents failed authorization/queue paths or duplicate control
             // observations from inflating no-dispatch evidence.
             self.record_application_dispatch();
+            self.note_freeze_data(&key, DataWay::Request, generation, challenge.stream_id);
         }
     }
 
@@ -19391,7 +19504,17 @@ impl RelayActor {
             }
             return;
         }
-        if session.profile.supports_rotation() && session.streams.contains_key(&frame.stream_id) {
+        let is_m2_stream =
+            session.profile.supports_rotation() && session.streams.contains_key(&frame.stream_id);
+        if frame.kind == FrameKind::Data {
+            self.note_freeze_data(
+                &carrier.session,
+                DataWay::Reply,
+                frame.generation,
+                frame.stream_id,
+            );
+        }
+        if is_m2_stream {
             self.inbound_m2_held_frame(carrier, held, carrier_is_candidate)
                 .await;
             return;
@@ -20798,6 +20921,12 @@ impl RelayActor {
                 );
             }
             self.retry_owed_rotation_end(key);
+            self.advance_freeze_timing(
+                key,
+                FreezeEvent::Poll {
+                    now_ms: monotonic_millis(),
+                },
+            );
             // Safety net for frames held while the writer was frozen: once the
             // carrier is writable again, flush any that a transiently full
             // writer queue (or a recovery reactivation) could not emit at the
@@ -21795,6 +21924,7 @@ impl RelayActor {
             return;
         }
         self.end_warming(key);
+        self.advance_freeze_timing(key, FreezeEvent::Ended(FreezeOutcome::SessionEnded));
         self.scheduled_rotation_refill
             .remove_preparing(key, MAX_SCHEDULED_ROTATIONS_PREPARING);
         self.rotation_phase_allocator.release(&key.scope());
@@ -22387,6 +22517,7 @@ impl RelayActor {
             ],
             rotation_freeze_hold: self.freeze_hold.snapshot(),
             warm_candidates: self.warm_fleet.counters(),
+            rotation_freeze_times: self.freeze_times,
             stage_counts: faults.stage_counts,
             cause_counts: faults.cause_counts,
         }
@@ -22614,6 +22745,7 @@ impl RelayActor {
             scheduled_rotations_deferred: self.scheduled_rotations_deferred,
             candidate_failure_reports: self.candidate_failure_reports,
             warm_candidates: self.warm_fleet.counters(),
+            rotation_freeze_times: self.freeze_times,
             http_writer_parks: self.http_maintenance.writer_parks_total,
             http_writer_reparks: self.http_maintenance.writer_reparks_total,
             http_cancel_refusals: self.http_maintenance.cancel_refusals,
@@ -25773,6 +25905,7 @@ mod stream_identity_tests {
             ),
             candidate_failure_reports: false,
             warm: Default::default(),
+            freeze_timing: Default::default(),
             http_openings: Default::default(),
             http_response_growth: false,
             http_reclaim: Default::default(),
@@ -25852,6 +25985,7 @@ mod stream_identity_tests {
             scheduled_rotations_deferred: 0,
             candidate_failure_reports: super::CandidateFailureReports::default(),
             warm_fleet: Default::default(),
+            freeze_times: Default::default(),
             actor_load: Arc::default(),
         };
         (
@@ -27909,6 +28043,7 @@ mod stream_identity_tests {
                     ),
                     candidate_failure_reports: false,
                     warm: Default::default(),
+                    freeze_timing: Default::default(),
                     http_openings: Default::default(),
                     http_response_growth: false,
                     http_reclaim: Default::default(),
@@ -32258,6 +32393,7 @@ mod stream_identity_tests {
             ),
             candidate_failure_reports: false,
             warm: Default::default(),
+            freeze_timing: Default::default(),
             http_openings: Default::default(),
             http_response_growth: false,
             http_reclaim: Default::default(),
