@@ -14,6 +14,8 @@ mod cloudfront;
 mod cluster;
 #[path = "public/config.rs"]
 mod config;
+#[path = "public/failures.rs"]
+mod failures;
 #[path = "public/links.rs"]
 mod links;
 #[path = "public/load.rs"]
@@ -24,6 +26,8 @@ mod managed;
 mod passkeys;
 #[path = "public/provider.rs"]
 mod provider;
+#[path = "public/races.rs"]
+mod races;
 #[path = "public/sealed_push.rs"]
 mod sealed_push;
 #[path = "public/sign_in.rs"]

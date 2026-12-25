@@ -126,6 +126,9 @@ fn refusal(status: StatusCode, answer: &[u8]) -> String {
             "too many attempts; wait five minutes".into()
         }
         Ok(Problem { error }) if status == StatusCode::BAD_REQUEST => error,
+        _ if status.is_server_error() => {
+            format!("the server cannot answer now ({status}); try again in a minute")
+        }
         _ => format!("this server does not let devices join ({status})"),
     }
 }

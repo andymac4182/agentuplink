@@ -71,7 +71,7 @@ pub struct Deployment {
     pub proxy: String,
     running: Option<(Service, RunningRelay)>,
     pub config: ServeConfig,
-    redis: String,
+    pub redis: String,
     client_tls: Arc<rustls::ClientConfig>,
     /// The certificates of the CloudFront in front, if there is one.
     pub edge: Option<cloudfront::Origin>,

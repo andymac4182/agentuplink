@@ -21,10 +21,15 @@ impl Observer for Silent {
 
 pub async fn start() -> Deployment {
     let deployment = Deployment::empty().await;
+    add_home(&deployment).await;
+    deployment
+}
+
+/// A tenant without an adapter.
+pub async fn add_home(deployment: &Deployment) {
     let file = deployment.settings("home", "");
     let (native, _) = file.split_once("[adapter]").expect("an adapter");
     deployment.add_file("home", native).await;
-    deployment
 }
 
 /// What a device that runs `join` gets to hear, once someone was shown what it

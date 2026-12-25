@@ -150,16 +150,16 @@ fn bindings(peers: &[Peer]) -> BTreeMap<String, VerifiedPeerBinding> {
 }
 
 /// Two relays that serve one deployment.
-struct Pair {
+pub struct Pair {
     relays: Vec<(Service, RunningRelay)>,
     /// Where each serves T3 Connect.
-    addresses: Vec<SocketAddr>,
+    pub addresses: Vec<SocketAddr>,
 }
 
 impl Pair {
     /// Replace the deployment's relay.  Connections of its connectors go to
     /// both in turn.
-    async fn start(deployment: &mut Deployment) -> Self {
+    pub async fn start(deployment: &mut Deployment) -> Self {
         deployment.stop_relay().await;
         let (peers, ca) = peers();
         let bindings = Arc::new(bindings(&peers));
@@ -239,7 +239,7 @@ impl Pair {
         pair
     }
 
-    async fn stop(self) {
+    pub async fn stop(self) {
         for (service, relay) in self.relays {
             service.shutdown().await;
             relay.shutdown().await.expect("relay stops");
