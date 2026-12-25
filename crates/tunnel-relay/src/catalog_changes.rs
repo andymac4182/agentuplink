@@ -276,6 +276,8 @@ struct NewService {
     #[serde(default)]
     proxy_options: Option<tunnel_http_forward::proxy::Options>,
     #[serde(default)]
+    http_body_zstd: bool,
+    #[serde(default)]
     fs_case_sensitivity: Option<String>,
 }
 
@@ -609,12 +611,13 @@ impl ServicePlan {
             self.service.service_id,
             self.service.service_type
         );
-        // The boolean opt-in is included only when true; missing and false
+        // A boolean opt-in is included only when true; missing and false
         // remain absent from the catalog and from this dry-run summary.
         for capability in [
             crate::http::forward::HTTP_FORWARD_PROFILE_CAPABILITY,
             crate::provisioning::EXIT_NODE_GROUP_ID_CAPABILITY,
             crate::provisioning::FORWARD_AUTHORIZATION_CAPABILITY,
+            crate::provisioning::HTTP_BODY_ZSTD_CAPABILITY,
             crate::FS_CASE_SENSITIVITY_CAPABILITY,
         ] {
             if let Some(value) = self
@@ -624,15 +627,8 @@ impl ServicePlan {
                 .and_then(serde_json::Value::as_str)
             {
                 summary.push_str(&format!(" {capability}={value}"));
-            } else if capability == crate::provisioning::FORWARD_AUTHORIZATION_CAPABILITY
-                && self
-                    .service
-                    .capabilities
-                    .get(capability)
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)
-            {
-                summary.push_str(" forward_authorization=true");
+            } else if crate::provisioning::opted_in(&self.service.capabilities, capability) {
+                summary.push_str(&format!(" {capability}=true"));
             }
         }
         summary.push_str(&crate::provisioning::proxy_options_summary(
@@ -667,6 +663,7 @@ pub fn plan_add_service(
         exit_node_group_id: service.exit_node_group_id,
         forward_authorization: service.forward_authorization,
         proxy_options: service.proxy_options,
+        http_body_zstd: service.http_body_zstd,
         fs_case_sensitivity: service.fs_case_sensitivity,
     };
     let capabilities = service_capabilities(&section, &operations, served_profiles)?;
@@ -1667,6 +1664,36 @@ mod tests {
                 .to_string()
                 .contains("applies only")
         );
+        for (field, expected) in [("", false), ("http_body_zstd = true\n", true)] {
+            let service = write(
+                &dir.0,
+                "proxy-body-zstd.toml",
+                &format!(
+                    "{base}type = \"http-forward\"\noperations = [\"http:invoke\"]\n\
+                     http_forward_profile = \"http-proxy-v1\"\n{field}"
+                ),
+            );
+            let plan = plan_add_service(&service, &["http-proxy-v1".to_owned()]).expect(field);
+            assert_eq!(
+                plan.service
+                    .capabilities
+                    .get(crate::provisioning::HTTP_BODY_ZSTD_CAPABILITY),
+                expected.then_some(&serde_json::Value::Bool(true))
+            );
+            assert_eq!(plan.summary().contains("http_body_zstd=true"), expected);
+        }
+        let mcp_zstd = write(
+            &dir.0,
+            "mcp-body-zstd.toml",
+            &format!(
+                "{base}type = \"http-forward\"\noperations = [\"http:invoke\"]\n\
+                 http_forward_profile = \"mcp-2025-11-25\"\nhttp_body_zstd = true\n"
+            ),
+        );
+        let error = plan_add_service(&mcp_zstd, &["mcp-2025-11-25".to_owned()])
+            .expect_err("body compression on MCP")
+            .to_string();
+        assert!(error.contains("http_body_zstd applies only"), "{error}");
         let invalid_profile = write(
             &dir.0,
             "invalid-group-profile.toml",

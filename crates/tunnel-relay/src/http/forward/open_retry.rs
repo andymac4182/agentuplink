@@ -32,6 +32,8 @@ pub(super) enum Opened {
         admission: Box<RemoteConsumerAdmission>,
         request_id: String,
         aggregate: Arc<HopAggregate>,
+        /// Both relays agreed on BODY_ZSTD records for this hop.
+        body_zstd: bool,
     },
 }
 
@@ -100,6 +102,7 @@ pub(super) async fn open_exchange(
             grant,
             validated.expires_at,
             HttpRoute::Local(opening),
+            prepared.export.body_zstd,
         );
         return match timeout(state.limits.operation_timeout, open).await {
             Ok(Ok(registration)) => Ok(Opened::Local {
@@ -133,6 +136,7 @@ pub(super) async fn open_exchange(
         state.handle.record_peer_fault(&fault, &error);
         return Err(OpenRefusal::Peer(error));
     };
+    let ask_body_zstd = prepared.export.body_zstd && state.limits.http_body_zstd;
     let open = open_remote_http_admission(
         &peer,
         &route,
@@ -140,14 +144,20 @@ pub(super) async fn open_exchange(
         bearer_token,
         request_id.clone(),
         fault.diagnostic(),
+        ask_body_zstd,
     );
     match timeout(state.limits.operation_timeout, open).await {
-        Ok(Ok(admission)) => {
+        Ok(Ok((admission, body_zstd))) => {
             fault.mark(PeerOpenDiagnosticStage::Body);
+            state.handle.http_forward_diagnostics().body_zstd().hop(
+                HopOutcome::at_ingress(ask_body_zstd, body_zstd),
+                &request_id,
+            );
             Ok(Opened::Remote {
                 admission: Box::new(admission),
                 request_id,
                 aggregate,
+                body_zstd: ask_body_zstd && body_zstd == PeerBodyZstd::V1,
             })
         }
         Ok(Err(error)) => {

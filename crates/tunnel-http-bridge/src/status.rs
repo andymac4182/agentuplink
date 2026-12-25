@@ -107,6 +107,8 @@ pub struct ExchangeReport {
     /// The transport progress budget whose expiry caused `error`
     /// (`HTTP_DEADLINE_EXCEEDED`), if one did.
     pub progress_expired: Option<crate::progress::ProgressKind>,
+    /// The compressed body record that this endpoint refused, if one did.
+    pub body_zstd: Option<crate::BodyZstdRefusal>,
 }
 
 /// Response extension on a gateway-generated response.

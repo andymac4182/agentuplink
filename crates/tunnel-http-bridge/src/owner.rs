@@ -50,6 +50,7 @@ impl ExchangeHandle {
             execution: Execution::Unknown,
             error: Some(HttpErrorCode::StreamInterrupted),
             progress_expired: None,
+            body_zstd: None,
         })
     }
 }
@@ -226,6 +227,7 @@ fn rejected(
         execution,
         error: Some(code),
         progress_expired: None,
+        body_zstd: None,
     };
     (
         gateway_response(status, code, execution),
@@ -565,6 +567,7 @@ async fn response_pump(
                         Ok(Some(event)) => event,
                         Ok(None) => break,
                         Err(error) => {
+                            exchange.note_reader_error(error);
                             owner.fail(Origin::Upstream, error.code());
                             break 'frames Exit::Local;
                         }
@@ -611,8 +614,9 @@ async fn response_pump(
                             match collector.push(fragment) {
                                 None => continue,
                                 Some(Ok(chunk)) => chunk,
-                                Some(Err(error)) => {
-                                    owner.fail(Origin::Upstream, error.code());
+                                Some(Err(refusal)) => {
+                                    exchange.note_refused_record(refusal);
+                                    owner.fail(Origin::Upstream, refusal.code());
                                     break 'frames Exit::Local;
                                 }
                             }

@@ -5,13 +5,16 @@
 //! swap, so a change is decided from one consistent value and is seen whole
 //! or not at all.  Waiters are woken after each change and read that same
 //! word: there is no second copy (a separate "terminal" flag per direction)
-//! that could disagree with the recorded outcome.
+//! that could disagree with the recorded outcome.  A refused compressed
+//! record is kept beside it, for the report only: nothing is decided from it.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use tokio::sync::Notify;
-use tunnel_http_forward::HttpErrorCode;
+use tunnel_http_forward::{CodecError, HttpErrorCode};
 
+use crate::body_zstd::{BodyZstdRefusal, count_refused_record};
 use crate::progress::{PauseSignal, ProgressBudgets, ProgressKind};
 use crate::status::{ExchangeReport, Execution, Outcome, ResetDetail};
 use crate::stream::FrameSender;
@@ -307,6 +310,7 @@ impl State {
             execution: self.execution,
             error: self.error(),
             progress_expired: self.progress_expired,
+            body_zstd: None,
         }
     }
 
@@ -418,6 +422,8 @@ pub(crate) struct Exchange {
     state: AtomicU32,
     /// Wakes every waiter after each change; carries no state of its own.
     changed: Notify,
+    /// Set once, by the pump that refused a compressed body record.
+    body_zstd: OnceLock<BodyZstdRefusal>,
     /// This endpoint's sending direction.
     pub peer: FrameSender,
     /// This endpoint's recorded rotation freeze, for progress clocks.
@@ -435,6 +441,7 @@ impl Exchange {
         Self {
             state: AtomicU32::new(State::new(execution).pack()),
             changed: Notify::new(),
+            body_zstd: OnceLock::new(),
             peer,
             pause,
             budgets,
@@ -580,7 +587,25 @@ impl Exchange {
     }
 
     pub fn report(&self) -> ExchangeReport {
-        self.state().report()
+        ExchangeReport {
+            body_zstd: self.body_zstd.get().copied(),
+            ..self.state().report()
+        }
+    }
+
+    /// Name the compressed body record this endpoint refused in the report.
+    /// The caller then fails the exchange.
+    pub fn note_refused_record(&self, refusal: BodyZstdRefusal) {
+        // Only the first one is kept.
+        let _ = self.body_zstd.set(refusal);
+    }
+
+    /// Count and note a record header the reader refused, if it was a
+    /// compressed one. The caller then fails the exchange.
+    pub fn note_reader_error(&self, error: CodecError) {
+        if let Some(refusal) = count_refused_record(error) {
+            self.note_refused_record(refusal);
+        }
     }
 }
 

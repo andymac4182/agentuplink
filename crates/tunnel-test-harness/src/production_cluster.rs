@@ -285,6 +285,9 @@ pub use fs_client_e2e::{
     validate_fs_client_e2e_evidence as validate_fs_client_e2e, validate_fs_fid_ordering_evidence,
     verify as verify_fs_client_e2e, verify_fid_ordering as verify_fs_fid_ordering,
 };
+mod device_tap;
+mod http_body_zstd;
+pub use http_body_zstd::verify as verify_http_body_zstd;
 mod http_forward_rotation;
 pub use http_forward_rotation::{
     AdmissionProbeEvidence, CancelRaceEvidence, GATE_ROTATION, HttpForwardRotationEvidence,
@@ -6364,7 +6367,7 @@ async fn start_relay(
         .map_err(HarnessError::Io)?;
     let consumer_bind = consumer_listener.local_addr().map_err(HarnessError::Io)?;
     let device_bind = device_listener.local_addr().map_err(HarnessError::Io)?;
-    let config = ServeConfig {
+    let mut config = ServeConfig {
         consumer_bind,
         device_bind,
         device_masque: harness.device_masque,
@@ -6411,6 +6414,7 @@ async fn start_relay(
         http_open_reservations: false,
         http_window_large_pool: false,
         http_open_profile: Default::default(),
+        http_body_zstd: false,
         rotation: harness.rotation_config(),
         cluster: Some(cluster_config),
         recovery: None,
@@ -6424,6 +6428,9 @@ async fn start_relay(
         listener_turnover_max_age_seconds: tunnel_transport::DEFAULT_TURNOVER_MAX_AGE.as_secs(),
         listener_turnover_max_requests: tunnel_transport::DEFAULT_TURNOVER_MAX_REQUESTS,
     };
+    if let Some(tune) = harness.tune_relay {
+        tune(&node.node_id, &mut config);
+    }
     let mut options = RelayOptions::new(harness.production_oidc_verifier()?);
     options.node_id = node.node_id.clone();
     options.boot_id = node.boot_id.clone();

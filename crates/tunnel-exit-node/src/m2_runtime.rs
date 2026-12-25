@@ -62,6 +62,7 @@ mod candidate_redial;
 pub(crate) use candidate_redial::max_dials as max_candidate_dials;
 mod candidate_warm;
 mod forget_barriers;
+mod http_body_zstd;
 #[path = "m2_http.rs"]
 mod m2_http;
 mod terminal_ack;
@@ -73,6 +74,7 @@ use candidate_warm::{
     CandidateWarm, FillerWrite, WARM_CLOSE_LIMIT, WarmEvent, WarmReading, WarmTotals, WarmWriting,
 };
 use forget_barriers::{BarrierEvent, ForgetBarriers};
+use http_body_zstd::{SessionBodyZstd, accepted_http_body_zstd};
 use m2_http::{DeviceHttpState, FS_STREAM_OPERATION, HTTP_FORWARD_OPERATION};
 use stream_state::{InputEvent, InputState, OutputEvent, OutputState};
 
@@ -444,6 +446,7 @@ pub(super) async fn connect_m2(
     ] {
         accepted_small_256_extension(negotiated_small_256, &welcome, feature)?;
     }
+    accepted_http_body_zstd(&options.config, &welcome)?;
     let owner_id = welcome
         .owner_id
         .clone()
@@ -594,6 +597,11 @@ fn m2_hello(config: &RuntimeConfig) -> ControlMessage {
     // The owner may ask for filler on a rotation candidate before traffic
     // moves to it, only on a session whose WELCOME lists this back.
     features.push(tunnel_protocol::ROTATE_WARM_CANDIDATE_FEATURE.to_owned());
+    // Offering this changes nothing by itself: the relay must select it, and
+    // then mark each stream of a service that asked for it.
+    if config.limits.http_body_zstd {
+        features.push(tunnel_protocol::HTTP_BODY_ZSTD_FEATURE.to_owned());
+    }
     let hello = Hello {
         message_id: message_id(),
         connector_id: config.device_id.clone(),
@@ -2416,6 +2424,9 @@ struct M2Actor {
     http_open_uploads: bool,
     /// Whether the owner can raise a large reply's credit after its head.
     http_response_growth: bool,
+    /// Whether both sides selected compressed HTTP bodies, and what became
+    /// of each stream's marker.
+    http_body_zstd: SessionBodyZstd,
     /// Whether the owner selected the HTTP stream-reclaim notice as part of
     /// the exact small-256 profile. Legacy sessions never emit it.
     http_reclaim_enabled: bool,
@@ -2646,6 +2657,10 @@ async fn run_m2_session(
         &welcome,
         tunnel_protocol::http_open::UPLOAD_FEATURE,
     )?;
+    let http_body_zstd = SessionBodyZstd::new(
+        config.limits.http_body_zstd,
+        accepted_http_body_zstd(&config, &welcome)?,
+    );
     let stream_limit = if http_open_256_enabled {
         config.limits.max_streams
     } else {
@@ -2754,6 +2769,7 @@ async fn run_m2_session(
         http_open_256_enabled,
         http_open_uploads,
         http_response_growth,
+        http_body_zstd,
         http_reclaim_enabled,
         http_terminal_ack_enabled,
         max_roster_entries: if http_open_256_enabled {
@@ -3919,6 +3935,7 @@ impl M2Actor {
             unneeded_resets: self.unneeded_resets,
             candidate_warm: self.warm_totals.snapshot(),
             control_queue: self.control_queue_counts,
+            http_body_zstd: self.http_body_zstd.snapshot(),
             fs: self.fs_counters,
             open_refusals_sent: self.open_refusals_sent,
             recovery_attempt,
@@ -12369,6 +12386,7 @@ mod tests {
             http_window_framing: false,
             http_open_uploads: false,
             http_response_growth: false,
+            http_body_zstd: SessionBodyZstd::default(),
             http_open_enabled: false,
             http_open_256_enabled: false,
             http_reclaim_enabled: false,

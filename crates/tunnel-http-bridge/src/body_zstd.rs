@@ -14,7 +14,8 @@ use tunnel_http_forward::{
     CodecError, HttpErrorCode, MAX_ZSTD_RAW_LEN, MIN_ZSTD_RAW_LEN, RECORD_HEADER_LEN, RecordHeader,
     RecordKind, ZSTD_FRAME_PREFIX_LEN, ZstdFragment, encode_record, zstd_frame_prefix,
 };
-use zstd::zstd_safe::{CCtx, CParameter, DCtx, ResetDirective};
+use zstd::zstd_safe::zstd_sys::ZSTD_ErrorCode;
+use zstd::zstd_safe::{CCtx, CParameter, DCtx, ErrorCode, ResetDirective};
 
 use crate::exchange::Exchange;
 use crate::pump::PumpError;
@@ -47,12 +48,31 @@ pub struct BodyZstdTotals {
     /// Those records on the wire, headers included.
     pub expand_wire_bytes: u64,
     pub expand_records: u64,
-    /// Pieces that were tried and sent plain.
-    pub misses: u64,
-    /// Received records whose payload was not the promised frame.
+    /// Pieces that were tried and sent plain, by [`Miss`].
+    pub misses_little_saving: u64,
+    pub misses_over_ratio: u64,
+    pub misses_compressor_failed: u64,
+    pub misses_unexpected_frame: u64,
+    /// Bodies and chunks that were not tried, by [`Untried`].
+    pub untried_short_bodies: u64,
+    pub untried_compressed_types: u64,
+    pub untried_short_chunks: u64,
+    /// Received records that ended their call, by [`BodyZstdRefusal`].
     pub corrupt_failures: u64,
-    /// Received records this process had no decompressor for.
     pub local_failures: u64,
+    pub header_failures: u64,
+    pub not_negotiated_failures: u64,
+}
+
+impl BodyZstdTotals {
+    /// Every piece that was tried and sent plain.
+    #[must_use]
+    pub const fn misses(&self) -> u64 {
+        self.misses_little_saving
+            .saturating_add(self.misses_over_ratio)
+            .saturating_add(self.misses_compressor_failed)
+            .saturating_add(self.misses_unexpected_frame)
+    }
 }
 
 struct Direction {
@@ -79,9 +99,37 @@ impl Direction {
 
 static COMPRESSED: Direction = Direction::new();
 static EXPANDED: Direction = Direction::new();
-static MISSES: AtomicU64 = AtomicU64::new(0);
+// One count for each variant, at the variant's own index.
+static MISSES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static UNTRIED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static CORRUPT: AtomicU64 = AtomicU64::new(0);
 static LOCAL: AtomicU64 = AtomicU64::new(0);
+static BAD_HEADERS: AtomicU64 = AtomicU64::new(0);
+static NOT_NEGOTIATED: AtomicU64 = AtomicU64::new(0);
+
+/// Why a piece was tried and still sent plain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Miss {
+    /// It shrank by less than a sixteenth.
+    LittleSaving,
+    /// It shrank further than the wire's ratio limit allows.
+    OverRatio,
+    /// zstd could not be set up or failed, in practice for lack of memory.
+    CompressorFailed,
+    /// zstd wrote a frame of another shape than the receiver accepts.
+    UnexpectedFrame,
+}
+
+/// Why a body or a chunk was sent plain without trying it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Untried {
+    /// The body declares fewer bytes than the smallest record.
+    ShortBody,
+    /// The body's headers name a compressed format.
+    CompressedType,
+    /// The source gave fewer bytes at once than the smallest record.
+    ShortChunk,
+}
 
 /// The counts so far. Each is read separately, so they can be a record apart.
 #[must_use]
@@ -94,9 +142,17 @@ pub fn body_zstd_totals() -> BodyZstdTotals {
         expand_raw_bytes: read(&EXPANDED.raw_bytes),
         expand_wire_bytes: read(&EXPANDED.wire_bytes),
         expand_records: read(&EXPANDED.records),
-        misses: read(&MISSES),
+        misses_little_saving: read(&MISSES[Miss::LittleSaving as usize]),
+        misses_over_ratio: read(&MISSES[Miss::OverRatio as usize]),
+        misses_compressor_failed: read(&MISSES[Miss::CompressorFailed as usize]),
+        misses_unexpected_frame: read(&MISSES[Miss::UnexpectedFrame as usize]),
+        untried_short_bodies: read(&UNTRIED[Untried::ShortBody as usize]),
+        untried_compressed_types: read(&UNTRIED[Untried::CompressedType as usize]),
+        untried_short_chunks: read(&UNTRIED[Untried::ShortChunk as usize]),
         corrupt_failures: read(&CORRUPT),
         local_failures: read(&LOCAL),
+        header_failures: read(&BAD_HEADERS),
+        not_negotiated_failures: read(&NOT_NEGOTIATED),
     }
 }
 
@@ -153,57 +209,141 @@ thread_local! {
         const { RefCell::new(Slot::new(new_expander)) };
 }
 
-/// Append `raw` to `out` as one BODY_ZSTD record. False is a miss, and
-/// leaves `out` as it was.
-fn compress(slot: &mut Slot<Compressor>, raw: &[u8], out: &mut Vec<u8>) -> bool {
-    let Some(compressor) = slot.get() else {
-        return false;
-    };
+/// zstd reports "no room" for a piece that saves too little. Everything else
+/// is a fault of this process.
+fn failed_call(code: ErrorCode) -> Miss {
+    let no_room = (ZSTD_ErrorCode::ZSTD_error_dstSize_tooSmall as usize).wrapping_neg();
+    if code == no_room {
+        Miss::LittleSaving
+    } else {
+        Miss::CompressorFailed
+    }
+}
+
+/// Append `raw` to `out` as one BODY_ZSTD record. A miss leaves `out` as it
+/// was.
+fn compress(slot: &mut Slot<Compressor>, raw: &[u8], out: &mut Vec<u8>) -> Result<(), Miss> {
+    let compressor = slot.get().ok_or(Miss::CompressorFailed)?;
     // The caller passes at most MAX_ZSTD_RAW_LEN bytes.
     let room = &mut compressor.scratch[..raw.len() - raw.len() / MIN_SAVING_DIVISOR];
-    let Ok(len) = compressor.context.compress2(room, raw) else {
-        // A failed call leaves its frame open.
-        if compressor
-            .context
-            .reset(ResetDirective::SessionOnly)
-            .is_err()
-        {
-            slot.context = None;
+    let len = match compressor.context.compress2(room, raw) {
+        Ok(len) => len,
+        Err(code) => {
+            // A failed call leaves its frame open.
+            if compressor
+                .context
+                .reset(ResetDirective::SessionOnly)
+                .is_err()
+            {
+                slot.context = None;
+            }
+            return Err(failed_call(code));
         }
-        return false;
     };
     let payload = &room[..len];
-    // This also refuses a ratio above the wire limit.
-    let Ok(header) = RecordHeader::new_body_zstd(raw.len(), len) else {
-        return false;
-    };
+    // The sizes are in range here, so only the ratio can be refused.
+    let header = RecordHeader::new_body_zstd(raw.len(), len).map_err(|_| Miss::OverRatio)?;
     // The receiver accepts one frame shape. A library change cannot make us
     // send another.
     if !payload.starts_with(&zstd_frame_prefix(header.raw_len(), header.payload_len())) {
-        return false;
+        return Err(Miss::UnexpectedFrame);
     }
     out.reserve_exact(RECORD_HEADER_LEN + len);
     out.extend_from_slice(&header.encode());
     out.extend_from_slice(payload);
-    true
+    Ok(())
 }
 
-/// Why a received record could not be expanded.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ExpandError {
-    /// The payload is not the frame its header promised.
-    Corrupt,
-    /// No decompressor could be created here.
+/// Why a received BODY_ZSTD record ended its call. Each is counted in
+/// [`BodyZstdTotals`] when it is found.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum BodyZstdRefusal {
+    /// The payload is not the frame its header promised. The lengths are the
+    /// ones the header claimed.
+    Corrupt { raw_len: u16, payload_len: u32 },
+    /// This process could not create a decompressor.
     Local,
+    /// The header breaks a size or ratio limit.
+    Header,
+    /// The stream did not agree to these records.
+    NotNegotiated,
 }
 
-impl ExpandError {
+impl BodyZstdRefusal {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Corrupt { .. } => "corrupt",
+            Self::Local => "local",
+            Self::Header => "header",
+            Self::NotNegotiated => "not_negotiated",
+        }
+    }
+
+    /// The claimed original and payload lengths of a corrupt record.
+    #[must_use]
+    pub const fn lengths(self) -> Option<(u16, u32)> {
+        match self {
+            Self::Corrupt {
+                raw_len,
+                payload_len,
+            } => Some((raw_len, payload_len)),
+            _ => None,
+        }
+    }
+
+    /// What happened and what to do, for a log line.
+    #[must_use]
+    pub const fn advice(self) -> &'static str {
+        match self {
+            Self::Corrupt { .. } => {
+                "the peer sent a compressed HTTP body record whose content is not valid, so the call failed; update or isolate that peer"
+            }
+            Self::Local => {
+                "this process could not create a zstd decompressor, so the call failed; check its memory"
+            }
+            Self::Header => {
+                "the peer sent a compressed HTTP body record that breaks a size or ratio limit, so the call failed; update or isolate that peer"
+            }
+            Self::NotNegotiated => {
+                "the peer sent a compressed HTTP body record on a stream that did not agree to them, so the call failed; update or isolate that peer"
+            }
+        }
+    }
+
     pub(crate) const fn code(self) -> HttpErrorCode {
         match self {
-            Self::Corrupt => CodecError::InvalidZstdFrame.code(),
+            Self::Corrupt { .. } => CodecError::InvalidZstdFrame.code(),
+            Self::Header => CodecError::InvalidZstdHeader.code(),
+            Self::NotNegotiated => CodecError::UnknownKind(RecordKind::BodyZstd.code()).code(),
             Self::Local => HttpErrorCode::StreamInterrupted,
         }
     }
+
+    fn count(self) {
+        let counter = match self {
+            Self::Corrupt { .. } => &CORRUPT,
+            Self::Local => &LOCAL,
+            Self::Header => &BAD_HEADERS,
+            Self::NotNegotiated => &NOT_NEGOTIATED,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Recognize and count a BODY_ZSTD record that a record reader refused at
+/// its header. Call this once for each reader that fails. Other errors are
+/// `None` and not counted.
+pub fn count_refused_record(error: CodecError) -> Option<BodyZstdRefusal> {
+    let refusal = match error {
+        CodecError::InvalidZstdHeader => BodyZstdRefusal::Header,
+        CodecError::UnknownKind(kind) if kind == RecordKind::BodyZstd.code() => {
+            BodyZstdRefusal::NotNegotiated
+        }
+        _ => return None,
+    };
+    refusal.count();
+    Some(refusal)
 }
 
 /// Expand one complete payload to exactly `raw_len` bytes. The prefix check
@@ -213,18 +353,23 @@ fn expand(
     slot: &mut Slot<DCtx<'static>>,
     payload: &[u8],
     raw_len: u16,
-) -> Result<Vec<u8>, ExpandError> {
-    let payload_len = u32::try_from(payload.len()).map_err(|_| ExpandError::Corrupt)?;
+) -> Result<Vec<u8>, BodyZstdRefusal> {
+    // The reader checked the header, so a payload is far below `u32::MAX`.
+    let payload_len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+    let corrupt = BodyZstdRefusal::Corrupt {
+        raw_len,
+        payload_len,
+    };
     if payload.len() < ZSTD_FRAME_PREFIX_LEN
         || !payload.starts_with(&zstd_frame_prefix(raw_len, payload_len))
     {
-        return Err(ExpandError::Corrupt);
+        return Err(corrupt);
     }
-    let context = slot.get().ok_or(ExpandError::Local)?;
+    let context = slot.get().ok_or(BodyZstdRefusal::Local)?;
     let mut raw = Vec::with_capacity(usize::from(raw_len));
     match context.decompress(&mut raw, payload) {
         Ok(len) if len == usize::from(raw_len) && raw.len() == len => Ok(raw),
-        _ => Err(ExpandError::Corrupt),
+        _ => Err(corrupt),
     }
 }
 
@@ -291,10 +436,19 @@ impl Encoder {
         headers: &HeaderMap,
         declared: Option<u64>,
     ) -> Option<Self> {
-        if !enabled
-            || declared.is_some_and(|length| length < MIN_ZSTD_RAW_LEN as u64)
-            || already_compressed(headers)
-        {
+        // An empty body has nothing to decide or to count.
+        if !enabled || declared == Some(0) {
+            return None;
+        }
+        let untried = if declared.is_some_and(|length| length < MIN_ZSTD_RAW_LEN as u64) {
+            Some(Untried::ShortBody)
+        } else if already_compressed(headers) {
+            Some(Untried::CompressedType)
+        } else {
+            None
+        };
+        if let Some(reason) = untried {
+            UNTRIED[reason as usize].fetch_add(1, Ordering::Relaxed);
             return None;
         }
         Some(Self {
@@ -317,6 +471,7 @@ impl Encoder {
             return Ok(None);
         }
         if chunk.len() < MIN_ZSTD_RAW_LEN {
+            UNTRIED[Untried::ShortChunk as usize].fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         }
         let mut records = Vec::new();
@@ -331,13 +486,15 @@ impl Encoder {
             if piece.len() >= MIN_ZSTD_RAW_LEN {
                 self.since_yield += piece.len();
                 let before = records.len();
-                let hit = COMPRESSOR
+                let result = COMPRESSOR
                     .with_borrow_mut(|compressor| compress(compressor, piece, &mut records));
-                if hit {
-                    COMPRESSED.add(piece.len(), records.len() - before);
-                } else {
-                    MISSES.fetch_add(1, Ordering::Relaxed);
+                match result {
+                    Ok(()) => COMPRESSED.add(piece.len(), records.len() - before),
+                    Err(miss) => {
+                        MISSES[miss as usize].fetch_add(1, Ordering::Relaxed);
+                    }
                 }
+                let hit = result.is_ok();
                 if index == 0 {
                     self.attempt = self.attempt.on_event(if hit {
                         AttemptEvent::Hit
@@ -424,7 +581,7 @@ impl Collector {
     pub(crate) fn push(
         &mut self,
         fragment: ZstdFragment<'_>,
-    ) -> Option<Result<Bytes, ExpandError>> {
+    ) -> Option<Result<Bytes, BodyZstdRefusal>> {
         if !fragment.record_done || !self.partial.is_empty() {
             if self.partial.is_empty() {
                 // At most MAX_ZSTD_RAW_LEN - 1: the reader checked the header.
@@ -448,12 +605,7 @@ impl Collector {
                 self.since_yield += raw.len();
                 EXPANDED.add(raw.len(), RECORD_HEADER_LEN + payload.len());
             }
-            Err(ExpandError::Corrupt) => {
-                CORRUPT.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(ExpandError::Local) => {
-                LOCAL.fetch_add(1, Ordering::Relaxed);
-            }
+            Err(refusal) => refusal.count(),
         }
         Some(raw.map(Bytes::from))
     }

@@ -65,9 +65,11 @@ use super::exit_wait::{ExitWait, Target, WaitOutcome};
 use super::waiting::WaitRefusal;
 use super::*;
 use crate::actor::{HttpOpening, HttpPeerReset, HttpRead, HttpRoute, HttpStreamRegistration};
+use crate::body_zstd::{HopOutcome, RefusedCall, exchange_label, log_refused_call};
 use crate::http_forward_diagnostics::{
     HopBytePair, HopLivePair, HttpExchangeRecord, HttpForwardDiagnostics,
 };
+use crate::peer_runtime::PeerBodyZstd;
 
 mod aggregate;
 pub(crate) mod authorization;
@@ -124,6 +126,9 @@ pub struct HttpForwardExport {
     /// Set only when selected from [`HttpForwardExports`] that carry a
     /// fixture interposer.
     interposer: Option<Arc<dyn HttpRelayInterposer>>,
+    /// The service opted in to compressed bodies. Only
+    /// [`HttpForwardExports::select`] sets it, for `http-proxy-v1`.
+    body_zstd: bool,
 }
 
 impl HttpForwardExport {
@@ -133,6 +138,7 @@ impl HttpForwardExport {
             profile,
             config,
             interposer: None,
+            body_zstd: false,
         }
     }
 
@@ -149,6 +155,7 @@ impl core::fmt::Debug for HttpForwardExport {
             .debug_struct("HttpForwardExport")
             .field("config", &self.config)
             .field("interposer", &self.interposer.is_some())
+            .field("body_zstd", &self.body_zstd)
             .finish_non_exhaustive()
     }
 }
@@ -312,6 +319,13 @@ impl HttpForwardExports {
                 .ok()?;
             }
         }
+        // No other profile can turn this on, whatever its record says: T3
+        // Connect bodies, for one, carry whole requests with credentials.
+        export.body_zstd = id == tunnel_http_forward::proxy::PROFILE_ID
+            && crate::provisioning::opted_in(
+                capabilities,
+                crate::provisioning::HTTP_BODY_ZSTD_CAPABILITY,
+            );
         export.interposer = self.interposer.clone();
         Some(export)
     }
@@ -672,6 +686,7 @@ fn carriers(
         terminal: _,
         result_status,
         freeze,
+        body_zstd: _,
     } = registration;
     let (notifier, signal) = reset_signal_pair();
     let closed = base.closed.clone();
@@ -2247,10 +2262,10 @@ fn validate_proxy_credentials(headers: &http::HeaderMap) -> Result<bool, HttpPro
 }
 
 pub(super) fn forwards_workload(capabilities: &serde_json::Value) -> bool {
-    capabilities
-        .get(crate::provisioning::FORWARD_AUTHORIZATION_CAPABILITY)
-        .and_then(serde_json::Value::as_bool)
-        == Some(true)
+    crate::provisioning::opted_in(
+        capabilities,
+        crate::provisioning::FORWARD_AUTHORIZATION_CAPABILITY,
+    )
 }
 
 fn proxy_target_error() -> Response {
@@ -3181,6 +3196,7 @@ async fn http_forward_route_inner(
             admission,
             request_id,
             aggregate,
+            body_zstd,
         } => {
             let (to_device_tx, to_device_rx, request_handoff) = channel(HANDOFF_CAPACITY);
             let (_, send, recv) = admission.into_parts();
@@ -3203,7 +3219,7 @@ async fn http_forward_route_inner(
             let (exchange, head) = begin_paused(
                 request,
                 export.profile,
-                config,
+                config.with_body_zstd(body_zstd),
                 to_device_tx,
                 from_device_rx,
                 owner_freeze,
@@ -3219,6 +3235,17 @@ async fn http_forward_route_inner(
                 // Absent when no head reached the consumer.
                 let body_stats: std::sync::Arc<QueueStats> =
                     body_stats_rx.await.unwrap_or_default();
+                if let Some(refusal) = report.body_zstd {
+                    let call = RefusedCall {
+                        role: "ingress_remote",
+                        direction: "response",
+                        tenant_id,
+                        device_id,
+                        session: None,
+                        request_id: Some(&request_id),
+                    };
+                    log_refused_call(&call, refusal);
+                }
                 hop_finish_and_record(
                     hop,
                     diagnostics,
@@ -3229,6 +3256,7 @@ async fn http_forward_route_inner(
                     &response_handoff,
                     &body_stats,
                     report,
+                    body_zstd,
                 )
                 .await;
             });
@@ -3272,6 +3300,7 @@ async fn http_forward_route_inner(
                     .echo_cleanup_guard(key.clone(), stream_id, operation_id.clone(), None);
             let open_refusal = registration.base.open_refusal_handle();
             let result_status = registration.result_status.clone();
+            let body_zstd = registration.body_zstd;
             let (to_device_tx, to_device_rx, request_handoff) =
                 channel(registration.request_handoff_capacity);
             let (writer, reader, signal_task, freeze) =
@@ -3281,7 +3310,7 @@ async fn http_forward_route_inner(
             let (exchange, head) = begin_paused(
                 request,
                 export.profile,
-                config,
+                config.with_body_zstd(body_zstd),
                 to_device_tx,
                 from_device_rx,
                 freeze,
@@ -3309,6 +3338,17 @@ async fn http_forward_route_inner(
                 let body_stats: std::sync::Arc<QueueStats> =
                     body_stats_rx.await.unwrap_or_default();
                 signal_task.abort();
+                if let Some(refusal) = report.body_zstd {
+                    let call = RefusedCall {
+                        role: "ingress_local",
+                        direction: "response",
+                        tenant_id: key.tenant_id,
+                        device_id: key.device_id,
+                        session: Some((&key, stream_id)),
+                        request_id: None,
+                    };
+                    log_refused_call(&call, refusal);
+                }
                 if matches!(
                     timeout(
                         Duration::from_secs(5),
@@ -3329,6 +3369,7 @@ async fn http_forward_route_inner(
                     &body_stats,
                     None,
                     report,
+                    body_zstd,
                 );
             });
             let response = head.await;
@@ -3490,6 +3531,7 @@ async fn hop_finish_and_record(
     response_handoff: &QueueStats,
     body: &QueueStats,
     report: ExchangeReport,
+    body_zstd: bool,
 ) {
     let send_high_water = hop.send_in_flight_high_water();
     let receive_high_water = hop.receive_queue_high_water();
@@ -3507,6 +3549,7 @@ async fn hop_finish_and_record(
         body,
         Some((send_high_water, receive_high_water, coincident)),
         report,
+        body_zstd,
     );
 }
 
@@ -3521,6 +3564,7 @@ fn record_exchange(
     body: &QueueStats,
     peer: Option<(usize, usize, HopBytePair)>,
     report: ExchangeReport,
+    body_zstd: bool,
 ) {
     let record = HttpExchangeRecord {
         role,
@@ -3544,6 +3588,7 @@ fn record_exchange(
         progress_expired: report
             .progress_expired
             .map(tunnel_http_bridge::ProgressKind::as_str),
+        body_zstd: exchange_label(body_zstd, report.body_zstd),
     };
     // M6-C190: a failed exchange is logged once, payload-free, so a stalled
     // phase can be attributed from the relay log.
@@ -3557,6 +3602,8 @@ fn record_exchange(
     diagnostics.record_exchange(record);
 }
 
+/// Open a forwarded HTTP stream, and report what the owner answered about
+/// BODY_ZSTD records.
 async fn open_remote_http_admission(
     peer: &PeerRuntime,
     route: &OwnerRoute,
@@ -3564,7 +3611,8 @@ async fn open_remote_http_admission(
     bearer_token: &str,
     request_id: String,
     diagnostic: &PeerOpenDiagnostic,
-) -> Result<RemoteConsumerAdmission, PeerRuntimeError> {
+    ask_body_zstd: bool,
+) -> Result<(RemoteConsumerAdmission, PeerBodyZstd), PeerRuntimeError> {
     let destination = Destination::new(route.owner_token().clone(), service_id);
     let bearer = forwarded_consumer_bearer(bearer_token, route.owner_token().clone())?;
     let envelope = RequestEnvelope::new(
@@ -3582,13 +3630,13 @@ async fn open_remote_http_admission(
         }),
     );
     let exchange = peer
-        .open_with_diagnostics(route, envelope, diagnostic)
+        .open_with_diagnostics(route, envelope, diagnostic, ask_body_zstd)
         .await?;
     let (send, recv) = exchange.split();
     let mut admission = RemoteConsumerAdmission::new(request_id, send, recv);
     diagnostic.mark(PeerOpenDiagnosticStage::Head);
-    admission.accept_response().await?;
-    Ok(admission)
+    let response = admission.accept_response().await?;
+    Ok((admission, PeerBodyZstd::read(response.headers())))
 }
 
 // ---------------------------------------------------------------------------
@@ -3702,6 +3750,7 @@ pub(crate) async fn handle_peer_http_stream(
         return Err(PeerRuntimeError::Closed);
     };
     let watch = watches_principal_sessions(&export).then(|| (consumer.clone(), grant.tenant_id));
+    let asked_body_zstd = PeerBodyZstd::read(request.request().headers());
     let registration = match handle
         .open_http_stream(
             consumer,
@@ -3710,6 +3759,7 @@ pub(crate) async fn handle_peer_http_stream(
             grant,
             consumer_expires_at,
             HttpRoute::Forwarded(request_id.clone()),
+            asked_body_zstd == PeerBodyZstd::V1 && export.body_zstd,
         )
         .await
     {
@@ -3758,6 +3808,11 @@ pub(crate) async fn handle_peer_http_stream(
     }
     let stream_id = registration.base.stream_id;
     let operation_id = registration.base.operation_id.clone();
+    let body_zstd = registration.body_zstd;
+    handle.http_forward_diagnostics().body_zstd().hop(
+        HopOutcome::at_owner(asked_body_zstd, export.body_zstd, body_zstd),
+        &request_id,
+    );
     let mut cleanup = handle.echo_cleanup_guard(
         key.clone(),
         stream_id,
@@ -3765,7 +3820,7 @@ pub(crate) async fn handle_peer_http_stream(
         admission_context.clone(),
     );
     let (mut send, recv) = request.split();
-    if let Err(error) = send.respond(StatusCode::OK).await {
+    if let Err(error) = send.accept_http_stream(body_zstd).await {
         let _ = handle
             .close_echo_stream_with_cause(key, stream_id, operation_id, None)
             .await;
@@ -3809,14 +3864,16 @@ pub(crate) async fn handle_peer_http_stream(
         Arc::clone(&verdict),
         owner_principal_binding,
         down_tx.clone(),
-    );
+    )
+    .with_body_zstd(body_zstd);
     let response_writer = OwnerResponseWriter::new(
         hop_writer,
         export.profile.response.clone(),
         method_rx,
         Arc::clone(&verdict),
         up_tx.clone(),
-    );
+    )
+    .with_body_zstd(body_zstd);
     let up_in = tokio::spawn(pump_inbound_shared(hop_reader, up_tx));
     let up_out = tokio::spawn(pump_outbound(
         up_rx,
@@ -3870,6 +3927,18 @@ pub(crate) async fn handle_peer_http_stream(
     handle
         .http_forward_diagnostics()
         .note_hop_aggregate(aggregate_send, aggregate_receive);
+    let refused_record = verdict.refused_record();
+    if let Some((direction, refusal)) = refused_record {
+        let call = RefusedCall {
+            role: "owner_peer",
+            direction,
+            tenant_id: key.tenant_id,
+            device_id: key.device_id,
+            session: Some((&key, stream_id)),
+            request_id: Some(&request_id),
+        };
+        log_refused_call(&call, refusal);
+    }
     let closed = timeout(
         Duration::from_secs(5),
         handle.close_echo_stream_with_cause(key, stream_id, operation_id, None),
@@ -3904,6 +3973,7 @@ pub(crate) async fn handle_peer_http_stream(
                 .map_or(Execution::Unknown, |detail| detail.execution)
                 .as_str(),
             progress_expired: None,
+            body_zstd: exchange_label(body_zstd, refused_record.map(|(_, refusal)| refusal)),
         });
     Ok(())
 }
@@ -5379,6 +5449,54 @@ mod tests {
             serde_json::json!(true),
         ] {
             assert!(select(unknown).is_none());
+        }
+    }
+
+    #[test]
+    fn only_an_http_proxy_service_can_opt_into_body_compression() {
+        use tunnel_http_forward::proxy::{PROFILE_ID, policies};
+        // An embedder's own bridge setting must not count as an opt-in.
+        let preset = || {
+            HttpForwardExport::new(
+                Arc::new(policies(1024, 1024).unwrap()),
+                BridgeConfig::default().with_body_zstd(true),
+            )
+        };
+        let others = [
+            "mcp-2026-07-28",
+            "mcp-2025-11-25",
+            "acp-http-v1",
+            "computer-v1",
+            "t3-connect-v1",
+            "custom",
+        ];
+        let mut exports = HttpForwardExports::new()
+            .with_profile(PROFILE_ID, preset())
+            .unwrap();
+        for id in others {
+            exports = exports.with_profile(id, preset()).unwrap();
+        }
+        let selected = |profile: &str, value: Option<serde_json::Value>| {
+            let mut caps = serde_json::json!({"http_forward_profile": profile});
+            if let Some(value) = value {
+                caps["http_body_zstd"] = value;
+            }
+            exports.select(&caps).unwrap().body_zstd
+        };
+        assert!(selected(PROFILE_ID, Some(serde_json::json!(true))));
+        for off in [
+            None,
+            Some(serde_json::json!(false)),
+            Some(serde_json::json!("true")),
+            Some(serde_json::json!("v1")),
+            Some(serde_json::json!(1)),
+            Some(serde_json::json!(null)),
+            Some(serde_json::json!([true])),
+        ] {
+            assert!(!selected(PROFILE_ID, off.clone()), "{off:?}");
+        }
+        for id in others {
+            assert!(!selected(id, Some(serde_json::json!(true))), "{id}");
         }
     }
 

@@ -55,10 +55,17 @@ fn expander() -> Slot<DCtx<'static>> {
     Slot::new(new_expander)
 }
 
+fn corrupt(raw_len: u16, payload: &[u8]) -> BodyZstdRefusal {
+    BodyZstdRefusal::Corrupt {
+        raw_len,
+        payload_len: u32::try_from(payload.len()).unwrap(),
+    }
+}
+
 /// The payload `raw` compresses to on a fresh context.
 fn payload(raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    assert!(compress(&mut compressor(), raw, &mut out), "compresses");
+    compress(&mut compressor(), raw, &mut out).unwrap();
     out.split_off(RECORD_HEADER_LEN)
 }
 
@@ -150,7 +157,7 @@ fn every_size_round_trips_and_keeps_the_limits() {
     ]) {
         let raw = &data[len / 2..len / 2 + len];
         let mut out = vec![1, 2, 3];
-        assert!(compress(&mut slot, raw, &mut out), "{len}");
+        assert_eq!(compress(&mut slot, raw, &mut out), Ok(()), "{len}");
         assert_eq!(out[..3], [1, 2, 3]);
         let header = RecordHeader::decode(out[3..11].try_into().unwrap()).unwrap();
         assert_eq!(usize::from(header.raw_len()), len);
@@ -167,10 +174,53 @@ fn a_miss_leaves_the_output_alone() {
     let mut slot = compressor();
     // Too little saved, and too much saved for the wire limit.
     let random = Rng(1).bytes(MAX_ZSTD_RAW_LEN);
-    for raw in [random, vec![0; MAX_ZSTD_RAW_LEN]] {
+    let zeros = vec![0; MAX_ZSTD_RAW_LEN];
+    for (raw, miss) in [(random, Miss::LittleSaving), (zeros, Miss::OverRatio)] {
         let mut out = vec![9];
-        assert!(!compress(&mut slot, &raw, &mut out));
+        assert_eq!(compress(&mut slot, &raw, &mut out), Err(miss));
         assert_eq!(out, [9]);
+    }
+    let mut none = Slot::new(|| None);
+    let mut out = vec![9];
+    let miss = compress(&mut none, &json(0, 4000), &mut out);
+    assert_eq!((miss, out), (Err(Miss::CompressorFailed), vec![9]));
+}
+
+/// Only "no room" says something about the content.
+#[test]
+fn a_failed_call_is_told_apart_from_a_piece_that_saves_too_little() {
+    for (code, miss) in [
+        (
+            ZSTD_ErrorCode::ZSTD_error_dstSize_tooSmall,
+            Miss::LittleSaving,
+        ),
+        (
+            ZSTD_ErrorCode::ZSTD_error_memory_allocation,
+            Miss::CompressorFailed,
+        ),
+        (ZSTD_ErrorCode::ZSTD_error_GENERIC, Miss::CompressorFailed),
+    ] {
+        assert_eq!(failed_call((code as usize).wrapping_neg()), miss);
+    }
+}
+
+/// Only these two header errors concern compressed records.
+#[test]
+fn only_a_compressed_record_header_is_named_a_refusal() {
+    for (error, refusal) in [
+        (CodecError::InvalidZstdHeader, Some(BodyZstdRefusal::Header)),
+        (
+            CodecError::UnknownKind(5),
+            Some(BodyZstdRefusal::NotNegotiated),
+        ),
+        (CodecError::UnknownKind(6), None),
+        (CodecError::NonzeroFlags, None),
+        (CodecError::BodyLongerThanDeclared, None),
+    ] {
+        assert_eq!(count_refused_record(error), refusal);
+        if let Some(refusal) = refusal {
+            assert_eq!(refusal.code(), error.code());
+        }
     }
 }
 
@@ -188,12 +238,12 @@ fn a_reused_compressor_gives_the_bytes_of_a_fresh_one() {
         let mut out = Vec::new();
         match round % 3 {
             // The same text at another offset, which history would help.
-            0 => assert!(compress(&mut reused, &json(first + 1, len), &mut out)),
-            1 => assert!(!compress(&mut reused, &rng.bytes(len), &mut out)),
+            0 => compress(&mut reused, &json(first + 1, len), &mut out).unwrap(),
+            1 => assert!(compress(&mut reused, &rng.bytes(len), &mut out).is_err()),
             _ => {}
         }
         out.clear();
-        assert!(compress(&mut reused, &raw, &mut out));
+        compress(&mut reused, &raw, &mut out).unwrap();
         assert_eq!(out[RECORD_HEADER_LEN..], fresh);
     }
 }
@@ -379,7 +429,7 @@ fn every_prefix_byte_is_checked() {
         for bit in 0..8 {
             let mut bad = good.clone();
             bad[index] ^= 1 << bit;
-            assert_eq!(expand(&mut slot, &bad, 4000), Err(ExpandError::Corrupt));
+            assert_eq!(expand(&mut slot, &bad, 4000), Err(corrupt(4000, &bad)));
         }
     }
     assert!(slot.context.is_none(), "the decompressor never saw them");
@@ -415,7 +465,7 @@ fn malformed_payloads_are_corrupt() {
     ];
     for (name, raw_len, bytes) in cases {
         let result = expand(&mut slot, &bytes, raw_len);
-        assert_eq!(result, Err(ExpandError::Corrupt), "{name}");
+        assert_eq!(result, Err(corrupt(raw_len, &bytes)), "{name}");
         // The same context still works.
         assert_eq!(expand(&mut slot, &good, 4000).unwrap(), raw, "{name}");
     }
@@ -504,7 +554,7 @@ fn hostile_payloads_never_break_the_expander() {
                 accepted += 1;
             }
             Err(error) => {
-                assert_eq!(error, ExpandError::Corrupt);
+                assert!(matches!(error, BodyZstdRefusal::Corrupt { .. }));
                 refused += 1;
             }
         }
@@ -593,8 +643,8 @@ fn a_failed_context_creation_is_retried() {
     let raw = json(0, 1000);
     let bytes = payload(&raw);
     let mut slot = Slot::new(flaky);
-    assert_eq!(expand(&mut slot, &bytes, 1000), Err(ExpandError::Local));
-    assert_eq!(expand(&mut slot, &bytes, 1000), Err(ExpandError::Local));
+    assert_eq!(expand(&mut slot, &bytes, 1000), Err(BodyZstdRefusal::Local));
+    assert_eq!(expand(&mut slot, &bytes, 1000), Err(BodyZstdRefusal::Local));
     assert_eq!(expand(&mut slot, &bytes, 1000).unwrap(), raw);
 }
 
@@ -664,12 +714,15 @@ async fn without_a_compressor_both_directions_go_plain() {
     let _none = NoContexts::compressor();
     // The expander is missing too, so any compressed record would fail.
     let _no_expander = NoContexts::expander();
+    let before = body_zstd_totals().misses_compressor_failed;
     let download = json(7, 40_000);
     let (response, handle, device) = round_trip(json(0, 40_000), download.clone()).await;
     let body = response.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(body, download);
     assert_eq!(handle.report().await.error, None);
     assert_eq!(device.await.unwrap().error, None);
+    // One for each direction: small bodies are not tried again.
+    assert!(body_zstd_totals().misses_compressor_failed >= before + 2);
 }
 
 #[tokio::test]
@@ -687,7 +740,9 @@ async fn without_an_expander_the_exit_fails_the_request() {
     let gateway = response.extensions().get::<GatewayError>().unwrap();
     assert_eq!(gateway.code, code);
     assert_eq!(gateway.execution, device.execution);
-    assert_eq!(handle.report().await.error, Some(code));
+    assert_eq!(device.body_zstd, Some(BodyZstdRefusal::Local));
+    let relay = handle.report().await;
+    assert_eq!((relay.error, relay.body_zstd), (Some(code), None));
     assert!(body_zstd_totals().local_failures > before);
 }
 
@@ -707,6 +762,7 @@ async fn without_an_expander_the_relay_fails_the_response_body() {
         (Outcome::Aborted, Some(code))
     );
     assert_eq!(report.execution, Execution::Dispatched);
+    assert_eq!(report.body_zstd, Some(BodyZstdRefusal::Local));
     device.await.unwrap();
 }
 
@@ -721,7 +777,7 @@ fn the_wire_ratio_limit_is_reached_and_not_passed() {
         let mut raw = vec![0; MAX_ZSTD_RAW_LEN];
         raw[..random].copy_from_slice(&noise[..random]);
         let mut out = Vec::new();
-        if compress(&mut slot, &raw, &mut out) {
+        if compress(&mut slot, &raw, &mut out).is_ok() {
             best = best.min(out.len() - RECORD_HEADER_LEN);
         }
     }

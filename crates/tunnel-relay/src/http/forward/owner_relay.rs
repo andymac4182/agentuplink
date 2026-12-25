@@ -24,7 +24,10 @@ use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use tokio::sync::watch;
-use tunnel_http_bridge::{CarrierClosed, CarrierWriter, Execution, FrameSender, ResetDetail};
+use tunnel_http_bridge::{
+    BodyZstdRefusal, CarrierClosed, CarrierWriter, Execution, FrameSender, ResetDetail,
+    count_refused_record,
+};
 use tunnel_http_forward::{
     CodecError, HeaderRule, HttpErrorCode, Method, RECORD_HEADER_LEN, RecordHeader, RecordKind,
     RecordPosition, RecordTracker, RequestEvent, RequestPolicy, RequestReader, ResponsePolicy,
@@ -38,6 +41,8 @@ use super::hold::{HttpRelayHoldPoint, HttpRelayInterposer};
 pub(crate) struct OwnerVerdict {
     /// Set once: only the first failure is the verdict.
     detail: OnceLock<ResetDetail>,
+    /// The direction and reason, if a compressed record was refused.
+    refused_record: OnceLock<(&'static str, BodyZstdRefusal)>,
 }
 
 impl OwnerVerdict {
@@ -48,6 +53,19 @@ impl OwnerVerdict {
 
     pub(crate) fn get(&self) -> Option<ResetDetail> {
         self.detail.get().copied()
+    }
+
+    /// Count and keep the reader's error if it is a compressed record that
+    /// broke its header rules, or that the stream did not agree to.
+    fn note_reader_error(&self, direction: &'static str, error: CodecError) {
+        if let Some(refusal) = count_refused_record(error) {
+            // Only the first one is kept.
+            let _ = self.refused_record.set((direction, refusal));
+        }
+    }
+
+    pub(crate) fn refused_record(&self) -> Option<(&'static str, BodyZstdRefusal)> {
+        self.refused_record.get().copied()
     }
 }
 
@@ -92,6 +110,14 @@ impl<W: CarrierWriter> OwnerRequestWriter<W> {
         }
     }
 
+    /// Accept BODY_ZSTD records on this stream. They are checked against
+    /// their header rules and the body limits, then forwarded unchanged.
+    #[must_use]
+    pub(crate) fn with_body_zstd(mut self, body_zstd: bool) -> Self {
+        self.reader = self.reader.with_body_zstd(body_zstd);
+        self
+    }
+
     fn validate(&mut self, chunk: &[u8]) -> Result<(), CodecError> {
         let mut input = chunk;
         loop {
@@ -132,7 +158,7 @@ impl<W: CarrierWriter> OwnerRequestWriter<W> {
             HttpRelayHoldPoint::InsideBodyHeader { bytes }
                 if snapshot.heads > 0
                     && snapshot.position == RecordPosition::Boundary
-                    && chunk.first() == Some(&RecordKind::Body.code())
+                    && chunk.first().is_some_and(|kind| is_body_code(*kind))
                     && chunk.len() > usize::from(bytes) =>
             {
                 Some((usize::from(bytes), point))
@@ -146,7 +172,7 @@ impl<W: CarrierWriter> OwnerRequestWriter<W> {
                 if matches!(
                     snapshot.position,
                     RecordPosition::Payload {
-                        kind: RecordKind::Body,
+                        kind: RecordKind::Body | RecordKind::BodyZstd,
                         received: 0,
                         ..
                     }
@@ -188,6 +214,11 @@ impl<W: CarrierWriter> OwnerRequestWriter<W> {
     }
 }
 
+/// Both kinds of body record. The hold positions treat them alike.
+fn is_body_code(kind: u8) -> bool {
+    kind == RecordKind::Body.code() || kind == RecordKind::BodyZstd.code()
+}
+
 /// Return a prefix that ends strictly inside the first BODY payload in a
 /// coalesced carrier chunk.  The old bridge shape delivered the BODY header
 /// and payload in separate chunks, which the tracker exposes as
@@ -197,7 +228,7 @@ impl<W: CarrierWriter> OwnerRequestWriter<W> {
 fn coalesced_body_payload_split(chunk: &[u8]) -> Option<usize> {
     let bytes: [u8; RECORD_HEADER_LEN] = chunk.get(..RECORD_HEADER_LEN)?.try_into().ok()?;
     let header = RecordHeader::decode(bytes).ok()?;
-    if header.kind() != RecordKind::Body {
+    if !is_body_code(header.kind().code()) {
         return None;
     }
     let declared = usize::try_from(header.payload_len()).ok()?;
@@ -231,6 +262,7 @@ impl<W: CarrierWriter> CarrierWriter for OwnerRequestWriter<W> {
     fn data(&mut self, data: Bytes) -> impl Future<Output = Result<(), CarrierClosed>> + Send {
         async move {
             if let Err(error) = self.validate(&data) {
+                self.verdict.note_reader_error("request", error);
                 self.fail(error.code()).await;
                 return Err(CarrierClosed);
             }
@@ -275,6 +307,7 @@ pub(crate) struct OwnerResponseWriter<W> {
     verdict: Arc<OwnerVerdict>,
     /// The owner→device direction, reset with the owner's detail.
     other: FrameSender,
+    body_zstd: bool,
 }
 
 impl<W: CarrierWriter> OwnerResponseWriter<W> {
@@ -292,14 +325,24 @@ impl<W: CarrierWriter> OwnerResponseWriter<W> {
             method,
             verdict,
             other,
+            body_zstd: false,
         }
+    }
+
+    /// As [`OwnerRequestWriter::with_body_zstd`], for the response.
+    #[must_use]
+    pub(crate) fn with_body_zstd(mut self, body_zstd: bool) -> Self {
+        self.body_zstd = body_zstd;
+        self
     }
 
     fn validate(&mut self, chunk: &[u8]) -> Result<(), HttpErrorCode> {
         if self.reader.is_none() {
             // A response can only answer a request head the owner validated.
             let method = (*self.method.borrow()).ok_or(HttpErrorCode::BadRecord)?;
-            self.reader = Some(ResponseReader::new(self.policy.clone(), method));
+            self.reader = Some(
+                ResponseReader::new(self.policy.clone(), method).with_body_zstd(self.body_zstd),
+            );
         }
         let Some(reader) = self.reader.as_mut() else {
             return Err(HttpErrorCode::BadRecord);
@@ -309,7 +352,10 @@ impl<W: CarrierWriter> OwnerResponseWriter<W> {
             match reader.read(&mut input) {
                 Ok(Some(_)) => {}
                 Ok(None) => return Ok(()),
-                Err(error) => return Err(error.code()),
+                Err(error) => {
+                    self.verdict.note_reader_error("response", error);
+                    return Err(error.code());
+                }
             }
         }
     }
@@ -1007,6 +1053,281 @@ mod tests {
                 self.reached.notify_waiters();
                 released.await;
             })
+        }
+    }
+
+    /// A BODY_ZSTD record as an ingress sends it, except that the payload is
+    /// not a zstd frame: the owner checks the header and nothing else.
+    fn zstd_record(raw: usize, payload: usize) -> Vec<u8> {
+        let mut out = RecordHeader::new_body_zstd(raw, payload)
+            .expect("valid lengths")
+            .encode()
+            .to_vec();
+        out.resize(RECORD_HEADER_LEN + payload, 0xa5);
+        out
+    }
+
+    fn request_head(policy: &RequestPolicy, body_length: Option<u64>) -> Vec<u8> {
+        let head = RequestHead {
+            method: Method::Post,
+            path: "/echo".into(),
+            query: String::new(),
+            http_version: HttpVersion::Http11,
+            headers: vec![],
+            body_length,
+        };
+        let mut out = Vec::new();
+        encode_request_head(&head, policy, &mut out).unwrap();
+        out
+    }
+
+    fn response_head(policy: &ResponsePolicy, body_length: Option<u64>) -> Vec<u8> {
+        let head = ResponseHead {
+            status: 200,
+            headers: vec![],
+            body_length,
+        };
+        let mut out = Vec::new();
+        encode_response_head(&head, policy, Method::Post, &mut out).unwrap();
+        out
+    }
+
+    /// Relay `wire` in `chunk`-byte pieces, then FIN, and return the bytes
+    /// and events the far side saw and the owner's verdict.
+    async fn relay(
+        response: bool,
+        body_zstd: bool,
+        wire: &[u8],
+        chunk: usize,
+    ) -> (Vec<u8>, Vec<String>, Option<ResetDetail>) {
+        async fn drive<W: CarrierWriter>(mut writer: W, wire: &[u8], chunk: usize) {
+            for piece in wire.chunks(chunk) {
+                if writer.data(Bytes::copy_from_slice(piece)).await.is_err() {
+                    return;
+                }
+            }
+            let _ = writer.finish().await;
+        }
+        let (request_policy, response_policy) = policies();
+        let mut far = Recorder::default();
+        let verdict = Arc::new(OwnerVerdict::default());
+        let (other, _other_rx, _) = channel(1 << 16);
+        if response {
+            let writer = OwnerResponseWriter::new(
+                far.clone(),
+                response_policy,
+                watch::channel(Some(Method::Post)).1,
+                Arc::clone(&verdict),
+                other,
+            )
+            .with_body_zstd(body_zstd);
+            drive(writer, wire, chunk).await;
+        } else {
+            let writer = OwnerRequestWriter::new(
+                far.clone(),
+                request_policy,
+                watch::channel(None).0,
+                None,
+                Arc::clone(&verdict),
+                None,
+                other,
+            )
+            .with_body_zstd(body_zstd);
+            drive(writer, wire, chunk).await;
+        }
+        (far.bytes(), far.events(), verdict.get())
+    }
+
+    #[tokio::test]
+    async fn compressed_records_pass_the_owner_unread_and_unchanged() {
+        let (request_policy, response_policy) = policies();
+        for response in [false, true] {
+            // Mixed kinds, at both ends of the allowed sizes.
+            let mut wire = if response {
+                response_head(&response_policy, Some(512 + 40 + 16384))
+            } else {
+                request_head(&request_policy, Some(512 + 40 + 16384))
+            };
+            wire.extend(zstd_record(512, 16));
+            encode_body(&[7; 40], &mut wire);
+            wire.extend(zstd_record(16384, 16383));
+            wire.extend_from_slice(&END_RECORD);
+            for chunk in [1, 7, 4096, wire.len()] {
+                let (bytes, events, verdict) = relay(response, true, &wire, chunk).await;
+                assert_eq!(bytes, wire, "response={response} chunk={chunk}");
+                assert_eq!(events.last().map(String::as_str), Some("fin"));
+                assert_eq!(verdict, None);
+            }
+        }
+    }
+
+    /// One case for each way a compressed record can be refused. Nothing
+    /// from the refused chunk reaches the far side.
+    #[tokio::test]
+    async fn a_refused_compressed_record_never_reaches_the_far_side() {
+        use Execution::{NotDispatched, Unknown};
+        let (request_policy, response_policy) = policies();
+        let raw_header = |raw: u16, payload: u32| {
+            let mut out = vec![0x05, 0];
+            out.extend(raw.to_be_bytes());
+            out.extend(payload.to_be_bytes());
+            out
+        };
+        let limit = 1 << 20;
+        let over_limit: Vec<u8> = (0..=limit / 16384)
+            .flat_map(|_| zstd_record(16384, 512))
+            .collect();
+        for (label, body_zstd, headed, declared, record, code) in [
+            (
+                "not negotiated",
+                false,
+                true,
+                None,
+                zstd_record(512, 100),
+                HttpErrorCode::BadRecord,
+            ),
+            (
+                "too small",
+                true,
+                true,
+                None,
+                raw_header(511, 100),
+                HttpErrorCode::BadRecord,
+            ),
+            (
+                "too large",
+                true,
+                true,
+                None,
+                raw_header(16385, 1000),
+                HttpErrorCode::BadRecord,
+            ),
+            (
+                "not smaller",
+                true,
+                true,
+                None,
+                raw_header(512, 512),
+                HttpErrorCode::BadRecord,
+            ),
+            (
+                "ratio",
+                true,
+                true,
+                None,
+                raw_header(16384, 511),
+                HttpErrorCode::BadRecord,
+            ),
+            (
+                "before the head",
+                true,
+                false,
+                None,
+                zstd_record(512, 100),
+                HttpErrorCode::BadRecord,
+            ),
+            // The original size counts, not the bytes on the wire.
+            (
+                "declared length",
+                true,
+                true,
+                Some(600),
+                zstd_record(601, 100),
+                HttpErrorCode::LengthMismatch,
+            ),
+            (
+                "body limit",
+                true,
+                true,
+                None,
+                over_limit,
+                HttpErrorCode::BodyLimit,
+            ),
+        ] {
+            for response in [false, true] {
+                let head = match (headed, response) {
+                    (false, _) => Vec::new(),
+                    (true, false) => request_head(&request_policy, declared),
+                    (true, true) => response_head(&response_policy, declared),
+                };
+                let mut wire = head.clone();
+                wire.extend(&record);
+                // The head in its own chunk, then the record's header alone:
+                // the refusal must not wait for the payload.
+                let chunk = if headed { head.len() } else { wire.len() };
+                let (bytes, events, verdict) = relay(response, body_zstd, &wire, chunk).await;
+                let detail = verdict.unwrap_or_else(|| panic!("{label}: relayed"));
+                assert_eq!(detail.code, code, "{label} response={response}");
+                let execution = if response || headed {
+                    Unknown
+                } else {
+                    NotDispatched
+                };
+                assert_eq!(detail.execution, execution, "{label} response={response}");
+                assert!(
+                    events
+                        .last()
+                        .is_some_and(|event| event.starts_with("reset:")),
+                    "{label}: {events:?}"
+                );
+                assert!(!events.iter().any(|event| event == "fin"), "{label}");
+                assert!(wire.starts_with(&bytes), "{label}");
+                assert!(bytes.len() < wire.len(), "{label}");
+            }
+        }
+    }
+
+    /// The fixture holds must stop inside a compressed record exactly where
+    /// they stop inside a plain one.
+    #[tokio::test]
+    async fn an_armed_hold_stops_inside_a_compressed_record() {
+        let record = zstd_record(4096, 200);
+        for (point, chunks, held) in [
+            (
+                HttpRelayHoldPoint::InsideBodyHeader { bytes: 3 },
+                vec![&record[..8], &record[8..]],
+                3,
+            ),
+            (
+                HttpRelayHoldPoint::InsideBodyPayload,
+                vec![&record[..8], &record[8..]],
+                8 + 100,
+            ),
+            // Header and payload in one chunk.
+            (
+                HttpRelayHoldPoint::InsideBodyPayload,
+                vec![&record[..]],
+                8 + 100,
+            ),
+        ] {
+            let (request_policy, _) = policies();
+            let mut actor = Recorder::default();
+            let hold = Arc::new(TestHold::default());
+            let (to_ingress, _rx, _) = channel(1 << 16);
+            let mut writer = OwnerRequestWriter::new(
+                actor.clone(),
+                request_policy.clone(),
+                watch::channel(None).0,
+                Some(Arc::clone(&hold) as Arc<dyn HttpRelayInterposer>),
+                Arc::new(OwnerVerdict::default()),
+                None,
+                to_ingress,
+            )
+            .with_body_zstd(true);
+            let head = request_head(&request_policy, None);
+            writer.data(Bytes::from(head.clone())).await.unwrap();
+            assert!(hold.arm(point));
+            let chunks: Vec<Bytes> = chunks.into_iter().map(Bytes::copy_from_slice).collect();
+            let task = tokio::spawn(async move {
+                for chunk in chunks {
+                    writer.data(chunk).await.unwrap();
+                }
+            });
+            hold.reached().await;
+            assert_eq!(actor.bytes().len(), head.len() + held, "{point:?}");
+            hold.release();
+            task.await.unwrap();
+            assert_eq!(actor.bytes()[head.len()..], record[..], "{point:?}");
         }
     }
 

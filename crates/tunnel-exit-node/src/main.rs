@@ -143,6 +143,9 @@ struct ConnectStatusResult {
     /// Size and pressure of the control writer queue.  Added within schema
     /// version 1.
     control_queue: tunnel_exit_node::ControlQueueCounts,
+    /// Compression of HTTP bodies inside the tunnel.  Added within schema
+    /// version 1.
+    http_body_zstd: tunnel_exit_node::HttpBodyZstdCounts,
     recovery_attempt: Option<u64>,
     recovery_attempt_started_at_ms: Option<u64>,
     recovery_attempt_deadline_ms: Option<u64>,
@@ -1149,6 +1152,7 @@ fn connect_status_result(status: &tunnel_exit_node::ConnectionStatus) -> Connect
         unneeded_resets: status.unneeded_resets,
         candidate_warm: status.candidate_warm,
         control_queue: status.control_queue,
+        http_body_zstd: status.http_body_zstd,
         recovery_attempt: status.recovery_attempt,
         recovery_attempt_started_at_ms: status.recovery_attempt_started_at_ms,
         recovery_attempt_deadline_ms: status.recovery_attempt_deadline_ms,
@@ -1699,6 +1703,7 @@ mod tests {
             "unneeded_resets",
             "candidate_warm",
             "control_queue",
+            "http_body_zstd",
             "recovery_attempt",
             "recovery_attempt_started_at_ms",
             "recovery_attempt_deadline_ms",

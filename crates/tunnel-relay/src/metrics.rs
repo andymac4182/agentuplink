@@ -43,6 +43,7 @@ use tokio::sync::Semaphore;
 
 use crate::{
     RelayHandle,
+    body_zstd::{HopOutcome, SessionOutcome, StreamOutcome},
     health::ReadinessChecks,
     http::exit_wait::{ExitWaitTotals, WaitOutcome},
     peer_runtime::PeerRuntime,
@@ -352,6 +353,10 @@ pub(crate) struct MetricsInput<'a> {
     pub(crate) late_resets: u64,
     /// Proxy calls that found their exit full (M6-C829).
     pub(crate) exit_waits: ExitWaitTotals,
+    /// Process-wide body compression work.
+    pub(crate) body_zstd: tunnel_http_bridge::BodyZstdTotals,
+    /// Why sessions, streams and relay hops use it or not.
+    pub(crate) body_zstd_outcomes: crate::body_zstd::OutcomeTotals,
     pub(crate) consumer_refusals: BTreeMap<(&'static str, &'static str), u64>,
     /// What came of checks for managed devices, by outcome.
     pub(crate) managed_devices: Vec<(&'static str, u64)>,
@@ -791,6 +796,115 @@ fn render_rotation_freeze_times(out: &mut Writer, times: &crate::actor::Rotation
             "tunnel_relay_rotation_freeze_unfinished_total",
             &[("outcome", outcome)],
             total.count,
+        );
+    }
+}
+
+/// Body compression. Byte totals are for the whole process only: a pair for
+/// one stream or tenant would show how well its content compressed.
+fn render_body_zstd(
+    out: &mut Writer,
+    totals: &tunnel_http_bridge::BodyZstdTotals,
+    outcomes: &crate::body_zstd::OutcomeTotals,
+) {
+    for (name, help, compress, expand) in [
+        (
+            "tunnel_relay_http_body_zstd_raw_bytes_total",
+            "Original HTTP body bytes in BODY_ZSTD records. In a relay, compress is the request direction and expand the response. A process that also hosts an exit reports both together.",
+            totals.compress_raw_bytes,
+            totals.expand_raw_bytes,
+        ),
+        (
+            "tunnel_relay_http_body_zstd_wire_bytes_total",
+            "Bytes the same BODY_ZSTD records took on the wire: payload plus 8 bytes each.",
+            totals.compress_wire_bytes,
+            totals.expand_wire_bytes,
+        ),
+        (
+            "tunnel_relay_http_body_zstd_records_total",
+            "BODY_ZSTD records made or expanded.",
+            totals.compress_records,
+            totals.expand_records,
+        ),
+    ] {
+        out.family(name, "counter", help);
+        out.sample(name, &[("direction", "compress")], compress);
+        out.sample(name, &[("direction", "expand")], expand);
+    }
+    let untried = [
+        ("short_body", totals.untried_short_bodies),
+        ("compressed_type", totals.untried_compressed_types),
+        ("short_chunk", totals.untried_short_chunks),
+    ];
+    let misses = [
+        ("little_saving", totals.misses_little_saving),
+        ("over_ratio", totals.misses_over_ratio),
+        ("compressor_failed", totals.misses_compressor_failed),
+        ("unexpected_frame", totals.misses_unexpected_frame),
+    ];
+    let failures = [
+        ("corrupt", totals.corrupt_failures),
+        ("local", totals.local_failures),
+        ("header", totals.header_failures),
+        ("not_negotiated", totals.not_negotiated_failures),
+    ];
+    for (name, help, reasons) in [
+        (
+            "tunnel_relay_http_body_zstd_untried_total",
+            "What was sent plain without trying it, on streams that agreed to BODY_ZSTD: bodies that declare under 512 bytes (short_body) or a compressed format (compressed_type), and chunks under 512 bytes (short_chunk).",
+            untried.as_slice(),
+        ),
+        (
+            "tunnel_relay_http_body_zstd_misses_total",
+            "Pieces of an HTTP body that were tried and sent plain: they saved under a sixteenth (little_saving), shrank beyond the 32:1 limit (over_ratio), zstd failed here, usually for lack of memory (compressor_failed), or it wrote a frame the receiver would refuse (unexpected_frame).",
+            &misses,
+        ),
+        (
+            "tunnel_relay_http_body_zstd_failures_total",
+            "Received BODY_ZSTD records that ended their call: a bad payload (corrupt), no decompressor in this process (local), a header that breaks a size or ratio limit (header), or a stream that did not agree to them (not_negotiated).",
+            &failures,
+        ),
+    ] {
+        out.family(name, "counter", help);
+        for (reason, total) in reasons {
+            out.sample(name, &[("reason", reason)], *total);
+        }
+    }
+    out.family(
+        "tunnel_relay_http_body_zstd_sessions_total",
+        "counter",
+        "Device sessions admitted, by whether BODY_ZSTD was selected or why not.",
+    );
+    for (outcome, total) in SessionOutcome::ALL.into_iter().zip(outcomes.sessions) {
+        out.sample(
+            "tunnel_relay_http_body_zstd_sessions_total",
+            &[("outcome", outcome.label())],
+            total,
+        );
+    }
+    out.family(
+        "tunnel_relay_http_body_zstd_streams_total",
+        "counter",
+        "HTTP OPENs queued, by whether BODY_ZSTD was selected or why not.",
+    );
+    for (outcome, total) in StreamOutcome::ALL.into_iter().zip(outcomes.streams) {
+        out.sample(
+            "tunnel_relay_http_body_zstd_streams_total",
+            &[("outcome", outcome.label())],
+            total,
+        );
+    }
+    out.family(
+        "tunnel_relay_http_body_zstd_hops_total",
+        "counter",
+        "HTTP streams forwarded between relays, by this relay's role and whether BODY_ZSTD was selected or why not.",
+    );
+    for (outcome, total) in HopOutcome::ALL.into_iter().zip(outcomes.hops) {
+        let (role, label) = outcome.labels();
+        out.sample(
+            "tunnel_relay_http_body_zstd_hops_total",
+            &[("role", role), ("outcome", label)],
+            total,
         );
     }
 }
@@ -1315,6 +1429,7 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
     }
 
     render_exit_waits(&mut out, &input.exit_waits);
+    render_body_zstd(&mut out, &input.body_zstd, &input.body_zstd_outcomes);
     render_rotation_freeze_hold(&mut out, &snapshot.rotation_freeze_hold);
     render_warm_candidates(&mut out, &snapshot.warm_candidates);
     render_rotation_freeze_times(&mut out, &snapshot.rotation_freeze_times);
@@ -1497,6 +1612,8 @@ async fn scrape(State(state): State<MetricsState>) -> Response {
             .http_forward_diagnostics()
             .exit_waits()
             .totals(),
+        body_zstd: tunnel_http_bridge::body_zstd_totals(),
+        body_zstd_outcomes: state.handle.http_forward_diagnostics().body_zstd().totals(),
         consumer_refusals: consumer_refusals(),
         managed_devices: managed_devices(),
         public_edge: public_edge(),

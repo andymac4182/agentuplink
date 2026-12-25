@@ -633,6 +633,9 @@ pub(crate) struct HttpStreamRegistration {
     pub(crate) terminal: watch::Receiver<Option<StreamTeardownCause>>,
     pub(crate) result_status: watch::Receiver<Option<ResultDetail>>,
     pub(crate) freeze: PauseSignal,
+    /// The OPEN carried the BODY_ZSTD marker, so both ends of this stream
+    /// may send those records.
+    pub(crate) body_zstd: bool,
 }
 
 /// Only a pre-dispatch decision can return a wait. The caller still

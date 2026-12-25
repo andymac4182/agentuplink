@@ -210,6 +210,10 @@ pub struct SessionStatus {
     /// version 1; an older supervisor omits it, and absent stays absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_queue: Option<crate::ControlQueueCounts>,
+    /// Compression of HTTP bodies inside the tunnel.  Added within schema
+    /// version 1; absent stays absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_body_zstd: Option<crate::HttpBodyZstdCounts>,
     pub streams: usize,
     pub open_journal_entries: usize,
     pub emitted_sequences: u64,
@@ -297,6 +301,7 @@ impl From<&crate::ConnectionStatus> for SessionStatus {
             unneeded_resets: status.unneeded_resets,
             candidate_warm: Some(status.candidate_warm),
             control_queue: Some(status.control_queue),
+            http_body_zstd: Some(status.http_body_zstd),
             streams: status.streams,
             open_journal_entries: status.open_journal_entries,
             emitted_sequences: status.emitted_sequences,
@@ -1347,6 +1352,7 @@ mod m7c168_tests {
         session.remove("open_refusals_sent");
         assert!(session.remove("candidate_warm").is_some());
         assert!(session.remove("control_queue").is_some());
+        assert!(session.remove("http_body_zstd").is_some());
         let older: IpcResponse = serde_json::from_value(value.clone()).expect("older parses");
         let older = serde_json::to_value(&older).expect("value");
         assert!(
@@ -1356,6 +1362,7 @@ mod m7c168_tests {
         );
         assert!(older["result"]["session"].get("candidate_warm").is_none());
         assert!(older["result"]["session"].get("control_queue").is_none());
+        assert!(older["result"]["session"].get("http_body_zstd").is_none());
         // Absent stays absent: an older supervisor's silence must not be
         // re-printed as eight zeros, which would read as "no refusals".
         assert!(

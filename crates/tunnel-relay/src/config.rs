@@ -119,6 +119,10 @@ pub struct RelayLimits {
     pub http_open_reservations: bool,
     /// Select the same profile explicitly in SDK and TOML deployments.
     pub http_open_profile: HttpOpenProfile,
+    /// Compress HTTP bodies between this relay and an exit that offers it,
+    /// for `http-proxy-v1` services whose catalog record asks for it. New
+    /// sessions only. Off by default.
+    pub http_body_zstd: bool,
     pub operation_timeout: Duration,
 }
 
@@ -141,6 +145,7 @@ impl Default for RelayLimits {
             http_window_large_pool: false,
             http_open_reservations: false,
             http_open_profile: HttpOpenProfile::Standard,
+            http_body_zstd: false,
             operation_timeout: Duration::from_secs(30),
         }
     }
@@ -1054,6 +1059,11 @@ pub struct ServeConfig {
     /// stream and admission limits below.
     #[serde(default)]
     pub http_open_profile: HttpOpenProfile,
+    /// Compress HTTP bodies between this relay and its exits, for
+    /// `http-proxy-v1` services that opted in. Off by default. Setting it to
+    /// false and restarting takes the decoder out of use.
+    #[serde(default)]
+    pub http_body_zstd: bool,
     #[serde(default)]
     pub rotation: RotationConfig,
     /// M7 is opt-in.  Absence preserves the existing M1/M2 configuration
@@ -1587,6 +1597,7 @@ impl ServeConfig {
         limits.http_window_large_pool = self.http_window_large_pool;
         limits.http_open_reservations = self.http_open_reservations;
         limits.http_open_profile = self.http_open_profile;
+        limits.http_body_zstd = self.http_body_zstd;
     }
 
     /// Resolve the authoritative endpoint only when opening a connection.
@@ -3417,6 +3428,34 @@ profiles = ["http-proxy-v1"]
                 "{value}"
             );
         }
+    }
+
+    #[test]
+    fn body_compression_is_off_until_the_operator_turns_it_on() {
+        assert!(!RelayLimits::default().http_body_zstd);
+        for (line, expected) in [
+            ("", false),
+            ("http_body_zstd = false\n", false),
+            ("http_body_zstd = true\n", true),
+        ] {
+            let config = ServeConfig::parse(&format!("{line}{}", valid_toml())).unwrap();
+            let mut limits = RelayLimits::default();
+            config.apply_limits(&mut limits);
+            assert_eq!(limits.http_body_zstd, expected, "{line:?}");
+            limits.validate().expect("valid limits");
+        }
+        for value in ["\"true\"", "1", "\"v1\""] {
+            let input = format!("http_body_zstd = {value}\n{}", valid_toml());
+            assert!(ServeConfig::parse(&input).is_err(), "{value}");
+        }
+    }
+
+    #[cfg(feature = "public")]
+    #[test]
+    fn public_listeners_never_compress_bodies() {
+        let input = format!("http_body_zstd = true\n{}", valid_toml());
+        let config = ServeConfig::parse(&input).unwrap();
+        assert!(!crate::public::edge_limits(&config).http_body_zstd);
     }
 
     #[test]

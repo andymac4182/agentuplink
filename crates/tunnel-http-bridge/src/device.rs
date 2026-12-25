@@ -318,6 +318,7 @@ async fn request_pump(
                         Ok(Some(event)) => event,
                         Ok(None) => break,
                         Err(error) => {
+                            exchange.note_reader_error(error);
                             exchange.abort(error.code());
                             break 'frames Exit::Local;
                         }
@@ -362,8 +363,9 @@ async fn request_pump(
                             match collector.push(fragment) {
                                 None => continue,
                                 Some(Ok(chunk)) => chunk,
-                                Some(Err(error)) => {
-                                    exchange.abort(error.code());
+                                Some(Err(refusal)) => {
+                                    exchange.note_refused_record(refusal);
+                                    exchange.abort(refusal.code());
                                     break 'frames Exit::Local;
                                 }
                             }

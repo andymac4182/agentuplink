@@ -917,6 +917,8 @@ agentuplink-load local --profiles small --selector a --connection h2 \
 | `upload` | POST | 1 MiB | 256 B | 16 | 4 |
 | `download` | GET | 0 | 4 MiB | 8 | 4 |
 
+Bodies are opaque test data. They do not show what [body compression](http-proxy.md#compress-bodies-inside-the-tunnel) saves: leave it off for these runs, and do not compare a run with it on against one with it off. A JSON payload kind for that purpose is not built yet (M6-C833).
+
 Reply sizes exclude a small receipt identifying the exit and request.
 Counts apply per profile and concurrency level. The default is at least one
 call per worker. Local defaults are 1, 8 and 32 workers. Both shared routes

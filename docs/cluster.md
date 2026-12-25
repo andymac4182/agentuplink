@@ -398,6 +398,17 @@ private profile header never comes from the client. Upgrade the cluster as
 a unit. An old owner cannot acknowledge this profile, so admission fails
 before any 9P request crosses the peer link.
 
+A forwarded HTTP stream can carry [compressed bodies](protocol.md#compressed-http-bodies-m6-c828)
+only when both relays agree. The ingress asks with the private header
+`x-agent-tunnel-body-zstd: v1`. The owner checks its own catalog record and
+device session, and answers `200` with the same header when it adds the marker
+to OPEN. The ingress compresses only after that answer. The owner checks record
+headers and original sizes and forwards the record bytes unchanged; it never
+expands them. A missing answer means plain bodies, which is what an older relay
+on either side gives, so this header needs no lockstep upgrade. An unknown or
+repeated value counts as missing and logs a warning. The header never comes
+from the client.
+
 These are transport bridge routes, not arbitrary HTTP proxies. The request envelope has a version, request ID, source node/boot identity, destination owner token, tenant/device/service scope, principal and grant version, deadline, remaining hop count, and adapter metadata. Derive source identity from mTLS and compare it to the envelope. Reject a requested destination different from this authenticated owner.
 
 The owner rechecks the durable authorization/grant snapshot and local owner state; mTLS authenticates the forwarding server, not the originating user. In the initial token-based consumer profile, forward the independently verifiable consumer access token only to the owner over mTLS; the owner validates issuer, gateway audience, expiry, and requested scope itself. A future browser-session profile must define its verifiable internal delegation separately. Never forward that consumer credential to the device. Only allowlisted request/response headers and content types cross service bridges; strip hop-by-hop, caller-forged internal, and upstream credential headers.

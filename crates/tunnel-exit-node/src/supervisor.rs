@@ -2699,6 +2699,7 @@ fn should_emit_connect_status(
             || previous.recoveries_completed != current.recoveries_completed
             || previous.late_candidate_readiness_ignored
                 != current.late_candidate_readiness_ignored
+            || previous.http_body_zstd.problems() != current.http_body_zstd.problems()
             || previous.recovery_attempt != current.recovery_attempt
             || previous.recovery_attempt_started_at_ms != current.recovery_attempt_started_at_ms
             || previous.recovery_attempt_deadline_ms != current.recovery_attempt_deadline_ms
@@ -3459,6 +3460,42 @@ mod tests {
             ConnectStatusEmitter::new(&before).observe(&status, tokio::time::Instant::now()),
             "a first new refusal count emits a connect-status event"
         );
+    }
+
+    /// The first compression problem of a kind prints one event. Repeats and
+    /// ordinary traffic print none.
+    #[test]
+    fn a_first_compression_problem_emits_one_status_event() {
+        let status = crate::ConnectionStatus {
+            session_id: Some("session".to_owned()),
+            control_local_addr: Some("127.0.0.1:1".parse().expect("address")),
+            ..crate::ConnectionStatus::default()
+        };
+        let mut emitter = ConnectStatusEmitter::new(&status);
+        type Count = fn(&mut crate::HttpBodyZstdCounts) -> &mut u64;
+        let steps: [(Count, bool); 12] = [
+            (|counts| &mut counts.streams_on, false),
+            (|counts| &mut counts.misses_over_ratio, false),
+            (|counts| &mut counts.untried_short_chunks, false),
+            (|counts| &mut counts.markers_not_selected, true),
+            (|counts| &mut counts.markers_not_selected, false),
+            (|counts| &mut counts.markers_unknown, true),
+            (|counts| &mut counts.corrupt_records, true),
+            (|counts| &mut counts.corrupt_records, false),
+            (|counts| &mut counts.local_failures, true),
+            (|counts| &mut counts.misses_compressor_failed, true),
+            (|counts| &mut counts.bad_headers, true),
+            (|counts| &mut counts.not_negotiated_records, true),
+        ];
+        let mut current = status;
+        for (step, (count, printed)) in steps.into_iter().enumerate() {
+            *count(&mut current.http_body_zstd) += 1;
+            assert_eq!(
+                emitter.observe(&current, tokio::time::Instant::now()),
+                printed,
+                "step {step}"
+            );
+        }
     }
 
     // ---------------------------------------------- bounded stop-path waits

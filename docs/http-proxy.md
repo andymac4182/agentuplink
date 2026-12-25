@@ -403,6 +403,29 @@ tunnel-relay set-grant --config /etc/agent-tunnel/relay.toml \
 
 Add the new service UUID and fixed origin to the device export. The caller changes only `X-Service-ID` and sends no destination header.
 
+## Compress bodies inside the tunnel
+
+Bodies can cross the tunnel compressed with zstd. The origin and the caller still see the original bytes and headers. It is off until three switches agree:
+
+| Where | Setting | Default |
+| --- | --- | --- |
+| Relay configuration, top level | `http_body_zstd = true` | off |
+| Catalog service record | `http_body_zstd = true` | off |
+| Exit configuration, `[limits]` | `http_body_zstd = true` | on |
+
+Only `http-proxy-v1` services can opt in. In a cluster, set the relay switch on every relay: a call stays plain if the relay it enters or the relay that owns the exit has it off. Restart the relay or exit after a change; the setting applies to new sessions.
+
+**Do not opt in a service whose bodies mix secrets with text that an outsider can choose.** The length of a compressed piece depends on both. Someone who can see tunnel traffic sizes, choose the text and repeat the call can learn the secret. The tunnel cannot detect this.
+
+What to expect:
+
+- Only the leg between relay and exit gets smaller. Calls from the client to the relay, and from the exit to the origin, do not change.
+- It helps most when the connection cannot yet carry a whole body in one round trip: a new connection, a long distance or a large body.
+- Pieces under 512 bytes, such as single chat tokens, go plain. So do images, archives and other content that is compressed already.
+- Request and response size limits apply to the original size.
+
+[Metrics and how to switch it off](operator.md#compressed-http-bodies)
+
 ## Retry rules and limitations
 
 The relay and device do not replay an accepted request. A break or timeout can leave an upstream side effect ambiguous. A refusal marked retryable may include a bounded hint for an admission or rotation condition. Retry only before dispatch and only when the application can prove replay is safe. The client never follows redirects or forwards cookies or credentials. A grant covers all supported methods and paths on the selected origin. Expose only a service suitable for that caller.

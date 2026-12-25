@@ -362,8 +362,9 @@ pub struct HttpLiveHopRecord {
 }
 
 /// A payload-free record-grammar position of one direction: counters of the
-/// record headers seen and where the byte stream stops.  Nothing here is
-/// derived from a payload octet.
+/// record headers seen and where the byte stream stops.  No payload octet
+/// is kept, but on a stream with BODY_ZSTD records the byte counts are of
+/// compressed records, so they depend on how well the content compressed.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct HttpRecordPosition {
     pub heads: u32,
@@ -560,6 +561,10 @@ pub struct HttpExchangeRecord {
     /// The transport progress budget that expired at this endpoint, when
     /// one did: `first_head`, `record`, `credit_stall` or `fin_after_end`.
     pub progress_expired: Option<&'static str>,
+    /// `on` or `off`: whether the call could use compressed body records. If
+    /// one of them ended the call here, the reason instead: `corrupt`,
+    /// `local`, `header` or `not_negotiated`.
+    pub body_zstd: &'static str,
 }
 
 /// The retained diagnostic snapshot.
@@ -728,6 +733,7 @@ fn encode_exchange(value: &HttpExchangeRecord) -> WordWriter {
     record.opt_label(&LABELS, value.error_code);
     record.label(&LABELS, value.execution);
     record.opt_label(&LABELS, value.progress_expired);
+    record.label(&LABELS, value.body_zstd);
     record
 }
 
@@ -751,6 +757,7 @@ fn decode_exchange(mut record: WordReader) -> Option<HttpExchangeRecord> {
         error_code: record.opt_label(&LABELS)?,
         execution: record.label(&LABELS)?,
         progress_expired: record.opt_label(&LABELS)?,
+        body_zstd: record.label(&LABELS)?,
     })
 }
 
@@ -836,6 +843,7 @@ struct Shared {
     principal_sessions_end_unsupported: AtomicU64,
     exit_waits: crate::http::exit_wait::ExitWaitCounters,
     http_proxy_local_heads: AtomicU64,
+    body_zstd: crate::body_zstd::Outcomes,
     http_proxy_local_stage_microseconds: [AtomicU64; HTTP_PROXY_LOCAL_STAGES.len()],
     hop_aggregate_send_high_water: AtomicU64,
     hop_aggregate_receive_high_water: AtomicU64,
@@ -859,6 +867,7 @@ impl Default for Shared {
             principal_sessions_end_unsupported: AtomicU64::new(0),
             exit_waits: crate::http::exit_wait::ExitWaitCounters::default(),
             http_proxy_local_heads: AtomicU64::new(0),
+            body_zstd: crate::body_zstd::Outcomes::default(),
             http_proxy_local_stage_microseconds: [const { AtomicU64::new(0) };
                 HTTP_PROXY_LOCAL_STAGES.len()],
             hop_aggregate_send_high_water: AtomicU64::new(0),
@@ -1063,6 +1072,11 @@ impl HttpForwardDiagnostics {
     /// Proxy calls of this relay that found their exit full.
     pub(crate) fn exit_waits(&self) -> &crate::http::exit_wait::ExitWaitCounters {
         &self.inner.exit_waits
+    }
+
+    /// Why sessions, streams and relay hops use BODY_ZSTD records or not.
+    pub(crate) fn body_zstd(&self) -> &crate::body_zstd::Outcomes {
+        &self.inner.body_zstd
     }
 
     pub(crate) fn local_proxy_totals(&self) -> LocalProxyTotals {
@@ -1382,6 +1396,7 @@ mod tests {
             error_code: Some("HTTP_UPSTREAM_TIMEOUT"),
             execution: "unknown",
             progress_expired: None,
+            body_zstd: "corrupt",
         };
         let rotation = HttpRotationObservation {
             stream_id: 9,

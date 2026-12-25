@@ -684,7 +684,7 @@ or evicts an earlier unexpired reply.
 
 ## Proposed binary data framing
 
-Each WebSocket binary message contains exactly one tunnel frame. WebSocket-level fragmentation is handled by the WebSocket library before tunnel parsing. Reject text frames and malformed lengths on the data socket. Compression is disabled initially to avoid uncontrolled decompression costs and cross-request compression state.
+Each WebSocket binary message contains exactly one tunnel frame. WebSocket-level fragmentation is handled by the WebSocket library before tunnel parsing. Reject text frames and malformed lengths on the data socket. WebSocket compression (`permessage-deflate`) stays disabled: it has uncontrolled decompression costs, and its state is shared between calls. The one compression this protocol allows is per record, inside the HTTP body encoding, with fixed size limits and no shared state: see [compressed HTTP bodies](#compressed-http-bodies-m6-c828).
 
 The proposed v1 header is 64 bytes, with unsigned integers in network byte order:
 
@@ -1351,6 +1351,17 @@ Proposed starting limits, to validate through load testing:
 Also require configurable per-tenant/per-principal connector counts, stream admission and operation rates, aggregate bandwidth, maximum queued bytes, idle lifetimes and global memory limits. Reject excess work with a retryable overload response before starting side effects. Limits have hard ceilings even if a peer advertises larger values.
 
 Schedule stream traffic fairly, with bounded priority for latency-sensitive actions. Large file transfers and screenshots cannot starve MCP replies or cancellation messages. Control queues themselves are bounded and rate-limited so control traffic cannot bypass quotas. A blocked adapter eventually exhausts its stream's credit, not the whole process's memory.
+
+### Compressed HTTP bodies (M6-C833)
+
+The [`BODY_ZSTD` record](http-forwarding.md#compressed-bodies) needs one agreement for the session and one for each stream.
+
+- **Session.** The exit lists `http-body-zstd-v1` once in HELLO. A relay with the feature on lists it once in WELCOME. The relay treats a repeated offer as no offer. The exit refuses the session if WELCOME selects the feature twice or without an offer.
+- **Stream.** The owner adds the metadata `http_body_zstd=v1` to the OPEN of an HTTP stream whose service opted in. It covers both directions for the life of the stream. A reserved opening includes it in the nonce, so the two ends cannot disagree about it.
+
+An older exit does not offer the feature and an older relay does not select it. Either way bodies travel as plain `BODY` records. The exit ignores a marker with another value, or on a session that did not select the feature, and counts it. Any `BODY_ZSTD` record on such a stream ends the call.
+
+DATA framing, sequences, fingerprints, credit and replay see only the record bytes. A replayed frame carries the same bytes as before; nothing is compressed again.
 
 ## Versioning and observability
 

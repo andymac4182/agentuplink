@@ -159,6 +159,7 @@ async fn m6_c427_live_reader_and_reset_signal_agree_after_reclamation() {
             terminal: watchers.terminal,
             result_status: watchers.result_status,
             freeze: watchers.freeze,
+            body_zstd: false,
         };
         // The fixture owns the real sequence and FORGET state. The handle
         // drops reads after release so the reader must consult its watches.

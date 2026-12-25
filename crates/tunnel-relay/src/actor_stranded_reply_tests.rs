@@ -250,6 +250,7 @@ async fn a_stranded_http_open_returns_shutdown() {
             grant(),
             expires(),
             super::HttpRoute::Local(super::HttpOpening::Ordinary),
+            false,
         ),
     )
     .await

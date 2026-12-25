@@ -206,6 +206,26 @@ impl H3PeerFixture {
             Arc<AtomicUsize>,
         ) -> H,
     {
+        Self::new_with_relay_limits(limits, crate::RelayLimits::default(), handler_factory).await
+    }
+
+    /// As [`Self::new_with_limits`], with the owner relay's own limits.
+    async fn new_with_relay_limits<H, F>(
+        limits: PeerTransportLimits,
+        relay_limits: crate::RelayLimits,
+        handler_factory: F,
+    ) -> Self
+    where
+        H: PeerRequestHandler,
+        F: FnOnce(
+            Arc<PeerRuntime>,
+            RelayHandle,
+            Arc<MemoryCatalog>,
+            Arc<OidcVerifier>,
+            DeviceIdentity,
+            Arc<AtomicUsize>,
+        ) -> H,
+    {
         let now = Utc::now();
         let fixture = catalog_fixture_with_sibling(now);
         let catalog = Arc::new(MemoryCatalog::new());
@@ -216,6 +236,7 @@ impl H3PeerFixture {
 
         let (oidc, consumer_token, consumer_signer) = oidc_fixture_with_signer();
         let mut options = RelayOptions::new(oidc.clone());
+        options.limits = relay_limits;
         options.node_id = DESTINATION_NODE.to_owned();
         options.boot_id = DESTINATION_BOOT.to_owned();
         options.deployment_incarnation = DEPLOYMENT_INCARNATION.to_owned();
@@ -4370,3 +4391,6 @@ mod peer_refusal_route_tests;
 
 #[path = "remote_data_keepalive_tests.rs"]
 mod remote_data_keepalive_tests;
+
+#[path = "body_zstd_route_tests.rs"]
+mod body_zstd_route_tests;

@@ -36,7 +36,7 @@ pub mod stream;
 pub mod websocket;
 
 pub use body::{BodyError, BodySender, ChannelBody};
-pub use body_zstd::{BodyZstdTotals, body_zstd_totals};
+pub use body_zstd::{BodyZstdRefusal, BodyZstdTotals, body_zstd_totals, count_refused_record};
 pub use carrier::{
     CarrierClosed, CarrierEvent, CarrierReader, CarrierWriter, HANDOFF_CAPACITY, InboundEnd,
     OutboundEnd, detail_from_reason, detail_from_status, pump_inbound, pump_outbound,

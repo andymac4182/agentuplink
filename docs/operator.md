@@ -2151,6 +2151,35 @@ overlap time, credit stalls, peer RTT and request latency are not measured
 yet, device TLS and session refusals are logged but not counted, and the
 peer-fault series count only what the relay's diagnostics already record.
 
+### Compressed HTTP bodies
+
+[HTTP proxy services can opt in](http-proxy.md#compress-bodies-inside-the-tunnel) to compressed bodies on the tunnel leg (M6-C833). Read there first which services must not. The relay's series, all prefixed `tunnel_relay_http_body_zstd_`:
+
+| Series | Counts |
+| --- | --- |
+| `raw_bytes_total{direction}`, `wire_bytes_total{direction}`, `records_total{direction}` | Compressed records, before and after compression. In a relay, `compress` is requests and `expand` is responses |
+| `misses_total{reason}` | Pieces tried and sent plain. `little_saving`: saved less than a sixteenth. `over_ratio`: shrank beyond the 32:1 limit, as very repetitive content does. `compressor_failed`: zstd failed here, usually for lack of memory. `unexpected_frame`: zstd wrote a form that the receiver would refuse |
+| `untried_total{reason}` | Sent plain without trying. `short_body`: the body declares under 512 bytes. `compressed_type`: an image, archive or other compressed format. `short_chunk`: the source gave under 512 bytes at once, as a stream of chat tokens does |
+| `failures_total{reason}` | Received records that ended their call. `corrupt`: bad content. `header`: a size or ratio limit was broken. `not_negotiated`: the stream had not agreed to compressed records. `local`: this process could not make a decompressor, usually for lack of memory |
+| `sessions_total{outcome}` | New exit sessions: `selected`, `relay_off`, `no_rotation`, `not_offered`, `offered_twice` |
+| `streams_total{outcome}` | HTTP streams this relay opened as owner: `selected`, `not_allowed`, `session_off` |
+| `hops_total{role,outcome}` | Streams forwarded between relays, at the `ingress` and at the `owner` |
+
+- Byte totals cover the whole process. There is no figure for one tenant or stream, because it would show how well that content compressed. A process that hosts a relay and an exit reports both together.
+- If nothing compresses, read `sessions_total` first (`relay_off` or `not_offered`), then `streams_total` (`not_allowed` means that the service did not opt in, or that the relay in front of the owner has its switch off).
+- If streams are `selected` and `records_total` still does not move, read `untried_total` and `misses_total`. They say whether the content was too small, already compressed or not worth it. A relay compresses requests, and only at the relay that the client called. Exits compress responses, so for those read the same counts in the exit's status.
+- A rising `corrupt`, `header` or `not_negotiated` count means a defective or hostile peer. Its calls fail with `HTTP_BAD_RECORD`. To find it, search the relay log for the phase `http_body_zstd_refused`. Each line has the tenant, device, reason, `role` and `direction`, with the session and stream at the relay that owns the exit, and the `request_id` of a forwarded call. `direction="response"` points at that device's exit; `request` points at the relay in front of the owner. Update or isolate that peer. There is no need to switch the feature off for everyone.
+- The relay writes at most 20 of these lines per reason in 10 seconds, and `suppressed` counts the rest. `AGENT_TUNNEL_HTTP_EXCHANGE_LOG=1` writes every one, and also adds `body_zstd` to each failed-exchange record.
+- An exit that refuses a request record prints `http-body-zstd-refused` on stderr with its session, stream and service, at most 5 lines per session in 10 seconds.
+- The exit reports its side in `connect-status` ([fields](runtime.md)).
+
+**After a zstd security advisory**, switch it off at both ends, because each end expands what the other sends:
+
+1. Set `http_body_zstd = false` in every relay configuration and restart the relays. They then neither select the feature nor expand a record.
+2. Set `limits.http_body_zstd = false` on exits that connect to a relay you do not control, and restart them.
+
+Calls carry on with plain bodies. No service record has to change.
+
 What an operator can read today:
 
 | Surface | Where | Content |

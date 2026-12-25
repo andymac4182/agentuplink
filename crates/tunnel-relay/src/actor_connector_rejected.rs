@@ -558,7 +558,7 @@ mod tests {
 }
 
 #[cfg(test)]
-pub(super) use tests::Captured;
+pub(crate) use tests::Captured;
 
 /// The real actor path: a connector REJECTED is logged at `info` with the
 /// connector's code, a reason category and the rotation phase, and never with

@@ -204,6 +204,7 @@ GATES = (
     Gate("M2", "verify-m2-faults", EVERY_KIND, min_snapshots=1, relay_debug=False),
     Gate("M2", "verify-cloudfront", EVERY_KIND, min_snapshots=1, relay_debug=False),
     Gate("M3", "verify-http-proxy", EVERY_KIND, min_snapshots=1, relay_debug=False),
+    Gate("M3", "verify-http-body-zstd", EVERY_KIND, min_snapshots=4),
     Gate("M3", "verify-m3-http-forward-real-path", EVERY_KIND),
     Gate("M3", "verify-m3-http-forward-rotation", EVERY_KIND),
     Gate("M3", "verify-m3-mcp-cloud-client", EVERY_KIND),

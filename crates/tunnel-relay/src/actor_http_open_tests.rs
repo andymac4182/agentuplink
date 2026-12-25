@@ -826,3 +826,216 @@ async fn only_an_unsent_request_is_proven_not_dispatched() {
         }
     }
 }
+
+fn body_zstd_marker(open: &Open) -> Option<&str> {
+    open.metadata
+        .get(tunnel_protocol::HTTP_BODY_ZSTD_KEY)
+        .map(String::as_str)
+}
+
+impl HttpFixture {
+    fn select_body_zstd(&mut self, session: bool, allow: bool) {
+        self.actor.session_mut(&self.key).unwrap().http_body_zstd = session;
+        self.allow_body_zstd = allow;
+    }
+
+    fn body_zstd_streams(&self) -> [u64; 3] {
+        self.actor
+            .http_forward_diagnostics
+            .body_zstd()
+            .totals()
+            .streams
+    }
+}
+
+/// The marker needs both the session and the caller, on a local and on a
+/// forwarded request alike.
+#[tokio::test]
+async fn an_open_names_body_zstd_only_when_the_session_and_the_service_allow_it() {
+    use crate::actor::HttpOpening;
+    let mut fixture = HttpFixture::new(1).await;
+    // The fixture's own first stream is not allowed.
+    assert_eq!(fixture.body_zstd_streams(), [0, 1, 0]);
+    let mut index = 1;
+    for opening in [HttpOpening::Proxy, HttpOpening::Ordinary] {
+        for (session, allow) in [(true, true), (true, false), (false, true), (false, false)] {
+            fixture.select_body_zstd(session, allow);
+            let before = fixture.body_zstd_streams();
+            let Ok(HttpAdmission::Admitted(registration)) =
+                fixture.start_http_request(index, opening).await
+            else {
+                panic!("the stream has room");
+            };
+            let ControlMessage::Open(open) = fixture.recv_control().await else {
+                panic!("expected OPEN");
+            };
+            let on = session && allow;
+            assert_eq!(body_zstd_marker(&open), on.then_some("v1"));
+            assert_eq!(registration.body_zstd, on);
+            let after = fixture.body_zstd_streams();
+            let counted = [0, 1, 2].map(|at| after[at] - before[at]);
+            assert_eq!(
+                counted,
+                [
+                    u64::from(on),
+                    u64::from(!allow),
+                    u64::from(allow && !session)
+                ]
+            );
+            fixture.registrations.push(registration);
+            index += 1;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_filesystem_open_never_names_body_zstd() {
+    let mut fixture = HttpFixture::new(0).await;
+    fixture.select_body_zstd(true, true);
+    let now = Utc::now();
+    let mut grant = fixture.grant(now);
+    grant
+        .permissions
+        .operations
+        .insert(crate::FS_SESSION_OPERATION.to_owned());
+    let consumer = AuthenticatedConsumer {
+        tenant_id: grant.tenant_id,
+        principal_id: grant.principal_id,
+    };
+    let (response, _reply) = oneshot::channel();
+    fixture.actor.open_consumer_stream(
+        consumer,
+        fixture.key.device_id,
+        grant.service_id,
+        grant,
+        now + Duration::seconds(30),
+        None,
+        StreamAdmissionReply::Fs {
+            response,
+            capabilities: "read".to_owned(),
+        },
+    );
+    let ControlMessage::Open(open) = fixture.recv_control().await else {
+        panic!("expected OPEN");
+    };
+    assert_eq!(body_zstd_marker(&open), None);
+    assert_eq!(fixture.body_zstd_streams(), [0; 3]);
+}
+
+/// The answer after a wait for capacity comes from the retried request, so it
+/// must still carry the caller's permission, and only that.
+#[tokio::test]
+async fn a_request_that_waited_for_capacity_keeps_its_body_zstd_permission() {
+    for allow in [true, false] {
+        let mut fixture = HttpFixture::new(1).await;
+        fixture.actor.options.limits.max_streams_per_device = 1;
+        fixture
+            .actor
+            .session_mut(&fixture.key)
+            .unwrap()
+            .http_openings = Reservations::negotiated_profile(true, true);
+        fixture.select_body_zstd(true, allow);
+        let mut options = fixture.actor.options.clone();
+        options.shutdown = tokio_util::sync::CancellationToken::new();
+        let mut handle = crate::actor::RelayHandle::spawn(options, fixture.actor.catalog.clone());
+        let _ = handle.shutdown().await;
+        handle.tx = fixture.actor.command_tx.clone();
+        handle.cancel = tokio_util::sync::CancellationToken::new();
+        handle.actor_completion = Default::default();
+        let grant = fixture.grant(Utc::now());
+        let consumer = AuthenticatedConsumer {
+            tenant_id: grant.tenant_id,
+            principal_id: grant.principal_id,
+        };
+        let waiting = tokio::spawn(async move {
+            handle
+                .open_http_stream(
+                    consumer,
+                    grant.device_id,
+                    grant.service_id,
+                    grant,
+                    Utc::now() + Duration::seconds(30),
+                    crate::actor::HttpRoute::Local(crate::actor::HttpOpening::Proxy),
+                    allow,
+                )
+                .await
+        });
+        let command = fixture.actor.rx.recv().await.unwrap();
+        fixture.actor.handle(command).await;
+        assert!(fixture.control_rx.is_empty(), "nothing opens while full");
+        fixture.reset_and_forget(1, 1).await;
+        let retry = tokio::time::timeout(StdDuration::from_secs(1), fixture.actor.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        fixture.actor.handle(retry).await;
+        let registration = waiting.await.unwrap().unwrap();
+        let ControlMessage::Open(open) = fixture.recv_control().await else {
+            panic!("expected OPEN");
+        };
+        assert_eq!(body_zstd_marker(&open), allow.then_some("v1"));
+        assert_eq!(registration.body_zstd, allow);
+    }
+}
+
+/// A fixed POST that takes an opening slot is confirmed before the exit
+/// answers. Its nonce covers all of the OPEN metadata, so the marker must
+/// already be there.
+#[tokio::test]
+async fn a_reserved_post_is_confirmed_over_the_body_zstd_marker() {
+    let mut fixture = HttpFixture::new(1).await;
+    let mut offers = Reservations::negotiated_profile(true, true);
+    let mut previous = Opened::new(
+        "prior",
+        "request",
+        &fixture.key.session_id,
+        EPOCH,
+        1,
+        "op",
+        4096,
+        4096,
+    );
+    previous.http_open_generation = Some(GENERATION);
+    offers.observe(&previous, GENERATION, std::time::Instant::now());
+    fixture
+        .actor
+        .session_mut(&fixture.key)
+        .unwrap()
+        .http_openings = offers;
+    fixture.select_body_zstd(true, true);
+    let Ok(HttpAdmission::Admitted(registration)) = fixture
+        .start_http_request(1, crate::actor::HttpOpening::FixedPost(2048))
+        .await
+    else {
+        panic!("the reserved stream is admitted locally");
+    };
+    assert!(registration.body_zstd);
+    fixture.registrations.push(registration);
+    let ControlMessage::Open(open) = fixture.recv_control().await else {
+        panic!("expected OPEN");
+    };
+    assert_eq!(body_zstd_marker(&open), Some("v1"));
+    assert_eq!(open.metadata[http_open::RESERVATION], "prior");
+    // Sizes stay those of the original body.
+    assert_eq!(open.metadata[http_open::POST_BYTES_KEY], "2048");
+    let command = tokio::time::timeout(StdDuration::from_secs(2), fixture.actor.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    fixture.actor.handle(command).await;
+    let ControlMessage::AuthorizationConfirmed(confirmed) = fixture.recv_control().await else {
+        panic!("expected the early confirmation");
+    };
+    let owner = wire::owner_id(&fixture.actor.session_for(&fixture.key).unwrap().owner);
+    // What the exit computes from the OPEN it received.
+    assert_eq!(confirmed.nonce, http_open::nonce(&open, &owner, GENERATION));
+    let mut unmarked = open.clone();
+    unmarked
+        .metadata
+        .remove(tunnel_protocol::HTTP_BODY_ZSTD_KEY);
+    assert_ne!(
+        confirmed.nonce,
+        http_open::nonce(&unmarked, &owner, GENERATION),
+        "the nonce covers the marker"
+    );
+}

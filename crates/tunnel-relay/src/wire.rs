@@ -194,6 +194,8 @@ pub(crate) struct WelcomeM2Params<'a> {
     pub http_window_framing: bool,
     /// One large reply can grow inside the same pool, in small-256 only.
     pub http_response_growth: bool,
+    /// BODY_ZSTD records, off unless this relay enables them.
+    pub http_body_zstd: bool,
 }
 
 pub fn welcome_m2(params: WelcomeM2Params<'_>) -> ControlMessage {
@@ -260,6 +262,11 @@ pub fn welcome_m2(params: WelcomeM2Params<'_>) -> ControlMessage {
         welcome
             .supported_features
             .push(tunnel_protocol::ROTATE_WARM_CANDIDATE_FEATURE.to_owned());
+    }
+    if params.http_body_zstd {
+        welcome
+            .supported_features
+            .push(tunnel_protocol::HTTP_BODY_ZSTD_FEATURE.to_owned());
     }
     if let Some(feature) = params.http_window_feature {
         welcome

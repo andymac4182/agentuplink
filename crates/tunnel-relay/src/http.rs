@@ -1594,7 +1594,7 @@ async fn open_remote_consumer_admission(
         )
         .await?
     } else {
-        peer.open_with_diagnostics(route, envelope, diagnostic)
+        peer.open_with_diagnostics(route, envelope, diagnostic, false)
             .await?
     };
     let (send, recv) = exchange.split();

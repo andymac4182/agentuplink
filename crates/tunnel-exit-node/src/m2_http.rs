@@ -782,7 +782,7 @@ impl M2Actor {
     /// task.  The handler is only invoked after a validated request head,
     /// which can only arrive after the stream's authorization is confirmed.
     pub(super) fn start_http_exchange(
-        &self,
+        &mut self,
         open: &tunnel_protocol::Open,
         export: HttpExport,
         send_window: u64,
@@ -829,7 +829,12 @@ impl M2Actor {
         // The caller settled this exchange's bounds at admission
         // (`http_exchange_bounds`, M4-71): the head bound, then the export's
         // absolute deadline.
-        let config = export.config;
+        // A refused marker is counted and ignored: the stream then runs
+        // without compression, and a compressed record on it fails closed.
+        let body_zstd = self.http_body_zstd.open(open);
+        let config = export
+            .config
+            .with_body_zstd(body_zstd == crate::http_forward::StreamBodyZstd::On);
         let profile = export.profile;
         let freeze = self.exchange_freeze();
         let pause = freeze.signal();
@@ -877,6 +882,7 @@ impl M2Actor {
                 response_handoff_high_water: response_handoff.high_water(),
                 request_body_high_water,
                 report: Some(report),
+                body_zstd,
                 ..DeviceHttpExchangeRecord::default()
             };
             let _ = sink
@@ -1031,6 +1037,19 @@ impl M2Actor {
                 {
                     self.log_failed_http_exchange(&record);
                 }
+                if let Some(refusal) = record.report.and_then(|report| report.body_zstd) {
+                    // The exchange log asks for every failed call.
+                    self.http_body_zstd.log_refused(
+                        http_exchange_log_enabled(),
+                        (
+                            &self.session.session_id,
+                            self.session.epoch,
+                            record.stream_id,
+                        ),
+                        &record.service_id,
+                        refusal,
+                    );
+                }
                 if let Some(http) = self
                     .streams
                     .get(&record.stream_id)
@@ -1079,6 +1098,7 @@ impl M2Actor {
             "execution": report.execution.as_str(),
             "error": report.error.map(tunnel_http_bridge::HttpErrorCode::as_str),
             "progress_expired": report.progress_expired.map(tunnel_http_bridge::ProgressKind::as_str),
+            "body_zstd": record.body_zstd.as_str(),
             "writes_frozen": self.admission.writes_frozen(),
             "pending_outputs": self.pending_outputs.len(),
             "pending_output_for_stream":

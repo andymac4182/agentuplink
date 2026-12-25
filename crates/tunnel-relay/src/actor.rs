@@ -103,6 +103,8 @@ pub(crate) use freeze_hold::{ROTATION_FREEZE_ECHO_CODE, ROTATION_FREEZE_RETRY_AF
 
 #[path = "actor_connector_rejected.rs"]
 mod connector_rejected;
+#[cfg(test)]
+pub(crate) use connector_rejected::Captured as CapturedLog;
 
 #[path = "actor_unary_exchange_state.rs"]
 mod unary_exchange;
@@ -4521,6 +4523,8 @@ enum StreamAdmissionReply {
     Http {
         response: oneshot::Sender<Result<HttpAdmission, RelayError>>,
         opening: HttpOpening,
+        /// The service, and any forwarding relay, allow BODY_ZSTD records.
+        allow_body_zstd: bool,
     },
     /// A filesystem 9P stream.
     ///
@@ -4963,6 +4967,9 @@ struct DeviceSession {
     http_openings: Reservations,
     /// Both peers allow one large reply to use more of the shared pool.
     http_response_growth: bool,
+    /// Both peers selected BODY_ZSTD records. Each HTTP stream still needs
+    /// its own OPEN marker.
+    http_body_zstd: bool,
     /// Survives data rotation, discarded with this exact control session.
     http_reclaim: ReclaimWindow,
     /// Only allocated when a negotiated busy proxy reaches its slot cap.
@@ -5184,6 +5191,7 @@ enum Command {
         request_id: Option<String>,
         expected: Option<Box<SessionKey>>,
         opening: HttpOpening,
+        allow_body_zstd: bool,
         response: oneshot::Sender<Result<HttpAdmission, RelayError>>,
     },
     OpenFsStream {
@@ -6266,6 +6274,12 @@ impl RelayHandle {
 
     /// Admit one `http-forward/1` logical stream.  `request_id` is the peer
     /// request identity when the consumer arrived through another relay.
+    /// `allow_body_zstd` only permits BODY_ZSTD records: the registration
+    /// says whether this stream uses them.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the actor re-validates each of these; a struct would hide which"
+    )]
     pub(crate) async fn open_http_stream(
         &self,
         mut consumer: AuthenticatedConsumer,
@@ -6274,6 +6288,7 @@ impl RelayHandle {
         mut grant: GrantSnapshot,
         consumer_expires_at: chrono::DateTime<Utc>,
         route: HttpRoute,
+        allow_body_zstd: bool,
     ) -> Result<HttpStreamRegistration, RelayError> {
         let (mut request_id, opening) = match route {
             HttpRoute::Local(kind) => (None, kind),
@@ -6293,6 +6308,7 @@ impl RelayHandle {
                     request_id,
                     expected,
                     opening,
+                    allow_body_zstd,
                     response,
                 })
                 .await
@@ -7728,6 +7744,7 @@ impl RelayActor {
                 request_id,
                 expected,
                 opening,
+                allow_body_zstd,
                 response,
             } => {
                 if response.is_closed() {
@@ -7744,7 +7761,11 @@ impl RelayActor {
                     grant,
                     consumer_expires_at,
                     request_id,
-                    StreamAdmissionReply::Http { response, opening },
+                    StreamAdmissionReply::Http {
+                        response,
+                        opening,
+                        allow_body_zstd,
+                    },
                 );
             }
             Command::OpenFsStream {
@@ -8570,6 +8591,11 @@ impl RelayActor {
                 tunnel_protocol::HTTP_RESPONSE_GROWTH_FEATURE,
             );
         let http_reclaim = ReclaimWindow::negotiate(http_open_256, &hello.features);
+        let http_body_zstd = crate::body_zstd::SessionOutcome::decide(
+            profile.supports_rotation(),
+            self.options.limits.http_body_zstd,
+            &hello.features,
+        );
         // A high-profile relay may still accept an old or incompatible exit.
         // Keep that session's queue shape and aggregate budget at the
         // historical bounds; only the two-sided small-256 selection pays for
@@ -8630,6 +8656,7 @@ impl RelayActor {
                 http_window_feature: selected_http_window.feature(),
                 http_window_large_pool,
                 http_response_growth,
+                http_body_zstd: http_body_zstd.selected(),
                 http_window_framing: http_stream::HttpWindows::framing_selected(
                     http_open_256,
                     &hello.features,
@@ -8827,6 +8854,7 @@ impl RelayActor {
                 ),
                 http_retirement: None,
                 http_response_growth,
+                http_body_zstd: http_body_zstd.selected(),
                 http_reclaim,
                 http_openings: Reservations::negotiated_profile(
                     http_open_reservations,
@@ -8859,6 +8887,9 @@ impl RelayActor {
             epoch = trace_epoch,
             phase = "session_admitted",
         );
+        self.http_forward_diagnostics
+            .body_zstd()
+            .session(http_body_zstd, &key);
         let registration = ControlRegistration {
             key,
             welcome,
@@ -9923,6 +9954,24 @@ impl RelayActor {
             open.initial_send_window = reply as u64;
             open.initial_receive_window = request as u64;
         }
+        // Decided before the opening slot below, whose nonce hashes all the
+        // OPEN metadata.
+        let body_zstd = match &response {
+            StreamAdmissionReply::Http {
+                allow_body_zstd, ..
+            } => Some(crate::body_zstd::StreamOutcome::decide(
+                *allow_body_zstd,
+                session.http_body_zstd,
+            )),
+            StreamAdmissionReply::Echo(_) | StreamAdmissionReply::Fs { .. } => None,
+        };
+        let uses_body_zstd = body_zstd.is_some_and(crate::body_zstd::StreamOutcome::selected);
+        if uses_body_zstd {
+            open.metadata.insert(
+                tunnel_protocol::HTTP_BODY_ZSTD_KEY.to_owned(),
+                tunnel_protocol::HTTP_BODY_ZSTD_V1.to_owned(),
+            );
+        }
         // Only an eligible owner-local proxy request can consume a slot.
         // The permit never authorizes bytes. The catalog must still answer
         // the exact context below before the writer is allowed to run.
@@ -9954,6 +10003,14 @@ impl RelayActor {
                 .note_initial_response_window(receive_window);
             let count = &mut self.http_maintenance.openings[usize::from(reserved.is_some())];
             *count = count.saturating_add(1);
+        }
+        if let Some(outcome) = body_zstd {
+            self.http_forward_diagnostics.body_zstd().stream(
+                outcome,
+                &session.key,
+                stream_id,
+                &operation_id,
+            );
         }
         let stream_slots = stream_limit.max(1);
         // Keep enough retained capacity for one legal response record even
@@ -10101,6 +10158,7 @@ impl RelayActor {
                     terminal: watchers.terminal,
                     result_status: watchers.result_status,
                     freeze: watchers.freeze,
+                    body_zstd: uses_body_zstd,
                 }) {
                     self.remove_echo_stream(
                         &returned.base.key,
@@ -26196,6 +26254,7 @@ mod stream_identity_tests {
             freeze_timing: Default::default(),
             http_openings: Default::default(),
             http_response_growth: false,
+            http_body_zstd: false,
             http_reclaim: Default::default(),
             http_retirement: None,
             max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
@@ -28334,6 +28393,7 @@ mod stream_identity_tests {
                     freeze_timing: Default::default(),
                     http_openings: Default::default(),
                     http_response_growth: false,
+                    http_body_zstd: false,
                     http_reclaim: Default::default(),
                     http_retirement: None,
                     max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
@@ -32684,6 +32744,7 @@ mod stream_identity_tests {
             freeze_timing: Default::default(),
             http_openings: Default::default(),
             http_response_growth: false,
+            http_body_zstd: false,
             http_reclaim: Default::default(),
             http_retirement: None,
             max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
