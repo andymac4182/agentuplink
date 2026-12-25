@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use crate::{
     addresses::ask,
+    failures::{Gate, Redis, until_redis_answers},
     links::{App, WEB_SCOPES, connector, hostname, link},
     sign_in::{Attempt, CLI, DESKTOP, MOBILE, WEB, cookie_of, location, member, sign_in, text},
     support::{Answer, DOMAIN, Deployment, ENVIRONMENT_ID, Host, Tenant},
@@ -931,5 +932,45 @@ async fn a_lost_passkey_opens_no_address_any_more() {
 
     running.stop().await;
     host.stop();
+    deployment.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_passkey_is_added_although_redis_fails() {
+    let mut deployment = with_passkeys(&["home"]).await;
+    let gate = Gate::before(&mut deployment).await;
+    let home = deployment.tenant("home");
+    // The second one is written, and nobody hears of it.
+    for (person, during, added) in [
+        ("ann", Redis::Gone, false),
+        ("bob", Redis::SilentAfter("\"passkeys\":[{"), true),
+    ] {
+        let link = invite(&deployment, "home", person).await;
+        let mut phone = Phone::new();
+        let page = phone.open(&home, &link).await;
+        gate.set(during);
+        let failed = phone.add(&home, &page).await;
+        assert_eq!(
+            failed.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            failed.text()
+        );
+        gate.set(Redis::Answers);
+        until_redis_answers(&home).await;
+
+        let mut page = phone.open(&home, &link).await;
+        if added {
+            assert_eq!(page.status, StatusCode::BAD_REQUEST);
+            let says = "If you added a passkey, sign in with it";
+            assert!(page.text().contains(says), "{}", page.text());
+        } else {
+            page = phone.add(&home, &page).await;
+            assert_eq!(page.status, StatusCode::OK, "{}", page.text());
+        }
+        let session = phone.session(&home).await;
+        assert_eq!(home.lists(&session).await, StatusCode::OK, "{person}");
+    }
     deployment.stop().await;
 }

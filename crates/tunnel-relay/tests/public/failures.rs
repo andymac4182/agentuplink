@@ -24,16 +24,27 @@ pub enum Redis {
     Silent,
     /// Connections end, and new ones are refused.
     Gone,
+    /// It answers until it is told to write this, and is silent from then on.
+    SilentAfter(&'static str),
 }
 
 /// Stands between a deployment and Redis.
 pub struct Gate {
     state: watch::Sender<Redis>,
-    pub url: String,
+    url: String,
 }
 
 impl Gate {
-    pub async fn start() -> Self {
+    /// Lead the relay of a deployment through a gate.
+    pub async fn before(deployment: &mut Deployment) -> Self {
+        let gate = Self::start().await;
+        deployment.redis.clone_from(&gate.url);
+        deployment.restart().await;
+        deployment.until_status("home", StatusCode::OK).await;
+        gate
+    }
+
+    async fn start() -> Self {
         let redis = std::env::var("TUNNEL_CATALOG_REDIS_URL").expect("Redis");
         let redis = url::Url::parse(&redis).expect("an address");
         let to = (
@@ -43,14 +54,14 @@ impl Gate {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address: SocketAddr = listener.local_addr().expect("address");
         let state = watch::Sender::new(Redis::Answers);
-        let seen = state.subscribe();
+        let (seen, falls) = (state.subscribe(), state.clone());
         tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
-                let (to, mut gone, replies) = (to.clone(), seen.clone(), seen.clone());
+                let (to, mut gone, state) = (to.clone(), seen.clone(), falls.clone());
                 tokio::spawn(async move {
                     tokio::select! {
                         _ = gone.wait_for(|state| *state == Redis::Gone) => Ok(()),
-                        ended = lead(client, to, replies) => ended,
+                        ended = lead(client, to, state) => ended,
                     }
                 });
             }
@@ -78,11 +89,31 @@ impl Gate {
 async fn lead(
     client: TcpStream,
     to: (String, u16),
-    mut state: watch::Receiver<Redis>,
+    state: watch::Sender<Redis>,
 ) -> std::io::Result<()> {
     let (mut asks, mut hears) = client.into_split();
     let (mut replies, mut redis) = TcpStream::connect(to).await?.into_split();
-    let up = async { tokio::io::copy(&mut asks, &mut redis).await.map(drop) };
+    let mut silent = state.subscribe();
+    let up = async {
+        let mut chunk = vec![0; 64 * 1024];
+        loop {
+            let read = asks.read(&mut chunk).await?;
+            if read == 0 {
+                return Ok(());
+            }
+            state.send_if_modified(|state| {
+                let Redis::SilentAfter(written) = *state else {
+                    return false;
+                };
+                let falls = String::from_utf8_lossy(&chunk[..read]).contains(written);
+                if falls {
+                    *state = Redis::Silent;
+                }
+                falls
+            });
+            redis.write_all(&chunk[..read]).await?;
+        }
+    };
     let down = async {
         let mut chunk = vec![0; 64 * 1024];
         loop {
@@ -90,7 +121,7 @@ async fn lead(
             if read == 0 {
                 return Ok(());
             }
-            let _ = state.wait_for(|state| *state != Redis::Silent).await;
+            let _ = silent.wait_for(|state| *state != Redis::Silent).await;
             hears.write_all(&chunk[..read]).await?;
         }
     };
@@ -101,10 +132,7 @@ async fn lead(
 /// does not, so what is stored can be looked at.
 async fn start() -> (Deployment, Gate) {
     let mut deployment = addresses::start().await;
-    let gate = Gate::start().await;
-    deployment.redis.clone_from(&gate.url);
-    deployment.restart().await;
-    deployment.until_status("home", StatusCode::OK).await;
+    let gate = Gate::before(&mut deployment).await;
     (deployment, gate)
 }
 
@@ -124,7 +152,7 @@ async fn once_it_can(ask: impl AsyncFn() -> Answer) -> Answer {
         .expect("it recovers")
 }
 
-async fn until_redis_answers(home: &Tenant<'_>) {
+pub async fn until_redis_answers(home: &Tenant<'_>) {
     let nobody = once_it_can(async || home.refresh(CLI.0, "nothing").await).await;
     assert_eq!(nobody.json()["error"], "invalid_grant");
 }
@@ -207,10 +235,7 @@ async fn a_device_joins_although_redis_falls_silent() {
 /// The app is told to come back, and no half of a sign-in is of use.
 async fn a_person_signs_in(during: Redis) {
     let mut deployment = Deployment::start().await;
-    let gate = Gate::start().await;
-    deployment.redis.clone_from(&gate.url);
-    deployment.restart().await;
-    deployment.until_status("home", StatusCode::OK).await;
+    let gate = Gate::before(&mut deployment).await;
     let home = deployment.tenant("home");
 
     let attempt = Attempt::begin(&home, CLI).await;

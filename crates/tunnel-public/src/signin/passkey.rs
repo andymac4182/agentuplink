@@ -279,7 +279,7 @@ fn not_invited() -> Response {
     message(
         StatusCode::BAD_REQUEST,
         "This invitation has ended",
-        "It was used, a newer one replaced it, or it is older than an hour. Ask whoever runs this server for another one.",
+        "It was used, a newer one replaced it, or it is older than an hour. If you added a passkey, sign in with it. Otherwise ask whoever runs this server for another invitation.",
     )
 }
 
