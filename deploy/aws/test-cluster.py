@@ -39,11 +39,13 @@ def value(flag):
 service, action = args[0], args[1]
 if state.get("signed_out"):
     sys.exit("Unable to locate credentials")
-if (service, action) == ("cloudformation", "describe-stacks"):
+if (service, action) == ("sts", "get-caller-identity"):
+    print("{}")
+elif (service, action) == ("cloudformation", "describe-stacks"):
     if value("--stack-name") != "prod":
         sys.exit("Stack with id %s does not exist" % value("--stack-name"))
     outputs = {n.title().replace("-", "") + "InstanceId": "i-" + n for n in ("relay-a", "relay-b", "relay-c", "authority")}
-    outputs.update(ConsumerTargetGroupArn="tg-consumer", DeviceTargetGroupArn="tg-device")
+    outputs.update(ConsumerTargetGroupArn="tg-consumer", DeviceTargetGroupArn="tg-device", InstanceId="i-relay-a")
     print(json.dumps({"Stacks": [{"StackStatus": state["stack_status"],
           "Outputs": [{"OutputKey": k, "OutputValue": v} for k, v in outputs.items()]}]}))
 elif (service, action) == ("ssm", "describe-instance-information"):
@@ -349,6 +351,32 @@ class ClusterTest(unittest.TestCase):
         status, out = self.cluster("rollback", "--yes")
         self.assertEqual(status, 2, out)
         self.assertIn("rollback needs --commit", out)
+
+    # ---- the one-instance demo: prepared, never changed ----
+    def demo(self) -> tuple[int, str]:
+        ran = subprocess.run(
+            ["python3", "-I", str(HERE / "demo-redeploy.py"), "--stack", "prod"],
+            capture_output=True, text=True, env=self.environment, check=False,
+        )
+        return ran.returncode, ran.stdout + ran.stderr
+
+    def test_demo_redeploy_prints_pinned_commands_and_changes_nothing(self) -> None:
+        status, out = self.demo()
+        self.assertEqual(status, 0, out)
+        tag = f"v0.1.0-main.{RUN}.{self.new[:12]}"
+        self.assertRegex(out, rf"export RELEASE_TAG={tag} SOURCE_SHA={self.new} ARCHIVE_SHA256=[0-9a-f]{{64}}\n")
+        self.assertIn("aws ssm start-session --region us-east-1 --target i-relay-a", out)
+        self.assertIn(f"deploy/check-deployment.py --url https://demo.agentuplink.dev:8443 --expect {self.new}", out)
+        self.assertIn("t3-connect.sh restore", out)
+        self.assertEqual(self.calls("ssm send-command", "elbv2", "cloudformation deploy"), [])
+
+    def test_demo_redeploy_names_missing_credentials_first(self) -> None:
+        self.state(signed_out=True)
+        status, out = self.demo()
+        self.assertEqual(status, 1, out)
+        self.assertIn("no usable AWS credentials found (Unable to locate credentials)", out)
+        self.assertIn("aws sso login", out)
+        self.assertEqual(len(self.calls()), 1)
 
     # ---- first contact with new hosts ----
     def test_setup_prepares_new_hosts_and_starts_nothing(self) -> None:
