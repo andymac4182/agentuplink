@@ -493,10 +493,13 @@ setting on it also fails when it breaks.
 - `main` passes with a two-sided Fisher p under 0.05, fewer failures with the
   setting on, and at most one of them.
 - `confirm` passes with no failure.
-- `harm` passes if the median rate is at most 5% lower, the median p99 at most
-  10% higher, and no trial loses a session. On `clean-20` and `clean-5` no socket may
-  switch. On `compete` the other flow's rate may drop by at most 10%, over
-  the whole run, before the return to CUBIC and after it.
+- `harm` passes if no trial with the setting on breaks or loses a session, the
+  median rate is at most 5% lower, and the median p99 at most 10% higher.
+- On `clean-20` and `clean-5` no socket may switch. The counters of the relay
+  and of the exit under load decide this. The relay counts its sockets to the
+  idle exit too, but that exit's own counters are not read.
+- On `compete` the other flow's rate may also drop by at most 10%, over the
+  whole run, before the return to CUBIC and after it.
 
 An `ssthresh` under 2,000 packets is counted on its own. It is the suspected
 cause, not a failure. There is no verdict with a missing trial or fewer blocks
@@ -516,6 +519,15 @@ against it. The run prints `BROKEN` or `VOID` with one of these reasons:
 A broken trial has no figures in the medians. With the setting off it does not
 count as a failure, because that would favour the setting. A `harm` case
 leaves out its pair, and allows two such pairs.
+
+A case also gets no verdict if a trial did not test the setting. The run then
+prints `UNTESTED`:
+
+- `NO_COUNTERS`, `UNSUPPORTED`: with the setting on, an end had no
+  slow-start counters or could not use the setting.
+- `NO_RENO`: with the setting on, no socket of one end went to Reno on a link of
+  50 ms or more.
+- `NOT_OFF`: with the setting off, an end had these counters or used Reno.
 
 **What is saved.** `trials.jsonl` has one line per trial. It holds refused and
 other failed calls, answers in each second, p50 and p99, retransmits, queue
