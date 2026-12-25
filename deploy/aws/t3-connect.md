@@ -139,7 +139,10 @@ starts a daily timer that renews it, so nothing is due after 90 days. `enable`
 checks the new configuration before it replaces the old one, restarts the relay
 and sees that the new port refuses whoever is not CloudFront. It also sets
 `max_devices_per_user = 64`, because the relay's own 16 is the most that a
-tenant can allow a person. Run `agentuplink-check` again.
+tenant can allow a person. With a release from `59c81b64` or later it lets the relay
+come back by itself after [Redis and the relay restarted](../../docs/operator.md#the-restart-witness),
+as after a reboot or a package upgrade. Run it again after such an update, because
+an update alone does not switch that on. Run `agentuplink-check` again.
 
 ## 4. Let CloudFront in, from the operator machine
 
@@ -218,7 +221,8 @@ relay's host shows it too.
 
 ## Afterwards
 
-- **Update** as the demo is updated. T3 Connect needs nothing of its own.
+- **Update** as the demo is updated. T3 Connect needs nothing of its own, but see
+  step 3 for the first update to a release from `59c81b64` or later.
 - **Renewal** of the relay's certificate shows in
   `systemctl list-timers agentuplink-t3-certificate.timer` and, if it failed, in
   `journalctl -u agentuplink-t3-certificate`. The relay reads new files within an

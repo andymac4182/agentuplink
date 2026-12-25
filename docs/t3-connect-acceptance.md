@@ -16,7 +16,7 @@ of [our fork](https://github.com/andymac4182/t3code), and passkeys are made in
 software. No app has a screen there. Results are from 26 December 2026, a relay
 built from `7c38717d` and T3 Code `459857a9`; the copy ran `2bd98b22` and T3 Code
 `71e1e655`. Line 24 passed the check later that day, with M6-C82 fixed and T3 Code
-`71e1e655`; the copy has yet to try that relay.
+`71e1e655`, and then the copy with the scripts that set it up.
 
 T3 Connect answers on the AWS demo, behind the real CloudFront, since 26
 December. The [six questions](../deploy/aws/t3-connect-check.sh) put to it there
@@ -82,7 +82,7 @@ long that took after the fault was over, in the check.
 | 21 | A machine sleeps for 60 s | 3 s | open | open | yes |
 | 22 | A phone changes from Wi-Fi to mobile data, and a laptop's lid is closed | — | open | — | — |
 | 23 | Redis restarts and keeps its data | 3 s | open | yes | yes |
-| 24 | The server restarts: Redis and the relay | 3 s | open | **no** | yes |
+| 24 | The server restarts: Redis and the relay | 3 s | open | yes | yes |
 | 25 | An unattended package upgrade on the server | — | open | — | — |
 
 - **Line 23** needs `redis_restart_continuity_seconds` in `relay.toml`. `prepare.py`
@@ -90,9 +90,10 @@ long that took after the fault was over, in the check.
   before has to be given it.
 - **Line 24** was M6-C82 in [tasks.md](tasks.md), which took the AWS demo down
   from 24 to 26 December, when an automatic upgrade restarted both. It passes
-  with the file in which a relay keeps its last token. A server that was set up
-  before has to be given [the settings for
-  it](operator.md#an-existing-server); without them an operator runs
+  with the file in which a relay keeps its last token. `install-services.sh` and
+  `t3-connect.sh enable` set it up, `enable` also on a server that has T3 Connect
+  already. By hand it takes [these settings](operator.md#an-existing-server).
+  Without them an operator runs
   `rebind-redis-run --redis-restarted-in-place`.
 
 ## Only the deployed relay or a real device can show

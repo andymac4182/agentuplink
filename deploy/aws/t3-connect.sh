@@ -18,6 +18,7 @@ config=$etc/relay.toml
 t3=$etc/t3
 port=${T3_PORT:-9444}
 renewal=agentuplink-t3-certificate
+state=/var/lib/agentuplink-relay
 programs='tunnel-relay tunnel-exit-node tunnel-deadman source-sha'
 
 domains() {
@@ -132,6 +133,21 @@ enable)
     openssl x509 -noout -in "$t3/.origin-ca.new"
     chown au-relay "$t3/.origin-ca.new"
     mv -f "$t3/.origin-ca.new" "$t3/origin-client-ca.pem"
+    # The relay may write nowhere but there.  It keeps a proof there that a Redis
+    # which restarted with it is still its own, and starts until that works.
+    install -d -m 700 -o au-relay -g au-relay "$state"
+    dropin=/etc/systemd/system/agentuplink-relay.service.d
+    install -d -m 755 "$dropin"
+    cat >"$dropin/state.conf" <<EOF
+[Unit]
+StartLimitIntervalSec=0
+
+[Service]
+StateDirectory=${state##*/}
+StateDirectoryMode=0700
+EOF
+    chmod 644 "$dropin/state.conf"
+    systemctl daemon-reload
     new=$config.new
     {
         # A key of the relay itself has to stand before every table.
@@ -143,6 +159,12 @@ EOF
         # the namespace.
         without_t3 "$config" | grep -q '^redis_restart_continuity_seconds' ||
             echo 'redis_restart_continuity_seconds = 5'
+        # Nor does it start after Redis did, as after a reboot.  A release from
+        # before 59c81b64 does not know this one.
+        if grep -q redis_restart_witness_path "$bin/tunnel-relay" &&
+            ! without_t3 "$config" | grep -q '^redis_restart_witness_path'; then
+            echo "redis_restart_witness_path = \"$state/redis-restart-witness\""
+        fi
         echo '# t3-connect end'
         without_t3 "$config"
         cat <<EOF

@@ -36,6 +36,10 @@ install -d -m 700 -o au-device -g au-device "$etc/device/credentials"
 for record in relay records add-device add-service set-grant; do
     install -m 640 -g au-relay "host/relay/$record.toml" "$etc/relay/"
 done
+# Its proof that a Redis which restarted with it is still its own.
+state=/var/lib/agentuplink-relay
+install -d -m 700 -o au-relay -g au-relay "$state"
+sed -i "1i redis_restart_witness_path = \"$state/redis-restart-witness\"" "$etc/relay/relay.toml"
 for leaf in origin-client-ca.pem device-ca.pem device-cert.pem hosted-cert.pem oidc-jwks.json; do
     install -m 640 -g au-relay "host/relay/credentials/$leaf" "$etc/relay/credentials/"
 done
@@ -159,11 +163,12 @@ install_unit relay <<'EOF'
 Description=Agent Uplink HTTP relay
 Wants=network-online.target agentuplink-redis.service
 After=network-online.target agentuplink-redis.service
-StartLimitIntervalSec=600
-StartLimitBurst=5
+StartLimitIntervalSec=0
 
 [Service]
 User=au-relay
+StateDirectory=agentuplink-relay
+StateDirectoryMode=0700
 WorkingDirectory=/etc/agentuplink
 ExecStart=/opt/agentuplink/tunnel-relay serve --config relay/relay.toml
 TimeoutStopSec=45

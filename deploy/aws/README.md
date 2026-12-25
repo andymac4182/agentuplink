@@ -629,9 +629,11 @@ node deploy/aws/verify-enrollment.cjs
   within half a minute. Its `relay.toml` has to say
   `redis_restart_continuity_seconds = 5`. `prepare.py` writes that since December
   26, 2026; add it above the first table of an older one and restart the relay.
-- For a stopped instance, or a relay that started after Redis did, first verify
-  continuity. A restart of the host is such a case, and an automatic package
-  upgrade was one. Follow the [operator recovery procedure](../../docs/operator.md) before
+- A relay that starts after Redis did, as after a reboot or a package upgrade that
+  restarts both, takes it up again if `redis_restart_witness_path` is set as well
+  and [the relay may write there](../../docs/operator.md#an-existing-server).
+  `install-services.sh` does both, for a release from `59c81b64` or later.
+- For a stopped instance, or a relay without that, first verify continuity. Follow the [operator recovery procedure](../../docs/operator.md) before
   rebinding. Never activate a fresh incarnation over a restored catalog.
 - If upgrading an older group catalog, do not edit Redis records or switch
   selectors by hand. Run the bounded migration in dry-run mode first
