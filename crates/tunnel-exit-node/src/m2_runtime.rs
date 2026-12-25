@@ -4775,11 +4775,13 @@ impl M2Actor {
         let request_id = message.message_id().to_owned();
         self.handle_control_unjournaled(message.clone()).await?;
         // Replies sent asynchronously by the barrier/drain path have already
-        // completed this entry.  All other phase messages are one-way and get
+        // completed this entry.  A RETIRE that has to wait keeps its entry
+        // open for its RETIRED.  All other phase messages are one-way and get
         // an explicit empty completion so a retry never invokes the handler.
         if !self.rotation_reply_cache.contains_key(&request_id) {
             match message {
                 ControlMessage::RotateQuiesce(_) | ControlMessage::RotateFrozen(_) => {}
+                ControlMessage::RotateRetire(_) if self.pending_retire.is_some() => {}
                 _ => self.complete_rotation_message(&request_id, None)?,
             }
         }
