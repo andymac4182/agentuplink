@@ -8,7 +8,9 @@ from typing import NamedTuple
 ARMS = ("system", "until-loss")
 TRANSPORTS = ("websocket", "masque-h2")
 FLOW_PORT = 26320
-SLOW_START_SOURCES = ("scripts/http_load_slow_start_plan.py", "scripts/http_load_slow_start_run.py")
+# A saved run continues only with the same files. The last two never run in the container.
+SLOW_START_SOURCES = ("scripts/http_load_slow_start_plan.py", "scripts/http_load_slow_start_run.py",
+                      "scripts/http-load-packets.py", "scripts/http_load_slow_start.py")
 
 # Rules fixed before any run.
 REFUSED_LIMIT = 1000  # A trial fails when it refuses more calls than this.
