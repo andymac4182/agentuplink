@@ -1,7 +1,7 @@
 //! People a tenant lets in by itself, with a software authenticator that does
 //! as a test says.
 
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use futures_util::StreamExt;
 use http::{Request, StatusCode, header};
@@ -11,9 +11,16 @@ use passkey_types::{
     Passkey,
     ctap2::{Aaguid, Ctap2Error, get_assertion, make_credential},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use t3_connect_core::{base64url, jwt::decode_unverified, sha256};
+use t3_connect_core::{
+    base64url,
+    jwt::{HOST_REQUEST_TYP, decode_unverified},
+    sha256,
+};
+use t3_connect_store::Record;
 use tokio_tungstenite::tungstenite::Message;
+use uuid::Uuid;
 
 use crate::{
     links::{App, WEB_SCOPES, connector, hostname, link},
@@ -387,7 +394,8 @@ async fn an_operator_vouches_for_an_address() {
     let operator = &deployment.operator;
     let mut phone = Phone::invited(&home, "home", "ann").await;
     let link = operator.invite("home", "ann", Some("Ann@Example.test"));
-    link.await.expect("an invitation");
+    let known = link.await.expect("an invitation");
+    assert!(known.contains("ann is here already, with 1 passkey"));
     let signed_in = phone.signs_in(&home, WEB).await;
     let identity: Value = decode_unverified(&text(&signed_in, "id_token")).expect("ID token");
     assert_eq!(identity["email"], "ann@example.test");
@@ -638,6 +646,12 @@ async fn whoever_is_put_out_is_out_at_once() {
     assert_eq!(machines["environments"].as_array().unwrap().len(), 1);
     let account = home.account(&session).await;
 
+    // Nobody who opened these pages has a hold on them.
+    for path in ["/passkey", "/device"] {
+        let alone = &home.get(path).await.headers["cross-origin-opener-policy"];
+        assert_eq!(alone, "same-origin", "{path}");
+    }
+
     // Out altogether, with everything that was open.
     let mut socket = open().await;
     let link = invite(&deployment, "home", "andy").await;
@@ -663,7 +677,7 @@ async fn whoever_is_put_out_is_out_at_once() {
     assert_ne!(home.account(&session).await, account);
 
     // The settings keep people out by name, and by having no passkeys.
-    let blocked = format!("{}[access]\nblocked = [\"andy\"]\n", file("home"));
+    let blocked = format!("{}[access]\nblocked = [\"ANDY\"]\n", file("home"));
     deployment.update(&blocked).await;
     assert_eq!(home.lists(&session).await, StatusCode::UNAUTHORIZED);
     assert_eq!(home.lists(&ann).await, StatusCode::OK);
@@ -673,6 +687,113 @@ async fn whoever_is_put_out_is_out_at_once() {
     assert_eq!(page.status, StatusCode::NOT_FOUND);
     assert!(operator.invite("home", "ann", None).await.is_err());
     running.stop().await;
+    host.stop();
+    deployment.stop().await;
+}
+
+/// The names of a tenant's people, as the relay keeps them.
+#[derive(Deserialize, Serialize)]
+struct Names {
+    people: BTreeMap<String, Uuid>,
+}
+
+impl Record for Names {
+    const KIND: &'static str = "member-names";
+}
+
+/// One of them.
+#[derive(Deserialize, Serialize)]
+struct Member {}
+
+impl Record for Member {
+    const KIND: &'static str = "member";
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_removal_that_was_interrupted_is_finished_first() {
+    let deployment = with_passkeys(&["home"]).await;
+    let home = deployment.tenant("home");
+    let operator = &deployment.operator;
+    let mut phone = Phone::invited(&home, "home", "andy").await;
+    let session = phone.session(&home).await;
+    let host = Host::start(&home.relay_url).await;
+    let linked = link(&home, &session, &host).await;
+
+    // As a removal leaves it that stopped after its first write.
+    let store = deployment.store_of("home").await;
+    let names = store.read::<Names>("all").await.expect("Redis");
+    let id = names.expect("the names").people["andy"].to_string();
+    store.forget::<Member>(&id).await.expect("Redis");
+    assert_eq!(home.lists(&session).await, StatusCode::UNAUTHORIZED);
+    let refused = operator.invite("home", "andy", None).await.unwrap_err();
+    assert!(refused.contains("remove-person again"), "{refused}");
+    let people = operator.list_people("home").await.expect("a list");
+    assert!(people.contains("interrupted"), "{people}");
+
+    let said = operator.remove_person("home", "andy").await;
+    assert!(said.expect("it is done").contains("1 machine"));
+    let gone = deployment
+        .send(&hostname(&linked), Request::get("/seen"), "")
+        .await;
+    assert_eq!(gone.status.as_u16(), 530);
+    invite(&deployment, "home", "andy").await;
+    host.stop();
+    deployment.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn an_approval_ends_with_the_sign_in_it_came_from() {
+    let deployment = with_passkeys(&["home"]).await;
+    let home = deployment.tenant("home");
+    let operator = &deployment.operator;
+    let link = operator.invite("home", "ann", Some("ann@example.test"));
+    let mut phone = Phone::new();
+    let page = phone.open(&home, &link.await.expect("an invitation")).await;
+    phone.add(&home, &page).await;
+    let session = phone.session(&home).await;
+    let host = Host::start(&home.relay_url).await;
+    let send = async |path: &str, proof: String| {
+        let request = Request::post(path).header("content-type", "application/json");
+        home.send(request, &json!({ "proof": proof }).to_string())
+            .await
+    };
+    let ask = host.claims(json!({
+        "action": "create", "address": "ann@example.test", "managedTunnelsEnabled": true,
+        "environmentPublicKey": host.key.public().to_pem(),
+        "reported": {"hostName": "box", "platform": "linux", "arch": "x64", "version": "1"},
+    }));
+    let created = send("/v1/host-requests", host.sign(HOST_REQUEST_TYP, &ask)).await;
+    let id = created.ok()["requestId"].as_str().expect("id").to_owned();
+    let list = "/v1/client/host-requests";
+    let seen = home.api("GET", list, &session, json!({})).await.ok();
+    let approval = json!({ "hostKeyThumbprint": seen["requests"][0]["hostKeyThumbprint"] });
+    let approve = format!("{list}/{id}/approve");
+    home.api("POST", &approve, &session, approval).await.ok();
+    let poll = async || {
+        let claims = host.claims(json!({ "action": "poll", "requestId": id }));
+        let proof = host.sign(HOST_REQUEST_TYP, &claims);
+        send(&format!("/v1/host-requests/{id}/poll"), proof)
+            .await
+            .ok()
+    };
+    let challenge = poll().await["challenge"].as_str().expect("one").to_owned();
+
+    // Whoever approved it may have had Ann's phone.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let people = operator.list_people("home").await.expect("a list");
+    let removed = operator.remove_passkey("home", "ann", first_passkey(&people));
+    assert!(
+        removed
+            .await
+            .expect("it is removed")
+            .contains("remove-person")
+    );
+    assert_eq!(poll().await["challenge"], Value::Null);
+    let proof = host.link_proof(&challenge);
+    let refused = send(&format!("/v1/host-requests/{id}/link"), proof).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT);
     host.stop();
     deployment.stop().await;
 }

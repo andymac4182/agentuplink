@@ -47,7 +47,8 @@ feature-depth = 1
 #
 # One of those two, RUSTSEC-2023-0071 (`rsa`, Marvin attack), is no longer
 # ignored: `rsa` left the lock file when the test harness's OIDC fixture moved
-# its key generation to AWS-LC (docs/tasks.md M6-C299).
+# its key generation to AWS-LC (docs/tasks.md M6-C299).  It is back through
+# `webauthn-rs` at 0.10, which the advisory lists as patched (T3C-20).
 #
 # The other, RUSTSEC-2025-0134 (`rustls-pemfile`, unmaintained), is no longer
 # ignored either: the crate left the lock file when PEM reading moved to

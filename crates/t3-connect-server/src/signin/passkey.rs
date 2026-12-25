@@ -9,11 +9,12 @@
 //! a form, so these have the same rules as every other form: this very
 //! origin, the browser that was asked, once.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Extension, Form, Router,
     extract::State,
+    middleware::map_response,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -26,7 +27,7 @@ use uuid::Uuid;
 use webauthn_rs::prelude::{DiscoverableAuthentication, PasskeyRegistration, WebauthnError};
 
 use super::{
-    ATTEMPT_SECONDS, ATTEMPTS_PER_WINDOW, AppState, Purpose, is_own_form, is_same_browser,
+    ATTEMPT_SECONDS, ATTEMPTS_PER_WINDOW, AppState, Purpose, alone, is_own_form, is_same_browser,
     not_let_in, now, provider_name, send_to_provider, store_failed, this_browser, too_many,
     try_again, unavailable, with_cookie, within_rate,
 };
@@ -36,6 +37,9 @@ use crate::{
     pages::{INVITATION_SCRIPT, PASSKEY_SCRIPT, Page, escape, message},
     passkeys::{Passkeys, Refused},
 };
+
+/// How long the page waits for the provider beside the passkeys.
+const PROVIDER_WAIT: Duration = Duration::from_secs(2);
 
 /// A browser that was asked for a passkey.
 #[derive(Deserialize, Serialize)]
@@ -80,10 +84,12 @@ impl Question for Offered {
 }
 
 pub(super) fn routes() -> Router<Arc<App>> {
-    Router::new()
-        .route("/oauth/passkey", post(answer))
-        .route("/passkey", get(invitation).post(accept))
-        .route("/passkey/add", post(add))
+    Router::new().route("/oauth/passkey", post(answer)).merge(
+        Router::new()
+            .route("/passkey", get(invitation).post(accept))
+            .route("/passkey/add", post(add))
+            .layer(map_response(alone)),
+    )
 }
 
 fn passkeys(app: &App) -> Result<&Passkeys, Response> {
@@ -130,8 +136,9 @@ pub(super) async fn ask(
     };
     let mut buttons = "<button class=\"main\">Use a passkey</button>".to_owned();
     if app.provider.is_some() {
-        // Without its answer there is still the passkey.
-        if let Ok(url) = send_to_provider(app, browser, purpose.clone(), prompt).await {
+        // Without its answer soon there is still the passkey.
+        let url = send_to_provider(app, browser, purpose.clone(), prompt);
+        if let Ok(Ok(url)) = tokio::time::timeout(PROVIDER_WAIT, url).await {
             buttons += &format!(
                 "<a class=\"button\" href=\"{}\">Go on to {}</a>",
                 escape(&url),

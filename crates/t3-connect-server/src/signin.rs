@@ -20,12 +20,12 @@ use axum::{
     Extension, Form, Json, Router,
     body::{Body, Bytes},
     extract::{DefaultBodyLimit, Query, State, rejection::QueryRejection},
-    middleware::{Next, from_fn},
+    middleware::{Next, from_fn, map_response},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use chrono::Utc;
-use http::{HeaderMap, HeaderValue, Request, StatusCode, header};
+use http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, header};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use t3_connect_core::{
@@ -211,10 +211,25 @@ pub(crate) fn page_routes() -> Router<Arc<App>> {
         .route("/oauth/authorize", get(authorize))
         .route("/oauth/callback", get(callback))
         .route("/oauth/consent", post(consent))
-        .route("/device", get(device_page).post(device_submit))
+        .route(
+            "/device",
+            get(device_page)
+                .post(device_submit)
+                .layer(map_response(alone)),
+        )
         .merge(passkey::routes())
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(from_fn(read_form))
+}
+
+/// Cut a page off from whoever opened it, who could otherwise swap it under
+/// someone's finger.  Not for `/oauth/authorize`: a web app may open that in a
+/// window that has to find its way back.
+async fn alone(mut response: Response) -> Response {
+    let name = HeaderName::from_static("cross-origin-opener-policy");
+    let value = HeaderValue::from_static("same-origin");
+    response.headers_mut().insert(name, value);
+    response
 }
 
 /// Have the whole form before anything is done with it, or give up on

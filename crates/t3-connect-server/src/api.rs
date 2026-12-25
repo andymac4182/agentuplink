@@ -635,6 +635,8 @@ async fn exchange_token(
     if !is_exchange {
         return Ok(invalid_request());
     }
+    // Before the sign-in is looked at: whoever is put out from here on is.
+    let now = Utc::now();
     // The proof is spent last: spending writes, and until here the caller
     // may be anyone.
     let user_id = app
@@ -654,7 +656,7 @@ async fn exchange_token(
         &request.client_id,
         &scope,
         &proof.thumbprint,
-        Utc::now(),
+        now,
     )?;
     Ok(Json(TokenResponse {
         access_token,

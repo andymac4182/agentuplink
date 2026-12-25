@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::{config::is_tenant_label, tunnels::MAX_TUNNELS_PER_USER};
+use crate::{config::is_tenant_label, passkeys, tunnels::MAX_TUNNELS_PER_USER};
 
 /// The audience T3 Code's own web, desktop and mobile apps ask Clerk for.
 const T3_CODE_AUDIENCE: &str = "t3-code-relay";
@@ -412,6 +412,14 @@ impl AccessSettings {
         self.blocked.iter().any(|blocked| {
             blocked == who || (who.contains('@') && blocked.eq_ignore_ascii_case(who))
         })
+    }
+
+    /// Whether the person an operator invited under this name is kept out.
+    pub(crate) fn blocks_name(&self, name: &str) -> bool {
+        let name = passkeys::key(name);
+        self.blocked
+            .iter()
+            .any(|blocked| passkeys::key(blocked) == name)
     }
 
     /// Whether one of these addresses is let in.

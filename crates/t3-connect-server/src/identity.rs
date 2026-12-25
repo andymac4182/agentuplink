@@ -127,7 +127,7 @@ impl Identity {
         }
         if person.issuer == passkeys::ISSUER {
             // Being there is what lets them in.
-            let named = |name: &String| self.access.blocks(name);
+            let named = |name: &String| self.access.blocks_name(name);
             return self.passkeys && !person.name.as_ref().is_some_and(named);
         }
         let by_provider = self.issuer.as_ref() == Some(&person.issuer)

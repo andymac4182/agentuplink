@@ -271,10 +271,17 @@ impl Operator {
             ));
         }
         let people = People::new(self.store.of_tenant(entry.id));
-        let secret = people.invite(name, email).await?;
+        let (secret, known) = people.invite(name, email).await?;
+        let name = name.trim();
+        let already = if known == 0 {
+            String::new()
+        } else {
+            format!(
+                "{name} is here already, with {known} passkey(s). For someone else of that name, use another name.\n"
+            )
+        };
         Ok(format!(
-            "This link adds one passkey for {} and works once, for {} minutes. Whoever opens it first can sign in as them:\n\n  {}/passkey#{secret}",
-            name.trim(),
+            "{already}This link adds one passkey for {name} and works once, for {} minutes. Whoever opens it first can sign in as them and reach their machines:\n\n  {}/passkey#{secret}",
             INVITE_SECONDS / 60,
             self.config.origin(label)
         ))
@@ -303,14 +310,18 @@ impl Operator {
             .await?
             .remove_passkey(name, passkey)
             .await?;
+        // Also when it was gone, because a removal before may have stopped here.
         self.put_out(label).await?;
+        let left = left.ok_or_else(|| format!("{name} has no passkey {passkey}"))?;
         let next = if left == 0 {
             format!(" It was the last one: invite {name} again for another.")
         } else {
             String::new()
         };
         Ok(format!(
-            "Passkey {passkey} is removed and {name} is signed out of every app. Their machines stay linked.{next}"
+            "Passkey {passkey} is removed and {name} is signed out of every app.{next}\n\
+             Their machines stay linked. An app that was connected to one can come back to it for up to an hour, and for longer if it was paired there. \
+             If a device was stolen, revoke it in T3 Code on each machine, or use remove-person, which unlinks them all."
         ))
     }
 
@@ -319,8 +330,10 @@ impl Operator {
     /// # Errors
     /// No such person, or Redis.
     pub async fn remove_person(&self, label: &str, name: &str) -> Result<String, String> {
-        let machines = self.people(label).await?.remove(name).await?;
+        let people = self.people(label).await?;
+        let (id, machines) = people.remove(name).await?;
         self.put_out(label).await?;
+        people.forget_name(name, id).await?;
         Ok(format!(
             "{name} is removed, with {machines} machine(s). Someone invited under this name later starts anew."
         ))

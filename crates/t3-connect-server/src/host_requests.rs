@@ -20,7 +20,7 @@ use t3_connect_core::{
     time::iso,
     wire::{HostRequestRecord, HostRequestStatus, HostRequestView, LinkCapabilities, LinkResponse},
 };
-use t3_connect_store::{CreateOutcome, HostRequest, NewHostRequest, TransitionOutcome};
+use t3_connect_store::{CreateOutcome, HostRequest, NewHostRequest, StoreError, TransitionOutcome};
 
 use crate::{
     api::App,
@@ -120,6 +120,21 @@ pub(crate) async fn create(
     }
 }
 
+/// Whether an approval still counts: not if its giver was signed out of
+/// everything since, because it may not have been them.
+async fn approval_counts(
+    app: &App,
+    request: &HostRequest,
+    approver: &str,
+) -> Result<bool, StoreError> {
+    let Some(approved_at) = request.decided_at else {
+        return Ok(false);
+    };
+    app.identity
+        .is_allowed_since(approver, approved_at.timestamp())
+        .await
+}
+
 /// The host asks where its request stands.  An approval comes with the
 /// challenge the host links with.
 pub(crate) async fn poll(
@@ -138,7 +153,7 @@ pub(crate) async fn poll(
     let challenge = match &request.approver {
         Some(approver)
             if request.status_at(now) == HostRequestStatus::Approved
-                && app.identity.is_allowed(approver).await? =>
+                && approval_counts(app, &request, approver).await? =>
         {
             let (challenge, _) = tokens::issue_challenge(
                 &app.keys.mint,
@@ -194,7 +209,7 @@ pub(crate) async fn link(
     else {
         return Err(ApiError::HostRequestConflict(status));
     };
-    if !app.identity.is_allowed(&approver).await? {
+    if !approval_counts(app, &request, &approver).await? {
         return Err(ApiError::HostRequestConflict(status));
     }
     // Everything the claim rests on is checked before it is spent, so a

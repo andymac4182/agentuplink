@@ -154,6 +154,8 @@ pub(crate) enum Refused {
     Unknown,
     /// The invitation, or room for another passkey, is gone.
     NotInvited,
+    /// Its signature counter fell behind.  Whose it is, and its ID.
+    Copied(String, String),
     Failed(WebauthnError),
 }
 
@@ -163,8 +165,10 @@ impl std::fmt::Display for Refused {
             Self::Unreadable => formatter.write_str("the browser's answer cannot be read"),
             Self::Unknown => formatter.write_str("nobody here has this passkey"),
             Self::NotInvited => formatter.write_str("the invitation does not count any more"),
-            Self::Failed(WebauthnError::CredentialPossibleCompromise) => formatter
-                .write_str("a passkey counted backwards, so there may be a copy of it; remove it"),
+            Self::Copied(name, id) => write!(
+                formatter,
+                "passkey {id} of {name} counted backwards, so there may be a copy of it; remove it"
+            ),
             Self::Failed(error) => write!(formatter, "{error}"),
         }
     }
@@ -226,6 +230,10 @@ impl Passkeys {
                         kept.passkey.update_credential(&verified);
                         kept.used_at = Some(now);
                         (Change::Store, Ok(member.person(id)))
+                    }
+                    Err(WebauthnError::CredentialPossibleCompromise) => {
+                        let copied = Refused::Copied(member.name.clone(), kept.id());
+                        (Change::Keep, Err(copied))
                     }
                     Err(error) => (Change::Keep, Err(Refused::Failed(error))),
                 }
@@ -342,7 +350,8 @@ fn read_name(name: &str) -> Result<String, String> {
     })
 }
 
-fn key(name: &str) -> String {
+/// One spelling of a name, whatever case it is given in.
+pub(crate) fn key(name: &str) -> String {
     name.to_lowercase()
 }
 
@@ -404,9 +413,12 @@ impl People {
     /// never the same person again.
     async fn person_called(&self, name: &str) -> Result<Uuid, String> {
         for _ in 0..ATTEMPTS {
-            let known = self.names().await?.people.get(&key(name)).copied();
-            if let Some((id, _)) = self.find(name).await? {
-                return Ok(id);
+            if self.names().await?.people.contains_key(&key(name)) {
+                // A name goes last, so its machines may still be linked.
+                let found = self.find(name).await?;
+                return found.map(|(id, _)| id).ok_or_else(|| {
+                    format!("the removal of {name} was interrupted; use remove-person again first")
+                });
             }
             let id = Uuid::new_v4();
             let member = Member {
@@ -424,10 +436,10 @@ impl People {
             let ours = self
                 .change_names(|names| {
                     // Someone else added them meanwhile.
-                    if names.people.get(&key(name)).copied() != known {
+                    if names.people.contains_key(&key(name)) {
                         return Ok(false);
                     }
-                    if known.is_none() && names.people.len() >= MAX_PEOPLE {
+                    if names.people.len() >= MAX_PEOPLE {
                         return Err(format!("there are {MAX_PEOPLE} people already"));
                     }
                     names.people.insert(key(name), id);
@@ -446,8 +458,13 @@ impl People {
         Err("someone else is changing the same person; try again".to_owned())
     }
 
-    /// Invite a person, new or known.  Returns the secret of the link.
-    pub(crate) async fn invite(&self, name: &str, email: Option<&str>) -> Result<String, String> {
+    /// Invite a person, new or known.  Returns the secret of the link and how
+    /// many passkeys they have already.
+    pub(crate) async fn invite(
+        &self,
+        name: &str,
+        email: Option<&str>,
+    ) -> Result<(String, usize), String> {
         let name = read_name(name)?;
         let email = email.map(|email| email.trim().to_ascii_lowercase());
         if let Some(email) = &email
@@ -476,12 +493,12 @@ impl People {
                     digest: digest_of(&secret),
                     expires_at: Utc::now().timestamp() + INVITE_SECONDS,
                 });
-                (Change::Store, Ok(()))
+                (Change::Store, Ok(member.passkeys.len()))
             })
             .await
             .map_err(|error| failed(&error))?;
-        invited.ok_or_else(|| nobody(&name))??;
-        Ok(secret)
+        let known = invited.ok_or_else(|| nobody(&name))??;
+        Ok((secret, known))
     }
 
     pub(crate) async fn list(&self) -> Result<String, String> {
@@ -520,32 +537,34 @@ impl People {
     }
 
     /// Forget one passkey and end the person's sign-ins, since whoever has
-    /// the passkey may have those too.
-    pub(crate) async fn remove_passkey(&self, name: &str, passkey: &str) -> Result<usize, String> {
+    /// the passkey may have those too.  Returns how many are left, or nothing
+    /// if they do not have this one, as after a removal that was interrupted.
+    pub(crate) async fn remove_passkey(
+        &self,
+        name: &str,
+        passkey: &str,
+    ) -> Result<Option<usize>, String> {
         let (id, _) = self.find(name).await?.ok_or_else(|| nobody(name))?;
         self.store
             .change(&id.to_string(), |member: &mut Member| {
                 let before = member.passkeys.len();
                 member.passkeys.retain(|kept| kept.id() != passkey);
                 if member.passkeys.len() == before {
-                    return (
-                        Change::Keep,
-                        Err(format!("{name} has no passkey {passkey}")),
-                    );
+                    return (Change::Keep, None);
                 }
                 member.signed_out_at = Utc::now().timestamp();
                 // Whoever has a link still open could put it back.
                 member.invitation = None;
-                (Change::Store, Ok(member.passkeys.len()))
+                (Change::Store, Some(member.passkeys.len()))
             })
             .await
             .map_err(|error| failed(&error))?
-            .unwrap_or_else(|| Err(nobody(name)))
+            .ok_or_else(|| nobody(name))
     }
 
-    /// Put a person out and unlink their machines.  Can be repeated when it
-    /// was interrupted.
-    pub(crate) async fn remove(&self, name: &str) -> Result<usize, String> {
+    /// Put a person out and unlink their machines.  Their name stays until
+    /// [`Self::forget_name`], so this can be repeated when it was interrupted.
+    pub(crate) async fn remove(&self, name: &str) -> Result<(Uuid, usize), String> {
         let known = self.names().await?.people.get(&key(name)).copied();
         let id = known.ok_or_else(|| nobody(name))?;
         let account = account(&id.simple().to_string());
@@ -564,14 +583,18 @@ impl People {
             Ok::<_, StoreError>(environments.len())
         };
         let machines = forgotten.await.map_err(|error| failed(&error))?;
+        Ok((id, machines))
+    }
+
+    /// The end of a removal.
+    pub(crate) async fn forget_name(&self, name: &str, id: Uuid) -> Result<(), String> {
         self.change_names(|names| {
             if names.people.get(&key(name)) == Some(&id) {
                 names.people.remove(&key(name));
             }
             Ok(())
         })
-        .await?;
-        Ok(machines)
+        .await
     }
 }
 

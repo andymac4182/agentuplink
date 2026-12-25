@@ -97,7 +97,7 @@ impl Record for Grant {
     const KIND: &'static str = "sign-in";
 }
 
-/// 128 random bits.
+/// 244 random bits.
 pub(crate) fn random_id() -> String {
     base64url(uuid::Uuid::new_v4().as_bytes()) + &base64url(uuid::Uuid::new_v4().as_bytes())
 }

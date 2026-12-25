@@ -166,15 +166,23 @@ the passkey.
 
 - **Another device.** Passkeys usually follow a person to their other devices
   through Apple, Google or a password manager. For one they do not reach, run
-  `invite` for the same name again: it adds a passkey to the same person. A
+  `invite` for the same name again: it adds a passkey to the same person, and
+  says that they are there already. So two people need two names. A
   person cannot add one alone. Do it early, so that losing one device locks
   nobody out.
 - **A lost device.** `people` lists each person's passkeys, and
   `remove-passkey` removes one. It also signs the person out of every app and
   terminal, because whoever has the device has those too. Their machines stay
   linked. Then invite them again if they have no other passkey.
+- **A stolen device.** An app that was connected to a machine also has that
+  machine's own token, which T3 Code gives out for an hour, and may have been
+  paired there for longer. The relay cannot take those back. Revoke the device
+  in T3 Code on each machine, or use `remove-person`, which unlinks them all,
+  and invite the person anew. Look through the linked machines too: one that
+  was added with the stolen sign-in stays until it is unlinked.
 - **Someone who leaves.** `remove-person` ends what they have open, and unlinks
-  their machines. A person invited under the same name later is a new one.
+  their machines. A person invited under the same name later is a new one. If it
+  is interrupted, run it again: `invite` refuses the name until it is done.
 - **Requests by address.** `t3 connect --for` names an email address. To let a
   person approve those, give `invite` their `--email`. The relay takes your
   word for it and sends no mail.
@@ -436,12 +444,17 @@ and does the checks with
   failed attempt costs nothing. Each person has at most one, for an hour.
 - **A person** is one document: name, address, passkeys and the invitation.
   Every request with one of their tokens asks for it, so deleting it is all it
-  takes to put them out. Their account is a random ID, so neither a provider's
+  takes to put them out. Signing them out everywhere is a time in it, and what
+  they were given before that counts no more, a host request they approved
+  included. The operator's command sets that time, so its clock has to agree
+  with the relay's. Their account is a random ID, so neither a provider's
   person nor a later one of the same name can become them.
 - **The pages** have the rules of the other sign-in pages: this very origin,
   the browser that was asked, once, within ten minutes, and the same limits on
   size, time and attempts. A page carries its question and sends the answer in
-  a form. Its one script is allowed by its hash, and it fetches nothing.
+  a form. Its one script is allowed by its hash, and it fetches nothing. A page
+  that whoever opened it could swap under someone's finger, for an invitation
+  or a device code, is cut off from them (`Cross-Origin-Opener-Policy`).
 - **The apps** need no change. T3 Code opens the relay's sign-in page in a
   browser, and the relay answers the app only after the usual question. A
   browser that is part of an app must be the system's (as
