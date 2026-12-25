@@ -108,8 +108,6 @@ jobs:
       - name: Fetch locked dependencies and licence sources
         run: cargo +1.100.1 fetch --locked
       - name: Build release binaries
-        env:
-          MANYLINUX_IMAGE: ${{ matrix.manylinux }}
         # The relay is not built for device-half targets: Windows (task row
         # M6-C83 -- it has never run there and refuses to start) and every
         # CI-only target (M6-C115; none is declared now). Every other target,
@@ -123,6 +121,7 @@ jobs:
           # this commit with nothing else in it, which is what stating it
           # claims (crates/tunnel-relay/build.rs).
           AGENTUPLINK_BUILD_COMMIT: ${{ env.SOURCE_SHA }}
+          MANYLINUX_IMAGE: ${{ matrix.manylinux }}
         run: |
           set -euo pipefail
           # Any RUSTFLAGS-style variable REPLACES `.cargo/config.toml`'s
