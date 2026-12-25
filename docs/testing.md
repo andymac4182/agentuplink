@@ -86,6 +86,45 @@ through HTTP/2 over TCP. The last gate requires three real five-minute
 rotations on each of the two MASQUE carriers while checking echo responses
 and socket counts. Run the WebSocket M2 suite separately.
 
+## TCP slow-start checks
+
+`tunnel-tcp-start` is the crate behind the opt-in `until-loss` start of long
+TCP device links (M6-C846). The relay and the exit do not use it yet. Its
+rules, its reply parser and its stream are tested on every system:
+
+```sh
+cargo test --locked -p tunnel-tcp-start
+```
+
+On Linux the same command also uses real sockets and the real kernel, as an
+ordinary user. It prints `NOT TESTED` with `--nocapture` where the system has
+no BBR or no IPv6. The tests in `tests/packets.rs` are ignored, because each
+needs its own network. Build them first, then run each in a new network
+namespace. Only `ip` and `tc` need `NET_ADMIN`; run the test itself as an
+ordinary user, for example with `setpriv --reuid 65534 --regid 65534
+--clear-groups`.
+
+```sh
+ip link set lo mtu 1500
+tc qdisc add dev lo root netem delay 30ms limit 1000000 loss 0.1%
+<packets test binary> --ignored --exact --nocapture a_forced_loss_returns_to_cubic
+```
+
+| Test | `netem` settings |
+| --- | --- |
+| `a_forced_loss_returns_to_cubic` | `delay 30ms limit 1000000 loss 0.1%`, and again with `delay 30ms rate 100mbit limit 200`, where the sender's own queue drops packets |
+| `a_loss_that_the_kernel_takes_back_keeps_reno` | `delay 30ms limit 1000000 reorder 100% gap 3000` |
+| `a_clean_link_keeps_reno_until_lookups_are_blocked` | `delay 30ms limit 1000000` |
+| `a_nearer_link_stays_on_cubic` | `delay 10ms limit 1000000` |
+| `blocked_netlink_keeps_the_feature_off` | none; a seccomp profile must refuse `socket` with family 16 |
+
+Measure one lookup with
+`TCP_START_SOCKETS=30000 cargo test --release --locked -p tunnel-tcp-start --lib measure -- --ignored --nocapture`.
+That opens 60,000 sockets, so raise the descriptor limit first. In a Linux VM
+on an Apple M1 Pro one lookup had a median of 3.2 to 3.3 µs and a mean of
+3.5 to 4.7 µs, with and without those sockets. The limit of 2,000 samples a second
+is then about 1% of one CPU.
+
 ## Repeatable M7 harness commands
 
 Build the workspace binaries with `cargo build --workspace --locked` before
