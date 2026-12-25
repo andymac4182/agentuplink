@@ -2636,7 +2636,7 @@ async fn m6c40_a_start_whose_fence_write_landed_but_failed_leaves_no_fence() {
     )
     .await;
     assert!(
-        matches!(failed, Err(RelayError::Catalog(_))),
+        matches!(failed, Err(RelayError::NodeFence(_))),
         "the start did not fail on the fence"
     );
     assert!(

@@ -41,6 +41,9 @@
 //!   `CONFIG GET` on the new run shows `appendonly yes`, `appendfsync always`
 //!   and `no-appendfsync-on-rewrite no`.
 //!
+//! A relay that starts after the restart makes the same decision with the
+//! tokens an earlier process left in a file (`witness.rs`, T3C-47).
+//!
 //! **What the token proves, and what it does not.**  It is sound for one
 //! Redis restarting from its own AOF: AOF replay restores a prefix of the
 //! command history, so a Redis holding this process's last acknowledged token
@@ -78,7 +81,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -88,7 +91,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{
     BOUND_RUN_MARKER, CachedReadOnlyScript, REDIS_CONNECT_TIMEOUT, REDIS_OPERATION_TIMEOUT,
-    bound_run_id, connection_config, eval_command, open_verified_connection_with, redis_timeout,
+    RestartWitness, bound_run_id, connection_config, eval_command, open_verified_connection_with,
+    redis_timeout,
 };
 use crate::{CatalogConnectionError, CatalogError, UnknownWriteCause};
 
@@ -155,6 +159,9 @@ fn actor_gone(what: &'static str) -> CatalogError {
 /// later re-binding refuse.
 const MAX_CONTINUITY_CANDIDATES: usize = 8;
 
+/// Most tokens of an earlier relay that stay in the file beside this one's.
+const MAX_EARLIER_TOKENS: usize = 64;
+
 /// Most Redis runs a binding remembers having refused for continuity.
 const MAX_CONTINUITY_REFUSED_RUNS: usize = 8;
 
@@ -172,7 +179,7 @@ const REQUIRED_PERSISTENCE: [(&str, &str); 3] = [
 /// KEYS[1] active incarnation, [2] run binding, [3] continuity token.
 /// ARGV[1] configured incarnation, [2] the new run id, [3] `1` when a
 /// continuity witness may re-bind, [4..] the witness's candidate tokens.
-const SCRIPT_REBIND_RUN: &str = r#"
+pub(super) const SCRIPT_REBIND_RUN: &str = r#"
 local incarnation = redis.call('GET', KEYS[1])
 local run = redis.call('GET', KEYS[2])
 if not incarnation or not run then return {'unbound'} end
@@ -211,6 +218,38 @@ struct ContinuityWitness {
     interval: Duration,
     /// When Redis last acknowledged a token, in the binding's clock.
     last_ack_ms: Option<u64>,
+}
+
+impl ContinuityWitness {
+    /// What the file names while `token` is on its way: every token that
+    /// Redis may hold without having lost anything.  Older ones count only
+    /// while they are fresh, as they do for a re-binding.
+    fn to_keep(&self, earlier: Vec<String>, token: String, last_contact_ms: u64) -> Vec<String> {
+        if self.last_ack_ms.is_none() {
+            let mut tokens = earlier;
+            tokens.retain(|token| !self.candidates.contains(token));
+            // The first is what an earlier relay knew Redis to hold; those
+            // after it were sent and never answered.
+            if let Some(excess) = tokens.len().checked_sub(MAX_EARLIER_TOKENS) {
+                tokens.drain(1..=excess);
+            }
+            tokens.extend(self.candidates.iter().cloned());
+            tokens
+        } else if token_is_fresh(self.last_ack_ms, last_contact_ms, self.interval) {
+            self.candidates.iter().cloned().collect()
+        } else {
+            vec![token]
+        }
+    }
+}
+
+/// Run file work off the async threads.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|error| Err(std::io::Error::other(error)))
 }
 
 /// How far a catalog's run binding may move.  The witness exists only on top
@@ -309,6 +348,12 @@ struct BindingShared {
     scope: OnceLock<RebindScope>,
     /// Advanced by every request to stop the witness.
     witness_disables: AtomicU64,
+    /// Where the witness is kept for a relay that starts after a restart.
+    file: OnceLock<RestartWitness>,
+    /// The file could not be written the last time.
+    file_failed: AtomicBool,
+    /// The bound run was seen not to be durable, and not durable since.
+    file_unsound: AtomicBool,
 }
 
 impl BindingShared {
@@ -495,6 +540,9 @@ impl Default for RunBinding {
             initial_run: OnceLock::new(),
             scope: OnceLock::new(),
             witness_disables: AtomicU64::new(0),
+            file: OnceLock::new(),
+            file_failed: AtomicBool::new(false),
+            file_unsound: AtomicBool::new(false),
         });
         let (published, bound) = watch::channel(BoundRun::default());
         let (commands, queue) = mpsc::channel(ACTOR_QUEUE_BOUND);
@@ -595,6 +643,72 @@ impl RunBinding {
     /// Takes effect before the binding's next command.
     pub(super) fn disable_witness(&self) {
         self.shared.witness_disables.fetch_add(1, Ordering::AcqRel);
+        if let Some(file) = self.shared.file.get() {
+            let failed = file.forget().is_err();
+            self.shared.file_failed.store(failed, Ordering::Release);
+        }
+    }
+
+    /// Keep the witness in this file from now on.  Only the first counts.
+    pub(super) async fn keep_file(&self, file: RestartWitness) -> std::io::Result<()> {
+        let reader = file.clone();
+        blocking(move || reader.load()).await?;
+        let _ = self.shared.file.set(file);
+        Ok(())
+    }
+
+    pub(super) fn file_is_kept(&self) -> bool {
+        !self.shared.file_failed.load(Ordering::Acquire)
+    }
+
+    /// The bound run is not durable: no file until a token is acknowledged on
+    /// one that is.
+    pub(super) async fn forget_file(&self) {
+        self.shared.file_unsound.store(true, Ordering::Release);
+        self.write_file(RestartWitness::forget).await;
+    }
+
+    /// Take a token that Redis refused out of the file, or a relay that is
+    /// refused again and again would fill it.
+    async fn strike_from_file(&self, token: String) {
+        let Some(file) = self.shared.file.get().cloned() else {
+            return;
+        };
+        // Without a file, whether the last write failed still stands.
+        let Ok(Some(mut tokens)) = blocking(move || file.load()).await else {
+            return;
+        };
+        self.write_file(move |file| {
+            tokens.retain(|known| *known != token);
+            if tokens.is_empty() {
+                file.forget()
+            } else {
+                file.save(&tokens)
+            }
+        })
+        .await;
+    }
+
+    async fn save_file(&self, tokens: Vec<String>) {
+        self.write_file(move |file| file.save(&tokens)).await;
+    }
+
+    /// A failure is the relay's to report and stops nothing.  The file goes
+    /// then: one that is behind would accept a Redis from its own time.
+    async fn write_file(
+        &self,
+        write: impl FnOnce(&RestartWitness) -> std::io::Result<()> + Send + 'static,
+    ) {
+        let Some(file) = self.shared.file.get().cloned() else {
+            return;
+        };
+        let written = blocking(move || {
+            write(&file).inspect_err(|_| {
+                let _ = file.forget();
+            })
+        });
+        let failed = written.await.is_err();
+        self.shared.file_failed.store(failed, Ordering::Release);
     }
 
     pub(super) async fn witness_enabled(&self) -> bool {
@@ -606,16 +720,42 @@ impl RunBinding {
     /// Record a token about to be written, before it is dispatched, so a
     /// re-binding that races the write still recognizes it.
     pub(super) async fn continuity_dispatching(&self, token: &str) {
+        // Before the first token, what an earlier relay left still counts.
+        let earlier = match self.shared.file.get().cloned() {
+            Some(file) if !self.has_acknowledged().await => blocking(move || file.load())
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
         let token = token.to_owned();
-        self.ask(move |state| {
-            if let Some(witness) = state.mode.witness_mut() {
-                witness.candidates.push_back(token);
+        let kept = self
+            .ask(move |state| {
+                let last_contact_ms = state.shared.last_contact_ms.load(Ordering::Acquire);
+                let witness = state.mode.witness_mut()?;
+                witness.candidates.push_back(token.clone());
                 while witness.candidates.len() > MAX_CONTINUITY_CANDIDATES {
                     witness.candidates.pop_front();
                 }
-            }
+                Some(witness.to_keep(earlier, token, last_contact_ms))
+            })
+            .await
+            .flatten();
+        if let Some(tokens) = kept
+            && !self.shared.file_unsound.load(Ordering::Acquire)
+        {
+            self.save_file(tokens).await;
+        }
+    }
+
+    async fn has_acknowledged(&self) -> bool {
+        self.ask(|state| {
+            let witness = state.mode.witness();
+            witness.is_some_and(|witness| witness.last_ack_ms.is_some())
         })
-        .await;
+        .await
+        .unwrap_or(true)
     }
 
     /// Redis acknowledged `token`: it is now the only candidate.
@@ -623,6 +763,7 @@ impl RunBinding {
         let now = self.shared.now_ms();
         self.contact();
         let token = token.to_owned();
+        let kept = vec![token.clone()];
         self.ask(move |state| {
             if let Some(witness) = state.mode.witness_mut() {
                 witness.candidates.clear();
@@ -631,17 +772,21 @@ impl RunBinding {
             }
         })
         .await;
+        self.shared.file_unsound.store(false, Ordering::Release);
+        self.save_file(kept).await;
     }
 
     /// The write of `token` definitely did not happen.
     pub(super) async fn continuity_not_written(&self, token: &str) {
         let token = token.to_owned();
+        let struck = token.clone();
         self.ask(move |state| {
             if let Some(witness) = state.mode.witness_mut() {
                 witness.candidates.retain(|candidate| *candidate != token);
             }
         })
         .await;
+        self.strike_from_file(struck).await;
     }
 
     /// Decide on `connection`, already verified to be Redis run `run_id`,

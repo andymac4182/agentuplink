@@ -182,7 +182,7 @@ only; this guide does not assert a current hosted result.
 | Upgrade | Stop, replace the binaries from one bundle, start (section 4); **rolling or mixed-version upgrade: not supported in this alpha** in general. One piece is nonetheless mixed-version safe by design: the statuses a cluster owner uses to refuse a forwarded device session, so a new relay never turns an older one's transient refusal into a terminal device exit ([runtime.md](runtime.md), M6-C38) | M6-C23 |
 | Supervisor IPC, `status` | Supported on Linux and macOS: `tunnel-exit-node status` reads a redacted snapshot over an owner-only Unix socket ([runtime.md](runtime.md#supervisor-status-ipc)); **not on Windows** | M6-06, M6-C206 |
 | Backup and restore of the Redis catalog | Operator's Redis tooling; recovery approvals can be signed with `tunnel-authority`, with independent fencing and revocation reconciliation still required | M6-C22 |
-| A Redis restart in place that keeps its data (one relay) | Supported: a serving relay with `redis_restart_continuity_seconds` re-binds by itself on a durable Redis (`appendfsync always`); a relay started after the restart needs `tunnel-relay rebind-redis-run` once (section 4). A Redis that came back empty or older than the relay's last token is refused. **Failover to a replica, or a restore: not supported this way** | M6-C65 |
+| A Redis restart in place that keeps its data (one relay) | Supported: a serving relay with `redis_restart_continuity_seconds` re-binds by itself on a durable Redis (`appendfsync always`); a relay started after the restart does so with its witness file, and needs `tunnel-relay rebind-redis-run` once without it (section 4). A Redis that came back empty or older than the relay's last token is refused. **Failover to a replica, or a restore: not supported this way** | M6-C65 |
 | Metrics and audit log | Metrics: a minimal, opt-in, unauthenticated listener on a loopback or private address (`metrics_bind`, section 5). Audit log: **not supported in this alpha** | M6-C24 |
 | One relay and its Redis on Fly.io | Dockerfiles, `fly.toml` files, a runbook and a cost list in [deploy-fly.md](deploy-fly.md), proved with Docker on one machine and run on Fly: one relay serves from an image built from `main`, measured end to end from a Mac (reconnect through a relay restart included) | M6-C70 |
 
@@ -1849,11 +1849,11 @@ It is not a failover path: a promoted replica, a restored backup or a new
 volume must go through recovery or a new namespace. What the relay accepts, by
 case:
 
-| Redis came back | A serving relay with `redis_restart_continuity_seconds` | A relay started afterwards, or one without it |
+| Redis came back | A relay with `redis_restart_continuity_seconds` that serves, or that starts afterwards with its [witness file](#the-restart-witness) | A relay started afterwards without the file, or one without continuity |
 | --- | --- | --- |
-| From its own AOF, with every write it acknowledged, and durable (`appendonly yes`, `appendfsync always`, `no-appendfsync-on-rewrite no`) | Re-binds by itself and serves again; it prints `tunnel-relay: Redis authority restarted; namespace re-bound to the new Redis run` | Refused, `stage=authority_identity class=run_changed`, until you run `rebind-redis-run` once |
+| From its own AOF, with every write it acknowledged, and durable (`appendonly yes`, `appendfsync always`, `no-appendfsync-on-rewrite no`) | Re-binds by itself and serves again; it prints `tunnel-relay: Redis authority restarted; namespace re-bound to the new Redis run`, or when it starts `tunnel-relay: Redis restarted with everything this relay last wrote; namespace re-bound to the new Redis run` | Refused, `stage=authority_identity class=run_changed`, until you run `rebind-redis-run` once |
 | The same, but not durable, or `CONFIG GET` refused | Refused, `class=persistence`; it tries again on every token | Refused, `class=run_changed`; with continuity set, `serve` refuses to start, `class=persistence` |
-| From a copy older than the relay's last token (an earlier snapshot or backup, a replica that had not received it) | Refused, `class=continuity`; it keeps refusing that run, even after `rebind-redis-run` | Refused, `class=run_changed`; do **not** run `rebind-redis-run` |
+| From a copy older than the relay's last token (an earlier snapshot or backup, a replica that had not received it) | Refused, `class=continuity`; one that serves keeps refusing that run, even after `rebind-redis-run`, and one that starts takes it then: do **not** run it | Refused, `class=run_changed`; do **not** run `rebind-redis-run` |
 | Empty | Refused, `class=unbound` | Refused, `class=unbound`, and `rebind-redis-run` refuses too |
 
 `redis_restart_continuity_seconds = N` (a top-level key, `1..=60`) makes a
@@ -1902,8 +1902,77 @@ after a `docker restart` or a `docker kill` and start; the long cases are the
 previous session's owner lease (M6-C40), the short one a device session that
 survived the restart.
 
-A relay that was not running across the restart has no token to compare, so
-it refuses the namespace, and you re-attest it once, after checking that Redis
+<a id="the-restart-witness"></a>
+**The restart witness (T3C-47).** An update or a reboot restarts Redis and the
+relay together, so the token has to outlive the relay. Set
+`redis_restart_witness_path` to a file on the relay's own disk, in a directory
+that exists and that the relay may write. With `[public]` it is
+`redis-restart-witness` in `state_dir` without being set. The relay writes each
+token there, synced, before it sends it to Redis. A relay that starts and finds
+a new Redis run accepts it if Redis holds a token of the file and shows the
+three settings above. Otherwise it refuses with the class of the table.
+
+- The file is no secret, but whoever can write it decides which Redis is
+  accepted. It is made readable for the relay's user alone.
+- An operator's command that changes the catalog removes the file first. If no
+  relay runs then, the next Redis restart needs `rebind-redis-run`: a copy of
+  Redis from before the change would otherwise pass for the one after it. A
+  relay that serves writes the file again within one interval. A command that
+  cannot remove the file changes nothing and says so. Run such commands on the
+  relay's machine, as its user and with its configuration: one from another
+  machine cannot remove the file.
+- **Remove the file yourself before you start a relay whose machine or volume
+  was restored** from a snapshot. The file and Redis are then equally old and
+  agree with each other, and nothing on the machine can tell. The same holds
+  when you copy the file to another machine.
+- Without `redis_restart_continuity_seconds`, a relay that starts removes the
+  token from Redis and the file from its usual place in `state_dir`. A file
+  that `redis_restart_witness_path` named is yours to remove.
+- A relay that cannot write the file that `redis_restart_witness_path` names
+  refuses to start. One that cannot write to `state_dir`, and one that already
+  serves, says so once and goes on without the file.
+- What the token does not catch, above, it does not catch from a file either:
+  a replica that was promoted, and a restore of a copy taken after the relay's
+  last token.
+
+<a id="an-existing-server"></a>
+**What to change on an existing server (M6-C82).** Updating the relay alone
+changes nothing: it needs these settings once.
+
+1. Redis: `appendonly yes`, `appendfsync always` and
+   `no-appendfsync-on-rewrite no`. The demo on AWS has them.
+2. The relay's configuration, at the top, before any `[table]`:
+
+   ```toml
+   redis_restart_continuity_seconds = 5
+   redis_restart_witness_path = "/var/lib/agentuplink-relay/redis-restart-witness"
+   ```
+
+3. A directory that the relay may write. With `ProtectSystem=strict`, as in
+   the units of `deploy/aws`, the relay may write nowhere, not even in
+   `state_dir`. Add a drop-in with `systemctl edit agentuplink-relay`:
+
+   ```ini
+   [Unit]
+   StartLimitIntervalSec=0
+
+   [Service]
+   StateDirectory=agentuplink-relay
+   StateDirectoryMode=0700
+   ```
+
+   `StartLimitIntervalSec=0` keeps systemd trying. A relay with `[public]`
+   waits for Redis by itself; one without it ends and has to be started again.
+4. Restart the relay once while Redis runs, and check that the file is there.
+   From then on both may restart together, in either order. The first restart
+   protects nothing yet: if Redis restarted before the file existed, run
+   `rebind-redis-run` once.
+
+Watch [`/health`](public-services.md#is-the-relay-well) if the relay has
+`[public]`, or `/readyz`.
+
+A relay without a file to compare
+refuses the namespace, and you re-attest it once, after checking that Redis
 restarted from its own data directory (not a restore, not a new or replaced
 volume, not a promoted replica):
 

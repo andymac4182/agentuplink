@@ -16,17 +16,19 @@ use std::{
 use chrono::{DateTime, TimeZone, Utc};
 use tunnel_catalog::{
     AuthenticatedConsumer, Catalog, CatalogError, CredentialRecord, DeviceListFilter,
-    FixtureDevice, GrantSpec, PermissionSet, RedisCatalog, ServiceRecord, ServiceSpec,
+    FixtureDevice, GrantSpec, PermissionSet, ServiceRecord, ServiceSpec,
 };
 use tunnel_relay::{
     HTTP_FORWARD_OPERATION, HTTP_FORWARD_SERVICE_TYPE, ServeConfig,
     provisioning::{self, MAX_PROVISIONING_FILE_BYTES},
     redis_connection::{self, RedisTlsMaterialPaths},
+    startup::ChangingCatalog,
 };
 use uuid::Uuid;
 
 const CONFIG_ERROR: &str = "demo catalog configuration invalid";
 const CERTIFICATE_ERROR: &str = "demo device certificate is invalid";
+const WITNESS_ERROR: &str = "the Redis restart witness could not be removed";
 const AUTHORITY_ERROR: &str = "demo catalog authority unavailable";
 const REFUSED: &str = "demo catalog operation refused";
 const WRITE_UNKNOWN: &str = "demo catalog write outcome unknown; reconcile before retry";
@@ -287,20 +289,21 @@ fn timestamp(seconds: i64) -> Option<DateTime<Utc>> {
     Utc.timestamp_opt(seconds, 0).single()
 }
 
-async fn connect_catalog(config: &ServeConfig) -> Result<RedisCatalog, &'static str> {
+async fn connect_catalog(config: &ServeConfig) -> Result<ChangingCatalog, &'static str> {
     let material = RedisTlsMaterialPaths {
         root_ca_path: config.redis_tls_root_ca_path.clone(),
         client_cert_path: config.redis_tls_client_cert_path.clone(),
         client_key_path: config.redis_tls_client_key_path.clone(),
     };
-    redis_connection::connect(
+    let catalog = redis_connection::connect(
         &config.redis_endpoint().map_err(|_| AUTHORITY_ERROR)?,
         &config.redis_namespace,
         &config.deployment_incarnation,
         &material,
     )
     .await
-    .map_err(|_| AUTHORITY_ERROR)
+    .map_err(|_| AUTHORITY_ERROR)?;
+    ChangingCatalog::new(catalog, config).map_err(|_| WITNESS_ERROR)
 }
 
 fn map_catalog_error(error: CatalogError) -> &'static str {

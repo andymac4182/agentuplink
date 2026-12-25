@@ -87,11 +87,12 @@ long that took after the fault was over, in the check.
 - **Line 23** needs `redis_restart_continuity_seconds` in `relay.toml`. `prepare.py`
   and `t3-connect.sh enable` set it since 26 December. A relay that was set up
   before has to be given it.
-- **Line 24** fails as M6-C82 in [tasks.md](tasks.md) says: a relay that starts
-  after Redis did cannot tell a restart from an older copy of the data. This took
-  the AWS demo down from 24 to 26 December, when an automatic upgrade restarted
-  both. The setting of line 23 does not help there. Until it is solved, an
-  operator runs `rebind-redis-run --redis-restarted-in-place`.
+- **Line 24** was M6-C82 in [tasks.md](tasks.md), which took the AWS demo down
+  from 24 to 26 December, when an automatic upgrade restarted both. It passes
+  with the file in which a relay keeps its last token. A server that was set up
+  before has to be given [the settings for
+  it](operator.md#an-existing-server); without them an operator runs
+  `rebind-redis-run --redis-restarted-in-place`.
 
 ## Only the deployed relay or a real device can show
 
@@ -110,5 +111,4 @@ node scripts/t3-connect/accept.mjs ../t3code                # everything
 node scripts/t3-connect/accept.mjs ../t3code redis reboot   # joining, and these parts
 ```
 
-The parts are `use`, `breaks`, `redis`, `remove` and `reboot`. Line 24 fails until
-M6-C82 is solved.
+The parts are `use`, `breaks`, `redis`, `remove` and `reboot`.

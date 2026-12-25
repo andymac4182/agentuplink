@@ -221,16 +221,11 @@ pub use jwks::{oidc_verifier, parse_jwks};
 /// # Errors
 /// [`RedisConnectionError`] for every connection and provisioning refusal.
 pub async fn open_catalog(config: &ServeConfig) -> Result<RedisCatalog, StartupError> {
-    let redis_tls_material = RedisTlsMaterialPaths {
-        root_ca_path: config.redis_tls_root_ca_path.clone(),
-        client_cert_path: config.redis_tls_client_cert_path.clone(),
-        client_key_path: config.redis_tls_client_key_path.clone(),
-    };
     let catalog = redis_connection::connect(
         &config.redis_endpoint()?,
         &config.redis_namespace,
         &config.deployment_incarnation,
-        &redis_tls_material,
+        &tls_material(config),
     )
     .await?;
     if let Err(error) = catalog.ensure_provisioned().await {
@@ -247,6 +242,134 @@ pub async fn open_catalog(config: &ServeConfig) -> Result<RedisCatalog, StartupE
         .into());
     }
     Ok(catalog)
+}
+
+/// [`open_catalog`] for a single relay that is about to serve.  If Redis
+/// restarted while no relay was running, the token this machine kept decides
+/// whether it came back with everything (T3C-47).
+///
+/// # Errors
+/// As [`open_catalog`]; a Redis that is refused has the class `run_changed`,
+/// `continuity`, `persistence` or `unbound`.
+pub async fn open_serving_catalog(config: &ServeConfig) -> Result<RedisCatalog, StartupError> {
+    let refused = match open_catalog(config).await {
+        Err(error) => error,
+        opened => return opened,
+    };
+    let run_changed = matches!(
+        refused.downcast_ref(),
+        Some(RedisConnectionError::CatalogConnectionFailed {
+            failure: CatalogConnectionFailure::RunChanged,
+            ..
+        })
+    );
+    let Some(witness) = config.redis_restart_witness().filter(|_| run_changed) else {
+        return Err(refused);
+    };
+    // Without the check that has just refused: the witness takes its place.
+    let catalog = redis_connection::connect_for_first_activation(
+        &config.redis_endpoint()?,
+        &config.redis_namespace,
+        &config.deployment_incarnation,
+        &tls_material(config),
+    )
+    .await?;
+    if let Err(error) = catalog.adopt_restarted_run(&witness).await {
+        return Err(RedisConnectionError::CatalogConnectionFailed {
+            stage: RedisConnectionStage::AuthorityIdentity,
+            lane: None,
+            failure: CatalogConnectionFailure::classify(&error),
+        }
+        .into());
+    }
+    eprintln!(
+        "tunnel-relay: Redis restarted with everything this relay last wrote; namespace re-bound to the new Redis run"
+    );
+    open_catalog(config).await
+}
+
+fn tls_material(config: &ServeConfig) -> RedisTlsMaterialPaths {
+    RedisTlsMaterialPaths {
+        root_ca_path: config.redis_tls_root_ca_path.clone(),
+        client_cert_path: config.redis_tls_client_cert_path.clone(),
+        client_key_path: config.redis_tls_client_key_path.clone(),
+    }
+}
+
+/// The restart proof is gone while an operator's command changes the catalog.
+/// A relay that is not running renews no token, and a copy of Redis from
+/// before the change would pass for the one after it.  A relay that serves
+/// writes a new proof within one interval, maybe while the command runs, so
+/// the end of this removes it again.
+#[must_use = "hold it until the change is done"]
+pub struct WithoutRestartWitness(Vec<tunnel_catalog::RestartWitness>);
+
+impl Drop for WithoutRestartWitness {
+    fn drop(&mut self) {
+        for witness in &self.0 {
+            if let Err(error) = witness.forget() {
+                eprintln!("tunnel-relay: {}", still_there(witness, &error));
+            }
+        }
+    }
+}
+
+fn still_there(witness: &tunnel_catalog::RestartWitness, error: &std::io::Error) -> String {
+    format!(
+        "could not remove {}: {error}. With it, a relay that starts would accept a Redis restored from before this change. Run this as the relay's user, or remove the file",
+        witness.path().display()
+    )
+}
+
+/// Remove the restart proof after a change that only a namespace without
+/// anything to protect allows.
+pub(crate) fn end_restart_witness(config: &ServeConfig) {
+    drop(WithoutRestartWitness(
+        config.redis_restart_witness().into_iter().collect(),
+    ));
+}
+
+/// Remove the restart proof before a change.
+///
+/// # Errors
+/// It is there and cannot be removed.  Change nothing then.
+pub fn forget_restart_witness(config: &ServeConfig) -> Result<WithoutRestartWitness, StartupError> {
+    if let Some(unused) = config.unused_restart_witness() {
+        // Not this configuration's; `serve` insists on it.
+        let _ = unused.forget();
+    }
+    let witness = config.redis_restart_witness();
+    if let Some(witness) = &witness {
+        witness
+            .forget()
+            .map_err(|error| format!("nothing was changed: {}", still_there(witness, &error)))?;
+    }
+    Ok(WithoutRestartWitness(witness.into_iter().collect()))
+}
+
+/// The catalog while a command changes it.
+pub struct ChangingCatalog {
+    catalog: RedisCatalog,
+    _witness: WithoutRestartWitness,
+}
+
+impl ChangingCatalog {
+    /// # Errors
+    /// As [`forget_restart_witness`].
+    pub fn new(catalog: RedisCatalog, config: &ServeConfig) -> Result<Self, StartupError> {
+        Ok(Self {
+            catalog,
+            _witness: forget_restart_witness(config)?,
+        })
+    }
+}
+
+impl std::ops::Deref for ChangingCatalog {
+    type Target = RedisCatalog;
+
+    fn deref(&self) -> &RedisCatalog {
+        &self.catalog
+    }
 }
 
 /// Start an `[embedded]` relay from its configuration: the OIDC verifier,

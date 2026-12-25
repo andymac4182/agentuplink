@@ -967,6 +967,12 @@ pub struct ServeConfig {
     /// it is refused together with `[cluster]`.
     #[serde(default)]
     pub redis_restart_continuity_seconds: Option<u64>,
+    /// Task row T3C-47: the file in which that token is kept on this machine
+    /// too, so that a relay that starts after Redis restarted re-binds by
+    /// itself as one that kept running does.  Its directory must exist.  With
+    /// `[public]` it is `redis-restart-witness` in `state_dir` by default.
+    #[serde(default)]
+    pub redis_restart_witness_path: Option<PathBuf>,
     /// Task row M6-C24: the address of the private metrics listener, plain
     /// HTTP serving only `GET /metrics` (aggregate, payload-free series).
     /// Absent, no metrics listener is opened.  It has no authentication, so
@@ -1368,6 +1374,35 @@ impl std::fmt::Debug for ServeConfig {
 }
 
 impl ServeConfig {
+    /// Where the restart token is kept on this machine, if it is (T3C-47).
+    #[must_use]
+    pub fn redis_restart_witness(&self) -> Option<tunnel_catalog::RestartWitness> {
+        self.redis_restart_continuity_seconds?;
+        let path = self.redis_restart_witness_path.clone();
+        #[cfg(feature = "public")]
+        let path = path.or_else(|| self.usual_restart_witness());
+        path.map(tunnel_catalog::RestartWitness::at)
+    }
+
+    #[cfg(feature = "public")]
+    fn usual_restart_witness(&self) -> Option<PathBuf> {
+        let public = self.public.as_ref()?;
+        Some(public.state_dir.join("redis-restart-witness"))
+    }
+
+    /// The usual place of the token's file, if this configuration does not
+    /// use it.  One of an earlier configuration must not count later.
+    #[must_use]
+    pub fn unused_restart_witness(&self) -> Option<tunnel_catalog::RestartWitness> {
+        #[cfg(feature = "public")]
+        {
+            let usual = tunnel_catalog::RestartWitness::at(self.usual_restart_witness()?);
+            (self.redis_restart_witness().as_ref() != Some(&usual)).then_some(usual)
+        }
+        #[cfg(not(feature = "public"))]
+        None
+    }
+
     /// This configuration's identity, limits and rotation, as every start
     /// applies them.
     #[cfg(feature = "public")]
@@ -1690,6 +1725,14 @@ impl ServeConfig {
             if self.cluster.is_some() {
                 return Err(ConfigError::Invalid(
                     "redis_restart_continuity_seconds is for a single relay and cannot be combined with [cluster]",
+                ));
+            }
+        }
+        if let Some(path) = &self.redis_restart_witness_path {
+            validate_config_path(path, "redis_restart_witness_path must not be empty")?;
+            if self.redis_restart_continuity_seconds.is_none() {
+                return Err(ConfigError::Invalid(
+                    "redis_restart_witness_path needs redis_restart_continuity_seconds",
                 ));
             }
         }
@@ -3340,6 +3383,41 @@ profiles = ["http-proxy-v1"]
                 error.to_string(),
                 "max_pending_operations_per_owner must be 1..=128"
             );
+        }
+    }
+
+    /// T3C-47: the file goes with the token.
+    #[test]
+    fn the_restart_witness_goes_with_continuity() {
+        let config = ServeConfig::parse(valid_toml()).expect("valid serve configuration");
+        assert_eq!(config.redis_restart_witness(), None);
+        let alone = format!("redis_restart_witness_path = \"/w\"\n{}", valid_toml());
+        let error = ServeConfig::parse(&alone).expect_err("accepted a witness without tokens");
+        assert_eq!(
+            error.to_string(),
+            "redis_restart_witness_path needs redis_restart_continuity_seconds"
+        );
+        let both = format!("redis_restart_continuity_seconds = 5\n{alone}");
+        let config = ServeConfig::parse(&both).expect("a witness");
+        let witness = config.redis_restart_witness().expect("a witness");
+        assert_eq!(witness.path(), Path::new("/w"));
+        assert_eq!(config.unused_restart_witness(), None);
+        let empty = both.replace("\"/w\"", "\"\"");
+        assert!(ServeConfig::parse(&empty).is_err());
+        let tokens = format!("redis_restart_continuity_seconds = 5\n{}", valid_toml());
+        let config = ServeConfig::parse(&tokens).expect("tokens alone");
+        assert_eq!(config.redis_restart_witness(), None);
+        #[cfg(feature = "public")]
+        {
+            let public = format!("{tokens}\n[public]\ndomain = \"a.test\"\nstate_dir = \"/s\"\n");
+            let config = ServeConfig::parse(&public).expect("with [public]");
+            let witness = config.redis_restart_witness().expect("a witness");
+            assert_eq!(witness.path(), Path::new("/s/redis-restart-witness"));
+            assert_eq!(config.unused_restart_witness(), None);
+            let off = public.replace("redis_restart_continuity_seconds = 5\n", "");
+            let config = ServeConfig::parse(&off).expect("without continuity");
+            assert_eq!(config.redis_restart_witness(), None);
+            assert_eq!(config.unused_restart_witness(), Some(witness));
         }
     }
 

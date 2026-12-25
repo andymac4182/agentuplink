@@ -142,6 +142,11 @@ impl CatalogConnectionFailure {
         }
     }
 
+    /// [`Self::classify`] for an error of a connection of one's own.
+    pub fn classify_redis(error: &redis::RedisError) -> Self {
+        classify_redis_error(error)
+    }
+
     /// Classify a catalog error by its typed shape only.
     pub fn classify(error: &CatalogError) -> Self {
         match error {

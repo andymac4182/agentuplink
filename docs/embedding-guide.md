@@ -275,7 +275,7 @@ Keys of the same document that an embedded relay must not or need not carry:
 |---|---|
 | `device_tls_cert_chain`, `device_tls_private_key`, `consumer_tls_cert_chain`, `consumer_tls_private_key`, `consumer_tls_client_ca` | **Refused.** An embedded relay opens no public listener. |
 | `boot_id` | **Refused** in cluster mode. |
-| `redis_restart_continuity_seconds` | **Refused** with `[cluster]`: it is a single-relay feature. |
+| `redis_restart_continuity_seconds`, `redis_restart_witness_path` | **Refused** with `[cluster]`: they are for a single relay. |
 | `consumer_bind`, `device_bind` | Accepted and unused: no listener is bound. Leave them out. |
 | `metrics_bind` | **Refused** (`[embedded] opens no listener: remove metrics_bind; the host process serves the relay's metrics itself`). An embedded relay opens no metrics listener; your server serves `relay.metrics()` (section 5.5). |
 | `listener_refusal_margin`, `listener_turnover_max_age_seconds`, `listener_turnover_max_requests` | Settings of the relay's own TCP listeners, which an embedded relay does not open. |

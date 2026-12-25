@@ -228,6 +228,18 @@ impl std::fmt::Display for NodeFenceNotEstablished {
 
 impl std::error::Error for NodeFenceNotEstablished {}
 
+impl NodeFenceNotEstablished {
+    /// The word that a failed catalog connection has for this.
+    #[must_use]
+    pub const fn class(&self) -> &'static str {
+        match self.cause {
+            NodeFenceEstablishFailure::Deadline => "timeout",
+            NodeFenceEstablishFailure::Database => "io",
+            NodeFenceEstablishFailure::Refused => "catalog",
+        }
+    }
+}
+
 /// Payload-free counters of this relay's fence activity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NodeFenceDiagnostics {

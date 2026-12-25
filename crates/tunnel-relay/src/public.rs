@@ -355,6 +355,10 @@ async fn change(
     let catalog = startup::open_catalog(config).await?;
     let store = open_store(config).await?;
     let operator = Operator::new(public.clone(), store, catalog, adapters());
+    let _changing = match command {
+        "list" | "addresses" | "people" | "devices" => None,
+        _ => Some(startup::forget_restart_witness(config)?),
+    };
     let (label, person) = (arguments.text("--label"), arguments.text("--person"));
     let done = match command {
         "add" => operator.add(tenant).await,
@@ -389,6 +393,19 @@ async fn change(
     Ok(done?)
 }
 
+/// Whether nothing was set up here yet.
+fn is_new(error: &StartupError) -> bool {
+    use crate::redis_connection::RedisConnectionError::CatalogConnectionFailed;
+    use tunnel_catalog::CatalogConnectionFailure::{Unbound, Unprovisioned};
+    matches!(
+        error.downcast_ref(),
+        Some(CatalogConnectionFailed {
+            failure: Unbound | Unprovisioned,
+            ..
+        })
+    )
+}
+
 /// Create what `serve` needs.  A relay with listeners of its own has its
 /// namespace provisioned already; one for public addresses alone gets an empty one.
 async fn init(path: &Path, config: &ServeConfig) -> Result<String, Box<dyn Error>> {
@@ -403,8 +420,13 @@ async fn init(path: &Path, config: &ServeConfig) -> Result<String, Box<dyn Error
             "Created the keys in {directory}. Keep a copy: without it every address and sign-in ends."
         )
     };
-    if config.has_own_listeners() || startup::open_catalog(config).await.is_ok() {
+    if config.has_own_listeners() {
         return Ok(lines);
+    }
+    match startup::open_catalog(config).await {
+        Ok(_) => return Ok(lines),
+        Err(error) if !is_new(&error) => return Err(plain(error)),
+        Err(_) => {}
     }
     lines.push('\n');
     lines += &activate_first_incarnation(path).await?;

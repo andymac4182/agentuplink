@@ -30,8 +30,9 @@ pub use recovery::{
 pub use redis::{
     AddressAccess, AddressAddition, DurableCatalogObservation, MAX_ADDRESS_NAME,
     MAX_REDIS_NAMESPACE_BYTES, PublicAddress, REDIS_OPERATION_TIMEOUT, RedisCatalog,
-    RedisMembershipPublisher, RedisRunRebind, RedisTlsOptions, validate_device_addition,
-    validate_redis_namespace, validate_service_addition, validate_user_addition,
+    RedisMembershipPublisher, RedisRunRebind, RedisTlsOptions, RestartWitness,
+    validate_device_addition, validate_redis_namespace, validate_service_addition,
+    validate_user_addition,
 };
 pub use types::{
     AttachmentPurpose, AttachmentTicket, AttachmentTicketBinding, AttachmentTicketConsumeRequest,

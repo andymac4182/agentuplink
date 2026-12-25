@@ -79,11 +79,12 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use tunnel_catalog::{
     Catalog, CatalogError, CredentialRecord, FixtureDevice, GrantSpec, MembershipRecord,
-    MembershipRole, PermissionSet, PrincipalIdentity, RedisCatalog, ServiceSpec, UserRecord,
+    MembershipRole, PermissionSet, PrincipalIdentity, ServiceSpec, UserRecord,
     validate_device_addition, validate_service_addition, validate_user_addition,
 };
 use uuid::Uuid;
 
+use crate::startup::ChangingCatalog;
 use crate::{
     ServeConfig,
     provisioning::{
@@ -758,14 +759,16 @@ fn served_profiles(config: &ServeConfig) -> &[String] {
 
 /// The connection `serve` makes, including its active-incarnation and
 /// Redis-run fence: a change is only written where a relay is serving.
-async fn connect(config: &ServeConfig) -> Result<RedisCatalog, ProvisioningError> {
-    Ok(redis_connection::connect(
+async fn connect(config: &ServeConfig) -> Result<ChangingCatalog, ProvisioningError> {
+    let catalog = redis_connection::connect(
         &config.redis_endpoint()?,
         &config.redis_namespace,
         &config.deployment_incarnation,
         &tls_material(config),
     )
-    .await?)
+    .await?;
+    ChangingCatalog::new(catalog, config)
+        .map_err(|error| ProvisioningError::Records(error.to_string()))
 }
 
 /// Prefix a catalog refusal with the command and the record it concerns.

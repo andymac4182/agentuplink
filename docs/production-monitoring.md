@@ -218,6 +218,14 @@ service's place. `device_offline`, `service_unreachable`, `device_timeout` and
 answer, and the relay repeated a request that is safe to repeat. A rise in
 `service_unreachable` with devices connected points at the service behind them.
 
+### Health from outside
+
+Check `https://relay.<domain>/health` from another network, and alert when it
+is not 200 for a minute. The 503 names the reason; see
+[Is the relay well?](public-services.md#is-the-relay-well). A relay whose Redis
+restarted and was refused stays in that state until an operator acts, so this
+alert is the only sign that people outside cannot get in.
+
 ### Sign-in and joining
 
 `tunnel_relay_public_refusals_total{step,reason}` counts each refused step of

@@ -14,6 +14,11 @@ redis_namespace = "public"
 # Any text that stays the same for as long as the namespace does.
 deployment_incarnation = "replace-with-deployment-id"
 
+# Go on by itself after Redis restarts, if Redis proves that it kept its data:
+# appendonly yes, appendfsync always, no-appendfsync-on-rewrite no. For one
+# relay only. See docs/operator.md, "The restart witness".
+# redis_restart_continuity_seconds = 5
+
 [public]
 # Every tenant and every address is one label below this. Its wildcard name,
 # *.example.test, resolves here, and the certificate is for that name.

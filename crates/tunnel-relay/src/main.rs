@@ -1032,6 +1032,202 @@ fn log_certificates() {
     }
 }
 
+/// The catalog of a relay that is starting, and what keeps its restart token.
+type Authority = (RedisCatalog, Option<(RedisCatalog, Duration)>);
+
+/// How long a waiting relay leaves Redis alone.
+#[cfg(feature = "public")]
+const AUTHORITY_RETRY: Duration = Duration::from_secs(3);
+
+/// Start a relay with public addresses.  While Redis cannot be used it says
+/// so to whoever asks and tries again; any other relay ends then, as its
+/// supervisor expects.
+#[cfg(feature = "public")]
+async fn start_when_redis_can_be_used(
+    config: &ServeConfig,
+    public: &tunnel_public::ServiceConfig,
+    oidc: Option<Oidc>,
+) -> Result<Serving, Box<dyn Error>> {
+    let mut waiting: Option<tunnel_public::health::Waiting> = None;
+    let mut said = None;
+    loop {
+        let error = match open_authority(config).await {
+            Ok(authority) => {
+                // The relay needs the address now.
+                if let Some(waiting) = waiting.take() {
+                    waiting.end().await;
+                }
+                match start_with(config, oidc.clone(), authority).await {
+                    Ok(serving) => {
+                        if said.is_some() {
+                            eprintln!("tunnel-relay: Redis can be used; serving");
+                        }
+                        return Ok(serving);
+                    }
+                    Err(error) => error,
+                }
+            }
+            Err(error) => error,
+        };
+        let Some(class) = redis_trouble(error.as_ref()) else {
+            return Err(error);
+        };
+        if said != Some(class) {
+            eprintln!(
+                "tunnel-relay: {error}; not serving (class={class}), trying again every {} s{}",
+                AUTHORITY_RETRY.as_secs(),
+                what_to_do(class)
+            );
+            said = Some(class);
+        }
+        match &waiting {
+            Some(waiting) => waiting.because(class),
+            None => {
+                waiting = Some(tunnel_public::health::Waiting::start(public, class).await?);
+            }
+        }
+        tokio::time::sleep(AUTHORITY_RETRY).await;
+    }
+}
+
+/// What an operator should know of a Redis that restarted and was refused.
+#[cfg(feature = "public")]
+fn what_to_do(class: &str) -> &'static str {
+    match class {
+        "run_changed" => {
+            ". Redis restarted and nothing here proves that it kept its data. If it restarted in place, run tunnel-relay rebind-redis-run"
+        }
+        "continuity" => {
+            ". Redis does not hold what this relay last wrote: it is an older copy or another Redis. Bring back the right one, or recover"
+        }
+        "persistence" => {
+            ". Redis does not make every write durable (appendonly yes, appendfsync always, no-appendfsync-on-rewrite no), so a restart proves nothing"
+        }
+        "unbound" => ". This namespace of Redis is empty",
+        _ => "",
+    }
+}
+
+/// Why Redis could not be used, if that is what `error` is about and it can
+/// change without a new configuration.
+#[cfg(feature = "public")]
+fn redis_trouble(error: &(dyn Error + 'static)) -> Option<&'static str> {
+    use tunnel_public::{StartError, store::StoreError};
+    use tunnel_relay::{RelayError, redis_connection::RedisConnectionError};
+    let class = if let Some(ContinuityRefused(error)) = error.downcast_ref() {
+        CatalogConnectionFailure::classify(error)
+    } else if let Some(RedisConnectionError::CatalogConnectionFailed { failure, .. }) =
+        error.downcast_ref()
+    {
+        *failure
+    } else if let Some(RelayError::NodeFence(refused)) = error.downcast_ref() {
+        return Some(refused.class());
+    } else if let Some(StoreError::Redis(error)) = error.downcast_ref() {
+        CatalogConnectionFailure::classify_redis(error)
+    } else if let Some(StartError::Redis(StoreError::Redis(error))) = error.downcast_ref() {
+        CatalogConnectionFailure::classify_redis(error)
+    } else {
+        return None;
+    };
+    (class != CatalogConnectionFailure::Config).then(|| class.as_str())
+}
+
+#[derive(Debug)]
+struct ContinuityRefused(tunnel_catalog::CatalogError);
+
+impl std::fmt::Display for ContinuityRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "Redis restart continuity could not start; {}",
+            continuity_stage(&self.0)
+        )
+    }
+}
+
+impl Error for ContinuityRefused {}
+
+/// The restart witness could not be written at the start.  Where nobody asked
+/// for one by name the relay serves without: it must not end because a new
+/// version wants to write where an older one never did.
+fn without_witness(config: &ServeConfig) -> Result<(), Box<dyn Error>> {
+    let why = cannot_keep_witness(config);
+    if config.redis_restart_witness_path.is_some() {
+        return Err(why.into());
+    }
+    if let Some(witness) = config.redis_restart_witness() {
+        // One that stays would never be renewed.
+        witness
+            .forget()
+            .map_err(|error| format!("{why}, nor removed: {error}"))?;
+    }
+    eprintln!(
+        "tunnel-relay: {why}; serving without it. If Redis and this relay restart together, someone has to run rebind-redis-run. Set redis_restart_witness_path to a file this relay may write"
+    );
+    Ok(())
+}
+
+fn cannot_keep_witness(config: &ServeConfig) -> String {
+    let witness = config.redis_restart_witness();
+    format!(
+        "the Redis restart witness {} cannot be read and written",
+        witness.map_or_else(String::new, |witness| witness.path().display().to_string())
+    )
+}
+
+async fn open_authority(config: &ServeConfig) -> Result<Authority, Box<dyn Error>> {
+    // M6-C34: `open_catalog` refuses a namespace that was activated but never
+    // provisioned, before anything below (continuity token, cluster records,
+    // listeners) can write to it and make `provision-catalog` refuse it as
+    // occupied.
+    let catalog = if config.cluster.is_none() {
+        startup::open_serving_catalog(config).await
+    } else {
+        startup::open_catalog(config).await
+    }
+    .map_err(boxed)?;
+    // M6-C65: a single relay may adopt a restarted Redis run the namespace
+    // allows; a cluster relay never does (recovery stays the cluster's path).
+    if config.cluster.is_none() {
+        catalog.enable_run_rebinding()?;
+    }
+    // A single relay that opted in also keeps a continuity witness, so a
+    // Redis restart that kept this relay's last acknowledged write is
+    // re-bound without an operator.  The first token is written before the
+    // relay listens; a failure here, including a Redis whose persistence does
+    // not make acknowledged writes durable, refuses to start.
+    let continuity = match config.redis_restart_continuity_seconds {
+        Some(seconds) if config.cluster.is_none() => {
+            let interval = Duration::from_secs(seconds);
+            if let Some(witness) = config.redis_restart_witness() {
+                let kept = catalog.keep_restart_witness(witness).await;
+                kept.map_err(|_| cannot_keep_witness(config))?;
+            }
+            catalog
+                .enable_restart_continuity(interval)
+                .await
+                .map_err(ContinuityRefused)?;
+            if !catalog.restart_witness_is_kept() {
+                without_witness(config)?;
+            }
+            Some((catalog.clone(), interval))
+        }
+        _ => None,
+    };
+    // What an earlier configuration left would count again under a later one,
+    // whatever changed in between.  A cluster keeps no token at all.
+    if let Some(unused) = config.unused_restart_witness() {
+        unused
+            .forget()
+            .map_err(|error| format!("could not remove {}: {error}", unused.path().display()))?;
+    }
+    if continuity.is_none() {
+        let cleared = catalog.clear_restart_continuity().await;
+        cleared.map_err(ContinuityRefused)?;
+    }
+    Ok((catalog, continuity))
+}
+
 async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
     // First, so a relay that then fails to start has still said which code
     // refused: a deploy of the wrong commit is found in the first log line.
@@ -1049,47 +1245,31 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
     } else {
         None
     };
-    // M6-C34: `open_catalog` refuses a namespace that was activated but never
-    // provisioned, before anything below (continuity token, cluster records,
-    // listeners) can write to it and make `provision-catalog` refuse it as
-    // occupied.
-    let catalog = startup::open_catalog(&config).await.map_err(boxed)?;
-    // M6-C65: a single relay may adopt a restarted Redis run the namespace
-    // allows; a cluster relay never does (recovery stays the cluster's path).
-    if config.cluster.is_none() {
-        catalog.enable_run_rebinding()?;
+    #[cfg(feature = "public")]
+    if let Some(public) = &config.public {
+        return start_when_redis_can_be_used(&config, public, oidc).await;
     }
-    // A single relay that opted in also keeps a continuity witness, so a
-    // Redis restart that kept this relay's last acknowledged write is
-    // re-bound without an operator.  The first token is written before the
-    // relay listens; a failure here, including a Redis whose persistence does
-    // not make acknowledged writes durable, refuses to start.
-    let continuity = match config.redis_restart_continuity_seconds {
-        Some(seconds) if config.cluster.is_none() => {
-            let interval = Duration::from_secs(seconds);
-            catalog
-                .enable_restart_continuity(interval)
-                .await
-                .map_err(|error| {
-                    format!(
-                        "Redis restart continuity could not start; {}",
-                        continuity_stage(&error)
-                    )
-                })?;
-            Some((catalog.clone(), interval))
-        }
-        _ => None,
-    };
+    let authority = open_authority(&config).await?;
+    start_with(&config, oidc, authority).await
+}
+
+type Oidc = std::sync::Arc<tunnel_catalog::OidcVerifier>;
+
+async fn start_with(
+    config: &ServeConfig,
+    oidc: Option<Oidc>,
+    (catalog, continuity): Authority,
+) -> Result<Serving, Box<dyn Error>> {
     let redis_catalog = Arc::new(catalog);
     let catalog: SharedCatalog = redis_catalog.clone();
     let Some(oidc) = oidc else {
-        return start_public_alone(&config, redis_catalog, continuity).await;
+        return start_public_alone(config, redis_catalog, continuity).await;
     };
     #[cfg_attr(not(feature = "public"), allow(unused_mut))]
     let mut options = RelayOptions::new(oidc);
     #[cfg(feature = "public")]
     if config.cluster.is_some() && config.public.is_some() {
-        options.public_edge = Some(tunnel_relay::public::public_edge(&config).map_err(boxed)?);
+        options.public_edge = Some(tunnel_relay::public::public_edge(config).map_err(boxed)?);
     }
     let consumer_listener = TcpListener::bind(config.consumer_bind).await?;
     let device_listener = TcpListener::bind(config.device_bind).await?;
@@ -1127,10 +1307,10 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
         &consumer_key,
         consumer_ca.as_deref(),
     )?;
-    let device_tls = startup::device_listener_tls(&config).map_err(boxed)?;
+    let device_tls = startup::device_listener_tls(config).map_err(boxed)?;
     if let Some(cluster) = &config.cluster {
         let relay = startup::start_cluster(
-            &config,
+            config,
             options,
             catalog,
             ClusterListeners::Public {
@@ -1152,7 +1332,7 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
             start_metrics(&relay.running, listener);
         }
         #[cfg(feature = "public")]
-        let public = match start_public(&config, &relay.running, redis_catalog).await {
+        let public = match start_public(config, &relay.running, redis_catalog).await {
             Ok(service) => service,
             Err(error) => {
                 // The other relays must see this one leave.
@@ -1185,7 +1365,7 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
     if let Some(listener) = metrics_listener {
         start_metrics(&running, listener);
     }
-    single(&config, running, redis_catalog, continuity).await
+    single(config, running, redis_catalog, continuity).await
 }
 
 /// Start the public listener beside a running relay, if it is configured.
@@ -1214,7 +1394,14 @@ async fn single(
     continuity: Option<(RedisCatalog, Duration)>,
 ) -> Result<Serving, Box<dyn Error>> {
     #[cfg(feature = "public")]
-    let public = start_public(config, &running, catalog).await?;
+    let public = match start_public(config, &running, catalog).await {
+        Ok(public) => public,
+        Err(error) => {
+            // Its addresses are wanted again if this is tried again.
+            let _ = running.shutdown().await;
+            return Err(error);
+        }
+    };
     let continuity = continuity.map(|(catalog, interval)| {
         eprintln!(
             "tunnel-relay Redis restart continuity: interval_seconds={}",
@@ -1354,9 +1541,21 @@ async fn restart_continuity_loop(catalog: RedisCatalog, interval: Duration) {
     ticker.tick().await;
     let mut rebinds = catalog.redis_run_rebinds();
     let mut failing: Option<String> = None;
+    let mut kept = catalog.restart_witness_is_kept();
     loop {
         ticker.tick().await;
         let result = catalog.advance_restart_continuity().await;
+        if kept != catalog.restart_witness_is_kept() {
+            kept = !kept;
+            eprintln!(
+                "tunnel-relay: {}",
+                if kept {
+                    "the Redis restart witness is written again"
+                } else {
+                    "the Redis restart witness could not be written and was removed; if Redis and this relay both restart now, it needs rebind-redis-run"
+                }
+            );
+        }
         let current = catalog.redis_run_rebinds();
         if current != rebinds {
             rebinds = current;

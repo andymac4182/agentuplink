@@ -30,6 +30,9 @@ mod passkeys;
 mod provider;
 #[path = "public/races.rs"]
 mod races;
+#[cfg(unix)]
+#[path = "public/restart.rs"]
+mod restart;
 #[path = "public/sealed_push.rs"]
 mod sealed_push;
 #[path = "public/sign_in.rs"]

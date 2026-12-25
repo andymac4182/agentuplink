@@ -980,6 +980,7 @@ pub async fn activate_first_incarnation(config_path: &Path) -> Result<String, Bo
         .activate_first_deployment_incarnation()
         .await
         .map_err(ProvisioningError::from)?;
+    crate::startup::end_restart_witness(&config);
     Ok(format!(
         "Activated deployment incarnation {} as the first incarnation of namespace {}.",
         config.deployment_incarnation, config.redis_namespace
@@ -1155,6 +1156,7 @@ pub async fn provision_catalog(args: &[OsString]) -> Result<String, Box<dyn Erro
         .provision_initial_catalog(&plan.records)
         .await
         .map_err(ProvisioningError::from)?;
+    crate::startup::end_restart_witness(&config);
     Ok(format!(
         "Provisioned namespace {} for deployment incarnation {}: {}.",
         config.redis_namespace,

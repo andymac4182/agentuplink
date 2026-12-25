@@ -353,6 +353,10 @@ jobs:
         run: |
           cargo +1.100.1 test -p tunnel-catalog --test redis_addresses --locked -- --ignored
           cargo +1.100.1 test -p tunnel-public -p t3-connect --test redis_store --locked -- --ignored
+          # The restart tests start and stop a Redis of their own.
+          sudo systemctl mask redis-server.service
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends redis-server
           cargo +1.100.1 test -p tunnel-relay --test public --locked -- --ignored
       - name: Verify concurrent credential replacement and the shipped CLI handoff
         shell: bash

@@ -22,6 +22,7 @@ pub mod config;
 pub mod digest;
 pub mod edge;
 pub mod grants;
+pub mod health;
 pub mod held;
 pub mod https;
 pub mod identity;

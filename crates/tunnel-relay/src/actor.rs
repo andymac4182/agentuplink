@@ -2862,6 +2862,8 @@ async fn send_background_command(
 pub enum RelayError {
     Config(String),
     Catalog(String),
+    /// The relay could not take its node's boot fence and did not start.
+    NodeFence(crate::node_fence::NodeFenceNotEstablished),
     Unauthorized,
     Forbidden,
     OwnerBusy,
@@ -2907,6 +2909,7 @@ impl std::fmt::Display for RelayError {
             | Self::Catalog(message)
             | Self::Protocol(message)
             | Self::Transport(message) => formatter.write_str(message),
+            Self::NodeFence(refused) => refused.fmt(formatter),
             Self::Unauthorized => formatter.write_str("authentication failed"),
             Self::Forbidden => formatter.write_str("operation is not authorized"),
             Self::OwnerBusy => formatter.write_str("device owner is still live"),
@@ -23921,7 +23924,7 @@ impl Relay {
         {
             // An attempt that timed out may still have written.
             node_fence.release(&catalog).await;
-            return Err(RelayError::Catalog(error.to_string()));
+            return Err(RelayError::NodeFence(error));
         }
         // From here a failed start gives the fence back, so a relay of this
         // node that this start fenced is free at its next check.

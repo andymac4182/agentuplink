@@ -37,11 +37,11 @@ use crate::{
     adapter::Adapter,
     config::{ServiceConfig, split_label},
     edge::unavailable,
-    held,
+    health, held,
     keys::State,
     registry::{Found, Registry},
     share::{Held, Shares},
-    store::Store,
+    store::{Store, StoreError},
     tenant::{ClientAddress, Tenant, TraceId},
     tunnels::{DEVICE_SOCKETS, Relay, TunnelError},
     visit,
@@ -56,18 +56,25 @@ const DRAIN: Duration = Duration::from_secs(5);
 const CERTIFICATE_CHECK: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug)]
-pub struct StartError(String);
+pub enum StartError {
+    /// Redis cannot be used now.
+    Redis(StoreError),
+    Failed(String),
+}
 
 impl fmt::Display for StartError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "public addresses: {}", self.0)
+        match self {
+            Self::Redis(error) => write!(formatter, "public addresses: {error}"),
+            Self::Failed(why) => write!(formatter, "public addresses: {why}"),
+        }
     }
 }
 
 impl std::error::Error for StartError {}
 
 fn failed(what: &str, error: impl fmt::Display) -> StartError {
-    StartError(format!("{what}: {error}"))
+    StartError::Failed(format!("{what}: {error}"))
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, StartError> {
@@ -133,9 +140,7 @@ impl Service {
             devices,
             max_devices,
         } = relay;
-        let listener = TcpListener::bind(config.bind)
-            .await
-            .map_err(|error| failed(&config.bind.to_string(), error))?;
+        let listener = bind(&config).await?;
         let address = listener
             .local_addr()
             .map_err(|error| failed("listener", error))?;
@@ -155,6 +160,7 @@ impl Service {
         // However the start ends early, nothing it began goes on.
         let guard = stop.clone().drop_guard();
         let tasks = TaskTracker::new();
+        let checked = store.clone();
         let registry = Arc::new(Registry::new(
             shared.clone(),
             store,
@@ -162,10 +168,10 @@ impl Service {
             tasks.clone(),
             stop.clone(),
         ));
-        let (revision, complete) = registry
-            .refresh()
-            .await
-            .map_err(|error| failed("Redis", error))?;
+        let (revision, complete) = registry.refresh().await.map_err(|error| match error {
+            error @ StoreError::Redis(_) => StartError::Redis(error),
+            error => failed("Redis", error),
+        })?;
         tasks.spawn(until(
             &stop,
             registry.clone().follow(Some(revision), complete),
@@ -174,7 +180,14 @@ impl Service {
             tasks.spawn(until(&stop, reload));
             config
         });
+        let trouble = watch::Sender::new(None);
+        let health = trouble.subscribe();
+        tasks.spawn(until(
+            &stop,
+            health::follow(shared.relay.catalog.clone(), checked, trouble),
+        ));
         let front = Front {
+            health,
             relay_host: shared.config.relay_host(),
             registry,
             service: shared,
@@ -229,11 +242,11 @@ pub fn until(
     }
 }
 
-type Tls = watch::Receiver<Arc<rustls::ServerConfig>>;
+pub(crate) type Tls = watch::Receiver<Arc<rustls::ServerConfig>>;
 
 /// The listener's TLS configuration and the task that follows its files.
 #[allow(clippy::type_complexity)]
-fn certificates(
+pub(crate) fn certificates(
     config: &ServiceConfig,
 ) -> Result<Option<(Tls, impl Future<Output = ()> + Send + 'static)>, StartError> {
     let (Some(chain), Some(key)) = (
@@ -271,6 +284,12 @@ fn certificates(
         }
     };
     Ok(Some((receiver, reload)))
+}
+
+pub(crate) async fn bind(config: &ServiceConfig) -> Result<TcpListener, StartError> {
+    TcpListener::bind(config.bind)
+        .await
+        .map_err(|error| failed(&config.bind.to_string(), error))
 }
 
 async fn accept(
@@ -353,7 +372,7 @@ async fn connection(
     http(stream, peer, front, guard, stop).await;
 }
 
-fn has_pinned_key(stream: &TlsStream<TcpStream>, pins: &[String]) -> bool {
+pub(crate) fn has_pinned_key(stream: &TlsStream<TcpStream>, pins: &[String]) -> bool {
     stream
         .get_ref()
         .1
@@ -475,6 +494,7 @@ async fn serve_http<F: Future<Output = Response> + Send + 'static>(
 /// Decides by host name whose request it is.  Nothing in the request can
 /// change that decision later.
 struct Front {
+    health: watch::Receiver<health::Trouble>,
     relay_host: String,
     registry: Arc<Registry>,
     service: Arc<Shared>,
@@ -562,6 +582,9 @@ impl Front {
         request: Request<Body>,
         socket: &OnceLock<Held>,
     ) -> Response {
+        if request.uri().path() == health::PATH {
+            return health::answer(health::latest(&self.health));
+        }
         if !request.uri().path().starts_with(DEVICE_SOCKETS) {
             return StatusCode::NOT_FOUND.into_response();
         }

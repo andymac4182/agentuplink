@@ -38,12 +38,14 @@ mod recovery_scanner;
 mod recovery_schema;
 mod renewals;
 mod service_owners;
+mod witness;
 pub use addresses::{AddressAccess, AddressAddition, MAX_ADDRESS_NAME, PublicAddress};
 use lane::{AuthorityLane, LaneGroup, RebindScope};
 pub(crate) use lane::{
     CONTINUITY_MISMATCH, NAMESPACE_UNBOUND, PERSISTENCE_UNSOUND, RUN_BINDING_CHANGED,
 };
 pub use recovery::DurableCatalogObservation;
+pub use witness::RestartWitness;
 
 /// A seed write Redis refused part-way, rolled back completely in the same
 /// script (task row M6-C35).
@@ -1059,6 +1061,103 @@ impl RedisCatalog {
         self.advance_restart_continuity().await
     }
 
+    /// Keep the continuity witness in a file too, so that a relay started
+    /// after a Redis restart can prove what a serving one does (T3C-47).  Call
+    /// it once, before [`Self::enable_restart_continuity`].
+    ///
+    /// # Errors
+    /// The file is there and cannot be read.
+    pub async fn keep_restart_witness(
+        &self,
+        witness: RestartWitness,
+    ) -> Result<(), std::io::Error> {
+        self.lane_group.binding().keep_file(witness).await
+    }
+
+    /// Whether the file of [`Self::keep_restart_witness`] could be written the
+    /// last time.  `true` without one.
+    pub fn restart_witness_is_kept(&self) -> bool {
+        self.lane_group.binding().file_is_kept()
+    }
+
+    /// Remove the continuity token from Redis, for a relay that serves
+    /// without one.  A token that stays while the catalog changes would match
+    /// the file of a relay that kept one before (T3C-47).
+    ///
+    /// # Errors
+    /// Redis cannot be used, or the namespace is not bound to this run.
+    pub async fn clear_restart_continuity(&self) -> Result<(), CatalogError> {
+        let incarnation = self.configured_incarnation()?.to_owned();
+        let keys = [
+            self.active_incarnation_key(),
+            self.redis_run_id_key(),
+            self.continuity_key(),
+        ];
+        let arguments = [incarnation, bound_run_id().to_owned()];
+        let reply: Vec<String> = self
+            .eval(SCRIPT_CLEAR_CONTINUITY, &keys, &arguments)
+            .await?;
+        match reply.first().map(String::as_str) {
+            Some("ok") => Ok(()),
+            Some("unbound") => Err(CatalogError::Conflict(NAMESPACE_UNBOUND)),
+            _ => Err(CatalogError::Conflict(RUN_BINDING_CHANGED)),
+        }
+    }
+
+    /// Bind the namespace to the Redis run this catalog is connected to, if
+    /// `witness` proves that it restarted with everything it had
+    /// acknowledged.  For a catalog connected without the incarnation check,
+    /// by a relay that is starting (T3C-47).
+    ///
+    /// Redis must hold a token of the file and show the persistence that
+    /// [`Self::enable_restart_continuity`] requires.  The decision is the one
+    /// a serving relay's lanes make, by the same script.
+    ///
+    /// # Errors
+    /// `Conflict` with the class `run_changed` (no whole file), `continuity`
+    /// (another token: an older or another Redis), `persistence` or `unbound`
+    /// (an empty Redis).  Nothing is written then.
+    pub async fn adopt_restarted_run(&self, witness: &RestartWitness) -> Result<(), CatalogError> {
+        let incarnation = self.configured_incarnation()?.to_owned();
+        // A file that cannot be read proves as little as one that is not there.
+        let tokens = witness.load().ok().flatten();
+        let mut arguments = vec![incarnation, bound_run_id().to_owned()];
+        let sound = match &tokens {
+            Some(_) => self.bound_persistence_is_sound().await?,
+            None => false,
+        };
+        match &tokens {
+            Some(tokens) if sound => {
+                arguments.push("1".to_owned());
+                arguments.extend(tokens.iter().cloned());
+            }
+            _ => arguments.push("0".to_owned()),
+        }
+        let keys = [
+            self.active_incarnation_key(),
+            self.redis_run_id_key(),
+            self.continuity_key(),
+        ];
+        let reply: Vec<String> = self
+            .eval(lane::SCRIPT_REBIND_RUN, &keys, &arguments)
+            .await?;
+        Err(CatalogError::Conflict(
+            match reply.first().map(String::as_str) {
+                Some("ok" | "rebound") => return Ok(()),
+                Some("unbound") => NAMESPACE_UNBOUND,
+                Some("continuity") => CONTINUITY_MISMATCH,
+                Some("incarnation") => "active deployment incarnation or Redis authority run",
+                Some("run") if tokens.is_some() => PERSISTENCE_UNSOUND,
+                Some("run") => RUN_BINDING_CHANGED,
+                _ => {
+                    return Err(CatalogError::Serialization(
+                        "invalid Redis run binding reply".into(),
+                    ));
+                }
+            },
+        ))
+    }
+
     /// `CONFIG GET` on the bound run: whether it makes every acknowledged
     /// write durable (M6-C65).  A refusal from Redis (`NOPERM`, an unknown or
     /// renamed command) is `false`: nothing proves the writes durable.
@@ -1132,7 +1231,12 @@ impl RedisCatalog {
                             binding.continuity_acknowledged(&token).await;
                             Ok(())
                         }
-                        Ok(false) => Err(CatalogError::Conflict(PERSISTENCE_UNSOUND)),
+                        Ok(false) => {
+                            // A crash now could lose what comes after the
+                            // token, and no one would see it.
+                            binding.forget_file().await;
+                            Err(CatalogError::Conflict(PERSISTENCE_UNSOUND))
+                        }
                         Err(error) => Err(error),
                     };
                 }
@@ -4679,6 +4783,15 @@ if not incarnation or not run then return {'unbound'} end
 if incarnation ~= ARGV[1] then return {'incarnation'} end
 if run ~= ARGV[2] then return {'run'} end
 redis.call('SET', KEYS[3], ARGV[3])
+return {'ok'}
+"#;
+
+const SCRIPT_CLEAR_CONTINUITY: &str = r#"
+local incarnation = redis.call('GET', KEYS[1])
+local run = redis.call('GET', KEYS[2])
+if not incarnation or not run then return {'unbound'} end
+if incarnation ~= ARGV[1] or run ~= ARGV[2] then return {'run'} end
+redis.call('DEL', KEYS[3])
 return {'ok'}
 "#;
 

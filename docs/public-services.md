@@ -92,6 +92,15 @@ clients use. It then belongs to every address, as in
 `https://home.example.com:8444`. To change it later, every
 device has to join again.
 
+For a single relay, also set `redis_restart_continuity_seconds = 5` at the top
+of the file, and Redis to `appendonly yes`, `appendfsync always` and
+`no-appendfsync-on-rewrite no`. Then the relay goes on by itself after Redis
+restarts, also when both restart together. Without it, someone has to run
+`tunnel-relay rebind-redis-run` each time. An empty, older or other Redis is
+refused either way. The relay has to be
+able to write a file for this. See [what an existing server
+needs](operator.md#an-existing-server).
+
 Behind a TLS terminator, leave out both `tls_` settings, listen on an address
 only the terminator can reach, and set `client_ip_header` to the header it puts
 the client's address in. The terminator must pass WebSockets through and keep
@@ -391,6 +400,35 @@ These limits are fixed:
 | A TLS handshake, 10 seconds, a request's headers, 30 seconds, and 4,096 connections | They protect the listener that all tenants share |
 | The numbers under [Shares](#shares) | They add up to what a relay and a device admit |
 | A webhook's times and sizes | A waiting webhook is claimed for 30 seconds, which must outlast its delivery |
+
+### Is the relay well?
+
+`https://relay.example.com/health` answers 200 `{"ok":true}` while the relay
+can use its Redis, and otherwise 503:
+
+```json
+{"ok": false, "error": "authority_unavailable", "reason": "run_changed"}
+```
+
+Watch this address from outside. A page of an app, or a port that is open, says
+nothing about the relay. It asks Redis every two seconds, not once for each
+request, whether it answers and is still the one this relay was let in to. It
+does not try a write.
+
+A relay that cannot use its Redis when it starts does not end; one whose
+files or addresses cannot be used does. It gives this
+answer to every request for every name, tries again every three seconds, and
+starts when it can. The log says what to do. The reasons to know:
+
+| `reason` | Meaning |
+| --- | --- |
+| `run_changed` | Redis restarted, and nothing here proves that it kept its data |
+| `continuity` | Redis does not hold what this relay last wrote: an older copy, or another Redis |
+| `persistence` | Redis does not make every write durable |
+| `unbound` | The namespace is empty |
+| `refused`, `io`, `timeout`, `dns` | Redis cannot be reached |
+| `auth`, `noperm`, `reply`, `catalog` | Redis answers, but refuses what the relay asks |
+| `check_ended` | The relay's own check ended; restart the relay |
 
 ### Requests that wait
 
