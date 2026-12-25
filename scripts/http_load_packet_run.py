@@ -87,9 +87,20 @@ def main(suite, batch):
         print(json.dumps([tag, row], separators=(",", ":"), allow_nan=False), flush=True)
 
 
+def dispatch(suite, detail):
+    if suite == "slow-start":
+        import http_load_slow_start_run
+        http_load_slow_start_run.main(detail)
+    elif suite == "slow-start-flow":
+        import http_load_slow_start_run
+        http_load_slow_start_run.pump()
+    else:
+        main(suite, detail)
+
+
 if __name__ == "__main__":
     try:
-        main(*sys.argv[1:])
+        dispatch(*sys.argv[1:])
     except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError, RuntimeError) as error:
         print(str(error) if isinstance(error, RuntimeError) else "Packet fixture failed during setup or measurement",
               file=sys.stderr)

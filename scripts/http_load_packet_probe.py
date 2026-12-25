@@ -115,7 +115,7 @@ def counters(mode):
     return stats
 
 
-def echo_samples(port, protocol, *, allow_loss, one_way_ms=100):
+def echo_samples(port, protocol, *, allow_loss, one_way_ms=100, delayed=None):
     tcp = protocol == socket.SOCK_STREAM
     samples = []
     with socket.socket(type=protocol) as listener, socket.socket(type=protocol) as client:
@@ -152,7 +152,8 @@ def echo_samples(port, protocol, *, allow_loss, one_way_ms=100):
                     break
     observed = median(samples) if samples else 0
     trip = 2 * one_way_ms if port in (PORT, CALLER_PORT) else 0
-    ok = .975 * trip <= observed <= 1.3 * trip + 5 if trip else 0 < observed < 20
+    low, high = (delayed or (.975 * trip, 1.3 * trip + 5)) if trip else (0, 20)
+    ok = low <= observed <= high if trip else 0 < observed < 20
     require(len(samples) == 3 and ok, "Check the delayed and undelayed echo round trips")
     return samples
 

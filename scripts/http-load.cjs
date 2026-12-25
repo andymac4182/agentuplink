@@ -39,6 +39,9 @@ const repeatedResponseHeadBytes = 1024;
 // ceiling expressed in that unit. The caller request deadline is 30 s.
 const pathTimingHistogramHighest = 60_000_000;
 const pathTimingMaxDurationNs = BigInt(pathTimingHistogramHighest) * 1000n;
+// Many refusals in a row normally end a local run early. A cold start test
+// asks for the whole run, to count what recovers. Fatal errors still stop it.
+const errorLimit = c => c.runThroughErrors ? Infinity : 24;
 const limit = (n, min, max) => Number.isSafeInteger(n) && min <= n && n <= max;
 
 // The data sockets that rotations may add: the relay's
@@ -91,6 +94,7 @@ function validate(c) {
       !uuid.test(c.id) || !uuid.test(c.service) || !/^[A-Za-z0-9._-]{1,8192}$/.test(c.bearer) ||
       (c.pathTiming !== undefined && typeof c.pathTiming !== 'boolean') ||
       (c.pathTiming === true && !local) ||
+      (c.runThroughErrors !== undefined && !(c.runThroughErrors === true && local && c.seconds > 0)) ||
       (c.rampSeconds !== undefined && !(local && c.rate && generatorWorkers > 1 && c.seconds > 0 && limit(c.rampSeconds, 1, Math.min(60, c.seconds - 1)))) ||
       (c.callerPort !== undefined && !(local && c.connection === 'h2' && c.callerRttMs === undefined && limit(c.callerPort, 1024, 65535))) ||
       (c.callerRttMs !== undefined && !(local && c.connection === 'h2' && limit(c.callerRttMs, 1, 350))) ||
@@ -837,7 +841,7 @@ async function runSingleStep(c, resources) {
           uncertainPost(result);
           ++bucket.failed;
           errors[result.error] = (errors[result.error] || 0) + 1;
-          if (!local || ++consecutive >= 24 || fatalRequestErrors.has(result.error)) active = false;
+          if (!local || ++consecutive >= errorLimit(c) || fatalRequestErrors.has(result.error)) active = false;
         } else {
           consecutive = 0;
           if (pathTimingAggregate) addPathTiming(pathTimingAggregate, result.pathTiming);
@@ -1128,7 +1132,7 @@ async function performWorkerMeasurement(workerId, c, sizes, state, request, comm
       ++attempted;
       recordCompletion(result, finishedNs);
       if (result.error) {
-        if (!local || ++consecutive >= 24 || fatalRequestErrors.has(result.error)) {
+        if (!local || ++consecutive >= errorLimit(c) || fatalRequestErrors.has(result.error)) {
           failures.add(result.error);
           stopParallel(state);
         }

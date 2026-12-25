@@ -149,6 +149,10 @@ test('parallel generator mode is bounded to timed local HTTP/2 plans', () => {
   for (const change of [{rate:0}, {rampSeconds:0}, {rampSeconds:2}, {rampSeconds:'1'}, {generatorWorkers:1}]) {
     assert.throws(() => validate({...distant, rate:1050, rampSeconds:1, seconds:2, ...change}));
   }
+  assert.doesNotThrow(() => validate({...distant, runThroughErrors:true}));
+  for (const change of [{runThroughErrors:false}, {runThroughErrors:1}, {target:'aws', runThroughErrors:true}]) {
+    assert.throws(() => validate({...distant, runThroughErrors:true, ...change}));
+  }
   const fixed = {...distant, callerRttMs:undefined, callerPort:26319};
   assert.doesNotThrow(() => validate(fixed));
   for (const change of [{callerPort:undefined}, {callerPort:80}, {callerPort:'26319'}, {callerRttMs:200}, {concurrency:513}]) {

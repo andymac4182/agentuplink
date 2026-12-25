@@ -143,6 +143,9 @@ The default tests must pass, and each opt-in test must die with status 159:
             {"index": 2, "value": 4, "op": "SCMP_CMP_EQ"}]}]}
 ```
 
+To compare the setting with the default on delayed, limited and lossy links, use
+the [`slow-start` trials](http-load.md#compare-the-tcp-slow-start-setting).
+
 Measure one lookup with
 `TCP_START_SOCKETS=30000 cargo test --release --locked -p tunnel-tcp-start --lib measure -- --ignored --nocapture`.
 That opens 60,000 sockets, so raise the descriptor limit first. In a Linux VM
