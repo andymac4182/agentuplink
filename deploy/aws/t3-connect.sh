@@ -4,8 +4,8 @@
 #
 #   backup       copy the relay's programs, configuration and catalog
 #   certificate  get the wildcard certificate by DNS challenge, and keep it renewed
-#   enable       add [t3_connect] to the relay and restart it
-#   disable      take [t3_connect] out again and restart the relay
+#   enable       add [public] to the relay and restart it
+#   disable      take [public] out again and restart the relay
 #   restore DIR  put the programs and configuration of a backup back
 set -eu
 umask 077
@@ -123,7 +123,7 @@ EOF
 enable)
     domains
     test -s "$t3/fullchain.pem"
-    "$bin/tunnel-relay" --help | grep -q 't3-connect COMMAND' || {
+    "$bin/tunnel-relay" --help | grep -q 'public COMMAND' || {
         echo 'the installed relay has no T3 Connect; run install-release.sh first' >&2
         exit 1
     }
@@ -143,20 +143,20 @@ EOF
         without_t3 "$config"
         cat <<EOF
 # t3-connect begin
-[t3_connect]
+[public]
 domain = "$T3_DOMAIN"
 bind = "0.0.0.0:$port"
 tls_cert_chain = "$t3/fullchain.pem"
 tls_private_key = "$t3/privkey.pem"
 state_dir = "$t3"
-[t3_connect.cloudfront]
+[public.cloudfront]
 origin_client_ca = "$t3/origin-client-ca.pem"
 origin_client_spki_sha256 = ["$T3_ORIGIN_PIN"]
 # t3-connect end
 EOF
     } >"$new"
     put_config "$new"
-    relay t3-connect init --config "$config"
+    relay public init --config "$config"
     restart
     # Only CloudFront gets further than the handshake.
     if curl -q -sk --noproxy '*' --max-time 5 -o /dev/null "https://127.0.0.1:$port/health"; then

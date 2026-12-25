@@ -8,8 +8,9 @@
 // the names in the diagram for those of T3's own setup, which are generated
 // into data attributes here. Neither script holds content.
 //
-// Sources, Agent Uplink: docs/t3-connect.md, crates/t3-connect-*,
-// crates/tunnel-relay/src/t3_connect.rs, deploy/aws/t3-connect.yaml.
+// Sources, Agent Uplink: docs/t3-connect.md, docs/public-services.md,
+// crates/t3-connect, crates/tunnel-public, crates/tunnel-relay/src/public.rs,
+// deploy/aws/t3-connect.yaml.
 // Sources, T3 Code at T3_REVISION: docs/internals/06_t3-connect.md,
 // docs/operations/02_connect-setup.md, docs/user/remote-access.md, infra/relay,
 // packages/contracts/src/relay.ts, packages/shared/src/relayClient.ts.
@@ -44,7 +45,7 @@ const parts = {
   },
   home: {
     name: 'Tenant address: home',
-    ours: 'A tenant\'s own address. It serves sign-in, passkeys and T3 Connect\'s API: linking, listing, connecting, unlinking and webhooks. This is the t3-connect-server crate, inside the relay.',
+    ours: 'A tenant\'s own address. It serves sign-in, passkeys and T3 Connect\'s API: linking, listing, connecting, unlinking and webhooks. It is an adapter inside the relay, over the same sign-in and addresses that any service can have.',
     theirs: 'T3\'s relay, a Cloudflare Worker at one address for everyone.',
     differs: 'Both implement T3\'s contract. A few calls answer 501 here; they are listed under "No equivalent".',
   },
@@ -67,14 +68,14 @@ const parts = {
     differs: 'One store to run and back up, and it is yours.',
   },
   connector: {
-    name: 't3-connect-connector',
-    ours: 'The program T3 Code starts to keep the tunnel open. It takes the arguments and prints the log lines that T3 Code expects of cloudflared.',
+    name: 'Exit node',
+    ours: 'tunnel-exit-node, the same program that connects any other device. T3 Code starts it to keep the tunnel open and reads its state as JSON events.',
     theirs: 'cloudflared, which T3 Code can download by itself.',
-    differs: 'You build it from source, copy it to the machine and set T3CODE_CLOUDFLARED_PATH to it. It has run on Linux x86-64 only.',
+    differs: 'You copy it to the machine and set T3CODE_RELAY_CONNECTOR_PATH to it. T3 Code needs a change to start it, which is in our fork and not in T3\'s releases yet.',
   },
   host: {
     name: 'T3 Code on the machine',
-    ours: 'The T3 Code server that runs your agents, as T3 releases it. Environment variables point it at your relay.',
+    ours: 'The T3 Code server that runs your agents, from our fork for now. Environment variables point it at your relay.',
     theirs: 'The same program, with T3\'s addresses built in.',
     differs: 'A machine that is linked to T3\'s service has to be unlinked there before you switch it.',
   },
@@ -118,7 +119,7 @@ const parts = {
     name: 'Machine to tenant address',
     ours: 'Outbound HTTPS from the machine: T3 Code links itself, and the connector trades its token for a certificate.',
     theirs: 'T3 Code calls T3\'s relay in the same way.',
-    differs: 'The connector gets a new certificate for each session.',
+    differs: 'The machine makes the connector\'s key itself and gets a new certificate for each session.',
   },
   'l-tunnel': {
     name: 'Tunnel',
@@ -175,8 +176,8 @@ const scenes = [
   {
     id: 'link',
     tab: 'Link a machine',
-    title: 'How a machine joins, and where cloudflared was',
-    intro: 'The machine runs T3 Code as T3 releases it. Environment variables give it your address and the connector to start in place of cloudflared.',
+    title: 'How a machine joins',
+    intro: 'Environment variables give T3 Code your address and the exit node to start. Any other device can join with one command and no T3 Code.',
     main: [
       { title: 'Point T3 Code at your relay', nodes: 'host',
         text: 'Set the variables that the relay prints for the tenant, then run t3 connect link on the machine.',
@@ -188,7 +189,7 @@ const scenes = [
         text: 'The relay records the machine and answers with a public name and a token for the connector. One wildcard DNS name covers every machine.',
         theirs: 'T3\'s relay creates a Cloudflare Tunnel and a DNS record for the machine, and answers with a cloudflared token.' },
       { title: 'Start the connector', nodes: 'host connector home', flow: 'local< api',
-        text: 'T3 Code starts t3-connect-connector the way it starts cloudflared, with the same arguments. The connector trades its token for a certificate that is for this session.',
+        text: 'T3 Code starts tunnel-exit-node, which makes a key that never leaves the machine and trades its token for a certificate for this session.',
         theirs: 'T3 Code starts cloudflared.' },
       { title: 'Open the tunnel outward', nodes: 'connector core', flow: 'tunnel<',
         text: 'The connector dials out to the relay and keeps two WebSockets open, one for control and one for data. The tunnel needs no inbound port on the machine.',
@@ -202,7 +203,7 @@ const scenes = [
         text: 'The account\'s record of the machine goes first, so its public name stops working at once.',
         theirs: 'T3\'s relay also takes the access away first.' },
       { title: 'Revoke the tunnel', nodes: 'home core connector', flow: 'home-core tunnel',
-        text: 'The tunnel\'s device is revoked next. If that fails, the relay keeps the job and tries again every minute.',
+        text: 'The name and the device behind it are one record, so the tunnel ends in the same step.',
         theirs: 'T3\'s relay deletes the tunnel and the DNS record at Cloudflare.' },
       { title: 'Stopping is different', nodes: 'host connector home', flow: 'api api<',
         text: 'A machine that only stops keeps its name. When it comes back it proves its key and gets the same name with a new token.',
@@ -239,8 +240,8 @@ const scenes = [
         text: 'The connector tries again by itself, waiting up to 30 seconds between attempts.',
         theirs: 'cloudflared reconnects by itself.' },
       { title: 'The name answers with an error', nodes: 'app edge', flow: 'app-edge app-edge<',
-        text: 'The name answers 530 while the machine is away, and 502 if the connector is there and T3 Code isn\'t. T3 Code knows both codes from Cloudflare.',
-        theirs: 'Cloudflare sends those codes.' },
+        text: 'The name answers 503 while the machine is away, and 502 if the connector is there and T3 Code isn\'t. A header says which, so an app can tell it from T3 Code\'s own errors.',
+        theirs: 'Cloudflare answers with codes of its own.' },
       { title: 'Webhooks can wait', nodes: 'home redis', flow: 'store',
         text: 'A machine can ask for its webhooks to be held while it is offline: 100 for each webhook, for up to a day.',
         theirs: 'A Durable Object holds them for as long, also 100 for each webhook.' },
@@ -312,8 +313,8 @@ const layouts = {
       home: [388, 140, 156, 60, ['home', 'home.t3.example.com'], ['T3\'s relay', 'a Cloudflare Worker']],
       core: [56, 244, 488, 60, ['Relay core', 'passes each stream to the right machine'], ['Cloudflare Tunnel', 'passes each connection to the right machine']],
       redis: [640, 140, 200, 60, ['Redis', 'yours, over TLS'], ['Postgres', 'at PlanetScale']],
-      connector: [56, 414, 240, 60, ['t3-connect-connector', 'in cloudflared\'s place'], ['cloudflared', 'Cloudflare\'s connector']],
-      host: [424, 414, 240, 60, ['T3 Code', 'as T3 releases it'], ['T3 Code', 'as T3 releases it']],
+      connector: [56, 414, 240, 60, ['Exit node', 'tunnel-exit-node'], ['cloudflared', 'Cloudflare\'s connector']],
+      host: [424, 414, 240, 60, ['T3 Code', 'our fork, for now'], ['T3 Code', 'as T3 releases it']],
     },
     bands: { 'cdn-app': [40, 73, 380, 24], 'cdn-machine': [40, 352, 640, 28] },
     paths: {
@@ -337,8 +338,8 @@ const layouts = {
       home: [190, 106, 88, 50, ['home', 'tenant'], ['T3\'s relay', 'a Worker']],
       core: [6, 188, 272, 50, ['Relay core', 'finds the right machine'], ['Cloudflare Tunnel', 'finds the right machine']],
       redis: [140, 294, 140, 46, ['Redis', 'yours'], ['Postgres', 'at PlanetScale']],
-      connector: [6, 394, 138, 50, ['Connector', 'not cloudflared'], ['cloudflared', 'connector']],
-      host: [156, 394, 138, 50, ['T3 Code', 'unmodified'], ['T3 Code', 'unmodified']],
+      connector: [6, 394, 138, 50, ['Exit node', 'connector'], ['cloudflared', 'connector']],
+      host: [156, 394, 138, 50, ['T3 Code', 'our fork'], ['T3 Code', 'unmodified']],
     },
     bands: { 'cdn-app': [2, 62, 164, 22], 'cdn-machine': [2, 350, 296, 24] },
     paths: {
@@ -387,12 +388,12 @@ const partsList = () => Object.entries(parts).map(([id, part]) => `<article clas
 const diagram = () => `<section class="ax tc" data-ax data-tc aria-labelledby="tc-title"><h2 id="tc-title">Follow it through the diagram</h2><p>Five views of one diagram. Each step says what happens on your relay and what does the same job when T3 runs it.</p><div class="ax-stage"><figure class="ax-figure">${svg('wide')}${svg('narrow')}<figcaption class="ax-legend">${legend.map(([kind, label]) => `<span class="ax-key"><svg class="ax-key-line ax-k-${kind}" viewBox="0 0 34 8" aria-hidden="true"><path class="ax-link-line" d="M 1 4 L 33 4"/></svg>${esc(label)}</span>`).join('')}</figcaption></figure></div><div class="ax-scenes">${scenes.map(scene).join('')}</div><details class="ax-parts"><summary>Every part of the diagram, in words</summary>${partsList()}</details></section>`;
 
 const comparison = [
-  ['Connector on the machine', '<code>cloudflared</code>, which T3 Code can download', '<code>t3-connect-connector</code>, started by T3 Code with the same arguments. You build and install it.'],
+  ['Connector on the machine', '<code>cloudflared</code>, which T3 Code can download', '<code>tunnel-exit-node</code>, the ordinary exit node, started by T3 Code'],
   ['Tunnel', 'Cloudflare Tunnel, one for each machine', 'An Agent Uplink session to your relay'],
   ['Public names', 'A DNS record for each machine at Cloudflare', 'The relay\'s edge, under one wildcard DNS name and certificate'],
   ['Who carries the traffic', 'Cloudflare\'s network. T3\'s relay is not in the path.', 'Your relay. Its location and bandwidth set the speed.'],
   ['In front of the relay', 'Cloudflare\'s network', 'Nothing, or <a href="#cloudfront">a CloudFront distribution</a>'],
-  ['Accounts and API', 'T3\'s relay, a Cloudflare Worker', '<code>t3-connect-server</code>, inside your relay'],
+  ['Accounts and API', 'T3\'s relay, a Cloudflare Worker', 'An adapter inside your relay'],
   ['Sign-in', 'Clerk', '<a href="#sign-in">Passkeys</a> with no provider, or any OpenID Connect or OAuth 2.0 provider, Clerk included'],
   ['Stored state', 'Postgres at PlanetScale', 'Your Redis'],
   ['Webhooks held while offline', 'A Durable Object for each link', 'Your Redis, with the same day and 100 for each webhook'],
@@ -408,7 +409,7 @@ const missing = [
   ['T3 Chat plans, mobile telemetry and Clerk\'s account-deletion webhook', 'These calls answer 501.'],
 ];
 const apps = [
-  ['T3 Code on the machine you code on', 'Yes', 'A released build, with a few environment variables.'],
+  ['T3 Code on the machine you code on', 'Yes, from our fork', 'It needs a change that starts the exit node. The change is in <a href="https://github.com/andymac4182/t3code">our fork</a> and not in T3\'s releases yet.'],
   ['Web, desktop and phone apps from T3', 'By pairing code only', 'They can\'t sign in to your relay. They can add one machine by its public name and a pairing code.'],
   ['The same apps, built with your own Clerk application', 'Yes, by design', 'For a tenant that accepts Clerk. Not tried with a real Clerk application.'],
   ['The same apps, changed to sign in at an address you type', 'Yes', 'Changed web and desktop apps passed against a real relay, all on one computer. A changed phone app exists and hasn\'t been run. None of them is published yet.'],
@@ -423,7 +424,7 @@ const cloudfront = [
 function render({ code, table, note }) {
   return `
     <p class="lede">T3 Connect lets you use T3 Code from your other devices. An Agent Uplink relay can be the server behind it. People sign in with passkeys or your own provider, your Redis keeps the records, and your relay carries the traffic.</p>
-    ${note('<strong>New, and early.</strong> T3 Connect is off until you turn it on in the relay\'s configuration. Releases made before 25 December 2026 don\'t have it, the connector is built from source, and the live demo doesn\'t run it.')}
+    ${note('<strong>New, and early.</strong> T3 Connect is off until you turn it on in the relay\'s configuration. No release has it in this form yet, T3 Code needs a change that T3 has not released, and the live demo doesn\'t run it.')}
     <p>T3 Code is made by T3 Tools Inc. Agent Uplink is a separate project that implements T3 Connect's public contract. T3 doesn't run or endorse it.</p>
     ${diagram()}
     <h2 id="compare">What replaces what</h2>
@@ -436,31 +437,31 @@ function render({ code, table, note }) {
     <h2 id="setup">Set it up</h2>
     <p>You need a relay with a public address, Redis 7 or later, and a domain with a wildcard DNS name and certificate. Passkeys need nothing more; a sign-in provider is the other choice. ${guide('#set-it-up', 'The full guide')} covers each one.</p>
     <h3>1. Turn it on in the relay</h3>
-    ${code('[t3_connect]\ndomain = "t3.example.com"\ntls_cert_chain = "/etc/tunnel/t3/fullchain.pem"\ntls_private_key = "/etc/tunnel/t3/privkey.pem"\nstate_dir = "/var/lib/tunnel/t3"')}
-    <p>Run <code>tunnel-relay t3-connect init --config relay.toml</code> once, then start the relay. Back up <code>state_dir</code>: without it every machine has to be linked again.</p>
+    ${code('[public]\ndomain = "t3.example.com"\ntls_cert_chain = "/etc/tunnel/t3/fullchain.pem"\ntls_private_key = "/etc/tunnel/t3/privkey.pem"\nstate_dir = "/var/lib/tunnel/t3"')}
+    <p>Run <code>tunnel-relay public init --config relay.toml</code> once, then start the relay. Back up <code>state_dir</code>: without it every machine has to be linked again.</p>
     <h3>2. Add a tenant</h3>
-    ${code('label = "home"\nname = "Our machines"\n[passkeys]')}
-    ${code('tunnel-relay t3-connect add --config relay.toml --tenant home.toml')}
+    ${code('label = "home"\nname = "Our machines"\n[passkeys]\n[adapter]\nkind = "t3-connect"')}
+    ${code('tunnel-relay public add --config relay.toml --tenant home.toml')}
     <p>It prints the variables to set on each machine.</p>
     <h3 id="sign-in">3. Let people in</h3>
     <p>With <code>[passkeys]</code>, nobody comes in without an invitation. This prints a link for one person:</p>
-    ${code('tunnel-relay t3-connect invite --config relay.toml --label home --person alex')}
+    ${code('tunnel-relay public invite --config relay.toml --label home --person alex')}
     <p>Send the link only to that person. It works once, for an hour, and whoever opens it first gets the passkey. To add a passkey for another device, or to replace a lost one, invite the same name again: people can't do that alone. A tenant's address is part of every passkey, so a new address means inviting everyone again.</p>
     <p>To use a provider, put this in the tenant's file in place of <code>[passkeys]</code>, or beside it to offer both. <code>add</code> then also prints the redirect address to register with the provider.</p>
     ${code('[provider]\nissuer = "https://login.example.com"\nclient_id = "..."\nclient_secret_file = "home-client-secret"\n\n[access]\nemails = ["you@example.com"]')}
     <h3>4. Link a machine</h3>
-    ${code('# With the variables that "add" printed, and the connector:\nexport T3CODE_CLOUDFLARED_PATH=/usr/local/bin/t3-connect-connector\nt3 connect link\nt3 serve')}
+    ${code('# With the variables that "add" printed, and the exit node:\nexport T3CODE_RELAY_CONNECTOR_PATH=/usr/local/bin/tunnel-exit-node\nt3 connect link\nt3 serve')}
     <h2 id="cloudfront">Behind CloudFront</h2>
     <p>CloudFront is optional. With it, addresses are plain host names on port 443 and the relay can listen on another port. Keep both <code>tls_</code> settings and tell the relay which client key is CloudFront's:</p>
-    ${code('[t3_connect.cloudfront]\norigin_client_ca = "/etc/tunnel/t3/origin-client-ca.pem"\norigin_client_spki_sha256 = ["..."]')}
-    <p>${file('deploy/aws/t3-connect.yaml', 'An AWS template')} has the distribution, and ${guide('#behind-cloudfront', 'the guide')} says why each setting is there. These things change:</p>
+    ${code('[public.cloudfront]\norigin_client_ca = "/etc/tunnel/t3/origin-client-ca.pem"\norigin_client_spki_sha256 = ["..."]')}
+    <p>${file('deploy/aws/t3-connect.yaml', 'An AWS template')} has the distribution, and ${file('docs/public-services.md#behind-cloudfront', 'the guide')} says why each setting is there. These things change:</p>
     ${table(['What', 'Behind CloudFront'], cloudfront)}
     <h2 id="tested">What has been tested</h2>
     <ul>
-      <li><strong>Passed on one Linux computer:</strong> an unmodified T3 Code, signing in through a certified OpenID provider, linking, connecting, and coming back after a relay restart and its own restart.</li>
+      <li><strong>Passed on one Mac:</strong> T3 Code from our fork, signing in through a certified OpenID provider, linking, connecting, and coming back after a relay restart and its own restart.</li>
       <li><strong>Passed there too:</strong> one tenant's tokens, names and requests taken to another tenant, and refused.</li>
       <li><strong>Passed with a stand-in only:</strong> passkeys, made and used by software in place of a browser or phone, and CloudFront, played by a program that follows AWS's documentation.</li>
-      <li><strong>Not tested:</strong> a passkey in a real browser or phone, CloudFront itself, a public deployment, a commercial sign-in provider, a real Clerk application, macOS and Windows machines, and the phone app.</li>
+      <li><strong>Not tested:</strong> a passkey in a real browser or phone, CloudFront itself, a public deployment, a commercial sign-in provider, a real Clerk application, Windows machines, and the phone app.</li>
     </ul>
     <p>Read ${guide('', 'the design and its limits')}. T3's side of this page comes from ${t3('docs/internals/06_t3-connect.md', 'its T3 Connect notes')} and ${t3('infra/relay/README.md', 'its relay\'s source')}, read on 25 December 2026. Both can change.</p>`;
 }

@@ -3,7 +3,7 @@
 This adds [T3 Connect](../../docs/t3-connect.md) to the [demo host](README.md):
 the same instance, relay and Redis, behind a CloudFront distribution of its
 own. People use it at `https://andymac4182.t3.agentuplink.dev`, and each linked
-machine gets a name like `https://t3-….t3.agentuplink.dev`. No address has a
+machine gets a name like `https://….t3.agentuplink.dev`. No address has a
 port. Nothing here has run against AWS yet; [what was tested](#what-was-tested)
 says how far a local copy went.
 
@@ -11,7 +11,7 @@ says how far a local copy went.
 apps, browsers, machines ── 443 ──> CloudFront ── 9444, with a client key ──> relay
 ```
 
-It deploys a **release built from `main`** that has `[t3_connect.cloudfront]` and
+It deploys a **release built from `main`** that has `[public.cloudfront]` and
 passkeys, never a build from a branch. The demo's stack, its distribution, the phone portal on 443 and the
 exit nodes stay as they are.
 
@@ -163,11 +163,13 @@ label = "andymac4182"
 name = "Andy's machines"
 max_tunnels_per_user = 64
 [passkeys]
+[adapter]
+kind = "t3-connect"
 EOF
 chown au-relay "$t3/andymac4182.toml"
 cd /etc/agentuplink
 t3_connect() { command=$1; shift
-  runuser -u au-relay -- /opt/agentuplink/tunnel-relay t3-connect "$command" --config relay/relay.toml "$@"; }
+  runuser -u au-relay -- /opt/agentuplink/tunnel-relay public "$command" --config relay/relay.toml "$@"; }
 t3_connect add --tenant relay/t3/andymac4182.toml
 ```
 
@@ -196,10 +198,10 @@ machine has to be linked again.
 
 ## 6. The first machine
 
-On the machine that runs T3 Code, build `t3-connect-connector` from the commit of
-the release, because a release does not have it. Name it in
-`T3CODE_CLOUDFLARED_PATH`, and follow
-[A host](../../docs/t3-connect.md#4-a-host). Then, with a phone and no change to
+On the machine that runs T3 Code, install T3 Code from
+[our fork](https://github.com/andymac4182/t3code), whose hosts can start the exit
+node, and the `tunnel-exit-node` of the same release as the relay. Follow
+[A host](../../docs/t3-connect.md#a-host). Then, with a phone and no change to
 T3's published app:
 
 ```sh
@@ -207,7 +209,7 @@ t3 auth pairing create
 ```
 
 prints a code. In the app, add an environment and type the machine's address,
-`https://t3-….t3.agentuplink.dev`, and the code. The part before the domain is
+`https://….t3.agentuplink.dev`, and the code. The part before the domain is
 the `tunnelName` in the machine's T3 Code log.
 
 ## Afterwards
@@ -237,10 +239,11 @@ the `tunnelName` in the machine's T3 Code log.
 | The release too | `t3-connect.sh restore DIR`, then `agentuplink-check`. |
 | The names and CloudFront | Take the security group off the instance, then delete **only** the T3 stack. |
 
-The catalog is not restored: T3 Connect adds only records of kinds that the
-relay already had, under tenants of its own, and an older relay leaves them
-alone. A release without passkeys cannot read a tenant that has them, so that
-tenant is away until the newer release is back; its machines stay linked.
+The catalog is not restored: T3 Connect adds tenants of its own and records of
+their addresses, which an older relay does not read while it serves. Its recovery
+commands stop at records they do not know, so remove the tenants first if you
+need those. The tenants are away until the newer release is back; their machines
+stay linked.
 `catalog.rdb` is for a lost disk. Restoring it means
 [rebinding the catalog](../../docs/operator.md) and loses every change since.
 
@@ -266,6 +269,8 @@ aws acm delete-certificate --certificate-arn "$ORIGIN_CLIENT_ARN"
 
 Locally, on Linux, with none of it on AWS:
 
+Before T3 Connect became a part of the relay (`[public]`):
+
 - **The update.** A copy of the demo from `local_demo.py`, with both exit nodes,
   the group and its failover check, went from the 17 December version
   (`b246d52d`, the last on record) to `512d510f` and back. The new relay served
@@ -277,10 +282,13 @@ Locally, on Linux, with none of it on AWS:
   `t3-connect-check.sh` and `disable` ran against that copy, which passed its own
   check after each and had its old configuration back at the end. `aws`,
   `certbot` and `systemctl` were stand-ins.
-- **CloudFront.** A [stand-in](../../docs/t3-connect.md#behind-cloudfront) that
+- **CloudFront.** A [stand-in](../../docs/public-services.md#behind-cloudfront) that
   follows AWS's documentation, with an unmodified T3 Code behind it and a
   passkey in software.
 - **The template** passes `cfn-lint` 1.64.0.
+
+The scripts were changed for `[public]` since and have not run again; the relay
+behind the stand-in for CloudFront has, with T3 Code from our fork.
 
 Left for the first run: CloudFront itself, ACM, IAM, the security group, the
 renewal, and the demo's own `[cloudfront]` listener beside the new one.

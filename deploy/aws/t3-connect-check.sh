@@ -25,8 +25,8 @@ ask() {
 
 ask 200 'the tenant answers' "https://$tenant.$T3_DOMAIN/health"
 ask 421 'a name without a tenant is nobody' "https://none.$T3_DOMAIN/health"
-ask 530 'a machine that is not connected is down, in the words T3 Code knows' \
-    "https://t3-00000000-0000000000000000.$T3_DOMAIN/"
+ask 503 'a machine that is not connected is away' \
+    "https://none--$tenant.$T3_DOMAIN/"
 ask 200 'forged addresses and forwarding headers change nothing' \
     -H 'X-Forwarded-For: 127.0.0.1' -H 'X-Forwarded-Host: evil.invalid' "https://$tenant.$T3_DOMAIN/health"
 ask 000 'the relay itself answers nobody else' -k \

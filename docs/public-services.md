@@ -1,44 +1,330 @@
-# Public services, sign-in and joining
+# Public addresses, sign-in and joining
 
-Status: design, in progress. Nothing here is verified until its row in
-[the task tracker](tasks.md) says so.
+A service on a machine that only dials out can have a public address on an
+Agent Uplink relay, such as `https://app--home.example.com`. People sign in to
+it with passkeys or your identity provider, and a machine joins with one command. All of it
+is off until the relay's configuration has a `[public]` table.
 
-T3 Connect brought four things that every Agent Uplink service can use: public
-addresses, sign-in, tenants that change while the relay runs, and a way for a
-machine to join by itself. They move out of the `t3-connect-*` crates and into
-the relay. [T3 Connect](t3-connect.md) becomes an adapter that translates T3
-Code's contract to them.
+[T3 Connect](t3-connect.md) is an adapter over this: it translates T3 Code's
+contract and adds nothing to how addresses, sign-in or tunnels work.
 
-No part of Agent Uplink imitates another vendor's tunnel program. T3 Code
-starts the ordinary exit node and reads the [connector protocol](#connector-protocol).
+- [Give a service an address](#give-a-service-an-address)
+- [Set up a relay](#set-up-a-relay)
+- [Behind CloudFront](#behind-cloudfront)
+- [Run it](#run-it)
+- [Public addresses](#public-addresses)
+- [Joining](#joining)
+- [Connector protocol](#connector-protocol)
+- [Design](#design)
+- [Limits](#limits)
 
-## What is native and what is not
+[Decisions made on the way](public-services-decisions.md) are listed apart.
 
-| Native | T3 Connect adapter |
+## Give a service an address
+
+On the machine that runs it:
+
+```sh
+tunnel-exit-node join https://home.example.com --to 127.0.0.1:3000 --name app
+```
+
+It prints a page to open, a code, and the fingerprint of a key it just made.
+Sign in there, compare both and choose Yes. The service is then at
+`https://app--home.example.com` for as long as the command runs. The same
+command starts it again later without asking.
+
+| Option | What it does |
 | --- | --- |
-| Public names, the listener, forwarding, shares | T3 Code's API, its errors and its OpenAPI document |
-| Tenants: directory, settings, commands | Link, mint, health and activity messages |
-| Sign-in: the OAuth server and the provider client | T3 Code's client IDs and scopes, as data; Clerk's tokens |
-| Joining, connector tokens, the connector protocol | The link that ends in a connector token |
-| Requests held while a device is away | The signed envelope T3 Code expects around one |
+| `--access owner` | The default. Only you can open it, after signing in. |
+| `--access members` | Everyone who may sign in to the tenant can open it. |
+| `--access service` | Anyone can. The service has to sign people in itself. |
+| `--webhooks /hooks` | Anyone can `POST` below this path. Requests wait while the machine is away. |
 
-The native crates never depend on a `t3-connect-*` crate, and
-`scripts/m6-release-checks.py` refuses such a dependency.
+`tunnel-exit-node leave https://home.example.com --name app` ends the address and
+frees its name. The key and the token are in `~/.agent-uplink`, or in
+`AGENT_UPLINK_HOME`. `NODE_EXTRA_CA_CERTS` names a private CA to trust and
+`RELAY_CONNECTOR_PROXY` an HTTP proxy.
+
+## Set up a relay
+
+You need:
+
+- a relay's machine with a public address, on Linux or macOS;
+- Redis 7 or later over TLS, with persistence;
+- a domain whose wildcard name, `*.example.com` here, resolves to the machine.
+  Every tenant and every address gets a name one label below it;
+- a certificate for that one wildcard name, from any public CA. It needs a DNS
+  challenge;
+- for sign-in, nothing more with passkeys, or an identity provider: anything
+  with OpenID Connect or OAuth 2.0.
+
+### The relay
+
+Add a table to the relay's configuration:
+
+```toml
+[public]
+domain = "example.com"
+# bind = "0.0.0.0:443"
+tls_cert_chain = "/etc/tunnel/public/fullchain.pem"
+tls_private_key = "/etc/tunnel/public/privkey.pem"
+state_dir = "/var/lib/tunnel/public"
+```
+
+A relay that serves nothing else leaves out every setting of its own listeners
+(`oidc_*`, `device_tls_*`, `consumer_tls_*`) and has no other listener.
+[`examples/public-relay.toml`](../examples/public-relay.toml) is a whole
+configuration for one. Then create the keys and start:
+
+```sh
+tunnel-relay public init --config relay.toml   # once
+tunnel-relay serve --config relay.toml
+```
+
+`init` writes the keys to `state_dir`. For a relay with nothing else
+it also sets up the Redis namespace; any other relay has one already. Back the
+directory up and let nobody else read it: without it every device must join
+again.
+
+If the port is taken, set `bind` to another one and `public_port` to the port
+clients use. It then belongs to every address, as in
+`https://home.example.com:8444`. To change it later, every
+device has to join again.
+
+Behind a TLS terminator, leave out both `tls_` settings, listen on an address
+only the terminator can reach, and set `client_ip_header` to the header it puts
+the client's address in. The terminator must pass WebSockets through and keep
+the `Host` header. For CloudFront, see [Behind CloudFront](#behind-cloudfront).
+
+### A tenant
+
+A tenant is a group of people with their own address, sign-in, keys and devices.
+One is enough for a household or a team. With passkeys that you hand out
+yourself, this is a whole file for it:
+
+```toml
+label = "home"                  # https://home.example.com; never changes
+name = "Our machines"           # what people see when they sign in
+[passkeys]
+```
+
+And this is one with an identity provider, and what else can be set:
+
+```toml
+label = "home"                  # https://home.example.com; never changes
+name = "Our machines"           # what people see when they sign in
+# max_tunnels_per_user = 16      # addresses an account may have
+# session_days = 90
+
+[provider]
+issuer = "https://login.example.com"
+client_id = "..."
+client_secret_file = "home-client-secret"
+
+[access]                        # any one of these lets a person in
+emails = ["you@example.com"]
+# email_domains = ["example.com"]
+# subjects = ["the provider's own ID of a person"]
+# any_user = true
+# blocked = ["leaver@example.com"]   # or an ID; out, whatever else lets them in
+```
+
+[`examples/public-tenant.toml`](../examples/public-tenant.toml) is a file to start
+from. A label is at most 29 lower-case letters, digits and single hyphens. An
+`[adapter]` table adds the contract of another program, as
+[T3 Connect](t3-connect.md) does.
+
+On a relay with devices of its own, `max_tunnels_per_user` can be at most the
+relay's `max_devices_per_user`.
+
+Files it names, such as `client_secret_file`, are in `state_dir/secrets`, or in
+`secrets_dir` when `[public]` sets one. Redis holds their names and never
+what is in them.
+
+```sh
+tunnel-relay public add --config relay.toml --tenant home.toml
+```
+
+This works while the relay serves, and the tenant is there within seconds. For a
+provider it prints the redirect address to register there, and says so if the
+provider cannot be used yet.
+
+### Passkeys
+
+`[passkeys]` lets in whoever you invite, and nobody else. There are no
+passwords.
+
+```sh
+tunnel-relay public invite --config relay.toml --label home --person andy
+```
+
+This prints a link. Open it in the browser of the phone or computer that should
+have the passkey, and press **Add a passkey**. The link works once, for an hour,
+and whoever opens it first can sign in as that person, so send it only to them.
+Looking at it does not use it up. From then on the tenant's sign-in page asks
+for the passkey.
+
+- **Another device.** Passkeys usually follow a person to their other devices
+  through Apple, Google or a password manager. For one they do not reach, run
+  `invite` for the same name again: it adds a passkey to the same person, and
+  says that they are there already. So two people need two names. A
+  person cannot add one alone. Do it early, so that losing one device locks
+  nobody out.
+- **A lost device.** `people` lists each person's passkeys, and
+  `remove-passkey` removes one. It also signs the person out of every app and
+  terminal, because whoever has the device has those too. Their machines keep
+  their addresses. Then invite them again if they have no other passkey.
+- **A stolen device.** A service that signs people in itself, such as T3 Code,
+  may know the device and let it in without the relay. End its sessions there,
+  or use `remove-person`, which ends every address of the person, and invite
+  them anew. Look through `addresses` too: one that was added with the stolen
+  sign-in stays until it is removed.
+- **Someone who leaves.** `remove-person` ends what they have open, and the addresses
+  of their machines. A person invited under the same name later is a new one. If it
+  is interrupted, run it again: `invite` refuses the name until it is done.
+- **An address.** `--email` says which mail address is the person's, for an
+  adapter that asks. The relay takes your word for it and sends no mail.
+
+The passkey is for the tenant's own address, so a new `label` or `domain` means
+inviting everyone again. The port is not part of it.
+
+`[passkeys]` can be used with `[provider]`. The sign-in page then offers both,
+and someone who uses both has two accounts. `[access]` is about the provider's
+people; of its settings only `blocked` counts for passkeys, by a person's name
+or address.
+
+### An identity provider
+
+Register a confidential web application with the redirect address that `add`
+printed, `https://home.example.com/oauth/callback`. Everything else comes
+from the provider's discovery document: Google, Microsoft Entra, Okta, Auth0,
+Keycloak, Authentik, Zitadel and others have one. Addresses under `[access]`
+count only when the provider says that they are verified.
+
+| Provider | Also set |
+| --- | --- |
+| Without a client secret | Leave `client_secret_file` out. The relay always uses PKCE. |
+| Does not say whether an address is verified, as Microsoft Entra | `access.subjects`, or `trust_unverified_email = true` if nobody can choose their own address there |
+| Private CA | `ca_file`, a PEM in the secrets directory |
+| OAuth 2.0 without OpenID | `authorization_endpoint`, `token_endpoint`, `userinfo_endpoint`, `subject_claim` and `scopes` |
+
+GitHub is one of the last kind:
+
+```toml
+[provider]
+name = "GitHub"
+issuer = "https://github.com"
+client_id = "..."
+client_secret_file = "github"
+scopes = ["read:user", "user:email"]
+authorization_endpoint = "https://github.com/login/oauth/authorize"
+token_endpoint = "https://github.com/login/oauth/access_token"
+userinfo_endpoint = "https://api.github.com/user"
+emails_endpoint = "https://api.github.com/user/emails"
+subject_claim = "id"
+```
+
+`issuer` is part of every account there. Another value makes everyone a new
+person.
+
+## Behind CloudFront
+
+A CloudFront distribution can stand in front, so that addresses are plain host
+names on port 443 while the relay listens on any port. Keep both `tls_` settings,
+leave out `client_ip_header`, and add the client certificate that the
+distribution presents, as for the relay's own [`[cloudfront]`](cloudfront.md):
+
+```toml
+[public.cloudfront]
+origin_client_ca = "/etc/tunnel/public/origin-client-ca.pem"
+# SHA-256 of its public key; a second one while you change it
+origin_client_spki_sha256 = ["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]
+```
+
+The listener then ends every connection that does not hold that key before it
+reads a request. Use a key of its own, not the one of the device listener. Apps
+and browsers have no client certificates: people sign in, and a device proves
+its key inside its WebSocket. CloudFront
+ends TLS on both sides, so it can read what passes through it.
+
+The [AWS template](../deploy/aws/t3-connect.yaml) has all of these:
+
+| Setting | Why |
+| --- | --- |
+| Alternate name `*.example.com`, with an ACM certificate | One name for every tenant and address. |
+| Managed policies `CachingDisabled` and `AllViewer`, all methods, no function | Answers belong to one person, and `CachingDisabled` also stops one viewer's answer from serving another's request. The relay needs `Host`, `Origin`, `Sec-Fetch-Site`, cookies and `Authorization`. |
+| Origin `t3-origin.example.com`, with the relay's wildcard certificate | AWS wants a certificate for the origin's name or the forwarded `Host`. This one is for both. No tenant can take that name. |
+| Response timeout 120 s, one connection attempt, keep-alive 20 s | The longest there is; a repeated request would repeat its proof; less than the 30 s after which the relay closes. |
+| Error caching 0 s | A machine that is back should not stay away for ten seconds more. |
+| Viewer HTTP/2 and 1.1 | Browsers open WebSockets over HTTP/1.1 either way. HTTP/3 would add a protocol and nothing these need. |
+
+Who a client is comes from the last address in `X-Forwarded-For`. CloudFront
+[appends](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/RequestAndResponseBehaviorCustomOrigin.html)
+the address of the viewer's own connection there, whatever the viewer sent and
+whichever policy is set. `CloudFront-Viewer-Address` is there only if the policy
+names it, and AWS does not say what happens to one that a viewer sends.
+Connections are counted for each address until CloudFront has shown its key;
+after that requests are, by the viewer's address, up to 256 at once. The listener
+takes 4,096 connections in all.
+
+What CloudFront changes. T3 Code is the example, because it was tried:
+
+| What | Behind CloudFront |
+| --- | --- |
+| A response that sends nothing for 120 s | Ends with 504, or is cut off. T3 Code's event streams send something every 20 s. The relay's own answers take under 10 s. |
+| A WebSocket on which the machine sends nothing for 10 minutes | Closed. T3 Code sends a heartbeat every 20 s, and the relay pings connectors every 10 s. A page that a machine serves through its tunnel with a silent WebSocket of its own loses it. |
+| A `GET` with a body | 403. T3 Code sends none. |
+| Addresses over 8,192 bytes, or 32 KB with all headers | 414 or 494. |
+| `Range` on a response without a length | The whole response. |
+
+## Run it
+
+| Command, after `tunnel-relay public` | What it does |
+| --- | --- |
+| `check --config … --tenant FILE` | Reads a tenant's file and the files it names. Changes nothing. |
+| `add`, `update` `--config … --tenant FILE` | Adds a tenant, or replaces its settings. `update` also makes the relay read the secret files again. |
+| `suspend`, `resume` `--config … --label NAME` | Stops and starts serving a tenant. Its devices keep their addresses. |
+| `remove --config … --label NAME` | Deletes a suspended tenant with every account, address and session. |
+| `list --config …` | Shows every tenant with its state and address. |
+| `addresses --config … --label NAME` | Shows the addresses in a tenant, their owners and who may open them. |
+| `remove-address --config … --label NAME --name ADDRESS` | Ends an address and revokes its device. |
+| `invite --config … --label NAME --person NAME [--email ADDRESS]` | Prints a link that adds one passkey for a person, new or known. A newer link replaces it. |
+| `people --config … --label NAME` | Shows who was invited, and their passkeys. |
+| `remove-passkey --config … --label NAME --person NAME --passkey ID` | Removes a lost passkey and ends its person's sign-ins. |
+| `remove-person --config … --label NAME --person NAME` | Puts a person out and ends their addresses. Can be repeated if it was interrupted. |
+
+Relays follow a change within seconds and need no restart. Putting someone out
+counts from the next request. The connections to the tenant's devices are
+closed within seconds, everyone's, and those who are still let in connect again.
+
+Taking a person off
+`[access]` ends their sessions and closes the connections to their devices. The
+provider is asked only when someone signs in. So with `any_user` or
+`email_domains`, a person who was disabled there stays until you name them in
+`blocked`.
+
+When the relay refuses someone, its log names the ID and address it refused,
+which is what to add.
+
+`key_generation` in a tenant's file replaces its keys, for when one may have
+leaked. Every address of that tenant ends with the old ones, and its devices have to
+join again. The names are free for them.
+
+Renewed certificate files are picked up within an hour. A restart of Redis is
+[the relay's usual matter](operator.md).
 
 ## Public addresses
 
-A public address is a catalog record: a name, a tenant, a device, a service
-and an access mode. It is written and removed by the same atomic scripts as
-the device and the service, so revoking a device ends its addresses with it
-and nothing has to be reconciled later.
+A public address is a catalog record: a name, a tenant, an account, a device,
+its service and who may open it. The same atomic scripts write and remove it as
+the device and the service, so revoking a device ends its address with it and
+nothing has to be reconciled later.
 
-| Access | Who gets through |
-| --- | --- |
-| `signed_in` (default) | A person who is signed in to the tenant and has a grant on the service |
-| `service` | Anyone. The service signs people in itself, as T3 Code does |
-
-`service` must be asked for by name. The cookie of a `signed_in` address is a
-`__Host-` cookie and is removed before the request reaches the service.
+A request for an `owner` or `members` address needs a session of its own there.
+A browser is sent to the tenant's sign-in and back; anything else gets 401. The
+session is a `__Host-` cookie that the service never sees. Other addresses are
+the same site to a browser, so a request that another origin sent is refused.
+Who may enter is checked again at every request.
 
 Requests are HTTP/1.1 over one tunnel stream for each connection, so
 WebSockets, streaming and large bodies pass through unchanged. The stream
@@ -53,8 +339,6 @@ forwards it as it does any other. The owner then verifies the credential and
 checks the grant in the catalog again, and allows only the byte-stream
 profile.
 
-Limits on clients and hosts are counted by each relay, not across the cluster.
-
 The edge sets `x-forwarded-for`, `x-forwarded-proto`, `x-forwarded-host` and
 `x-agent-uplink-request`, an opaque ID, and removes any the client sent.
 
@@ -64,10 +348,22 @@ When the edge itself answers, the response has `agent-uplink-error`:
 | --- | --- | --- |
 | 503 | `device_offline` | No device is connected for this name, or the name is unknown |
 | 502 | `service_unreachable` | The device is there and its service does not accept |
+| 401 | `sign_in_required` | Not a browser, and not signed in |
+| 403 | `other_origin` | Another site sent the request with a person's cookie |
 | 504 | `device_timeout` | The device did not answer in time |
 | 503 | `busy` | A share is used up; `retry-after` is set |
 
 An unknown name and an offline device are deliberately the same answer.
+
+### Requests that wait
+
+A `POST` below an address's `--webhooks` path needs no sign-in. While the device
+is away it is answered 202 and kept: for up to a day, 100 for each webhook and
+8 MiB for the address, in order. A webhook is the first part of the path after the prefix. One that the
+service answers with 429 or 500 keeps its place, and holds up no other webhook.
+Only the method, the path, the body and headers that are safe to repeat are
+kept. Each carries `x-agent-uplink-delivery`, an ID that stays the same when it
+is delivered again, and `x-agent-uplink-received-at`.
 
 ## Joining
 
@@ -90,9 +386,8 @@ device ends the token.
 
 A person gets a token in one of two ways:
 
-- `tunnel-exit-node join https://home.example.com` shows a code, and a
-  signed-in person approves it in a browser after comparing the code and the
-  key's fingerprint;
+- `tunnel-exit-node join` shows a code, and a signed-in person approves it in a
+  browser after comparing the code and the key's fingerprint;
 - an adapter issues one after its own proof, as a T3 Code link does.
 
 Relays whose operator signs certificates offline keep doing so. Joining is off
@@ -130,14 +425,212 @@ members it does not know, so version 1 can grow.
 The connector ends on `SIGTERM`, or when its standard input closes if it was
 started with `--stop-on-stdin-close`, which is how to stop it on Windows.
 
-## Order of work
+## Design
 
-Each step leaves T3 Connect working.
+One listener has three jobs, and the host name decides which: a tenant's
+address, a public address, or `relay.<domain>`, where every connector keeps its
+session.
 
-1. The check against a real T3 Code runs in CI.
-2. The connector protocol, joining and the T3 Code side of it.
-3. Public addresses, including clusters.
-4. Tenants and sign-in.
-5. One record for each device, and held requests.
-6. The connector that imitated `cloudflared` is deleted, with its log lines,
-   its status codes and its provider kind.
+| Native, in `tunnel-public` | An adapter, such as `t3-connect` |
+| --- | --- |
+| Public names, the listener, forwarding, shares | The other program's API and errors |
+| Tenants: directory, settings, commands | Its own table in a tenant's file |
+| Sign-in: the OAuth server and the provider client | Its client IDs and scopes, as data; foreign tokens |
+| Joining, connector tokens, the connector protocol | Whatever ends in a connector token |
+| Requests held while a device is away | The envelope the program expects around one |
+
+An adapter depends on the native crates, so Cargo refuses a dependency the
+other way round.
+
+### In the relay
+
+The relay has one actor, one catalog and one Redis. A tenant here is a
+tenant of the catalog, an account there is a user that owns its devices, and
+the tenant's edge is one more user and the only consumer.
+
+`tunnel-public` does not depend on the relay's crate. The relay gives it
+two routers over the running actor, built from the same code as its own:
+
+- consumer routes that take only a token the edge signs for one tenant, and
+  serve only the byte-stream profile. They are never on a socket;
+- device routes that take only key proofs under the public services' own
+  device authority, for `relay.<domain>`.
+
+The relay's public routes know neither the edge's key nor that authority nor
+the profile, and these know nothing of the relay's provider or device
+CA. So neither side's credentials mean anything to the other, and a relay
+without the table runs what it ran before.
+
+They share a listener with each other and not with the relay's own. Those ask
+devices for a client certificate, or are dedicated to a proxy that takes any
+host name, and would have to give that up.
+
+The relay's `oidc_*` settings are not used for sign-in. They only say whose
+tokens to accept. Signing people in takes a client registered with a provider,
+and each tenant has its own.
+
+`relay-napi` is built without the `public` feature, because an embedded
+relay has no listener for it.
+
+### Tenants
+
+Each tenant has its own address. Four layouts were compared, and what T3
+Code does was one of the measures:
+
+| | 1. An address each | 2. One address, tenant from the sign-in | 3. A path or client ID each | 4. A relay each |
+| --- | --- | --- | --- | --- |
+| Works with T3 Code as it is | Yes | Partly: a host asking to be added names only an email address, before anyone has signed in | No: a relay URL must be an origin, and requests carry no client ID | Yes |
+| Names and certificates | One wildcard of each | One name, and one wildcard for tunnels | As 2 | One of each per tenant |
+| Adding a tenant | One command | One command, and a rule for who belongs to it | As 2 | A machine, a Redis, names and certificates |
+| Set on each host and app | The tenant's address | The same address for everyone | An address and an ID | The tenant's address |
+| One person in two tenants | Two accounts, told apart by address | A choice at every sign-in, carried in every token | As 2 | Two accounts |
+| A leaked signing key reaches | One tenant | Everyone, or needs a key each as in 1 | As 2 | One tenant |
+| A bug in a check reaches | One tenant: the address decides before anything else is read | Whatever the check guarded, in every tenant | As 2 | One tenant |
+| Moving or removing one | Its records are apart from the others' | Its records are among the others' | As 2 | Simple |
+
+Deploying is as easy in 1 as in 2, because one wildcard covers every tenant and
+every tunnel. The goals pull apart in one place: 2 gives everyone the same
+address to type, and 1 gives each tenant its own. Security won. What a request
+may touch follows from where it was sent, and not from a check in every
+operation: the tenant's settings, keys, Redis prefix and catalog tenant are
+all chosen by the host name.
+
+What it costs:
+
+- a tenant's address is in every token its devices have. To rename a tenant,
+  its devices join again;
+- tenants and addresses are sibling names, so to a browser they are one site.
+  The sign-in cookie is a `__Host-` cookie, which a sibling can neither set nor
+  read, and every form checks the origin it was sent from. Tenants that must
+  not share a site need separate relays.
+
+The tenant's label is part of an address's name, so a name leads to one tenant
+before anything is looked up.
+
+### Signing in
+
+The relay is an OAuth server and a client of the tenant's provider.
+Apps see one sign-in whatever the provider is, and what a provider lacks (a
+device flow, public clients, OpenID) is made up for in between.
+
+Its clients are the addresses themselves, devices that show a code, and
+whatever apps an adapter names, each with the redirect addresses it may use.
+
+- **To the provider**: authorization code with PKCE, `state` and `nonce`, each
+  used once. An answer counts only in the browser that began the sign-in, and
+  only when `iss`, if the provider sends it, names that provider. ID tokens may
+  be signed with RSA, RSA-PSS, ECDSA or EdDSA keys. Issuer, audience,
+  authorized party, expiry and nonce are checked, and user information must be
+  about the same person. The provider's own tokens are used once and dropped.
+- **To the app**: the redirect address is compared before anything else, and a
+  page asks the person whether to let that app in. Codes last a minute and work
+  once; a second use ends the sign-in it made.
+- **Access tokens** are signed JWTs of an hour, and also looked up, so a
+  revoked one stops at once. **Refresh tokens** change with each use. The one
+  before works until the app has used the access token that came with its
+  replacement, and for a minute at least, because an answer can be lost for as
+  long as a phone is offline. An older one ends the sign-in. A sign-in ends
+  after 30 days without use, and after `session_days`.
+- **An account** is a digest of the provider's issuer and its ID of the person.
+  The same address at two providers is two accounts. One with passkeys has a
+  name of another form.
+- **Who is let in** is checked again at every request, against the settings of
+  that moment.
+
+### Passkeys
+
+The relay is a WebAuthn relying party for each tenant that has `[passkeys]`,
+and does the checks with
+[`webauthn-rs`](https://crates.io/crates/webauthn-rs).
+
+- **Whom a passkey is for.** The relying party is the tenant's own host name,
+  and an answer must come from the tenant's exact origin, with its port. The
+  domain above it is never used: addresses are sibling names, and whatever
+  runs behind one could otherwise ask for the same passkeys.
+- **What is asked for.** A passkey that is kept with its person's ID, so that
+  nobody types a name, and that the person unlocks each time (user
+  verification). No attestation is asked for, because any maker's will do. A
+  signature counter that goes backwards is refused and logged; most passkeys
+  have none.
+- **An invitation** is 244 random bits after the `#` of its link, which no
+  server, proxy or link preview receives. Redis has its digest. It is spent in
+  the one write that keeps the passkey, so of two browsers one gets in, and a
+  failed attempt costs nothing. Each person has at most one, for an hour.
+- **A person** is one document: name, address, passkeys and the invitation.
+  Every request with one of their tokens asks for it, so deleting it is all it
+  takes to put them out. Signing them out everywhere is a time in it, and what
+  they were given before that counts no more, a visit to an address or a request
+  they approved included. The operator's command sets that time, so its clock has to agree
+  with the relay's. Their account is a random ID, so neither a provider's
+  person nor a later one of the same name can become them.
+- **The pages** have the rules of the other sign-in pages: this very origin,
+  the browser that was asked, once, within ten minutes, and the same limits on
+  size, time and attempts. A page carries its question and sends the answer in
+  a form. Its one script is allowed by its hash, and it fetches nothing. A page
+  that whoever opened it could swap under someone's finger, for an invitation
+  or a device code, is cut off from them (`Cross-Origin-Opener-Policy`).
+- **The apps** need no change. One opens the relay's sign-in page in a
+  browser, and the relay answers the app only after the usual question. A
+  browser that is part of an app must be the system's (as
+  `ASWebAuthenticationSession` and Custom Tabs are): an embedded web view has
+  no passkeys.
+
+`webauthn-rs` is the most used library for this, and its licence is MPL-2.0,
+which `deny.toml` allows for its five crates by name. `webauthn_rp` has a
+licence the repository allows already, but needs a version of `rsa` with a
+known weakness (RUSTSEC-2023-0071) and is used by few. `passkey-auth` and
+`structured-webauthn` pass both checks and are months old. What is stored are
+standard public keys, so the library can be replaced.
+
+### Shares
+
+The public routes admit 512 streams, apart from what the relay's own routes
+admit, so neither can use up the other's. Anyone who knows the name of a
+`service` address can open a stream, because the service signs people in. So every open request
+counts against several shares, and one over any of them gets 503:
+
+| Share | Streams |
+| --- | --- |
+| All clients | 384 |
+| Kept for each tenant | 32, or an equal part of half of them all when there are more than six tenants |
+| One account's devices | 128 |
+| One device, of the 64 it takes | 48 |
+| One client, an IPv4 address or an IPv6 /64 | 96 |
+| One client at one device | 32 |
+
+What is left over is for the relay's own requests, held webhooks among them. A client also gets 256 connections. A socket that
+says it is a connector and has not proved a key counts against its network's
+share when a connector has enrolled from there, and against one small share for
+all other networks when none has.
+
+Connectors are devices of the relay and count against its `max_devices`. On a
+relay with other devices they can have three quarters of it.
+
+### Redis and keys
+
+The keys start with `{public:<namespace>:<tenant>}:`. What must change together
+is one JSON document. A change is computed in Rust and written by one script
+only if every document it was computed from is unchanged; otherwise it is
+computed again. Sign-ins, replay guards, rate limits and held requests have
+their own keys with an expiry. The relay's catalog, with the addresses, is
+beside them in the same namespace.
+
+Every other key is derived from one secret in `state_dir` with the tenant's ID
+and `key_generation`, so a tenant needs no key files of its own. Redis holds
+nothing that opens a tunnel. Device certificates come from the public services'
+own ML-DSA-65 authority, one for each session.
+
+## Limits
+
+- A person cannot add a second passkey alone, or get back in without one: an
+  operator invites them again.
+- A WebSocket or other stream closes after 24 hours.
+- The numbers under [Shares](#shares), and at most 64 addresses for an account.
+- Clients reach the edge over HTTP/1.1.
+- Each relay of a cluster counts its own clients and streams, so a cluster of
+  two allows twice as many. Every relay needs `[public]` with the same `domain`
+  and the same files in `state_dir`.
+- There is no limit on a tenant's devices altogether, only on each account's. A
+  tenant with `any_user` can take the places of others' devices.
+- Connectors of a suspended tenant, or of someone who was taken off, stay
+  connected and count against `max_devices`, but nothing is sent to them.

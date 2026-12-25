@@ -7,6 +7,8 @@ use serde::Deserialize;
 /// The name connectors open their sessions at, for every tenant: a device
 /// proves its key to a name the relay knows from its configuration.
 const RELAY_LABEL: &str = "relay";
+/// What a distribution in front calls the relay itself (deploy/aws).
+const ORIGIN_LABEL: &str = "t3-origin";
 /// Between an address's name and its tenant's label in one DNS label.
 const SEPARATOR: &str = "--";
 /// Leaves room for the longest name of an address in the same DNS label.
@@ -109,7 +111,7 @@ pub fn is_label(label: &str) -> bool {
 /// Whether a tenant may have this label.
 pub fn is_tenant_label(label: &str) -> bool {
     is_label(label)
-        && label != RELAY_LABEL
+        && !matches!(label, RELAY_LABEL | ORIGIN_LABEL)
         && label.len() <= MAX_TENANT_LABEL
         && !label.contains(SEPARATOR)
 }
@@ -313,7 +315,7 @@ mod tests {
     #[test]
     fn a_tenant_cannot_take_a_name_that_is_not_a_tenants() {
         assert!(is_tenant_label("home"));
-        for label in ["relay", "laptop--home", "Home", "a.b", "-a", ""] {
+        for label in ["relay", "t3-origin", "laptop--home", "Home", "a.b", "-a", ""] {
             assert!(!is_tenant_label(label), "{label}");
         }
         let longest = "a".repeat(MAX_TENANT_LABEL);

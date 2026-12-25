@@ -74,7 +74,7 @@ module.exports = async ({ open, url, shots, fits, background, tokens }) => {
         await tabs.nth(2).click();
         await page.locator('.ax-scene:visible [data-seq="main"] .ax-step-btn').last().click();
         await shot('t3-connect');
-        const names = { connector: width >= 1000 ? 't3-connect-connector' : 'Connector', provider: width >= 1000 ? 'Your sign-in provider' : 'Your sign-in' };
+        const names = { connector: 'Exit node', provider: width >= 1000 ? 'Your sign-in provider' : 'Your sign-in' };
         assert.equal(await label('connector'), names.connector);
         const before = await page.locator('.ax-caption').innerText();
         await page.getByRole('button', { name: 'T3\'s own setup', exact: true }).click();
