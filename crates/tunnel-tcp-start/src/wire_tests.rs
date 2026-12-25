@@ -200,7 +200,7 @@ fn a_reply_about_another_socket_is_refused() {
 fn kernel_errors_are_read() {
     let request = request("10.1.2.3:443", "10.9.8.7:50000");
     let error = |number: i32| request.parse(&message(NLMSG_ERROR, &number.to_ne_bytes()));
-    assert_eq!(error(-2), Err(ReplyError::Kernel(NOT_FOUND)));
+    assert_eq!(error(-2), Err(ReplyError::Kernel(2)));
     assert_eq!(error(-1), Err(ReplyError::Kernel(1)));
     assert_eq!(error(i32::MIN), Err(ReplyError::Kernel(i32::MAX)));
     // Zero is an acknowledgement, which was not asked for.

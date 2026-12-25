@@ -33,9 +33,6 @@ const AF_INET6: u8 = 10;
 /// The kernel's infinite slow-start threshold.
 const INFINITE_SSTHRESH: u32 = 0x7fff_ffff;
 
-/// `ENOENT`: the kernel knows no such socket.
-pub(crate) const NOT_FOUND: i32 = 2;
-
 /// A request that names exactly one socket.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Request([u8; REQUEST]);

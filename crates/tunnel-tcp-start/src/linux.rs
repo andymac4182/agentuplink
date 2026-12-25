@@ -1,6 +1,11 @@
 //! The Linux system calls, all through safe `rustix` functions.
 
-use std::{io, net::Ipv4Addr, os::fd::AsFd};
+use std::{
+    io,
+    net::{Ipv4Addr, SocketAddr},
+    os::fd::AsFd,
+    time::Duration,
+};
 
 use rustix::net::{
     AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType,
@@ -12,34 +17,37 @@ use tokio::net::TcpStream;
 use crate::{
     control::{Algorithm, Link},
     state::Sample,
-    wire::{NOT_FOUND, ReplyError, Request},
+    wire::{ReplyError, Request},
 };
 
 const CUBIC: &str = "cubic";
 const RENO: &str = "reno";
 
-/// Check on a spare socket that this process may set both algorithms, and
-/// that the kernel answers lookups. A live socket is not used, because it
-/// could not get back if CUBIC is refused.
+/// Check on a spare loopback connection that this process may set both
+/// algorithms, and that the kernel reports the state of a real socket. A
+/// device socket is not used, because it could not get back if CUBIC is
+/// refused.
 pub(crate) fn probe() -> io::Result<()> {
-    let spare = socket_with(
-        AddressFamily::INET,
-        SocketType::STREAM,
-        SocketFlags::CLOEXEC,
-        None,
-    )?;
+    probe_with(exchange)
+}
+
+fn probe_with(
+    ask: impl FnOnce(&Request) -> io::Result<Result<Sample, ReplyError>>,
+) -> io::Result<()> {
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    // The kernel completes this alone. The limit is for a host that filters
+    // loopback.
+    let spare =
+        std::net::TcpStream::connect_timeout(&listener.local_addr()?, Duration::from_secs(1))?;
     sockopt::set_tcp_congestion(&spare, RENO)?;
     sockopt::set_tcp_congestion(&spare, CUBIC)?;
     if !is_cubic(&spare)? {
         return Err(io::Error::other("CUBIC could not be set again"));
     }
-    // No socket has port 0, so the right answer is "not found".
-    let nobody = (Ipv4Addr::LOCALHOST, 0).into();
-    match Request::new(nobody, nobody, 0).map(|request| exchange(&request)) {
-        Some(Ok(Err(ReplyError::Kernel(NOT_FOUND)))) => Ok(()),
-        Some(Err(error)) => Err(error),
-        _ => Err(io::Error::other("unexpected answer to a TCP state lookup")),
-    }
+    // A kernel without TCP diagnostics says "not found" for every socket, so
+    // only the state of a socket that exists proves anything.
+    let request = request_for(&spare, spare.local_addr()?, spare.peer_addr()?)?;
+    ask(&request)?.map(drop).map_err(reply_error)
 }
 
 impl Link for TcpStream {
@@ -58,19 +66,23 @@ impl Link for TcpStream {
     fn lookup(&self, request: &mut Option<Request>) -> io::Result<Sample> {
         let request = match request {
             Some(request) => request,
-            None => {
-                let cookie = sockopt::socket_cookie(self)?;
-                let new = Request::new(self.local_addr()?, self.peer_addr()?, cookie)
-                    .ok_or(io::ErrorKind::InvalidInput)?;
-                request.insert(new)
-            }
+            None => request.insert(request_for(self, self.local_addr()?, self.peer_addr()?)?),
         };
-        exchange(request)?.map_err(|error| match error {
-            ReplyError::Kernel(number) => io::Error::from_raw_os_error(number),
-            ReplyError::Short => io::Error::other("short reply"),
-            ReplyError::Malformed => io::Error::other("malformed reply"),
-            ReplyError::Other => io::Error::other("reply for another socket"),
-        })
+        exchange(request)?.map_err(reply_error)
+    }
+}
+
+fn request_for(socket: impl AsFd, local: SocketAddr, peer: SocketAddr) -> io::Result<Request> {
+    let cookie = sockopt::socket_cookie(socket)?;
+    Request::new(local, peer, cookie).ok_or(io::ErrorKind::InvalidInput.into())
+}
+
+fn reply_error(error: ReplyError) -> io::Error {
+    match error {
+        ReplyError::Kernel(number) => io::Error::from_raw_os_error(number),
+        ReplyError::Short => io::Error::other("short reply"),
+        ReplyError::Malformed => io::Error::other("malformed reply"),
+        ReplyError::Other => io::Error::other("reply for another socket"),
     }
 }
 
