@@ -43,7 +43,10 @@ case "$1 $2" in
       *) [ -e "$FAKE_FLY/machines.json" ] && cat "$FAKE_FLY/machines.json" ;;
     esac ;;
   "secrets list") cat "$FAKE_FLY/secrets.json" ;;
-  "machine update") cp "$FAKE_FLY/after-rollback" "$FAKE_FLY/serving" ;;
+  "machine update") cp "$FAKE_FLY/after-rollback" "$FAKE_FLY/serving"
+    [ -z "${FAKE_STOP_AFTER_UPDATE:-}" ] || sed 's/"started"/"stopped"/' "$FAKE_FLY/machines.json" > "$FAKE_FLY/m.new" && [ -z "${FAKE_STOP_AFTER_UPDATE:-}" ] || mv "$FAKE_FLY/m.new" "$FAKE_FLY/machines.json" ;;
+  "machine start") [ ! -e "$FAKE_FLY/start-fails" ] ;;
+  "logs -a") echo "tunnel-relay: certificate policy violation" ;;
   deploy\ *)
     context=$2
     case "$*" in
@@ -93,6 +96,8 @@ class Deploy(unittest.TestCase):
             "deploy/fly/relay/fly.toml": f'app = "{APP}"\n',
             "deploy/fly/redis/fly.toml": 'app = "agentuplink-redis"\n',
             "crates/tunnel-relay/build.rs": "fn main() {}\n",
+            # The line by which the script knows this commit needs ML-DSA-65.
+            "crates/tunnel-relay/src/policy.rs": "// direct TLS credentials require ML-DSA-65 public keys\n",
             "tracked.txt": "committed",
         }.items():
             (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
@@ -217,6 +222,37 @@ class Deploy(unittest.TestCase):
         self.assertEqual(status, 1, out)
         self.assertIn(f"the relay does not report {self.new[:12]} after the release", out)
         self.assertIn(f"deploy/fly/deploy.sh rollback --image registry.fly.io/{APP}:main-old@sha256:", out)
+
+    def test_a_failed_release_is_rolled_back_and_the_machine_started(self) -> None:
+        (self.fake / "release-does-nothing").touch()
+        status, out = self.run_deploy("deploy", "--yes")
+        self.assertEqual(status, 1, out)
+        self.assertIn("tunnel-relay: certificate policy violation", out)
+        self.assertIn("rolled back: agentuplink-relay runs the image it ran before, and its checks pass", out)
+        after = [call for call in self.calls() if call.startswith(("machine update", "machine start"))]
+        self.assertEqual(len(after), 2, after)
+        self.assertIn("--image registry.fly.io/agentuplink-relay:main-old@sha256:", after[0])
+        self.assertEqual(after[1], f"machine start m1 -a {APP}")
+
+    def test_a_rollback_that_leaves_no_relay_says_so(self) -> None:
+        (self.fake / "release-does-nothing").touch()
+        self.environment["FAKE_STOP_AFTER_UPDATE"] = "1"
+        status, out = self.run_deploy("deploy", "--yes")
+        self.assertEqual(status, 1, out)
+        self.assertIn("NO RELAY IS SERVING", out)
+
+    def test_credentials_the_commit_cannot_start_on_are_refused_before_anything_changes(self) -> None:
+        self.environment["DEPLOY_LIVE_KEY_ALGORITHM"] = "rsaEncryption"
+        status, out = self.run_deploy("deploy", "--yes")
+        self.assertEqual(status, 1, out)
+        self.assertIn("certificate key is rsaEncryption", out)
+        self.assertIn("starts only with ML-DSA-65 credentials", out)
+        self.assertIn("issue ML-DSA-65 certificates", out)
+        self.assertEqual(self.changes(), [])
+        self.environment["DEPLOY_LIVE_KEY_ALGORITHM"] = "ML-DSA-65"
+        status, out = self.run_deploy("preflight")
+        self.assertEqual(status, 0, out)
+        self.assertIn("the live certificate is ML-DSA-65", out)
 
     def test_an_unpushed_commit_is_refused(self) -> None:
         self.git("checkout", "--", "tracked.txt")

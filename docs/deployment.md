@@ -8,8 +8,8 @@ platform detail stays in [deploy-fly.md](deploy-fly.md),
 and [operator.md](operator.md).
 
 Status on 26 December 2026: everything here passed against stand-ins and
-local containers. Nothing on this page has been run against a live Fly app
-or AWS account yet; "What is not proven" lists exactly what that leaves.
+local containers. One Fly deploy was attempted and rolled back; nothing has
+run against AWS. "What is not proven" lists exactly what that leaves.
 
 ## Which code is running
 
@@ -109,10 +109,19 @@ version and certificate. It reports every problem in one pass, each with
 what to do. Add `--cacert PATH` when the consumer certificate is issued by
 your own CA, and `--commit REF` to deploy something other than the tip.
 
+`preflight` also reads the key algorithm of the certificate the live relay
+presents. Current `main` starts only with ML-DSA-65 certificates and keys, and
+a deploy keeps the secrets, so a relay whose certificates are RSA or ECDSA is
+refused before anything changes. The Fly demo is in that state today: its
+certificates are RSA, and a deploy on 26 December 2026 left it without a relay
+for about eight minutes until the rollback (DEP-11).
+
 `deploy` builds the image from `git archive` of the commit, so uncommitted
 and untracked files cannot reach it, labels it `main-<first 12 of commit>`,
 releases it, waits for the machine's checks, and then asks the live relay
-which commit it runs. It fails if the answer is not the commit it deployed.
+which commit it runs. If the answer is not the commit it deployed, it rolls
+back to the image that ran before, starts the machine, waits for its checks
+and exits 1.
 
 A deploy restarts the one relay. Device sessions end and devices reconnect
 by themselves. In the local proof the relay drained and exited in under a
@@ -308,7 +317,8 @@ a missing secret, and an expired certificate.
 
 Not proven, because it needs a live deployment:
 
-- `deploy/fly/deploy.sh deploy` and `rollback` against Fly.
+- A successful `deploy/fly/deploy.sh deploy` against Fly. One attempt built,
+  released and rolled back (DEP-11); no relay with current code has served there.
 - Anything in `deploy/aws/cluster.yaml` and `cluster.py` against AWS. The
   template passes `cfn-lint` only. In particular the load balancer's HTTPS
   health check against the relay's TLS 1.3 consumer listener is untested;

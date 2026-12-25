@@ -283,6 +283,40 @@ check_live() {
   esac
 }
 
+# The key algorithm of the certificate the live relay presents: from
+# DEPLOY_LIVE_KEY_ALGORITHM (the tests), else read with openssl. Empty when it
+# cannot be read.
+live_key_algorithm() {
+  if [[ -n "${DEPLOY_LIVE_KEY_ALGORITHM+set}" ]]; then
+    printf '%s' "$DEPLOY_LIVE_KEY_ALGORITHM"
+    return 0
+  fi
+  [[ "$url" == https://* ]] || return 0
+  local host=${url#https://}
+  host=${host%%/*}
+  [[ "$host" == *:* ]] || host="$host:443"
+  openssl s_client -connect "$host" -servername "${host%%:*}" </dev/null 2>/dev/null \
+    | openssl x509 -noout -text 2>/dev/null \
+    | sed -n 's/^ *Public Key Algorithm: *//p' | head -n 1
+}
+
+# A deploy changes the image and keeps the secrets. A relay that requires
+# ML-DSA-65 credentials refuses to start on RSA or ECDSA ones, and the
+# machine then restarts until Fly gives up: on 2026-12-26 that took the demo
+# relay down for eight minutes. Refuse before anything changes.
+check_credentials_fit() {
+  [[ -n "$commit" ]] || return 0
+  git -C "$repo" grep -q 'direct TLS credentials require ML-DSA-65' "$commit" -- crates 2>/dev/null || return 0
+  local algorithm
+  algorithm=$(live_key_algorithm)
+  case "$algorithm" in
+    "") note "could not read the key algorithm of the live certificate; commit ${commit:0:12} requires ML-DSA-65 credentials" ;;
+    ML-DSA-65 | 2.16.840.1.101.3.4.3.18) ok "the live certificate is ML-DSA-65, which commit ${commit:0:12} requires" ;;
+    *) bad "the live relay's certificate key is $algorithm, and commit ${commit:0:12} starts only with ML-DSA-65 credentials" \
+         "issue ML-DSA-65 certificates and keys for both listeners and set the secrets first (docs/direct-pki.md, docs/deploy-fly.md section 3); every device then needs a certificate from the new CA. Deploying before that leaves no relay running" ;;
+  esac
+}
+
 preflight() {
   check_tools || return 1
   resolve_commit || true
@@ -292,6 +326,7 @@ preflight() {
     check_redis || true
   fi
   check_live || true
+  check_credentials_fit
   if ((failures)); then
     printf '\npreflight: %d problem(s); nothing was changed\n' "$failures"
     return 1
@@ -348,6 +383,30 @@ wait_for_commit() {
   return 1
 }
 
+# After the image changed: make sure the machine runs and passes its checks.
+# `fly machine update` leaves a machine stopped if it was stopped, which is the
+# state a relay that failed to start is in, so start it and then look.
+start_and_wait() {
+  "$fly" machine start "$serving_machine" -a "$app" >/dev/null 2>&1 || true
+  local attempt state
+  for attempt in $(seq 1 "${DEPLOY_WAIT_ATTEMPTS:-30}"); do
+    state=$(fly_json machine list -a "$app" | python3 -I -c '
+import json, sys
+m = json.load(sys.stdin)[0]
+failing = [c for c in m.get("checks") or [] if c.get("status") != "passing"]
+print(m.get("state", "?") if not failing or m.get("state") != "started" else "checks-failing")' 2>/dev/null) || state=unknown
+    [[ "$state" == started ]] && return 0
+    sleep "${DEPLOY_WAIT_SECONDS:-5}"
+  done
+  printf 'the machine is %s\n' "$state"
+  return 1
+}
+
+roll_back_to() {
+  "$fly" machine update "$serving_machine" -a "$app" --image "$1" --yes
+  start_and_wait
+}
+
 case "$command" in
   preflight)
     preflight
@@ -372,8 +431,13 @@ case "$command" in
     if wait_for_commit; then
       printf '\ndeployed: %s runs %s\nrollback target: %s\n' "$app" "$commit" "$current_image"
     else
-      printf '\nFAILED  the relay does not report %s after the release\n        fix: read `fly logs -a %s --no-tail` (its first line names the commit it is), then roll back:\n             deploy/fly/deploy.sh rollback --image %s --yes\n' \
-        "${commit:0:12}" "$app" "$current_image" >&2
+      printf '\nFAILED  the relay does not report %s after the release; rolling back to %s\n' "${commit:0:12}" "$current_image" >&2
+      "$fly" logs -a "$app" --no-tail 2>/dev/null | grep 'tunnel-relay' | tail -n 5 >&2 || true
+      if roll_back_to "$current_image"; then
+        printf '\nrolled back: %s runs the image it ran before, and its checks pass.\n        fix: the relay lines above say why the new one did not serve; correct that and deploy again\n' "$app" >&2
+      else
+        printf '\nFAILED  the rollback did not bring the relay back either: NO RELAY IS SERVING\n        fix: read `fly logs -a %s --no-tail` and `fly machine status %s -a %s`\n' "$app" "$serving_machine" "$app" >&2
+      fi
       exit 1
     fi
     ;;
@@ -390,7 +454,8 @@ case "$command" in
       exit 0
     fi
     "${rollback_command[@]}"
-    printf '\nrolled back to %s. Confirm what runs now with: deploy/fly/deploy.sh check --commit <the commit of that image>\n' "$image"
+    start_and_wait || { printf '\nFAILED  the image was changed but the machine is not started with passing checks\n        fix: read `fly logs -a %s --no-tail`\n' "$app" >&2; exit 1; }
+    printf '\nrolled back to %s; the machine is started and its checks pass. Confirm what runs now with: deploy/fly/deploy.sh check --commit <the commit of that image>\n' "$image"
     ;;
   check)
     check_tools || exit 1
