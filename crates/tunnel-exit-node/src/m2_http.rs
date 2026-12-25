@@ -23,7 +23,7 @@
 
 use tunnel_http_bridge::{
     HANDOFF_CAPACITY, PauseController, QueueStats, RecordTracker, ResetNotifier, SignaledReset,
-    channel, detail_from_reason, pump_inbound, pump_outbound, reset_signal_pair, serve_paused,
+    channel, detail_from_reason, pump_inbound, pump_outbound, reset_signal_pair, serve_prepared,
 };
 use tunnel_protocol::{ResultDetail, ResultStatus};
 
@@ -124,6 +124,21 @@ fn verify_upload(
 /// renewal. Recheck the actor's live grant *after* the last body await, so
 /// suspension, cancellation or a queued END cannot stretch authorization.
 /// The actor is the sole publisher. It drops the sender on abort.
+/// Check the whole request against its reservation, then the live grant.
+async fn prepare_reserved(
+    shape: tunnel_protocol::http_open::InitialRequest,
+    grant: tokio::sync::watch::Receiver<Option<DualDeadline>>,
+    request: &mut http::Request<tunnel_http_bridge::ChannelBody>,
+) -> Result<(), crate::http_forward::HttpHandlerError> {
+    use tunnel_protocol::http_open::InitialRequest;
+    match shape {
+        InitialRequest::BodylessRead => verify_bodyless_read(request).await?,
+        InitialRequest::FixedPost(bytes) => verify_fixed_post(request, bytes).await?,
+        InitialRequest::Upload { bytes, .. } => verify_upload(request, bytes)?,
+    }
+    check_reserved_dispatch(grant, request).await
+}
+
 async fn check_reserved_dispatch(
     mut grant: tokio::sync::watch::Receiver<Option<DualDeadline>>,
     request: &http::Request<tunnel_http_bridge::ChannelBody>,
@@ -264,6 +279,8 @@ pub(super) struct DeviceHttpState {
     /// spill had no room for: at most one per stream, sent before the RESET
     /// is retried (task row M6-C303).
     held_status: Option<Message>,
+    /// A `RESULT_STATUS` was sent or held for this stream: never a second.
+    status_reported: bool,
     parked_high_water: usize,
     /// A local replay ceiling for HTTP replies. Filesystem streams use
     /// the sequence limits directly.
@@ -373,6 +390,7 @@ impl DeviceHttpState {
             writer: WriterState::Idle,
             held_reset: None,
             held_status: None,
+            status_reported: false,
             parked_high_water: 0,
             response_limit: None,
             receive_window,
@@ -817,35 +835,35 @@ impl M2Actor {
         let profile = export.profile;
         let freeze = self.exchange_freeze();
         let pause = freeze.signal();
+        let live_grant = reserved.as_ref().map(|(_, grant)| grant.clone());
         let task = tokio::spawn(async move {
-            let serving = serve_paused(
+            let serving = serve_prepared(
                 profile,
                 config,
                 request_rx,
                 response_tx,
                 pause,
-                move |mut request| {
+                move |mut request: http::Request<tunnel_http_bridge::ChannelBody>| {
                     if let Some(scope) = pool_scope {
                         request.extensions_mut().insert(scope);
                     }
                     let _ = slot.set(request.body().stats());
                     async move {
+                        // Until these pass, nothing has run and the relay
+                        // can be told so (task row M6-C821).
                         if let Some((shape, grant)) = reserved {
-                            match shape.ok_or(crate::http_forward::HttpHandlerError)? {
-                                InitialRequest::BodylessRead => {
-                                    verify_bodyless_read(&mut request).await?
-                                }
-                                InitialRequest::FixedPost(bytes) => {
-                                    verify_fixed_post(&mut request, bytes).await?
-                                }
-                                InitialRequest::Upload { bytes, .. } => {
-                                    verify_upload(&request, bytes)?
-                                }
-                            }
-                            check_reserved_dispatch(grant, &request).await?;
+                            prepare_reserved(shape?, grant, &mut request).await.ok()?;
                         }
-                        handler.call(request).await
+                        Some(request)
                     }
+                },
+                move |request| async move {
+                    // The grant can lapse between the claim and this task's
+                    // first poll. That call already counts as dispatched.
+                    if let Some(grant) = live_grant {
+                        check_reserved_dispatch(grant, &request).await?;
+                    }
+                    handler.call(request).await
                 },
             );
             let (report, _, _) = tokio::join!(
@@ -1646,6 +1664,13 @@ impl M2Actor {
             http.abort(reason, after_fin);
         }
         if stream.http_reset_pending() {
+            // An authorization lapse already queued a bare RESET. The bridge
+            // has now proved that no handler ran, so say that too.
+            if execution == tunnel_http_bridge::Execution::NotDispatched.as_str()
+                && stream.operation == HTTP_FORWARD_OPERATION
+            {
+                self.http_report_not_dispatched(stream_id, outcome, code, execution)?;
+            }
             return Ok(());
         }
         // The exchange ends with this RESET: nothing is left to authorize.
@@ -1671,20 +1696,19 @@ impl M2Actor {
         .await
     }
 
-    async fn http_queue_reset(
+    /// Build this stream's one `RESULT_STATUS`.
+    fn http_result_status(
         &mut self,
         stream_id: u64,
-        reason: u16,
         outcome: &'static str,
         code: &'static str,
         execution: &'static str,
-    ) -> Result<(), ClientError> {
-        let Some(stream) = self.streams.get(&stream_id) else {
-            return Ok(());
-        };
-        // RESULT_STATUS first, on the control socket, so the owner can
-        // correlate the detail with the RESET that follows on data.
-        let status = ControlMessage::ResultStatus(ResultStatus::new(
+    ) -> Option<ControlMessage> {
+        let stream = self.streams.get_mut(&stream_id)?;
+        if let Some(http) = stream.http.as_mut() {
+            http.status_reported = true;
+        }
+        Some(ControlMessage::ResultStatus(ResultStatus::new(
             message_id(),
             self.session.session_id.clone(),
             self.session.epoch,
@@ -1695,7 +1719,50 @@ impl M2Actor {
                 code: code.to_owned(),
                 execution: execution.to_owned(),
             }),
-        ));
+        )))
+    }
+
+    /// Send proof that no handler ran after a RESET that carried none. The
+    /// relay waits a short time for it. Without spill room it is dropped and
+    /// the caller's outcome stays unknown.
+    fn http_report_not_dispatched(
+        &mut self,
+        stream_id: u64,
+        outcome: &'static str,
+        code: &'static str,
+        execution: &'static str,
+    ) -> Result<(), ClientError> {
+        let unreported = self
+            .streams
+            .get(&stream_id)
+            .and_then(|stream| stream.http.as_ref())
+            .is_some_and(|http| !http.status_reported);
+        if !unreported || !self.http_status_has_spill_room() {
+            return Ok(());
+        }
+        let Some(status) = self.http_result_status(stream_id, outcome, code, execution) else {
+            return Ok(());
+        };
+        let status = Self::encode_control_message(&status)?;
+        match self.send_critical_message(status, None) {
+            Ok(()) | Err(ClientError::QueueLimit) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn http_queue_reset(
+        &mut self,
+        stream_id: u64,
+        reason: u16,
+        outcome: &'static str,
+        code: &'static str,
+        execution: &'static str,
+    ) -> Result<(), ClientError> {
+        // RESULT_STATUS first, on the control socket, so the owner can
+        // correlate the detail with the RESET that follows on data.
+        let Some(status) = self.http_result_status(stream_id, outcome, code, execution) else {
+            return Ok(());
+        };
         // A full critical spill must not end the session for one exchange's
         // status, and the status must not take the spill's fixed allowance:
         // it is held with its RESET, one of each per stream, and both are
@@ -3422,6 +3489,52 @@ mod tests {
             assert_eq!(
                 reset_frames(&mut receiver),
                 vec![(1, reason.to_be_bytes().to_vec())]
+            );
+        }
+    }
+
+    /// Task row M6-C821: a lapse after the first grant queues a bare RESET.
+    /// If the bridge then proves that no handler ran, the relay is told once.
+    #[tokio::test]
+    async fn a_later_lapse_reports_only_the_bridges_proof_and_only_once() {
+        for (operation, execution, reported) in [
+            (HTTP_FORWARD_OPERATION, "not_dispatched", 1),
+            (HTTP_FORWARD_OPERATION, "dispatched", 0),
+            (HTTP_FORWARD_OPERATION, "unknown", 0),
+            (FS_STREAM_OPERATION, "not_dispatched", 0),
+        ] {
+            let (mut actor, mut receiver, mut control) = spilled_actor(0);
+            let stream = actor.streams.get_mut(&1).unwrap();
+            stream.operation = operation.to_owned();
+            stream.auth.state = crate::AuthLifecycle::unconfirmed();
+            stream
+                .auth
+                .transition(AuthEvent::Confirm)
+                .expect("confirmed");
+            actor.expire_stream(1).await.expect("lapse");
+            assert!(drain_spill(&mut actor, &mut control).is_empty());
+            let mut statuses = Vec::new();
+            for _ in 0..2 {
+                actor
+                    .http_reset(
+                        1,
+                        reset_reason::ADAPTER_FAILURE,
+                        "failed",
+                        "HTTP_STREAM_INTERRUPTED",
+                        execution,
+                    )
+                    .await
+                    .expect("bridge report");
+                statuses.extend(drain_spill(&mut actor, &mut control));
+            }
+            assert_eq!(statuses.len(), reported, "{operation} {execution}");
+            if reported == 1 {
+                assert_initial_lapse_status(&actor, &statuses);
+            }
+            assert_eq!(
+                reset_frames(&mut receiver),
+                vec![(1, reset_reason::AUTHORIZATION_STALE.to_be_bytes().to_vec())],
+                "the lapse keeps its one RESET"
             );
         }
     }

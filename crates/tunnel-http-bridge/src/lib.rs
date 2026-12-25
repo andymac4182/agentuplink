@@ -39,7 +39,7 @@ pub use carrier::{
     OutboundEnd, detail_from_reason, detail_from_status, pump_inbound, pump_outbound,
     reset_reason_for, result_outcome,
 };
-pub use device::{HandlerCancellation, serve, serve_paused};
+pub use device::{HandlerCancellation, serve, serve_paused, serve_prepared};
 pub use normalize::NormalizeError;
 pub use owner::{
     ExchangeHandle, PendingHead, begin_paused, forward, forward_paused, rejection_response,

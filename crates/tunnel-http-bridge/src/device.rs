@@ -129,6 +129,35 @@ where
     B: Body<Data = Bytes> + Send + 'static,
     E: Send + 'static,
 {
+    let prepare = |request| std::future::ready(Some(request));
+    serve_prepared(
+        profile, config, from_owner, to_owner, pause, prepare, handler,
+    )
+    .await
+}
+
+/// [`serve_paused`] with a check that must pass before the handler starts.
+///
+/// `prepare` may read the request body. If it returns `None`, or the exchange
+/// fails while it runs, the handler is never called and the RESET reports
+/// `not_dispatched`.
+pub async fn serve_prepared<P, R, H, F, B, E>(
+    profile: Arc<Profile>,
+    config: BridgeConfig,
+    from_owner: FrameReceiver,
+    to_owner: FrameSender,
+    pause: PauseSignal,
+    prepare: P,
+    handler: H,
+) -> ExchangeReport
+where
+    P: FnOnce(Request<ChannelBody>) -> R + Send,
+    R: Future<Output = Option<Request<ChannelBody>>> + Send,
+    H: FnOnce(Request<ChannelBody>) -> F + Send + 'static,
+    F: Future<Output = Result<Response<B>, E>> + Send + 'static,
+    B: Body<Data = Bytes> + Send + 'static,
+    E: Send + 'static,
+{
     let exchange = Exchange::new(to_owner, Execution::NotDispatched, pause, config.progress());
     let started = Instant::now();
     let deadline_at = started + config.deadline();
@@ -152,7 +181,7 @@ where
         &cancel,
         discard_until,
     );
-    let response = response_pump(&exchange, &profile, dispatch_rx, handler);
+    let response = response_pump(&exchange, &profile, dispatch_rx, prepare, handler);
     let watchdog = async {
         let deadline = tokio::time::sleep_until(deadline_at);
         let finished = async {
@@ -344,12 +373,15 @@ async fn request_pump(
     }
 }
 
-async fn response_pump<H, F, B, E>(
+async fn response_pump<P, R, H, F, B, E>(
     exchange: &Exchange,
     profile: &Profile,
     dispatch: oneshot::Receiver<(Method, Request<ChannelBody>)>,
+    prepare: P,
     handler: H,
 ) where
+    P: FnOnce(Request<ChannelBody>) -> R,
+    R: Future<Output = Option<Request<ChannelBody>>>,
     H: FnOnce(Request<ChannelBody>) -> F + Send + 'static,
     F: Future<Output = Result<Response<B>, E>> + Send + 'static,
     B: Body<Data = Bytes> + Send + 'static,
@@ -362,6 +394,15 @@ async fn response_pump<H, F, B, E>(
             Ok(received) => received,
             Err(_) => return,
         },
+    };
+    let prepared = tokio::select! {
+        biased;
+        () = exchange.stopped() => return,
+        prepared = prepare(request) => prepared,
+    };
+    let Some(request) = prepared else {
+        exchange.abort(HttpErrorCode::StreamInterrupted);
+        return;
     };
     if !exchange.begin_dispatch() {
         return;
