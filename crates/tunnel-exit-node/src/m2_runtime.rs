@@ -10541,6 +10541,7 @@ impl M2Actor {
         self.rotations_completed = self.rotations_completed.saturating_add(1);
         self.complete_ready_stream_forgets()?;
         self.resume_pending_outputs().await?;
+        self.report_active_loss()?;
         self.publish_status();
         Ok(())
     }
@@ -10673,6 +10674,7 @@ impl M2Actor {
         self.apply_admission(AdmissionEvent::Resume);
         self.complete_ready_stream_forgets()?;
         self.resume_pending_outputs().await?;
+        self.report_active_loss()?;
         self.publish_status();
         Ok(())
     }
@@ -11959,33 +11961,43 @@ impl M2Actor {
             // writer runs in `Retiring` too, so freeze it in every phase
             // rather than let an output reach the placeholder.
             self.apply_admission(AdmissionEvent::Freeze);
-            // `Preparing` is included because it can last for seconds while
-            // the candidate warms up. The owner may still hold the old
-            // socket, and this report can reach it before the close does.
-            if !self.recovery_requested
-                && matches!(
-                    self.rotation.phase(),
-                    RotationPhase::Active | RotationPhase::Preparing
-                )
-            {
-                self.recovery_requested = true;
-                let request = ControlMessage::RotateRequest(RotateRequest {
-                    message_id: message_id(),
-                    reply_to: String::new(),
-                    session_id: self.session.session_id.clone(),
-                    epoch: self.session.epoch,
-                    owner_id: self.owner_id.clone(),
-                    generation: key.generation,
-                    connection_id: key.connection_id.clone(),
-                    desired_interval_ms: None,
-                    reason: Some("data_loss".to_owned()),
-                });
-                self.send_critical_control(request, None)?;
-            }
+            self.report_active_loss()?;
             self.publish_status();
             return Ok(());
         }
         Ok(())
+    }
+
+    /// Tell the owner, once, that the active connection is lost. The owner
+    /// may still hold its end and then has no other reason to recover.
+    ///
+    /// `Preparing` is included because it can last for seconds while the
+    /// candidate warms up. After it the report waits for the end of the
+    /// handover: an owner that reads it in `Retiring` ends the session.
+    fn report_active_loss(&mut self) -> Result<(), ClientError> {
+        if self.recovery_requested
+            || self.recovery.is_some()
+            || !is_recovery_placeholder(&self.active.key)
+            || !matches!(
+                self.rotation.phase(),
+                RotationPhase::Active | RotationPhase::Preparing
+            )
+        {
+            return Ok(());
+        }
+        self.recovery_requested = true;
+        let request = ControlMessage::RotateRequest(RotateRequest {
+            message_id: message_id(),
+            reply_to: String::new(),
+            session_id: self.session.session_id.clone(),
+            epoch: self.session.epoch,
+            owner_id: self.owner_id.clone(),
+            generation: self.rotation.active_generation(),
+            connection_id: self.rotation.active_connection_id().to_owned(),
+            desired_interval_ms: None,
+            reason: Some("data_loss".to_owned()),
+        });
+        self.send_critical_control(request, None)
     }
 
     async fn close_all_carriers(&mut self) {
@@ -12203,6 +12215,7 @@ mod tests {
     mod forget_refresh;
     #[cfg(unix)]
     mod fs_report_retirement;
+    mod handover_end;
     mod http_authorization;
     mod http_terminal_ack;
     mod output_progress;
@@ -25737,6 +25750,7 @@ mod tests {
         mut actor: M2Actor,
         active: CarrierKey,
         end: ControlMessage,
+        mut control: mpsc::Receiver<crate::QueuedMessage>,
     ) {
         actor
             .mark_carrier_closed(&active, true, true)
@@ -25751,6 +25765,10 @@ mod tests {
             })
             .await
             .expect("the FIN waits");
+        assert!(
+            drain_control_messages(&mut control).is_empty(),
+            "the owner cannot recover before the handover ends"
+        );
         actor
             .handle_control(end)
             .await
@@ -25758,6 +25776,20 @@ mod tests {
         assert_eq!(actor.rotation.phase(), RotationPhase::Active);
         assert_eq!(actor.admission, Admission::Frozen);
         assert_eq!(actor.pending_outputs.len(), 1, "the FIN still waits");
+        // The owner may not have noticed the loss, so the exit reports it.
+        let sent = drain_control_messages(&mut control);
+        let [ControlMessage::RotateRequest(request)] = sent.as_slice() else {
+            panic!("expected one request: {sent:?}");
+        };
+        assert_eq!(request.reason.as_deref(), Some("data_loss"));
+        assert_eq!(request.generation, active.generation);
+        assert_eq!(request.connection_id, active.connection_id);
+        actor.handle_rotation_deadline().await.expect("a tick");
+        actor
+            .mark_carrier_closed(&active, true, true)
+            .await
+            .expect("a second report of the same loss");
+        assert!(drain_control_messages(&mut control).is_empty());
         let successor = CarrierKey::new(active.generation + 2, "m6c834-successor");
         c274_begin_recovery(&mut actor, &active, &successor).await;
         let _receiver = c274_finish_recovery(&mut actor, &successor).await;
@@ -25804,10 +25836,10 @@ mod tests {
 
     #[tokio::test]
     async fn m6c834_a_complete_read_after_the_loss_lets_recovery_begin() {
-        let (actor, active, complete, candidate, _control) = m6c834_retired_actor().await;
+        let (actor, active, complete, candidate, control) = m6c834_retired_actor().await;
         drop(candidate);
-        m6c834_end_read_after_the_loss(actor, active, ControlMessage::RotateComplete(complete))
-            .await;
+        let end = ControlMessage::RotateComplete(complete);
+        m6c834_end_read_after_the_loss(actor, active, end, control).await;
     }
 
     /// Task row M6-C835: a COMPLETE past the attempt's deadline ends the
@@ -25924,7 +25956,7 @@ mod tests {
             reason: aborted.reason,
             closed_connection_id: attempt.new_connection_id,
         });
-        m6c834_end_read_after_the_loss(actor, active, end).await;
+        m6c834_end_read_after_the_loss(actor, active, end, control).await;
     }
 
     /// A drain proof can cross the owner's ABORT on the control connection.
