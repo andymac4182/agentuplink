@@ -355,7 +355,7 @@ async fn a_machine_is_linked_and_used_through_cloudfront() {
     // connector's.
     let ended = tokio::time::timeout(SOCKET_IDLE + Duration::from_secs(5), socket.next()).await;
     assert!(!matches!(ended.expect("an end"), Some(Ok(_))));
-    assert!(running.state.connected());
+    assert!(running.is_connected());
     assert_eq!(app.status(&home).await["status"], "online");
 
     // One viewer's requests are counted together, and no one else's.

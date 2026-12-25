@@ -29,8 +29,8 @@ use t3_connect_core::{
     },
 };
 use t3_connect_store::{Environment, EnvironmentOwner, Store, StoreError, Tunnel, TunnelOwner};
-use t3_connect_tunnel::{ENROLL_PATH, enrollment_bearer};
 use tokio::sync::Notify;
+use tunnel_connector::{DeviceRequest, ENROLL_PATH, EnrollRequest, enrollment_bearer};
 use uuid::Uuid;
 
 use crate::{
@@ -49,7 +49,7 @@ use crate::{
     signin::{self, within_rate},
     tenant::TenantSettings,
     tokens,
-    tunnels::Tunnels,
+    tunnels::{EnrollError, Tunnels},
 };
 
 const DEADLINE: Duration = Duration::from_secs(9);
@@ -1059,12 +1059,13 @@ async fn not_supported() -> Response {
 }
 
 /// A connector exchanges the secret in its token for what it needs to open
-/// its session.  401 and 410 tell it that only T3 Code can help.
+/// its session.  401, 409 and 410 tell it that only a new token helps.
 async fn enroll_connector(
     State(app): AppState,
     Extension(ClientAddress(client)): Extension<ClientAddress>,
     Path(tunnel_id): Path<Uuid>,
     headers: HeaderMap,
+    body: Bytes,
 ) -> Response {
     let expected = enrollment_bearer(&app.keys.connector_secret(tunnel_id));
     let presented = authorization(&headers, "bearer").unwrap_or_default();
@@ -1073,6 +1074,12 @@ async fn enroll_connector(
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let request = serde_json::from_slice::<EnrollRequest>(&body)
+        .ok()
+        .and_then(|request| DeviceRequest::verify(tunnel_id, &request.csr).ok());
+    let Some(request) = request else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     let failed = |error: &dyn std::fmt::Display| {
         tracing::warn!("t3-connect: enroll {tunnel_id}: {error}");
         StatusCode::SERVICE_UNAVAILABLE.into_response()
@@ -1099,13 +1106,17 @@ async fn enroll_connector(
             &app.keys,
             &account,
             &tunnel,
-            app.public_host(&tunnel.endpoint_key),
-            app.service.config.control_url(),
+            &request,
+            (
+                app.public_host(&tunnel.endpoint_key),
+                app.service.config.control_url(),
+            ),
         )
         .await;
     let configuration = match enrolled {
         Ok(configuration) => configuration,
-        Err(error) => return failed(&error),
+        Err(EnrollError::KeyReplaced) => return StatusCode::CONFLICT.into_response(),
+        Err(EnrollError::Failed(error)) => return failed(&error),
     };
     // An unlink in the meantime found no device to revoke.
     match app.store.environment_of_tunnel(tunnel_id).await {

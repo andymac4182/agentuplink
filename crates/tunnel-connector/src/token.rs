@@ -1,5 +1,4 @@
-//! The connector token: what T3 Code stores as `connectorToken` and hands to
-//! its connector process as `TUNNEL_TOKEN`.
+//! The connector token: what a device joins its relay with.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -10,13 +9,14 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-/// Length of the connector secret.  It is also the ML-DSA-65 key seed.
+/// Length of the connector secret.
 pub const SECRET_LEN: usize = 32;
 
-const PREFIX: &str = "t3ct1_";
+const PREFIX: &str = "auct1_";
 const MAX_TOKEN_LEN: usize = 2048;
 
-/// Everything a connector needs to find its server and prove who it is.
+/// Everything a connector needs to find its relay and join.  Whoever has it
+/// can take the device's place, and nobody can read a device's key from it.
 #[derive(Clone, Eq, PartialEq)]
 pub struct ConnectorToken {
     /// The server's HTTPS origin, without a trailing slash.
@@ -38,7 +38,7 @@ pub struct ConnectorTokenError;
 
 impl fmt::Display for ConnectorTokenError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("not a T3 Connect connector token of this server")
+        formatter.write_str("not a connector token of an Agent Uplink relay")
     }
 }
 
@@ -124,7 +124,7 @@ impl fmt::Display for OriginError {
 impl std::error::Error for OriginError {}
 
 impl LoopbackOrigin {
-    /// Accept the three spellings T3 Connect accepts: `127.0.0.1`, `::1`
+    /// Accept three spellings: `127.0.0.1`, `::1`
     /// (bracketed or not) and `localhost`.
     ///
     /// # Errors
@@ -151,7 +151,6 @@ impl LoopbackOrigin {
         std::net::SocketAddr::new(self.address, self.port)
     }
 
-    /// The origin as cloudflared's configuration spells it.
     #[must_use]
     pub fn url(&self) -> String {
         format!("http://{}", self.socket_addr())
@@ -198,7 +197,7 @@ mod tests {
 
     #[test]
     fn foreign_and_insecure_tokens_are_refused() {
-        // A cloudflared token is base64 of a JSON object with other members.
+        // Base64 of a JSON object, without the prefix.
         assert!(ConnectorToken::decode("eyJhIjoiYiIsInQiOiJjIiwicyI6ImQifQ").is_err());
         for server in [
             "http://a.test",

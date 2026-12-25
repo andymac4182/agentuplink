@@ -7,6 +7,7 @@ use std::{
     time::SystemTime,
 };
 
+mod connector_command;
 #[cfg(unix)]
 mod demo_enroll;
 mod doctor;
@@ -42,6 +43,8 @@ enum Command {
         json: bool,
         no_reconnect: bool,
     },
+    /// Run for another program, which reads JSON events.
+    Connector(connector_command::Action),
     #[cfg(unix)]
     Demo(demo_enroll::Action),
     CreateCredentials {
@@ -253,6 +256,7 @@ async fn run(command: Command) -> Result<(), CliError> {
             json,
             no_reconnect,
         } => run_connect(path, json, no_reconnect).await,
+        Command::Connector(action) => connector_command::execute(action).await,
         #[cfg(unix)]
         Command::Demo(action) => demo_enroll::run(action).await,
         Command::CreateCredentials { config, csr_out } => {
@@ -1204,8 +1208,8 @@ fn parse_command(args: &[OsString]) -> Result<Command, CliError> {
         // exited 2). It prints the one usage text every subcommand shares
         // and exits 0, wherever the flag sits among the subcommand's
         // arguments -- except as the value of a flag that takes a PATH.
-        "check-config" | "config" | "connect" | "credentials" | "doctor" | "disconnect"
-        | "demo"
+        "check-config" | "config" | "connect" | "connector" | "credentials" | "doctor"
+        | "disconnect" | "demo"
             if asks_for_help(&args[1..]) =>
         {
             Ok(Command::Help)
@@ -1218,6 +1222,7 @@ fn parse_command(args: &[OsString]) -> Result<Command, CliError> {
         }
         "config" => parse_config_command(args),
         "connect" => parse_connect_command(args),
+        "connector" => connector_command::parse(&args[1..]).map(Command::Connector),
         #[cfg(unix)]
         "demo" => demo_enroll::parse(&args[1..]).map(Command::Demo),
         #[cfg(not(unix))]
@@ -1550,6 +1555,7 @@ Usage:\n\
   tunnel-exit-node status --config PATH [--json]\n\
   tunnel-exit-node disconnect --config PATH [--json] [--timeout SECONDS]\n\
   tunnel-exit-node connect --config PATH [--json] [--no-reconnect]\n\
+  tunnel-exit-node connector [--version | --stop-on-stdin-close]\n\
 {demo_commands}  tunnel-exit-node credentials create --config PATH --csr-out PATH\n\
   tunnel-exit-node credentials import --config PATH --certificate PATH --server-ca PATH\n\
   tunnel-exit-node credentials renew --config PATH --csr-out PATH [--discard-pending] [--json]\n\
@@ -1557,7 +1563,9 @@ Usage:\n\
 {demo_help}connect holds one mTLS control socket and one mTLS data socket and replaces\n\
 the data socket on the profile's [rotation] interval. A transport failure\n\
 ends the session; connect then starts a fresh one with bounded, jittered\n\
-backoff, or exits at once with --no-reconnect."
+backoff, or exits at once with --no-reconnect.\n\n\
+connector is for a program that starts the exit node itself. It reads\n\
+RELAY_CONNECTOR_TOKEN and RELAY_CONNECTOR_STATE_DIR and writes JSON events."
     )
 }
 

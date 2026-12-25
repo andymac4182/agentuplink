@@ -33,7 +33,6 @@ use http::{Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
-use t3_connect_connector::{ConnectorOptions, ConnectorState, Log};
 use t3_connect_core::{
     base64url,
     jwt::{
@@ -44,7 +43,6 @@ use t3_connect_core::{
     time::iso,
 };
 use t3_connect_server::{Operator, Service, Store, StoreTls};
-use t3_connect_tunnel::ConnectorToken;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -52,6 +50,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{CatalogFixture, RedisCatalog};
+use tunnel_exit_node::connector::{self, ConnectorOptions, Event, Observer, Rejection};
 use tunnel_relay::{RunningRelay, ServeConfig, t3_connect};
 use uuid::Uuid;
 
@@ -415,32 +414,55 @@ subjects = ["ann", "bob"]
         }
     }
 
-    /// Start the connector with a token the server gave out.
+    /// Start the connector with a token the server gave out, on a machine
+    /// that keeps the keys of all its devices.
     pub fn connect_host(&self, token: &str) -> Connector {
-        let state = ConnectorState::default();
+        self.connect_machine(token, "machine")
+    }
+
+    /// Start it on the machine of that name.
+    pub fn connect_machine(&self, token: &str, machine: &str) -> Connector {
         let stop = CancellationToken::new();
-        let (lines, log) = mpsc::unbounded_channel();
+        let (sender, events) = mpsc::unbounded_channel();
+        let connected = watch::Sender::new(false);
         let options = ConnectorOptions {
-            token: ConnectorToken::decode(token).expect("connector token"),
-            metrics: "127.0.0.1:0".parse().expect("address"),
-            ca_file: Some(self.directory.join("ca.pem")),
-            extra_ca_file: None,
+            token: token.to_owned(),
+            state_dir: self.directory.join(machine),
+            extra_ca_file: Some(self.directory.join("ca.pem")),
             proxy: Some(self.proxy.clone()),
         };
-        let running = t3_connect_connector::run(
-            options,
-            state.clone(),
-            Log::new(move |_, line| {
-                let _ = lines.send(line.to_owned());
-            }),
-            stop.clone(),
-        );
+        let observer = Arc::new(Events {
+            sender,
+            connected: connected.clone(),
+        });
         Connector {
-            state,
+            connected: connected.subscribe(),
+            task: tokio::spawn(connector::run(options, observer, stop.clone())),
             stop,
-            log,
-            task: tokio::spawn(running),
+            events,
         }
+    }
+}
+
+struct Events {
+    sender: mpsc::UnboundedSender<Event>,
+    connected: watch::Sender<bool>,
+}
+
+impl Observer for Events {
+    fn event(&self, event: &Event) {
+        match event {
+            Event::Connected { .. } => drop(self.connected.send_replace(true)),
+            Event::Disconnected { .. } | Event::Rejected { .. } => {
+                self.connected.send_replace(false);
+            }
+            _ => {}
+        }
+        let _ = self.sender.send(event.clone());
+    }
+
+    fn note(&self, text: &str) {
+        eprintln!("connector: {text}");
     }
 }
 
@@ -509,37 +531,39 @@ impl Answer {
 }
 
 pub struct Connector {
-    pub state: ConnectorState,
+    connected: watch::Receiver<bool>,
     stop: CancellationToken,
-    log: mpsc::UnboundedReceiver<String>,
+    events: mpsc::UnboundedReceiver<Event>,
     task: tokio::task::JoinHandle<Result<(), String>>,
 }
 
 impl Connector {
-    pub async fn ready(&self) {
-        let ready = async {
-            while !self.state.connected() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(20), ready)
-            .await
-            .expect("the connector registers");
+    pub fn is_connected(&self) -> bool {
+        *self.connected.borrow()
     }
 
-    /// Wait for a log line that contains `text`.
-    pub async fn logged(&mut self, text: &str) {
+    pub async fn ready(&self) {
+        let mut connected = self.connected.clone();
+        tokio::time::timeout(Duration::from_secs(20), connected.wait_for(|on| *on))
+            .await
+            .expect("the connector connects")
+            .expect("the connector runs");
+    }
+
+    /// Wait until the relay refuses the token.
+    pub async fn rejected(&mut self, expected: Rejection) {
         let found = async {
-            while let Some(line) = self.log.recv().await {
-                if line.contains(text) {
+            while let Some(event) = self.events.recv().await {
+                if let Event::Rejected { code } = event {
+                    assert_eq!(code, expected);
                     return;
                 }
             }
-            panic!("the connector ended without logging {text}");
+            panic!("the connector ended without being rejected");
         };
         tokio::time::timeout(Duration::from_secs(20), found)
             .await
-            .unwrap_or_else(|_| panic!("the connector never logged {text}"));
+            .expect("the relay rejects the token");
     }
 
     pub async fn stop(self) {

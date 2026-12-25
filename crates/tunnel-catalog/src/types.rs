@@ -98,6 +98,17 @@ pub struct CredentialRecord {
     pub active: bool,
 }
 
+/// What became of a key a device joined with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceKeyReplacement {
+    /// It is the key the device has.
+    Unchanged,
+    /// It is the device's only usable key now.
+    Replaced,
+    /// It was the device's and is revoked or has expired.  Nothing changed.
+    Superseded,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceIdentity {
     pub tenant_id: TenantId,

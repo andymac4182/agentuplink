@@ -19,16 +19,16 @@ use http_body_util::{BodyExt, Full, Limited};
 use serde_json::json;
 use t3_connect_core::{jwt::SigningKey, sha256, wire::Origin};
 use t3_connect_store::Tunnel;
-use t3_connect_tunnel::{
-    ConnectorConfiguration, LoopbackOrigin, ORIGIN_PATH, PROFILE_ID, STREAM_PATH, TunnelIo,
-    bridge_config, certificate_pem, profile, write_channel,
-};
 use tokio::sync::watch;
 use tower::ServiceExt;
 use tunnel_catalog::{
-    ApprovedJwk, Catalog, CatalogError, CredentialRecord, FixtureDevice, GrantSpec,
-    MembershipRecord, MembershipRole, OidcConfig, OidcVerifier, PermissionSet, PrincipalIdentity,
-    RedisCatalog, ServiceSpec, TenantRecord, UserRecord,
+    ApprovedJwk, Catalog, CatalogError, CredentialRecord, DeviceKeyReplacement, FixtureDevice,
+    GrantSpec, MembershipRecord, MembershipRole, OidcConfig, OidcVerifier, PermissionSet,
+    PrincipalIdentity, RedisCatalog, ServiceSpec, TenantRecord, UserRecord,
+};
+use tunnel_connector::{
+    ConnectorConfiguration, DeviceRequest, LoopbackOrigin, ORIGIN_PATH, PROFILE_ID, STREAM_PATH,
+    TunnelIo, bridge_config, certificate_pem, profile, write_channel,
 };
 use tunnel_http_bridge::BridgeConfig;
 use tunnel_http_forward::Profile;
@@ -76,15 +76,29 @@ pub(crate) enum TunnelError {
 impl fmt::Display for TunnelError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
-            Self::Down => "the host is not connected",
-            Self::OriginUnreachable => "T3 Code on the host does not answer",
-            Self::Timeout => "the host did not answer in time",
+            Self::Down => "the device is not connected",
+            Self::OriginUnreachable => "the service on the device does not answer",
+            Self::Timeout => "the device did not answer in time",
             Self::Busy => "too many connections",
         })
     }
 }
 
 impl std::error::Error for TunnelError {}
+
+/// Why a connector could not join.
+#[derive(Debug)]
+pub(crate) enum EnrollError {
+    /// The device has a newer key.
+    KeyReplaced,
+    Failed(Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl<E: Into<Box<dyn std::error::Error + Send + Sync>>> From<E> for EnrollError {
+    fn from(error: E) -> Self {
+        Self::Failed(error.into())
+    }
+}
 
 /// The verifier for the token the edge calls the relay's consumer routes
 /// with.  It knows no other issuer, and no other verifier knows this one.
@@ -202,22 +216,37 @@ impl Tunnels {
         keys: &Keys,
         account: &str,
         tunnel: &Tunnel,
-        hostname: String,
-        control_url: String,
-    ) -> Result<ConnectorConfiguration, Box<dyn std::error::Error + Send + Sync>> {
+        request: &DeviceRequest,
+        (hostname, control_url): (String, String),
+    ) -> Result<ConnectorConfiguration, EnrollError> {
         let now = Utc::now();
-        let certificate = state.device_certificate(keys, tunnel.id, now)?;
+        let certificate = state.device_certificate(request, tunnel.id, now)?;
+        let credential = CredentialRecord {
+            tenant_id: self.tenant,
+            device_id: tunnel.id,
+            credential_id: Uuid::new_v4(),
+            spki_fingerprint: request.fingerprint.clone(),
+            serial: None,
+            not_before: now - ChronoDuration::minutes(5),
+            expires_at: now + ChronoDuration::days(CREDENTIAL_YEARS * 365),
+            revoked_at: None,
+            active: true,
+        };
         match self
             .relay
             .catalog
             .device_active(self.tenant, tunnel.id)
             .await?
         {
-            Some(true) => {}
-            Some(false) => return Err("the tunnel was revoked".into()),
+            Some(true) => {
+                let replaced = self.relay.catalog.replace_device_key(&credential).await?;
+                if replaced == DeviceKeyReplacement::Superseded {
+                    return Err(EnrollError::KeyReplaced);
+                }
+            }
+            Some(false) => return Err(EnrollError::Failed("the tunnel was revoked".into())),
             None => {
                 let owner = self.owner(keys, account).await?;
-                let fingerprint = tunnel_identity::spki_sha256_from_der(certificate.der())?;
                 self.relay
                     .catalog
                     .add_device(
@@ -229,17 +258,7 @@ impl Tunnels {
                             active: true,
                             last_seen_at: None,
                         },
-                        &CredentialRecord {
-                            tenant_id: self.tenant,
-                            device_id: tunnel.id,
-                            credential_id: tunnel.id,
-                            spki_fingerprint: fingerprint.to_hex(),
-                            serial: None,
-                            not_before: now - ChronoDuration::minutes(5),
-                            expires_at: now + ChronoDuration::days(CREDENTIAL_YEARS * 365),
-                            revoked_at: None,
-                            active: true,
-                        },
+                        &credential,
                     )
                     .await?;
             }

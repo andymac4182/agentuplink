@@ -7,7 +7,8 @@ use futures_util::StreamExt;
 use http::{Request, StatusCode, header};
 use serde_json::{Value, json};
 use t3_connect_core::jwt::{ACTIVITY_PUBLISH_TYP, HOST_REQUEST_TYP, TUNNEL_RECOVERY_TYP};
-use t3_connect_tunnel::ConnectorToken;
+use tunnel_connector::ConnectorToken;
+use tunnel_exit_node::connector::Rejection;
 
 use crate::{
     links::{App, WEB_SCOPES, capabilities, challenge, connector, hostname, link},
@@ -181,7 +182,7 @@ async fn a_host_linked_to_one_tenant_is_nothing_at_another() {
     let mut moved = ConnectorToken::decode(&token).expect("a token");
     moved.server.clone_from(&work.relay_url);
     let mut lost = deployment.connect_host(&moved.encode());
-    lost.logged("Unauthorized: Invalid tunnel secret").await;
+    lost.rejected(Rejection::TokenUnknown).await;
     lost.stop().await;
 
     // A name under the other tenant's tag, and a webhook at its address.
@@ -189,7 +190,7 @@ async fn a_host_linked_to_one_tenant_is_nothing_at_another() {
     let there = link(&work, &worker, &elsewhere).await;
     assert_ne!(linked["cloudMintPublicKey"], there["cloudMintPublicKey"]);
     let (tag, key) = (&hostname(&there)[3..11], &name[12..28]);
-    assert_eq!(seen(&format!("t3-{tag}-{key}.{DOMAIN}")).await, 530);
+    assert_eq!(seen(&format!("t3-{tag}-{key}.{DOMAIN}")).await, 503);
     let hook = format!("/v1/hooks/{key}/build/token");
     let answer = work.send(Request::post(hook.as_str()), "").await;
     assert_eq!(answer.refused(404)["error"], "hook_not_found");
@@ -200,7 +201,7 @@ async fn a_host_linked_to_one_tenant_is_nothing_at_another() {
     assert_eq!(seen(&hostname(&there)).await, 200);
     let unlinked = work.api("DELETE", &path, &worker, json!({})).await;
     assert_eq!(unlinked.ok()["ok"], true);
-    assert_eq!(seen(&hostname(&there)).await, 530);
+    assert_eq!(seen(&hostname(&there)).await, 503);
     assert_eq!(seen(&name).await, 200);
     there_running.stop().await;
     running.stop().await;
@@ -372,7 +373,7 @@ async fn an_operator_changes_tenants_while_the_relay_serves() {
             .await
             .status
             .as_u16(),
-        530
+        503
     );
     running.stop().await;
     host.stop();
@@ -399,7 +400,7 @@ async fn new_keys_end_every_tunnel_until_its_host_is_linked_again() {
     deployment
         .update(&deployment.settings("home", "key_generation = 2"))
         .await;
-    assert_eq!(seen(&hostname(&before)).await, 530);
+    assert_eq!(seen(&hostname(&before)).await, 503);
     let session = home.session("ann").await;
     let app = App::sign_in(&home, &session, "t3-web", WEB_SCOPES).await;
     assert_eq!(app.status(&home).await["status"], "offline");
@@ -420,11 +421,11 @@ async fn new_keys_end_every_tunnel_until_its_host_is_linked_again() {
     let after = link(&home, &session, &host).await;
     assert_ne!(&after["endpointRuntime"]["tunnelId"], tunnel_id);
     assert_ne!(hostname(&after), hostname(&before));
-    assert_eq!(seen(&hostname(&after)).await, 530);
+    assert_eq!(seen(&hostname(&after)).await, 503);
     let new = connector(&home, &after);
     new.ready().await;
     assert_eq!(seen(&hostname(&after)).await, 200);
-    assert_eq!(seen(&hostname(&before)).await, 530);
+    assert_eq!(seen(&hostname(&before)).await, 503);
     old.stop().await;
     new.stop().await;
     host.stop();

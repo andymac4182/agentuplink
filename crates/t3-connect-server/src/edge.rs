@@ -24,8 +24,8 @@ use hyper_util::{
     },
     rt::{TokioExecutor, TokioIo},
 };
-use t3_connect_tunnel::TunnelIo;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
+use tunnel_connector::TunnelIo;
 use uuid::Uuid;
 
 use crate::{
@@ -36,13 +36,12 @@ use crate::{
 /// Below the five seconds after which Node closes an idle connection.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_IDLE_PER_HOST: usize = 8;
-/// Marks requests that came through a tunnel.  T3 Code treats a request with
-/// this header as public even when the client's address is a private one.
-pub(crate) const RAY: HeaderName = HeaderName::from_static("cf-ray");
+/// On every request that came through a public address, so that a service
+/// never takes one for a local request.
+pub(crate) const REQUEST_ID: HeaderName = HeaderName::from_static("x-agent-uplink-request");
 
-/// The status Cloudflare answers with when no connector is connected.  T3
-/// Code's host and clients recognise it together with the body's code.
-const TUNNEL_DOWN: u16 = 530;
+/// On an answer the relay gives in a service's place, and only there.
+const ERROR: HeaderName = HeaderName::from_static("agent-uplink-error");
 
 #[derive(Clone)]
 pub(crate) struct Edge {
@@ -110,8 +109,8 @@ impl Edge {
             headers.insert("x-forwarded-host", host.clone());
             headers.insert(header::HOST, host);
         }
-        if let Ok(ray) = HeaderValue::try_from(trace_id) {
-            headers.insert(RAY, ray);
+        if let Ok(id) = HeaderValue::try_from(trace_id) {
+            headers.insert(REQUEST_ID, id);
         }
         let downstream = match upgrade {
             Some(protocol) => {
@@ -143,30 +142,34 @@ impl Edge {
             return response;
         }
         strip_hop_by_hop(response.headers_mut());
+        response.headers_mut().remove(ERROR);
         held.until_sent(response)
     }
 }
 
-/// The answer for a host that cannot be reached, as T3 Code knows it.
+/// The answer in place of a service that cannot be reached.
 pub(crate) fn unavailable(error: TunnelError) -> Response {
-    let (status, body) = match error {
-        TunnelError::Down => (
-            StatusCode::from_u16(TUNNEL_DOWN).unwrap_or(StatusCode::BAD_GATEWAY),
-            "error code: 1033",
-        ),
-        TunnelError::OriginUnreachable => (StatusCode::BAD_GATEWAY, "error code: 502"),
-        TunnelError::Timeout => (StatusCode::GATEWAY_TIMEOUT, "error code: 504"),
-        TunnelError::Busy => (StatusCode::SERVICE_UNAVAILABLE, "error code: 503"),
+    let (status, code) = match error {
+        TunnelError::Down => (StatusCode::SERVICE_UNAVAILABLE, "device_offline"),
+        TunnelError::OriginUnreachable => (StatusCode::BAD_GATEWAY, "service_unreachable"),
+        TunnelError::Timeout => (StatusCode::GATEWAY_TIMEOUT, "device_timeout"),
+        TunnelError::Busy => (StatusCode::SERVICE_UNAVAILABLE, "busy"),
     };
-    (
+    let mut response = (
         status,
         [
             (header::CONTENT_TYPE, "text/plain; charset=UTF-8"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        body,
+        format!("{error}\n"),
     )
-        .into_response()
+        .into_response();
+    let headers = response.headers_mut();
+    headers.insert(ERROR, HeaderValue::from_static(code));
+    if error == TunnelError::Busy {
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    }
+    response
 }
 
 fn tunnel_error(error: &(dyn std::error::Error + 'static)) -> TunnelError {
@@ -199,6 +202,7 @@ fn sanitize(headers: &mut HeaderMap) {
         .filter(|name| {
             let name = name.as_str();
             name.starts_with("cf-")
+                || name.starts_with("x-agent-uplink-")
                 || name.starts_with("x-forwarded-")
                 || matches!(name, "forwarded" | "x-real-ip" | "true-client-ip")
         })
@@ -320,7 +324,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         for (name, value) in [
             ("x-forwarded-for", "100.64.0.1"),
-            ("cf-ray", "x"),
+            ("x-agent-uplink-request", "x"),
             ("forwarded", "for=127.0.0.1"),
             ("connection", "keep-alive, x-secret"),
             ("x-secret", "1"),

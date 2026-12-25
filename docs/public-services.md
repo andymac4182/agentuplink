@@ -67,18 +67,21 @@ An unknown name and an offline device are deliberately the same answer.
 ## Joining
 
 A **connector token** names a relay, a tenant and a device, and carries a
-secret. The relay stores only the secret's digest. A device uses it like this:
+secret, which the relay does not store. A device uses it like this:
 
 1. It creates its key locally. The private key never leaves the device and the
    relay never derives or sees it.
-2. It sends the token's secret, its public key and a signature over the relay's
-   challenge to the relay.
+2. It sends a digest of the token's secret, and a certificate request signed
+   with its key.
 3. The relay registers that key for the device and answers with a certificate,
-   the services to export and the address to connect to.
+   the service to export and the address to connect to.
 
-Presenting the token again with the same key renews the certificate. With
-another key it replaces the credential and revokes the one before, so a token
-is as sensitive as the device. Revoking the device ends the token.
+A device joins before every session, so its certificate is always fresh.
+Joining with another key replaces the device's key and revokes the one before,
+in one step in the catalog. A key that was replaced is never accepted again,
+so of two machines with one token the later one stays and the other is told
+`key_replaced`. A token is therefore as sensitive as the device. Revoking the
+device ends the token.
 
 A person gets a token in one of two ways:
 
@@ -102,7 +105,7 @@ tunnel-exit-node connector --version  # {"protocol":1,"version":"..."}
 | Environment | Meaning |
 | --- | --- |
 | `RELAY_CONNECTOR_TOKEN` | The connector token. Never an argument, which other users can read |
-| `RELAY_CONNECTOR_STATE_DIR` | A private directory for the key and the certificate |
+| `RELAY_CONNECTOR_STATE_DIR` | A private directory for the device's key |
 | `RELAY_CONNECTOR_PROXY` | Optional, `http://host:port` |
 | `NODE_EXTRA_CA_CERTS` | Optional PEM, trusted beside the public CAs |
 
@@ -114,9 +117,9 @@ members it does not know, so version 1 can grow.
 | --- | --- | --- |
 | `started` | `protocol`, `version` | First line |
 | `connected` | `hostname`, `origin` | A session is ready to serve |
-| `disconnected` | `code`, `retryInMs` | The session ended; the connector retries by itself |
+| `disconnected` | `code`: `relay_unavailable`, `session_failed` or `session_ended`; `retryInMs` | The session ended; the connector retries by itself |
 | `origin` | `origin` | The relay moved the service to another loopback address |
-| `rejected` | `code`: `token_unknown` or `device_revoked` | Only a new token helps. The connector keeps retrying slowly |
+| `rejected` | `code`: `token_unknown`, `device_revoked`, or `key_replaced` when another machine joined with this token later | Only a new token helps. The connector keeps retrying slowly |
 | `heartbeat` | `connected` | Every 15 seconds. Three missing ones mean that it hangs |
 
 The connector ends on `SIGTERM`, or when its standard input closes if it was

@@ -1,4 +1,4 @@
-//! Fetching the connector's configuration from its server.
+//! Joining the relay a connector token names.
 
 use std::fmt;
 use std::sync::Arc;
@@ -8,46 +8,49 @@ use bytes::Bytes;
 use http::{Request, StatusCode, header};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
-use t3_connect_tunnel::{ConnectorConfiguration, ConnectorToken, ENROLL_PATH, enrollment_bearer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+use tunnel_connector::{
+    ConnectorConfiguration, ConnectorToken, ENROLL_PATH, EnrollRequest, enrollment_bearer,
+};
 use url::Url;
+
+use super::Rejection;
 
 const ENROLL_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_CONFIGURATION_BYTES: usize = 64 * 1024;
 const MAX_PROXY_HEAD: usize = 8 * 1024;
 
 #[derive(Debug)]
-pub enum EnrollError {
-    /// The server does not know this tunnel or this secret.  Only the server
-    /// can replace the token, so T3 Code must hear about it.
-    Rejected,
+pub(super) enum JoinError {
+    /// Only a new token helps.
+    Rejected(Rejection),
     /// Anything a later attempt may get past.
     Unavailable(String),
 }
 
-impl fmt::Display for EnrollError {
+impl fmt::Display for JoinError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Rejected => formatter.write_str("the server rejected the tunnel token"),
+            Self::Rejected(_) => formatter.write_str("the relay rejected the connector token"),
             Self::Unavailable(detail) => formatter.write_str(detail),
         }
     }
 }
 
-impl std::error::Error for EnrollError {}
+impl std::error::Error for JoinError {}
 
-fn unavailable(what: &str, error: impl fmt::Display) -> EnrollError {
-    EnrollError::Unavailable(format!("{what}: {error}"))
+fn unavailable(what: &str, error: impl fmt::Display) -> JoinError {
+    JoinError::Unavailable(format!("{what}: {error}"))
 }
 
 /// The server's host, and the name and port to dial.
-pub(crate) fn server_address(server: &str) -> Result<(String, String, u16), EnrollError> {
+fn server_address(server: &str) -> Result<(String, String, u16), JoinError> {
     let url = Url::parse(server).map_err(|error| unavailable("server address", error))?;
     let host = url
         .host_str()
-        .ok_or_else(|| EnrollError::Unavailable("the server address has no host".into()))?
+        .ok_or_else(|| JoinError::Unavailable("the relay address has no host".into()))?
         .to_owned();
     let port = url.port().unwrap_or(443);
     let authority = url
@@ -56,14 +59,15 @@ pub(crate) fn server_address(server: &str) -> Result<(String, String, u16), Enro
     Ok((authority, host, port))
 }
 
-pub(crate) async fn enroll(
+pub(super) async fn join(
     token: &ConnectorToken,
+    csr: &str,
     tls: Arc<rustls::ClientConfig>,
     proxy: Option<(String, u16)>,
-) -> Result<ConnectorConfiguration, EnrollError> {
-    tokio::time::timeout(ENROLL_TIMEOUT, request(token, tls, proxy))
+) -> Result<ConnectorConfiguration, JoinError> {
+    tokio::time::timeout(ENROLL_TIMEOUT, request(token, csr, tls, proxy))
         .await
-        .map_err(|_| EnrollError::Unavailable("the server did not answer in time".into()))?
+        .map_err(|_| JoinError::Unavailable("the relay did not answer in time".into()))?
 }
 
 /// A connection to `host`, through the proxy when there is one.
@@ -95,29 +99,35 @@ async fn dial(host: &str, port: u16, proxy: Option<(String, u16)>) -> Result<Tcp
 
 async fn request(
     token: &ConnectorToken,
+    csr: &str,
     tls: Arc<rustls::ClientConfig>,
     proxy: Option<(String, u16)>,
-) -> Result<ConnectorConfiguration, EnrollError> {
+) -> Result<ConnectorConfiguration, JoinError> {
     let (authority, host, port) = server_address(&token.server)?;
     let tcp = dial(&host, port, proxy)
         .await
-        .map_err(|error| unavailable("dial the server", error))?;
+        .map_err(|error| unavailable("dial the relay", error))?;
     let name = rustls::pki_types::ServerName::try_from(host.trim_matches(['[', ']']).to_owned())
         .map_err(|error| unavailable("server name", error))?;
     let stream = TlsConnector::from(tls)
         .connect(name, tcp)
         .await
-        .map_err(|error| unavailable("TLS to the server", error))?;
+        .map_err(|error| unavailable("TLS to the relay", error))?;
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
-        .map_err(|error| unavailable("HTTP to the server", error))?;
+        .map_err(|error| unavailable("HTTP to the relay", error))?;
     let driver = tokio::spawn(connection);
+    let body = serde_json::to_vec(&EnrollRequest {
+        csr: csr.to_owned(),
+    })
+    .map_err(|error| unavailable("enrollment request", error))?;
     let bearer = enrollment_bearer(&token.secret);
     let request = Request::post(format!("{ENROLL_PATH}/{}", token.tunnel_id))
         .header(header::HOST, authority)
         .header(header::AUTHORIZATION, format!("Bearer {}", *bearer))
+        .header(header::CONTENT_TYPE, "application/json")
         .header(header::ACCEPT, "application/json")
-        .body(Full::new(Bytes::new()))
+        .body(Full::new(Bytes::from(body)))
         .map_err(|error| unavailable("enrollment request", error))?;
     let response = sender
         .send_request(request)
@@ -134,9 +144,11 @@ async fn request(
         StatusCode::OK => {
             serde_json::from_slice(&body).map_err(|error| unavailable("enrollment response", error))
         }
-        StatusCode::UNAUTHORIZED | StatusCode::GONE => Err(EnrollError::Rejected),
-        other => Err(EnrollError::Unavailable(format!(
-            "the server answered {other}"
+        StatusCode::UNAUTHORIZED => Err(JoinError::Rejected(Rejection::TokenUnknown)),
+        StatusCode::GONE => Err(JoinError::Rejected(Rejection::DeviceRevoked)),
+        StatusCode::CONFLICT => Err(JoinError::Rejected(Rejection::KeyReplaced)),
+        other => Err(JoinError::Unavailable(format!(
+            "the relay answered {other}"
         ))),
     }
 }

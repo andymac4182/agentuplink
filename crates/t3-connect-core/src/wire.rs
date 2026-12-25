@@ -14,11 +14,9 @@ where
     Option::<T>::deserialize(deserializer)
 }
 
-/// The provider kind this server reports.  T3 Code's host starts its
-/// connector for this kind only, and what it starts is the executable
-/// `T3CODE_CLOUDFLARED_PATH` names, so the kind says "the managed connector"
-/// and not which company runs the tunnel.
-pub const MANAGED_PROVIDER_KIND: &str = "cloudflare_tunnel";
+/// The kind of an endpoint this server carries.  T3 Code runs the exit node
+/// for it.
+pub const MANAGED_PROVIDER_KIND: &str = "t3_relay";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,7 +30,6 @@ pub struct ManagedEndpoint {
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
     Manual,
-    CloudflareTunnel,
     T3Relay,
 }
 
@@ -42,7 +39,7 @@ impl ManagedEndpoint {
         Some(Self {
             http_base_url: Text::new(format!("https://{hostname}/"))?,
             ws_base_url: Text::new(format!("wss://{hostname}/ws"))?,
-            provider_kind: ProviderKind::CloudflareTunnel,
+            provider_kind: ProviderKind::T3Relay,
         })
     }
 }

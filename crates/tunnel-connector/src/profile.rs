@@ -1,4 +1,4 @@
-//! The closed `http-forward/1` profile of a T3 Connect tunnel.
+//! The closed `http-forward/1` profile that carries byte streams.
 
 use std::time::Duration;
 
@@ -8,9 +8,9 @@ use tunnel_http_forward::{
 };
 
 /// The value of a service's `http_forward_profile` capability.
-pub const PROFILE_ID: &str = "t3-connect-v1";
+pub const PROFILE_ID: &str = "byte-stream-v1";
 
-/// `POST` opens one byte stream to the host's T3 Code origin.  `200` means the
+/// `POST` opens one byte stream to the service.  `200` means the
 /// connector reached the origin, `502` that it could not.
 pub const STREAM_PATH: &str = "/stream";
 
@@ -22,7 +22,7 @@ pub const ORIGIN_PATH: &str = "/origin";
 pub const MAX_ORIGIN_BYTES: usize = 256;
 
 /// The longest one stream lives.  `http-forward/1` has no unlimited value; a
-/// WebSocket that reaches this is closed and T3 Code's clients reconnect.
+/// WebSocket that reaches this is closed and its client reconnects.
 pub const STREAM_DEADLINE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How long a stream may wait for a peer that stopped reading, such as a

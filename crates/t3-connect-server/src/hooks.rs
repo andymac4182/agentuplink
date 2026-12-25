@@ -110,9 +110,16 @@ fn forwarded(mut headers: HeaderMap) -> Vec<(String, String)> {
                     | "tracestate"
                     | "b3"
                     | "forwarded"
-            ) || ["proxy-", "cf-", "x-forwarded-", "x-b3-", "x-t3-relay-"]
-                .iter()
-                .any(|prefix| name.starts_with(prefix));
+            ) || [
+                "proxy-",
+                "cf-",
+                "x-agent-uplink-",
+                "x-forwarded-",
+                "x-b3-",
+                "x-t3-relay-",
+            ]
+            .iter()
+            .any(|prefix| name.starts_with(prefix));
             !dropped
         })
         .filter_map(|(name, value)| Some((name.to_string(), value.to_str().ok()?.to_owned())))
@@ -285,13 +292,13 @@ async fn deliver(
         .header("x-t3-relay-delivery-id", &hook.delivery_id)
         .header("x-t3-relay-received-at", received_at)
         .header("x-forwarded-proto", "https")
-        .header(crate::edge::RAY, &hook.delivery_id)
+        .header(crate::edge::REQUEST_ID, &hook.delivery_id)
         .body(Body::from(body))
         .map_err(|_| TunnelError::Down)?;
     let exchange = async {
         let response = app.edge.send(tunnel.id, request).await?;
         let status = response.status();
-        if matches!(status.as_u16(), 502..=504 | 530) {
+        if matches!(status.as_u16(), 502..=504) {
             return Err(TunnelError::OriginUnreachable);
         }
         let content_type = response.headers().get(header::CONTENT_TYPE).cloned();
@@ -439,7 +446,7 @@ mod tests {
         for (name, value) in [
             ("x-t3-relay-delivery", "forged"),
             ("cookie", "a=b"),
-            ("cf-ray", "x"),
+            ("x-agent-uplink-request", "x"),
             ("x-hub-signature-256", "sha256=1"),
         ] {
             headers.insert(name, HeaderValue::from_static(value));

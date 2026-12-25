@@ -7,8 +7,8 @@
 use chrono::{Duration, Utc};
 use redis::AsyncCommands;
 use tunnel_catalog::{
-    Catalog, CatalogError, CatalogFixture, CredentialRecord, FixtureDevice, MembershipRecord,
-    MembershipRole, PrincipalIdentity, RedisCatalog, TenantRecord, UserRecord,
+    Catalog, CatalogError, CatalogFixture, CredentialRecord, DeviceKeyReplacement, FixtureDevice,
+    MembershipRecord, MembershipRole, PrincipalIdentity, RedisCatalog, TenantRecord, UserRecord,
 };
 use uuid::Uuid;
 
@@ -644,5 +644,71 @@ async fn concurrent_renewals_have_one_winner_and_resolve_by_spki_and_credential_
             second.credential_id
         }
     );
+    cleanup(&fixture).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_device_has_one_key_and_a_replaced_one_never_returns() {
+    let fixture = fixture().await;
+    let catalog = &fixture.catalog;
+    let expires = Utc::now() + Duration::days(1);
+    let usable = async |credential: &CredentialRecord| {
+        let found = catalog
+            .resolve_device(&credential.spki_fingerprint, Utc::now())
+            .await
+            .expect("resolve");
+        found.is_some_and(|identity| {
+            identity.credential_active && identity.credential_revoked_at.is_none()
+        })
+    };
+    // The key it has, under whatever credential id it is presented.
+    let mut same = fixture.previous.clone();
+    same.credential_id = Uuid::new_v4();
+    let replaced = async |credential: &CredentialRecord| {
+        catalog
+            .replace_device_key(credential)
+            .await
+            .expect("replace")
+    };
+    assert_eq!(replaced(&same).await, DeviceKeyReplacement::Unchanged);
+    assert!(usable(&fixture.previous).await);
+
+    let second = successor(&fixture, expires, 2);
+    assert_eq!(replaced(&second).await, DeviceKeyReplacement::Replaced);
+    assert!(usable(&second).await);
+    assert!(!usable(&fixture.previous).await);
+    assert_eq!(replaced(&same).await, DeviceKeyReplacement::Superseded);
+    assert!(usable(&second).await);
+
+    // Of many at once, one is left.
+    let several = [3, 4, 5, 6].map(|seed| successor(&fixture, expires, seed));
+    let [a, b, c, d] = &several;
+    let results = tokio::join!(replaced(a), replaced(b), replaced(c), replaced(d));
+    let all = DeviceKeyReplacement::Replaced;
+    assert_eq!(results, (all, all, all, all));
+    let mut left = 0;
+    for credential in &several {
+        left += u32::from(usable(credential).await);
+    }
+    assert_eq!(left, 1);
+
+    // A key of another device, and a device that is gone.
+    let mut foreign = successor(&fixture, expires, 20);
+    foreign.device_id = Uuid::new_v4();
+    assert!(matches!(
+        catalog.replace_device_key(&foreign).await,
+        Err(CatalogError::Conflict(_))
+    ));
+    catalog
+        .revoke_device(fixture.tenant_id, fixture.device_id, Utc::now())
+        .await
+        .expect("revoke");
+    let late = successor(&fixture, expires, 21);
+    assert!(matches!(
+        catalog.replace_device_key(&late).await,
+        Err(CatalogError::Conflict(_))
+    ));
+    assert!(!usable(&late).await);
     cleanup(&fixture).await;
 }

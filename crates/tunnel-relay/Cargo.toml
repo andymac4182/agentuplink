@@ -107,11 +107,11 @@ passkey-crypto = "0.1.2"
 passkey-types = "0.6.1"
 rustls.workspace = true
 serde_urlencoded = "0.7.1"
-t3-connect-connector = { path = "../t3-connect-connector" }
 t3-connect-core = { path = "../t3-connect-core" }
 t3-connect-server = { path = "../t3-connect-server" }
 t3-connect-store = { path = "../t3-connect-store" }
-t3-connect-tunnel = { path = "../t3-connect-tunnel" }
+tunnel-connector = { path = "../tunnel-connector" }
+tunnel-exit-node = { path = "../tunnel-exit-node" }
 tunnel-identity = { path = "../tunnel-identity" }
 
 [lints]

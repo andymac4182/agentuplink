@@ -667,7 +667,7 @@ async fn whoever_is_put_out_is_out_at_once() {
     let refused = tablet.add(&home, &offered).await;
     assert!(refused.text().contains("This invitation has ended"));
     let gone = deployment.send(&name, Request::get("/seen"), "").await;
-    assert_eq!(gone.status.as_u16(), 530);
+    assert_eq!(gone.status, StatusCode::SERVICE_UNAVAILABLE);
     let ended = tokio::time::timeout(Duration::from_secs(10), socket.next()).await;
     let ended = ended.expect("the socket ends");
     assert!(!matches!(ended, Some(Ok(Message::Binary(_)))), "{ended:?}");
@@ -738,7 +738,7 @@ async fn a_removal_that_was_interrupted_is_finished_first() {
     let gone = deployment
         .send(&hostname(&linked), Request::get("/seen"), "")
         .await;
-    assert_eq!(gone.status.as_u16(), 530);
+    assert_eq!(gone.status, StatusCode::SERVICE_UNAVAILABLE);
     invite(&deployment, "home", "andy").await;
     host.stop();
     deployment.stop().await;

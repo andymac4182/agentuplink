@@ -53,7 +53,7 @@ async fn managed(app: &App, user_id: &str, environment_id: &str) -> Result<Manag
     let Some(environment) = app.store.environment(user_id, environment_id).await? else {
         return refused(ConnectReason::EnvironmentLinkNotFound);
     };
-    if environment.endpoint.provider_kind != ProviderKind::CloudflareTunnel {
+    if environment.endpoint.provider_kind != ProviderKind::T3Relay {
         return refused(ConnectReason::EndpointProviderNotManaged);
     }
     let Some(mut tunnel) = environment.tunnel.clone() else {
@@ -121,7 +121,10 @@ async fn call<T: DeserializeOwned>(
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, "application/json")
             .header("x-forwarded-proto", "https")
-            .header(crate::edge::RAY, managed.tunnel.id.simple().to_string())
+            .header(
+                crate::edge::REQUEST_ID,
+                managed.tunnel.id.simple().to_string(),
+            )
             .body(Body::from(json!({ "proof": proof }).to_string()))
             .map_err(|_| CallError::from(TunnelError::Down))?;
         let response = app.edge.send(managed.tunnel.id, request).await?;

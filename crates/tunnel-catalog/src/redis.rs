@@ -7,10 +7,11 @@ use crate::types::valid_principal_identity;
 use crate::{
     AttachmentTicket, AttachmentTicketConsumeRequest, AttachmentTicketIssueRequest,
     AuthenticatedConsumer, Catalog, CatalogError, CatalogFixture, ConsumedAttachmentTicket,
-    CredentialRecord, DeviceChallengeSnapshot, DeviceIdentity, DeviceListFilter, DeviceSummary,
-    FixtureDevice, GrantSnapshot, GrantSpec, MAX_SIGNED_MEMBERSHIP_RECORDS, MembershipRecord,
-    OwnerClaim, OwnerClaimRequest, OwnerToken, PrincipalIdentity, ServiceRecord, ServiceSpec,
-    SignedMembershipRecord, TenantRecord, UserRecord,
+    CredentialRecord, DeviceChallengeSnapshot, DeviceIdentity, DeviceKeyReplacement,
+    DeviceListFilter, DeviceSummary, FixtureDevice, GrantSnapshot, GrantSpec,
+    MAX_SIGNED_MEMBERSHIP_RECORDS, MembershipRecord, OwnerClaim, OwnerClaimRequest, OwnerToken,
+    PrincipalIdentity, ServiceRecord, ServiceSpec, SignedMembershipRecord, TenantRecord,
+    UserRecord,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -1441,6 +1442,65 @@ impl RedisCatalog {
             )
             .await?;
         credential_rotation_reply(&reply)
+    }
+
+    /// Day-2 catalog change: `credential` becomes the only usable one of an
+    /// existing active device, and every other one is revoked, in one script.
+    /// For a device that proved, beside its key, that it may join as this one.
+    ///
+    /// The key a device has already changes nothing.  A key that was revoked
+    /// is refused, so of two that take turns the newer stays.
+    pub async fn replace_device_key(
+        &self,
+        credential: &CredentialRecord,
+    ) -> Result<DeviceKeyReplacement, CatalogError> {
+        validate_credential_record(credential)?;
+        let incarnation = self.configured_incarnation()?;
+        let (tenant, device) = (credential.tenant_id, credential.device_id);
+        let reply: Vec<String> = self
+            .eval_durable_write(
+                &format!(
+                    "{LUA_DECIMAL_HELPERS}{LUA_DAY2_PRECONDITIONS}{SCRIPT_REPLACE_DEVICE_KEY_BODY}"
+                ),
+                &[
+                    self.fixture_seed_guard_key(),
+                    self.active_incarnation_key(),
+                    self.redis_run_id_key(),
+                    self.catalog_generation_key(),
+                    self.tenant_key(tenant),
+                    self.device_key(tenant, device),
+                    self.credential_key(tenant, device, credential.credential_id),
+                    self.fingerprint_index(&credential.spki_fingerprint),
+                    self.credentials_index(tenant, device),
+                ],
+                &[
+                    incarnation.to_owned(),
+                    bound_run_id().to_owned(),
+                    tenant.to_string(),
+                    device.to_string(),
+                    credential.credential_id.to_string(),
+                    credential.spki_fingerprint.clone(),
+                    credential.serial.clone().unwrap_or_default(),
+                    datetime_micros(credential.not_before)?.to_string(),
+                    datetime_micros(credential.expires_at)?.to_string(),
+                    self.credential_key(tenant, device, Uuid::nil())
+                        .trim_end_matches(&Uuid::nil().to_string())
+                        .to_owned(),
+                    self.max_list_items.to_string(),
+                ],
+            )
+            .await?;
+        match reply.first().map(String::as_str) {
+            Some("unchanged") => Ok(DeviceKeyReplacement::Unchanged),
+            Some("superseded") => Ok(DeviceKeyReplacement::Superseded),
+            Some("bound") => Err(CatalogError::Conflict(
+                "the device has used up its credential records",
+            )),
+            Some("ok") => Ok(DeviceKeyReplacement::Replaced),
+            _ => Err(day2_reply(&reply).err().unwrap_or_else(|| {
+                CatalogError::Serialization("invalid Redis key replacement reply".into())
+            })),
+        }
     }
 
     /// Day-2 catalog change (M6-C31): add one service to an existing active
@@ -5544,6 +5604,48 @@ commit_generation(KEYS[4], next_generation, group_index)
 return {'ok'}
 "#;
 
+/// KEYS[5] tenant, [6] device, [7] credential, [8] fingerprint index,
+/// [9] device credentials index.  ARGV[3] tenant, [4] device,
+/// [5] credential, [6] fingerprint, [7] serial, [8] not before, [9] expiry,
+/// [10] prefix of the device's credential keys, [11] most credentials.
+const SCRIPT_REPLACE_DEVICE_KEY_BODY: &str = r#"
+if h(KEYS[5], 'active') ~= '1' then return {'tenant'} end
+if h(KEYS[6], 'active') ~= '1' then return {'device'} end
+local clock = redis.call('TIME')
+local now = tonumber(clock[1]) * 1000000 + tonumber(clock[2])
+local known = redis.call('GET', KEYS[8])
+if known then
+  if string.sub(known, 1, #ARGV[10]) ~= ARGV[10] then return {'fingerprint_exists'} end
+  local expires = tonumber(h(known, 'expires_at_us'))
+  if h(known, 'active') == '1' and h(known, 'revoked_at_us') == ''
+     and expires and expires > now then
+    return {'unchanged'}
+  end
+  return {'superseded'}
+end
+if redis.call('EXISTS', KEYS[7]) == 1 then return {'credential_exists'} end
+local others = redis.call('SMEMBERS', KEYS[9])
+if #others >= tonumber(ARGV[11]) then return {'bound'} end
+local device_version = decimal_increment(h(KEYS[6], 'device_version'))
+if not device_version then return {'overflow'} end
+for _, credential_id in ipairs(others) do
+  local key = ARGV[10] .. credential_id
+  if h(key, 'active') == '1' then
+    redis.call('HSET', key, 'active', '0', 'revoked_at_us', string.format('%.0f', now))
+  end
+end
+redis.call('HSET', KEYS[7],
+  'tenant_id', ARGV[3], 'device_id', ARGV[4], 'credential_id', ARGV[5],
+  'spki_fingerprint', ARGV[6], 'serial', ARGV[7],
+  'not_before_us', ARGV[8], 'expires_at_us', ARGV[9],
+  'revoked_at_us', '', 'active', '1')
+redis.call('SET', KEYS[8], KEYS[7])
+redis.call('SADD', KEYS[9], ARGV[5])
+redis.call('HSET', KEYS[6], 'device_version', device_version)
+commit_generation(KEYS[4], next_generation, group_index)
+return {'ok'}
+"#;
+
 /// KEYS[5] tenant, [6] device, [7] service, [8] device services index,
 /// [9] optional exit group index.
 /// ARGV[3] tenant, [4] device, [5] service, [6] type, [7] display name,
@@ -5594,6 +5696,20 @@ pub fn validate_device_addition(
         || credential.expires_at <= credential.not_before
     {
         return Err(CatalogError::InvalidInput("device addition"));
+    }
+    Ok(())
+}
+
+fn validate_credential_record(credential: &CredentialRecord) -> Result<(), CatalogError> {
+    if credential.tenant_id.is_nil()
+        || credential.device_id.is_nil()
+        || credential.credential_id.is_nil()
+        || !credential.active
+        || credential.revoked_at.is_some()
+        || !valid_fingerprint(&credential.spki_fingerprint)
+        || credential.expires_at <= credential.not_before
+    {
+        return Err(CatalogError::InvalidInput("device key"));
     }
     Ok(())
 }

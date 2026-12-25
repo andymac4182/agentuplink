@@ -1,33 +1,28 @@
 //! The in-process handler of the one exported service.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Empty, Limited};
-use t3_connect_tunnel::{
-    BoxError, LoopbackOrigin, MAX_ORIGIN_BYTES, ORIGIN_PATH, STREAM_PATH, TunnelIo, reader_body,
-};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
-use tunnel_exit_node::http_forward::{HttpBody, HttpHandlerError, HttpHandlerFuture};
+use tunnel_connector::{
+    BoxError, LoopbackOrigin, MAX_ORIGIN_BYTES, ORIGIN_PATH, STREAM_PATH, TunnelIo, reader_body,
+};
 use tunnel_http_bridge::ChannelBody;
 
-use crate::log::Log;
-use crate::state::ConnectorState;
+use super::{Event, Shared};
+use crate::http_forward::{HttpBody, HttpHandlerError, HttpHandlerFuture};
 
-/// How long the connector waits for T3 Code's own listener to accept.
+/// How long the connector waits for the service to accept.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) fn handle(
-    state: ConnectorState,
-    log: Log,
-    request: Request<ChannelBody>,
-) -> HttpHandlerFuture {
+pub(super) fn handle(shared: Arc<Shared>, request: Request<ChannelBody>) -> HttpHandlerFuture {
     Box::pin(async move {
         match request.uri().path() {
-            STREAM_PATH => open_stream(&state, &log, request).await,
-            ORIGIN_PATH => replace_origin(&state, &log, request).await,
+            STREAM_PATH => open_stream(&shared, request).await,
+            ORIGIN_PATH => replace_origin(&shared, request).await,
             _ => empty(StatusCode::NOT_FOUND),
         }
     })
@@ -43,28 +38,24 @@ fn empty(status: StatusCode) -> Result<Response<HttpBody>, HttpHandlerError> {
 }
 
 async fn open_stream(
-    state: &ConnectorState,
-    log: &Log,
+    shared: &Shared,
     request: Request<ChannelBody>,
 ) -> Result<Response<HttpBody>, HttpHandlerError> {
-    let Some(origin) = state.origin() else {
+    let Some(origin) = *shared.origin.borrow() else {
         return empty(StatusCode::BAD_GATEWAY);
     };
     let dialed = tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(origin.socket_addr())).await;
+    let dialed = match dialed {
+        Ok(Ok(socket)) => Ok(socket),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err("timed out".to_owned()),
+    };
     let socket = match dialed {
-        Ok(Ok(socket)) => socket,
-        Ok(Err(error)) => {
-            log.error(&format!(
-                "Unable to reach the origin service error=\"{error}\" originService={}",
-                origin.url()
-            ));
-            return empty(StatusCode::BAD_GATEWAY);
-        }
-        Err(_) => {
-            log.error(&format!(
-                "Unable to reach the origin service error=\"timeout\" originService={}",
-                origin.url()
-            ));
+        Ok(socket) => socket,
+        Err(error) => {
+            shared
+                .observer
+                .note(&format!("cannot reach {}: {error}", origin.url()));
             return empty(StatusCode::BAD_GATEWAY);
         }
     };
@@ -86,8 +77,7 @@ async fn open_stream(
 }
 
 async fn replace_origin(
-    state: &ConnectorState,
-    log: &Log,
+    shared: &Shared,
     request: Request<ChannelBody>,
 ) -> Result<Response<HttpBody>, HttpHandlerError> {
     let body = Limited::new(request.into_body(), MAX_ORIGIN_BYTES)
@@ -98,11 +88,11 @@ async fn replace_origin(
     let Ok(origin) = serde_json::from_slice::<LoopbackOrigin>(&body) else {
         return empty(StatusCode::BAD_REQUEST);
     };
-    state.set_origin(origin);
-    log.info(&format!(
-        "Updated to new configuration originService={}",
-        origin.url()
-    ));
+    if shared.origin.send_replace(Some(origin)) != Some(origin) {
+        shared.observer.event(&Event::Origin {
+            origin: origin.url(),
+        });
+    }
     empty(StatusCode::NO_CONTENT)
 }
 
@@ -111,7 +101,7 @@ async fn replace_origin(
 struct SyncBody;
 
 impl SyncBody {
-    fn boxed(mut body: t3_connect_tunnel::ReadBody) -> HttpBody {
+    fn boxed(mut body: tunnel_connector::ReadBody) -> HttpBody {
         let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, BoxError>>(1);
         tokio::spawn(async move {
             loop {

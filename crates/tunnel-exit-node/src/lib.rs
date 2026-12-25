@@ -12,6 +12,8 @@
 /// The strict certificate-validity parser `doctor` and the supervisor share.
 pub mod certificate_validity;
 mod config;
+/// A device that joined its relay with a connector token.
+pub mod connector;
 pub mod credentials;
 /// The device half of a `computer.v1` (CUA) export (M5 Lane B). Present only
 /// in a build with the non-default `cua` feature.

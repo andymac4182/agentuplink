@@ -3618,30 +3618,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "t3-connect-connector"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "chrono",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "rustls",
- "serde_json",
- "t3-connect-tunnel",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tunnel-exit-node",
- "tunnel-http-bridge",
- "tunnel-identity",
- "url",
- "uuid",
- "webpki-root-certs",
-]
-
-[[package]]
 name = "t3-connect-core"
 version = "0.1.0"
 dependencies = [
@@ -3675,7 +3651,6 @@ dependencies = [
  "serde_urlencoded",
  "t3-connect-core",
  "t3-connect-store",
- "t3-connect-tunnel",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -3683,6 +3658,7 @@ dependencies = [
  "tower",
  "tracing",
  "tunnel-catalog",
+ "tunnel-connector",
  "tunnel-http-bridge",
  "tunnel-http-forward",
  "tunnel-identity",
@@ -3706,27 +3682,6 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
-]
-
-[[package]]
-name = "t3-connect-tunnel"
-version = "0.1.0"
-dependencies = [
- "aws-lc-rs",
- "base64 0.23.1",
- "bytes",
- "http",
- "http-body",
- "http-body-util",
- "rcgen",
- "serde",
- "serde_json",
- "tokio",
- "tokio-util",
- "tunnel-http-bridge",
- "tunnel-http-forward",
- "uuid",
- "zeroize",
 ]
 
 [[package]]
@@ -4302,6 +4257,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "tunnel-connector"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "rcgen",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tunnel-http-bridge",
+ "tunnel-http-forward",
+ "uuid",
+ "x509-parser",
+ "zeroize",
+]
+
+[[package]]
 name = "tunnel-core"
 version = "0.1.0"
 dependencies = [
@@ -4403,6 +4380,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tunnel-acp-export",
+ "tunnel-connector",
  "tunnel-core",
  "tunnel-cua",
  "tunnel-cua-device",
@@ -4609,11 +4587,9 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "sha2",
- "t3-connect-connector",
  "t3-connect-core",
  "t3-connect-server",
  "t3-connect-store",
- "t3-connect-tunnel",
  "time",
  "tokio",
  "tokio-rustls",
@@ -4626,8 +4602,10 @@ dependencies = [
  "tunnel-acp",
  "tunnel-catalog",
  "tunnel-cluster",
+ "tunnel-connector",
  "tunnel-core",
  "tunnel-cua",
+ "tunnel-exit-node",
  "tunnel-fs-core",
  "tunnel-fs-ninep",
  "tunnel-http-bridge",

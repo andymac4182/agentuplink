@@ -16,10 +16,10 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Datelike, Duration, Utc};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, SanType,
+    KeyUsagePurpose, PublicKeyData, SanType,
 };
 use t3_connect_core::jwt::SigningKey;
-use t3_connect_tunnel::{SECRET_LEN, device_key_pem};
+use tunnel_connector::{DeviceRequest, SECRET_LEN};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -153,16 +153,14 @@ impl State {
         })
     }
 
-    /// A certificate for the key a tunnel's connector derives.
+    /// A certificate for the key a device showed.
     pub(crate) fn device_certificate(
         &self,
-        keys: &Keys,
+        request: &DeviceRequest,
         tunnel_id: Uuid,
         now: DateTime<Utc>,
     ) -> Result<rcgen::Certificate, KeysError> {
         const FAILED: KeysError = KeysError::Invalid("device certificate");
-        let key = KeyPair::from_pem(&device_key_pem(&keys.connector_secret(tunnel_id)))
-            .map_err(|_| FAILED)?;
         let mut params = CertificateParams::default();
         params
             .distinguished_name
@@ -180,7 +178,22 @@ impl State {
         );
         let issuer = Issuer::from_ca_cert_pem(&self.device_ca_pem, &self.device_ca_key)
             .map_err(|_| FAILED)?;
-        params.signed_by(&key, &issuer).map_err(|_| FAILED)
+        params
+            .signed_by(&RequestedKey(&request.public_key), &issuer)
+            .map_err(|_| FAILED)
+    }
+}
+
+/// The public half of a key only its device has.
+struct RequestedKey<'a>(&'a [u8]);
+
+impl PublicKeyData for RequestedKey<'_> {
+    fn der_bytes(&self) -> &[u8] {
+        self.0
+    }
+
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        &rcgen::PKCS_ML_DSA_65
     }
 }
 
@@ -295,7 +308,6 @@ mod tests {
         }
         assert_eq!(first.endpoint_key("u", "e").len(), 16);
         assert_ne!(first.endpoint_key("u", "e"), first.endpoint_key("ue", ""));
-        state.device_certificate(&first, id, Utc::now()).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

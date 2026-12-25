@@ -25,12 +25,12 @@ serde_json = "1.0.157"
 serde_urlencoded = "0.7.1"
 t3-connect-core = { path = "../t3-connect-core" }
 t3-connect-store = { path = "../t3-connect-store" }
-t3-connect-tunnel = { path = "../t3-connect-tunnel" }
 tokio = { version = "1.54.2", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
 tokio-util = { version = "0.7.20", features = ["rt"] }
 toml.workspace = true
 tower = { version = "0.5.3", features = ["util"] }
+tunnel-connector = { path = "../tunnel-connector" }
 tunnel-catalog = { path = "../tunnel-catalog" }
 tracing = "0.1.45"
 tunnel-http-bridge = { path = "../tunnel-http-bridge" }

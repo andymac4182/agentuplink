@@ -21,7 +21,7 @@ use t3_connect_core::{
 use t3_connect_store::{
     Credential, EnvironmentIdentity, EnvironmentOwner, LinkChange, LinkOutcome, LinkTunnel, Tunnel,
 };
-use t3_connect_tunnel::ConnectorToken;
+use tunnel_connector::ConnectorToken;
 
 use crate::{api::App, tokens, tunnels::loopback};
 
@@ -180,7 +180,7 @@ pub(crate) async fn link(
 /// What the host starts its connector with.
 fn endpoint_runtime(app: &App, tunnel: &Tunnel) -> EndpointRuntime {
     EndpointRuntime {
-        provider_kind: ProviderKind::CloudflareTunnel,
+        provider_kind: ProviderKind::T3Relay,
         connector_token: ConnectorToken {
             server: app.origin.clone(),
             tunnel_id: tunnel.id,

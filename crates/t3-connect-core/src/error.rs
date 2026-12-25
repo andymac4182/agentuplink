@@ -273,10 +273,10 @@ mod tests {
         );
         let failed = ApiError::EndpointRequestFailed {
             failure: EndpointFailure::TunnelDown,
-            status: Some(530),
+            status: Some(503),
         };
         assert_eq!(failed.status(), 502);
         assert_eq!(failed.body("t")["endpointFailure"], "tunnel_down");
-        assert_eq!(failed.body("t")["endpointStatus"], 530);
+        assert_eq!(failed.body("t")["endpointStatus"], 503);
     }
 }

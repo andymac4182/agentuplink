@@ -54,7 +54,7 @@ impl HttpsClient {
         } else {
             public = webpki_root_certs::TLS_SERVER_ROOT_CERTS
                 .iter()
-                .map(|root| t3_connect_tunnel::certificate_pem(root.as_ref()))
+                .map(|root| tunnel_connector::certificate_pem(root.as_ref()))
                 .collect::<String>();
             public.as_bytes()
         };

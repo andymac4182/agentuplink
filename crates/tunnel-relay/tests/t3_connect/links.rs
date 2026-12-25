@@ -11,6 +11,7 @@ use t3_connect_core::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::Message;
+use tunnel_exit_node::connector::Rejection;
 
 use crate::sign_in::{MOBILE, sign_in, text};
 use crate::support::{Answer, Connector, DOMAIN, Deployment, Dpop, ENVIRONMENT_ID, Host, Tenant};
@@ -152,8 +153,8 @@ async fn a_linked_host_is_reached_through_its_tunnel() {
     assert_eq!(offline["status"], "offline");
     assert_eq!(offline["endpointFailure"], "tunnel_down");
     let direct = deployment.send(&name, Request::get("/seen"), "").await;
-    assert_eq!(direct.status.as_u16(), 530);
-    assert_eq!(direct.body, "error code: 1033");
+    assert_eq!(direct.status.as_u16(), 503);
+    assert_eq!(direct.headers["agent-uplink-error"], "device_offline");
 
     let connector = connector(&home, &linked);
     connector.ready().await;
@@ -169,6 +170,7 @@ async fn a_linked_host_is_reached_through_its_tunnel() {
     let request = Request::post("/seen?a=1")
         .header("x-forwarded-for", "127.0.0.1")
         .header("cf-connecting-ip", "127.0.0.1")
+        .header("x-agent-uplink-request", "mine")
         .header("cookie", "session=1");
     let seen = deployment.send(&name, request, "hello").await.ok();
     assert_eq!(seen["uri"], "/seen?a=1");
@@ -181,7 +183,8 @@ async fn a_linked_host_is_reached_through_its_tunnel() {
     assert_eq!(seen["headers"]["x-forwarded-proto"], "https");
     assert_eq!(seen["headers"]["cookie"], "session=1");
     assert!(seen["headers"]["cf-connecting-ip"].is_null());
-    assert!(seen["headers"]["cf-ray"].is_string());
+    let id = &seen["headers"]["x-agent-uplink-request"];
+    assert!(id.is_string() && id != "mine", "{id}");
 
     // More than any buffer on the way.
     let large = "x".repeat(8 * 1024 * 1024);
@@ -214,12 +217,47 @@ async fn a_linked_host_is_reached_through_its_tunnel() {
         .expect("the socket ends");
     assert!(!matches!(ended, Some(Ok(Message::Binary(_)))), "{ended:?}");
     let gone = deployment.send(&name, Request::get("/seen"), "").await;
-    assert_eq!(gone.status.as_u16(), 530);
+    assert_eq!(gone.status.as_u16(), 503);
     let mut connector = connector;
-    connector
-        .logged("Unauthorized: Invalid tunnel secret")
-        .await;
+    connector.rejected(Rejection::DeviceRevoked).await;
     connector.stop().await;
+    host.stop();
+    deployment.stop().await;
+}
+
+/// A token joins one device.  Whoever joins with it last is that device, and
+/// a machine it displaced does not take it back.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn the_newest_key_is_the_devices() {
+    let deployment = Deployment::start().await;
+    let home = deployment.tenant("home");
+    let session = home.session("ann").await;
+    let host = Host::start(&home.relay_url).await;
+    let linked = link(&home, &session, &host).await;
+    let token = text(&linked["endpointRuntime"], "connectorToken");
+    let seen = async || {
+        let name = hostname(&linked);
+        let answer = deployment.send(&name, Request::get("/seen"), "").await;
+        answer.status
+    };
+    let first = deployment.connect_machine(&token, "first");
+    first.ready().await;
+    first.stop().await;
+    // The same machine is the same device.
+    let mut first = deployment.connect_machine(&token, "first");
+    first.ready().await;
+
+    let second = deployment.connect_machine(&token, "second");
+    first.rejected(Rejection::KeyReplaced).await;
+    second.ready().await;
+    assert_eq!(seen().await, StatusCode::OK);
+    first.stop().await;
+    let mut first = deployment.connect_machine(&token, "first");
+    first.rejected(Rejection::KeyReplaced).await;
+    assert_eq!(seen().await, StatusCode::OK);
+    first.stop().await;
+    second.stop().await;
     host.stop();
     deployment.stop().await;
 }
@@ -299,6 +337,7 @@ async fn a_host_that_restarts_keeps_its_name() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let answer = deployment.send(&name, Request::get("/seen"), "").await;
     assert_eq!(answer.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(answer.headers["agent-uplink-error"], "service_unreachable");
     assert_eq!(
         app.status(&home).await["endpointFailure"],
         "origin_unreachable"
@@ -357,7 +396,7 @@ async fn a_host_that_restarts_keeps_its_name() {
     // The name is the same, and the old token is of no use.
     assert_ne!(recovered["endpointRuntime"]["tunnelId"], tunnel_id);
     let mut outdated = connector(&home, &linked);
-    outdated.logged("Unauthorized: Invalid tunnel secret").await;
+    outdated.rejected(Rejection::DeviceRevoked).await;
     outdated.stop().await;
     let running = connector(&home, &recovered);
     running.ready().await;

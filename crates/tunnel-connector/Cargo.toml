@@ -1,6 +1,6 @@
 [package]
-name = "t3-connect-tunnel"
-description = "Byte streams between a T3 Connect edge and a host over an Agent Uplink HTTP stream"
+name = "tunnel-connector"
+description = "Connector tokens, joining and byte streams between a relay and a device"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -20,6 +20,7 @@ tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt", "syn
 tokio-util = { version = "0.7.20", features = ["io"] }
 tunnel-http-bridge = { path = "../tunnel-http-bridge" }
 tunnel-http-forward = { path = "../tunnel-http-forward" }
+x509-parser = "0.18.1"
 uuid = { version = "1.29.3", features = ["serde", "v4"] }
 zeroize = "1.9.2"
 
