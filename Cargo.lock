@@ -3682,6 +3682,7 @@ dependencies = [
  "t3-connect-connector",
  "t3-connect-core",
  "t3-connect-server",
+ "t3-connect-store",
  "t3-connect-tunnel",
  "time",
  "tokio",

@@ -107,6 +107,7 @@ serde_urlencoded = "0.7.1"
 t3-connect-connector = { path = "../t3-connect-connector" }
 t3-connect-core = { path = "../t3-connect-core" }
 t3-connect-server = { path = "../t3-connect-server" }
+t3-connect-store = { path = "../t3-connect-store" }
 t3-connect-tunnel = { path = "../t3-connect-tunnel" }
 tunnel-identity = { path = "../tunnel-identity" }
 

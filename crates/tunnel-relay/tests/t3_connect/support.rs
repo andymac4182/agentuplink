@@ -305,6 +305,13 @@ subjects = ["ann", "bob"]
             .unwrap_or_else(|_| panic!("{label} never answers {status}"));
     }
 
+    /// What Redis holds of one tenant.
+    pub async fn store_of(&self, label: &str) -> Store {
+        let (_, store) = open(&self.redis, &self.config.redis_namespace).await;
+        let directory = store.directory().await.expect("directory");
+        store.of_tenant(directory.tenants[label].id)
+    }
+
     pub fn tenant(&self, label: &str) -> Tenant<'_> {
         let host = format!("{label}.{DOMAIN}");
         Tenant {

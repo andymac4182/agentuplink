@@ -22,8 +22,8 @@ use crate::keys::Keys;
 pub(crate) const ACCESS_SECONDS: i64 = 60 * 60;
 const IDLE_SECONDS: i64 = 30 * 24 * 60 * 60;
 const DAY_SECONDS: i64 = 24 * 60 * 60;
-/// How long the previous refresh token still works, for an app that never
-/// got the answer.
+/// How long the previous refresh token still works once the app has used the
+/// tokens that replaced it: another of its windows may have asked with it.
 const OVERLAP_SECONDS: i64 = 60;
 
 /// RFC 9068.  ID tokens have the same key and another type.
@@ -43,6 +43,9 @@ struct AccessClaims {
     jti: String,
     /// The sign-in.
     sid: String,
+    /// The refresh token it came with.  Tokens of earlier versions lack it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn: Option<u32>,
 }
 
 /// One person signed in to one app.
@@ -55,6 +58,38 @@ pub(crate) struct Grant {
     /// Which refresh token is the current one, and since when.
     turn: u32,
     turned_at: i64,
+    /// The app has used an access token of this turn, so it got the answer.
+    /// Until then the refresh token before is the only one it may have.
+    #[serde(default = "arrived")]
+    arrived: bool,
+}
+
+/// Of a record written before this was kept.
+fn arrived() -> bool {
+    true
+}
+
+impl Grant {
+    /// The turn a refresh token of `turn` leads to, or nothing if the token
+    /// is too old.
+    fn renew(&mut self, turn: i64, now: i64) -> Option<Renewal> {
+        if turn == i64::from(self.turn) {
+            self.turn += 1;
+            self.turned_at = now;
+            self.arrived = false;
+            return Some(Renewal::Next);
+        }
+        let before = turn + 1 == i64::from(self.turn);
+        let answer_lost = !self.arrived || now - self.turned_at <= OVERLAP_SECONDS;
+        (before && answer_lost).then_some(Renewal::Again)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Renewal {
+    Next,
+    /// The tokens of the current turn once more.
+    Again,
 }
 
 impl Record for Grant {
@@ -130,6 +165,7 @@ impl Grants {
             exp: now + ACCESS_SECONDS,
             jti: random_id(),
             sid: id.to_owned(),
+            turn: Some(grant.turn),
         };
         Ok(Issued {
             access_token: self
@@ -162,6 +198,7 @@ impl Grants {
             created_at: now,
             turn: 0,
             turned_at: now,
+            arrived: true,
         };
         self.store
             .save(id, &grant, Some(self.left(&grant, now)))
@@ -176,11 +213,28 @@ impl Grants {
             return Ok(None);
         };
         let grant = self.store.read::<Grant>(&claims.sid).await?;
-        Ok(grant.filter(|grant| self.left(grant, now) > 0))
+        let Some(grant) = grant.filter(|grant| self.left(grant, now) > 0) else {
+            return Ok(None);
+        };
+        let first_use = |grant: &Grant| !grant.arrived && claims.turn == Some(grant.turn);
+        if !first_use(&grant) {
+            return Ok(Some(grant));
+        }
+        self.store
+            .change(&claims.sid, |grant: &mut Grant| {
+                if !first_use(grant) {
+                    return (Change::Keep, grant.clone());
+                }
+                grant.arrived = true;
+                (Change::Write(self.left(grant, now)), grant.clone())
+            })
+            .await
     }
 
-    /// Trade a refresh token for new tokens.  An old one ends the sign-in:
-    /// two parties hold what only one should.
+    /// Trade a refresh token for new tokens.  The one before works until the
+    /// app has used what replaced it, because an answer can be lost for as
+    /// long as a phone is offline.  An older one ends the sign-in: two
+    /// parties hold what only one should.
     pub(crate) async fn refresh(
         &self,
         token: &str,
@@ -200,15 +254,11 @@ impl Grants {
                 if left <= 0 {
                     return (Change::Delete, None);
                 }
-                if turn == i64::from(grant.turn) {
-                    grant.turn += 1;
-                    grant.turned_at = now;
-                    return (Change::Write(left), Some(grant.clone()));
+                match grant.renew(turn, now) {
+                    Some(Renewal::Next) => (Change::Write(left), Some(grant.clone())),
+                    Some(Renewal::Again) => (Change::Keep, Some(grant.clone())),
+                    None => (Change::Delete, None),
                 }
-                if turn + 1 == i64::from(grant.turn) && now - grant.turned_at <= OVERLAP_SECONDS {
-                    return (Change::Keep, Some(grant.clone()));
-                }
-                (Change::Delete, None)
             })
             .await?;
         decided
@@ -230,5 +280,54 @@ impl Grants {
 
     pub(crate) async fn end(&self, id: &str) -> Result<(), StoreError> {
         self.store.forget::<Grant>(id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOUR: i64 = 60 * 60;
+
+    fn grant() -> Grant {
+        Grant {
+            account: "ann".into(),
+            client_id: "t3-mobile".into(),
+            scope: "openid".into(),
+            created_at: 0,
+            turn: 0,
+            turned_at: 0,
+            arrived: true,
+        }
+    }
+
+    #[test]
+    fn a_refresh_token_works_until_its_replacement_is_used() {
+        let mut grant = grant();
+        assert_eq!(grant.renew(0, HOUR), Some(Renewal::Next));
+        // The answer was lost, and the phone came back a day later.
+        assert_eq!(grant.renew(0, 25 * HOUR), Some(Renewal::Again));
+
+        grant.arrived = true;
+        assert_eq!(grant.renew(0, HOUR + OVERLAP_SECONDS), Some(Renewal::Again));
+        assert_eq!(grant.renew(0, HOUR + OVERLAP_SECONDS + 1), None);
+    }
+
+    #[test]
+    fn a_refresh_token_two_turns_back_never_works() {
+        let mut grant = grant();
+        assert_eq!(grant.renew(0, HOUR), Some(Renewal::Next));
+        assert_eq!(grant.renew(1, HOUR), Some(Renewal::Next));
+        assert_eq!(grant.renew(0, HOUR), None);
+    }
+
+    #[test]
+    fn a_record_of_an_earlier_version_keeps_the_minute() {
+        let mut grant: Grant = serde_json::from_value(serde_json::json!({
+            "account": "ann", "client_id": "t3-mobile", "scope": "openid",
+            "created_at": 0, "turn": 1, "turned_at": 0,
+        }))
+        .expect("earlier record");
+        assert_eq!(grant.renew(0, OVERLAP_SECONDS + 1), None);
     }
 }

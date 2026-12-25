@@ -3,6 +3,8 @@
 use http::{Request, StatusCode, header};
 use serde_json::{Value, json};
 use t3_connect_core::{base64url, jwt::decode_unverified, sha256};
+use t3_connect_server::Store;
+use t3_connect_store::{Change, Record};
 use url::Url;
 use uuid::Uuid;
 
@@ -449,6 +451,55 @@ async fn a_session_is_renewed_and_ended() {
     assert_eq!(home.lists(&bobs).await, StatusCode::UNAUTHORIZED);
     let refused = home.refresh("t3-web", &text(&bob, "refresh_token")).await;
     assert_eq!(refused.refused(400)["error"], "invalid_grant");
+    deployment.stop().await;
+}
+
+/// A sign-in as Redis holds it.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(transparent)]
+struct SignIn(Value);
+
+impl Record for SignIn {
+    const KIND: &'static str = "sign-in";
+}
+
+/// Let a day pass since the refresh token of a sign-in last changed.
+async fn a_day_passes(store: &Store, refresh_token: &str) {
+    let id = refresh_token
+        .trim_start_matches("t3rt_")
+        .split('.')
+        .next()
+        .expect("an id");
+    let aged = store
+        .change(id, |SignIn(sign_in): &mut SignIn| {
+            let turned_at = sign_in["turned_at"].as_i64().expect("a time");
+            sign_in["turned_at"] = json!(turned_at - 24 * 60 * 60);
+            (Change::Write(60), ())
+        })
+        .await;
+    assert_eq!(aged.expect("store"), Some(()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_phone_that_missed_the_answer_stays_signed_in() {
+    let deployment = Deployment::start().await;
+    let home = deployment.tenant("home");
+    let store = deployment.store_of("home").await;
+    let first = text(&sign_in(&home, MOBILE, "ann").await, "refresh_token");
+
+    // The phone goes offline before the answer reaches it.
+    home.refresh("t3-mobile", &first).await.ok();
+    a_day_passes(&store, &first).await;
+    let renewed = home.refresh("t3-mobile", &first).await.ok();
+    let session = text(&renewed, "access_token");
+    assert_eq!(home.lists(&session).await, StatusCode::OK);
+
+    // It used what it got, so from now on the one before is a copy.
+    a_day_passes(&store, &first).await;
+    let copied = home.refresh("t3-mobile", &first).await;
+    assert_eq!(copied.refused(400)["error"], "invalid_grant");
+    assert_eq!(home.lists(&session).await, StatusCode::UNAUTHORIZED);
     deployment.stop().await;
 }
 

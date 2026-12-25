@@ -345,8 +345,9 @@ An app starts from `https://<tenant>/.well-known/openid-configuration`. Its
   once; a second use ends the sign-in it made.
 - **Access tokens** are signed JWTs of an hour, and also looked up, so a
   revoked one stops at once. **Refresh tokens** change with each use. The one
-  before still works for a minute in case an answer was lost, and one older
-  than that ends the sign-in. A sign-in ends after 30 days without use, and
+  before still works until the app has used the access token that came with
+  the new one, and for a minute at least, because a phone can lose an answer
+  and stay offline. One older than that ends the sign-in. A sign-in ends after 30 days without use, and
   after `session_days`.
 - **An account** is a digest of the provider's issuer and its ID of the person.
   The same address at two providers is two accounts.
