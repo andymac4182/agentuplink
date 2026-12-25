@@ -1548,6 +1548,14 @@ each names; component tests do not close E1-10.
 | T3C-22 | [x] Try the AWS demo's update from its 17 December version, and the way back. | verified local | Claude | A local copy of the demo with TLS Redis, two exit nodes, group routing and failover went from `b246d52d` to `512d510f` and back, with both versions mixed, with T3 Connect's records in the catalog, and without and with the group index. No index step is needed for it. The runbook's scripts ran against a copy as well, with stand-ins for `aws`, `certbot` and `systemctl`. The demo's `[cloudfront]` table and new enrollments were not part of it. [What was tested](../deploy/aws/t3-connect.md#what-was-tested). | 2026-12-25T22:57:47+10:00 |
 | T3C-24 | [x] Explain passkeys and CloudFront on the website's T3 Connect page. | verified in hosted Chrome | Claude | [The page's source](../site/README.md#t3-connect-page). `SITE_ONLY=t3-connect node site/verify.cjs` passed in Chrome on GitHub in run 51794206677, with the same files as `5fac0125`: all 34 steps, the CloudFront bands in their own view only, both sets of names, and 1440, 768, 460, 390 and 320 pixels in light and dark. The page says that passkeys and CloudFront were tested with stand-ins only. | 2026-12-25T23:54:28+10:00 |
 | T3C-23 | [ ] Pass on push alerts that the machine encrypted for one phone, to a gateway the operator names. | designed | Claude | [Design](encrypted-push.md). Waits for the T3 Connect crates to settle after their reorganisation. Test a machine without a credential, another tenant's, each answer of the gateway, a slow one, a reset connection, a redirect, an oversized body and the limits, and that neither the address nor the sealed text reaches a log. The phones' parts are in T3 Code. | — |
+| T3C-30 | [ ] Run the check against a real T3 Code in CI. | planned | Claude | Pin a commit of our T3 Code fork, and run T3's own `main` on a schedule without blocking. | — |
+| T3C-31 | [ ] Give any service a public address, on one relay or a cluster. | planned | Claude | [Design](public-services.md#public-addresses). Moves the edge, the listener and the shares out of `t3-connect-server`. The owner of a device checks a public request in the catalog again, which also answers T3C-07. | — |
+| T3C-32 | [ ] Make tenants and sign-in a part of the relay. | planned | Claude | [Design](public-services.md). Directory, settings, commands, the OAuth server and the provider client leave the T3 Connect crates. | — |
+| T3C-33 | [ ] Let a device join with a key only it has. | in progress | Claude | [Design](public-services.md#joining). Replaces the connector secret from which the relay derives a host's private key today. | — |
+| T3C-34 | [ ] Report a connector's state as JSON events. | in progress | Claude | [Design](public-services.md#connector-protocol). `tunnel-exit-node connector`, and a T3 Code that reads it. | — |
+| T3C-35 | [ ] Keep one record for a device, its service and its address. | planned | Claude | Ends the second copy in T3 Connect's account document and the retry of revocations. | — |
+| T3C-36 | [ ] Remove everything that imitates `cloudflared`. | planned | Claude | `t3-connect-connector`, the `cloudflare_tunnel` kind, 530 and 1033, `cf-ray`, the version and log lines, and the docs and website text about them. Needs T3C-34. | — |
+| T3C-37 | [ ] Hold requests for any public address while its device is away. | planned | Claude | Moves the held webhooks out of T3 Connect. Needs T3C-31. | — |
 
 ## Deployment to Fly.io and AWS
 
@@ -5049,3 +5057,11 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-26T00:41:07+10:00 | M6-C827 | first completion | Hosted on `81735cf0`: the certificate-expiry workflow passed at the defaults (run 51800817204) and failed as intended with a 365-day limit (run 51800832166), each listener's error naming the host, certificate, expiry and renewal steps. Local cases as recorded in the row. The scheduled trigger and the failure email are not yet observed. |
 | 2026-12-26T02:33:20+10:00 | DEP-11 | attempt recorded, blocked | The redeploy of `dca96504` to Fly failed on RSA certificates and was rolled back; the relay was down about eight minutes. |
 | 2026-12-26T02:33:20+10:00 | DEP-18 | new scope and re-verification | Preflight for certificate algorithm, automatic rollback, and a rollback that starts the machine; 19 tests. |
+| 2026-12-25T22:38:37+10:00 | T3C-30 | new scope | Run the check against a real T3 Code in CI. |
+| 2026-12-25T22:38:37+10:00 | T3C-31 | new scope | Give any service a public address, on one relay or a cluster. |
+| 2026-12-25T22:38:37+10:00 | T3C-32 | new scope | Make tenants and sign-in a part of the relay. |
+| 2026-12-25T22:38:37+10:00 | T3C-33 | new scope | Let a device join with a key only it has. |
+| 2026-12-25T22:38:37+10:00 | T3C-34 | new scope | Report a connector's state as JSON events. |
+| 2026-12-25T22:38:37+10:00 | T3C-35 | new scope | Keep one record for a device, its service and its address. |
+| 2026-12-25T22:38:37+10:00 | T3C-36 | new scope | Remove everything that imitates `cloudflared`. |
+| 2026-12-25T22:38:37+10:00 | T3C-37 | new scope | Hold requests for any public address while its device is away. |
