@@ -10,7 +10,10 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
-  cancel-in-progress: true
+  # A run on main ends even when main has moved on.  A release needs one whole
+  # run, and pushes closer together than its length would never leave one.
+  # Only the newest push waits behind it.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_PROFILE_DEV_DEBUG: "0"
