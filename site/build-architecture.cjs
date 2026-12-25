@@ -341,6 +341,8 @@ function links(layout) {
   return out;
 }
 
+const link = ([id, kind, part, title, d, off]) => `<g class="ax-link ax-k-${kind}${off ? ' is-off' : ''}" data-link="${id}" data-part="${part}" data-name="${esc(title)}"><path class="ax-link-hit" d="${d}"/><path class="ax-link-line" d="${d}"/></g>`;
+
 function svg(name) {
   const layout = layouts[name];
   const node = ([id, [x, y, w, h, label, sub]]) => {
@@ -358,7 +360,6 @@ function svg(name) {
     }
     return `<g class="ax-node ax-n-${part}${state}" data-node="${id}" data-part="${part}" data-name="${esc(relay ? relayName(relay) : parts[part].name)}"><rect x="${x}" y="${y}" width="${w}" height="${h}" rx="6"/>${text}</g>`;
   };
-  const link = ([id, kind, part, title, d, off]) => `<g class="ax-link ax-k-${kind}${off ? ' is-off' : ''}" data-link="${id}" data-part="${part}" data-name="${esc(title)}"><path class="ax-link-hit" d="${d}"/><path class="ax-link-line" d="${d}"/></g>`;
   const b = layout.boundary;
   return `<svg class="ax-svg ax-${name}" data-packet="${layout.packet}" viewBox="${layout.viewBox}" role="img" aria-labelledby="ax-svg-title-${name} ax-svg-desc-${name}" xmlns="http://www.w3.org/2000/svg"><title id="ax-svg-title-${name}">Agent Uplink architecture diagram</title><desc id="ax-svg-desc-${name}">An agent or application reaches a public load balancer in front of three relays. The relays share one Redis, whose membership records are signed by a separate authority, and reach each other over private peer links. A exit node on the user's computer holds an outbound control socket and data socket to the relay that owns it, and hands requests to local capabilities. The numbered steps below the diagram describe each flow in words.</desc><line class="ax-boundary" x1="${b.x1}" y1="${b.y}" x2="${b.x2}" y2="${b.y}"/>${b.label ? `<text class="ax-zone" x="${b.lx}" y="${b.ly}">${esc(b.label)}</text>` : ''}<g class="ax-links">${links(layout).map(link).join('')}</g><g class="ax-nodes">${Object.entries(layout.nodes).map(node).join('')}</g><g class="ax-packets" aria-hidden="true"></g></svg>`;
 }
@@ -369,7 +370,7 @@ function steps(list, seq) {
   const attrs = step => ['nodes', 'links', 'flow', 'when', 'owner', 'down', 'stale', 'at', 'sockets', 'promoted']
     .filter(key => step[key] !== undefined)
     .map(key => ` data-${key}="${esc(step[key] === true ? '1' : step[key])}"`).join('');
-  return `<ol class="ax-steps" data-seq="${seq}">${list.map(step => `<li${attrs(step)}><strong class="ax-step-title">${esc(step.title)}.</strong> <span class="ax-step-text">${fill(step.text)}</span>${step.when ? ` <em class="ax-step-when">${step.when === 'forward' ? 'Applies when the request enters at a relay that does not own the device.' : 'Applies when the request enters at the owning relay.'}</em>` : ''}</li>`).join('')}</ol>`;
+  return `<ol class="ax-steps" data-seq="${seq}">${list.map(step => `<li${attrs(step)}><strong class="ax-step-title">${esc(step.title)}.</strong> <span class="ax-step-text">${fill(step.text)}${step.theirs ? ` <span class="tc-theirs"><b>T3's own setup:</b> ${esc(step.theirs)}</span>` : ''}</span>${step.when ? ` <em class="ax-step-when">${step.when === 'forward' ? 'Applies when the request enters at a relay that does not own the device.' : 'Applies when the request enters at the owning relay.'}</em>` : ''}</li>`).join('')}</ol>`;
 }
 
 function scene(item, index) {
@@ -389,4 +390,6 @@ function render() {
   return `<section class="ax" data-ax aria-labelledby="ax-title"><h2 id="ax-title">How it fits together</h2><p>Four views of one diagram: how the relays share a device, how the exit node connects, how an agent's request reaches a local capability, and how the same relay runs embedded in a Node web server. This describes the documented design. The cluster profile and the embedded deployment have local harness evidence only and their acceptance is still open.</p><div class="ax-stage"><figure class="ax-figure">${svg('wide')}${svg('narrow')}<figcaption class="ax-legend">${legend.map(([kind, label]) => `<span class="ax-key"><svg class="ax-key-line ax-k-${kind}" viewBox="0 0 34 8" aria-hidden="true"><path class="ax-link-line" d="M 1 4 L 33 4"/></svg>${esc(label)}</span>`).join('')}</figcaption></figure></div><div class="ax-scenes">${scenes.map(scene).join('')}</div><details class="ax-parts"><summary>Every part of the diagram, in words</summary>${partsList()}</details></section>`;
 }
 
-module.exports = { render, scenes, parts };
+// scene, link and esc are shared with build-t3-connect.cjs, whose steps also carry
+// `theirs`: what does the same job in T3's own setup.
+module.exports = { render, scenes, parts, scene, link, esc };

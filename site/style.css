@@ -163,6 +163,7 @@ h1 span { color: var(--accent-text); }
 .text-link { color: var(--home-teal); font-size: 0.92rem; font-weight: 700; text-underline-offset: 5px; }
 
 .boundaries { border-bottom: 1px solid var(--home-line); }
+.t3-connect .text-link { display: inline-block; margin-top: 28px; }
 .boundary-list { border-top: 1px solid var(--home-line-strong); }
 .boundary-list p { display: grid; grid-template-columns: minmax(180px, 1fr) 1.65fr; gap: 28px; margin: 0; padding: 19px 0; border-bottom: 1px solid var(--home-line); }
 .boundary-list strong { font-size: 1.05rem; }
@@ -210,6 +211,7 @@ h1 span { color: var(--accent-text); }
   h2 { font-size: clamp(2rem, 10vw, 3rem); }
   .site-header { align-items: flex-start; padding-block: 14px 13px; }
   .site-nav { width: 100%; margin-left: 0; justify-content: space-between; gap: 4px 13px; font-size: 0.79rem; }
+  .site-nav .nav-wide { display: none; } /* The section and the footer link it on phones. */
   .hero-grid { padding-block: 42px 13px; }
   .hero-copy { font-size: 1.04rem; }
   .hero-actions { gap: 12px 18px; }

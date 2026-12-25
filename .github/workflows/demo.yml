@@ -20,6 +20,13 @@ on:
       - 'site/build-*.cjs'
       - 'site/test-*.cjs'
       - 'site/verify.cjs'
+      - 'site/verify-t3-connect.cjs'
+      - 'site/t3-connect.js'
+      - 'site/t3-connect.css'
+      - 'site/architecture.js'
+      - 'site/architecture.css'
+      - 'site/index.html'
+      - 'site/style.css'
       - 'site/production.js'
       - 'site/production.css'
       - 'site/configure-model.js'
@@ -72,6 +79,13 @@ on:
       - 'site/build-*.cjs'
       - 'site/test-*.cjs'
       - 'site/verify.cjs'
+      - 'site/verify-t3-connect.cjs'
+      - 'site/t3-connect.js'
+      - 'site/t3-connect.css'
+      - 'site/architecture.js'
+      - 'site/architecture.css'
+      - 'site/index.html'
+      - 'site/style.css'
       - 'site/production.js'
       - 'site/production.css'
       - 'site/configure-model.js'
@@ -415,8 +429,17 @@ jobs:
           export NODE_PATH="$temp"
           SITE_ONLY=production node site/verify.cjs
           SITE_ONLY=configure node site/verify.cjs
+          SITE_ONLY=t3-connect SITE_SHOTS="$RUNNER_TEMP/t3-connect-page" node site/verify.cjs
           node deploy/aws/verify-phone.cjs
           node deploy/aws/verify-enrollment.cjs
+      - name: Keep the T3 Connect page's screenshots
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: t3-connect-page
+          path: ${{ runner.temp }}/t3-connect-page/*.png
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Run lightweight script fixture checks
         run: |
           set -euo pipefail

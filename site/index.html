@@ -24,6 +24,7 @@
       <a href="/docs/architecture">Architecture</a>
       <a href="/docs/setup">Setup</a>
       <a href="/docs/configure">Configure</a>
+      <a class="nav-wide" href="/docs/t3-connect">T3 Connect</a>
       <a class="nav-demo" href="https://demo.agentuplink.dev/">Live demo</a>
     </nav>
   </header>
@@ -162,6 +163,17 @@
       </aside>
     </section>
 
+    <section class="boundaries t3-connect wrap" id="t3-connect" aria-labelledby="t3-connect-title">
+      <p class="eyebrow"><span class="eyebrow-rule" aria-hidden="true"></span>T3 CONNECT</p>
+      <div class="section-heading"><h2 id="t3-connect-title">T3 Code,<br>through your relay.</h2><p>T3 Connect lets you use T3 Code from your other devices. An Agent Uplink relay can be the server behind it, with your sign-in and your Redis. It is new and off by default.</p></div>
+      <div class="boundary-list">
+        <p><strong>For cloudflared and its tunnel</strong><span>A connector that T3 Code starts in the same way, and an outbound session to your relay.</span></p>
+        <p><strong>For Clerk</strong><span>Any OpenID Connect or OAuth 2.0 provider. Clerk can be one of them.</span></p>
+        <p><strong>For T3’s hosted relay</strong><span>The same API inside your own relay, with a separate address for each group you serve.</span></p>
+      </div>
+      <a class="text-link" href="/docs/t3-connect">Step through the T3 Connect diagram <span aria-hidden="true">→</span></a>
+    </section>
+
     <section class="boundaries wrap" aria-labelledby="boundary-title">
       <p class="eyebrow"><span class="eyebrow-rule" aria-hidden="true"></span>THE BOUNDARY</p>
       <div class="section-heading"><h2 id="boundary-title">A gateway.<br>Not another agent platform.</h2><p>Keep your model, orchestration and conversation history where they belong. Agent Uplink focuses on access to local capabilities, with direct or company deployment choices.</p></div>
@@ -190,7 +202,7 @@
   <footer class="site-footer wrap">
     <a class="brand" href="#"><span class="mark" aria-hidden="true">↗</span><span>Agent Uplink</span></a>
     <p>Cloud agents. Local capabilities.</p>
-    <nav aria-label="Footer"><a href="/docs/">Docs</a><a href="/docs/architecture">Architecture</a><a href="/docs/support">Support boundaries</a><a href="#status">Self-hosting</a></nav>
+    <nav aria-label="Footer"><a href="/docs/">Docs</a><a href="/docs/architecture">Architecture</a><a href="/docs/t3-connect">T3 Connect</a><a href="/docs/support">Support boundaries</a><a href="#status">Self-hosting</a></nav>
   </footer>
 </body>
 </html>

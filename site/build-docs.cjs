@@ -11,6 +11,7 @@ const httpProxy = require('./build-http-proxy.cjs');
 const configure = require('./build-configure.cjs');
 const tenantRouting = require('./build-tenant-routing.cjs');
 const requestPath = require('./build-request-path.cjs');
+const t3Connect = require('./build-t3-connect.cjs');
 const pages = [
   ['index', 'Overview', 'Start with Agent Uplink', `
     <p class="lede">A client makes the request. A relay checks who can call which service. An exit node opens the tunnel from the machine that can reach that service.</p>
@@ -22,7 +23,8 @@ const pages = [
       ['<a href="/docs/mcp">MCP</a>','Call local tools through Model Context Protocol.','HTTP and stdio export bridges exist; compatibility is profile-specific.'],
       ['<a href="/docs/acp">ACP</a>','Interact with a fixed local CLI agent through Agent Client Protocol.','HTTP/SSE bridge with local interoperability evidence; acceptance work remains.'],
       ['<a href="/docs/cua">Computer use</a>','Expose explicitly allowed screen and input operations.','Adapter and synthetic fixtures exist; real desktop verification is outstanding.'],
-      ['<a href="/docs/filesystems">Filesystems</a>','Access confined mounts through a shared TypeScript client.','9P-over-WebSocket client and four SDK adapters; not universal SDK or platform certification.']])}
+      ['<a href="/docs/filesystems">Filesystems</a>','Access confined mounts through a shared TypeScript client.','9P-over-WebSocket client and four SDK adapters; not universal SDK or platform certification.'],
+      ['<a href="/docs/t3-connect">T3 Connect</a>','Use T3 Code from other devices through your own relay.','New and off by default. T3\'s published apps can\'t sign in to it.']])}
     <h2>Start with the transport</h2><p>Install the CLI binaries, validate configuration, provision device identity and consumer authorization, then run a controlled echo connection before enabling service exports. Follow <a href="/docs/setup">Setup</a> for the prerequisites and commands. Connecting a computer to a relay someone else already runs? Follow <a href="/docs/join">Join a relay</a> instead.</p>
     <h2>Choose a certificate profile</h2>
     <p>Direct exit nodes and private HTTP/3 peers use TLS 1.3 with hybrid <code>X25519MLKEM768</code> for session keys. Issue a new <code>ML-DSA-65</code> chain for each identity. The CloudFront demo uses P-256 viewer certificates and a separate classical origin identity. Read the <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/aws-pqc-compatibility.md">AWS compatibility notes</a> for the limits of each connection.</p>
@@ -222,6 +224,7 @@ const pages = [
   ['tenant-routing', 'Tenant routing', 'How the relay chooses an exit node', tenantRouting.render(), ['docs/cluster.md','docs/http-proxy.md','crates/tunnel-catalog/src/redis.rs','crates/tunnel-relay/src/http/exit_node_group.rs']],
   ['http-proxy', 'HTTP proxy', 'How an HTTP request reaches an exit node', httpProxy.render(), ['docs/cloudfront.md','docs/http-proxy.md','examples/envoy/envoy.yaml','deploy/aws/http-proxy.yaml']],
   ['configure', 'Generate a profile', 'Configure an exit node', configure.render(), ['crates/tunnel-exit-node/src/config.rs','crates/tunnel-relay/src/config.rs','examples/m1-client.toml','docs/device-transports.md','docs/http-proxy.md','docs/http-forwarding.md']],
+  ['t3-connect', 'T3 Connect', 'Run T3 Connect on your own relay', t3Connect.render({ code, table, note }), ['docs/t3-connect.md','crates/t3-connect-server','crates/t3-connect-connector','crates/tunnel-relay/src/t3_connect.rs']],
   ['mcp', 'MCP', 'Make local tools reachable by authorized agents.', `
     <p class="lede">Model Context Protocol exposes tools and related protocol exchanges. Agent Uplink transports selected MCP profiles to fixed local HTTP services or supervised stdio servers.</p>
     <h2>Compatibility profiles</h2>${table(['Profile','Lifecycle','HTTP surface','Stdio ownership'],[['mcp-2026-07-28','Discovery and per-request metadata; no lifecycle translation.','POST; GET and DELETE answered 405 before backend dispatch.','One child per request; no cross-request child state.'],['mcp-2025-11-25','Initialize lifecycle and session ownership.','POST, GET and DELETE.','One child per session.']])}
@@ -333,6 +336,7 @@ for (const slug of ['downloads', 'setup', 'support', 'join', 'cua', 'sdks', 'htt
   reviewed[slug] = { revision: 'dcd40ed9a7706d0dba30673d35e8a20333d6c851', date: '2026-12-17' };
 }
 for (const slug of ['production', 'architecture', 'configure']) reviewed[slug] = { revision: '2abce2cc35ae7f1fd2f976b673e75a59904736f0', date: '2026-12-24' };
+reviewed['t3-connect'] = { revision: '55b270ba124a213612da05a63ee9dd2ce5b3d71a', date: '2026-12-25' };
 const siteNav = '<nav class="site-nav" aria-label="Site"><a href="/docs/">Documentation</a><a href="/docs/architecture">Architecture</a><a href="/docs/setup">Setup</a><a href="/docs/configure">Configure</a><a href="/docs/support">Support</a><a href="https://demo.agentuplink.dev/">Live demo</a></nav>';
 for (const [slug, label, title, body, sources] of pages) {
   const nav = pages.map(([id, name]) => `<a href="/docs/${id === 'index' ? '' : id}"${id === slug ? ' aria-current="page"' : ''}>${name}</a>`).join('');
@@ -343,6 +347,7 @@ for (const [slug, label, title, body, sources] of pages) {
     : slug === 'production' ? '<link rel="stylesheet" href="/production.css"><script src="/production.js" defer></script>'
     : slug === 'tenant-routing' ? '<link rel="stylesheet" href="/tenant-routing.css"><script src="/tenant-routing.js" defer></script>'
     : slug === 'http-proxy' ? '<link rel="stylesheet" href="/http-proxy.css"><script src="/http-proxy.js" defer></script>'
+    : slug === 't3-connect' ? '<link rel="stylesheet" href="/architecture.css"><link rel="stylesheet" href="/t3-connect.css"><script src="/architecture.js" defer></script><script src="/t3-connect.js" defer></script>'
       : slug === 'configure' ? '<link rel="stylesheet" href="/configure.css"><script src="/configure-model.js" defer></script><script src="/configure.js" defer></script>' : '';
   const reviewText = `Reviewed against <code>${review.revision.slice(0, 12)}</code> on ${review.date}.`;
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><meta name="theme-color" content="#fbf8f2" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0b1724" media="(prefers-color-scheme: dark)"><meta name="description" content="${escape(title)} Agent Uplink development documentation."><title>${label} | Agent Uplink Docs</title><link rel="stylesheet" href="/theme.css"><link rel="stylesheet" href="/docs.css">${extra}<script src="/theme.js"></script><script src="/releases.js" defer></script></head><body><a class="skip" href="#content">Skip to content</a><header class="site-header wrap"><a class="brand" href="/" aria-label="Agent Uplink home"><span class="mark" aria-hidden="true">↗</span> Agent Uplink</a>${siteNav}</header><div class="docs-layout${full ? ' docs-wide' : ''}"><details class="docs-nav"${full ? '' : ' open'}><summary>Documentation</summary><nav aria-label="Documentation">${nav}</nav></details><main id="content">${heading}${body}<section class="provenance"><h2>Source & review</h2><p>${reviewText} Based on ${sources.map(s => `<code>${s}</code>`).join(', ')}. Historical test evidence is not a new test run.${(!process.env.DOCS_REVIEW_REVISION && partlyReviewed[slug]) || ''}</p></section></main></div><footer class="site-footer wrap"><p>Agent Uplink for desktops and servers.</p><nav aria-label="Footer"><a href="/docs/setup">Setup</a><a href="/docs/architecture">Architecture</a><a href="/docs/support">Support boundaries</a><a href="/">Agent Uplink home</a></nav></footer></body></html>`;
