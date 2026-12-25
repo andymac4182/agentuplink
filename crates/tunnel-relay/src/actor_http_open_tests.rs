@@ -767,3 +767,62 @@ async fn closing_a_busy_session_releases_waiters_without_sending_an_open() {
     assert!(futures_util::poll!(&mut ready).is_ready());
     assert!(fixture.control_rx.is_empty());
 }
+
+/// Task row M6-C821: the caller must learn that its request never left the
+/// relay, however the stream ended. Once a byte was sequenced the relay has
+/// no such proof.
+#[tokio::test]
+async fn only_an_unsent_request_is_proven_not_dispatched() {
+    for ending in ["catalog", "refused", "reset", "closed", "session"] {
+        for sent in [false, true] {
+            // The first grant check decides these before any DATA can go.
+            if sent && matches!(ending, "catalog" | "refused") {
+                continue;
+            }
+            let (mut fixture, open, mut read) = HttpFixture::reserved_read().await;
+            let status = fixture.registration(2).result_status.clone();
+            let Command::ChallengeAuthorized { result, .. } = &mut read else {
+                unreachable!()
+            };
+            match ending {
+                "catalog" => **result = Err("test".to_owned()),
+                "refused" => result.as_mut().as_mut().unwrap().0 = None,
+                _ => {}
+            }
+            let mut read = Some(read);
+            if sent {
+                fixture.actor.handle(read.take().unwrap()).await;
+                assert!(matches!(
+                    fixture.recv_control().await,
+                    ControlMessage::AuthorizationConfirmed(_)
+                ));
+                fixture.write_request(2).await;
+                assert_eq!(fixture.drain_data().len(), 1);
+            }
+            assert!(status.borrow().is_none());
+            let key = fixture.key.clone();
+            match ending {
+                "catalog" | "refused" => fixture.actor.handle(read.take().unwrap()).await,
+                "reset" => {
+                    fixture.actor.reset_http_stream(
+                        &key,
+                        2,
+                        &open.operation_id,
+                        tunnel_protocol::reset_reason::ADAPTER_FAILURE,
+                    );
+                }
+                "closed" => {
+                    fixture.actor.close_echo_stream(&key, 2, &open.operation_id);
+                }
+                "session" => fixture.actor.close_session(&key, "test").await,
+                _ => unreachable!(),
+            }
+            let execution = status.borrow().as_ref().map(|s| s.execution.clone());
+            assert_eq!(
+                execution.as_deref(),
+                (!sent).then_some("not_dispatched"),
+                "{ending}, sent={sent}"
+            );
+        }
+    }
+}

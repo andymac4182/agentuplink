@@ -28,8 +28,8 @@
 //!   `RESET(CANCELLED)` has to wait behind that freeze.
 
 use tokio::sync::watch;
-use tunnel_http_bridge::{PauseController, PauseSignal};
-use tunnel_http_forward::{RecordTracker, TrackerSnapshot};
+use tunnel_http_bridge::{Execution, PauseController, PauseSignal};
+use tunnel_http_forward::{HttpErrorCode, RecordTracker, TrackerSnapshot};
 use tunnel_protocol::{HttpWindow, ResultDetail, reset_reason};
 
 #[path = "actor_http_stream_state.rs"]
@@ -1157,6 +1157,22 @@ impl HttpStreamState {
         })
     }
 
+    /// Record that no byte of this request was ever sequenced, so no handler
+    /// can have started (task row M6-C821). A status from the connector that
+    /// arrived first is kept.
+    pub(super) fn publish_unsent(&self) {
+        self.status_tx.send_if_modified(|current| {
+            if current.is_some() {
+                return false;
+            }
+            *current = Some(ResultDetail {
+                code: HttpErrorCode::StreamInterrupted.as_str().to_owned(),
+                execution: Execution::NotDispatched.as_str().to_owned(),
+            });
+            true
+        });
+    }
+
     /// Return only the bytes the reader's channel accepted. Cancellation
     /// can race the actor's initial is_closed check. Keep rejected DATA
     /// charged and first in line, and a rejected FIN available exactly once.
@@ -1789,6 +1805,7 @@ impl RelayActor {
                 return outcome;
             }
             let discarded = http.release();
+            stream.publish_if_unsent();
             release_m2_bytes(&queue_budget, stream, discarded);
             let parked = stream.pending_record_bytes;
             stream.pending_record_bytes = 0;

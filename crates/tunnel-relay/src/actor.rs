@@ -9940,6 +9940,7 @@ impl RelayActor {
         queue_budget: &QueueBudget,
         release_budget: bool,
     ) {
+        stream.publish_if_unsent();
         stream.closed.cancel();
         // Unread HTTP bytes can never be delivered after release; return
         // their charge so the tombstone is reclaimable.
@@ -18807,6 +18808,7 @@ impl RelayActor {
                     .map_or(0, |http| http.accept_reset(reason))
             });
             release_m2_bytes(&session.queue_budget, stream, discarded);
+            stream.publish_if_unsent();
             stream.closed.cancel();
         }
         if transitioned
@@ -21445,6 +21447,7 @@ impl RelayActor {
             {
                 http.publish_terminal_cause(cause);
             }
+            stream.publish_if_unsent();
             stream.closed.cancel();
             // An HTTP stream whose record was deferred (a terminal still
             // pending behind a freeze) or never taken is recorded once here,
