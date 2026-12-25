@@ -4735,11 +4735,27 @@ impl M2Actor {
         Ok(())
     }
 
+    /// ROTATE_COMPLETE only ends an attempt whose switch is long done, so
+    /// one that comes after the attempt's journal has expired is still taken:
+    /// the owner sends it late when it had to force the retirement, or when
+    /// its control queue was full. It cannot be a duplicate. The first one
+    /// ends the attempt, and a second then names no active attempt.
+    fn completes_past_the_deadline(&self, message: &ControlMessage) -> bool {
+        matches!(message, ControlMessage::RotateComplete(_))
+            && self
+                .rotation_journal_deadline_ms
+                .is_some_and(|deadline_ms| self.now_ms() >= deadline_ms)
+    }
+
     async fn handle_rotation_control(
         &mut self,
         message: ControlMessage,
     ) -> Result<(), ClientError> {
         let scope = self.rotation_journal_scope(&message)?;
+        if scope == RotationJournalScope::Active && self.completes_past_the_deadline(&message) {
+            self.handle_control_unjournaled(message).await?;
+            return self.finish_rotation_tombstone();
+        }
         self.validate_rotation_deadline(&message, scope)?;
         let observation = self.observe_rotation_message(&message, scope)?;
         match observation {
@@ -25749,8 +25765,14 @@ mod tests {
         assert!(actor.pending_outputs.is_empty(), "the FIN is sent");
     }
 
-    #[tokio::test]
-    async fn m6c834_a_complete_read_after_the_loss_lets_recovery_begin() {
+    /// A connector that has answered RETIRE, and the COMPLETE it waits for.
+    async fn m6c834_retired_actor() -> (
+        M2Actor,
+        CarrierKey,
+        RotateComplete,
+        mpsc::Receiver<CarrierCommand>,
+        mpsc::Receiver<crate::QueuedMessage>,
+    ) {
         let (mut actor, attempt, active, _closed, _old, candidate, mut control) =
             retiring_connector_actor().await;
         actor
@@ -25769,16 +25791,106 @@ mod tests {
                 _ => None,
             })
             .expect("RETIRED");
-        drop(candidate);
-        let complete = ControlMessage::RotateComplete(RotateComplete {
+        let complete = RotateComplete {
             message_id: "complete".to_owned(),
             reply_to: retired.message_id,
             attempt,
             snapshot_id: "snapshot".to_owned(),
             forced: false,
             reason: None,
-        });
-        m6c834_end_read_after_the_loss(actor, active, complete).await;
+        };
+        (actor, active, complete, candidate, control)
+    }
+
+    #[tokio::test]
+    async fn m6c834_a_complete_read_after_the_loss_lets_recovery_begin() {
+        let (actor, active, complete, candidate, _control) = m6c834_retired_actor().await;
+        drop(candidate);
+        m6c834_end_read_after_the_loss(actor, active, ControlMessage::RotateComplete(complete))
+            .await;
+    }
+
+    /// Task row M6-C835: a COMPLETE past the attempt's deadline ends the
+    /// attempt once, and only with the right identity and reply target.
+    #[tokio::test]
+    async fn m6c835_a_complete_past_the_deadline_keeps_the_session() {
+        for forced in [false, true] {
+            let (mut actor, active, mut complete, _candidate, _control) =
+                m6c834_retired_actor().await;
+            complete.forced = forced;
+            cross_overlap_deadline_and_grace(&mut actor);
+            actor.handle_rotation_deadline().await.expect("a tick");
+            assert_eq!(actor.rotation.phase(), RotationPhase::Retiring);
+
+            let mut foreign = complete.clone();
+            foreign.reply_to = "someone-elses-retired".to_owned();
+            actor
+                .handle_control(ControlMessage::RotateComplete(foreign))
+                .await
+                .expect_err("another reply target");
+            let mut other = complete.clone();
+            other.snapshot_id = "other".to_owned();
+            actor
+                .handle_control(ControlMessage::RotateComplete(other))
+                .await
+                .expect_err("another snapshot");
+            assert_eq!(actor.rotation.phase(), RotationPhase::Retiring);
+
+            actor
+                .handle_control(ControlMessage::RotateComplete(complete.clone()))
+                .await
+                .expect("the late COMPLETE is accepted");
+            assert_eq!(actor.rotation.phase(), RotationPhase::Active);
+            assert_eq!(actor.rotations_completed, 1);
+            assert_eq!(actor.active.key, active);
+            assert!(actor.streams.contains_key(&1), "the stream is kept");
+            assert!(actor.rotation_journal.is_none());
+            actor
+                .handle_control(ControlMessage::RotateComplete(complete))
+                .await
+                .expect_err("a second COMPLETE");
+            assert_eq!(actor.rotations_completed, 1);
+
+            // The next rotation starts as usual.
+            let (_attempt, candidate_key, _receiver) =
+                c274_prepare_rotation(&mut actor, "m6c835").await;
+            assert!(candidate_key.generation > active.generation);
+        }
+    }
+
+    /// The owner forces the retirement of a connector that never answered
+    /// RETIRE. Its COMPLETE always comes after the deadline.
+    #[tokio::test]
+    async fn m6c835_a_forced_complete_without_retired_keeps_the_session() {
+        let (mut actor, attempt, active, old_closed, _old, _candidate, _control) =
+            retiring_connector_actor().await;
+        // The journal exists from PREPARE on in a real session.
+        actor.rotation_journal_attempt = Some(attempt.clone());
+        actor.rotation_journal_deadline_ms = actor.rotation.status().deadline_ms;
+        actor.rotation_journal = Some(
+            ControlJournal::new(
+                MAX_JOURNAL_ENTRIES,
+                1024 * 1024,
+                actor.now_ms(),
+                actor.rotation.status().deadline_ms.expect("deadline"),
+            )
+            .expect("journal"),
+        );
+        cross_overlap_deadline_and_grace(&mut actor);
+        actor
+            .handle_control(ControlMessage::RotateComplete(RotateComplete {
+                message_id: "complete".to_owned(),
+                reply_to: String::new(),
+                attempt,
+                snapshot_id: "snapshot".to_owned(),
+                forced: true,
+                reason: Some("connector_retirement_missing".to_owned()),
+            }))
+            .await
+            .expect("the forced COMPLETE is accepted");
+        assert!(old_closed.load(Ordering::SeqCst));
+        assert_eq!(actor.rotation.phase(), RotationPhase::Active);
+        assert_eq!(actor.active.key, active);
     }
 
     #[tokio::test]
