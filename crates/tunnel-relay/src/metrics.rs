@@ -324,6 +324,8 @@ pub(crate) struct MetricsInput<'a> {
     pub(crate) snapshot: &'a ActorMetrics,
     pub(crate) local_proxy: crate::http_forward_diagnostics::LocalProxyTotals,
     pub(crate) consumer_refusals: BTreeMap<(&'static str, &'static str), u64>,
+    /// Refused TLS handshakes as `(listener, reason, count)` (DEP-25).
+    pub(crate) tls_refusals: Vec<(&'static str, &'static str, u64)>,
     /// What came of checks for managed devices, by outcome.
     pub(crate) managed_devices: Vec<(&'static str, u64)>,
     /// The single relay actor's load (M6-C182, M6-C183).
@@ -1122,6 +1124,19 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
         );
     }
 
+    out.family(
+        "tunnel_relay_tls_handshakes_refused_total",
+        "counter",
+        "TLS handshakes refused with a reason, by listener and fixed reason (process-wide).",
+    );
+    for (listener, reason, count) in &input.tls_refusals {
+        out.sample(
+            "tunnel_relay_tls_handshakes_refused_total",
+            &[("listener", listener), ("reason", reason)],
+            *count,
+        );
+    }
+
     if !input.managed_devices.is_empty() {
         out.family(
             "tunnel_relay_public_managed_devices_total",
@@ -1245,6 +1260,7 @@ async fn scrape(State(state): State<MetricsState>) -> Response {
         snapshot: &snapshot,
         local_proxy: state.handle.http_forward_diagnostics().local_proxy_totals(),
         consumer_refusals: consumer_refusals(),
+        tls_refusals: tunnel_transport::tls_refusals(),
         managed_devices: managed_devices(),
         actor_load: state.handle.actor_load(),
         listeners: tunnel_transport::listener_fairness(),

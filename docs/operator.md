@@ -2122,8 +2122,18 @@ refused` lines come after authentication and are not limited:
   `..._expired`, `..._not_yet_valid`, `..._unknown_issuer`,
   `..._bad_signature`, `..._revoked`, `..._wrong_purpose`, `..._invalid`, or
   `peer_refused_server_certificate` (with `_unknown_ca` or `_expired` when the
-  peer's alert says so). Other handshake failures, such as a bare TCP close,
-  stay at `debug`.
+  peer's alert says so), `client_certificate_policy` (a certificate that is
+  not ML-DSA-65 on a direct device listener),
+  `peer_offers_no_accepted_algorithm` (the peer offered no protocol version,
+  key exchange, cipher or signature algorithm this listener accepts) or
+  `peer_refused_listener_algorithms` (the peer ended the handshake for the
+  same reason). The last two are what a device client built before
+  ML-DSA-65 causes: that client reports only `TRANSPORT_ERROR` "websocket
+  handshake failed" and retries, so this line and its counter are where the
+  reason is. The line is a warning, and every refusal with a reason is
+  counted in `tunnel_relay_tls_handshakes_refused_total{listener,reason}`
+  even when its line was rate limited. Handshake failures with no reason,
+  such as a bare TCP close, stay at `debug` and are not counted.
 - `connector rejected an OPEN` (`phase="connector_rejected"`, M7-C160), one
   line per connector `REJECTED` for a live session, which is what a consumer
   sees as `503 DEVICE_REJECTED` (or `RESOURCE_EXHAUSTED`, or for a unary

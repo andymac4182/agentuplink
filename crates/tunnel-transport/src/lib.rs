@@ -50,7 +50,7 @@ pub use server::{
     MAX_REFUSAL_BODY_BYTES, MAX_REFUSAL_MARGIN, ServeIoOptions, TransportError, VerifiedOrigin,
     accept_error_backoff, log_tls_refusal, serve, serve_io, serve_io_with_options,
     serve_with_authenticated_h2, serve_with_http2_window, serve_with_listener_options,
-    serve_with_pinned_origin, serve_with_socket_options, transient_accept_error,
+    serve_with_pinned_origin, serve_with_socket_options, tls_refusals, transient_accept_error,
 };
 pub use tls::{
     CertificateRole, ClientTlsConfigError, KeyProofError, KeyProofSigner, KeyProofVerifier,

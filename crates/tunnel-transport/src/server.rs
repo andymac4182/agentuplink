@@ -1857,10 +1857,16 @@ impl ServedConnectionPhase {
     }
 }
 
-/// Log a failed TLS handshake: a certificate refusal at `info` with its fixed
-/// label, rate limited per label; anything else at `debug`.  Served and
-/// over-capacity connections share it (M6-C156).  Returns the refusal label,
-/// if the failure had one.
+/// Count and log a failed TLS handshake that rustls gave a reason for.
+///
+/// Every such failure is counted by its fixed label, and logged at `warn`
+/// with the label, rate limited per label.  The label says which side
+/// refused and why (the client certificate, this listener's certificate, or
+/// no algorithm in common), so a device that only reports "handshake failed"
+/// has an answer on the relay (DEP-25).  A failure with no rustls reason (a
+/// scanner, a health check's bare TCP close) stays at `debug` and is not
+/// counted.  Served and over-capacity connections share it (M6-C156).
+/// Returns the refusal label, if the failure had one.
 fn log_handshake_failure(
     limiter: &crate::log_limit::RefusalLogLimiter,
     listener: &'static str,
@@ -1868,6 +1874,7 @@ fn log_handshake_failure(
 ) -> Option<&'static str> {
     match tls_refusal_label(error) {
         Some(refusal) => {
+            count_tls_refusal(listener, refusal);
             log_tls_refusal(limiter, listener, refusal);
             Some(refusal)
         }
@@ -1876,6 +1883,38 @@ fn log_handshake_failure(
             None
         }
     }
+}
+
+/// Refused TLS handshakes by listener and then by refusal label.  Both key
+/// sets are closed: the listeners this process serves and the labels of
+/// [`tls_refusal_label`].
+static TLS_REFUSALS: crate::log_limit::StaticKeyRegistry<
+    crate::log_limit::StaticKeyRegistry<std::sync::atomic::AtomicU64>,
+> = crate::log_limit::StaticKeyRegistry::new();
+
+fn count_tls_refusal(listener: &'static str, refusal: &'static str) {
+    TLS_REFUSALS
+        .get_or_insert_with(listener, crate::log_limit::StaticKeyRegistry::new)
+        .get_or_insert_with(refusal, || std::sync::atomic::AtomicU64::new(0))
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Refused TLS handshakes since the process started, as
+/// `(listener, refusal label, count)`.
+#[must_use]
+pub fn tls_refusals() -> Vec<(&'static str, &'static str, u64)> {
+    TLS_REFUSALS
+        .iter()
+        .flat_map(|(listener, refusals)| {
+            refusals.iter().map(move |(refusal, count)| {
+                (
+                    listener,
+                    refusal,
+                    count.load(std::sync::atomic::Ordering::Relaxed),
+                )
+            })
+        })
+        .collect()
 }
 
 /// Pause after a resource-exhaustion `accept` error before accepting again
@@ -1980,7 +2019,7 @@ pub fn log_tls_refusal(
 ) -> bool {
     match limiter.admit(refusal) {
         Some(suppressed) => {
-            tracing::info!(
+            tracing::warn!(
                 phase = "tls_refused",
                 listener,
                 refusal,
@@ -1993,9 +2032,10 @@ pub fn log_tls_refusal(
     }
 }
 
-/// A fixed, payload-free label for a TLS handshake that failed over a
-/// certificate, on either side (task row M6-C52), or `None` for any other
-/// handshake failure.  The labels name the rustls error class only: no
+/// A fixed, payload-free label for a TLS handshake that rustls failed with a
+/// reason: a certificate on either side (task row M6-C52), or no protocol
+/// version, key exchange, cipher or signature algorithm in common (DEP-25).
+/// `None` for a failure with no such reason, such as a closed connection.  The labels name the rustls error class only: no
 /// certificate content, subject, address or alert detail beyond its fixed
 /// name reaches the log.
 pub(crate) fn tls_refusal_label(error: &std::io::Error) -> Option<&'static str> {
@@ -2027,8 +2067,23 @@ pub(crate) fn tls_refusal_label(error: &std::io::Error) -> Option<&'static str> 
             | AlertDescription::CertificateUnknown
             | AlertDescription::CertificateRevoked
             | AlertDescription::BadCertificateStatusResponse => "peer_refused_server_certificate",
+            // What a peer sends when it has nothing this listener offers,
+            // for example a client older than the listener's key exchange.
+            AlertDescription::HandshakeFailure
+            | AlertDescription::InsufficientSecurity
+            | AlertDescription::ProtocolVersion
+            | AlertDescription::IllegalParameter
+            | AlertDescription::MissingExtension => "peer_refused_listener_algorithms",
             _ => return None,
         },
+        // This listener found nothing in common with what the peer offered.
+        // A direct device listener accepts one key exchange group and one
+        // signature algorithm, so a client built before them ends here.
+        Error::PeerIncompatible(_) => "peer_offers_no_accepted_algorithm",
+        // Raised by this listener's own certificate policy check.
+        Error::General(message) if message.contains("certificate policy") => {
+            "client_certificate_policy"
+        }
         _ => return None,
     })
 }
@@ -2304,8 +2359,28 @@ mod tests {
         ] {
             assert_eq!(tls_refusal_label(&io(error)), Some(label), "{label}");
         }
+        for (error, label) in [
+            (
+                Error::AlertReceived(AlertDescription::ProtocolVersion),
+                "peer_refused_listener_algorithms",
+            ),
+            (
+                Error::AlertReceived(AlertDescription::HandshakeFailure),
+                "peer_refused_listener_algorithms",
+            ),
+            (
+                Error::PeerIncompatible(rustls::PeerIncompatible::NoKxGroupsInCommon),
+                "peer_offers_no_accepted_algorithm",
+            ),
+            (
+                Error::General("certificate policy violation: x".into()),
+                "client_certificate_policy",
+            ),
+        ] {
+            assert_eq!(tls_refusal_label(&io(error)), Some(label), "{label}");
+        }
         for unlabelled in [
-            io(Error::AlertReceived(AlertDescription::ProtocolVersion)),
+            io(Error::General("anything else".into())),
             io(Error::DecryptError),
             std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
             std::io::Error::other("not a rustls error"),

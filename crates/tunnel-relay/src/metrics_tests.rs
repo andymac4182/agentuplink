@@ -145,6 +145,7 @@ fn rendered() -> String {
             (("echo", "grant"), 1),
             (("stream", "rotation_freeze"), 8),
         ]),
+        tls_refusals: vec![("device", "peer_offers_no_accepted_algorithm", 4)],
         managed_devices: vec![("enrolled", 3), ("token_used", 1)],
         actor_load: crate::actor::ActorLoadSnapshot {
             device_ingress_permits: 6,
@@ -297,6 +298,7 @@ fn m6c24_a_scrape_reports_the_aggregates() {
         "tunnel_relay_http_proxy_local_stage_microseconds_total{stage=\"admission\"} 44",
         "tunnel_relay_http_proxy_local_stage_microseconds_total{stage=\"open\"} 55",
         "tunnel_relay_http_proxy_local_stage_microseconds_total{stage=\"head\"} 66",
+        "tunnel_relay_tls_handshakes_refused_total{listener=\"device\",reason=\"peer_offers_no_accepted_algorithm\"} 4",
         "tunnel_relay_consumer_refusals_total{route=\"echo\",stage=\"identity\"} 6",
         "tunnel_relay_consumer_refusals_total{route=\"echo\",stage=\"grant\"} 1",
         "tunnel_relay_consumer_refusals_total{route=\"stream\",stage=\"rotation_freeze\"} 8",
@@ -420,6 +422,7 @@ fn m0_03_a_relay_without_membership_renders_no_membership_series() {
             stage_microseconds: [11, 22, 33, 44, 55, 66],
         },
         consumer_refusals: BTreeMap::new(),
+        tls_refusals: Vec::new(),
         managed_devices: Vec::new(),
         actor_load: crate::actor::ActorLoadSnapshot {
             device_ingress_permits: 0,
