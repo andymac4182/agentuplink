@@ -1,0 +1,9 @@
+name: Start the pinned Redis
+description: Run Redis on port 6379 from the first registry that serves its pinned digest
+
+runs:
+  using: composite
+  steps:
+    - name: Start Redis
+      shell: bash
+      run: bash "${{ github.workspace }}/scripts/ci/start-redis.sh"
