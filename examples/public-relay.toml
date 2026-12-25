@@ -29,3 +29,10 @@ state_dir = "/var/lib/tunnel/public"
 # [public.cloudfront]
 # origin_client_ca = "examples/credentials/origin-client-ca.pem"
 # origin_client_spki_sha256 = ["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]
+
+# How requests reach the services, with the defaults. See
+# docs/public-services.md, "Timeouts and kept connections".
+# [public.http_forward]
+# open_timeout_seconds = 7
+# idle_timeout_seconds = 4
+# idle_connections = 8

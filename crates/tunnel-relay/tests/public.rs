@@ -16,6 +16,8 @@ mod cluster;
 mod config;
 #[path = "public/failures.rs"]
 mod failures;
+#[path = "public/forwarding.rs"]
+mod forwarding;
 #[path = "public/links.rs"]
 mod links;
 #[path = "public/load.rs"]

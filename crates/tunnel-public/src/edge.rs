@@ -12,7 +12,6 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
-    time::Duration,
 };
 
 use axum::{
@@ -32,13 +31,11 @@ use tunnel_connector::TunnelIo;
 use uuid::Uuid;
 
 use crate::{
+    config::HttpForward,
     share::Held,
     tunnels::{TunnelError, Tunnels},
 };
 
-/// Below the five seconds after which Node closes an idle connection.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(4);
-const MAX_IDLE_PER_HOST: usize = 8;
 /// On every request that came through a public address, so that a service
 /// never takes one for a local request.
 pub const REQUEST_ID: HeaderName = HeaderName::from_static("x-agent-uplink-request");
@@ -77,13 +74,13 @@ pub struct Edge {
 
 impl Edge {
     /// Every connection ends when `streams` is cancelled.
-    pub fn new(tunnels: Arc<Tunnels>, streams: CancellationToken) -> Self {
+    pub fn new(tunnels: Arc<Tunnels>, streams: CancellationToken, settings: &HttpForward) -> Self {
         let connector = TunnelConnector { tunnels, streams };
         Self {
             client: Client::builder(TokioExecutor::new())
-                .pool_idle_timeout(IDLE_TIMEOUT)
+                .pool_idle_timeout(settings.idle_timeout())
                 .pool_timer(hyper_util::rt::TokioTimer::new())
-                .pool_max_idle_per_host(MAX_IDLE_PER_HOST)
+                .pool_max_idle_per_host(settings.idle_connections)
                 .build(connector.clone()),
             fresh: Client::builder(TokioExecutor::new())
                 .pool_max_idle_per_host(0)

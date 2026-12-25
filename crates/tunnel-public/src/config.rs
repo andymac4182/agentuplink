@@ -1,6 +1,6 @@
 //! The `[public]` table of a relay's configuration.
 
-use std::{fmt, net::SocketAddr, path::PathBuf};
+use std::{fmt, net::SocketAddr, ops::RangeInclusive, path::PathBuf, time::Duration};
 
 use serde::Deserialize;
 
@@ -46,6 +46,9 @@ pub struct ServiceConfig {
     pub client_ip_header: Option<String>,
     /// A CloudFront distribution in front of a listener that has TLS.
     pub cloudfront: Option<CloudFront>,
+    /// How requests reach the services behind public addresses.
+    #[serde(default)]
+    pub http_forward: HttpForward,
     /// Holds the root secret and the device authority.
     pub state_dir: PathBuf,
     /// Holds the files that tenants name.  Defaults to `secrets` in
@@ -86,6 +89,66 @@ impl CloudFront {
             ));
         }
         Ok(())
+    }
+}
+
+/// `[public.http_forward]`: how a request reaches the service behind a public
+/// address.  The relay's own `[http_forward]` is for its consumer listener.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpForward {
+    /// How long a device may take to open a connection to its service.
+    pub open_timeout_seconds: u64,
+    /// How long a connection to a service is kept for the next request.
+    pub idle_timeout_seconds: u64,
+    /// How many of them are kept for one device.  With 0 every request has a
+    /// connection of its own.
+    pub idle_connections: usize,
+}
+
+impl Default for HttpForward {
+    fn default() -> Self {
+        Self {
+            // The device's own dial gives up at five seconds and says so.
+            open_timeout_seconds: 7,
+            // Below the five seconds after which Node closes an idle one.
+            idle_timeout_seconds: 4,
+            idle_connections: 8,
+        }
+    }
+}
+
+impl HttpForward {
+    const OPEN_TIMEOUT: RangeInclusive<u64> = 1..=60;
+    const IDLE_TIMEOUT: RangeInclusive<u64> = 1..=300;
+    /// What requests leave of the streams a device takes.
+    const IDLE_CONNECTIONS: RangeInclusive<usize> = 0..=16;
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        if !Self::OPEN_TIMEOUT.contains(&self.open_timeout_seconds) {
+            return Err(ConfigError(
+                "public.http_forward.open_timeout_seconds must be 1..=60",
+            ));
+        }
+        if !Self::IDLE_TIMEOUT.contains(&self.idle_timeout_seconds) {
+            return Err(ConfigError(
+                "public.http_forward.idle_timeout_seconds must be 1..=300",
+            ));
+        }
+        if !Self::IDLE_CONNECTIONS.contains(&self.idle_connections) {
+            return Err(ConfigError(
+                "public.http_forward.idle_connections must be 0..=16",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn open_timeout(&self) -> Duration {
+        Duration::from_secs(self.open_timeout_seconds)
+    }
+
+    pub(crate) fn idle_timeout(&self) -> Duration {
+        Duration::from_secs(self.idle_timeout_seconds)
     }
 }
 
@@ -154,6 +217,7 @@ impl ServiceConfig {
             }
             cloudfront.validate()?;
         }
+        self.http_forward.validate()?;
         if let Some(header) = &self.client_ip_header {
             if self.tls_cert_chain.is_some() {
                 return Err(ConfigError(
@@ -253,6 +317,49 @@ mod tests {
             "home.example.com",
         ] {
             assert_eq!(config.label_of(foreign), None, "{foreign}");
+        }
+    }
+
+    #[test]
+    fn forwarding_has_defaults_and_bounds() {
+        let forward = |extra: &str| config(&format!("[http_forward]\n{extra}"));
+        let defaults = HttpForward {
+            open_timeout_seconds: 7,
+            idle_timeout_seconds: 4,
+            idle_connections: 8,
+        };
+        assert_eq!(config("").http_forward, defaults);
+        let one = forward("idle_timeout_seconds = 60");
+        one.validate().unwrap();
+        assert_eq!(
+            one.http_forward,
+            HttpForward {
+                idle_timeout_seconds: 60,
+                ..defaults
+            }
+        );
+        for (setting, good, bad) in [
+            ("open_timeout_seconds", [1, 60], &[0, 61][..]),
+            ("idle_timeout_seconds", [1, 300], &[0, 301]),
+            ("idle_connections", [0, 16], &[17]),
+        ] {
+            for value in good {
+                forward(&format!("{setting} = {value}")).validate().unwrap();
+            }
+            for value in bad {
+                let refused = forward(&format!("{setting} = {value}")).validate();
+                let said = refused.unwrap_err().to_string();
+                let range = format!("{}..={}", good[0], good[1]);
+                assert!(said.contains(setting) && said.ends_with(&range), "{said}");
+            }
+        }
+        for wrong in [
+            "idle_timeout = 4",
+            "idle_connections = -1",
+            "idle_timeout_seconds = \"4s\"",
+        ] {
+            let text = format!("domain = \"a.b\"\nstate_dir = \"/s\"\n[http_forward]\n{wrong}");
+            assert!(toml::from_str::<ServiceConfig>(&text).is_err(), "{wrong}");
         }
     }
 

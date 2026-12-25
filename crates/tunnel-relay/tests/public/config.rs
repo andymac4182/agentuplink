@@ -73,4 +73,6 @@ fn what_it_cannot_be_combined_with_is_said_before_anything_starts() {
     assert!(refusal(&same).contains("must differ"));
     let bad = format!("{relay}{}", T3_CONNECT.replace("t3.example.test", "T3"));
     assert!(refusal(&bad).contains("public.domain"));
+    let never = format!("{relay}{T3_CONNECT}[public.http_forward]\nidle_timeout_seconds = 0\n");
+    assert!(refusal(&never).contains("idle_timeout_seconds must be 1..=300"));
 }

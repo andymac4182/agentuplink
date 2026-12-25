@@ -47,7 +47,7 @@ pub mod tunnels;
 mod visit;
 
 pub use adapter::{Adapter, Opened};
-pub use config::{ConfigError, ServiceConfig};
+pub use config::{ConfigError, HttpForward, ServiceConfig};
 pub use keys::{KeysError, State};
 pub use operator::Operator;
 pub use service::{RelayAccess, Service, StartError};

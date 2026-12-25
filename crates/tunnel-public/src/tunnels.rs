@@ -55,9 +55,6 @@ pub const CONTROL_PATH: &str = "/v1/tunnel/control";
 /// expiry, so a token must outlast the longest stream by its own refresh.
 const TOKEN_HOURS: i64 = 25;
 const TOKEN_REFRESH_MINUTES: i64 = 30;
-/// Until the connector has dialed the service.  Its own dial gives up at five
-/// seconds.
-const OPEN_TIMEOUT: Duration = Duration::from_secs(7);
 const CREDENTIAL_YEARS: i64 = 30;
 /// The most the relay takes.
 pub const MAX_TUNNELS_PER_USER: usize = 64;
@@ -131,6 +128,8 @@ pub struct Relay {
     /// Consumer routes that take [`edge_verifier`]'s tokens.
     pub consumer: Router,
     pub edge_key: SigningKey,
+    /// Until the connector has dialed the service.
+    pub open_timeout: Duration,
 }
 
 /// One tenant's view of the relay.  Nothing here can name another tenant.
@@ -400,7 +399,11 @@ impl Tunnels {
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .body(body)
         .map_err(|_| TunnelError::Down)?;
-        match tokio::time::timeout(OPEN_TIMEOUT, self.relay.consumer.clone().oneshot(request)).await
+        match tokio::time::timeout(
+            self.relay.open_timeout,
+            self.relay.consumer.clone().oneshot(request),
+        )
+        .await
         {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(never)) => match never {},

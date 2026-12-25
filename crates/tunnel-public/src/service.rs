@@ -144,6 +144,7 @@ impl Service {
                 catalog,
                 consumer,
                 edge_key,
+                open_timeout: config.http_forward.open_timeout(),
             }),
             shares: Shares::new(max_devices),
             config,

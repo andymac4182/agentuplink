@@ -360,6 +360,38 @@ When the edge itself answers, the response has `agent-uplink-error`:
 
 An unknown name and an offline device are deliberately the same answer.
 
+### Timeouts and kept connections
+
+How a relay reaches the services is in a table of its own. Every setting is
+optional, and these are the defaults:
+
+```toml
+[public.http_forward]
+open_timeout_seconds = 7   # 1 to 60
+idle_timeout_seconds = 4   # 1 to 300
+idle_connections = 8       # 0 to 16
+```
+
+| Setting | What it does | When to change it |
+| --- | --- | --- |
+| `open_timeout_seconds` | How long a device has to connect to its service. After it, the answer is 504 `device_timeout`. | Raise it for devices far from the relay. A device gives up on its service after five seconds, so below six a service that does not answer shows as 504 and not 502. |
+| `idle_timeout_seconds` | How long a connection to a service stays open for the next request. | Keep it below the time after which the service closes an idle connection: five seconds for Node. Above it, more requests meet a closed connection, and a POST that does gets 502. |
+| `idle_connections` | How many idle connections each relay keeps for one device. With 0, every request opens one. | Lower it for a service that takes few connections. |
+
+A change needs a restart of the relay. In a cluster, give every relay the same
+values. A webhook has eight seconds for its whole delivery, whatever
+`open_timeout_seconds` says.
+
+These limits are fixed:
+
+| Limit | Why |
+| --- | --- |
+| A stream closes after 24 hours | It is a limit on the connection, not on one request as `deadline_seconds` of the relay's own `[http_forward]` is. A shorter one would cut requests off on a connection that is reused. |
+| A device's dial, 5 seconds, and a stalled stream, 10 minutes | They are the device's, or the same at both ends |
+| A TLS handshake, 10 seconds, a request's headers, 30 seconds, and 4,096 connections | They protect the listener that all tenants share |
+| The numbers under [Shares](#shares) | They add up to what a relay and a device admit |
+| A webhook's times and sizes | A waiting webhook is claimed for 30 seconds, which must outlast its delivery |
+
 ### Requests that wait
 
 A `POST` below an address's `--webhooks` path needs no sign-in. While the device

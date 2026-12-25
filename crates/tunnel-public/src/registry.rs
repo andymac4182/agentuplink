@@ -269,7 +269,11 @@ impl Registry {
         let tenant = Arc::new(Tenant {
             origin: service.config.origin(&settings.label),
             id: entry.id,
-            edge: Edge::new(tunnels.clone(), streams.clone()),
+            edge: Edge::new(
+                tunnels.clone(),
+                streams.clone(),
+                &service.config.http_forward,
+            ),
             tunnels,
             store,
             identity,

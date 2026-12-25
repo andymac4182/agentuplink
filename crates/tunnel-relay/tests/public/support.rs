@@ -140,19 +140,25 @@ impl Deployment {
     /// With more settings at the top of the relay's configuration.
     pub async fn with(settings: &str) -> Self {
         let edge = std::env::var_os("T3_CONNECT_TEST_CLOUDFRONT").is_some();
-        Self::build(settings, edge).await
+        Self::build(settings, "", edge).await
     }
 
     /// For a test that asks its relays itself, whatever is in front of others.
     pub async fn direct(settings: &str) -> Self {
-        Self::build(settings, false).await
+        Self::build(settings, "", false).await
     }
 
     pub async fn behind_cloudfront() -> Self {
-        Self::build("", true).await
+        Self::build("", "", true).await
     }
 
-    async fn build(settings: &str, edge: bool) -> Self {
+    /// With settings of `[public.http_forward]`, and no tenant yet.
+    pub async fn forwarding(settings: &str) -> Self {
+        let table = format!("[public.http_forward]\n{settings}");
+        Self::build("", &table, false).await
+    }
+
+    async fn build(settings: &str, tables: &str, edge: bool) -> Self {
         let _ = tunnel_identity::install_process_crypto_provider();
         let redis = std::env::var("TUNNEL_CATALOG_REDIS_URL")
             .expect("these tests require TUNNEL_CATALOG_REDIS_URL");
@@ -200,6 +206,7 @@ tls_cert_chain = "{directory}/server.pem"
 tls_private_key = "{directory}/server-key.pem"
 state_dir = "{directory}/state"
 {table}
+{tables}
 "#,
             table = edge.as_ref().map_or("", cloudfront::Origin::table),
             directory = directory.display(),
