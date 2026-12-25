@@ -1,8 +1,8 @@
-// Runs T3 Code itself against a relay built from this checkout, with people
-// who sign in at a real OpenID provider: T3 Code's relay test, its host
-// (`t3 serve`) and its client library, unmodified.
+// Runs T3 Code itself against a relay built from this checkout: T3 Code's
+// relay test, its host (`t3 serve`) and its client library, unmodified.  Its
+// people sign in at a real OpenID provider, or with passkeys without one.
 //
-//   node scripts/t3-connect/verify.mjs T3CODE_CHECKOUT OIDC_PROVIDER
+//   node scripts/t3-connect/verify.mjs T3CODE_CHECKOUT [OIDC_PROVIDER]
 //
 // OIDC_PROVIDER is an installed `oidc-provider` package (tried with 9.16.3):
 // `npm install oidc-provider` in a directory of its own, then
@@ -18,15 +18,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
 
-import { signInAtProvider } from "./browser.mjs";
 import { EMAIL, Stack } from "./stack.mjs";
 
 const run = promisify(execFile);
 const [t3code, provider] = process.argv.slice(2).map((argument) => path.resolve(argument));
 const root = path.resolve(import.meta.dirname, "../..");
 const redis = process.env.TUNNEL_CATALOG_REDIS_URL;
-if (!provider || !redis) {
-  console.error("usage: TUNNEL_CATALOG_REDIS_URL=redis://... verify.mjs T3CODE_CHECKOUT OIDC_PROVIDER");
+if (!t3code || !redis) {
+  console.error("usage: TUNNEL_CATALOG_REDIS_URL=redis://... verify.mjs T3CODE_CHECKOUT [OIDC_PROVIDER]");
   process.exit(2);
 }
 const binaries = process.env.T3_CONNECT_CHECK_BINARIES ?? path.join(root, "target/debug");
@@ -204,7 +203,7 @@ try {
         code_challenge_method: "S256",
       });
       const first = await browser.visit(`${stack.relayUrl}/oauth/authorize?${query}`);
-      const question = await signInAtProvider(browser, first, EMAIL);
+      const question = await stack.asPerson(browser, first);
       const answer = await fetch(await browser.leave(question, { answer: "yes" }));
       assert.equal(answer.status, 200);
     });
@@ -220,7 +219,7 @@ try {
       const first = await browser.submit(page, {
         user_code: page.body.match(/value="([A-Z]{4}-[A-Z]{4})"/)[1],
       });
-      const question = await signInAtProvider(browser, first, EMAIL);
+      const question = await stack.asPerson(browser, first);
       const answer = await browser.submit(question, { answer: "yes" });
       assert.match(answer.body, /The machine is signed in/);
     });

@@ -6,6 +6,9 @@ label = "home"
 # What people see when they sign in.
 name = "Our machines"
 
+# People can also sign in with passkeys that the relay keeps. Add [passkeys],
+# or use it in place of [provider] and [access].
+
 [provider]
 # Any OpenID Connect issuer. Register https://home.<domain>/oauth/callback
 # there as the redirect address.

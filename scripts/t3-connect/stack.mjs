@@ -1,6 +1,8 @@
 // A relay built from this checkout that serves T3 Connect to one tenant, on
-// loopback, and a real OpenID provider its people sign in with: the
-// `oidc-provider` package, which knows nothing of T3 Connect.
+// loopback.  Its people sign in with a real OpenID provider, the
+// `oidc-provider` package, which knows nothing of T3 Connect; or, without
+// one, with passkeys the relay keeps.
+import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
@@ -11,6 +13,7 @@ import * as tls from "node:tls";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
+import { Authenticator, runScript } from "./authenticator.mjs";
 import { Browser, signInAtProvider } from "./browser.mjs";
 
 export const EMAIL = "check@example.test";
@@ -75,7 +78,7 @@ export class Stack {
     this.port = await freePort();
     this.relayUrl = `https://${TENANT}.${DOMAIN}:${this.port}`;
     this.config = this.#write("relay.toml", await this.#relay());
-    const issuer = await this.#startProvider();
+    const issuer = this.provider && (await this.#startProvider());
     this.proxy = `http://127.0.0.1:${await this.#serve(this.#proxy())}`;
     await this.#operate("init");
     fs.mkdirSync(path.join(this.directory, "state/secrets"), { recursive: true });
@@ -90,10 +93,35 @@ export class Stack {
     );
     for (let attempt = 0; ; attempt += 1) {
       const { status } = await this.browser().visit(`${this.relayUrl}/health`);
-      if (status === 200) return;
+      if (status === 200) break;
       if (attempt === 50) throw new Error(`the tenant is not served: ${status}`);
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
+    if (!this.provider) await this.#invite();
+  }
+
+  /** Open the link an operator sends, and add a passkey. */
+  async #invite() {
+    const person = ["--label", TENANT, "--person", "check", "--email", EMAIL];
+    const invited = await this.#operate("invite", ...person);
+    const address = invited.match(/https:\S+/)[0];
+    this.authenticator = new Authenticator(new URL(address).origin);
+    const browser = this.browser();
+    const first = await browser.visit(address);
+    const offer = await browser.submit(first, await runScript(first, { address }));
+    const added = await browser.submit(offer, await this.#press(offer));
+    assert.match(added.body, /Your passkey is added/);
+  }
+
+  async #press(page) {
+    const { authenticator } = this;
+    return await runScript(page, { address: page.url, authenticator, press: true });
+  }
+
+  /** From the first page of a sign-in to the one that asks for a yes. */
+  async asPerson(browser, page) {
+    if (this.provider) return await signInAtProvider(browser, page, EMAIL);
+    return await browser.submit(page, await this.#press(page));
   }
 
   get ca() {
@@ -137,9 +165,9 @@ state_dir = "${this.directory}/state"
   }
 
   #tenant(issuer) {
-    return `label = "${TENANT}"
-name = "The check's server"
-[provider]
+    const tenant = `label = "${TENANT}"\nname = "The check's server"\n`;
+    if (!issuer) return `${tenant}[passkeys]\n`;
+    return `${tenant}[provider]
 issuer = "${issuer}"
 client_id = "agentuplink"
 client_secret_file = "client"
@@ -251,7 +279,7 @@ emails = ["${EMAIL}"]
     });
     const browser = this.browser();
     const page = await browser.visit(`${this.relayUrl}/oauth/authorize?${query}`);
-    const asked = await signInAtProvider(browser, page, EMAIL);
+    const asked = await this.asPerson(browser, page);
     const back = new URL(await browser.leave(asked, { answer: "yes" }));
     if (back.searchParams.get("state") !== state) throw new Error(`answered with ${back}`);
     const answer = await browser.post(`${this.relayUrl}/oauth/token`, {
