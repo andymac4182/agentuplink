@@ -5,7 +5,7 @@
 
 use tunnel_protocol::rotation::RotationPhase;
 use tunnel_protocol::rotation_control::{FenceSnapshot, RotateFrozen, StreamFence};
-use tunnel_protocol::{ControlMessage, Direction, FrameKind};
+use tunnel_protocol::{ControlMessage, Direction, Frame, FrameKind};
 
 use super::super::{CarrierKey, ControlOutbound, RotationStart, queue_control};
 use super::{
@@ -392,4 +392,44 @@ async fn an_owed_final_aborted_ends_the_session_at_the_deadline() {
     };
     assert_eq!(poll(deadline_ms - 1), None);
     assert_eq!(poll(deadline_ms), Some("ROTATION_DEADLINE_EXPIRED"));
+}
+
+fn refusals(fixture: &FreezeFixture) -> u64 {
+    fixture
+        .session()
+        .queue_budget
+        .pressure()
+        .control_refusals
+        .load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// A busy exit sends thousands of frames each second. A message that the full
+/// queue refused is not built, counted and logged again for each of them.
+#[tokio::test]
+async fn inbound_frames_do_not_retry_a_refused_message_in_a_full_queue() {
+    let mut fixture = committing("queue-retire-frames").await;
+    let fillers = fill_control(&fixture, 0);
+    let before = refusals(&fixture);
+    fixture.send_connector_committed().await;
+    assert!(fixture.rotation().retire_message_id.is_empty());
+    assert_eq!(refusals(&fixture), before + 1);
+
+    let ack = Frame::ack(1, fixture.attempt.new_generation, STREAM_ID, 0)
+        .encode()
+        .expect("ACK encodes");
+    let carrier = fixture.candidate_carrier.clone();
+    for _ in 0..100 {
+        fixture
+            .actor
+            .inbound_data(carrier.clone(), ack.clone())
+            .await;
+    }
+    fixture.actor.tick().await;
+    assert!(fixture.session_alive());
+    assert_eq!(refusals(&fixture), before + 1, "refused and counted once");
+
+    // With a free place, the next frame sends it. It need not wait for a tick.
+    read_fillers(&mut fixture, fillers);
+    fixture.actor.inbound_data(carrier, ack).await;
+    assert_eq!(names(&fixture.drain_control()), ["RETIRE"]);
 }

@@ -4676,6 +4676,9 @@ struct RotationRuntime {
     /// connector's.  Each is recorded once and dropped only with the attempt.
     fences: RotationFences,
     replayed_frames: u64,
+    /// The size of the phase message that the control queue refused last, so
+    /// that it is built again only when it fits. Every inbound frame asks.
+    refused_control_bytes: Option<usize>,
     pending_ticket: Option<PendingCatalogTicket>,
     journal: ControlJournal,
     /// The carrier has closed and writes are frozen. No recovery roster
@@ -8662,6 +8665,7 @@ impl RelayActor {
                     tombstones: VecDeque::new(),
                     fences: crate::actor::RotationFences::default(),
                     replayed_frames: 0,
+                    refused_control_bytes: None,
                     pending_ticket: None,
                     journal: ControlJournal::new(
                         tunnel_protocol::control_journal::MAX_JOURNAL_ENTRIES,
@@ -14677,6 +14681,13 @@ impl RelayActor {
         }
         let http_diagnostics = self.http_forward_diagnostics.clone();
         self.with_rotation_mut(key, |session, rotation| {
+            if rotation
+                .refused_control_bytes
+                .is_some_and(|bytes| !Self::control_queue_fits(session, bytes))
+            {
+                // Refused, counted and reported before.
+                return Ok(());
+            }
             let status = rotation.state.status();
             if status.phase == RotationPhase::Retiring {
                 return Self::queue_owed_rotation_retire(session, rotation);
@@ -14698,7 +14709,7 @@ impl RelayActor {
                 let message = wire::rotate_frozen(&source, attempt, snapshot);
                 let encoded = Self::encode_control_for_session(session, &message)
                     .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
-                let slot = Self::rotation_control_slot(session, encoded)?;
+                let slot = Self::rotation_control_slot(session, rotation, encoded)?;
                 Self::complete_rotation_reply(rotation, &message, slot.text())
                     .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
                 slot.send();
@@ -14786,7 +14797,7 @@ impl RelayActor {
                 let message = wire::rotate_drained(&source, attempt, proof);
                 let encoded = Self::encode_control_for_session(session, &message)
                     .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
-                let slot = Self::rotation_control_slot(session, encoded)?;
+                let slot = Self::rotation_control_slot(session, rotation, encoded)?;
                 Self::complete_rotation_reply(rotation, &message, slot.text())
                     .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
                 rotation.state = proven;
@@ -14830,7 +14841,7 @@ impl RelayActor {
                 let message = wire::rotate_commit(&source, attempt, &rotation.snapshot_id, refs);
                 let encoded = Self::encode_control_for_session(session, &message)
                     .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
-                let slot = Self::rotation_control_slot(session, encoded)?;
+                let slot = Self::rotation_control_slot(session, rotation, encoded)?;
                 Self::complete_rotation_reply(rotation, &message, slot.text())
                     .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
                 rotation.state = committed;
@@ -14861,12 +14872,22 @@ impl RelayActor {
 
     /// Reserve the place in the control queue for one encoded rotation
     /// message, before the journal or the state records it as sent.
-    fn rotation_control_slot(
-        session: &DeviceSession,
+    fn rotation_control_slot<'a>(
+        session: &'a DeviceSession,
+        rotation: &mut RotationRuntime,
         encoded: String,
-    ) -> Result<ControlSlot<'_>, tunnel_protocol::rotation::RotationError> {
-        reserve_control_slot(&session.control_tx, &session.queue_budget, encoded)
-            .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)
+    ) -> Result<ControlSlot<'a>, tunnel_protocol::rotation::RotationError> {
+        let bytes = encoded.len();
+        let slot = reserve_control_slot(&session.control_tx, &session.queue_budget, encoded);
+        rotation.refused_control_bytes = slot.is_err().then_some(bytes);
+        slot.map_err(|_| tunnel_protocol::rotation::RotationError::Closed)
+    }
+
+    /// Whether the control queue has a place and `bytes` free. Only a look,
+    /// so it counts no refusal.
+    fn control_queue_fits(session: &DeviceSession, bytes: usize) -> bool {
+        let budget = &session.queue_budget;
+        session.control_tx.capacity() > 0 && budget.used().saturating_add(bytes) <= budget.limit
     }
 
     /// Queue the RETIRE of an activated candidate unless it is already out.
@@ -14894,7 +14915,7 @@ impl RelayActor {
         let message = wire::rotate_retire(source, attempt, &rotation.snapshot_id);
         let encoded = Self::encode_rotation_control(rotation, &message)
             .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
-        let slot = Self::rotation_control_slot(session, encoded)?;
+        let slot = Self::rotation_control_slot(session, rotation, encoded)?;
         Self::complete_rotation_reply(rotation, &message, slot.text())
             .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
         slot.send();
@@ -15154,6 +15175,7 @@ impl RelayActor {
         rotation.frozen_message_id.clear();
         rotation.commit_message_id.clear();
         rotation.retire_message_id.clear();
+        rotation.refused_control_bytes = None;
         // The ABORTED pin is dropped by the `rotation.abort.reset()` every
         // caller pairs with this.
         rotation.peer_pins.clear();
@@ -15624,7 +15646,7 @@ impl RelayActor {
             };
             let encoded = Self::encode_rotation_control(rotation, &message)
                 .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
-            let slot = Self::rotation_control_slot(session, encoded)?;
+            let slot = Self::rotation_control_slot(session, rotation, encoded)?;
             match Self::complete_rotation_reply(rotation, &message, slot.text()) {
                 Ok(()) => {}
                 // A deadline-forced retirement, or a COMPLETE that a full
@@ -16426,7 +16448,7 @@ impl RelayActor {
             };
             let encoded = Self::encode_rotation_control(rotation, &response)
                 .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
-            let slot = Self::rotation_control_slot(session, encoded)?;
+            let slot = Self::rotation_control_slot(session, rotation, encoded)?;
             Self::complete_rotation_reply(rotation, &response, slot.text())
                 .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
             slot.send();
@@ -32748,6 +32770,7 @@ mod stream_identity_tests {
             tombstones: VecDeque::new(),
             fences: crate::actor::RotationFences::default(),
             replayed_frames: 0,
+            refused_control_bytes: None,
             pending_ticket: None,
             journal: ControlJournal::new(128, 4 * 1024 * 1024, now, deadline)
                 .expect("test journal"),
