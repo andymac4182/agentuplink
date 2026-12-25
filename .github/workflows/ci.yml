@@ -129,6 +129,7 @@ jobs:
         run: |
           python3 -I -B deploy/test_check_deployment.py
           python3 -I -B deploy/fly/test-deploy.py
+          python3 -I -B scripts/test_check_demo_alive.py
           python3 -I -B deploy/aws/test-cluster.py
       # This uses disposable synthetic PKI, an isolated Docker network and
       # an AOF volume. It builds the actual deployment Dockerfiles, provisions

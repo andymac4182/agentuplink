@@ -1,0 +1,63 @@
+# Task row DEP-28: ask each hosted demo relay whether it is ready, every 15
+# minutes, from outside.
+#
+# Why: the AWS demo's relay was down from 2026-12-24 to 2026-12-26 and
+# nothing noticed.  The page in front of it kept answering 200.
+#
+# A scheduled run that fails mails the person GitHub has on record for the
+# schedule; that mail is the alarm.  It repeats every 15 minutes until the
+# relay answers again.
+#
+# Needs no secret and no cloud access: two plain GET requests, as any caller
+# could send.  The Fly relay's certificate comes from a private authority, so
+# its chain is not checked; the answer still has to be the relay's own.
+#
+# Limits: GitHub may start a scheduled run late, and stops schedules after 60
+# days without a commit.  This does not send a request through a relay to a
+# connected machine; that needs a credential and is not here.
+name: demo alive
+
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: demo-alive
+  cancel-in-progress: false
+
+jobs:
+  readiness:
+    name: Hosted demo relays answer ready
+    # The addresses are this project's demos; a fork has no use for it.
+    if: github.repository == 'andymac4182/agentuplink'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/check-demo-alive.py
+          sparse-checkout-cone-mode: false
+      - name: Ask both relays
+        run: |
+          set -euo pipefail
+          status=0
+          python3 -I -B scripts/check-demo-alive.py \
+            https://demo.agentuplink.dev:8443/readyz \
+            --private-ca https://agentuplink-relay.fly.dev/readyz \
+            | tee "$RUNNER_TEMP/demo-alive.txt" || status=$?
+          {
+            echo '### Hosted demo relays'
+            echo
+            echo '```text'
+            cat "$RUNNER_TEMP/demo-alive.txt"
+            echo '```'
+            echo
+            echo 'A relay that refuses Redis after a restart: [docs/operator.md](https://github.com/andymac4182/agentuplink/blob/main/docs/operator.md), `rebind-redis-run`.'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"

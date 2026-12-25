@@ -80,6 +80,12 @@ scrapes the relay, which neither platform profile sets up yet (DEP-06).
 Until then the start-up lines, the preflight checks and that daily workflow
 are the warnings.
 
+Whether the hosted demo relays answer at all is asked from outside every 15
+minutes by `.github/workflows/demo-alive.yml`: `GET /readyz` on each, with no
+credential. A failed run mails the person GitHub has on record for the
+schedule. It proves that a relay serves and can use its Redis, not that a
+request reaches a connected machine.
+
 To ask a relay whether it would start with the credentials on a host, run
 `tunnel-relay check-credentials --config PATH` with the version you are
 about to install. It loads the serving certificates and keys as `serve`
