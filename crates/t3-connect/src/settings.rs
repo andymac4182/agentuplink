@@ -23,6 +23,20 @@ pub struct T3Settings {
     /// Code's apps have when nothing in them is changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clerk: Option<ClerkSettings>,
+    /// Where alerts go that a machine encrypted for a phone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_push: Option<SealedPushSettings>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SealedPushSettings {
+    /// The origin of the T3 Connect server that can push to T3 Code's app: the
+    /// one the app was built with.
+    pub gateway: String,
+    /// PEM in the secrets directory, trusted in place of the public CAs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -64,6 +78,9 @@ impl T3Settings {
         if let Some(url) = &mut self.web_app_url {
             *url = web_origin(url)?;
         }
+        if let Some(sealed_push) = &mut self.sealed_push {
+            sealed_push.normalize()?;
+        }
         if let Some(clerk) = &mut self.clerk {
             clerk.normalize()?;
             let by_address = clerk.secret_key_file.is_some() && tenant.access.by_address();
@@ -92,6 +109,30 @@ fn web_origin(value: &str) -> Result<String, String> {
         return Err(refused());
     }
     Ok(origin)
+}
+
+impl SealedPushSettings {
+    fn normalize(&mut self) -> Result<(), String> {
+        let what = "adapter.sealed_push.gateway";
+        let origin = https_url(&self.gateway, what)?
+            .origin()
+            .ascii_serialization();
+        if self.gateway.trim_end_matches('/').to_ascii_lowercase() != origin {
+            return Err(format!("{what} must be an https origin, without a path"));
+        }
+        self.gateway = origin;
+        if self
+            .ca_file
+            .as_deref()
+            .is_some_and(|file| !is_file_name(file))
+        {
+            return Err(
+                "adapter.sealed_push.ca_file must be the name of a file in the secrets directory"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 impl ClerkSettings {
@@ -152,6 +193,32 @@ mod tests {
         assert!(read(access, CLERK).is_err());
         assert!(read(access, &format!("{CLERK}secret_key_file = \"key\"\n")).is_ok());
         assert!(read(access, &format!("{CLERK}secret_key_file = \"../key\"\n")).is_err());
+    }
+
+    #[test]
+    fn a_push_gateway_is_an_https_origin() {
+        let with = |gateway: &str| {
+            let users = format!("{CLERK}users = [\"user_1\"]\n");
+            read(
+                "",
+                &format!("{users}[sealed_push]\ngateway = \"{gateway}\"\n"),
+            )
+        };
+        // As T3 Code spells the address it compares this with.
+        let settings = with("https://Push.example.test/").unwrap();
+        assert_eq!(
+            settings.sealed_push.unwrap().gateway,
+            "https://push.example.test"
+        );
+        for refused in [
+            "http://push.example.test",
+            "https://push.example.test/path",
+            "https://push.example.test?a=b",
+            "https://me@push.example.test",
+            "push.example.test",
+        ] {
+            assert!(with(refused).is_err(), "{refused}");
+        }
     }
 
     #[test]

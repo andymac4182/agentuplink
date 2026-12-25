@@ -7,6 +7,7 @@ use tunnel_public::{Tenant, jwt::SigningKey};
 use crate::{
     contract::{error::ApiError, wire::ManagedEndpoint},
     records::{Environment, Records, TunnelOwner},
+    sealed_push::Gateway,
 };
 
 pub(crate) struct App {
@@ -15,6 +16,7 @@ pub(crate) struct App {
     pub(crate) mint: SigningKey,
     pub(crate) store: Records,
     pub(crate) web_app_url: Option<String>,
+    pub(crate) sealed_push: Option<Arc<Gateway>>,
 }
 
 impl Deref for App {
@@ -34,12 +36,17 @@ pub(crate) fn mint_key(tenant: &Tenant) -> Result<SigningKey, ApiError> {
 }
 
 impl App {
-    pub(crate) fn new(tenant: &Arc<Tenant>, web_app_url: Option<String>) -> Result<Self, ApiError> {
+    pub(crate) fn new(
+        tenant: &Arc<Tenant>,
+        web_app_url: Option<String>,
+        sealed_push: Option<Arc<Gateway>>,
+    ) -> Result<Self, ApiError> {
         Ok(Self {
             mint: mint_key(tenant)?,
             store: Records(tenant.store.clone()),
             tenant: tenant.clone(),
             web_app_url,
+            sealed_push,
         })
     }
 

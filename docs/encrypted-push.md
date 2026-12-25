@@ -1,7 +1,8 @@
 # Encrypted push alerts for T3 Connect
 
-Status: designed. T3 Code's fork has the relay's and the machine's parts. Agent Uplink's part
-([T3C-23](tasks.md)) and the phones' parts are not built, so nothing arrives this way yet.
+Status: Agent Uplink's part ([T3C-23](tasks.md)) is built and tested against a stand-in gateway. T3
+Code's fork has the gateway's and the machine's parts, and the iPhone's. Android's is not built. No
+alert has reached a real phone yet: that needs an Apple push key.
 
 ## The problem
 
@@ -60,16 +61,17 @@ but it is not protection from your own relay.
 | Only a linked machine may call it, with its environment credential | Otherwise the relay is an open sender |
 | The gateway's URL comes from the tenant's settings, never from the request | A request that named it could make the relay call any address |
 | It must be `https`, and redirects are not followed | The same |
-| Body at most 4 KiB. A limit for each machine and each tenant, and a bounded number in flight | One tenant must not use up the relay or the gateway's allowance |
+| Body at most 4 KiB. At most 120 a minute from a machine and 3,000 from a tenant, and 64 calls open for a tenant | One tenant must not use up the relay or the gateway's allowance |
 | The gateway gets the body alone: no account, machine or tenant | It needs none of them |
-| The gateway's `410` and `429` go back as they are. A timeout or a `5xx` is `503` | The machine stops at `410` and retries the rest for ten minutes |
-| The address and the sealed text are never logged. Each outcome has a counter, and the call to the gateway a latency histogram | Holding an address is enough to send to that phone |
-| Without a gateway it answers `404`, as today | The machine then says once that its server cannot pass alerts on |
+| The gateway's `410` and `429` go back as they are. Anything else it does wrong is `500`, as in T3 Code's contract | The machine stops at `410` and retries the rest for ten minutes |
+| The address and the sealed text are never logged. `tunnel_relay_t3_connect_sealed_push_total` counts each outcome, and `tunnel_relay_t3_connect_push_gateway_milliseconds` is a histogram of the calls. An outage is one line in the log, and its end another | Holding an address is enough to send to that phone |
+| Without a gateway it answers `404` | The machine then says once that its server cannot pass alerts on |
 
 Nothing is queued in the relay. The machine keeps what was not taken and tries again, so a relay
 restart loses nothing and several relays need not agree.
 
-Discovery names the gateway. A phone turns alerts on only when that is the server its own build
+The tenant's file names the gateway ([how](t3-connect.md#encrypted-alerts-for-phones)), and discovery
+passes the name on as `t3_connect.sealed_push_gateway`. A phone turns alerts on only when that is the server its own build
 registers with, since another one cannot reach the app.
 
 ## Decisions to review

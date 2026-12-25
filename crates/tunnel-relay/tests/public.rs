@@ -20,6 +20,8 @@ mod links;
 mod passkeys;
 #[path = "public/provider.rs"]
 mod provider;
+#[path = "public/sealed_push.rs"]
+mod sealed_push;
 #[path = "public/sign_in.rs"]
 mod sign_in;
 #[path = "public/support.rs"]

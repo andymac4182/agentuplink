@@ -209,6 +209,15 @@ missing grants and expired authorization can be expected traffic. Alert only
 on targeted server-side or capacity symptoms, and keep the route/stage labels
 as the relay exposes them.
 
+### Encrypted phone alerts
+
+With T3 Connect, `tunnel_relay_t3_connect_sealed_push_total{outcome}` counts
+the alerts that machines asked to have passed on. A rising
+`gateway_unavailable` means that phones get none: the log names the gateway and
+says why. `gateway_rate_limited` is the gateway's own limit and `rate_limited`
+this relay's. `address_gone` is ordinary, from phones that signed out.
+`tunnel_relay_t3_connect_push_gateway_milliseconds` times the calls.
+
 ### Rotation and replay
 
 - `AgentUplinkRotationStalled` watches the fixed non-active phases

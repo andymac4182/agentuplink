@@ -394,16 +394,21 @@ impl Operator {
             let _ = write!(text, "\n{}", adapter.guide(settings, &table.table, &origin));
         }
         let secrets = self.config.secrets_dir();
-        if let Ok(Parts {
-            provider: Some(provider),
-            ..
-        }) = Parts::read(settings.clone(), &self.adapters, &secrets)
+        let Ok(parts) = Parts::read(settings.clone(), &self.adapters, &secrets) else {
+            return text.trim_end().to_owned();
+        };
+        if let Some(provider) = &parts.provider
             && let Err(error) = provider.check().await
         {
             let _ = write!(
                 text,
                 "\n\nWarning: the identity provider cannot be used from here now: {error}"
             );
+        }
+        if let Some(adapter) = &parts.adapter
+            && let Some(warning) = adapter.warning().await
+        {
+            let _ = write!(text, "\n\nWarning: {warning}");
         }
         text.trim_end().to_owned()
     }

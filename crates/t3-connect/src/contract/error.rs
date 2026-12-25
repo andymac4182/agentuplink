@@ -73,9 +73,13 @@ pub enum ApiError {
     HostRequestNotFound,
     HostRequestConflict(HostRequestStatus),
     HostRequestRateLimited,
+    /// A phone no longer takes alerts at this address.
+    SealedPushAddressGone,
+    SealedPushRateLimited,
     /// Redis did not answer or refused.
     Store,
-    /// An identity provider this server depends on did not answer.
+    /// Another server this one depends on, such as an identity provider or a
+    /// push gateway, did not answer.
     Upstream,
     Internal,
 }
@@ -92,7 +96,10 @@ impl ApiError {
             Self::LinkLimit { .. } | Self::ConnectNotAuthorized(_) => 403,
             Self::EndpointRequestFailed { .. } | Self::EndpointResponseInvalid => 502,
             Self::EndpointTimedOut => 504,
-            Self::PublishRateLimited { .. } | Self::HostRequestRateLimited => 429,
+            Self::PublishRateLimited { .. }
+            | Self::HostRequestRateLimited
+            | Self::SealedPushRateLimited => 429,
+            Self::SealedPushAddressGone => 410,
             Self::DeviceNotRegistered | Self::HostRequestNotFound => 404,
             Self::HostRequestConflict(_) => 409,
             Self::Store | Self::Upstream | Self::Internal => 500,
@@ -245,6 +252,20 @@ impl ApiError {
                 (
                     "RelayHostRequestRateLimitedError",
                     "host_request_rate_limited",
+                ),
+                Value::Null,
+            ),
+            Self::SealedPushAddressGone => (
+                (
+                    "RelaySealedPushAddressGoneError",
+                    "sealed_push_address_gone",
+                ),
+                Value::Null,
+            ),
+            Self::SealedPushRateLimited => (
+                (
+                    "RelaySealedPushRateLimitedError",
+                    "sealed_push_rate_limited",
                 ),
                 Value::Null,
             ),

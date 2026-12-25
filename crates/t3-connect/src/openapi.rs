@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 
 /// Every operation of the contract, its paths written as the contract's own
 /// document writes them.
-const OPERATIONS: [(&str, &[&str]); 37] = [
+const OPERATIONS: [(&str, &[&str]); 38] = [
     ("/health", &["get"]),
     ("/v1/cloud-mint-keys", &["get"]),
     ("/.well-known/oauth-authorization-server", &["get"]),
@@ -57,6 +57,7 @@ const OPERATIONS: [(&str, &[&str]); 37] = [
         &["post"],
     ),
     ("/v1/environments/{environmentId}/hooks/wake", &["post"]),
+    ("/v1/sealed-push/messages", &["post"]),
     ("/v1/host-requests", &["post"]),
     ("/v1/host-requests/{requestId}/poll", &["post"]),
     ("/v1/host-requests/{requestId}/cancel", &["post"]),

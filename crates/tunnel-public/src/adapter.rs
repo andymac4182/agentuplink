@@ -83,6 +83,11 @@ pub trait Opened: Send + Sync {
     /// Keys that cannot be used.
     fn router(&self, tenant: &Arc<Tenant>) -> Result<Router, String>;
 
+    /// What cannot be used from here now, for the operator who sets it up.
+    fn warning(&self) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async { None })
+    }
+
     /// Whether the adapter gives out names of this form, so that nobody else
     /// may ask for one.
     fn keeps_name(&self, _name: &str) -> bool {

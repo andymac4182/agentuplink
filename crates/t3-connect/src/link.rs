@@ -270,6 +270,18 @@ pub(crate) async fn authenticate_environment(
     token: &str,
     environment_id: &str,
 ) -> Result<EnvironmentOwner, ApiError> {
+    let owner = authenticate_credential(app, token).await?;
+    if owner.environment_id != environment_id {
+        return Err(ApiError::Auth(AuthReason::NotAuthorized));
+    }
+    Ok(owner)
+}
+
+/// The machine that a credential was given to, whichever it is.
+pub(crate) async fn authenticate_credential(
+    app: &App,
+    token: &str,
+) -> Result<EnvironmentOwner, ApiError> {
     let invalid = ApiError::Auth(AuthReason::InvalidBearer);
     let (digest, secret) = token
         .strip_prefix(CREDENTIAL_PREFIX)
@@ -280,7 +292,7 @@ pub(crate) async fn authenticate_environment(
     let presented = base64url(&sha256(secret.as_bytes()));
     verify_slices_are_equal(presented.as_bytes(), owner.credential.0.as_bytes())
         .map_err(|_| invalid)?;
-    if owner.environment_id != environment_id || !app.identity.is_allowed(&owner.user_id).await? {
+    if !app.identity.is_allowed(&owner.user_id).await? {
         return Err(ApiError::Auth(AuthReason::NotAuthorized));
     }
     Ok(owner)

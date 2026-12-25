@@ -21,6 +21,7 @@ mod host_requests;
 mod link;
 mod openapi;
 pub mod records;
+mod sealed_push;
 mod settings;
 mod tokens;
 
@@ -39,10 +40,12 @@ use tunnel_public::{
     store::{HeldRequest, Store, StoreError},
 };
 
-pub use settings::{ClerkSettings, T3Settings};
+pub use sealed_push::{SealedPushMetrics, sealed_push_metrics};
+pub use settings::{ClerkSettings, SealedPushSettings, T3Settings};
 
 use clerk::Clerk;
 use records::Records;
+use sealed_push::Gateway;
 
 /// The adapter a tenant's file names as `t3-connect`.
 pub struct T3Connect;
@@ -50,6 +53,7 @@ pub struct T3Connect;
 struct OpenT3Connect {
     settings: T3Settings,
     clerk: Option<Arc<Clerk>>,
+    sealed_push: Option<Arc<Gateway>>,
 }
 
 fn read(table: &Map<String, Value>) -> Result<T3Settings, String> {
@@ -83,7 +87,16 @@ impl Adapter for T3Connect {
             .clone()
             .map(|clerk| Clerk::new(clerk, secrets).map(Arc::new))
             .transpose()?;
-        Ok(Arc::new(OpenT3Connect { settings, clerk }))
+        let sealed_push = settings
+            .sealed_push
+            .as_ref()
+            .map(|gateway| Gateway::new(gateway, secrets).map(Arc::new))
+            .transpose()?;
+        Ok(Arc::new(OpenT3Connect {
+            settings,
+            clerk,
+            sealed_push,
+        }))
     }
 
     fn forget<'a>(
@@ -123,7 +136,10 @@ impl Opened for OpenT3Connect {
     }
 
     fn discovery(&self, tenant: &TenantSettings) -> Map<String, Value> {
-        let about = json!({ "version": 1, "name": tenant.name, "push_notifications": false });
+        let mut about = json!({ "version": 1, "name": tenant.name, "push_notifications": false });
+        if let Some(gateway) = &self.sealed_push {
+            about["sealed_push_gateway"] = gateway.origin().into();
+        }
         Map::from_iter([("t3_connect".to_owned(), about)])
     }
 
@@ -133,9 +149,19 @@ impl Opened for OpenT3Connect {
     }
 
     fn router(&self, tenant: &Arc<Tenant>) -> Result<Router, String> {
-        let app = app::App::new(tenant, self.settings.web_app_url.clone())
+        let web_app_url = self.settings.web_app_url.clone();
+        let app = app::App::new(tenant, web_app_url, self.sealed_push.clone())
             .map_err(|_| "the T3 Connect key cannot be used")?;
         Ok(api::router(Arc::new(app)))
+    }
+
+    fn warning(&self) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async {
+            let error = self.sealed_push.as_ref()?.check().await.err()?;
+            Some(format!(
+                "the push gateway cannot be used from here now: {error}"
+            ))
+        })
     }
 
     fn keeps_name(&self, name: &str) -> bool {

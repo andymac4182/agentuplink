@@ -93,6 +93,23 @@ email address, give `invite` their `--email`. After a stolen device, revoke it i
 T3 Code on each machine: an app that was connected has that machine's own token
 for an hour, and longer if it was paired there.
 
+### Encrypted alerts for phones
+
+Only a server with the app's own Apple and Google credentials can push to T3
+Code on a phone. Name that server, and machines can have alerts passed on that
+neither it nor this relay can read ([how](encrypted-push.md)):
+
+```toml
+[adapter.sealed_push]
+gateway = "https://push.example.com"
+# ca_file = "push-ca.pem"   # a private CA, in the secrets directory
+```
+
+It must be the T3 Connect server your build of the phone app was made with, and
+that server must have the change that takes encrypted alerts. The app turns
+alerts on only then. `tunnel-relay public add` and `update` warn when the
+gateway does not answer.
+
 ### With Clerk
 
 A tenant can also accept a Clerk application's tokens, which T3 Code's own apps
@@ -187,7 +204,7 @@ row in [the task tracker](tasks.md).
 
 | Part | What happens |
 | --- | --- |
-| Push notifications, Live Activities | Devices register and activity is kept and shown in the app, but nothing is sent to Apple or Google. That needs T3's app signing keys, or yours in your own build. [Encrypted alerts](encrypted-push.md) through a server that has them are designed. |
+| Push notifications, Live Activities | Devices register and activity is kept and shown in the app, but nothing is sent to Apple or Google. That needs T3's app signing keys, or yours in your own build. A tenant with a [push gateway](#encrypted-alerts-for-phones) has alerts passed on that only the phone can read. |
 | T3 Chat link | 501. It is a private agreement between T3's services. An app that is refused a machine at the limit still suggests a paid T3 Chat plan, which changes nothing here. |
 | Mobile telemetry, Clerk's account-deletion webhook | 501. Unlink a deleted user's machines first. |
 | Moving hosts to a new mint key | No manifests. |

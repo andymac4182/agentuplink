@@ -694,3 +694,25 @@ async fn m6c24_metrics_connections_beyond_the_cap_are_closed_at_accept() {
     cancel.cancel();
     task.await.expect("join").expect("serve");
 }
+
+#[cfg(feature = "t3-connect")]
+#[test]
+fn encrypted_alerts_are_counted_by_outcome_and_timed() {
+    let text = render_sealed_push(&t3_connect::SealedPushMetrics {
+        outcomes: vec![("delivered", 5), ("gateway_unavailable", 1)],
+        gateway_calls: vec![("50", 4), ("+Inf", 6)],
+        gateway_milliseconds: 9_000,
+    });
+    let samples: Vec<_> = text.lines().filter(|line| !line.starts_with('#')).collect();
+    assert_eq!(
+        samples,
+        [
+            "tunnel_relay_t3_connect_sealed_push_total{outcome=\"delivered\"} 5",
+            "tunnel_relay_t3_connect_sealed_push_total{outcome=\"gateway_unavailable\"} 1",
+            "tunnel_relay_t3_connect_push_gateway_milliseconds_bucket{le=\"50\"} 4",
+            "tunnel_relay_t3_connect_push_gateway_milliseconds_bucket{le=\"+Inf\"} 6",
+            "tunnel_relay_t3_connect_push_gateway_milliseconds_sum 9000",
+            "tunnel_relay_t3_connect_push_gateway_milliseconds_count 6",
+        ]
+    );
+}

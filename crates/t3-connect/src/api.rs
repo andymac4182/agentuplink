@@ -39,9 +39,10 @@ use crate::{
     apps,
     clerk::OPAQUE_PREFIX,
     environment, hooks, host_requests,
-    link::{self, TunnelClaim, authenticate_environment},
+    link::{self, TunnelClaim, authenticate_credential, authenticate_environment},
     openapi,
     records::EnvironmentOwner,
+    sealed_push::{self, SealedPush},
     tokens,
 };
 
@@ -256,6 +257,18 @@ impl FromRequestParts<Arc<App>> for LinkedEnvironment {
     }
 }
 
+/// As [`LinkedEnvironment`], for a route that does not name the machine.
+struct CredentialedEnvironment(EnvironmentOwner);
+
+impl FromRequestParts<Arc<App>> for CredentialedEnvironment {
+    type Rejection = Failure;
+
+    async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, Failure> {
+        let token = bearer(&parts.headers)?;
+        Ok(Self(authenticate_credential(app, token).await?))
+    }
+}
+
 pub(crate) fn router(app: Arc<App>) -> Router {
     let api = Router::new()
         .route("/health", get(health))
@@ -332,6 +345,10 @@ pub(crate) fn router(app: Arc<App>) -> Router {
         .route(
             "/v1/environments/{environment_id}/hooks/wake",
             post(wake_hooks),
+        )
+        .route(
+            "/v1/sealed-push/messages",
+            post(send_sealed_push).layer(DefaultBodyLimit::max(sealed_push::MAX_BODY)),
         )
         .route(
             "/v1/host-requests",
@@ -815,6 +832,24 @@ async fn publish_activity(
 ) -> ApiResult<Value> {
     activity::publish(&app, &owner, &thread_id, request).await?;
     Ok(Json(json!({ "ok": true, "deliveries": [] })))
+}
+
+/// The request names no machine, so its credential says which one it is.
+async fn send_sealed_push(
+    State(app): AppState,
+    CredentialedEnvironment(owner): CredentialedEnvironment,
+    Payload(message): Payload<SealedPush>,
+) -> Response {
+    let Some(gateway) = &app.sealed_push else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response();
+    };
+    if !message.is_well_formed() {
+        return invalid_request();
+    }
+    match sealed_push::forward(&app, gateway, &owner, &message).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(error) => Failure(error).into_response(),
+    }
 }
 
 async fn link_preferences(

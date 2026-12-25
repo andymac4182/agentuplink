@@ -1204,7 +1204,8 @@ async fn scrape(State(state): State<MetricsState>) -> Response {
             liveness: peer.relay_liveness().map(|liveness| liveness.diagnostics()),
         })
     });
-    let body = render(&MetricsInput {
+    #[cfg_attr(not(feature = "t3-connect"), expect(unused_mut))]
+    let mut body = render(&MetricsInput {
         ready,
         authority,
         clock,
@@ -1221,7 +1222,48 @@ async fn scrape(State(state): State<MetricsState>) -> Response {
         listeners: tunnel_transport::listener_fairness(),
         peer_routes,
     });
+    #[cfg(feature = "t3-connect")]
+    body.push_str(&render_sealed_push(&t3_connect::sealed_push_metrics()));
     ([(header::CONTENT_TYPE, CONTENT_TYPE)], body).into_response()
+}
+
+/// Encrypted alerts that T3 Connect passed on (task row T3C-23), for all
+/// tenants together.  Every label is a fixed word or a bucket's bound.
+#[cfg(feature = "t3-connect")]
+fn render_sealed_push(metrics: &t3_connect::SealedPushMetrics) -> String {
+    const OUTCOMES: &str = "tunnel_relay_t3_connect_sealed_push_total";
+    let mut out = Writer(String::new());
+    out.family(
+        OUTCOMES,
+        "counter",
+        "Encrypted phone alerts from linked machines, by what became of them.",
+    );
+    for (outcome, count) in &metrics.outcomes {
+        out.sample(OUTCOMES, &[("outcome", outcome)], *count);
+    }
+    out.family(
+        "tunnel_relay_t3_connect_push_gateway_milliseconds",
+        "histogram",
+        "How long push gateways took to answer.",
+    );
+    for (bound, count) in &metrics.gateway_calls {
+        out.sample(
+            "tunnel_relay_t3_connect_push_gateway_milliseconds_bucket",
+            &[("le", bound)],
+            *count,
+        );
+    }
+    out.sample(
+        "tunnel_relay_t3_connect_push_gateway_milliseconds_sum",
+        &[],
+        metrics.gateway_milliseconds,
+    );
+    out.sample(
+        "tunnel_relay_t3_connect_push_gateway_milliseconds_count",
+        &[],
+        metrics.gateway_calls.last().map_or(0, |(_, count)| *count),
+    );
+    out.0
 }
 
 #[cfg(test)]
