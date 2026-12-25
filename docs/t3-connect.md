@@ -634,7 +634,7 @@ row in [the task tracker](tasks.md).
 
 | Part | What happens |
 | --- | --- |
-| Push notifications, Live Activities | Devices register and activity is kept and shown in the app, but nothing is sent to Apple or Google. That needs T3's app signing keys, or yours in your own build. |
+| Push notifications, Live Activities | Devices register and activity is kept and shown in the app, but nothing is sent to Apple or Google. That needs T3's app signing keys, or yours in your own build. [Encrypted alerts](encrypted-push.md) through a server that has them are designed. |
 | T3 Chat link | 501. It is a private agreement between T3's services. An app that is refused a machine at the limit still suggests a paid T3 Chat plan, which changes nothing here. |
 | Mobile telemetry, Clerk's account-deletion webhook | 501. Unlink a deleted user's machines first. |
 | Moving hosts to a new mint key | No manifests. |
