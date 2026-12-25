@@ -171,10 +171,12 @@ try {
   let endpoint;
 
   await step("the relay has every operation of T3 Code's contract", async () => {
-    const { operations, missing: lacks, unknown } = await client("contract");
+    const { operations, missing: lacks, unknown: ours } = await client("contract");
     // Phones get their push addresses from the gateway that holds Apple's and
     // Google's credentials for T3 Code's app, not from here (docs/encrypted-push.md).
     const missing = lacks.filter((operation) => !operation.includes(" /v1/sealed-push/addresses"));
+    // A T3 Code from before managed phones does not have this one.
+    const unknown = ours.filter((operation) => operation !== "post /v1/client/managed-device");
     assert.deepEqual({ missing, unknown }, { missing: [], unknown: [] });
     return `${operations} operations`;
   });

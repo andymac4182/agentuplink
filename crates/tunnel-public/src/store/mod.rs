@@ -18,11 +18,13 @@ mod batch;
 mod directory;
 mod held;
 mod limits;
+mod managed_device;
 mod record;
 
 pub use batch::Batch;
 pub use directory::{Directory, TenantEntry, TenantState};
 pub use held::{HeldRequest, HoldOutcome, MAX_HELD, MAX_HELD_BYTES, MAX_HELD_PER_GROUP, Queued};
+pub use managed_device::{EnrollOutcome, EnrolledKey, MAX_MANAGED_DEVICES, ManagedDevice};
 pub use record::{Change, Record};
 
 use std::time::Duration;

@@ -305,6 +305,7 @@ fn same_access(one: &TenantSettings, other: &TenantSettings) -> bool {
     one.access == other.access
         && one.adapter == other.adapter
         && one.passkeys == other.passkeys
+        && one.managed_devices == other.managed_devices
         && one.key_generation == other.key_generation
         && provider(one) == provider(other)
 }

@@ -292,6 +292,9 @@ What CloudFront changes. T3 Code is the example, because it was tried:
 | `people --config … --label NAME` | Shows who was invited, and their passkeys. |
 | `remove-passkey --config … --label NAME --person NAME --passkey ID` | Removes a lost passkey and ends its person's sign-ins. |
 | `remove-person --config … --label NAME --person NAME` | Puts a person out and ends their addresses. Can be repeated if it was interrupted. |
+| `device-tokens --config … --label NAME (--device NAME \| --devices FILE)` | Prints a one-time token for one device, or for each line of a file, as CSV. For a tenant with [`[managed_devices]`](t3-connect.md#managed-phones). |
+| `devices --config … --label NAME` | Shows each device, whether it is enrolled, and its token's state. Never a token. |
+| `remove-device --config … --label NAME --device NAME` | Keeps a lost or retired device out from its next request. |
 
 Relays follow a change within seconds and need no restart. Putting someone out
 counts from the next request. The connections to the tenant's devices are

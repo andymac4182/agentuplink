@@ -198,6 +198,16 @@ pub(crate) fn consumer_refusals() -> BTreeMap<(&'static str, &'static str), u64>
     refusals
 }
 
+#[cfg(feature = "public")]
+fn managed_devices() -> Vec<(&'static str, u64)> {
+    tunnel_public::managed::outcomes().to_vec()
+}
+
+#[cfg(not(feature = "public"))]
+fn managed_devices() -> Vec<(&'static str, u64)> {
+    Vec::new()
+}
+
 pub(crate) struct SessionSockets {
     pub(crate) attached: u8,
     pub(crate) slots: u8,
@@ -314,6 +324,8 @@ pub(crate) struct MetricsInput<'a> {
     pub(crate) snapshot: &'a ActorMetrics,
     pub(crate) local_proxy: crate::http_forward_diagnostics::LocalProxyTotals,
     pub(crate) consumer_refusals: BTreeMap<(&'static str, &'static str), u64>,
+    /// What came of checks for managed devices, by outcome.
+    pub(crate) managed_devices: Vec<(&'static str, u64)>,
     /// The single relay actor's load (M6-C182, M6-C183).
     pub(crate) actor_load: crate::actor::ActorLoadSnapshot,
     /// The public listeners' pressure and turnover (M6-C193).
@@ -1110,6 +1122,21 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
         );
     }
 
+    if !input.managed_devices.is_empty() {
+        out.family(
+            "tunnel_relay_public_managed_devices_total",
+            "counter",
+            "Managed device checks of public tenants by fixed outcome (process-wide).",
+        );
+        for (outcome, count) in &input.managed_devices {
+            out.sample(
+                "tunnel_relay_public_managed_devices_total",
+                &[("outcome", outcome)],
+                *count,
+            );
+        }
+    }
+
     out.family(
         "tunnel_relay_peer_faults_total",
         "counter",
@@ -1218,6 +1245,7 @@ async fn scrape(State(state): State<MetricsState>) -> Response {
         snapshot: &snapshot,
         local_proxy: state.handle.http_forward_diagnostics().local_proxy_totals(),
         consumer_refusals: consumer_refusals(),
+        managed_devices: managed_devices(),
         actor_load: state.handle.actor_load(),
         listeners: tunnel_transport::listener_fairness(),
         peer_routes,

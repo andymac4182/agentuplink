@@ -136,7 +136,11 @@ impl Opened for OpenT3Connect {
     }
 
     fn discovery(&self, tenant: &TenantSettings) -> Map<String, Value> {
-        let mut about = json!({ "version": 1, "name": tenant.name, "push_notifications": false });
+        let managed = tenant
+            .managed_devices
+            .is_some_and(|managed| managed.required);
+        let mut about = json!({ "version": 1, "name": tenant.name, "push_notifications": false,
+            "managed_devices": managed });
         if let Some(gateway) = &self.sealed_push {
             about["sealed_push_gateway"] = gateway.origin().into();
         }

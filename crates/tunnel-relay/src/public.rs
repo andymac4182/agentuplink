@@ -224,7 +224,7 @@ pub async fn start_with_store(
 }
 
 /// What `tunnel-relay public` does.
-pub const USAGE: &str = "public init|list --config PATH | public check|add|update --config PATH --tenant PATH | public suspend|resume|remove|addresses|people --config PATH --label NAME | public remove-address --config PATH --label NAME --name ADDRESS | public invite --config PATH --label NAME --person NAME [--email ADDRESS] | public remove-person --config PATH --label NAME --person NAME | public remove-passkey --config PATH --label NAME --person NAME --passkey ID";
+pub const USAGE: &str = "public init|list --config PATH | public check|add|update --config PATH --tenant PATH | public suspend|resume|remove|addresses|people --config PATH --label NAME | public remove-address --config PATH --label NAME --name ADDRESS | public invite --config PATH --label NAME --person NAME [--email ADDRESS] | public remove-person --config PATH --label NAME --person NAME | public remove-passkey --config PATH --label NAME --person NAME --passkey ID | public device-tokens --config PATH --label NAME (--device NAME | --devices PATH) | public devices --config PATH --label NAME | public remove-device --config PATH --label NAME --device NAME";
 
 /// What follows a command, each flag at most once.
 #[derive(Default)]
@@ -272,10 +272,14 @@ pub async fn command(args: &[OsString]) -> Result<String, Box<dyn Error>> {
     let (needs, may): (&[&str], &[&str]) = match command {
         "init" | "list" => (&["--config"], &[]),
         "check" | "add" | "update" => (&["--config", "--tenant"], &[]),
-        "suspend" | "resume" | "remove" | "addresses" | "people" => (&["--config", "--label"], &[]),
+        "suspend" | "resume" | "remove" | "addresses" | "people" | "devices" => {
+            (&["--config", "--label"], &[])
+        }
         "remove-address" => (&["--config", "--label", "--name"], &[]),
         "invite" => (&["--config", "--label", "--person"], &["--email"]),
         "remove-person" => (&["--config", "--label", "--person"], &[]),
+        "device-tokens" => (&["--config", "--label"], &["--device", "--devices"]),
+        "remove-device" => (&["--config", "--label", "--device"], &[]),
         "remove-passkey" => (&["--config", "--label", "--person", "--passkey"], &[]),
         _ => return Err(usage().into()),
     };
@@ -286,6 +290,11 @@ pub async fn command(args: &[OsString]) -> Result<String, Box<dyn Error>> {
     if command == "init" {
         return init(config_path, &config).await;
     }
+    let devices = if command == "device-tokens" {
+        device_names(&arguments)?
+    } else {
+        Vec::new()
+    };
     let mut tenant = String::new();
     if needs.contains(&"--tenant") {
         let path = arguments.path("--tenant");
@@ -305,7 +314,7 @@ pub async fn command(args: &[OsString]) -> Result<String, Box<dyn Error>> {
             return Ok(format!("The settings of {} are valid.", settings.label));
         }
     }
-    change(public, &config, command, &tenant, &arguments)
+    change(public, &config, command, &tenant, &devices, &arguments)
         .await
         .map_err(plain)
 }
@@ -314,12 +323,33 @@ fn plain(error: StartupError) -> Box<dyn Error> {
     error
 }
 
+/// The one device, or a file with one on each line.
+fn device_names(arguments: &Arguments) -> Result<Vec<String>, String> {
+    let given = |flag| arguments.given.contains_key(flag);
+    match (given("--device"), given("--devices")) {
+        (true, false) => Ok(vec![arguments.text("--device").into_owned()]),
+        (false, true) => {
+            let path = arguments.path("--devices");
+            let text = fs::read_to_string(path)
+                .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+            Ok(text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect())
+        }
+        _ => Err("name one device with --device, or a file of them with --devices".into()),
+    }
+}
+
 /// Do what needs the relay's Redis.  `tenant` is what a tenant's file says.
 async fn change(
     public: &ServiceConfig,
     config: &ServeConfig,
     command: &str,
     tenant: &str,
+    devices: &[String],
     arguments: &Arguments,
 ) -> Result<String, StartupError> {
     let catalog = startup::open_catalog(config).await?;
@@ -344,6 +374,12 @@ async fn change(
             operator.invite(&label, &person, email).await
         }
         "remove-person" => operator.remove_person(&label, &person).await,
+        "device-tokens" => operator.issue_device_tokens(&label, devices).await,
+        "devices" => operator.list_devices(&label).await,
+        "remove-device" => {
+            let device = arguments.text("--device");
+            operator.remove_device(&label, &device).await
+        }
         "remove-passkey" => {
             let passkey = arguments.text("--passkey");
             operator.remove_passkey(&label, &person, &passkey).await
@@ -408,5 +444,23 @@ mod tests {
         ] {
             assert!(read(wrong).is_none(), "{wrong:?}");
         }
+    }
+
+    #[test]
+    fn devices_are_named_one_way() {
+        let names = |options: &[&str]| {
+            let options: Vec<OsString> = options.iter().map(OsString::from).collect();
+            let read = Arguments::read(&options, &[], &["--device", "--devices"]);
+            device_names(&read.expect("flags"))
+        };
+        assert_eq!(names(&["--device", "C39X 1"]).unwrap(), ["C39X 1"]);
+        assert!(names(&[]).is_err());
+        assert!(names(&["--device", "a", "--devices", "b"]).is_err());
+        assert!(names(&["--devices", "/nowhere/devices"]).is_err());
+        let file = std::env::temp_dir().join(format!("devices-{}", uuid::Uuid::new_v4()));
+        fs::write(&file, "one\r\n\n  two \n").unwrap();
+        let read = names(&["--devices", file.to_str().unwrap()]);
+        fs::remove_file(&file).unwrap();
+        assert_eq!(read.unwrap(), ["one", "two"]);
     }
 }

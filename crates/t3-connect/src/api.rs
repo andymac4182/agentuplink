@@ -13,7 +13,7 @@ use crate::contract::{
         LinkChallengeResponse, LinkPreferences, LinkRequest, LiveActivityPreference,
         LiveActivityRegistration, MintKeyReadiness, Platform, ProofBody, PublishRequest,
         TOKEN_EXCHANGE_GRANT, TokenRequest, TokenResponse, TunnelRecoveryRequest,
-        TunnelRegistrationRequest,
+        TunnelRegistrationRequest, WEB_CLIENT_ID,
     },
 };
 use axum::{
@@ -30,6 +30,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tunnel_public::{
     identity::AccessError,
+    managed::{self, Enrollment},
     tenant::{ClientAddress, TraceId, authorization},
 };
 
@@ -188,6 +189,8 @@ impl FromRequestParts<Arc<App>> for Client {
         if !allowed.map_err(ApiError::from)? {
             return Err(ApiError::Auth(AuthReason::NotAuthorized).into());
         }
+        // Asked every time: the operator may have removed the device since.
+        require_managed(app, &claims.client_id, &verified.thumbprint).await?;
         Ok(Self {
             user_id: claims.sub,
             thumbprint: verified.thumbprint,
@@ -282,6 +285,7 @@ pub(crate) fn router(app: Arc<App>) -> Router {
             get(protected_resource),
         )
         .route("/v1/client/dpop-token", post(exchange_token))
+        .route("/v1/client/managed-device", post(enroll_device))
         .route("/v1/environments", get(list_environments))
         .route(
             "/v1/client/environment-link-challenges",
@@ -539,6 +543,7 @@ async fn exchange_token(
     let scope = tokens::grant_scope(&request.client_id, &request.scope)
         .ok_or(ApiError::Auth(AuthReason::NotAuthorized))?;
     let proof = check_proof(&app, &method, &uri, &headers, None).await?;
+    require_managed(&app, &request.client_id, &proof.thumbprint).await?;
     let access_token = tokens::issue_access_token(
         &app.mint,
         &app.origin,
@@ -556,6 +561,41 @@ async fn exchange_token(
         scope,
     })
     .into_response())
+}
+
+/// Refuse a key that no managed device has, where the tenant wants one.
+/// Every route that leads to a host asks, whichever app the caller says it is.
+async fn require_managed(app: &App, client_id: &str, thumbprint: &str) -> Result<(), ApiError> {
+    let refusal = managed::refusal(app, client_id == WEB_CLIENT_ID, thumbprint).await?;
+    refusal.map_or(Ok(()), |reason| Err(ApiError::Device(reason)))
+}
+
+/// The one-time token a device's management gave it.
+#[derive(serde::Deserialize)]
+struct EnrollDevice {
+    token: String,
+}
+
+/// Tie the token to the key that proves itself here.  An app may ask on every
+/// start: a key that is enrolled stays so.
+async fn enroll_device(
+    State(app): AppState,
+    User(user_id): User,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Payload(shown): Payload<EnrollDevice>,
+) -> ApiResult<Value> {
+    let proof = check_proof(&app, &method, &uri, &headers, None).await?;
+    let enrollment = managed::enroll(&app, &shown.token, &proof.thumbprint, &user_id)
+        .await
+        .map_err(ApiError::from)?;
+    let status = match enrollment {
+        Enrollment::NotRequired => "not_required",
+        Enrollment::Enrolled => "enrolled",
+        Enrollment::Refused(reason) => return Err(ApiError::Device(reason).into()),
+    };
+    Ok(Json(json!({ "status": status })))
 }
 
 async fn list_environments(State(app): AppState, User(user_id): User) -> ApiResult<Value> {

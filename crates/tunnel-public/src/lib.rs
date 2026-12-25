@@ -29,6 +29,7 @@ mod join;
 pub mod jwks;
 pub mod jwt;
 pub mod keys;
+pub mod managed;
 mod operator;
 pub mod pages;
 mod passkeys;
@@ -49,7 +50,10 @@ pub use config::{ConfigError, ServiceConfig};
 pub use keys::{KeysError, State};
 pub use operator::Operator;
 pub use service::{RelayAccess, Service, StartError};
-pub use settings::{AccessSettings, ClientAuth, PasskeySettings, ProviderSettings, TenantSettings};
+pub use settings::{
+    AccessSettings, ClientAuth, ManagedDeviceSettings, PasskeySettings, ProviderSettings,
+    TenantSettings,
+};
 pub use store::{Store, StoreError, StoreTls};
 pub use tenant::Tenant;
 pub use tunnels::{edge_profile, edge_verifier};

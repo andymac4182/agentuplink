@@ -9,9 +9,10 @@ use uuid::Uuid;
 use crate::{
     adapter::Adapter,
     config::{ServiceConfig, address_label},
+    managed,
     passkeys::{INVITE_SECONDS, People},
     registry::{Parts, adapter_of},
-    settings::TenantSettings,
+    settings::{ManagedDeviceSettings, TenantSettings},
     store::{Directory, Store, TenantEntry, TenantState},
     tunnels,
 };
@@ -343,6 +344,63 @@ impl Operator {
         people.forget_name(name, id).await?;
         Ok(format!(
             "{name} is removed, with {machines} address(es). Someone invited under this name later starts anew."
+        ))
+    }
+
+    /// Give each device a one-time token, in place of one it had.  The answer
+    /// is CSV, for the operator's device management.
+    ///
+    /// # Errors
+    /// A tenant without managed devices, a name that cannot be used, or Redis.
+    pub async fn issue_device_tokens(
+        &self,
+        label: &str,
+        names: &[String],
+    ) -> Result<String, String> {
+        let entry = self.entry(label).await?;
+        let settings = entry.settings.get("managed_devices").ok_or_else(|| {
+            format!(
+                "{label} takes any device: add a [managed_devices] table to its file and update it"
+            )
+        })?;
+        let settings: ManagedDeviceSettings =
+            serde_json::from_value(settings.clone()).map_err(|error| error.to_string())?;
+        managed::issue(
+            &self.store.of_tenant(entry.id),
+            names,
+            i64::from(settings.token_days),
+        )
+        .await
+    }
+
+    /// The devices of a tenant, and what became of their tokens.
+    ///
+    /// # Errors
+    /// No such tenant, or Redis.
+    pub async fn list_devices(&self, label: &str) -> Result<String, String> {
+        let entry = self.entry(label).await?;
+        managed::list(&self.store.of_tenant(entry.id)).await
+    }
+
+    /// Forget a device: its token and its key stop counting.
+    ///
+    /// # Errors
+    /// No such device, or Redis.
+    pub async fn remove_device(&self, label: &str, name: &str) -> Result<String, String> {
+        let entry = self.entry(label).await?;
+        let removed = self
+            .store
+            .of_tenant(entry.id)
+            .remove_managed_device(name.trim())
+            .await
+            .map_err(|error| error.to_string())?;
+        // Also when it was gone, because a removal before may have stopped here.
+        self.put_out(label).await?;
+        let removed = removed.ok_or_else(|| format!("{label} has no device {name}"))?;
+        Ok(format!(
+            "{} is removed. While {label} requires managed devices, it reaches no machine through this server. \
+             If it was stolen, also revoke it in T3 Code on each machine it was connected to.",
+            removed.name
         ))
     }
 

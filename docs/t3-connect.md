@@ -110,6 +110,67 @@ that server must have the change that takes encrypted alerts. The app turns
 alerts on only then. `tunnel-relay public add` and `update` warn when the
 gateway does not answer.
 
+### Managed phones
+
+A tenant can let only phones that your device management (MDM) set up reach its
+machines. Add this to the tenant's file and `update` it:
+
+```toml
+[managed_devices]
+required = false                 # first enroll the phones; then remove this line
+# token_days = 30                # how long a token waits to be used
+# allow_web_and_desktop = false  # those apps cannot be given a token
+```
+
+With `required = false` phones enroll and nobody is kept out. Send every phone
+its token:
+
+```sh
+tunnel-relay public device-tokens --config relay.toml --label work --devices phones.txt > tokens.csv
+```
+
+Import `tokens.csv` into your MDM and send each phone its own token as the app
+setting `enrollmentToken`. The app takes it only together with `organization`,
+your organization's name, and `connectServerUrl`, this tenant's address. Your
+MDM must be able to send each phone a different value: Microsoft Intune fills in
+only values it already knows, such as a serial number, so there it takes one app
+configuration per phone. Treat the file as a list of passwords until every
+phone has enrolled, then delete it. The app shows the token once, when someone
+signs in, and the relay ties it to that phone's key.
+
+When `devices --label work` shows that the phones you expect are enrolled,
+remove `required = false` and `update` the tenant. From then on every other
+phone is refused at its next request and, unless you allow them, so are the web
+and desktop apps, also for people who are signed in.
+
+Someone who opens the web or desktop app then reads "Your organization has not
+authorized this device. Contact your administrator.", or in a T3 Code from
+before managed phones "Relay rejected the authenticated request." The log names
+no device, and the metric counts it as not enrolled. To let these apps in, set
+`allow_web_and_desktop = true` and `update` the tenant. **That gives up part of
+the rule:** the relay knows an app only by the name it gives, so an unmanaged
+phone also gets in with the web app, or with any app that says it is the web
+app. People still have to sign in.
+
+| What the app is told | Why | What to do |
+| --- | --- | --- |
+| `not_enrolled` | The phone never showed a token, or was removed. | Send it a token. |
+| `token_unknown` | The token was replaced by a newer one, or is not this tenant's. | Send the newest one. |
+| `token_expired` | It waited longer than `token_days`. | Issue another. |
+| `token_used` | Another key has it: the app was copied, restored to another phone or installed again. | If the phone is yours, issue another. |
+
+Issuing again for a phone that works does not cut it off: its key counts until
+the new token is used. The metric
+`tunnel_relay_public_managed_devices_total` counts every outcome, and the
+log names the device.
+
+This keeps unmanaged devices out of T3 Connect. It does not cover other
+[public addresses](public-services.md) of the tenant, or stop a phone that
+was paired with a machine directly, on the same network or by its tunnel
+address, because the machine itself lets that phone in. Someone signed in on an
+unmanaged device can also still see the names of their own machines, and link or
+unlink them.
+
 ### With Clerk
 
 A tenant can also accept a Clerk application's tokens, which T3 Code's own apps
@@ -145,6 +206,20 @@ clients:
 
 An app starts from `https://<tenant>/.well-known/openid-configuration`. Its
 `t3_connect` member says that this is such a server, and what it is called.
+
+### Managed devices
+
+The token is spent at `POST /v1/client/managed-device`, with a sign-in and a
+proof of the app's key. After that only the key counts. The exchange for a DPoP
+token and every route that takes one ask whether the key is a managed device's,
+whichever app the caller says it is, because a client ID is public. A refusal is
+the contract's `not_authorized` with a `deviceFailureReason` that older apps
+ignore.
+
+One document per device holds its token's digest and its key. A token and the
+key it enrolls are written together, so of two phones that show one token, one
+gets in. A key belongs to one device: enrolling it as another takes it from the
+first.
 
 ### Flows
 
@@ -268,6 +343,19 @@ It checks that:
 each change, and against the fork's newest one every day.
 
 Forms and redirects are followed by a script there, not by a real browser, and
-the names have no DNS. Not tested: CloudFront itself, a public deployment, a
+the names have no DNS.
+
+`scripts/t3-connect/managed.mjs` shows [managed phones](#managed-phones) in the
+same way. It needs a T3 Code checkout that reads managed app settings. Phones
+made of its client library and the settings an MDM would send enroll, connect to
+a machine and are refused, and it prints what each is told:
+
+```sh
+node scripts/t3-connect/managed.mjs ../t3code
+```
+
+No phone, app screen or MDM is part of it.
+
+Not tested: CloudFront itself, a public deployment, a
 commercial provider, a real Clerk application, a real browser or phone with a
 passkey, and the web, desktop and mobile apps themselves.

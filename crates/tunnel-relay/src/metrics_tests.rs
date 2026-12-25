@@ -145,6 +145,7 @@ fn rendered() -> String {
             (("echo", "grant"), 1),
             (("stream", "rotation_freeze"), 8),
         ]),
+        managed_devices: vec![("enrolled", 3), ("token_used", 1)],
         actor_load: crate::actor::ActorLoadSnapshot {
             device_ingress_permits: 6,
             device_ingress_permits_high_water: 7,
@@ -299,6 +300,8 @@ fn m6c24_a_scrape_reports_the_aggregates() {
         "tunnel_relay_consumer_refusals_total{route=\"echo\",stage=\"identity\"} 6",
         "tunnel_relay_consumer_refusals_total{route=\"echo\",stage=\"grant\"} 1",
         "tunnel_relay_consumer_refusals_total{route=\"stream\",stage=\"rotation_freeze\"} 8",
+        "tunnel_relay_public_managed_devices_total{outcome=\"enrolled\"} 3",
+        "tunnel_relay_public_managed_devices_total{outcome=\"token_used\"} 1",
         "tunnel_relay_rotation_freeze_hold_held_total 35",
         "tunnel_relay_rotation_freeze_hold_current 2",
         "tunnel_relay_rotation_freeze_hold_admitted_total 17",
@@ -417,6 +420,7 @@ fn m0_03_a_relay_without_membership_renders_no_membership_series() {
             stage_microseconds: [11, 22, 33, 44, 55, 66],
         },
         consumer_refusals: BTreeMap::new(),
+        managed_devices: Vec::new(),
         actor_load: crate::actor::ActorLoadSnapshot {
             device_ingress_permits: 0,
             device_ingress_permits_high_water: 0,

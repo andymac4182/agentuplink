@@ -1,7 +1,7 @@
 //! The tagged error bodies clients decode, with their HTTP statuses.
 
 use serde_json::{Map, Value, json};
-use tunnel_public::{StoreError, identity::AccessError};
+use tunnel_public::{StoreError, identity::AccessError, managed::Refusal};
 
 use crate::contract::{
     dpop,
@@ -47,6 +47,7 @@ pub enum HostRequestReason {
 pub enum ApiError {
     Auth(AuthReason),
     Dpop(dpop::FailureReason),
+    Device(Refusal),
     LinkProofExpired,
     LinkProofInvalid(LinkProofReason),
     LinkLimit {
@@ -89,6 +90,7 @@ impl ApiError {
         match self {
             Self::Auth(_)
             | Self::Dpop(_)
+            | Self::Device(_)
             | Self::LinkProofExpired
             | Self::PublishProofExpired
             | Self::PublishProofInvalid { .. } => 401,
@@ -143,6 +145,16 @@ impl ApiError {
             Self::Dpop(reason) => (
                 AUTH,
                 json!({"reason": "invalid_dpop", "dpopFailureReason": reason}),
+            ),
+            // An app that does not know the second reason reads the first.
+            Self::Device(reason) => (
+                AUTH,
+                json!({"reason": "not_authorized", "deviceFailureReason": match reason {
+                    Refusal::NotEnrolled => "not_enrolled",
+                    Refusal::TokenUnknown => "token_unknown",
+                    Refusal::TokenExpired => "token_expired",
+                    Refusal::TokenUsed => "token_used",
+                }}),
             ),
             Self::LinkProofExpired => (
                 (
@@ -307,6 +319,11 @@ mod tests {
             ApiError::Dpop(dpop::FailureReason::TimeWindow).body("t"),
             json!({"_tag": "RelayAuthInvalidError", "code": "auth_invalid", "reason": "invalid_dpop",
                 "dpopFailureReason": "time_window", "traceId": "t"})
+        );
+        assert_eq!(
+            ApiError::Device(Refusal::TokenUsed).body("t"),
+            json!({"_tag": "RelayAuthInvalidError", "code": "auth_invalid", "reason": "not_authorized",
+                "deviceFailureReason": "token_used", "traceId": "t"})
         );
         assert_eq!(
             ApiError::LinkProofExpired.body("t"),

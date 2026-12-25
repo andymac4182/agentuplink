@@ -97,6 +97,10 @@ impl Batch {
         self.write("SADD", key, &[member]);
     }
 
+    pub fn remove_member(&mut self, key: &str, member: &str) {
+        self.write("SREM", key, &[member]);
+    }
+
     pub fn expire(&mut self, key: &str, seconds: i64) {
         self.write("EXPIRE", key, &[&seconds.to_string()]);
     }

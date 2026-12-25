@@ -2,6 +2,7 @@
 // desktop and mobile apps run once the user is signed in.  `verify.mjs`
 // starts it; it prints one JSON value.
 import { webcrypto } from "node:crypto";
+import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -45,9 +46,25 @@ const [
 ]);
 const contract = await load(path.join(t3code, "packages/contracts/src/relay.ts"));
 
+// `managed.mjs` names a file: a phone that keeps its key between runs, and the
+// settings an MDM sent it.
+const phoneFile = process.env.T3_CONNECT_CHECK_PHONE;
+const phone = phoneFile ? JSON.parse(fs.readFileSync(phoneFile, "utf8")) : null;
+const managed = phone && (await source("managedAppConfig.ts"));
+const settings = managed?.readManagedAppConfig(phone.settings);
+const managedServer = managed?.managedConnectServer(settings);
+
 const algorithm = { name: "ECDSA", namedCurve: "P-256" } as const;
-const pair = await webcrypto.subtle.generateKey(algorithm, false, ["sign"]);
-const { kty, crv, x, y } = await webcrypto.subtle.exportKey("jwk", pair.publicKey);
+const usages = ["sign", "verify"] as const;
+if (phone && !phone.key) {
+  const made = await webcrypto.subtle.generateKey(algorithm, true, usages);
+  phone.key = await webcrypto.subtle.exportKey("jwk", made.privateKey);
+  fs.writeFileSync(phoneFile, JSON.stringify(phone), { mode: 0o600 });
+}
+const privateKey = phone
+  ? await webcrypto.subtle.importKey("jwk", phone.key, algorithm, true, ["sign"])
+  : (await webcrypto.subtle.generateKey(algorithm, true, usages)).privateKey;
+const { kty, crv, x, y } = await webcrypto.subtle.exportKey("jwk", privateKey);
 const signer = proof.layerSigner({
   keyStore: "indexed-db",
   loadOrCreateKey: Effect.succeed({
@@ -55,7 +72,7 @@ const signer = proof.layerSigner({
     sign: (input: Uint8Array) =>
       Effect.promise(async () => {
         const hash = { name: "ECDSA", hash: "SHA-256" };
-        return new Uint8Array(await webcrypto.subtle.sign(hash, pair.privateKey, input));
+        return new Uint8Array(await webcrypto.subtle.sign(hash, privateKey, input));
       }),
   }),
 });
@@ -68,7 +85,9 @@ const platform = Layer.mergeAll(
   }),
   Layer.succeed(capabilities.RelayDeviceIdentity, { deviceId: Effect.succeedNone }),
   Layer.succeed(capabilities.ClientPresentation, {
-    metadata: { label: "Check", deviceType: "desktop", os: "linux", surface: "web" },
+    metadata: phone
+      ? { label: "Phone", deviceType: "mobile", os: "ios", surface: "mobile" }
+      : { label: "Check", deviceType: "desktop", os: "linux", surface: "web" },
   }),
   Layer.succeed(tokens.RemoteDpopAccessTokenStore, {
     get: (id: string) => Effect.sync(() => Option.fromNullishOr(remembered.get(id))),
@@ -85,7 +104,14 @@ const platform = Layer.mergeAll(
 const layer = authorization
   .layerWithOptions()
   .pipe(
-    Layer.provideMerge(relay.layer({ relayUrl, clientId: contract.RelayWebClientId })),
+    Layer.provideMerge(
+      relay.layer({
+        relayUrl,
+        clientId: phone ? contract.RelayMobileClientId : contract.RelayWebClientId,
+        deviceEnrollmentToken: () =>
+          managed ? managed.deviceEnrollmentToken(settings, relayUrl) : null,
+      }),
+    ),
     Layer.provideMerge(signer),
     Layer.provideMerge(platform),
     Layer.provideMerge(FetchHttpClient.layer),
@@ -194,7 +220,25 @@ const commands: Record<string, () => unknown> = {
     }),
 };
 
+const errors = await source("errors/index.ts");
+if (phone) {
+  // The app does this before its first screen.
+  await (await load(require.resolve("gt-i18n"))).initializeGT({ defaultLocale: "en" });
+}
+const answer = (result: unknown): never => {
+  console.log(JSON.stringify(result));
+  process.exit(0);
+};
+if (settings?.status === "invalid") {
+  answer({ refused: errors.resolveMarkedText(managed.managedConfigProblem(settings)) });
+}
+if (managedServer !== undefined && managedServer !== null && managedServer !== relayUrl) {
+  answer({ refused: `This phone may only use ${managedServer}.` });
+}
+const denial = managed?.managedPairingDenial(settings);
+if (command === "pair" && denial) answer({ refused: errors.resolveMarkedText(denial) });
+
 const program: any = commands[command]();
-const result = await Effect.runPromise(program.pipe(Effect.provide(layer)));
-console.log(JSON.stringify(result));
-process.exit(0);
+const run = Effect.runPromise(program.pipe(Effect.provide(layer)));
+// A phone answers with the words its app would show.
+answer(await (phone ? run.catch((error) => ({ refused: errors.errorDisplayMessage(error) })) : run));

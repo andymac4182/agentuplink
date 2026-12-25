@@ -23,6 +23,7 @@ const OWN_PARAMETERS: [&str; 9] = [
     "state",
 ];
 const MAX_SESSION_DAYS: u32 = 365;
+const MAX_TOKEN_DAYS: u32 = 365;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -52,6 +53,10 @@ pub struct TenantSettings {
     /// Whom the provider signs in may.
     #[serde(default)]
     pub access: AccessSettings,
+    /// Know the devices the operator manages, and keep others from what the
+    /// adapter serves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_devices: Option<ManagedDeviceSettings>,
     /// Serves another program's contract at the tenant's address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter: Option<AdapterSettings>,
@@ -111,6 +116,24 @@ pub struct ProviderSettings {
 #[serde(deny_unknown_fields)]
 pub struct PasskeySettings {}
 
+/// Devices enroll with a one-time token, which the operator's device
+/// management put on them.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedDeviceSettings {
+    /// Let only enrolled devices reach hosts.  Without it they enroll and
+    /// nobody is kept out, which is how to begin.
+    #[serde(default = "default_required")]
+    pub required: bool,
+    /// How long a token waits to be used.
+    #[serde(default = "default_token_days")]
+    pub token_days: u32,
+    /// Let the web and desktop apps in without a token.  They have no way to
+    /// be given one, so by default they are kept out.
+    #[serde(default)]
+    pub allow_web_and_desktop: bool,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClientAuth {
@@ -156,6 +179,14 @@ fn default_generation() -> u32 {
 
 fn default_session_days() -> u32 {
     90
+}
+
+fn default_required() -> bool {
+    true
+}
+
+fn default_token_days() -> u32 {
+    30
 }
 
 fn default_scopes() -> Vec<String> {
@@ -242,6 +273,16 @@ impl TenantSettings {
         }
         if let Some(provider) = &mut self.provider {
             provider.normalize()?;
+        }
+        if let Some(managed) = self.managed_devices {
+            if !(1..=MAX_TOKEN_DAYS).contains(&managed.token_days) {
+                return Err(format!(
+                    "managed_devices.token_days must be 1 to {MAX_TOKEN_DAYS}"
+                ));
+            }
+            if self.adapter.is_none() {
+                return Err("[managed_devices] does nothing without an [adapter], whose apps prove which device they are on".into());
+            }
         }
         self.access.normalize()?;
         if self.provider.is_none() && self.passkeys.is_none() && self.adapter.is_none() {
@@ -420,6 +461,25 @@ email_domains = ["@corp.example"]
             serde_json::from_value::<TenantSettings>(json).unwrap(),
             settings
         );
+    }
+
+    #[test]
+    fn managed_devices_need_an_adapter_and_are_required_unless_told_otherwise() {
+        let read = |more: &str| {
+            TenantSettings::parse(&format!(
+                "label = \"home\"\nname = \"Home\"\n[passkeys]\n{more}"
+            ))
+        };
+        let adapter = "[adapter]\nkind = \"any\"\n";
+        assert!(read("[managed_devices]\n").is_err(), "it would do nothing");
+        let settings = read(&format!("{adapter}[managed_devices]\n")).unwrap();
+        let managed = settings.managed_devices.unwrap();
+        assert!(managed.required && !managed.allow_web_and_desktop);
+        assert_eq!(managed.token_days, 30);
+        for days in [0, MAX_TOKEN_DAYS + 1] {
+            let table = format!("{adapter}[managed_devices]\ntoken_days = {days}\n");
+            assert!(read(&table).is_err(), "{days}");
+        }
     }
 
     #[test]
