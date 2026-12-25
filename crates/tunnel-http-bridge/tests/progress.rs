@@ -14,7 +14,7 @@ use tokio::time::Instant;
 use tunnel_http_bridge::{
     BridgeConfig, ChannelBody, ExchangeReport, Execution, Frame, FrameReceiver, FrameSender,
     PauseController, PauseSignal, ProgressBudgets, ProgressKind, channel, forward_paused,
-    serve_paused,
+    serve_paused, serve_prepared,
 };
 use tunnel_http_forward::{
     END_RECORD, HeaderField, HttpErrorCode, HttpVersion, Method, RequestHead, ResponseHead,
@@ -105,6 +105,60 @@ async fn reset_then_report(mut device: Device, started: Instant) -> (Duration, E
     drop(device.to_device);
     let report = device.task.await.expect("join");
     (at, report)
+}
+
+/// The check before the handler refuses, or the exchange fails while it still
+/// runs: nothing was dispatched. A handler that fails was.
+#[tokio::test(start_paused = true)]
+async fn only_a_claimed_handler_counts_as_dispatched() {
+    for (case, expected) in [
+        ("refused", Execution::NotDispatched),
+        ("lapsed", Execution::NotDispatched),
+        ("handler", Execution::Dispatched),
+    ] {
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::clone(&called);
+        let (to_device, from_owner, _) = channel(STREAM_CREDIT);
+        let (to_owner, mut from_device, _) = channel(STREAM_CREDIT);
+        let task = tokio::spawn(serve_prepared(
+            profile(),
+            config(),
+            from_owner,
+            to_owner,
+            PauseSignal::never(),
+            move |request: Request<ChannelBody>| async move {
+                match case {
+                    "refused" => None,
+                    "lapsed" => std::future::pending().await,
+                    _ => Some(request),
+                }
+            },
+            move |_request: Request<ChannelBody>| async move {
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err::<Response<ChannelBody>, _>(TestError)
+            },
+        ));
+        to_device
+            .send_data(Bytes::from(request_head_record()))
+            .await
+            .expect("head");
+        let detail = loop {
+            match from_device.recv().await {
+                Some(Frame::Reset(detail)) => break detail,
+                Some(_) => {}
+                None => panic!("{case}: no RESET"),
+            }
+        };
+        drop(to_device);
+        let report = task.await.expect("join");
+        assert_eq!(detail.execution, expected, "{case}");
+        assert_eq!(report.execution, expected, "{case}");
+        assert_eq!(
+            called.load(std::sync::atomic::Ordering::SeqCst),
+            case == "handler",
+            "{case}"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
