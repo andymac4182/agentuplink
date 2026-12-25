@@ -33,11 +33,11 @@ use crate::actor::{
 use crate::runtime::RotationFreezeHoldSnapshot;
 use tunnel_protocol::{ControlMessage, FrameKind, HttpWindow};
 
-type Admission = oneshot::Receiver<Result<ConsumerStreamRegistration, RelayError>>;
+pub(super) type Admission = oneshot::Receiver<Result<ConsumerStreamRegistration, RelayError>>;
 
 impl FreezeFixture {
     /// One new consumer stream OPEN through the real admission path.
-    fn open(&mut self) -> Admission {
+    pub(super) fn open(&mut self) -> Admission {
         let (response, receiver) = oneshot::channel();
         self.actor.open_echo_stream(
             self.consumer.clone(),

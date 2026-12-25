@@ -4696,6 +4696,13 @@ impl RotationRuntime {
             && self.attempt.is_some()
             && (self.abort.is_sent() || self.peer_pins.committed.get().is_some())
     }
+
+    /// The abort is decided, but the connector keeps its writes and admission
+    /// frozen until it reads the owner's ABORTED. So the owner stays frozen
+    /// too. An owed COMPLETE is different: the freeze ended at COMMITTED.
+    fn owes_final_aborted(&self) -> bool {
+        self.owes_end_message() && self.abort.is_sent()
+    }
 }
 
 /// One loss episode. Waiting for in-flight OPENs spends the same deadline
@@ -10968,7 +10975,8 @@ impl RelayActor {
     /// `Committing` and `Aborting` rows freeze both old sequenced-frame writers
     /// and new OPEN admission; the old writer stays frozen until the candidate
     /// is activated by COMMITTED (phase advances to `Retiring`) or the old
-    /// carrier resumes after the final ABORTED (phase returns to `Active`).
+    /// carrier resumes after the final ABORTED is queued (phase `Active`, and
+    /// nothing owed).
     /// The "Recovery control handshake" freezes admission and application
     /// writes the same way for the duration of `Recovering`.  DATA/FIN/RESET
     /// are held in the bounded per-stream FIFO while this holds; ACKs, window
@@ -11032,7 +11040,7 @@ impl RelayActor {
                     | RotationPhase::Committing
                     | RotationPhase::Aborting
                     | RotationPhase::Recovering
-            )
+            ) || rotation.owes_final_aborted()
         })
     }
 
@@ -14908,7 +14916,12 @@ impl RelayActor {
         if rotation.abort.is_sent() {
             if let Err(error) = self.finish_rotation_abort_if_ready(key) {
                 self.warn_rotation_step(key, "owner_aborted_tick", &error);
+                return;
             }
+            // As after an ABORTED that was not refused: the held frames of
+            // the old carrier first, then the held OPENs.
+            self.flush_frozen_writes(key);
+            self.service_held_scope(&key.scope(), tokio::time::Instant::now());
         } else {
             self.finish_rotation_if_ready(key);
         }
@@ -16019,6 +16032,13 @@ impl RelayActor {
                 return Ok::<(), tunnel_protocol::rotation::RotationError>(());
             }
             let Some(deadline_ms) = rotation.state.status().deadline_ms else {
+                // An abort must end before the attempt's deadline. The
+                // connector ends its session there without the owner's
+                // ABORTED, so an owed one is of no use after it.
+                expired = rotation.owes_final_aborted()
+                    && rotation
+                        .attempt_deadline_ms
+                        .is_some_and(|deadline_ms| now_ms >= deadline_ms);
                 return Ok::<(), tunnel_protocol::rotation::RotationError>(());
             };
             if now_ms >= deadline_ms {

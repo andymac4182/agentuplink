@@ -5,12 +5,12 @@
 
 use tunnel_protocol::rotation::RotationPhase;
 use tunnel_protocol::rotation_control::{FenceSnapshot, RotateFrozen, StreamFence};
-use tunnel_protocol::{ControlMessage, Direction};
+use tunnel_protocol::{ControlMessage, Direction, FrameKind};
 
 use super::super::{CarrierKey, ControlOutbound, RotationStart, queue_control};
 use super::{
     CONNECTOR_ABORTED_ID, CONNECTOR_COMMITTED_ID, CONNECTOR_FROZEN_ID, CONNECTOR_RETIRED_ID,
-    FreezeFixture, STREAM_ID, wire,
+    FreezeFixture, STREAM_ID, drain_data, sequenced, wire,
 };
 
 /// Take every free place in the control queue except `free`.
@@ -48,6 +48,7 @@ fn names(messages: &[ControlMessage]) -> Vec<&'static str> {
             ControlMessage::RotateComplete(_) => "COMPLETE",
             ControlMessage::RotateAbort(_) => "ABORT",
             ControlMessage::RotateAborted(_) => "ABORTED",
+            ControlMessage::Open(_) => "OPEN",
             ControlMessage::RecoveryBegin(_) => "RECOVERY_BEGIN",
             ControlMessage::RecoveryClosed(_) => "RECOVERY_CLOSED",
             ControlMessage::Rejected(_) => "session closed",
@@ -337,4 +338,58 @@ async fn an_owed_final_aborted_is_sent_before_recovery_begins() {
     assert_eq!(fixture.phase(), RotationPhase::Active);
     let active = fixture.old_carrier.clone();
     recovery_waits_for(fixture, fillers, active, "ABORTED").await;
+}
+
+/// The exit is frozen until it reads the owner's ABORTED, so nothing that it
+/// would refuse may go out before it.
+#[tokio::test]
+async fn an_owed_final_aborted_keeps_writes_and_opens_held() {
+    let mut fixture = FreezeFixture::new("queue-aborted-held", false);
+    fixture.quiesce();
+    assert!(fixture.complete_barrier().is_empty());
+    let _held = fixture.write(b"held");
+    let mut before = fixture.open();
+    let abort = fixture.abort_by_candidate_loss().await;
+    let fillers = fill_control(&fixture, 0);
+    fixture.send_connector_aborted(&abort).await;
+    assert_eq!(fixture.phase(), RotationPhase::Active);
+
+    // The writer frees a place, and any command runs before the next tick.
+    read_fillers(&mut fixture, 1);
+    let key = fixture.key.clone();
+    let mut after = fixture.open();
+    fixture.actor.flush_frozen_writes(&key);
+    fixture
+        .actor
+        .service_held_opens(tokio::time::Instant::now());
+    assert!(before.try_recv().is_err(), "the held OPEN waits");
+    assert!(after.try_recv().is_err(), "a new OPEN waits too");
+    assert!(drain_data(&mut fixture.old_rx).is_empty());
+
+    read_fillers(&mut fixture, fillers - 1);
+    tick_sends_once(&mut fixture, &["ABORTED", "OPEN", "OPEN"]).await;
+    assert!(before.try_recv().expect("an answer").is_ok());
+    assert!(after.try_recv().expect("an answer").is_ok());
+    assert_eq!(
+        sequenced(&drain_data(&mut fixture.old_rx)),
+        [(FrameKind::Data, 1, fixture.attempt.old_generation)]
+    );
+}
+
+/// The exit gives up at the attempt's deadline, so the owner does too.
+#[tokio::test]
+async fn an_owed_final_aborted_ends_the_session_at_the_deadline() {
+    let mut fixture = FreezeFixture::new("queue-aborted-deadline", false);
+    let abort = fixture.abort_by_candidate_loss().await;
+    fill_control(&fixture, 0);
+    fixture.send_connector_aborted(&abort).await;
+    let deadline_ms = fixture.rotation().attempt_deadline_ms.expect("deadline");
+    let key = fixture.key.clone();
+    let mut poll = |now_ms| {
+        fixture
+            .actor
+            .poll_recovery_and_rotation_deadline_at(&key, now_ms)
+    };
+    assert_eq!(poll(deadline_ms - 1), None);
+    assert_eq!(poll(deadline_ms), Some("ROTATION_DEADLINE_EXPIRED"));
 }

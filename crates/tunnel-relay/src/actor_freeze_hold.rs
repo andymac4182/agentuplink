@@ -139,7 +139,8 @@ pub(super) fn per_device_cap(max_streams_per_device: usize) -> usize {
     MAX_HELD_PER_DEVICE.min(max_streams_per_device).max(1)
 }
 
-/// True from QUIESCE until COMMITTED, or until the attempt's abort completes:
+/// True from QUIESCE until COMMITTED, or until the owner's final ABORTED of an
+/// aborted attempt is queued:
 /// the scheduled freeze the hold covers. `Recovering` also freezes admission
 /// but is a fault state, not a scheduled freeze, so it is excluded and keeps
 /// its existing refusal.
@@ -151,7 +152,7 @@ pub(super) fn attempt_frozen(session: &DeviceSession) -> bool {
                 | RotationPhase::Draining
                 | RotationPhase::Committing
                 | RotationPhase::Aborting
-        )
+        ) || rotation.owes_final_aborted()
     })
 }
 
