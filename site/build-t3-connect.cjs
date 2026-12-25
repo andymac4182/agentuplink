@@ -291,7 +291,7 @@ const layouts = {
       home: [190, 106, 88, 50, ['home', 'tenant'], ['T3\'s relay', 'a Worker']],
       core: [6, 188, 272, 50, ['Relay core', 'finds the right machine'], ['Cloudflare Tunnel', 'finds the right machine']],
       redis: [140, 294, 140, 46, ['Redis', 'yours'], ['Postgres', 'at PlanetScale']],
-      connector: [6, 372, 138, 50, ['Connector', 'replaces cloudflared'], ['cloudflared', 'connector']],
+      connector: [6, 372, 138, 50, ['Connector', 'not cloudflared'], ['cloudflared', 'connector']],
       host: [156, 372, 138, 50, ['T3 Code', 'unmodified'], ['T3 Code', 'unmodified']],
     },
     paths: {
