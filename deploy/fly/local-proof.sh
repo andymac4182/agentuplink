@@ -278,6 +278,10 @@ one_off() { # args passed to the entrypoint; copies ${one_off_files:-$provision}
   return $code
 }
 out=$(one_off check-serve-config) || fail "check-serve-config: $out"
+# The same image against the same secrets: the credentials load as serve loads them.
+out=$(one_off check-credentials) || fail "check-credentials: $out"
+printf '%s\n' "$out" | grep "^ok device_tls_cert_chain=.*key ML-DSA-65, signed with ML-DSA-65" >/dev/null \
+  || fail "check-credentials did not name the device certificate's algorithm: $out"
 echo "$out"
 out=$(one_off activate-first-incarnation) || fail "activate: $out"
 echo "$out"
@@ -786,4 +790,65 @@ set -e
 [ "$expired_status" != 0 ] || fail "a client accepted the expired certificate"
 case "$expired_curl" in *expired*) ;; *) fail "the client did not refuse the certificate as expired: $expired_curl" ;; esac
 ok "expired certificate: the relay logs ERROR state=expired for consumer_server, keeps running, and curl refuses it as expired"
+
+# 6. A device that still holds the credentials of an older deployment, after
+#    the deployment's certificates were issued again as ML-DSA-65. It must not
+#    be admitted, and what it is told must say why. Two devices:
+#    old-pki: everything as it was (an RSA key, a certificate from the old RSA
+#             device CA, the old relay CA as its trust);
+#    resigned: its old RSA key with a certificate newly signed by the new
+#             device CA and the new relay CA, the shortcut of signing an old
+#             request again instead of enrolling the device again.
+old_pki=$work/old-pki
+mkdir -p "$old_pki"
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=old relay CA" \
+  -keyout "$old_pki/relay-ca-key.pem" -out "$old_pki/relay-ca.pem" 2>/dev/null
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=old device CA" \
+  -keyout "$old_pki/device-ca-key.pem" -out "$old_pki/device-ca.pem" 2>/dev/null
+openssl req -new -newkey rsa:2048 -nodes -subj "/CN=old device" \
+  -keyout "$old_pki/device-key.pem" -out "$old_pki/device.csr" 2>/dev/null
+openssl x509 -req -in "$old_pki/device.csr" -CA "$old_pki/device-ca.pem" -CAkey "$old_pki/device-ca-key.pem" \
+  -CAcreateserial -days 1 -extfile "$pki/device.ext" -out "$old_pki/old-cert.pem" 2>/dev/null
+direct_openssl x509 -req -in "$old_pki/device.csr" -CA "$pki/device-ca.pem" -CAkey "$pki/device-ca-key.pem" \
+  -CAcreateserial -days 1 -extfile "$pki/device.ext" -out "$old_pki/resigned-cert.pem" 2>/dev/null
+# old_device NAME CERTIFICATE RELAY-CA: run its connect for at most 20 s.
+old_device() {
+  old_dir=$work/$1
+  mkdir -p "$old_dir/credentials"
+  sed 's/^device_canary = .*/device_canary = "old-device"/' "$device_dir/client.toml" > "$old_dir/client.toml"
+  cp "$old_pki/device-key.pem" "$old_dir/credentials/device-key.pem"
+  cp "$2" "$old_dir/credentials/device-cert-chain.pem"
+  cp "$3" "$old_dir/credentials/relay-ca.pem"
+  chmod 600 "$old_dir/credentials/device-key.pem"
+  admitted_before=$(docker logs "$relay" 2>&1 | grep -c '"phase":"session_admitted"' || true)
+  set +e
+  timeout_run 20 "$client" connect --config "$old_dir/client.toml" --json > "$old_dir/connect.log" 2>&1
+  old_status=$?
+  set -e
+  admitted_after=$(docker logs "$relay" 2>&1 | grep -c '"phase":"session_admitted"' || true)
+  [ "$admitted_before" = "$admitted_after" ] || fail "$1: the relay admitted a device with old credentials"
+  [ "$old_status" != 0 ] || fail "$1: connect exited 0 with old credentials"
+  ! grep -q "PRIVATE KEY" "$old_dir/connect.log" || fail "$1: the device printed key material"
+  [ "$old_status" = 3 ] || fail "$1: connect exited $old_status, not 3 (a credential error)"
+  grep -q '"code":"CREDENTIAL_ERROR".*require ML-DSA-65' "$old_dir/connect.log" \
+    || { cat "$old_dir/connect.log"; fail "$1: the refusal does not name the credential and the algorithm required"; }
+}
+old_device old-pki "$old_pki/old-cert.pem" "$old_pki/relay-ca.pem"
+ok "old RSA device, old CAs: not admitted; connect exits 3 with CREDENTIAL_ERROR naming ML-DSA-65"
+old_device resigned "$old_pki/resigned-cert.pem" "$pki/relay-ca.pem"
+ok "old RSA key with a certificate signed again by the new CA: not admitted; connect exits 3 with CREDENTIAL_ERROR naming ML-DSA-65"
+# This client refuses its own old credentials before it dials, so the relay
+# sees nothing of either device.
+# The device enrolled against the new CAs still connects beside them.
+"$client" connect --config "$device_dir/client.toml" --json > "$work/connect3.log" 2> "$work/connect3.err" &
+client_pid=$!
+for _ in $(seq 1 100); do
+  [ "$(docker logs "$relay" 2>&1 | grep -c '"phase":"session_admitted"' || true)" -gt "$admitted_after" ] && break
+  sleep 0.2
+done
+[ "$(docker logs "$relay" 2>&1 | grep -c '"phase":"session_admitted"' || true)" -gt "$admitted_after" ] \
+  || { tail -5 "$work/connect3.err"; fail "the device with ML-DSA-65 credentials was not admitted"; }
+kill -TERM "$client_pid"; wait "$client_pid" 2>/dev/null || true
+client_pid=""
+ok "the device enrolled with ML-DSA-65 credentials is admitted by the same relay"
 echo "proof complete nonce=$nonce"

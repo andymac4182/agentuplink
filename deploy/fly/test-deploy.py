@@ -46,7 +46,16 @@ case "$1 $2" in
   "machine update") cp "$FAKE_FLY/after-rollback" "$FAKE_FLY/serving"
     [ -z "${FAKE_STOP_AFTER_UPDATE:-}" ] || sed 's/"started"/"stopped"/' "$FAKE_FLY/machines.json" > "$FAKE_FLY/m.new" && [ -z "${FAKE_STOP_AFTER_UPDATE:-}" ] || mv "$FAKE_FLY/m.new" "$FAKE_FLY/machines.json" ;;
   "machine start") [ ! -e "$FAKE_FLY/start-fails" ] ;;
-  "logs -a") echo "tunnel-relay: certificate policy violation" ;;
+  "logs -a")
+    case "$*" in
+      *--machine*) cat "$FAKE_FLY/credcheck-log" ;;
+      *) echo "tunnel-relay: certificate policy violation" ;;
+    esac ;;
+  "machine run") python3 -c 'import json,sys
+p=sys.argv[1]; m=json.load(open(p)); m.append({"id":"c1","name":sys.argv[2],"state":"stopped"}); json.dump(m,open(p,"w"))' "$FAKE_FLY/machines.json" "$5" ;;
+  "machine wait") ;;
+  "machine destroy") python3 -c 'import json,sys
+p=sys.argv[1]; json.dump([m for m in json.load(open(p)) if m["id"]!="c1"],open(p,"w"))' "$FAKE_FLY/machines.json" ;;
   deploy\ *)
     context=$2
     case "$*" in
@@ -118,6 +127,7 @@ class Deploy(unittest.TestCase):
 
         (self.fake / "machines.json").write_text(json.dumps([machine("m1")]))
         (self.fake / "redis-machines.json").write_text(json.dumps([machine("r1")]))
+        (self.fake / "credcheck-log").write_text("Serving credentials load as `serve` loads them.\n")
         (self.fake / "secrets.json").write_text(json.dumps([{"name": name} for name in SECRETS]))
         (self.fake / "serving").write_text(self.old)
         (self.fake / "after-release").write_text(self.new)
@@ -233,6 +243,25 @@ class Deploy(unittest.TestCase):
         self.assertEqual(len(after), 2, after)
         self.assertIn("--image registry.fly.io/agentuplink-relay:main-old@sha256:", after[0])
         self.assertEqual(after[1], f"machine start m1 -a {APP}")
+
+    def test_staged_credentials_leave_the_question_to_the_new_image(self) -> None:
+        self.environment["DEPLOY_LIVE_KEY_ALGORITHM"] = "rsaEncryption"
+        status, out = self.run_deploy("preflight", "--staged-credentials")
+        self.assertEqual(status, 0, out)
+        self.assertIn("you said new credentials are staged", out)
+
+    def test_the_new_image_tries_the_live_credentials_before_the_release(self) -> None:
+        (self.fake / "credcheck-log").write_text(
+            "REFUSED device_tls_cert_chain=/run/x.pem: key RSA, signed with sha256WithRSAEncryption. "
+            "This listener requires ML-DSA-65\ntunnel-relay: 1 serving credential(s) refused\n"
+        )
+        status, out = self.run_deploy("deploy", "--yes")
+        self.assertEqual(status, 1, out)
+        self.assertIn("the new relay would not serve with the live credentials; nothing was released", out)
+        self.assertIn("REFUSED device_tls_cert_chain=/run/x.pem: key RSA", out)
+        self.assertEqual([c for c in self.changes() if "--image " in c and "--build-only" not in c], [])
+        self.assertIn(f"machine destroy c1 -a {APP} --force", self.calls())
+        self.assertEqual(len(json.loads((self.fake / "machines.json").read_text())), 1)
 
     def test_a_rollback_that_leaves_no_relay_says_so(self) -> None:
         (self.fake / "release-does-nothing").touch()

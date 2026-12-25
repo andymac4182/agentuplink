@@ -7,6 +7,9 @@
 #   deploy/fly/deploy.sh deploy --yes         build, release, then check the live relay
 #   deploy/fly/deploy.sh rollback --image REF --yes
 #   deploy/fly/deploy.sh check                compare the live relay with the commit
+# --staged-credentials: new certificate secrets are staged with `fly secrets
+#   import --stage` and the live relay still presents the old ones. Preflight
+#   then leaves the question to the one-off check-credentials run of deploy.
 #
 # Options:
 #   --commit REF     what to deploy (default origin/main). It must be on
@@ -39,8 +42,9 @@ url=""
 cacert=""
 image=""
 yes=0
+staged_credentials=0
 
-usage() { sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 while (($#)); do
   case "$1" in
@@ -62,6 +66,7 @@ while (($#)); do
       shift 2
       ;;
     --yes) yes=1; shift ;;
+    --staged-credentials) staged_credentials=1; shift ;;
     -h | --help) usage; exit 0 ;;
     *) echo "deploy.sh: unknown argument '$1' (try --help)" >&2; exit 2 ;;
   esac
@@ -312,8 +317,12 @@ check_credentials_fit() {
   case "$algorithm" in
     "") note "could not read the key algorithm of the live certificate; commit ${commit:0:12} requires ML-DSA-65 credentials" ;;
     ML-DSA-65 | 2.16.840.1.101.3.4.3.18) ok "the live certificate is ML-DSA-65, which commit ${commit:0:12} requires" ;;
-    *) bad "the live relay's certificate key is $algorithm, and commit ${commit:0:12} starts only with ML-DSA-65 credentials" \
-         "issue ML-DSA-65 certificates and keys for both listeners and set the secrets first (docs/direct-pki.md, docs/deploy-fly.md section 3); every device then needs a certificate from the new CA. Deploying before that leaves no relay running" ;;
+    *) if ((staged_credentials)); then
+         note "the live certificate key is $algorithm; you said new credentials are staged, so the new image is asked about them before the release"
+         return 0
+       fi
+       bad "the live relay's certificate key is $algorithm, and commit ${commit:0:12} starts only with ML-DSA-65 credentials" \
+         "issue ML-DSA-65 certificates and keys for both listeners and set the secrets first (docs/direct-pki.md, docs/deploy-fly.md section 3); every device then needs a certificate from the new CA. Deploying before that leaves no relay running. If new secrets are already staged, pass --staged-credentials: deploy then tries them with the new image before it releases" ;;
   esac
 }
 
@@ -383,6 +392,36 @@ wait_for_commit() {
   return 1
 }
 
+# The real test of whether the new relay starts on the live credentials: run
+# the new image once, beside the serving relay, with the app's own secrets,
+# and have it load its certificates exactly as `serve` does. It serves
+# nothing, opens no port and is destroyed afterwards. A release built before
+# `check-credentials` existed says so and the step is skipped.
+check_new_image_credentials() {
+  local name="credcheck-${commit:0:12}" id log
+  "$fly" machine run "registry.fly.io/$app:$(label)" --name "$name" -a "$app" --restart no --detach \
+    -- check-credentials >/dev/null \
+    || { printf 'FAILED  could not start the one-off credential check\n        fix: read the fly error above; nothing was released\n' >&2; return 1; }
+  id=$(fly_json machine list -a "$app" | python3 -I -c '
+import json, sys
+print(next((m["id"] for m in json.load(sys.stdin) if m.get("name") == sys.argv[1]), ""))' "$name")
+  [[ -n "$id" ]] || { printf 'FAILED  the one-off credential check machine was not found\n        fix: run `fly machine list -a %s` and destroy any machine named %s; nothing was released\n' "$app" "$name" >&2; return 1; }
+  "$fly" machine wait "$id" -a "$app" --state stopped >/dev/null 2>&1 || true
+  log=$("$fly" logs -a "$app" --machine "$id" --no-tail 2>/dev/null || true)
+  "$fly" machine destroy "$id" -a "$app" --force >/dev/null 2>&1 \
+    || printf 'note    could not destroy the one-off machine %s: destroy it before deploying again\n' "$id"
+  if grep -q 'Serving credentials load as' <<<"$log"; then
+    ok "the new image loads the live certificates and keys (one-off check-credentials)"
+  elif grep -q "unknown command 'check-credentials'" <<<"$log"; then
+    note "commit ${commit:0:12} predates check-credentials; the credentials were not tried before the release"
+  else
+    printf 'FAILED  the new relay would not serve with the live credentials; nothing was released\n' >&2
+    grep -E 'REFUSED|refused' <<<"$log" | sed 's/^/        /' >&2 || true
+    printf '        fix: the lines above name each certificate, what it is and what is required; replace those secrets first\n' >&2
+    return 1
+  fi
+}
+
 # After the image changed: make sure the machine runs and passes its checks.
 # `fly machine update` leaves a machine stopped if it was stopped, which is the
 # state a relay that failed to start is in, so start it and then look.
@@ -392,9 +431,9 @@ start_and_wait() {
   for attempt in $(seq 1 "${DEPLOY_WAIT_ATTEMPTS:-30}"); do
     state=$(fly_json machine list -a "$app" | python3 -I -c '
 import json, sys
-m = json.load(sys.stdin)[0]
+m = next(m for m in json.load(sys.stdin) if m.get("id") == sys.argv[1])
 failing = [c for c in m.get("checks") or [] if c.get("status") != "passing"]
-print(m.get("state", "?") if not failing or m.get("state") != "started" else "checks-failing")' 2>/dev/null) || state=unknown
+print(m.get("state", "?") if not failing or m.get("state") != "started" else "checks-failing")' "$serving_machine" 2>/dev/null) || state=unknown
     [[ "$state" == started ]] && return 0
     sleep "${DEPLOY_WAIT_SECONDS:-5}"
   done
@@ -425,9 +464,11 @@ case "$command" in
     fi
     printf '\n== 1. build\n'
     "${build_command[@]}"
-    printf '\n== 2. release\n'
+    printf '\n== 2. try the live credentials with the new image\n'
+    check_new_image_credentials || exit 1
+    printf '\n== 3. release\n'
     "${release_command[@]}"
-    printf '\n== 3. check\n'
+    printf '\n== 4. check\n'
     if wait_for_commit; then
       printf '\ndeployed: %s runs %s\nrollback target: %s\n' "$app" "$commit" "$current_image"
     else

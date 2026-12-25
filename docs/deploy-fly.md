@@ -1360,6 +1360,15 @@ was not checked.
 
 #### 6.5.2 Renewing the relay's server certificate
 
+> **These steps renew an RSA certificate, which only the image deployed on
+> 2026-12-12 accepts.** A relay built from current `main` starts a direct
+> device listener only with ML-DSA-65 certificates and keys. Renewing as below
+> keeps the old image serving and does not make the app deployable: a deploy of
+> current `main` over these secrets was tried on 2026-12-26 and the relay
+> refused to start ([deployment.md](deployment.md), "Fly.io"). Moving to
+> ML-DSA-65 means new CAs as in section 3, new secrets, and a new certificate
+> for every device.
+
 Use this when only the relay's server certificate is close to expiry. The CAs,
 Redis, the consumer issuer and every device stay as they are, so no device or
 caller has to import anything.

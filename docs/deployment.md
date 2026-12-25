@@ -80,6 +80,12 @@ scrapes the relay, which neither platform profile sets up yet (DEP-06).
 Until then the start-up lines, the preflight checks and that daily workflow
 are the warnings.
 
+To ask a relay whether it would start with the credentials on a host, run
+`tunnel-relay check-credentials --config PATH` with the version you are
+about to install. It loads the serving certificates and keys as `serve`
+does and exits 1 naming each one it refuses, with the algorithm it found.
+Run it before every upgrade ([operator.md](operator.md), "Upgrade").
+
 ## Fly.io
 
 Today's Fly profile is one relay and one Redis in one region. It is a
@@ -115,6 +121,13 @@ a deploy keeps the secrets, so a relay whose certificates are RSA or ECDSA is
 refused before anything changes. The Fly demo is in that state today: its
 certificates are RSA, and a deploy on 26 December 2026 left it without a relay
 for about eight minutes until the rollback (DEP-11).
+
+`deploy` then tries the live credentials with the new image before it
+releases anything: it runs the image once beside the serving relay, with the
+app's own secrets, as `tunnel-relay check-credentials`, reads the result and
+destroys that machine. If the new relay would refuse a certificate, the
+deploy stops there with the certificate, the algorithm found and the one
+required, and the serving relay is never touched.
 
 `deploy` builds the image from `git archive` of the commit, so uncommitted
 and untracked files cannot reach it, labels it `main-<first 12 of commit>`,
