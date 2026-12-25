@@ -2600,6 +2600,7 @@ async fn wait_for_group(
             scope.service,
             scope.workload,
             None,
+            None,
         )
         .await
         .inspect_err(|response| wait.refused(response.status()))?;
@@ -2996,6 +2997,7 @@ async fn http_forward_route_inner(
                         group_id,
                         target.service_id,
                         workload,
+                        None,
                         candidates,
                     )
                     .await;

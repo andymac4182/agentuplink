@@ -239,14 +239,18 @@ impl Retry {
             return false;
         };
         self.moved = true;
-        let consumer = &target.validated.consumer;
-        let choice = select_device(state, consumer, group, service, target.workload, None);
+        let choice = select_device(
+            state,
+            &target.validated.consumer,
+            group,
+            service,
+            target.workload,
+            Some(target.device_id),
+            None,
+        );
         let Ok(Ok(Choice::Selected(mut selection))) = timeout_at(deadline, choice).await else {
             return false;
         };
-        if selection.device == target.device_id {
-            return false;
-        }
         // It still counts as a call that waited.
         selection.permit.after_wait = permit.after_wait.take();
         *permit = selection.permit;

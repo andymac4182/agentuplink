@@ -16,7 +16,7 @@ use tokio::{
     sync::mpsc,
     time::{Instant, timeout},
 };
-use tunnel_catalog::{Catalog, CatalogFixture, CredentialRecord, ServiceSpec};
+use tunnel_catalog::{Catalog, CatalogFixture, CredentialRecord, MemoryCatalog, ServiceSpec};
 use tunnel_protocol::{ControlMessage, Hello, Open, Rejected};
 use uuid::Uuid;
 
@@ -27,7 +27,7 @@ use super::{
     wire,
 };
 use crate::{
-    actor::{ControlOutbound, DataOutbound, SessionKey},
+    actor::{ControlOutbound, DataOutbound, RelayHandle, SessionKey},
     config::RelayLimits,
 };
 
@@ -35,8 +35,9 @@ use crate::{
 const QUIET: Duration = Duration::from_millis(150);
 
 /// The test's end of one connected exit.
-struct Exit {
-    key: SessionKey,
+pub(super) struct Exit {
+    handle: RelayHandle,
+    pub(super) key: SessionKey,
     control: mpsc::Receiver<ControlOutbound>,
     // Held so the data carrier stays live.
     _data: mpsc::Receiver<DataOutbound>,
@@ -44,13 +45,21 @@ struct Exit {
 
 impl Exit {
     async fn connect(stage: &Stage, device: Uuid) -> Self {
+        Self::connect_to(&stage.handle, &stage.catalog, stage.tenant, device).await
+    }
+
+    pub(super) async fn connect_to(
+        handle: &RelayHandle,
+        catalog: &MemoryCatalog,
+        tenant: Uuid,
+        device: Uuid,
+    ) -> Self {
         let spki = device.simple().to_string().repeat(2);
         let now = Utc::now();
-        stage
-            .catalog
+        catalog
             .seed_fixture(&CatalogFixture {
                 credentials: vec![CredentialRecord {
-                    tenant_id: stage.tenant,
+                    tenant_id: tenant,
                     device_id: device,
                     credential_id: Uuid::new_v4(),
                     spki_fingerprint: spki.clone(),
@@ -65,7 +74,7 @@ impl Exit {
             .await
             .expect("seed the credential");
         let identity = || async {
-            let found = stage.catalog.resolve_device(&spki, Utc::now()).await;
+            let found = catalog.resolve_device(&spki, Utc::now()).await;
             found.expect("resolve device").expect("device identity")
         };
         let mut hello = Hello::new("exit-wait-hello", device.to_string(), 1, 0);
@@ -74,8 +83,7 @@ impl Exit {
             wire::ORDERED_ROTATION_FEATURE.to_owned(),
             "echo".to_owned(),
         ];
-        let control = stage
-            .handle
+        let control = handle
             .register_forwarded_control(identity().await, spki.clone(), hello)
             .await
             .expect("admit the control session");
@@ -83,12 +91,12 @@ impl Exit {
         let ControlMessage::Welcome(welcome) = welcome else {
             panic!("unexpected answer: {welcome:?}");
         };
-        let data = stage
-            .handle
+        let data = handle
             .attach_forwarded_data(identity().await, spki.clone(), welcome.attachment_ticket)
             .await
             .expect("attach the data carrier");
         Self {
+            handle: handle.clone(),
             key: control.key,
             control: control.rx,
             _data: data.rx,
@@ -96,7 +104,7 @@ impl Exit {
     }
 
     /// The next OPEN the owner sends within this time.
-    async fn open_within(&mut self, time: Duration) -> Option<Open> {
+    pub(super) async fn open_within(&mut self, time: Duration) -> Option<Open> {
         timeout(time, async {
             loop {
                 let ControlOutbound::Text(text) = self.control.recv().await.expect("control")
@@ -117,7 +125,7 @@ impl Exit {
     }
 
     /// Refuse the next OPEN, so that its call ends with `DEVICE_REJECTED`.
-    async fn answer_open(&mut self, stage: &Stage) {
+    pub(super) async fn answer_open(&mut self) {
         let open = self.open_within(BUDGET).await.expect("an OPEN");
         let refusal = tunnel_protocol::open_refusal::EXPORT_NOT_ALLOWLISTED;
         let rejected = Rejected::new(
@@ -130,8 +138,7 @@ impl Exit {
             refusal.code(),
             refusal.reason(),
         );
-        stage
-            .handle
+        self.handle
             .inbound_control(self.key.clone(), ControlMessage::Rejected(rejected))
             .await
             .expect("deliver the refusal");
@@ -188,7 +195,7 @@ async fn a_freeze_does_not_empty_the_queue_of_a_full_exit() {
         .leave_rotation_freeze_for_test(exit.key.clone())
         .await;
     for _ in 0..CALLS {
-        exit.answer_open(&stage).await;
+        exit.answer_open().await;
     }
     for call in calls {
         let reply = call.await.expect("an answer");
@@ -220,7 +227,7 @@ async fn a_recovery_does_not_empty_the_queue_of_a_full_exit() {
         .return_carrier_for_test(exit.key.clone(), carrier)
         .await;
     for _ in 0..CALLS {
-        exit.answer_open(&stage).await;
+        exit.answer_open().await;
     }
     // The end of the recovery wakes the calls. They do not poll for it.
     assert!(returned.elapsed() < Duration::from_secs(3));
@@ -405,7 +412,7 @@ async fn a_group_call_moves_to_another_exit_when_its_exit_recovers() {
     drop(slot);
     stage.gate.release(stage.tenant);
 
-    other.answer_open(&stage).await;
+    other.answer_open().await;
     let reply = read(socket).await;
     assert_refused(&reply, 503, "DEVICE_REJECTED", "");
     assert!(first.open_within(QUIET).await.is_none(), "one OPEN only");

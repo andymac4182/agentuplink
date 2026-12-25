@@ -327,6 +327,7 @@ async fn select(
     state: &HttpState,
     consumer: &AuthenticatedConsumer,
     scope: Scope,
+    without: Option<Uuid>,
     prefetched: Option<ServiceCandidates>,
 ) -> Result<Choice, Response> {
     let catalog = state.catalog.as_ref().ok_or_else(unavailable)?;
@@ -355,6 +356,7 @@ async fn select(
     if members.len() > MAX_MEMBERS {
         return Err(failure_outcome("RESOURCE_EXHAUSTED", "not_dispatched"));
     }
+    members.retain(|&device| Some(device) != without);
 
     let inspect = |device| inspect_member(state, consumer, scope, device, checked);
     let Some(candidates) = Candidates::inspect(&members, inspect).await? else {
@@ -462,12 +464,15 @@ impl SelectionBudget {
     }
 }
 
+/// Choose an exit of the group. `without` names an exit to leave out: one that
+/// is recovering at another relay still looks ready from here.
 pub(super) async fn select_device(
     state: &HttpState,
     consumer: &AuthenticatedConsumer,
     group: Uuid,
     service: Uuid,
     workload: bool,
+    without: Option<Uuid>,
     prefetched: Option<(SelectionBudget, ServiceCandidates)>,
 ) -> Result<Choice, Response> {
     let (budget, candidates) = match prefetched {
@@ -482,7 +487,7 @@ pub(super) async fn select_device(
         workload,
     };
     budget
-        .run(select(state, consumer, scope, candidates))
+        .run(select(state, consumer, scope, without, candidates))
         .await?
 }
 
