@@ -4704,6 +4704,11 @@ struct PendingRecovery {
     attempt: RotationAttemptIdentity,
     episode_deadline_ms: u64,
     canceled_candidate_connection_id: Option<String>,
+    /// The COMPLETE or final ABORTED that the control queue refused before
+    /// the loss. It goes out right before RECOVERY_BEGIN: until the connector
+    /// has read it, the connector still counts the other connection of the
+    /// ended attempt as open and would refuse the recovery.
+    owed_end: Option<Box<ControlMessage>>,
 }
 
 /// A catalog issue is asynchronous so the actor never waits on Redis while
@@ -13383,6 +13388,8 @@ impl RelayActor {
                 return false;
             };
             let transport_attempt = released_attempt.unwrap_or(&attempt);
+            // Built while the phase still says how the attempt ended.
+            let owed_end = Self::owed_rotation_end(rotation).map(Box::new);
             // Release the abandoned attempt's candidate transport before the
             // episode starts so the session is back inside the documented
             // one-control/one-candidate shape.  A failure below closes the
@@ -13445,6 +13452,7 @@ impl RelayActor {
                 attempt,
                 episode_deadline_ms,
                 canceled_candidate_connection_id,
+                owed_end,
             }));
             pending_rotation_attempt.or(abandoned_rotation_attempt)
         };
@@ -13472,7 +13480,8 @@ impl RelayActor {
     }
 
     /// Before the first RECOVERY_BEGIN only, wait for admissions to settle
-    /// and space for both controls. Every later retry uses the fixed roster.
+    /// and space for both controls, and for the owed end of the attempt
+    /// before them. Every later retry uses the fixed roster.
     /// False means the surviving session must close.
     fn publish_recovery_when_ready(&mut self, key: &SessionKey, now_ms: u64) -> bool {
         let configured_limit = self.options.limits.max_streams_per_device;
@@ -13498,12 +13507,13 @@ impl RelayActor {
         {
             return true;
         }
-        // Reserve both slots before fixing the roster. A single-slot
-        // queue can never carry this pair atomically, even when empty.
-        if session.control_tx.max_capacity() < 2 {
+        // Reserve every slot before fixing the roster. A smaller queue can
+        // never carry these messages atomically, even when empty.
+        let places = 2 + usize::from(pending.owed_end.is_some());
+        if session.control_tx.max_capacity() < places {
             return false;
         }
-        let permits = match session.control_tx.try_reserve_many(2) {
+        let permits = match session.control_tx.try_reserve_many(places) {
             Ok(permits) => permits,
             Err(mpsc::error::TrySendError::Full(_)) => return true,
             Err(mpsc::error::TrySendError::Closed(_)) => return false,
@@ -13557,13 +13567,28 @@ impl RelayActor {
         let Ok(closed) = Self::encode_rotation_control(rotation, &closed) else {
             return false;
         };
+        let owed_end = match pending.owed_end.as_deref() {
+            Some(message) => match Self::encode_rotation_control(rotation, message) {
+                Ok(text) => Some(text),
+                Err(_) => return false,
+            },
+            None => None,
+        };
+        let completes_rotation = matches!(
+            pending.owed_end.as_deref(),
+            Some(ControlMessage::RotateComplete(_))
+        );
+        let texts: Vec<String> = owed_end.into_iter().chain([begin, closed]).collect();
         let budget = &session.queue_budget;
-        let pair_bytes = begin.len().saturating_add(closed.len());
-        if !budget.reserve_control(pair_bytes) {
+        let bytes = texts.iter().map(String::len).sum::<usize>();
+        if !budget.reserve_control(bytes) {
             budget.pressure().record_control_refusal();
-            return pair_bytes <= budget.limit;
+            return bytes <= budget.limit;
         }
-        let pair = [begin, closed].map(|text| QueuedText::new(text, budget.clone()));
+        let items: Vec<QueuedText> = texts
+            .into_iter()
+            .map(|text| QueuedText::new(text, budget.clone()))
+            .collect();
         if rotation
             .state
             .begin_recovery(
@@ -13603,13 +13628,16 @@ impl RelayActor {
             deferred_bytes: 0,
             unclassified_frames: VecDeque::new(),
         });
-        for (permit, item) in permits.zip(pair) {
+        for (permit, item) in permits.zip(items) {
             permit.send(ControlOutbound::Text(item));
             budget.pressure().record_control_enqueue();
         }
         budget
             .pressure()
             .latch_control_depth(control_occupancy(&session.control_tx).depth);
+        if completes_rotation {
+            session.rotations_completed = session.rotations_completed.saturating_add(1);
+        }
         true
     }
 
@@ -15506,46 +15534,81 @@ impl RelayActor {
         self.finish_rotation_if_ready(key);
     }
 
+    /// The COMPLETE of the current attempt. `None` without an attempt, or
+    /// without a peer message to answer.
+    fn rotation_complete_message(rotation: &RotationRuntime) -> Option<ControlMessage> {
+        let attempt = rotation.attempt.clone()?;
+        let status = rotation.state.status();
+        let forced = status.deadline_forced_retirement;
+        let retirement_missing = forced && status.connector_retirement_missing;
+        // COMPLETE correlates to the connector's RETIRED.  When the
+        // connector never sent one and the attempt completed on the
+        // owner's forced closure after the bounded grace, there is nothing
+        // to correlate to: like the owner's unsolicited ABORT, the forced
+        // COMPLETE carries an empty reply target and a distinct reason.
+        // The last peer phase message in that case is COMMITTED, which
+        // must not be presented as retirement evidence.
+        let source = if retirement_missing {
+            String::new()
+        } else if rotation.peer_message_id.is_empty() {
+            return None;
+        } else {
+            rotation.peer_message_id.clone()
+        };
+        let reason = if retirement_missing {
+            Some(
+                "overlap deadline forced retirement without connector retirement evidence"
+                    .to_owned(),
+            )
+        } else {
+            forced.then(|| "overlap deadline forced retirement".to_owned())
+        };
+        Some(wire::rotate_complete(
+            &source,
+            attempt,
+            &rotation.snapshot_id,
+            forced,
+            reason,
+        ))
+    }
+
+    /// The owner's final ABORTED, once the pure machine has both closures.
+    fn rotation_aborted_message(rotation: &RotationRuntime) -> Option<ControlMessage> {
+        let aborted = Self::pending_abort_ack_if_active(
+            rotation.state.phase(),
+            &rotation.abort.pending_ack().cloned(),
+        )?;
+        Some(wire::rotate_aborted(
+            &aborted.message_id,
+            aborted.attempt.clone(),
+            &aborted.reason,
+        ))
+    }
+
+    /// The message that ends the current attempt, while it is owed.
+    fn owed_rotation_end(rotation: &RotationRuntime) -> Option<ControlMessage> {
+        if !rotation.owes_end_message() {
+            None
+        } else if rotation.abort.is_sent() {
+            Self::rotation_aborted_message(rotation)
+        } else {
+            Self::rotation_complete_message(rotation)
+        }
+    }
+
     fn finish_rotation_if_ready(&mut self, key: &SessionKey) {
         let result = self.with_rotation_mut(key, |session, rotation| {
             if rotation.state.phase() != RotationPhase::Active {
                 return Ok::<(), tunnel_protocol::rotation::RotationError>(());
             }
-            let Some(attempt) = rotation.attempt.clone() else {
-                return Ok::<(), tunnel_protocol::rotation::RotationError>(());
-            };
-            let status = rotation.state.status();
-            let forced = status.deadline_forced_retirement;
-            let retirement_missing = forced && status.connector_retirement_missing;
             let mut completed_diagnostics = rotation.completed_rotation_diagnostics.clone();
             if let Some(diagnostics) = completed_diagnostics.as_mut() {
                 diagnostics.attempt_active = false;
                 diagnostics.old_socket_closed = [true, true];
             }
-            // COMPLETE correlates to the connector's RETIRED.  When the
-            // connector never sent one and the attempt completed on the
-            // owner's forced closure after the bounded grace, there is nothing
-            // to correlate to: like the owner's unsolicited ABORT, the forced
-            // COMPLETE carries an empty reply target and a distinct reason.
-            // The last peer phase message in that case is COMMITTED, which
-            // must not be presented as retirement evidence.
-            let source = if retirement_missing {
-                String::new()
-            } else if rotation.peer_message_id.is_empty() {
+            let Some(message) = Self::rotation_complete_message(rotation) else {
                 return Ok::<(), tunnel_protocol::rotation::RotationError>(());
-            } else {
-                rotation.peer_message_id.clone()
             };
-            let reason = if retirement_missing {
-                Some(
-                    "overlap deadline forced retirement without connector retirement evidence"
-                        .to_owned(),
-                )
-            } else {
-                forced.then(|| "overlap deadline forced retirement".to_owned())
-            };
-            let message =
-                wire::rotate_complete(&source, attempt, &rotation.snapshot_id, forced, reason);
             let encoded = Self::encode_rotation_control(rotation, &message)
                 .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
             let slot = Self::rotation_control_slot(session, encoded)?;
@@ -16338,17 +16401,9 @@ impl RelayActor {
             if rotation.state.phase() != RotationPhase::Active {
                 return Ok(());
             }
-            let Some(aborted) = Self::pending_abort_ack_if_active(
-                rotation.state.phase(),
-                &rotation.abort.pending_ack().cloned(),
-            ) else {
+            let Some(response) = Self::rotation_aborted_message(rotation) else {
                 return Ok(());
             };
-            let response = wire::rotate_aborted(
-                &aborted.message_id,
-                aborted.attempt.clone(),
-                &aborted.reason,
-            );
             let encoded = Self::encode_rotation_control(rotation, &response)
                 .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
             let slot = Self::rotation_control_slot(session, encoded)?;

@@ -7,8 +7,11 @@ use tunnel_protocol::rotation::RotationPhase;
 use tunnel_protocol::rotation_control::{FenceSnapshot, RotateFrozen, StreamFence};
 use tunnel_protocol::{ControlMessage, Direction};
 
-use super::super::{ControlOutbound, RotationStart, queue_control};
-use super::{CONNECTOR_COMMITTED_ID, CONNECTOR_FROZEN_ID, FreezeFixture, STREAM_ID, wire};
+use super::super::{CarrierKey, ControlOutbound, RotationStart, queue_control};
+use super::{
+    CONNECTOR_ABORTED_ID, CONNECTOR_COMMITTED_ID, CONNECTOR_FROZEN_ID, CONNECTOR_RETIRED_ID,
+    FreezeFixture, STREAM_ID, wire,
+};
 
 /// Take every free place in the control queue except `free`.
 fn fill_control(fixture: &FreezeFixture, free: usize) -> usize {
@@ -45,6 +48,8 @@ fn names(messages: &[ControlMessage]) -> Vec<&'static str> {
             ControlMessage::RotateComplete(_) => "COMPLETE",
             ControlMessage::RotateAbort(_) => "ABORT",
             ControlMessage::RotateAborted(_) => "ABORTED",
+            ControlMessage::RecoveryBegin(_) => "RECOVERY_BEGIN",
+            ControlMessage::RecoveryClosed(_) => "RECOVERY_CLOSED",
             ControlMessage::Rejected(_) => "session closed",
             other => panic!("unexpected control message: {other:?}"),
         })
@@ -53,7 +58,7 @@ fn names(messages: &[ControlMessage]) -> Vec<&'static str> {
 
 /// The next tick sends exactly `expected`, and the one after it nothing.
 async fn tick_sends_once(fixture: &mut FreezeFixture, expected: &[&str]) -> Vec<ControlMessage> {
-    assert!(fixture.drain_control().is_empty(), "nothing was queued");
+    assert_eq!(names(&fixture.drain_control()), Vec::<&str>::new());
     fixture.actor.tick().await;
     let sent = fixture.drain_control();
     assert_eq!(names(&sent), expected);
@@ -269,4 +274,67 @@ async fn a_refused_final_aborted_is_sent_once() {
     read_fillers(&mut fixture, fillers);
     tick_sends_once(&mut fixture, &["ABORTED"]).await;
     assert!(fixture.rotation().attempt.is_none());
+}
+
+/// The active connection is lost while the end of the attempt is owed. The
+/// exit still counts the attempt's other connection as open, so it must read
+/// that message before RECOVERY_BEGIN, on the same queue.
+async fn recovery_waits_for(
+    mut fixture: FreezeFixture,
+    fillers: usize,
+    active: CarrierKey,
+    end: &str,
+) {
+    let lost = active.connection_id.clone();
+    fixture.actor.disconnect_data(active).await;
+    assert!(fixture.session_alive());
+    assert_eq!(fixture.phase(), RotationPhase::Recovering);
+    // Room for the recovery messages alone is not enough.
+    read_fillers(&mut fixture, 2);
+    fixture.actor.tick().await;
+    read_fillers(&mut fixture, fillers - 2);
+    let sent = tick_sends_once(&mut fixture, &[end, "RECOVERY_BEGIN", "RECOVERY_CLOSED"]).await;
+    match &sent[0] {
+        ControlMessage::RotateComplete(complete) => {
+            assert_eq!(complete.attempt, fixture.attempt);
+            assert_eq!(complete.reply_to, CONNECTOR_RETIRED_ID);
+            assert!(!complete.forced);
+            assert_eq!(fixture.session().rotations_completed, 1);
+        }
+        ControlMessage::RotateAborted(aborted) => {
+            assert_eq!(aborted.attempt, fixture.attempt);
+            assert_eq!(aborted.reply_to, CONNECTOR_ABORTED_ID);
+            assert_eq!(fixture.session().rotations_completed, 0);
+        }
+        other => panic!("unexpected end of the attempt: {other:?}"),
+    }
+    let ControlMessage::RecoveryClosed(closed) = &sent[2] else {
+        unreachable!("checked by name");
+    };
+    assert_eq!(closed.closed_connection_ids, [lost]);
+    assert!(fixture.session_alive());
+}
+
+#[tokio::test]
+async fn an_owed_complete_is_sent_before_recovery_begins() {
+    let mut fixture = committing("queue-complete-loss").await;
+    fixture.connector_committed().await;
+    let fillers = fill_control(&fixture, 0);
+    fixture.connector_retired().await;
+    let old = fixture.old_carrier.clone();
+    fixture.actor.disconnect_data(old).await;
+    assert_eq!(fixture.phase(), RotationPhase::Active);
+    let active = fixture.candidate_carrier.clone();
+    recovery_waits_for(fixture, fillers, active, "COMPLETE").await;
+}
+
+#[tokio::test]
+async fn an_owed_final_aborted_is_sent_before_recovery_begins() {
+    let mut fixture = FreezeFixture::new("queue-aborted-loss", false);
+    let abort = fixture.abort_by_candidate_loss().await;
+    let fillers = fill_control(&fixture, 0);
+    fixture.send_connector_aborted(&abort).await;
+    assert_eq!(fixture.phase(), RotationPhase::Active);
+    let active = fixture.old_carrier.clone();
+    recovery_waits_for(fixture, fillers, active, "ABORTED").await;
 }
