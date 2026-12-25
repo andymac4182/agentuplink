@@ -280,6 +280,16 @@ the relay reads the grant again before it dispatches the call. A group call
 takes the first free slot on any permitted exit, and passes over an exit that
 has gone offline.
 
+A call can get its slot while the exit replaces or recovers its data connection.
+The owner then holds or refuses new calls for a moment. A call that waited keeps
+its slot and tries again, so the refusals do not empty the queue. It does so
+only when the owner says that it sent nothing, and only starts a try before the
+longest wait is over. The relay reads the grant and the exit's owner again
+before each try. A group call moves once to another exit with a free slot when
+its exit is recovering. If the exit is not ready in time, the caller gets the
+owner's `503`, which is safe to retry. Calls that did not wait get that answer
+at once.
+
 | Limit | Default profile | `small-256` | Setting |
 | --- | ---: | ---: | --- |
 | Longest wait | 1 s | 2 s | `exit_wait_ms`, 0 to 5,000 |

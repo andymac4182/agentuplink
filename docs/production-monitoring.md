@@ -369,23 +369,26 @@ sum by (outcome) (increase(tunnel_relay_exit_wait_total[5m]))
 
 | Outcome | What it means | What to do |
 | --- | --- | --- |
-| `admitted` | It got a slot, and its grant still held. | Nothing, unless the wait is long. |
+| `admitted` | It got a slot, its grant still held, and the exit's owner took the call. | Nothing, unless the wait is long. |
 | `timed_out` | No slot on the exit came free in time. | Add an exit, or raise `exit_wait_ms` for short bursts. |
 | `relay_full` | It got a slot, but the relay ran as many calls as it may until the wait ended. | Raise `max_pending_operations`, or lower `new_call_reserve`. Another exit does not help. |
+| `exit_not_ready` | It got a slot, but the exit was replacing or recovering its data connection and took no new call until the wait ended. | Check the [rotation and recovery counters](#rotation-and-replay) and the link to the exit. Another exit in the group helps. |
 | `exit_queue_full`, `tenant_queue_full`, `relay_queue_full` | That limit was reached, so the relay refused the call at once. | Add an exit, or raise `max_waiting_per_exit`. All three limits follow it. |
 | `caller_left` | The caller disconnected first. | Check the caller's timeout. |
 | `access_withdrawn` | The grant, service or token stopped being valid. | Usually policy. Check the catalog. |
 | `waiting_off` | This relay does not let calls wait. | Set `max_waiting_per_exit` and `exit_wait_ms` above zero to turn it on. |
-| `unavailable` | The exits went away or the relay could not check the call. | Check exit connections and relay readiness. |
+| `unavailable` | The exits went away, the owner refused or did not answer the call, or the relay could not check it. | Check exit connections and relay readiness. |
 
-`admitted` counts the wait only. The call can still fail afterwards. A call
-that names an exit which has just disconnected is `admitted` and then gets
-`503 DEVICE_OFFLINE`.
+A wait ends when the exit's owner answers the call. A call that names an exit
+which has just disconnected counts as `unavailable` and gets
+`503 DEVICE_OFFLINE`. An `admitted` call can still fail afterwards, for example
+because the exit refuses it. A call whose own headers the relay refuses after
+the wait also counts as `admitted`.
 
 `tunnel_relay_exit_wait_current` is the number of calls waiting now. The
 histogram `tunnel_relay_exit_wait_milliseconds` holds the time of every call
-that waited. It leaves out calls refused at once. A call that ran out of time
-counts as its configured wait, so with the default limits it falls in the
+that waited, until the owner's answer. It leaves out calls refused at once. A
+call that ran out of time counts as its configured wait, so with the default limits it falls in the
 `1000` or `2000` bucket.
 
 ```promql

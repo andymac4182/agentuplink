@@ -1,7 +1,7 @@
 //! A catalog whose grant reads can be held, so a test can keep calls in the
 //! middle of their checks while they hold their permits.
 
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -19,7 +19,8 @@ type Result<T> = std::result::Result<T, CatalogError>;
 /// Which tenants' grant reads wait, and how many wait now.
 pub(super) struct GatedCatalog {
     inner: Arc<MemoryCatalog>,
-    held: watch::Sender<BTreeSet<Uuid>>,
+    /// Each held tenant with the number of reads that may still pass.
+    held: watch::Sender<BTreeMap<Uuid, usize>>,
     reads: watch::Sender<usize>,
 }
 
@@ -27,15 +28,20 @@ impl GatedCatalog {
     pub(super) fn new(inner: Arc<MemoryCatalog>) -> Self {
         Self {
             inner,
-            held: watch::Sender::new(BTreeSet::new()),
+            held: watch::Sender::new(BTreeMap::new()),
             reads: watch::Sender::new(0),
         }
     }
 
     /// Hold this tenant's grant reads until [`Self::release`].
     pub(super) fn hold(&self, tenant: Uuid) {
+        self.hold_after(tenant, 0);
+    }
+
+    /// Let this many of the tenant's grant reads pass, then hold the rest.
+    pub(super) fn hold_after(&self, tenant: Uuid, reads: usize) {
         self.held.send_modify(|held| {
-            held.insert(tenant);
+            held.insert(tenant, reads);
         });
     }
 
@@ -82,10 +88,17 @@ impl Catalog for GatedCatalog {
         at: DateTime<Utc>,
     ) -> Result<Option<GrantSnapshot>> {
         let mut held = self.held.subscribe();
-        if held.borrow().contains(&principal.tenant_id) {
+        let mut hold = false;
+        self.held.send_modify(|held| {
+            if let Some(passes) = held.get_mut(&principal.tenant_id) {
+                hold = *passes == 0;
+                *passes = passes.saturating_sub(1);
+            }
+        });
+        if hold {
             let _read = HeldRead::new(&self.reads);
             let _ = held
-                .wait_for(|held| !held.contains(&principal.tenant_id))
+                .wait_for(|held| !held.contains_key(&principal.tenant_id))
                 .await;
         }
         self.inner

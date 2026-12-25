@@ -23,7 +23,7 @@ use crate::{
 /// How a wait ended.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WaitOutcome {
-    /// It got a slot and its grant still held.
+    /// It got a slot, its grant still held and its owner took the call.
     Admitted,
     TimedOut,
     ExitQueueFull,
@@ -39,10 +39,13 @@ pub(crate) enum WaitOutcome {
     Unavailable,
     /// It got a slot, but no relay-wide permit came free in time.
     RelayFull,
+    /// It got a slot, but the exit took no new call until the deadline,
+    /// because it was replacing or recovering its data connection.
+    ExitNotReady,
 }
 
 impl WaitOutcome {
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::Admitted,
         Self::TimedOut,
         Self::ExitQueueFull,
@@ -53,6 +56,7 @@ impl WaitOutcome {
         Self::WaitingOff,
         Self::Unavailable,
         Self::RelayFull,
+        Self::ExitNotReady,
     ];
 
     /// The fixed label in metrics and logs.
@@ -68,6 +72,7 @@ impl WaitOutcome {
             Self::WaitingOff => "waiting_off",
             Self::Unavailable => "unavailable",
             Self::RelayFull => "relay_full",
+            Self::ExitNotReady => "exit_not_ready",
         }
     }
 
@@ -84,6 +89,9 @@ impl WaitOutcome {
             }
             Self::AccessWithdrawn => "its grant, service or token stopped being valid meanwhile",
             Self::Unavailable => "check that the exit is connected and that the relay is ready",
+            Self::ExitNotReady => {
+                "if this repeats, check how often the exit replaces or loses its data connection"
+            }
             Self::RelayFull => {
                 "if this repeats, raise max_pending_operations or lower new_call_reserve"
             }
@@ -92,7 +100,7 @@ impl WaitOutcome {
 
     /// These end just after the deadline, however long the call would wait.
     const fn ran_out_of_time(self) -> bool {
-        matches!(self, Self::TimedOut | Self::RelayFull)
+        matches!(self, Self::TimedOut | Self::RelayFull | Self::ExitNotReady)
     }
 
     /// These refuse at once, so they say nothing about how long calls wait.
@@ -122,8 +130,11 @@ impl From<WaitRefusal> for WaitOutcome {
 enum Phase {
     /// Waiting for a slot.
     Queued,
-    /// Holding a slot while the relay checks the call again.
+    /// Holding a slot while the relay checks the call again and asks the
+    /// exit's owner to open it.
     Checking,
+    /// Holding a slot while the exit takes no new call for a moment.
+    Paused,
     Ended(WaitOutcome),
 }
 
@@ -132,6 +143,10 @@ enum Event {
     Slot,
     /// The chosen exit of a group had gone, so the call waits again.
     Requeue,
+    /// The owner refused the OPEN before it sent anything.
+    Pause,
+    /// Time to check the call and try again.
+    Resume,
     End(WaitOutcome),
 }
 
@@ -140,9 +155,19 @@ fn step(phase: Phase, event: Event) -> Option<Phase> {
     match (phase, event) {
         (Phase::Queued, Event::Slot) => Some(Phase::Checking),
         (Phase::Checking, Event::Requeue) => Some(Phase::Queued),
-        // Only a call with a slot is admitted or needs a relay-wide permit.
-        (Phase::Queued, Event::End(WaitOutcome::Admitted | WaitOutcome::RelayFull)) => None,
+        (Phase::Checking, Event::Pause) => Some(Phase::Paused),
+        (Phase::Paused, Event::Resume) => Some(Phase::Checking),
+        // Only a call with a slot is admitted, needs a relay-wide permit or
+        // reaches the owner.
+        (
+            Phase::Queued,
+            Event::End(WaitOutcome::Admitted | WaitOutcome::RelayFull | WaitOutcome::ExitNotReady),
+        ) => None,
         (Phase::Queued, Event::End(outcome)) => Some(Phase::Ended(outcome)),
+        (
+            Phase::Paused,
+            Event::End(outcome @ (WaitOutcome::ExitNotReady | WaitOutcome::CallerLeft)),
+        ) => Some(Phase::Ended(outcome)),
         (Phase::Checking, Event::End(outcome)) if !outcome.refused_at_once() => {
             Some(Phase::Ended(outcome))
         }
@@ -290,6 +315,20 @@ impl ExitWait {
         self.apply(Event::Requeue);
     }
 
+    /// The owner takes no new call now. The call keeps its slot.
+    pub(super) fn pause(&mut self) {
+        self.apply(Event::Pause);
+    }
+
+    pub(super) fn resume(&mut self) {
+        self.apply(Event::Resume);
+    }
+
+    /// The end of the whole wait, for a slot and then for the owner.
+    pub(super) fn deadline(&self) -> Instant {
+        self.started + self.limit
+    }
+
     pub(super) fn end(&mut self, outcome: impl Into<WaitOutcome>) {
         self.apply(Event::End(outcome.into()));
     }
@@ -304,6 +343,16 @@ impl ExitWait {
         });
     }
 
+    /// The relay refused the caller's own head once the wait was over. That
+    /// says nothing about the exit, unless the token had just expired.
+    pub(super) fn head_refused(&mut self, status: StatusCode) {
+        if status == StatusCode::UNAUTHORIZED {
+            self.refused(status);
+        } else {
+            self.end(WaitOutcome::Admitted);
+        }
+    }
+
     fn apply(&mut self, event: Event) {
         let Some(next) = step(self.phase, event) else {
             return;
@@ -312,6 +361,7 @@ impl ExitWait {
         match next {
             Phase::Queued => self.log("exit_wait_requeued"),
             Phase::Checking => self.log("exit_wait_checking"),
+            Phase::Paused => self.log("exit_wait_paused"),
             Phase::Ended(outcome) => self.ended(outcome),
         }
     }
@@ -380,18 +430,29 @@ mod tests {
 
     #[test]
     fn every_transition_is_in_the_table() {
-        let mut phases = vec![Phase::Queued, Phase::Checking];
+        let mut phases = vec![Phase::Queued, Phase::Checking, Phase::Paused];
         phases.extend(WaitOutcome::ALL.map(Phase::Ended));
-        let mut events = vec![Event::Slot, Event::Requeue];
+        let mut events = vec![Event::Slot, Event::Requeue, Event::Pause, Event::Resume];
         events.extend(WaitOutcome::ALL.map(Event::End));
         for phase in phases {
             for &event in &events {
                 let expected = match (phase, event) {
                     (Phase::Queued, Event::Slot) => Some(Phase::Checking),
                     (Phase::Checking, Event::Requeue) => Some(Phase::Queued),
-                    (Phase::Queued, Event::End(WaitOutcome::Admitted | WaitOutcome::RelayFull)) => {
-                        None
-                    }
+                    (Phase::Checking, Event::Pause) => Some(Phase::Paused),
+                    (Phase::Paused, Event::Resume) => Some(Phase::Checking),
+                    (
+                        Phase::Queued,
+                        Event::End(
+                            WaitOutcome::Admitted
+                            | WaitOutcome::RelayFull
+                            | WaitOutcome::ExitNotReady,
+                        ),
+                    ) => None,
+                    (
+                        Phase::Paused,
+                        Event::End(outcome @ (WaitOutcome::ExitNotReady | WaitOutcome::CallerLeft)),
+                    ) => Some(Phase::Ended(outcome)),
                     (Phase::Queued, Event::End(outcome)) => Some(Phase::Ended(outcome)),
                     (
                         Phase::Checking,
@@ -401,7 +462,8 @@ mod tests {
                             | WaitOutcome::CallerLeft
                             | WaitOutcome::AccessWithdrawn
                             | WaitOutcome::Unavailable
-                            | WaitOutcome::RelayFull),
+                            | WaitOutcome::RelayFull
+                            | WaitOutcome::ExitNotReady),
                         ),
                     ) => Some(Phase::Ended(outcome)),
                     // An ended wait stays as it is, so it counts once.
@@ -475,7 +537,7 @@ mod tests {
         drop(wait);
         let totals = diagnostics.exit_waits().totals();
         assert_eq!(totals.current, 0);
-        assert_eq!(totals.outcomes, [1, 0, 0, 0, 0, 1, 0, 0, 1, 0]);
+        assert_eq!(totals.outcomes, [1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -490,7 +552,11 @@ mod tests {
             (crate::config::HTTP_OPEN_SMALL_256_EXIT_WAIT, "2000"),
             (crate::config::MAX_EXIT_WAIT, "5000"),
         ] {
-            for outcome in [WaitOutcome::TimedOut, WaitOutcome::RelayFull] {
+            for outcome in [
+                WaitOutcome::TimedOut,
+                WaitOutcome::RelayFull,
+                WaitOutcome::ExitNotReady,
+            ] {
                 let diagnostics = HttpForwardDiagnostics::default();
                 let mut wait = ExitWait::begin(&diagnostics, target, limit);
                 wait.slot();

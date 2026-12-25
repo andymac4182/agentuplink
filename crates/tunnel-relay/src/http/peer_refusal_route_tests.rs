@@ -50,6 +50,17 @@ fn exports() -> crate::http::forward::HttpForwardExports {
         .expect("export")
 }
 
+/// The owner also serves the proxy profile, for `peer_exit_wait_tests`.
+fn owner_exports() -> crate::http::forward::HttpForwardExports {
+    let proxy = tunnel_http_forward::proxy::PROFILE_ID;
+    let export = peer_exit_wait_tests::proxy_exports().select(&serde_json::json!({
+        crate::HTTP_FORWARD_PROFILE_CAPABILITY: proxy
+    }));
+    exports()
+        .with_profile(proxy, export.expect("the proxy export"))
+        .expect("export")
+}
+
 /// The owner relay (the fixture) with one M2 device session, and an ingress
 /// relay's consumer router on a loopback listener.
 struct TwoRelays {
@@ -60,6 +71,7 @@ struct TwoRelays {
     _data_rx: mpsc::Receiver<DataOutbound>,
     address: SocketAddr,
     token: String,
+    oidc: Arc<OidcVerifier>,
 }
 
 impl TwoRelays {
@@ -81,7 +93,7 @@ impl TwoRelays {
                         oidc,
                         DESTINATION_NODE.to_owned(),
                         DESTINATION_BOOT.to_owned(),
-                        Some(exports()),
+                        Some(owner_exports()),
                     );
                 runtime.server_handler(RecordingHandler {
                     inner: production_handler,
@@ -186,7 +198,7 @@ impl TwoRelays {
         let router = consumer_router_with_peer_and_barriers(
             ingress.clone(),
             fixture.catalog.clone(),
-            oidc,
+            Arc::clone(&oidc),
             limits,
             Some(Arc::clone(&fixture.runtime)),
             None,
@@ -227,6 +239,7 @@ impl TwoRelays {
             _data_rx: data_rx,
             address,
             token,
+            oidc,
         }
     }
 
@@ -991,3 +1004,6 @@ async fn m6c147_an_unauthorized_caller_cannot_tell_an_offline_device_from_an_onl
     assert_eq!(wrong_type.2["execution"], "not_dispatched");
     relays.shutdown().await;
 }
+
+#[path = "peer_exit_wait_tests.rs"]
+mod peer_exit_wait_tests;

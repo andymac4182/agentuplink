@@ -5232,6 +5232,11 @@ enum Command {
         owner: OwnerToken,
         response: oneshot::Sender<HttpGroupAvailability>,
     },
+    /// Ask for the signal that this device can take an OPEN again.
+    HttpOpenReady {
+        scope: DeviceScope,
+        response: oneshot::Sender<CancellationToken>,
+    },
     MetricsSnapshot {
         response: oneshot::Sender<crate::metrics::ActorMetrics>,
     },
@@ -5296,7 +5301,8 @@ impl Command {
             Self::Snapshot { .. }
             | Self::MetricsSnapshot { .. }
             | Self::RecordConsumerResponseTimeout { .. }
-            | Self::HttpGroupMemberAvailability { .. } => HttpMaintenanceScope::None,
+            | Self::HttpGroupMemberAvailability { .. }
+            | Self::HttpOpenReady { .. } => HttpMaintenanceScope::None,
             #[cfg(test)]
             Self::TestMutate(_) => HttpMaintenanceScope::None,
             Self::DispatchEcho {
@@ -5684,7 +5690,53 @@ impl RelayHandle {
             .expect("actor accepts the test mutation");
         done_rx.await.expect("the freeze was entered");
     }
+
+    /// End the freeze that [`Self::enter_rotation_freeze_for_test`] entered,
+    /// as an abort that kept the old carrier does.
+    pub(crate) async fn leave_rotation_freeze_for_test(&self, key: SessionKey) {
+        self.mutate_for_test(move |actor| {
+            let session = actor.sessions.get_mut(&key.scope()).expect("session");
+            assert!(session.rotation.take().is_some(), "the session is frozen");
+        })
+        .await;
+    }
+
+    /// Take the session's data carrier away. Until it is back, each OPEN is
+    /// refused `OwnerNotReady`, as in a data recovery.
+    pub(crate) async fn take_carrier_for_test(&self, key: SessionKey) -> CarrierForTest {
+        self.mutate_for_test(move |actor| {
+            let session = actor.sessions.get_mut(&key.scope()).expect("session");
+            CarrierForTest(session.active_carrier.take().expect("an active carrier"))
+        })
+        .await
+    }
+
+    pub(crate) async fn return_carrier_for_test(&self, key: SessionKey, carrier: CarrierForTest) {
+        self.mutate_for_test(move |actor| {
+            let session = actor.sessions.get_mut(&key.scope()).expect("session");
+            session.active_carrier = Some(carrier.0);
+        })
+        .await;
+    }
+
+    async fn mutate_for_test<T: Send + 'static>(
+        &self,
+        mutate: impl FnOnce(&mut RelayActor) -> T + Send + 'static,
+    ) -> T {
+        let (done_tx, done_rx) = oneshot::channel();
+        self.tx
+            .send(Command::TestMutate(Box::new(move |actor| {
+                let _ = done_tx.send(mutate(actor));
+            })))
+            .await
+            .expect("actor accepts the test mutation");
+        done_rx.await.expect("the mutation ran")
+    }
 }
+
+/// A data carrier that a route test took from its session.
+#[cfg(test)]
+pub(crate) struct CarrierForTest(DataCarrier);
 
 impl RelayHandle {
     /// This process's view of its node's boot fence (task row M6-C40).
@@ -6627,6 +6679,32 @@ impl RelayHandle {
             .await
             .map_err(|_| RelayError::Shutdown)?;
         self.reply(receiver).await.ok_or(RelayError::Shutdown)
+    }
+
+    /// Wait until this device can take an OPEN again, or has no session here.
+    /// False if that did not happen before `deadline`. This reserves nothing,
+    /// so the next OPEN can still be refused.
+    pub(crate) async fn http_open_ready(
+        &self,
+        tenant_id: Uuid,
+        device_id: Uuid,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        let scope = DeviceScope::new(tenant_id, device_id);
+        let ready = async {
+            let (response, receiver) = oneshot::channel();
+            let command = Command::HttpOpenReady { scope, response };
+            self.tx.send(command).await.ok()?;
+            self.reply(receiver).await?.cancelled().await;
+            Some(())
+        };
+        tokio::select! {
+            biased;
+            () = self.actor_completion.wait() => false,
+            () = self.cancel.cancelled() => false,
+            () = tokio::time::sleep_until(deadline) => false,
+            ready = ready => ready.is_some(),
+        }
     }
 
     /// Local authenticated ingress holds a permit until its transport exits.
@@ -7730,6 +7808,9 @@ impl RelayActor {
             }
             Command::HttpGroupMemberAvailability { owner, response } => {
                 let _ = response.send(self.http_group_availability(&owner));
+            }
+            Command::HttpOpenReady { scope, response } => {
+                let _ = response.send(self.freeze_hold.when_ready(scope));
             }
             Command::MetricsSnapshot { response } => {
                 let _ = response.send(self.metrics_snapshot());
@@ -9676,13 +9757,7 @@ impl RelayActor {
             let _ = response.send(Err(RelayError::Forbidden));
             return freeze_hold::Admission::Refused;
         }
-        if !session
-            .active_carrier
-            .as_ref()
-            .is_some_and(DataCarrier::accepts_open)
-            || session.owner_fencing.is_awaiting_ack()
-            || session.lease_maintenance.blocks_admission()
-        {
+        if Self::owner_not_ready(session) {
             let _ = response.send(Err(RelayError::OwnerNotReady));
             return freeze_hold::Admission::Refused;
         }
@@ -11037,6 +11112,16 @@ impl RelayActor {
             .filter(|stream| stream.terminal_fin_failure)
             .peekable();
         failing.peek().is_some() && failing.all(|stream| stream.pending_terminal.is_some())
+    }
+
+    /// Whether the session can take no OPEN now, apart from a rotation.
+    fn owner_not_ready(session: &DeviceSession) -> bool {
+        !session
+            .active_carrier
+            .as_ref()
+            .is_some_and(DataCarrier::accepts_open)
+            || session.owner_fencing.is_awaiting_ack()
+            || session.lease_maintenance.blocks_admission()
     }
 
     fn rotation_frozen(session: &DeviceSession) -> bool {

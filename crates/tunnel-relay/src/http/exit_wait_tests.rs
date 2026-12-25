@@ -37,7 +37,7 @@ const ISSUER: &str = "https://exit-wait-issuer.example";
 const AUDIENCE: &str = "exit-wait-audience";
 const KID: &str = "exit-wait";
 pub(super) const SUBJECT: &str = "exit-wait-caller";
-const BUDGET: Duration = Duration::from_secs(20);
+pub(super) const BUDGET: Duration = Duration::from_secs(20);
 
 #[derive(serde::Serialize)]
 struct Claims<'a> {
@@ -48,28 +48,29 @@ struct Claims<'a> {
     scope: &'a str,
 }
 
-/// One relay whose only exit has two request slots, both held by the test.
-struct Stage {
-    limits: RelayLimits,
-    signer: Signer,
-    gate: Arc<GatedCatalog>,
-    address: std::net::SocketAddr,
-    authorization: String,
-    catalog: Arc<MemoryCatalog>,
-    diagnostics: crate::http_forward_diagnostics::HttpForwardDiagnostics,
-    admission: Arc<Semaphore>,
-    scoped: Arc<ScopedAdmission>,
-    held: Vec<ScopedAdmissionPermit>,
-    tenant: Uuid,
-    user: Uuid,
-    device: Uuid,
-    service: Uuid,
+/// One relay whose exit has a few request slots, all held by the test.
+pub(super) struct Stage {
+    pub(super) handle: RelayHandle,
+    pub(super) limits: RelayLimits,
+    pub(super) signer: Signer,
+    pub(super) gate: Arc<GatedCatalog>,
+    pub(super) address: std::net::SocketAddr,
+    pub(super) authorization: String,
+    pub(super) catalog: Arc<MemoryCatalog>,
+    pub(super) diagnostics: crate::http_forward_diagnostics::HttpForwardDiagnostics,
+    pub(super) admission: Arc<Semaphore>,
+    pub(super) scoped: Arc<ScopedAdmission>,
+    pub(super) held: Vec<ScopedAdmissionPermit>,
+    pub(super) tenant: Uuid,
+    pub(super) user: Uuid,
+    pub(super) device: Uuid,
+    pub(super) service: Uuid,
 }
 
-type Reply = (u16, serde_json::Value);
+pub(super) type Reply = (u16, serde_json::Value);
 
 impl Stage {
-    async fn start(places: usize, wait: Duration) -> Self {
+    pub(super) async fn start(places: usize, wait: Duration) -> Self {
         Self::with_limits(RelayLimits {
             max_pending_operations: 8,
             max_pending_operations_per_owner: 2,
@@ -80,7 +81,7 @@ impl Stage {
         .await
     }
 
-    async fn with_limits(limits: RelayLimits) -> Self {
+    pub(super) async fn with_limits(limits: RelayLimits) -> Self {
         let [tenant, user, device, service] = std::array::from_fn(|_| Uuid::new_v4());
         let catalog = Arc::new(MemoryCatalog::new());
         seed(&catalog, SUBJECT, tenant, user, device, service).await;
@@ -104,7 +105,7 @@ impl Stage {
         .expect("the proxy profile");
         let diagnostics = handle.http_forward_diagnostics().clone();
         let state = HttpState {
-            handle,
+            handle: handle.clone(),
             catalog: Some(shared),
             oidc: Some(oidc),
             limits: limits.clone(),
@@ -129,10 +130,11 @@ impl Stage {
         });
         let scope = OwnerScope::new(tenant, device);
         let mut held = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..limits.max_pending_operations_per_owner {
             held.push(scoped.try_acquire(scope).await.expect("a free slot"));
         }
         Self {
+            handle,
             limits,
             signer,
             gate,
@@ -150,12 +152,17 @@ impl Stage {
         }
     }
 
-    async fn connect(&self) -> TcpStream {
+    pub(super) async fn connect(&self) -> TcpStream {
         self.connect_as(&self.authorization, self.device, self.service)
             .await
     }
 
-    async fn connect_as(&self, authorization: &str, device: Uuid, service: Uuid) -> TcpStream {
+    pub(super) async fn connect_as(
+        &self,
+        authorization: &str,
+        device: Uuid,
+        service: Uuid,
+    ) -> TcpStream {
         let mut socket = TcpStream::connect(self.address).await.expect("connect");
         let request = format!(
             "GET /exit-wait HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
@@ -166,13 +173,13 @@ impl Stage {
         socket
     }
 
-    async fn call(&self) -> JoinHandle<Reply> {
+    pub(super) async fn call(&self) -> JoinHandle<Reply> {
         let socket = self.connect().await;
         tokio::spawn(read(socket))
     }
 
     /// Start calls and return once all of them wait.
-    async fn waiting(&self, calls: usize) -> Vec<JoinHandle<Reply>> {
+    pub(super) async fn waiting(&self, calls: usize) -> Vec<JoinHandle<Reply>> {
         let mut started = Vec::new();
         for _ in 0..calls {
             // The relay-wide permits also cover the time before the wait, so
@@ -183,7 +190,7 @@ impl Stage {
         started
     }
 
-    async fn until_waiting(&self, calls: usize) {
+    pub(super) async fn until_waiting(&self, calls: usize) {
         timeout(BUDGET, async {
             while self.scoped.waiting().await != calls {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -194,7 +201,7 @@ impl Stage {
     }
 
     /// Every permit and place is back, and the waits ended in these ways.
-    async fn assert_nothing_is_held(mut self, ended: &[(WaitOutcome, u64)]) {
+    pub(super) async fn assert_nothing_is_held(mut self, ended: &[(WaitOutcome, u64)]) {
         self.held.clear();
         timeout(BUDGET, async {
             while self.admission.available_permits() != self.limits.max_pending_operations
@@ -216,7 +223,7 @@ impl Stage {
 }
 
 /// Signs tokens that one verifier accepts.
-struct Signer(KeyPair);
+pub(super) struct Signer(KeyPair);
 
 impl Signer {
     fn new() -> (Arc<OidcVerifier>, Self) {
@@ -325,7 +332,7 @@ pub(super) async fn seed(
         .expect("seed catalog");
 }
 
-async fn read(mut socket: TcpStream) -> Reply {
+pub(super) async fn read(mut socket: TcpStream) -> Reply {
     timeout(BUDGET, async {
         let mut raw = Vec::new();
         socket.read_to_end(&mut raw).await.expect("read response");
@@ -344,7 +351,7 @@ async fn read(mut socket: TcpStream) -> Reply {
 
 /// The answer's status and code. No call here can have reached an exit.
 #[track_caller]
-fn assert_refused(reply: &Reply, status: u16, code: &str, message: &str) {
+pub(super) fn assert_refused(reply: &Reply, status: u16, code: &str, message: &str) {
     let (got, body) = reply;
     let body = body.get("error").unwrap_or(body);
     assert_eq!(
@@ -372,7 +379,7 @@ async fn every_call_that_waits_for_an_exit_that_goes_away_gets_an_answer() {
     }
     let calls = u64::try_from(CALLS).unwrap();
     stage
-        .assert_nothing_is_held(&[(WaitOutcome::Admitted, calls)])
+        .assert_nothing_is_held(&[(WaitOutcome::Unavailable, calls)])
         .await;
 }
 
@@ -514,7 +521,7 @@ async fn a_backlog_of_one_tenant_leaves_room_for_another_tenants_idle_exit() {
             assert_refused(&reply, 503, "DEVICE_OFFLINE", "did not complete");
         }
         stage
-            .assert_nothing_is_held(&[(WaitOutcome::Admitted, 6)])
+            .assert_nothing_is_held(&[(WaitOutcome::Unavailable, 6)])
             .await;
     }
 }

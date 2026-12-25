@@ -2,7 +2,8 @@
 //! Group membership is a property of a service on an enrolled device. Once
 //! selected, the exact device takes the normal authorization and owner path.
 //! No HTTP bytes are consumed here and no completed or uncertain admission
-//! is ever repeated against another member.
+//! is ever repeated against another member. A call that waited for its slot may
+//! move once, after a refusal that proves nothing was sent.
 
 use std::collections::{HashMap, VecDeque};
 

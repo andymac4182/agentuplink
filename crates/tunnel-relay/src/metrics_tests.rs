@@ -169,7 +169,7 @@ fn rendered() -> String {
         },
         exit_waits: ExitWaitTotals {
             current: 4,
-            outcomes: [51, 52, 53, 54, 55, 56, 57, 58, 59, 60],
+            outcomes: [51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61],
             buckets: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
             microseconds: 98_765_432,
         },
@@ -462,7 +462,7 @@ fn m0_03_a_relay_without_membership_renders_no_membership_series() {
         },
         exit_waits: ExitWaitTotals {
             current: 4,
-            outcomes: [51, 52, 53, 54, 55, 56, 57, 58, 59, 60],
+            outcomes: [51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61],
             buckets: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
             microseconds: 98_765_432,
         },
@@ -612,6 +612,7 @@ fn exit_waits_and_rotation_series_are_scraped() {
         "tunnel_relay_exit_wait_total{outcome=\"waiting_off\"} 58",
         "tunnel_relay_exit_wait_total{outcome=\"unavailable\"} 59",
         "tunnel_relay_exit_wait_total{outcome=\"relay_full\"} 60",
+        "tunnel_relay_exit_wait_total{outcome=\"exit_not_ready\"} 61",
         "# TYPE tunnel_relay_exit_wait_milliseconds histogram",
         "tunnel_relay_exit_wait_milliseconds_bucket{le=\"5\"} 1",
         "tunnel_relay_exit_wait_milliseconds_bucket{le=\"1000\"} 36",

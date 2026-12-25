@@ -8264,6 +8264,8 @@ mod offline_refusal_tests;
 #[cfg(test)]
 mod caller_streams_tests;
 #[cfg(test)]
+mod exit_wait_retry_tests;
+#[cfg(test)]
 mod exit_wait_tests;
 #[cfg(test)]
 mod gated_catalog;
