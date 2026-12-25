@@ -286,10 +286,13 @@ async fn an_operator_changes_tenants_while_the_relay_serves() {
     let operator = &deployment.operator;
     let unknown = deployment.tenant("home");
     let answer = unknown.get("/health").await;
-    assert_eq!(answer.status, StatusCode::MISDIRECTED_REQUEST);
+    let refused = answer.refused(421);
+    assert_eq!(refused["error"], "tenant_unknown");
 
+    // The next request already finds a tenant that was just added.
     let added = operator.add(&deployment.settings("home", "")).await;
     let added = added.expect("add");
+    assert_eq!(unknown.get("/").await.status, StatusCode::OK);
     assert!(added.contains("/oauth/callback"), "{added}");
     assert!(added.contains("T3CODE_RELAY_URL=https://home."), "{added}");
     assert!(!added.contains("Warning"), "{added}");

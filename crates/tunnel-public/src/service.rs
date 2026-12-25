@@ -528,7 +528,7 @@ impl Front {
                 Found::Closed | Found::Unknown => unavailable(TunnelError::Down),
             };
         }
-        match self.registry.by_label(label) {
+        match self.registry.find(label).await {
             Found::Open(open) => {
                 request.extensions_mut().insert(client);
                 call(open.router.clone(), request).await
@@ -540,7 +540,16 @@ impl Front {
                 Json(json!({ "error": "tenant_unavailable" })),
             )
                 .into_response(),
-            Found::Unknown => StatusCode::MISDIRECTED_REQUEST.into_response(),
+            Found::Unknown => (
+                StatusCode::MISDIRECTED_REQUEST,
+                [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")],
+                Json(json!({
+                    "error": "tenant_unknown",
+                    "message": "This relay has no tenant of this name. \
+                                Check the address, or ask the operator to add the tenant.",
+                })),
+            )
+                .into_response(),
         }
     }
 

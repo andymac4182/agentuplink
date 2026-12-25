@@ -3,7 +3,10 @@
 use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 
 use axum::Router;
-use tokio::{sync::watch, time::Instant};
+use tokio::{
+    sync::{Notify, watch},
+    time::Instant,
+};
 use tokio_util::{
     sync::{CancellationToken, DropGuard},
     task::TaskTracker,
@@ -27,6 +30,11 @@ use crate::{
 
 /// How soon a change reaches a relay.
 const FOLLOW: Duration = Duration::from_secs(2);
+/// How soon the directory is read when a request names a tenant that is not
+/// known.  Also the least time between two such reads, however many ask.
+const LOOK: Duration = Duration::from_millis(200);
+/// How long such a request waits for that.
+const LOOK_WAIT: Duration = Duration::from_secs(1);
 /// How soon a tenant that could not be opened is tried again.
 const RETRY: Duration = Duration::from_secs(30);
 
@@ -56,6 +64,10 @@ pub struct Registry {
     root: Store,
     adapters: Vec<Arc<dyn Adapter>>,
     tenants: watch::Sender<Arc<Tenants>>,
+    /// A request named a tenant that is not known.
+    asked: Notify,
+    /// Changes each time the directory was looked at.
+    looked: watch::Sender<()>,
     tasks: TaskTracker,
     stop: CancellationToken,
 }
@@ -132,6 +144,8 @@ impl Registry {
             root,
             adapters,
             tenants: watch::Sender::new(Arc::default()),
+            asked: Notify::new(),
+            looked: watch::Sender::new(()),
             tasks,
             stop,
         }
@@ -143,6 +157,20 @@ impl Registry {
             Some(None) => Found::Closed,
             None => Found::Unknown,
         }
+    }
+
+    /// As [`Self::by_label`], but a tenant that is not known may be new: have
+    /// the directory read first.
+    pub async fn find(&self, label: &str) -> Found {
+        let mut looked = self.looked.subscribe();
+        let found = self.by_label(label);
+        if !matches!(found, Found::Unknown) {
+            return found;
+        }
+        self.asked.notify_one();
+        // Without an answer from Redis it stays unknown.
+        let _ = tokio::time::timeout(LOOK_WAIT, looked.changed()).await;
+        self.by_label(label)
     }
 
     /// Read the directory and serve what it says.  Whether every tenant that
@@ -271,18 +299,26 @@ impl Registry {
         let mut failing = false;
         let mut tried = Instant::now();
         loop {
-            tokio::time::sleep(FOLLOW).await;
+            tokio::select! {
+                () = tokio::time::sleep(FOLLOW) => {}
+                () = async {
+                    self.asked.notified().await;
+                    tokio::time::sleep(LOOK).await;
+                } => {}
+            }
             let changed = match self.root.directory_revision().await {
                 Ok(revision) => revision != seen || (!complete && tried.elapsed() >= RETRY),
                 Err(error) => {
                     if !std::mem::replace(&mut failing, true) {
                         tracing::warn!("public: tenants: {error}");
                     }
+                    self.looked.send_replace(());
                     continue;
                 }
             };
             failing = false;
             if !changed {
+                self.looked.send_replace(());
                 continue;
             }
             tried = Instant::now();
@@ -293,6 +329,7 @@ impl Registry {
                 }
                 Err(error) => tracing::warn!("public: tenants: {error}"),
             }
+            self.looked.send_replace(());
         }
     }
 }
