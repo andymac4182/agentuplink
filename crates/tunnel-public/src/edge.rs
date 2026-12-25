@@ -7,7 +7,10 @@
 use std::{
     net::IpAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -43,24 +46,60 @@ pub const REQUEST_ID: HeaderName = HeaderName::from_static("x-agent-uplink-reque
 /// On an answer the relay gives in a service's place, and only there.
 pub const ERROR: HeaderName = HeaderName::from_static("agent-uplink-error");
 
+/// What the edge did other than pass on the service's answer, by fixed names.
+/// The first four are also the values of [`ERROR`].
+const OUTCOMES: [&str; 5] = [
+    "device_offline",
+    "service_unreachable",
+    "device_timeout",
+    "busy",
+    "sent_again",
+];
+const SENT_AGAIN: usize = 4;
+static COUNTS: [AtomicU64; OUTCOMES.len()] = [const { AtomicU64::new(0) }; OUTCOMES.len()];
+
+fn count(outcome: usize) {
+    COUNTS[outcome].fetch_add(1, Ordering::Relaxed);
+}
+
+/// How often each came about in this process, by a fixed label.
+#[must_use]
+pub fn outcomes() -> [(&'static str, u64); OUTCOMES.len()] {
+    std::array::from_fn(|at| (OUTCOMES[at], COUNTS[at].load(Ordering::Relaxed)))
+}
+
 #[derive(Clone)]
 pub struct Edge {
     client: Client<TunnelConnector, Body>,
+    /// Opens a connection for each request and keeps none.
+    fresh: Client<TunnelConnector, Body>,
 }
 
 impl Edge {
     /// Every connection ends when `streams` is cancelled.
     pub fn new(tunnels: Arc<Tunnels>, streams: CancellationToken) -> Self {
+        let connector = TunnelConnector { tunnels, streams };
         Self {
             client: Client::builder(TokioExecutor::new())
                 .pool_idle_timeout(IDLE_TIMEOUT)
                 .pool_timer(hyper_util::rt::TokioTimer::new())
                 .pool_max_idle_per_host(MAX_IDLE_PER_HOST)
-                .build(TunnelConnector { tunnels, streams }),
+                .build(connector.clone()),
+            fresh: Client::builder(TokioExecutor::new())
+                .pool_max_idle_per_host(0)
+                .build(connector),
         }
     }
 
     /// Send a request to the service behind a tunnel as it stands.
+    ///
+    /// A service may close a connection it kept open just when the next
+    /// request is on its way, and the time that takes to be seen here is the
+    /// whole tunnel's.  An upgrade therefore has a connection of its own:
+    /// services close one whose upgrade they refused, often without saying so.
+    /// A request that is safe to repeat is sent once more on a new connection
+    /// if there was no answer.  For any other the service may have acted, and
+    /// its sender is told.
     pub async fn send(
         &self,
         tunnel_id: Uuid,
@@ -79,9 +118,32 @@ impl Edge {
             .build()
             .map_err(|_| TunnelError::Down)?;
         *request.version_mut() = http::Version::HTTP_11;
-        match self.client.request(request).await {
-            Ok(response) => Ok(response.map(Body::new)),
-            Err(error) => Err(tunnel_error(&error)),
+        if request.headers().contains_key(header::UPGRADE) {
+            return answered(self.fresh.request(request).await);
+        }
+        let again = (request.method().is_safe()
+            && hyper::body::Body::is_end_stream(request.body()))
+        .then(|| {
+            let mut again = Request::new(Body::empty());
+            *again.method_mut() = request.method().clone();
+            *again.uri_mut() = request.uri().clone();
+            *again.headers_mut() = request.headers().clone();
+            again
+        });
+        match (self.client.request(request).await, again) {
+            (Err(error), Some(again)) if closed_unanswered(&error) => {
+                count(SENT_AGAIN);
+                tracing::debug!(
+                    device_id = %tunnel_id,
+                    "public: the service closed the connection; the request is sent again"
+                );
+                match self.fresh.request(again).await {
+                    // Not sent after all: what happened first is the answer.
+                    Err(refused) if refusal_in(&refused).is_some() => answered(Err(error)),
+                    answer => answered(answer),
+                }
+            }
+            (answer, _) => answered(answer),
         }
     }
 
@@ -150,11 +212,12 @@ impl Edge {
 /// The answer in place of a service that cannot be reached.
 pub fn unavailable(error: TunnelError) -> Response {
     let (status, code) = match error {
-        TunnelError::Down => (StatusCode::SERVICE_UNAVAILABLE, "device_offline"),
-        TunnelError::OriginUnreachable => (StatusCode::BAD_GATEWAY, "service_unreachable"),
-        TunnelError::Timeout => (StatusCode::GATEWAY_TIMEOUT, "device_timeout"),
-        TunnelError::Busy => (StatusCode::SERVICE_UNAVAILABLE, "busy"),
+        TunnelError::Down => (StatusCode::SERVICE_UNAVAILABLE, 0),
+        TunnelError::OriginUnreachable => (StatusCode::BAD_GATEWAY, 1),
+        TunnelError::Timeout => (StatusCode::GATEWAY_TIMEOUT, 2),
+        TunnelError::Busy => (StatusCode::SERVICE_UNAVAILABLE, 3),
     };
+    count(code);
     let mut response = (
         status,
         [
@@ -165,23 +228,52 @@ pub fn unavailable(error: TunnelError) -> Response {
     )
         .into_response();
     let headers = response.headers_mut();
-    headers.insert(ERROR, HeaderValue::from_static(code));
+    headers.insert(ERROR, HeaderValue::from_static(OUTCOMES[code]));
     if error == TunnelError::Busy {
         headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
     }
     response
 }
 
+fn answered(
+    answer: Result<http::Response<hyper::body::Incoming>, hyper_util::client::legacy::Error>,
+) -> Result<Response, TunnelError> {
+    answer
+        .map(|response| response.map(Body::new))
+        .map_err(|error| tunnel_error(&error))
+}
+
 fn tunnel_error(error: &(dyn std::error::Error + 'static)) -> TunnelError {
+    // Without a refusal the stream opened, and the service closed it without
+    // an HTTP answer.
+    refusal_in(error).unwrap_or(TunnelError::OriginUnreachable)
+}
+
+/// Whether a service closed a connection it had answered on before, without a
+/// byte for this request.  It closed the connection as idle, or after what it
+/// answered last, and most likely never saw the request.  An error alone does
+/// not tell: it is the same after a part of an answer.
+fn closed_unanswered(error: &hyper_util::client::legacy::Error) -> bool {
+    let mut extras = http::Extensions::new();
+    if let Some(connection) = error.connect_info() {
+        connection.get_extras(&mut extras);
+    }
+    refusal_in(error).is_none()
+        && extras
+            .get::<UnansweredLater>()
+            .is_some_and(|unanswered| unanswered.0.load(Ordering::Acquire))
+}
+
+/// Why no stream could be opened, if that is what went wrong.
+fn refusal_in(error: &(dyn std::error::Error + 'static)) -> Option<TunnelError> {
     let mut source = Some(error);
     while let Some(error) = source {
         if let Some(tunnel) = error.downcast_ref::<TunnelError>() {
-            return *tunnel;
+            return Some(*tunnel);
         }
         source = error.source();
     }
-    // The stream opened and the service closed it without an HTTP answer.
-    TunnelError::OriginUnreachable
+    None
 }
 
 fn upgrade_protocol(headers: &HeaderMap) -> Option<HeaderValue> {
@@ -277,6 +369,8 @@ impl tower::Service<Uri> for TunnelConnector {
             tunnels.open(id).await.map(|io| {
                 TokioIo::new(TunnelConnection {
                     io,
+                    line: Line::New,
+                    unanswered_later: UnansweredLater::default(),
                     ended: Box::pin(streams.cancelled_owned()),
                 })
             })
@@ -284,14 +378,78 @@ impl tower::Service<Uri> for TunnelConnector {
     }
 }
 
+/// Where a connection to a service is in its requests, as far as the bytes
+/// on it tell.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Line {
+    /// Nothing was written yet.
+    New,
+    /// The first request is being written.
+    FirstWriting,
+    /// The first request is written, and no byte of an answer has come.
+    FirstSent,
+    /// Bytes came before the request was written.
+    Early,
+    /// Bytes of an answer have come.
+    Answered,
+    /// A later request is being written, and no byte has come since.
+    LaterWriting,
+    /// A later request is written, and no byte of an answer has come.
+    LaterSent,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LineEvent {
+    Wrote,
+    Flushed,
+    Read,
+}
+
+impl Line {
+    const fn next(self, event: LineEvent) -> Self {
+        match (self, event) {
+            (Self::New | Self::FirstSent, LineEvent::Wrote) => Self::FirstWriting,
+            (Self::Answered | Self::LaterSent, LineEvent::Wrote) => Self::LaterWriting,
+            (Self::FirstWriting, LineEvent::Flushed) => Self::FirstSent,
+            (Self::LaterWriting, LineEvent::Flushed) => Self::LaterSent,
+            (Self::Early, LineEvent::Flushed)
+            | (Self::FirstSent | Self::LaterSent, LineEvent::Read) => Self::Answered,
+            (Self::FirstWriting | Self::LaterWriting, LineEvent::Read) => Self::Early,
+            (state, _) => state,
+        }
+    }
+
+    /// The service answered on this connection before, and nothing has come
+    /// for the request that is on it now.
+    const fn unanswered_later(self) -> bool {
+        matches!(self, Self::LaterWriting | Self::LaterSent)
+    }
+}
+
+/// [`Line::unanswered_later`] of a connection, for whoever sent the request.
+/// Only the connection writes it.
+#[derive(Clone, Default)]
+struct UnansweredLater(Arc<AtomicBool>);
+
 struct TunnelConnection {
     io: TunnelIo,
+    line: Line,
+    unanswered_later: UnansweredLater,
     ended: Pin<Box<WaitForCancellationFutureOwned>>,
+}
+
+impl TunnelConnection {
+    fn saw(&mut self, event: LineEvent) {
+        self.line = self.line.next(event);
+        self.unanswered_later
+            .0
+            .store(self.line.unanswered_later(), Ordering::Release);
+    }
 }
 
 impl Connection for TunnelConnection {
     fn connected(&self) -> Connected {
-        Connected::new()
+        Connected::new().extra(self.unanswered_later.clone())
     }
 }
 
@@ -305,7 +463,12 @@ impl tokio::io::AsyncRead for TunnelConnection {
         if self.ended.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Err(std::io::ErrorKind::ConnectionAborted.into()));
         }
-        Pin::new(&mut self.io).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let read = Pin::new(&mut self.io).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            self.saw(LineEvent::Read);
+        }
+        read
     }
 }
 
@@ -315,11 +478,19 @@ impl tokio::io::AsyncWrite for TunnelConnection {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write(cx, buf)
+        let wrote = Pin::new(&mut self.io).poll_write(cx, buf);
+        if matches!(wrote, Poll::Ready(Ok(bytes)) if bytes > 0) {
+            self.saw(LineEvent::Wrote);
+        }
+        wrote
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.io).poll_flush(cx)
+        let flushed = Pin::new(&mut self.io).poll_flush(cx);
+        if matches!(flushed, Poll::Ready(Ok(()))) {
+            self.saw(LineEvent::Flushed);
+        }
+        flushed
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -330,6 +501,30 @@ impl tokio::io::AsyncWrite for TunnelConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_reused_connection_without_an_answer_allows_a_repeat() {
+        use Line::{Answered, Early, FirstSent, FirstWriting, LaterSent, LaterWriting, New};
+        use LineEvent::{Flushed, Read, Wrote};
+        let table = [
+            (New, [FirstWriting, New, New]),
+            (FirstWriting, [FirstWriting, FirstSent, Early]),
+            (FirstSent, [FirstWriting, FirstSent, Answered]),
+            (Early, [Early, Answered, Early]),
+            (Answered, [LaterWriting, Answered, Answered]),
+            (LaterWriting, [LaterWriting, LaterSent, Early]),
+            (LaterSent, [LaterWriting, LaterSent, Answered]),
+        ];
+        for (from, to) in table {
+            for (event, to) in [Wrote, Flushed, Read].into_iter().zip(to) {
+                assert_eq!(from.next(event), to, "{from:?} {event:?}");
+            }
+            assert_eq!(
+                from.unanswered_later(),
+                matches!(from, LaterWriting | LaterSent)
+            );
+        }
+    }
 
     #[test]
     fn a_client_cannot_speak_for_the_proxy() {

@@ -19,7 +19,7 @@ impl Observer for Silent {
     fn event(&self, _: &connector::Event) {}
 }
 
-async fn start() -> Deployment {
+pub async fn start() -> Deployment {
     let deployment = Deployment::empty().await;
     let file = deployment.settings("home", "");
     let (native, _) = file.split_once("[adapter]").expect("an adapter");
@@ -60,7 +60,7 @@ pub async fn ask(
 }
 
 /// The same, once `person` said `answer`.
-async fn join(
+pub async fn join(
     home: &Tenant<'_>,
     host: &Host,
     (name, access, webhooks): (&str, &str, Option<&str>),
@@ -85,7 +85,7 @@ fn host_of(name: &str) -> String {
 }
 
 impl Tenant<'_> {
-    async fn at(&self, name: &str, request: http::request::Builder) -> Answer {
+    pub async fn at(&self, name: &str, request: http::request::Builder) -> Answer {
         self.deployment.send(&host_of(name), request, "").await
     }
 

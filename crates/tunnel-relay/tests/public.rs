@@ -16,6 +16,8 @@ mod cluster;
 mod config;
 #[path = "public/links.rs"]
 mod links;
+#[path = "public/load.rs"]
+mod load;
 #[path = "public/managed.rs"]
 mod managed;
 #[path = "public/passkeys.rs"]

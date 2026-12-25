@@ -550,7 +550,7 @@ impl Answer {
 pub struct Connector {
     connected: watch::Receiver<bool>,
     stop: CancellationToken,
-    events: mpsc::UnboundedReceiver<Event>,
+    pub events: mpsc::UnboundedReceiver<Event>,
     task: tokio::task::JoinHandle<Result<(), String>>,
 }
 

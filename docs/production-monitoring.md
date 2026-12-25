@@ -209,6 +209,15 @@ missing grants and expired authorization can be expected traffic. Alert only
 on targeted server-side or capacity symptoms, and keep the route/stage labels
 as the relay exposes them.
 
+### Public addresses
+
+`tunnel_relay_public_edge_total{outcome}` counts what the relay did in a
+service's place. `device_offline`, `service_unreachable`, `device_timeout` and
+`busy` are answers visitors got, by the `agent-uplink-error` they carried.
+`sent_again` is no failure: the service had closed the connection without an
+answer, and the relay repeated a request that is safe to repeat. A rise in
+`service_unreachable` with devices connected points at the service behind them.
+
 ### Encrypted phone alerts
 
 With T3 Connect, `tunnel_relay_t3_connect_sealed_push_total{outcome}` counts
