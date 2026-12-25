@@ -155,6 +155,7 @@ jobs:
             -e HOME=/tmp \
             -e RUSTUP_HOME="$rustup_home" \
             -e CARGO_HOME="$cargo_home" \
+            -e AGENTUPLINK_BUILD_COMMIT \
             -v "$rustup_home:$rustup_home" \
             -v "$cargo_home:$cargo_home" \
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
