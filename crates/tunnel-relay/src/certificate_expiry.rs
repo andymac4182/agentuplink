@@ -165,6 +165,35 @@ pub fn startup_line(certificate: ServingCertificate, not_after: i64, now: i64) -
     }
 }
 
+/// The key and signature algorithms of the first certificate in `pem`, in
+/// words an operator can compare with what a listener requires, for example
+/// `key RSA, signed with sha256WithRSAEncryption`. Unknown algorithms are
+/// given as their object identifiers.
+pub fn describe_algorithms(pem: &[u8]) -> Result<String, &'static str> {
+    let block = x509_parser::pem::Pem::iter_from_buffer(pem)
+        .filter_map(Result::ok)
+        .find(|block| block.label == "CERTIFICATE")
+        .ok_or("no PEM certificate found")?;
+    let certificate = block
+        .parse_x509()
+        .map_err(|_| "the first certificate does not parse")?;
+    let name = |oid: String| match oid.as_str() {
+        "2.16.840.1.101.3.4.3.18" => "ML-DSA-65".to_owned(),
+        "1.2.840.113549.1.1.1" => "RSA".to_owned(),
+        "1.2.840.10045.2.1" => "ECDSA".to_owned(),
+        "1.2.840.113549.1.1.11" => "sha256WithRSAEncryption".to_owned(),
+        "1.2.840.10045.4.3.2" => "ecdsa-with-SHA256".to_owned(),
+        "1.2.840.10045.4.3.3" => "ecdsa-with-SHA384".to_owned(),
+        "1.3.101.112" => "Ed25519".to_owned(),
+        _ => oid,
+    };
+    Ok(format!(
+        "key {}, signed with {}",
+        name(certificate.public_key().algorithm.algorithm.to_id_string()),
+        name(certificate.signature_algorithm.algorithm.to_id_string())
+    ))
+}
+
 /// The start-up lines for every certificate this process observed.
 #[must_use]
 pub fn startup_lines(now: i64) -> Vec<String> {
@@ -207,6 +236,20 @@ mod tests {
     fn the_end_read_is_the_leafs() {
         let end = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("time");
         assert_eq!(leaf_not_after(chain(end).as_bytes()), Ok(1_800_000_000));
+    }
+
+    #[test]
+    fn algorithms_are_named_for_an_operator() {
+        let end = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("time");
+        let described = describe_algorithms(chain(end).as_bytes()).expect("a certificate");
+        assert!(
+            described.starts_with("key ECDSA, signed with ecdsa-with-SHA"),
+            "{described}"
+        );
+        assert_eq!(
+            describe_algorithms(b"not pem"),
+            Err("no PEM certificate found")
+        );
     }
 
     #[test]

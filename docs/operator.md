@@ -300,7 +300,7 @@ $ export PATH="$PWD/bin:$PATH"
 $ tunnel-exit-node --version
 tunnel-exit-node 0.1.0
 $ tunnel-relay --help
-Usage: tunnel-relay [--help | --version | check-config [PATH] | check-serve-config --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH ... | rebuild-exit-node-group-index --config PATH --writers-stopped | serve --config PATH | demo-enrollment --settings PATH]
+Usage: tunnel-relay [--help | --version | check-config [PATH] | check-serve-config --config PATH | check-credentials --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH ... | rebuild-exit-node-group-index --config PATH --writers-stopped | serve --config PATH | demo-enrollment --settings PATH]
 ```
 
 `tunnel-relay` has no `--version`; use `PROVENANCE.txt`.
@@ -1783,6 +1783,16 @@ restart are measured on the real binaries, the second-signal and bound logic
 of `connect`'s waits only by unit tests.
 
 **Upgrade.** What the code supports is **stop, replace, start**:
+
+Before step 1, run the **new** binary's `tunnel-relay check-credentials
+--config PATH` on the host. It loads the serving certificates and keys as
+`serve` does, opens no socket and contacts no Redis, and exits 1 naming each
+certificate the new version refuses, the algorithm found and the one required.
+A newer relay can refuse credentials an older one accepted: a direct device
+listener now requires ML-DSA-65 for every certificate in its chain, where a
+relay built before that accepted RSA and ECDSA. Without this check the first
+sign is a relay that exits on every start. `check-serve-config` does not
+cover it, because it reads no credential.
 
 1. Stop the service (`systemctl stop`, or `launchctl bootout`). Stopping a
    relay ends the device sessions it owns; the devices back off and

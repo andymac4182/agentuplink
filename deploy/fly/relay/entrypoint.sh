@@ -13,6 +13,7 @@
 # Usage (the image's CMD is `serve`):
 #   serve
 #   check-serve-config
+#   check-credentials          load the certificates and keys as serve does
 #   activate-first-incarnation
 #   provision-catalog RECORDS [--dry-run]
 #   rebind-redis-run --redis-restarted-in-place
@@ -82,7 +83,7 @@ unset AT_DEVICE_TLS_CERT_CHAIN_B64 AT_DEVICE_TLS_KEY_B64 AT_DEVICE_CLIENT_CA_B64
   AT_OIDC_JWKS_B64 AT_REDIS_URL value url
 
 case "$command" in
-  serve | check-serve-config | activate-first-incarnation)
+  serve | check-serve-config | check-credentials | activate-first-incarnation)
     [ "$#" -eq 0 ] || die "$command takes no arguments"
     exec /usr/local/bin/tunnel-relay "$command" --config "$config"
     ;;
@@ -111,6 +112,6 @@ case "$command" in
     exec /usr/local/bin/tunnel-relay "$command" --config "$config" "$@"
     ;;
   *)
-    die "unknown command '$command' (serve, check-serve-config, activate-first-incarnation, provision-catalog, rebind-redis-run, add-user, add-device, add-service, set-grant, revoke-grant, revoke-device, revoke-credential)"
+    die "unknown command '$command' (serve, check-serve-config, check-credentials, activate-first-incarnation, provision-catalog, rebind-redis-run, add-user, add-device, add-service, set-grant, revoke-grant, revoke-device, revoke-credential)"
     ;;
 esac

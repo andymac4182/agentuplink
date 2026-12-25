@@ -342,6 +342,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
             check_serve_config(Path::new(path))?;
         }
         [command, flag, path]
+            if command == OsStr::new("check-credentials") && flag == OsStr::new("--config") =>
+        {
+            check_credentials(Path::new(path))?;
+        }
+        [command, flag, path]
             if command == OsStr::new("serve") && flag == OsStr::new("--config") =>
         {
             serve(Path::new(path)).await?;
@@ -467,7 +472,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         }
         _ => {
             return Err(
-                "usage: tunnel-relay [--help | --version | check-config [PATH] | check-serve-config --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | public init|check|add|update|suspend|resume|remove|list|addresses|remove-address|invite|people|remove-person|remove-passkey|device-tokens|devices|remove-device --config PATH ...]".into(),
+                "usage: tunnel-relay [--help | --version | check-config [PATH] | check-serve-config --config PATH | check-credentials --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | public init|check|add|update|suspend|resume|remove|list|addresses|remove-address|invite|people|remove-person|remove-passkey|device-tokens|devices|remove-device --config PATH ...]".into(),
             );
         }
     }
@@ -500,6 +505,130 @@ async fn run() -> Result<(), Box<dyn Error>> {
 /// configuration is valid, `1` with a redacted field-level diagnostic on
 /// stderr when it is not.  The wider exit-code table in docs/runtime.md remains
 /// a proposal for the relay until CLI parsing and its compatibility tests land.
+/// Load the certificates and keys `serve` would load, exactly as it would, and
+/// say for each whether this relay starts with it. `check-serve-config` reads
+/// no credential, so without this an operator learns that an upgrade refuses
+/// a certificate from a relay that exits on every start.
+fn check_credentials(path: &Path) -> Result<(), Box<dyn Error>> {
+    let config = ServeConfig::parse(&fs::read_to_string(path)?)?;
+    if !config.has_own_listeners() {
+        println!(
+            "This configuration has no listener of its own (a relay embedded in a host process): there is no serving credential to check."
+        );
+        return Ok(());
+    }
+    let mut refused = 0_u32;
+    let mut report = |field: &str, path: &Path, loaded: Result<(), String>| {
+        let found = fs::read(path)
+            .map_err(|error| error.to_string())
+            .and_then(|pem| {
+                tunnel_relay::certificate_expiry::describe_algorithms(&pem).map_err(str::to_owned)
+            })
+            .unwrap_or_else(|error| format!("unreadable ({error})"));
+        match loaded {
+            Ok(()) => println!("ok {field}={}: {found}", path.display()),
+            Err(error) => {
+                refused += 1;
+                let required = if error.contains("ML-DSA-65") {
+                    " This listener requires ML-DSA-65 for the key and the signature of every certificate in the chain; issue new credentials (docs/direct-pki.md) before running this version."
+                } else {
+                    ""
+                };
+                eprintln!(
+                    "REFUSED {field}={}: {found}. `serve` would exit with: {error}.{required}",
+                    path.display()
+                );
+            }
+        }
+    };
+    // `serve` reports a missing file without its name; name it here.
+    let readable = |files: &[(&str, &Path)]| -> Result<(), String> {
+        for (field, path) in files {
+            fs::read(path)
+                .map_err(|error| format!("{field}={} cannot be read ({error})", path.display()))?;
+        }
+        Ok(())
+    };
+    let consumer_files = readable(&[
+        ("consumer_tls_cert_chain", &config.consumer_tls_cert_chain),
+        ("consumer_tls_private_key", &config.consumer_tls_private_key),
+    ]);
+    let mut device_files = vec![
+        (
+            "device_tls_cert_chain",
+            config.device_tls_cert_chain.as_path(),
+        ),
+        (
+            "device_tls_private_key",
+            config.device_tls_private_key.as_path(),
+        ),
+    ];
+    match &config.cloudfront {
+        Some(edge) => device_files.push((
+            "cloudfront.origin_client_ca",
+            edge.origin_client_ca.as_path(),
+        )),
+        None => device_files.push((
+            "device_tls_client_ca",
+            config.device_tls_client_ca.as_path(),
+        )),
+    }
+    let device_files = readable(&device_files);
+    let consumer = (|| -> Result<(), Box<dyn Error>> {
+        consumer_files?;
+        let certificate = fs::read(&config.consumer_tls_cert_chain)?;
+        tunnel_relay::certificate_expiry::observe(
+            tunnel_relay::certificate_expiry::ServingCertificate::ConsumerServer,
+            &certificate,
+        );
+        let key = fs::read(&config.consumer_tls_private_key)?;
+        let ca = config
+            .consumer_tls_client_ca
+            .as_ref()
+            .map(fs::read)
+            .transpose()?;
+        tunnel_transport::load_consumer_server_config_from_pem(&certificate, &key, ca.as_deref())?;
+        Ok(())
+    })();
+    report(
+        "consumer_tls_cert_chain",
+        &config.consumer_tls_cert_chain,
+        consumer.map_err(|error| error.to_string()),
+    );
+    report(
+        "device_tls_cert_chain",
+        &config.device_tls_cert_chain,
+        device_files.and_then(|()| {
+            startup::device_listener_tls(&config)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }),
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+        });
+    for line in tunnel_relay::certificate_expiry::startup_lines(now) {
+        if line.contains("state=expired") {
+            refused += 1;
+            eprintln!("REFUSED {line}");
+        } else {
+            println!("{line}");
+        }
+    }
+    if refused > 0 {
+        return Err(format!(
+            "{refused} serving credential(s) refused; this relay would not serve with them. Nothing was started and no socket was opened"
+        )
+        .into());
+    }
+    println!(
+        "Serving credentials load as `serve` loads them. Peer (cluster) credentials, Redis credentials and device certificates are not checked by this command."
+    );
+    Ok(())
+}
+
 fn check_serve_config(path: &Path) -> Result<(), Box<dyn Error>> {
     let config = ServeConfig::parse(&fs::read_to_string(path)?)?;
     if let Some(embedded) = &config.embedded {
@@ -1367,11 +1496,12 @@ impl ClusterServing {
 }
 
 /// Every subcommand `run` dispatches, for the subcommand `--help` arm.
-const RELAY_SUBCOMMANDS: [&str; 21] = [
+const RELAY_SUBCOMMANDS: [&str; 22] = [
     "public",
     "demo-enrollment",
     "check-config",
     "check-serve-config",
+    "check-credentials",
     "serve",
     "initialize",
     "activate-first-incarnation",
@@ -1394,7 +1524,7 @@ const RELAY_SUBCOMMANDS: [&str; 21] = [
 fn print_help() {
     println!(
         "tunnel-relay — authenticated multi-user Agent Tunnel relay\n\n\
-         Usage: tunnel-relay [--help | --version | check-config [PATH] | check-serve-config --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | public init|check|add|update|suspend|resume|remove|list|addresses|remove-address|invite|people|remove-person|remove-passkey|device-tokens|devices|remove-device --config PATH ...]\n\n\
+         Usage: tunnel-relay [--help | --version | check-config [PATH] | check-serve-config --config PATH | check-credentials --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | public init|check|add|update|suspend|resume|remove|list|addresses|remove-address|invite|people|remove-person|remove-passkey|device-tokens|devices|remove-device --config PATH ...]\n\n\
          --version                 Print the version and the source commit this binary was built from.\n\
          check-config [PATH]       Validate legacy relay TOML without opening listeners.\n\
          demo-enrollment --settings PATH\n\
@@ -1403,6 +1533,11 @@ fn print_help() {
                                   Dry-run the configuration serve uses: full validation,\n\
                                   no socket, no Redis connection, no credential read.\n\
                                   Exits 0 when valid and 1 with a field-level reason.\n\
+         check-credentials --config PATH\n\
+                                  Load the serving certificates and keys as serve does and\n\
+                                  name each one this version refuses, with the algorithm\n\
+                                  found. No socket, no Redis connection. Run it with the\n\
+                                  new version before an upgrade.\n\
          initialize --config PATH Create the empty cluster membership fence explicitly.\n\
          recovery-initialize --config PATH\n\
                                   Create the empty recovery approval fence explicitly.\n\
