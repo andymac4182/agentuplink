@@ -483,7 +483,7 @@ def package(root, target, sha, run, output, metadata, binaries=None):
             if device_only(target, root)
             else "Keep tunnel-exit-node and tunnel-deadman together. Install tunnel-relay on relay hosts and tunnel-authority on a separate operator host; private authority keys never belong on relay hosts.\n"
         )
-        (staging / "README.txt").write_text("Agent Uplink development build. Not production-certified.\n" + keep + "Configure identity, relay and grants before connecting. Start with docs/operator.md in this archive; it and the documents it links describe this build's source commit.\nLinux builds require a compatible glibc (Ubuntu 24.04 build host).\nmacOS binaries are not code-signed or notarized; Windows binaries are not Authenticode-signed.\nSetup and support: https://agentuplink.dev/docs/setup\n")
+        (staging / "README.txt").write_text("Agent Uplink development build. Not production-certified.\n" + keep + "Configure identity, relay and grants before connecting. Start with docs/operator.md in this archive; it and the documents it links describe this build's source commit.\nLinux builds require glibc 2.28 or later (RHEL 8, Debian 10, Ubuntu 20.04, Amazon Linux 2023 and newer).\nmacOS binaries are not code-signed or notarized; Windows binaries are not Authenticode-signed.\nSetup and support: https://agentuplink.dev/docs/setup\n")
         if windows:
             # strict_timestamps=False stores a pre-1980 mtime (crates.io sources
             # carry some, e.g. mtime 1 and 123456789) as 1980-01-01, which ZIP can encode,
