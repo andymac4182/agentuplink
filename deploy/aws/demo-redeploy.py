@@ -1,4 +1,5 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -I
+# -I: operator.py beside this file would hide the standard module.
 """Prepare a redeploy of the one-instance AWS demo, and change nothing.
 
   deploy/aws/demo-redeploy.py [--stack NAME] [--region REGION] [--commit REF]

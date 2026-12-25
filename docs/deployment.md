@@ -160,6 +160,10 @@ host, the two checks from your machine (`agentuplink-check` and
 needs a release built from the commit, which the release workflow publishes
 only after `main`'s checks pass. It adds no AWS resource and no cost.
 
+To add T3 Connect to the demo, follow
+[deploy/aws/t3-connect.md](../deploy/aws/t3-connect.md), which uses the same
+script for its release step and says what it adds and costs.
+
 ### The cluster and why it has this shape
 
 `cluster.yaml` creates three relay instances, one per zone, behind an

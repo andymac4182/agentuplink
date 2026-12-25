@@ -41,6 +41,7 @@ flat-rate plan has no origin mTLS.
 ## Before you start
 
 - The release is published and `main`'s checks passed.
+- `aws sts get-caller-identity` works on the operator machine.
 - `agentuplink-check` passes on the operator Mac.
 - `dig +short CAA agentuplink.dev` prints nothing, or allows both `amazon.com`
   and `letsencrypt.org`.
@@ -97,27 +98,25 @@ distribution take some minutes. Until step 4 every name answers 502 or 504.
 
 ## 2. Backup, then the new release, on the host
 
-Open a Session Manager session, and become root. Stage `deploy/aws/` of the
-release's commit under `source/deploy/aws/` as the demo's guide says, and set
-the pins from the [verified release](README.md#install-and-verify):
+On the operator machine, in a checkout of `main`, with the commit of the release:
 
 ```sh
-cd /root/agentuplink-setup
-export DEMO_DOMAIN=demo.agentuplink.dev T3_DOMAIN=t3.agentuplink.dev DEMO_ZONE=...
-export RELEASE_TAG=... SOURCE_SHA=... ARCHIVE_SHA256=...
-cat /opt/agentuplink/source-sha           # note it: the version to go back to
-free -m; df -h /                          # 100 MB and 1 GB free are enough
-ss -ltn | grep -w 9444 || echo free
-
-sh source/deploy/aws/t3-connect.sh backup   # prints the backup's directory
-sh source/deploy/aws/install-release.sh
-systemctl restart agentuplink-relay
-systemctl restart agentuplink-device
-systemctl restart agentuplink-replica
+deploy/aws/demo-redeploy.py --commit RELEASE_COMMIT
 ```
 
-Run `agentuplink-check` on the Mac. **Go on only when it passes.** T3 Connect is
-still off, so a failure here is the release's: go [back](#back).
+It changes nothing. It checks the AWS sign-in, the release and its attestation
+and that the host can be reached, and prints the commands to run with the
+release's pins filled in: a backup, the installation, three restarts, two checks
+and the way back. Run them, and in the same session on the host first:
+
+```sh
+export T3_DOMAIN=t3.agentuplink.dev DEMO_ZONE=...   # DEMO_ZONE: the hosted zone's ID
+free -m; df -h /                          # 100 MB and 1 GB free are enough
+ss -ltn | grep -w 9444 || echo free
+```
+
+**Go on only when both checks pass.** T3 Connect is still off, so a failure here
+is the release's: go [back](#back).
 
 Try the way back once now, while nobody depends on the new version:
 `sh source/deploy/aws/t3-connect.sh restore DIR`, `agentuplink-check`, and

@@ -1,4 +1,5 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -I
+# -I: operator.py beside this file would hide the standard module.
 """Deploy one pushed commit to the AWS relay cluster, and say what it runs.
 
 The cluster is the stack of deploy/aws/cluster.yaml: three relays behind a

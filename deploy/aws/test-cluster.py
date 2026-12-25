@@ -378,6 +378,13 @@ class ClusterTest(unittest.TestCase):
         self.assertIn("aws sso login", out)
         self.assertEqual(len(self.calls()), 1)
 
+    def test_the_tools_start_as_the_documentation_runs_them(self) -> None:
+        # Not through `python3 -I`: beside operator.py that is what they need
+        # of their own first line.
+        for name in ("cluster.py", "demo-redeploy.py"):
+            ran = subprocess.run([str(HERE / name), "--help"], capture_output=True, text=True, check=False)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+
     # ---- first contact with new hosts ----
     def test_setup_prepares_new_hosts_and_starts_nothing(self) -> None:
         for node in NODES:
