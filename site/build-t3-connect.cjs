@@ -286,8 +286,8 @@ const layouts = {
     nodes: {
       app: [2, 6, 140, 50, ['T3 Code app', 'on another device'], ['T3 Code app', 'on another device']],
       provider: [158, 6, 140, 50, ['Your sign-in', 'OpenID or OAuth'], ['Clerk', 'T3\'s application']],
-      edge: [6, 106, 88, 50, ['Edge', 'by name'], ['Cloudflare', 'edge']],
-      work: [98, 106, 88, 50, ['work', 'tenant'], ['No tenants', 'one service']],
+      edge: [6, 106, 88, 50, ['Edge', 'by name'], ['Edge', 'Cloudflare']],
+      work: [98, 106, 88, 50, ['work', 'tenant'], ['None', 'one service']],
       home: [190, 106, 88, 50, ['home', 'tenant'], ['T3\'s relay', 'a Worker']],
       core: [6, 188, 272, 50, ['Relay core', 'finds the right machine'], ['Cloudflare Tunnel', 'finds the right machine']],
       redis: [140, 294, 140, 46, ['Redis', 'yours'], ['Postgres', 'at PlanetScale']],
