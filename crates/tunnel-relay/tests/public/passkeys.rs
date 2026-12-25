@@ -23,8 +23,9 @@ use tunnel_public::store::Record;
 use uuid::Uuid;
 
 use crate::{
+    addresses::ask,
     links::{App, WEB_SCOPES, connector, hostname, link},
-    sign_in::{Attempt, CLI, DESKTOP, MOBILE, WEB, cookie_of, member, sign_in, text},
+    sign_in::{Attempt, CLI, DESKTOP, MOBILE, WEB, cookie_of, location, member, sign_in, text},
     support::{Answer, DOMAIN, Deployment, ENVIRONMENT_ID, Host, Tenant},
 };
 
@@ -856,5 +857,79 @@ async fn passkeys_stand_beside_a_provider() {
     deployment.update(&deployment.settings("home", "")).await;
     sign_in(&home, WEB, "ann").await;
     assert_eq!(home.lists(&session).await, StatusCode::UNAUTHORIZED);
+    deployment.stop().await;
+}
+
+/// None of this needs an adapter either.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_lost_passkey_opens_no_address_any_more() {
+    let deployment = Deployment::empty().await;
+    let native = "label = \"home\"\nname = \"Home\"\n[passkeys]\n";
+    deployment.add_file("home", native).await;
+    let home = deployment.tenant("home");
+    let mut phone = Phone::invited(&home, "home", "andy").await;
+    let host = Host::start(&home.relay_url).await;
+
+    // A device asks, and the phone approves.
+    let approve = async |asked: tunnel_exit_node::connector::Asked| {
+        let page = submit(&home, "", "/device", &[("user_code", &asked.user_code)]).await;
+        let cookie = cookie_of(&page);
+        let question = phone.answer(&home, &cookie, &page).await;
+        assert!(question.text().contains(&asked.fingerprint));
+        let yes = [("id", &*hidden(&question, "id")), ("answer", "yes")];
+        submit(&home, &cookie, "/oauth/consent", &yes).await;
+    };
+    let joined = ask(&home, &host, ("laptop", "owner", None), approve).await;
+    let (token, _) = joined.expect("an address");
+    let running = deployment.connect_host(&token);
+    running.ready().await;
+
+    let name = format!("laptop--home.{DOMAIN}");
+    let at = async |path: &str, cookie: &str| {
+        let request = Request::get(path)
+            .header(header::ACCEPT, "text/html")
+            .header(header::COOKIE, cookie);
+        deployment.send(&name, request, "").await
+    };
+    // The address in a new browser, up to the session it gets.
+    let open = async |phone: &mut Phone| {
+        let sent = at("/seen", "").await;
+        assert_eq!(sent.status, StatusCode::FOUND, "{}", sent.text());
+        let authorize = location(&sent).strip_prefix(&home.relay_url);
+        let page = home.get(authorize.expect("the tenant's own sign-in")).await;
+        let browser = Attempt::sent(&home, &page, "");
+        let question = phone.answer(&home, &browser.cookie, &page).await;
+        let back = browser.answer(&question, "yes").await;
+        let callback = location(&back).split(&name).nth(1).expect("the address");
+        let callback = callback.trim_start_matches(|at| at != '/');
+        let entered = at(callback, &cookie_of(&sent)).await;
+        assert_eq!(entered.status, StatusCode::SEE_OTHER, "{}", entered.text());
+        cookie_of(&entered)
+    };
+    let session = open(&mut phone).await;
+    assert_eq!(at("/seen", &session).await.status, StatusCode::OK);
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let operator = &deployment.operator;
+    let people = operator.list_people("home").await.expect("a list");
+    let lost = first_passkey(&people).to_owned();
+    let removed = operator.remove_passkey("home", "andy", &lost).await;
+    removed.expect("it is removed");
+    let out = at("/seen", &session).await;
+    assert_eq!(out.status, StatusCode::FOUND, "they have to sign in again");
+
+    // The address is still theirs, until they are gone altogether.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let mut phone = Phone::invited(&home, "home", "andy").await;
+    let session = open(&mut phone).await;
+    assert_eq!(at("/seen", &session).await.status, StatusCode::OK);
+    let said = operator.remove_person("home", "andy").await;
+    assert!(said.expect("it is done").contains("1 address"));
+    let gone = at("/seen", &session).await;
+    assert_eq!(gone.status, StatusCode::SERVICE_UNAVAILABLE);
+
+    running.stop().await;
+    host.stop();
     deployment.stop().await;
 }

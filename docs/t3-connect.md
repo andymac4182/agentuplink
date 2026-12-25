@@ -155,7 +155,8 @@ An app starts from `https://<tenant>/.well-known/openid-configuration`. Its
 ### Names and errors
 
 A host's address is `<key>--<tenant>.<domain>`, with a key of sixteen hex digits
-that the relay derives from the account and the environment. Its access is
+that the relay derives from the account and the environment. Nobody can `join`
+under a name of that form, also while the host is shut down. Its access is
 `service`, because T3 Code signs people in itself. The provider kind is
 `t3_relay`.
 

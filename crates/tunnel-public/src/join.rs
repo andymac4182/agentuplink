@@ -108,6 +108,29 @@ impl Join {
         )
     }
 
+    /// Why the device cannot have its address, as far as that is known before
+    /// it comes for it.
+    pub async fn problem(
+        &self,
+        tenant: &Tenant,
+        account: &str,
+    ) -> Result<Option<String>, AccessError> {
+        let catalog = tenant.tunnels.catalog();
+        let found = catalog.public_address_named(tenant.id, &self.name).await?;
+        let taken = found.is_some_and(|found| {
+            found.generation == tenant.settings.key_generation
+                && (found.account != account || found.device_id != self.device)
+        });
+        Ok(taken.then(|| self.taken()))
+    }
+
+    fn taken(&self) -> String {
+        format!(
+            "The name {} is in use. Choose another with --name.",
+            self.name
+        )
+    }
+
     /// Give the device its address.  The inner error is for the person.
     pub async fn reserve(
         &self,
@@ -126,10 +149,7 @@ impl Join {
             .await?;
         Ok(match reserved {
             Reserved::Address(_) => Ok(()),
-            Reserved::Taken => Err(format!(
-                "The name {} is in use. Choose another with --name.",
-                self.name
-            )),
+            Reserved::Taken => Err(self.taken()),
             Reserved::Limit => Err(format!(
                 "Your account has {} addresses, which is the most it may have.",
                 tenant.settings.max_tunnels_per_user

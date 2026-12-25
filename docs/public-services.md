@@ -323,7 +323,8 @@ nothing has to be reconciled later.
 A request for an `owner` or `members` address needs a session of its own there.
 A browser is sent to the tenant's sign-in and back; anything else gets 401. The
 session is a `__Host-` cookie that the service never sees. Other addresses are
-the same site to a browser, so a request that another origin sent is refused.
+the same site to a browser, so a request that another origin sent is refused,
+and so is a page of another site that shows the address in a frame.
 Who may enter is checked again at every request.
 
 Requests are HTTP/1.1 over one tunnel stream for each connection, so
@@ -360,7 +361,10 @@ An unknown name and an offline device are deliberately the same answer.
 A `POST` below an address's `--webhooks` path needs no sign-in. While the device
 is away it is answered 202 and kept: for up to a day, 100 for each webhook and
 8 MiB for the address, in order. A webhook is the first part of the path after the prefix. One that the
-service answers with 429 or 500 keeps its place, and holds up no other webhook.
+service answers with 429, 500 or 502 to 504, or not within 8 seconds, keeps its
+place and is sent again. It holds up no other webhook, and may arrive twice.
+Any other answer ends the wait. What waits belongs to the device it was sent to:
+whoever has the name next does not get it.
 Only the method, the path, the body and headers that are safe to repeat are
 kept. Each carries `x-agent-uplink-delivery`, an ID that stays the same when it
 is delivered again, and `x-agent-uplink-received-at`.
@@ -389,6 +393,10 @@ A person gets a token in one of two ways:
 - `tunnel-exit-node join` shows a code, and a signed-in person approves it in a
   browser after comparing the code and the key's fingerprint;
 - an adapter issues one after its own proof, as a T3 Code link does.
+
+After a yes, the address is made when the device comes for it. A command that
+was stopped in the meantime leaves nothing behind. Names that an adapter gives
+out by itself cannot be asked for with `join`.
 
 Relays whose operator signs certificates offline keep doing so. Joining is off
 until the relay has a device authority of its own to sign with.

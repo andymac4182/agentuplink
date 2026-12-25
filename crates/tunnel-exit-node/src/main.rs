@@ -1553,8 +1553,7 @@ POLICY is prefer-hardware (default), require-hardware, or software.\n\n",
         "tunnel-exit-node — Agent Uplink exit node\n\n\
 Usage:\n\
   tunnel-exit-node --help | --version\n\
-  tunnel-exit-node join https://SERVER --to 127.0.0.1:PORT --name NAME\n\
-      [--access owner|members|service] [--webhooks /PATH]\n\
+  tunnel-exit-node join https://SERVER --to LOOPBACK --name NAME [--access WHO] [--webhooks BELOW]\n\
   tunnel-exit-node leave https://SERVER --name NAME\n\
   tunnel-exit-node check-config [PATH]\n\
   tunnel-exit-node config check --config PATH [--json]\n\
@@ -1562,16 +1561,19 @@ Usage:\n\
   tunnel-exit-node status --config PATH [--json]\n\
   tunnel-exit-node disconnect --config PATH [--json] [--timeout SECONDS]\n\
   tunnel-exit-node connect --config PATH [--json] [--no-reconnect]\n\
-  tunnel-exit-node connector [--version | --stop-on-stdin-close]\n\
+  tunnel-exit-node connector [--stop-on-stdin-close]\n\
+  tunnel-exit-node connector --version\n\
 {demo_commands}  tunnel-exit-node credentials create --config PATH --csr-out PATH\n\
   tunnel-exit-node credentials import --config PATH --certificate PATH --server-ca PATH\n\
   tunnel-exit-node credentials renew --config PATH --csr-out PATH [--discard-pending] [--json]\n\
   tunnel-exit-node credentials renew --config PATH --certificate PATH [--json]\n\n\
 {demo_help}join gives a service on this machine an address at a server you can sign\n\
 in to. It shows a code that you approve in a browser, then serves until it is\n\
-stopped; the same command starts it again. leave ends the address. By default\n\
-only you can open it. With --access members everyone who may sign in to the\n\
-server can, and with --access service anyone can.\n\n\
+stopped; the same command starts it again. leave ends the address. LOOPBACK is\n\
+where the service listens, such as 127.0.0.1:3000. By default only you can open\n\
+it. With --access members everyone who may sign in to the server can, and with\n\
+--access service anyone can. Anyone can send to paths below BELOW, such as\n\
+/hooks, and those requests wait while this machine is away.\n\n\
 connect holds one mTLS control socket and one mTLS data socket and replaces\n\
 the data socket on the profile's [rotation] interval. A transport failure\n\
 ends the session; connect then starts a fresh one with bounded, jittered\n\
@@ -1781,6 +1783,10 @@ mod tests {
                         "POLICY" => "prefer-hardware",
                         "HTTPS_ORIGIN" => "https://demo.agentuplink.dev",
                         "NEW_DIR" | "DIR" => "new-profile",
+                        "LOOPBACK" => "127.0.0.1:3000",
+                        "NAME" => "app",
+                        "WHO" => "members",
+                        "BELOW" => "/hooks",
                         _ => word,
                     })
                 })
@@ -1800,13 +1806,25 @@ mod tests {
                 .unwrap_or_else(|error| panic!("`{line}` as written: {}", error.message));
             for (index, word) in words.iter().enumerate() {
                 let bare = word.trim_start_matches('[').trim_end_matches(']');
-                if !bare.starts_with("--") || index == 0 {
+                // `connector` runs without `--version`, and says so above it.
+                if !bare.starts_with("--") || index == 0 || line == "connector --version" {
                     continue;
                 }
                 // Drop the documented argument along with a value-taking flag.
                 let takes_value = matches!(
                     words.get(index + 1).map(|next| next.trim_end_matches(']')),
-                    Some("PATH" | "SECONDS" | "POLICY" | "HTTPS_ORIGIN" | "NEW_DIR" | "DIR")
+                    Some(
+                        "PATH"
+                            | "SECONDS"
+                            | "POLICY"
+                            | "HTTPS_ORIGIN"
+                            | "NEW_DIR"
+                            | "DIR"
+                            | "LOOPBACK"
+                            | "NAME"
+                            | "WHO"
+                            | "BELOW"
+                    )
                 );
                 let without: Vec<&str> = full
                     .iter()

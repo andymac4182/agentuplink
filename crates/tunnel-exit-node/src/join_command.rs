@@ -153,6 +153,32 @@ fn saved(directory: &Path) -> Result<Option<Saved>, CliError> {
     }
 }
 
+/// Keep other `join`s for the same address on this machine out until the file
+/// is closed, whatever becomes of this process.
+fn lock(directory: &Path) -> Result<std::fs::File, CliError> {
+    let path = directory.with_extension("lock");
+    let failed = |error: std::io::Error| config_error(format!("{}: {error}", path.display()));
+    let parent = path.parent().unwrap_or(directory);
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(parent).map_err(failed)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(failed)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(config_error(
+            "another join for this address is running on this machine",
+        )),
+        Err(std::fs::TryLockError::Error(error)) => Err(failed(error)),
+    }
+}
+
 /// The directory is private already: the key was made there first.
 fn save(directory: &Path, saved: &Saved) -> std::io::Result<()> {
     let staged = directory.join(".address.json");
@@ -217,6 +243,11 @@ pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
     let directory = directory(server, name)?;
     let terminal = Terminal {
         command: format!("tunnel-exit-node leave {server} --name {name}"),
+    };
+    // `leave` may end an address that a `join` still serves.
+    let _lock = match &action {
+        Action::Join(_) => Some(lock(&directory)?),
+        Action::Leave { .. } => None,
     };
     let before = saved(&directory)?;
     let wanted = match action {
@@ -311,6 +342,19 @@ mod tests {
         assert_eq!(wanted.server, "https://home.example.com");
         assert_eq!(wanted.origin.url(), "http://127.0.0.1:3000");
         assert_eq!(wanted.webhooks, None);
+    }
+
+    #[test]
+    fn one_join_at_a_time_has_an_address() {
+        let base = std::env::temp_dir().join(format!("join-lock-{}", uuid::Uuid::new_v4()));
+        let (app, other) = (base.join("home/app"), base.join("home/other"));
+        let held = lock(&app).unwrap();
+        assert!(lock(&app).is_err());
+        assert!(lock(&other).is_ok());
+        drop(held);
+        assert!(lock(&app).is_ok());
+        assert!(!app.exists(), "nothing of an address is there yet");
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

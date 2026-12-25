@@ -27,12 +27,13 @@ async fn start() -> Deployment {
     deployment
 }
 
-/// What a device that runs `join` gets to hear, once `person` said `answer`.
-async fn join(
+/// What a device that runs `join` gets to hear, once someone was shown what it
+/// asks and did as they liked.
+pub async fn ask(
     home: &Tenant<'_>,
     host: &Host,
     (name, access, webhooks): (&str, &str, Option<&str>),
-    (person, answer): (&str, &str),
+    decide: impl AsyncFnOnce(Asked),
 ) -> Result<(String, String), String> {
     let deployment = home.deployment;
     let request = connector::Request {
@@ -47,7 +48,25 @@ async fn join(
     };
     let (shown, asked) = oneshot::channel();
     let approve = async {
-        let asked: Asked = asked.await.map_err(|_| "nothing was asked".to_owned())?;
+        if let Ok(asked) = asked.await {
+            decide(asked).await;
+        }
+    };
+    let (told, ()) = tokio::join!(
+        connector::ask(request, &Silent, |asked| drop(shown.send(asked.clone()))),
+        approve
+    );
+    told
+}
+
+/// The same, once `person` said `answer`.
+async fn join(
+    home: &Tenant<'_>,
+    host: &Host,
+    (name, access, webhooks): (&str, &str, Option<&str>),
+    (person, answer): (&str, &str),
+) -> Result<(String, String), String> {
+    let decide = async |asked: Asked| {
         assert!(asked.verification_uri_complete.contains(&asked.user_code));
         let browser = Attempt::for_device(home, &asked.user_code).await;
         let page = browser.come_back(&browser.approved_by(person)).await;
@@ -57,13 +76,8 @@ async fn join(
         assert!(text.contains(&format!("{name}--home.{DOMAIN}")), "{text}");
         assert_eq!(text.contains("Anyone on the internet"), access == "service");
         browser.answer(&page, answer).await;
-        Ok::<_, String>(())
     };
-    let (told, _) = tokio::join!(
-        connector::ask(request, &Silent, |asked| drop(shown.send(asked.clone()))),
-        approve
-    );
-    told
+    ask(home, host, (name, access, webhooks), decide).await
 }
 
 fn host_of(name: &str) -> String {
@@ -164,6 +178,16 @@ async fn an_address_is_its_owners_until_it_is_shared() {
             .header("sec-fetch-site", site);
         let answer = home.at("laptop", request).await;
         assert_eq!(answer.status.as_u16(), status, "{origin} {site}");
+    }
+
+    // A page of another address may lead here, and not show this in a frame.
+    for (place, status) in [("document", 200), ("iframe", 403)] {
+        let request = mine(Request::get("/seen"))
+            .header("sec-fetch-site", "same-site")
+            .header("sec-fetch-mode", "navigate")
+            .header("sec-fetch-dest", place);
+        let answer = home.at("laptop", request).await;
+        assert_eq!(answer.status.as_u16(), status, "{place}");
     }
 
     // The account may have two, and nobody gets a name that is taken.
@@ -285,6 +309,102 @@ async fn an_address_ends_for_good() {
     join(&home, &host, service, ("bob", "yes"))
         .await
         .expect("Bob's now");
+    host.stop();
+    deployment.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn what_waits_for_one_owner_is_not_the_next_ones() {
+    let deployment = start().await;
+    let home = deployment.tenant("home");
+    let host = Host::start(&home.relay_url).await;
+    let wanted = ("ci", "owner", Some("/api/hooks"));
+    let joined = join(&home, &host, wanted, ("ann", "yes")).await;
+    let (token, _) = joined.expect("an address");
+    let post = |path: &str| home.at("ci", Request::post(path));
+    let held = post("/api/hooks/anns/token").await;
+    assert_eq!(held.status, StatusCode::ACCEPTED);
+    let ca = Some(deployment.directory.join("ca.pem"));
+    let proxy = Some(deployment.proxy.clone());
+    let left = connector::leave(&token, ca, proxy, &Silent).await;
+    left.expect("leave");
+
+    // Ann's is ahead of Bob's own in the queue.
+    let joined = join(&home, &host, wanted, ("bob", "yes")).await;
+    let (token, _) = joined.expect("the name again");
+    let held = post("/api/hooks/bobs/token").await;
+    assert_eq!(held.status, StatusCode::ACCEPTED);
+    let running = deployment.connect_host(&token);
+    running.ready().await;
+    let mut hooks = host.hooks.subscribe();
+    let arrived = hooks.wait_for(|hooks| hooks.iter().any(|id| id == "bobs"));
+    let arrived = tokio::time::timeout(Duration::from_secs(10), arrived).await;
+    arrived.expect("Bob's webhook arrives").expect("host");
+    assert_eq!(*host.hooks.borrow(), ["bobs"]);
+
+    running.stop().await;
+    host.stop();
+    deployment.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_yes_counts_once_and_only_for_a_device_that_waits() {
+    let deployment = start().await;
+    let home = deployment.tenant("home");
+    let host = Host::start(&home.relay_url).await;
+    let wanted = ("site", "service", None);
+    let page_for = async |asked: &Asked| {
+        let browser = Attempt::for_device(&home, &asked.user_code).await;
+        let page = browser.come_back(&browser.approved_by("ann")).await;
+        (browser, page)
+    };
+
+    // The device gives up while the page is open.
+    let (opened, page) = oneshot::channel();
+    let (browser, page) = tokio::select! {
+        _ = ask(&home, &host, wanted, async |asked| {
+            drop(opened.send(page_for(&asked).await));
+            std::future::pending::<()>().await;
+        }) => panic!("nobody answered"),
+        page = page => page.unwrap_or_else(|_| panic!("a page")),
+    };
+    browser.answer(&page, "yes").await;
+    let list = deployment.operator.addresses("home").await.expect("list");
+    assert!(!list.contains("site"), "{list}");
+
+    // Yes in two tabs, the second after the device came for its address.
+    let mut second = None;
+    let joined = ask(&home, &host, wanted, async |asked| {
+        let (first, page) = page_for(&asked).await;
+        second = Some(page_for(&asked).await);
+        first.answer(&page, "yes").await;
+    });
+    let (token, _) = joined.await.expect("an address");
+    let running = deployment.connect_host(&token);
+    running.ready().await;
+    let (browser, page) = second.expect("a second tab");
+    let again = browser.answer(&page, "yes").await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.text());
+    let seen = home.at("site", Request::get("/seen")).await;
+    assert_eq!(seen.status, StatusCode::OK, "it goes on");
+
+    running.stop().await;
+    host.stop();
+    deployment.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_name_of_t3_codes_is_nobody_elses() {
+    let deployment = Deployment::start().await;
+    let home = deployment.tenant("home");
+    let host = Host::start(&home.relay_url).await;
+    let wanted = ("0123456789abcdef", "service", None);
+    let refused = ask(&home, &host, wanted, async |_| panic!("nobody is asked")).await;
+    let refused = refused.unwrap_err();
+    assert!(refused.contains("given out by the server"), "{refused}");
     host.stop();
     deployment.stop().await;
 }

@@ -176,6 +176,14 @@ pub async fn admit(
             hide_cookies(&mut request.headers);
             Ok(())
         }
+        // They may enter, and have been signed out since.
+        Ok(false)
+            if may_enter(tenant, address, &session.account, i64::MAX)
+                .await
+                .unwrap_or(false) =>
+        {
+            Err(send_to_sign_in(tenant, address, request).await)
+        }
         Ok(false) => Err(not_shared()),
         Err(_) => Err(unavailable()),
     }
@@ -196,6 +204,10 @@ fn from_here(tenant: &Tenant, address: &PublicAddress, request: &Parts) -> bool 
     let opened = headers
         .get("sec-fetch-mode")
         .is_some_and(|mode| mode.as_bytes() == b"navigate")
+        // In a tab, and not in a frame of another site's page.
+        && headers
+            .get("sec-fetch-dest")
+            .is_none_or(|place| place.as_bytes() == b"document")
         && matches!(request.method, Method::GET | Method::HEAD);
     named && (matches!(site, b"" | b"same-origin" | b"none") || opened)
 }

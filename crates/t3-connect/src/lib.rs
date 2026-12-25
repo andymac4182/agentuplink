@@ -138,6 +138,10 @@ impl Opened for OpenT3Connect {
         Ok(api::router(Arc::new(app)))
     }
 
+    fn keeps_name(&self, name: &str) -> bool {
+        hooks::is_endpoint_key(name)
+    }
+
     fn seal<'a>(
         &'a self,
         tenant: &'a Tenant,

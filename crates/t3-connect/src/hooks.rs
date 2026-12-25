@@ -52,16 +52,21 @@ struct HookPath<'a> {
     token: String,
 }
 
+/// Whether a name has the form of those that environments get.
+pub(crate) fn is_endpoint_key(name: &str) -> bool {
+    name.len() == 16
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn parse(uri: &str) -> Option<HookPath<'_>> {
     let rest = uri.strip_prefix("/v1/hooks/")?;
     let (endpoint_key, path_and_query) = rest.split_once('/')?;
     let path = path_and_query.split('?').next()?;
     let (hook, token) = path.split_once('/')?;
-    let endpoint_is_valid = endpoint_key.len() == 16
-        && endpoint_key
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    if !endpoint_is_valid || hook.is_empty() || token.is_empty() || token.contains('/') {
+    if !is_endpoint_key(endpoint_key) || hook.is_empty() || token.is_empty() || token.contains('/')
+    {
         return None;
     }
     Some(HookPath {
@@ -150,10 +155,15 @@ async fn accept(
     };
     // None while the host is shut down.  The link stays, and so may what is
     // sent to it.
-    let address = app.address(hook.endpoint_key).await?;
+    let address = app
+        .address(hook.endpoint_key)
+        .await?
+        .filter(|address| address.account == owner.user_id);
     let incoming = Incoming {
         name: hook.endpoint_key,
         account: &owner.user_id,
+        // Its device is another one after each shutdown.
+        owner: owner.user_id.clone(),
         path_and_query: format!("/api/hooks/{}", hook.path_and_query),
         group: hook.hook_id,
         hold: environment.hold_webhooks,
@@ -168,7 +178,8 @@ pub(crate) async fn seal(
     request: &HeldRequest,
 ) -> Result<Option<HeaderMap>, AccessError> {
     let records = Records(tenant.store.clone());
-    let Some((owner, _)) = records.environment_at(&address.name).await? else {
+    let environment = records.environment_at(&address.name).await?;
+    let Some((owner, _)) = environment.filter(|(owner, _)| owner.user_id == address.account) else {
         // Not an environment's address.
         return Ok(None);
     };

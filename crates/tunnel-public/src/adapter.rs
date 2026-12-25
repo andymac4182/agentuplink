@@ -83,6 +83,12 @@ pub trait Opened: Send + Sync {
     /// Keys that cannot be used.
     fn router(&self, tenant: &Arc<Tenant>) -> Result<Router, String>;
 
+    /// Whether the adapter gives out names of this form, so that nobody else
+    /// may ask for one.
+    fn keeps_name(&self, _name: &str) -> bool {
+        false
+    }
+
     /// More headers for one delivery of a request that waited, or `None` for
     /// one that is not this adapter's.  Asked before each attempt.
     fn seal<'a>(

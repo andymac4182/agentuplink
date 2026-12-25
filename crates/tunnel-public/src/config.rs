@@ -315,7 +315,15 @@ mod tests {
     #[test]
     fn a_tenant_cannot_take_a_name_that_is_not_a_tenants() {
         assert!(is_tenant_label("home"));
-        for label in ["relay", "t3-origin", "laptop--home", "Home", "a.b", "-a", ""] {
+        for label in [
+            "relay",
+            "t3-origin",
+            "laptop--home",
+            "Home",
+            "a.b",
+            "-a",
+            "",
+        ] {
             assert!(!is_tenant_label(label), "{label}");
         }
         let longest = "a".repeat(MAX_TENANT_LABEL);

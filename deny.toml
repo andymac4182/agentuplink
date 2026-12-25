@@ -122,10 +122,10 @@ confidence-threshold = 0.8
 # **MPL-2.0 for webauthn-rs and the crates it is made of, and for nothing
 # else.**  MPL-2.0 is copyleft for each file: it asks for the source of those
 # files, changed or not, and leaves the rest of the program its own licence.
-# They are used unchanged from crates.io.  It is needed by T3 Connect's
+# They are used unchanged from crates.io.  It is needed by the relay's
 # passkeys (docs/tasks.md T3C-20), where the alternative on the allowlist,
 # `webauthn_rp`, needs an `rsa` with RUSTSEC-2023-0071.  Whoever ships a
-# program built with the `t3-connect` feature has to say where that source is.
+# program built with the `public` feature has to say where that source is.
 # Proposed with T3C-20; the owner accepts it by merging that change.
 exceptions = [
     { allow = ["MPL-2.0"], crate = "webauthn-rs" },

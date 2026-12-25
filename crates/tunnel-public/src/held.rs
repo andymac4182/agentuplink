@@ -51,6 +51,8 @@ pub struct Incoming<'a> {
     /// The address it is for, by name.
     pub name: &'a str,
     pub account: &'a str,
+    /// Who may still get it later: the address's device, or its account.
+    pub owner: String,
     /// What has a share of the queue.
     pub group: String,
     /// As the service gets it.
@@ -188,6 +190,7 @@ pub async fn receive(
         }
     };
     let request = HeldRequest {
+        owner: incoming.owner,
         delivery_id: Uuid::new_v4().to_string(),
         received_at: Utc::now(),
         method: parts.method.to_string(),
@@ -197,7 +200,8 @@ pub async fn receive(
         body: URL_SAFE_NO_PAD.encode(&body),
     };
     let (status, reason) = match deliver(tenant, address, &request).await {
-        Ok(response) => return response,
+        Ok(response) if !is_away(response.status()) => return response,
+        Ok(_) => (StatusCode::SERVICE_UNAVAILABLE, "device_unavailable"),
         Err(TunnelError::Timeout) => (StatusCode::GATEWAY_TIMEOUT, "device_timeout"),
         Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "device_unavailable"),
     };
@@ -216,6 +220,18 @@ pub async fn receive(
     }
 }
 
+/// A proxy on the device says so when the service behind it is away.
+fn is_away(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 502..=504)
+}
+
+/// The first part of a path below an address's prefix, with the prefix.
+fn webhook_of(path: &str, prefix: &str) -> String {
+    let rest = path.strip_prefix(prefix).unwrap_or_default();
+    let first = rest.trim_start_matches('/').split('/').next();
+    format!("{prefix}/{}", first.unwrap_or_default())
+}
+
 fn stand_in(name: &str) -> Uuid {
     let mut id = [0; 16];
     id.copy_from_slice(&sha256(name.as_bytes())[..16]);
@@ -230,7 +246,8 @@ pub async fn receive_at(
     request: Request<Body>,
 ) -> Response {
     let path = request.uri().path().to_owned();
-    let sender = base64url(&sha256(format!("{}:{path}", address.name).as_bytes()));
+    let webhook = webhook_of(&path, &address.hold);
+    let sender = base64url(&sha256(format!("{}:{webhook}", address.name).as_bytes()));
     match over_limit(tenant, &address.name, &sender).await {
         Ok(None) => {}
         Ok(Some(refused)) => return refused,
@@ -246,7 +263,8 @@ pub async fn receive_at(
     let incoming = Incoming {
         name: &address.name,
         account: &address.account,
-        group: path,
+        owner: address.device_id.to_string(),
+        group: webhook,
         path_and_query,
         hold: true,
     };
@@ -254,7 +272,8 @@ pub async fn receive_at(
 }
 
 /// Send one request to its device.  An error means the service did not get
-/// it, or may not have.
+/// it, or may not have.  Once it answers it has, whatever comes of the rest of
+/// the answer.
 async fn deliver(
     tenant: &Tenant,
     address: Option<&PublicAddress>,
@@ -287,39 +306,35 @@ async fn deliver(
         .body(Body::from(body))
         .map_err(|_| TunnelError::Down)?;
     request.headers_mut().extend(sealed.unwrap_or_default());
-    let exchange = async {
-        let response = tenant.edge.send(address.device_id, request).await?;
-        let status = response.status();
-        if matches!(status.as_u16(), 502..=504) {
-            return Err(TunnelError::OriginUnreachable);
-        }
-        let content_type = response.headers().get(header::CONTENT_TYPE).cloned();
-        let body = Limited::new(response.into_body(), MAX_ANSWER)
-            .collect()
-            .await
-            .map_err(|_| TunnelError::OriginUnreachable)?
-            .to_bytes();
-        // The answer may be served from the tenant's own origin, so nothing
-        // in it may render or run there.
-        let mut answer = Response::new(Body::from(body));
-        *answer.status_mut() = status;
-        let headers = answer.headers_mut();
-        headers.insert(
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        );
-        headers.insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static("sandbox; default-src 'none'"),
-        );
-        if let Some(content_type) = content_type {
-            headers.insert(header::CONTENT_TYPE, content_type);
-        }
-        Ok(answer)
-    };
-    tokio::time::timeout(DELIVERY_TIMEOUT, exchange)
+    let until = Instant::now() + DELIVERY_TIMEOUT;
+    let response = tokio::time::timeout_at(until, tenant.edge.send(address.device_id, request))
         .await
-        .unwrap_or(Err(TunnelError::Timeout))
+        .unwrap_or(Err(TunnelError::Timeout))?;
+    let status = response.status();
+    let content_type = response.headers().get(header::CONTENT_TYPE).cloned();
+    let body = Limited::new(response.into_body(), MAX_ANSWER).collect();
+    let body = match tokio::time::timeout_at(until, body).await {
+        Ok(Ok(body)) => body.to_bytes(),
+        // Too long or too slow, which only its sender would have cared about.
+        Ok(Err(_)) | Err(_) => Bytes::new(),
+    };
+    // The answer may be served from the tenant's own origin, so nothing in it
+    // may render or run there.
+    let mut answer = Response::new(Body::from(body));
+    *answer.status_mut() = status;
+    let headers = answer.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox; default-src 'none'"),
+    );
+    if let Some(content_type) = content_type {
+        headers.insert(header::CONTENT_TYPE, content_type);
+    }
+    Ok(answer)
 }
 
 /// A device says it is back.  `true` when requests wait for it; they are on
@@ -363,7 +378,7 @@ pub(crate) async fn keep_draining(tenant: Arc<Tenant>) {
 /// drains may overlap; a service recognises a delivery id it saw.
 async fn drain(tenant: &Tenant, name: &str) {
     let started = Instant::now();
-    // The service is there but has no room for these webhooks now.  They keep
+    // The service is there but does not take these webhooks now.  They keep
     // their place, and the ones behind them are for other webhooks.
     let mut later = HashSet::new();
     let mut index = 0;
@@ -381,13 +396,22 @@ async fn drain(tenant: &Tenant, name: &str) {
             index += 1;
             continue;
         }
-        let Ok(answer) = deliver(tenant, Some(&address), &queued.request).await else {
-            return;
-        };
-        if matches!(answer.status().as_u16(), 429 | 500) {
-            later.insert(queued.request.group);
-            index += 1;
-            continue;
+        let owner = &queued.request.owner;
+        let is_theirs = *owner == address.account || *owner == address.device_id.to_string();
+        // What came for whoever had the name before is not for this one.
+        if is_theirs {
+            let keeps = match deliver(tenant, Some(&address), &queued.request).await {
+                Ok(answer) => {
+                    is_away(answer.status()) || matches!(answer.status().as_u16(), 429 | 500)
+                }
+                Err(TunnelError::Timeout) => true,
+                Err(_) => return,
+            };
+            if keeps {
+                later.insert(queued.request.group);
+                index += 1;
+                continue;
+            }
         }
         if let Err(error) = tenant.store.held_done(name, &queued).await {
             tracing::warn!("public: held webhooks: {error}");
@@ -453,6 +477,10 @@ mod tests {
         ] {
             assert!(!is(method, uri), "{method} {uri}");
         }
+        for path in ["/hooks/build", "/hooks/build/", "/hooks/build/token"] {
+            assert_eq!(webhook_of(path, "/hooks"), "/hooks/build", "{path}");
+        }
+        assert_eq!(webhook_of("/hooks", "/hooks"), "/hooks/");
         assert!(is_prefix("/hooks") && is_prefix("/api/hooks"));
         for bad in ["", "/", "/hooks/", "hooks", "/a/../b", "/a b", "/%2e"] {
             assert!(!is_prefix(bad), "{bad}");

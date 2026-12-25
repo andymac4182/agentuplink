@@ -16,6 +16,9 @@ const HELD_SECONDS: i64 = 24 * 60 * 60;
 /// secret, so a held request lives no longer than a day.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct HeldRequest {
+    /// Whose it is: a device, or an account whatever device it has.  A name
+    /// can be someone else's within the day.
+    pub owner: String,
     pub delivery_id: String,
     pub received_at: DateTime<Utc>,
     pub method: String,
@@ -143,12 +146,7 @@ impl Store {
         Ok(Some(Queued { request, record }))
     }
 
-    /// Drop everything held for an address.
-    pub async fn drop_held(&self, name: &str) -> Result<(), StoreError> {
-        self.query(redis::cmd("DEL").arg(self.held_key(name))).await
-    }
-
-    /// Remove a delivered request.
+    /// Remove a request that was delivered, or is nobody's any more.
     pub async fn held_done(&self, name: &str, done: &Queued) -> Result<(), StoreError> {
         self.query(
             redis::cmd("LREM")

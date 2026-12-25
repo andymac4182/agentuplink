@@ -201,6 +201,8 @@ struct Device {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 enum Answer {
     Approved(String),
+    /// Approved, and the device that joins came for its address.
+    Joined(String),
     Denied,
     /// Approved, and there was no address to have.
     Refused(String),
@@ -920,19 +922,22 @@ async fn approve(app: &Tenant, asked: Asked) -> Result<Response, AccessError> {
             join: Some(join),
             ..
         } => {
-            let answer = match join.reserve(app, &account).await? {
-                Ok(()) => Answer::Approved(account),
-                Err(problem) => Answer::Refused(problem),
-            };
-            let refused = match &answer {
-                Answer::Refused(problem) => Some(problem.clone()),
-                _ => None,
+            // The address is made when the device comes for it, so one that
+            // has given up leaves nothing behind.
+            let refused = join.problem(app, &account).await?;
+            let answer = match &refused {
+                Some(problem) => Answer::Refused(problem.clone()),
+                None => Answer::Approved(account.clone()),
             };
             if !answer_device(app, &id, answer, asked.at).await? {
-                if refused.is_none() {
-                    app.end(join.device).await?;
+                // They may have said yes in another tab.
+                let device = app.store.read::<Device>(&id).await?;
+                let agreed = device.and_then(|device| device.answer).is_some_and(
+                    |answer| matches!(answer, Answer::Approved(by) | Answer::Joined(by) if by == account),
+                );
+                if !agreed {
+                    return Ok(try_again());
                 }
-                return Ok(try_again());
             }
             Ok(match refused {
                 None => message(
@@ -1156,7 +1161,7 @@ async fn redeem_device(app: &Tenant, request: &TokenRequest) -> Result<Issued, R
                 return (Change::Delete, Next::Wait("expired_token"));
             }
             match device.answer.clone() {
-                Some(Answer::Approved(account)) => {
+                Some(Answer::Approved(account) | Answer::Joined(account)) => {
                     let next = Next::Go(account, device.scope.clone(), device.signed_in_at);
                     (Change::Delete, next)
                 }
@@ -1309,12 +1314,52 @@ async fn ask_to_join(
     let request: JoinRequest =
         serde_json::from_slice(&body).map_err(|_| join::problem("the request cannot be read"))?;
     let join = Join::check(request).map_err(|problem| join::problem(&problem))?;
+    let adapter = app.adapter.as_ref();
+    if adapter.is_some_and(|adapter| adapter.keeps_name(&join.name)) {
+        return Err(join::problem(
+            "names of this form are given out by the server; choose another with --name",
+        ));
+    }
     let fingerprint = join.fingerprint.clone();
     let shown = show_code(&app, client, String::new(), String::new(), Some(join)).await;
     let (id, user_code) = shown.map_err(IntoResponse::into_response)?;
     let mut shown = code_shown(&app, &id, &user_code);
     shown["fingerprint"] = fingerprint.into();
     Ok(Json(shown))
+}
+
+/// Give a device that was approved its address, once.
+async fn collect(app: &Tenant, id: &str) -> Result<(), Refusal> {
+    let Some(device) = app.store.read::<Device>(id).await? else {
+        return Ok(());
+    };
+    let (Some(join), Some(Answer::Approved(account))) = (device.join, device.answer) else {
+        return Ok(());
+    };
+    // Whoever approved it may have been put out since.
+    let identity = &app.identity;
+    let answer = if identity
+        .is_allowed_since(&account, device.signed_in_at)
+        .await?
+    {
+        match join.reserve(app, &account).await? {
+            Ok(()) => Answer::Joined(account),
+            Err(problem) => Answer::Refused(problem),
+        }
+    } else {
+        Answer::Denied
+    };
+    let now = Utc::now().timestamp();
+    app.store
+        .change(id, |device: &mut Device| {
+            if !matches!(device.answer, Some(Answer::Approved(_))) || device.expires_at <= now {
+                return (Change::Keep, ());
+            }
+            device.answer = Some(answer.clone());
+            (Change::Write(device.expires_at - now), ())
+        })
+        .await?;
+    Ok(())
 }
 
 /// The device asks what the person said.
@@ -1325,6 +1370,7 @@ async fn join_result(State(app): AppState, body: Bytes) -> Result<Json<JoinAnswe
     }
     let question: Question =
         serde_json::from_slice(&body).map_err(|_| refusal("invalid_request"))?;
+    collect(&app, &question.device_code).await?;
     let now = Utc::now().timestamp();
     let answer = app
         .store
@@ -1336,9 +1382,10 @@ async fn join_result(State(app): AppState, body: Bytes) -> Result<Json<JoinAnswe
                 return (Change::Delete, JoinAnswer::Expired);
             }
             let answer = match &device.answer {
-                None => JoinAnswer::Pending,
+                // Approved since the look above, or not to be had just now.
+                None | Some(Answer::Approved(_)) => JoinAnswer::Pending,
                 // It stays until it runs out: the device may not have got it.
-                Some(Answer::Approved(_)) => JoinAnswer::Approved {
+                Some(Answer::Joined(_)) => JoinAnswer::Approved {
                     token: app.connector_token(join.device),
                     hostname: app.public_host(&join.name),
                 },
