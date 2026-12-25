@@ -72,12 +72,23 @@ fn write_lines(lines: &mpsc::Receiver<String>) {
     }
 }
 
-fn config_error(message: impl Into<String>) -> CliError {
+pub(crate) fn config_error(message: impl Into<String>) -> CliError {
     CliError {
         cause: Cause::ConfigError,
         message: message.into(),
         retryable: false,
     }
+}
+
+pub(crate) fn variable(name: &str) -> Option<OsString> {
+    std::env::var_os(name).filter(|value| !value.is_empty())
+}
+
+pub(crate) fn text(name: &str) -> Result<Option<String>, CliError> {
+    variable(name)
+        .map(OsString::into_string)
+        .transpose()
+        .map_err(|_| config_error(format!("{name} is not UTF-8")))
 }
 
 pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
@@ -91,12 +102,6 @@ pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
             serde_json::json!({ "protocol": PROTOCOL, "version": version })
         );
         return Ok(());
-    };
-    let variable = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
-    let text = |name: &str| match variable(name).map(OsString::into_string) {
-        None => Ok(None),
-        Some(Ok(value)) => Ok(Some(value)),
-        Some(Err(_)) => Err(config_error(format!("{name} is not UTF-8"))),
     };
     let missing = |name: &str| config_error(format!("{name} is not set"));
     let options = ConnectorOptions {
@@ -129,7 +134,7 @@ pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
 }
 
 #[cfg(unix)]
-async fn stop_on_signal(stop: CancellationToken) {
+pub(crate) async fn stop_on_signal(stop: CancellationToken) {
     use tokio::signal::unix::{SignalKind, signal};
     let Ok(mut terminate) = signal(SignalKind::terminate()) else {
         return;
@@ -142,7 +147,7 @@ async fn stop_on_signal(stop: CancellationToken) {
 }
 
 #[cfg(not(unix))]
-async fn stop_on_signal(stop: CancellationToken) {
+pub(crate) async fn stop_on_signal(stop: CancellationToken) {
     let _ = tokio::signal::ctrl_c().await;
     stop.cancel();
 }

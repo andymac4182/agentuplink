@@ -11,6 +11,7 @@ mod connector_command;
 #[cfg(unix)]
 mod demo_enroll;
 mod doctor;
+mod join_command;
 
 use serde::Serialize;
 use tunnel_core::ClientConfig;
@@ -45,6 +46,7 @@ enum Command {
     },
     /// Run for another program, which reads JSON events.
     Connector(connector_command::Action),
+    Join(join_command::Action),
     #[cfg(unix)]
     Demo(demo_enroll::Action),
     CreateCredentials {
@@ -257,6 +259,7 @@ async fn run(command: Command) -> Result<(), CliError> {
             no_reconnect,
         } => run_connect(path, json, no_reconnect).await,
         Command::Connector(action) => connector_command::execute(action).await,
+        Command::Join(action) => join_command::execute(action).await,
         #[cfg(unix)]
         Command::Demo(action) => demo_enroll::run(action).await,
         Command::CreateCredentials { config, csr_out } => {
@@ -1209,7 +1212,7 @@ fn parse_command(args: &[OsString]) -> Result<Command, CliError> {
         // and exits 0, wherever the flag sits among the subcommand's
         // arguments -- except as the value of a flag that takes a PATH.
         "check-config" | "config" | "connect" | "connector" | "credentials" | "doctor"
-        | "disconnect" | "demo"
+        | "disconnect" | "demo" | "join" | "leave"
             if asks_for_help(&args[1..]) =>
         {
             Ok(Command::Help)
@@ -1223,6 +1226,7 @@ fn parse_command(args: &[OsString]) -> Result<Command, CliError> {
         "config" => parse_config_command(args),
         "connect" => parse_connect_command(args),
         "connector" => connector_command::parse(&args[1..]).map(Command::Connector),
+        "join" | "leave" => join_command::parse(command, &args[1..]).map(Command::Join),
         #[cfg(unix)]
         "demo" => demo_enroll::parse(&args[1..]).map(Command::Demo),
         #[cfg(not(unix))]
@@ -1549,6 +1553,9 @@ POLICY is prefer-hardware (default), require-hardware, or software.\n\n",
         "tunnel-exit-node — Agent Uplink exit node\n\n\
 Usage:\n\
   tunnel-exit-node --help | --version\n\
+  tunnel-exit-node join https://SERVER --to 127.0.0.1:PORT --name NAME\n\
+      [--access owner|members|service] [--webhooks /PATH]\n\
+  tunnel-exit-node leave https://SERVER --name NAME\n\
   tunnel-exit-node check-config [PATH]\n\
   tunnel-exit-node config check --config PATH [--json]\n\
   tunnel-exit-node doctor --config PATH [--json]\n\
@@ -1560,7 +1567,12 @@ Usage:\n\
   tunnel-exit-node credentials import --config PATH --certificate PATH --server-ca PATH\n\
   tunnel-exit-node credentials renew --config PATH --csr-out PATH [--discard-pending] [--json]\n\
   tunnel-exit-node credentials renew --config PATH --certificate PATH [--json]\n\n\
-{demo_help}connect holds one mTLS control socket and one mTLS data socket and replaces\n\
+{demo_help}join gives a service on this machine an address at a server you can sign\n\
+in to. It shows a code that you approve in a browser, then serves until it is\n\
+stopped; the same command starts it again. leave ends the address. By default\n\
+only you can open it. With --access members everyone who may sign in to the\n\
+server can, and with --access service anyone can.\n\n\
+connect holds one mTLS control socket and one mTLS data socket and replaces\n\
 the data socket on the profile's [rotation] interval. A transport failure\n\
 ends the session; connect then starts a fresh one with bounded, jittered\n\
 backoff, or exits at once with --no-reconnect.\n\n\

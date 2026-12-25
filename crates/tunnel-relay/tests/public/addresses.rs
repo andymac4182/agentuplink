@@ -1,0 +1,290 @@
+//! Devices that join by themselves, and who gets through to them.  The
+//! tenant has no adapter: none of this needs T3 Connect.
+
+use std::time::Duration;
+
+use http::{Request, StatusCode, header};
+use tokio::sync::oneshot;
+use tunnel_connector::LoopbackOrigin;
+use tunnel_exit_node::connector::{self, Asked, Observer, Rejection};
+
+use crate::{
+    sign_in::{Attempt, cookie_of, location},
+    support::{Answer, DOMAIN, Deployment, Host, Tenant},
+};
+
+struct Silent;
+
+impl Observer for Silent {
+    fn event(&self, _: &connector::Event) {}
+}
+
+async fn start() -> Deployment {
+    let deployment = Deployment::empty().await;
+    let file = deployment.settings("home", "");
+    let (native, _) = file.split_once("[adapter]").expect("an adapter");
+    deployment.add_file("home", native).await;
+    deployment
+}
+
+/// What a device that runs `join` gets to hear, once `person` said `answer`.
+async fn join(
+    home: &Tenant<'_>,
+    host: &Host,
+    (name, access, webhooks): (&str, &str, Option<&str>),
+    (person, answer): (&str, &str),
+) -> Result<(String, String), String> {
+    let deployment = home.deployment;
+    let request = connector::Request {
+        server: home.relay_url.clone(),
+        name: name.to_owned(),
+        origin: LoopbackOrigin::new("127.0.0.1", host.port).expect("an origin"),
+        access: access.to_owned(),
+        webhooks: webhooks.map(str::to_owned),
+        state_dir: deployment.directory.join("machine"),
+        extra_ca_file: Some(deployment.directory.join("ca.pem")),
+        proxy: Some(deployment.proxy.clone()),
+    };
+    let (shown, asked) = oneshot::channel();
+    let approve = async {
+        let asked: Asked = asked.await.map_err(|_| "nothing was asked".to_owned())?;
+        assert!(asked.verification_uri_complete.contains(&asked.user_code));
+        let browser = Attempt::for_device(home, &asked.user_code).await;
+        let page = browser.come_back(&browser.approved_by(person)).await;
+        let text = page.text();
+        assert!(text.contains(&asked.user_code), "{text}");
+        assert!(text.contains(&asked.fingerprint), "{text}");
+        assert!(text.contains(&format!("{name}--home.{DOMAIN}")), "{text}");
+        assert_eq!(text.contains("Anyone on the internet"), access == "service");
+        browser.answer(&page, answer).await;
+        Ok::<_, String>(())
+    };
+    let (told, _) = tokio::join!(
+        connector::ask(request, &Silent, |asked| drop(shown.send(asked.clone()))),
+        approve
+    );
+    told
+}
+
+fn host_of(name: &str) -> String {
+    format!("{name}--home.{DOMAIN}")
+}
+
+impl Tenant<'_> {
+    async fn at(&self, name: &str, request: http::request::Builder) -> Answer {
+        self.deployment.send(&host_of(name), request, "").await
+    }
+
+    fn own_origin(&self, name: &str) -> String {
+        let port = self.deployment.address.port();
+        format!("https://{}:{port}", host_of(name))
+    }
+
+    /// Sign in for an address in a new browser: its cookie, and where on the
+    /// address it is sent then.
+    async fn signed_in(&self, name: &str, path: &str, person: &str) -> (String, String) {
+        let page = Request::get(path).header(header::ACCEPT, "text/html");
+        let sent = self.at(name, page).await;
+        assert_eq!(sent.status, StatusCode::FOUND, "{}", sent.text());
+        let authorize = location(&sent)
+            .strip_prefix(&self.relay_url)
+            .expect("the tenant's own sign-in");
+        let provider = self.get(authorize).await;
+        let browser = Attempt::sent(self, &provider, location(&provider));
+        let page = browser.come_back(&browser.approved_by(person)).await;
+        let back = browser.answer(&page, "yes").await;
+        let callback = location(&back)
+            .strip_prefix(&self.own_origin(name))
+            .expect("the address again");
+        (cookie_of(&sent), callback.to_owned())
+    }
+
+    /// Open an address, sign in, and come back to it.
+    async fn open(&self, name: &str, path: &str, person: &str) -> Answer {
+        let (cookie, callback) = self.signed_in(name, path, person).await;
+        let request = Request::get(callback).header(header::COOKIE, cookie);
+        self.at(name, request).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn an_address_is_its_owners_until_it_is_shared() {
+    let deployment = start().await;
+    let home = deployment.tenant("home");
+    let host = Host::start(&home.relay_url).await;
+    let refused = join(&home, &host, ("laptop", "owner", None), ("ann", "no")).await;
+    assert_eq!(refused.unwrap_err(), "the request was refused");
+
+    let (token, name) = join(&home, &host, ("laptop", "owner", None), ("ann", "yes"))
+        .await
+        .expect("an address");
+    assert_eq!(format!("https://{name}"), home.own_origin("laptop"));
+    let running = deployment.connect_host(&token);
+    running.ready().await;
+
+    // A program is told, and a person is sent to sign in and back.
+    let program = home.at("laptop", Request::get("/seen")).await;
+    assert_eq!(program.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(program.headers["agent-uplink-error"], "sign_in_required");
+    let ann = home.open("laptop", "/seen?q=1", "ann").await;
+    assert_eq!(ann.status, StatusCode::SEE_OTHER, "{}", ann.text());
+    assert_eq!(
+        location(&ann),
+        format!("{}/seen?q=1", home.own_origin("laptop"))
+    );
+    let session = cookie_of(&ann);
+    let mine = |request: http::request::Builder| {
+        request.header(header::COOKIE, format!("theme=dark; {session}"))
+    };
+    let seen = home
+        .at("laptop", mine(Request::get("/seen?q=1")))
+        .await
+        .ok();
+    assert_eq!(seen["uri"], "/seen?q=1");
+    assert_eq!(seen["headers"]["cookie"], "theme=dark");
+    let bob = home.open("laptop", "/", "bob").await;
+    assert_eq!(bob.status, StatusCode::FORBIDDEN);
+    // An answer is of use only to the browser that asked.
+    let (_, callback) = home.signed_in("laptop", "/", "ann").await;
+    let stolen = home.at("laptop", Request::get(callback)).await;
+    assert_eq!(stolen.status, StatusCode::BAD_REQUEST);
+
+    // Another address is the same site to a browser, and no friend of this.
+    let own = home.own_origin("laptop");
+    let other = home.own_origin("other");
+    for (origin, site, status) in [
+        (own.as_str(), "same-origin", 200),
+        (other.as_str(), "same-site", 403),
+        (own.as_str(), "same-site", 403),
+        ("null", "cross-site", 403),
+    ] {
+        let request = mine(Request::post("/seen"))
+            .header(header::ORIGIN, origin)
+            .header("sec-fetch-site", site);
+        let answer = home.at("laptop", request).await;
+        assert_eq!(answer.status.as_u16(), status, "{origin} {site}");
+    }
+
+    // The account may have two, and nobody gets a name that is taken.
+    let taken = join(&home, &host, ("laptop", "owner", None), ("bob", "yes")).await;
+    assert!(taken.unwrap_err().contains("is in use"));
+    let (shared, _) = join(&home, &host, ("team", "members", None), ("ann", "yes"))
+        .await
+        .expect("a second address");
+    let third = join(&home, &host, ("third", "owner", None), ("ann", "yes")).await;
+    assert!(third.unwrap_err().contains("2 addresses"));
+
+    let team = deployment.connect_machine(&shared, "machine");
+    team.ready().await;
+    let bob = home.open("team", "/seen", "bob").await;
+    assert_eq!(bob.status, StatusCode::SEE_OTHER);
+    let session = cookie_of(&bob);
+    let get = |path: &str| Request::get(path).header(header::COOKIE, &session);
+    assert_eq!(home.at("team", get("/seen")).await.status, StatusCode::OK);
+    // What let Bob in there is nothing here.
+    let here = home.at("laptop", get("/seen")).await;
+    assert_eq!(here.status, StatusCode::UNAUTHORIZED);
+
+    // Put out of the tenant, Bob is out of its addresses at once.
+    let file = deployment.settings("home", "");
+    let (native, _) = file.split_once("[adapter]").expect("an adapter");
+    deployment
+        .update(&native.replace("[\"ann\", \"bob\"]", "[\"ann\"]"))
+        .await;
+    let out = home.at("team", get("/seen")).await;
+    assert_eq!(out.status, StatusCode::FORBIDDEN);
+
+    running.stop().await;
+    team.stop().await;
+    host.stop();
+    deployment.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn webhooks_wait_for_the_device_and_nothing_else_does() {
+    let deployment = start().await;
+    let home = deployment.tenant("home");
+    let host = Host::start(&home.relay_url).await;
+    let (token, _) = join(
+        &home,
+        &host,
+        ("ci", "owner", Some("/api/hooks")),
+        ("ann", "yes"),
+    )
+    .await
+    .expect("an address");
+    let post = |path: &str| home.at("ci", Request::post(path));
+    // The rest of the address is still Ann's alone.
+    for private in ["/seen", "/api", "/api/hooksandmore", "/api/hooks/../seen"] {
+        let refused = post(private).await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{private}");
+    }
+    let held = post("/api/hooks/first/token").await;
+    assert_eq!(held.status, StatusCode::ACCEPTED);
+
+    let running = deployment.connect_host(&token);
+    running.ready().await;
+    let mut hooks = host.hooks.subscribe();
+    let arrived = hooks.wait_for(|hooks| hooks.iter().any(|id| id == "first"));
+    tokio::time::timeout(Duration::from_secs(10), arrived)
+        .await
+        .expect("the held webhook arrives")
+        .expect("host");
+    let direct = post("/api/hooks/second/token").await.ok();
+    assert_eq!(direct["uri"], "/api/hooks/second/token");
+    assert_eq!(*host.hooks.borrow(), ["first", "second"]);
+
+    running.stop().await;
+    host.stop();
+    deployment.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn an_address_ends_for_good() {
+    let deployment = start().await;
+    let home = deployment.tenant("home");
+    let host = Host::start(&home.relay_url).await;
+    let service = ("site", "service", None);
+    let (token, _) = join(&home, &host, service, ("ann", "yes"))
+        .await
+        .expect("an address");
+    let mut running = deployment.connect_host(&token);
+    running.ready().await;
+    let status = async || home.at("site", Request::get("/seen")).await.status;
+    assert_eq!(status().await, StatusCode::OK, "anyone may open it");
+    let list = deployment.operator.addresses("home").await.expect("list");
+    assert!(list.contains("site"), "{list}");
+
+    // Its device gives it up ...
+    let ca = Some(deployment.directory.join("ca.pem"));
+    let proxy = Some(deployment.proxy.clone());
+    connector::leave(&token, ca.clone(), proxy.clone(), &Silent)
+        .await
+        .expect("leave");
+    assert_eq!(status().await, StatusCode::SERVICE_UNAVAILABLE);
+    running.rejected(Rejection::DeviceRevoked).await;
+    running.stop().await;
+    connector::leave(&token, ca, proxy, &Silent)
+        .await
+        .expect("again");
+
+    // ... or an operator takes it, and the name is free for someone else.
+    let (token, _) = join(&home, &host, service, ("ann", "yes"))
+        .await
+        .expect("the name again");
+    let mut running = deployment.connect_host(&token);
+    running.ready().await;
+    let end = deployment.operator.end_address("home", "site").await;
+    end.expect("ended");
+    assert_eq!(status().await, StatusCode::SERVICE_UNAVAILABLE);
+    running.rejected(Rejection::DeviceRevoked).await;
+    running.stop().await;
+    join(&home, &host, service, ("bob", "yes"))
+        .await
+        .expect("Bob's now");
+    host.stop();
+    deployment.stop().await;
+}

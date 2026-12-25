@@ -40,7 +40,7 @@ pub fn cookie_of(answer: &Answer) -> String {
     cookie.split(';').next().expect("a cookie").to_owned()
 }
 
-fn location(answer: &Answer) -> &str {
+pub fn location(answer: &Answer) -> &str {
     answer.headers[header::LOCATION].to_str().expect("text")
 }
 
@@ -74,6 +74,33 @@ fn authorize_path(client: (&str, &str), changes: &[(&str, &str)], verifier: &str
 }
 
 impl<'a> Attempt<'a> {
+    /// A browser that types the code a device shows.
+    pub async fn for_device(tenant: &Tenant<'a>, user_code: &str) -> Self {
+        let request = Request::post("/device")
+            .header(header::ORIGIN, &tenant.relay_url)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        let answer = tenant
+            .send(request, &format!("user_code={user_code}"))
+            .await;
+        let sent_to = answer.headers[header::REFRESH].to_str().expect("text");
+        Self::sent(
+            tenant,
+            &answer,
+            sent_to.strip_prefix("0;url=").expect("an address"),
+        )
+    }
+
+    /// A browser that a server sent to the provider with this answer.
+    pub fn sent(tenant: &Tenant<'a>, answer: &Answer, sent_to: &str) -> Self {
+        Self {
+            tenant: tenant.clone(),
+            client: CLI,
+            verifier: String::new(),
+            cookie: cookie_of(answer),
+            sent_to: sent_to.to_owned(),
+        }
+    }
+
     pub async fn begin(tenant: &Tenant<'a>, client: (&'static str, &'static str)) -> Self {
         let verifier = verifier();
         let answer = tenant.get(&authorize_path(client, &[], &verifier)).await;

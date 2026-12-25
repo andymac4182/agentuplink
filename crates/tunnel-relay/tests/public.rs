@@ -4,6 +4,8 @@
 //! itself.
 #![cfg(feature = "t3-connect")]
 
+#[path = "public/addresses.rs"]
+mod addresses;
 #[path = "public/beside.rs"]
 mod beside;
 #[path = "public/cloudfront.rs"]

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{Request, StatusCode, header};
+use http::{Method, Request, StatusCode, header};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,8 +18,8 @@ use url::Url;
 
 use super::Rejection;
 
-const ENROLL_TIMEOUT: Duration = Duration::from_secs(20);
-const MAX_CONFIGURATION_BYTES: usize = 64 * 1024;
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_ANSWER_BYTES: usize = 64 * 1024;
 const MAX_PROXY_HEAD: usize = 8 * 1024;
 
 #[derive(Debug)]
@@ -59,17 +59,6 @@ fn server_address(server: &str) -> Result<(String, String, u16), JoinError> {
     Ok((authority, host, port))
 }
 
-pub(super) async fn join(
-    token: &ConnectorToken,
-    csr: &str,
-    tls: Arc<rustls::ClientConfig>,
-    proxy: Option<(String, u16)>,
-) -> Result<ConnectorConfiguration, JoinError> {
-    tokio::time::timeout(ENROLL_TIMEOUT, request(token, csr, tls, proxy))
-        .await
-        .map_err(|_| JoinError::Unavailable("the relay did not answer in time".into()))?
-}
-
 /// A connection to `host`, through the proxy when there is one.
 async fn dial(host: &str, port: u16, proxy: Option<(String, u16)>) -> Result<TcpStream, String> {
     let Some(proxy) = proxy else {
@@ -97,13 +86,27 @@ async fn dial(host: &str, port: u16, proxy: Option<(String, u16)>) -> Result<Tcp
     }
 }
 
-async fn request(
-    token: &ConnectorToken,
-    csr: &str,
+/// One request to the relay at `server`, and the whole of its answer.
+pub(super) async fn send(
+    server: &str,
+    request: http::request::Builder,
+    body: Vec<u8>,
     tls: Arc<rustls::ClientConfig>,
     proxy: Option<(String, u16)>,
-) -> Result<ConnectorConfiguration, JoinError> {
-    let (authority, host, port) = server_address(&token.server)?;
+) -> Result<(StatusCode, Bytes), JoinError> {
+    tokio::time::timeout(ANSWER_TIMEOUT, exchange(server, request, body, tls, proxy))
+        .await
+        .map_err(|_| JoinError::Unavailable("the relay did not answer in time".into()))?
+}
+
+async fn exchange(
+    server: &str,
+    request: http::request::Builder,
+    body: Vec<u8>,
+    tls: Arc<rustls::ClientConfig>,
+    proxy: Option<(String, u16)>,
+) -> Result<(StatusCode, Bytes), JoinError> {
+    let (authority, host, port) = server_address(server)?;
     let tcp = dial(&host, port, proxy)
         .await
         .map_err(|error| unavailable("dial the relay", error))?;
@@ -117,38 +120,72 @@ async fn request(
         .await
         .map_err(|error| unavailable("HTTP to the relay", error))?;
     let driver = tokio::spawn(connection);
+    let request = request
+        .header(header::HOST, authority)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json")
+        .body(Full::new(Bytes::from(body)))
+        .map_err(|error| unavailable("request", error))?;
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|error| unavailable("request", error))?;
+    let status = response.status();
+    let body = Limited::new(response.into_body(), MAX_ANSWER_BYTES)
+        .collect()
+        .await
+        .map_err(|error| unavailable("the relay's answer", error))?
+        .to_bytes();
+    driver.abort();
+    Ok((status, body))
+}
+
+/// A request that only the holder of this token can make.
+fn by_token(method: Method, token: &ConnectorToken) -> http::request::Builder {
+    let bearer = enrollment_bearer(&token.secret);
+    Request::builder()
+        .method(method)
+        .uri(format!("{ENROLL_PATH}/{}", token.tunnel_id))
+        .header(header::AUTHORIZATION, format!("Bearer {}", *bearer))
+}
+
+pub(super) async fn join(
+    token: &ConnectorToken,
+    csr: &str,
+    tls: Arc<rustls::ClientConfig>,
+    proxy: Option<(String, u16)>,
+) -> Result<ConnectorConfiguration, JoinError> {
     let body = serde_json::to_vec(&EnrollRequest {
         csr: csr.to_owned(),
     })
     .map_err(|error| unavailable("enrollment request", error))?;
-    let bearer = enrollment_bearer(&token.secret);
-    let request = Request::post(format!("{ENROLL_PATH}/{}", token.tunnel_id))
-        .header(header::HOST, authority)
-        .header(header::AUTHORIZATION, format!("Bearer {}", *bearer))
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::ACCEPT, "application/json")
-        .body(Full::new(Bytes::from(body)))
-        .map_err(|error| unavailable("enrollment request", error))?;
-    let response = sender
-        .send_request(request)
-        .await
-        .map_err(|error| unavailable("enrollment request", error))?;
-    let status = response.status();
-    let body = Limited::new(response.into_body(), MAX_CONFIGURATION_BYTES)
-        .collect()
-        .await
-        .map_err(|error| unavailable("enrollment response", error))?
-        .to_bytes();
-    driver.abort();
+    let request = by_token(Method::POST, token);
+    let (status, body) = send(&token.server, request, body, tls, proxy).await?;
+    if status == StatusCode::OK {
+        return serde_json::from_slice(&body)
+            .map_err(|error| unavailable("enrollment response", error));
+    }
+    Err(refusal(status))
+}
+
+/// End the device and its address.
+pub(super) async fn leave(
+    token: &ConnectorToken,
+    tls: Arc<rustls::ClientConfig>,
+    proxy: Option<(String, u16)>,
+) -> Result<(), JoinError> {
+    let request = by_token(Method::DELETE, token);
+    match send(&token.server, request, Vec::new(), tls, proxy).await? {
+        (StatusCode::NO_CONTENT, _) => Ok(()),
+        (status, _) => Err(refusal(status)),
+    }
+}
+
+fn refusal(status: StatusCode) -> JoinError {
     match status {
-        StatusCode::OK => {
-            serde_json::from_slice(&body).map_err(|error| unavailable("enrollment response", error))
-        }
-        StatusCode::UNAUTHORIZED => Err(JoinError::Rejected(Rejection::TokenUnknown)),
-        StatusCode::GONE => Err(JoinError::Rejected(Rejection::DeviceRevoked)),
-        StatusCode::CONFLICT => Err(JoinError::Rejected(Rejection::KeyReplaced)),
-        other => Err(JoinError::Unavailable(format!(
-            "the relay answered {other}"
-        ))),
+        StatusCode::UNAUTHORIZED => JoinError::Rejected(Rejection::TokenUnknown),
+        StatusCode::GONE => JoinError::Rejected(Rejection::DeviceRevoked),
+        StatusCode::CONFLICT => JoinError::Rejected(Rejection::KeyReplaced),
+        other => JoinError::Unavailable(format!("the relay answered {other}")),
     }
 }

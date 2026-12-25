@@ -5,13 +5,14 @@
 //! joins again whenever that ends.  Another program can run it and read
 //! [`Event`]s; nothing it prints for people has a meaning.
 
+mod approval;
 mod event;
 mod handler;
 mod join;
 mod key;
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -22,6 +23,7 @@ use tunnel_connector::{
     ConnectorConfiguration, ConnectorToken, LoopbackOrigin, bridge_config, certificate_pem, profile,
 };
 
+pub use approval::{Asked, Request, ask, leave};
 pub use event::{Disconnect, Event, Observer, PROTOCOL, Rejection};
 
 use crate::{
@@ -68,6 +70,38 @@ fn public_ca_pem() -> String {
         .iter()
         .map(|root| certificate_pem(root.as_ref()))
         .collect()
+}
+
+/// The CAs a relay's certificate may come from, as PEM and ready for use.
+async fn trusted(
+    extra: Option<&Path>,
+    observer: &dyn Observer,
+) -> Result<(Vec<u8>, Arc<rustls::ClientConfig>), String> {
+    let mut pem = public_ca_pem().into_bytes();
+    if let Some(path) = extra {
+        match tokio::fs::read(path).await {
+            Ok(extra) => {
+                pem.push(b'\n');
+                pem.extend(extra);
+            }
+            Err(error) => observer.note(&format!("{}: {error}", path.display())),
+        }
+    }
+    let tls =
+        tunnel_identity::load_server_auth_client_config_from_pem_with_alpn(&pem, &[b"http/1.1"])
+            .map_err(|error| format!("trusted CAs: {error}"))?;
+    Ok((pem, tls))
+}
+
+/// The proxy's host and port.
+fn through(proxy: Option<&String>) -> Result<Option<(String, u16)>, String> {
+    let connection = ConnectionConfig {
+        proxy: proxy.cloned(),
+        ..ConnectionConfig::default()
+    };
+    connection
+        .proxy_address()
+        .map_err(|error| error.to_string())
 }
 
 /// Serve until `stop`.  Whatever goes wrong on the way to the relay is
@@ -117,21 +151,7 @@ async fn serve(
         stop.cancelled().await;
         return Ok(());
     };
-    let mut ca_pem = public_ca_pem().into_bytes();
-    if let Some(path) = &options.extra_ca_file {
-        match tokio::fs::read(path).await {
-            Ok(extra) => {
-                ca_pem.push(b'\n');
-                ca_pem.extend(extra);
-            }
-            Err(error) => shared
-                .observer
-                .note(&format!("{}: {error}", path.display())),
-        }
-    }
-    let tls =
-        tunnel_identity::load_server_auth_client_config_from_pem_with_alpn(&ca_pem, &[b"http/1.1"])
-            .map_err(|error| format!("trusted CAs: {error}"))?;
+    let (ca_pem, tls) = trusted(options.extra_ca_file.as_deref(), &*shared.observer).await?;
     let (directory, device) = (options.state_dir.clone(), token.tunnel_id);
     let key = tokio::task::spawn_blocking(move || key::load_or_create(&directory, device))
         .await
