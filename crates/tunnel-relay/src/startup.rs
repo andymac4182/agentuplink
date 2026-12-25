@@ -45,6 +45,10 @@ pub fn device_listener_tls(
 ) -> Result<Arc<rustls::ServerConfig>, StartupError> {
     config.cloudfront_pins()?;
     let certificate = fs::read(&config.device_tls_cert_chain)?;
+    crate::certificate_expiry::observe(
+        crate::certificate_expiry::ServingCertificate::DeviceServer,
+        &certificate,
+    );
     let key = fs::read(&config.device_tls_private_key)?;
     if let Some(edge) = &config.cloudfront {
         let origin_ca = fs::read(&edge.origin_client_ca)
@@ -320,6 +324,10 @@ pub async fn start_cluster(
     let shutdown = options.shutdown.clone();
 
     let peer_cert = fs::read(&cluster.peer_tls_cert_chain)?;
+    crate::certificate_expiry::observe(
+        crate::certificate_expiry::ServingCertificate::Peer,
+        &peer_cert,
+    );
     let peer_key = fs::read(&cluster.peer_tls_private_key)?;
     let peer_ca = fs::read(&cluster.peer_tls_client_ca)?;
     let local_spki = first_certificate_spki(&peer_cert)?;

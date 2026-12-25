@@ -15,6 +15,11 @@ ENV RUSTUP_TOOLCHAIN=1.100.1 \
     CARGO_PROFILE_RELEASE_DEBUG=0 \
     CARGO_PROFILE_RELEASE_STRIP=debuginfo \
     CARGO_TERM_COLOR=never
+# The commit both binaries report. build-source-image.sh passes it only for a
+# clean checkout; the context has no .git, so otherwise the relay says
+# commit=unknown and deploy/check-deployment.py refuses the image.
+ARG REVISION=
+ENV AGENTUPLINK_BUILD_COMMIT=${REVISION}
 WORKDIR /source
 COPY . .
 
@@ -27,11 +32,11 @@ RUN cargo build --locked --release -p tunnel-relay -p tunnel-exit-node \
 FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd AS runtime
 
 ARG VERSION=local
-ARG REVISION=working-tree
+ARG REVISION=
 LABEL org.opencontainers.image.title="Agent Uplink" \
       org.opencontainers.image.description="Minimal authenticated Agent Uplink runtime" \
       org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.revision="${REVISION:-unknown}" \
       org.opencontainers.image.source="https://github.com/andymac4182/agentuplink" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.base.name="gcr.io/distroless/cc-debian13:nonroot" \

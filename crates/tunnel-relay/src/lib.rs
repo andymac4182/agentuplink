@@ -11,7 +11,9 @@
 
 mod actor;
 mod authority_readiness;
+pub mod build_identity;
 pub mod catalog_changes;
+pub mod certificate_expiry;
 mod clock_offset;
 mod cloudfront;
 mod config;

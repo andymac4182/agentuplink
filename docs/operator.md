@@ -300,7 +300,7 @@ $ export PATH="$PWD/bin:$PATH"
 $ tunnel-exit-node --version
 tunnel-exit-node 0.1.0
 $ tunnel-relay --help
-Usage: tunnel-relay [--help | check-config [PATH] | check-serve-config --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH ... | rebuild-exit-node-group-index --config PATH --writers-stopped | serve --config PATH | demo-enrollment --settings PATH]
+Usage: tunnel-relay [--help | --version | check-config [PATH] | check-serve-config --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH ... | rebuild-exit-node-group-index --config PATH --writers-stopped | serve --config PATH | demo-enrollment --settings PATH]
 ```
 
 `tunnel-relay` has no `--version`; use `PROVENANCE.txt`.
@@ -1980,7 +1980,7 @@ metrics_bind; the host process serves the relay's metrics itself`). The host
 scrapes the same router with `relay.metrics()` and serves the text on a
 private route of its own ([embedding.md](embedding.md#metrics)).
 
-The series, all prefixed `tunnel_relay_`: `build_info{version}`, `ready`
+The series, all prefixed `tunnel_relay_`: `build_info{version,commit}`, `certificate_not_after_seconds{certificate}`, `ready`
 (what `/readyz` answers), and on a relay without `[cluster]`
 `authority_ready`, `authority_checks_total` and
 `authority_check_failures_total{class}` (section 3.2); on every served relay

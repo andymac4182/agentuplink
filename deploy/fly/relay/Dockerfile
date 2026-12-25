@@ -22,6 +22,11 @@ FROM rust:1.100.1@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f
 ENV RUSTUP_TOOLCHAIN=1.100.1 \
     CARGO_TERM_COLOR=never
 ARG CARGO_BUILD_JOBS=2
+# The commit this image is built from: a full `git rev-parse HEAD`, given only
+# by a deploy path that checked the tree is exactly that commit
+# (deploy/fly/deploy.sh). The build context has no .git, so without it the
+# relay reports commit=unknown and deploy/check-deployment.py refuses the image.
+ARG AGENTUPLINK_BUILD_COMMIT=
 # Optional CA bundle for builders behind an HTTPS proxy. It is mounted only
 # for Cargo and never copied into the image. Ordinary builders use system CAs.
 # Keep source read-only, with no intermediate whole-builder COPY layer. The
@@ -42,6 +47,10 @@ RUN --mount=type=bind,source=.,target=/source,readonly \
       --binary /usr/local/bin/tunnel-relay --output /usr/local/share/licenses/agentuplink
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+ARG AGENTUPLINK_BUILD_COMMIT=
+LABEL org.opencontainers.image.title="Agent Uplink relay" \
+      org.opencontainers.image.source="https://github.com/andymac4182/agentuplink" \
+      org.opencontainers.image.revision="${AGENTUPLINK_BUILD_COMMIT:-unknown}"
 # A fixed, unprivileged identity. The secrets directory is owner-only because
 # the relay's Redis TLS loader refuses a private key readable by anyone else,
 # and it sits under /var/lib because the loader also refuses any path with a

@@ -118,8 +118,22 @@ if [[ "$target" == packet-test ]]; then
 fi
 cp "$script_dir/Dockerfile.source.dockerignore" "$context/Dockerfile.dockerignore"
 
+# State the commit only when the checkout is exactly that commit: nothing
+# modified, staged or untracked. Otherwise the image reports commit=unknown,
+# which is true, and deploy/check-deployment.py refuses to call it a deployment
+# of any commit.
+revision=""
+if git -C "$repo" rev-parse --verify --quiet HEAD >/dev/null 2>&1 \
+  && [[ -z "$(git -C "$repo" status --porcelain)" ]]; then
+  revision=$(git -C "$repo" rev-parse HEAD)
+  printf 'source commit %s (clean checkout)\n' "$revision"
+else
+  printf 'source commit not stated: the checkout has uncommitted or untracked files, or is not a git checkout\n' >&2
+fi
+
 docker buildx build \
   --platform "$platform" \
+  --build-arg "REVISION=$revision" \
   --file "$context/Dockerfile" \
   --target "$target" \
   --tag "$tag" \

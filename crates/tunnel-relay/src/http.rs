@@ -892,7 +892,10 @@ pub(crate) fn consumer_router_with_peer_and_barriers(
         .http_forward
         .as_ref()
         .is_some_and(crate::http::forward::is_http_proxy_only);
-    let health = health::router::<HttpState>(state.peer.clone(), readiness);
+    // `/version` rides with the health routes: wherever a relay answers
+    // `/readyz` it also says which code it is.
+    let health = health::router::<HttpState>(state.peer.clone(), readiness)
+        .merge(crate::build_identity::router::<HttpState>());
     let health = if proxy_only {
         health.layer(middleware::from_fn_with_state(
             state.clone(),

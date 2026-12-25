@@ -303,6 +303,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
     match args.as_slice() {
         [] => print_help(),
         [flag] if flag == OsStr::new("--help") || flag == OsStr::new("-h") => print_help(),
+        // Which code this binary is; a deployment check compares it with the
+        // commit it meant to install (docs/deployment.md).
+        [flag] if flag == OsStr::new("--version") || flag == OsStr::new("-V") => {
+            println!("{}", tunnel_relay::build_identity::line());
+        }
         // `--help`/`-h` after a known subcommand prints the help and exits
         // 0 rather than falling through to the usage error (demo-readiness
         // defect D6, found on `tunnel-exit-node connect --help`).
@@ -463,7 +468,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         }
         _ => {
             return Err(
-                "usage: tunnel-relay [--help | check-config [PATH] | check-serve-config --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | t3-connect init|check|add|update|suspend|resume|remove|list|invite|people|remove-person|remove-passkey --config PATH ...]".into(),
+                "usage: tunnel-relay [--help | --version | check-config [PATH] | check-serve-config --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | t3-connect init|check|add|update|suspend|resume|remove|list|invite|people|remove-person|remove-passkey --config PATH ...]".into(),
             );
         }
     }
@@ -886,7 +891,23 @@ fn boxed(error: startup::StartupError) -> Box<dyn Error> {
     error
 }
 
+/// Say when each certificate this relay serves ends, loudly when that is
+/// near or past (`tunnel_relay::certificate_expiry`).
+fn log_certificates() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+        });
+    for line in tunnel_relay::certificate_expiry::startup_lines(now) {
+        eprintln!("{line}");
+    }
+}
+
 async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
+    // First, so a relay that then fails to start has still said which code
+    // refused: a deploy of the wrong commit is found in the first log line.
+    eprintln!("{} starting", tunnel_relay::build_identity::line());
     let config = ServeConfig::parse(&fs::read_to_string(path)?)?;
     if config.embedded.is_some() {
         return Err(
@@ -956,6 +977,10 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
         None => None,
     };
     let consumer_cert = fs::read(&config.consumer_tls_cert_chain)?;
+    tunnel_relay::certificate_expiry::observe(
+        tunnel_relay::certificate_expiry::ServingCertificate::ConsumerServer,
+        &consumer_cert,
+    );
     let consumer_key = fs::read(&config.consumer_tls_private_key)?;
     let consumer_ca = config
         .consumer_tls_client_ca
@@ -989,6 +1014,7 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
             "tunnel-relay listening: consumer={} device={} peer={}",
             relay.running.consumer_addr, relay.running.device_addr, cluster.peer_bind
         );
+        log_certificates();
         if let Some(listener) = metrics_listener {
             start_metrics(&relay.running, listener);
         }
@@ -1011,6 +1037,7 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
         "tunnel-relay listening: consumer={} device={}",
         running.consumer_addr, running.device_addr
     );
+    log_certificates();
     if let Some(listener) = metrics_listener {
         start_metrics(&running, listener);
     }
@@ -1341,7 +1368,8 @@ const RELAY_SUBCOMMANDS: [&str; 21] = [
 fn print_help() {
     println!(
         "tunnel-relay — authenticated multi-user Agent Tunnel relay\n\n\
-         Usage: tunnel-relay [--help | check-config [PATH] | check-serve-config --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | t3-connect init|check|add|update|suspend|resume|remove|list|invite|people|remove-person|remove-passkey --config PATH ...]\n\n\
+         Usage: tunnel-relay [--help | --version | check-config [PATH] | check-serve-config --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | t3-connect init|check|add|update|suspend|resume|remove|list|invite|people|remove-person|remove-passkey --config PATH ...]\n\n\
+         --version                 Print the version and the source commit this binary was built from.\n\
          check-config [PATH]       Validate legacy relay TOML without opening listeners.\n\
          demo-enrollment --settings PATH\n\
                                   Handle one HTTP demo approval over the private service socket.\n\

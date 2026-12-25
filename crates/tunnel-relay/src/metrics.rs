@@ -551,7 +551,34 @@ fn render_rotation_freeze_hold(out: &mut Writer, hold: &crate::RotationFreezeHol
     );
 }
 
-/// Render one scrape.  Pure: identifiers in `input` are only counted.
+/// When each certificate this process serves stops being valid
+/// (`crate::certificate_expiry`).  Only certificates it loaded appear, so a
+/// relay without `[cluster]` has no `peer` series.
+fn render_certificates(out: &mut Writer) {
+    let observed: Vec<_> = crate::certificate_expiry::ServingCertificate::ALL
+        .into_iter()
+        .filter_map(|certificate| Some((certificate.name(), certificate.not_after()?)))
+        .collect();
+    if observed.is_empty() {
+        return;
+    }
+    out.family(
+        "tunnel_relay_certificate_not_after_seconds",
+        "gauge",
+        "When a certificate this relay serves stops being valid, in seconds since the Unix epoch. Clients refuse new handshakes after it; the relay keeps running.",
+    );
+    for (name, not_after) in observed {
+        out.sample(
+            "tunnel_relay_certificate_not_after_seconds",
+            &[("certificate", name)],
+            u64::try_from(not_after).unwrap_or(0),
+        );
+    }
+}
+
+/// Render one scrape.  Pure apart from the build and the certificate ends,
+/// which are fixed once the process has started: identifiers in `input` are
+/// only counted.
 pub(crate) fn render(input: &MetricsInput<'_>) -> String {
     let mut out = Writer(String::with_capacity(4096));
     let snapshot = input.snapshot;
@@ -563,9 +590,13 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
     );
     out.sample(
         "tunnel_relay_build_info",
-        &[("version", env!("CARGO_PKG_VERSION"))],
+        &[
+            ("version", crate::build_identity::VERSION),
+            ("commit", crate::build_identity::COMMIT),
+        ],
         1,
     );
+    render_certificates(&mut out);
     gauge(
         &mut out,
         "tunnel_relay_ready",
