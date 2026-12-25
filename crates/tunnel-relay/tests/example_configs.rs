@@ -22,8 +22,8 @@ use std::{
     process::{Command, Output},
 };
 
-use t3_connect_server::TenantSettings;
 use tunnel_core::RelayConfig;
+use tunnel_public::TenantSettings;
 use tunnel_relay::{ServeConfig, provisioning::ProvisioningRecords};
 
 /// The shell glob the CI dry-run step expands. Every `RelayServe` example must
@@ -43,9 +43,9 @@ enum ExampleParser {
     /// `tunnel_relay::provisioning::ProvisioningRecords`: the records document
     /// `provision-catalog --records PATH` reads (task row M6-C21).
     CatalogRecords,
-    /// `t3_connect_server::TenantSettings`: a T3 Connect tenant's file, which
-    /// `t3-connect add --tenant PATH` reads.
-    T3ConnectTenant,
+    /// `tunnel_public::TenantSettings`: a tenant's file, which
+    /// `public add --tenant PATH` reads.
+    PublicTenant,
     /// A `tunnel-exit-node` type. Covered by the matching walk in
     /// `crates/tunnel-exit-node/tests/example_configs.rs`; the relay crate cannot
     /// construct those parsers.
@@ -72,8 +72,9 @@ const CLASSIFIED_EXAMPLES: &[(&str, ExampleParser)] = &[
     ("m6-catalog-proxy.toml", ExampleParser::CatalogRecords),
     ("m7-cluster-relay.toml", ExampleParser::RelayServe),
     ("relay.toml", ExampleParser::RelayLegacy),
-    ("t3-connect-relay.toml", ExampleParser::RelayServe),
-    ("t3-connect-tenant.toml", ExampleParser::T3ConnectTenant),
+    ("public-relay.toml", ExampleParser::RelayServe),
+    ("public-t3-connect-tenant.toml", ExampleParser::PublicTenant),
+    ("public-tenant.toml", ExampleParser::PublicTenant),
 ];
 
 fn examples_dir() -> PathBuf {
@@ -144,7 +145,7 @@ fn every_checked_in_example_is_classified_and_parsed_by_its_serving_parser() {
                     panic!("example {name} is not a valid legacy relay configuration: {error}")
                 });
             }
-            ExampleParser::T3ConnectTenant => {
+            ExampleParser::PublicTenant => {
                 TenantSettings::parse(&input).unwrap_or_else(|error| {
                     panic!("example {name} is not a valid T3 Connect tenant: {error}")
                 });

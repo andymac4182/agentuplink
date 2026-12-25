@@ -1,0 +1,149 @@
+#![forbid(unsafe_code)]
+//! T3 Code's Connect contract over an Agent Uplink relay
+//! (docs/t3-connect.md).
+//!
+//! This is an [`Adapter`] of `tunnel-public`, and translates.  A linked T3
+//! environment is a public address of the relay, its host a device that
+//! joined, its account a person of the tenant, and its held webhooks wait in
+//! the relay's own queue.  What is kept here is only what T3 Code alone
+//! knows: the environment's key and label, its preferences, its agents'
+//! activity, and requests of hosts that wait for approval.
+
+mod activity;
+mod api;
+mod app;
+mod apps;
+mod clerk;
+pub mod contract;
+mod environment;
+mod hooks;
+mod host_requests;
+mod link;
+mod openapi;
+pub mod records;
+mod settings;
+mod tokens;
+
+use std::{path::Path, sync::Arc};
+
+use axum::Router;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use http::HeaderMap;
+use serde_json::{Map, Value, json};
+use tunnel_catalog::PublicAddress;
+use tunnel_public::{
+    Adapter, Opened, Tenant, TenantSettings,
+    adapter::{BoxFuture, ForeignPeople},
+    identity::AccessError,
+    signin::Client,
+    store::{HeldRequest, Store, StoreError},
+};
+
+pub use settings::{ClerkSettings, T3Settings};
+
+use clerk::Clerk;
+use records::Records;
+
+/// The adapter a tenant's file names as `t3-connect`.
+pub struct T3Connect;
+
+struct OpenT3Connect {
+    settings: T3Settings,
+    clerk: Option<Arc<Clerk>>,
+}
+
+fn read(table: &Map<String, Value>) -> Result<T3Settings, String> {
+    serde_json::from_value(Value::Object(table.clone()))
+        .map_err(|error| format!("[adapter]: {error}"))
+}
+
+impl Adapter for T3Connect {
+    fn kind(&self) -> &'static str {
+        "t3-connect"
+    }
+
+    fn check(&self, tenant: &TenantSettings, table: &mut Map<String, Value>) -> Result<(), String> {
+        let mut settings = read(table)?;
+        settings.normalize(tenant)?;
+        if let Ok(Value::Object(normal)) = serde_json::to_value(settings) {
+            *table = normal;
+        }
+        Ok(())
+    }
+
+    fn open(
+        &self,
+        _tenant: &TenantSettings,
+        table: &Map<String, Value>,
+        secrets: &Path,
+    ) -> Result<Arc<dyn Opened>, String> {
+        let settings = read(table)?;
+        let clerk = settings
+            .clerk
+            .clone()
+            .map(|clerk| Clerk::new(clerk, secrets).map(Arc::new))
+            .transpose()?;
+        Ok(Arc::new(OpenT3Connect { settings, clerk }))
+    }
+
+    fn forget<'a>(
+        &'a self,
+        store: &'a Store,
+        account: &'a str,
+    ) -> BoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move { Records(store.clone()).forget_account(account).await })
+    }
+
+    fn guide(&self, tenant: &TenantSettings, _: &Map<String, Value>, origin: &str) -> String {
+        if tenant.provider.is_none() && tenant.passkeys.is_none() {
+            return "Set T3CODE_RELAY_URL to this address on each host, beside Clerk's own settings."
+                .to_owned();
+        }
+        let host = origin.trim_start_matches("https://");
+        let key = STANDARD.encode(format!("{host}$"));
+        let cli = apps::CLI_CLIENT_ID;
+        format!(
+            "Set these on each T3 Code host:\n  \
+             T3CODE_RELAY_URL={origin}\n  \
+             T3CODE_HOSTED_APP_URL={origin}\n  \
+             T3CODE_CLERK_PUBLISHABLE_KEY=pk_live_{key}\n  \
+             T3CODE_CLERK_CLI_OAUTH_CLIENT_ID={cli}\n"
+        )
+    }
+}
+
+impl Opened for OpenT3Connect {
+    fn clients(&self) -> Vec<Client> {
+        apps::clients(&self.settings.web_origins)
+    }
+
+    fn people(&self) -> Option<Arc<dyn ForeignPeople>> {
+        let clerk = self.clerk.clone()?;
+        Some(clerk)
+    }
+
+    fn discovery(&self, tenant: &TenantSettings) -> Map<String, Value> {
+        let about = json!({ "version": 1, "name": tenant.name, "push_notifications": false });
+        Map::from_iter([("t3_connect".to_owned(), about)])
+    }
+
+    fn welcome(&self) -> String {
+        "This is a T3 Connect server on Agent Uplink. Enter this page's address in a T3 Code app to use it."
+            .to_owned()
+    }
+
+    fn router(&self, tenant: &Arc<Tenant>) -> Result<Router, String> {
+        let app = app::App::new(tenant, self.settings.web_app_url.clone())
+            .map_err(|_| "the T3 Connect key cannot be used")?;
+        Ok(api::router(Arc::new(app)))
+    }
+
+    fn seal<'a>(
+        &'a self,
+        tenant: &'a Tenant,
+        address: &'a PublicAddress,
+        request: &'a HeldRequest,
+    ) -> BoxFuture<'a, Result<Option<HeaderMap>, AccessError>> {
+        Box::pin(hooks::seal(tenant, address, request))
+    }
+}

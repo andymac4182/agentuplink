@@ -3618,20 +3618,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "t3-connect-core"
-version = "0.1.0"
-dependencies = [
- "aws-lc-rs",
- "base64 0.23.1",
- "chrono",
- "serde",
- "serde_json",
- "sha2",
- "url",
-]
-
-[[package]]
-name = "t3-connect-server"
+name = "t3-connect"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
@@ -3641,47 +3628,20 @@ dependencies = [
  "chrono",
  "http",
  "http-body-util",
- "hyper",
- "hyper-util",
  "jsonwebtoken",
- "rcgen",
- "rustls",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "t3-connect-core",
- "t3-connect-store",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "toml",
- "tower",
- "tracing",
- "tunnel-catalog",
- "tunnel-connector",
- "tunnel-http-bridge",
- "tunnel-http-forward",
- "tunnel-identity",
- "url",
- "uuid",
- "webauthn-rs",
- "webpki-root-certs",
- "zeroize",
-]
-
-[[package]]
-name = "t3-connect-store"
-version = "0.1.0"
-dependencies = [
- "chrono",
  "redis",
  "serde",
  "serde_json",
- "sha2",
- "t3-connect-core",
+ "serde_urlencoded",
  "tokio",
+ "toml",
  "tracing",
+ "tunnel-catalog",
+ "tunnel-connector",
+ "tunnel-public",
+ "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -4557,6 +4517,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "tunnel-public"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "chrono",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jsonwebtoken",
+ "rcgen",
+ "redis",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sha2",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "toml",
+ "tower",
+ "tracing",
+ "tunnel-catalog",
+ "tunnel-connector",
+ "tunnel-http-bridge",
+ "tunnel-http-forward",
+ "tunnel-identity",
+ "url",
+ "uuid",
+ "webauthn-rs",
+ "webpki-root-certs",
+ "zeroize",
+]
+
+[[package]]
 name = "tunnel-relay"
 version = "0.1.0"
 dependencies = [
@@ -4587,9 +4586,7 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "sha2",
- "t3-connect-core",
- "t3-connect-server",
- "t3-connect-store",
+ "t3-connect",
  "time",
  "tokio",
  "tokio-rustls",
@@ -4614,6 +4611,7 @@ dependencies = [
  "tunnel-masque",
  "tunnel-mcp",
  "tunnel-protocol",
+ "tunnel-public",
  "tunnel-transport",
  "url",
  "uuid",

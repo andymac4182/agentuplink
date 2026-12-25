@@ -36,14 +36,14 @@ pub mod peer_rekey;
 pub mod peer_runtime;
 mod peer_transport_diagnostics;
 pub mod provisioning;
+#[cfg(feature = "public")]
+pub mod public;
 pub mod recovery;
 pub mod redis_connection;
 pub mod relay_beacon;
 pub mod routing;
 mod runtime;
 pub mod startup;
-#[cfg(feature = "t3-connect")]
-pub mod t3_connect;
 mod wire;
 
 pub use actor::{

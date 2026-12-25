@@ -23383,7 +23383,7 @@ impl RunningRelay {
     }
 
     /// The runtime that reaches the other relays of a cluster.
-    #[cfg(feature = "t3-connect")]
+    #[cfg(feature = "public")]
     pub(crate) fn peer_runtime(&self) -> Option<Arc<crate::PeerRuntime>> {
         self.peer_runtime.clone()
     }

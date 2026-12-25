@@ -1,0 +1,270 @@
+//! The store against a real Redis named by `TUNNEL_CATALOG_REDIS_URL`.
+//! Every test uses a namespace of its own.
+
+use chrono::{DateTime, Duration, SubsecRound, Utc};
+use serde_json::json;
+use t3_connect::contract::wire::{
+    AgentActivityState, HostRequestStatus, LinkCapabilities, ManagedEndpoint, ReportedHost,
+};
+use t3_connect::records::{
+    CreateOutcome, Credential, EnvironmentIdentity, LinkChange, LinkOutcome, NewHostRequest,
+    Records, TransitionOutcome,
+};
+use tunnel_public::{Store, StoreTls};
+use uuid::Uuid;
+
+async fn store() -> Records {
+    let url = std::env::var("TUNNEL_CATALOG_REDIS_URL")
+        .expect("store tests require TUNNEL_CATALOG_REDIS_URL");
+    let namespace = format!("test-{}", Uuid::new_v4().simple());
+    let store = Store::connect(&url, &namespace, StoreTls::default());
+    Records(store.await.expect("connect"))
+}
+
+fn now() -> DateTime<Utc> {
+    Utc::now().trunc_subsecs(3)
+}
+
+struct Host {
+    environment_id: &'static str,
+    public_key: &'static str,
+    endpoint_key: &'static str,
+}
+
+const LAPTOP: Host = Host {
+    environment_id: "env-1",
+    public_key: "key-1",
+    endpoint_key: "aaaaaaaaaaaaaaaa",
+};
+
+async fn link(store: &Records, user: &str, host: &Host) -> LinkOutcome {
+    let endpoint = ManagedEndpoint::for_hostname(&format!("{}.example.test", host.endpoint_key))
+        .expect("endpoint");
+    store
+        .link(&LinkChange {
+            user_id: user,
+            identity: EnvironmentIdentity {
+                environment_id: host.environment_id,
+                public_key: host.public_key,
+            },
+            label: "Laptop",
+            capabilities: LinkCapabilities {
+                notifications_enabled: true,
+                live_activities_enabled: false,
+                managed_tunnels_enabled: true,
+            },
+            endpoint: &endpoint,
+            endpoint_key: Some(host.endpoint_key),
+            credential: Credential(format!("credential of {user}")),
+            now: now(),
+        })
+        .await
+        .expect("link")
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_name_leads_to_its_environment_until_it_is_unlinked() {
+    let store = store().await;
+    let at = |key: &'static str| store.environment_at(key);
+    for _ in 0..2 {
+        link(&store, "ann", &LAPTOP).await;
+        let (owner, environment) = at(LAPTOP.endpoint_key).await.unwrap().expect("linked");
+        assert_eq!(owner.user_id, "ann");
+        assert_eq!(environment.label, "Laptop");
+    }
+    assert!(store.unlink("ann", "env-1").await.unwrap().is_some());
+    assert!(store.unlink("ann", "env-1").await.unwrap().is_none());
+    assert!(at(LAPTOP.endpoint_key).await.unwrap().is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_machine_that_switches_accounts_leaves_the_first_one() {
+    let store = store().await;
+    link(&store, "ann", &LAPTOP).await;
+    let elsewhere = Host {
+        endpoint_key: "bbbbbbbbbbbbbbbb",
+        ..LAPTOP
+    };
+    let LinkOutcome::Linked { taken_from, .. } = link(&store, "bob", &elsewhere).await else {
+        panic!("Bob has no other machine");
+    };
+    assert_eq!(taken_from.as_deref(), Some("ann"));
+    assert!(store.account("ann").await.unwrap().environments.is_empty());
+    let old = store.environment_at(LAPTOP.endpoint_key).await.unwrap();
+    assert!(old.is_none());
+    let identity = EnvironmentIdentity {
+        environment_id: "env-1",
+        public_key: "key-1",
+    };
+    let owner = store
+        .environment_owner(&identity.digest())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(owner.user_id, "bob");
+    assert_eq!(owner.credential.0, "credential of bob");
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn the_same_id_under_another_key_is_another_machine() {
+    let store = store().await;
+    link(&store, "ann", &LAPTOP).await;
+    let impostor = Host {
+        public_key: "key-2",
+        endpoint_key: "cccccccccccccccc",
+        ..LAPTOP
+    };
+    assert!(matches!(
+        link(&store, "ann", &impostor).await,
+        LinkOutcome::OtherKey
+    ));
+    // Someone else may use the id with their own key; Ann's link stays.
+    link(&store, "bob", &impostor).await;
+    assert_eq!(store.account("ann").await.unwrap().environments.len(), 1);
+}
+
+fn request(id: &str, address: &str, network: &str, key: &'static str) -> NewHostRequest<'static> {
+    NewHostRequest {
+        request_id: id.to_owned(),
+        environment_id: "env-1",
+        environment_public_key: key,
+        key_thumbprint: key.to_owned(),
+        address_digest: address.to_owned(),
+        network_digest: network.to_owned(),
+        managed_tunnels: true,
+        reported: serde_json::from_value::<ReportedHost>(
+            json!({"hostName": "box", "platform": "linux", "arch": "x64", "version": "1"}),
+        )
+        .unwrap(),
+    }
+}
+
+async fn create(store: &Records, request: NewHostRequest<'_>, at: DateTime<Utc>) -> Option<String> {
+    match store.create_host_request(&request, at).await.unwrap() {
+        CreateOutcome::Request(request) => Some(request.request_id),
+        CreateOutcome::RateLimited => None,
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_host_request_is_reused_replaced_and_decided_once() {
+    let store = store().await;
+    let at = now();
+    assert_eq!(
+        create(&store, request("one", "ann", "net", "k1"), at).await,
+        Some("one".into())
+    );
+    assert_eq!(
+        create(&store, request("two", "ann", "net", "k1"), at).await,
+        Some("one".into())
+    );
+    // The same key asks someone else: the first request is withdrawn.
+    assert_eq!(
+        create(&store, request("three", "bob", "net", "k1"), at).await,
+        Some("three".into())
+    );
+    let first = store.host_request("one").await.unwrap().unwrap();
+    assert_eq!(first.status, HostRequestStatus::Cancelled);
+    assert!(
+        store
+            .active_host_requests(&[String::from("ann")], at)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let approve = |request: &mut t3_connect::records::HostRequest| {
+        if request.status != HostRequestStatus::Pending {
+            return false;
+        }
+        request.status = HostRequestStatus::Approved;
+        true
+    };
+    assert!(matches!(
+        store.change_host_request("three", at, approve).await,
+        Ok(TransitionOutcome::Moved(_))
+    ));
+    assert!(matches!(
+        store.change_host_request("three", at, approve).await,
+        Ok(TransitionOutcome::Refused(_))
+    ));
+    assert!(matches!(
+        store.change_host_request("none", at, approve).await,
+        Ok(TransitionOutcome::NotFound)
+    ));
+    let late = at + Duration::days(8);
+    let expired = store.host_request("three").await.unwrap().unwrap();
+    assert_eq!(expired.status_at(late), HostRequestStatus::Expired);
+    assert!(matches!(
+        store.change_host_request("three", late, |_| true).await,
+        Ok(TransitionOutcome::Refused(_))
+    ));
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn one_network_cannot_fill_an_address() {
+    const KEYS: [&str; 12] = [
+        "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9", "k10", "k11",
+    ];
+    let store = store().await;
+    let at = now();
+    for (n, key) in KEYS.iter().enumerate().take(5) {
+        assert!(
+            create(&store, request(&format!("a{n}"), "ann", "loud", key), at)
+                .await
+                .is_some()
+        );
+    }
+    assert_eq!(
+        create(&store, request("a5", "ann", "loud", "k5"), at).await,
+        None
+    );
+    for (n, key) in KEYS.iter().enumerate().skip(5) {
+        let id = format!("b{n}");
+        let network = format!("quiet-{n}");
+        assert!(
+            create(&store, request(&id, "ann", &network, key), at)
+                .await
+                .is_some()
+        );
+    }
+    let active = store
+        .active_host_requests(&[String::from("ann")], at)
+        .await
+        .unwrap();
+    assert_eq!(active.len(), 10);
+    let loud = active.iter().filter(|r| r.network_digest == "loud").count();
+    assert_eq!(loud, 3, "the loud network made room for the quiet ones");
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn activity_is_replaced_removed_and_never_replayed() {
+    let store = store().await;
+    let at = now();
+    let identity = EnvironmentIdentity {
+        environment_id: "env-1",
+        public_key: "key-1",
+    };
+    let state: AgentActivityState = serde_json::from_value(json!({
+        "environmentId": "env-1", "threadId": "t", "projectTitle": "p", "threadTitle": "t",
+        "phase": "running", "headline": "h", "modelTitle": "m",
+        "updatedAt": "2026-12-24T00:00:00.000Z", "deepLink": "/t"
+    }))
+    .unwrap();
+    let expires = at.timestamp() + 60;
+    let publish = |state, jti| store.publish_activity(identity, "t", state, jti, expires, at);
+    assert!(publish(Some(&state), "one").await.unwrap());
+    assert!(!publish(None, "one").await.unwrap());
+    assert_eq!(
+        store.activity(identity).await.unwrap(),
+        std::slice::from_ref(&state)
+    );
+    assert!(publish(None, "two").await.unwrap());
+    assert!(store.activity(identity).await.unwrap().is_empty());
+}

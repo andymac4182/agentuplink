@@ -451,10 +451,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
             .await?;
             println!("{line}");
         }
-        #[cfg(feature = "t3-connect")]
-        [command, rest @ ..] if command == OsStr::new("t3-connect") => {
-            let text =
-                run_to_completion("t3-connect", tunnel_relay::t3_connect::command(rest)).await?;
+        #[cfg(feature = "public")]
+        [command, rest @ ..] if command == OsStr::new("public") => {
+            let text = run_to_completion("public", tunnel_relay::public::command(rest)).await?;
             println!("{text}");
         }
         [command, rest @ ..] if command == OsStr::new("recovery-initialize") => {
@@ -468,7 +467,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         }
         _ => {
             return Err(
-                "usage: tunnel-relay [--help | --version | check-config [PATH] | check-serve-config --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | t3-connect init|check|add|update|suspend|resume|remove|list|invite|people|remove-person|remove-passkey --config PATH ...]".into(),
+                "usage: tunnel-relay [--help | --version | check-config [PATH] | check-serve-config --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | public init|check|add|update|suspend|resume|remove|list|addresses|remove-address|invite|people|remove-person|remove-passkey --config PATH ...]".into(),
             );
         }
     }
@@ -525,9 +524,9 @@ fn check_serve_config(path: &Path) -> Result<(), Box<dyn Error>> {
             "Device transport uses CloudFront viewer mTLS passthrough over WebSocket with a pinned origin client."
         );
     }
-    #[cfg(feature = "t3-connect")]
-    if let Some(t3_connect) = &config.t3_connect {
-        println!("T3 Connect is on: bind={}", t3_connect.bind);
+    #[cfg(feature = "public")]
+    if let Some(public) = &config.public {
+        println!("Public addresses are on: bind={}", public.bind);
     }
     let bind = |address: std::net::SocketAddr| {
         if config.has_own_listeners() {
@@ -848,8 +847,8 @@ async fn serve(path: &Path) -> Result<(), Box<dyn Error>> {
         Serving::Single {
             running,
             continuity,
-            #[cfg(feature = "t3-connect")]
-            t3_connect,
+            #[cfg(feature = "public")]
+            public,
         } => {
             let signal = stop.recv().await?;
             eprintln!("tunnel-relay stopping: signal={}", signal.name());
@@ -857,9 +856,9 @@ async fn serve(path: &Path) -> Result<(), Box<dyn Error>> {
                 continuity.stop();
             }
             drain_unless_interrupted(&mut stop, signal, async move {
-                #[cfg(feature = "t3-connect")]
-                if let Some(t3_connect) = t3_connect {
-                    t3_connect.shutdown().await;
+                #[cfg(feature = "public")]
+                if let Some(public) = public {
+                    public.shutdown().await;
                 }
                 running.shutdown().await.map_err(Into::into)
             })
@@ -878,9 +877,9 @@ enum Serving {
     Single {
         running: tunnel_relay::RunningRelay,
         continuity: Option<ContinuityTask>,
-        /// With `[t3_connect]`.
-        #[cfg(feature = "t3-connect")]
-        t3_connect: Option<t3_connect_server::Service>,
+        /// With `[public]`.
+        #[cfg(feature = "public")]
+        public: Option<tunnel_public::Service>,
     },
     Cluster(ClusterServing),
 }
@@ -915,7 +914,7 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
                 .into(),
         );
     }
-    // A relay for T3 Connect alone has no consumers of its own to verify.
+    // A relay for public addresses alone has no consumers of its own to verify.
     let oidc = if config.has_own_listeners() {
         Some(startup::oidc_verifier(&config).await.map_err(boxed)?)
     } else {
@@ -955,13 +954,13 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
     let redis_catalog = Arc::new(catalog);
     let catalog: SharedCatalog = redis_catalog.clone();
     let Some(oidc) = oidc else {
-        return start_t3_connect_alone(&config, redis_catalog, continuity).await;
+        return start_public_alone(&config, redis_catalog, continuity).await;
     };
-    #[cfg_attr(not(feature = "t3-connect"), allow(unused_mut))]
+    #[cfg_attr(not(feature = "public"), allow(unused_mut))]
     let mut options = RelayOptions::new(oidc);
-    #[cfg(feature = "t3-connect")]
-    if config.cluster.is_some() && config.t3_connect.is_some() {
-        options.public_edge = Some(tunnel_relay::t3_connect::public_edge(&config).map_err(boxed)?);
+    #[cfg(feature = "public")]
+    if config.cluster.is_some() && config.public.is_some() {
+        options.public_edge = Some(tunnel_relay::public::public_edge(&config).map_err(boxed)?);
     }
     let consumer_listener = TcpListener::bind(config.consumer_bind).await?;
     let device_listener = TcpListener::bind(config.device_bind).await?;
@@ -1023,8 +1022,8 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
         if let Some(listener) = metrics_listener {
             start_metrics(&relay.running, listener);
         }
-        #[cfg(feature = "t3-connect")]
-        let t3_connect = match start_t3_connect(&config, &relay.running, redis_catalog).await {
+        #[cfg(feature = "public")]
+        let public = match start_public(&config, &relay.running, redis_catalog).await {
             Ok(service) => service,
             Err(error) => {
                 // The other relays must see this one leave.
@@ -1035,8 +1034,8 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
         return Ok(Serving::Cluster(ClusterServing {
             relay,
             rekey_trigger,
-            #[cfg(feature = "t3-connect")]
-            t3_connect,
+            #[cfg(feature = "public")]
+            public,
         }));
     }
     let running = config
@@ -1060,36 +1059,33 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
     single(&config, running, redis_catalog, continuity).await
 }
 
-/// Start T3 Connect beside a running relay, if it is configured.
-#[cfg(feature = "t3-connect")]
-async fn start_t3_connect(
+/// Start the public listener beside a running relay, if it is configured.
+#[cfg(feature = "public")]
+async fn start_public(
     config: &ServeConfig,
     running: &tunnel_relay::RunningRelay,
     catalog: Arc<RedisCatalog>,
-) -> Result<Option<t3_connect_server::Service>, Box<dyn Error>> {
-    if config.t3_connect.is_none() {
+) -> Result<Option<tunnel_public::Service>, Box<dyn Error>> {
+    if config.public.is_none() {
         return Ok(None);
     }
-    let service = tunnel_relay::t3_connect::start(config, running, catalog)
+    let service = tunnel_relay::public::start(config, running, catalog)
         .await
         .map_err(boxed)?;
-    eprintln!("tunnel-relay T3 Connect listening: {}", service.address());
+    eprintln!("tunnel-relay public listening: {}", service.address());
     Ok(Some(service))
 }
 
 /// Start what a relay without `[cluster]` runs beside its listeners.
-#[cfg_attr(
-    not(feature = "t3-connect"),
-    allow(clippy::unused_async, unused_variables)
-)]
+#[cfg_attr(not(feature = "public"), allow(clippy::unused_async, unused_variables))]
 async fn single(
     config: &ServeConfig,
     running: tunnel_relay::RunningRelay,
     catalog: Arc<RedisCatalog>,
     continuity: Option<(RedisCatalog, Duration)>,
 ) -> Result<Serving, Box<dyn Error>> {
-    #[cfg(feature = "t3-connect")]
-    let t3_connect = start_t3_connect(config, &running, catalog).await?;
+    #[cfg(feature = "public")]
+    let public = start_public(config, &running, catalog).await?;
     let continuity = continuity.map(|(catalog, interval)| {
         eprintln!(
             "tunnel-relay Redis restart continuity: interval_seconds={}",
@@ -1100,14 +1096,14 @@ async fn single(
     Ok(Serving::Single {
         running,
         continuity,
-        #[cfg(feature = "t3-connect")]
-        t3_connect,
+        #[cfg(feature = "public")]
+        public,
     })
 }
 
-/// A relay with `[t3_connect]` and no listener of its own.
-#[cfg(feature = "t3-connect")]
-async fn start_t3_connect_alone(
+/// A relay with `[public]` and no listener of its own.
+#[cfg(feature = "public")]
+async fn start_public_alone(
     config: &ServeConfig,
     catalog: Arc<RedisCatalog>,
     continuity: Option<(RedisCatalog, Duration)>,
@@ -1116,7 +1112,7 @@ async fn start_t3_connect_alone(
         Some(address) => Some(TcpListener::bind(address).await?),
         None => None,
     };
-    let running = tunnel_relay::t3_connect::start_relay(config, catalog.clone())
+    let running = tunnel_relay::public::start_relay(config, catalog.clone())
         .await
         .map_err(boxed)?;
     if let Some(listener) = metrics_listener {
@@ -1125,8 +1121,8 @@ async fn start_t3_connect_alone(
     single(config, running, catalog, continuity).await
 }
 
-#[cfg(not(feature = "t3-connect"))]
-async fn start_t3_connect_alone(
+#[cfg(not(feature = "public"))]
+async fn start_public_alone(
     _: &ServeConfig,
     _: Arc<RedisCatalog>,
     _: Option<(RedisCatalog, Duration)>,
@@ -1318,8 +1314,8 @@ impl RekeyTrigger {
 struct ClusterServing {
     relay: ClusterRelay,
     rekey_trigger: RekeyTrigger,
-    #[cfg(feature = "t3-connect")]
-    t3_connect: Option<t3_connect_server::Service>,
+    #[cfg(feature = "public")]
+    public: Option<tunnel_public::Service>,
 }
 
 impl ClusterServing {
@@ -1327,8 +1323,8 @@ impl ClusterServing {
         let Self {
             relay,
             mut rekey_trigger,
-            #[cfg(feature = "t3-connect")]
-            t3_connect,
+            #[cfg(feature = "public")]
+            public,
         } = self;
         let shutdown = relay.shutdown_token();
         // The relay's own shutdown token takes the same drain as a stop
@@ -1353,9 +1349,9 @@ impl ClusterServing {
             }
         };
         drain_unless_interrupted(stop, first, async move {
-            #[cfg(feature = "t3-connect")]
-            if let Some(t3_connect) = t3_connect {
-                t3_connect.shutdown().await;
+            #[cfg(feature = "public")]
+            if let Some(public) = public {
+                public.shutdown().await;
             }
             relay.shutdown().await.map_err(boxed)
         })
@@ -1372,7 +1368,7 @@ impl ClusterServing {
 
 /// Every subcommand `run` dispatches, for the subcommand `--help` arm.
 const RELAY_SUBCOMMANDS: [&str; 21] = [
-    "t3-connect",
+    "public",
     "demo-enrollment",
     "check-config",
     "check-serve-config",
@@ -1398,7 +1394,7 @@ const RELAY_SUBCOMMANDS: [&str; 21] = [
 fn print_help() {
     println!(
         "tunnel-relay — authenticated multi-user Agent Tunnel relay\n\n\
-         Usage: tunnel-relay [--help | --version | check-config [PATH] | check-serve-config --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | t3-connect init|check|add|update|suspend|resume|remove|list|invite|people|remove-person|remove-passkey --config PATH ...]\n\n\
+         Usage: tunnel-relay [--help | --version | check-config [PATH] | check-serve-config --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | public init|check|add|update|suspend|resume|remove|list|addresses|remove-address|invite|people|remove-person|remove-passkey --config PATH ...]\n\n\
          --version                 Print the version and the source commit this binary was built from.\n\
          check-config [PATH]       Validate legacy relay TOML without opening listeners.\n\
          demo-enrollment --settings PATH\n\
@@ -1440,15 +1436,15 @@ fn print_help() {
                                   Revoke a grant, a device (its credentials, grants and\n\
                                   live session) or one device credential.\n\
          serve --config PATH      Start consumer HTTPS and device mTLS WSS listeners.\n\
-         t3-connect COMMAND       T3 Connect for the tenants of [t3_connect]\n\
-                                  (docs/t3-connect.md):\n\
+         public COMMAND           Public addresses for the tenants of [public]\n\
+                                  (docs/public-services.md):\n\
            init --config PATH     Create its keys and, for a relay that serves\n\
                                   nothing else, its namespace.\n\
            check | add | update --config PATH --tenant PATH\n\
                                   Check a tenant's file, or use it, while relays serve.\n\
            suspend | resume | remove --config PATH --label NAME\n\
                                   Stop or start serving a tenant, or delete a\n\
-                                  suspended one with every link.\n\
+                                  suspended one with every address.\n\
            invite --config PATH --label NAME --person NAME [--email ADDRESS]\n\
                                   Print a link that adds one passkey for a person,\n\
                                   for a tenant with [passkeys].\n\
@@ -1458,7 +1454,11 @@ fn print_help() {
                                   Remove a lost passkey and end its person's sign-ins.\n\
            remove-person --config PATH --label NAME --person NAME\n\
                                   Put a person out, with their machines.\n\
-           list --config PATH     Show every tenant."
+           list --config PATH     Show every tenant.\n\
+           addresses --config PATH --label NAME\n\
+                                  Show the addresses in a tenant.\n\
+           remove-address --config PATH --label NAME --name ADDRESS\n\
+                                  End an address and revoke its device."
     );
 }
 

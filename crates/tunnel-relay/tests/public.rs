@@ -1,0 +1,26 @@
+//! Public addresses, sign-in and T3 Connect in a relay, end to end over real
+//! sockets.  T3 Code's side is a
+//! stand-in here; `scripts/t3-connect` runs the same flows with T3 Code
+//! itself.
+#![cfg(feature = "t3-connect")]
+
+#[path = "public/beside.rs"]
+mod beside;
+#[path = "public/cloudfront.rs"]
+mod cloudfront;
+#[path = "public/cluster.rs"]
+mod cluster;
+#[path = "public/config.rs"]
+mod config;
+#[path = "public/links.rs"]
+mod links;
+#[path = "public/passkeys.rs"]
+mod passkeys;
+#[path = "public/provider.rs"]
+mod provider;
+#[path = "public/sign_in.rs"]
+mod sign_in;
+#[path = "public/support.rs"]
+mod support;
+#[path = "public/tenants.rs"]
+mod tenants;

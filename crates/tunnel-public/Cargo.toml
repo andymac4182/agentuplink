@@ -1,0 +1,49 @@
+[package]
+name = "tunnel-public"
+description = "Public addresses, sign-in and joining for the tenants of an Agent Uplink relay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aws-lc-rs = "1.20.0"
+axum = "0.8.9"
+base64 = "0.23.1"
+bytes = "1.12.2"
+chrono = { version = "0.4.46", features = ["clock", "serde"] }
+http = "1.6.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "service", "tokio"] }
+jsonwebtoken = { version = "12.0.0", features = ["aws_lc_rs"] }
+rcgen.workspace = true
+redis = { version = "1.8.5", default-features = false, features = ["connection-manager", "script", "tokio-comp", "tokio-rustls-comp", "tls-rustls-webpki-roots"] }
+rustls.workspace = true
+serde.workspace = true
+serde_json = "1.0.157"
+serde_urlencoded = "0.7.1"
+sha2 = "0.11.3"
+tokio = { version = "1.54.2", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls.workspace = true
+tokio-util = { version = "0.7.20", features = ["rt"] }
+toml.workspace = true
+tower = { version = "0.5.3", features = ["util"] }
+tracing = "0.1.45"
+tunnel-catalog = { path = "../tunnel-catalog" }
+tunnel-connector = { path = "../tunnel-connector" }
+tunnel-http-bridge = { path = "../tunnel-http-bridge" }
+tunnel-http-forward = { path = "../tunnel-http-forward" }
+tunnel-identity = { path = "../tunnel-identity" }
+url = "2.5.9"
+uuid = { version = "1.29.3", features = ["serde", "v4"] }
+webauthn-rs = { version = "0.6.3", default-features = false, features = ["conditional-ui", "danger-allow-state-serialisation"] }
+webpki-root-certs = "1.0.12"
+zeroize = "1.9.2"
+
+[dev-dependencies]
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

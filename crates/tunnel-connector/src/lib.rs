@@ -52,3 +52,44 @@ pub struct ConnectorConfiguration {
     pub hostname: String,
     pub origin: LoopbackOrigin,
 }
+
+/// `POST`: a device asks a person for an address with [`JoinRequest`].  The
+/// answer is an RFC 8628 device authorization and the key's `fingerprint`.
+pub const JOINS_PATH: &str = "/agentuplink/joins";
+/// `POST` `{"device_code": …}`: what the person said, a [`JoinAnswer`].
+pub const JOIN_RESULT_PATH: &str = "/agentuplink/joins/result";
+
+/// What a device that has no token yet wants.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JoinRequest {
+    /// Chosen by the device, at random.
+    pub device_id: uuid::Uuid,
+    /// PEM, signed with the device's own key.
+    pub csr: String,
+    /// The name its service gets.
+    pub name: String,
+    pub origin: LoopbackOrigin,
+    /// `owner`, `members` or `service`.
+    pub access: String,
+    /// A path anyone may send webhooks to, kept while the device is away.
+    #[serde(default)]
+    pub webhooks: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum JoinAnswer {
+    Pending,
+    Approved {
+        /// An encoded [`ConnectorToken`].
+        token: String,
+        hostname: String,
+    },
+    Denied,
+    /// Approved, and the address cannot be had.
+    Refused {
+        problem: String,
+    },
+    Expired,
+}

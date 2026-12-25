@@ -54,14 +54,17 @@ toml.workspace = true
 # 3), and the device-to-relay record framing that carries a close code.
 tunnel-fs-core = { path = "../tunnel-fs-core" }
 tunnel-fs-ninep = { path = "../tunnel-fs-ninep" }
-t3-connect-server = { path = "../t3-connect-server", optional = true }
+t3-connect = { path = "../t3-connect", optional = true }
+tunnel-public = { path = "../tunnel-public", optional = true }
 x509-parser = "0.18.1"
 
 [features]
-default = ["t3-connect"]
-# The `[t3_connect]` table and `tunnel-relay t3-connect` (docs/t3-connect.md).
+default = ["public", "t3-connect"]
+# The `[public]` table and `tunnel-relay public` (docs/public-services.md).
 # The addon does without: an embedded relay cannot serve it.
-t3-connect = ["dep:t3-connect-server"]
+public = ["dep:tunnel-public"]
+# Adds the `t3-connect` adapter to it (docs/t3-connect.md).
+t3-connect = ["public", "dep:t3-connect"]
 # E1-33: compiles in `DepartureBarrier`, a hold inside the graceful-departure
 # publication that the harness gate uses to sample what is true at the marker
 # (`src/relay_beacon.rs`).  Enabled only by `tunnel-test-harness`; never by a
@@ -107,9 +110,8 @@ passkey-crypto = "0.1.2"
 passkey-types = "0.6.1"
 rustls.workspace = true
 serde_urlencoded = "0.7.1"
-t3-connect-core = { path = "../t3-connect-core" }
-t3-connect-server = { path = "../t3-connect-server" }
-t3-connect-store = { path = "../t3-connect-store" }
+t3-connect = { path = "../t3-connect" }
+tunnel-public = { path = "../tunnel-public" }
 tunnel-connector = { path = "../tunnel-connector" }
 tunnel-exit-node = { path = "../tunnel-exit-node" }
 tunnel-identity = { path = "../tunnel-identity" }

@@ -847,7 +847,7 @@ pub struct ServeConfig {
     #[serde(default)]
     pub cloudfront: Option<crate::CloudFrontConfig>,
     /// This and the other settings of the relay's own listeners are required
-    /// unless `[t3_connect]` is present and none of them is
+    /// unless `[public]` is present and none of them is
     /// ([`Self::has_own_listeners`]).
     #[serde(default)]
     pub oidc_issuer: String,
@@ -952,11 +952,11 @@ pub struct ServeConfig {
     /// Absent, the public HTTP route answers 404 as before.
     #[serde(default)]
     pub http_forward: Option<HttpForwardServeConfig>,
-    /// T3 Connect for the tenants in its directory, on a listener of its own
-    /// (docs/t3-connect.md).  Absent, nothing of it runs.
-    #[cfg(feature = "t3-connect")]
+    /// Public addresses for the tenants in its directory, on a listener of
+    /// its own (docs/public-services.md).  Absent, nothing of it runs.
+    #[cfg(feature = "public")]
     #[serde(default)]
-    pub t3_connect: Option<t3_connect_server::ServiceConfig>,
+    pub public: Option<tunnel_public::ServiceConfig>,
     /// Task row M6-C65: seconds between a single relay's Redis continuity
     /// tokens, `1..=60`.  Absent, a Redis restart leaves the namespace
     /// refused until an operator runs `tunnel-relay rebind-redis-run`.
@@ -1370,7 +1370,7 @@ impl std::fmt::Debug for ServeConfig {
 impl ServeConfig {
     /// This configuration's identity, limits and rotation, as every start
     /// applies them.
-    #[cfg(feature = "t3-connect")]
+    #[cfg(feature = "public")]
     pub(crate) fn apply_to(&self, options: &mut RelayOptions) {
         for (name, option) in [
             (&self.node_id, &mut options.node_id),
@@ -1468,11 +1468,11 @@ impl ServeConfig {
 
     /// Whether this relay serves consumers and devices on listeners of its
     /// own, or as `[embedded]` hands them in.  Only a relay with
-    /// `[t3_connect]` may do without, by setting none of what they need.
+    /// `[public]` may do without, by setting none of what they need.
     #[must_use]
     pub fn has_own_listeners(&self) -> bool {
-        #[cfg(feature = "t3-connect")]
-        if self.t3_connect.is_some() {
+        #[cfg(feature = "public")]
+        if self.public.is_some() {
             let jwks = match &self.oidc_jwks_path {
                 OidcJwksSource::One(path) => !path.as_os_str().is_empty(),
                 OidcJwksSource::Urls(_) => true,
@@ -1494,28 +1494,28 @@ impl ServeConfig {
         true
     }
 
-    #[cfg(feature = "t3-connect")]
-    fn validate_t3_connect(&self) -> Result<(), ConfigError> {
-        let Some(t3_connect) = &self.t3_connect else {
+    #[cfg(feature = "public")]
+    fn validate_public(&self) -> Result<(), ConfigError> {
+        let Some(public) = &self.public else {
             return Ok(());
         };
-        t3_connect
+        public
             .validate()
             .map_err(|error| ConfigError::Invalid(error.0))?;
         if self.embedded.is_some() {
             return Err(ConfigError::Invalid(
-                "[t3_connect] opens a listener, and [embedded] is for a relay that opens none",
+                "[public] opens a listener, and [embedded] is for a relay that opens none",
             ));
         }
         if self.cluster.is_some() && !self.has_own_listeners() {
             return Err(ConfigError::Invalid(
-                "[t3_connect] with [cluster] needs the relay's own listeners",
+                "[public] with [cluster] needs the relay's own listeners",
             ));
         }
         if self.has_own_listeners() {
-            if t3_connect.bind == self.consumer_bind || t3_connect.bind == self.device_bind {
+            if public.bind == self.consumer_bind || public.bind == self.device_bind {
                 return Err(ConfigError::Invalid(
-                    "t3_connect.bind must differ from consumer_bind and device_bind",
+                    "public.bind must differ from consumer_bind and device_bind",
                 ));
             }
         } else if self.device_masque || self.cloudfront.is_some() || self.http_forward.is_some() {
@@ -1527,8 +1527,8 @@ impl ServeConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        #[cfg(feature = "t3-connect")]
-        self.validate_t3_connect()?;
+        #[cfg(feature = "public")]
+        self.validate_public()?;
         self.cloudfront_pins()?;
         if self.device_masque && self.embedded.is_some() {
             return Err(ConfigError::Invalid(

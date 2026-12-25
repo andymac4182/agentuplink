@@ -1,0 +1,463 @@
+//! What an operator does to tenants, while relays run.
+
+use std::{fmt::Write, sync::Arc};
+
+use chrono::Utc;
+use tunnel_catalog::RedisCatalog;
+use uuid::Uuid;
+
+use crate::{
+    adapter::Adapter,
+    config::{ServiceConfig, address_label},
+    passkeys::{INVITE_SECONDS, People},
+    registry::{Parts, adapter_of},
+    settings::TenantSettings,
+    store::{Directory, Store, TenantEntry, TenantState},
+    tunnels,
+};
+
+/// One document holds them all, and every relay reads it whole.
+const MAX_TENANTS: usize = 1000;
+
+/// The operator's hands.  Every answer is text for a terminal.
+pub struct Operator {
+    config: ServiceConfig,
+    store: Store,
+    catalog: RedisCatalog,
+    adapters: Vec<Arc<dyn Adapter>>,
+}
+
+fn missing(label: &str) -> String {
+    format!("there is no tenant {label}")
+}
+
+impl Operator {
+    #[must_use]
+    pub fn new(
+        config: ServiceConfig,
+        store: Store,
+        catalog: RedisCatalog,
+        adapters: Vec<Arc<dyn Adapter>>,
+    ) -> Self {
+        Self {
+            config,
+            store,
+            catalog,
+            adapters,
+        }
+    }
+
+    /// Read a tenant's file and the files it names, as a relay would.
+    ///
+    /// # Errors
+    /// What a relay would refuse it for.
+    pub fn check(
+        config: &ServiceConfig,
+        adapters: &[Arc<dyn Adapter>],
+        text: &str,
+    ) -> Result<TenantSettings, String> {
+        let settings = TenantSettings::parse(text)?;
+        Parts::read(settings, adapters, &config.secrets_dir()).map(|parts| parts.settings)
+    }
+
+    /// Add a tenant from its file.
+    ///
+    /// # Errors
+    /// Settings that cannot be used, a label that is taken, or Redis.
+    pub async fn add(&self, text: &str) -> Result<String, String> {
+        let settings = Self::check(&self.config, &self.adapters, text)?;
+        let value = serde_json::to_value(&settings).map_err(|error| error.to_string())?;
+        let id = Uuid::new_v4();
+        let now = Utc::now();
+        // Looked at before the catalog is touched, and again when it counts.
+        let fits = |directory: &Directory| {
+            if directory.tenants.contains_key(&settings.label) {
+                return Err(format!("there is a tenant {} already", settings.label));
+            }
+            if directory.tenants.len() >= MAX_TENANTS {
+                return Err(format!("there are {MAX_TENANTS} tenants already"));
+            }
+            Ok(())
+        };
+        fits(
+            &self
+                .store
+                .directory()
+                .await
+                .map_err(|error| error.to_string())?,
+        )?;
+        tunnels::add_tenant(&self.catalog, id, &settings.name)
+            .await
+            .map_err(|error| format!("relay catalog: {error}"))?;
+        self.store
+            .change_directory(|directory| {
+                fits(directory)?;
+                directory.tenants.insert(
+                    settings.label.clone(),
+                    TenantEntry {
+                        id,
+                        state: TenantState::Active,
+                        created_at: now,
+                        updated_at: now,
+                        settings: value.clone(),
+                        put_out: 0,
+                    },
+                );
+                Ok::<_, String>(())
+            })
+            .await
+            .map_err(|error| error.to_string())??;
+        Ok(self.describe(&settings).await)
+    }
+
+    /// Replace a tenant's settings.  Also makes relays read the files they
+    /// name again.
+    ///
+    /// # Errors
+    /// As [`Self::add`].
+    pub async fn update(&self, text: &str) -> Result<String, String> {
+        let settings = Self::check(&self.config, &self.adapters, text)?;
+        let value = serde_json::to_value(&settings).map_err(|error| error.to_string())?;
+        self.change(&settings.label, |entry| {
+            entry.settings = value.clone();
+            Ok(())
+        })
+        .await?;
+        Ok(self.describe(&settings).await)
+    }
+
+    /// Stop serving a tenant and keep everything of it.
+    ///
+    /// # Errors
+    /// No such tenant, or Redis.
+    pub async fn suspend(&self, label: &str) -> Result<String, String> {
+        self.change(label, |entry| {
+            entry.state = TenantState::Suspended;
+            Ok(())
+        })
+        .await?;
+        Ok(format!(
+            "{label} is suspended. Relays stop serving it within seconds, and keep its records."
+        ))
+    }
+
+    /// # Errors
+    /// No such tenant, or Redis.
+    pub async fn resume(&self, label: &str) -> Result<String, String> {
+        self.change(label, |entry| {
+            entry.state = TenantState::Active;
+            Ok(())
+        })
+        .await?;
+        Ok(format!("{label} is served again within seconds."))
+    }
+
+    /// Delete a suspended tenant and everything of it.  Can be repeated when
+    /// it was interrupted.
+    ///
+    /// # Errors
+    /// A tenant that is not suspended, or Redis.
+    pub async fn remove(&self, label: &str) -> Result<String, String> {
+        let id = self
+            .store
+            .change_directory(|directory| {
+                let entry = directory
+                    .tenants
+                    .get_mut(label)
+                    .ok_or_else(|| missing(label))?;
+                if entry.state == TenantState::Active {
+                    return Err(format!(
+                        "{label} is being served. Suspend it first; removing it cannot be undone."
+                    ));
+                }
+                entry.state = TenantState::Removing;
+                entry.updated_at = Utc::now();
+                Ok(entry.id)
+            })
+            .await
+            .map_err(|error| error.to_string())??;
+        let failed = |error| format!("relay catalog: {error}");
+        let addresses = self.catalog.public_addresses(id).await.map_err(failed)?;
+        for device in &addresses {
+            tunnels::revoke(&self.catalog, id, *device)
+                .await
+                .map_err(failed)?;
+        }
+        let store = self.store.of_tenant(id);
+        store.erase().await.map_err(|error| error.to_string())?;
+        self.store
+            .change_directory(|directory| {
+                directory.tenants.remove(label);
+                Ok::<_, String>(())
+            })
+            .await
+            .map_err(|error| error.to_string())??;
+        Ok(format!(
+            "{label} is removed, with {} address(es).",
+            addresses.len()
+        ))
+    }
+
+    /// # Errors
+    /// Redis.
+    pub async fn list(&self) -> Result<String, String> {
+        let directory = self
+            .store
+            .directory()
+            .await
+            .map_err(|error| error.to_string())?;
+        if directory.tenants.is_empty() {
+            return Ok("There are no tenants yet.".to_owned());
+        }
+        let mut lines = String::new();
+        for (label, entry) in &directory.tenants {
+            let state = match entry.state {
+                TenantState::Active => "active",
+                TenantState::Suspended => "suspended",
+                TenantState::Removing => "removing",
+            };
+            let _ = writeln!(
+                lines,
+                "{label}\t{state}\t{}\t{}",
+                self.config.origin(label),
+                entry.id
+            );
+        }
+        Ok(lines.trim_end().to_owned())
+    }
+
+    async fn entry(&self, label: &str) -> Result<TenantEntry, String> {
+        let directory = self.store.directory().await;
+        let mut directory = directory.map_err(|error| error.to_string())?;
+        let entry = directory
+            .tenants
+            .remove(label)
+            .ok_or_else(|| missing(label))?;
+        if entry.state == TenantState::Removing {
+            return Err(format!("{label} is being removed"));
+        }
+        Ok(entry)
+    }
+
+    fn people_of(&self, tenant: Uuid) -> People {
+        let store = self.store.of_tenant(tenant);
+        People::new(store, self.catalog.clone(), tenant, self.adapters.clone())
+    }
+
+    /// The people a tenant lets in by itself.
+    async fn people(&self, label: &str) -> Result<People, String> {
+        let entry = self.entry(label).await?;
+        Ok(self.people_of(entry.id))
+    }
+
+    /// End what is open to the devices of a tenant.  People who are still let
+    /// in connect again.
+    async fn put_out(&self, label: &str) -> Result<(), String> {
+        self.change(label, |entry| {
+            entry.put_out += 1;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Invite a person to a tenant with passkeys, or give one who is there
+    /// another passkey.
+    ///
+    /// # Errors
+    /// A tenant without passkeys, a name that cannot be used, or Redis.
+    pub async fn invite(
+        &self,
+        label: &str,
+        name: &str,
+        email: Option<&str>,
+    ) -> Result<String, String> {
+        let entry = self.entry(label).await?;
+        if entry.settings.get("passkeys").is_none() {
+            return Err(format!(
+                "{label} has no passkeys: add a [passkeys] table to its file and update it"
+            ));
+        }
+        let people = self.people_of(entry.id);
+        let (secret, known) = people.invite(name, email).await?;
+        let name = name.trim();
+        let already = if known == 0 {
+            String::new()
+        } else {
+            format!(
+                "{name} is here already, with {known} passkey(s). For someone else of that name, use another name.\n"
+            )
+        };
+        Ok(format!(
+            "{already}This link adds one passkey for {name} and works once, for {} minutes. Whoever opens it first can sign in as them and reach their machines:\n\n  {}/passkey#{secret}",
+            INVITE_SECONDS / 60,
+            self.config.origin(label)
+        ))
+    }
+
+    /// The people a tenant lets in with passkeys.
+    ///
+    /// # Errors
+    /// No such tenant, or Redis.
+    pub async fn list_people(&self, label: &str) -> Result<String, String> {
+        self.people(label).await?.list().await
+    }
+
+    /// Forget a passkey, and sign its person out everywhere.
+    ///
+    /// # Errors
+    /// No such passkey, or Redis.
+    pub async fn remove_passkey(
+        &self,
+        label: &str,
+        name: &str,
+        passkey: &str,
+    ) -> Result<String, String> {
+        let left = self
+            .people(label)
+            .await?
+            .remove_passkey(name, passkey)
+            .await?;
+        // Also when it was gone, because a removal before may have stopped here.
+        self.put_out(label).await?;
+        let left = left.ok_or_else(|| format!("{name} has no passkey {passkey}"))?;
+        let next = if left == 0 {
+            format!(" It was the last one: invite {name} again for another.")
+        } else {
+            String::new()
+        };
+        Ok(format!(
+            "Passkey {passkey} is removed and {name} is signed out of every app.{next}\n\
+             Their machines keep their addresses. A service with a sign-in of its own, such as T3 Code, may let a device back in that it knows. \
+             If one was stolen, end its sessions there too, or use remove-person, which ends every address."
+        ))
+    }
+
+    /// Put a person out and end the addresses of their machines.
+    ///
+    /// # Errors
+    /// No such person, or Redis.
+    pub async fn remove_person(&self, label: &str, name: &str) -> Result<String, String> {
+        let people = self.people(label).await?;
+        let (id, machines) = people.remove(name).await?;
+        self.put_out(label).await?;
+        people.forget_name(name, id).await?;
+        Ok(format!(
+            "{name} is removed, with {machines} address(es). Someone invited under this name later starts anew."
+        ))
+    }
+
+    async fn change(
+        &self,
+        label: &str,
+        change: impl Fn(&mut TenantEntry) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.store
+            .change_directory(|directory| {
+                let entry = directory
+                    .tenants
+                    .get_mut(label)
+                    .ok_or_else(|| missing(label))?;
+                if entry.state == TenantState::Removing {
+                    return Err(format!("{label} is being removed"));
+                }
+                change(entry)?;
+                entry.updated_at = Utc::now();
+                Ok(())
+            })
+            .await
+            .map_err(|error| error.to_string())?
+    }
+
+    /// What the operator needs next: what to register at the provider, and
+    /// what to set on a host.
+    async fn describe(&self, settings: &TenantSettings) -> String {
+        let origin = self.config.origin(&settings.label);
+        let mut text = format!("{} is served at {origin} within seconds.\n", settings.label);
+        if settings.passkeys.is_some() {
+            let _ = writeln!(
+                text,
+                "\nInvite people with:\n  \
+                 tunnel-relay public invite --config ... --label {} --person NAME",
+                settings.label
+            );
+        }
+        if settings.provider.is_some() {
+            let _ = write!(
+                text,
+                "\nRegister this redirect address with the identity provider:\n  \
+                 {origin}/oauth/callback\n"
+            );
+        }
+        if let (Ok(Some(adapter)), Some(table)) =
+            (adapter_of(settings, &self.adapters), &settings.adapter)
+        {
+            let _ = write!(text, "\n{}", adapter.guide(settings, &table.table, &origin));
+        }
+        let secrets = self.config.secrets_dir();
+        if let Ok(Parts {
+            provider: Some(provider),
+            ..
+        }) = Parts::read(settings.clone(), &self.adapters, &secrets)
+            && let Err(error) = provider.check().await
+        {
+            let _ = write!(
+                text,
+                "\n\nWarning: the identity provider cannot be used from here now: {error}"
+            );
+        }
+        text.trim_end().to_owned()
+    }
+
+    async fn tenant(&self, label: &str) -> Result<TenantEntry, String> {
+        let directory = self.store.directory().await;
+        let mut directory = directory.map_err(|error| error.to_string())?;
+        directory
+            .tenants
+            .remove(label)
+            .ok_or_else(|| missing(label))
+    }
+
+    /// The addresses of a tenant's people.
+    ///
+    /// # Errors
+    /// No such tenant, or Redis.
+    pub async fn addresses(&self, label: &str) -> Result<String, String> {
+        let id = self.tenant(label).await?.id;
+        let failed = |error| format!("relay catalog: {error}");
+        let mut lines = Vec::new();
+        for device in self.catalog.public_addresses(id).await.map_err(failed)? {
+            let address = self.catalog.public_address(id, device).await;
+            if let Some(address) = address.map_err(failed)? {
+                lines.push(format!(
+                    "{}\t{}\t{}\t{}",
+                    address.name,
+                    self.config.origin(&address_label(&address.name, label)),
+                    address.access.as_str(),
+                    address.account.escape_debug(),
+                ));
+            }
+        }
+        lines.sort();
+        if lines.is_empty() {
+            return Ok(format!("{label} has no addresses."));
+        }
+        Ok(lines.join("\n"))
+    }
+
+    /// End an address with its device.  Its connector token ends with it.
+    ///
+    /// # Errors
+    /// No such tenant or address, or Redis.
+    pub async fn end_address(&self, label: &str, name: &str) -> Result<String, String> {
+        let id = self.tenant(label).await?.id;
+        let failed = |error| format!("relay catalog: {error}");
+        let address = self.catalog.public_address_named(id, name).await;
+        let Some(address) = address.map_err(failed)? else {
+            return Err(format!("{label} has no address {name}"));
+        };
+        tunnels::revoke(&self.catalog, id, address.device_id)
+            .await
+            .map_err(failed)?;
+        Ok(format!("{name} has ended, and its device with it."))
+    }
+}

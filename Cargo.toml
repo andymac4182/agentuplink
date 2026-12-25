@@ -1,8 +1,6 @@
 [workspace]
 members = [
-    "crates/t3-connect-core",
-    "crates/t3-connect-server",
-    "crates/t3-connect-store",
+    "crates/t3-connect",
     "crates/tunnel-acp",
     "crates/tunnel-acp-export",
     "crates/tunnel-acp-fixture",
@@ -34,6 +32,7 @@ members = [
     "crates/tunnel-mcp-export",
     "crates/tunnel-mcp-fixture",
     "crates/tunnel-protocol",
+    "crates/tunnel-public",
     "crates/tunnel-relay",
     "crates/tunnel-test-harness",
     "crates/tunnel-transport",

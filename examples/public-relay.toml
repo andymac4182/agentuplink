@@ -1,0 +1,31 @@
+# A relay that serves public addresses and nothing else. See
+# docs/public-services.md.
+# Replace every placeholder. To add them to a relay that has listeners of
+# its own, copy only the [public] table into its configuration.
+# Check the document without opening sockets or reading credentials with
+# tunnel-relay check-serve-config --config examples/public-relay.toml
+
+redis_url = "rediss://redis.example.internal:6379/0"
+# For a private CA, and for a Redis that asks for a client certificate:
+# redis_tls_root_ca_path = "examples/credentials/redis-ca.pem"
+# redis_tls_client_cert_path = "examples/credentials/redis-client-cert.pem"
+# redis_tls_client_key_path = "examples/credentials/redis-client-key.pem"
+redis_namespace = "public"
+# Any text that stays the same for as long as the namespace does.
+deployment_incarnation = "replace-with-deployment-id"
+
+[public]
+# Every tenant and every address is one label below this. Its wildcard name,
+# *.example.test, resolves here, and the certificate is for that name.
+domain = "example.test"
+bind = "0.0.0.0:443"
+tls_cert_chain = "examples/credentials/public-cert-chain.pem"
+tls_private_key = "examples/credentials/public-key.pem"
+# Written by `tunnel-relay public init`. Keep a copy.
+state_dir = "/var/lib/tunnel/public"
+
+# Behind CloudFront: `bind` can be any port, and only the holder of this client
+# key gets an answer. See docs/public-services.md, "Behind CloudFront".
+# [public.cloudfront]
+# origin_client_ca = "examples/credentials/origin-client-ca.pem"
+# origin_client_spki_sha256 = ["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]
