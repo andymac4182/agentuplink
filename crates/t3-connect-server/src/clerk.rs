@@ -229,6 +229,7 @@ impl Clerk {
             name: None,
             picture: None,
             seen_at: Utc::now().timestamp(),
+            signed_out_at: 0,
         })
     }
 }

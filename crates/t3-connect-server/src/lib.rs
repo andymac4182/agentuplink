@@ -7,7 +7,7 @@
 //!
 //! * a tenant's **address**, `<tenant>.<domain>`, is a T3 Connect server
 //!   ([`api`]) and the place its people sign in ([`signin`]), with whatever
-//!   provider the tenant has ([`provider`]);
+//!   provider the tenant has ([`provider`]) or passkeys ([`passkeys`]);
 //! * the **edge** ([`edge`]) serves `t3-<tenant tag>-<key>.<domain>` and
 //!   carries each connection to T3 Code over the relay;
 //! * **`relay.<domain>`** is where the connector on a host keeps its
@@ -35,6 +35,7 @@ mod link;
 mod openapi;
 mod operator;
 mod pages;
+mod passkeys;
 mod provider;
 mod registry;
 mod service;
@@ -49,5 +50,7 @@ pub use keys::{KeysError, State};
 pub use operator::Operator;
 pub use service::{RelayAccess, Service, StartError};
 pub use t3_connect_store::{Store, StoreError, StoreTls};
-pub use tenant::{AccessSettings, ClerkSettings, ClientAuth, ProviderSettings, TenantSettings};
+pub use tenant::{
+    AccessSettings, ClerkSettings, ClientAuth, PasskeySettings, ProviderSettings, TenantSettings,
+};
 pub use tunnels::{edge_profile, edge_verifier};

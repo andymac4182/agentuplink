@@ -50,11 +50,15 @@ pub struct TenantSettings {
     /// The web app that T3 Code's own links are sent on to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_app_url: Option<String>,
-    /// Where people sign in.  Absent only for a tenant that takes nothing
-    /// but Clerk's tokens.
+    /// Where people sign in, unless the relay signs them in itself or takes
+    /// Clerk's tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<ProviderSettings>,
-    /// Who may.
+    /// Sign people in with passkeys that this relay keeps.  Whoever an
+    /// operator invites may; `access` only keeps people out here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkeys: Option<PasskeySettings>,
+    /// Whom the provider signs in may.
     #[serde(default)]
     pub access: AccessSettings,
     /// Also accept the tokens of a Clerk application, which is what T3
@@ -112,6 +116,11 @@ pub struct ProviderSettings {
     pub subject_claim: String,
 }
 
+/// Nothing to set: the table says that there are passkeys.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasskeySettings {}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClientAuth {
@@ -134,7 +143,7 @@ pub struct AccessSettings {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub email_domains: Vec<String>,
     /// People who are not let in whatever else says so: the provider's ids of
-    /// them, or their addresses.
+    /// them, their addresses, or the names they were invited under.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub blocked: Vec<String>,
 }
@@ -285,8 +294,8 @@ impl TenantSettings {
                 || !clerk.users.is_empty()
                 || (clerk.secret_key_file.is_some() && self.access.by_address())
         });
-        if self.provider.is_none() && self.clerk.is_none() {
-            return Err("a tenant needs a [provider], or [clerk]".into());
+        if self.provider.is_none() && self.passkeys.is_none() && self.clerk.is_none() {
+            return Err("a tenant needs [passkeys], a [provider] or [clerk]".into());
         }
         if !provider_open {
             return Err(
@@ -485,6 +494,25 @@ email_domains = ["@corp.example"]
             serde_json::from_value::<TenantSettings>(json).unwrap(),
             settings
         );
+    }
+
+    #[test]
+    fn passkeys_are_enough_and_go_with_a_provider() {
+        let alone = "label = \"home\"\nname = \"Home\"\n[passkeys]\n";
+        let settings = TenantSettings::parse(alone).unwrap();
+        assert!(settings.passkeys.is_some() && settings.provider.is_none());
+        let json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(
+            serde_json::from_value::<TenantSettings>(json).unwrap(),
+            settings
+        );
+        let both = HOME.replace("[access]", "[passkeys]\n[access]");
+        assert!(TenantSettings::parse(&both).is_ok());
+        // Invited people do not open the provider to anyone.
+        let closed = both.split("emails").next().unwrap();
+        assert!(TenantSettings::parse(closed).is_err());
+        assert!(TenantSettings::parse(&alone.replace("[passkeys]\n", "")).is_err());
+        assert!(TenantSettings::parse(&format!("{alone}rp_id = \"t3.test\"")).is_err());
     }
 
     #[test]

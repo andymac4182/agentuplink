@@ -6,6 +6,9 @@
 //! terminal -> /oauth/device_authorization, person -> /device -> provider ...
 //! ```
 //!
+//! A tenant with passkeys has a page of its own in the provider's place, which
+//! also leads to the provider when there is one ([`passkey`]).
+//!
 //! The apps never see the provider, so none of them needs its settings, and
 //! whatever the provider lacks (a device flow, public clients, OpenID) is
 //! made up for here.  Every app is a public client with PKCE, and every
@@ -34,11 +37,14 @@ use t3_connect_core::{
 use t3_connect_store::{Change, Record, StoreError};
 use url::Url;
 
+mod passkey;
+
 use crate::{
     api::{App, ClientAddress},
     grants::{ACCESS_SECONDS, Issued, random_id},
     identity::Person,
     pages::{CONNECT_SCRIPT, Page, escape, message, source_of},
+    passkeys,
     provider::{Attempt, Provider},
     share::Network,
 };
@@ -99,6 +105,13 @@ struct Asked {
     browser: String,
     person: Person,
     purpose: Purpose,
+    /// When the person showed who they are.
+    #[serde(default = "now")]
+    at: i64,
+}
+
+fn now() -> i64 {
+    Utc::now().timestamp()
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -109,6 +122,8 @@ struct Code {
     nonce: Option<String>,
     scope: String,
     account: String,
+    #[serde(default = "now")]
+    signed_in_at: i64,
     /// Set by the first use.  A second one ends that sign-in.
     grant: Option<String>,
 }
@@ -122,6 +137,9 @@ struct Device {
     interval: i64,
     asked_at: i64,
     answer: Option<Answer>,
+    /// When the person who answered showed who they are.
+    #[serde(default = "now")]
+    signed_in_at: i64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -194,6 +212,7 @@ pub(crate) fn page_routes() -> Router<Arc<App>> {
         .route("/oauth/callback", get(callback))
         .route("/oauth/consent", post(consent))
         .route("/device", get(device_page).post(device_submit))
+        .merge(passkey::routes())
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(from_fn(read_form))
 }
@@ -232,7 +251,7 @@ async fn discovery(State(app): AppState) -> Json<Value> {
         "token_endpoint_auth_methods_supported": ["none"],
         "code_challenge_methods_supported": ["S256"],
         "authorization_response_iss_parameter_supported": true,
-        "claims_supported": ["sub", "email", "email_verified", "name", "picture"],
+        "claims_supported": ["sub", "email", "email_verified", "name", "preferred_username", "picture"],
         "t3_connect": { "version": 1, "name": app.settings.name, "push_notifications": false },
     }))
 }
@@ -387,6 +406,13 @@ fn provider(app: &App) -> Result<&Provider, Response> {
         .ok_or_else(|| StatusCode::NOT_FOUND.into_response())
 }
 
+fn provider_name(app: &App) -> String {
+    app.provider
+        .as_ref()
+        .map(Provider::name)
+        .unwrap_or_default()
+}
+
 pub(crate) async fn within_rate(
     app: &App,
     limiter: &str,
@@ -466,27 +492,48 @@ async fn authorize(
         nonce: asked.nonce,
         scope,
     };
-    match send_to_provider(&app, &headers, purpose, prompt).await {
-        Ok((url, cookie)) => (
+    let browser = this_browser(&headers);
+    if app.passkeys.is_some() {
+        return passkey::ask(&app, &browser, purpose, prompt, None).await;
+    }
+    match send_to_provider(&app, &browser, purpose, prompt).await {
+        Ok(url) => (
             StatusCode::FOUND,
-            [(header::LOCATION, url), (header::SET_COOKIE, cookie)],
+            [
+                (header::LOCATION, url),
+                (header::SET_COOKIE, cookie_for(&browser)),
+            ],
         )
             .into_response(),
         Err(response) => response,
     }
 }
 
-/// Remember an attempt and say where its browser goes, and with which
-/// cookie.
+/// The secret that names a browser, new for one that has none.  One browser
+/// may have several attempts open.
+fn this_browser(headers: &HeaderMap) -> String {
+    browser(headers).map_or_else(random_id, str::to_owned)
+}
+
+fn cookie_for(browser: &str) -> String {
+    format!("{COOKIE}={browser}; Path=/; Secure; HttpOnly; SameSite=Lax")
+}
+
+fn with_cookie(mut response: Response, browser: &str) -> Response {
+    if let Ok(cookie) = HeaderValue::try_from(cookie_for(browser)) {
+        response.headers_mut().insert(header::SET_COOKIE, cookie);
+    }
+    response
+}
+
+/// Remember an attempt and say where its browser goes.
 async fn send_to_provider(
     app: &App,
-    headers: &HeaderMap,
+    browser: &str,
     purpose: Purpose,
     prompt: Option<&str>,
-) -> Result<(String, String), Response> {
+) -> Result<String, Response> {
     let provider = provider(app)?;
-    // One browser may have several attempts open.
-    let browser = browser(headers).map_or_else(random_id, str::to_owned);
     let (state, nonce, verifier) = (random_id(), random_id(), random_id());
     let url = provider
         .authorization_url(
@@ -513,10 +560,7 @@ async fn send_to_provider(
         .save(&state, &sent, Some(ATTEMPT_SECONDS))
         .await
         .map_err(|error| store_failed(&error))?;
-    Ok((
-        url,
-        format!("{COOKIE}={browser}; Path=/; Secure; HttpOnly; SameSite=Lax"),
-    ))
+    Ok(url)
 }
 
 pub(crate) fn callback_address(app: &App) -> String {
@@ -640,7 +684,7 @@ async fn callback(
         ));
         return not_let_in(&app, &person, sent.purpose).await;
     }
-    ask(&app, person, sent).await
+    ask(&app, person, sent.browser, sent.purpose, now()).await
 }
 
 fn describe(person: &Person) -> String {
@@ -649,10 +693,10 @@ fn describe(person: &Person) -> String {
 }
 
 /// The page that says who signs in to what, and waits for a yes.
-async fn ask(app: &App, person: Person, sent: Sent) -> Response {
+async fn ask(app: &App, person: Person, browser: String, purpose: Purpose, at: i64) -> Response {
     let who = describe(&person);
     let server = escape(&app.settings.name);
-    let (what, leads_to) = match &sent.purpose {
+    let (what, leads_to) = match &purpose {
         Purpose::App {
             client_id,
             redirect_uri,
@@ -683,9 +727,10 @@ async fn ask(app: &App, person: Person, sent: Sent) -> Response {
     };
     let id = random_id();
     let asked = Asked {
-        browser: sent.browser,
+        browser,
         person,
-        purpose: sent.purpose,
+        purpose,
+        at,
     };
     if let Err(error) = app.store.save(&id, &asked, Some(ATTEMPT_SECONDS)).await {
         return store_failed(&error);
@@ -723,7 +768,7 @@ async fn not_let_in(app: &App, person: &Person, purpose: Purpose) -> Response {
             );
         }
         Purpose::Device { id, .. } => {
-            if let Err(error) = answer_device(app, &id, Answer::Denied).await {
+            if let Err(error) = answer_device(app, &id, Answer::Denied, now()).await {
                 return store_failed(&error);
             }
         }
@@ -751,7 +796,7 @@ async fn decline(app: &App, purpose: Purpose, by_person: bool) -> Response {
             };
             back_to_app(app, &redirect_uri, &state, &[("error", error)])
         }
-        Purpose::Device { id, .. } => match answer_device(app, &id, Answer::Denied).await {
+        Purpose::Device { id, .. } => match answer_device(app, &id, Answer::Denied, now()).await {
             Ok(_) => message(
                 StatusCode::OK,
                 "Nothing was signed in",
@@ -781,8 +826,10 @@ async fn consent(State(app): AppState, headers: HeaderMap, Form(form): Form<Cons
         return decline(&app, asked.purpose, true).await;
     }
     // The settings may have changed while the page was open.
-    if !app.identity.admits(&asked.person) {
-        return not_let_in(&app, &asked.person, asked.purpose).await;
+    match app.identity.still_admits(&asked.person, asked.at).await {
+        Ok(true) => {}
+        Ok(false) => return not_let_in(&app, &asked.person, asked.purpose).await,
+        Err(error) => return store_failed(&error),
     }
     match approve(&app, asked).await {
         Ok(response) => response,
@@ -810,13 +857,14 @@ async fn approve(app: &App, asked: Asked) -> Result<Response, StoreError> {
                 nonce,
                 scope,
                 account,
+                signed_in_at: asked.at,
                 grant: None,
             };
             app.store.save(&code, &record, Some(CODE_SECONDS)).await?;
             Ok(back_to_app(app, &redirect_uri, &state, &[("code", &code)]))
         }
         Purpose::Device { id, .. } => {
-            if answer_device(app, &id, Answer::Approved(account)).await? {
+            if answer_device(app, &id, Answer::Approved(account), asked.at).await? {
                 Ok(message(
                     StatusCode::OK,
                     "The machine is signed in",
@@ -830,7 +878,12 @@ async fn approve(app: &App, asked: Asked) -> Result<Response, StoreError> {
 }
 
 /// Answer a waiting machine once.
-async fn answer_device(app: &App, id: &str, answer: Answer) -> Result<bool, StoreError> {
+async fn answer_device(
+    app: &App,
+    id: &str,
+    answer: Answer,
+    signed_in_at: i64,
+) -> Result<bool, StoreError> {
     let now = Utc::now().timestamp();
     let answered = app
         .store
@@ -839,6 +892,7 @@ async fn answer_device(app: &App, id: &str, answer: Answer) -> Result<bool, Stor
                 return (Change::Keep, false);
             }
             device.answer = Some(answer.clone());
+            device.signed_in_at = signed_in_at;
             (Change::Write(device.expires_at - now), true)
         })
         .await?;
@@ -882,10 +936,8 @@ async fn token(State(app): AppState, body: Bytes) -> Result<Json<Value>, Refusal
         DEVICE_GRANT => (redeem_device(&app, &request).await?, None),
         _ => return Err(refusal("unsupported_grant_type")),
     };
-    let person = app.identity.person(&issued.grant.account).await?;
-    let person = person
-        .filter(|person| app.identity.admits(person))
-        .ok_or(refusal("invalid_grant"))?;
+    let person = app.identity.person_behind(&issued.grant).await?;
+    let person = person.ok_or(refusal("invalid_grant"))?;
     let has = |scope: &str| {
         issued
             .grant
@@ -938,6 +990,13 @@ fn describe_person(account: &str, scope: &str, person: &Person) -> Value {
                 claims[name] = value.clone().into();
             }
         }
+        // T3 Code's command line says who signed in, and would say the
+        // account's id without an address or this.
+        if person.issuer == passkeys::ISSUER
+            && let Some(name) = &person.name
+        {
+            claims["preferred_username"] = name.clone().into();
+        }
     }
     claims
 }
@@ -962,7 +1021,13 @@ async fn redeem_code(
         Some(code) => Some(
             app.identity
                 .grants()
-                .create(&id, code.account, code.client_id, code.scope)
+                .create(
+                    &id,
+                    code.account,
+                    code.client_id,
+                    code.scope,
+                    code.signed_in_at,
+                )
                 .await?,
         ),
         None => None,
@@ -996,7 +1061,7 @@ async fn redeem_code(
 async fn redeem_device(app: &App, request: &TokenRequest) -> Result<Issued, Refusal> {
     enum Next {
         Wait(&'static str),
-        Go(String, String),
+        Go(String, String, i64),
     }
     let now = Utc::now().timestamp();
     let next = app
@@ -1011,7 +1076,8 @@ async fn redeem_device(app: &App, request: &TokenRequest) -> Result<Issued, Refu
             }
             match device.answer.clone() {
                 Some(Answer::Approved(account)) => {
-                    (Change::Delete, Next::Go(account, device.scope.clone()))
+                    let next = Next::Go(account, device.scope.clone(), device.signed_in_at);
+                    (Change::Delete, next)
                 }
                 Some(Answer::Denied) => (Change::Delete, Next::Wait("access_denied")),
                 None => {
@@ -1029,10 +1095,16 @@ async fn redeem_device(app: &App, request: &TokenRequest) -> Result<Issued, Refu
         })
         .await?;
     match next {
-        Some(Next::Go(account, scope)) => Ok(app
+        Some(Next::Go(account, scope, signed_in_at)) => Ok(app
             .identity
             .grants()
-            .create(&random_id(), account, request.client_id.clone(), scope)
+            .create(
+                &random_id(),
+                account,
+                request.client_id.clone(),
+                scope,
+                signed_in_at,
+            )
             .await?),
         Some(Next::Wait(error)) => Err(refusal(error)),
         None => Err(refusal("expired_token")),
@@ -1060,11 +1132,9 @@ async fn user_information(State(app): AppState, headers: HeaderMap) -> Response 
         let Some(grant) = app.identity.grants().by_access_token(token).await? else {
             return Ok(None);
         };
-        let person = app.identity.person(&grant.account).await?;
+        let person = app.identity.person_behind(&grant).await?;
         Ok::<_, StoreError>(
-            person
-                .filter(|person| app.identity.admits(person))
-                .map(|person| describe_person(&grant.account, &grant.scope, &person)),
+            person.map(|person| describe_person(&grant.account, &grant.scope, &person)),
         )
     };
     match found.await {
@@ -1104,7 +1174,7 @@ async fn device_authorization(
     let mut user_code = new_user_code();
     while !app
         .store
-        .save_new(&user_code, &pointer, DEVICE_SECONDS)
+        .save_new(&user_code, &pointer, Some(DEVICE_SECONDS))
         .await?
     {
         user_code = new_user_code();
@@ -1117,6 +1187,7 @@ async fn device_authorization(
         interval: DEVICE_INTERVAL,
         asked_at: 0,
         answer: None,
+        signed_in_at: now,
     };
     app.store.save(&id, &device, Some(DEVICE_SECONDS)).await?;
     let address = format!("{}/device", app.origin);
@@ -1220,30 +1291,25 @@ async fn device_submit(
         Err(error) => return store_failed(&error),
     };
     let purpose = Purpose::Device { id, user_code };
-    match send_to_provider(&app, &headers, purpose, None).await {
-        Ok((url, cookie)) => {
+    let browser = this_browser(&headers);
+    if app.passkeys.is_some() {
+        return passkey::ask(&app, &browser, purpose, None, None).await;
+    }
+    match send_to_provider(&app, &browser, purpose, None).await {
+        Ok(url) => {
             // A redirect would hold the provider's own redirects to this
             // page's form policy.
-            let name = app
-                .provider
-                .as_ref()
-                .map(Provider::name)
-                .unwrap_or_default();
-            let mut response = Page {
+            let page = Page {
                 title: "Sign in",
                 body: format!(
                     "<p><a class=\"button main\" href=\"{}\">Go on to {}</a></p>",
                     escape(&url),
-                    escape(&name)
+                    escape(&provider_name(&app))
                 ),
                 go_on_to: Some(&url),
                 ..Page::default()
-            }
-            .into_response();
-            if let Ok(cookie) = HeaderValue::try_from(cookie) {
-                response.headers_mut().insert(header::SET_COOKIE, cookie);
-            }
-            response
+            };
+            with_cookie(page.into_response(), &browser)
         }
         Err(response) => response,
     }

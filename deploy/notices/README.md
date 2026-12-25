@@ -51,6 +51,16 @@ records the exact bytes and unresolved cases. All 53 focused checks and the
 including manifests, remain byte-identical to the earlier actual images, which
 were built with the initial eight-entry registry. No image was rebuilt here.
 
+T3 Connect's passkeys (docs/tasks.md T3C-18) added nine entries. `webauthn-rs`,
+its three parts and the `passkey-*` crates of the tests use license files of
+their packaged VCS commits. Two crates have none in their repositories, so
+their entries name a neighbour's: `crypto-glue` 0.2.3 declares only `MPL-2.0`
+and has the text its authors ship with `webauthn-rs`, and `kbkdf` 0.1.0-rc.1
+has the two files of `hkdf` from its own repository and commit. The URLs say
+so. The MPL-2.0 crates are an exception in `deny.toml` that the owner decides
+on with that change; the bundle's manifest names their exact source on
+crates.io.
+
 Release archives use the same recursive collector and pinned supplement lookup.
 Their dependency inventory records the notice paths and supplement source URLs;
 an unresolved entry now carries `notice_status: "unresolved upstream notice

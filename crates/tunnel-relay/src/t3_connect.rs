@@ -9,10 +9,12 @@
 //! the actor and the catalog, as different tenants.
 
 use std::{
+    borrow::Cow,
+    collections::BTreeMap,
     error::Error,
     ffi::{OsStr, OsString},
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
 };
 
@@ -193,7 +195,40 @@ pub async fn start_with_store(
 }
 
 /// What `tunnel-relay t3-connect` does.
-pub const USAGE: &str = "t3-connect init|list --config PATH | t3-connect check|add|update --config PATH --tenant PATH | t3-connect suspend|resume|remove --config PATH --label NAME";
+pub const USAGE: &str = "t3-connect init|list --config PATH | t3-connect check|add|update --config PATH --tenant PATH | t3-connect suspend|resume|remove|people --config PATH --label NAME | t3-connect invite --config PATH --label NAME --person NAME [--email ADDRESS] | t3-connect remove-person --config PATH --label NAME --person NAME | t3-connect remove-passkey --config PATH --label NAME --person NAME --passkey ID";
+
+/// What follows a command, each flag at most once.
+#[derive(Default)]
+struct Arguments {
+    given: BTreeMap<&'static str, OsString>,
+}
+
+impl Arguments {
+    /// `None` for a flag that is not the command's, or one it needs.
+    fn read(options: &[OsString], needs: &[&'static str], may: &[&'static str]) -> Option<Self> {
+        let mut given = BTreeMap::new();
+        let mut rest = options.iter();
+        while let Some(flag) = rest.next() {
+            let known = needs.iter().chain(may).find(|known| flag == **known)?;
+            if given.insert(*known, rest.next()?.clone()).is_some() {
+                return None;
+            }
+        }
+        needs
+            .iter()
+            .all(|flag| given.contains_key(flag))
+            .then_some(Self { given })
+    }
+
+    fn path(&self, flag: &str) -> &Path {
+        Path::new(self.given.get(flag).map_or(OsStr::new(""), |path| path))
+    }
+
+    fn text(&self, flag: &str) -> Cow<'_, str> {
+        let text = self.given.get(flag).map(|text| text.to_string_lossy());
+        text.unwrap_or_default()
+    }
+}
 
 /// `tunnel-relay t3-connect COMMAND …`.  Returns what to print.
 ///
@@ -205,43 +240,28 @@ pub async fn command(args: &[OsString]) -> Result<String, Box<dyn Error>> {
         return Err(usage().into());
     };
     let command = command.to_str().ok_or_else(usage)?;
-    let wanted = match command {
-        "init" | "list" => None,
-        "check" | "add" | "update" => Some("--tenant"),
-        "suspend" | "resume" | "remove" => Some("--label"),
+    let (needs, may): (&[&str], &[&str]) = match command {
+        "init" | "list" => (&["--config"], &[]),
+        "check" | "add" | "update" => (&["--config", "--tenant"], &[]),
+        "suspend" | "resume" | "remove" | "people" => (&["--config", "--label"], &[]),
+        "invite" => (&["--config", "--label", "--person"], &["--email"]),
+        "remove-person" => (&["--config", "--label", "--person"], &[]),
+        "remove-passkey" => (&["--config", "--label", "--person", "--passkey"], &[]),
         _ => return Err(usage().into()),
     };
-    let (mut config_path, mut subject) = (None, None);
-    let mut rest = options.iter();
-    while let Some(flag) = rest.next() {
-        let slot = match flag.to_str() {
-            Some("--config") => &mut config_path,
-            Some(flag) if Some(flag) == wanted => &mut subject,
-            _ => return Err(usage().into()),
-        };
-        let value = rest.next().ok_or_else(usage)?;
-        if slot.replace(value.as_os_str()).is_some() {
-            return Err(usage().into());
-        }
-    }
-    if subject.is_some() != wanted.is_some() {
-        return Err(usage().into());
-    }
-    let config_path = PathBuf::from(config_path.ok_or_else(usage)?);
-    let config = load_config(&config_path)?;
+    let arguments = Arguments::read(options, needs, may).ok_or_else(usage)?;
+    let config_path = arguments.path("--config");
+    let config = load_config(config_path)?;
     let t3_connect = service_config(&config).map_err(plain)?;
     if command == "init" {
-        return init(&config_path, &config).await;
+        return init(config_path, &config).await;
     }
-    // Which of the two it is follows from the command.
-    let subject = subject.unwrap_or(OsStr::new(""));
-    let file = || {
-        fs::read_to_string(subject)
-            .map_err(|error| format!("could not read {}: {error}", Path::new(subject).display()))
-    };
-    let label = subject.to_string_lossy();
-    if wanted == Some("--tenant") {
-        let settings = Operator::check(t3_connect, &file()?)?;
+    let mut tenant = String::new();
+    if needs.contains(&"--tenant") {
+        let path = arguments.path("--tenant");
+        tenant = fs::read_to_string(path)
+            .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+        let settings = Operator::check(t3_connect, &tenant)?;
         let most = config.max_devices_per_user;
         if config.has_own_listeners()
             && usize::try_from(settings.max_tunnels_per_user).is_ok_and(|wanted| wanted > most)
@@ -251,14 +271,11 @@ pub async fn command(args: &[OsString]) -> Result<String, Box<dyn Error>> {
             )
             .into());
         }
-        if command != "check" {
-            return change(t3_connect, &config, command, &file()?)
-                .await
-                .map_err(plain);
+        if command == "check" {
+            return Ok(format!("The settings of {} are valid.", settings.label));
         }
-        return Ok(format!("The settings of {} are valid.", settings.label));
     }
-    change(t3_connect, &config, command, &label)
+    change(t3_connect, &config, command, &tenant, &arguments)
         .await
         .map_err(plain)
 }
@@ -267,22 +284,35 @@ fn plain(error: StartupError) -> Box<dyn Error> {
     error
 }
 
-/// Do what needs the relay's Redis.  `subject` is a tenant's file or label.
+/// Do what needs the relay's Redis.  `tenant` is what a tenant's file says.
 async fn change(
     t3_connect: &ServiceConfig,
     config: &ServeConfig,
     command: &str,
-    subject: &str,
+    tenant: &str,
+    arguments: &Arguments,
 ) -> Result<String, StartupError> {
     let catalog = startup::open_catalog(config).await?;
     let store = open_store(config).await?;
     let operator = Operator::new(t3_connect.clone(), store, catalog);
+    let (label, person) = (arguments.text("--label"), arguments.text("--person"));
     let done = match command {
-        "add" => operator.add(subject).await,
-        "update" => operator.update(subject).await,
-        "suspend" => operator.suspend(subject).await,
-        "resume" => operator.resume(subject).await,
-        "remove" => operator.remove(subject).await,
+        "add" => operator.add(tenant).await,
+        "update" => operator.update(tenant).await,
+        "suspend" => operator.suspend(&label).await,
+        "resume" => operator.resume(&label).await,
+        "remove" => operator.remove(&label).await,
+        "people" => operator.list_people(&label).await,
+        "invite" => {
+            let email = arguments.text("--email");
+            let email = Some(email.as_ref()).filter(|email| !email.is_empty());
+            operator.invite(&label, &person, email).await
+        }
+        "remove-person" => operator.remove_person(&label, &person).await,
+        "remove-passkey" => {
+            let passkey = arguments.text("--passkey");
+            operator.remove_passkey(&label, &person, &passkey).await
+        }
         _ => operator.list().await,
     };
     Ok(done?)
@@ -317,4 +347,31 @@ async fn init(path: &Path, config: &ServeConfig) -> Result<String, Box<dyn Error
     .provision_initial_catalog(&CatalogFixture::default())
     .await?;
     Ok(lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(options: &[&str]) -> Option<Arguments> {
+        let options: Vec<OsString> = options.iter().map(OsString::from).collect();
+        Arguments::read(&options, &["--config", "--person"], &["--email"])
+    }
+
+    #[test]
+    fn a_command_takes_its_own_flags_once_each() {
+        let read_well = read(&["--person", "Ann O'Neil", "--config", "a.toml"]).unwrap();
+        assert_eq!(read_well.path("--config"), Path::new("a.toml"));
+        assert_eq!(read_well.text("--person"), "Ann O'Neil");
+        assert_eq!(read_well.text("--email"), "");
+        for wrong in [
+            &["--config", "a.toml"][..],
+            &["--config", "a.toml", "--person"],
+            &["--config", "a", "--person", "ann", "--config", "b"],
+            &["--config", "a", "--person", "ann", "--label", "home"],
+            &["--config", "a", "--person", "ann", "more"],
+        ] {
+            assert!(read(wrong).is_none(), "{wrong:?}");
+        }
+    }
 }

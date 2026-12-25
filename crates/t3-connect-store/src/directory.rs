@@ -24,6 +24,10 @@ pub struct TenantEntry {
     pub updated_at: DateTime<Utc>,
     /// The operator's settings.  They name secrets and hold none.
     pub settings: serde_json::Value,
+    /// Differs after someone the tenant itself let in was put out.  Open
+    /// connections do not ask again, so relays end them.
+    #[serde(default)]
+    pub put_out: u64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -7,7 +7,14 @@ use t3_connect_store::{Directory, Store, TenantEntry, TenantState};
 use tunnel_catalog::RedisCatalog;
 use uuid::Uuid;
 
-use crate::{api::tag_of, config::ServiceConfig, registry::Parts, tenant::TenantSettings, tunnels};
+use crate::{
+    api::tag_of,
+    config::ServiceConfig,
+    passkeys::{INVITE_SECONDS, People},
+    registry::Parts,
+    tenant::TenantSettings,
+    tunnels,
+};
 
 /// One document holds them all, and every relay reads it whole.
 const MAX_TENANTS: usize = 1000;
@@ -89,6 +96,7 @@ impl Operator {
                         created_at: now,
                         updated_at: now,
                         settings: value.clone(),
+                        put_out: 0,
                     },
                 );
                 Ok::<_, String>(())
@@ -216,6 +224,108 @@ impl Operator {
         Ok(lines.trim_end().to_owned())
     }
 
+    async fn entry(&self, label: &str) -> Result<TenantEntry, String> {
+        let directory = self.store.directory().await;
+        let mut directory = directory.map_err(|error| error.to_string())?;
+        let entry = directory
+            .tenants
+            .remove(label)
+            .ok_or_else(|| missing(label))?;
+        if entry.state == TenantState::Removing {
+            return Err(format!("{label} is being removed"));
+        }
+        Ok(entry)
+    }
+
+    /// The people a tenant lets in by itself.
+    async fn people(&self, label: &str) -> Result<People, String> {
+        let entry = self.entry(label).await?;
+        Ok(People::new(self.store.of_tenant(entry.id)))
+    }
+
+    /// End what is open to the hosts of a tenant.  People who are still let
+    /// in connect again.
+    async fn put_out(&self, label: &str) -> Result<(), String> {
+        self.change(label, |entry| {
+            entry.put_out += 1;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Invite a person to a tenant with passkeys, or give one who is there
+    /// another passkey.
+    ///
+    /// # Errors
+    /// A tenant without passkeys, a name that cannot be used, or Redis.
+    pub async fn invite(
+        &self,
+        label: &str,
+        name: &str,
+        email: Option<&str>,
+    ) -> Result<String, String> {
+        let entry = self.entry(label).await?;
+        if entry.settings.get("passkeys").is_none() {
+            return Err(format!(
+                "{label} has no passkeys: add a [passkeys] table to its file and update it"
+            ));
+        }
+        let people = People::new(self.store.of_tenant(entry.id));
+        let secret = people.invite(name, email).await?;
+        Ok(format!(
+            "This link adds one passkey for {} and works once, for {} minutes. Whoever opens it first can sign in as them:\n\n  {}/passkey#{secret}",
+            name.trim(),
+            INVITE_SECONDS / 60,
+            self.config.origin(label)
+        ))
+    }
+
+    /// The people a tenant lets in with passkeys.
+    ///
+    /// # Errors
+    /// No such tenant, or Redis.
+    pub async fn list_people(&self, label: &str) -> Result<String, String> {
+        self.people(label).await?.list().await
+    }
+
+    /// Forget a passkey, and sign its person out everywhere.
+    ///
+    /// # Errors
+    /// No such passkey, or Redis.
+    pub async fn remove_passkey(
+        &self,
+        label: &str,
+        name: &str,
+        passkey: &str,
+    ) -> Result<String, String> {
+        let left = self
+            .people(label)
+            .await?
+            .remove_passkey(name, passkey)
+            .await?;
+        self.put_out(label).await?;
+        let next = if left == 0 {
+            format!(" It was the last one: invite {name} again for another.")
+        } else {
+            String::new()
+        };
+        Ok(format!(
+            "Passkey {passkey} is removed and {name} is signed out of every app. Their machines stay linked.{next}"
+        ))
+    }
+
+    /// Put a person out and unlink their machines.
+    ///
+    /// # Errors
+    /// No such person, or Redis.
+    pub async fn remove_person(&self, label: &str, name: &str) -> Result<String, String> {
+        let machines = self.people(label).await?.remove(name).await?;
+        self.put_out(label).await?;
+        Ok(format!(
+            "{name} is removed, with {machines} machine(s). Someone invited under this name later starts anew."
+        ))
+    }
+
     async fn change(
         &self,
         label: &str,
@@ -243,7 +353,7 @@ impl Operator {
     async fn describe(&self, settings: &TenantSettings) -> String {
         let origin = self.config.origin(&settings.label);
         let mut text = format!("{} is served at {origin} within seconds.\n", settings.label);
-        if settings.provider.is_none() {
+        if settings.provider.is_none() && settings.passkeys.is_none() {
             text +=
                 "Set T3CODE_RELAY_URL to this address on each host, beside Clerk's own settings.";
             return text;
@@ -253,10 +363,24 @@ impl Operator {
             use base64::{Engine, engine::general_purpose::STANDARD};
             STANDARD.encode(format!("{host}$"))
         };
+        if settings.passkeys.is_some() {
+            let _ = writeln!(
+                text,
+                "\nInvite people with:\n  \
+                 tunnel-relay t3-connect invite --config ... --label {} --person NAME",
+                settings.label
+            );
+        }
+        if settings.provider.is_some() {
+            let _ = writeln!(
+                text,
+                "\nRegister this redirect address with the identity provider:\n  \
+                 {origin}/oauth/callback"
+            );
+        }
         let _ = write!(
             text,
-            "\nRegister this redirect address with the identity provider:\n  \
-             {origin}/oauth/callback\n\nSet these on each T3 Code host:\n  \
+            "\nSet these on each T3 Code host:\n  \
              T3CODE_RELAY_URL={origin}\n  \
              T3CODE_HOSTED_APP_URL={origin}\n  \
              T3CODE_CLERK_PUBLISHABLE_KEY=pk_live_{key}\n  \

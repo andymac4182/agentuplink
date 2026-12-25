@@ -129,6 +129,38 @@ scope:'openid profile email offline_access',state:s,\
 code_challenge:c,code_challenge_method:'S256'});\
 location.replace('/oauth/authorize?'+t);})()";
 
+/// What makes a link an invitation follows its `#`.  Sent on at once, and out
+/// of the address.
+pub(crate) const INVITATION_SCRIPT: &str = "\
+(()=>{const s=location.hash.slice(1),f=document.getElementById('invitation');\
+if(!s)return;history.replaceState(null,'',location.pathname);\
+f.elements.secret.value=s;f.submit();})()";
+
+/// Turns the options in a page into a question to the browser, and its answer
+/// into a form.  Everything binary is base64url in both.
+pub(crate) const PASSKEY_SCRIPT: &str = "\
+(()=>{const f=document.getElementById('passkey'),p=document.getElementById('problem'),\
+o=JSON.parse(f.dataset.options),make=f.dataset.does==='create',\
+from=t=>Uint8Array.from(atob(t.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0)),\
+to=b=>btoa(Array.from(new Uint8Array(b),c=>String.fromCharCode(c)).join(''))\
+.replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');\
+o.challenge=from(o.challenge);if(o.user)o.user.id=from(o.user.id);\
+for(const k of o.excludeCredentials||[])k.id=from(k.id);\
+let busy=false;\
+f.addEventListener('submit',async e=>{e.preventDefault();if(busy)return;busy=true;\
+p.textContent='';try{\
+if(!window.PublicKeyCredential)throw new Error('none');\
+const c=await navigator.credentials[make?'create':'get']({publicKey:o}),r=c.response,\
+a={clientDataJSON:to(r.clientDataJSON)};\
+if(make){a.attestationObject=to(r.attestationObject);}\
+else{a.authenticatorData=to(r.authenticatorData);a.signature=to(r.signature);\
+a.userHandle=r.userHandle?to(r.userHandle):null;}\
+f.elements.credential.value=JSON.stringify({id:c.id,rawId:to(c.rawId),type:c.type,response:a});\
+f.submit();}catch(x){busy=false;p.textContent=\
+x.message==='none'?'This browser has no passkeys. Open this page in another one.':\
+x.name==='InvalidStateError'?'This device has a passkey for you here already.':\
+make?'No passkey was added. Try again.':'No passkey was used. Try again.';}});})()";
+
 #[cfg(test)]
 mod tests {
     use super::*;

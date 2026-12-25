@@ -142,6 +142,21 @@
       ]
     },
     {
+      "name": "crypto-glue",
+      "version": "0.2.3",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_checksum": "57d90fe73514cb72a4ad8568a184472dfb4c2ffa65409a8e85720b83202cec83",
+      "vcs_commit": "d2fdb84f5cc13812eb4265d0582e25b21fd8375c",
+      "license": "MPL-2.0",
+      "notices": [
+        {
+          "file": "webauthn-rs-LICENSE.md",
+          "sha256": "32ee9dbf6196874fc9d406c54a888a6c4cbb9aa4a7f35b46befeaff43a78fe85",
+          "url": "https://github.com/kanidm/webauthn-rs/blob/39b46e4a632bccd29b45b12e3aaa28cecbd85c01/LICENSE.md"
+        }
+      ]
+    },
+    {
       "name": "defmt-parser",
       "version": "1.0.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -222,6 +237,26 @@
       ]
     },
     {
+      "name": "kbkdf",
+      "version": "0.1.0-rc.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_checksum": "90ac93c9768b8d587407881c98b0c3a5d3e3049daa73408ebe5bfb1ab1cb9c84",
+      "vcs_commit": "a163784aa7d04b9496e3fb7afb56ef8fdeb35512",
+      "license": "MIT OR Apache-2.0",
+      "notices": [
+        {
+          "file": "rustcrypto-kdfs-LICENSE-APACHE",
+          "sha256": "59013a5c8d3a19c26a457579105915a5d51bb0c09d579f8cdedf12e4203c3018",
+          "url": "https://github.com/RustCrypto/KDFs/blob/a163784aa7d04b9496e3fb7afb56ef8fdeb35512/hkdf/LICENSE-APACHE"
+        },
+        {
+          "file": "rustcrypto-kdfs-LICENSE-MIT",
+          "sha256": "d288f9c9b4590446ec18c22ead8f8b5a12a3d4025b68f62dc9015063eb9cca69",
+          "url": "https://github.com/RustCrypto/KDFs/blob/a163784aa7d04b9496e3fb7afb56ef8fdeb35512/hkdf/LICENSE-MIT"
+        }
+      ]
+    },
+    {
       "name": "napi",
       "version": "3.17.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -297,6 +332,66 @@
       ]
     },
     {
+      "name": "passkey-authenticator",
+      "version": "0.6.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_checksum": "fda6321ebfbaa26cd61820452e930e8ef0a7223917295310355817c7f716a52f",
+      "vcs_commit": "d619c62515ed34a62152393e2d341023726b4433",
+      "license": "MIT OR Apache-2.0",
+      "notices": [
+        {
+          "file": "passkey-rs-LICENSE-APACHE",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+          "url": "https://github.com/1Password/passkey-rs/blob/d619c62515ed34a62152393e2d341023726b4433/LICENSE-APACHE"
+        },
+        {
+          "file": "passkey-rs-LICENSE-MIT",
+          "sha256": "6205904d553962d42fd62764787a5b635a1416d4b3794f4fc465ec36bfbf7ceb",
+          "url": "https://github.com/1Password/passkey-rs/blob/d619c62515ed34a62152393e2d341023726b4433/LICENSE-MIT"
+        }
+      ]
+    },
+    {
+      "name": "passkey-crypto",
+      "version": "0.1.2",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_checksum": "b29b97a7633c1847d1f8ba5ffd014c39aa9c669335a91588885442ffbd610a0f",
+      "vcs_commit": "d619c62515ed34a62152393e2d341023726b4433",
+      "license": "MIT OR Apache-2.0",
+      "notices": [
+        {
+          "file": "passkey-rs-LICENSE-APACHE",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+          "url": "https://github.com/1Password/passkey-rs/blob/d619c62515ed34a62152393e2d341023726b4433/LICENSE-APACHE"
+        },
+        {
+          "file": "passkey-rs-LICENSE-MIT",
+          "sha256": "6205904d553962d42fd62764787a5b635a1416d4b3794f4fc465ec36bfbf7ceb",
+          "url": "https://github.com/1Password/passkey-rs/blob/d619c62515ed34a62152393e2d341023726b4433/LICENSE-MIT"
+        }
+      ]
+    },
+    {
+      "name": "passkey-types",
+      "version": "0.6.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_checksum": "0c6e88830f569feb0ed525138c6e41275a4bd951faeb29557cf305abf7c612d2",
+      "vcs_commit": "d619c62515ed34a62152393e2d341023726b4433",
+      "license": "MIT OR Apache-2.0",
+      "notices": [
+        {
+          "file": "passkey-rs-LICENSE-APACHE",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+          "url": "https://github.com/1Password/passkey-rs/blob/d619c62515ed34a62152393e2d341023726b4433/LICENSE-APACHE"
+        },
+        {
+          "file": "passkey-rs-LICENSE-MIT",
+          "sha256": "6205904d553962d42fd62764787a5b635a1416d4b3794f4fc465ec36bfbf7ceb",
+          "url": "https://github.com/1Password/passkey-rs/blob/d619c62515ed34a62152393e2d341023726b4433/LICENSE-MIT"
+        }
+      ]
+    },
+    {
       "name": "r-efi",
       "version": "5.3.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -368,6 +463,66 @@
           "file": "valuable-LICENSE",
           "sha256": "ed60d479b8fd1f64e9cbc3de449a16a53ac1b3d1b6aeb9bf9d190a8e93061b44",
           "url": "https://github.com/tokio-rs/valuable/blob/9efc29b6e58cef28f6566a47aa7e142a55fead77/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "webauthn-attestation-ca",
+      "version": "0.6.3",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_checksum": "329f817bd9eb937d2b9c7177c63577ccc712dd2ae110f02647cf53b73252b350",
+      "vcs_commit": "39b46e4a632bccd29b45b12e3aaa28cecbd85c01",
+      "license": "MPL-2.0",
+      "notices": [
+        {
+          "file": "webauthn-rs-LICENSE.md",
+          "sha256": "32ee9dbf6196874fc9d406c54a888a6c4cbb9aa4a7f35b46befeaff43a78fe85",
+          "url": "https://github.com/kanidm/webauthn-rs/blob/39b46e4a632bccd29b45b12e3aaa28cecbd85c01/LICENSE.md"
+        }
+      ]
+    },
+    {
+      "name": "webauthn-rs",
+      "version": "0.6.3",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_checksum": "34992d03c5424a5b84cf36911c6c7cc9a92cc2be21ae7627f0eb0b14cf86b532",
+      "vcs_commit": "39b46e4a632bccd29b45b12e3aaa28cecbd85c01",
+      "license": "MPL-2.0",
+      "notices": [
+        {
+          "file": "webauthn-rs-LICENSE.md",
+          "sha256": "32ee9dbf6196874fc9d406c54a888a6c4cbb9aa4a7f35b46befeaff43a78fe85",
+          "url": "https://github.com/kanidm/webauthn-rs/blob/39b46e4a632bccd29b45b12e3aaa28cecbd85c01/LICENSE.md"
+        }
+      ]
+    },
+    {
+      "name": "webauthn-rs-core",
+      "version": "0.6.3",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_checksum": "3e2fc6468ea579afe16689604ef2122e7098ab69c5436e0089c024f06d0564e9",
+      "vcs_commit": "39b46e4a632bccd29b45b12e3aaa28cecbd85c01",
+      "license": "MPL-2.0",
+      "notices": [
+        {
+          "file": "webauthn-rs-LICENSE.md",
+          "sha256": "32ee9dbf6196874fc9d406c54a888a6c4cbb9aa4a7f35b46befeaff43a78fe85",
+          "url": "https://github.com/kanidm/webauthn-rs/blob/39b46e4a632bccd29b45b12e3aaa28cecbd85c01/LICENSE.md"
+        }
+      ]
+    },
+    {
+      "name": "webauthn-rs-proto",
+      "version": "0.6.3",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_checksum": "ded2cec68c9a9f8125c02b2fd5d258d765eb75bba6832db2146bf99f2894c67e",
+      "vcs_commit": "39b46e4a632bccd29b45b12e3aaa28cecbd85c01",
+      "license": "MPL-2.0",
+      "notices": [
+        {
+          "file": "webauthn-rs-LICENSE.md",
+          "sha256": "32ee9dbf6196874fc9d406c54a888a6c4cbb9aa4a7f35b46befeaff43a78fe85",
+          "url": "https://github.com/kanidm/webauthn-rs/blob/39b46e4a632bccd29b45b12e3aaa28cecbd85c01/LICENSE.md"
         }
       ]
     },

@@ -12,9 +12,9 @@ use crate::{
 };
 
 pub const WEB: (&str, &str) = ("t3-web", "https://app.example.test/connect/callback");
-const CLI: (&str, &str) = ("t3-code-cli", "http://127.0.0.1:34338/callback");
+pub const CLI: (&str, &str) = ("t3-code-cli", "http://127.0.0.1:34338/callback");
 pub const MOBILE: (&str, &str) = ("t3-mobile", "dev.agentuplink.t3code:/oauth/callback");
-const DESKTOP: (&str, &str) = ("t3-desktop", "http://127.0.0.1:50123/callback");
+pub const DESKTOP: (&str, &str) = ("t3-desktop", "http://127.0.0.1:50123/callback");
 const DEVICE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
 /// An app that waits for its answer, and the browser it opened.
@@ -31,7 +31,7 @@ fn verifier() -> String {
     base64url(&sha256(Uuid::new_v4().as_bytes()))
 }
 
-fn cookie_of(answer: &Answer) -> String {
+pub fn cookie_of(answer: &Answer) -> String {
     let cookie = answer.headers[header::SET_COOKIE].to_str().expect("text");
     for attribute in ["Secure", "HttpOnly", "SameSite=Lax", "Path=/"] {
         assert!(cookie.contains(attribute), "{cookie}");
@@ -86,6 +86,23 @@ impl<'a> Attempt<'a> {
         }
     }
 
+    /// Begin at a tenant that asks for a passkey itself.
+    pub async fn begin_here(
+        tenant: &Tenant<'a>,
+        client: (&'static str, &'static str),
+    ) -> (Self, Answer) {
+        let verifier = verifier();
+        let page = tenant.get(&authorize_path(client, &[], &verifier)).await;
+        let attempt = Self {
+            tenant: tenant.clone(),
+            client,
+            verifier,
+            cookie: cookie_of(&page),
+            sent_to: String::new(),
+        };
+        (attempt, page)
+    }
+
     pub fn approved_by(&self, person: &str) -> String {
         self.tenant
             .deployment
@@ -119,7 +136,12 @@ impl<'a> Attempt<'a> {
     /// The code the app gets once a person has signed in and said yes.
     pub async fn code_for(&self, person: &str) -> String {
         let page = self.come_back(&self.approved_by(person)).await;
-        let back = self.answer(&page, "yes").await;
+        self.agree(&page).await
+    }
+
+    /// Say yes on the last page: the code the app gets.
+    pub async fn agree(&self, page: &Answer) -> String {
+        let back = self.answer(page, "yes").await;
         assert_eq!(back.status, StatusCode::SEE_OTHER);
         let back = location(&back);
         assert!(back.starts_with(self.client.1), "{back}");

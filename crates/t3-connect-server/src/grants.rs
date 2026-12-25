@@ -51,6 +51,7 @@ pub(crate) struct Grant {
     pub(crate) account: String,
     pub(crate) client_id: String,
     pub(crate) scope: String,
+    /// When the person showed who they are.
     pub(crate) created_at: i64,
     /// Which refresh token is the current one, and since when.
     turn: u32,
@@ -153,13 +154,14 @@ impl Grants {
         account: String,
         client_id: String,
         scope: String,
+        signed_in_at: i64,
     ) -> Result<Issued, ApiError> {
         let now = Utc::now().timestamp();
         let grant = Grant {
             account,
             client_id,
             scope,
-            created_at: now,
+            created_at: signed_in_at,
             turn: 0,
             turned_at: now,
         };
