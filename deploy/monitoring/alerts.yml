@@ -248,3 +248,45 @@ groups:
           summary: Agent Uplink HTTP proxy requests are hitting rotation freeze
           description: HTTP-forward requests have been refused during a data-socket rotation freeze; inspect the hold and rotation alerts together.
           runbook: docs/production-monitoring.md#http-proxy-and-cloudfront
+
+  - name: agent_uplink_relay_certificates_and_build
+    rules:
+      - alert: AgentUplinkCertificateExpiresSoon
+        expr: tunnel_relay_certificate_not_after_seconds{job="agent-uplink-relay"} - time() < 14 * 86400
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: A certificate an Agent Uplink relay serves expires within 14 days
+          description: The relay keeps running after its certificate expires, but every new client refuses the TLS handshake. Renew the certificate named by the certificate label and restart the relay.
+          runbook: docs/deployment.md#certificates
+
+      - alert: AgentUplinkCertificateExpiryImminent
+        expr: tunnel_relay_certificate_not_after_seconds{job="agent-uplink-relay"} - time() < 3 * 86400
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: A certificate an Agent Uplink relay serves expires within 3 days or has expired
+          description: New TLS handshakes with this relay fail, or will within three days. The relay looks idle rather than broken. Renew the certificate named by the certificate label and restart the relay now.
+          runbook: docs/deployment.md#certificates
+
+      - alert: AgentUplinkRelayBuildsDiffer
+        expr: count by (job) (count by (job, commit) (tunnel_relay_build_info{job="agent-uplink-relay"})) > 1
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: Agent Uplink relays of one deployment run different commits
+          description: More than one source commit has been serving for 30 minutes, longer than a rolling deploy takes. A deploy stopped part way, or one relay was rolled back alone.
+          runbook: docs/deployment.md#which-code-is-running
+
+      - alert: AgentUplinkRelayBuildUnidentified
+        expr: tunnel_relay_build_info{job="agent-uplink-relay", commit=~"unknown|.*-local"} == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: An Agent Uplink relay does not know which commit it was built from
+          description: The relay was built outside the deploy scripts and the release workflow, so nothing ties it to a commit. Redeploy it from a stated commit.
+          runbook: docs/deployment.md#which-code-is-running

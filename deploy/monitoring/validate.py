@@ -29,7 +29,8 @@ LABEL_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:!?=~?)\s*")
 # These are the fixed labels rendered by metrics.rs.  ``job`` and ``instance``
 # are Prometheus target labels added by the scrape, not relay metric labels.
 METRIC_LABELS: dict[str, frozenset[str]] = {
-    "tunnel_relay_build_info": frozenset({"version"}),
+    "tunnel_relay_build_info": frozenset({"version", "commit"}),
+    "tunnel_relay_certificate_not_after_seconds": frozenset({"certificate"}),
     "tunnel_relay_membership_readiness": frozenset({"state"}),
     "tunnel_relay_authority_check_failures_total": frozenset({"class"}),
     "tunnel_relay_listener_under_pressure": frozenset({"listener"}),
@@ -64,6 +65,10 @@ REQUIRED_ALERTS = frozenset(
         "AgentUplinkActorQueueNearCapacity",
         "AgentUplinkRotationStalled",
         "AgentUplinkHttpForwardAuthorizationUnavailable",
+        "AgentUplinkCertificateExpiresSoon",
+        "AgentUplinkCertificateExpiryImminent",
+        "AgentUplinkRelayBuildsDiffer",
+        "AgentUplinkRelayBuildUnidentified",
     }
 )
 

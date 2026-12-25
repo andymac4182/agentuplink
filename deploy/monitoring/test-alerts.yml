@@ -119,3 +119,69 @@ tests:
         exp_samples:
           - labels: '{alertname="AgentUplinkRelayScrapeDown"}'
             value: 1
+
+  - name: A certificate warns fourteen days before its end and pages three days before
+    interval: 5m
+    input_series:
+      # 20 days from the start of the test: the warning begins on day 6 and
+      # the page on day 17. The relay stays up and ready throughout, which is
+      # why nothing else notices.
+      - series: 'up{job="agent-uplink-relay",instance="relay"}'
+        values: '1x6048'
+      - series: 'tunnel_relay_ready{job="agent-uplink-relay",instance="relay"}'
+        values: '1x6048'
+      - series: 'tunnel_relay_certificate_not_after_seconds{job="agent-uplink-relay",instance="relay",certificate="device_server"}'
+        values: '1728000x6048'
+      - series: 'tunnel_relay_certificate_not_after_seconds{job="agent-uplink-relay",instance="relay",certificate="consumer_server"}'
+        values: '31536000x6048'
+      - series: 'tunnel_relay_certificate_not_after_seconds{job="other",instance="relay",certificate="device_server"}'
+        values: '0x6048'
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 5d
+        exp_samples: []
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 6d1h
+        exp_samples:
+          - labels: 'ALERTS{alertname="AgentUplinkCertificateExpiresSoon",alertstate="firing",certificate="device_server",instance="relay",job="agent-uplink-relay",severity="warning"}'
+            value: 1
+      - expr: sum by (alertname, certificate) (ALERTS{alertstate="firing"})
+        eval_time: 17d1h
+        exp_samples:
+          - labels: '{alertname="AgentUplinkCertificateExpiresSoon",certificate="device_server"}'
+            value: 1
+          - labels: '{alertname="AgentUplinkCertificateExpiryImminent",certificate="device_server"}'
+            value: 1
+      # Past the end, the relay still scrapes as up and ready; the page stays.
+      - expr: sum by (alertname) (ALERTS{alertstate="firing",severity="critical"})
+        eval_time: 21d
+        exp_samples:
+          - labels: '{alertname="AgentUplinkCertificateExpiryImminent"}'
+            value: 1
+
+  - name: Two commits serving long after a deploy, and a build with no commit, are reported
+    interval: 1m
+    input_series:
+      - series: 'tunnel_relay_build_info{job="agent-uplink-relay",instance="a",version="0.1.0",commit="1111111111111111111111111111111111111111"}'
+        values: '1x60'
+      - series: 'tunnel_relay_build_info{job="agent-uplink-relay",instance="b",version="0.1.0",commit="1111111111111111111111111111111111111111"}'
+        values: '1x10 stale'
+      - series: 'tunnel_relay_build_info{job="agent-uplink-relay",instance="b",version="0.1.0",commit="2222222222222222222222222222222222222222"}'
+        values: '_x10 1x50'
+      - series: 'tunnel_relay_build_info{job="agent-uplink-relay",instance="c",version="0.1.0",commit="1111111111111111111111111111111111111111-local"}'
+        values: '1x60'
+    promql_expr_test:
+      # A deploy in progress is not an alert.
+      - expr: ALERTS{alertstate="firing",alertname="AgentUplinkRelayBuildsDiffer"}
+        eval_time: 20m
+        exp_samples: []
+      - expr: ALERTS{alertstate="firing",alertname="AgentUplinkRelayBuildsDiffer"}
+        eval_time: 45m
+        exp_samples:
+          - labels: 'ALERTS{alertname="AgentUplinkRelayBuildsDiffer",alertstate="firing",job="agent-uplink-relay",severity="warning"}'
+            value: 1
+      - expr: ALERTS{alertstate="firing",alertname="AgentUplinkRelayBuildUnidentified"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="AgentUplinkRelayBuildUnidentified",alertstate="firing",commit="1111111111111111111111111111111111111111-local",instance="c",job="agent-uplink-relay",severity="warning",version="0.1.0"}'
+            value: 1
