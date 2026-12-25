@@ -120,6 +120,13 @@ jobs:
         run: rustup toolchain install 1.100.1 --profile minimal
       - name: Build the device binaries
         run: cargo +1.100.1 build --locked -p tunnel-exit-node -p tunnel-deadman --bins
+      # Stand-ins for fly, aws and gh, real git and real shell: no account
+      # is reached. They cover preflight refusals, deploy order and rollback.
+      - name: Test the drift check and both deploy tools
+        run: |
+          python3 -I -B deploy/test_check_deployment.py
+          python3 -I -B deploy/fly/test-deploy.py
+          python3 -I -B deploy/aws/test-cluster.py
       # This uses disposable synthetic PKI, an isolated Docker network and
       # an AOF volume. It builds the actual deployment Dockerfiles, provisions
       # the catalog through the shipped image, sends an authenticated echo,

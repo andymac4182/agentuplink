@@ -1,5 +1,8 @@
 # One-month HTTP proxy on AWS
 
+> This page is the one-instance demo. For three relays in three zones with a
+> checked deploy and rollback, see [docs/deployment.md](../../docs/deployment.md), "AWS".
+
 [Follow a request](https://agentuplink.dev/docs/http-proxy) · [Configure the HTTP profile](../../docs/http-proxy.md) · [Check CloudFront TLS](../../docs/cloudfront.md) · [Direct ML-DSA PKI](../../docs/direct-pki.md)
 
 This demo uses one Ubuntu 24.04 Arm instance, an encrypted 8 GiB gp3

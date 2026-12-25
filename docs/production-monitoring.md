@@ -541,9 +541,13 @@ Track the earliest expiry of relay server certificates, device credentials,
 CloudFront origin server and dedicated origin-client certificates, Redis and
 authority mTLS identities, OIDC/JWKS signing keys and any Envoy/upstream TLS
 certificates. Alert before the overlap/renewal window closes and rehearse the
-replacement path. The relay `/metrics` surface has no certificate-expiry
-series; `tunnel-exit-node doctor` and `status` are local device checks and do
-not replace an operator inventory. Never put private keys, certificate bodies,
+replacement path. The relay exports
+`tunnel_relay_certificate_not_after_seconds{certificate}` for the device,
+consumer and peer certificates it serves, and
+`AgentUplinkCertificateExpiresSoon` and `AgentUplinkCertificateExpiryImminent`
+alert on it ([deployment.md](deployment.md), "Certificates"). It reports no
+other certificate in this list; `tunnel-exit-node doctor` and `status` are
+local device checks and do not replace an operator inventory. Never put private keys, certificate bodies,
 tokens or unredacted headers in Prometheus labels or alert annotations.
 
 ### External synthetic checks

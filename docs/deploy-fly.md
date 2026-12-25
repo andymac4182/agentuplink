@@ -1,5 +1,10 @@
 # Deploying one relay on Fly.io (private alpha)
 
+> To update a relay that already serves, use `deploy/fly/deploy.sh`
+> ([deployment.md](deployment.md), "Fly.io"): it builds one pushed commit,
+> checks first, and proves afterwards which commit the relay runs. This page
+> remains the reference for a first deployment and for day-2 operations.
+
 Status: written for task row M6-C70 on 2026-09-23 against `origin/main` at
 `496396e`, with flyctl `v0.4.106`, and corrected after the first real run on
 2026-09-23 (M6-C70 has its evidence). The images, the configuration and the
