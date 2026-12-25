@@ -413,3 +413,59 @@ async fn a_name_of_t3_codes_is_nobody_elses() {
     host.stop();
     deployment.stop().await;
 }
+
+/// How often a step was refused for a reason, in all tests of this process.
+fn refused(step: &str, reason: &str) -> u64 {
+    let counts = tunnel_public::refusals::counts();
+    let found = counts.iter().find(|it| (it.0, it.1) == (step, reason));
+    found.expect("a known reason").2
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn whoever_is_turned_away_is_counted() {
+    let deployment = start().await;
+    let home = deployment.tenant("home");
+    let host = Host::start(&home.relay_url).await;
+    let wanted = ("counted", "owner", None);
+    let expected = [
+        ("sign_in", "said_no"),
+        ("join", "said_no"),
+        ("sign_in", "no_address"),
+        ("join", "no_address"),
+        ("join", "credential"),
+        ("sign_in", "unknown_code"),
+        ("sign_in", "ended"),
+        ("join", "invalid"),
+    ];
+    let before = expected.map(|(step, reason)| refused(step, reason));
+
+    join(&home, &host, wanted, ("ann", "no")).await.unwrap_err();
+    join(&home, &host, wanted, ("ann", "yes"))
+        .await
+        .expect("an address");
+    join(&home, &host, wanted, ("bob", "yes"))
+        .await
+        .unwrap_err();
+    let nobody = format!("{}/{}", tunnel_connector::ENROLL_PATH, uuid::Uuid::new_v4());
+    let answer = home.send(Request::post(&*nobody), "{}").await;
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+    let form = |path: &str| {
+        Request::post(path)
+            .header(header::ORIGIN, &home.relay_url)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+    };
+    home.send(form("/device"), "user_code=BCDF-GHJK").await;
+    home.send(form("/oauth/consent"), "id=none&answer=yes")
+        .await;
+    let unread = home
+        .send(Request::post(tunnel_connector::JOINS_PATH), "{}")
+        .await;
+    assert_eq!(unread.status, StatusCode::BAD_REQUEST);
+
+    for ((step, reason), before) in expected.into_iter().zip(before) {
+        assert!(refused(step, reason) > before, "{step} {reason}");
+    }
+    host.stop();
+    deployment.stop().await;
+}

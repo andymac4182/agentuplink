@@ -218,6 +218,24 @@ service's place. `device_offline`, `service_unreachable`, `device_timeout` and
 answer, and the relay repeated a request that is safe to repeat. A rise in
 `service_unreachable` with devices connected points at the service behind them.
 
+### Sign-in and joining
+
+`tunnel_relay_public_refusals_total{step,reason}` counts each refused step of
+`sign_in` and `join`. Many of them are ordinary, such as `said_no`, `ended` and
+`credential`. Look at these when they rise:
+
+| `reason` | Look at |
+| --- | --- |
+| `unavailable` | Redis and the identity provider; the log has the cause |
+| `not_let_in` | The tenant's list of who may sign in; the log names the account |
+| `unknown_app` | An app whose address the tenant does not allow |
+| `no_address` | Names in use, and `max_tunnels_per_user` |
+| `replaced` | Two machines with one connector token |
+| `too_many` | One client that tries again and again |
+
+A log line `public: refused` with `tenant`, `step`, `reason` and `status` goes
+with each, at most ten a second. It names no person and no address.
+
 ### Encrypted phone alerts
 
 With T3 Connect, `tunnel_relay_t3_connect_sealed_push_total{outcome}` counts

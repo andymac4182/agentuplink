@@ -34,6 +34,7 @@ use crate::{
     grants::random_id,
     pages::{INVITATION_SCRIPT, PASSKEY_SCRIPT, Page, escape, message},
     passkeys::{Passkeys, Refused},
+    refusals::{Reason, because},
     store::{Record, StoreError},
     tenant::{ClientAddress, Tenant},
 };
@@ -235,7 +236,7 @@ async fn answer(
         Ok(Ok(person)) => person,
         Ok(Err(refused)) => {
             log(&app, "sign-in", &refused);
-            return ask(
+            let page = ask(
                 &app,
                 &this_browser(&headers),
                 challenged.purpose,
@@ -243,6 +244,7 @@ async fn answer(
                 Some("That passkey is not known here, or it could not be checked."),
             )
             .await;
+            return because(Reason::PasskeyRefused, page);
         }
         Err(error) => return store_failed(&error),
     };
@@ -276,11 +278,12 @@ struct Acceptance {
 }
 
 fn not_invited() -> Response {
-    message(
+    let page = message(
         StatusCode::BAD_REQUEST,
         "This invitation has ended",
         "It was used, a newer one replaced it, or it is older than an hour. If you added a passkey, sign in with it. Otherwise ask whoever runs this server for another invitation.",
-    )
+    );
+    because(Reason::InvitationEnded, page)
 }
 
 async fn accept(
@@ -399,7 +402,8 @@ async fn add(
             log(&app, "invitation", &refused);
             let problem = Some("That passkey could not be checked. Try once more.");
             let browser = this_browser(&headers);
-            offer(&app, &browser, offered.person, offered.invitation, problem).await
+            let page = offer(&app, &browser, offered.person, offered.invitation, problem).await;
+            because(Reason::PasskeyRefused, page)
         }
         Err(error) => store_failed(&error),
     }

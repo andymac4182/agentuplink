@@ -218,6 +218,16 @@ fn public_edge() -> Vec<(&'static str, u64)> {
     Vec::new()
 }
 
+#[cfg(feature = "public")]
+fn public_refusals() -> Vec<(&'static str, &'static str, u64)> {
+    tunnel_public::refusals::counts()
+}
+
+#[cfg(not(feature = "public"))]
+fn public_refusals() -> Vec<(&'static str, &'static str, u64)> {
+    Vec::new()
+}
+
 pub(crate) struct SessionSockets {
     pub(crate) attached: u8,
     pub(crate) slots: u8,
@@ -337,6 +347,8 @@ pub(crate) struct MetricsInput<'a> {
     /// What came of checks for managed devices, by outcome.
     pub(crate) managed_devices: Vec<(&'static str, u64)>,
     pub(crate) public_edge: Vec<(&'static str, u64)>,
+    /// Refused sign-ins and joins, by step and reason.
+    pub(crate) public_refusals: Vec<(&'static str, &'static str, u64)>,
     /// The single relay actor's load (M6-C182, M6-C183).
     pub(crate) actor_load: crate::actor::ActorLoadSnapshot,
     /// The public listeners' pressure and turnover (M6-C193).
@@ -1148,6 +1160,21 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
         }
     }
 
+    if !input.public_refusals.is_empty() {
+        out.family(
+            "tunnel_relay_public_refusals_total",
+            "counter",
+            "Refused steps of signing in and joining at public tenants, by fixed step and reason (process-wide).",
+        );
+        for (step, reason, count) in &input.public_refusals {
+            out.sample(
+                "tunnel_relay_public_refusals_total",
+                &[("step", step), ("reason", reason)],
+                *count,
+            );
+        }
+    }
+
     if !input.managed_devices.is_empty() {
         out.family(
             "tunnel_relay_public_managed_devices_total",
@@ -1273,6 +1300,7 @@ async fn scrape(State(state): State<MetricsState>) -> Response {
         consumer_refusals: consumer_refusals(),
         managed_devices: managed_devices(),
         public_edge: public_edge(),
+        public_refusals: public_refusals(),
         actor_load: state.handle.actor_load(),
         listeners: tunnel_transport::listener_fairness(),
         peer_routes,

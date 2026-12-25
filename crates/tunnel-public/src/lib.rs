@@ -34,6 +34,7 @@ mod operator;
 pub mod pages;
 mod passkeys;
 pub mod provider;
+pub mod refusals;
 mod registry;
 mod routes;
 mod service;

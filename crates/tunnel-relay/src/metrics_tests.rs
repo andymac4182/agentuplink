@@ -147,6 +147,7 @@ fn rendered() -> String {
         ]),
         managed_devices: vec![("enrolled", 3), ("token_used", 1)],
         public_edge: vec![("service_unreachable", 2), ("sent_again", 9)],
+        public_refusals: vec![("sign_in", "not_let_in", 3), ("join", "no_address", 4)],
         actor_load: crate::actor::ActorLoadSnapshot {
             device_ingress_permits: 6,
             device_ingress_permits_high_water: 7,
@@ -303,6 +304,8 @@ fn m6c24_a_scrape_reports_the_aggregates() {
         "tunnel_relay_consumer_refusals_total{route=\"stream\",stage=\"rotation_freeze\"} 8",
         "tunnel_relay_public_edge_total{outcome=\"service_unreachable\"} 2",
         "tunnel_relay_public_edge_total{outcome=\"sent_again\"} 9",
+        "tunnel_relay_public_refusals_total{step=\"sign_in\",reason=\"not_let_in\"} 3",
+        "tunnel_relay_public_refusals_total{step=\"join\",reason=\"no_address\"} 4",
         "tunnel_relay_public_managed_devices_total{outcome=\"enrolled\"} 3",
         "tunnel_relay_public_managed_devices_total{outcome=\"token_used\"} 1",
         "tunnel_relay_rotation_freeze_hold_held_total 35",
@@ -425,6 +428,7 @@ fn m0_03_a_relay_without_membership_renders_no_membership_series() {
         consumer_refusals: BTreeMap::new(),
         managed_devices: Vec::new(),
         public_edge: Vec::new(),
+        public_refusals: Vec::new(),
         actor_load: crate::actor::ActorLoadSnapshot {
             device_ingress_permits: 0,
             device_ingress_permits_high_water: 0,

@@ -18,7 +18,7 @@ use tunnel_connector::{
 use uuid::Uuid;
 
 use crate::{
-    held, pages, signin,
+    held, pages, refusals, signin,
     tenant::{ClientAddress, Tenant, authorization},
     tunnels::EnrollError,
 };
@@ -41,7 +41,8 @@ pub fn router(tenant: &Arc<Tenant>) -> Result<Router, String> {
             .merge(signin::token_routes().layer(axum::middleware::from_fn(signin::for_any_page)))
             .merge(signin::page_routes());
     }
-    let router = router.with_state(tenant.clone());
+    let noted = axum::middleware::from_fn_with_state(tenant.clone(), refusals::note);
+    let router = router.route_layer(noted).with_state(tenant.clone());
     Ok(match &tenant.adapter {
         // What is no route here is the adapter's to answer.
         Some(adapter) => {

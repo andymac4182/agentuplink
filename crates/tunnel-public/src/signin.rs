@@ -40,6 +40,7 @@ use crate::{
     pages::{Page, escape, message, source_of},
     passkeys,
     provider::{Attempt, Provider},
+    refusals::{Reason, because},
     store::{Change, Record, StoreError},
     tenant::{ClientAddress, Tenant, authorization},
     visit,
@@ -237,7 +238,16 @@ impl From<StoreError> for Refusal {
 
 impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({ "error": self.1 }))).into_response()
+        let answer = (self.0, Json(json!({ "error": self.1 })));
+        match self.1 {
+            // A device asks until the person has answered.
+            "authorization_pending" => because(None, answer),
+            "slow_down" => because(Reason::TooMany, answer),
+            "expired_token" => because(Reason::Ended, answer),
+            "access_denied" => because(Reason::SaidNo, answer),
+            "invalid_grant" => because(Reason::Credential, answer),
+            _ => answer.into_response(),
+        }
     }
 }
 
@@ -428,11 +438,12 @@ struct AuthorizeRequest {
 }
 
 fn try_again() -> Response {
-    message(
+    let page = message(
         StatusCode::BAD_REQUEST,
         "This sign-in has ended",
         "It took too long, was already used, or began in another browser. Go back to the app and start again.",
-    )
+    );
+    because(Reason::Ended, page)
 }
 
 fn too_many() -> Response {
@@ -477,10 +488,10 @@ async fn authorize(
     query: Result<Query<AuthorizeRequest>, QueryRejection>,
 ) -> Response {
     let refused = |text: &str| {
-        message(
-            StatusCode::BAD_REQUEST,
-            "This app cannot sign in here",
-            text,
+        let title = "This app cannot sign in here";
+        because(
+            Reason::UnknownApp,
+            message(StatusCode::BAD_REQUEST, title, text),
         )
     };
     let Ok(Query(asked)) = query else {
@@ -497,7 +508,10 @@ async fn authorize(
             "It wants its answer at {address}, which this server does not allow. Whoever runs the server decides which apps it knows."
         ));
     }
-    let answer = |error| back_to_app(&app, &asked.redirect_uri, &asked.state, &[("error", error)]);
+    let answer = |error| {
+        let back = back_to_app(&app, &asked.redirect_uri, &asked.state, &[("error", error)]);
+        because(Reason::Invalid, back)
+    };
     if asked.response_type != "code"
         || asked
             .response_mode
@@ -830,17 +844,22 @@ async fn not_let_in(app: &Tenant, person: &Person, purpose: Purpose) -> Response
             }
         }
     }
-    Page {
+    let page = Page {
         status: StatusCode::FORBIDDEN,
         title: "This account is not let in",
         body,
         ..Page::default()
-    }
-    .into_response()
+    };
+    because(Reason::NotLetIn, page)
 }
 
 async fn decline(app: &Tenant, purpose: Purpose, by_person: bool) -> Response {
-    match purpose {
+    let reason = if by_person {
+        Reason::SaidNo
+    } else {
+        Reason::Unavailable
+    };
+    let answer = match purpose {
         Purpose::App {
             redirect_uri,
             state,
@@ -859,9 +878,10 @@ async fn decline(app: &Tenant, purpose: Purpose, by_person: bool) -> Response {
                 "Nothing was signed in",
                 "You can close this page.",
             ),
-            Err(error) => store_failed(&error),
+            Err(error) => return store_failed(&error),
         },
-    }
+    };
+    because(reason, answer)
 }
 
 #[derive(Deserialize)]
@@ -948,7 +968,10 @@ async fn approve(app: &Tenant, asked: Asked) -> Result<Response, AccessError> {
                     "The device may join",
                     "Go back to its terminal. You can close this page.",
                 ),
-                Some(problem) => message(StatusCode::CONFLICT, "The device cannot join", &problem),
+                Some(problem) => because(
+                    Reason::NoAddress,
+                    message(StatusCode::CONFLICT, "The device cannot join", &problem),
+                ),
             })
         }
         Purpose::Device { id, .. } => {
@@ -1366,7 +1389,7 @@ async fn collect(app: &Tenant, id: &str) -> Result<(), Refusal> {
 }
 
 /// The device asks what the person said.
-async fn join_result(State(app): AppState, body: Bytes) -> Result<Json<JoinAnswer>, Refusal> {
+async fn join_result(State(app): AppState, body: Bytes) -> Result<Response, Refusal> {
     #[derive(Deserialize)]
     struct Question {
         device_code: String,
@@ -1400,7 +1423,14 @@ async fn join_result(State(app): AppState, body: Bytes) -> Result<Json<JoinAnswe
             (Change::Keep, answer)
         })
         .await?;
-    Ok(Json(answer.unwrap_or(JoinAnswer::Expired)))
+    let answer = answer.unwrap_or(JoinAnswer::Expired);
+    let reason = match &answer {
+        JoinAnswer::Pending | JoinAnswer::Approved { .. } => None,
+        JoinAnswer::Denied => Some(Reason::SaidNo),
+        JoinAnswer::Refused { .. } => Some(Reason::NoAddress),
+        JoinAnswer::Expired => Some(Reason::Ended),
+    };
+    Ok(because(reason, Json(answer)))
 }
 
 fn new_user_code() -> String {
@@ -1470,7 +1500,10 @@ async fn device_submit(
     if !is_own_form(&app, &headers) {
         return try_again();
     }
-    let unknown = || code_page("", Some("That code is not known here, or it has run out."));
+    let unknown = || {
+        let page = code_page("", Some("That code is not known here, or it has run out."));
+        because(Reason::UnknownCode, page)
+    };
     let Some(user_code) = read_user_code(&form.user_code) else {
         return unknown();
     };

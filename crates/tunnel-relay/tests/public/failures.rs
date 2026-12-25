@@ -13,7 +13,7 @@ use tunnel_exit_node::connector::Asked;
 
 use crate::{
     addresses,
-    sign_in::{Attempt, CLI, location, text},
+    sign_in::{Attempt, CLI, text},
     support::{Answer, Deployment, Host, Tenant},
 };
 
