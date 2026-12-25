@@ -37,7 +37,8 @@ prints, not left to a reader to infer:
                separate authority's offline approval and online service help
   portability  every binary's dynamic dependencies are system libraries a
                clean machine of that OS has (ELF DT_NEEDED, Mach-O `otool -L`,
-               PE import table)
+               PE import table), and on Linux no executable imports a glibc
+               symbol newer than the npm addons' floor (E1-81)
 
 `--self-test` re-runs the checks against deliberately damaged copies of the
 unpacked archive and requires each to fail with its own witness, so a green
@@ -446,6 +447,36 @@ def elf_needed(path: Path) -> list[str]:
     return names
 
 
+# The npm addons' floor (napi.yml builds them in manylinux_2_28). A host that
+# can load an addon must be able to run these executables (E1-81).
+GLIBC_FLOOR = (2, 28)
+
+
+def elf_glibc_versions(path: Path) -> set[tuple[int, ...]]:
+    """Every GLIBC_x.y symbol version the file's own headers require."""
+    data = path.read_bytes()
+    (shoff,) = struct.unpack_from("<Q", data, 0x28)
+    shentsize, shnum = struct.unpack_from("<HH", data, 0x3A)
+    sections = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * shentsize) for i in range(shnum)]
+    versions = set()
+    for _, kind, _, _, offset, _, link, count, _, _ in sections:
+        if kind != 0x6FFFFFFE:  # SHT_GNU_verneed
+            continue
+        strings, need = sections[link][4], offset
+        for _ in range(count):
+            _, entries, _, first, following = struct.unpack_from("<HHIII", data, need)
+            entry = need + first
+            for _ in range(entries):
+                _, _, _, name, next_entry = struct.unpack_from("<IHHII", data, entry)
+                start = strings + name
+                text = data[start:data.index(b"\0", start)].decode()
+                if re.fullmatch(r"GLIBC_[0-9]+(\.[0-9]+)+", text):
+                    versions.add(tuple(map(int, text[6:].split("."))))
+                entry += next_entry
+            need += following
+    return versions
+
+
 def pe_imports(path: Path) -> list[str]:
     data = path.read_bytes()
     (pe,) = struct.unpack_from("<I", data, 0x3C)
@@ -503,10 +534,12 @@ def non_system(dependencies: list[str], target_os: str) -> list[str]:
     return [d for d in dependencies if not d.startswith(MACOS_SYSTEM_PREFIXES)]
 
 
-def check_portability(root: Path, target: str, reader=read_dependencies) -> Result:
-    """`reader` is the dependency reader; the self-test wraps the real one."""
+def check_portability(root: Path, target: str, reader=read_dependencies,
+                      glibc=elf_glibc_versions) -> Result:
+    """`reader` and `glibc` read the headers; the self-test wraps the real ones."""
     target_os, _ = target_os_arch(target)
     total = 0
+    newest = (0,)
     for name in binaries_for(target):
         binary = root / "bin" / exe(target, name)
         try:
@@ -521,8 +554,23 @@ def check_portability(root: Path, target: str, reader=read_dependencies) -> Resu
             return fail("portability", "non-system-dependency",
                         f"bin/{exe(target, name)} needs {bad}, which a clean {target_os} machine lacks")
         total += len(dependencies)
+        if target_os != "linux":
+            continue
+        versions = glibc(binary)
+        if not versions:
+            return fail("portability", "no-glibc-versions-read",
+                        f"read no glibc symbol versions from bin/{name}; the parser saw nothing")
+        if max(versions) > GLIBC_FLOOR:
+            return fail("portability", "glibc-too-new",
+                        f"bin/{name} needs glibc {dotted(max(versions))}, above {dotted(GLIBC_FLOOR)}")
+        newest = max(newest, *versions)
+    floor = f"; newest glibc symbol {dotted(newest)}" if target_os == "linux" else ""
     return Result("portability", True, f"{len(binaries_for(target))} binaries, {total} dynamic "
-                                       f"dependencies, all provided by a clean {target_os} system")
+                                       f"dependencies, all provided by a clean {target_os} system{floor}")
+
+
+def dotted(version: tuple[int, ...]) -> str:
+    return ".".join(map(str, version))
 
 
 def run_checks(root: Path, archive: Path, checksum: Path, target: str, sha: str | None,
@@ -692,6 +740,15 @@ def controls(root: Path, archive: Path, checksum: Path, target: str,
             return found + [planted] if binary.name == exe(target, "tunnel-exit-node") else found
         return check_portability(root, target, reader=reader)
     expect("a planted import the clean OS lacks", "non-system-dependency", planted_import)
+
+    def newer_glibc(tmp):
+        if target_os_arch(target)[0] != "linux":
+            return None
+
+        def glibc(binary):
+            return elf_glibc_versions(binary) | ({(2, 39)} if binary.name == "tunnel-deadman" else set())
+        return check_portability(root, target, glibc=glibc)
+    expect("a symbol newer than the glibc floor (E1-81)", "glibc-too-new", newer_glibc)
     return out
 
 

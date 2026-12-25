@@ -22,6 +22,25 @@ def elf(machine: int) -> bytes:
     return bytes(header)
 
 
+def elf_needing(*versions: str) -> bytes:
+    """An ELF file with only a string table and one version-needs section."""
+    strings = b"\0libc.so.6\0" + b"".join(v.encode() + b"\0" for v in versions)
+    needs = struct.pack("<HHIII", 1, len(versions), 1, 16, 0)
+    name = 11
+    for index, version in enumerate(versions):
+        last = index == len(versions) - 1
+        needs += struct.pack("<IHHII", 0, 0, 2 + index, name, 0 if last else 16)
+        name += len(version) + 1
+    data = bytearray(elf(62)) + strings + needs
+    struct.pack_into("<Q", data, 0x28, len(data))
+    struct.pack_into("<HH", data, 0x3A, 64, 3)
+    at = 64 + len(strings)
+    for row in ((0,) * 10, (0, 3, 0, 0, 64, len(strings), 0, 0, 1, 0),
+                (0, 0x6FFFFFFE, 0, 0, at, len(needs), 1, 1, 8, 0)):
+        data += struct.pack("<IIQQQQIIQQ", *row)
+    return bytes(data)
+
+
 def macho(cpu: int) -> bytes:
     return b"\xcf\xfa\xed\xfe" + struct.pack("<I", cpu) + bytes(56)
 
@@ -108,6 +127,26 @@ class VerifierTests(unittest.TestCase):
             self.assertTrue(v.WINDOWS_REDISTRIBUTABLE.match(name), name)
         for name in ("KERNEL32.dll", "ntdll.dll", "api-ms-win-crt-runtime-l1-1-0.dll"):
             self.assertFalse(v.WINDOWS_REDISTRIBUTABLE.match(name), name)
+
+    def test_linux_executables_stay_within_the_addons_glibc_floor(self):
+        target = "x86_64-unknown-linux-gnu"
+        binaries = self.dir / "bin"
+        binaries.mkdir()
+
+        def verdict(*versions):
+            for name in v.binaries_for(target):
+                (binaries / name).write_bytes(elf_needing("GLIBC_2.17"))
+            (binaries / "tunnel-relay").write_bytes(elf_needing(*versions))
+            return v.check_portability(self.dir, target, reader=lambda *_: ["libc.so.6"])
+
+        # Numeric order, not text order: 2.4 is older than 2.28.
+        accepted = verdict("GLIBC_2.4", "GLIBC_2.2.5", "GLIBC_2.28", "GCC_4.2.0")
+        self.assertTrue(accepted.ok, accepted.summary)
+        self.assertIn("2.28", accepted.summary)
+        for version in ("GLIBC_2.29", "GLIBC_2.39", "GLIBC_2.28.1", "GLIBC_3.0"):
+            with self.subTest(version=version):
+                self.assertEqual(verdict("GLIBC_2.4", version).witness, "glibc-too-new")
+        self.assertEqual(verdict("GCC_4.2.0").witness, "no-glibc-versions-read")
 
     def test_the_layout_controls_go_red_as_planted(self):
         # docs/tasks.md M6-C216: `--self-test` runs only in release.yml, on
