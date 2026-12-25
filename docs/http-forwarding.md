@@ -689,6 +689,26 @@ the socket is idle. The owner keeps at most one such wake per session.
 An expired wait stays expired even when rotation or an outstanding ACK
 keeps the stream in the table.
 
+#### Proof that nothing ran
+
+The caller's `execution` is `not_dispatched` only when one side can prove
+that no handler started (task row M6-C821).
+
+- **Relay.** The stream ended before the relay sequenced any request byte
+  or FIN to the exit. The relay publishes the proof itself, so the caller
+  gets it even when the exit never answers.
+- **Exit.** A call that uses a reserved opening has its shape, body and live
+  grant checked before the exit claims the handler. A failure or a lapse in
+  those checks is `not_dispatched`. The exit checks the grant once more just
+  before the handler runs. A failure there is `dispatched`.
+- **A lapse after the first grant** queues a bare RESET (`4001` or `4006`). If
+  the exchange then proves that no handler ran, the exit sends one
+  `RESULT_STATUS` after that RESET. It sends none when a handler started,
+  when it already sent one, or when the control queue has no room. The owner
+  applies the 500 ms limit above to both reasons.
+
+Without proof the outcome stays `unknown`. Nothing retries the call.
+
 A prior status, local RESET, cancellation, response bytes or response
 FIN rules out this wait. It also never starts on a synthetic owner
 RESET or a filesystem stream. The owner cannot know whether the exit

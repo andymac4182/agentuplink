@@ -49,10 +49,11 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tunnel_http_bridge::{
     BridgeConfig, CarrierClosed, CarrierEvent, CarrierReader, CarrierWriter, ExchangeReport,
-    Execution, FrameSender, GatewayError, HANDOFF_CAPACITY, InboundEnd, OutboundEnd, Outcome,
-    PauseController, PauseSignal, Profile, QueueStats, ResetDetail, ResetNotifier, ResetSignal,
-    SignaledReset, begin_paused, channel, detail_from_reason, detail_from_status, pump_inbound,
-    pump_outbound, rejection_response, reset_reason_for, reset_signal_pair,
+    Execution, FrameSender, GatewayError, HANDOFF_CAPACITY, InboundEnd, Origin, OutboundEnd,
+    Outcome, PauseController, PauseSignal, Profile, QueueStats, ResetDetail, ResetNotifier,
+    ResetSignal, SignaledReset, begin_paused, channel, detail_from_reason, detail_from_status,
+    gateway_status, pump_inbound, pump_outbound, rejection_response, reset_reason_for,
+    reset_signal_pair,
 };
 use tunnel_http_forward::HttpErrorCode;
 use tunnel_protocol::{ResultDetail, reset_reason};
@@ -2912,7 +2913,7 @@ async fn http_forward_route_inner(
                     .handle
                     .echo_cleanup_guard(key.clone(), stream_id, operation_id.clone(), None);
             let open_refusal = registration.base.open_refusal_handle();
-            let mut result_status = registration.result_status.clone();
+            let result_status = registration.result_status.clone();
             let (to_device_tx, to_device_rx, request_handoff) =
                 channel(registration.request_handoff_capacity);
             let (writer, reader, signal_task, freeze) =
@@ -2978,7 +2979,7 @@ async fn http_forward_route_inner(
                 &response,
                 matches!(opening, HttpOpening::FixedPost(_)),
                 &open_refusal,
-                &mut result_status,
+                &result_status,
             )
             .await
             {
@@ -3041,20 +3042,19 @@ fn large_reply_length<B>(response: &axum::http::Response<B>) -> Option<u64> {
 /// stream: the connector's refusal of its OPEN, or proof that nothing ran.
 ///
 /// The writer or a bare RESET can end the exchange before that explanation
-/// arrives. Only an uncertain write is worth a short wait for it. Without
-/// proof the answer stays `unknown`, and nothing here retries a call.
+/// arrives. Only an uncertain write is worth a short wait for it. A refusal
+/// is the better answer because it can carry a retry hint, so proof that
+/// nothing ran does not end that wait. Without either the answer stays
+/// `unknown`, and nothing here retries a call.
 async fn explain_interruption<B>(
     response: &axum::http::Response<B>,
     fixed_post: bool,
     open_refusal: &crate::actor::StreamOpenRefusal,
-    result_status: &mut watch::Receiver<Option<ResultDetail>>,
+    result_status: &watch::Receiver<Option<ResultDetail>>,
 ) -> Option<Response> {
     let uncertain = interrupted_with_unknown_outcome(response);
     let refusal = if uncertain && fixed_post {
-        tokio::select! {
-            refusal = open_refusal.wait(RESULT_STATUS_GRACE) => refusal,
-            _ = result_status.wait_for(Option::is_some) => open_refusal.get().copied(),
-        }
+        open_refusal.wait(RESULT_STATUS_GRACE).await
     } else {
         open_refusal.get().copied()
     };
@@ -3063,7 +3063,7 @@ async fn explain_interruption<B>(
     }
     let detail = not_dispatched(result_status).filter(|_| uncertain)?;
     Some(gateway_error(
-        response.status(),
+        gateway_status(Origin::Upstream, detail.code, detail.execution),
         detail.code.as_str(),
         detail.execution.as_str(),
     ))
@@ -5489,16 +5489,16 @@ mod interruption_tests {
     async fn proof_within_the_grace_answers_an_uncertain_write_and_later_proof_does_not() {
         for (delay_ms, explained) in [(0, true), (100, true), (600, false)] {
             let refusal = crate::actor::StreamOpenRefusal::default();
-            let (publish, mut result_status) = watch::channel(None);
+            let (publish, result_status) = watch::channel(None);
             let head = interrupted(Execution::Unknown);
-            let answer = explain_interruption(&head, true, &refusal, &mut result_status);
+            let answer = explain_interruption(&head, true, &refusal, &result_status);
             let (answer, ()) = tokio::join!(answer, async {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 publish.send_replace(status(Execution::NotDispatched));
             });
             assert_eq!(answer.is_some(), explained, "{delay_ms} ms");
             if let Some(answer) = answer {
-                assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
+                assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
                 let body = body(answer).await;
                 assert_eq!(body["code"], "HTTP_STREAM_INTERRUPTED");
                 assert_eq!(body["execution"], "not_dispatched");
@@ -5518,9 +5518,9 @@ mod interruption_tests {
             // The device's own head is never replaced.
             (axum::http::Response::new(()), Execution::NotDispatched),
         ] {
-            let (_publish, mut result_status) = watch::channel(status(reported));
+            let (_publish, result_status) = watch::channel(status(reported));
             assert!(
-                explain_interruption(&head, true, &refusal, &mut result_status)
+                explain_interruption(&head, true, &refusal, &result_status)
                     .await
                     .is_none()
             );
