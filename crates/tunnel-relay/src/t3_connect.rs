@@ -27,6 +27,7 @@ use crate::{
     HTTP_OPEN_SMALL_256_PENDING_PER_OWNER, HTTP_OPEN_SMALL_256_STREAMS, HttpForwardExport,
     HttpForwardExports, HttpOpenProfile, Relay, RelayLimits, RelayOptions, RunningRelay,
     ServeConfig,
+    config::PublicEdge,
     health::ReadinessChecks,
     http,
     provisioning::{activate_first_incarnation, load_config, tls_material},
@@ -67,6 +68,26 @@ fn key_proof(config: &ServiceConfig, state: &State) -> Result<DeviceKeyProofConf
         state.device_ca_pem().as_bytes(),
         [config.relay_host()],
     )?)
+}
+
+fn edge_exports() -> Result<HttpForwardExports, StartupError> {
+    let (profile_id, profile, bridge) = t3_connect_server::edge_profile()?;
+    Ok(HttpForwardExports::new().with_profile(
+        profile_id,
+        HttpForwardExport::new(Arc::new(profile), bridge),
+    )?)
+}
+
+/// What a clustered relay must know of the edge that every relay has.
+///
+/// # Errors
+/// As [`start`].
+pub fn public_edge(config: &ServeConfig) -> Result<PublicEdge, StartupError> {
+    let state = load_state(service_config(config)?)?;
+    Ok(PublicEdge {
+        verifier: Arc::new(t3_connect_server::edge_verifier(&state)?),
+        exports: edge_exports()?,
+    })
 }
 
 /// Start a relay that has no listener of its own, for T3 Connect alone.
@@ -150,7 +171,7 @@ pub async fn start_with_store(
 ) -> Result<Service, StartupError> {
     let t3_connect = service_config(config)?;
     let state = load_state(t3_connect)?;
-    let (profile_id, profile, bridge) = t3_connect_server::edge_profile()?;
+    let peer = running.peer_runtime();
     let mut limits = RelayLimits::default();
     config.apply_limits(&mut limits);
     // T3 Connect decides itself which client may have how many streams.
@@ -163,20 +184,17 @@ pub async fn start_with_store(
         catalog.clone(),
         Arc::new(t3_connect_server::edge_verifier(&state)?),
         limits.clone(),
+        peer.clone(),
         None,
         None,
-        None,
-        Some(HttpForwardExports::new().with_profile(
-            profile_id,
-            HttpForwardExport::new(Arc::new(profile), bridge),
-        )?),
+        Some(edge_exports()?),
         ReadinessChecks::default(),
     );
     let devices = http::device_router_with_key_proof(
         running.handle.clone(),
         Some(catalog.clone()),
         limits,
-        None,
+        peer,
         None,
         Some(key_proof(t3_connect, &state)?),
     )?;

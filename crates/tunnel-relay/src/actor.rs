@@ -23382,6 +23382,12 @@ impl RunningRelay {
         self.embedded.as_ref()
     }
 
+    /// The runtime that reaches the other relays of a cluster.
+    #[cfg(feature = "t3-connect")]
+    pub(crate) fn peer_runtime(&self) -> Option<Arc<crate::PeerRuntime>> {
+        self.peer_runtime.clone()
+    }
+
     /// A handle on this relay's readiness: what its `GET /readyz` answers,
     /// read from the same state by the same function.  It stays valid, and
     /// keeps answering, for as long as it is held.
@@ -24008,6 +24014,7 @@ impl Relay {
                         .device_control_attach_barrier
                         .clone()
                         .map(|barrier| (barrier, options.limits.operation_timeout)),
+                    options.public_edge.clone(),
                 );
                 let (policy, handler) = peer_runtime.server_components(owner_callback);
                 let server = PeerServer::new_with_pin_provider(

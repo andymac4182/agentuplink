@@ -3937,12 +3937,14 @@ pub fn peer_ingress_handler_with_http_forward(
         local_boot_id,
         http_forward,
         None,
+        None,
     )
 }
 
 /// The ordinary peer callback with the existing bounded, one-shot fixture
 /// barrier also available at forwarded HELLO registration. Production callers
 /// supply `None`; no admission check or registration policy is bypassed.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn peer_ingress_handler_with_control_attach_barrier(
     handle: RelayHandle,
     catalog: SharedCatalog,
@@ -3951,6 +3953,7 @@ pub(crate) fn peer_ingress_handler_with_control_attach_barrier(
     local_boot_id: String,
     http_forward: Option<crate::http::forward::HttpForwardExports>,
     control_attach_barrier: Option<(Arc<ControlAttachBarrier>, Duration)>,
+    public_edge: Option<crate::config::PublicEdge>,
 ) -> impl PeerIngressHandler {
     move |request: InboundPeerRequest| {
         let handle = handle.clone();
@@ -3960,6 +3963,17 @@ pub(crate) fn peer_ingress_handler_with_control_attach_barrier(
         let local_boot_id = local_boot_id.clone();
         let http_forward = http_forward.clone();
         let control_attach_barrier = control_attach_barrier.clone();
+        // The verifier decides; the token only says which one to ask.
+        let edge = match &request.envelope().request {
+            InternalRequest::ConsumerStreams(stream) => public_edge
+                .as_ref()
+                .filter(|edge| edge.verifier.names_key_of(stream.bearer.token())),
+            _ => None,
+        };
+        let (oidc, http_forward) = match edge {
+            Some(edge) => (edge.verifier.clone(), Some(edge.exports.clone())),
+            None => (oidc, http_forward),
+        };
         async move {
             handle_peer_ingress(
                 request,

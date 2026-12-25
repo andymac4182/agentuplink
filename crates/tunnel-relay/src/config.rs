@@ -224,10 +224,24 @@ pub struct RelayOptions {
     pub cluster: Option<ClusterConfig>,
     pub limits: RelayLimits,
     pub oidc: Arc<OidcVerifier>,
+    /// Lets the public edge of every relay in the cluster reach this one's
+    /// devices.  `None` when no relay of the deployment has such an edge.
+    pub public_edge: Option<PublicEdge>,
     pub challenge_interval: Duration,
     pub owner_lease: Duration,
     pub rotation: RotationConfig,
     pub shutdown: CancellationToken,
+}
+
+/// The identity a relay's own public edge calls with, and what it may open.
+///
+/// Every relay of a deployment derives the same one from its shared state.
+/// An owner knows it on the private peer path only: consumer listeners never
+/// take it, and it opens nothing but its own profiles.
+#[derive(Clone)]
+pub struct PublicEdge {
+    pub verifier: Arc<OidcVerifier>,
+    pub exports: crate::HttpForwardExports,
 }
 
 impl RelayOptions {
@@ -239,6 +253,7 @@ impl RelayOptions {
             cluster: None,
             limits: RelayLimits::default(),
             oidc,
+            public_edge: None,
             challenge_interval: Duration::from_secs(2),
             owner_lease: Duration::from_secs(30),
             rotation: RotationConfig::default(),
@@ -1492,9 +1507,9 @@ impl ServeConfig {
                 "[t3_connect] opens a listener, and [embedded] is for a relay that opens none",
             ));
         }
-        if self.cluster.is_some() {
+        if self.cluster.is_some() && !self.has_own_listeners() {
             return Err(ConfigError::Invalid(
-                "[t3_connect] is for a single relay and cannot be combined with [cluster]",
+                "[t3_connect] with [cluster] needs the relay's own listeners",
             ));
         }
         if self.has_own_listeners() {

@@ -15,7 +15,7 @@ use crate::{
 };
 
 /// The settings a relay's own listeners need.  The files are not read here.
-const OWN_LISTENERS: &str = r#"
+pub const OWN_LISTENERS: &str = r#"
 oidc_issuer = "https://issuer.example.test/"
 oidc_audience = ["relay"]
 oidc_jwks_path = "/not/read"
@@ -41,8 +41,14 @@ fn device_listener() -> [String; 3] {
     [leaf.pem(), key.serialize_pem(), ca.pem()]
 }
 
-/// The relay that `serve` runs for a configuration with its own listeners.
-pub async fn start_relay(config: &ServeConfig, catalog: Arc<RedisCatalog>) -> RunningRelay {
+/// What a relay with its own listeners starts with.
+pub struct Listeners {
+    pub options: RelayOptions,
+    pub consumer: Arc<rustls::ServerConfig>,
+    pub devices: Arc<rustls::ServerConfig>,
+}
+
+pub fn listeners(config: &ServeConfig) -> Listeners {
     let pem = SigningKey::generate_pem().expect("a key");
     let public = SigningKey::from_pem(&pem).expect("a key").public();
     let key = ApprovedJwk::from_ed25519_der("own", public.as_bytes()).expect("a key");
@@ -64,15 +70,32 @@ pub async fn start_relay(config: &ServeConfig, catalog: Arc<RedisCatalog>) -> Ru
         key.as_bytes(),
         ca.as_bytes(),
     );
-    let bind = async || TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    Listeners {
+        options: RelayOptions::new(Arc::new(provider)),
+        consumer: consumer.expect("consumer TLS"),
+        devices: devices.expect("device TLS"),
+    }
+}
+
+pub async fn bind() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").await.expect("bind")
+}
+
+/// The relay that `serve` runs for a configuration with its own listeners.
+pub async fn start_relay(config: &ServeConfig, catalog: Arc<RedisCatalog>) -> RunningRelay {
+    let Listeners {
+        options,
+        consumer,
+        devices,
+    } = listeners(config);
     config
         .start(
-            RelayOptions::new(Arc::new(provider)),
+            options,
             catalog,
             bind().await,
             bind().await,
-            consumer.expect("consumer TLS"),
-            devices.expect("device TLS"),
+            consumer,
+            devices,
         )
         .await
         .expect("relay")

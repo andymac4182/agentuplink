@@ -45,10 +45,15 @@ WebSockets, streaming and large bodies pass through unchanged. The stream
 service dials one fixed loopback address on the device. The caller cannot
 choose it.
 
-Inside the relay a public request is a principal of its own kind, `public`, that
-names the tenant and the address. It is not an OIDC token. The owner of the
-device checks the address in the catalog again, so a clustered relay can pass
-a public request to the owner as it does any other.
+The edge calls the relay's own consumer routes with a short-lived credential
+that it signs itself. Its key is derived from the shared `state_dir`, so every
+relay of a cluster recognises it. No public or consumer listener accepts it.
+When a request arrives at a relay that does not own the device, that relay
+forwards it as it does any other. The owner then verifies the credential and
+checks the grant in the catalog again, and allows only the byte-stream
+profile.
+
+Limits on clients and hosts are counted by each relay, not across the cluster.
 
 The edge sets `x-forwarded-for`, `x-forwarded-proto`, `x-forwarded-host` and
 `x-agent-uplink-request`, an opaque ID, and removes any the client sent.

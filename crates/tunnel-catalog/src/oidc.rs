@@ -371,6 +371,17 @@ impl OidcVerifier {
         Ok(claims)
     }
 
+    /// Whether `token` says that one of this verifier's keys signed it.  It
+    /// chooses between verifiers and proves nothing.
+    #[must_use]
+    pub fn names_key_of(&self, token: &str) -> bool {
+        token.len() <= self.config.max_token_bytes
+            && self.signing_key_id(token).is_ok_and(|(kid, _)| {
+                self.current_key_snapshot()
+                    .is_ok_and(|snapshot| snapshot.keys.iter().any(|key| key.kid == kid))
+            })
+    }
+
     /// Every configured scope must be present.
     fn require_configured_scopes(&self, claims: &ValidatedClaims) -> Result<(), OidcError> {
         if self

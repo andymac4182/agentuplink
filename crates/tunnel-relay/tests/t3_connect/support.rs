@@ -58,19 +58,19 @@ use crate::{cloudfront, provider::Provider};
 
 pub const DOMAIN: &str = "t3.test";
 pub const ENVIRONMENT_ID: &str = "env-one";
-const INCARNATION: &str = "test-1";
+pub const INCARNATION: &str = "test-1";
 
 /// A relay that serves nothing but T3 Connect, and who runs it.
 pub struct Deployment {
     pub directory: PathBuf,
     pub provider: Provider,
     pub operator: Operator,
-    address: SocketAddr,
+    pub address: SocketAddr,
     /// Leads to the relay whatever name is asked for, so that no test name
     /// has to resolve.
-    proxy: String,
+    pub proxy: String,
     running: Option<(Service, RunningRelay)>,
-    config: ServeConfig,
+    pub config: ServeConfig,
     redis: String,
     client_tls: Arc<rustls::ClientConfig>,
     /// The certificates of the CloudFront in front, if there is one.
@@ -81,7 +81,7 @@ pub struct Deployment {
 
 /// A port that stays free until a relay binds it, and between two of them.
 /// Systems give outgoing connections and port 0 only higher ones.
-fn free_port() -> u16 {
+pub fn free_port() -> u16 {
     static NEXT: AtomicU16 = AtomicU16::new(20_000);
     loop {
         let port = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -92,11 +92,14 @@ fn free_port() -> u16 {
     }
 }
 
-async fn start_proxy(to: u16) -> String {
+/// A proxy that leads to each port in turn, as a load balancer does.
+pub async fn start_proxy(to: Vec<u16>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let address = listener.local_addr().expect("address");
     tokio::spawn(async move {
+        let mut ports = to.into_iter().cycle();
         while let Ok((mut client, _)) = listener.accept().await {
+            let to = ports.next().expect("a port");
             tokio::spawn(async move {
                 let mut head = Vec::new();
                 while !head.ends_with(b"\r\n\r\n") {
@@ -236,7 +239,7 @@ state_dir = "{directory}/state"
             directory,
             provider,
             operator: Operator::new(t3_connect, store, catalog),
-            proxy: start_proxy(port).await,
+            proxy: start_proxy(vec![port]).await,
             address: SocketAddr::from(([127, 0, 0, 1], port)),
             running: None,
             config,
@@ -274,11 +277,17 @@ state_dir = "{directory}/state"
         self.viewer.send_replace(Some(address));
     }
 
+    /// Connections of its own to what the relays share.
+    pub async fn shared(&self) -> (Arc<RedisCatalog>, Store) {
+        let (catalog, store) = open(&self.redis, &self.config.redis_namespace).await;
+        (Arc::new(catalog), store)
+    }
+
     pub fn relay(&self) -> &RunningRelay {
         &self.running.as_ref().expect("it runs").1
     }
 
-    async fn stop_relay(&mut self) {
+    pub async fn stop_relay(&mut self) {
         if let Some((service, relay)) = self.running.take() {
             service.shutdown().await;
             relay.shutdown().await.expect("relay stops");
@@ -367,7 +376,7 @@ subjects = ["ann", "bob"]
         self.dial_at(self.address, name).await
     }
 
-    async fn dial_at(
+    pub async fn dial_at(
         &self,
         address: SocketAddr,
         name: &str,

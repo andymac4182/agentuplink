@@ -27,6 +27,13 @@ fn a_relay_has_it_only_when_asked() {
 }
 
 #[test]
+fn a_clustered_relay_may_serve_it() {
+    let config = example("m7-cluster-relay.toml") + T3_CONNECT;
+    let config = ServeConfig::parse(&config).expect("with T3 Connect");
+    assert!(config.t3_connect.is_some() && config.cluster.is_some());
+}
+
+#[test]
 fn a_relay_may_serve_nothing_else() {
     let alone = example("t3-connect-relay.toml");
     let config = ServeConfig::parse(&alone).expect("the example");
@@ -56,11 +63,6 @@ fn a_relay_may_serve_nothing_else() {
 
 #[test]
 fn what_it_cannot_be_combined_with_is_said_before_anything_starts() {
-    let cluster = refusal(&(example("m7-cluster-relay.toml") + T3_CONNECT));
-    assert!(
-        cluster.contains("cannot be combined with [cluster]"),
-        "{cluster}"
-    );
     let relay = example("m1-relay.toml");
     let embedded = format!("{relay}\n[embedded]\nrelay_hostnames = [\"relay.example.test\"]\n");
     assert!(refusal(&(embedded + T3_CONNECT)).contains("[embedded]"));

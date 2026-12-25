@@ -58,7 +58,7 @@ const parts = {
     name: 'Relay core',
     ours: 'The same relay that serves Agent Uplink\'s other services. It holds the tunnel sessions and passes each stream to the right machine.',
     theirs: 'Cloudflare Tunnel.',
-    differs: 'T3 Connect runs on a single relay. It can\'t be combined with a cluster, so an upgrade or a failure of that relay interrupts it.',
+    differs: 'T3 Connect runs on one relay or on a cluster. In a cluster, each relay counts its own limits, and a host whose relay stops connects again through another.',
   },
   redis: {
     name: 'Redis',
@@ -403,7 +403,6 @@ const comparison = [
 const missing = [
   ['Sign-in from T3\'s published apps', 'Their server is fixed when T3 builds them. See <a href="#apps">which apps work</a>.'],
   ['Push notifications and Live Activities', 'Devices register and the app shows activity, but nothing is sent to Apple or Google.'],
-  ['More than one relay', 'T3 Connect and a relay cluster can\'t be combined yet.'],
   ['Changing the signing key without linking again', 'T3 can move machines to a new key. Here every machine of that tenant is linked again.'],
   ['Where a join request came from', 'Always shown as unknown.'],
   ['T3 Chat plans, mobile telemetry and Clerk\'s account-deletion webhook', 'These calls answer 501.'],

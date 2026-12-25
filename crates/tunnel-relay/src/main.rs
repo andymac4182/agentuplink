@@ -957,7 +957,12 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
     let Some(oidc) = oidc else {
         return start_t3_connect_alone(&config, redis_catalog, continuity).await;
     };
-    let options = RelayOptions::new(oidc);
+    #[cfg_attr(not(feature = "t3-connect"), allow(unused_mut))]
+    let mut options = RelayOptions::new(oidc);
+    #[cfg(feature = "t3-connect")]
+    if config.cluster.is_some() && config.t3_connect.is_some() {
+        options.public_edge = Some(tunnel_relay::t3_connect::public_edge(&config).map_err(boxed)?);
+    }
     let consumer_listener = TcpListener::bind(config.consumer_bind).await?;
     let device_listener = TcpListener::bind(config.device_bind).await?;
     // M6-C155: an open-file limit below what the listeners can hold turns a
@@ -1018,9 +1023,20 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
         if let Some(listener) = metrics_listener {
             start_metrics(&relay.running, listener);
         }
+        #[cfg(feature = "t3-connect")]
+        let t3_connect = match start_t3_connect(&config, &relay.running, redis_catalog).await {
+            Ok(service) => service,
+            Err(error) => {
+                // The other relays must see this one leave.
+                let _ = relay.shutdown().await;
+                return Err(error);
+            }
+        };
         return Ok(Serving::Cluster(ClusterServing {
             relay,
             rekey_trigger,
+            #[cfg(feature = "t3-connect")]
+            t3_connect,
         }));
     }
     let running = config
@@ -1044,6 +1060,23 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
     single(&config, running, redis_catalog, continuity).await
 }
 
+/// Start T3 Connect beside a running relay, if it is configured.
+#[cfg(feature = "t3-connect")]
+async fn start_t3_connect(
+    config: &ServeConfig,
+    running: &tunnel_relay::RunningRelay,
+    catalog: Arc<RedisCatalog>,
+) -> Result<Option<t3_connect_server::Service>, Box<dyn Error>> {
+    if config.t3_connect.is_none() {
+        return Ok(None);
+    }
+    let service = tunnel_relay::t3_connect::start(config, running, catalog)
+        .await
+        .map_err(boxed)?;
+    eprintln!("tunnel-relay T3 Connect listening: {}", service.address());
+    Ok(Some(service))
+}
+
 /// Start what a relay without `[cluster]` runs beside its listeners.
 #[cfg_attr(
     not(feature = "t3-connect"),
@@ -1056,16 +1089,7 @@ async fn single(
     continuity: Option<(RedisCatalog, Duration)>,
 ) -> Result<Serving, Box<dyn Error>> {
     #[cfg(feature = "t3-connect")]
-    let t3_connect = match &config.t3_connect {
-        Some(_) => {
-            let service = tunnel_relay::t3_connect::start(config, &running, catalog)
-                .await
-                .map_err(boxed)?;
-            eprintln!("tunnel-relay T3 Connect listening: {}", service.address());
-            Some(service)
-        }
-        None => None,
-    };
+    let t3_connect = start_t3_connect(config, &running, catalog).await?;
     let continuity = continuity.map(|(catalog, interval)| {
         eprintln!(
             "tunnel-relay Redis restart continuity: interval_seconds={}",
@@ -1294,6 +1318,8 @@ impl RekeyTrigger {
 struct ClusterServing {
     relay: ClusterRelay,
     rekey_trigger: RekeyTrigger,
+    #[cfg(feature = "t3-connect")]
+    t3_connect: Option<t3_connect_server::Service>,
 }
 
 impl ClusterServing {
@@ -1301,6 +1327,8 @@ impl ClusterServing {
         let Self {
             relay,
             mut rekey_trigger,
+            #[cfg(feature = "t3-connect")]
+            t3_connect,
         } = self;
         let shutdown = relay.shutdown_token();
         // The relay's own shutdown token takes the same drain as a stop
@@ -1324,11 +1352,13 @@ impl ClusterServing {
                 StopSignal::Terminate
             }
         };
-        drain_unless_interrupted(
-            stop,
-            first,
-            async move { relay.shutdown().await.map_err(boxed) },
-        )
+        drain_unless_interrupted(stop, first, async move {
+            #[cfg(feature = "t3-connect")]
+            if let Some(t3_connect) = t3_connect {
+                t3_connect.shutdown().await;
+            }
+            relay.shutdown().await.map_err(boxed)
+        })
         .await?;
         match requested {
             Some(requested) => {

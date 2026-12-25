@@ -638,7 +638,7 @@ row in [the task tracker](tasks.md).
 | T3 Chat link | 501. It is a private agreement between T3's services. An app that is refused a machine at the limit still suggests a paid T3 Chat plan, which changes nothing here. |
 | Mobile telemetry, Clerk's account-deletion webhook | 501. Unlink a deleted user's machines first. |
 | Moving hosts to a new mint key | No manifests. |
-| A clustered relay | `[t3_connect]` and `[cluster]` together are refused at startup. T3 Connect keeps nothing in memory that matters, but a cluster's relays pass each other only requests that their one OIDC provider and one set of profiles know, and the edge's are neither. |
+| Limits across a cluster | Each relay counts its own clients and streams, so a cluster of two allows twice as many. Every relay needs `[t3_connect]` with the same `domain`, and the same files in `state_dir`. |
 | A limit on a tenant's hosts altogether | Only one for each account. A tenant with `any_user` can take the places of others' devices. |
 | Connectors of a suspended tenant, or of someone who was taken off | They stay connected and count against `max_devices`, but nothing is sent to them. |
 | Adding a second passkey by yourself, or getting back in without one | An operator invites the person again. |

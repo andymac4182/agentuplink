@@ -56,7 +56,7 @@ pub use config::{
     HTTP_OPEN_SMALL_256_PENDING_OPERATIONS, HTTP_OPEN_SMALL_256_PENDING_PER_OWNER,
     HTTP_OPEN_SMALL_256_STREAMS, HttpForwardServeConfig, HttpOpenProfile,
     MAX_PENDING_OPERATIONS_PER_OWNER_CEILING, OidcJwksSource, PrivateEndpointPolicyConfig,
-    RecoveryConfig, RelayLimits, RelayOptions, ServeConfig,
+    PublicEdge, RecoveryConfig, RelayLimits, RelayOptions, ServeConfig,
 };
 pub use consumer_write_diagnostics::{
     ConsumerIngressKind, ConsumerWriteDiagnosticSnapshot, ConsumerWriteScope,

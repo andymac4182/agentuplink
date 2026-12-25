@@ -7,6 +7,8 @@
 mod beside;
 #[path = "t3_connect/cloudfront.rs"]
 mod cloudfront;
+#[path = "t3_connect/cluster.rs"]
+mod cluster;
 #[path = "t3_connect/config.rs"]
 mod config;
 #[path = "t3_connect/links.rs"]
