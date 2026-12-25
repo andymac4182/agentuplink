@@ -27,6 +27,7 @@ use std::{
 };
 use uuid::Uuid;
 
+mod addresses;
 #[cfg(feature = "fleet-fixture")]
 mod fleet_fixture;
 mod group_rebuild;
@@ -37,6 +38,7 @@ mod recovery_scanner;
 mod recovery_schema;
 mod renewals;
 mod service_owners;
+pub use addresses::{AddressAccess, AddressAddition, MAX_ADDRESS_NAME, PublicAddress};
 use lane::{AuthorityLane, LaneGroup, RebindScope};
 pub(crate) use lane::{
     CONTINUITY_MISMATCH, NAMESPACE_UNBOUND, PERSISTENCE_UNSOUND, RUN_BINDING_CHANGED,
@@ -3119,12 +3121,15 @@ impl Catalog for RedisCatalog {
                     self.owner_key(self.configured_incarnation()?, tenant_id, device_id),
                     self.owner_epoch_key(tenant_id, device_id),
                     self.catalog_generation_key(),
+                    self.address_key(tenant_id, device_id),
+                    self.addresses_index(tenant_id),
                 ],
                 &[
                     self.prefix.clone(),
                     tenant_id.to_string(),
                     device_id.to_string(),
                     at_us.to_string(),
+                    self.address_names(tenant_id),
                 ],
             )
             .await?;
@@ -4953,11 +4958,29 @@ commit_generation(KEYS[2], next_generation, group_index)
 return {'ok', next_revision}
 "#;
 
+/// KEYS[1] device, [2] its credentials, [3] its grants, [4] owner, [5] owner
+/// epoch, [6] generation, [7] its public address, [8] the tenant's addresses.
+/// ARGV[1] namespace prefix, [2] tenant, [3] device, [4] now, [5] what the
+/// keys of the tenant's address names start with.  A device that never joined
+/// has version 0.
 const SCRIPT_REVOKE_DEVICE_BODY: &str = r#"
 local function h(key, field)
   return redis.call('HGET', key, field) or ''
 end
-if h(KEYS[1], 'device_id') == '' then return {'none'} end
+local address_name = h(KEYS[7], 'name')
+local function end_address()
+  if address_name == '' then return end
+  redis.call('DEL', KEYS[7], ARGV[5] .. address_name)
+  redis.call('SREM', KEYS[8], ARGV[3])
+end
+if h(KEYS[1], 'device_id') == '' then
+  if address_name == '' then return {'none'} end
+  local next_generation, group_index = advance_generation(KEYS[6])
+  if not next_generation then return {'overflow'} end
+  end_address()
+  commit_generation(KEYS[6], next_generation, group_index)
+  return {'ok', '0'}
+end
 local device_version = decimal_increment(h(KEYS[1], 'device_version'))
 local owner_epoch = decimal_increment(redis.call('GET', KEYS[5]) or h(KEYS[1], 'owner_epoch'))
 local next_generation, group_index = advance_generation(KEYS[6])
@@ -4980,6 +5003,7 @@ end
 for _, grant_key in ipairs(grants) do
   redis.call('HSET', grant_key, 'revision', next_revisions[grant_key], 'active', '0', 'revoked_at_us', ARGV[4])
 end
+end_address()
 return {'ok', device_version}
 "#;
 

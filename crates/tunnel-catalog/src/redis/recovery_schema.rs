@@ -271,6 +271,11 @@ enum DurableHashClass {
         device: String,
         service: String,
     },
+    /// A public address, which may be there before its device.
+    Address {
+        tenant: String,
+        device: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -299,6 +304,9 @@ enum DurableSetClass {
         tenant: String,
         device: String,
     },
+    Addresses {
+        tenant: String,
+    },
     ExitNodeGroup {
         tenant: String,
         service: String,
@@ -311,8 +319,18 @@ const MAX_RELAY_BEACON_VALUE_BYTES: usize = 128;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum DurableStringClass {
-    Fingerprint { fingerprint: String },
-    Epoch { tenant: String, device: String },
+    Fingerprint {
+        fingerprint: String,
+    },
+    Epoch {
+        tenant: String,
+        device: String,
+    },
+    /// A public address's name, holding its device.
+    AddressName {
+        tenant: String,
+        name: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -431,6 +449,9 @@ struct CatalogFacts {
     services: HashSet<(String, String, String)>,
     grants: HashSet<(String, String, String, String)>,
     grant_keys: HashSet<String>,
+    /// The name of each device's public address, and the other way around.
+    addresses: HashMap<(String, String), String>,
+    address_names: HashMap<(String, String), String>,
     /// Expected members derived from the raw service capabilities.  This is
     /// deliberately independent of service/device active flags and of the
     /// service type: recovery validates the durable index against the catalog
@@ -554,6 +575,11 @@ pub(super) fn validate_observed_catalog_with_limits(
                         {
                             return Err(SnapshotSchemaError::DuplicateKey);
                         }
+                    }
+                    DurableStringClass::AddressName { tenant, name } => {
+                        facts
+                            .address_names
+                            .insert((tenant.clone(), name.clone()), value.to_owned());
                     }
                 }
             }
@@ -781,6 +807,30 @@ fn classify_key(prefix: &str, key: &str) -> Result<ParsedClass, SnapshotSchemaEr
         }));
     }
 
+    if let Some(tail) = rest.strip_prefix("address:") {
+        let parts = exact_parts(tail, 2)?;
+        return Ok(ParsedClass::DurableHash(DurableHashClass::Address {
+            tenant: uuid_component(&parts[0])?,
+            device: uuid_component(&parts[1])?,
+        }));
+    }
+
+    if let Some(tail) = rest.strip_prefix("idx:addresses:") {
+        return one_uuid(tail)
+            .map(|tenant| ParsedClass::DurableSet(DurableSetClass::Addresses { tenant }));
+    }
+    if let Some(tail) = rest.strip_prefix("idx:address:") {
+        let parts = exact_parts(tail, 2)?;
+        if !super::addresses::is_address_name(&parts[1]) {
+            return Err(SnapshotSchemaError::MalformedKey);
+        }
+        return Ok(ParsedClass::DurableString(
+            DurableStringClass::AddressName {
+                tenant: uuid_component(&parts[0])?,
+                name: parts[1].clone(),
+            },
+        ));
+    }
     if let Some(tail) = rest.strip_prefix("idx:memberships:") {
         return one_uuid(tail)
             .map(|tenant| ParsedClass::DurableSet(DurableSetClass::Memberships { tenant }));
@@ -905,6 +955,7 @@ fn classify_key(prefix: &str, key: &str) -> Result<ParsedClass, SnapshotSchemaEr
         || rest.starts_with("credential:")
         || rest.starts_with("service:")
         || rest.starts_with("grant:")
+        || rest.starts_with("address:")
     {
         return Err(SnapshotSchemaError::MalformedKey);
     }
@@ -1061,6 +1112,11 @@ fn validate_class_value(
             } else {
                 Ok(())
             }
+        }
+        ParsedClass::DurableString(DurableStringClass::AddressName { .. }) => {
+            uuid_component(string_value(observed)?)
+                .map(drop)
+                .map_err(|_| SnapshotSchemaError::InvalidValue)
         }
         ParsedClass::DurableString(DurableStringClass::Epoch { .. }) => {
             parse_u64(string_value(observed)?)?;
@@ -1245,6 +1301,39 @@ fn validate_durable_hash_fields(
             bool_field(fields, "active")?;
             optional_i64_field(fields, "revoked_at_us")?;
         }
+        DurableHashClass::Address { .. } => {
+            use super::addresses::{
+                AddressAccess, is_account, is_address_name, is_hold, is_origin,
+            };
+            exact_fields(
+                fields,
+                &[
+                    "tenant_id",
+                    "device_id",
+                    "name",
+                    "account",
+                    "origin_host",
+                    "origin_port",
+                    "access",
+                    "hold",
+                    "generation",
+                    "created_at_us",
+                ],
+            )?;
+            uuid_field(fields, "tenant_id")?;
+            uuid_field(fields, "device_id")?;
+            let port = field(fields, "origin_port")?.parse().unwrap_or(0);
+            if !is_address_name(field(fields, "name")?)
+                || !is_account(field(fields, "account")?)
+                || !is_origin(field(fields, "origin_host")?, port)
+                || !is_hold(field(fields, "hold")?)
+                || AddressAccess::parse(field(fields, "access")?).is_none()
+            {
+                return Err(SnapshotSchemaError::InvalidValue);
+            }
+            parse_u64(field(fields, "generation")?)?;
+            parse_i64(field(fields, "created_at_us")?)?;
+        }
     }
     Ok(())
 }
@@ -1390,6 +1479,15 @@ fn collect_durable_hash_facts(
                 return Err(SnapshotSchemaError::InvalidRelationship);
             }
         }
+        DurableHashClass::Address { tenant, device } => {
+            if field(fields, "tenant_id")? != tenant || field(fields, "device_id")? != device {
+                return Err(SnapshotSchemaError::InvalidRelationship);
+            }
+            facts.addresses.insert(
+                (tenant.clone(), device.clone()),
+                field(fields, "name")?.to_owned(),
+            );
+        }
     }
     Ok(())
 }
@@ -1461,6 +1559,17 @@ fn validate_index_members(
             for member in members {
                 let device = uuid_component(member)?;
                 if !facts.devices.contains(&(tenant.clone(), device)) {
+                    return Err(SnapshotSchemaError::Orphan);
+                }
+            }
+        }
+        DurableSetClass::Addresses { tenant } => {
+            if !facts.tenants.contains(tenant) {
+                return Err(SnapshotSchemaError::Orphan);
+            }
+            for member in members {
+                let device = uuid_component(member)?;
+                if !facts.addresses.contains_key(&(tenant.clone(), device)) {
                     return Err(SnapshotSchemaError::Orphan);
                 }
             }
@@ -1633,6 +1742,21 @@ fn validate_catalog_relationships(
     }
     for (fingerprint, credential_key) in &facts.credential_fingerprints {
         if facts.fingerprint_indexes.get(fingerprint) != Some(credential_key) {
+            return Err(SnapshotSchemaError::Orphan);
+        }
+    }
+    for ((tenant, device), name) in &facts.addresses {
+        require_member(
+            &facts.indexes,
+            &format!("{prefix}idx:addresses:{tenant}"),
+            device,
+        )?;
+        if facts.address_names.get(&(tenant.clone(), name.clone())) != Some(device) {
+            return Err(SnapshotSchemaError::InvalidRelationship);
+        }
+    }
+    for ((tenant, name), device) in &facts.address_names {
+        if facts.addresses.get(&(tenant.clone(), device.clone())) != Some(name) {
             return Err(SnapshotSchemaError::Orphan);
         }
     }
@@ -2411,6 +2535,63 @@ mod tests {
             validate_observed_catalog(PREFIX, &malformed),
             Err(SnapshotSchemaError::MalformedKey)
         );
+    }
+
+    fn address_catalog(device: &str, name: &str) -> Vec<ObservedRedisKey> {
+        let mut keys = base_catalog();
+        keys.push(hash(
+            &format!("address:{TENANT_A}:{device}"),
+            &[
+                ("tenant_id", TENANT_A),
+                ("device_id", device),
+                ("name", name),
+                ("account", "someone"),
+                ("origin_host", "127.0.0.1"),
+                ("origin_port", "3773"),
+                ("access", "service"),
+                ("hold", ""),
+                ("generation", "1"),
+                ("created_at_us", "1"),
+            ],
+        ));
+        keys.push(set(&format!("idx:addresses:{TENANT_A}"), &[device]));
+        keys.push(ObservedRedisKey::string(
+            format!("{PREFIX}idx:address:{TENANT_A}:{name}"),
+            -1,
+            device,
+        ));
+        keys
+    }
+
+    #[test]
+    fn a_public_address_is_durable_with_or_without_its_device() {
+        const ABSENT: &str = "00000000-0000-4000-8000-000000000099";
+        let before = validate_observed_catalog(PREFIX, &base_catalog()).expect("baseline");
+        for device in [DEVICE, ABSENT] {
+            let snapshot = validate_observed_catalog(PREFIX, &address_catalog(device, "laptop"))
+                .expect("an address");
+            assert_eq!(snapshot.durable_key_count(), before.durable_key_count() + 3);
+        }
+    }
+
+    #[test]
+    fn a_public_address_and_its_name_must_agree() {
+        let complete = address_catalog(DEVICE, "laptop");
+        // Without the record, its index or its name.
+        for missing in 1..=3 {
+            let mut keys = complete.clone();
+            keys.remove(complete.len() - missing);
+            assert!(validate_observed_catalog(PREFIX, &keys).is_err());
+        }
+        let mut other = complete.clone();
+        let last = other.len() - 1;
+        other[last] = ObservedRedisKey::string(
+            format!("{PREFIX}idx:address:{TENANT_A}:another"),
+            -1,
+            DEVICE,
+        );
+        assert!(validate_observed_catalog(PREFIX, &other).is_err());
+        assert!(validate_observed_catalog(PREFIX, &address_catalog(DEVICE, "Not-A-Name")).is_err());
     }
 
     #[test]
