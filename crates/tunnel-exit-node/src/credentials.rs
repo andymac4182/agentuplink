@@ -1419,7 +1419,8 @@ impl fmt::Display for CredentialError {
             ),
             Self::CertificateRefused(error) => write!(
                 formatter,
-                "client certificate was refused by the TLS stack: {error}"
+                "client certificate was refused by the TLS stack: {error}{}",
+                enrol_again_advice(error)
             ),
             Self::CertificateExpired { not_after_unix } => write!(
                 formatter,
@@ -1460,7 +1461,8 @@ impl fmt::Display for CredentialError {
             ),
             Self::Tls(error) => write!(
                 formatter,
-                "could not build strict TLS configuration: {error}"
+                "could not build strict TLS configuration: {error}{}",
+                enrol_again_advice(error)
             ),
             Self::Provision(error) => {
                 write!(formatter, "could not create credential request: {error}")
@@ -1510,6 +1512,23 @@ impl From<CredentialError> for io::Error {
     }
 }
 
+/// What to do about a credential that is not ML-DSA-65, for the messages
+/// that report it. A key cannot change algorithm, so a new certificate for
+/// the old key does not help: the device needs a new key as well.
+fn enrol_again_advice(error: &str) -> &'static str {
+    if error.contains("require ML-DSA-65") {
+        ". This device's key or certificate uses an older algorithm, which a direct relay \
+         connection no longer accepts, and a new certificate for the same key will not help. \
+         Enrol the device again with a new key: in a new profile directory run \
+         `tunnel-exit-node credentials create --config client.toml --csr-out device.csr`, \
+         have the operator sign device.csr, then run `tunnel-exit-node credentials import \
+         --config client.toml --certificate device-cert.pem --server-ca relay-ca.pem` and \
+         start `connect` with that profile"
+    } else {
+        ""
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1519,6 +1538,30 @@ mod tests {
     use x509_parser::{
         certification_request::X509CertificationRequest, pem::parse_x509_pem, prelude::FromDer,
     };
+
+    #[test]
+    fn an_older_algorithm_is_reported_with_what_to_do() {
+        let policy = tunnel_identity::validate_ml_dsa_65_certificate_chain(&[
+            rcgen::generate_simple_self_signed(vec!["device.example.test".to_owned()])
+                .expect("a classical certificate")
+                .cert
+                .der()
+                .clone(),
+        ])
+        .expect_err("a classical certificate is refused")
+        .to_string();
+        for message in [
+            CredentialError::Tls(policy.clone()).to_string(),
+            CredentialError::CertificateRefused(policy.clone()).to_string(),
+        ] {
+            assert!(message.contains("require ML-DSA-65"), "{message}");
+            assert!(message.contains("Enrol the device again"), "{message}");
+            assert!(message.contains("credentials create --config"), "{message}");
+        }
+        // Any other TLS failure keeps its own words.
+        let other = CredentialError::Tls("no certificates found".to_owned()).to_string();
+        assert!(!other.contains("Enrol"), "{other}");
+    }
 
     #[test]
     fn in_memory_device_csr_is_signed_matches_key_and_names_device() {
