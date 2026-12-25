@@ -139,8 +139,8 @@ enable)
 # t3-connect begin
 max_devices_per_user = 64
 EOF
-        # Without it, the relay is down from a restart of Redis on, such as an
-        # upgrade of its package, until someone rebinds the namespace.
+        # Without it, a relay whose Redis restarts is down until someone rebinds
+        # the namespace.
         without_t3 "$config" | grep -q '^redis_restart_continuity_seconds' ||
             echo 'redis_restart_continuity_seconds = 5'
         echo '# t3-connect end'

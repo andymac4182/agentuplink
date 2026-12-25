@@ -363,6 +363,7 @@ node scripts/t3-connect/managed.mjs ../t3code
 
 No phone, app screen or MDM is part of it.
 
-Not tested: CloudFront itself, a public deployment, a
-commercial provider, a real Clerk application, a real browser or phone with a
+On the AWS demo, behind the real CloudFront, only its [first
+answers](../deploy/aws/t3-connect.md#what-was-tested) were tested. Nobody has signed
+in there. Not tested at all: a commercial provider, a real Clerk application, a real browser or phone with a
 passkey, and the web, desktop and mobile apps themselves.

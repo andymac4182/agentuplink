@@ -545,7 +545,7 @@ def _write_relay_config(
         + 'redis_tls_root_ca_path = "relay/redis/redis-ca.pem"\n'
         + 'redis_tls_client_cert_path = "relay/redis/redis-client-cert.pem"\n'
         + 'redis_tls_client_key_path = "relay/redis/redis-client-key.pem"\n'
-        # An upgrade of the host's packages restarts Redis whenever it likes.
+        # The relay goes on by itself when only Redis restarts.
         + "redis_restart_continuity_seconds = 5\n",
     )
     _write(root / "relay/relay.toml", text)

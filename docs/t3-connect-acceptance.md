@@ -17,6 +17,11 @@ software. No app has a screen there. Results are from 26 December 2026, a relay
 built from `7c38717d` and T3 Code `459857a9`; the copy ran `2bd98b22` and T3 Code
 `71e1e655`.
 
+T3 Connect answers on the AWS demo, behind the real CloudFront, since 26
+December. The [six questions](../deploy/aws/t3-connect-check.sh) put to it there
+passed: its addresses, what it refuses, and that a machine can open a WebSocket.
+None of them is a line of this list. Nobody has signed in there yet.
+
 ## Signing in
 
 | | Line | What proves it | AWS | Copy | Check |
@@ -79,13 +84,14 @@ long that took after the fault was over, in the check.
 | 24 | The server restarts: Redis and the relay | never | open | **no** | **no** |
 | 25 | An unattended package upgrade on the server | — | open | — | — |
 
-- **Line 23** needs `redis_restart_continuity_seconds` in `relay.toml`. The AWS demo
-  was set up without it, and an upgrade of the Redis package took it down from 24
-  to 26 December. `prepare.py` and `t3-connect.sh enable` set it now. A relay
-  that was set up before has to be given it.
+- **Line 23** needs `redis_restart_continuity_seconds` in `relay.toml`. `prepare.py`
+  and `t3-connect.sh enable` set it since 26 December. A relay that was set up
+  before has to be given it.
 - **Line 24** fails as M6-C82 in [tasks.md](tasks.md) says: a relay that starts
-  after Redis did cannot tell a restart from an older copy of the data. Until that
-  is solved, an operator runs `rebind-redis-run --redis-restarted-in-place`.
+  after Redis did cannot tell a restart from an older copy of the data. This took
+  the AWS demo down from 24 to 26 December, when an automatic upgrade restarted
+  both. The setting of line 23 does not help there. Until it is solved, an
+  operator runs `rebind-redis-run --redis-restarted-in-place`.
 
 ## Only the deployed relay or a real device can show
 

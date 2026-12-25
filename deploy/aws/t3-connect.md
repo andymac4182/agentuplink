@@ -4,8 +4,8 @@ This adds [T3 Connect](../../docs/t3-connect.md) to the [demo host](README.md):
 the same instance, relay and Redis, behind a CloudFront distribution of its
 own. People use it at `https://andymac4182.t3.agentuplink.dev`, and each linked
 machine gets a name like `https://….t3.agentuplink.dev`. No address has a
-port. Nothing here has run against AWS yet; [what was tested](#what-was-tested)
-says how far a local copy went.
+port. It runs there since 26 December 2026, and nobody has signed in yet; [what was
+tested](#what-was-tested) says what was seen there and what on a local copy.
 
 ```text
 apps, browsers, machines ── 443 ──> CloudFront ── 9444, with a client key ──> relay
@@ -277,7 +277,12 @@ aws acm delete-certificate --certificate-arn "$ORIGIN_CLIENT_ARN"
 
 ## What was tested
 
-Locally, on Linux, with none of it on AWS:
+On AWS, on 26 December, with the release from `4642aa7a`: the stack, the
+certificates, the security group, `enable`, the tenant, `t3-connect-check.sh`
+through the real CloudFront, and the demo's own check afterwards. The way back
+was not tried there.
+
+Locally, on Linux:
 
 - **The host's part of this page**, on 26 December, from the 17 December version
   (`b246d52d`, the last on record) to the release from `4642aa7a`. The copy of
@@ -302,5 +307,5 @@ Locally, on Linux, with none of it on AWS:
   after the index had been built.
 - **The template** passes `cfn-lint` 1.64.0.
 
-Left for the first run: CloudFront itself, ACM, IAM, the security group, the
-renewal, and the demo's own `[cloudfront]` listener beside the new one.
+Still open: the certificate's first renewal, the way back on the host, and
+[everything a person does](../../docs/t3-connect-acceptance.md).
