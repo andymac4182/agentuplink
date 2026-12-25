@@ -639,6 +639,8 @@ async fn whoever_is_put_out_is_out_at_once() {
     assert_eq!(seen.status, StatusCode::OK, "the machine is still linked");
 
     // The same person again, with their machine.
+    // A sign-in counts from the second after the one that ended the others.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     let mut phone = Phone::invited(&home, "home", "andy").await;
     let session = phone.session(&home).await;
     let machines = home.api("GET", "/v1/environments", &session, json!({}));
