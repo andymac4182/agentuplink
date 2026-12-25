@@ -150,7 +150,10 @@ class Container(unittest.TestCase):
         packets.inputs(stream, sources=packets.SOURCES + plan.SLOW_START_SOURCES)
         stream.seek(0)
         with tarfile.open(fileobj=stream) as archive:
-            self.assertEqual(archive.getnames()[-2:], list(plan.SLOW_START_SOURCES))
+            self.assertEqual(archive.getnames()[-4:], list(plan.SLOW_START_SOURCES))
+        # The first shapes the link and the second builds the container and judges.
+        self.assertTrue({"scripts/http-load-packets.py", "scripts/http_load_slow_start.py"}
+                        <= set(plan.SLOW_START_SOURCES))
 
     def test_a_queue_that_differs_from_the_plan_is_refused(self):
         netem = dict(kind="netem", handle="10:", packets=5, bytes=500, drops=3,
