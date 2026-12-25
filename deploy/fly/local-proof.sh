@@ -69,8 +69,19 @@ tcp_check() {
 echo "== images"
 # PROOF_SKIP_BUILD=1 runs images built elsewhere (RELAY_IMAGE, REDIS_IMAGE),
 # for example a deliberately broken one, to show a check can go red.
+# The relay reports the commit it was built from only when the build is told
+# one, and a build is told one only for a checkout that is exactly that commit.
+# So a clean checkout must report HEAD, and any other must report `unknown`.
+if [ -z "$(git -C "$repo" status --porcelain)" ]; then
+  expected_commit=$(git -C "$repo" rev-parse HEAD)
+else
+  expected_commit=unknown
+fi
 if [ "${PROOF_SKIP_BUILD:-0}" != 1 ]; then
-  docker build -q -f "$repo/deploy/fly/relay/Dockerfile" -t "$relay_image" "$repo" >/dev/null
+  build_commit=$expected_commit
+  [ "$build_commit" != unknown ] || build_commit=""
+  docker build -q -f "$repo/deploy/fly/relay/Dockerfile" -t "$relay_image" \
+    --build-arg "AGENTUPLINK_BUILD_COMMIT=$build_commit" "$repo" >/dev/null
   docker build -q -t "$redis_image" "$repo/deploy/fly/redis" >/dev/null
 fi
 # An image with no USER has no `User` key at all on newer Docker engines, and
@@ -293,6 +304,38 @@ wait_ready() {
 start_relay
 wait_ready || fail "relay never answered ready"
 ok "/readyz through the published consumer port: $(readyz)"
+# Which code is running: the binary, the image label, the first log line and
+# GET /version must all name one commit (deploy/check-deployment.py reads the
+# same answers from a live deployment).
+if [ "${PROOF_SKIP_BUILD:-0}" != 1 ]; then
+  version_body=$(curl -sS --max-time 3 --cacert "$pki/consumer-ca.pem" "https://127.0.0.1:$consumer_port/version")
+  reported=$(printf '%s' "$version_body" | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["name"] == "tunnel-relay" and d["version"], d; print(d["commit"])') \
+    || fail "/version did not answer the relay's version document: $version_body"
+  [ "$reported" = "$expected_commit" ] || fail "/version reports commit=$reported, expected $expected_commit"
+  # Captured first: under pipefail, `grep -q` closing the pipe early would
+  # fail the pipeline even though the line is there.
+  relay_log=$(docker logs "$relay" 2>&1)
+  printf '%s\n' "$relay_log" | grep "^tunnel-relay [^ ]* commit=$expected_commit starting\$" >/dev/null \
+    || fail "the relay's log does not name its commit (expected $expected_commit): $(printf '%s\n' "$relay_log" | head -n 3)"
+  set +e
+  image_check=$(python3 "$repo/deploy/check-deployment.py" --image "$relay_image" --expect HEAD --no-fetch 2>&1)
+  image_status=$?
+  set -e
+  if [ "$expected_commit" = unknown ]; then
+    [ "$image_status" = 1 ] || fail "check-deployment accepted an image built from an unclean checkout: $image_check"
+    ok "/version, the log and the image agree on commit=unknown, and check-deployment refuses it (the checkout has uncommitted paths)"
+  else
+    [ "$image_status" = 0 ] || fail "check-deployment refused the image: $image_check"
+    ok "/version, the log, the image label and the binary all name $expected_commit"
+  fi
+fi
+# The synthetic certificates last one day, so the relay must already be
+# warning about both listeners' certificates.
+for certificate in device_server consumer_server; do
+  docker logs "$relay" 2>&1 | grep -q "tunnel-relay certificate WARNING: certificate=$certificate .* state=expires_soon days_left=0\." \
+    || fail "no expiry warning for the $certificate certificate in the relay's log"
+done
+ok "the relay warns at start that its device and consumer certificates expire within a day"
 pid1=$(docker exec "$relay" sh -c 'sed -n "s/^Name:\t//p;s/^Uid:\t//p" /proc/1/status | tr "\t\n" "  "')
 echo "container PID 1: $pid1"
 case "$pid1" in "tunnel-relay 10001 "*) ;; *) fail "PID 1 is not tunnel-relay as uid 10001" ;; esac
@@ -654,4 +697,93 @@ start_relay
 wait_ready || fail "fresh relay did not become ready on the rebound Redis namespace"
 echo "a fresh relay on the restarted Redis: $(docker inspect -f 'running={{.State.Running}} exit={{.State.ExitCode}}' "$relay")"
 docker logs "$relay" 2>&1 | grep -v '^{' | tail -3
+
+echo "== failures a deploy can meet: each is refused or reported by name, with no secret in the output"
+# run_once NAME ENV-FILE [NETWORK]: one relay container that is expected to
+# exit; prints nothing, leaves its output in $work/NAME.log and its exit
+# status in $once_status.
+run_once() {
+  once_name=$1 once_env=$2 once_network=${3:-$net}
+  docker rm -f "$prefix-provision" >/dev/null 2>&1 || true
+  set +e
+  timeout_run 90 docker run --name "$prefix-provision" --memory 256m --network "$once_network" \
+    --env-file "$once_env" "$relay_image" serve > "$work/$once_name.log" 2>&1
+  once_status=$?
+  set -e
+  docker rm -f "$prefix-provision" >/dev/null 2>&1 || true
+  if grep -q -e "$redis_password" -e "PRIVATE KEY" "$work/$once_name.log"; then
+    fail "$once_name: the relay's output contains a secret"
+  fi
+}
+timeout_run() { # SECONDS COMMAND...: a bound that does not depend on GNU timeout
+  python3 -c 'import subprocess, sys
+try:
+    sys.exit(subprocess.run(sys.argv[2:], timeout=int(sys.argv[1])).returncode)
+except subprocess.TimeoutExpired:
+    sys.exit(124)' "$@"
+}
+env_with() { # OUTPUT NAME VALUE: relay.env with one variable replaced
+  { grep -v "^$2=" "$work/relay.env"; printf '%s=%s\n' "$2" "$3"; } > "$1"
+}
+
+# 1. A second relay process where the first already holds the ports (an old
+#    process that was never stopped). It must refuse to start, and the relay
+#    that is serving must stay ready.
+run_once port-bound "$work/relay.env" "container:$relay"
+[ "$once_status" = 1 ] || { cat "$work/port-bound.log"; fail "a relay started although its ports were taken (exit $once_status)"; }
+grep -q -i "address already in use\|address in use" "$work/port-bound.log" \
+  || { cat "$work/port-bound.log"; fail "the port conflict is not named"; }
+sleep 2
+[ "$(readyz)" = '{"status":"ready"}' ] || fail "the serving relay stopped being ready after another process failed to bind"
+ok "port already bound: the second relay exits 1 naming the address in use, and the serving relay stays ready"
+docker stop -t 60 "$relay" >/dev/null
+docker rm "$relay" >/dev/null
+
+# 2. The wrong Redis password (a mistyped or stale secret).
+env_with "$work/wrong-password.env" AT_REDIS_URL "rediss://:$(openssl rand -hex 24)@agentuplink-redis.internal:6379/0"
+run_once wrong-password "$work/wrong-password.env"
+[ "$once_status" = 1 ] || { cat "$work/wrong-password.log"; fail "a relay started with the wrong Redis password (exit $once_status)"; }
+ok "wrong Redis password: exit 1 ($(grep -v "^tunnel-relay .* starting$" "$work/wrong-password.log" | tail -1 | cut -c1-160))"
+
+# 3. Redis unreachable when the relay starts.
+# printf, so this file holds no URL with a password in it for the secret scan to find.
+env_with "$work/no-redis.env" AT_REDIS_URL "$(printf 'rediss://%s@no-such-redis.internal:6379/0' ":$redis_password")"
+run_once no-redis "$work/no-redis.env"
+[ "$once_status" = 1 ] || { cat "$work/no-redis.log"; fail "a relay started without Redis (exit $once_status)"; }
+ok "Redis unreachable at start: exit 1 ($(grep -v "^tunnel-relay .* starting$" "$work/no-redis.log" | tail -1 | cut -c1-160))"
+
+# 4. A secret that is not what its name says.
+env_with "$work/bad-secret.env" AT_DEVICE_TLS_KEY_B64 "not base64!"
+run_once bad-secret "$work/bad-secret.env"
+[ "$once_status" = 1 ] || fail "the entrypoint accepted a secret that is not base64"
+grep -q "secret AT_DEVICE_TLS_KEY_B64 is not valid base64" "$work/bad-secret.log" || fail "the bad secret is not named"
+grep -v '^AT_OIDC_JWKS_B64=' "$work/relay.env" > "$work/missing-secret.env"
+run_once missing-secret "$work/missing-secret.env"
+[ "$once_status" = 1 ] || fail "the entrypoint started without a required secret"
+grep -q "secret AT_OIDC_JWKS_B64 is not set" "$work/missing-secret.log" || fail "the missing secret is not named"
+ok "a malformed secret and a missing secret: the entrypoint exits 1 naming the variable"
+
+# 5. An expired certificate. The relay cannot refuse it without refusing to
+#    restart during an incident, so it starts, says so in a line nobody can
+#    miss, and a client is refused; the metric and the alert rule carry the
+#    same fact to whoever is not reading the log.
+direct_openssl x509 -req -in "$pki/consumer-server.csr" -CA "$pki/consumer-ca.pem" -CAkey "$pki/consumer-ca-key.pem" \
+  -CAcreateserial -not_before 20200101000000Z -not_after 20200102000000Z \
+  -extfile "$pki/consumer-server.ext" -out "$pki/consumer-server-expired.pem"
+env_with "$work/expired.env" AT_CONSUMER_TLS_CERT_CHAIN_B64 "$(b64 "$pki/consumer-server-expired.pem")"
+docker run -d --name "$relay" --memory 256m --network "$net" --env-file "$work/expired.env" \
+  -p "127.0.0.1:$consumer_port:8443" -p "127.0.0.1:$device_port:9443" "$relay_image" >/dev/null
+for _ in $(seq 1 100); do
+  docker logs "$relay" 2>&1 | grep -q "tunnel-relay listening:" && break
+  sleep 0.2
+done
+docker logs "$relay" 2>&1 | grep -q "tunnel-relay certificate ERROR: certificate=consumer_server not_after=2020-01-02T00:00:00Z state=expired" \
+  || { docker logs "$relay" 2>&1 | tail -20; fail "the relay did not report its expired certificate"; }
+set +e
+expired_curl=$(curl -sS --max-time 5 --cacert "$pki/consumer-ca.pem" "https://127.0.0.1:$consumer_port/readyz" 2>&1)
+expired_status=$?
+set -e
+[ "$expired_status" != 0 ] || fail "a client accepted the expired certificate"
+case "$expired_curl" in *expired*) ;; *) fail "the client did not refuse the certificate as expired: $expired_curl" ;; esac
+ok "expired certificate: the relay logs ERROR state=expired for consumer_server, keeps running, and curl refuses it as expired"
 echo "proof complete nonce=$nonce"
