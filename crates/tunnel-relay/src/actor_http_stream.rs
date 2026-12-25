@@ -1095,8 +1095,10 @@ impl HttpStreamState {
     /// bytes or a response FIN exclude a first-grant failure. Never extend a
     /// deadline for a duplicate reset or create one for a synthetic reset.
     pub(super) fn begin_status_grace(&mut self, reason: u16) -> bool {
-        if reason != reset_reason::AUTHORIZATION_STALE
-            || self.status_grace != StatusGrace::Eligible
+        if !matches!(
+            reason,
+            reset_reason::AUTHORIZATION_STALE | reset_reason::AUTHORIZATION_EXPIRED
+        ) || self.status_grace != StatusGrace::Eligible
             || !self.cancel_needed()
             || self.send.reset_requested().is_some()
             || self.delivered_bytes != 0
@@ -2801,6 +2803,7 @@ mod tests {
             ("cancel", false),
             ("synthetic", false),
             ("status", false),
+            ("expired", true),
             ("other-reason", false),
         ] {
             let (mut http, watchers) = state();
@@ -2818,6 +2821,7 @@ mod tests {
                 "cancel" => http.note_cancel(),
                 "synthetic" => assert_eq!(http.accept_reset(stale), 0),
                 "status" => assert!(http.accept_status(detail.clone())),
+                "expired" => reason = reset_reason::AUTHORIZATION_EXPIRED,
                 "other-reason" => reason = reset_reason::ADAPTER_FAILURE,
                 _ => unreachable!(),
             }
