@@ -21,8 +21,8 @@ use tunnel_http_bridge::{
     FrameSender, Profile, QueueStats, channel, forward, serve,
 };
 use tunnel_http_forward::{
-    HttpVersion, Method, Occurrence, RecordDecoder, RecordEvent, RecordKind, RequestPolicy,
-    ResponsePolicy,
+    HttpVersion, Method, Occurrence, RECORD_HEADER_LEN, RecordDecoder, RecordEvent, RecordKind,
+    RequestPolicy, ResponsePolicy,
 };
 
 pub const REQUEST_LIMIT: u64 = 1024 * 1024;
@@ -311,7 +311,7 @@ impl TapLog {
 
 /// Total BODY payload bytes in a record stream.
 pub fn body_bytes(bytes: &[u8]) -> usize {
-    let mut decoder = RecordDecoder::new();
+    let mut decoder = RecordDecoder::new().with_body_zstd(true);
     let mut input = bytes;
     let mut total = 0;
     while let Ok(Some(event)) = decoder.decode(&mut input) {
@@ -322,8 +322,23 @@ pub fn body_bytes(bytes: &[u8]) -> usize {
     total
 }
 
+/// Total wire bytes of the BODY_ZSTD records in a record stream.
+pub fn zstd_wire_bytes(bytes: &[u8]) -> usize {
+    let mut decoder = RecordDecoder::new().with_body_zstd(true);
+    let mut input = bytes;
+    let mut total = 0;
+    while let Ok(Some(event)) = decoder.decode(&mut input) {
+        if let RecordEvent::Header(header) = event
+            && header.kind() == RecordKind::BodyZstd
+        {
+            total += RECORD_HEADER_LEN + header.payload_len() as usize;
+        }
+    }
+    total
+}
+
 pub fn record_kinds(bytes: &[u8]) -> Vec<RecordKind> {
-    let mut decoder = RecordDecoder::new();
+    let mut decoder = RecordDecoder::new().with_body_zstd(true);
     let mut input = bytes;
     let mut kinds = Vec::new();
     while let Ok(Some(event)) = decoder.decode(&mut input) {

@@ -11,6 +11,7 @@ use tunnel_http_forward::{
 };
 
 use crate::body::BodySender;
+use crate::body_zstd::Encoder;
 use crate::exchange::Exchange;
 use crate::progress::{self, BudgetClock, ProgressKind, WaitMark};
 use crate::stream::SendError;
@@ -68,12 +69,25 @@ async fn send_waiting(exchange: &Exchange, data: Bytes) -> Result<(), PumpError>
 /// Put header and payload in one bounded allocation. Both owner actors can
 /// transfer this allocation to replay. Splits at smaller credit windows are
 /// still handled by the queue and carry no record semantics.
-async fn send_body_records(exchange: &Exchange, data: Bytes) -> Result<(), PumpError> {
+///
+/// With an encoder, a chunk that compresses goes out as several records in
+/// one buffer, which is still one write and never longer than the plain one.
+async fn send_body_records(
+    exchange: &Exchange,
+    encoder: &mut Option<Encoder>,
+    data: Bytes,
+) -> Result<(), PumpError> {
     for (index, chunk) in data.chunks(MAX_BODY_PAYLOAD_LEN).enumerate() {
         // next_frame charged the first chunk. A single large body frame
         // can otherwise keep this pump busy for many ready queue writes.
         if index != 0 {
             tokio::task::consume_budget().await;
+        }
+        if let Some(encoder) = encoder
+            && let Some(records) = encoder.encode(exchange, chunk).await?
+        {
+            send(exchange, records).await?;
+            continue;
         }
         let mut record = Vec::new();
         encode_record(RecordKind::Body, chunk, &mut record)
@@ -92,6 +106,7 @@ pub(crate) async fn pump_body<B>(
     mut body: Pin<&mut B>,
     declared: Option<u64>,
     limit: u64,
+    mut encoder: Option<Encoder>,
 ) -> Result<(), PumpError>
 where
     B: Body<Data = Bytes>,
@@ -133,7 +148,7 @@ where
             return Err(PumpError::Source(HttpErrorCode::BodyLimit));
         }
         sent = total;
-        send_body_records(exchange, data).await?;
+        send_body_records(exchange, &mut encoder, data).await?;
     }
     if declared.is_some_and(|declared| declared != sent) {
         return Err(PumpError::Source(HttpErrorCode::LengthMismatch));
@@ -343,7 +358,9 @@ mod tests {
             crate::BridgeConfig::default().progress(),
         );
         let source = Bytes::from(vec![9; MAX_BODY_PAYLOAD_LEN + 17]);
-        send_body_records(&exchange, source).await.unwrap();
+        send_body_records(&exchange, &mut None, source)
+            .await
+            .unwrap();
         assert_eq!(stats.queued(), MAX_RECORD_LEN + RECORD_HEADER_LEN + 17);
         for len in [MAX_BODY_PAYLOAD_LEN, 17] {
             let Some(Frame::Data(data)) = rx.recv().await else {
@@ -375,9 +392,10 @@ mod tests {
             crate::BridgeConfig::default().progress(),
         );
         let source = Bytes::from(vec![0; RECORDS * MAX_BODY_PAYLOAD_LEN]);
+        let mut plain = None;
         let (result, ()) = tokio::join!(
             biased;
-            send_body_records(&exchange, source),
+            send_body_records(&exchange, &mut plain, source),
             async {
                 assert!(exchange.abort(HttpErrorCode::Cancelled).is_some());
             },

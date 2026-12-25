@@ -99,6 +99,7 @@ async fn retained_response(conflicting: bool) {
                     );
                     received = next;
                 }
+                Some(ResponseEvent::BodyZstd(_)) => panic!("compression is off"),
                 Some(ResponseEvent::End) => ends += 1,
                 None => assert!(input.is_empty()),
             }

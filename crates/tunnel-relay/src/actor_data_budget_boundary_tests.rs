@@ -798,7 +798,9 @@ fn request_bytes() -> Vec<u8> {
                 saw_head = true;
             }
             Some(RequestEvent::End) => saw_end = true,
-            Some(RequestEvent::Body(_)) => panic!("zero-length GET has no BODY"),
+            Some(RequestEvent::Body(_) | RequestEvent::BodyZstd(_)) => {
+                panic!("zero-length GET has no BODY")
+            }
             None => assert!(input.is_empty()),
         }
     }
@@ -868,6 +870,7 @@ fn response_bytes() -> Vec<u8> {
                     body_events += 1;
                     body_bytes += body.len();
                 }
+                Some(ResponseEvent::BodyZstd(_)) => panic!("compression is off"),
                 Some(ResponseEvent::End) => panic!("streaming response has no END"),
                 None => assert!(input.is_empty()),
             }

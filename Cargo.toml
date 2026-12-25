@@ -137,6 +137,9 @@ publish = false
 serde = { version = "1.0.230", features = ["derive"] }
 toml = "1.0"
 tunnel-core = { path = "crates/tunnel-core" }
+# Only tunnel-http-bridge uses this. `no_asm` keeps the shipped C code the same
+# as the code the sanitizers test.
+zstd = { version = "0.13.6", default-features = false, features = ["no_asm"] }
 
 # Share one cryptographic backend. The TLS listeners explicitly require
 # TLS 1.3. The managed Redis client can also negotiate TLS 1.2.
@@ -157,6 +160,10 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = "warn"
+
+# Unoptimized zstd is slow enough to distort test timing.
+[profile.dev.package.zstd-sys]
+opt-level = 3
 
 # Xcode strip can leave a misaligned LINKEDIT string pool that both Node and
 # Electron refuse to load. Keep the two loadable libraries intact even on a

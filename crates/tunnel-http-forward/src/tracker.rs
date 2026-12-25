@@ -38,7 +38,7 @@ impl RecordPosition {
             Self::Boundary => "boundary",
             Self::Header { .. } => "partial_header",
             Self::Payload {
-                kind: RecordKind::Body,
+                kind: RecordKind::Body | RecordKind::BodyZstd,
                 ..
             } => "partial_body",
             Self::Payload { .. } => "partial_head",
@@ -57,11 +57,11 @@ impl RecordPosition {
 pub struct TrackerSnapshot {
     /// HEAD records whose header was seen (complete or not).
     pub heads: u32,
-    /// BODY records whose header was seen.
+    /// BODY and BODY_ZSTD records whose header was seen.
     pub bodies: u64,
     /// END records seen.
     pub ends: u32,
-    /// BODY payload octets seen.
+    /// Their payload octets seen, compressed or not.
     pub body_bytes: u64,
     /// Every byte observed, headers included.
     pub total_bytes: u64,
@@ -96,7 +96,7 @@ impl RecordTracker {
                 let take = input.len().min((total - received) as usize);
                 // `take` fits in u32 because it is at most `total - received`.
                 let received = received + u32::try_from(take).unwrap_or(0);
-                if kind == RecordKind::Body {
+                if matches!(kind, RecordKind::Body | RecordKind::BodyZstd) {
                     self.snapshot.body_bytes = self.snapshot.body_bytes.saturating_add(take as u64);
                 }
                 input = &input[take..];
@@ -120,7 +120,9 @@ impl RecordTracker {
                 RecordKind::RequestHead | RecordKind::ResponseHead => {
                     self.snapshot.heads = self.snapshot.heads.saturating_add(1);
                 }
-                RecordKind::Body => self.snapshot.bodies = self.snapshot.bodies.saturating_add(1),
+                RecordKind::Body | RecordKind::BodyZstd => {
+                    self.snapshot.bodies = self.snapshot.bodies.saturating_add(1);
+                }
                 RecordKind::End => self.snapshot.ends = self.snapshot.ends.saturating_add(1),
             }
             if header.payload_len() > 0 {
@@ -216,6 +218,30 @@ mod tests {
         tracker.observe(&stream[8..]);
         assert_eq!(tracker.snapshot().position, RecordPosition::Boundary);
         assert_eq!(tracker.snapshot().body_bytes, 10);
+    }
+
+    #[test]
+    fn compressed_bodies_count_wire_bytes() {
+        let header = RecordHeader::new_body_zstd(16_384, 600).unwrap();
+        let mut stream = header.encode().to_vec();
+        stream.extend_from_slice(&[7; 600]);
+        encode_body(&[1; 5], &mut stream);
+        for split in 0..=stream.len() {
+            let mut tracker = RecordTracker::new();
+            tracker.observe(&stream[..split]);
+            let label = tracker.snapshot().position.label();
+            match split {
+                0 | 608 | 621 => assert_eq!(label, "boundary", "split {split}"),
+                1..8 | 609..616 => assert_eq!(label, "partial_header", "split {split}"),
+                _ => assert_eq!(label, "partial_body", "split {split}"),
+            }
+            tracker.observe(&stream[split..]);
+            let snapshot = tracker.snapshot();
+            assert_eq!((snapshot.bodies, snapshot.body_bytes), (2, 605));
+            assert_eq!(snapshot.total_bytes, stream.len() as u64);
+            assert_eq!(snapshot.position, RecordPosition::Boundary);
+            assert!(!snapshot.invalid);
+        }
     }
 
     #[test]

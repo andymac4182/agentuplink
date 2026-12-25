@@ -56,11 +56,26 @@ pub enum ResetOutcome {
     AlreadyTerminal,
 }
 
+/// Some compressed octets of one BODY_ZSTD record.  The reader has checked
+/// the header and counted `raw_len`; the caller checks and expands the
+/// payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ZstdFragment<'input> {
+    pub data: &'input [u8],
+    /// Original size of the whole record.
+    pub raw_len: u16,
+    /// Compressed size of the whole record.
+    pub payload_len: u32,
+    /// True for the fragment that completes the record.
+    pub record_done: bool,
+}
+
 /// A decoded request-direction event.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RequestEvent<'input> {
     Head(RequestHead),
     Body(&'input [u8]),
+    BodyZstd(ZstdFragment<'input>),
     End,
 }
 
@@ -69,12 +84,14 @@ pub enum RequestEvent<'input> {
 pub enum ResponseEvent<'input> {
     Head(ResponseHead),
     Body(&'input [u8]),
+    BodyZstd(ZstdFragment<'input>),
     End,
 }
 
 enum Raw<'input> {
     Head(Vec<u8>),
     Body(&'input [u8]),
+    BodyZstd(ZstdFragment<'input>),
     End,
 }
 
@@ -130,6 +147,10 @@ impl Core {
                 let error = match RecordKind::from_code(first) {
                     Ok(RecordKind::End) => CodecError::RepeatedEnd,
                     Ok(RecordKind::Body) => CodecError::BodyAfterEnd,
+                    Ok(RecordKind::BodyZstd) if self.decoder.accepts_body_zstd() => {
+                        CodecError::BodyAfterEnd
+                    }
+                    Ok(RecordKind::BodyZstd) => CodecError::DataAfterEnd,
                     Ok(kind) if kind == self.direction.head_kind() => CodecError::SecondHead,
                     Ok(_) => CodecError::WrongDirectionHead,
                     Err(_) => CodecError::DataAfterEnd,
@@ -160,6 +181,19 @@ impl Core {
                     self.received = received;
                     return Ok(Some(Raw::Body(data)));
                 }
+                // Already counted at the header, in original bytes.
+                RecordEvent::BodyZstd {
+                    header,
+                    data,
+                    record_done,
+                } => {
+                    return Ok(Some(Raw::BodyZstd(ZstdFragment {
+                        data,
+                        raw_len: header.raw_len(),
+                        payload_len: header.payload_len(),
+                        record_done,
+                    })));
+                }
             }
         }
     }
@@ -171,16 +205,25 @@ impl Core {
             (_, RecordKind::RequestHead | RecordKind::ResponseHead) if kind != head_kind => {
                 CodecError::WrongDirectionHead
             }
-            (Phase::AwaitHead, RecordKind::Body) => CodecError::BodyBeforeHead,
+            (Phase::AwaitHead, RecordKind::Body | RecordKind::BodyZstd) => {
+                CodecError::BodyBeforeHead
+            }
             (Phase::AwaitHead, RecordKind::End) => CodecError::EndBeforeHead,
             (Phase::AwaitHead, _) => return Ok(None),
             (Phase::Body, RecordKind::RequestHead | RecordKind::ResponseHead) => {
                 CodecError::SecondHead
             }
-            (Phase::Body, RecordKind::Body) => match self.check_body_record(header) {
-                Ok(()) => return Ok(None),
-                Err(error) => error,
-            },
+            (Phase::Body, RecordKind::Body | RecordKind::BodyZstd) => {
+                match self.check_body_record(header) {
+                    Ok(after) => {
+                        if kind == RecordKind::BodyZstd {
+                            self.received = after;
+                        }
+                        return Ok(None);
+                    }
+                    Err(error) => error,
+                }
+            }
             (Phase::Body, RecordKind::End) => match self.check_end() {
                 Ok(()) => {
                     self.phase = Phase::AwaitFin;
@@ -194,13 +237,14 @@ impl Core {
         Err(self.fail(error))
     }
 
-    fn check_body_record(&self, header: RecordHeader) -> Result<(), CodecError> {
+    /// The body total once this record is complete, in original bytes.
+    fn check_body_record(&self, header: RecordHeader) -> Result<u64, CodecError> {
         if self.zero_body {
             return Err(CodecError::BodyForbidden);
         }
         let after = self
             .received
-            .checked_add(u64::from(header.payload_len()))
+            .checked_add(u64::from(header.body_len()))
             .ok_or(CodecError::BodyLimitExceeded)?;
         if let Some(declared) = self.declared
             && after > declared
@@ -210,7 +254,7 @@ impl Core {
         if after > self.limit {
             return Err(CodecError::BodyLimitExceeded);
         }
-        Ok(())
+        Ok(after)
     }
 
     fn check_end(&self) -> Result<(), CodecError> {
@@ -266,13 +310,21 @@ impl Core {
 
 macro_rules! common_reader_methods {
     () => {
+        /// Accept BODY_ZSTD records. Off by default.
+        #[must_use]
+        pub fn with_body_zstd(mut self, enabled: bool) -> Self {
+            self.core.decoder = self.core.decoder.with_body_zstd(enabled);
+            self
+        }
+
         /// Current phase.
         #[must_use]
         pub const fn phase(&self) -> Phase {
             self.core.phase
         }
 
-        /// Body octets accepted so far.
+        /// Original body octets accepted so far.  A BODY_ZSTD record counts
+        /// in full at its header.
         #[must_use]
         pub const fn body_received(&self) -> u64 {
             self.core.received
@@ -349,6 +401,7 @@ impl RequestReader {
                 Some(RequestEvent::Head(head))
             }
             Some(Raw::Body(data)) => Some(RequestEvent::Body(data)),
+            Some(Raw::BodyZstd(fragment)) => Some(RequestEvent::BodyZstd(fragment)),
             Some(Raw::End) => Some(RequestEvent::End),
         })
     }
@@ -396,6 +449,7 @@ impl ResponseReader {
                 Some(ResponseEvent::Head(head))
             }
             Some(Raw::Body(data)) => Some(ResponseEvent::Body(data)),
+            Some(Raw::BodyZstd(fragment)) => Some(ResponseEvent::BodyZstd(fragment)),
             Some(Raw::End) => Some(ResponseEvent::End),
         })
     }

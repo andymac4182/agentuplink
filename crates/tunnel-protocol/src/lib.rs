@@ -23,8 +23,10 @@ pub const HTTP_WINDOW_CAPS: [(&str, usize); 4] = [
     ("http-window-max-64k-v1", 64 * 1024),
 ];
 
+pub mod http_body;
 pub mod http_open;
 pub mod http_window;
+pub use http_body::{HTTP_BODY_ZSTD_FEATURE, HTTP_BODY_ZSTD_KEY, HTTP_BODY_ZSTD_V1};
 pub use http_window::{
     HTTP_RESPONSE_GROWTH_FEATURE, HTTP_WINDOW_FRAMING_FEATURE, HTTP_WINDOW_LARGE_POOL_FEATURE,
     HttpWindow,

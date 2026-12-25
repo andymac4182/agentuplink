@@ -4,7 +4,7 @@
 use tunnel_http_forward::{
     CodecError, HeaderField, HttpVersion, Method, Occurrence, RecordDecoder, RecordEvent,
     RecordHeader, RequestEvent, RequestHead, RequestPolicy, RequestReader, ResponseEvent,
-    ResponseHead, ResponsePolicy, ResponseReader,
+    ResponseHead, ResponsePolicy, ResponseReader, ZstdFragment,
 };
 
 /// A JSON backslash-u escape prefix built without writing it literally.
@@ -187,11 +187,18 @@ pub enum Normal {
     Header(RecordHeader),
     Head(Vec<u8>),
     BodyRecord(Vec<u8>),
+    ZstdRecord(RecordHeader, Vec<u8>),
 }
 
 /// Decode `chunks` in order.  Returns normalized events and the first error.
 pub fn decode_chunks(chunks: &[&[u8]]) -> (Vec<Normal>, Option<CodecError>) {
-    let mut decoder = RecordDecoder::new();
+    decode_chunks_with(RecordDecoder::new(), chunks)
+}
+
+pub fn decode_chunks_with(
+    mut decoder: RecordDecoder,
+    chunks: &[&[u8]],
+) -> (Vec<Normal>, Option<CodecError>) {
     let mut events = Vec::new();
     let mut body = Vec::new();
     for chunk in chunks {
@@ -205,6 +212,17 @@ pub fn decode_chunks(chunks: &[&[u8]]) -> (Vec<Normal>, Option<CodecError>) {
                     body.extend_from_slice(data);
                     if record_done {
                         events.push(Normal::BodyRecord(std::mem::take(&mut body)));
+                    }
+                }
+                Ok(Some(RecordEvent::BodyZstd {
+                    header,
+                    data,
+                    record_done,
+                })) => {
+                    assert!(!data.is_empty(), "empty BODY_ZSTD fragment emitted");
+                    body.extend_from_slice(data);
+                    if record_done {
+                        events.push(Normal::ZstdRecord(header, std::mem::take(&mut body)));
                     }
                 }
                 Ok(None) => {
@@ -223,8 +241,40 @@ pub fn decode_chunks(chunks: &[&[u8]]) -> (Vec<Normal>, Option<CodecError>) {
 pub enum Flow<H> {
     Head(H),
     Body(Vec<u8>),
+    Zstd {
+        data: Vec<u8>,
+        raw_len: u16,
+        payload_len: u32,
+        done: bool,
+    },
     End,
     Fin,
+}
+
+/// Join the fragments of one BODY_ZSTD record, never of two.
+fn push_zstd<H>(flow: &mut Vec<Flow<H>>, fragment: ZstdFragment<'_>) {
+    assert!(!fragment.data.is_empty(), "empty BODY_ZSTD fragment");
+    if let Some(Flow::Zstd {
+        data,
+        raw_len,
+        payload_len,
+        done: done @ false,
+    }) = flow.last_mut()
+    {
+        assert_eq!(
+            (*raw_len, *payload_len),
+            (fragment.raw_len, fragment.payload_len)
+        );
+        data.extend_from_slice(fragment.data);
+        *done = fragment.record_done;
+    } else {
+        flow.push(Flow::Zstd {
+            data: fragment.data.to_vec(),
+            raw_len: fragment.raw_len,
+            payload_len: fragment.payload_len,
+            done: fragment.record_done,
+        });
+    }
 }
 
 fn push_body<H>(flow: &mut Vec<Flow<H>>, data: &[u8]) {
@@ -249,6 +299,7 @@ pub fn run_request(
             match reader.read(&mut input) {
                 Ok(Some(RequestEvent::Head(head))) => flow.push(Flow::Head(head)),
                 Ok(Some(RequestEvent::Body(data))) => push_body(&mut flow, data),
+                Ok(Some(RequestEvent::BodyZstd(fragment))) => push_zstd(&mut flow, fragment),
                 Ok(Some(RequestEvent::End)) => flow.push(Flow::End),
                 Ok(None) => break,
                 Err(error) => return (flow, Some(error)),
@@ -276,6 +327,7 @@ pub fn run_response(
             match reader.read(&mut input) {
                 Ok(Some(ResponseEvent::Head(head))) => flow.push(Flow::Head(head)),
                 Ok(Some(ResponseEvent::Body(data))) => push_body(&mut flow, data),
+                Ok(Some(ResponseEvent::BodyZstd(fragment))) => push_zstd(&mut flow, fragment),
                 Ok(Some(ResponseEvent::End)) => flow.push(Flow::End),
                 Ok(None) => break,
                 Err(error) => return (flow, Some(error)),

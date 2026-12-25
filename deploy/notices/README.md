@@ -60,6 +60,12 @@ has the two files of `hkdf` from its own repository and commit. The URLs say
 so. The MPL-2.0 crates are an exception in `deny.toml` that the owner decides
 on with that change; the bundle's manifest names their exact source on
 crates.io.
+`zstd-sys` 2.2.1 bundles the Zstandard 1.6.0 C source, which is offered under
+either a BSD license (`zstd/LICENSE`) or GPLv2 (`zstd/COPYING`). This project
+uses the BSD option. The crate's own bindings are BSD-3-Clause and
+BSD-2-Clause. The collector keeps all five files, `COPYING` included, so the
+bundle shows the whole upstream choice. No supplement is needed for `zstd`,
+`zstd-safe` or `zstd-sys`.
 
 Release archives use the same recursive collector and pinned supplement lookup.
 Their dependency inventory records the notice paths and supplement source URLs;

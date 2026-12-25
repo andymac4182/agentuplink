@@ -17,6 +17,7 @@ use tunnel_http_forward::{
 };
 
 use crate::body::{BodySender, ChannelBody};
+use crate::body_zstd::{Collector, Encoder};
 use crate::exchange::{Dir, Exchange};
 use crate::normalize;
 use crate::progress::{
@@ -326,6 +327,10 @@ where
     let method = ingress.head.method;
     let declared = ingress.head.body_length;
     let limit = profile.request.body_limit_for(&ingress.head);
+    // A WebSocket is not compressed: what a caller sends on one is masked, so
+    // it does not shrink.
+    let body_zstd = config.body_zstd() && !profile.request.opens_websocket(&ingress.head);
+    let encoder = Encoder::for_body(body_zstd, &parts.headers, declared);
     let (head, mut head_rx) = HeadSlot::new();
     let consumer = CancellationToken::new();
     let owner = Arc::new(Owner {
@@ -348,6 +353,7 @@ where
         ingress.record,
         body,
         (declared, limit),
+        encoder,
         method,
         profile,
         config,
@@ -407,6 +413,7 @@ async fn run<B>(
     head_record: Bytes,
     body: B,
     (declared, limit): (Option<u64>, u64),
+    encoder: Option<Encoder>,
     method: Method,
     profile: Arc<Profile>,
     config: BridgeConfig,
@@ -434,7 +441,7 @@ where
         }
         exchange.set_execution(Execution::Unknown);
         let body = std::pin::pin!(body);
-        match pump::pump_body(exchange, body, declared, limit).await {
+        match pump::pump_body(exchange, body, declared, limit, encoder).await {
             Ok(()) => exchange.complete(Dir::Request),
             Err(error) => owner.pump_failed(error),
         }
@@ -442,7 +449,7 @@ where
     let response = response_pump(
         &owner,
         from_device,
-        ResponseReader::new(profile.response.clone(), method),
+        ResponseReader::new(profile.response.clone(), method).with_body_zstd(config.body_zstd()),
         method,
         config.body_queue(),
         discard_until,
@@ -507,6 +514,7 @@ async fn response_pump(
     let exchange = &owner.exchange;
     let mut signal = from_device.reset_signal();
     let mut delivery = Delivery::AwaitHead;
+    let mut collector = Collector::default();
     let pause = exchange.pause.clone();
     let mut record = BudgetClock::new(ProgressKind::Record, &exchange.budgets);
     let mut fin = BudgetClock::new(ProgressKind::FinAfterEnd, &exchange.budgets);
@@ -561,7 +569,7 @@ async fn response_pump(
                             break 'frames Exit::Local;
                         }
                     };
-                    match event {
+                    let chunk = match event {
                         ResponseEvent::Head(head) => {
                             exchange.note_response_head();
                             let declared = head.body_length;
@@ -577,6 +585,7 @@ async fn response_pump(
                                     if !owner.commit(response) {
                                         break 'frames Exit::Local;
                                     }
+                                    continue;
                                 }
                                 Err(code) => {
                                     owner.fail(Origin::Upstream, code);
@@ -584,40 +593,26 @@ async fn response_pump(
                                 }
                             }
                         }
-                        ResponseEvent::Body(slice) => {
-                            let chunk = bytes.slice_ref(slice);
-                            let effect =
-                                delivery.transition(DeliveryEvent::Body(chunk.len() as u64));
-                            // After the last declared byte only END and FIN
-                            // may follow, so the FIN-after-END budget covers
-                            // them from here.  The consumer may already have
-                            // released the body at its declared length,
-                            // which is not a cancellation (see `ChannelBody`).
-                            if (effect
-                                == DeliveryEffect::Deliver {
-                                    last_declared: true,
-                                })
-                            {
-                                fin.arm();
-                            }
-                            // No body is being fed outside the body phase:
-                            // the bytes are dropped.
-                            let Some(sender) = delivery.sender() else {
+                        ResponseEvent::Body(slice) => bytes.slice_ref(slice),
+                        ResponseEvent::BodyZstd(fragment) => {
+                            if delivery.sender().is_none() {
+                                // Nobody will read these bytes, so they are
+                                // not expanded.
+                                if fragment.record_done {
+                                    let raw_len = u64::from(fragment.raw_len);
+                                    delivery.transition(DeliveryEvent::Body(raw_len));
+                                }
                                 continue;
-                            };
-                            tokio::select! {
-                                biased;
-                                () = exchange.stopped() => break 'frames Exit::Local,
-                                sent = sender.send(chunk) => if sent.is_err() {
-                                    owner.consumer_left();
-                                    break 'frames Exit::Local;
-                                },
-                                // Only a RESET before the device's FIN: bytes
-                                // of a response the device completed are
-                                // delivered, and a later RESET is seen in
-                                // order (it then aborts only the upload).
-                                detail = signal.wait_before_fin() => {
-                                    owner.peer_reset(detail);
+                            }
+                            // The pump may have yielded since it last looked.
+                            if exchange.is_stopped() {
+                                break 'frames Exit::Local;
+                            }
+                            match collector.push(fragment) {
+                                None => continue,
+                                Some(Ok(chunk)) => chunk,
+                                Some(Err(error)) => {
+                                    owner.fail(Origin::Upstream, error.code());
                                     break 'frames Exit::Local;
                                 }
                             }
@@ -625,14 +620,51 @@ async fn response_pump(
                         ResponseEvent::End => {
                             delivery.transition(DeliveryEvent::End);
                             fin.arm();
+                            continue;
+                        }
+                    };
+                    let effect = delivery.transition(DeliveryEvent::Body(chunk.len() as u64));
+                    // After the last declared byte only END and FIN may
+                    // follow, so the FIN-after-END budget covers them from
+                    // here.  The consumer may already have released the body
+                    // at its declared length, which is not a cancellation
+                    // (see `ChannelBody`).
+                    if (effect
+                        == DeliveryEffect::Deliver {
+                            last_declared: true,
+                        })
+                    {
+                        fin.arm();
+                    }
+                    // No body is being fed outside the body phase: the bytes
+                    // are dropped.
+                    let Some(sender) = delivery.sender() else {
+                        continue;
+                    };
+                    tokio::select! {
+                        biased;
+                        () = exchange.stopped() => break 'frames Exit::Local,
+                        sent = sender.send(chunk) => if sent.is_err() {
+                            owner.consumer_left();
+                            break 'frames Exit::Local;
+                        },
+                        // Only a RESET before the device's FIN: bytes of a
+                        // response the device completed are delivered, and a
+                        // later RESET is seen in order (it then aborts only
+                        // the upload).
+                        detail = signal.wait_before_fin() => {
+                            owner.peer_reset(detail);
+                            break 'frames Exit::Local;
                         }
                     }
+                    collector.pace().await;
                 }
                 track_partial_record(reader.partial_record(), &mut record, &mut record_ordinal);
             }
         }
     };
     delivery.transition(DeliveryEvent::Stop(exchange.error_code()));
+    collector.clear();
     if exit == Exit::Local {
         // Bounded by the deadline plus a short grace: a peer that never
         // finishes cannot hold the exchange open, but a deadline abort still
