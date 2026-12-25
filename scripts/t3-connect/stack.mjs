@@ -163,7 +163,7 @@ export class Stack {
     if (!this.cloudfront) return "";
     const certificate = new crypto.X509Certificate(fs.readFileSync(path.join(this.directory, "origin.pem")));
     const key = certificate.publicKey.export({ type: "spki", format: "der" });
-    return `[t3_connect.cloudfront]
+    return `[public.cloudfront]
 origin_client_ca = "${this.ca}"
 origin_client_spki_sha256 = ["${crypto.createHash("sha256").update(key).digest("hex")}"]
 `;
@@ -190,7 +190,7 @@ origin_client_spki_sha256 = ["${crypto.createHash("sha256").update(key).digest("
 redis_tls_root_ca_path = "${this.ca}"
 redis_namespace = "${this.namespace}"
 deployment_incarnation = "check-1"
-[t3_connect]
+[public]
 domain = "${DOMAIN}"
 bind = "127.0.0.1:${this.bind}"
 public_port = ${this.port}
@@ -202,8 +202,9 @@ ${this.#cloudfrontTable()}`;
 
   #tenant(issuer) {
     const tenant = `label = "${TENANT}"\nname = "The check's server"\n`;
-    if (!issuer) return `${tenant}[passkeys]\n`;
-    return `${tenant}[provider]
+    const adapter = `[adapter]\nkind = "t3-connect"\n`;
+    if (!issuer) return `${tenant}[passkeys]\n${adapter}`;
+    return `${tenant}${adapter}[provider]
 issuer = "${issuer}"
 client_id = "agentuplink"
 client_secret_file = "client"
@@ -256,9 +257,9 @@ emails = ["${EMAIL}"]
     return path.join(this.binaries, "tunnel-relay");
   }
 
-  /** `tunnel-relay t3-connect …` */
+  /** `tunnel-relay public …` */
   async #operate(command, ...options) {
-    const args = ["t3-connect", command, "--config", this.config, ...options];
+    const args = ["public", command, "--config", this.config, ...options];
     const { stdout } = await promisify(execFile)(this.#program, args);
     return stdout;
   }
@@ -286,8 +287,8 @@ emails = ["${EMAIL}"]
   environment() {
     return {
       ...this.settings,
-      T3CODE_CLOUDFLARED_PATH: path.join(this.binaries, "t3-connect-connector"),
-      T3_CONNECT_PROXY: this.proxy,
+      T3CODE_RELAY_CONNECTOR_PATH: path.join(this.binaries, "tunnel-exit-node"),
+      RELAY_CONNECTOR_PROXY: this.proxy,
       NODE_EXTRA_CA_CERTS: this.ca,
       NODE_OPTIONS: `--require ${path.join(import.meta.dirname, "route-tunnels.cjs")}`,
       T3_CONNECT_CHECK_PORT: String(this.port),

@@ -1,0 +1,71 @@
+name: T3 Code
+
+# T3 Code itself against the relay's T3 Connect adapter (docs/t3-connect.md,
+# "How it is tested").  A change here runs against a pinned commit of our fork,
+# which can start the exit node.  Every day the fork's newest commit runs too,
+# so that a change of T3's contract shows before anybody meets it.
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - crates/**
+      - vendor/**
+      - Cargo.lock
+      - scripts/t3-connect/**
+      - .github/workflows/t3-code.yml
+  pull_request:
+    paths: *paths
+  schedule:
+    - cron: "17 16 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  T3CODE_REF: ${{ github.event_name == 'schedule' && 'main' || '71e1e65561cd501a6f20f33da8b725e3b14067c6' }}
+
+jobs:
+  verify:
+    name: Link and use a real T3 Code host
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/start-redis
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: andymac4182/t3code
+          ref: ${{ env.T3CODE_REF }}
+          path: .t3code
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "26.15.1"
+      - name: Install T3 Code's dependencies and a certified OpenID provider
+        run: |
+          mv .t3code "$RUNNER_TEMP/t3code"
+          npm install --global pnpm@12.26.0
+          (cd "$RUNNER_TEMP/t3code" && pnpm install --frozen-lockfile)
+          mkdir "$RUNNER_TEMP/provider" && cd "$RUNNER_TEMP/provider"
+          npm init -y >/dev/null && npm install --ignore-scripts oidc-provider@9.16.3
+      - name: Install Rust 1.100.1
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Build the relay and the exit node
+        run: cargo +1.100.1 build --locked -p tunnel-relay -p tunnel-exit-node
+      - name: Link, connect, restart and unlink with T3 Code
+        env:
+          TUNNEL_CATALOG_REDIS_URL: redis://127.0.0.1:6379/
+        run: |
+          node scripts/t3-connect/verify.mjs "$RUNNER_TEMP/t3code" \
+            "$RUNNER_TEMP/provider/node_modules/oidc-provider"
+          # The relay's own passkeys, behind a stand-in for CloudFront.
+          node scripts/t3-connect/verify.mjs "$RUNNER_TEMP/t3code" --cloudfront

@@ -1,6 +1,7 @@
 // Runs T3 Code itself against a relay built from this checkout: T3 Code's
-// relay test, its host (`t3 serve`) and its client library, unmodified.  Its
-// people sign in at a real OpenID provider, or with passkeys without one.
+// relay test, its host (`t3 serve`) and its client library.  T3CODE_CHECKOUT is
+// one of our fork, whose hosts can start `tunnel-exit-node`.  Its people sign
+// in at a real OpenID provider, or with passkeys without one.
 //
 //   node scripts/t3-connect/verify.mjs T3CODE_CHECKOUT [OIDC_PROVIDER] [--cloudfront]
 //
@@ -10,8 +11,8 @@
 // OIDC_PROVIDER is an installed `oidc-provider` package (tried with 9.16.3):
 // `npm install oidc-provider` in a directory of its own, then
 // `node_modules/oidc-provider` there.  Also needs the Node version T3 Code
-// pins, its dependencies installed, openssl, `script`,
-// `cargo build -p tunnel-relay -p t3-connect-connector`, and a Redis at
+// pins, its dependencies installed, openssl, python3,
+// `cargo build -p tunnel-relay -p tunnel-exit-node`, and a Redis at
 // TUNNEL_CATALOG_REDIS_URL.  See docs/t3-connect.md.
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
@@ -36,7 +37,7 @@ if (!t3code || !redis) {
   process.exit(2);
 }
 const binaries = process.env.T3_CONNECT_CHECK_BINARIES ?? path.join(root, "target/debug");
-const directory = fs.mkdtempSync(path.join(os.tmpdir(), "t3-connect-check-"));
+const directory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "t3-connect-check-"));
 const stack = new Stack({ directory, binaries, redis, provider, cloudfront });
 const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
@@ -92,7 +93,8 @@ class T3Host {
   async signIn(args, act) {
     const command = [process.execPath, this.#entry, ...args, ...this.#base];
     // It reads keys, so it wants a terminal.
-    const child = spawn("script", ["-qec", command.join(" "), "/dev/null"], {
+    const terminal = "import pty, sys; sys.exit(pty.spawn(sys.argv[1:]) >> 8)";
+    const child = spawn("python3", ["-c", terminal, ...command], {
       env: environment({ TERM: "dumb", COLUMNS: "1000" }),
       cwd: directory,
     });
@@ -169,7 +171,10 @@ try {
   let endpoint;
 
   await step("the relay has every operation of T3 Code's contract", async () => {
-    const { operations, missing, unknown } = await client("contract");
+    const { operations, missing: lacks, unknown } = await client("contract");
+    // Only a gateway that holds Apple's and Google's credentials for T3 Code's
+    // app has these (docs/encrypted-push.md).
+    const missing = lacks.filter((operation) => !operation.includes(" /v1/sealed-push/"));
     assert.deepEqual({ missing, unknown }, { missing: [], unknown: [] });
     return `${operations} operations`;
   });
