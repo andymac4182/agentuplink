@@ -51,7 +51,7 @@ records the exact bytes and unresolved cases. All 53 focused checks and the
 including manifests, remain byte-identical to the earlier actual images, which
 were built with the initial eight-entry registry. No image was rebuilt here.
 
-T3 Connect's passkeys (docs/tasks.md T3C-18) added nine entries. `webauthn-rs`,
+T3 Connect's passkeys (docs/tasks.md T3C-20) added nine entries. `webauthn-rs`,
 its three parts and the `passkey-*` crates of the tests use license files of
 their packaged VCS commits. Two crates have none in their repositories, so
 their entries name a neighbour's: `crypto-glue` 0.2.3 declares only `MPL-2.0`

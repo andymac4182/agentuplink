@@ -1,5 +1,5 @@
 // As much of a browser as signing in takes: cookies, redirects and forms.
-// It runs no script, except for the one page that says what it would do.
+// It runs no script; `authenticator.mjs` does, for the pages that need it.
 import * as https from "node:https";
 
 const unescape = (text) =>

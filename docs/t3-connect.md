@@ -5,7 +5,8 @@ through T3 Connect: a server that knows which machines belong to an account,
 gives each a public name and hands out short-lived credentials for them. An
 Agent Uplink relay can be that server. A machine running T3 Code, called a host
 below, is reached through an Agent Uplink tunnel instead of a Cloudflare one,
-people sign in with your own identity provider, and the state is in your Redis.
+people sign in with passkeys or your own identity provider, and the state is in
+your Redis.
 
 One relay serves many T3 Connect tenants beside its other services. It is off
 until the relay's configuration has a `[t3_connect]` table.
@@ -28,9 +29,9 @@ connector. `t3-connect-connector` takes the arguments and prints the lines that
 T3 Code expects of `cloudflared`.
 
 T3 Code derives its sign-in addresses from the domain inside a Clerk key. The
-relay answers at those addresses itself and sends people on to your provider,
-so the key a host is given holds the tenant's own domain and Clerk is not
-involved.
+relay answers at those addresses itself, asks for a passkey or sends people on
+to your provider, so the key a host is given holds the tenant's own domain and
+Clerk is not involved.
 
 | T3 Code part | Can it use this server? |
 | --- | --- |
@@ -56,7 +57,8 @@ You need:
   a name one label below it;
 - a certificate for that one wildcard name, from any public CA. It needs a DNS
   challenge;
-- an identity provider: anything with OpenID Connect or OAuth 2.0.
+- for sign-in, nothing more with passkeys, or an identity provider: anything
+  with OpenID Connect or OAuth 2.0.
 
 ### 1. The relay
 
@@ -98,7 +100,16 @@ the `Host` header.
 ### 2. A tenant
 
 A tenant is a group of people with their own address, sign-in, keys and hosts.
-One is enough for a household or a team. Write a file for it:
+One is enough for a household or a team. With passkeys that you hand out
+yourself, this is a whole file for it:
+
+```toml
+label = "home"                  # https://home.t3.example.com; never changes
+name = "Our machines"           # what people see when they sign in
+[passkeys]
+```
+
+And this is one with an identity provider, and what else can be set:
 
 ```toml
 label = "home"                  # https://home.t3.example.com; never changes
@@ -132,10 +143,51 @@ tunnel-relay t3-connect add --config relay.toml --tenant home.toml
 ```
 
 This works while the relay serves, and the tenant is there within seconds. It
-prints the redirect address to register with the provider and the variables to
-set on each host, and says so if the provider cannot be used yet.
+prints the variables to set on each host. For a provider it also prints the
+redirect address to register there, and says so if the provider cannot be used
+yet.
 
-### 3. The provider
+### 3. Sign-in
+
+#### Passkeys
+
+`[passkeys]` lets in whoever you invite, and nobody else. There are no
+passwords.
+
+```sh
+tunnel-relay t3-connect invite --config relay.toml --label home --person andy
+```
+
+This prints a link. Open it in the browser of the phone or computer that should
+have the passkey, and press **Add a passkey**. The link works once, for an hour,
+and whoever opens it first can sign in as that person, so send it only to them.
+Looking at it does not use it up. From then on T3 Code's sign-in page asks for
+the passkey.
+
+- **Another device.** Passkeys usually follow a person to their other devices
+  through Apple, Google or a password manager. For one they do not reach, run
+  `invite` for the same name again: it adds a passkey to the same person. A
+  person cannot add one alone. Do it early, so that losing one device locks
+  nobody out.
+- **A lost device.** `people` lists each person's passkeys, and
+  `remove-passkey` removes one. It also signs the person out of every app and
+  terminal, because whoever has the device has those too. Their machines stay
+  linked. Then invite them again if they have no other passkey.
+- **Someone who leaves.** `remove-person` ends what they have open, and unlinks
+  their machines. A person invited under the same name later is a new one.
+- **Requests by address.** `t3 connect --for` names an email address. To let a
+  person approve those, give `invite` their `--email`. The relay takes your
+  word for it and sends no mail.
+
+The passkey is for the tenant's own address, so a new `label` or `domain` means
+inviting everyone again. The port is not part of it.
+
+`[passkeys]` can be used with `[provider]`. The sign-in page then offers both,
+and someone who uses both has two accounts. `[access]` is about the provider's
+people; of its settings only `blocked` counts for passkeys, by a person's name
+or address.
+
+#### An identity provider
 
 Register a confidential web application with the redirect address that `add`
 printed, `https://home.t3.example.com/oauth/callback`. Everything else comes
@@ -211,7 +263,7 @@ users = ["user_..."]                      # or any_user = true
 
 T3 Code's `docs/operations/02_connect-setup.md` describes the application: a
 JWT template with the audience `t3-code-relay`, and a public OAuth client.
-Without `[provider]`, hosts keep Clerk's own values and only
+Without `[provider]` and `[passkeys]`, hosts keep Clerk's own values and only
 `T3CODE_RELAY_URL` is the tenant's.
 
 ## Run it
@@ -223,8 +275,16 @@ Without `[provider]`, hosts keep Clerk's own values and only
 | `suspend`, `resume` `--config … --label NAME` | Stops and starts serving a tenant. Its hosts keep their links. |
 | `remove --config … --label NAME` | Deletes a suspended tenant with every account, link and session. |
 | `list --config …` | Shows every tenant with its state and address. |
+| `invite --config … --label NAME --person NAME [--email ADDRESS]` | Prints a link that adds one passkey for a person, new or known. A newer link replaces it. |
+| `people --config … --label NAME` | Shows who was invited, and their passkeys. |
+| `remove-passkey --config … --label NAME --person NAME --passkey ID` | Removes a lost passkey and ends its person's sign-ins. |
+| `remove-person --config … --label NAME --person NAME` | Puts a person out and unlinks their machines. Can be repeated if it was interrupted. |
 
-Relays follow a change within seconds and need no restart. Taking a person off
+Relays follow a change within seconds and need no restart. Putting someone out
+counts from the next request. The connections to the tenant's machines are
+closed within seconds, everyone's, and those who are still let in connect again.
+
+Taking a person off
 `[access]` ends their sessions and closes the connections to their hosts. The
 provider is asked only when someone signs in. So with `any_user` or
 `email_domains`, a person who was disabled there stays until you name them in
@@ -350,9 +410,50 @@ An app starts from `https://<tenant>/.well-known/openid-configuration`. Its
   and stay offline. One older than that ends the sign-in. A sign-in ends after 30 days without use, and
   after `session_days`.
 - **An account** is a digest of the provider's issuer and its ID of the person.
-  The same address at two providers is two accounts.
+  The same address at two providers is two accounts. One with passkeys has a
+  name of another form.
 - **Who is let in** is checked again at every request, against the settings of
   that moment.
+
+### Passkeys
+
+The relay is a WebAuthn relying party for each tenant that has `[passkeys]`,
+and does the checks with
+[`webauthn-rs`](https://crates.io/crates/webauthn-rs).
+
+- **Whom a passkey is for.** The relying party is the tenant's own host name,
+  and an answer must come from the tenant's exact origin, with its port. The
+  domain above it is never used: tunnels are sibling names, and T3 Code or
+  whatever else runs on a host could otherwise ask for the same passkeys.
+- **What is asked for.** A passkey that is kept with its person's ID, so that
+  nobody types a name, and that the person unlocks each time (user
+  verification). No attestation is asked for, because any maker's will do. A
+  signature counter that goes backwards is refused and logged; most passkeys
+  have none.
+- **An invitation** is 244 random bits after the `#` of its link, which no
+  server, proxy or link preview receives. Redis has its digest. It is spent in
+  the one write that keeps the passkey, so of two browsers one gets in, and a
+  failed attempt costs nothing. Each person has at most one, for an hour.
+- **A person** is one document: name, address, passkeys and the invitation.
+  Every request with one of their tokens asks for it, so deleting it is all it
+  takes to put them out. Their account is a random ID, so neither a provider's
+  person nor a later one of the same name can become them.
+- **The pages** have the rules of the other sign-in pages: this very origin,
+  the browser that was asked, once, within ten minutes, and the same limits on
+  size, time and attempts. A page carries its question and sends the answer in
+  a form. Its one script is allowed by its hash, and it fetches nothing.
+- **The apps** need no change. T3 Code opens the relay's sign-in page in a
+  browser, and the relay answers the app only after the usual question. A
+  browser that is part of an app must be the system's (as
+  `ASWebAuthenticationSession` and Custom Tabs are): an embedded web view has
+  no passkeys.
+
+`webauthn-rs` is the most used library for this, and its licence is MPL-2.0,
+which `deny.toml` allows for its five crates by name. `webauthn_rp` has a
+licence the repository allows already, but needs a version of `rsa` with a
+known weakness (RUSTSEC-2023-0071) and is used by few. `passkey-auth` and
+`structured-webauthn` pass both checks and are months old. What is stored are
+standard public keys, so the library can be replaced.
 
 ### Flows
 
@@ -423,7 +524,8 @@ relay with other devices they can have three quarters of it.
 T3 Connect's keys start with `{t3-connect:<namespace>:<tenant>}:` and name
 accounts, environments and addresses by digest. What must change together is
 one JSON document: an account with its environments and tunnels, an environment
-identity, the requests to one address, or the directory of tenants. A change is
+identity, the requests to one address, a person with their passkeys, or the
+directory of tenants. A change is
 computed in Rust and written by one script only if every document it was
 computed from is unchanged; otherwise it is computed again. Sign-ins, replay
 guards, rate limits, activity and held webhooks have their own keys with an
@@ -476,6 +578,7 @@ row in [the task tracker](tasks.md).
 | A clustered relay | `[t3_connect]` and `[cluster]` together are refused at startup. T3 Connect keeps nothing in memory that matters, but a cluster's relays pass each other only requests that their one OIDC provider and one set of profiles know, and the edge's are neither. |
 | A limit on a tenant's hosts altogether | Only one for each account. A tenant with `any_user` can take the places of others' devices. |
 | Connectors of a suspended tenant, or of someone who was taken off | They stay connected and count against `max_devices`, but nothing is sent to them. |
+| Adding a second passkey by yourself, or getting back in without one | An operator invites the person again. |
 | Location of a host request | Always unknown; there is no location database. |
 
 Limits to know:
@@ -488,7 +591,10 @@ Limits to know:
 
 `crates/tunnel-relay/tests/t3_connect.rs` runs a relay, connectors, a stand-in
 host and a provider that can be told to misbehave over real sockets. Its
-`tenants` module takes everything one tenant gives out to another one:
+`tenants` module takes everything one tenant gives out to another one, and its
+`passkeys` module signs people in with 1Password's
+[`passkey-authenticator`](https://crates.io/crates/passkey-authenticator), also
+one that signs what no browser would:
 
 ```sh
 export TUNNEL_CATALOG_REDIS_URL=redis://127.0.0.1:6379/
@@ -507,7 +613,12 @@ OpenID provider. It needs the Node version T3 Code pins, its dependencies,
 (mkdir -p ../provider && cd ../provider && npm init -y && npm install oidc-provider@9.16.3)
 cargo build --locked -p tunnel-relay -p t3-connect-connector
 node scripts/t3-connect/verify.mjs ../t3code ../provider/node_modules/oidc-provider
+node scripts/t3-connect/verify.mjs ../t3code      # with passkeys and no provider
 ```
+
+The second run opens an invitation and does everything below with a passkey. It
+runs the scripts of the relay's pages as they are served, with a passkey in
+software in place of the browser's.
 
 It checks that:
 
@@ -525,4 +636,5 @@ It checks that:
 
 Forms and redirects are followed by a script there, not by a real browser, and
 the names have no DNS. Not tested: a public deployment, a commercial provider,
-a real Clerk application, and the web, desktop and mobile apps themselves.
+a real Clerk application, a real browser or phone with a passkey, and the web,
+desktop and mobile apps themselves.
