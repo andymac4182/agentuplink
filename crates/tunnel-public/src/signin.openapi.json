@@ -1,0 +1,1141 @@
+{
+ "paths": {
+  "/.well-known/openid-configuration": {
+   "get": {
+    "tags": [
+     "signIn"
+    ],
+    "operationId": "signIn.discovery",
+    "parameters": [],
+    "security": [],
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "issuer": {
+           "type": "string",
+           "format": "uri"
+          },
+          "authorization_endpoint": {
+           "type": "string",
+           "format": "uri"
+          },
+          "token_endpoint": {
+           "type": "string",
+           "format": "uri"
+          },
+          "device_authorization_endpoint": {
+           "type": "string",
+           "format": "uri"
+          },
+          "revocation_endpoint": {
+           "type": "string",
+           "format": "uri"
+          },
+          "userinfo_endpoint": {
+           "type": "string",
+           "format": "uri"
+          },
+          "jwks_uri": {
+           "type": "string",
+           "format": "uri"
+          },
+          "scopes_supported": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          },
+          "response_types_supported": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          },
+          "response_modes_supported": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          },
+          "grant_types_supported": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          },
+          "subject_types_supported": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          },
+          "id_token_signing_alg_values_supported": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          },
+          "token_endpoint_auth_methods_supported": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          },
+          "code_challenge_methods_supported": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          },
+          "claims_supported": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          },
+          "authorization_response_iss_parameter_supported": {
+           "type": "boolean"
+          },
+          "t3_connect": {
+           "type": "object",
+           "properties": {
+            "version": {
+             "type": "integer",
+             "const": 1
+            },
+            "name": {
+             "type": "string",
+             "description": "What people call this server"
+            },
+            "push_notifications": {
+             "type": "boolean",
+             "description": "Whether this server sends readable alerts and Live Activities itself"
+            },
+            "sealed_push_gateway": {
+             "type": "string",
+             "description": "The push gateway that encrypted alerts go through, if there is one",
+             "format": "uri"
+            }
+           },
+           "required": [
+            "version",
+            "name",
+            "push_notifications"
+           ],
+           "description": "Says that this is a T3 Connect server"
+          }
+         },
+         "required": [
+          "issuer",
+          "authorization_endpoint",
+          "token_endpoint",
+          "device_authorization_endpoint",
+          "revocation_endpoint",
+          "userinfo_endpoint",
+          "jwks_uri",
+          "scopes_supported",
+          "response_types_supported",
+          "response_modes_supported",
+          "grant_types_supported",
+          "subject_types_supported",
+          "id_token_signing_alg_values_supported",
+          "token_endpoint_auth_methods_supported",
+          "code_challenge_methods_supported",
+          "claims_supported",
+          "authorization_response_iss_parameter_supported",
+          "t3_connect"
+         ]
+        }
+       }
+      }
+     }
+    },
+    "summary": "Find out about this server",
+    "description": "Where an app starts: the addresses of the sign-in, and in t3_connect that this is a T3 Connect server."
+   }
+  },
+  "/oauth/jwks": {
+   "get": {
+    "tags": [
+     "signIn"
+    ],
+    "operationId": "signIn.keys",
+    "parameters": [],
+    "security": [],
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "keys": {
+           "type": "array",
+           "items": {
+            "type": "object"
+           }
+          }
+         },
+         "required": [
+          "keys"
+         ]
+        }
+       }
+      }
+     }
+    },
+    "summary": "Read the keys of ID tokens",
+    "description": "Ed25519 keys, as RFC 7517 has them."
+   }
+  },
+  "/oauth/authorize": {
+   "get": {
+    "tags": [
+     "signIn"
+    ],
+    "operationId": "signIn.authorize",
+    "parameters": [
+     {
+      "name": "response_type",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "const": "code"
+      },
+      "description": "code"
+     },
+     {
+      "name": "client_id",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "t3-code-cli, t3-web, t3-desktop or t3-mobile"
+     },
+     {
+      "name": "redirect_uri",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "format": "uri"
+      },
+      "description": "An address this server allows for the app"
+     },
+     {
+      "name": "state",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "maxLength": 1024
+      },
+      "description": "Returned unchanged"
+     },
+     {
+      "name": "code_challenge",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "minLength": 43,
+       "maxLength": 43
+      },
+      "description": "The SHA-256 of the verifier, base64url"
+     },
+     {
+      "name": "code_challenge_method",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "const": "S256"
+      },
+      "description": "S256"
+     },
+     {
+      "name": "scope",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "Any of openid, profile, email and offline_access. All of them if left out."
+     },
+     {
+      "name": "nonce",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string",
+       "maxLength": 1024
+      },
+      "description": "Returned in the ID token"
+     },
+     {
+      "name": "response_mode",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string",
+       "const": "query"
+      },
+      "description": "query"
+     },
+     {
+      "name": "prompt",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string",
+       "enum": [
+        "none",
+        "login",
+        "select_account"
+       ]
+      },
+      "description": "login or select_account. none is always refused with login_required."
+     }
+    ],
+    "security": [],
+    "responses": {
+     "200": {
+      "description": "A page, when people sign in with passkeys"
+     },
+     "302": {
+      "description": "To the identity provider, or back to the app with an error"
+     },
+     "400": {
+      "description": "A page: this app or its redirect_uri is not known here"
+     },
+     "429": {
+      "description": "A page: too many sign-ins from this address"
+     },
+     "503": {
+      "description": "A page: the provider or Redis did not answer"
+     }
+    },
+    "summary": "Open the sign-in page",
+    "description": "A page for a person's browser. Sends them back to redirect_uri with code, state and iss, or with error and state. PKCE is required."
+   }
+  },
+  "/oauth/token": {
+   "post": {
+    "tags": [
+     "signIn"
+    ],
+    "operationId": "signIn.token",
+    "parameters": [],
+    "security": [],
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "access_token": {
+           "type": "string"
+          },
+          "token_type": {
+           "type": "string",
+           "const": "Bearer"
+          },
+          "expires_in": {
+           "type": "integer",
+           "description": "Seconds"
+          },
+          "scope": {
+           "type": "string"
+          },
+          "refresh_token": {
+           "type": "string",
+           "description": "With offline_access"
+          },
+          "id_token": {
+           "type": "string",
+           "description": "With openid"
+          }
+         },
+         "required": [
+          "access_token",
+          "token_type",
+          "expires_in",
+          "scope"
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "invalid_grant ends the sign-in: ask the person to sign in again. authorization_pending and slow_down mean keep asking for a device code.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "error": {
+           "type": "string",
+           "enum": [
+            "invalid_request",
+            "invalid_grant",
+            "unsupported_grant_type",
+            "authorization_pending",
+            "slow_down",
+            "expired_token",
+            "access_denied"
+           ]
+          }
+         },
+         "required": [
+          "error"
+         ]
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "The server failed",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "error": {
+           "type": "string",
+           "enum": [
+            "server_error"
+           ]
+          }
+         },
+         "required": [
+          "error"
+         ]
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "Redis did not answer. Try again.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "error": {
+           "type": "string",
+           "enum": [
+            "temporarily_unavailable"
+           ]
+          }
+         },
+         "required": [
+          "error"
+         ]
+        }
+       }
+      }
+     },
+     "504": {
+      "description": "No answer within nine seconds"
+     }
+    },
+    "summary": "Get tokens",
+    "description": "For the code of a sign-in, a refresh token, or a device code. Access tokens last an hour. Each refresh gives a new refresh token; the old one works for one more minute, and a sign-in that is not used for 30 days ends.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/x-www-form-urlencoded": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "grant_type": {
+          "type": "string",
+          "enum": [
+           "authorization_code",
+           "refresh_token",
+           "urn:ietf:params:oauth:grant-type:device_code"
+          ]
+         },
+         "client_id": {
+          "type": "string"
+         },
+         "code": {
+          "type": "string",
+          "description": "For authorization_code"
+         },
+         "redirect_uri": {
+          "type": "string",
+          "description": "For authorization_code: the same as before"
+         },
+         "code_verifier": {
+          "type": "string",
+          "description": "For authorization_code",
+          "minLength": 43,
+          "maxLength": 128
+         },
+         "refresh_token": {
+          "type": "string",
+          "description": "For refresh_token"
+         },
+         "device_code": {
+          "type": "string",
+          "description": "For a device code"
+         }
+        },
+        "required": [
+         "grant_type",
+         "client_id"
+        ]
+       }
+      }
+     }
+    }
+   }
+  },
+  "/oauth/revoke": {
+   "post": {
+    "tags": [
+     "signIn"
+    ],
+    "operationId": "signIn.revoke",
+    "parameters": [],
+    "security": [],
+    "responses": {
+     "200": {
+      "description": "Success, without a body"
+     },
+     "400": {
+      "description": "The form cannot be read",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "error": {
+           "type": "string",
+           "enum": [
+            "invalid_request"
+           ]
+          }
+         },
+         "required": [
+          "error"
+         ]
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "Redis did not answer. Try again.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "error": {
+           "type": "string",
+           "enum": [
+            "temporarily_unavailable"
+           ]
+          }
+         },
+         "required": [
+          "error"
+         ]
+        }
+       }
+      }
+     },
+     "504": {
+      "description": "No answer within nine seconds"
+     }
+    },
+    "summary": "End a sign-in",
+    "description": "Takes an access or refresh token. An unknown token is a success too.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/x-www-form-urlencoded": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "token": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "token"
+        ]
+       }
+      }
+     }
+    }
+   }
+  },
+  "/oauth/userinfo": {
+   "get": {
+    "tags": [
+     "signIn"
+    ],
+    "operationId": "signIn.userinfo",
+    "parameters": [],
+    "security": [
+     {
+      "clientBearer": []
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "sub": {
+           "type": "string",
+           "description": "The account"
+          },
+          "email": {
+           "type": "string"
+          },
+          "email_verified": {
+           "type": "boolean"
+          },
+          "name": {
+           "type": "string"
+          },
+          "preferred_username": {
+           "type": "string"
+          },
+          "picture": {
+           "type": "string"
+          }
+         },
+         "required": [
+          "sub"
+         ]
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "The token is not known, without a body"
+     },
+     "503": {
+      "description": "Redis did not answer. Try again.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "error": {
+           "type": "string",
+           "enum": [
+            "temporarily_unavailable"
+           ]
+          }
+         },
+         "required": [
+          "error"
+         ]
+        }
+       }
+      }
+     },
+     "504": {
+      "description": "No answer within nine seconds"
+     }
+    },
+    "summary": "Read who signed in",
+    "description": "The claims that the scopes of the sign-in allow."
+   }
+  },
+  "/oauth/device_authorization": {
+   "post": {
+    "tags": [
+     "signIn"
+    ],
+    "operationId": "signIn.device",
+    "parameters": [],
+    "security": [],
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "device_code": {
+           "type": "string",
+           "description": "What the device asks with. Keep it secret."
+          },
+          "user_code": {
+           "type": "string",
+           "description": "What the person types"
+          },
+          "verification_uri": {
+           "type": "string",
+           "format": "uri"
+          },
+          "verification_uri_complete": {
+           "type": "string",
+           "description": "With the code filled in",
+           "format": "uri"
+          },
+          "expires_in": {
+           "type": "integer",
+           "description": "Seconds"
+          },
+          "interval": {
+           "type": "integer",
+           "description": "Seconds to wait between two questions"
+          }
+         },
+         "required": [
+          "device_code",
+          "user_code",
+          "verification_uri",
+          "verification_uri_complete",
+          "expires_in",
+          "interval"
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "Refused",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "error": {
+           "type": "string",
+           "enum": [
+            "invalid_request",
+            "unauthorized_client",
+            "invalid_scope"
+           ]
+          }
+         },
+         "required": [
+          "error"
+         ]
+        }
+       }
+      }
+     },
+     "429": {
+      "description": "Too many from this address",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "error": {
+           "type": "string",
+           "enum": [
+            "slow_down"
+           ]
+          }
+         },
+         "required": [
+          "error"
+         ]
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "Redis did not answer. Try again.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "error": {
+           "type": "string",
+           "enum": [
+            "temporarily_unavailable"
+           ]
+          }
+         },
+         "required": [
+          "error"
+         ]
+        }
+       }
+      }
+     },
+     "504": {
+      "description": "No answer within nine seconds"
+     }
+    },
+    "summary": "Sign in a machine without a browser",
+    "description": "For t3-code-cli. Show user_code, and ask /oauth/token with device_code until the person has answered. The code lasts 15 minutes.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/x-www-form-urlencoded": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "client_id": {
+          "type": "string"
+         },
+         "scope": {
+          "type": "string",
+          "description": "As for the sign-in page"
+         }
+        },
+        "required": [
+         "client_id"
+        ]
+       }
+      }
+     }
+    }
+   }
+  },
+  "/agentuplink/joins": {
+   "post": {
+    "tags": [
+     "signIn"
+    ],
+    "operationId": "signIn.join",
+    "parameters": [],
+    "security": [],
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "device_code": {
+           "type": "string",
+           "description": "What the device asks with. Keep it secret."
+          },
+          "user_code": {
+           "type": "string",
+           "description": "What the person types"
+          },
+          "verification_uri": {
+           "type": "string",
+           "format": "uri"
+          },
+          "verification_uri_complete": {
+           "type": "string",
+           "description": "With the code filled in",
+           "format": "uri"
+          },
+          "expires_in": {
+           "type": "integer",
+           "description": "Seconds"
+          },
+          "interval": {
+           "type": "integer",
+           "description": "Seconds to wait between two questions"
+          },
+          "fingerprint": {
+           "type": "string",
+           "description": "Of the device's key, to compare with the page"
+          }
+         },
+         "required": [
+          "device_code",
+          "user_code",
+          "verification_uri",
+          "verification_uri_complete",
+          "expires_in",
+          "interval",
+          "fingerprint"
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "What is wrong, in words",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "error": {
+           "type": "string"
+          }
+         },
+         "required": [
+          "error"
+         ]
+        }
+       }
+      }
+     },
+     "429": {
+      "description": "Too many from this address",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "error": {
+           "type": "string",
+           "enum": [
+            "slow_down"
+           ]
+          }
+         },
+         "required": [
+          "error"
+         ]
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "Redis did not answer. Try again.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "error": {
+           "type": "string",
+           "enum": [
+            "temporarily_unavailable"
+           ]
+          }
+         },
+         "required": [
+          "error"
+         ]
+        }
+       }
+      }
+     },
+     "504": {
+      "description": "No answer within nine seconds"
+     }
+    },
+    "summary": "Ask for a device and an address",
+    "description": "What `tunnel-exit-node join` sends. A person approves it with the code.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "deviceId": {
+          "type": "string",
+          "description": "Chosen by the device, at random",
+          "format": "uuid"
+         },
+         "csr": {
+          "type": "string",
+          "description": "A PEM certificate request, signed with the device's own key"
+         },
+         "name": {
+          "type": "string",
+          "description": "The name its service gets"
+         },
+         "origin": {
+          "type": "string",
+          "description": "The service on the device, on loopback"
+         },
+         "access": {
+          "type": "string",
+          "enum": [
+           "owner",
+           "members",
+           "service"
+          ]
+         },
+         "webhooks": {
+          "type": [
+           "string",
+           "null"
+          ],
+          "description": "A path anyone may send webhooks to, kept while the device is away"
+         }
+        },
+        "required": [
+         "deviceId",
+         "csr",
+         "name",
+         "origin",
+         "access"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    }
+   }
+  },
+  "/agentuplink/joins/result": {
+   "post": {
+    "tags": [
+     "signIn"
+    ],
+    "operationId": "signIn.joinResult",
+    "parameters": [],
+    "security": [],
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "oneOf": [
+          {
+           "type": "object",
+           "properties": {
+            "status": {
+             "type": "string",
+             "enum": [
+              "pending",
+              "denied",
+              "expired"
+             ]
+            }
+           },
+           "required": [
+            "status"
+           ]
+          },
+          {
+           "type": "object",
+           "properties": {
+            "status": {
+             "type": "string",
+             "const": "approved"
+            },
+            "token": {
+             "type": "string",
+             "description": "What the device connects with. Keep it secret."
+            },
+            "hostname": {
+             "type": "string"
+            }
+           },
+           "required": [
+            "status",
+            "token",
+            "hostname"
+           ]
+          },
+          {
+           "type": "object",
+           "properties": {
+            "status": {
+             "type": "string",
+             "const": "refused"
+            },
+            "problem": {
+             "type": "string",
+             "description": "Approved, but the address cannot be had"
+            }
+           },
+           "required": [
+            "status",
+            "problem"
+           ]
+          }
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "The request cannot be read",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "error": {
+           "type": "string",
+           "enum": [
+            "invalid_request"
+           ]
+          }
+         },
+         "required": [
+          "error"
+         ]
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "Redis did not answer. Try again.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "error": {
+           "type": "string",
+           "enum": [
+            "temporarily_unavailable"
+           ]
+          }
+         },
+         "required": [
+          "error"
+         ]
+        }
+       }
+      }
+     },
+     "504": {
+      "description": "No answer within nine seconds"
+     }
+    },
+    "summary": "Ask what the person said",
+    "description": "Keep asking while the answer is pending, at the interval of the first answer.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "device_code": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "device_code"
+        ]
+       }
+      }
+     }
+    }
+   }
+  }
+ },
+ "tags": [
+  {
+   "name": "signIn",
+   "description": "OAuth 2.0 and OpenID Connect sign-in, and joining as a device."
+  }
+ ]
+}

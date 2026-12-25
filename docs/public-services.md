@@ -18,7 +18,8 @@ contract and adds nothing to how addresses, sign-in or tunnels work.
 - [Design](#design)
 - [Limits](#limits)
 
-[Decisions made on the way](public-services-decisions.md) are listed apart.
+[Decisions made on the way](public-services-decisions.md) are listed apart. The
+sign-in and joining operations are in the [T3 Connect API](t3-connect-api.md#signing-in).
 
 ## Give a service an address
 

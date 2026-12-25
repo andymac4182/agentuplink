@@ -838,13 +838,14 @@ async fn every_documented_operation_answers() {
     assert!(!paths.is_empty());
     for (path, operations) in paths {
         let operations = operations.as_object().expect("operations");
-        for method in operations.keys().filter(|key| *key != "parameters") {
+        for method in operations.keys() {
             let path = path.replace(['{', '}'], "");
             let method = method.to_uppercase();
             let answer = home.api(&method, &path, "none", json!({})).await;
             // The router's own refusals have no body.
+            let status = answer.status.as_u16();
             assert!(
-                answer.status.as_u16() != 405 && !answer.body.is_empty(),
+                status != 405 && !(status == 404 && answer.body.is_empty()),
                 "{method} {path}: {}",
                 answer.status
             );

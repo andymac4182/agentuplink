@@ -138,12 +138,14 @@ const call = (url: string, tag: string) =>
     });
   });
 
-const operations = (document: { paths: Record<string, Record<string, unknown>> }) =>
+type Operation = { tags?: string[] };
+/** The contract's: the sign-in is the server's own. */
+const operations = (document: { paths: Record<string, Record<string, Operation>> }) =>
   Object.entries(document.paths)
     .flatMap(([route, methods]) =>
-      Object.keys(methods)
-        .filter((method) => method !== "parameters")
-        .map((method) => `${method} ${route}`),
+      Object.entries(methods)
+        .filter(([, { tags }]) => !tags?.includes("signIn"))
+        .map(([method]) => `${method} ${route}`),
     )
     .sort();
 

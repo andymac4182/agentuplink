@@ -105,6 +105,9 @@ async fn may_answer_at(
         .is_some_and(|client| client.answers.iter().any(|at| at.allows(redirect_uri))))
 }
 
+/// The `paths` and `tags` of an OpenAPI document: what apps fetch or open here.
+pub const OPENAPI: &str = include_str!("signin.openapi.json");
+
 const SCOPES: [&str; 4] = ["openid", "profile", "email", "offline_access"];
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 

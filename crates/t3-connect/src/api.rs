@@ -471,7 +471,7 @@ async fn elsewhere(State(app): AppState, method: Method, uri: Uri) -> Response {
     }
 }
 
-async fn openapi_document(State(app): AppState) -> Json<Value> {
+async fn openapi_document(State(app): AppState) -> Json<openapi::Document> {
     Json(openapi::document(&app.origin))
 }
 

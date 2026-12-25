@@ -18,6 +18,9 @@ is its `infra/relay`.
 - [Not supported](#not-supported)
 - [How it is tested](#how-it-is-tested)
 
+[T3 Connect API](t3-connect-api.md) lists every operation, who may call it and
+what its errors mean.
+
 ## What works
 
 T3 Code starts a program that keeps a machine's tunnel open. With one small

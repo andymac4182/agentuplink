@@ -56,6 +56,8 @@ for listener roles and actor ownership, and [tasks.md](tasks.md) for verificatio
 | `tunnel-exit-node` | Device identity, outbound connections, local policy, export supervision and CLI. |
 | HTTP and service crates | `tunnel-http-forward` defines profiles, the record format and validation. `tunnel-http-bridge` runs exchanges. MCP, ACP and CUA have separate policy and export crates. The optional `tunnel-cua-device` owns backend dispatch and per-device registries. |
 | Filesystem crates | `tunnel-fs-core` defines the contract, `tunnel-fs-ninep` handles 9P messages and device reply records, and the provider and host implement device operations. |
+| `tunnel-public` | [Public addresses](public-services.md): tenants, sign-in, joining and held requests, for people and apps outside the device API. |
+| `t3-connect` | T3 Code's Connect contract as an adapter over `tunnel-public`. [Its place](#public-addresses-and-t3-connect). |
 | `client-napi`, `relay-napi` | Native bindings to the Rust runtimes for [Node and Electron](embedding.md). |
 | `packages/client` | Independent TypeScript filesystem client and adapter subpaths for Files SDK, Mastra, just-bash and AI SDK. |
 
@@ -121,6 +123,33 @@ Service registration advertises locally configured IDs and capabilities, not arb
 A generic service interface exposes capability discovery, open, chunk, finish, cancel, and status with bounded request metadata. MCP and ACP can share bounded HTTP request/response forwarding without sharing their protocol lifecycles. ACP HTTP terminates in the CLI's in-process handler, which supervises an allowlisted ACP stdio agent; see [acp.md](acp.md). No inbound local HTTP port or caller-selected executable is needed. The controlling host uses scoped consumer auth; each agent owns only its granted workspace and approved capabilities.
 
 Every logical stream has its own ordered sequence space per direction; identity includes device/session/ownership context. Scheduled rotation freezes old-socket writers at immutable per-stream watermarks, drains acknowledged delivery through those fences, commits the prepared socket, and retires the old socket. Peer HTTP/3 stream ordering does not create global ordering across logical streams or authorize retries of application actions.
+
+### Public addresses and T3 Connect
+
+A relay whose configuration has a `[public]` table also serves names below one
+wildcard domain. This is apart from the consumer API above: other host names,
+other credentials, and off by default.
+
+```text
+app or browser ── https://<tenant>.<domain> ────────> tunnel-public: sign-in, joining
+                                                      └─ t3-connect: T3 Code's API
+               ── https://<name>--<tenant>.<domain> ─> tunnel-public: access rule
+                                                      └─ tunnel-relay ── device session ──> exit node ──> loopback service
+```
+
+- `tunnel-relay` accepts the connection, hands it over by host name, and carries
+  the traffic to the device as it does any other HTTP exchange.
+- `tunnel-public` owns the tenant: who may sign in, their grants, which device
+  has which name, and requests kept for a device that is away. It knows nothing
+  of T3 Code.
+- `t3-connect` implements the `Adapter` trait of `tunnel-public`. It adds routes
+  to the tenant's address, names the apps that may sign in, and keeps T3 Code's
+  own records: linked machines, phones, host requests and activity. It opens no
+  sockets to devices.
+
+Everything is in the one Redis, under the tenant. The API is in
+[T3 Connect API](t3-connect-api.md), and a tenant describes itself at
+`/openapi.json`.
 
 ## Isolation and privileged operations
 

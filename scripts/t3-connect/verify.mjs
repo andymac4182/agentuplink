@@ -171,14 +171,19 @@ try {
   let endpoint;
 
   await step("the relay has every operation of T3 Code's contract", async () => {
-    const { operations, missing: lacks, unknown: ours } = await client("contract");
+    const { operations, missing: lacks, unknown } = await client("contract");
     // Phones get their push addresses from the gateway that holds Apple's and
     // Google's credentials for T3 Code's app, not from here (docs/encrypted-push.md).
     const missing = lacks.filter((operation) => !operation.includes(" /v1/sealed-push/addresses"));
-    // A T3 Code from before managed phones does not have this one.
-    const unknown = ours.filter((operation) => operation !== "post /v1/client/managed-device");
     assert.deepEqual({ missing, unknown }, { missing: [], unknown: [] });
     return `${operations} operations`;
+  });
+
+  await step("the relay's copy of the contract is this T3 Code's", async () => {
+    const script = path.join(import.meta.dirname, "contract.ts");
+    const { stdout } = await run(process.execPath, [script, t3code], { maxBuffer: 1 << 24 });
+    const copy = path.join(root, "crates/t3-connect/src/contract.openapi.json");
+    assert.deepEqual(JSON.parse(fs.readFileSync(copy, "utf8")), JSON.parse(stdout));
   });
 
   await step("T3 Code's own live relay test passes", async () => {
