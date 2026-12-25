@@ -477,7 +477,10 @@ that was not seen before the event was written is left out. For the steps after
 | `first_new_request_body_ms`, `first_new_reply_ms` | The same for a stream opened after `ROTATE_QUIESCE` |
 | `complete_ms` | `ROTATE_COMPLETE` queued |
 | `first_reclaimed_ms` | First `STREAM_RECLAIMED` after that |
-| `ended_ms` | The rotation ended without completing. Without `committed_ms`, writes were held for all of this time |
+| `ended_ms` | The rotation was aborted, or its connection or session was lost, before `ROTATE_COMPLETE` was queued. Without `committed_ms`, writes were held for all of this time |
+
+With `committed_ms` and outcome `recovery`, `ROTATE_COMPLETE` can still go out
+just before the recovery begins. The rotation then counts as completed.
 
 `queued_bytes_to_first_new_reply`, `queued_bytes_to_complete` and
 `queued_bytes_to_first_reclaimed` are the bytes the owner queued on the new
