@@ -15,13 +15,13 @@
 // `cargo build -p tunnel-relay -p tunnel-exit-node`, and a Redis at
 // TUNNEL_CATALOG_REDIS_URL.  See docs/t3-connect.md.
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import * as fs from "node:fs";
-import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
 
+import { T3Host } from "./host.mjs";
 import { EMAIL, Stack } from "./stack.mjs";
 
 const run = promisify(execFile);
@@ -39,117 +39,8 @@ if (!t3code || !redis) {
 const binaries = process.env.T3_CONNECT_CHECK_BINARIES ?? path.join(root, "target/debug");
 const directory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "t3-connect-check-"));
 const stack = new Stack({ directory, binaries, redis, provider, cloudfront });
-const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
-/** The environment of a T3 Code process: no telemetry, and its own home. */
-const environment = (extra = {}) => ({
-  PATH: process.env.PATH,
-  HOME: directory,
-  DO_NOT_TRACK: "1",
-  T3CODE_NO_BROWSER: "1",
-  ...stack.environment(),
-  ...extra,
-});
-
-let session;
-let account;
-
-async function client(command, environmentId = "") {
-  const file = path.join(import.meta.dirname, "client.ts");
-  const args = [file, t3code, command, stack.relayUrl, session, account, environmentId];
-  const { stdout } = await run(process.execPath, args, { env: environment(), timeout: 60_000 });
-  return JSON.parse(stdout.trim().split("\n").at(-1));
-}
-
-async function until(what, seconds, probe) {
-  const deadline = Date.now() + seconds * 1000;
-  let last;
-  while (Date.now() < deadline) {
-    try {
-      last = await probe();
-      if (last) return last;
-    } catch (error) {
-      last = error;
-    }
-    await delay(500);
-  }
-  throw new Error(`${what}: not within ${seconds} s (last: ${last?.message ?? last})`);
-}
-
-class T3Host {
-  #entry = path.join(t3code, "apps/server/src/bin.ts");
-  #base = ["--base-dir", path.join(directory, "t3")];
-
-  async cli(...args) {
-    const { stdout } = await run(process.execPath, [this.#entry, ...args, ...this.#base], {
-      env: environment(),
-      cwd: directory,
-      timeout: 60_000,
-    });
-    return stdout;
-  }
-
-  /** Run a command that waits for a person, and be that person. */
-  async signIn(args, act) {
-    const command = [process.execPath, this.#entry, ...args, ...this.#base];
-    // It reads keys, so it wants a terminal.
-    const terminal = "import pty, sys; sys.exit(pty.spawn(sys.argv[1:]) >> 8)";
-    const child = spawn("python3", ["-c", terminal, ...command], {
-      env: environment({ TERM: "dumb", COLUMNS: "1000" }),
-      cwd: directory,
-    });
-    let output = "";
-    const ended = new Promise((resolve) => child.once("exit", resolve));
-    const done = new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`${args}: no end: ${output}`)), 60_000);
-      let address;
-      child.stdout.on("data", (text) => {
-        output += text;
-        address ??= output.match(/https:\/\/home\.[^\s\u001b]+(?=\s)/)?.[0];
-        if (!address) return;
-        child.stdout.removeAllListeners("data").on("data", (more) => (output += more));
-        act(address).catch(reject);
-      });
-      child.once("exit", (code) => {
-        clearTimeout(timer);
-        if (code === 0) resolve();
-        else reject(new Error(`${args} ended with ${code}: ${output}`));
-      });
-    });
-    try {
-      await done;
-    } finally {
-      child.kill();
-      await ended;
-    }
-    return output;
-  }
-
-  async start() {
-    const port = await new Promise((resolve) => {
-      const server = net.createServer().listen(0, "127.0.0.1", () => {
-        const { port } = server.address();
-        server.close(() => resolve(port));
-      });
-    });
-    const log = fs.openSync(path.join(directory, "host.log"), "a");
-    this.child = spawn(
-      process.execPath,
-      [this.#entry, "serve", "--port", String(port), "--host", "127.0.0.1", ...this.#base],
-      { env: environment(), cwd: directory, stdio: ["ignore", log, log] },
-    );
-    fs.closeSync(log);
-  }
-
-  async stop() {
-    if (!this.child || this.child.exitCode !== null) return;
-    const exited = new Promise((resolve) => this.child.once("exit", resolve));
-    this.child.kill("SIGTERM");
-    await exited;
-  }
-}
-
-const host = new T3Host();
+let host;
 const step = async (name, action) => {
   const started = performance.now();
   const detail = await action();
@@ -157,18 +48,12 @@ const step = async (name, action) => {
   console.log(`ok   ${name} (${seconds} s)${detail ? `: ${detail}` : ""}`);
 };
 
-const online = (environmentId) =>
-  until("the host is online", 60, async () => {
-    const status = await client("status", environmentId);
-    return status.status === "online" && status;
-  });
-
 let failed = false;
 try {
   await stack.start();
-  ({ session, account } = await stack.signIn("t3-web"));
-  let environmentId;
-  let endpoint;
+  host = new T3Host({ t3code, stack, directory });
+  await host.signIn();
+  const client = host.client.bind(host);
 
   await step("the relay has every operation of T3 Code's contract", async () => {
     const { operations, missing: lacks, unknown } = await client("contract");
@@ -193,7 +78,7 @@ try {
     const vp = path.join(t3code, "infra/relay/node_modules/.bin/vp");
     const { stdout } = await run(vp, args, {
       cwd: path.join(t3code, "infra/relay"),
-      env: environment({
+      env: host.environment({
         PATH: `${path.dirname(process.execPath)}:${process.env.PATH}`,
         RELAY_LIVE_URL: stack.relayUrl,
         RELAY_LIVE_CLERK_TOKEN: phone.session,
@@ -205,7 +90,7 @@ try {
   });
 
   await step("t3 connect login signs in with a browser on the same machine", async () => {
-    const output = await host.signIn(["connect", "login"], async (address) => {
+    const output = await host.withPerson(["connect", "login"], async (address) => {
       // What the script on this page does with what follows the `#`.
       const page = new URL(address);
       const browser = stack.browser();
@@ -231,18 +116,7 @@ try {
   });
 
   await step("t3 connect link signs in from another machine and accepts the connector", async () => {
-    const link = ["connect", "link", "--headless"];
-    const output = await host.signIn(link, async (address) => {
-      const browser = stack.browser();
-      const page = await browser.visit(address);
-      const first = await browser.submit(page, {
-        user_code: page.body.match(/value="([A-Z]{4}-[A-Z]{4})"/)[1],
-      });
-      const question = await stack.asPerson(browser, first);
-      const answer = await browser.submit(question, { answer: "yes" });
-      assert.match(answer.body, /The machine is signed in/);
-    });
-    assert.match(output, /Relay client ready/);
+    const output = await host.link();
     assert.ok(output.includes(`Authorized as ${EMAIL}`), output);
   });
 
@@ -252,59 +126,46 @@ try {
 
   await step("t3 serve links itself and comes online", async () => {
     await host.start();
-    const [environment] = await until("the environment is listed", 60, async () => {
-      const environments = await client("list");
-      return environments.length > 0 && environments;
-    });
-    environmentId = environment.environmentId;
-    endpoint = environment.endpoint.httpBaseUrl;
-    await online(environmentId);
-    return endpoint;
+    return host.endpoint;
   });
 
-  const connects = async () => {
-    const connection = await until("a client connects", 60, () => client("connect", environmentId));
-    assert.equal(connection.answer, "Success");
-    assert.equal(connection.environmentId, environmentId);
-    assert.equal(connection.httpBaseUrl, endpoint);
-    return `authorized in ${connection.authorizedInMs} ms`;
-  };
+  const connects = () => host.connects();
   await step("T3 Code's client signs in to the host and calls it over WebSocket", connects);
 
   await step("an app pairs with the host by its tunnel address and a code", async () => {
-    const create = ["auth", "pairing", "create", "--base-url", endpoint, "--json"];
-    const { pairUrl } = JSON.parse(await host.cli(...create));
-    assert.ok(pairUrl.startsWith(`${endpoint}pair#token=`), pairUrl);
+    const pairUrl = await host.pairing();
+    const { environmentId } = host;
     assert.deepEqual(await client("pair", pairUrl), { answer: "Success", environmentId });
   });
 
   await step("the host's connector comes back after a relay restart", async () => {
     await stack.stopServer();
     await stack.serve();
-    await online(environmentId);
+    await host.online();
     return await connects();
   });
 
   await step("the host keeps its name after its own restart", async () => {
     await host.stop();
+    const { environmentId, endpoint } = host;
     const status = await client("status", environmentId);
     assert.equal(status.status, "offline");
     await host.start();
-    await online(environmentId);
+    assert.deepEqual([host.environmentId, host.endpoint], [environmentId, endpoint]);
     return await connects();
   });
 
   await step("an unlinked host is gone", async () => {
-    await client("unlink", environmentId);
+    await client("unlink", host.environmentId);
     assert.deepEqual(await client("list"), []);
-    await assert.rejects(client("connect", environmentId));
+    await assert.rejects(client("connect", host.environmentId));
   });
 
   await step("t3 connect --for is approved by a signed-in person", async () => {
     await host.cli("connect", "unlink");
     const filed = await host.cli("connect", "--for", EMAIL, "--json");
     const api = async (method, route, body) => {
-      const headers = { authorization: `Bearer ${session}`, "content-type": "application/json" };
+      const headers = { authorization: `Bearer ${host.session}`, "content-type": "application/json" };
       const answer = await stack.browser().send(`${stack.relayUrl}${route}`, method, headers, body);
       assert.equal(answer.status, 200, `${route}: ${answer.body} ${filed}`);
       return JSON.parse(answer.body);
@@ -314,14 +175,14 @@ try {
     assert.equal(requests.length, 1);
     const [{ requestId, hostKeyThumbprint }] = requests;
     await api("POST", `${route}/${requestId}/approve`, JSON.stringify({ hostKeyThumbprint }));
-    await online(environmentId);
+    await host.online();
     return await connects();
   });
 } catch (error) {
   failed = true;
   console.error(`FAIL ${error.stack}\n${error.stdout ?? ""}\n${error.stderr ?? ""}`);
 } finally {
-  await host.stop();
+  await host?.stop();
   await stack.stop();
   if (failed) console.error(`logs: ${directory}`);
   else fs.rmSync(directory, { recursive: true, force: true });

@@ -82,8 +82,9 @@ export class Stack {
   #servers = [];
   #secret = crypto.randomUUID();
 
-  constructor({ directory, binaries, redis, provider, cloudfront = false }) {
-    Object.assign(this, { directory, binaries, redis, provider, cloudfront });
+  /** `relay` is more of the relay's configuration, above its tables. */
+  constructor({ directory, binaries, redis, provider, cloudfront = false, relay = "" }) {
+    Object.assign(this, { directory, binaries, redis, provider, cloudfront, relay });
     this.namespace = `t3-connect-check-${crypto.randomUUID()}`;
   }
 
@@ -96,13 +97,13 @@ export class Stack {
     this.config = this.#write("relay.toml", await this.#relay());
     const issuer = this.provider && (await this.#startProvider());
     this.proxy = `http://127.0.0.1:${await this.#serve(this.#proxy())}`;
-    await this.#operate("init");
+    await this.operate("init");
     fs.mkdirSync(path.join(this.directory, "state/secrets"), { recursive: true });
     this.#write("state/secrets/client", this.#secret);
     fs.copyFileSync(this.ca, path.join(this.directory, "state/secrets/ca.pem"));
     await this.serve();
     // While the relay serves, as an operator would.
-    const added = await this.#operate("add", "--tenant", this.#write("home.toml", this.#tenant(issuer)));
+    const added = await this.operate("add", "--tenant", this.#write("home.toml", this.#tenant(issuer)));
     if (added.includes("Warning")) throw new Error(added);
     this.settings = Object.fromEntries(
       [...added.matchAll(/^\s*(T3CODE_\w+)=(\S+)$/gm)].map(([, name, value]) => [name, value]),
@@ -113,31 +114,34 @@ export class Stack {
       if (attempt === 50) throw new Error(`the tenant is not served: ${status}`);
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
-    if (!this.provider) await this.#invite();
+    if (!this.provider) this.authenticator = await this.join(await this.invite("check", EMAIL));
   }
 
-  /** Open the link an operator sends, and add a passkey. */
-  async #invite() {
-    const person = ["--label", TENANT, "--person", "check", "--email", EMAIL];
-    const invited = await this.#operate("invite", ...person);
-    const address = invited.match(/https:\S+/)[0];
-    this.authenticator = new Authenticator(new URL(address).origin);
+  /** The link that an operator sends to a person. */
+  async invite(person, email) {
+    const invited = await this.operate(...["invite", "--label", TENANT], "--person", person, "--email", email);
+    return invited.match(/https:\S+/)[0];
+  }
+
+  /** Open such a link and add a passkey: the person's from then on. */
+  async join(address) {
+    const authenticator = new Authenticator(new URL(address).origin);
     const browser = this.browser();
     const first = await browser.visit(address);
     const offer = await browser.submit(first, await runScript(first, { address }));
-    const added = await browser.submit(offer, await this.#press(offer));
+    const added = await browser.submit(offer, await this.#press(offer, authenticator));
     assert.match(added.body, /Your passkey is added/);
+    return authenticator;
   }
 
-  async #press(page) {
-    const { authenticator } = this;
+  async #press(page, authenticator) {
     return await runScript(page, { address: page.url, authenticator, press: true });
   }
 
   /** From the first page of a sign-in to the one that asks for a yes. */
-  async asPerson(browser, page) {
+  async asPerson(browser, page, authenticator = this.authenticator) {
     if (this.provider) return await signInAtProvider(browser, page, EMAIL);
-    return await browser.submit(page, await this.#press(page));
+    return await browser.submit(page, await this.#press(page, authenticator));
   }
 
   get ca() {
@@ -190,6 +194,7 @@ origin_client_spki_sha256 = ["${crypto.createHash("sha256").update(key).digest("
 redis_tls_root_ca_path = "${this.ca}"
 redis_namespace = "${this.namespace}"
 deployment_incarnation = "check-1"
+${this.relay}
 [public]
 domain = "${DOMAIN}"
 bind = "127.0.0.1:${this.bind}"
@@ -258,7 +263,7 @@ emails = ["${EMAIL}"]
   }
 
   /** `tunnel-relay public …` */
-  async #operate(command, ...options) {
+  async operate(command, ...options) {
     const args = ["public", command, "--config", this.config, ...options];
     const { stdout } = await promisify(execFile)(this.#program, args);
     return stdout;
@@ -302,7 +307,7 @@ emails = ["${EMAIL}"]
   }
 
   /** Sign in as one of T3 Code's apps does, up to its access token. */
-  async signIn(client) {
+  async signIn(client, authenticator) {
     const verifier = crypto.randomBytes(32).toString("base64url");
     const state = crypto.randomUUID();
     const query = new URLSearchParams({
@@ -316,7 +321,7 @@ emails = ["${EMAIL}"]
     });
     const browser = this.browser();
     const page = await browser.visit(`${this.relayUrl}/oauth/authorize?${query}`);
-    const asked = await this.asPerson(browser, page);
+    const asked = await this.asPerson(browser, page, authenticator);
     const back = new URL(await browser.leave(asked, { answer: "yes" }));
     if (back.searchParams.get("state") !== state) throw new Error(`answered with ${back}`);
     const answer = await browser.post(`${this.relayUrl}/oauth/token`, {
@@ -331,8 +336,13 @@ emails = ["${EMAIL}"]
     return { session, account };
   }
 
+  /** CloudFront closes what is open; new connections work. */
+  dropConnections() {
+    for (const server of this.#servers) server.closeAllConnections?.();
+  }
+
   async stopServer() {
-    if (this.child?.exitCode !== null) return;
+    if (this.child?.exitCode !== null || this.child.signalCode !== null) return;
     const exited = new Promise((resolve) => this.child.once("exit", resolve));
     this.child.kill("SIGTERM");
     await exited;

@@ -1,0 +1,479 @@
+// Two people use T3 Connect while things break: what has to hold before
+// anyone is invited to a relay.  docs/t3-connect-acceptance.md is the list, and
+// says what only a deployed relay and real devices can show.
+//
+//   node scripts/t3-connect/accept.mjs T3CODE_CHECKOUT [PART ...]
+//
+// Needs what `verify.mjs --cloudfront` needs, and `redis-server` in place of a
+// Redis, because it restarts it.  Parts: use, breaks, redis, remove, reboot.
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
+import * as net from "node:net";
+import * as os from "node:os";
+import * as path from "node:path";
+import * as readline from "node:readline";
+import { promisify } from "node:util";
+
+import { delay, T3Host, until } from "./host.mjs";
+import { Stack } from "./stack.mjs";
+
+const run = promisify(execFile);
+const [checkout, ...parts] = process.argv.slice(2);
+if (!checkout) {
+  console.error("usage: accept.mjs T3CODE_CHECKOUT [use|breaks|redis|remove|reboot ...]");
+  process.exit(2);
+}
+const t3code = path.resolve(checkout);
+const root = path.resolve(import.meta.dirname, "../..");
+const binaries = process.env.T3_CONNECT_CHECK_BINARIES ?? path.join(root, "target/debug");
+const directory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "t3-connect-accept-"));
+/** Within this many seconds an app works again, without anyone's help. */
+const BACK = 60;
+const MIB = 1 << 20;
+
+/** A Redis that keeps every write, as a deployed one is set up. */
+class Redis {
+  async start() {
+    this.port ??= await new Promise((resolve) => {
+      const server = net.createServer().listen(0, "127.0.0.1", () => {
+        const { port } = server.address();
+        server.close(() => resolve(port));
+      });
+    });
+    const options = { port: this.port, bind: "127.0.0.1", dir: directory, save: "" };
+    const durable = { appendonly: "yes", appendfsync: "always", "no-appendfsync-on-rewrite": "no" };
+    const args = Object.entries({ ...options, ...durable }).flatMap(([name, value]) => [`--${name}`, String(value)]);
+    this.child = spawn("redis-server", args, { stdio: "ignore" });
+    await until("Redis answers", 15, () =>
+      new Promise((resolve) => {
+        const socket = net.connect(this.port, "127.0.0.1", () => socket.write("PING\r\n"));
+        socket.once("data", (data) => {
+          socket.destroy();
+          resolve(String(data).startsWith("+PONG"));
+        });
+        socket.once("error", () => resolve(false));
+      }),
+    );
+  }
+
+  async stop() {
+    if (!this.child || this.child.exitCode !== null || this.child.signalCode !== null) return;
+    const exited = new Promise((resolve) => this.child.once("exit", resolve));
+    this.child.kill("SIGTERM");
+    await exited;
+  }
+}
+
+/** A machine's way to a port, which can go silent as a lost network does. */
+class Wire {
+  #sockets = new Set();
+  #silent = false;
+
+  async open(target) {
+    const server = net.createServer({ allowHalfOpen: true, pauseOnConnect: true }, (near) => {
+      const far = net.connect({ port: target, host: "127.0.0.1", allowHalfOpen: true });
+      const pair = { near, far };
+      this.#sockets.add(pair);
+      const end = () => {
+        near.destroy();
+        far.destroy();
+        this.#sockets.delete(pair);
+      };
+      for (const socket of [near, far]) socket.on("error", end).on("close", end);
+      if (!this.#silent) this.#join(pair);
+    });
+    this.server = server;
+    return await new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(server.address().port)));
+  }
+
+  #join({ near, far }) {
+    near.pipe(far).pipe(near);
+  }
+
+  async silent(seconds) {
+    this.#silent = true;
+    for (const { near, far } of this.#sockets) {
+      near.unpipe(far).pause();
+      far.unpipe(near).pause();
+    }
+    await delay(seconds * 1000);
+    this.#silent = false;
+    for (const pair of this.#sockets) this.#join(pair);
+  }
+
+  close() {
+    this.server.close();
+    for (const { near, far } of this.#sockets) near.destroy(far.destroy());
+  }
+}
+
+/** An app that a person has open. */
+class App {
+  #next = 1;
+  #answers = new Map();
+  #values = new Map();
+
+  constructor(host) {
+    this.host = host;
+  }
+
+  async open() {
+    this.close();
+    const command = this.host.clientCommand("stay", this.host.environmentId);
+    const child = spawn(process.execPath, command, { env: this.host.environment() });
+    this.child = child;
+    this.closed = null;
+    let errors = "";
+    let open = false;
+    child.stderr.on("data", (text) => (errors += text));
+    readline.createInterface({ input: child.stdout }).on("line", (line) => {
+      const said = JSON.parse(line);
+      if (said.open) open = true;
+      else if ("closed" in said) this.closed ??= said;
+      else if ("value" in said) this.#values.get(said.id)?.push(said.value);
+      else this.#answers.set(said.id, said);
+    });
+    const ended = () => {
+      if (this.child === child) this.closed ??= { ended: errors.slice(-2000) };
+    };
+    child.once("exit", ended);
+    await until("the app opens", 30, () => {
+      if (this.closed) open = "never";
+      return open;
+    });
+    if (open === "never") throw new Error(`the app did not open: ${JSON.stringify(this.closed)}`);
+  }
+
+  close() {
+    this.child?.kill("SIGKILL");
+    this.child = null;
+  }
+
+  #say(request) {
+    const id = this.#next++;
+    this.#values.set(id, []);
+    this.child.stdin.write(`${JSON.stringify({ id, ...request })}\n`);
+    return id;
+  }
+
+  async #answer(id, what, seconds) {
+    const answer = await until(what, seconds, () => this.#answers.get(id) ?? this.closed);
+    if (answer === this.closed) throw new Error(`${what}: the app was closed`);
+    return { ...answer, values: this.#values.get(id) };
+  }
+
+  async call(tag, payload = {}) {
+    const answer = await this.#answer(this.#say({ tag, payload }), tag, 120);
+    assert.ok("ok" in answer, `${tag}: ${JSON.stringify(answer)}`);
+    return answer.ok;
+  }
+
+  /** The values so far of a subscription that goes on. */
+  subscribe(tag, payload) {
+    return this.#values.get(this.#say({ tag, payload }));
+  }
+
+  async upload(url, size) {
+    return await this.#answer(this.#say({ upload: size, url }), "the upload", 120);
+  }
+
+  async history(thread, cursor) {
+    const answer = await this.#answer(this.#say({ history: thread, cursor }), "the history", 120);
+    assert.ok("ok" in answer, answer.failed);
+    return answer.values;
+  }
+}
+
+/** A person: an invitation, a machine with its own network, and an app. */
+class Person extends T3Host {
+  constructor(name, stack) {
+    const home = path.join(directory, name);
+    fs.mkdirSync(home);
+    super({ t3code, stack, directory: home });
+    this.name = name;
+    this.app = new App(this);
+  }
+
+  async plugIn() {
+    this.wires = [new Wire(), new Wire()];
+    const [names, proxy] = this.wires;
+    this.network = {
+      T3_CONNECT_CHECK_PORT: String(await names.open(this.stack.port)),
+      RELAY_CONNECTOR_PROXY: `http://127.0.0.1:${await proxy.open(Number(new URL(this.stack.proxy).port))}`,
+    };
+  }
+
+  async offline(seconds) {
+    await Promise.all(this.wires.map((wire) => wire.silent(seconds)));
+  }
+
+  /** The processes on the machine: T3 Code's host, and the connector it started. */
+  async processes() {
+    const { stdout } = await run("ps", ["-A", "-o", "pid=,ppid=,args="]);
+    const all = stdout.trim().split("\n").map((line) => line.trim().split(/\s+/));
+    const below = (parent) =>
+      all.filter(([, ppid]) => Number(ppid) === parent).flatMap(([pid, , ...args]) => [
+        { pid: Number(pid), program: args[0] },
+        ...below(Number(pid)),
+      ]);
+    return below(this.child.pid);
+  }
+
+  async connector() {
+    const connector = (await this.processes()).find(({ program }) => program.endsWith("tunnel-exit-node"));
+    assert.ok(connector, "no connector runs");
+    return connector.pid;
+  }
+
+  /** The lid is closed: nothing on the machine runs. */
+  async sleeps(seconds) {
+    const pids = [this.child.pid, await this.connector()];
+    for (const pid of pids) process.kill(pid, "SIGSTOP");
+    await delay(seconds * 1000);
+    for (const pid of pids) process.kill(pid, "SIGCONT");
+  }
+
+  /** Lines that a program in a terminal on the machine counts. */
+  counted = [];
+
+  async count() {
+    const terminal = { threadId: "accept", terminalId: "counter" };
+    const script = "i=0; while :; do i=$((i+1)); echo count-$i-; sleep 0.2; done\n";
+    await this.app.call("terminal.open", { ...terminal, cwd: this.directory, cols: 80, rows: 24 });
+    await this.app.call("terminal.write", { ...terminal, data: script });
+  }
+
+  watch() {
+    this.counted = this.app.subscribe("terminal.attach", { threadId: "accept", terminalId: "counter" });
+  }
+
+  /** The last line that the open app has seen. */
+  async last() {
+    const lines = () => [...JSON.stringify(this.counted).matchAll(/count-(\d+)-/g)].map(([, at]) => Number(at));
+    return Math.max(...(await until(`${this.name}'s terminal shows something`, 15, () => lines().length > 0 && lines())));
+  }
+
+  /** Something breaks while the app is open; then it has to work again by itself. */
+  async survives(breaks) {
+    await this.app.open();
+    this.watch();
+    const before = await this.last();
+    await breaks();
+    const broke = performance.now();
+    await until(`${this.name}'s app works again`, BACK, async () => {
+      await this.app.open();
+      return true;
+    });
+    this.watch();
+    const seconds = (performance.now() - broke) / 1000;
+    await until("the terminal goes on", 10, async () => (await this.last()) > before);
+    return `back after ${seconds.toFixed(0)} s, and the terminal went on`;
+  }
+
+  /** A long conversation, as T3 Code brings in those of Claude Code. */
+  async converse(count, bytes) {
+    const project = path.join(this.directory, "project");
+    fs.mkdirSync(project);
+    const folder = path.join(this.directory, ".claude/projects", project.replaceAll(/[^A-Za-z0-9]/g, "-"));
+    fs.mkdirSync(folder, { recursive: true });
+    const sessionId = crypto.randomUUID();
+    const start = Date.now() - count * 10_000;
+    const lines = Array.from({ length: count }, (_, at) => {
+      const type = at % 2 ? "assistant" : "user";
+      const text = `message-${at} ${crypto.randomBytes(bytes / 2).toString("hex")}`;
+      const content = at % 2 ? [{ type: "text", text }] : text;
+      const timestamp = new Date(start + at * 10_000).toISOString();
+      return JSON.stringify({ type, sessionId, cwd: project, uuid: crypto.randomUUID(), timestamp, message: { role: type, content } });
+    });
+    fs.writeFileSync(path.join(folder, `${sessionId}.jsonl`), `${lines.join("\n")}\n`);
+    const projectId = crypto.randomUUID();
+    const create = { type: "project.create", commandId: crypto.randomUUID(), projectId, title: "Long", workspaceRoot: project };
+    await this.app.call("projects.mutate", create);
+    const { importedCount } = await this.app.call("agentSessions.import", { projectId });
+    assert.equal(importedCount, 1);
+    return `import:claudeAgent:${sessionId}`;
+  }
+}
+
+const redis = new Redis();
+const results = [];
+const step = async (name, action) => {
+  const started = performance.now();
+  try {
+    const detail = await action();
+    const seconds = ((performance.now() - started) / 1000).toFixed(1);
+    console.log(`ok   ${name} (${seconds} s)${detail ? `: ${detail}` : ""}`);
+    results.push(true);
+  } catch (error) {
+    console.log(`FAIL ${name}: ${error.stack}\n${error.stderr ?? ""}`);
+    results.push(false);
+    return false;
+  }
+  return true;
+};
+/** Nothing after it makes sense without it. */
+const first = async (name, action) => {
+  if (!(await step(name, action))) throw new Error("the rest needs this");
+};
+const wanted = (part) => parts.length === 0 || parts.includes(part);
+
+let stack;
+let one;
+let two;
+try {
+  await redis.start();
+  const url = `redis://127.0.0.1:${redis.port}/`;
+  const relay = "redis_restart_continuity_seconds = 5";
+  stack = new Stack({ directory, binaries, redis: url, cloudfront: true, relay });
+  await stack.start();
+  one = new Person("one", stack);
+  two = new Person("two", stack);
+  const both = [one, two];
+
+  await first("each person joins with an invitation, adds a passkey and signs in", async () => {
+    for (const person of both) {
+      const invitation = await stack.invite(person.name, `${person.name}@example.test`);
+      person.authenticator = await stack.join(invitation);
+      await assert.rejects(stack.join(invitation), "an invitation was good for a second passkey");
+      await person.signIn();
+    }
+  });
+  await first("each person links a machine and reaches it", async () => {
+    await Promise.all(
+      both.map(async (person) => {
+        await person.plugIn();
+        await person.link();
+        await person.start();
+        await person.connects();
+        await person.app.open();
+        await person.count();
+      }),
+    );
+  });
+  await first("neither sees or reaches the other's machine", async () => {
+    for (const [person, other] of [both, both.toReversed()]) {
+      const listed = await person.client("list");
+      assert.deepEqual(listed.map(({ environmentId }) => environmentId), [person.environmentId]);
+      await assert.rejects(person.client("status", other.environmentId));
+      await assert.rejects(person.client("connect", other.environmentId));
+      assert.deepEqual(await person.client("unlink", other.environmentId), { ok: false });
+      const page = await stack.browser().visit(`${other.endpoint}api/auth/session`);
+      assert.equal(JSON.parse(page.body).authenticated, false);
+    }
+    for (const person of both) await person.connects();
+  });
+  await step("a pairing code adds an app, and works once", async () => {
+    const link = await two.pairing();
+    assert.equal((await one.client("pair", link)).answer, "Success");
+    await assert.rejects(one.client("pair", link));
+  });
+
+  if (wanted("use")) {
+    await step("a file of 50 MiB, the largest T3 Code takes, is uploaded", async () => {
+      const send = async (size) => {
+        const file = { type: "file", name: "large.bin", mimeType: "application/octet-stream", sizeBytes: size };
+        const { relativeUrl } = await one.app.call("attachments.createUploadUrl", file);
+        return await one.app.upload(relativeUrl, size);
+      };
+      const { status } = await send(50 * MIB);
+      assert.equal(status, 204);
+      const refused = await send(60 * MIB);
+      assert.equal(refused.status, 413);
+      return `a larger one is told: ${refused.body}`;
+    });
+    await step("a conversation of 200 messages and 12 MB is read to its beginning", async () => {
+      const threadId = await one.converse(200, 60_000);
+      const asked = { threadId, eventLogId: "none", acceptBoundedSnapshot: true };
+      const started = performance.now();
+      const values = one.app.subscribe("orchestration.subscribeThread", asked);
+      await until("the conversation shows", 30, () => values.length > 0);
+      const shown = ((performance.now() - started) / 1000).toFixed(1);
+      const end = JSON.stringify(values);
+      const pages = await one.app.history(threadId, end.match(/"historyCursor":"([^"]+)"/)[1]);
+      const all = end + JSON.stringify(pages);
+      assert.equal(new Set(all.match(/message-\d+ /g)).size, 200);
+      const seconds = ((performance.now() - started) / 1000).toFixed(1);
+      return `its end shows after ${shown} s, all of it after ${seconds} s`;
+    });
+  }
+
+  if (wanted("breaks")) {
+    await step("the relay restarts", () =>
+      one.survives(async () => {
+        await stack.stopServer();
+        await stack.serve();
+      }),
+    );
+    await step("CloudFront closes every connection", () => one.survives(() => stack.dropConnections()));
+    await step("the connector on a machine is killed", () =>
+      one.survives(async () => process.kill(await one.connector(), "SIGKILL")),
+    );
+    await step("a machine has no network for 20 s, and another sleeps for 60 s", async () => {
+      const [lost, slept] = await Promise.all([
+        one.survives(() => one.offline(20)),
+        two.survives(() => two.sleeps(60)),
+      ]);
+      return `${lost}; ${slept}`;
+    });
+    await step("a machine has no network for 100 s", () => one.survives(() => one.offline(100)));
+    await step("T3 Code's host is killed and starts again under its name", async () => {
+      const { environmentId, endpoint } = two;
+      await two.stop("SIGKILL");
+      await two.start();
+      assert.deepEqual([two.environmentId, two.endpoint], [environmentId, endpoint]);
+      await two.connects();
+    });
+  }
+
+  if (wanted("redis")) {
+    await step("Redis restarts and keeps its data", () =>
+      one.survives(async () => {
+        await redis.stop();
+        await redis.start();
+      }),
+    );
+  }
+  if (wanted("remove")) {
+    await step("a person who is removed loses everything at once, and nobody else does", async () => {
+      await Promise.all(both.map((person) => person.app.open()));
+      await stack.operate("remove-person", "--label", "home", "--person", "two");
+      await until("what they had open closes", 10, () => two.app.closed);
+      await assert.rejects(two.signIn(), "they signed in again");
+      await assert.rejects(two.client("list"));
+      await assert.rejects(two.client("connect", two.environmentId));
+      // The relay cannot tell whose an open connection is and ends all of the
+      // tenant's.  An app opens its own again.
+      await one.app.open();
+      await one.app.call("server.getConfig");
+    });
+  }
+  // Last: a relay that does not come back takes everything with it.
+  if (wanted("reboot")) {
+    await step("the server restarts: Redis and the relay", () =>
+      one.survives(async () => {
+        await stack.stopServer();
+        await redis.stop();
+        await redis.start();
+        await stack.serve();
+      }),
+    );
+  }
+} catch (error) {
+  if (!results.includes(false)) results.push(false);
+  console.error(`FAIL ${error.stack}\n${error.stdout ?? ""}\n${error.stderr ?? ""}`);
+} finally {
+  for (const person of [one, two]) {
+    person?.app.close();
+    await person?.stop();
+    for (const wire of person?.wires ?? []) wire.close();
+  }
+  await stack?.stop();
+  await redis.stop();
+}
+const failed = results.includes(false);
+console.log(`${results.filter(Boolean).length} of ${results.length} passed`);
+if (failed) console.error(`logs: ${directory}`);
+else fs.rmSync(directory, { recursive: true, force: true });
+process.exit(failed ? 1 : 0);

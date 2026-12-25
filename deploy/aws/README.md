@@ -625,7 +625,12 @@ node deploy/aws/verify-enrollment.cjs
 
 ## Operations and cleanup
 
-- For a Redis restart or a stopped instance, first verify continuity.
+- A Redis that restarts in place, as an upgrade of its package makes it do, is
+  taken up again by the serving relay within half a minute. Its `relay.toml` has to say
+  `redis_restart_continuity_seconds = 5`. `prepare.py` writes that since December
+  26, 2026; add it above the first table of an older one and restart the relay.
+- For a stopped instance, or a Redis that restarted while the relay was not
+  running, first verify continuity.
   Follow the [operator recovery procedure](../../docs/operator.md) before
   rebinding. Never activate a fresh incarnation over a restored catalog.
 - If upgrading an older group catalog, do not edit Redis records or switch

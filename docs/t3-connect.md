@@ -19,7 +19,8 @@ is its `infra/relay`.
 - [How it is tested](#how-it-is-tested)
 
 [T3 Connect API](t3-connect-api.md) lists every operation, who may call it and
-what its errors mean.
+what its errors mean. [What has to hold before anyone is
+invited](t3-connect-acceptance.md) is the list to go through on a deployed relay.
 
 ## What works
 
@@ -347,6 +348,9 @@ each change, and against the fork's newest one every day.
 
 Forms and redirects are followed by a script there, not by a real browser, and
 the names have no DNS.
+
+`scripts/t3-connect/accept.mjs` has two people use one relay while things break:
+[the list](t3-connect-acceptance.md) says what it checks, and how to run it.
 
 `scripts/t3-connect/managed.mjs` shows [managed phones](#managed-phones) in the
 same way. It needs a T3 Code checkout that reads managed app settings. Phones

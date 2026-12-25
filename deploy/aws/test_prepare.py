@@ -90,6 +90,7 @@ class PrepareTests(unittest.TestCase):
         )
         self.assertEqual(client["relay_url"], "wss://d123.cloudfront.net/v1/tunnel/control")
         self.assertEqual(relay["redis_url"], "rediss://127.0.0.1:6379/0")
+        self.assertEqual(relay["redis_restart_continuity_seconds"], 5)
         self.assertEqual(relay["http_forward"]["profiles"], ["http-proxy-v1"])
         self.assertEqual(
             relay["device_tls_cert_chain"],

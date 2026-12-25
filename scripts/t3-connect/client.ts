@@ -1,10 +1,12 @@
 // T3 Code's own client library against T3 Connect: what its web,
 // desktop and mobile apps run once the user is signed in.  `verify.mjs`
-// starts it; it prints one JSON value.
+// starts it; it prints one JSON value.  With `stay` it is an app that stays
+// open, for `accept.mjs`.
 import { webcrypto } from "node:crypto";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
+import * as readline from "node:readline";
 import { pathToFileURL } from "node:url";
 
 const [, , t3code, command, relayUrl, session, accountId, environmentId] = process.argv;
@@ -33,6 +35,7 @@ const [
   protocol,
   pairing,
   endpoints,
+  history,
 ] = await Promise.all([
   source("relay/managedRelay.ts"),
   source("relay/dpopProof.ts"),
@@ -43,6 +46,7 @@ const [
   source("connection/compatibility.ts"),
   source("authorization/remote.ts"),
   source("environment/endpoint.ts"),
+  source("state/threadHistoryHttp.ts"),
 ]);
 const contract = await load(path.join(t3code, "packages/contracts/src/relay.ts"));
 
@@ -138,6 +142,86 @@ const call = (url: string, tag: string) =>
     });
   });
 
+type Line = {
+  id?: number;
+  tag?: string;
+  payload?: unknown;
+  /** The number of a subscription that ends. */
+  stop?: number;
+  /** Send so many bytes to `url`. */
+  upload?: number;
+  url?: string;
+  /** Read a thread back to its beginning, a page at a time from `cursor`. */
+  history?: string;
+  cursor?: string;
+};
+
+/**
+ * An app that stays open.  Every line on stdin is a call, and every answer,
+ * and every value of a subscription, is a line on stdout.  It ends when the
+ * connection does, or when stdin closes.
+ */
+const stay = async (
+  url: string,
+  httpBaseUrl: string,
+  page: (threadId: string, cursor: string) => Promise<any>,
+) => {
+  const say = (value: unknown) => fs.writeSync(1, `${JSON.stringify(value)}\n`);
+  const socket = new WebSocket(url);
+  const ended = new Promise<void>((resolve) => {
+    socket.addEventListener("close", ({ code, reason }) => {
+      say({ closed: code, reason });
+      resolve();
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    socket.addEventListener("open", () => resolve());
+    socket.addEventListener("error", () => reject(new Error("the WebSocket failed")));
+  });
+  const send = (frame: unknown) => socket.send(JSON.stringify(frame));
+  socket.addEventListener("message", ({ data }) => {
+    for (const frame of [JSON.parse(String(data))].flat()) {
+      if (frame._tag === "Chunk") {
+        for (const value of frame.values) say({ id: Number(frame.requestId), value });
+        send({ _tag: "Ack", requestId: frame.requestId });
+      } else if (frame._tag === "Exit") {
+        const { _tag, value, cause } = frame.exit;
+        say({ id: Number(frame.requestId), ..._tag === "Success" ? { ok: value ?? null } : { failed: cause } });
+      } else if (frame._tag !== "Pong") say(frame);
+    }
+  });
+  const alive = setInterval(() => send({ _tag: "Ping" }), 5_000);
+  say({ open: true });
+  const lines = readline.createInterface({ input: process.stdin });
+  lines.on("line", (text: string) => {
+    const { id, tag, payload, stop, upload, url: target, history, cursor }: Line = JSON.parse(text);
+    if (stop !== undefined) send({ _tag: "Interrupt", requestId: String(stop) });
+    else if (upload !== undefined) {
+      const body = new Uint8Array(upload).map((_, index) => index * 31 + (index >> 12));
+      fetch(new URL(target!, httpBaseUrl), {
+        method: "POST",
+        body,
+        headers: { "content-type": "application/octet-stream" },
+      }).then(
+        async (response) => say({ id, status: response.status, body: await response.text() }),
+        (error) => say({ id, failed: String(error.cause ?? error) }),
+      );
+    } else if (history !== undefined) {
+      (async () => {
+        for (let next = cursor; next; ) {
+          const { items, messages, nextCursor } = await page(history, next);
+          say({ id, value: { items, messages } });
+          next = nextCursor;
+        }
+        say({ id, ok: null });
+      })().catch((error) => say({ id, failed: String(error.stack ?? error) }));
+    } else send({ _tag: "Request", id: String(id), tag, payload: payload ?? {}, headers: [] });
+  });
+  lines.on("close", () => socket.close(1000));
+  await ended;
+  clearInterval(alive);
+};
+
 type Operation = { tags?: string[] };
 /** The contract's: the sign-in is the server's own. */
 const operations = (document: { paths: Record<string, Record<string, Operation>> }) =>
@@ -201,6 +285,28 @@ const commands: Record<string, () => unknown> = {
       const socket = protocol.appendOrchestrationProtocol(url);
       const exit: any = yield* Effect.promise(() => call(socket, "server.getConfig"));
       return { answer: exit._tag, environmentId: exit.value?.environment?.environmentId };
+    }),
+  stay: () =>
+    Effect.gen(function* () {
+      const service: any = yield* authorization.RemoteEnvironmentAuthorization;
+      const signer = Option.some(yield* relay.ManagedRelayDpopSigner);
+      const target = { _tag: "RelayConnectionTarget", environmentId };
+      const prepared = yield* service.authorizeDpop({ expectedEnvironmentId: environmentId });
+      const context = yield* Effect.context();
+      const page = (threadId: string, cursor: string) =>
+        Effect.runPromiseWith(context)(
+          history.fetchEnvironmentThreadHistoryPage({
+            prepared: { ...prepared, target },
+            threadId,
+            cursor,
+            signer,
+            remoteAuthorization: Option.some(service),
+            deferTurns: false,
+          }),
+        );
+      const url = protocol.appendOrchestrationProtocol(prepared.socketUrl);
+      yield* Effect.promise(() => stay(url, prepared.httpBaseUrl, page));
+      return { ended: true };
     }),
   connect: () =>
     Effect.gen(function* () {
