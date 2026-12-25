@@ -17,6 +17,8 @@ CALLER_PORT = PORT + 1
 LOOPBACK = "127.0.0.1"
 LINKS = ("lo", "aubuf", "auin")
 EXTRA_LINKS = ("auback", "aubackin")
+FALLBACK_TUNNELS = ("tunl0", "gre0", "gretap0", "erspan0", "ip_vti0", "ip6_vti0", "sit0",
+                    "ip6tnl0", "ip6gre0")
 
 
 def require(condition, message):
@@ -39,7 +41,7 @@ def check_namespace(mode):
     # Some kernels create empty fallback tunnels even with --network none.
     # Only ignore these if down and unnumbered.
     present = {row["ifname"] for row in links
-               if row["ifname"] not in ("tunl0", "ip6tnl0")
+               if row["ifname"] not in FALLBACK_TUNNELS
                or "UP" in row.get("flags", []) or row.get("addr_info")
                or row.get("operstate") != "DOWN"}
     require(present == set(expected), "Unexpected network interface")
