@@ -109,7 +109,7 @@ operations = ["http:invoke"]</code></pre>
     <div class="hp-story">
       <p class="hp-stamp">Request &nbsp; / &nbsp; 6 of 8</p>
       <h3>The request travels down the open socket</h3><p>The relay opens one logical stream on the existing data connection. The method, path, query, approved headers and body travel through CloudFront to the exit node. CloudFront sees WebSocket frames on the connection the exit node opened earlier.</p>
-      <h4>Who checks what</h4><p>The relay consumes the calling client token and both routing headers. It does not send them or cookies to the service. The exit node admits only a configured export. CloudFront terminates TLS, so it is part of the trusted path.</p>
+      <h4>Who checks what</h4><p>The relay consumes the calling client token and both routing headers. It does not send them to the service, and passes cookies only if the relay and the exit node both allow them for it. The exit node admits only a configured export. CloudFront terminates TLS, so it is part of the trusted path.</p>
 
     </div>
     <div class="hp-config">
@@ -146,7 +146,7 @@ upstream = "https://api.example.com"</code></pre>
     <div class="hp-story">
       <p class="hp-stamp">Reply &nbsp; / &nbsp; 8 of 8</p>
       <h3>The response returns on the same stream</h3><p>The exit node sends the status, approved response headers and body through the existing data socket. The relay writes the response to the original HTTPS request. The control and data connections remain open for the next call.</p>
-      <h4>Who checks what</h4><p>The reply stays bound to the admitted stream. No new inbound exit-node connection or bearer token is needed. The exit node does not follow redirects or return upstream cookies.</p>
+      <h4>Who checks what</h4><p>The reply stays bound to the admitted stream. No new inbound exit-node connection or bearer token is needed. The exit node does not follow redirects, and returns upstream cookies only for a service that allows them.</p>
 
     </div>
     <div class="hp-config">

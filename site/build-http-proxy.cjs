@@ -87,7 +87,7 @@ operations = ["http:invoke"]`,
     phase: 'Request', label: 'Tunnel', path: 'relay edge client',
     title: 'The request travels down the open socket',
     detail: 'The relay opens one logical stream on the existing data connection. The method, path, query, approved headers and body travel through CloudFront to the exit node. CloudFront sees WebSocket frames on the connection the exit node opened earlier.',
-    auth: 'The relay consumes the calling client token and both routing headers. It does not send them or cookies to the service. The exit node admits only a configured export. CloudFront terminates TLS, so it is part of the trusted path.',
+    auth: 'The relay consumes the calling client token and both routing headers. It does not send them to the service, and passes cookies only if the relay and the exit node both allow them for it. The exit node admits only a configured export. CloudFront terminates TLS, so it is part of the trusted path.',
     file: aws,
     snippet: `ViewerMtlsConfig:
   Mode: passthrough
@@ -116,7 +116,7 @@ upstream = "https://api.example.com"`,
     phase: 'Reply', label: 'Response', path: 'service client edge relay curl',
     title: 'The response returns on the same stream',
     detail: 'The exit node sends the status, approved response headers and body through the existing data socket. The relay writes the response to the original HTTPS request. The control and data connections remain open for the next call.',
-    auth: 'The reply stays bound to the admitted stream. No new inbound exit-node connection or bearer token is needed. The exit node does not follow redirects or return upstream cookies.',
+    auth: 'The reply stays bound to the admitted stream. No new inbound exit-node connection or bearer token is needed. The exit node does not follow redirects, and returns upstream cookies only for a service that allows them.',
     file: relay,
     snippet: `[http_forward]
 profiles = ["http-proxy-v1"]

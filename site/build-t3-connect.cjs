@@ -83,7 +83,7 @@ const parts = {
     name: 'CloudFront',
     ours: 'An optional CloudFront distribution in front of the relay. It takes every tenant address and machine name on port 443, and the relay can listen on any port.',
     theirs: 'Nothing to add. T3\'s relay and the tunnels already run at Cloudflare.',
-    differs: 'The relay closes any connection that doesn\'t hold CloudFront\'s client key. CloudFront can read the traffic, because TLS ends there too. Tested with a stand-in, not with CloudFront itself.',
+    differs: 'The relay closes any connection that doesn\'t hold CloudFront\'s client key. CloudFront can read the traffic, because TLS ends there too. The live demo runs this way. Sign-in and linked machines have been tested only behind a stand-in.',
   },
   'l-signin': {
     name: 'Sign-in',
@@ -403,7 +403,7 @@ const comparison = [
 ];
 const missing = [
   ['Sign-in from T3\'s published apps', 'Their server is fixed when T3 builds them. See <a href="#apps">which apps work</a>.'],
-  ['Push notifications and Live Activities', 'Devices register and the app shows activity, but nothing is sent to Apple or Google.'],
+  ['Push notifications and Live Activities', 'Devices register and the app shows activity, but the relay sends nothing to Apple or Google. It can pass alerts that only the phone can read to a server that has the app\'s push credentials.'],
   ['Changing the signing key without linking again', 'T3 can move machines to a new key. Here every machine of that tenant is linked again.'],
   ['Where a join request came from', 'Always shown as unknown.'],
   ['T3 Chat plans, mobile telemetry and Clerk\'s account-deletion webhook', 'These calls answer 501.'],
@@ -412,7 +412,7 @@ const apps = [
   ['T3 Code on the machine you code on', 'Yes, from our fork', 'It needs a change that starts the exit node. The change is in <a href="https://github.com/andymac4182/t3code">our fork</a> and not in T3\'s releases yet.'],
   ['Web, desktop and phone apps from T3', 'By pairing code only', 'They can\'t sign in to your relay. They can add one machine by its public name and a pairing code.'],
   ['The same apps, built with your own Clerk application', 'Yes, by design', 'For a tenant that accepts Clerk. Not tried with a real Clerk application.'],
-  ['The same apps, changed to sign in at an address you type', 'Yes', 'Changed web and desktop apps passed against a real relay, all on one computer. A changed phone app exists and hasn\'t been run. None of them is published yet.'],
+  ['The same apps, changed to sign in at an address you type', 'Yes', 'Changed web and desktop apps passed against an earlier relay, all on one computer. The changed phone app hasn\'t been on a real phone. None of them is published yet.'],
 ];
 
 const cloudfront = [
@@ -424,7 +424,7 @@ const cloudfront = [
 function render({ code, table, note }) {
   return `
     <p class="lede">T3 Connect lets you use T3 Code from your other devices. An Agent Uplink relay can be the server behind it. People sign in with passkeys or your own provider, your Redis keeps the records, and your relay carries the traffic.</p>
-    ${note('<strong>New, and early.</strong> T3 Connect is off until you turn it on in the relay\'s configuration. No release has it in this form yet, T3 Code needs a change that T3 has not released, and the live demo doesn\'t run it.')}
+    ${note('<strong>New, and early.</strong> T3 Connect is off until you turn it on in the relay\'s configuration. The first release that has it was built from <code>4642aa7a</code>, and T3 Code needs a change that T3 has not released. The live demo\'s relay runs it, by invitation only.')}
     <p>T3 Code is made by T3 Tools Inc. Agent Uplink is a separate project that implements T3 Connect's public contract. T3 doesn't run or endorse it.</p>
     ${diagram()}
     <h2 id="compare">What replaces what</h2>
@@ -457,11 +457,13 @@ function render({ code, table, note }) {
     <p>${file('deploy/aws/t3-connect.yaml', 'An AWS template')} has the distribution, and ${file('docs/public-services.md#behind-cloudfront', 'the guide')} says why each setting is there. These things change:</p>
     ${table(['What', 'Behind CloudFront'], cloudfront)}
     <h2 id="tested">What has been tested</h2>
+    <p>As of 26 December 2026. ${file('docs/t3-connect-acceptance.md', 'The full list')} says what has to pass before anyone is invited to a relay, and where each line stands.</p>
     <ul>
-      <li><strong>Passed on one Mac:</strong> T3 Code from our fork, signing in through a certified OpenID provider, linking, connecting, and coming back after a relay restart and its own restart.</li>
-      <li><strong>Passed there too:</strong> one tenant's tokens, names and requests taken to another tenant, and refused.</li>
-      <li><strong>Passed with a stand-in only:</strong> passkeys, made and used by software in place of a browser or phone, and CloudFront, played by a program that follows AWS's documentation.</li>
-      <li><strong>Not tested:</strong> a passkey in a real browser or phone, CloudFront itself, a public deployment, a commercial sign-in provider, a real Clerk application, Windows machines, and the phone app.</li>
+      <li><strong>Passed on the live demo:</strong> connections through CloudFront itself. A tenant's address answers, a machine can open its WebSocket, and the relay turns away whoever doesn't come through CloudFront.</li>
+      <li><strong>Passed on one computer:</strong> T3 Code from our fork, with passkeys made in software and a stand-in for CloudFront. Two people linked a machine each, and neither could reach the other's. A person who was removed lost access within 10 seconds.</li>
+      <li><strong>Recovered by itself there:</strong> an app was working again within a minute after the relay restarted, every connection was closed, a machine lost its network, or Redis restarted with its data.</li>
+      <li><strong>Doesn't recover by itself yet:</strong> when the whole server restarts, Redis and the relay together, the relay stays down until an operator runs a command.</li>
+      <li><strong>Not tested:</strong> a passkey from a real phone or laptop, linking a machine to the live demo, this version with the apps' own screens, an app left open for a day, a commercial sign-in provider, a real Clerk application, and Windows machines.</li>
     </ul>
     <p>Read ${guide('', 'the design and its limits')}. T3's side of this page comes from ${t3('docs/internals/06_t3-connect.md', 'its T3 Connect notes')} and ${t3('infra/relay/README.md', 'its relay\'s source')}, read on 25 December 2026. Both can change.</p>`;
 }
