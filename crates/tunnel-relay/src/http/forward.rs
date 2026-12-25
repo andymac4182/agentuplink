@@ -60,6 +60,7 @@ use tunnel_protocol::{ResultDetail, reset_reason};
 
 use tunnel_http_forward::proxy;
 
+use super::exit_node_group::{Choice, Selection};
 use super::*;
 use crate::actor::{HttpOpening, HttpPeerReset, HttpRead, HttpRoute, HttpStreamRegistration};
 use crate::http_forward_diagnostics::{
@@ -2398,6 +2399,199 @@ pub(crate) async fn http_proxy_route(State(state): State<HttpState>, request: Re
     http_forward_route_inner(state, request, PublicForwardTarget::HttpProxy).await
 }
 
+/// One authenticated call and the exact device and service it names.
+struct ForwardTarget<'a> {
+    exports: &'a HttpForwardExports,
+    validated: &'a tunnel_catalog::ValidatedAccessToken,
+    device_id: Uuid,
+    service: &'a str,
+    group: Option<Uuid>,
+    workload: bool,
+    websocket: WebsocketAsk,
+}
+
+/// How a call asks for a WebSocket.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WebsocketAsk {
+    /// It does not.
+    No,
+    /// With `upgrade`, as an HTTP/1.1 caller must.
+    Opens,
+    /// With a WebSocket key but no `upgrade`, or the other way round.
+    Malformed,
+}
+
+struct AuthorizedForward {
+    service_id: Uuid,
+    grant: tunnel_catalog::GrantSnapshot,
+    export: HttpForwardExport,
+}
+
+/// Check the exact service, its grant and the caller's token expiry. Without
+/// `read` this is a fresh catalog read.
+async fn authorize_forward(
+    state: &HttpState,
+    target: &ForwardTarget<'_>,
+    read: Option<Box<tunnel_catalog::DeviceService>>,
+) -> Result<AuthorizedForward, Response> {
+    let &ForwardTarget {
+        exports,
+        validated,
+        device_id,
+        service,
+        group,
+        workload,
+        websocket,
+    } = target;
+    let not_found = || {
+        error_response(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            "not found",
+            "not_dispatched",
+        )
+    };
+    let (service_id, mut grant, capabilities) = service_and_grant_from_read(
+        state,
+        &validated.consumer,
+        device_id,
+        service,
+        crate::HTTP_FORWARD_SERVICE_TYPE,
+        read,
+    )
+    .await?;
+    if group.is_some_and(|id| !proxy_group_capability_matches(&capabilities, id)) {
+        return Err(not_found());
+    }
+    let now = Utc::now();
+    if !grant.permits(
+        &validated.consumer,
+        device_id,
+        service_id,
+        crate::HTTP_FORWARD_OPERATION,
+        now,
+    ) || (workload && !forwards_workload(&capabilities))
+        || validated.expires_at <= now
+    {
+        crate::http::log_consumer_grant_refusal(
+            "http-forward",
+            &validated.consumer,
+            device_id,
+            Some(service_id),
+        );
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN",
+            "http export is not authorized",
+            "not_dispatched",
+        ));
+    }
+    grant.valid_until = grant.valid_until.min(validated.expires_at);
+    // Gate 5: the authorized service's catalog record selects the profile.
+    // A service naming no profile this relay serves is not an HTTP export
+    // here; nothing is normalized, routed or opened for it.
+    let Some(export) = exports.select(&capabilities) else {
+        state
+            .handle
+            .http_forward_diagnostics()
+            .record_ingress_rejection();
+        return Err(not_found());
+    };
+    // Checked with the grant, so a service that stops allowing WebSockets
+    // while a call waits for a full exit does not get one.
+    if websocket == WebsocketAsk::Malformed
+        || (websocket == WebsocketAsk::Opens && !export.profile.request.websockets())
+    {
+        return Err(proxy_target_error());
+    }
+    Ok(AuthorizedForward {
+        service_id,
+        grant,
+        export,
+    })
+}
+
+/// Wait briefly for a slot on a full exit instead of refusing at once (task
+/// row M6-C824). Nothing has been read from the body or sent to an exit. The
+/// relay-wide permit is given back for the wait, so waiting calls cannot use
+/// up the capacity of other exits or tenants. The caller must check the grant
+/// again before it dispatches.
+async fn wait_for_exit(
+    state: &HttpState,
+    relay_permit: OwnedSemaphorePermit,
+    tenant: Uuid,
+    device: Uuid,
+) -> Result<(OwnedSemaphorePermit, Selection), Response> {
+    drop(relay_permit);
+    let deadline = tokio::time::Instant::now() + super::waiting::MAX_WAIT;
+    let selection = state
+        .scoped_admission
+        .wait(tenant, vec![device], None, deadline)
+        .await
+        .ok_or_else(|| admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS))?;
+    resume_after_wait(state, selection, deadline).await
+}
+
+/// As [`wait_for_exit`] for the first free slot in a group. An exit that has
+/// since gone offline or lost its grant is passed over, as in a new selection.
+async fn wait_for_group(
+    state: &HttpState,
+    relay_permit: OwnedSemaphorePermit,
+    consumer: &tunnel_catalog::AuthenticatedConsumer,
+    scope: super::exit_node_group::Scope,
+    mut exits: Vec<Uuid>,
+) -> Result<(OwnedSemaphorePermit, Selection), Response> {
+    use super::exit_node_group::{select_device, still_available};
+
+    drop(relay_permit);
+    let deadline = tokio::time::Instant::now() + super::waiting::MAX_WAIT;
+    loop {
+        let selection = state
+            .scoped_admission
+            .wait(scope.tenant, exits, Some(scope), deadline)
+            .await
+            .ok_or_else(|| admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS))?;
+        if still_available(state, consumer, scope, selection.device).await? {
+            return resume_after_wait(state, selection, deadline).await;
+        }
+        drop(selection);
+        match select_device(
+            state,
+            consumer,
+            scope.group,
+            scope.service,
+            scope.workload,
+            None,
+        )
+        .await?
+        {
+            Choice::Selected(selection) => {
+                return resume_after_wait(state, selection, deadline).await;
+            }
+            Choice::Full { exits: full, .. } => exits = full,
+        }
+    }
+}
+
+/// Take a relay-wide permit again. The call has already waited its turn for
+/// the exit, so it also waits for this rather than losing its place.
+async fn resume_after_wait(
+    state: &HttpState,
+    selection: Selection,
+    deadline: tokio::time::Instant,
+) -> Result<(OwnedSemaphorePermit, Selection), Response> {
+    let permit = tokio::time::timeout_at(deadline, state.admission.clone().acquire_owned())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS))?;
+    // The relay may have lost its cluster membership during the wait.
+    if let Some(response) = cluster_unready_response(state) {
+        return Err(response);
+    }
+    Ok((permit, selection))
+}
+
 async fn http_forward_route_inner(
     state: HttpState,
     request: Request,
@@ -2424,7 +2618,7 @@ async fn http_forward_route_inner(
             "not_dispatched",
         );
     }
-    let Ok(permit) = state.admission.clone().try_acquire_owned() else {
+    let Ok(mut permit) = state.admission.clone().try_acquire_owned() else {
         return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
     };
     let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
@@ -2547,19 +2741,34 @@ async fn http_forward_route_inner(
             };
             let (device_id, group) = match target.selector {
                 HttpProxySelector::ExitNode(id) => (id, None),
-                HttpProxySelector::Group(group_id) => match super::exit_node_group::select_device(
-                    &state,
-                    &validated.consumer,
-                    group_id,
-                    target.service_id,
-                    workload,
-                    candidates,
-                )
-                .await
-                {
-                    Ok(selection) => (selection.device, Some((group_id, selection.permit))),
-                    Err(response) => return response,
-                },
+                HttpProxySelector::Group(group_id) => {
+                    let choice = super::exit_node_group::select_device(
+                        &state,
+                        &validated.consumer,
+                        group_id,
+                        target.service_id,
+                        workload,
+                        candidates,
+                    )
+                    .await;
+                    let selection = match choice {
+                        Ok(Choice::Selected(selection)) => selection,
+                        // The exact service and grant are read after this wait.
+                        Ok(Choice::Full { scope, exits }) => {
+                            match wait_for_group(&state, permit, &validated.consumer, scope, exits)
+                                .await
+                            {
+                                Ok((relay, selection)) => {
+                                    permit = relay;
+                                    selection
+                                }
+                                Err(response) => return response,
+                            }
+                        }
+                        Err(response) => return response,
+                    };
+                    (selection.device, Some((group_id, selection.permit)))
+                }
             };
             (
                 device_id,
@@ -2571,92 +2780,64 @@ async fn http_forward_route_inner(
         }
     };
     let selection_us = proxy_stage_us(&mut stage_start);
-    let (service_id, mut grant, capabilities) = match service_and_grant_from_read(
-        &state,
-        &validated.consumer,
-        device_id,
-        &service,
-        crate::HTTP_FORWARD_SERVICE_TYPE,
-        pinned,
-    )
-    .await
-    {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    if group
-        .as_ref()
-        .is_some_and(|(id, _)| !proxy_group_capability_matches(&capabilities, *id))
-    {
-        return error_response(
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
-            "not found",
-            "not_dispatched",
-        );
-    }
-    let now = Utc::now();
-    if !grant.permits(
-        &validated.consumer,
-        device_id,
-        service_id,
-        crate::HTTP_FORWARD_OPERATION,
-        now,
-    ) || (workload && !forwards_workload(&capabilities))
-        || validated.expires_at <= now
-    {
-        crate::http::log_consumer_grant_refusal(
-            "http-forward",
-            &validated.consumer,
-            device_id,
-            Some(service_id),
-        );
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "FORBIDDEN",
-            "http export is not authorized",
-            "not_dispatched",
-        );
-    }
-    grant.valid_until = grant.valid_until.min(validated.expires_at);
-    // Gate 5: the authorized service's catalog record selects the profile.
-    // A service naming no profile this relay serves is not an HTTP export
-    // here; nothing is normalized, routed or opened for it.
-    let Some(export) = exports.select(&capabilities) else {
-        state
-            .handle
-            .http_forward_diagnostics()
-            .record_ingress_rejection();
-        return error_response(
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
-            "not found",
-            "not_dispatched",
-        );
-    };
     // A WebSocket is asked for with `upgrade`, and only where it is allowed.
     let opens_websocket = request.extensions().get::<websocket::Opening>().is_some();
     let names_websocket = request.headers().contains_key(header::SEC_WEBSOCKET_KEY);
-    if proxy_only
-        && (opens_websocket != names_websocket
-            || (opens_websocket && !export.profile.request.websockets()))
-    {
-        return proxy_target_error();
-    }
+    let websocket = match (opens_websocket, names_websocket) {
+        _ if !proxy_only => WebsocketAsk::No,
+        (true, true) => WebsocketAsk::Opens,
+        (false, false) => WebsocketAsk::No,
+        _ => WebsocketAsk::Malformed,
+    };
+    let target = ForwardTarget {
+        exports: &exports,
+        validated: &validated,
+        device_id,
+        service: &service,
+        group: group.as_ref().map(|(id, _)| *id),
+        workload,
+        websocket,
+    };
+    let mut authorized = match authorize_forward(&state, &target, pinned).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
     let grant_us = proxy_stage_us(&mut stage_start);
     let scope_permit = match group {
         Some((_, permit)) => permit,
         None => {
-            let Some(permit) = state
+            let tenant = authorized.grant.tenant_id;
+            match state
                 .scoped_admission
-                .try_acquire(OwnerScope::new(grant.tenant_id, device_id))
+                .try_acquire(OwnerScope::new(tenant, device_id))
                 .await
-            else {
-                return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
-            };
-            permit
+            {
+                Some(permit) => permit,
+                None if proxy_path.is_some() => {
+                    let waited = wait_for_exit(&state, permit, tenant, device_id).await;
+                    let selection = match waited {
+                        Ok((relay, selection)) => {
+                            permit = relay;
+                            selection
+                        }
+                        Err(response) => return response,
+                    };
+                    // The grant above is as old as the wait. Read it again.
+                    authorized = match authorize_forward(&state, &target, None).await {
+                        Ok(value) => value,
+                        Err(response) => return response,
+                    };
+                    selection.permit
+                }
+                None => return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS),
+            }
         }
     };
+    let AuthorizedForward {
+        service_id,
+        grant,
+        export,
+    } = authorized;
 
     // Verified: remove the public credentials and map the public target onto
     // the export's own path before anything is normalized or forwarded.

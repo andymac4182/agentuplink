@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -547,6 +547,8 @@ pub(crate) mod forward;
 pub(crate) mod fs;
 /// The MASQUE carrier for authenticated device control/data sockets.
 pub(crate) mod masque;
+/// The bounded wait for a slot on a full exit.
+mod waiting;
 
 /// Per-owner-scope consumer admission permits.
 ///
@@ -561,6 +563,7 @@ pub(crate) mod masque;
 ///
 /// A scope entry exists only while it holds at least one permit, so the map is
 /// bounded by the relay-global permit count rather than by the catalog.
+/// Calls waiting for a full exit are bounded separately by [`waiting::WaitLimits`].
 ///
 /// The map is owned by one registry task, started by the first reservation on
 /// the runtime that makes it.  A reservation is a request to that task, so
@@ -571,19 +574,19 @@ pub(crate) mod masque;
 /// idle entries that leaves behind before it serves its next request.
 pub(crate) struct ScopedAdmission {
     permits: usize,
+    waits: waiting::WaitLimits,
     requests: OnceLock<mpsc::Sender<ScopedAdmissionRequest>>,
-    /// Set by a dropped permit: some entry may have become idle.
-    released: Arc<AtomicBool>,
+    signal: Arc<waiting::Signal>,
 }
 
-/// Requests queued for the registry task.  Every caller already holds a
-/// relay-global admission permit, and the task answers each request without
+/// Requests queued for the registry task.  The task answers each request without
 /// waiting on anything, so the queue only absorbs a burst; a caller that
 /// finds it full waits for a slot rather than being refused.
 const SCOPED_ADMISSION_QUEUE: usize = 64;
 
 enum ScopedAdmissionRequest {
     Group(exit_node_group::Turn),
+    Wait(waiting::Wait),
     Acquire {
         scope: OwnerScope,
         reply: oneshot::Sender<Option<ScopedAdmissionPermit>>,
@@ -597,6 +600,10 @@ enum ScopedAdmissionRequest {
     TrackedScopes {
         reply: oneshot::Sender<usize>,
     },
+    #[cfg(test)]
+    Waiting {
+        reply: oneshot::Sender<usize>,
+    },
 }
 
 impl ScopedAdmission {
@@ -608,8 +615,9 @@ impl ScopedAdmission {
     pub(crate) fn new(per_owner: usize, global: usize) -> Arc<Self> {
         Arc::new(Self {
             permits: per_owner.min(global).max(1),
+            waits: waiting::WaitLimits::new(per_owner.min(global), global),
             requests: OnceLock::new(),
-            released: Arc::new(AtomicBool::new(false)),
+            signal: Arc::default(),
         })
     }
 
@@ -625,14 +633,15 @@ impl ScopedAdmission {
             tokio::spawn(run_scoped_admission(
                 queued,
                 self.permits,
-                Arc::clone(&self.released),
+                self.waits,
+                Arc::clone(&self.signal),
             ));
             requests
         })
     }
 
     /// Reserve one permit for `scope`, or return `None` when this scope already
-    /// holds its full allowance.  A caller that stops waiting loses nothing:
+    /// holds its full allowance or a free permit belongs to a waiting call.  A caller that stops waiting loses nothing:
     /// a permit granted to it after it left is released as it is dropped.
     /// `None` is also the answer if the registry task is gone, which only
     /// happens while its runtime shuts down.
@@ -656,6 +665,17 @@ impl ScopedAdmission {
         answer.await.expect("scoped admission registry")
     }
 
+    /// Calls currently waiting for a full exit.
+    #[cfg(test)]
+    pub(crate) async fn waiting(&self) -> usize {
+        let (reply, answer) = oneshot::channel();
+        self.requests()
+            .send(ScopedAdmissionRequest::Waiting { reply })
+            .await
+            .expect("scoped admission registry");
+        answer.await.expect("scoped admission registry")
+    }
+
     /// Scope entries currently tracked.  An entry without a held permit is a
     /// leak, so this is the bound the release path must keep.
     #[cfg(test)]
@@ -669,21 +689,35 @@ impl ScopedAdmission {
     }
 }
 
-/// The registry task: the only owner of the scope map.
+/// The registry task: the only owner of the scope map and the waiting calls.
 async fn run_scoped_admission(
     mut requests: mpsc::Receiver<ScopedAdmissionRequest>,
     permits: usize,
-    released: Arc<AtomicBool>,
+    waits: waiting::WaitLimits,
+    signal: Arc<waiting::Signal>,
 ) {
     let mut turns = exit_node_group::Turns::default();
+    let mut waiters = waiting::Waiters::default();
     let mut scopes: HashMap<OwnerScope, Arc<Semaphore>> = HashMap::new();
-    while let Some(request) = requests.recv().await {
+    loop {
+        // `Notify` keeps one wake-up, so a permit dropped at any point below
+        // brings this task back for the calls that wait for it.
+        let request = tokio::select! {
+            () = signal.wake.notified() => None,
+            request = requests.recv() => match request {
+                Some(request) => Some(request),
+                None => return,
+            },
+        };
         // Drop idle entries.  Only this task acquires, so an entry with its
         // full allowance available has no holder and none can appear before
         // the request below is served.  A permit dropped after the flag was
         // cleared sets it again, so its entry is reclaimed next time.
-        if released.swap(false, Ordering::AcqRel) {
+        if signal.released.swap(false, Ordering::AcqRel) {
             scopes.retain(|_, semaphore| semaphore.available_permits() < permits);
+        }
+        if signal.departed.swap(false, Ordering::AcqRel) {
+            waiters.prune();
         }
         let mut acquire = |scope| {
             let semaphore = scopes
@@ -691,29 +725,49 @@ async fn run_scoped_admission(
                 .or_insert_with(|| Arc::new(Semaphore::new(permits)));
             let permit = Arc::clone(semaphore).try_acquire_owned().ok()?;
             Some(ScopedAdmissionPermit {
-                released: Arc::clone(&released),
+                signal: Arc::clone(&signal),
                 permit: Some(permit),
             })
         };
+        // Serve waiting calls first. A slot that none of them needs is then
+        // free for the request below.
+        waiters.serve(&mut turns, &mut acquire);
         match request {
-            ScopedAdmissionRequest::Group(turn) => turns.reserve(turn, acquire),
-            ScopedAdmissionRequest::Acquire { scope, reply } => {
-                let permit = acquire(scope);
+            None => continue,
+            // A new call never takes a slot ahead of one that is waiting.
+            Some(ScopedAdmissionRequest::Group(turn)) => turns.reserve(turn, |scope| {
+                (!waiters.waits_for(scope))
+                    .then(|| acquire(scope))
+                    .flatten()
+            }),
+            Some(ScopedAdmissionRequest::Wait(wait)) => waiters.join(wait, waits),
+            Some(ScopedAdmissionRequest::Acquire { scope, reply }) => {
+                let permit = (!waiters.waits_for(scope))
+                    .then(|| acquire(scope))
+                    .flatten();
                 // A caller that left drops the permit with the reply, which
                 // releases it and marks its entry for reclaim.
                 let _ = reply.send(permit);
             }
             #[cfg(test)]
-            ScopedAdmissionRequest::InFlight { scope, reply } => {
+            Some(ScopedAdmissionRequest::InFlight { scope, reply }) => {
                 let _ = reply.send(scopes.get(&scope).map_or(0, |semaphore| {
                     permits.saturating_sub(semaphore.available_permits())
                 }));
+                continue;
             }
             #[cfg(test)]
-            ScopedAdmissionRequest::TrackedScopes { reply } => {
+            Some(ScopedAdmissionRequest::TrackedScopes { reply }) => {
                 let _ = reply.send(scopes.len());
+                continue;
+            }
+            #[cfg(test)]
+            Some(ScopedAdmissionRequest::Waiting { reply }) => {
+                let _ = reply.send(waiters.len());
+                continue;
             }
         }
+        waiters.serve(&mut turns, acquire);
     }
 }
 
@@ -722,7 +776,7 @@ async fn run_scoped_admission(
 /// abandoned request drops the handler future, and an abandoned upgrade drops
 /// the guard the upgrade closure captured.
 pub(crate) struct ScopedAdmissionPermit {
-    released: Arc<AtomicBool>,
+    signal: Arc<waiting::Signal>,
     permit: Option<OwnedSemaphorePermit>,
 }
 
@@ -730,11 +784,13 @@ impl Drop for ScopedAdmissionPermit {
     fn drop(&mut self) {
         // `take` makes the release idempotent in the type: the owned permit
         // returns its capacity when this statement's temporary is dropped, and
-        // only then is the now-idle entry marked for the registry to reclaim.
+        // only then is the now-idle entry marked for the registry to reclaim
+        // and the registry woken for any call that waits for the slot.
         if self.permit.take().is_none() {
             return;
         }
-        self.released.store(true, Ordering::Release);
+        self.signal.released.store(true, Ordering::Release);
+        self.signal.wake.notify_one();
     }
 }
 

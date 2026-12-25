@@ -13,9 +13,8 @@ use tunnel_catalog::{AuthenticatedConsumer, DeviceSummary, ServiceCandidates, Se
 use uuid::Uuid;
 
 use super::{
-    ADMISSION_LIMIT_RETRY_AFTER_MS, HttpState, OwnerRoute, OwnerScope, ScopedAdmission,
-    ScopedAdmissionPermit, ScopedAdmissionRequest, admission_limit_response, catalog_error,
-    error_response, failure_outcome,
+    HttpState, OwnerRoute, OwnerScope, ScopedAdmission, ScopedAdmissionPermit,
+    ScopedAdmissionRequest, catalog_error, error_response, failure_outcome,
     forward::{forwards_workload, proxy_group_capability_matches},
     is_no_live_owner, peer_failure_response,
 };
@@ -28,12 +27,12 @@ const MAX_MEMBERS: usize = 32;
 const MAX_CURSORS: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct Scope {
-    tenant: Uuid,
+pub(super) struct Scope {
+    pub(super) tenant: Uuid,
     principal: Uuid,
-    group: Uuid,
-    service: Uuid,
-    workload: bool,
+    pub(super) group: Uuid,
+    pub(super) service: Uuid,
+    pub(super) workload: bool,
 }
 
 /// A selected exit always comes with the single owner permit for this call.
@@ -47,6 +46,16 @@ pub(super) struct Turn {
     scope: Scope,
     tiers: [Vec<Uuid>; 2],
     reply: oneshot::Sender<Option<Selection>>,
+}
+
+/// The outcome of one group selection.
+pub(super) enum Choice {
+    Selected(Selection),
+    /// Every permitted exit is full. The call may wait for one of these.
+    Full {
+        scope: Scope,
+        exits: Vec<Uuid>,
+    },
 }
 
 /// The ingress's scoped admission task owns this history alongside its
@@ -98,6 +107,11 @@ impl Turns {
             // The dropped selection returns the permit.
             return;
         }
+        self.advance(scope, chosen);
+    }
+
+    /// Record the exit that took this turn.
+    pub(super) fn advance(&mut self, scope: Scope, chosen: Uuid) {
         if !self.last.contains_key(&scope) {
             if self.last.len() == MAX_CURSORS
                 && let Some(old) = self.order.pop_front()
@@ -115,10 +129,11 @@ impl ScopedAdmission {
         &self,
         scope: Scope,
         tiers: [Vec<Uuid>; 2],
-    ) -> Result<Selection, Response> {
+    ) -> Result<Choice, Response> {
         if tiers[0].is_empty() {
             return Err(failure_outcome("DEVICE_OFFLINE", "not_dispatched"));
         }
+        let exits = tiers.concat();
         let (reply, answer) = oneshot::channel();
         self.requests()
             .send(ScopedAdmissionRequest::Group(Turn {
@@ -128,10 +143,10 @@ impl ScopedAdmission {
             }))
             .await
             .map_err(|_| unavailable())?;
-        answer
-            .await
-            .map_err(|_| unavailable())?
-            .ok_or_else(|| admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS))
+        Ok(match answer.await.map_err(|_| unavailable())? {
+            Some(selection) => Choice::Selected(selection),
+            None => Choice::Full { scope, exits },
+        })
     }
 }
 
@@ -234,6 +249,15 @@ async fn availability(
         .map_err(|_| unavailable())
 }
 
+/// Grants and owners read together with the member list.
+type AuthorizedMembers = std::collections::BTreeMap<
+    Uuid,
+    (
+        tunnel_catalog::GrantSnapshot,
+        Option<tunnel_catalog::OwnerClaim>,
+    ),
+>;
+
 #[derive(Default)]
 struct Candidates {
     ready: Vec<Uuid>,
@@ -283,7 +307,7 @@ impl Candidates {
     fn tiers(self) -> [Vec<Uuid>; 2] {
         // Prefer ready siblings over a freeze or a full exit journal.
         // If ready siblings run out of permits, only matched proxy profiles
-        // support bounded overflow. No ingress wait queue is added.
+        // support bounded overflow. A call waits only when both tiers are full.
         let no_ready = self.ready.is_empty();
         let held = self
             .deferred
@@ -303,7 +327,7 @@ async fn select(
     consumer: &AuthenticatedConsumer,
     scope: Scope,
     prefetched: Option<ServiceCandidates>,
-) -> Result<Selection, Response> {
+) -> Result<Choice, Response> {
     let catalog = state.catalog.as_ref().ok_or_else(unavailable)?;
     // Peer routes and catalogs without a combined lookup retain their
     // fresh candidate lookup. Every record still passes is_member in Rust.
@@ -331,49 +355,7 @@ async fn select(
         return Err(failure_outcome("RESOURCE_EXHAUSTED", "not_dispatched"));
     }
 
-    let inspect = |device| async move {
-        // List visibility alone is not a grant to invoke HTTP. Check before
-        // consulting presence, then repeat the ordinary exact service check
-        // on the selected device before any stream can be opened.
-        let started = Utc::now();
-        let permission = crate::HTTP_FORWARD_OPERATION;
-        if let Some(authorized) = checked {
-            let Some((grant, owner)) = authorized.get(&device) else {
-                return Ok(None);
-            };
-            if !grant.permits(consumer, device, scope.service, permission, started) {
-                return Ok(None);
-            }
-            return availability(state, scope, device, owner.clone())
-                .await
-                .map(Some);
-        }
-        let candidate = if state.peer.is_some() {
-            catalog
-                .authorize(
-                    consumer,
-                    device,
-                    scope.service,
-                    started,
-                    tunnel_catalog::wall_clock_since(started),
-                )
-                .await
-                .map_err(catalog_error)?
-                .map(|grant| (grant, None))
-        } else {
-            catalog
-                .authorized_owner(consumer, device, scope.service, permission, started)
-                .await
-                .map_err(catalog_error)?
-        };
-        let Some((grant, owner)) = candidate else {
-            return Ok(None);
-        };
-        if !grant.permits(consumer, device, scope.service, permission, Utc::now()) {
-            return Ok(None);
-        }
-        availability(state, scope, device, owner).await.map(Some)
-    };
+    let inspect = |device| inspect_member(state, consumer, scope, device, checked);
     let Some(candidates) = Candidates::inspect(&members, inspect).await? else {
         return Err(error_response(
             StatusCode::NOT_FOUND,
@@ -386,6 +368,74 @@ async fn select(
         .scoped_admission
         .reserve_member(scope, candidates.tiers())
         .await
+}
+
+/// The member's availability, or `None` when this caller has no grant for it.
+/// Without `checked` every value comes from a fresh catalog read.
+async fn inspect_member(
+    state: &HttpState,
+    consumer: &AuthenticatedConsumer,
+    scope: Scope,
+    device: Uuid,
+    checked: Option<&AuthorizedMembers>,
+) -> Result<Option<HttpGroupAvailability>, Response> {
+    let catalog = state.catalog.as_ref().ok_or_else(unavailable)?;
+    // List visibility alone is not a grant to invoke HTTP. Check before
+    // consulting presence, then repeat the ordinary exact service check
+    // on the selected device before any stream can be opened.
+    let started = Utc::now();
+    let permission = crate::HTTP_FORWARD_OPERATION;
+    if let Some(authorized) = checked {
+        let Some((grant, owner)) = authorized.get(&device) else {
+            return Ok(None);
+        };
+        if !grant.permits(consumer, device, scope.service, permission, started) {
+            return Ok(None);
+        }
+        return availability(state, scope, device, owner.clone())
+            .await
+            .map(Some);
+    }
+    let candidate = if state.peer.is_some() {
+        catalog
+            .authorize(
+                consumer,
+                device,
+                scope.service,
+                started,
+                tunnel_catalog::wall_clock_since(started),
+            )
+            .await
+            .map_err(catalog_error)?
+            .map(|grant| (grant, None))
+    } else {
+        catalog
+            .authorized_owner(consumer, device, scope.service, permission, started)
+            .await
+            .map_err(catalog_error)?
+    };
+    let Some((grant, owner)) = candidate else {
+        return Ok(None);
+    };
+    if !grant.permits(consumer, device, scope.service, permission, Utc::now()) {
+        return Ok(None);
+    }
+    availability(state, scope, device, owner).await.map(Some)
+}
+
+/// Whether the exit that freed a slot for a waiting call can still take it.
+/// An exit that disconnects frees all its slots at once.
+pub(super) async fn still_available(
+    state: &HttpState,
+    consumer: &AuthenticatedConsumer,
+    scope: Scope,
+    device: Uuid,
+) -> Result<bool, Response> {
+    let status = inspect_member(state, consumer, scope, device, None).await?;
+    Ok(!matches!(
+        status,
+        None | Some(HttpGroupAvailability::Offline)
+    ))
 }
 
 /// One deadline covers all group work, including a listing that Redis
@@ -418,7 +468,7 @@ pub(super) async fn select_device(
     service: Uuid,
     workload: bool,
     prefetched: Option<(SelectionBudget, ServiceCandidates)>,
-) -> Result<Selection, Response> {
+) -> Result<Choice, Response> {
     let (budget, candidates) = match prefetched {
         Some((budget, snapshot)) => (budget, Some(snapshot)),
         None => (SelectionBudget::new(state.limits.operation_timeout), None),
@@ -561,8 +611,21 @@ mod tests {
     }
 
     impl ScopedAdmission {
+        /// Select without waiting. A full group answers as it did when no
+        /// call could wait.
+        async fn reserve_now(
+            &self,
+            scope: Scope,
+            tiers: [Vec<Uuid>; 2],
+        ) -> Result<Selection, Response> {
+            match self.reserve_member(scope, tiers).await? {
+                Choice::Selected(selection) => Ok(selection),
+                Choice::Full { .. } => Err(super::super::admission_limit_response(1)),
+            }
+        }
+
         async fn choose(&self, scope: Scope, ready: Vec<Uuid>) -> Option<Uuid> {
-            self.reserve_member(scope, [ready, vec![]])
+            self.reserve_now(scope, [ready, vec![]])
                 .await
                 .ok()
                 .map(|s| s.device)
@@ -589,7 +652,7 @@ mod tests {
             peers.tiers()
         };
         assert_eq!(candidates(), [vec![id(4), id(6)], vec![id(2), id(3)]]);
-        let reserve = || registry.reserve_member(group, candidates());
+        let reserve = || registry.reserve_now(group, candidates());
         let a = reserve().await.unwrap();
         let b = reserve().await.unwrap();
         assert_eq!((a.device, b.device), (id(4), id(6)));
@@ -622,7 +685,7 @@ mod tests {
         let pinned = registry.try_acquire(owner(a)).await.unwrap();
         for expected in [b, c, b, c] {
             let selected = registry
-                .reserve_member(group, [vec![a, b, c], vec![]])
+                .reserve_now(group, [vec![a, b, c], vec![]])
                 .await
                 .unwrap();
             assert_eq!(selected.device, expected);
@@ -648,7 +711,7 @@ mod tests {
             principal: id(22),
             ..group
         };
-        let Err(refused) = registry.reserve_member(sibling, [vec![a], vec![]]).await else {
+        let Err(refused) = registry.reserve_now(sibling, [vec![a], vec![]]).await else {
             panic!("busy owner admitted another principal");
         };
         assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -663,7 +726,7 @@ mod tests {
         let group = scope();
         let devices = || vec![id(11), id(12)];
         let selected = registry
-            .reserve_member(group, [devices(), vec![]])
+            .reserve_now(group, [devices(), vec![]])
             .await
             .unwrap();
         assert_eq!(selected.device, id(11));
@@ -673,7 +736,7 @@ mod tests {
             .unwrap();
         assert!(
             registry
-                .reserve_member(group, [devices(), vec![]])
+                .reserve_now(group, [devices(), vec![]])
                 .await
                 .is_err()
         );
