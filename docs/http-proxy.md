@@ -261,13 +261,34 @@ in-flight response.
 - Before reading the body, the ingress relay reserves one request slot on
   the next eligible exit in turn. If A has reached its per-owner limit on
   this relay, a new group request can go to B. When no permitted
-  candidate has a free slot, the relay returns HTTP 429 with `ADMISSION_LIMIT`
+  candidate has a free slot, the call [waits for up to one second](#when-an-exit-is-full).
+  After that the relay returns HTTP 429 with `ADMISSION_LIMIT`
   and `not_dispatched`. A full relay can also reject the request at its
   global limit. Each relay tracks its own slots. This check cannot predict
   a later refusal at a remote owner, on the stream or at the destination.
 - Each relay keeps up to 1,024 independent round-robin positions. A restart
   or eviction resets the position. Sessions, grants and bearer tokens are
   never cached in that table.
+
+### When an exit is full
+
+A proxy call to a full exit waits for up to one second for a free slot, first
+come, first served. It then gets the `429 ADMISSION_LIMIT` answer above. A
+call that waits has read no body, reached no exit and holds no relay-wide
+permit, so it cannot take capacity from other exits or tenants. After the wait
+the relay reads the grant again before it dispatches the call. A group call
+takes the first free slot on any permitted exit, and passes over an exit that
+has gone offline.
+
+| Calls that may wait | Default profile | `small-256` |
+| --- | ---: | ---: |
+| For one exit of a tenant | 32 | 128 |
+| For one tenant | 64 | 256 |
+| On one relay | 128 | 512 |
+
+The relay refuses at once when a limit is reached. The numbers follow
+`max_pending_operations_per_owner` (half of it for each exit) and
+`max_pending_operations`. Other routes, such as MCP, still refuse at once.
 
 [Redis](redis-tls.md) remains the authoritative tenant catalog. Group
 membership alone never grants access. The grant is still attached
