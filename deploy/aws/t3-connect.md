@@ -11,9 +11,12 @@ says how far a local copy went.
 apps, browsers, machines ── 443 ──> CloudFront ── 9444, with a client key ──> relay
 ```
 
-It deploys a **release built from `main`** that has `[public.cloudfront]` and
-passkeys, never a build from a branch. The demo's stack, its distribution, the phone portal on 443 and the
-exit nodes stay as they are.
+It deploys a **release built from `main` at `8b7d77aa` or later**, never a build
+from a branch. `v0.1.0-main.51823101956.4642aa7a5081` is the first that fits. A
+release from before `8b7d77aa` knows T3 Connect under its old names,
+`[t3_connect]` and `tunnel-relay t3-connect`: `enable` stops at it, and it
+refuses the tenant of step 5. The demo's stack, its distribution, the phone portal
+on 443 and the exit nodes stay as they are.
 
 ## Cost
 
@@ -209,8 +212,9 @@ t3 auth pairing create
 ```
 
 prints a code. In the app, add an environment and type the machine's address,
-`https://….t3.agentuplink.dev`, and the code. The part before the domain is
-the `tunnelName` in the machine's T3 Code log.
+`https://….t3.agentuplink.dev`, and the code. The address is the `hostname` in
+the machine's T3 Code log, and `t3_connect addresses --label andymac4182` on the
+relay's host shows it too.
 
 ## Afterwards
 
@@ -240,10 +244,16 @@ the `tunnelName` in the machine's T3 Code log.
 | The names and CloudFront | Take the security group off the instance, then delete **only** the T3 stack. |
 
 The catalog is not restored: T3 Connect adds tenants of its own and records of
-their addresses, which an older relay does not read while it serves. Its recovery
-commands stop at records they do not know, so remove the tenants first if you
-need those. The tenants are away until the newer release is back; their machines
-stay linked.
+their addresses, which an older relay does not read while it serves. The tenants
+are away until the newer release is back and `enable` has run again. Then their
+machines come back by themselves, under the same names.
+
+The older relay's `recover` and `recovery-observe` stop at
+[records they do not know](../../docs/public-services-decisions.md). The demo
+cannot run either, whichever release it has: they are for a cluster with a
+`[recovery]` table. What it may need is `rebind-redis-run`, after Redis restarted,
+and that works on the older relay with the records there.
+
 `catalog.rdb` is for a lost disk. Restoring it means
 [rebinding the catalog](../../docs/operator.md) and loses every change since.
 
@@ -269,26 +279,28 @@ aws acm delete-certificate --certificate-arn "$ORIGIN_CLIENT_ARN"
 
 Locally, on Linux, with none of it on AWS:
 
-Before T3 Connect became a part of the relay (`[public]`):
-
-- **The update.** A copy of the demo from `local_demo.py`, with both exit nodes,
-  the group and its failover check, went from the 17 December version
-  (`b246d52d`, the last on record) to `512d510f` and back. The new relay served
-  the old exit nodes, and then the new ones, without the
+- **The host's part of this page**, on 26 December, from the 17 December version
+  (`b246d52d`, the last on record) to the release from `4642aa7a`. The copy of
+  the demo is `local_demo.py`'s, with both exit nodes and the group, laid out as
+  on the host. After each step it passed its own check, failover included. In order:
+  `backup`; `t3-origin.sh`; `install-release.sh` with three restarts; the way back
+  and the new release again; `certificate`; `enable`, twice; the tenant;
+  `t3-connect-check.sh`; an invitation, opened with a passkey in software; a T3
+  Code host from our fork, linked, used through its address and paired by a code;
+  `disable`, which left the configuration as it had been; `enable`; `restore`, with
+  the records in the catalog; a restart of Redis under the older relay; the new
+  release and `enable` again; and `t3 connect unlink`, `suspend`, `remove` and
+  `disable`.
+- **Stand-ins** took the place of `aws`, `certbot`, `systemctl`, the release's
+  download and [CloudFront](../../docs/public-services.md#behind-cloudfront), which
+  follows AWS's documentation.
+- **An older release.** One from `dca96504` runs the demo, but not steps 3 to 5.
+- **The group index.** The new relay served the old exit nodes, and then the new
+  ones, without the
   [index step](../../docs/exit-fleets.md#upgrade-an-existing-namespace): a catalog
-  this small is searched instead. The way back also passed with T3 Connect's
-  records in the catalog and after the index had been built.
-- **These scripts.** `t3-origin.sh`, `certificate`, `enable` twice, the tenant,
-  `t3-connect-check.sh` and `disable` ran against that copy, which passed its own
-  check after each and had its old configuration back at the end. `aws`,
-  `certbot` and `systemctl` were stand-ins.
-- **CloudFront.** A [stand-in](../../docs/public-services.md#behind-cloudfront) that
-  follows AWS's documentation, with an unmodified T3 Code behind it and a
-  passkey in software.
+  this small is searched instead. An earlier build, `512d510f`, also went back
+  after the index had been built.
 - **The template** passes `cfn-lint` 1.64.0.
-
-The scripts were changed for `[public]` since and have not run again; the relay
-behind the stand-in for CloudFront has, with T3 Code from our fork.
 
 Left for the first run: CloudFront itself, ACM, IAM, the security group, the
 renewal, and the demo's own `[cloudfront]` listener beside the new one.
