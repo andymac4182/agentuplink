@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use crate::http_forward::{HttpBody, HttpHandlerError, HttpHandlerFuture};
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Empty, Limited};
@@ -10,11 +11,10 @@ use t3_connect_tunnel::{
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
-use tunnel_exit_node::http_forward::{HttpBody, HttpHandlerError, HttpHandlerFuture};
 use tunnel_http_bridge::ChannelBody;
 
-use crate::log::Log;
-use crate::state::ConnectorState;
+use super::log::Log;
+use super::state::ConnectorState;
 
 /// How long the connector waits for T3 Code's own listener to accept.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);

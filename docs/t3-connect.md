@@ -25,8 +25,9 @@ It was written against T3 Code `fa1b6d7f`, whose contract is
 
 T3 Code needs no change on the host. The host reads the server's address from
 its environment, and `T3CODE_CLOUDFLARED_PATH` names the program it runs as its
-connector. `t3-connect-connector` takes the arguments and prints the lines that
-T3 Code expects of `cloudflared`.
+connector. `tunnel-exit-node`, the program that runs any exit node, is that
+program too: it takes the arguments and prints the lines that T3 Code expects of
+`cloudflared`.
 
 T3 Code derives its sign-in addresses from the domain inside a Clerk key. The
 relay answers at those addresses itself, asks for a passkey or sends people on
@@ -223,16 +224,18 @@ person.
 
 ### 4. A host
 
-Build the connector for the host's platform with
-`cargo build --release --locked -p t3-connect-connector`, copy it there, and
-give T3 Code the variables that `add` printed, and the connector:
+Put `tunnel-exit-node` on the host: it is in
+[every release](https://github.com/andymac4182/agentuplink/releases), and
+`cargo build --release --locked -p tunnel-exit-node` builds it. It needs no
+profile and no certificate for this. Then give T3 Code the variables that `add`
+printed, with the program's path in the last one:
 
 ```sh
 export T3CODE_RELAY_URL=https://home.t3.example.com
 export T3CODE_HOSTED_APP_URL=https://home.t3.example.com
 export T3CODE_CLERK_PUBLISHABLE_KEY=pk_live_...
 export T3CODE_CLERK_CLI_OAUTH_CLIENT_ID=t3-code-cli
-export T3CODE_CLOUDFLARED_PATH=/usr/local/bin/t3-connect-connector
+export T3CODE_CLOUDFLARED_PATH=/usr/local/bin/tunnel-exit-node
 
 t3 connect link        # or with --headless, or t3 connect --for you@example.com
 t3 serve
@@ -560,7 +563,7 @@ proofs are single-use in the same way.
 | `t3-connect-core` | The contract without I/O: wire types, error bodies, signed tokens, DPoP, and the rules for host requests and agent activity. |
 | `t3-connect-store` | The Redis model. |
 | `t3-connect-tunnel` | What the server and the connector must agree on: the connector token, enrolment, the forwarding profile and the byte stream. |
-| `t3-connect-connector` | The program a host runs in place of `cloudflared`. |
+| `tunnel-exit-node` | What a host runs in place of `cloudflared`: its `t3_connect` module, behind the default `t3-connect` feature, is `tunnel-exit-node tunnel run`. |
 | `t3-connect-server` | Tenants, sign-in, the API and the edge, as a library for the relay. |
 
 ## Not supported
@@ -610,7 +613,7 @@ OpenID provider. It needs the Node version T3 Code pins, its dependencies,
 ```sh
 (cd ../t3code && pnpm install --frozen-lockfile)
 (mkdir -p ../provider && cd ../provider && npm init -y && npm install oidc-provider@9.16.3)
-cargo build --locked -p tunnel-relay -p t3-connect-connector
+cargo build --locked -p tunnel-relay -p tunnel-exit-node
 node scripts/t3-connect/verify.mjs ../t3code ../provider/node_modules/oidc-provider
 node scripts/t3-connect/verify.mjs ../t3code      # with passkeys and no provider
 ```

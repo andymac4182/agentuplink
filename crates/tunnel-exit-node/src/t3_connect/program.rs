@@ -1,36 +1,21 @@
-#![forbid(unsafe_code)]
+//! `tunnel run`, as T3 Code starts it: everything but the metrics address
+//! comes from the environment.
 
+use std::net::SocketAddr;
 use std::process::ExitCode;
 
-use t3_connect_connector::{ConnectorOptions, ConnectorState, Log, command, run, version_line};
 use t3_connect_tunnel::ConnectorToken;
 use tokio_util::sync::CancellationToken;
+
+use super::{ConnectorOptions, ConnectorState, Log, run};
 
 /// T3 Code requests recovery after four.
 const REJECTIONS_BEFORE_EXIT: usize = 5;
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// Hold the tunnel of `TUNNEL_TOKEN` until a signal ends the process.  The
+/// process-wide TLS provider must be installed already.
+pub async fn run_from_environment(metrics: SocketAddr) -> ExitCode {
     let log = Log::stderr();
-    let metrics = match command::parse(std::env::args().skip(1)) {
-        Ok(command::Command::Version) => {
-            println!("{}", version_line());
-            return ExitCode::SUCCESS;
-        }
-        Ok(command::Command::Help) => {
-            print!("{}", command::HELP);
-            return ExitCode::SUCCESS;
-        }
-        Ok(command::Command::Run { metrics }) => metrics,
-        Err(message) => {
-            eprintln!("{message}\n\n{}", command::HELP);
-            return ExitCode::from(2);
-        }
-    };
-    if tunnel_identity::install_process_crypto_provider().is_err() {
-        log.error("another TLS provider is already installed");
-        return ExitCode::FAILURE;
-    }
     let Some(token) = std::env::var("TUNNEL_TOKEN")
         .ok()
         .and_then(|text| ConnectorToken::decode(&text).ok())

@@ -3618,30 +3618,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "t3-connect-connector"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "chrono",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "rustls",
- "serde_json",
- "t3-connect-tunnel",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tunnel-exit-node",
- "tunnel-http-bridge",
- "tunnel-identity",
- "url",
- "uuid",
- "webpki-root-certs",
-]
-
-[[package]]
 name = "t3-connect-core"
 version = "0.1.0"
 dependencies = [
@@ -4384,6 +4360,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "bytes",
+ "chrono",
  "futures-util",
  "http",
  "http-body",
@@ -4396,6 +4373,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "t3-connect-tunnel",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -4609,7 +4587,6 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "sha2",
- "t3-connect-connector",
  "t3-connect-core",
  "t3-connect-server",
  "t3-connect-tunnel",
@@ -4627,6 +4604,7 @@ dependencies = [
  "tunnel-cluster",
  "tunnel-core",
  "tunnel-cua",
+ "tunnel-exit-node",
  "tunnel-fs-core",
  "tunnel-fs-ninep",
  "tunnel-http-bridge",

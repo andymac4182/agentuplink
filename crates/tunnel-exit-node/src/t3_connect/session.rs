@@ -5,21 +5,21 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::http_forward::{HttpExport, HttpHandlers};
+use crate::{
+    ConnectConfig, ConnectOptions, ConnectionConfig, CredentialConfig, DeviceAuth, LocalExport,
+    LocalExportKind, credentials::PinnedCredentials,
+};
 use t3_connect_tunnel::{
     ConnectorConfiguration, ConnectorToken, bridge_config, certificate_pem, device_key_pem, profile,
 };
 use tokio_util::sync::CancellationToken;
-use tunnel_exit_node::http_forward::{HttpExport, HttpHandlers};
-use tunnel_exit_node::{
-    ConnectConfig, ConnectOptions, ConnectionConfig, CredentialConfig, DeviceAuth, LocalExport,
-    LocalExportKind, credentials::PinnedCredentials,
-};
 
-use crate::enroll::{EnrollError, enroll};
-use crate::handler;
-use crate::log::Log;
-use crate::metrics;
-use crate::state::ConnectorState;
+use super::enroll::{EnrollError, enroll};
+use super::handler;
+use super::log::Log;
+use super::metrics;
+use super::state::ConnectorState;
 
 const BACKOFF_BASE: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
@@ -187,7 +187,7 @@ async fn one_session(
         },
     };
     let handlers = HttpHandlers::new().with_export(configuration.service_id.to_string(), export);
-    let mut connection = tunnel_exit_node::connect_with_http_handlers(options, handlers)
+    let mut connection = crate::connect_with_http_handlers(options, handlers)
         .await
         .map_err(failed)?;
     let session = connection.wait_ready().await.map_err(failed)?;
@@ -198,7 +198,7 @@ async fn one_session(
     loop {
         if matches!(
             &*readiness.borrow_and_update(),
-            tunnel_exit_node::Readiness::Closed { .. }
+            crate::Readiness::Closed { .. }
         ) {
             return Ok(());
         }

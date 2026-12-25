@@ -12,7 +12,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-use crate::state::ConnectorState;
+use super::state::ConnectorState;
 
 fn respond(
     state: &ConnectorState,

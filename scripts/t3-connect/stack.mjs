@@ -250,7 +250,7 @@ emails = ["${EMAIL}"]
   environment() {
     return {
       ...this.settings,
-      T3CODE_CLOUDFLARED_PATH: path.join(this.binaries, "t3-connect-connector"),
+      T3CODE_CLOUDFLARED_PATH: path.join(this.binaries, "tunnel-exit-node"),
       T3_CONNECT_PROXY: this.proxy,
       NODE_EXTRA_CA_CERTS: this.ca,
       NODE_OPTIONS: `--require ${path.join(import.meta.dirname, "route-tunnels.cjs")}`,

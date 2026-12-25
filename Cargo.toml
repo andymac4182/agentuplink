@@ -1,6 +1,5 @@
 [workspace]
 members = [
-    "crates/t3-connect-connector",
     "crates/t3-connect-core",
     "crates/t3-connect-server",
     "crates/t3-connect-store",

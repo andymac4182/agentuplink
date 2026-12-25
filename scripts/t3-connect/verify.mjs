@@ -8,7 +8,7 @@
 // `npm install oidc-provider` in a directory of its own, then
 // `node_modules/oidc-provider` there.  Also needs the Node version T3 Code
 // pins, its dependencies installed, openssl, `script`,
-// `cargo build -p tunnel-relay -p t3-connect-connector`, and a Redis at
+// `cargo build -p tunnel-relay -p tunnel-exit-node`, and a Redis at
 // TUNNEL_CATALOG_REDIS_URL.  See docs/t3-connect.md.
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";

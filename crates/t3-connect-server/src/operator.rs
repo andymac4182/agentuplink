@@ -354,8 +354,8 @@ impl Operator {
         let origin = self.config.origin(&settings.label);
         let mut text = format!("{} is served at {origin} within seconds.\n", settings.label);
         if settings.provider.is_none() && settings.passkeys.is_none() {
-            text +=
-                "Set T3CODE_RELAY_URL to this address on each host, beside Clerk's own settings.";
+            text += "Set T3CODE_RELAY_URL to this address on each host, and T3CODE_CLOUDFLARED_PATH to \
+                 tunnel-exit-node there, beside Clerk's own settings.";
             return text;
         }
         let host = origin.trim_start_matches("https://");
@@ -380,11 +380,12 @@ impl Operator {
         }
         let _ = write!(
             text,
-            "\nSet these on each T3 Code host:\n  \
+            "\nSet these on each T3 Code host, the last to the path of tunnel-exit-node there:\n  \
              T3CODE_RELAY_URL={origin}\n  \
              T3CODE_HOSTED_APP_URL={origin}\n  \
              T3CODE_CLERK_PUBLISHABLE_KEY=pk_live_{key}\n  \
-             T3CODE_CLERK_CLI_OAUTH_CLIENT_ID=t3-code-cli"
+             T3CODE_CLERK_CLI_OAUTH_CLIENT_ID=t3-code-cli\n  \
+             T3CODE_CLOUDFLARED_PATH=/usr/local/bin/tunnel-exit-node"
         );
         if let Ok(Parts {
             provider: Some(provider),

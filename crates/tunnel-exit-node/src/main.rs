@@ -73,6 +73,14 @@ enum Command {
         json: bool,
         timeout: std::time::Duration,
     },
+    /// `version`, as T3 Code asks it of `cloudflared`.
+    #[cfg(feature = "t3-connect")]
+    T3ConnectVersion,
+    /// `tunnel … run`, as T3 Code starts `cloudflared`.
+    #[cfg(feature = "t3-connect")]
+    T3ConnectTunnel {
+        metrics: std::net::SocketAddr,
+    },
 }
 
 /// The two steps of `credentials renew` (M0-07).
@@ -214,6 +222,10 @@ async fn async_main() -> ExitCode {
     if let Command::Doctor { path, json } = &command {
         return run_doctor(path.clone(), *json).await;
     }
+    #[cfg(feature = "t3-connect")]
+    if let Command::T3ConnectTunnel { metrics } = command {
+        return tunnel_exit_node::t3_connect::run_from_environment(metrics).await;
+    }
     let json_command = diagnostic_command(&command);
     match run(command).await {
         Ok(()) => ExitCode::SUCCESS,
@@ -313,6 +325,15 @@ async fn run(command: Command) -> Result<(), CliError> {
             json,
             timeout,
         } => run_disconnect(&path, json, timeout).await,
+        #[cfg(feature = "t3-connect")]
+        Command::T3ConnectVersion => {
+            println!("{}", tunnel_exit_node::t3_connect::version_line());
+            Ok(())
+        }
+        #[cfg(feature = "t3-connect")]
+        Command::T3ConnectTunnel { .. } => {
+            unreachable!("tunnel is handled before the async command runner")
+        }
     }
 }
 
@@ -1232,6 +1253,21 @@ fn parse_command(args: &[OsString]) -> Result<Command, CliError> {
             Ok(Command::Status { path, json })
         }
         "disconnect" => parse_disconnect_command(args),
+        #[cfg(feature = "t3-connect")]
+        "version" if args.len() == 1 => Ok(Command::T3ConnectVersion),
+        #[cfg(feature = "t3-connect")]
+        "tunnel" if asks_for_help(&args[1..]) => Ok(Command::Help),
+        #[cfg(feature = "t3-connect")]
+        "tunnel" => {
+            let options = args[1..]
+                .iter()
+                .map(|arg| arg.to_str())
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| CliError::usage("arguments must be valid UTF-8"))?;
+            tunnel_exit_node::t3_connect::parse_tunnel_command(options)
+                .map(|metrics| Command::T3ConnectTunnel { metrics })
+                .map_err(CliError::usage)
+        }
         _ => Err(CliError::usage("unknown command")),
     }
 }
@@ -1247,6 +1283,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--out",
     "--profile",
     "--key-policy",
+    "--metrics",
 ];
 
 /// `disconnect`'s default wait, `docs/runtime.md`'s `--timeout 30s`.
@@ -1540,6 +1577,19 @@ POLICY is prefer-hardware (default), require-hardware, or software.\n\n",
     } else {
         ("", "")
     };
+    let (t3_connect_commands, t3_connect_help) = if cfg!(feature = "t3-connect") {
+        (
+            "  tunnel-exit-node tunnel [--metrics ADDRESS] run\n\
+  tunnel-exit-node version\n",
+            "\n\n\
+tunnel and version are for T3 Code, which runs this program in place of\n\
+cloudflared when T3CODE_CLOUDFLARED_PATH names it. tunnel run takes no\n\
+profile: TUNNEL_TOKEN, which T3 Code sets, says which T3 Connect server to\n\
+hold a tunnel to. version prints the cloudflared release it stands in for.",
+        )
+    } else {
+        ("", "")
+    };
     format!(
         "tunnel-exit-node — Agent Uplink exit node\n\n\
 Usage:\n\
@@ -1553,11 +1603,12 @@ Usage:\n\
 {demo_commands}  tunnel-exit-node credentials create --config PATH --csr-out PATH\n\
   tunnel-exit-node credentials import --config PATH --certificate PATH --server-ca PATH\n\
   tunnel-exit-node credentials renew --config PATH --csr-out PATH [--discard-pending] [--json]\n\
-  tunnel-exit-node credentials renew --config PATH --certificate PATH [--json]\n\n\
+  tunnel-exit-node credentials renew --config PATH --certificate PATH [--json]\n\
+{t3_connect_commands}\n\
 {demo_help}connect holds one mTLS control socket and one mTLS data socket and replaces\n\
 the data socket on the profile's [rotation] interval. A transport failure\n\
 ends the session; connect then starts a fresh one with bounded, jittered\n\
-backoff, or exits at once with --no-reconnect."
+backoff, or exits at once with --no-reconnect.{t3_connect_help}"
     )
 }
 
@@ -1761,6 +1812,7 @@ mod tests {
                         "POLICY" => "prefer-hardware",
                         "HTTPS_ORIGIN" => "https://demo.agentuplink.dev",
                         "NEW_DIR" | "DIR" => "new-profile",
+                        "ADDRESS" => "127.0.0.1:0",
                         _ => word,
                     })
                 })
@@ -1786,7 +1838,15 @@ mod tests {
                 // Drop the documented argument along with a value-taking flag.
                 let takes_value = matches!(
                     words.get(index + 1).map(|next| next.trim_end_matches(']')),
-                    Some("PATH" | "SECONDS" | "POLICY" | "HTTPS_ORIGIN" | "NEW_DIR" | "DIR")
+                    Some(
+                        "PATH"
+                            | "SECONDS"
+                            | "POLICY"
+                            | "HTTPS_ORIGIN"
+                            | "NEW_DIR"
+                            | "DIR"
+                            | "ADDRESS"
+                    )
                 );
                 let without: Vec<&str> = full
                     .iter()

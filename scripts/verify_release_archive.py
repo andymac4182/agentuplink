@@ -80,6 +80,7 @@ CLIENT_SUBCOMMAND_HELP = (
     ["credentials", "create", "--help"],
     ["credentials", "import", "--help"],
     ["check-config", "--help"],
+    ["tunnel", "--help"],
 )
 RELAY_SUBCOMMAND_HELP = (["serve", "--help"], ["check-serve-config", "--help"],
                          ["provision-catalog", "--help"], ["recover", "--help"])
@@ -362,6 +363,12 @@ def check_cli(root: Path, target: str, work: Path) -> Result:
         probes += 1
         if completed.returncode != 0 or "Usage:" not in completed.stdout:
             return fail("cli", "subcommand-help", f"tunnel-exit-node {' '.join(args)} exited {completed.returncode}")
+    # T3 Code runs this binary in place of cloudflared, and refuses it when
+    # `version` names no cloudflared release (docs/t3-connect.md).
+    completed = probe(client, ["version"], work)
+    probes += 1
+    if completed.returncode != 0 or not re.search(r"\b\d{4}\.\d{1,2}\.\d+\b", completed.stdout):
+        return fail("cli", "t3-connect", f"tunnel-exit-node version printed {completed.stdout.strip()!r}")
     example = root / "examples" / "m1-client.toml"
     completed = probe(client, ["config", "check", "--config", str(example), "--json"], work)
     probes += 1

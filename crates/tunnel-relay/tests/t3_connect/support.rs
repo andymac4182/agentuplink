@@ -25,7 +25,6 @@ use http::{Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
-use t3_connect_connector::{ConnectorOptions, ConnectorState, Log};
 use t3_connect_core::{
     base64url,
     jwt::{
@@ -44,6 +43,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{CatalogFixture, RedisCatalog};
+use tunnel_exit_node::t3_connect::{ConnectorOptions, ConnectorState, Log};
 use tunnel_relay::{RunningRelay, ServeConfig, t3_connect};
 use uuid::Uuid;
 
@@ -362,7 +362,7 @@ subjects = ["ann", "bob"]
             extra_ca_file: None,
             proxy: Some(self.proxy.clone()),
         };
-        let running = t3_connect_connector::run(
+        let running = tunnel_exit_node::t3_connect::run(
             options,
             state.clone(),
             Log::new(move |_, line| {

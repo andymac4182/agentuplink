@@ -31,6 +31,9 @@ mod rotation_hooks;
 pub mod supervisor;
 /// Local, read-only supervisor status IPC (M6-06).
 pub mod supervisor_ipc;
+/// T3 Code's connector: a T3 Connect tunnel held with a token.
+#[cfg(feature = "t3-connect")]
+pub mod t3_connect;
 
 pub use config::FsExportSettings;
 use config::{ExportConfig, ExportKind, RuntimeConfig};

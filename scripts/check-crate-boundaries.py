@@ -46,6 +46,7 @@ class Fixture:
     forbidden: dict[str, frozenset[str]]
     patches: bool = False
     features: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    without_defaults: frozenset[str] = frozenset()
 
 
 def workspace_edition() -> str:
@@ -203,10 +204,12 @@ FIXTURES = (
         {"tunnel-exit-node": names("tunnel-device-key", "tunnel-identity", "tunnel-fs-ninep")},
         {},
         {
-            "tunnel-exit-node": RELAY_STACK | names("tunnel-cua-device", "tunnel-cua-fixture", "tunnel-masque"),
+            "tunnel-exit-node": RELAY_STACK
+            | names("tunnel-cua-device", "tunnel-cua-fixture", "tunnel-masque", "t3-connect-tunnel"),
             "tunnel-identity": RELAY_STACK | names("tokio", "tunnel-device-key"),
             "tunnel-device-key": RELAY_STACK | names("tokio", "tunnel-exit-node", "tunnel-identity", "tunnel-catalog"),
         },
+        without_defaults=names("tunnel-exit-node"),
     ),
     Fixture(
         "m0-20-cua-device-consumer",
@@ -358,7 +361,8 @@ def manifest(fixture: Fixture) -> str:
     for name in fixture.dependencies:
         path = json.dumps(str(ROOT / "crates" / name))
         features = json.dumps(fixture.features.get(name, ()))
-        lines.append(f"{name} = {{ path = {path}, features = {features} }}")
+        defaults = json.dumps(name not in fixture.without_defaults)
+        lines.append(f"{name} = {{ path = {path}, features = {features}, default-features = {defaults} }}")
     if fixture.patches:
         lines += ["", "[patch.crates-io]"] + [
             f'{name} = {{ path = {json.dumps(str(VENDOR / name))} }}' for name in PATCHES
@@ -445,6 +449,11 @@ def main(argv: list[str]) -> int:
         packages, direct = tree(args.cargo, ROOT, "tunnel-authority", args.target, root_environment())
         if "tunnel-identity" not in direct or packages & RELAY_STACK:
             raise GateError(f"authority must use identity without relay transport: {sorted(packages & RELAY_STACK)}")
+        # An addon cannot be one either.  T3 Connect's connector is the exit
+        # node program's, and a host that embeds the client has no use for it.
+        packages, direct = tree(args.cargo, ROOT, "client-napi", args.target, root_environment())
+        if "tunnel-exit-node" not in direct or "t3-connect-tunnel" in packages:
+            raise GateError("client-napi must use tunnel-exit-node without its t3-connect feature")
         for fixture in FIXTURES:
             check_fixture(fixture, seed, args.cargo, args.target, args.compile, Path(target_dir))
             mode = "metadata/tree/check" if args.compile else "metadata/tree"
