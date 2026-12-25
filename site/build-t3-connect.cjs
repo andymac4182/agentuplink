@@ -9,7 +9,7 @@
 // into data attributes here. Neither script holds content.
 //
 // Sources, Agent Uplink: docs/t3-connect.md, crates/t3-connect-*,
-// crates/tunnel-relay/src/t3_connect.rs.
+// crates/tunnel-relay/src/t3_connect.rs, deploy/aws/t3-connect.yaml.
 // Sources, T3 Code at T3_REVISION: docs/internals/06_t3-connect.md,
 // docs/operations/02_connect-setup.md, docs/user/remote-access.md, infra/relay,
 // packages/contracts/src/relay.ts, packages/shared/src/relayClient.ts.
@@ -18,6 +18,7 @@ const { scene, link, esc } = require('./build-architecture.cjs');
 
 const T3_REVISION = '01468ea622e6cc9fd62ce5f07a98666ad3d18ff0';
 const t3 = (file, text) => `<a href="https://github.com/pingdotgg/t3code/blob/${T3_REVISION}/${file}">${text}</a>`;
+const file = (path, text) => `<a href="https://github.com/andymac4182/agentuplink/blob/main/${path}">${text}</a>`;
 const guide = (anchor, text) => `<a href="https://github.com/andymac4182/agentuplink/blob/main/docs/t3-connect.md${anchor}">${text}</a>`;
 
 // Every part of the diagram: what it is here, what does that job in T3's own
@@ -31,9 +32,9 @@ const parts = {
   },
   provider: {
     name: 'Sign-in provider',
-    ours: 'Any OpenID Connect or OAuth 2.0 provider. The relay is its client, and is itself the OAuth server that T3 Code sees. Clerk is an option.',
+    ours: 'Any OpenID Connect or OAuth 2.0 provider, Clerk included. The relay is its client, and is itself the OAuth server that T3 Code sees. With passkeys you need no provider.',
     theirs: 'Clerk, with T3\'s own application.',
-    differs: 'You choose the provider and who may come in: by email address, email domain or the provider\'s ID of a person.',
+    differs: 'You choose the provider and who may come in: by email address, email domain or the provider\'s ID of a person. Or you invite each person to a passkey.',
   },
   edge: {
     name: 'Edge',
@@ -43,7 +44,7 @@ const parts = {
   },
   home: {
     name: 'Tenant address: home',
-    ours: 'A tenant\'s own address. It serves sign-in and T3 Connect\'s API: linking, listing, connecting, unlinking and webhooks. This is the t3-connect-server crate, inside the relay.',
+    ours: 'A tenant\'s own address. It serves sign-in, passkeys and T3 Connect\'s API: linking, listing, connecting, unlinking and webhooks. This is the t3-connect-server crate, inside the relay.',
     theirs: 'T3\'s relay, a Cloudflare Worker at one address for everyone.',
     differs: 'Both implement T3\'s contract. A few calls answer 501 here; they are listed under "No equivalent".',
   },
@@ -61,7 +62,7 @@ const parts = {
   },
   redis: {
     name: 'Redis',
-    ours: 'Your Redis, over TLS. It holds accounts, machines, sign-ins and held webhooks. The keys that sign things are in a directory on the relay.',
+    ours: 'Your Redis, over TLS. It holds accounts, machines, sign-ins, the public keys of passkeys and held webhooks. The keys that sign things are in a directory on the relay.',
     theirs: 'Postgres at PlanetScale for records, and a Cloudflare Durable Object for each link\'s held webhooks.',
     differs: 'One store to run and back up, and it is yours.',
   },
@@ -77,9 +78,15 @@ const parts = {
     theirs: 'The same program, with T3\'s addresses built in.',
     differs: 'A machine that is linked to T3\'s service has to be unlinked there before you switch it.',
   },
+  cdn: {
+    name: 'CloudFront',
+    ours: 'An optional CloudFront distribution in front of the relay. It takes every tenant address and machine name on port 443, and the relay can listen on any port.',
+    theirs: 'Nothing to add. T3\'s relay and the tunnels already run at Cloudflare.',
+    differs: 'The relay closes any connection that doesn\'t hold CloudFront\'s client key. CloudFront can read the traffic, because TLS ends there too. Tested with a stand-in, not with CloudFront itself.',
+  },
   'l-signin': {
     name: 'Sign-in',
-    ours: 'The browser goes to the tenant\'s provider and comes back through the relay. The relay uses PKCE, state and nonce, each once.',
+    ours: 'The browser goes to the tenant\'s provider and comes back through the relay. The relay uses PKCE, state and nonce, each once. A passkey doesn\'t use this line.',
     theirs: 'The browser signs in with Clerk.',
     differs: 'The app never talks to your provider and needs none of its settings.',
   },
@@ -93,7 +100,7 @@ const parts = {
     name: 'App to machine name',
     ours: 'Everything the app does with a machine: HTTP requests, WebSockets and uploads, at the machine\'s own public name.',
     theirs: 'The same traffic, to a name at Cloudflare.',
-    differs: 'TLS ends at your relay here and at Cloudflare there. Whoever runs that point can read the traffic.',
+    differs: 'TLS ends at your relay here and at Cloudflare there. Whoever runs that point can read the traffic. With CloudFront in front of the relay, that includes CloudFront.',
   },
   'l-inside': {
     name: 'Inside the relay',
@@ -132,7 +139,7 @@ const scenes = [
     id: 'signin',
     tab: 'Sign in',
     title: 'How a person signs in',
-    intro: 'The relay is an OAuth server to T3 Code and a client of your provider, so the app sees one kind of sign-in whatever you use.',
+    intro: 'The relay is an OAuth server to T3 Code. Behind that it asks your provider, or a passkey it keeps the public key of, so the app sees one kind of sign-in whatever you use.',
     main: [
       { title: 'Type one address', nodes: 'app home', flow: 'app-home app-home<',
         text: 'The person types their tenant\'s address, such as home.t3.example.com. The app reads there how to sign in.',
@@ -146,6 +153,23 @@ const scenes = [
       { title: 'Give the app a session', nodes: 'home app', flow: 'app-home<',
         text: 'The app gets an access token for an hour and a refresh token that changes with each use. The access list is checked again at every request, so taking someone off it works at once.',
         theirs: 'The app keeps a Clerk session and sends its token to T3\'s relay.' },
+    ],
+    altHeading: 'With passkeys and no provider',
+    altLabel: 'Use passkeys instead',
+    altBack: 'Use a provider',
+    alt: [
+      { title: 'Invite a person', nodes: 'home redis', flow: 'store',
+        text: 'You run one command for each person, and it prints a link. The link works once, for an hour, and whoever opens it first can sign in as that person.',
+        theirs: 'Clerk keeps the accounts.' },
+      { title: 'Add the passkey', nodes: 'app home redis', flow: 'app-home store',
+        text: 'They open the link in the browser of the phone or computer that should have the passkey. The relay keeps its public key in Redis. The private key never reaches the relay.',
+        theirs: 'Nothing to set up on a server of yours.' },
+      { title: 'Sign in with it', nodes: 'app home redis', flow: 'app-home store app-home<',
+        text: 'From then on the relay\'s sign-in page asks for the passkey. It is for this tenant\'s exact address, so no other tenant or machine name can ask for it. There are no passwords.',
+        theirs: 'The person signs in with Clerk.' },
+      { title: 'Take someone off', nodes: 'home redis', flow: 'store',
+        text: 'One command removes a lost passkey and signs its person out. Another removes a person and unlinks their machines. An app may still hold a machine\'s own token, which T3 Code gives out for an hour.',
+        theirs: 'Accounts are managed in Clerk.' },
     ],
   },
   {
@@ -248,9 +272,30 @@ const scenes = [
         theirs: 'Another service would be another deployment on Cloudflare, PlanetScale and Clerk.' },
     ],
   },
+  {
+    id: 'cdn',
+    tab: 'Behind CloudFront',
+    title: 'How CloudFront can stand in front',
+    intro: 'This is optional. A CloudFront distribution gives people plain host names on port 443, while the relay listens on any port.',
+    main: [
+      { title: 'People use plain names', nodes: 'app cdn-app edge home', flow: 'app-home app-edge',
+        text: 'Every tenant address and machine name leads to CloudFront, under one wildcard name. CloudFront passes each request on to the relay and caches nothing.',
+        theirs: 'Nothing to add. Cloudflare\'s network already answers the names.' },
+      { title: 'Only CloudFront gets in', nodes: 'cdn-app cdn-machine edge work home core',
+        text: 'CloudFront shows the relay a client certificate. The relay closes a connection that doesn\'t hold that key before it reads a request, so requests can\'t go round CloudFront.',
+        theirs: 'T3\'s relay runs at Cloudflare, so there is no server of its own to protect.' },
+      { title: 'Machines take the same way', nodes: 'host connector cdn-machine home core', flow: 'api tunnel<',
+        text: 'T3 Code\'s own calls and the connector\'s WebSockets go through CloudFront as well. The connector still proves its own key to the relay, inside its WebSocket.',
+        theirs: 'cloudflared dials out to Cloudflare\'s network.' },
+      { title: 'Know what changes', nodes: 'cdn-app cdn-machine', links: 'app-edge tunnel',
+        text: 'CloudFront ends TLS on both sides, so it can read the traffic. It ends a response that is silent for 120 seconds and a WebSocket that is silent for 10 minutes. T3 Code sends something every 20 seconds.',
+        theirs: 'Cloudflare ends TLS there.' },
+    ],
+  },
 ];
 
-// [x, y, w, h, [label, sub], [label, sub] in T3's own setup]
+// Nodes: [x, y, w, h, [label, sub], [label, sub] in T3's own setup].
+// Bands: [x, y, w, h] of CloudFront across the lines it takes, shown in its own view.
 const app = ['T3 Code app', 'web, desktop or phone'];
 const layouts = {
   wide: {
@@ -270,6 +315,7 @@ const layouts = {
       connector: [56, 414, 240, 60, ['t3-connect-connector', 'in cloudflared\'s place'], ['cloudflared', 'Cloudflare\'s connector']],
       host: [424, 414, 240, 60, ['T3 Code', 'as T3 releases it'], ['T3 Code', 'as T3 releases it']],
     },
+    bands: { 'cdn-app': [40, 73, 380, 24], 'cdn-machine': [40, 352, 640, 28] },
     paths: {
       'app-idp': 'M 280 38 L 600 38', 'app-edge': 'M 80 66 L 134 140', 'app-work': 'M 160 66 L 280 140', 'app-home': 'M 240 66 L 440 140',
       'home-idp': 'M 500 140 L 720 66', 'work-idp': 'M 340 140 L 640 66', store: 'M 560 160 L 640 160',
@@ -278,10 +324,10 @@ const layouts = {
     },
   },
   narrow: {
-    viewBox: '0 0 300 454', packet: 6,
+    viewBox: '0 0 300 476', packet: 6,
     frames: [
       [0, 94, 284, 174, 278, 258, 'end', 'Your Agent Uplink relay', 'T3, on Cloudflare'],
-      [0, 362, 300, 90, 8, 443, 'start', 'The machine you code on', 'The machine you code on'],
+      [0, 384, 300, 90, 8, 465, 'start', 'The machine you code on', 'The machine you code on'],
     ],
     nodes: {
       app: [2, 6, 140, 50, ['T3 Code app', 'on another device'], ['T3 Code app', 'on another device']],
@@ -291,14 +337,15 @@ const layouts = {
       home: [190, 106, 88, 50, ['home', 'tenant'], ['T3\'s relay', 'a Worker']],
       core: [6, 188, 272, 50, ['Relay core', 'finds the right machine'], ['Cloudflare Tunnel', 'finds the right machine']],
       redis: [140, 294, 140, 46, ['Redis', 'yours'], ['Postgres', 'at PlanetScale']],
-      connector: [6, 372, 138, 50, ['Connector', 'not cloudflared'], ['cloudflared', 'connector']],
-      host: [156, 372, 138, 50, ['T3 Code', 'unmodified'], ['T3 Code', 'unmodified']],
+      connector: [6, 394, 138, 50, ['Connector', 'not cloudflared'], ['cloudflared', 'connector']],
+      host: [156, 394, 138, 50, ['T3 Code', 'unmodified'], ['T3 Code', 'unmodified']],
     },
+    bands: { 'cdn-app': [2, 62, 164, 22], 'cdn-machine': [2, 350, 296, 24] },
     paths: {
       'app-idp': 'M 142 31 L 158 31', 'app-edge': 'M 30 56 L 50 106', 'app-work': 'M 75 56 L 132 106', 'app-home': 'M 120 56 L 215 106',
       'home-idp': 'M 252 106 L 252 56', 'work-idp': 'M 155 106 L 195 56', store: 'M 210 268 L 210 294',
       'edge-core': 'M 50 156 L 50 188', 'work-core': 'M 142 156 L 142 188', 'home-core': 'M 234 156 L 234 188',
-      tunnel: 'M 50 238 L 50 372', local: 'M 144 397 L 156 397', api: 'M 292 362 L 292 131 L 278 131',
+      tunnel: 'M 50 238 L 50 394', local: 'M 144 419 L 156 419', api: 'M 292 384 L 292 131 L 278 131',
     },
   },
 };
@@ -330,24 +377,26 @@ function svg(name) {
     const cx = x + w / 2;
     return `<g class="ax-node ax-n-${id}" data-node="${id}" data-part="${id}" data-name="${esc(parts[id].name)}" data-name-theirs="${esc(theirNames[id] || parts[id].name)}"><rect x="${x}" y="${y}" width="${w}" height="${h}" rx="6"/>${text('ax-label', cx, y + h / 2 - 3, ours[0], theirs[0])}${text('ax-sub', cx, y + h / 2 + 15, ours[1], theirs[1])}</g>`;
   };
+  const band = ([id, [x, y, w, h]]) => `<g class="ax-node tc-band" data-node="${id}" data-part="cdn" data-name="CloudFront" data-name-theirs="Cloudflare"><rect x="${x}" y="${y}" width="${w}" height="${h}" rx="6"/>${text('ax-label', x + w / 2, y + h / 2 + 5, 'CloudFront', 'Already Cloudflare')}</g>`;
   const lines = Object.entries(links).map(([id, [kind, part, title]]) => link([id, kind, part, title, layout.paths[id]])).join('');
-  return `<svg class="ax-svg ax-${name}" data-packet="${layout.packet}" viewBox="${layout.viewBox}" role="img" aria-labelledby="tc-svg-title-${name} tc-svg-desc-${name}" xmlns="http://www.w3.org/2000/svg"><title id="tc-svg-title-${name}">T3 Connect on an Agent Uplink relay</title><desc id="tc-svg-desc-${name}">A T3 Code app signs in at a tenant's address on the relay, which uses the tenant's own sign-in provider. The relay also has an edge that answers each machine's public name, a core that holds the tunnels, and a Redis beside it. On the machine you code on, a connector keeps a tunnel open to the relay and passes traffic to T3 Code. The steps below the diagram describe each flow in words, with what does the same job in T3's own setup.</desc>${layout.frames.map(frame).join('')}<g class="ax-links">${lines}</g><g class="ax-nodes">${Object.entries(layout.nodes).map(node).join('')}</g><g class="ax-packets" aria-hidden="true"></g></svg>`;
+  return `<svg class="ax-svg ax-${name}" data-packet="${layout.packet}" viewBox="${layout.viewBox}" role="img" aria-labelledby="tc-svg-title-${name} tc-svg-desc-${name}" xmlns="http://www.w3.org/2000/svg"><title id="tc-svg-title-${name}">T3 Connect on an Agent Uplink relay</title><desc id="tc-svg-desc-${name}">A T3 Code app signs in at a tenant's address on the relay, which uses the tenant's own sign-in provider. The relay also has an edge that answers each machine's public name, a core that holds the tunnels, and a Redis beside it. On the machine you code on, a connector keeps a tunnel open to the relay and passes traffic to T3 Code. CloudFront can stand between the relay and everything outside it. The steps below the diagram describe each flow in words, with what does the same job in T3's own setup.</desc>${layout.frames.map(frame).join('')}<g class="ax-links">${lines}</g><g class="ax-nodes">${Object.entries(layout.nodes).map(node).join('')}${Object.entries(layout.bands).map(band).join('')}</g><g class="ax-packets" aria-hidden="true"></g></svg>`;
 }
 
 const partsList = () => Object.entries(parts).map(([id, part]) => `<article class="ax-part" data-part-info="${id}"><h4>${esc(part.name)}</h4><dl><dt>Agent Uplink</dt><dd>${esc(part.ours)}</dd><dt>T3's own setup</dt><dd>${esc(part.theirs)}</dd><dt>What differs</dt><dd>${esc(part.differs)}</dd></dl></article>`).join('');
 
-const diagram = () => `<section class="ax tc" data-ax data-tc aria-labelledby="tc-title"><h2 id="tc-title">Follow it through the diagram</h2><p>Four views of one diagram. Each step says what happens on your relay and what does the same job when T3 runs it.</p><div class="ax-stage"><figure class="ax-figure">${svg('wide')}${svg('narrow')}<figcaption class="ax-legend">${legend.map(([kind, label]) => `<span class="ax-key"><svg class="ax-key-line ax-k-${kind}" viewBox="0 0 34 8" aria-hidden="true"><path class="ax-link-line" d="M 1 4 L 33 4"/></svg>${esc(label)}</span>`).join('')}</figcaption></figure></div><div class="ax-scenes">${scenes.map(scene).join('')}</div><details class="ax-parts"><summary>Every part of the diagram, in words</summary>${partsList()}</details></section>`;
+const diagram = () => `<section class="ax tc" data-ax data-tc aria-labelledby="tc-title"><h2 id="tc-title">Follow it through the diagram</h2><p>Five views of one diagram. Each step says what happens on your relay and what does the same job when T3 runs it.</p><div class="ax-stage"><figure class="ax-figure">${svg('wide')}${svg('narrow')}<figcaption class="ax-legend">${legend.map(([kind, label]) => `<span class="ax-key"><svg class="ax-key-line ax-k-${kind}" viewBox="0 0 34 8" aria-hidden="true"><path class="ax-link-line" d="M 1 4 L 33 4"/></svg>${esc(label)}</span>`).join('')}</figcaption></figure></div><div class="ax-scenes">${scenes.map(scene).join('')}</div><details class="ax-parts"><summary>Every part of the diagram, in words</summary>${partsList()}</details></section>`;
 
 const comparison = [
   ['Connector on the machine', '<code>cloudflared</code>, which T3 Code can download', '<code>t3-connect-connector</code>, started by T3 Code with the same arguments. You build and install it.'],
   ['Tunnel', 'Cloudflare Tunnel, one for each machine', 'An Agent Uplink session to your relay'],
   ['Public names', 'A DNS record for each machine at Cloudflare', 'The relay\'s edge, under one wildcard DNS name and certificate'],
   ['Who carries the traffic', 'Cloudflare\'s network. T3\'s relay is not in the path.', 'Your relay. Its location and bandwidth set the speed.'],
+  ['In front of the relay', 'Cloudflare\'s network', 'Nothing, or <a href="#cloudfront">a CloudFront distribution</a>'],
   ['Accounts and API', 'T3\'s relay, a Cloudflare Worker', '<code>t3-connect-server</code>, inside your relay'],
-  ['Sign-in', 'Clerk', 'Any OpenID Connect or OAuth 2.0 provider, Clerk included'],
+  ['Sign-in', 'Clerk', '<a href="#sign-in">Passkeys</a> with no provider, or any OpenID Connect or OAuth 2.0 provider, Clerk included'],
   ['Stored state', 'Postgres at PlanetScale', 'Your Redis'],
   ['Webhooks held while offline', 'A Durable Object for each link', 'Your Redis, with the same day and 100 for each webhook'],
-  ['Separate groups', 'None: one shared service with accounts', 'Tenants, each with its own address, provider and keys'],
+  ['Separate groups', 'None: one shared service with accounts', 'Tenants, each with its own address, sign-in and keys'],
   ['Machines for each account', '3, or more with a paid T3 Chat plan', 'You set it: 16 by default, 64 at most'],
   ['Who runs it', 'T3', 'You'],
 ];
@@ -366,9 +415,15 @@ const apps = [
   ['The same apps, changed to sign in at an address you type', 'Yes', 'Changed web and desktop apps passed against a real relay, all on one computer. A changed phone app exists and hasn\'t been run. None of them is published yet.'],
 ];
 
+const cloudfront = [
+  ['Who can read the traffic', 'CloudFront and your relay. TLS ends at both.'],
+  ['A response that sends nothing for 120 seconds', 'It is cut off. T3 Code\'s event streams send something every 20 seconds.'],
+  ['A WebSocket on which the machine sends nothing for 10 minutes', 'It is closed. T3 Code sends a heartbeat every 20 seconds. A page of your own with a silent WebSocket loses it.'],
+];
+
 function render({ code, table, note }) {
   return `
-    <p class="lede">T3 Connect lets you use T3 Code from your other devices. An Agent Uplink relay can be the server behind it. People sign in with your provider, your Redis keeps the records, and your relay carries the traffic.</p>
+    <p class="lede">T3 Connect lets you use T3 Code from your other devices. An Agent Uplink relay can be the server behind it. People sign in with passkeys or your own provider, your Redis keeps the records, and your relay carries the traffic.</p>
     ${note('<strong>New, and early.</strong> T3 Connect is off until you turn it on in the relay\'s configuration. Releases made before 25 December 2026 don\'t have it, the connector is built from source, and the live demo doesn\'t run it.')}
     <p>T3 Code is made by T3 Tools Inc. Agent Uplink is a separate project that implements T3 Connect's public contract. T3 doesn't run or endorse it.</p>
     ${diagram()}
@@ -380,21 +435,33 @@ function render({ code, table, note }) {
     <h2 id="apps">Which apps work</h2>
     ${table(['T3 Code', 'With your relay', 'Details'], apps)}
     <h2 id="setup">Set it up</h2>
-    <p>You need a relay with a public address, Redis 7 or later, a domain with a wildcard DNS name and certificate, and a sign-in provider. ${guide('#set-it-up', 'The full guide')} covers each one.</p>
+    <p>You need a relay with a public address, Redis 7 or later, and a domain with a wildcard DNS name and certificate. Passkeys need nothing more; a sign-in provider is the other choice. ${guide('#set-it-up', 'The full guide')} covers each one.</p>
     <h3>1. Turn it on in the relay</h3>
     ${code('[t3_connect]\ndomain = "t3.example.com"\ntls_cert_chain = "/etc/tunnel/t3/fullchain.pem"\ntls_private_key = "/etc/tunnel/t3/privkey.pem"\nstate_dir = "/var/lib/tunnel/t3"')}
     <p>Run <code>tunnel-relay t3-connect init --config relay.toml</code> once, then start the relay. Back up <code>state_dir</code>: without it every machine has to be linked again.</p>
     <h3>2. Add a tenant</h3>
-    ${code('label = "home"\nname = "Our machines"\n\n[provider]\nissuer = "https://login.example.com"\nclient_id = "..."\nclient_secret_file = "home-client-secret"\n\n[access]\nemails = ["you@example.com"]')}
+    ${code('label = "home"\nname = "Our machines"\n[passkeys]')}
     ${code('tunnel-relay t3-connect add --config relay.toml --tenant home.toml')}
-    <p>It prints the redirect address to register with your provider and the variables to set on each machine.</p>
-    <h3>3. Link a machine</h3>
+    <p>It prints the variables to set on each machine.</p>
+    <h3 id="sign-in">3. Let people in</h3>
+    <p>With <code>[passkeys]</code>, nobody comes in without an invitation. This prints a link for one person:</p>
+    ${code('tunnel-relay t3-connect invite --config relay.toml --label home --person alex')}
+    <p>Send the link only to that person. It works once, for an hour, and whoever opens it first gets the passkey. To add a passkey for another device, or to replace a lost one, invite the same name again: people can't do that alone. A tenant's address is part of every passkey, so a new address means inviting everyone again.</p>
+    <p>To use a provider, put this in the tenant's file in place of <code>[passkeys]</code>, or beside it to offer both. <code>add</code> then also prints the redirect address to register with the provider.</p>
+    ${code('[provider]\nissuer = "https://login.example.com"\nclient_id = "..."\nclient_secret_file = "home-client-secret"\n\n[access]\nemails = ["you@example.com"]')}
+    <h3>4. Link a machine</h3>
     ${code('# With the variables that "add" printed, and the connector:\nexport T3CODE_CLOUDFLARED_PATH=/usr/local/bin/t3-connect-connector\nt3 connect link\nt3 serve')}
+    <h2 id="cloudfront">Behind CloudFront</h2>
+    <p>CloudFront is optional. With it, addresses are plain host names on port 443 and the relay can listen on another port. Keep both <code>tls_</code> settings and tell the relay which client key is CloudFront's:</p>
+    ${code('[t3_connect.cloudfront]\norigin_client_ca = "/etc/tunnel/t3/origin-client-ca.pem"\norigin_client_spki_sha256 = ["..."]')}
+    <p>${file('deploy/aws/t3-connect.yaml', 'An AWS template')} has the distribution, and ${guide('#behind-cloudfront', 'the guide')} says why each setting is there. These things change:</p>
+    ${table(['What', 'Behind CloudFront'], cloudfront)}
     <h2 id="tested">What has been tested</h2>
     <ul>
       <li><strong>Passed on one Linux computer:</strong> an unmodified T3 Code, signing in through a certified OpenID provider, linking, connecting, and coming back after a relay restart and its own restart.</li>
       <li><strong>Passed there too:</strong> one tenant's tokens, names and requests taken to another tenant, and refused.</li>
-      <li><strong>Not tested:</strong> a public deployment, a commercial sign-in provider, a real Clerk application, macOS and Windows machines, and the phone app.</li>
+      <li><strong>Passed with a stand-in only:</strong> passkeys, made and used by software in place of a browser or phone, and CloudFront, played by a program that follows AWS's documentation.</li>
+      <li><strong>Not tested:</strong> a passkey in a real browser or phone, CloudFront itself, a public deployment, a commercial sign-in provider, a real Clerk application, macOS and Windows machines, and the phone app.</li>
     </ul>
     <p>Read ${guide('', 'the design and its limits')}. T3's side of this page comes from ${t3('docs/internals/06_t3-connect.md', 'its T3 Connect notes')} and ${t3('infra/relay/README.md', 'its relay\'s source')}, read on 25 December 2026. Both can change.</p>`;
 }

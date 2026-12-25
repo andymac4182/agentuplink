@@ -11,10 +11,14 @@
 /* These captions hold two paragraphs, so they need more room than the shared
    ones for the diagram to stay in place between steps. */
 .tc .ax-caption { min-height: 25em; }
+@container (min-width: 400px) { .tc .ax-caption { min-height: 17.5em; } }
 @container (min-width: 480px) { .tc .ax-caption { min-height: 16.5em; } }
 @container (min-width: 760px) { .tc .ax-caption { min-height: 13.5em; } }
 
-/* Two views have no control of their own, so their row closes up. */
+/* CloudFront is optional, so its bands are drawn in its own view and in the static diagram. */
+.tc.ax-js:has(#ax-scene-cdn[hidden]) .tc-band { display: none; }
+
+/* Some views have no control of their own, so their row closes up. */
 .tc .ax-controls:not(:has(> :not([hidden]))) { display: none; }
 
 /* Created by t3-connect.js */
