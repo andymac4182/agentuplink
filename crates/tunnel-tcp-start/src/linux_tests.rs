@@ -1,9 +1,6 @@
 //! Real sockets and the real kernel, as an ordinary user.
 
-use std::{
-    net::{Ipv6Addr, SocketAddr},
-    time::{Duration, Instant},
-};
+use std::{net::Ipv6Addr, time::Instant};
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -49,6 +46,16 @@ fn result(start: &TcpStart, name: &str) -> u64 {
     let snapshot = start.snapshot();
     let mut all = snapshot.results.iter().chain(&snapshot.handovers);
     all.find(|entry| entry.0 == name).unwrap().1
+}
+
+/// A kernel without TCP diagnostics says "not found" to every request, and an
+/// old one sends too little. Neither can ever answer for a real socket.
+#[test]
+fn the_startup_check_needs_the_state_of_a_real_socket() {
+    probe().unwrap();
+    for error in [ReplyError::Kernel(2), ReplyError::Short] {
+        assert!(probe_with(|_| Ok(Err(error))).is_err(), "{error:?}");
+    }
 }
 
 #[tokio::test]
