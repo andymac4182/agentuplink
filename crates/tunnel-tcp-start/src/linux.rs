@@ -91,7 +91,11 @@ fn is_cubic(socket: impl AsFd) -> io::Result<bool> {
 }
 
 /// One request and one reply on a new netlink socket. The kernel answers
-/// before `send` returns, so nothing here waits.
+/// before `send` returns, so there is no wait for the reply.
+///
+/// `send` itself can wait on kernels before about 6.9. There a lookup takes a
+/// lock of the whole host, and a dump of every socket, such as `ss -ta`, can
+/// hold it. No flag prevents that.
 fn exchange(request: &Request) -> io::Result<Result<Sample, ReplyError>> {
     let socket = socket_with(
         AddressFamily::NETLINK,

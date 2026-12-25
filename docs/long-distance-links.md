@@ -129,6 +129,10 @@ alone.
 - **It can stay on Reno.** Without a loss, a connection keeps Reno until it closes.
 - **If in doubt, it uses CUBIC.** If the system refuses the lookup of a socket's
   state, the socket stays on CUBIC or goes back to it.
+- **Prefer Linux 6.9 or later.** On older kernels a lookup can wait while any
+  program on the host lists every socket, for example with `ss -ta`. One worker
+  thread stalls for that time, and no data is lost. We measured lookups only
+  on 7.0. On an older kernel, first measure them while `ss -ta` runs in a loop.
 
 It covers device connections over WebSocket and HTTP/2 MASQUE, also through
 `connection.proxy`. It does not cover:
@@ -136,6 +140,8 @@ It covers device connections over WebSocket and HTTP/2 MASQUE, also through
 - HTTP/3, which has [its own setting](device-transports.md#choose-the-http3-congestion-controller).
   Validation rejects `tcp_slow_start` with `transport = "masque"`
 - connections from callers
+- the device end of a [public service](public-services.md) that joined with a
+  connector token. It has no profile, so it cannot set this for its own end
 - an `[embedded]` relay, or one with only `[public]`. Validation rejects
   `device_tcp_slow_start` there, because the relay has no device listener
 - the far side of a proxy that ends TCP, such as Fly's proxy, CloudFront or
