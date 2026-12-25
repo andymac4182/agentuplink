@@ -200,6 +200,11 @@ pub struct ServiceSection {
     /// missing and false both keep this capability absent from the catalog.
     #[serde(default)]
     pub forward_authorization: bool,
+    /// Optional only for the standalone `http-proxy-v1` profile: what the
+    /// proxy lets through for this service beyond its defaults.  The device's
+    /// export has to allow the same.
+    #[serde(default)]
+    pub proxy_options: Option<tunnel_http_forward::proxy::Options>,
     /// Required on an `fs` service, refused on any other: the export host's
     /// case behaviour, `sensitive` or `insensitive-preserving`.  The relay
     /// reports it and never guesses it (M6-C57).
@@ -260,6 +265,7 @@ impl ProvisioningPlan {
                 summary.push_str(" forward_authorization=true");
             }
         }
+        summary.push_str(&proxy_options_summary(&service.capabilities));
         summary
     }
 
@@ -362,6 +368,18 @@ pub(crate) const EXIT_NODE_GROUP_ID_CAPABILITY: &str = "exit_node_group_id";
 /// Catalog capability enabling the opted-in HTTP proxy authorization mapping.
 pub(crate) const FORWARD_AUTHORIZATION_CAPABILITY: &str = "forward_authorization";
 
+/// Catalog capability with a service's [`tunnel_http_forward::proxy::Options`].
+/// Absent when they are the defaults.
+pub(crate) const PROXY_OPTIONS_CAPABILITY: &str = "proxy_options";
+
+/// ` proxy_options={...}` for a dry run's summary, or nothing.
+pub(crate) fn proxy_options_summary(capabilities: &serde_json::Value) -> String {
+    capabilities
+        .get(PROXY_OPTIONS_CAPABILITY)
+        .map(|options| format!(" {PROXY_OPTIONS_CAPABILITY}={options}"))
+        .unwrap_or_default()
+}
+
 fn refuse_field(service_type: &str, field: &str) -> ProvisioningError {
     ProvisioningError::Records(format!(
         "service.{field} does not apply to a service of type {service_type:?}"
@@ -439,6 +457,9 @@ pub(crate) fn service_capabilities(
             if service.forward_authorization {
                 return Err(refuse_field(service_type, "forward_authorization"));
             }
+            if service.proxy_options.is_some() {
+                return Err(refuse_field(service_type, PROXY_OPTIONS_CAPABILITY));
+            }
             if service.fs_case_sensitivity.is_some() {
                 return Err(refuse_field(service_type, "fs_case_sensitivity"));
             }
@@ -478,6 +499,18 @@ pub(crate) fn service_capabilities(
                         .into(),
                 ));
             }
+            let proxy_options = service.proxy_options.as_ref();
+            if proxy_options.is_some() && profile != tunnel_http_forward::proxy::PROFILE_ID {
+                return Err(ProvisioningError::Records(
+                    "service.proxy_options applies only when service.http_forward_profile is \"http-proxy-v1\""
+                        .into(),
+                ));
+            }
+            if let Some(options) = proxy_options {
+                options.validate().map_err(|problem| {
+                    ProvisioningError::Records(format!("service.proxy_options: {problem}"))
+                })?;
+            }
             if !served_profiles.iter().any(|served| served == profile) {
                 return Err(ProvisioningError::Records(format!(
                     "service.http_forward_profile {profile:?} is not served by this relay: \
@@ -494,6 +527,10 @@ pub(crate) fn service_capabilities(
             if service.forward_authorization {
                 capabilities[FORWARD_AUTHORIZATION_CAPABILITY] = serde_json::Value::Bool(true);
             }
+            if let Some(options) = proxy_options.filter(|options| !options.is_default()) {
+                capabilities[PROXY_OPTIONS_CAPABILITY] = serde_json::to_value(options)
+                    .map_err(|error| ProvisioningError::Records(error.to_string()))?;
+            }
         }
         crate::FS_SERVICE_TYPE => {
             if service.http_forward_profile.is_some() {
@@ -504,6 +541,9 @@ pub(crate) fn service_capabilities(
             }
             if service.forward_authorization {
                 return Err(refuse_field(service_type, "forward_authorization"));
+            }
+            if service.proxy_options.is_some() {
+                return Err(refuse_field(service_type, PROXY_OPTIONS_CAPABILITY));
             }
             require_known_operations(service_type, FS_OPERATIONS, service_operations)?;
             let Some(case) = service.fs_case_sensitivity.as_deref() else {
@@ -1519,6 +1559,55 @@ mod tests {
         );
         let (plan, _) = plan_with(&dir.0, Some(&san), &typed);
         assert!(plan.is_err(), "the opt-in must be a TOML boolean");
+    }
+
+    #[test]
+    fn proxy_options_are_checked_and_recorded_only_when_they_are_set() {
+        let dir = scratch();
+        let san = format!("urn:agent-tunnel:device:{DEVICE}");
+        let plan = |service: &str, options: &str| {
+            let service = format!("{service}\n\n[service.proxy_options]\n{options}");
+            plan_with(
+                &dir.0,
+                Some(&san),
+                &records_for(&service, "[\"http:invoke\"]"),
+            )
+            .0
+        };
+        let proxy = "type = \"http-forward\"\noperations = [\"http:invoke\"]\n\
+                     http_forward_profile = \"http-proxy-v1\"";
+        let set = plan(
+            proxy,
+            "websockets = true\nrequest_headers = [\"x-app-build\"]\ntimeout_seconds = 900\n",
+        )
+        .expect("proxy options");
+        assert_eq!(
+            set.records.services[0].capabilities[PROXY_OPTIONS_CAPABILITY],
+            serde_json::json!({
+                "websockets": true,
+                "request_headers": ["x-app-build"],
+                "timeout_seconds": 900,
+            })
+        );
+        assert!(set.summary().contains("proxy_options={"));
+        let defaults = plan(proxy, "cookies = false\n").expect("the defaults");
+        let recorded = &defaults.records.services[0].capabilities;
+        assert!(recorded.get(PROXY_OPTIONS_CAPABILITY).is_none());
+
+        let mcp = proxy.replace("http-proxy-v1", "mcp-2025-11-25");
+        for (service, options, why) in [
+            (proxy, "timeout_seconds = 0\n", "timeout_seconds must be"),
+            (
+                proxy,
+                "request_headers = [\"cookie\"]\n",
+                "request_headers names",
+            ),
+            (proxy, "web_sockets = true\n", "web_sockets"),
+            (mcp.as_str(), "websockets = true\n", "applies only"),
+        ] {
+            let refusal = plan(service, options).expect_err(why).to_string();
+            assert!(refusal.contains(why), "{options}: {refusal}");
+        }
     }
 
     /// M6-C57: the dry run refuses every service the relay could not serve,

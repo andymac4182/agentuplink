@@ -1571,6 +1571,32 @@ device_canary = "fixture-one"
             .as_ref()
             .expect("proxy settings");
         assert_eq!(proxy.upstream, "https://api.example.com");
+        assert!(proxy.options.is_default());
+    }
+
+    #[test]
+    fn http_proxy_export_takes_options_and_refuses_what_it_cannot_do() {
+        let parse = |options: &str| {
+            RuntimeConfig::parse(&format!(
+                "{}\n[exports.proxied]\ntype = \"http-forward\"\n\n[exports.proxied.proxy]\nupstream = \"https://api.example.com\"\n\n[exports.proxied.proxy.options]\n{options}\n",
+                valid_toml()
+            ))
+        };
+        let config = parse(
+            "websockets = true\ncookies = true\nresponse_headers = [\"x-app-version\"]\ntimeout_seconds = 900",
+        )
+        .expect("proxy options");
+        let proxy = config.exports["proxied"].proxy.as_ref().expect("proxy");
+        assert!(proxy.options.websockets && proxy.options.cookies);
+        assert_eq!(proxy.options.timeout_seconds, Some(900));
+
+        for options in [
+            "timeout_seconds = 0",
+            "request_headers = [\"host\"]",
+            "web_sockets = true",
+        ] {
+            assert!(parse(options).is_err(), "{options}");
+        }
     }
 
     #[test]

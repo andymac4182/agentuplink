@@ -248,6 +248,8 @@ async fn idle_sockets_are_expired_and_a_changed_dns_answer_cannot_reuse_one() {
             ..Default::default()
         })
         .unwrap(),
+        copied: policies(1, 1).unwrap(),
+        answer_within: RESPONSE_HEAD_TIMEOUT,
         next_candidate: AtomicUsize::new(0),
         idle: Arc::new(idle::Pool::default()),
     };

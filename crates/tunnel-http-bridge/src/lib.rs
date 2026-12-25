@@ -32,6 +32,7 @@ pub mod progress;
 mod pump;
 pub mod status;
 pub mod stream;
+pub mod websocket;
 
 pub use body::{BodyError, BodySender, ChannelBody};
 pub use carrier::{

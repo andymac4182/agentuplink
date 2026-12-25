@@ -273,6 +273,8 @@ struct NewService {
     #[serde(default)]
     forward_authorization: bool,
     #[serde(default)]
+    proxy_options: Option<tunnel_http_forward::proxy::Options>,
+    #[serde(default)]
     fs_case_sensitivity: Option<String>,
 }
 
@@ -632,6 +634,9 @@ impl ServicePlan {
                 summary.push_str(" forward_authorization=true");
             }
         }
+        summary.push_str(&crate::provisioning::proxy_options_summary(
+            &self.service.capabilities,
+        ));
         summary.push_str(&format!(
             " operations={}",
             self.operations
@@ -660,6 +665,7 @@ pub fn plan_add_service(
         http_forward_profile: service.http_forward_profile,
         exit_node_group_id: service.exit_node_group_id,
         forward_authorization: service.forward_authorization,
+        proxy_options: service.proxy_options,
         fs_case_sensitivity: service.fs_case_sensitivity,
     };
     let capabilities = service_capabilities(&section, &operations, served_profiles)?;

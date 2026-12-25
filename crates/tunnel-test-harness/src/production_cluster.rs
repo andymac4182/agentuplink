@@ -169,6 +169,8 @@ pub use http_forward_long_lived::{
     HttpForwardLongLivedEvidence, validate_http_forward_long_lived_evidence,
     verify as verify_http_forward_long_lived,
 };
+mod http_proxy_settings;
+pub(crate) use http_proxy_settings::verify as verify_http_proxy_settings;
 mod http_forward_real_path;
 pub use http_forward_real_path::{
     HttpForwardRealPathEvidence, validate_http_forward_real_path_evidence,

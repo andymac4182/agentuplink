@@ -58,6 +58,8 @@ use tunnel_http_bridge::{
 use tunnel_http_forward::HttpErrorCode;
 use tunnel_protocol::{ResultDetail, reset_reason};
 
+use tunnel_http_forward::proxy;
+
 use super::*;
 use crate::actor::{HttpOpening, HttpPeerReset, HttpRead, HttpRoute, HttpStreamRegistration};
 use crate::http_forward_diagnostics::{
@@ -68,6 +70,7 @@ mod aggregate;
 pub(crate) mod authorization;
 mod hold;
 mod owner_relay;
+mod websocket;
 
 pub use aggregate::HOP_AGGREGATE_BYTES;
 pub(crate) use aggregate::{HopAggregate, HopAggregates};
@@ -285,11 +288,24 @@ impl HttpForwardExports {
         let mut export = self.exports.get(id)?.clone();
         // A remote owner repeats this selection against its own catalog
         // before decoding the peer's request. Never widen the shared profile.
-        if id == tunnel_http_forward::proxy::PROFILE_ID && forwards_workload(capabilities) {
-            tunnel_http_forward::proxy::allow_workload_authorization(
-                &mut Arc::make_mut(&mut export.profile).request,
-            )
-            .ok()?;
+        if id == tunnel_http_forward::proxy::PROFILE_ID {
+            if let Some(options) = capabilities.get(crate::provisioning::PROXY_OPTIONS_CAPABILITY) {
+                // The record is the operator's, and is refused whole when this
+                // relay does not know all of it.
+                let options: proxy::Options = serde::Deserialize::deserialize(options).ok()?;
+                options.validate().ok()?;
+                options.widen(Arc::make_mut(&mut export.profile)).ok()?;
+                if let Some(seconds) = options.timeout_seconds {
+                    let deadline = Duration::from_secs(seconds.into());
+                    export.config = export.config.with_deadline(deadline).ok()?;
+                }
+            }
+            if forwards_workload(capabilities) {
+                proxy::allow_workload_authorization(
+                    &mut Arc::make_mut(&mut export.profile).request,
+                )
+                .ok()?;
+            }
         }
         export.interposer = self.interposer.clone();
         Some(export)
@@ -1867,9 +1883,30 @@ fn export_path(uri: &http::Uri) -> Option<String> {
 /// profile verifies `authorization`; `cookie` is never an accepted
 /// credential here, so it is removed without being honored.  Any other
 /// credential or internal field is left for the codec to reject.
-fn strip_public_credentials(headers: &mut http::HeaderMap) {
+///
+/// A proxied service whose operator opted in does get the cookies: they are
+/// for its origin, as they are anywhere behind a reverse proxy.
+fn strip_public_credentials(
+    headers: &mut http::HeaderMap,
+    policy: &tunnel_http_forward::HeaderPolicy,
+) {
     headers.remove(header::AUTHORIZATION);
-    headers.remove(header::COOKIE);
+    if !policy.allows("cookie") {
+        headers.remove(header::COOKIE);
+        return;
+    }
+    // HTTP/2 may send a cookie field in pieces (RFC 9113, section 8.2.3).
+    let pieces: Vec<&[u8]> = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .map(http::HeaderValue::as_bytes)
+        .collect();
+    if pieces.len() > 1
+        && let Ok(mut joined) = http::HeaderValue::from_bytes(&pieces.join(&b"; "[..]))
+    {
+        joined.set_sensitive(true);
+        headers.insert(header::COOKIE, joined);
+    }
 }
 
 /// Request headers every stock HTTP client sends by default that carry no
@@ -2355,6 +2392,9 @@ pub(crate) async fn http_forward_route(
 
 /// `ANY /*path` in the HTTP-only proxy router.
 pub(crate) async fn http_proxy_route(State(state): State<HttpState>, request: Request) -> Response {
+    if websocket::is_opening(&request) {
+        return websocket::open(state, request).await;
+    }
     http_forward_route_inner(state, request, PublicForwardTarget::HttpProxy).await
 }
 
@@ -2594,6 +2634,15 @@ async fn http_forward_route_inner(
             "not_dispatched",
         );
     };
+    // A WebSocket is asked for with `upgrade`, and only where it is allowed.
+    let opens_websocket = request.extensions().get::<websocket::Opening>().is_some();
+    let names_websocket = request.headers().contains_key(header::SEC_WEBSOCKET_KEY);
+    if proxy_only
+        && (opens_websocket != names_websocket
+            || (opens_websocket && !export.profile.request.websockets()))
+    {
+        return proxy_target_error();
+    }
     let grant_us = proxy_stage_us(&mut stage_start);
     let scope_permit = match group {
         Some((_, permit)) => permit,
@@ -2639,7 +2688,7 @@ async fn http_forward_route_inner(
         );
     };
     parts.uri = uri;
-    strip_public_credentials(&mut parts.headers);
+    strip_public_credentials(&mut parts.headers, &export.profile.request.headers);
     if is_http_proxy {
         strip_proxy_selectors(&mut parts.headers);
         if let Some(value) = parts
@@ -2705,8 +2754,16 @@ async fn http_forward_route_inner(
     let token_remaining = (validated.expires_at - Utc::now())
         .to_std()
         .unwrap_or_default();
-    let config = if token_remaining < export.config.deadline() {
-        match export.config.with_deadline(token_remaining) {
+    let limits = if opens_websocket {
+        match tunnel_http_bridge::websocket::bridge_config(export.config) {
+            Ok(config) => config,
+            Err(_) => return proxy_target_error(),
+        }
+    } else {
+        export.config
+    };
+    let config = if token_remaining < limits.deadline() {
+        match limits.with_deadline(token_remaining) {
             Ok(config) => config,
             Err(_) => {
                 return authorization::with_bearer_challenge(
@@ -2720,7 +2777,7 @@ async fn http_forward_route_inner(
             }
         }
     } else {
-        export.config
+        limits
     };
     let exchange_deadline = tokio::time::Instant::now() + config.discard_bound();
     let diagnostics = state.handle.http_forward_diagnostics().clone();
@@ -4925,7 +4982,7 @@ mod tests {
         headers.insert(WORKLOAD_AUTHORIZATION, workload);
         headers.append("authorization", "Bearer second.test".parse().unwrap());
         assert!(validate_proxy_credentials(&headers).is_err());
-        strip_public_credentials(&mut headers);
+        strip_public_credentials(&mut headers, &tunnel_http_forward::HeaderPolicy::new());
         assert!(has_http_proxy_headers(&headers));
         assert!(headers.get("authorization").is_none());
     }
@@ -4976,6 +5033,73 @@ mod tests {
             serde_json::json!({"http_forward_profile": "mcp-2026-07-28", "forward_authorization": true})
         ));
         assert!(!allows(caps));
+    }
+
+    #[test]
+    fn proxy_options_widen_only_the_service_that_has_them() {
+        use tunnel_http_forward::proxy::{PROFILE_ID, policies};
+        let proxy = HttpForwardExport::new(
+            Arc::new(policies(1024, 1024).unwrap()),
+            BridgeConfig::default(),
+        );
+        let exports = HttpForwardExports::new()
+            .with_profile(PROFILE_ID, proxy.clone())
+            .unwrap();
+        let select = |options| {
+            exports.select(&serde_json::json!({
+                "http_forward_profile": PROFILE_ID,
+                "proxy_options": options,
+            }))
+        };
+        let set = select(serde_json::json!({
+            "websockets": true,
+            "cookies": true,
+            "request_body_bytes": 4096,
+            "timeout_seconds": 900,
+        }))
+        .unwrap();
+        let request = &set.profile.request;
+        assert!(request.websockets() && request.headers.allows("cookie"));
+        assert_eq!(request.body_limit(), 4096);
+        assert_eq!(set.config.deadline(), Duration::from_secs(900));
+
+        let plain = exports
+            .select(&serde_json::json!({"http_forward_profile": PROFILE_ID}))
+            .unwrap();
+        let request = &plain.profile.request;
+        assert!(!request.websockets() && !request.headers.allows("cookie"));
+        assert_eq!(request.body_limit(), 1024);
+        assert_eq!(plain.config.deadline(), proxy.config.deadline());
+
+        // A record that this relay does not understand serves nothing.
+        for unknown in [
+            serde_json::json!({"later": true}),
+            serde_json::json!({"timeout_seconds": 0}),
+            serde_json::json!(true),
+        ] {
+            assert!(select(unknown).is_none());
+        }
+    }
+
+    #[test]
+    fn cookies_reach_a_service_that_allows_them_as_one_field() {
+        let mut policy = tunnel_http_forward::proxy::policies(1, 1).unwrap();
+        let mut headers = http::HeaderMap::new();
+        for piece in ["a=1", "b=2"] {
+            headers.append("cookie", piece.parse().unwrap());
+        }
+        let mut dropped = headers.clone();
+        strip_public_credentials(&mut dropped, &policy.request.headers);
+        assert!(dropped.is_empty());
+
+        let options = proxy::Options {
+            cookies: true,
+            ..proxy::Options::default()
+        };
+        options.widen(&mut policy).unwrap();
+        strip_public_credentials(&mut headers, &policy.request.headers);
+        let kept: Vec<_> = headers.get_all("cookie").iter().collect();
+        assert_eq!(kept, ["a=1; b=2"]);
     }
 
     #[test]
@@ -5044,7 +5168,7 @@ mod tests {
         headers.insert(header::COOKIE, HeaderValue::from_static("session=s"));
         headers.insert("proxy-authorization", HeaderValue::from_static("Basic x"));
         headers.insert("content-type", HeaderValue::from_static("text/plain"));
-        strip_public_credentials(&mut headers);
+        strip_public_credentials(&mut headers, &tunnel_http_forward::HeaderPolicy::new());
         assert!(!headers.contains_key(header::AUTHORIZATION));
         assert!(!headers.contains_key(header::COOKIE));
         // Left for the codec to reject rather than silently laundered.

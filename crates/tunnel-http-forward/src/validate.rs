@@ -5,7 +5,7 @@
 //! dropped.
 
 use crate::error::{CodecError, HeaderRule, PathRule, PolicyError, QueryRule};
-use crate::head::{HeaderField, HttpVersion, Method};
+use crate::head::{HeaderField, HttpVersion, Method, RequestHead, ResponseHead};
 
 pub const MAX_PATH_LEN: usize = 1024;
 pub const MAX_QUERY_LEN: usize = 2 * 1024;
@@ -48,6 +48,11 @@ pub const FORBIDDEN_HEADER_PREFIXES: &[&str] = &["x-forwarded-", "x-agent-tunnel
 /// like the list above but map to `HTTP_UNSUPPORTED_FEATURE`.
 pub const UNSUPPORTED_HEADERS: &[&str] =
     &["transfer-encoding", "te", "trailer", "upgrade", "expect"];
+
+/// In a request, what makes it a WebSocket opening.
+pub const WEBSOCKET_KEY: &str = "sec-websocket-key";
+/// In a response, what says that the WebSocket is open.
+pub const WEBSOCKET_ACCEPT: &str = "sec-websocket-accept";
 
 /// Query parameter names treated as credential-bearing, compared
 /// ASCII-case-insensitively after decoding.  They cannot be allowlisted.
@@ -102,6 +107,9 @@ pub struct HeaderPolicy {
     /// Name-prefix rules (for example MCP's `mcp-param-{name}` family).  The
     /// occurrence applies to each complete name separately.
     prefixes: Vec<NameRule>,
+    /// The one forbidden name a profile may let through, for services whose
+    /// operator opted in: `cookie` or `set-cookie`.
+    cookie: Option<&'static str>,
 }
 
 impl HeaderPolicy {
@@ -110,7 +118,25 @@ impl HeaderPolicy {
         Self {
             rules: Vec::new(),
             prefixes: Vec::new(),
+            cookie: None,
         }
+    }
+
+    /// Let this direction's cookie field through.
+    ///
+    /// This is reserved for the HTTP proxy profile, and only for a service
+    /// whose operator asked for it on both sides.
+    pub(crate) fn allow_cookie(&mut self, name: &'static str, occurrence: Occurrence) {
+        if self.cookie.replace(name).is_none() {
+            self.rules.push(NameRule {
+                name: name.to_owned(),
+                occurrence,
+            });
+        }
+    }
+
+    fn forbids(&self, name: &str) -> Option<HeaderRule> {
+        header_forbidden(name).filter(|_| self.cookie != Some(name))
     }
 
     /// Allow every header name that starts with `prefix` and has at least
@@ -154,7 +180,7 @@ impl HeaderPolicy {
     /// unsupported names are never allowed.
     #[must_use]
     pub fn allows(&self, name: &str) -> bool {
-        header_forbidden(name).is_none() && self.occurrence(name).is_some()
+        self.forbids(name).is_none() && self.occurrence(name).is_some()
     }
 
     /// Allow a header name.
@@ -258,6 +284,7 @@ pub struct RequestPolicy {
     pub query: QueryPolicy,
     pub headers: HeaderPolicy,
     body_limit: u64,
+    websockets: bool,
 }
 
 impl RequestPolicy {
@@ -278,7 +305,40 @@ impl RequestPolicy {
             query: QueryPolicy::new(),
             headers: HeaderPolicy::new(),
             body_limit,
+            websockets: false,
         })
+    }
+
+    /// Accept WebSocket openings: a `GET` with a `sec-websocket-key`, whose
+    /// body is then what the consumer sends on the socket.  The relay and the
+    /// device consume `upgrade` and `connection` themselves.
+    ///
+    /// This is reserved for the HTTP proxy profile.
+    pub(crate) fn allow_websockets(&mut self) {
+        self.websockets = true;
+    }
+
+    /// Whether this policy accepts WebSocket openings.
+    #[must_use]
+    pub const fn websockets(&self) -> bool {
+        self.websockets
+    }
+
+    /// Whether a head that this policy accepted opens a WebSocket.
+    #[must_use]
+    pub fn opens_websocket(&self, head: &RequestHead) -> bool {
+        self.websockets && has_field(&head.headers, WEBSOCKET_KEY)
+    }
+
+    /// The cumulative body limit for one accepted head.  A WebSocket has
+    /// none of its own: it lasts as long as both ends keep it.
+    #[must_use]
+    pub fn body_limit_for(&self, head: &RequestHead) -> u64 {
+        if self.opens_websocket(head) {
+            MAX_BODY_LIMIT
+        } else {
+            self.body_limit
+        }
     }
 
     /// Advertise a method/path pair.
@@ -327,6 +387,11 @@ impl RequestPolicy {
         self.body_limit
     }
 
+    /// Reserved for the HTTP proxy profile, which keeps `limit` in range.
+    pub(crate) fn set_body_limit(&mut self, limit: u64) {
+        self.body_limit = limit.min(MAX_BODY_LIMIT);
+    }
+
     pub(crate) fn route_allowed(&self, method: Method, path: &str) -> bool {
         if self.origin_form {
             self.origin_form_methods.contains(&method)
@@ -355,6 +420,7 @@ impl RequestPolicy {
 pub struct ResponsePolicy {
     pub headers: HeaderPolicy,
     body_limit: u64,
+    websockets: bool,
 }
 
 impl ResponsePolicy {
@@ -369,6 +435,7 @@ impl ResponsePolicy {
         Ok(Self {
             headers: HeaderPolicy::new(),
             body_limit,
+            websockets: false,
         })
     }
 
@@ -376,6 +443,60 @@ impl ResponsePolicy {
     pub const fn body_limit(&self) -> u64 {
         self.body_limit
     }
+
+    /// Reserved for the HTTP proxy profile, which keeps `limit` in range.
+    pub(crate) fn set_body_limit(&mut self, limit: u64) {
+        self.body_limit = limit.min(MAX_BODY_LIMIT);
+    }
+
+    /// Accept the answer to a WebSocket opening: a 200 with a
+    /// `sec-websocket-accept`, whose body is then what the origin sends on
+    /// the socket.
+    pub(crate) fn allow_websockets(&mut self) {
+        self.websockets = true;
+    }
+
+    /// Whether a head that this policy accepted opened a WebSocket.
+    #[must_use]
+    pub fn opened_websocket(&self, head: &ResponseHead) -> bool {
+        self.websockets && has_field(&head.headers, WEBSOCKET_ACCEPT)
+    }
+
+    /// The cumulative body limit for one accepted head.
+    #[must_use]
+    pub fn body_limit_for(&self, head: &ResponseHead) -> u64 {
+        if self.opened_websocket(head) {
+            MAX_BODY_LIMIT
+        } else {
+            self.body_limit
+        }
+    }
+}
+
+fn has_field(headers: &[HeaderField], name: &str) -> bool {
+    headers.iter().any(|field| field.name == name)
+}
+
+/// A WebSocket opening is a `GET` without a declared length.
+pub(crate) fn validate_websocket_request(
+    head: &RequestHead,
+    policy: &RequestPolicy,
+) -> Result<(), CodecError> {
+    if policy.opens_websocket(head) && (head.method != Method::Get || head.body_length.is_some()) {
+        return Err(header_error(HeaderRule::NotAllowed));
+    }
+    Ok(())
+}
+
+/// Only a 200 without a declared length can say that a WebSocket is open.
+pub(crate) fn validate_websocket_response(
+    head: &ResponseHead,
+    policy: &ResponsePolicy,
+) -> Result<(), CodecError> {
+    if policy.opened_websocket(head) && (head.status != 200 || head.body_length.is_some()) {
+        return Err(header_error(HeaderRule::NotAllowed));
+    }
+    Ok(())
 }
 
 /// Validate a canonical export path.
@@ -692,7 +813,7 @@ pub fn validate_headers(headers: &[HeaderField], policy: &HeaderPolicy) -> Resul
         if total > MAX_HEADER_TOTAL_BYTES {
             return Err(HeaderRule::TotalBytes);
         }
-        if let Some(rule) = header_forbidden(&field.name) {
+        if let Some(rule) = policy.forbids(&field.name) {
             return Err(rule);
         }
         let Some(occurrence) = policy.occurrence(&field.name) else {
@@ -725,6 +846,7 @@ mod tests {
     fn permissive(names: &[&str]) -> HeaderPolicy {
         HeaderPolicy {
             prefixes: Vec::new(),
+            cookie: None,
             rules: names
                 .iter()
                 .map(|name| NameRule {

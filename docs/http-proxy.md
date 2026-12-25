@@ -54,7 +54,8 @@ in both the device export and the matching catalog service, the relay carries
 that field separately and the exit maps it to the origin `Authorization` only
 at the final hop. The exit may then use an upstream ext_authz exchange to
 replace it with a scoped credential. Without both opt-ins, the field is
-rejected. Cookies and proxy selectors are never forwarded.
+rejected. Proxy selectors are never forwarded, and cookies only for a
+[service that allows them](#settings-of-a-service).
 
 For a concrete two-exit/two-Envoy fixture with vhosts, an ext_authz exchange,
 and a pre-handoff upstream pool fallback, see
@@ -84,11 +85,68 @@ The relay bearer and workload credential have deliberately different paths:
 | `X-Exit-Node-ID` or `X-Exit-Node-Group-ID` | relay | consumed by relay |
 | `X-Service-ID` | relay | consumed by relay |
 
-The exact request allowlist is `accept`, `content-type`, `accept-language`, `if-modified-since`, `if-none-match`, and `range`. The exact response allowlist is `content-type`, `content-language`, `etag`, `last-modified`, `accept-ranges`, `content-range`, `cache-control`, and `retry-after`. Each is singleton. `Host` comes from the fixed origin. Cookies, the relay authorization, proxy credentials, upgrades, redirects, and arbitrary forwarding headers are unavailable; origin `Authorization` exists only through the explicit workload mapping described above.
+The exact request allowlist is `accept`, `content-type`, `accept-language`, `if-modified-since`, `if-none-match`, and `range`. The exact response allowlist is `content-type`, `content-language`, `etag`, `last-modified`, `accept-ranges`, `content-range`, `cache-control`, and `retry-after`. Each is singleton. `Host` comes from the fixed origin. Cookies, WebSockets and further headers need the [settings below](#settings-of-a-service). The relay authorization, proxy credentials, other upgrades, redirects, and forwarding headers are unavailable; origin `Authorization` exists only through the explicit workload mapping described above.
 
 Use GET, HEAD, POST, PUT, PATCH, DELETE or OPTIONS. The target is a path beginning with `/`. Root, trailing slashes, nested paths, safe percent-encoded data and ordinary non-credential query keys retain their original bytes. Absolute URLs, authority-form targets, `*`, backslashes, controls, encoded traversal or delimiters, ambiguous paths, and credential query names fail closed. Avoid form-style `+` and `;` in queries.
 
 Without routing headers, `/readyz` and `/livez` are relay health probes. With both selectors they go to the chosen service and require the same authorization as every other proxied request.
+
+## Settings of a service
+
+A service can let more through than the defaults above. Each setting is off
+until it is set, and it is needed on both sides: the relay reads it from the
+service in the catalog, the exit from its export, and each enforces its own.
+Without settings both behave exactly as described above.
+
+```toml
+# In the exit's configuration
+[exports."88888888-8888-4888-8888-888888888888".proxy.options]
+websockets = true
+cookies = true
+request_headers = ["x-app-build"]
+response_headers = ["x-app-version"]
+request_body_bytes = 33554432
+response_body_bytes = 268435456
+timeout_seconds = 900
+```
+
+```toml
+# In the record for `provision-catalog` or `add-service`
+[service.proxy_options]
+websockets = true
+cookies = true
+request_headers = ["x-app-build"]
+response_headers = ["x-app-version"]
+request_body_bytes = 33554432
+response_body_bytes = 268435456
+timeout_seconds = 900
+```
+
+| Setting | What it does | Default |
+| --- | --- | --- |
+| `websockets` | carries WebSockets of HTTP/1.1 callers, and the `Origin` header | refused |
+| `cookies` | passes `Cookie` to the origin and `Set-Cookie` back; needs an `https` or loopback origin | dropped |
+| `request_headers`, `response_headers` | passes these headers too, at most 24 each | the lists above |
+| `request_body_bytes`, `response_body_bytes` | the largest body, up to 1 GiB | 1 MiB and 16 MiB, or the relay's own limits |
+| `timeout_seconds` | how long one ordinary request may take, up to a day, and how long the exit waits for its answer to begin | the relay's `deadline_seconds`; 30 seconds at the exit |
+
+Update the relays and the exit before you use a setting. An older relay
+ignores it in the catalog, and an older exit refuses to start with it.
+
+- **WebSockets:** the origin accepts or refuses each one, and its answer
+  reaches the caller. One lasts until either end closes it, for at most a day
+  and never past the caller's token. An end that stops reading for ten minutes
+  is cut off. Each holds one of the exit's request slots. HTTP/2 callers
+  cannot open one.
+- **Cookies:** every service of a relay shares the relay's host name, so a
+  browser would send one service's cookies to the next. Use them with one
+  service, with callers that keep them apart, or with
+  [public addresses](public-services.md), which give each service a name.
+- **Headers:** `Host`, credentials, forwarding headers, content codings and
+  names that the relay uses itself cannot be added. All headers of a message
+  still have to fit in 8 KiB, 32 fields and 4 KiB for each value. A request
+  with a header that is not allowed is refused; such a header in a response is
+  left out.
 
 ## Safe curl request
 

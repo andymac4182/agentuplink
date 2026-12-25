@@ -18,6 +18,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use bytes::Bytes;
 use http::header::{self, HeaderName, HeaderValue};
 use http::{HeaderMap, Request, Response, Uri, Version};
 use http_body_util::BodyExt;
@@ -31,11 +32,14 @@ use tokio::time::{Instant, timeout_at};
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
-use tunnel_http_bridge::{BridgeConfig, ChannelBody, HandlerCancellation};
-use tunnel_http_forward::proxy::{
-    DEFAULT_REQUEST_BYTES, DEFAULT_RESPONSE_BYTES, REQUEST_HEADERS, RESPONSE_HEADERS,
-    WORKLOAD_AUTHORIZATION, allow_workload_authorization, policies, valid_workload_authorization,
+use tunnel_http_bridge::{
+    BridgeConfig, ChannelBody, DEFAULT_BODY_QUEUE, HandlerCancellation, websocket,
 };
+use tunnel_http_forward::proxy::{
+    DEFAULT_REQUEST_BYTES, DEFAULT_RESPONSE_BYTES, Options, WORKLOAD_AUTHORIZATION,
+    allow_workload_authorization, policies, valid_workload_authorization,
+};
+use tunnel_http_forward::{HeaderPolicy, Profile};
 
 use crate::http_forward::{HttpBody, HttpExport, HttpHandler, HttpHandlerError, HttpHandlerFuture};
 use crate::m2_runtime::HttpPoolScope;
@@ -70,6 +74,11 @@ pub struct HttpProxyConfig {
     /// upstream `Authorization` field.
     #[serde(default, skip_serializing_if = "is_false")]
     pub forward_authorization: bool,
+    /// What this service lets through beyond the defaults: WebSockets,
+    /// cookies, more headers, larger bodies, longer exchanges.  The service's
+    /// catalog record at the relay has to allow the same.
+    #[serde(default, skip_serializing_if = "Options::is_default")]
+    pub options: Options,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -77,11 +86,16 @@ fn is_false(value: &bool) -> bool {
 }
 
 impl HttpProxyConfig {
+    fn carries_credentials(&self) -> bool {
+        self.forward_authorization || self.options.cookies
+    }
+
     /// Validate the fixed-origin or active-active pool configuration.
     ///
     /// # Errors
     /// Returns a stable, payload-free configuration error.
     pub fn validate(&self) -> Result<(), &'static str> {
+        self.options.validate()?;
         destination::validate(self)
     }
 
@@ -95,11 +109,28 @@ impl HttpProxyConfig {
     pub fn export(&self) -> Result<HttpExport, &'static str> {
         let origins = destination::pool(self)?;
         let mut profile = policies(DEFAULT_REQUEST_BYTES, DEFAULT_RESPONSE_BYTES)?;
+        self.options.validate()?;
+        self.options.widen(&mut profile)?;
+        let copied = profile.clone();
         if self.forward_authorization {
             allow_workload_authorization(&mut profile.request)?;
         }
+        let invalid = |_| "http proxy limits are invalid";
+        let mut bridge = BridgeConfig::default();
+        let mut answer_within = RESPONSE_HEAD_TIMEOUT;
+        if let Some(seconds) = self.options.timeout_seconds {
+            answer_within = Duration::from_secs(seconds.into());
+            bridge = bridge.with_deadline(answer_within).map_err(invalid)?;
+        }
+        if self.options.websockets {
+            // One set of limits serves every request of an export.  The relay
+            // still ends an ordinary one at its own deadline.
+            bridge = websocket::bridge_config(bridge).map_err(invalid)?;
+        }
         let state = Arc::new(Proxy {
             config: self.clone(),
+            copied,
+            answer_within,
             origins,
             next_candidate: AtomicUsize::new(0),
             idle: Arc::new(idle::Pool::default()),
@@ -111,7 +142,7 @@ impl HttpProxyConfig {
             });
         Ok(HttpExport {
             profile: Arc::new(profile),
-            config: BridgeConfig::default(),
+            config: bridge,
             handler,
         })
     }
@@ -121,6 +152,10 @@ impl HttpProxyConfig {
 /// same scheme, origin authority and TLS name, even with an overridden Host.
 struct Proxy {
     config: HttpProxyConfig,
+    /// The headers that are copied, each way.
+    copied: Profile,
+    /// How long the origin may take to answer.
+    answer_within: Duration,
     origins: Vec<destination::ParsedUpstream>,
     next_candidate: AtomicUsize,
     idle: Arc<idle::Pool>,
@@ -162,7 +197,22 @@ async fn serve_request(
             .as_str(),
     )
     .map_err(|_| HttpHandlerError)?;
-    let mut request = build_upstream_request(parts, body, uri, host, authorization)?;
+    let opening =
+        config.options.websockets && parts.headers.contains_key(header::SEC_WEBSOCKET_KEY);
+    let (body, from_consumer) = if opening {
+        (ChannelBody::full(Bytes::new()), Some(body))
+    } else {
+        (body, None)
+    };
+    // A switched connection is never one for the next request.
+    let scope = scope.filter(|_| !opening);
+    let policy = &proxy.copied.request.headers;
+    let mut request = build_upstream_request(parts, body, uri, host, authorization, policy)?;
+    if opening {
+        let headers = request.headers_mut();
+        headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+        headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    }
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     for offset in 0..origins.len() {
         let index = (initial + offset) % origins.len();
@@ -196,12 +246,24 @@ async fn serve_request(
         let response = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(HttpHandlerError),
-            result = tokio::time::timeout(RESPONSE_HEAD_TIMEOUT, connection.sender.send_request(request)) => {
+            result = tokio::time::timeout(proxy.answer_within, connection.sender.send_request(request)) => {
                 result.map_err(|_| HttpHandlerError)?.map_err(|_| HttpHandlerError)?
             }
         };
-        let destination = key.map(|key| (Arc::clone(&proxy.idle), key));
-        let response = response_to_handler(response, connection, destination, cancellation)?;
+        let policy = &proxy.copied.response.headers;
+        let response = match from_consumer {
+            Some(body) if response.status() == http::StatusCode::SWITCHING_PROTOCOLS => {
+                switched_to_handler(response, body, policy).await?
+            }
+            unused => {
+                if let Some(mut body) = unused {
+                    // The relay ends this body once it has the answer.
+                    tokio::spawn(async move { while body.frame().await.is_some() {} });
+                }
+                let destination = key.map(|key| (Arc::clone(&proxy.idle), key));
+                response_to_handler(response, connection, destination, cancellation, policy)?
+            }
+        };
         cancel_on_failure.disarm();
         return Ok(response);
     }
@@ -239,13 +301,14 @@ fn build_upstream_request(
     uri: Uri,
     host: HeaderValue,
     authorization: Option<HeaderValue>,
+    policy: &HeaderPolicy,
 ) -> Result<Request<ChannelBody>, HttpHandlerError> {
     let mut headers = HeaderMap::new();
     for (name, value) in &parts.headers {
         if is_rejected_request_header(name) {
             return Err(HttpHandlerError);
         }
-        if !REQUEST_HEADERS.contains(&name.as_str()) {
+        if !policy.allows(name.as_str()) {
             // This includes all credentials, routing metadata, hop-by-hop
             // fields, and relay-only control fields.  Nothing is copied to
             // the fixed-origin service unless it is explicitly allowlisted.
@@ -350,7 +413,7 @@ where
         .await
         .map_err(|_| HttpHandlerError)?;
     let driver = AbortOnDropHandle::new(tokio::spawn(async move {
-        let _ = connection.await;
+        let _ = connection.with_upgrades().await;
     }));
     sender.ready().await.map_err(|_| HttpHandlerError)?;
     Ok(idle::Connection {
@@ -362,26 +425,67 @@ where
     })
 }
 
+/// The origin switched: from here on the two bodies of the exchange are the
+/// two directions of its connection.
+async fn switched_to_handler(
+    mut response: Response<Incoming>,
+    from_consumer: ChannelBody,
+    policy: &HeaderPolicy,
+) -> Result<Response<HttpBody>, HttpHandlerError> {
+    if !websocket::switches(response.headers())
+        || !response
+            .headers()
+            .contains_key(header::SEC_WEBSOCKET_ACCEPT)
+    {
+        return Err(HttpHandlerError);
+    }
+    let headers = copied_headers(response.headers(), policy);
+    let connection = hyper::upgrade::on(&mut response)
+        .await
+        .map_err(|_| HttpHandlerError)?;
+    let (to_consumer, body) = ChannelBody::channel(DEFAULT_BODY_QUEUE, None, None);
+    tokio::spawn(websocket::splice(
+        TokioIo::new(connection),
+        to_consumer,
+        from_consumer,
+    ));
+    let body = body
+        .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+        .boxed();
+    let mut response = Response::new(body);
+    *response.headers_mut() = headers;
+    Ok(response)
+}
+
+fn copied_headers(headers: &HeaderMap, policy: &HeaderPolicy) -> HeaderMap {
+    headers
+        .iter()
+        .filter(|(name, _)| policy.allows(name.as_str()))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .fold(HeaderMap::new(), |mut copied, (name, value)| {
+            copied.append(name, value);
+            copied
+        })
+}
+
 fn response_to_handler(
     response: Response<Incoming>,
     connection: idle::Connection,
     destination: Option<(Arc<idle::Pool>, idle::Key)>,
     cancellation: CancellationToken,
+    policy: &HeaderPolicy,
 ) -> Result<Response<HttpBody>, HttpHandlerError> {
     let (parts, body) = response.into_parts();
     // Hyper has already consumed the HTTP/1 message framing. Never forward
     // it or fields nominated by Connection. In particular, ordinary chunked
     // responses and Connection: close are valid on the upstream leg.
-    if parts.status.is_informational() || !valid_response_headers(&parts.headers) {
+    if parts.status.is_informational() || !valid_response_headers(&parts.headers, policy) {
         return Err(HttpHandlerError);
     }
 
-    let mut headers = HeaderMap::new();
-    for (name, value) in &parts.headers {
-        if RESPONSE_HEADERS.contains(&name.as_str()) {
-            headers.append(name.clone(), value.clone());
-        }
-    }
+    let mut headers = copied_headers(&parts.headers, policy);
+    // Only a connection that switched has this one, and this one did not.
+    headers.remove(header::SEC_WEBSOCKET_ACCEPT);
     // Leave delimiting to hyper. Conservatively exclude connection-close,
     // close-delimited, HTTP/1.0 and nonstandard connection semantics.
     let persistent = parts.version == Version::HTTP_11
@@ -412,7 +516,7 @@ fn response_to_handler(
         })
 }
 
-fn valid_response_headers(headers: &HeaderMap) -> bool {
+fn valid_response_headers(headers: &HeaderMap, policy: &HeaderPolicy) -> bool {
     // There is no upgrade, trailer or content-coding negotiation on the
     // tunnel. Do not strip a coding and return still-encoded data.
     if headers.contains_key(header::UPGRADE) || headers.contains_key(header::TRAILER) {
@@ -435,9 +539,7 @@ fn valid_response_headers(headers: &HeaderMap) -> bool {
             value.split(',').all(|token| {
                 let token = token.trim();
                 !token.eq_ignore_ascii_case("upgrade")
-                    && !RESPONSE_HEADERS
-                        .iter()
-                        .any(|field| token.eq_ignore_ascii_case(field))
+                    && !policy.allows(&token.to_ascii_lowercase())
             })
         })
     })
@@ -463,13 +565,12 @@ fn client_config() -> Arc<ClientConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytes::Bytes;
-    use http_body_util::BodyExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     #[test]
     fn accepts_standard_framing_and_rejects_unsupported_upstream_headers() {
+        let policy = policies(1, 1).expect("profile");
         for (name, value, allowed) in [
             ("connection", "close", true),
             ("connection", "Keep-Alive", true),
@@ -482,7 +583,11 @@ mod tests {
         ] {
             let mut headers = HeaderMap::new();
             headers.insert(name, HeaderValue::from_static(value));
-            assert_eq!(valid_response_headers(&headers), allowed, "{name}");
+            assert_eq!(
+                valid_response_headers(&headers, &policy.response.headers),
+                allowed,
+                "{name}"
+            );
         }
     }
 
@@ -771,6 +876,7 @@ mod tests {
             Uri::try_from("/path").expect("origin path"),
             HeaderValue::from_static("envoy.internal:8443"),
             Some(authorization),
+            &policies(1, 1).expect("profile").request.headers,
         )
         .expect("upstream request");
         assert_eq!(

@@ -4412,6 +4412,9 @@ dependencies = [
 [[package]]
 name = "tunnel-http-forward"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "tunnel-identity"

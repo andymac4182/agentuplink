@@ -51,6 +51,177 @@ pub fn valid_workload_authorization(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
 }
 
+/// The most a service's [`Options`] can allow in either direction.  Bodies
+/// stream, so this is not memory.
+pub const MAX_BODY_BYTES: u64 = 1024 * 1024 * 1024;
+/// The longest a service's [`Options`] can let one exchange take.
+pub const MAX_TIMEOUT_SECONDS: u32 = 24 * 60 * 60;
+/// The most header names one direction's list may add.
+pub const MAX_EXTRA_HEADERS: usize = 24;
+
+/// What a service lets through beyond the defaults of this profile.
+///
+/// The relay reads it from the service's catalog record and the device from
+/// its export, and each enforces its own.  The defaults are the profile as it
+/// is without options.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
+pub struct Options {
+    /// Carry WebSockets.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "core::ops::Not::not"))]
+    pub websockets: bool,
+    /// Carry `Cookie` and `Set-Cookie`.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "core::ops::Not::not"))]
+    pub cookies: bool,
+    /// More request headers, by lower-case name.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Vec::is_empty"))]
+    pub request_headers: Vec<String>,
+    /// More response headers, by lower-case name.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Vec::is_empty"))]
+    pub response_headers: Vec<String>,
+    /// The largest request body.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub request_body_bytes: Option<u64>,
+    /// The largest response body.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub response_body_bytes: Option<u64>,
+    /// How long one exchange may take, and wait for its first answer.  Not
+    /// for a WebSocket.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub timeout_seconds: Option<u32>,
+}
+
+/// Request names with a meaning of their own on this path.
+const RESERVED_REQUEST_HEADERS: &[&str] = &[
+    SERVICE_ID,
+    EXIT_NODE_ID,
+    EXIT_NODE_GROUP_ID,
+    WORKLOAD_AUTHORIZATION,
+    "x-destination-host",
+    "x-destination-scheme",
+    "x-client-id",
+    "x-client-group-id",
+    "accept-encoding",
+    "content-encoding",
+];
+
+/// Response names with a meaning of their own on this path.
+const RESERVED_RESPONSE_HEADERS: &[&str] = &["content-encoding"];
+
+/// Prefixes that belong to the relay, or to [`Options::websockets`].
+const RESERVED_PREFIXES: &[&str] = &["sec-websocket-", "tunnel-", "agent-uplink-"];
+
+impl Options {
+    /// Whether these are the defaults.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Check every option.
+    ///
+    /// # Errors
+    /// Says which option is wrong.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        self.widen(&mut policies(
+            DEFAULT_REQUEST_BYTES,
+            DEFAULT_RESPONSE_BYTES,
+        )?)?;
+        if self
+            .timeout_seconds
+            .is_some_and(|seconds| !(1..=MAX_TIMEOUT_SECONDS).contains(&seconds))
+        {
+            return Err("timeout_seconds must be 1..=86400");
+        }
+        Ok(())
+    }
+
+    /// Let through what these options add to `profile`.
+    ///
+    /// # Errors
+    /// An option [`Self::validate`] refuses.
+    pub fn widen(&self, profile: &mut Profile) -> Result<(), &'static str> {
+        let (request, response) = (&mut profile.request, &mut profile.response);
+        if let Some(limit) = self.request_body_bytes {
+            if !(1..=MAX_BODY_BYTES).contains(&limit) {
+                return Err("request_body_bytes must be 1..=1073741824");
+            }
+            request.set_body_limit(limit);
+        }
+        if let Some(limit) = self.response_body_bytes {
+            if !(1..=MAX_BODY_BYTES).contains(&limit) {
+                return Err("response_body_bytes must be 1..=1073741824");
+            }
+            response.set_body_limit(limit);
+        }
+        allow_extra(
+            &mut request.headers,
+            &self.request_headers,
+            RESERVED_REQUEST_HEADERS,
+            "request_headers names a header that this proxy cannot pass on, or already does",
+        )?;
+        allow_extra(
+            &mut response.headers,
+            &self.response_headers,
+            RESERVED_RESPONSE_HEADERS,
+            "response_headers names a header that this proxy cannot pass on, or already does",
+        )?;
+        if self.cookies {
+            request
+                .headers
+                .allow_cookie("cookie", Occurrence::Singleton);
+            response
+                .headers
+                .allow_cookie("set-cookie", Occurrence::Repeatable);
+        }
+        if self.websockets {
+            allow_headers(
+                &mut request.headers,
+                // An origin tells other sites' pages apart by `origin`.
+                &["sec-websocket-key", "sec-websocket-version", "origin"],
+            )?;
+            allow_headers(
+                &mut response.headers,
+                &["sec-websocket-accept", "sec-websocket-protocol"],
+            )?;
+            for headers in [&mut request.headers, &mut response.headers] {
+                headers
+                    .allow("sec-websocket-extensions", Occurrence::Repeatable)
+                    .map_err(|_| "proxy header policy contains an invalid name")?;
+            }
+            request
+                .headers
+                .allow("sec-websocket-protocol", Occurrence::Repeatable)
+                .map_err(|_| "proxy header policy contains an invalid name")?;
+            request.allow_websockets();
+            response.allow_websockets();
+        }
+        Ok(())
+    }
+}
+
+fn allow_extra(
+    policy: &mut HeaderPolicy,
+    names: &[String],
+    reserved: &[&str],
+    refusal: &'static str,
+) -> Result<(), &'static str> {
+    if names.len() > MAX_EXTRA_HEADERS {
+        return Err("a header list may add at most 24 names");
+    }
+    for name in names {
+        let is_reserved = reserved.contains(&name.as_str())
+            || RESERVED_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix));
+        if is_reserved || policy.allow(name, Occurrence::Repeatable).is_err() {
+            return Err(refusal);
+        }
+    }
+    Ok(())
+}
+
 const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -367,6 +538,175 @@ mod tests {
         let longest = format!("Bearer {}", "a".repeat(crate::MAX_HEADER_VALUE_LEN - 7));
         assert!(valid_workload_authorization(&longest));
         assert!(!valid_workload_authorization(&(longest + "b")));
+    }
+
+    fn widened(options: &Options) -> Profile {
+        let mut profile = policies(DEFAULT_REQUEST_BYTES, DEFAULT_RESPONSE_BYTES).unwrap();
+        options.widen(&mut profile).unwrap();
+        profile
+    }
+
+    #[test]
+    fn without_options_the_profile_is_unchanged() {
+        let options = Options::default();
+        assert!(options.is_default() && options.validate().is_ok());
+        let before = policies(DEFAULT_REQUEST_BYTES, DEFAULT_RESPONSE_BYTES).unwrap();
+        let after = widened(&options);
+        assert_eq!(before.request, after.request);
+        assert_eq!(before.response, after.response);
+        let send = |headers: &[(&str, &str)]| {
+            request(&after, Method::Get, "/", "", headers, HttpVersion::Http11)
+        };
+        for name in ["cookie", "origin", "sec-websocket-key"] {
+            assert!(send(&[(name, "a")]).is_err(), "{name}");
+        }
+        for name in ["set-cookie", "location", "sec-websocket-accept"] {
+            assert!(response(&after, &[(name, "a")]).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn options_let_through_what_they_name_and_nothing_else() {
+        let profile = widened(&Options {
+            cookies: true,
+            request_headers: vec!["origin".into(), "x-api-version".into()],
+            response_headers: vec!["location".into()],
+            request_body_bytes: Some(5),
+            response_body_bytes: Some(MAX_BODY_BYTES),
+            ..Options::default()
+        });
+        let send = |headers: &[(&str, &str)]| {
+            request(&profile, Method::Get, "/", "", headers, HttpVersion::Http2)
+        };
+        assert!(send(&[("cookie", "a=b; c=d"), ("origin", "https://a.test")]).is_ok());
+        assert!(send(&[("cookie", "a=b"), ("cookie", "c=d")]).is_err());
+        for name in ["set-cookie", "location", "x-other", "authorization", "host"] {
+            assert!(send(&[(name, "a")]).is_err(), "{name}");
+        }
+        let cookies = [
+            ("set-cookie", "a=b"),
+            ("set-cookie", "c=d"),
+            ("location", "/"),
+        ];
+        assert!(response(&profile, &cookies).is_ok());
+        for name in ["cookie", "origin", "x-other", "proxy-authenticate"] {
+            assert!(response(&profile, &[(name, "a")]).is_err(), "{name}");
+        }
+        assert_eq!(profile.request.body_limit(), 5);
+        assert_eq!(profile.response.body_limit(), MAX_BODY_BYTES);
+    }
+
+    #[test]
+    fn options_cannot_name_what_the_proxy_owns() {
+        for name in [
+            "Origin",
+            "",
+            "a b",
+            "accept",
+            "host",
+            "connection",
+            "upgrade",
+            "cookie",
+            "authorization",
+            "x-authorization",
+            "x-forwarded-for",
+            "x-service-id",
+            "x-exit-node-id",
+            "x-destination-host",
+            "accept-encoding",
+            "sec-websocket-key",
+            "tunnel-principal-binding",
+            "x-agent-tunnel-anything",
+        ] {
+            let options = Options {
+                request_headers: vec![name.into()],
+                ..Options::default()
+            };
+            assert!(options.validate().is_err(), "{name:?}");
+        }
+        for name in [
+            "set-cookie",
+            "etag",
+            "content-encoding",
+            "transfer-encoding",
+        ] {
+            let options = Options {
+                response_headers: vec![name.into()],
+                ..Options::default()
+            };
+            assert!(options.validate().is_err(), "{name:?}");
+        }
+        let twice = Options {
+            request_headers: vec!["origin".into(), "origin".into()],
+            ..Options::default()
+        };
+        assert!(twice.validate().is_err());
+        let many = Options {
+            request_headers: (0..=MAX_EXTRA_HEADERS).map(|n| format!("x-{n}")).collect(),
+            ..Options::default()
+        };
+        assert!(many.validate().is_err());
+        for options in [
+            Options {
+                request_body_bytes: Some(0),
+                ..Options::default()
+            },
+            Options {
+                response_body_bytes: Some(MAX_BODY_BYTES + 1),
+                ..Options::default()
+            },
+            Options {
+                timeout_seconds: Some(0),
+                ..Options::default()
+            },
+            Options {
+                timeout_seconds: Some(MAX_TIMEOUT_SECONDS + 1),
+                ..Options::default()
+            },
+        ] {
+            assert!(options.validate().is_err(), "{options:?}");
+        }
+    }
+
+    #[test]
+    fn a_websocket_opening_has_a_shape_of_its_own() {
+        let profile = widened(&Options {
+            websockets: true,
+            request_body_bytes: Some(1),
+            response_body_bytes: Some(1),
+            ..Options::default()
+        });
+        let key = ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
+        let open = |method, headers: &[(&str, &str)]| {
+            request(&profile, method, "/ws", "", headers, HttpVersion::Http11)
+        };
+        let head = open(Method::Get, &[key, ("sec-websocket-version", "13")]).unwrap();
+        assert!(profile.request.opens_websocket(&head));
+        assert_eq!(profile.request.body_limit_for(&head), crate::MAX_BODY_LIMIT);
+        assert!(open(Method::Post, &[key]).is_err());
+        assert!(open(Method::Get, &[("upgrade", "websocket"), key]).is_err());
+        let plain = open(Method::Get, &[]).unwrap();
+        assert_eq!(profile.request.body_limit_for(&plain), 1);
+
+        let accept = ("sec-websocket-accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+        let opened = response(&profile, &[accept]).unwrap();
+        assert!(profile.response.opened_websocket(&opened));
+        assert_eq!(
+            profile.response.body_limit_for(&opened),
+            crate::MAX_BODY_LIMIT
+        );
+        let refused = ResponseHead {
+            status: 403,
+            ..opened
+        };
+        assert!(
+            parse_response_head(
+                response_head_json(&refused).as_bytes(),
+                &profile.response,
+                Method::Get
+            )
+            .is_err()
+        );
     }
 
     #[test]

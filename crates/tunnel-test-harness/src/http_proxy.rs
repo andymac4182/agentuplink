@@ -40,6 +40,8 @@ use uuid::Uuid;
 
 use crate::{Harness, HarnessError, HarnessOptions, OidcTokenOptions, Result, RunningHarness};
 
+pub(crate) mod settings;
+
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const SCENARIO_TIMEOUT: Duration = Duration::from_secs(120);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -81,8 +83,9 @@ pub async fn verify() -> Result<()> {
     };
     match (result, cleanup) {
         (Ok(()), Ok(())) => {
+            crate::production_cluster::verify_http_proxy_settings().await?;
             println!(
-                "HTTP proxy acceptance passed: fixed_upstreams=true two_devices=true authorization=true identity_isolation=true request_shape=true header_stripping=true no_redirects=true unavailable_upstream=true cloudfront_origin=true group_routing=true"
+                "HTTP proxy acceptance passed: fixed_upstreams=true two_devices=true authorization=true identity_isolation=true request_shape=true header_stripping=true no_redirects=true unavailable_upstream=true cloudfront_origin=true group_routing=true service_settings=true"
             );
             Ok(())
         }
@@ -1682,6 +1685,20 @@ async fn connect_consumer(
     hyper::client::conn::http1::SendRequest<Full<Bytes>>,
     JoinHandle<()>,
 )> {
+    let tls = connect_consumer_tls(address, ca_der).await?;
+    let (sender, connection) = http1::handshake(TokioIo::new(tls))
+        .await
+        .map_err(|error| HarnessError::Http(format!("consumer HTTP handshake: {error}")))?;
+    let task = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    Ok((sender, task))
+}
+
+async fn connect_consumer_tls(
+    address: SocketAddr,
+    ca_der: &[u8],
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
     let mut roots = RootCertStore::empty();
     roots
         .add(CertificateDer::from(ca_der.to_vec()))
@@ -1698,23 +1715,39 @@ async fn connect_consumer(
         .map_err(HarnessError::Io)?;
     let name = rustls::pki_types::ServerName::try_from("localhost".to_owned())
         .map_err(|error| HarnessError::Http(format!("consumer server name: {error}")))?;
-    let tls = TlsConnector::from(Arc::new(config))
+    TlsConnector::from(Arc::new(config))
         .connect(name, tcp)
         .await
-        .map_err(|error| HarnessError::Http(format!("consumer TLS handshake: {error}")))?;
-    let (sender, connection) = http1::handshake(TokioIo::new(tls))
-        .await
-        .map_err(|error| HarnessError::Http(format!("consumer HTTP handshake: {error}")))?;
-    let task = tokio::spawn(async move {
-        let _ = connection.await;
-    });
-    Ok((sender, task))
+        .map_err(|error| HarnessError::Http(format!("consumer TLS handshake: {error}")))
 }
 
 async fn connect_device(
     harness: &RunningHarness,
     device: &crate::DeviceFixture,
     services: &[(Uuid, SocketAddr, Option<String>, bool)],
+    edge_addr: SocketAddr,
+) -> Result<ConnectedDevice> {
+    let proxies = services
+        .iter()
+        .map(
+            |(service_id, upstream, host_header, forward_authorization)| {
+                let proxy = HttpProxyConfig {
+                    upstream: format!("http://{upstream}"),
+                    host_header: host_header.clone(),
+                    forward_authorization: *forward_authorization,
+                    ..HttpProxyConfig::default()
+                };
+                (*service_id, proxy)
+            },
+        )
+        .collect();
+    connect_proxies(harness, device, proxies, edge_addr).await
+}
+
+async fn connect_proxies(
+    harness: &RunningHarness,
+    device: &crate::DeviceFixture,
+    proxies: Vec<(Uuid, HttpProxyConfig)>,
     edge_addr: SocketAddr,
 ) -> Result<ConnectedDevice> {
     let directory = tempfile::tempdir().map_err(HarnessError::Io)?;
@@ -1728,7 +1761,7 @@ async fn connect_device(
         crate::c11_capture::record_sentinel("filesystem_path", path.to_string_lossy().as_bytes())?;
     }
     let mut exports = std::collections::BTreeMap::new();
-    for (service_id, upstream, host_header, forward_authorization) in services {
+    for (service_id, proxy) in proxies {
         exports.insert(
             service_id.to_string(),
             LocalExport {
@@ -1738,12 +1771,7 @@ async fn connect_device(
                 acp: None,
                 cua: None,
                 fs: None,
-                proxy: Some(HttpProxyConfig {
-                    upstream: format!("http://{upstream}"),
-                    upstreams: vec![],
-                    host_header: host_header.clone(),
-                    forward_authorization: *forward_authorization,
-                }),
+                proxy: Some(proxy),
             },
         );
     }

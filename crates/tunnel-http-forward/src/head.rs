@@ -7,6 +7,7 @@ use crate::json::{self, Json};
 use crate::record::{MAX_HEAD_PAYLOAD_LEN, RecordKind, encode_record};
 use crate::validate::{
     RequestPolicy, ResponsePolicy, header_error, validate_headers, validate_query,
+    validate_websocket_request, validate_websocket_response,
 };
 
 /// Methods representable in v1.  Routes restrict them further.
@@ -259,14 +260,16 @@ pub fn parse_request_head(
     }
     validate_query(query, &policy.query).map_err(CodecError::InvalidQuery)?;
     validate_headers(&headers, &policy.headers).map_err(header_error)?;
-    Ok(RequestHead {
+    let head = RequestHead {
         method,
         path: path.to_owned(),
         query: query.to_owned(),
         http_version,
         headers,
         body_length,
-    })
+    };
+    validate_websocket_request(&head, policy)?;
+    Ok(head)
 }
 
 /// Parse and validate a response head payload against the response policy.
@@ -291,11 +294,13 @@ pub fn parse_response_head(
     if requires_zero_body(request_method, status) && body_length != Some(0) {
         return Err(CodecError::ZeroBodyRequired);
     }
-    Ok(ResponseHead {
+    let head = ResponseHead {
         status,
         headers,
         body_length,
-    })
+    };
+    validate_websocket_response(&head, policy)?;
+    Ok(head)
 }
 
 /// Integer-only status: no sign, fraction, or exponent, 200..=599.

@@ -35,7 +35,7 @@ http-body-util = "0.1.5"
 # The HTTP proxy dials a policy-approved socket directly. Its HTTP and TLS
 # drivers never consult ambient proxy settings or follow redirects.
 http-body = "1.1.0"
-tunnel-http-forward = { path = "../tunnel-http-forward" }
+tunnel-http-forward = { path = "../tunnel-http-forward", features = ["serde"] }
 hyper = { version = "1.13.1", features = ["client", "http1"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
 tokio-rustls.workspace = true

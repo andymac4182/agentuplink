@@ -325,6 +325,7 @@ where
     };
     let method = ingress.head.method;
     let declared = ingress.head.body_length;
+    let limit = profile.request.body_limit_for(&ingress.head);
     let (head, mut head_rx) = HeadSlot::new();
     let consumer = CancellationToken::new();
     let owner = Arc::new(Owner {
@@ -346,7 +347,7 @@ where
         Arc::clone(&owner),
         ingress.record,
         body,
-        declared,
+        (declared, limit),
         method,
         profile,
         config,
@@ -405,7 +406,7 @@ async fn run<B>(
     owner: Arc<Owner>,
     head_record: Bytes,
     body: B,
-    declared: Option<u64>,
+    (declared, limit): (Option<u64>, u64),
     method: Method,
     profile: Arc<Profile>,
     config: BridgeConfig,
@@ -433,7 +434,7 @@ where
         }
         exchange.set_execution(Execution::Unknown);
         let body = std::pin::pin!(body);
-        match pump::pump_body(exchange, body, declared, profile.request.body_limit()).await {
+        match pump::pump_body(exchange, body, declared, limit).await {
             Ok(()) => exchange.complete(Dir::Request),
             Err(error) => owner.pump_failed(error),
         }

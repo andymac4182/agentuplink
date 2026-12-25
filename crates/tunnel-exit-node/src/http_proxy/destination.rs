@@ -30,7 +30,7 @@ const INVALID_UPSTREAM_POOL: &str = "http proxy upstream pool is invalid";
 const UNSAFE_UPSTREAM: &str = "http proxy upstream resolves to an unsafe address";
 const INVALID_HOST_HEADER: &str = "http proxy host header is invalid";
 const UNSAFE_AUTHORIZATION_UPSTREAM: &str =
-    "http proxy credential forwarding requires https or loopback http";
+    "http proxy credential and cookie forwarding requires https or loopback http";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct ParsedUpstream {
@@ -85,7 +85,7 @@ pub(super) fn pool(config: &super::HttpProxyConfig) -> Result<Vec<ParsedUpstream
         }
         if let Some(address) = origin.literal {
             classify_ip(address).ok_or(UNSAFE_UPSTREAM)?;
-            if config.forward_authorization
+            if config.carries_credentials()
                 && origin.scheme == HTTP_SCHEME
                 && !address.is_loopback()
             {
@@ -130,7 +130,7 @@ pub(super) async fn approve(
         .map_err(|_| crate::http_forward::HttpHandlerError)?;
     validate_resolved(
         &addresses,
-        config.forward_authorization && upstream.scheme == HTTP_SCHEME,
+        config.carries_credentials() && upstream.scheme == HTTP_SCHEME,
     )
     .map_err(|_| crate::http_forward::HttpHandlerError)?;
     Ok(ApprovedAddresses(addresses))

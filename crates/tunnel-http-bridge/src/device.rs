@@ -453,7 +453,7 @@ async fn response_pump<P, R, H, F, B, E>(
                 exchange,
                 body,
                 prepared.head.body_length,
-                profile.response.body_limit(),
+                profile.response.body_limit_for(&prepared.head),
             )
             .await
         }
