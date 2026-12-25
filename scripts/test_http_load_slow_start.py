@@ -369,9 +369,11 @@ class Reports(unittest.TestCase):
 
 
 class Runs(unittest.TestCase):
-    def execute(self, out, replies, *extra):
+    def execute(self, out, replies, *extra, stuck=False):
         def fake(command, **_):
             if command[1] == "rm":
+                if stuck:
+                    raise subprocess.TimeoutExpired(command, 60)
                 return SimpleNamespace(returncode=0)
             trial = json.loads(command[command.index("slow-start") + 1])
             started.append(trial["tag"])
@@ -396,6 +398,15 @@ class Runs(unittest.TestCase):
             table = host.per_trial(out).splitlines()
             self.assertEqual(len(table), 5)
             self.assertIn("ssthresh_toExit,ssthresh_toRelay,algorithm_toExit,algorithm_toRelay", table[0])
+
+    def test_a_slow_cleanup_keeps_the_finished_trial_and_stops(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "run"
+            code, first = self.execute(out, [], "--blocks", "1", stuck=True)
+            self.assertEqual((code, len(first)), (3, 1))
+            code, rest = self.execute(out, [], "--resume")
+            self.assertEqual((code, len(rest)), (0, 1))
+            self.assertNotEqual(first, rest)
 
     def test_plan_and_report_never_start_docker(self):
         with patch.object(subprocess, "run") as start, patch.object(subprocess, "Popen") as launch, \
