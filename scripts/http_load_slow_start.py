@@ -114,7 +114,7 @@ def run(options, image_id, container, inputs):
                 finally:
                     removed = remove(command)
                 void += result is None
-                bad += bool(result and broken(trial, result))
+                bad += bool(result and (broken(trial, result) or untested(trial, result)))
                 row = dict(tag=trial["tag"], hostLoad=load, tookSeconds=round(time.monotonic() - began, 1),
                            at=time.strftime("%Y-%m-%dT%H:%M:%S%z"), result=result, **({"void": reason} if reason else {}))
                 output.write(json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n")
@@ -124,7 +124,7 @@ def run(options, image_id, container, inputs):
                     # It could still load the host during the next trial.
                     print("Stopped, because Docker did not remove the last container. Remove it, then use --resume.")
                     return 3
-    print(f"Saved {options.out}" + (f" with {bad} broken trials. They count and are not repeated." if bad else ""))
+    print(f"Saved {options.out}" + (f" with {bad} broken or untested trials. They are not repeated." if bad else ""))
     if void:
         print(f"{void} trials have no result. Repeat them with --resume.")
     return int(void + bad > 0)
@@ -138,6 +138,8 @@ def describe(trial, row):
         return f"VOID {reason}" + (". This case can get no verdict now" if final else "")
     reason = broken(trial, result)
     note = f"BROKEN {reason}, " if reason else ""
+    if not reason and (reason := untested(trial, result)):
+        note = f"UNTESTED {reason}. This case can get no verdict now, "
     if "sockets" not in result:
         return note + "no figures"
     calls, sockets = result["calls"], result["sockets"]
@@ -166,6 +168,27 @@ def broken(trial, result):
     calls = result["calls"]
     full = calls["elapsedMs"] >= trial["seconds"] * 1000 and "INCOMPLETE_RUN" not in calls["failures"]
     return None if full else "CUT_SHORT"
+
+
+def untested(trial, result):
+    """Why a trial with full figures says nothing about the setting, or None."""
+    counts = result["calls"]["tcpStart"] or {}
+    ends = [counts.get(end) or {} for end in ("relay", "exitA")]
+    if trial["arm"] == "system":
+        return "NOT_OFF" if any(ends) or saw_reno(result) else None
+    if not all(ends):
+        return "NO_COUNTERS"
+    if any(end.get("unsupported") for end in ends):
+        return "UNSUPPORTED"
+    if trial["link"] not in SHORT_LINKS and not all(end.get("reno") for end in ends):
+        return "NO_RENO"
+    return None
+
+
+def saw_reno(result):
+    """True if any socket went to Reno. The relay counts its sockets to both exits, the exit its own."""
+    return (any(name == "reno" for way in ("toExit", "toRelay") for _, name in result["sockets"][way]["algorithms"])
+            or any((end or {}).get("reno") for end in (result["calls"]["tcpStart"] or {}).values()))
 
 
 def failed(trial, result):
@@ -231,7 +254,7 @@ def flatten(trial, row):
         hystartTrainTotal=kernel["sinceStart"]["TCPHystartTrainDetect"],
         low=any(n is not None and n < LOW_SSTHRESH for n in thresholds.values()), thresholds=thresholds,
         final={way: data["finalAlgorithm"] for way, data in ways.items()},
-        switched=any(name == "reno" for data in ways.values() for _, name in data["algorithms"]),
+        switched=saw_reno(row["result"]),
         controlRtt=(sockets["controlRttMs"] or {}).get("median"),
         counts=calls["tcpStart"] or {},
         sessionLost=bool(SESSION_FAILURES & set(calls["failures"]) or calls["recoveries"]))
@@ -355,6 +378,9 @@ def report(directory):
     cases = list(dict.fromkeys((t["link"], t["transport"]) for t in manifest["trials"]))
     for link, transport in sorted(cases, key=lambda c: (c[0] != FAR, list(LINKS).index(c[0]) if c[0] in LINKS else 0,
                                                         TRANSPORTS.index(c[1]))):
+        # The setting may be the reason that a started trial left no result, so a later good one proves little.
+        doubts = Counter(reason for trial, reason in voids if reason != SETUP and trial["arm"] == "until-loss"
+                         and (trial["link"], trial["transport"]) == (link, transport))
         arms, whole = {arm: Arm(0, 0, Counter(), []) for arm in ARMS}, {}
         for tag, row in valid.items():
             trial = plan[tag]
@@ -364,6 +390,7 @@ def report(directory):
             if reason:
                 arm.broken[reason] += 1
             else:
+                doubts.update(filter(None, [untested(trial, row["result"])]))
                 arm.rows.append(flatten(trial, row))
                 whole.setdefault(trial["block"], {})[trial["arm"]] = row, arm.rows[-1]
             arms[trial["arm"]] = arm._replace(trials=arm.trials + 1, failed=arm.failed + failed(trial, row["result"]))
@@ -381,9 +408,6 @@ def report(directory):
             lines.append(f"Median answers in each second, {arm}: {' '.join(show(n).replace(',', '') for n in seconds)}")
         if arms["until-loss"].rows:
             lines += ["", decisions(arms["until-loss"].rows)]
-        # The setting may be the reason that a started trial left no result, so a later good one proves little.
-        doubts = Counter(reason for trial, reason in voids if reason != SETUP and trial["arm"] == "until-loss"
-                         and (trial["link"], trial["transport"]) == (link, transport))
         pairs = [pair for pair in whole.values() if len(pair) == 2]
         lines += ["", *verdict(manifest["stage"], link, arms, pairs, missing, doubts), ""]
     return "\n".join(lines) + "\n"
@@ -422,8 +446,7 @@ def verdict(stage, link, arms, pairs, missing, doubts):
     if missing or not new.trials or (stage != "confirm" and not old.trials):
         return [f"**No verdict yet.** {missing} planned trials have no result."]
     if doubts:
-        return [f"**No verdict.** Trials with until-loss started and left no result: {tally(doubts)}. "
-                "Repeating them does not change that."]
+        return [f"**No verdict.** Some trials did not test the setting: {tally(doubts)}."]
     needed = STAGES[stage].blocks
     if new.trials < needed:
         return [f"**No verdict.** The stage needs at least {needed} blocks. This run has {new.trials}."]

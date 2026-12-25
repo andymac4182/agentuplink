@@ -294,6 +294,14 @@ class Failures(unittest.TestCase):
                 self.assertEqual(found["calls"] and found["calls"]["refused"], refused)
 
 
+def counters(trial):
+    """What the setting's own counters say when it works."""
+    if trial["arm"] == "system":
+        return dict(relay={}, exitA={})
+    name = "short_rtt" if trial["link"] in plan.SHORT_LINKS else "reno"
+    return dict(relay={"reno": 0, "unsupported": 0, name: 4}, exitA={"reno": 0, "unsupported": 0, name: 2})
+
+
 def result(trial, *, refused=0, rate=1050, p99=700.0, ssthresh=None, algorithms=None, failures=(), short=False,
            flow=None):
     seconds = trial["seconds"]
@@ -304,7 +312,7 @@ def result(trial, *, refused=0, rate=1050, p99=700.0, ssthresh=None, algorithms=
     way = dict(packets=1, bytes=1, queueDrops=2, randomDrops=0)
     return dict(calls=dict(attempted=1, answered=1, refused=refused, otherFailures=0, errors={},
                            elapsedMs=1 if short else seconds * 1000 + 5, answeredPerSecond=[0, *[rate] * (seconds - 1)],
-                           p50Ms=450.0, p99Ms=p99, failures=list(failures), recoveries=0, tcpStart=None),
+                           p50Ms=450.0, p99Ms=p99, failures=list(failures), recoveries=0, tcpStart=counters(trial)),
                 sockets=dict(toExit=side, toRelay=side, controlRttMs=dict(median=205, max=210),
                              caller=dict(sockets=8, lowestSsthresh=None),
                              **({"flow": dict(finalAlgorithm="cubic", mbitPerSecond=flow)} if flow else {})),
@@ -369,7 +377,7 @@ class Reports(unittest.TestCase):
         for stage in ("main", "confirm"):
             for reason in (dict(void="STOPPED"), dict(void="TIMEOUT"), {}):
                 text = voids(stage, "until-loss", reason)
-                self.assertIn("**No verdict.** Trials with until-loss started and left no result", text)
+                self.assertIn("**No verdict.** Some trials did not test the setting: ", text)
                 self.assertNotIn("PASS", text)
             self.assertIn("**PASS.**", voids(stage, "until-loss", dict(void="SETUP")))
         self.assertIn("**PASS.**", voids("main", "system", dict(void="STOPPED")))
@@ -438,6 +446,44 @@ class Reports(unittest.TestCase):
                               links=["clean-20"])
             self.assertEqual("**PASS.**" in text, passed)
 
+    def test_short_links_check_every_socket_that_was_counted(self):
+        for end in ("relay", "exitA"):
+            def make(trial, end=end):
+                row = result(trial)
+                if trial["arm"] == "until-loss" and trial["block"] == 7:
+                    row["calls"]["tcpStart"][end]["reno"] = 1
+                return row
+            text = self.saved("harm", make, links=["clean-20"])
+            self.assertIn("No socket switched: NOT MET (1 trials switched)", text)
+            self.assertIn("**NOT PASSED.**", text)
+
+    def test_no_verdict_unless_the_setting_was_active_in_one_arm_only(self):
+        off = dict(reno=0, unsupported=6)
+        for stage, options in (("main", {}), ("confirm", {}), ("harm", dict(links=["clean-200"])),
+                               ("harm", dict(links=["clean-20"]))):
+            for arm, start, reason in (
+                    ("until-loss", dict(relay=off, exitA=off), "UNSUPPORTED"), ("until-loss", None, "NO_COUNTERS"),
+                    ("until-loss", dict(relay=dict(reno=4), exitA={}), "NO_COUNTERS"),
+                    ("until-loss", dict(relay=dict(reno=4), exitA=dict(reno=0, no_rtt=2)), "NO_RENO"),
+                    ("until-loss", dict(relay=dict(short_rtt=4), exitA=dict(reno=2)), "NO_RENO"),
+                    ("system", dict(relay=dict(reno=4), exitA={}), "NOT_OFF")):
+                if arm == "system" and stage == "confirm" or reason == "NO_RENO" and options.get("links") == ["clean-20"]:
+                    continue
+
+                def make(trial, arm=arm, start=start):
+                    row = self.better(trial)
+                    if trial["arm"] == arm and trial["block"] == 2:
+                        row["calls"]["tcpStart"] = start
+                    return row
+                with self.subTest(stage=stage, reason=reason, **options):
+                    text = self.saved(stage, make, **options)
+                    self.assertIn(f"**No verdict.** Some trials did not test the setting: {reason} 1.", text)
+                    self.assertNotIn("PASS", text)
+        trial = plan.trials("main", 1, 1)[0]
+        seen = result(dict(trial, arm="system"), algorithms=[[0, "reno"]])
+        self.assertEqual(host.untested(dict(trial, arm="system"), seen), "NOT_OFF")
+        self.assertIn("UNTESTED NOT_OFF", host.describe(dict(trial, arm="system"), dict(result=seen)))
+
     def test_other_flow_is_judged_before_and_after_the_handover(self):
         back = [[-500, "cubic"], [-400, "reno"], [10_000, "cubic"]]
 
@@ -455,7 +501,7 @@ class Reports(unittest.TestCase):
     def test_the_settings_own_counters_are_added_up(self):
         def make(trial):
             row = result(trial)
-            row["calls"]["tcpStart"] = dict(relay=dict(reno=4, handover_loss=1, active=3, undos=0), exitA=dict(reno=2))
+            row["calls"]["tcpStart"] = dict(relay=dict(short_rtt=0, reno=4, handover_loss=1, active=3, undos=0), exitA=dict(reno=2))
             return row
         text = self.saved("confirm", make)
         self.assertIn("relay: handover_loss 150, reno 600; exit: reno 300.", text)
