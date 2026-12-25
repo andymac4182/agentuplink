@@ -25601,6 +25601,109 @@ mod tests {
         frozen
     }
 
+    /// Handle `message` while the control queue is full. The reply waits in
+    /// the bounded spill and is sent once when the writer catches up.
+    async fn m6c834_reply_past_a_full_queue(
+        actor: &mut M2Actor,
+        control: &mut mpsc::Receiver<crate::QueuedMessage>,
+        message: ControlMessage,
+    ) -> ControlMessage {
+        while actor
+            .control_queue
+            .try_send(Message::Ping(vec![0].into()))
+            .is_ok()
+        {}
+        actor
+            .handle_control(message)
+            .await
+            .expect("a full control queue does not end the session");
+        assert!(drain_control_messages(control).is_empty());
+        actor
+            .flush_pending_critical_controls()
+            .expect("the writer caught up");
+        let mut replies = drain_control_messages(control);
+        assert_eq!(replies.len(), 1, "one reply: {replies:?}");
+        actor
+            .flush_pending_critical_controls()
+            .expect("nothing is left");
+        assert!(drain_control_messages(control).is_empty());
+        replies.remove(0)
+    }
+
+    /// Task row M6-C834: every phase reply of the exit survives a full
+    /// control queue, so the relay is never left waiting for one.
+    #[tokio::test]
+    async fn m6c834_rotation_replies_survive_a_full_control_queue() {
+        let (mut actor, attempt, old, mut control, _candidate) = m6c195_draining_actor(vec![]);
+        let empty = FenceSnapshot::new("snapshot", vec![]);
+        let digest = empty.digest().expect("digest");
+        let reply = m6c834_reply_past_a_full_queue(
+            &mut actor,
+            &mut control,
+            ControlMessage::RotateFrozen(RotateFrozen {
+                message_id: "owner-frozen".to_owned(),
+                reply_to: "connector-frozen".to_owned(),
+                attempt: attempt.clone(),
+                snapshot: empty,
+            }),
+        )
+        .await;
+        let ControlMessage::RotateDrained(drained) = reply else {
+            panic!("expected DRAINED: {reply:?}");
+        };
+        actor
+            .handle_control(ControlMessage::RotateDrained(RotateDrained {
+                message_id: "owner-drained".to_owned(),
+                reply_to: "connector-frozen".to_owned(),
+                attempt: attempt.clone(),
+                proof: tunnel_protocol::rotation_control::DrainProof::new(
+                    "snapshot",
+                    digest.clone(),
+                    Direction::ConnectorToRelay,
+                    vec![],
+                ),
+            }))
+            .await
+            .expect("owner's proof");
+        let proof = |direction| tunnel_protocol::rotation_control::DrainProofRef {
+            snapshot_id: "snapshot".to_owned(),
+            fence_digest: digest.clone(),
+            direction,
+        };
+        let reply = m6c834_reply_past_a_full_queue(
+            &mut actor,
+            &mut control,
+            ControlMessage::RotateCommit(RotateCommit {
+                message_id: "commit".to_owned(),
+                reply_to: drained.message_id,
+                attempt: attempt.clone(),
+                snapshot_id: "snapshot".to_owned(),
+                drain_proofs: vec![
+                    proof(Direction::RelayToConnector),
+                    proof(Direction::ConnectorToRelay),
+                ],
+            }),
+        )
+        .await;
+        let ControlMessage::RotateCommitted(committed) = reply else {
+            panic!("expected COMMITTED: {reply:?}");
+        };
+        // The old writer has stopped, so its closure is confirmed at once.
+        drop(old);
+        let reply = m6c834_reply_past_a_full_queue(
+            &mut actor,
+            &mut control,
+            ControlMessage::RotateRetire(RotateRetire {
+                message_id: "retire".to_owned(),
+                reply_to: committed.message_id,
+                attempt,
+                snapshot_id: "snapshot".to_owned(),
+            }),
+        )
+        .await;
+        assert!(matches!(reply, ControlMessage::RotateRetired(_)));
+    }
+
     /// A drain proof can cross the owner's ABORT on the control connection.
     /// Having both proofs does not grant the connector a commit decision.
     #[tokio::test]

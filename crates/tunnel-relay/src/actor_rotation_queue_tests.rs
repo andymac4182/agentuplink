@@ -1,0 +1,272 @@
+//! A rotation message that the control queue refuses is sent later, once.
+//!
+//! Each test fills the real control queue at the moment the relay wants to
+//! send one message, empties it and runs the maintenance tick.
+
+use tunnel_protocol::rotation::RotationPhase;
+use tunnel_protocol::rotation_control::{FenceSnapshot, RotateFrozen, StreamFence};
+use tunnel_protocol::{ControlMessage, Direction};
+
+use super::super::{ControlOutbound, RotationStart, queue_control};
+use super::{CONNECTOR_COMMITTED_ID, CONNECTOR_FROZEN_ID, FreezeFixture, STREAM_ID, wire};
+
+/// Take every free place in the control queue except `free`.
+fn fill_control(fixture: &FreezeFixture, free: usize) -> usize {
+    let session = fixture.session();
+    let mut fillers = 0;
+    while session.control_tx.capacity() > free {
+        queue_control(&session.control_tx, &session.queue_budget, "{}".to_owned())
+            .expect("a free place");
+        fillers += 1;
+    }
+    assert!(fillers > 0);
+    fillers
+}
+
+/// Read the fillers, as a writer that is slow and then catches up.
+fn read_fillers(fixture: &mut FreezeFixture, fillers: usize) {
+    for _ in 0..fillers {
+        let Ok(ControlOutbound::Text(mut queued)) = fixture.control_rx.try_recv() else {
+            panic!("a filler is queued");
+        };
+        assert_eq!(queued.as_bytes(), b"{}");
+        queued.release();
+    }
+}
+
+fn names(messages: &[ControlMessage]) -> Vec<&'static str> {
+    messages
+        .iter()
+        .map(|message| match message {
+            ControlMessage::RotateFrozen(_) => "FROZEN",
+            ControlMessage::RotateDrained(_) => "DRAINED",
+            ControlMessage::RotateCommit(_) => "COMMIT",
+            ControlMessage::RotateRetire(_) => "RETIRE",
+            ControlMessage::RotateComplete(_) => "COMPLETE",
+            ControlMessage::RotateAbort(_) => "ABORT",
+            ControlMessage::RotateAborted(_) => "ABORTED",
+            ControlMessage::Rejected(_) => "session closed",
+            other => panic!("unexpected control message: {other:?}"),
+        })
+        .collect()
+}
+
+/// The next tick sends exactly `expected`, and the one after it nothing.
+async fn tick_sends_once(fixture: &mut FreezeFixture, expected: &[&str]) -> Vec<ControlMessage> {
+    assert!(fixture.drain_control().is_empty(), "nothing was queued");
+    fixture.actor.tick().await;
+    let sent = fixture.drain_control();
+    assert_eq!(names(&sent), expected);
+    fixture.actor.tick().await;
+    assert_eq!(names(&fixture.drain_control()), Vec::<&str>::new());
+    sent
+}
+
+/// Both fences are recorded, and the relay's FROZEN and DRAINED are out.
+async fn draining(label: &str) -> FreezeFixture {
+    let mut fixture = FreezeFixture::new(label, false);
+    fixture.quiesce();
+    assert!(fixture.complete_barrier().is_empty());
+    fixture.connector_frozen(0).await;
+    fixture
+}
+
+/// Both proofs are recorded, but the queue had no place for COMMIT.
+async fn refused_commit(label: &str) -> (FreezeFixture, usize) {
+    let mut fixture = draining(label).await;
+    let fillers = fill_control(&fixture, 0);
+    fixture.send_connector_drain_proof().await;
+    assert_eq!(fixture.phase(), RotationPhase::Committing);
+    (fixture, fillers)
+}
+
+async fn committing(label: &str) -> FreezeFixture {
+    let mut fixture = draining(label).await;
+    fixture.connector_drained().await;
+    fixture
+}
+
+#[tokio::test]
+async fn a_refused_commit_is_sent_once_by_the_tick() {
+    let (mut fixture, fillers) = refused_commit("queue-commit").await;
+    // A tick that still finds the queue full changes nothing.
+    fixture.actor.tick().await;
+    let refused = fixture.rotation_status().commit_sent;
+
+    read_fillers(&mut fixture, fillers);
+    let sent = tick_sends_once(&mut fixture, &["COMMIT"]).await;
+    let ControlMessage::RotateCommit(commit) = &sent[0] else {
+        unreachable!("checked by name");
+    };
+    assert!(!refused, "a refused COMMIT is not recorded as sent");
+    assert!(fixture.rotation_status().commit_sent);
+    assert_eq!(fixture.rotation().commit_message_id, commit.message_id);
+
+    // The rotation then ends as usual.
+    fixture.commit_message_id = commit.message_id.clone();
+    fixture.connector_committed().await;
+    fixture.retire_old_carrier().await;
+}
+
+#[tokio::test]
+async fn a_commit_refused_by_the_byte_budget_is_sent_once_by_the_tick() {
+    let mut fixture = draining("queue-commit-budget").await;
+    let budget = fixture.session().queue_budget.clone();
+    let mut held = 0;
+    while budget.reserve_control(1) {
+        held += 1;
+    }
+    fixture.send_connector_drain_proof().await;
+    assert_eq!(fixture.phase(), RotationPhase::Committing);
+    assert!(!fixture.rotation_status().commit_sent);
+    budget.release(held);
+    tick_sends_once(&mut fixture, &["COMMIT"]).await;
+}
+
+/// A candidate lost while COMMIT is decided ends the session, sent or not.
+/// Above all a COMMIT the tick has sent is never followed by an ABORT.
+#[tokio::test]
+async fn losing_the_candidate_after_a_refused_or_retried_commit_never_aborts() {
+    for retried in [false, true] {
+        let (mut fixture, fillers) = refused_commit("queue-commit-uncertain").await;
+        read_fillers(&mut fixture, fillers);
+        if retried {
+            fixture.actor.tick().await;
+        }
+        assert_eq!(fixture.rotation_status().commit_sent, retried);
+        fixture
+            .actor
+            .disconnect_data(fixture.candidate_carrier.clone())
+            .await;
+        assert!(!fixture.session_alive());
+        let mut sent = Vec::new();
+        while let Ok(item) = fixture.control_rx.try_recv() {
+            if let ControlOutbound::Text(mut queued) = item {
+                sent.push(wire::parse_control(queued.as_bytes()).expect("control message"));
+                queued.release();
+            }
+        }
+        let expected: &[&str] = if retried {
+            &["COMMIT", "session closed"]
+        } else {
+            &["session closed"]
+        };
+        assert_eq!(names(&sent), expected);
+    }
+}
+
+/// The journal holds only what was sent, so a repeated request gets the same
+/// replies again and no others.
+#[tokio::test]
+async fn a_refused_frozen_is_sent_once_and_replayed_once() {
+    let mut fixture = FreezeFixture::new("queue-frozen", false);
+    fixture.quiesce();
+    assert!(fixture.complete_barrier().is_empty());
+    let key = fixture.key.clone();
+    let connector_frozen = ControlMessage::RotateFrozen(RotateFrozen {
+        message_id: CONNECTOR_FROZEN_ID.to_owned(),
+        reply_to: fixture.quiesce_message_id.clone(),
+        attempt: fixture.attempt.clone(),
+        snapshot: FenceSnapshot::new(
+            fixture.snapshot_id.clone(),
+            vec![StreamFence::new(STREAM_ID, Direction::ConnectorToRelay, 0)],
+        ),
+    });
+    let fillers = fill_control(&fixture, 0);
+    fixture
+        .actor
+        .inbound_control(key.clone(), connector_frozen.clone())
+        .await;
+    for _ in 0..3 {
+        fixture.actor.tick().await;
+    }
+    assert!(fixture.rotation().frozen_message_id.is_empty());
+    read_fillers(&mut fixture, fillers);
+    let sent = tick_sends_once(&mut fixture, &["FROZEN", "DRAINED"]).await;
+
+    fixture.actor.inbound_control(key, connector_frozen).await;
+    assert_eq!(fixture.drain_control(), sent);
+}
+
+/// COMMIT must not overtake a DRAINED that was refused.
+#[tokio::test]
+async fn a_refused_drained_is_sent_once_and_before_commit() {
+    let mut fixture = FreezeFixture::new("queue-drained", false);
+    fixture.quiesce();
+    assert!(fixture.complete_barrier().is_empty());
+    let fillers = fill_control(&fixture, 1);
+    fixture.send_connector_fence(&[(STREAM_ID, 0)]).await;
+    fixture.relay_frozen_message_id = fixture.rotation().frozen_message_id.clone();
+    assert!(!fixture.relay_frozen_message_id.is_empty());
+    assert_eq!(fixture.rotation_status().drain_proofs, [false, false]);
+    fixture.send_connector_drain_proof().await;
+    assert_eq!(fixture.phase(), RotationPhase::Draining);
+
+    read_fillers(&mut fixture, fillers);
+    assert_eq!(names(&fixture.drain_control()), ["FROZEN"]);
+    tick_sends_once(&mut fixture, &["DRAINED", "COMMIT"]).await;
+}
+
+#[tokio::test]
+async fn a_refused_retire_does_not_hold_the_switch_and_is_sent_once() {
+    let mut fixture = committing("queue-retire").await;
+    let fillers = fill_control(&fixture, 0);
+    fixture.send_connector_committed().await;
+    assert_eq!(fixture.phase(), RotationPhase::Retiring);
+    assert_eq!(fixture.session().generation, fixture.attempt.new_generation);
+    assert!(fixture.rotation().retire_message_id.is_empty());
+
+    read_fillers(&mut fixture, fillers);
+    let sent = tick_sends_once(&mut fixture, &["RETIRE"]).await;
+    let ControlMessage::RotateRetire(retire) = &sent[0] else {
+        unreachable!("checked by name");
+    };
+    assert_eq!(retire.reply_to, CONNECTOR_COMMITTED_ID);
+    fixture.retire_message_id = retire.message_id.clone();
+    fixture.retire_old_carrier().await;
+}
+
+#[tokio::test]
+async fn a_refused_complete_is_sent_once_and_holds_back_the_next_rotation() {
+    let mut fixture = committing("queue-complete").await;
+    fixture.connector_committed().await;
+    let fillers = fill_control(&fixture, 0);
+    fixture.connector_retired().await;
+    fixture
+        .actor
+        .disconnect_data(fixture.old_carrier.clone())
+        .await;
+    assert_eq!(fixture.phase(), RotationPhase::Active);
+    assert_eq!(fixture.session().rotations_completed, 0);
+
+    // The exit has not heard that this attempt ended.
+    read_fillers(&mut fixture, fillers);
+    let key = fixture.key.clone();
+    let now_ms = super::super::monotonic_millis();
+    assert!(matches!(
+        fixture
+            .actor
+            .start_rotation_local_at(&key, None, "timer", now_ms),
+        RotationStart::Rejected
+    ));
+    tick_sends_once(&mut fixture, &["COMPLETE"]).await;
+    assert_eq!(fixture.session().rotations_completed, 1);
+    assert!(matches!(
+        fixture
+            .actor
+            .start_rotation_local_at(&key, None, "timer", now_ms),
+        RotationStart::Started(_)
+    ));
+}
+
+#[tokio::test]
+async fn a_refused_final_aborted_is_sent_once() {
+    let mut fixture = FreezeFixture::new("queue-aborted", false);
+    let abort = fixture.abort_by_candidate_loss().await;
+    let fillers = fill_control(&fixture, 0);
+    fixture.send_connector_aborted(&abort).await;
+    assert_eq!(fixture.phase(), RotationPhase::Active);
+    read_fillers(&mut fixture, fillers);
+    tick_sends_once(&mut fixture, &["ABORTED"]).await;
+    assert!(fixture.rotation().attempt.is_none());
+}
