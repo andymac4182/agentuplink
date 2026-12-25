@@ -139,6 +139,7 @@ async fn a_rotation_writes_one_event_with_every_step() {
         assert!(event.contains(field), "missing {field}: {event}");
     }
     assert!(event.contains(&key.session_id));
+    assert!(!event.contains("ended_ms="));
     // The only stream was open before the freeze.
     assert!(!event.contains("first_new_reply_ms"));
     assert_eq!(counts(fixture.actor.freeze_times), [1, 1, 1, 1]);
@@ -166,7 +167,41 @@ async fn an_aborted_freeze_writes_one_event() {
     assert_eq!(events.len(), 1);
     assert!(events[0].contains("outcome=\"aborted\""));
     assert!(!events[0].contains("commit_ms"));
-    assert_eq!(counts(fixture.actor.freeze_times), [1, 0, 0, 0]);
+    let times = fixture.actor.freeze_times;
+    assert_eq!(counts(times), [1, 0, 0, 0]);
+    assert_eq!(times.aborted.count, 1);
+}
+
+fn field(event: &str, name: &str) -> u64 {
+    event
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
+        .unwrap_or_else(|| panic!("missing {name}: {event}"))
+        .parse()
+        .expect("milliseconds")
+}
+
+/// Both fences are fast and then the drain stalls. The event and the metrics
+/// must show the whole time that writes were held, not only the fences.
+#[tokio::test]
+async fn an_abort_after_a_stalled_drain_reports_the_whole_hold() {
+    const STALL_MS: u64 = 60;
+    let (mut captured, _guard) = capture();
+    let mut fixture = FreezeFixture::new("timing-stall", false);
+    fixture.quiesce();
+    assert!(fixture.complete_barrier().is_empty());
+    fixture.connector_frozen(0).await;
+    // The relay's clock is the real one.
+    tokio::time::sleep(std::time::Duration::from_millis(STALL_MS)).await;
+    let abort = fixture.abort_by_candidate_loss().await;
+    fixture.connector_aborted(&abort).await;
+    let events = events(&mut captured);
+    assert_eq!(events.len(), 1);
+    let ended_ms = field(&events[0], "ended_ms");
+    let fence_ms = field(&events[0], "exit_frozen_ms");
+    assert!(ended_ms >= fence_ms + STALL_MS - 1, "{}", events[0]);
+    let times = fixture.actor.freeze_times;
+    assert_eq!((times.aborted.count, times.aborted.ms), (1, ended_ms));
 }
 
 /// A rotation that never froze the writer has nothing to time.
@@ -205,5 +240,12 @@ async fn a_freeze_ended_by_recovery_or_the_session_writes_one_event() {
             .collect();
         assert_eq!(events.len(), 1, "{label}");
         assert!(events[0].contains(outcome.as_str()), "{label}");
+        let ended_ms = field(&events[0], "ended_ms");
+        let times = fixture.actor.freeze_times;
+        let total = match outcome {
+            FreezeOutcome::Recovery => times.recovery,
+            _ => times.session_ended,
+        };
+        assert_eq!((total.count, total.ms), (1, ended_ms), "{label}");
     }
 }

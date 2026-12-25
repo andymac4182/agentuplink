@@ -102,6 +102,9 @@ fn canary_snapshot() -> RelaySnapshot {
         drain: part(82, 92),
         commit: part(83, 93),
         first_reply: part(84, 94),
+        aborted: part(85, 95),
+        recovery: part(86, 96),
+        session_ended: part(87, 97),
     };
     snapshot
         .consumer_write_diagnostics
@@ -639,6 +642,12 @@ fn exit_waits_and_rotation_series_are_scraped() {
         "tunnel_relay_rotation_freeze_parts_total{part=\"drain\"} 82",
         "tunnel_relay_rotation_freeze_parts_total{part=\"commit\"} 83",
         "tunnel_relay_rotation_freeze_parts_total{part=\"first_reply\"} 84",
+        "tunnel_relay_rotation_freeze_unfinished_ms_total{outcome=\"aborted\"} 95",
+        "tunnel_relay_rotation_freeze_unfinished_ms_total{outcome=\"recovery\"} 96",
+        "tunnel_relay_rotation_freeze_unfinished_ms_total{outcome=\"session_ended\"} 97",
+        "tunnel_relay_rotation_freeze_unfinished_total{outcome=\"aborted\"} 85",
+        "tunnel_relay_rotation_freeze_unfinished_total{outcome=\"recovery\"} 86",
+        "tunnel_relay_rotation_freeze_unfinished_total{outcome=\"session_ended\"} 87",
     ] {
         assert!(text.lines().any(|l| l == line), "missing {line}:\n{text}");
     }

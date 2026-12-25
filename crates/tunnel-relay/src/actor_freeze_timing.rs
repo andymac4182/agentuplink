@@ -132,7 +132,10 @@ pub(super) enum FreezeEvent {
     Poll {
         now_ms: u64,
     },
-    Ended(FreezeOutcome),
+    Ended {
+        outcome: FreezeOutcome,
+        now_ms: u64,
+    },
 }
 
 /// One finished freeze.
@@ -140,12 +143,20 @@ pub(super) enum FreezeEvent {
 pub(super) struct FreezeReport {
     pub(super) outcome: FreezeOutcome,
     marks: Box<Marks>,
+    /// When a freeze that did not complete ended.
+    ended_ms: Option<u64>,
 }
 
 impl FreezeTiming {
     /// The only place the state changes.
     fn transition(self, event: FreezeEvent) -> (Self, Option<FreezeReport>) {
-        let report = |outcome, marks| Some(FreezeReport { outcome, marks });
+        let report = |outcome, marks, ended_ms| {
+            Some(FreezeReport {
+                outcome,
+                marks,
+                ended_ms,
+            })
+        };
         match (self, event) {
             (
                 state,
@@ -155,7 +166,10 @@ impl FreezeTiming {
                     now_ms,
                 },
             ) => {
-                let (_, unfinished) = state.transition(FreezeEvent::Ended(FreezeOutcome::Aborted));
+                let (_, unfinished) = state.transition(FreezeEvent::Ended {
+                    outcome: FreezeOutcome::Aborted,
+                    now_ms,
+                });
                 let marks = Box::new(Marks {
                     generation,
                     first_new_stream,
@@ -212,21 +226,22 @@ impl FreezeTiming {
             }
             (Self::Settling { marks, until_ms }, FreezeEvent::Poll { now_ms }) => {
                 if now_ms >= until_ms || marks.steps.iter().all(Option::is_some) {
-                    (Self::Idle, report(FreezeOutcome::Completed, marks))
+                    (Self::Idle, report(FreezeOutcome::Completed, marks, None))
                 } else {
                     (Self::Settling { marks, until_ms }, None)
                 }
             }
-            (Self::Settling { marks, .. }, FreezeEvent::Ended(_)) => {
-                (Self::Idle, report(FreezeOutcome::Completed, marks))
+            (Self::Settling { marks, .. }, FreezeEvent::Ended { .. }) => {
+                (Self::Idle, report(FreezeOutcome::Completed, marks, None))
             }
-            (Self::Frozen(marks) | Self::Switched(marks), FreezeEvent::Ended(outcome)) => {
-                (Self::Idle, report(outcome, marks))
-            }
+            (
+                Self::Frozen(marks) | Self::Switched(marks),
+                FreezeEvent::Ended { outcome, now_ms },
+            ) => (Self::Idle, report(outcome, marks, Some(now_ms))),
             (state @ (Self::Frozen(_) | Self::Switched(_)), FreezeEvent::Poll { .. })
             | (
                 state @ Self::Idle,
-                FreezeEvent::Step(..) | FreezeEvent::Poll { .. } | FreezeEvent::Ended(_),
+                FreezeEvent::Step(..) | FreezeEvent::Poll { .. } | FreezeEvent::Ended { .. },
             ) => (state, None),
         }
     }
@@ -289,6 +304,12 @@ impl FreezeReport {
         Some(at.at_ms.saturating_sub(self.marks.started_ms))
     }
 
+    /// Milliseconds from QUIESCE to the end of a freeze that did not
+    /// complete.
+    pub(super) fn ended_ms(&self) -> Option<u64> {
+        Some(self.ended_ms?.saturating_sub(self.marks.started_ms))
+    }
+
     /// Bytes the relay queued on the new connection from the switch to
     /// `step`, frame headers included.
     pub(super) fn bytes_after_switch(&self, step: Step) -> Option<u64> {
@@ -329,6 +350,10 @@ pub struct RotationFreezeTimes {
     pub commit: FreezePartTotal,
     /// Then until the first reply DATA on the new connection.
     pub first_reply: FreezePartTotal,
+    /// QUIESCE until a freeze ended without a switch, by how it ended.
+    pub aborted: FreezePartTotal,
+    pub recovery: FreezePartTotal,
+    pub session_ended: FreezePartTotal,
 }
 
 impl RotationFreezeTimes {
@@ -345,6 +370,16 @@ impl RotationFreezeTimes {
             .add(report.between(Step::CommitSent, Step::Switched));
         self.first_reply
             .add(report.between(Step::Switched, Step::FirstReply));
+        // Writes go on at the switch, whatever happens to the attempt later.
+        if report.ms(Step::Switched).is_none() {
+            let unfinished = match report.outcome {
+                FreezeOutcome::Completed => return,
+                FreezeOutcome::Aborted => &mut self.aborted,
+                FreezeOutcome::Recovery => &mut self.recovery,
+                FreezeOutcome::SessionEnded => &mut self.session_ended,
+            };
+            unfinished.add(report.ended_ms());
+        }
     }
 }
 
@@ -420,7 +455,10 @@ mod tests {
             &'static str,
             Option<FreezeOutcome>,
         );
-        let ended = FreezeEvent::Ended;
+        let ended = |outcome| FreezeEvent::Ended {
+            outcome,
+            now_ms: 1_900,
+        };
         let step = |step| FreezeEvent::Step(step, at(1_700));
         let poll = |now_ms| FreezeEvent::Poll { now_ms };
         use FreezeOutcome::{Aborted, Completed, Recovery, SessionEnded};
@@ -508,6 +546,7 @@ mod tests {
                 drain: twice(201),
                 commit: twice(199),
                 first_reply: twice(50),
+                ..RotationFreezeTimes::default()
             }
         );
     }
@@ -520,8 +559,12 @@ mod tests {
             &[(Step::ExitFrozen, 1_100), (Step::OwnBarrier, 1_300)],
         );
         let report = timing
-            .on_event(FreezeEvent::Ended(FreezeOutcome::Aborted))
+            .on_event(FreezeEvent::Ended {
+                outcome: FreezeOutcome::Aborted,
+                now_ms: 9_000,
+            })
             .expect("report");
+        assert_eq!(report.ended_ms(), Some(8_000));
         assert_eq!(report.ms(Step::CommitSent), None);
         assert_eq!(report.bytes_after_switch(Step::CompleteSent), None);
         let mut times = RotationFreezeTimes::default();
@@ -530,6 +573,14 @@ mod tests {
         assert_eq!(times.drain, FreezePartTotal::default());
         assert_eq!(times.commit, FreezePartTotal::default());
         assert_eq!(times.first_reply, FreezePartTotal::default());
+        // The stalled drain shows in the time of the whole freeze.
+        assert_eq!(
+            times.aborted,
+            FreezePartTotal {
+                count: 1,
+                ms: 8_000
+            }
+        );
     }
 
     #[test]
@@ -543,8 +594,16 @@ mod tests {
         steps(&mut timing, &[(Step::CommitSent, 1_400)]);
         steps(&mut timing, &[(Step::Switched, 1_600)]);
         let report = timing
-            .on_event(FreezeEvent::Ended(FreezeOutcome::Recovery))
+            .on_event(FreezeEvent::Ended {
+                outcome: FreezeOutcome::Recovery,
+                now_ms: 1_700,
+            })
             .expect("report");
+        // Writes were held only until the switch.
+        assert_eq!(report.ended_ms(), Some(700));
+        let mut times = RotationFreezeTimes::default();
+        times.add(&report);
+        assert_eq!(times.recovery, FreezePartTotal::default());
         assert_eq!(report.ms(Step::FirstReply), Some(590));
         assert_eq!(report.ms(Step::FirstNewReply), None);
         assert_eq!(report.between(Step::Switched, Step::FirstReply), Some(0));

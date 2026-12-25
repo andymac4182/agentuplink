@@ -13469,7 +13469,13 @@ impl RelayActor {
             pending_rotation_attempt.or(abandoned_rotation_attempt)
         };
         self.end_warming(key);
-        self.advance_freeze_timing(key, FreezeEvent::Ended(FreezeOutcome::Recovery));
+        self.advance_freeze_timing(
+            key,
+            FreezeEvent::Ended {
+                outcome: FreezeOutcome::Recovery,
+                now_ms: monotonic_millis(),
+            },
+        );
         // A data loss can coalesce a Preparing rotation into retained
         // recovery. That transition releases the scheduled PREPARING slot.
         self.scheduled_rotation_refill
@@ -14490,6 +14496,7 @@ impl RelayActor {
             first_new_reply_ms = report.ms(FreezeStep::FirstNewReply),
             complete_ms = report.ms(FreezeStep::CompleteSent),
             first_reclaimed_ms = report.ms(FreezeStep::FirstReclaimed),
+            ended_ms = report.ended_ms(),
             queued_bytes_to_first_new_reply =
                 report.bytes_after_switch(FreezeStep::FirstNewReply),
             queued_bytes_to_complete = report.bytes_after_switch(FreezeStep::CompleteSent),
@@ -16473,7 +16480,13 @@ impl RelayActor {
             Ok(())
         });
         if ended {
-            self.advance_freeze_timing(key, FreezeEvent::Ended(FreezeOutcome::Aborted));
+            self.advance_freeze_timing(
+                key,
+                FreezeEvent::Ended {
+                    outcome: FreezeOutcome::Aborted,
+                    now_ms: monotonic_millis(),
+                },
+            );
         }
         result
     }
@@ -22021,7 +22034,13 @@ impl RelayActor {
             return;
         }
         self.end_warming(key);
-        self.advance_freeze_timing(key, FreezeEvent::Ended(FreezeOutcome::SessionEnded));
+        self.advance_freeze_timing(
+            key,
+            FreezeEvent::Ended {
+                outcome: FreezeOutcome::SessionEnded,
+                now_ms: monotonic_millis(),
+            },
+        );
         self.scheduled_rotation_refill
             .remove_preparing(key, MAX_SCHEDULED_ROTATIONS_PREPARING);
         self.rotation_phase_allocator.release(&key.scope());

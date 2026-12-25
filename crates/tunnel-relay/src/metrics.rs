@@ -764,6 +764,35 @@ fn render_rotation_freeze_times(out: &mut Writer, times: &crate::actor::Rotation
             total.count,
         );
     }
+    let unfinished = [
+        ("aborted", times.aborted),
+        ("recovery", times.recovery),
+        ("session_ended", times.session_ended),
+    ];
+    out.family(
+        "tunnel_relay_rotation_freeze_unfinished_ms_total",
+        "counter",
+        "Milliseconds that rotations held writes before they ended without a switch, by outcome.",
+    );
+    for (outcome, total) in unfinished {
+        out.sample(
+            "tunnel_relay_rotation_freeze_unfinished_ms_total",
+            &[("outcome", outcome)],
+            total.ms,
+        );
+    }
+    out.family(
+        "tunnel_relay_rotation_freeze_unfinished_total",
+        "counter",
+        "Rotations that held writes and ended without a switch, by outcome.",
+    );
+    for (outcome, total) in unfinished {
+        out.sample(
+            "tunnel_relay_rotation_freeze_unfinished_total",
+            &[("outcome", outcome)],
+            total.count,
+        );
+    }
 }
 
 /// Render one scrape.  Pure apart from the build and the certificate ends,

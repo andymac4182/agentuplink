@@ -439,15 +439,32 @@ sum by (part) (rate(tunnel_relay_rotation_freeze_parts_total[15m]))
 ```
 
 A rotation is added when its event is written, up to about 2 seconds after it
-completes. One that was aborted or lost adds only the parts it finished. An
-exit without calls has no first reply, or a late one, so read `first_reply`
-only for busy exits.
+completes. One that was aborted or lost adds only the parts it finished, so a
+drain that stalled and was then aborted is not in the `drain` average. The time
+that such rotations held writes is counted here:
+
+| Series | Labels |
+| --- | --- |
+| `tunnel_relay_rotation_freeze_unfinished_ms_total` | `outcome`: `aborted`, `recovery`, `session_ended` |
+| `tunnel_relay_rotation_freeze_unfinished_total` | `outcome`: how many rotations are in the sum |
+
+Watch them together with the averages, because the longest freezes are often
+here. For `recovery` the time ends when the active connection was lost. Writes
+stay held after that until the recovery ends, and this is not in the sum.
+
+`first_reply` counts only replies seen before the event was written, at most
+about 2 seconds after `ROTATE_COMPLETE`, or sooner if the connection is lost or
+the next rotation starts. Slower ones are left out, so this average can look
+better when replies get slower. Compare its count with the count of `commit`: a
+growing difference on busy exits means slow first replies. An exit without
+calls has no first reply at all.
 
 For a single rotation, log `tunnel_relay=debug` and look for
 `phase="rotation_freeze_ended"`. The event has the device, session, epoch and
 new generation, an `outcome` (`completed`, `aborted`, `recovery` or
 `session_ended`) and these times in milliseconds from `ROTATE_QUIESCE`. A step
-that did not happen is left out:
+that was not seen before the event was written is left out. For the steps after
+`committed_ms` that can also mean that it came later:
 
 | Field | Step |
 | --- | --- |
@@ -460,6 +477,7 @@ that did not happen is left out:
 | `first_new_request_body_ms`, `first_new_reply_ms` | The same for a stream opened after `ROTATE_QUIESCE` |
 | `complete_ms` | `ROTATE_COMPLETE` queued |
 | `first_reclaimed_ms` | First `STREAM_RECLAIMED` after that |
+| `ended_ms` | The rotation ended without completing. Without `committed_ms`, writes were held for all of this time |
 
 `queued_bytes_to_first_new_reply`, `queued_bytes_to_complete` and
 `queued_bytes_to_first_reclaimed` are the bytes the owner queued on the new
