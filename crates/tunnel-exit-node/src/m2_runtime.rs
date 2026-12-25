@@ -10605,7 +10605,7 @@ impl M2Actor {
             .aborted(
                 &abort.attempt,
                 RotationSide::Connector,
-                closure,
+                closure.clone(),
                 self.now_ms(),
             )
             .map_err(|error| {
@@ -10615,6 +10615,10 @@ impl M2Actor {
         self.pending_retire = None;
         self.peer_fence_message_id = None;
         self.pending_candidate = None;
+        // Keep the evidence until the owner's final ABORTED. If the owner
+        // loses the old connection first, it sends RECOVERY_BEGIN instead,
+        // and both sides then have to name this candidate as closed.
+        self.pending_candidate_close = Some((abort.attempt.clone(), closure));
         let response = ControlMessage::RotateAborted(RotateAborted {
             message_id: message_id(),
             reply_to: abort.message_id.clone(),
@@ -10669,6 +10673,7 @@ impl M2Actor {
             ));
         }
         self.phase_ids.pending_abort_reply = None;
+        self.pending_candidate_close = None;
         self.apply_admission(AdmissionEvent::Resume);
         self.complete_ready_stream_forgets()?;
         self.resume_pending_outputs().await?;
@@ -24921,7 +24926,8 @@ mod tests {
             .await
             .expect("the owner's ABORT settles the crossed attempt");
         assert_eq!(actor.rotation.phase(), RotationPhase::Aborting);
-        assert!(actor.pending_candidate_close.is_none());
+        // Kept until the final ABORTED (task row M6-C837).
+        assert!(actor.pending_candidate_close.is_some());
         let aborted = drain_control_messages(&mut control_receiver)
             .into_iter()
             .find_map(|message| match message {
@@ -25176,7 +25182,8 @@ mod tests {
             Admission::Frozen,
             "from ABORT to the final ABORTED the attempt is frozen as before"
         );
-        assert!(actor.pending_candidate_close.is_none());
+        // Kept until the final ABORTED (task row M6-C837).
+        assert!(actor.pending_candidate_close.is_some());
         let late = test_open(3);
         actor
             .handle_control(ControlMessage::Open(late.clone()))
@@ -25210,6 +25217,7 @@ mod tests {
             actor.streams.contains_key(&open.stream_id),
             "the stream admitted before the ABORT survives it"
         );
+        assert!(actor.pending_candidate_close.is_none());
     }
 
     /// No ROTATE_QUIESCE or ROTATE_COMMIT can follow a candidate whose

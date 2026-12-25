@@ -360,3 +360,98 @@ async fn a_deadline_crossed_by_the_close_keeps_the_session() {
     assert_eq!(actor.rotation.phase(), RotationPhase::Retiring);
     assert!(drain_control_messages(&mut control).is_empty());
 }
+
+/// Begin a recovery after the loss of `lost`, and exchange both closure
+/// records. The owner names `expected` in its own.
+async fn agree_on_closures(
+    actor: &mut M2Actor,
+    control: &mut mpsc::Receiver<crate::QueuedMessage>,
+    lost: &CarrierKey,
+    expected: &[String],
+) {
+    let successor = CarrierKey::new(lost.generation + 2, "handover-end-successor");
+    c274_begin_recovery(actor, lost, &successor).await;
+    let closed = drain_control_messages(control)
+        .into_iter()
+        .find_map(|message| match message {
+            ControlMessage::RecoveryClosed(closed) => Some(closed),
+            _ => None,
+        })
+        .expect("RECOVERY_CLOSED");
+    assert_eq!(closed.closed_connection_ids, expected);
+    let mut owner = RecoveryClosed {
+        message_id: "owner-recovery-closed".to_owned(),
+        closed_connection_ids: expected.to_vec(),
+        ..closed
+    };
+    owner.closure_digest = owner
+        .closure_digest_for(RecoverySide::Relay)
+        .expect("digest");
+    actor
+        .handle_control(ControlMessage::RecoveryClosed(owner))
+        .await
+        .expect("both sides name the same connections");
+    let _receiver = c274_finish_recovery(actor, &successor).await;
+    assert_eq!(actor.admission, Admission::Open);
+}
+
+/// The owner loses the old connection after the exit has answered ABORT. It
+/// then never sends its final ABORTED, and its recovery names both
+/// connections of the attempt (task row M6-C837).
+#[tokio::test]
+async fn a_loss_during_an_abort_can_recover() {
+    for candidate_closed_first in [false, true] {
+        for exit_saw_the_loss in [false, true] {
+            let (mut actor, active, active_receiver, mut control) =
+                test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+            let (attempt, candidate, candidate_receiver) =
+                c274_prepare_rotation(&mut actor, "aborted").await;
+            drop((active_receiver, candidate_receiver));
+            // Recovery counts a connection as open while it has a task.
+            actor.active.writer = Some(tokio::spawn(async {}));
+            if candidate_closed_first {
+                actor
+                    .mark_carrier_closed(&candidate, true, true)
+                    .await
+                    .expect("the candidate's close waits for ABORT");
+            }
+            let _ = abort(&mut actor, &mut control, &attempt).await;
+            assert_eq!(actor.rotation.phase(), RotationPhase::Aborting);
+            if exit_saw_the_loss {
+                actor
+                    .mark_carrier_closed(&active, true, true)
+                    .await
+                    .expect("the loss is recorded");
+            }
+            let mut both = [active.connection_id.clone(), candidate.connection_id];
+            both.sort();
+            agree_on_closures(&mut actor, &mut control, &active, &both).await;
+        }
+    }
+}
+
+/// Once the final ABORTED is read, the candidate belongs to no recovery.
+#[tokio::test]
+async fn a_loss_after_an_abort_names_only_the_old_connection() {
+    let (mut actor, active, active_receiver, mut control) =
+        test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+    let (attempt, _candidate, candidate_receiver) =
+        c274_prepare_rotation(&mut actor, "aborted").await;
+    drop((active_receiver, candidate_receiver));
+    // Recovery counts a connection as open while it has a task.
+    actor.active.writer = Some(tokio::spawn(async {}));
+    let aborted = abort(&mut actor, &mut control, &attempt).await;
+    actor
+        .handle_control(ControlMessage::RotateAborted(RotateAborted {
+            message_id: "owner-aborted".to_owned(),
+            reply_to: aborted.message_id,
+            attempt: attempt.clone(),
+            reason: aborted.reason,
+            closed_connection_id: attempt.new_connection_id,
+        }))
+        .await
+        .expect("the final ABORTED");
+    assert!(actor.pending_candidate_close.is_none());
+    let old = [active.connection_id.clone()];
+    agree_on_closures(&mut actor, &mut control, &active, &old).await;
+}
