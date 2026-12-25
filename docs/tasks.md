@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-26T02:57:06+10:00
+Last updated: 2026-12-26T03:17:43+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1589,6 +1589,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 | DEP-22 | Try the live credentials with the new image before a Fly release | verified local | Claude | At `e366616e`: `deploy/fly/deploy.sh deploy` runs the new image once as a one-off machine with `check-credentials` and releases only if it loads the app's secrets; `--staged-credentials` for secrets staged but not yet served; 21 tests in `deploy/fly/test-deploy.py` against a stand-in `fly`. `deploy/fly/local-proof.sh` passed with a device holding RSA credentials refused (`CREDENTIAL_ERROR` naming ML-DSA-65, exit 3) in two forms and a device enrolled with ML-DSA-65 admitted by the same relay. The one-off machine has not been run on Fly (DEP-10). Evidence on the operator Mac: `~/agentuplink-evidence/deploy/fly-pki-reissue/`. | 2026-12-26T02:57:06+10:00 |
 | DEP-23 | Re-issue the Fly demo's certificates as ML-DSA-65 | blocked | owner decision | Owner decision: it replaces three secrets and every device needs a new key and certificate. The steps, what each replaces, the expected downtime and the rollback are written for the owner in `~/agentuplink-evidence/deploy/fly-pki-reissue/README.md`, rehearsed locally by `deploy/fly/local-proof.sh` (DEP-22); nothing was run against Fly. Unblocks DEP-11. | — |
 | DEP-24 | Check the AWS demo's certificates before its relay is restarted | implemented, awaiting verification | Claude | At `cd04650f`: the host commands `deploy/aws/demo-redeploy.py` prints run `check-credentials` with the new binary while the old relay serves, covered in `deploy/aws/test-cluster.py`. Not run on the host: this Mac has no AWS credentials. Read from this Mac on 2026-12-26: `demo.agentuplink.dev:443` presents an ECDSA certificate; 8443 and 9443 did not answer. The demo serves devices through CloudFront, where the relay accepts classical certificates, so it is probably not affected; the check on the host decides. | — |
+| DEP-25 | Tell an older device client, and the relay's operator, why its handshake is refused | open | unassigned | Found on 2026-12-26 with `OLD_TUNNEL_CLIENT` in `deploy/fly/local-proof.sh`: a device client built at `4a9fe482` with RSA credentials, against a relay from current `main`, is never admitted, but it reports only `TRANSPORT_ERROR` "websocket handshake failed" and retries with backoff for ever, and the relay wrote no log line for those handshakes in the run. Neither side says the credentials need issuing again. Not established: whether the handshake ends on the key-exchange group, the signature algorithm or the client certificate, and whether a relay counter moves. Accept when the relay logs and counts the refusal with a reason, and the upgrade notes say what an old client shows. A current client refuses its own old credentials with `CREDENTIAL_ERROR` and how to enrol again. Evidence on the operator Mac: `~/agentuplink-evidence/deploy/fly-pki-reissue/local-proof-old-binary.log`. | — |
 
 ## Brand and website
 
@@ -5067,6 +5068,7 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-26T02:57:06+10:00 | DEP-22 | new scope and first completion | The Fly deploy tries the live credentials with the new image before releasing, at `e366616e`. |
 | 2026-12-26T02:57:06+10:00 | DEP-23 | new scope | Re-issue the Fly demo's certificates as ML-DSA-65; blocked on the owner. |
 | 2026-12-26T02:57:06+10:00 | DEP-24 | new scope | Check the AWS demo's certificates before its relay is restarted. |
+| 2026-12-26T03:17:43+10:00 | DEP-25 | new scope | An older device client refused in the handshake is told only of a transport error, and the relay logs nothing. |
 | 2026-12-25T22:38:37+10:00 | T3C-30 | new scope | Run the check against a real T3 Code in CI. |
 | 2026-12-25T22:38:37+10:00 | T3C-31 | new scope | Give any service a public address, on one relay or a cluster. |
 | 2026-12-25T22:38:37+10:00 | T3C-32 | new scope | Make tenants and sign-in a part of the relay. |

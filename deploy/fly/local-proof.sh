@@ -830,15 +830,47 @@ old_device() {
   [ "$old_status" != 0 ] || fail "$1: connect exited 0 with old credentials"
   ! grep -q "PRIVATE KEY" "$old_dir/connect.log" || fail "$1: the device printed key material"
   [ "$old_status" = 3 ] || fail "$1: connect exited $old_status, not 3 (a credential error)"
-  grep -q '"code":"CREDENTIAL_ERROR".*require ML-DSA-65' "$old_dir/connect.log" \
+  grep -q '"code":"CREDENTIAL_ERROR".*require ML-DSA-65.*Enrol the device again' "$old_dir/connect.log" \
     || { cat "$old_dir/connect.log"; fail "$1: the refusal does not name the credential and the algorithm required"; }
 }
 old_device old-pki "$old_pki/old-cert.pem" "$old_pki/relay-ca.pem"
-ok "old RSA device, old CAs: not admitted; connect exits 3 with CREDENTIAL_ERROR naming ML-DSA-65"
+ok "old RSA device, old CAs: not admitted; connect exits 3 with CREDENTIAL_ERROR naming ML-DSA-65 and how to enrol again"
 old_device resigned "$old_pki/resigned-cert.pem" "$pki/relay-ca.pem"
-ok "old RSA key with a certificate signed again by the new CA: not admitted; connect exits 3 with CREDENTIAL_ERROR naming ML-DSA-65"
+ok "old RSA key with a certificate signed again by the new CA: not admitted; connect exits 3 with CREDENTIAL_ERROR naming ML-DSA-65 and how to enrol again"
 # This client refuses its own old credentials before it dials, so the relay
 # sees nothing of either device.
+# OLD_TUNNEL_CLIENT names a device client built before ML-DSA-65 (optional):
+# the binary a device of an older deployment really runs. It does dial, so
+# this prints what it says and what the relay logs for the refused handshake.
+# old_binary NAME RELAY-CA: its RSA credentials, trusting the given relay CA.
+old_binary() {
+  old_dir=$work/$1
+  mkdir -p "$old_dir/credentials"
+  sed 's/^device_canary = .*/device_canary = "old-device"/' "$device_dir/client.toml" > "$old_dir/client.toml"
+  cp "$old_pki/device-key.pem" "$old_dir/credentials/device-key.pem"
+  cp "$old_pki/old-cert.pem" "$old_dir/credentials/device-cert-chain.pem"
+  cp "$2" "$old_dir/credentials/relay-ca.pem"
+  chmod 600 "$old_dir/credentials/device-key.pem"
+  admitted_before=$(docker logs "$relay" 2>&1 | grep -c '"phase":"session_admitted"' || true)
+  lines_before=$(docker logs "$relay" 2>&1 | wc -l | tr -d ' ')
+  set +e
+  timeout_run 20 "$OLD_TUNNEL_CLIENT" connect --config "$old_dir/client.toml" --json > "$old_dir/connect.log" 2>&1
+  old_status=$?
+  set -e
+  admitted_after=$(docker logs "$relay" 2>&1 | grep -c '"phase":"session_admitted"' || true)
+  [ "$admitted_before" = "$admitted_after" ] || fail "$1: the relay admitted an old client with RSA credentials"
+  [ "$old_status" != 0 ] || fail "$1: the old client's connect exited 0"
+  echo "-- $1: the old client's connect exited $old_status (124 means it was still retrying after 20 s) and printed:"
+  grep -v '^$' "$old_dir/connect.log" | tail -4 | cut -c1-500
+  echo "-- $1: the relay logged meanwhile:"
+  docker logs "$relay" 2>&1 | tail -n "+$((lines_before + 1))" | cut -c1-500 | sort | uniq -c | head -6
+}
+if [ -n "${OLD_TUNNEL_CLIENT:-}" ]; then
+  echo "old client: $("$OLD_TUNNEL_CLIENT" --version 2>&1 | head -1)"
+  old_binary old-binary-old-ca "$old_pki/relay-ca.pem"
+  old_binary old-binary-new-ca "$pki/relay-ca.pem"
+  ok "an older client binary with RSA credentials is not admitted, whichever relay CA it trusts"
+fi
 # The device enrolled against the new CAs still connects beside them.
 "$client" connect --config "$device_dir/client.toml" --json > "$work/connect3.log" 2> "$work/connect3.err" &
 client_pid=$!
