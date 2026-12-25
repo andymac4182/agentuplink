@@ -384,6 +384,18 @@ class Deploy(unittest.TestCase):
         status, out = self.run_deploy("check")
         self.assertEqual(status, 0, out)
 
+    def test_the_entrypoint_passes_every_catalog_command_the_guide_names(self) -> None:
+        # docs/deploy-fly.md sends each of these to a one-off machine.  A
+        # device could not be given a new certificate (add-credential) on Fly
+        # on 26 December 2026 because the entrypoint did not know the word.
+        entrypoint = (HERE / "relay" / "entrypoint.sh").read_text()
+        passed = next(line for line in entrypoint.splitlines() if line.startswith("  add-user |"))
+        refusal = next(line for line in entrypoint.splitlines() if "unknown command" in line)
+        for command in ("add-user", "add-device", "add-service", "add-credential", "set-grant",
+                        "revoke-grant", "revoke-device", "revoke-credential"):
+            self.assertIn(f" {command} ", f" {passed.rstrip(')')} ", command)
+            self.assertIn(command, refusal, command)
+
     def test_bad_arguments_are_usage_errors(self) -> None:
         for arguments in (["launch"], ["plan", "deploy"], ["plan", "--app"], ["plan", "--app", "Not A Name"], []):
             status, _ = self.run_deploy(*arguments)
