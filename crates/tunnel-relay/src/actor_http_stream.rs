@@ -1806,8 +1806,12 @@ impl RelayActor {
             if !http.mark_local_reset(reason) {
                 return outcome;
             }
-            let discarded = http.release();
+            // Before `release` wakes the reader, which looks for this proof.
             stream.publish_if_unsent();
+            let Some(http) = stream.http.as_mut() else {
+                return outcome;
+            };
+            let discarded = http.release();
             release_m2_bytes(&queue_budget, stream, discarded);
             let parked = stream.pending_record_bytes;
             stream.pending_record_bytes = 0;

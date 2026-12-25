@@ -120,10 +120,6 @@ fn verify_upload(
     Ok(())
 }
 
-/// A reserved request can finish buffering just as the actor pauses for
-/// renewal. Recheck the actor's live grant *after* the last body await, so
-/// suspension, cancellation or a queued END cannot stretch authorization.
-/// The actor is the sole publisher. It drops the sender on abort.
 /// Check the whole request against its reservation, then the live grant.
 async fn prepare_reserved(
     shape: tunnel_protocol::http_open::InitialRequest,
@@ -139,6 +135,10 @@ async fn prepare_reserved(
     check_reserved_dispatch(grant, request).await
 }
 
+/// A reserved request can finish buffering just as the actor pauses for
+/// renewal. Recheck the actor's live grant *after* the last body await, so
+/// suspension, cancellation or a queued END cannot stretch authorization.
+/// The actor is the sole publisher. It drops the sender on abort.
 async fn check_reserved_dispatch(
     mut grant: tokio::sync::watch::Receiver<Option<DualDeadline>>,
     request: &http::Request<tunnel_http_bridge::ChannelBody>,
@@ -3536,6 +3536,104 @@ mod tests {
                 vec![(1, reset_reason::AUTHORIZATION_STALE.to_be_bytes().to_vec())],
                 "the lapse keeps its one RESET"
             );
+        }
+    }
+
+    /// Task row M6-C821, through the exchange task that a real OPEN starts.
+    #[tokio::test]
+    async fn a_reserved_call_is_claimed_only_after_its_checks_pass() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tunnel_http_forward as wire;
+        use tunnel_protocol::http_open;
+        for (case, method, expected) in [
+            ("lapsed", wire::Method::Get, "not_dispatched"),
+            ("mismatch", wire::Method::Post, "not_dispatched"),
+            ("granted", wire::Method::Get, "dispatched"),
+        ] {
+            let (mut actor, _receiver, _control) = spilled_actor(0);
+            let (requests, mut received) = mpsc::channel(16);
+            actor.http_requests = requests;
+            let called = Arc::new(AtomicBool::new(false));
+            let seen = Arc::clone(&called);
+            let mut request = wire::RequestPolicy::new(1_024).expect("policy");
+            request.allow_route(method, "/").expect("route");
+            request.allow_http_version(wire::HttpVersion::Http11);
+            let head = wire::RequestHead {
+                method,
+                path: "/".into(),
+                query: String::new(),
+                http_version: wire::HttpVersion::Http11,
+                headers: Vec::new(),
+                body_length: Some(0),
+            };
+            let mut bytes = Vec::new();
+            wire::encode_request_head(&head, &request, &mut bytes).expect("head");
+            bytes.extend_from_slice(&wire::END_RECORD);
+            let export = HttpExport {
+                profile: Arc::new(tunnel_http_bridge::Profile {
+                    request,
+                    response: wire::ResponsePolicy::new(1_024).expect("policy"),
+                }),
+                config: tunnel_http_bridge::BridgeConfig::default(),
+                handler: Arc::new(
+                    move |_: http::Request<tunnel_http_bridge::ChannelBody>|
+                          -> crate::http_forward::HttpHandlerFuture {
+                        seen.store(true, Ordering::SeqCst);
+                        Box::pin(async { Err(crate::http_forward::HttpHandlerError) })
+                    },
+                ),
+            };
+            let mut open = tunnel_protocol::Open::new(
+                "open",
+                "session",
+                1,
+                1,
+                "operation",
+                "service",
+                HTTP_FORWARD_OPERATION,
+                65_536,
+                65_536,
+            );
+            for (key, value) in [
+                ("body_length", "0"),
+                (http_open::BODYLESS_READ_KEY, http_open::BODYLESS_READ),
+                (http_open::RESERVATION, "offer"),
+            ] {
+                open.metadata.insert(key.to_owned(), value.to_owned());
+            }
+            let exchange = actor.start_http_exchange(&open, export, 65_536, 65_536);
+            let stream = actor.streams.get_mut(&1).expect("stream");
+            stream.http = Some(exchange);
+            if case != "lapsed" {
+                let grant = stream.auth.deadline;
+                let http = stream.http.as_mut().expect("exchange");
+                http.note_confirmation(grant);
+            }
+            actor.http_dispatch_payload(1, bytes);
+            actor.http_dispatch_fin(1);
+            let mut reported = None;
+            let mut lapse = std::pin::pin!(tokio::time::sleep(Duration::from_millis(50)));
+            let mut lapsed = case != "lapsed";
+            while reported.is_none() {
+                tokio::select! {
+                    request = received.recv() => match request.expect("exchange task") {
+                        HttpActorRequest::Reset { execution, reply, .. } => {
+                            let _ = reply.send(true);
+                            reported = Some(execution);
+                        }
+                        other => actor.handle_http_request(other).await.expect("request"),
+                    },
+                    // The whole request has been read by now. Only the grant
+                    // is missing.
+                    () = &mut lapse, if !lapsed => {
+                        lapsed = true;
+                        actor.http_abort(1, reset_reason::AUTHORIZATION_STALE);
+                    }
+                    () = tokio::time::sleep(Duration::from_secs(5)) => panic!("{case}: no RESET"),
+                }
+            }
+            assert_eq!(reported, Some(expected), "{case}");
+            assert_eq!(called.load(Ordering::SeqCst), case == "granted", "{case}");
         }
     }
 
