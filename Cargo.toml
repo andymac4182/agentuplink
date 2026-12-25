@@ -40,6 +40,7 @@ members = [
     "crates/tunnel-protocol",
     "crates/tunnel-public",
     "crates/tunnel-relay",
+    "crates/tunnel-tcp-start",
     "crates/tunnel-test-harness",
     "crates/tunnel-transport",
 ]
