@@ -247,6 +247,14 @@ fn rendered() -> String {
                 recycled: 5,
             },
         ],
+        tcp_start: Some(tunnel_tcp_start::Snapshot {
+            results: std::array::from_fn(|at| (TCP_START_RESULTS[at], 971 + at as u64)),
+            handovers: std::array::from_fn(|at| (TCP_START_HANDOVERS[at], 981 + at as u64)),
+            undos: 985,
+            active: 986,
+            lookups_failed: 987,
+            sets_failed: 988,
+        }),
         peer_routes: Some(PeerRouteMetrics {
             required: 3,
             reachable: 2,
@@ -505,6 +513,52 @@ fn m0_03_every_membership_readiness_state_has_a_fixed_label() {
     );
 }
 
+const TCP_START_RESULTS: [&str; 8] = [
+    "reno",
+    "short_rtt",
+    "not_cubic",
+    "finite_ssthresh",
+    "no_rtt",
+    "unsupported",
+    "lookup_failed",
+    "set_failed",
+];
+const TCP_START_HANDOVERS: [&str; 4] = ["loss", "loss_slow", "sample_failed", "stale"];
+
+#[test]
+fn device_tcp_start_counters_are_rendered_by_fixed_label() {
+    // The names of the crate are the label values.
+    let names = tunnel_tcp_start::Snapshot::default();
+    assert_eq!(names.results.map(|(name, _)| name), TCP_START_RESULTS);
+    assert_eq!(names.handovers.map(|(name, _)| name), TCP_START_HANDOVERS);
+    let text = rendered();
+    let mut lines = Vec::new();
+    for (at, name) in TCP_START_RESULTS.iter().enumerate() {
+        lines.push(format!(
+            "tunnel_relay_tcp_start_total{{result=\"{name}\"}} {}",
+            971 + at
+        ));
+    }
+    for (at, name) in TCP_START_HANDOVERS.iter().enumerate() {
+        lines.push(format!(
+            "tunnel_relay_tcp_start_handover_total{{reason=\"{name}\"}} {}",
+            981 + at
+        ));
+    }
+    lines.extend(
+        [
+            "tunnel_relay_tcp_start_undo_total 985",
+            "tunnel_relay_tcp_start_active 986",
+            "tunnel_relay_tcp_start_lookup_failed_total 987",
+            "tunnel_relay_tcp_start_set_failed_total 988",
+        ]
+        .map(str::to_owned),
+    );
+    for line in lines {
+        assert!(text.lines().any(|found| found == line), "{line} in {text}");
+    }
+}
+
 /// A relay without signed membership renders no membership series at all,
 /// rather than a `starting` that would never change.
 #[test]
@@ -557,8 +611,10 @@ fn m0_03_a_relay_without_membership_renders_no_membership_series() {
             maintenance_in_flight: 0,
         },
         listeners: Vec::new(),
+        tcp_start: None,
         peer_routes: None,
     });
+    assert!(!text.contains("tcp_start"), "{text}");
     assert!(
         !text.contains("tunnel_relay_membership_readiness"),
         "{text}"

@@ -13,9 +13,11 @@ use std::{
     error::Error,
     fmt, fs,
     path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
 };
 use tunnel_core::{ConfigError as CoreConfigError, RotationConfig};
 use tunnel_protocol::{HttpWindow, congestion::MasqueCongestion};
+use tunnel_tcp_start::{Mode, TcpStart};
 use url::Url;
 
 const MAX_DEVICE_ID_LEN: usize = 128;
@@ -178,6 +180,13 @@ impl RuntimeConfig {
         {
             return Err(RuntimeConfigError::Invalid(
                 "connection.masque_congestion requires connection.transport = \"masque\" or \"auto\"",
+            ));
+        }
+        if self.connection.tcp_slow_start != Mode::System
+            && self.connection.transport == ConnectionTransport::Masque
+        {
+            return Err(RuntimeConfigError::Invalid(
+                "connection.tcp_slow_start needs a TCP transport, and connection.transport = \"masque\" uses only HTTP/3",
             ));
         }
         if self.connection.transport != ConnectionTransport::WebSocket {
@@ -567,6 +576,15 @@ pub struct ConnectionConfig {
     /// (default) or the opt-in `"bbr"`.
     #[serde(skip_serializing_if = "is_cubic")]
     pub masque_congestion: MasqueCongestion,
+    /// How this exit's TCP sockets to the relay start: `"system"` (default)
+    /// or the opt-in `"until-loss"`, which keeps a socket of a long link on
+    /// Reno until its first confirmed loss. Linux only
+    /// (docs/long-distance-links.md).
+    #[serde(skip_serializing_if = "is_system")]
+    pub tcp_slow_start: Mode,
+    /// The state behind [`Self::tcp_start`]. Never part of a profile document.
+    #[serde(skip)]
+    pub tcp_start_state: TcpStartState,
     /// `"mtls"` (default) or `"key-proof"`.
     pub device_auth: DeviceAuth,
     /// An HTTP proxy to reach the relay through, `http://host:port`.  The
@@ -581,9 +599,47 @@ fn is_cubic(value: &MasqueCongestion) -> bool {
     *value == MasqueCongestion::Cubic
 }
 
+fn is_system(value: &Mode) -> bool {
+    *value == Mode::System
+}
+
+/// Lets the clones of one profile share one set of counters, so they last
+/// longer than a session. It is not a setting: any two values are equal.
+#[derive(Clone, Debug, Default)]
+pub struct TcpStartState(Arc<OnceLock<TcpStart>>);
+
+impl PartialEq for TcpStartState {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for TcpStartState {}
+
 impl ConnectionConfig {
     fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// What wraps this exit's TCP sockets to the relay. With `"until-loss"`
+    /// the first call checks the system, and later calls on this value and
+    /// its clones return the same [`TcpStart`].
+    #[must_use]
+    pub fn tcp_start(&self) -> TcpStart {
+        match self.tcp_slow_start {
+            Mode::System => TcpStart::default(),
+            mode => {
+                let start = self.tcp_start_state.0.get_or_init(|| TcpStart::new(mode));
+                start.clone()
+            }
+        }
+    }
+
+    /// The counters of [`Self::tcp_start`], or `None` with `"system"`.
+    #[must_use]
+    pub fn tcp_start_counts(&self) -> Option<crate::TcpStartCounts> {
+        let start = self.tcp_start();
+        start.is_configured().then(|| start.snapshot().into())
     }
 
     /// The proxy's host and port, when one is configured.
@@ -1537,6 +1593,81 @@ device_canary = "fixture-one"
             ConnectionConfig::default().masque_congestion,
             MasqueCongestion::Cubic
         );
+    }
+
+    #[test]
+    fn tcp_slow_start_is_opt_in_and_needs_tcp() {
+        let parse = |connection: &str| {
+            RuntimeConfig::parse(&format!("{}\n[connection]\n{connection}\n", valid_toml()))
+        };
+        for connection in ["", "tcp_slow_start = \"system\""] {
+            let connection = parse(connection).expect("the default").connection;
+            assert_eq!(connection, ConnectionConfig::default());
+            assert!(!connection.tcp_start().is_configured());
+            assert!(connection.tcp_start_state.0.get().is_none());
+            assert_eq!(connection.tcp_start_counts(), None);
+            assert_eq!(
+                toml::to_string(&connection).unwrap().find("slow_start"),
+                None
+            );
+        }
+        let connection = parse("tcp_slow_start = \"until-loss\"")
+            .expect("the opt-in")
+            .connection;
+        assert_eq!(connection.tcp_slow_start, Mode::UntilLoss);
+        assert!(
+            toml::to_string(&connection)
+                .unwrap()
+                .contains("tcp_slow_start = \"until-loss\"")
+        );
+        assert!(parse("tcp_slow_start = \"reno\"").is_err());
+        let transport = |name: &str| {
+            parse(&format!(
+                "transport = \"{name}\"\ntcp_slow_start = \"until-loss\""
+            ))
+        };
+        let error = transport("masque").expect_err("HTTP/3 has no TCP socket");
+        assert!(error.to_string().contains("tcp_slow_start"), "{error}");
+        for name in ["masque-h2", "auto"] {
+            assert_eq!(transport(name).is_ok(), cfg!(feature = "masque"), "{name}");
+        }
+    }
+
+    /// The status fields are the crate's names, in the crate's order.
+    #[test]
+    fn tcp_start_counts_keep_their_names() {
+        let mut snapshot = tunnel_tcp_start::Snapshot::default();
+        for (at, (_, count)) in snapshot.results.iter_mut().enumerate() {
+            *count = 10 + at as u64;
+        }
+        for (at, (_, count)) in snapshot.handovers.iter_mut().enumerate() {
+            *count = 20 + at as u64;
+        }
+        let status =
+            serde_json::to_value(crate::TcpStartCounts::from(snapshot.clone())).expect("status");
+        for (name, count) in snapshot.results {
+            assert_eq!(status[name], count, "{name}");
+        }
+        for (name, count) in snapshot.handovers {
+            assert_eq!(status[format!("handover_{name}")], count, "{name}");
+        }
+    }
+
+    #[test]
+    fn clones_of_a_profile_share_the_tcp_start_counters() {
+        let connection = ConnectionConfig {
+            tcp_slow_start: Mode::UntilLoss,
+            ..ConnectionConfig::default()
+        };
+        let clone = connection.clone();
+        assert_eq!(connection.tcp_start_counts(), Some(Default::default()));
+        assert!(clone.tcp_start_state.0.get().is_some());
+        // Another profile starts from zero.
+        let other = ConnectionConfig {
+            tcp_start_state: TcpStartState::default(),
+            ..connection
+        };
+        assert!(other.tcp_start_state.0.get().is_none());
     }
 
     #[test]

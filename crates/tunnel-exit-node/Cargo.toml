@@ -16,6 +16,7 @@ tunnel-acp-export = { path = "../tunnel-acp-export" }
 # The doctor reports whether the parent-death sentinel executable is installed
 # (M3-09); without it, supervised process groups leak on every crash.
 tunnel-deadman = { path = "../tunnel-deadman" }
+tunnel-tcp-start = { path = "../tunnel-tcp-start" }
 tunnel-mcp-export = { path = "../tunnel-mcp-export" }
 # M5 Lane B: a `computer.v1` export driving a real CUA backend. Optional, and
 # only behind the non-default `cua` feature; a build with it still serves a

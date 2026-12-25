@@ -1783,6 +1783,8 @@ struct SupervisorPublisher {
     /// Receive-deadline timeouts of the sessions that have ended, and of the
     /// one last reported: their sum is the snapshot's cumulative count.
     receive_timeouts: ReceiveTimeouts,
+    /// For the counters of the TCP sockets, which outlive a session too.
+    connection: crate::ConnectionConfig,
     /// `disconnect` requests (M0-03), until `run` merges them into the
     /// stop requests.
     disconnect: Option<tokio::sync::mpsc::Receiver<()>>,
@@ -1851,6 +1853,7 @@ impl SupervisorPublisher {
                         .unwrap_or_default(),
                 })
                 .collect(),
+            tcp_start: config.connection.tcp_start_counts(),
             ..SupervisorStatus::default()
         };
         let phase = SupervisorPhase::Starting;
@@ -1873,6 +1876,7 @@ impl SupervisorPublisher {
             phase,
             server,
             receive_timeouts: ReceiveTimeouts::default(),
+            connection: config.connection.clone(),
             disconnect,
             _lock: lock,
         })
@@ -1890,6 +1894,7 @@ impl SupervisorPublisher {
     ) {
         self.receive_timeouts.observe(&event);
         let receive_timeouts = self.receive_timeouts.total();
+        let tcp_start = self.connection.tcp_start_counts();
         match self.phase.clone().on_event(event) {
             Ok(phase) => {
                 self.phase = phase;
@@ -1897,6 +1902,7 @@ impl SupervisorPublisher {
                 self.status.send_modify(|status| {
                     phase.project(status);
                     status.socket_receive_timeouts = receive_timeouts;
+                    status.tcp_start = tcp_start;
                     change(status);
                 });
             }
@@ -2731,6 +2737,13 @@ impl ConnectStatusEmitter {
     }
 }
 
+/// A socket's algorithm could not be changed at least once.
+fn tcp_start_failed(status: &crate::ConnectionStatus) -> bool {
+    status
+        .tcp_start
+        .is_some_and(|counts| counts.sets_failed > 0)
+}
+
 fn should_emit_connect_status(
     previous: &crate::ConnectionStatus,
     current: &crate::ConnectionStatus,
@@ -2749,6 +2762,7 @@ fn should_emit_connect_status(
             || previous.late_candidate_readiness_ignored
                 != current.late_candidate_readiness_ignored
             || previous.http_body_zstd.problems() != current.http_body_zstd.problems()
+            || tcp_start_failed(previous) != tcp_start_failed(current)
             || previous.recovery_attempt != current.recovery_attempt
             || previous.recovery_attempt_started_at_ms != current.recovery_attempt_started_at_ms
             || previous.recovery_attempt_deadline_ms != current.recovery_attempt_deadline_ms
@@ -3544,6 +3558,26 @@ mod tests {
                 printed,
                 "step {step}"
             );
+        }
+    }
+
+    /// The first socket whose algorithm could not be changed prints one
+    /// event. Ordinary decisions print none.
+    #[test]
+    fn a_first_failed_algorithm_change_emits_one_status_event() {
+        let mut current = crate::ConnectionStatus {
+            session_id: Some("session".to_owned()),
+            control_local_addr: Some("127.0.0.1:1".parse().expect("address")),
+            tcp_start: Some(crate::TcpStartCounts::default()),
+            ..crate::ConnectionStatus::default()
+        };
+        let mut emitter = ConnectStatusEmitter::new(&current);
+        for (sets_failed, reno, printed) in [(0, 1, false), (1, 1, true), (2, 2, false)] {
+            let counts = current.tcp_start.as_mut().expect("counts");
+            counts.sets_failed = sets_failed;
+            counts.reno = reno;
+            let now = tokio::time::Instant::now();
+            assert_eq!(emitter.observe(&current, now), printed, "{sets_failed}");
         }
     }
 

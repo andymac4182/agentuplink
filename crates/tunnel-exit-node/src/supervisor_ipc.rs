@@ -370,6 +370,11 @@ pub struct SupervisorStatus {
     /// supervisor from before it omits the field, read as `0`.
     #[serde(default)]
     pub socket_receive_timeouts: u64,
+    /// `connection.tcp_slow_start = "until-loss"`, over every session of
+    /// this process.  Added within schema version 1; absent with `"system"`
+    /// and from an older supervisor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_start: Option<crate::TcpStartCounts>,
 }
 
 /// The one-line answer on the socket.
@@ -923,6 +928,28 @@ mod tests {
             device_id: "device-a".to_owned(),
             ..SupervisorStatus::default()
         }
+    }
+
+    /// The slow-start counters are additive: absent when the setting is off
+    /// and from an older supervisor, and unknown to an older reader.
+    #[test]
+    fn tcp_start_counts_are_absent_unless_configured() {
+        let off = serde_json::to_string(&snapshot()).expect("status");
+        assert!(!off.contains("tcp_start"), "{off}");
+        let read: SupervisorStatus = serde_json::from_str(&off).expect("older snapshot");
+        assert_eq!(read.tcp_start, None);
+        let counts = crate::TcpStartCounts {
+            active: 2,
+            reno: 3,
+            ..Default::default()
+        };
+        let on = SupervisorStatus {
+            tcp_start: Some(counts),
+            ..snapshot()
+        };
+        let text = serde_json::to_string(&on).expect("status");
+        let read: SupervisorStatus = serde_json::from_str(&text).expect("snapshot");
+        assert_eq!(read.tcp_start, Some(counts));
     }
 
     #[tokio::test]

@@ -535,7 +535,7 @@ async fn connect_checks_the_selection_before_it_dials_the_data_socket() {
 }
 
 /// Record whether HELLO offers the feature, then select it `listed` times.
-async fn answer_hello(
+pub(super) async fn answer_hello(
     mut socket: axum::extract::ws::WebSocket,
     listed: usize,
     offered: watch::Sender<Option<bool>>,

@@ -150,6 +150,10 @@ struct ConnectStatusResult {
     /// Compression of HTTP bodies inside the tunnel.  Added within schema
     /// version 1.
     http_body_zstd: tunnel_exit_node::HttpBodyZstdCounts,
+    /// Present only with `connection.tcp_slow_start = "until-loss"`.  Added
+    /// within schema version 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tcp_start: Option<tunnel_exit_node::TcpStartCounts>,
     recovery_attempt: Option<u64>,
     recovery_attempt_started_at_ms: Option<u64>,
     recovery_attempt_deadline_ms: Option<u64>,
@@ -930,6 +934,16 @@ async fn run_connect(path: PathBuf, json: bool, no_reconnect: bool) -> Result<()
     {
         eprintln!("{warning}");
     }
+    // This process has no log subscriber, so the library's lines about this
+    // setting would be lost.
+    let tcp_start = config.connection.tcp_start();
+    if tcp_start.is_on() {
+        eprintln!("tunnel-exit-node: tcp_slow_start=until-loss is on for long device links");
+    } else if tcp_start.is_configured() {
+        eprintln!(
+            "tunnel-exit-node: warning: tcp_slow_start=until-loss cannot work on this system; device sockets are left alone"
+        );
+    }
     connect_profile(config, json, no_reconnect, stop).await
 }
 
@@ -1159,6 +1173,7 @@ fn connect_status_result(status: &tunnel_exit_node::ConnectionStatus) -> Connect
         candidate_warm: status.candidate_warm,
         control_queue: status.control_queue,
         http_body_zstd: status.http_body_zstd,
+        tcp_start: status.tcp_start,
         recovery_attempt: status.recovery_attempt,
         recovery_attempt_started_at_ms: status.recovery_attempt_started_at_ms,
         recovery_attempt_deadline_ms: status.recovery_attempt_deadline_ms,
@@ -1744,6 +1759,17 @@ mod tests {
         ];
         expected.sort_unstable();
         assert_eq!(keys, expected, "connect-status result schema changed");
+        // One more key, only with `connection.tcp_slow_start = "until-loss"`.
+        let on = tunnel_exit_node::ConnectionStatus {
+            tcp_start: Some(tunnel_exit_node::TcpStartCounts {
+                reno: 2,
+                ..Default::default()
+            }),
+            ..status.clone()
+        };
+        let on = serde_json::to_value(connect_status_result(&on)).expect("serialize");
+        assert_eq!(on["tcp_start"]["reno"], 2);
+        assert_eq!(on.as_object().map(|on| on.len()), Some(expected.len() + 1));
 
         let refusals = object
             .get("open_refusals_sent")

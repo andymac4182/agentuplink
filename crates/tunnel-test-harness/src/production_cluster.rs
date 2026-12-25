@@ -6372,6 +6372,7 @@ async fn start_relay(
         device_bind,
         device_masque: harness.device_masque,
         device_masque_congestion: Default::default(),
+        device_tcp_slow_start: Default::default(),
         cloudfront: None,
         oidc_issuer: harness.oidc.issuer.clone(),
         oidc_audience: vec![harness.oidc.audience.clone()],
@@ -6511,6 +6512,7 @@ async fn start_relay(
                     capacity: Default::default(),
                     turnover: None,
                     stop_accepting: None,
+                    tcp_start: Default::default(),
                 },
                 device: AcceptedSocketOptions {
                     send_buffer_bytes: harness.device_send_buffer_bytes,
@@ -6519,6 +6521,7 @@ async fn start_relay(
                     capacity: Default::default(),
                     turnover: None,
                     stop_accepting: None,
+                    tcp_start: Default::default(),
                 },
                 consumer_upgrade_barrier,
                 consumer_peer_admission_barrier,

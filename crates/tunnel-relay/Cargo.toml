@@ -46,6 +46,7 @@ tunnel-http-forward = { path = "../tunnel-http-forward", features = ["serde"] }
 tunnel-masque = { path = "../tunnel-masque" }
 tunnel-mcp = { path = "../tunnel-mcp" }
 tunnel-protocol = { path = "../tunnel-protocol" }
+tunnel-tcp-start = { path = "../tunnel-tcp-start" }
 tunnel-transport = { path = "../tunnel-transport" }
 serde.workspace = true
 toml.workspace = true

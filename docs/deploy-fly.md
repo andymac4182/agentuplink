@@ -139,6 +139,11 @@ The decisions, and what each rests on:
   how that interacts with the relay's `503 CONNECTION_LIMIT`, is **not
   measured**; measure it before changing the live `fly.toml`. The deployed
   configuration is unchanged by this recommendation.
+- **`device_tcp_slow_start` reaches only Fly's proxy.** Fly's proxy ends the
+  TCP connection, so [this setting](long-distance-links.md#keep-a-cold-connection-ramping-up)
+  covers the short hop from the relay to the proxy and not the long one to the
+  exit. An exit's own `tcp_slow_start` covers the hop to the proxy that it
+  reaches. We have not tested either on Fly.
 - **Health checks.** The consumer service checks `GET /readyz` over HTTPS on
   the private network (`tls_skip_verify`, because the relay's certificate names
   its public host). The device service has a bare TCP check; the local proof

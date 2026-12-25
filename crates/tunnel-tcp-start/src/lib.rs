@@ -22,7 +22,7 @@ mod wire;
 
 use std::sync::Arc;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 
 pub use shared::Snapshot;
@@ -32,7 +32,7 @@ use shared::{PROCESS, Process, Shared};
 use state::{LONG_LINK, Refusal};
 
 /// How a device socket starts.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Mode {
     /// Leave the socket alone.
@@ -88,6 +88,11 @@ impl TcpStart {
         self.0
             .as_ref()
             .is_some_and(|shared| shared.process.is_usable())
+    }
+
+    /// The setting is [`Mode::UntilLoss`], also where the system cannot do it.
+    pub fn is_configured(&self) -> bool {
+        self.0.is_some()
     }
 
     /// The counters so far. They are all zero with [`Mode::System`].

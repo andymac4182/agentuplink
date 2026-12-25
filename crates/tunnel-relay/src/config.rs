@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{OidcVerifier, validate_redis_namespace};
 use tunnel_core::{ConfigError as CoreConfigError, RotationConfig};
 use tunnel_protocol::{HttpWindow, congestion::MasqueCongestion};
+use tunnel_tcp_start::{Mode, TcpStart};
 
 use crate::redis_connection::RedisTlsMaterialPaths;
 
@@ -976,6 +977,12 @@ pub struct ServeConfig {
     /// (default) or the opt-in `"bbr"`.
     #[serde(default)]
     pub device_masque_congestion: MasqueCongestion,
+    /// How accepted TCP device sockets start: `"system"` (default) or the
+    /// opt-in `"until-loss"`, which keeps a socket of a long link on Reno
+    /// until its first confirmed loss. Linux only
+    /// (docs/long-distance-links.md).
+    #[serde(default)]
+    pub device_tcp_slow_start: Mode,
     /// Opt in to CloudFront viewer mTLS passthrough on the device listener.
     /// The origin connection uses a second, pinned client identity.
     #[serde(default)]
@@ -1750,6 +1757,13 @@ impl ServeConfig {
                 "device_masque_congestion requires device_masque = true",
             ));
         }
+        if self.device_tcp_slow_start != Mode::System
+            && (self.embedded.is_some() || !self.has_own_listeners())
+        {
+            return Err(ConfigError::Invalid(
+                "device_tcp_slow_start requires the relay's own device listener",
+            ));
+        }
         let own_listeners = self.has_own_listeners();
         if own_listeners && (self.oidc_issuer.trim().is_empty() || self.oidc_audience.is_empty())
             || self.redis_namespace.trim().is_empty()
@@ -2073,6 +2087,7 @@ impl ServeConfig {
             },
             device: tunnel_transport::AcceptedSocketOptions {
                 capacity,
+                tcp_start: TcpStart::new(self.device_tcp_slow_start),
                 ..tunnel_transport::AcceptedSocketOptions::default()
             },
             http_forward: self
@@ -2824,6 +2839,47 @@ consumer_tls_private_key = "consumer-key.pem"
         let rejected =
             ServeConfig::parse(&format!("device_masque = true\n{embedded}")).unwrap_err();
         assert!(rejected.to_string().contains("device_masque"));
+    }
+
+    #[test]
+    fn device_tcp_slow_start_is_opt_in_and_needs_the_own_listener() {
+        for text in [
+            valid_toml().to_owned(),
+            format!("device_tcp_slow_start = \"system\"\n{}", valid_toml()),
+        ] {
+            let config = ServeConfig::parse(&text).unwrap();
+            assert_eq!(config.device_tcp_slow_start, Mode::System);
+            let options = config.listener_options().unwrap();
+            assert!(!options.device.tcp_start.is_configured());
+        }
+        let on = format!("device_tcp_slow_start = \"until-loss\"\n{}", valid_toml());
+        let options = ServeConfig::parse(&on).unwrap().listener_options().unwrap();
+        assert!(options.device.tcp_start.is_configured());
+        assert!(!options.consumer.tcp_start.is_configured());
+        assert!(ServeConfig::parse(&on.replace("until-loss", "reno")).is_err());
+        let embedded = embedded_toml("relay_hostnames = [\"relay.example.test\"]");
+        let error = ServeConfig::parse(&format!(
+            "device_tcp_slow_start = \"until-loss\"\n{embedded}"
+        ))
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("device_tcp_slow_start"),
+            "{error}"
+        );
+    }
+
+    /// A relay with `[public]` alone has no device listener.
+    #[cfg(feature = "public")]
+    #[test]
+    fn device_tcp_slow_start_is_refused_with_public_alone() {
+        let public = include_str!("../../../examples/public-relay.toml");
+        ServeConfig::parse(public).expect("the example");
+        let on = format!("device_tcp_slow_start = \"until-loss\"\n{public}");
+        let error = ServeConfig::parse(&on).unwrap_err();
+        assert!(
+            error.to_string().contains("device_tcp_slow_start"),
+            "{error}"
+        );
     }
 
     fn origin_profile(pins: &str) -> String {

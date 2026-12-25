@@ -86,7 +86,7 @@ Every TCP socket that carries request/reply traffic has Nagle's algorithm disabl
 | Socket | Where it is set | Gate |
 | --- | --- | --- |
 | Relay consumer and device listeners, every accepted socket | `tunnel-transport` `set_accepted_nodelay`, before the TLS handshake; a failure (a peer that already reset) is logged at debug and the connection is still served; it is counted only when `AcceptedSocketDiagnostics` are attached (tests), not in production | `accepted_sockets_have_nodelay_set_by_default` |
-| Device control and data WebSockets (outbound) | `tunnel-exit-node` `open_socket`, tokio-tungstenite `disable_nagle = true` | `open_socket_sets_tcp_nodelay` |
+| Device control and data WebSockets (outbound) | `tunnel-exit-node` `dial_relay`, or `dial_through_proxy` with a proxy | `open_socket_sets_tcp_nodelay` |
 | Catalog Redis lanes, the recovery scanner and the primary connection | `tunnel-catalog` `catalog_connection_info` (redis-rs defaults it off) | `catalog_clients_disable_nagle_on_every_connection` |
 | Relay membership runtime's checkpoint-authority HTTPS connection (TCP, then TLS and HTTP/1.1; not Redis) | `membership_runtime.rs` (already set before this change) | none added |
 
@@ -344,6 +344,24 @@ Every `connect-status` event carries `http_body_zstd`, and the supervisor's `sta
 | `corrupt_records`, `bad_headers`, `not_negotiated_records`, `local_failures` | process | received records with bad content, with a header that breaks a size or ratio limit, on a stream that had not agreed to them, or that the exit had no memory to expand; each ends its call |
 
 The first wrong marker, refused record or `misses_compressor_failed` of each kind prints one event; later ones do not. Each refused record also prints an `http-body-zstd-refused` line on stderr with its session, stream and service, at most 5 per session in 10 seconds. A process that also hosts a relay reports both together in the process fields.
+
+**TCP slow start (M6-C846).** With [`connection.tcp_slow_start = "until-loss"`](long-distance-links.md#keep-a-cold-connection-ramping-up),
+every `connect-status` event and the supervisor's `status` answer
+carry `tcp_start`. With the default the field is absent. It is additive within
+schema version 1, and it counts over all sessions of the process:
+
+| Fields | Meaning |
+| --- | --- |
+| `active` | sockets on Reno now |
+| `reno` | new sockets that went to Reno |
+| `short_rtt`, `not_cubic`, `finite_ssthresh`, `no_rtt`, `unsupported`, `lookup_failed`, `set_failed` | new sockets left alone, by reason: the link is under 50 ms, the socket did not use CUBIC, slow start had already ended, the kernel had no round-trip time, the system cannot do it, the socket's state could not be read, or the change was refused |
+| `handover_loss`, `handover_loss_slow`, `handover_sample_failed`, `handover_stale` | returns to CUBIC, by reason: a confirmed loss, a loss not repaired after 5 s, three failed lookups, or 15 s without a good one |
+| `undos` | losses that the kernel took back |
+| `lookups_failed`, `sets_failed` | every failed lookup, and every failed change |
+
+`connect` prints one line on stderr at startup: that the setting is on, or a
+warning that the system cannot do it. The first failed change prints one event;
+other changes to these counts do not.
 
 **Recovery trigger values.** A retained-recovery diagnostic (`retained recovery failed: ...; recovery_trigger=...; recovery_role=...; recovery_generation=...`, with `recovery_attempt=` when the coordinator ended the episode) names what the connector saw begin the episode. `recovery_trigger` is one of exactly four values: `data_writer_failed`, `data_reader_closed`, `data_writer_closed` -- the connector saw its own data carrier fail -- and `owner_recovery_begin`, the owner's `RECOVERY_BEGIN` arriving on the control socket before the connector had seen its data carrier fail (E1-60: the owner can know first when the carrier crosses a relay-to-relay path whose idle timeout expires). Any other text after `recovery_trigger=` is replaced by the bounded fallback and never printed. The harness parsers that read this diagnostic (`production_cluster::RECOVERY_TRIGGERS`, used by the lifecycle, `m7_i08` rotation-fault and recovery-attempt gates) accept the same four.
 
