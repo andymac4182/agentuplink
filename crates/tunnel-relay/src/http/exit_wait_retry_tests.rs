@@ -14,9 +14,12 @@ use tokio::{
     io::AsyncWriteExt,
     net::TcpStream,
     sync::mpsc,
+    task::JoinHandle,
     time::{Instant, timeout},
 };
-use tunnel_catalog::{Catalog, CatalogFixture, CredentialRecord, MemoryCatalog, ServiceSpec};
+use tunnel_catalog::{
+    AuthenticatedConsumer, Catalog, CatalogFixture, CredentialRecord, MemoryCatalog, ServiceSpec,
+};
 use tunnel_protocol::{ControlMessage, Hello, Open, Rejected};
 use uuid::Uuid;
 
@@ -27,8 +30,10 @@ use super::{
     wire,
 };
 use crate::{
-    actor::{ControlOutbound, DataOutbound, RelayHandle, SessionKey},
+    actor::{ControlOutbound, DataOutbound, HttpRoute, RelayHandle, SessionKey},
+    body_zstd::StreamOutcome,
     config::RelayLimits,
+    runtime::RotationFreezeHoldSnapshot,
 };
 
 /// Long enough to see that nothing more happens.
@@ -82,6 +87,8 @@ impl Exit {
             wire::M1_PROFILE_FEATURE.to_owned(),
             wire::ORDERED_ROTATION_FEATURE.to_owned(),
             "echo".to_owned(),
+            // Selected only when the relay's own switch is on.
+            tunnel_protocol::HTTP_BODY_ZSTD_FEATURE.to_owned(),
         ];
         let control = handle
             .register_forwarded_control(identity().await, spki.clone(), hello)
@@ -124,8 +131,9 @@ impl Exit {
         .ok()
     }
 
-    /// Refuse the next OPEN, so that its call ends with `DEVICE_REJECTED`.
-    pub(super) async fn answer_open(&mut self) {
+    /// Refuse the next OPEN, so that its call ends with `DEVICE_REJECTED`, and
+    /// return it.
+    pub(super) async fn answer_open(&mut self) -> Open {
         let open = self.open_within(BUDGET).await.expect("an OPEN");
         let refusal = tunnel_protocol::open_refusal::EXPORT_NOT_ALLOWLISTED;
         let rejected = Rejected::new(
@@ -142,16 +150,19 @@ impl Exit {
             .inbound_control(self.key.clone(), ControlMessage::Rejected(rejected))
             .await
             .expect("deliver the refusal");
+        open
     }
 }
 
-/// `slots` request slots on the exit, all held by the test, and one exit.
+/// `slots` request slots on the exit, all held by the test, and one exit. The
+/// relay and the exit allow BODY_ZSTD records, so the service decides.
 async fn stage(slots: usize, wait: Duration) -> (Stage, Exit) {
     let stage = Stage::with_limits(RelayLimits {
         max_pending_operations: 32,
         max_pending_operations_per_owner: slots,
         max_waiting_per_exit: Some(32),
         max_exit_wait: Some(wait),
+        http_body_zstd: true,
         ..RelayLimits::default()
     })
     .await;
@@ -419,4 +430,145 @@ async fn a_group_call_moves_to_another_exit_when_its_exit_recovers() {
     stage
         .assert_nothing_is_held(&[(WaitOutcome::Admitted, 1)])
         .await;
+}
+
+/// Write the service again, with or without its opt-in for BODY_ZSTD records.
+async fn seed_service(stage: &Stage, body_zstd: bool) {
+    stage
+        .catalog
+        .seed_fixture(&CatalogFixture {
+            services: vec![ServiceSpec {
+                tenant_id: stage.tenant,
+                device_id: stage.device,
+                service_id: stage.service,
+                service_type: crate::HTTP_FORWARD_SERVICE_TYPE.to_owned(),
+                display_name: "exit-wait zstd".to_owned(),
+                capabilities: serde_json::json!({
+                    "operations": [crate::HTTP_FORWARD_OPERATION],
+                    (crate::HTTP_FORWARD_PROFILE_CAPABILITY):
+                        tunnel_http_forward::proxy::PROFILE_ID,
+                    (crate::provisioning::HTTP_BODY_ZSTD_CAPABILITY): body_zstd,
+                }),
+                version: 2,
+                active: true,
+            }],
+            ..CatalogFixture::default()
+        })
+        .await
+        .expect("seed the service");
+}
+
+async fn until_hold(stage: &Stage, reached: impl Fn(&RotationFreezeHoldSnapshot) -> bool) {
+    timeout(BUDGET, async {
+        loop {
+            let snapshot = stage.handle.snapshot().await.expect("snapshot");
+            if reached(&snapshot.rotation_freeze_hold) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the expected hold");
+}
+
+/// Take all eight places that the owner has for new OPENs in a freeze, so
+/// that it refuses the next call at once.
+async fn fill_hold(stage: &Stage) -> Vec<JoinHandle<()>> {
+    let consumer = AuthenticatedConsumer {
+        tenant_id: stage.tenant,
+        principal_id: stage.user,
+    };
+    let (device, service) = (stage.device, stage.service);
+    let now = Utc::now();
+    let grant = stage
+        .catalog
+        .authorize(&consumer, device, service, now, now)
+        .await
+        .expect("read the grant")
+        .expect("a grant");
+    let held = (0..8)
+        .map(|index| {
+            let handle = stage.handle.clone();
+            let (consumer, grant) = (consumer.clone(), grant.clone());
+            tokio::spawn(async move {
+                let route = HttpRoute::Forwarded(format!("held-{index}"));
+                let expires = Utc::now() + ChronoDuration::minutes(1);
+                let _ = handle
+                    .open_http_stream(consumer, device, service, grant, expires, route, false)
+                    .await;
+            })
+        })
+        .collect();
+    until_hold(stage, |hold| hold.currently_held == 8).await;
+    held
+}
+
+/// One call waits, is refused in a freeze and opens after it. The service has
+/// its opt-in or not `before` the refusal, and `after` it. Only the second
+/// may decide, because the call reads the service again.
+async fn call_opens_after_a_freeze(before: bool, after: bool) {
+    let (mut stage, mut exit) = stage(1, Duration::from_secs(5)).await;
+    seed_service(&stage, before).await;
+    let call = stage.waiting(1).await.remove(0);
+    stage
+        .handle
+        .enter_rotation_freeze_for_test(exit.key.clone())
+        .await;
+    let held = fill_hold(&stage).await;
+    stage.held.clear();
+    until_hold(&stage, |hold| hold.refused_hold_full == 1).await;
+    seed_service(&stage, after).await;
+    // The held OPENs lose their callers, so only the call is left.
+    for other in held {
+        other.abort();
+        let _ = other.await;
+    }
+    stage
+        .handle
+        .leave_rotation_freeze_for_test(exit.key.clone())
+        .await;
+
+    let open = exit.answer_open().await;
+    let marker = open.metadata.get(tunnel_protocol::HTTP_BODY_ZSTD_KEY);
+    assert_eq!(
+        marker.map(String::as_str),
+        after.then_some(tunnel_protocol::HTTP_BODY_ZSTD_V1)
+    );
+    let reply = call.await.expect("an answer");
+    assert_refused(&reply, 503, "DEVICE_REJECTED", "");
+
+    let diagnostics = stage.diagnostics.clone();
+    stage
+        .assert_nothing_is_held(&[(WaitOutcome::Admitted, 1)])
+        .await;
+    // The refused try counts nothing.
+    let expected = if after {
+        StreamOutcome::Selected
+    } else {
+        StreamOutcome::NotAllowed
+    };
+    assert_eq!(
+        diagnostics.body_zstd().totals().streams,
+        StreamOutcome::ALL.map(|outcome| u64::from(outcome == expected))
+    );
+    // The relay's own end of the stream agrees with the marker.
+    let exchanges = diagnostics.snapshot().exchanges;
+    let labels: Vec<_> = exchanges.iter().map(|record| record.body_zstd).collect();
+    assert_eq!(labels, [if after { "on" } else { "off" }]);
+}
+
+#[tokio::test]
+async fn a_call_refused_in_a_freeze_still_opens_with_zstd_bodies() {
+    call_opens_after_a_freeze(true, true).await;
+}
+
+#[tokio::test]
+async fn a_call_refused_in_a_freeze_opens_plain_without_the_opt_in() {
+    call_opens_after_a_freeze(false, false).await;
+}
+
+#[tokio::test]
+async fn an_opt_in_withdrawn_during_a_freeze_opens_the_call_plain() {
+    call_opens_after_a_freeze(true, false).await;
 }

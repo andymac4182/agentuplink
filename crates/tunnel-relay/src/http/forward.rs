@@ -3177,10 +3177,12 @@ async fn http_forward_route_inner(
 
     let PreparedForward {
         parts,
-        scope: OwnerScope {
-            tenant_id,
-            device_id: _,
-        },
+        scope:
+            OwnerScope {
+                tenant_id,
+                // The exit that took the call. A group call may have moved to it.
+                device_id,
+            },
         service_id,
         export,
         config,

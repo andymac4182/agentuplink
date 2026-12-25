@@ -9,6 +9,7 @@ use super::*;
 
 use crate::{
     actor::HttpRoute,
+    body_zstd::HopOutcome,
     http::{
         HttpState, OwnerScope, ScopedAdmission, ScopedAdmissionPermit,
         exit_node_group::group_capabilities,
@@ -45,7 +46,20 @@ impl ProxyIngress {
     }
 
     async fn with_slots(label: &str, wait: Duration, slots: usize) -> Self {
-        let relays = TwoRelays::start(label).await;
+        Self::build(label, wait, slots, false).await
+    }
+
+    /// Both relays, the exit and the service allow BODY_ZSTD records.
+    async fn with_body_zstd(label: &str, wait: Duration) -> Self {
+        Self::build(label, wait, 1, true).await
+    }
+
+    async fn build(label: &str, wait: Duration, slots: usize, http_body_zstd: bool) -> Self {
+        let owner_limits = crate::config::RelayLimits {
+            http_body_zstd,
+            ..crate::config::RelayLimits::default()
+        };
+        let relays = TwoRelays::start_with(label, owner_limits).await;
         relays
             .fixture
             .catalog
@@ -60,6 +74,7 @@ impl ProxyIngress {
                         "operations": [crate::HTTP_FORWARD_OPERATION],
                         (crate::HTTP_FORWARD_PROFILE_CAPABILITY):
                             tunnel_http_forward::proxy::PROFILE_ID,
+                        (crate::provisioning::HTTP_BODY_ZSTD_CAPABILITY): http_body_zstd,
                     }),
                     version: 1,
                     active: true,
@@ -74,6 +89,7 @@ impl ProxyIngress {
             max_pending_operations_per_owner: slots,
             max_waiting_per_exit: Some(4),
             max_exit_wait: Some(wait),
+            http_body_zstd,
             ..crate::config::RelayLimits::default()
         };
         let admission = Arc::new(Semaphore::new(PERMITS));
@@ -506,4 +522,54 @@ async fn a_group_call_with_no_other_exit_waits_for_its_own() {
     let reply = call.await.expect("an answer");
     assert_refused(&reply, 503, "DEVICE_REJECTED", "");
     ingress.finish(WaitOutcome::Admitted).await;
+}
+
+/// Hops counted at one relay, in the order of [`HopOutcome::ALL`].
+fn hops(relay: &RelayHandle) -> [u64; HopOutcome::ALL.len()] {
+    relay.http_forward_diagnostics().body_zstd().totals().hops
+}
+
+/// Each try asks the owner for BODY_ZSTD records. Only the one that the owner
+/// takes is counted, once at each relay.
+#[tokio::test]
+async fn a_forwarded_call_asks_for_zstd_bodies_again_and_counts_one_hop() {
+    let wait = Duration::from_secs(5);
+    let mut ingress = ProxyIngress::with_body_zstd("peer-exit-wait-zstd", wait).await;
+    let call = answer(ingress.waiting().await);
+    let source = ingress.relays.ingress.clone();
+    let owner = ingress.relays.fixture.handle.clone();
+    let key = ingress.relays.key.clone();
+    let carrier = owner.take_carrier_for_test(key.clone()).await;
+    ingress.slots.clear();
+    ingress.until_refused(2).await;
+    for relay in [&source, &owner] {
+        assert_eq!(hops(relay), [0; HopOutcome::ALL.len()], "none was opened");
+    }
+
+    owner.return_carrier_for_test(key, carrier).await;
+    let open = ingress
+        .relays
+        .refuse_open(tunnel_protocol::open_refusal::EXPORT_NOT_ALLOWLISTED, false)
+        .await;
+    let marker = open.metadata.get(tunnel_protocol::HTTP_BODY_ZSTD_KEY);
+    assert_eq!(
+        marker.map(String::as_str),
+        Some(tunnel_protocol::HTTP_BODY_ZSTD_V1)
+    );
+    let reply = call.await.expect("an answer");
+    assert_refused(&reply, 503, "DEVICE_REJECTED", "");
+    for (relay, selected) in [
+        (&source, HopOutcome::IngressSelected),
+        (&owner, HopOutcome::OwnerSelected),
+    ] {
+        let expected = HopOutcome::ALL.map(|outcome| u64::from(outcome == selected));
+        assert_eq!(hops(relay), expected, "{selected:?}");
+    }
+
+    let diagnostics = source.http_forward_diagnostics().clone();
+    ingress.finish(WaitOutcome::Admitted).await;
+    // The ingress kept the owner's answer for its own end of the stream.
+    let exchanges = diagnostics.snapshot().exchanges;
+    let labels: Vec<_> = exchanges.iter().map(|record| record.body_zstd).collect();
+    assert_eq!(labels, ["on"]);
 }
