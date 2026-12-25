@@ -2479,7 +2479,7 @@ It deliberately does not cover rotation, freeze or recovery on HTTP streams, own
 TEST_REDIS_URL=redis://127.0.0.1:63790/ cargo run -p tunnel-test-harness --locked -- verify-http-body-zstd
 ```
 
-Three real relays, real exits with their configured HTTP proxy, and a real HTTP/1.1 origin (M6-C833). Relay-a owns every exit. Each exit reaches it through a tap that ends TLS, counts the records in each direction and can damage or cut one. Every call checks that the origin got the request once and that both bodies arrived byte for byte. A run takes about 45 s.
+Three real relays, real exits with their configured HTTP proxy, and a real HTTP/1.1 origin (M6-C847). Relay-a owns every exit. Each exit reaches it through a tap that ends TLS, counts the records in each direction and can damage or cut one. Every call checks that the origin got the request once and that both bodies arrived byte for byte. A run takes about 45 s.
 
 | Phase | What it checks |
 | --- | --- |

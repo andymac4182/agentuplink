@@ -711,3 +711,78 @@ async fn a_trickled_final_record_expires_the_record_budget() {
     let report = handle.report().await;
     assert_eq!(report.progress_expired, Some(ProgressKind::FinAfterEnd));
 }
+
+/// A service may carry both WebSockets and compressed bodies. Its ordinary
+/// bodies shrink. A WebSocket stays plain, and each message arrives before
+/// the next one is sent.
+#[tokio::test]
+async fn a_websocket_is_never_compressed_and_never_held_back() {
+    use tunnel_http_forward::proxy::{Options, policies};
+    let options = Options {
+        websockets: true,
+        ..Options::default()
+    };
+    let mut proxy = policies(1024 * 1024, 1024 * 1024).unwrap();
+    options.widen(&mut proxy).unwrap();
+    let proxy = Arc::new(proxy);
+    let message = json(0, 8 * 1024);
+    for websocket in [true, false] {
+        let (link, requests, responses) = tapped(STREAM_CREDIT, vec![]);
+        let (from_caller, upload) = test_body(1);
+        let (to_caller, download) = test_body(1);
+        let (seen_tx, seen_rx) = oneshot::channel();
+        let device = tokio::spawn(serve(
+            Arc::clone(&proxy),
+            on(),
+            link.device_rx,
+            link.to_owner,
+            move |request: Request<ChannelBody>| async move {
+                assert!(seen_tx.send(request.into_body()).is_ok());
+                let mut answer = Response::new(download);
+                if websocket {
+                    let accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".parse().unwrap();
+                    answer.headers_mut().insert("sec-websocket-accept", accept);
+                }
+                Ok::<_, TestError>(answer)
+            },
+        ));
+        let opening = if websocket {
+            let key = ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
+            request("GET", "/live", &[key], upload)
+        } else {
+            request("POST", "/live", &[], upload)
+        };
+        let (response, handle) = within(forward(
+            opening,
+            Arc::clone(&proxy),
+            on(),
+            link.to_device,
+            link.owner_rx,
+        ))
+        .await;
+        let mut at_device = within(seen_rx).await.unwrap();
+        let mut at_caller = response.into_body();
+        for _ in 0..3 {
+            for (sender, receiver) in [(&from_caller, &mut at_device), (&to_caller, &mut at_caller)]
+            {
+                sender.send(data(&message)).await.unwrap();
+                let mut arrived = Vec::new();
+                while arrived.len() < message.len() {
+                    let chunk = within(next_chunk(receiver)).await.unwrap().unwrap();
+                    arrived.extend_from_slice(&chunk);
+                }
+                assert!(arrived == message);
+            }
+        }
+        drop((from_caller, to_caller));
+        assert!(within(next_chunk(&mut at_device)).await.is_none());
+        assert!(within(next_chunk(&mut at_caller)).await.is_none());
+        for report in [within(handle.report()).await, within(device).await.unwrap()] {
+            assert_eq!(report.error, None);
+        }
+        for direction in [requests, responses] {
+            let kinds = direction.borrow().record_kinds();
+            assert_ne!(kinds.contains(&RecordKind::BodyZstd), websocket);
+        }
+    }
+}

@@ -136,8 +136,10 @@ ignores it in the catalog, and an older exit refuses to start with it.
 - **WebSockets:** the origin accepts or refuses each one, and its answer
   reaches the caller. One lasts until either end closes it, for at most a day
   and never past the caller's token. An end that stops reading for ten minutes
-  is cut off. Each holds one of the exit's request slots. HTTP/2 callers
-  cannot open one.
+  is cut off. Each holds one of the exit's request slots, and a new one can
+  [wait for a slot](#when-an-exit-is-full) as any call can. The tunnel never
+  [compresses](#compress-bodies-inside-the-tunnel) one. HTTP/2 callers cannot
+  open one.
 - **Cookies:** every service of a relay shares the relay's host name, so a
   browser would send one service's cookies to the next. Use them with one
   service, with callers that keep them apart, or with

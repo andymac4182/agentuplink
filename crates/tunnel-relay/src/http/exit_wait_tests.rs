@@ -152,6 +152,18 @@ impl Stage {
         }
     }
 
+    async fn set_websockets(&self, allowed: bool, version: u64) {
+        let mut service = proxied_service(self.tenant, self.device, self.service);
+        service.capabilities["proxy_options"] = serde_json::json!({ "websockets": allowed });
+        service.version = version;
+        let fixture = CatalogFixture {
+            services: vec![service],
+            ..CatalogFixture::default()
+        };
+        let written = self.catalog.seed_fixture(&fixture).await;
+        written.expect("change the service");
+    }
+
     pub(super) async fn connect(&self) -> TcpStream {
         self.connect_as(&self.authorization, self.device, self.service)
             .await
@@ -268,6 +280,7 @@ pub(super) async fn seed(
     device_id: Uuid,
     id: Uuid,
 ) {
+    let service = proxied_service(tenant_id, device_id, id);
     let label = || "exit-wait".to_owned();
     catalog
         .seed_fixture(&CatalogFixture {
@@ -299,19 +312,7 @@ pub(super) async fn seed(
                 active: true,
                 last_seen_at: None,
             }],
-            services: vec![ServiceSpec {
-                tenant_id,
-                device_id,
-                service_id: id,
-                service_type: crate::HTTP_FORWARD_SERVICE_TYPE.to_owned(),
-                display_name: label(),
-                capabilities: serde_json::json!({
-                    "operations": [crate::HTTP_FORWARD_OPERATION],
-                    "http_forward_profile": tunnel_http_forward::proxy::PROFILE_ID,
-                }),
-                version: 1,
-                active: true,
-            }],
+            services: vec![service],
             grants: vec![GrantSpec {
                 tenant_id,
                 principal_id: user_id,
@@ -330,6 +331,22 @@ pub(super) async fn seed(
         })
         .await
         .expect("seed catalog");
+}
+
+fn proxied_service(tenant_id: Uuid, device_id: Uuid, service_id: Uuid) -> ServiceSpec {
+    ServiceSpec {
+        tenant_id,
+        device_id,
+        service_id,
+        service_type: crate::HTTP_FORWARD_SERVICE_TYPE.to_owned(),
+        display_name: "exit-wait".to_owned(),
+        capabilities: serde_json::json!({
+            "operations": [crate::HTTP_FORWARD_OPERATION],
+            "http_forward_profile": tunnel_http_forward::proxy::PROFILE_ID,
+        }),
+        version: 1,
+        active: true,
+    }
 }
 
 pub(super) async fn read(mut socket: TcpStream) -> Reply {
@@ -431,6 +448,40 @@ async fn a_grant_withdrawn_during_the_wait_stops_the_call() {
     stage
         .assert_nothing_is_held(&[(WaitOutcome::AccessWithdrawn, 1)])
         .await;
+}
+
+/// The settings of a service are read again after the wait, as its grant is.
+#[tokio::test]
+async fn a_websocket_that_waited_needs_a_service_that_still_allows_it() {
+    for still_allowed in [true, false] {
+        let mut stage = Stage::start(4, Duration::from_secs(5)).await;
+        stage.set_websockets(true, 2).await;
+        let mut socket = TcpStream::connect(stage.address).await.expect("connect");
+        let opening = format!(
+            "GET /live HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade, close\r\n\
+             Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nAuthorization: {}\r\n\
+             x-exit-node-id: {}\r\nx-service-id: {}\r\n\r\n",
+            stage.authorization, stage.device, stage.service
+        );
+        socket.write_all(opening.as_bytes()).await.expect("write");
+        stage.until_waiting(1).await;
+        if !still_allowed {
+            stage.set_websockets(false, 3).await;
+        }
+        stage.held.clear();
+        let reply = read(socket).await;
+        // No exit is connected, so a WebSocket that is still allowed gets as
+        // far as finding that out.
+        let outcome = if still_allowed {
+            assert_refused(&reply, 503, "DEVICE_OFFLINE", "");
+            WaitOutcome::Unavailable
+        } else {
+            assert_refused(&reply, 400, "HTTP_INVALID_HEAD", "");
+            WaitOutcome::AccessWithdrawn
+        };
+        stage.assert_nothing_is_held(&[(outcome, 1)]).await;
+    }
 }
 
 #[tokio::test]

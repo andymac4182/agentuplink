@@ -336,9 +336,11 @@ impl ExitWait {
     /// A check during or after the wait refused the call with this status.
     pub(super) fn refused(&mut self, status: StatusCode) {
         self.end(match status {
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => {
-                WaitOutcome::AccessWithdrawn
-            }
+            // 400: the service no longer allows this WebSocket.
+            StatusCode::BAD_REQUEST
+            | StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND => WaitOutcome::AccessWithdrawn,
             _ => WaitOutcome::Unavailable,
         });
     }

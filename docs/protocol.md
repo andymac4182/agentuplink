@@ -1352,7 +1352,7 @@ Also require configurable per-tenant/per-principal connector counts, stream admi
 
 Schedule stream traffic fairly, with bounded priority for latency-sensitive actions. Large file transfers and screenshots cannot starve MCP replies or cancellation messages. Control queues themselves are bounded and rate-limited so control traffic cannot bypass quotas. A blocked adapter eventually exhausts its stream's credit, not the whole process's memory.
 
-### Compressed HTTP bodies (M6-C833)
+### Compressed HTTP bodies (M6-C847)
 
 The [`BODY_ZSTD` record](http-forwarding.md#compressed-bodies) needs one agreement for the session and one for each stream.
 
