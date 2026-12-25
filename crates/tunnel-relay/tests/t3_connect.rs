@@ -5,6 +5,8 @@
 
 #[path = "t3_connect/beside.rs"]
 mod beside;
+#[path = "t3_connect/cloudfront.rs"]
+mod cloudfront;
 #[path = "t3_connect/config.rs"]
 mod config;
 #[path = "t3_connect/links.rs"]

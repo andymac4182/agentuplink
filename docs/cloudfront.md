@@ -10,7 +10,8 @@ The caller uses a separate HTTPS listener on 8443.
 or use the [single-host AWS deployment](../deploy/aws/README.md).
 The [HTTP proxy](http-proxy.md) is one application of this device ingress.
 The direct [WebSocket and MASQUE](device-transports.md) configurations
-remain available on other listeners.
+remain available on other listeners. [T3 Connect](t3-connect.md#behind-cloudfront)
+has a listener and a distribution of its own, without viewer certificates.
 
 ## What the CloudFront exception covers
 

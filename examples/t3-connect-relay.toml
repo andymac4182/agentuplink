@@ -22,3 +22,9 @@ tls_cert_chain = "examples/credentials/t3-connect-cert-chain.pem"
 tls_private_key = "examples/credentials/t3-connect-key.pem"
 # Written by `tunnel-relay t3-connect init`. Keep a copy.
 state_dir = "/var/lib/tunnel/t3"
+
+# Behind CloudFront: `bind` can be any port, and only the holder of this client
+# key gets an answer. See docs/t3-connect.md, "Behind CloudFront".
+# [t3_connect.cloudfront]
+# origin_client_ca = "examples/credentials/origin-client-ca.pem"
+# origin_client_spki_sha256 = ["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]

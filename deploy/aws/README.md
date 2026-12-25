@@ -114,7 +114,8 @@ the real CloudFront connection.
 ## T3 Connect
 
 To let this host serve [T3 Connect](../../docs/t3-connect.md) as well, follow
-[the runbook](t3-connect.md). It adds a small stack of its own and no fixed cost.
+[the runbook](t3-connect.md). It adds a CloudFront distribution in a stack of its
+own and no fixed cost.
 
 ## Operator load tests
 

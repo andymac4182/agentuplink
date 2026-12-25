@@ -15,6 +15,7 @@ import { promisify } from "node:util";
 
 import { Authenticator, runScript } from "./authenticator.mjs";
 import { Browser, signInAtProvider } from "./browser.mjs";
+import { distribution } from "./cloudfront.mjs";
 
 export const EMAIL = "check@example.test";
 const DOMAIN = "t3-connect.test";
@@ -37,6 +38,17 @@ async function freePort() {
   return port;
 }
 
+/** The port that no address has to name, where this process may have it. */
+async function httpsPort() {
+  const server = net.createServer();
+  const free = await new Promise((resolve) => {
+    server.once("error", () => resolve(false));
+    server.listen(443, "127.0.0.1", () => resolve(true));
+  });
+  if (free) await new Promise((resolve) => server.close(resolve));
+  return free ? 443 : await freePort();
+}
+
 function join(one, other) {
   one.pipe(other).pipe(one);
   one.on("error", () => other.destroy());
@@ -50,33 +62,37 @@ function certificates(directory) {
     ...["req", "-x509", ...curve, "-keyout", "ca-key.pem", "-out", "ca.pem", "-days", "2"],
     ...["-subj", "/CN=T3 Connect check CA", "-addext", "keyUsage=critical,keyCertSign"],
   );
-  openssl(
-    ...["req", ...curve, "-keyout", "server-key.pem", "-out", "server.csr"],
-    ...["-subj", "/CN=localhost"],
-  );
-  fs.writeFileSync(
-    path.join(directory, "names.cnf"),
-    `subjectAltName=DNS:localhost,DNS:*.${DOMAIN}\nextendedKeyUsage=serverAuth\n`,
-  );
-  openssl(
-    ...["x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca-key.pem"],
-    ...["-days", "2", "-extfile", "names.cnf", "-out", "server.pem"],
-  );
+  const issue = (name, subject, extensions) => {
+    openssl(
+      ...["req", ...curve, "-keyout", `${name}-key.pem`, "-out", `${name}.csr`],
+      ...["-subj", `/CN=${subject}`],
+    );
+    fs.writeFileSync(path.join(directory, `${name}.cnf`), `${extensions}\n`);
+    openssl(
+      ...["x509", "-req", "-in", `${name}.csr`, "-CA", "ca.pem", "-CAkey", "ca-key.pem"],
+      ...["-days", "2", "-extfile", `${name}.cnf`, "-out", `${name}.pem`],
+    );
+  };
+  const names = `subjectAltName=DNS:localhost,DNS:*.${DOMAIN}`;
+  issue("server", "localhost", `${names}\nextendedKeyUsage=serverAuth`);
+  issue("origin", "cloudfront.invalid", "extendedKeyUsage=clientAuth");
 }
 
 export class Stack {
   #servers = [];
   #secret = crypto.randomUUID();
 
-  constructor({ directory, binaries, redis, provider }) {
-    Object.assign(this, { directory, binaries, redis, provider });
+  constructor({ directory, binaries, redis, provider, cloudfront = false }) {
+    Object.assign(this, { directory, binaries, redis, provider, cloudfront });
     this.namespace = `t3-connect-check-${crypto.randomUUID()}`;
   }
 
   async start() {
     certificates(this.directory);
-    this.port = await freePort();
-    this.relayUrl = `https://${TENANT}.${DOMAIN}:${this.port}`;
+    this.bind = await freePort();
+    this.port = this.cloudfront ? await httpsPort() : this.bind;
+    this.relayUrl = new URL(`https://${TENANT}.${DOMAIN}:${this.port}`).origin;
+    if (this.cloudfront) await this.#distribute();
     this.config = this.#write("relay.toml", await this.#relay());
     const issuer = this.provider && (await this.#startProvider());
     this.proxy = `http://127.0.0.1:${await this.#serve(this.#proxy())}`;
@@ -133,6 +149,26 @@ export class Stack {
     return { cert: read("server.pem"), key: read("server-key.pem") };
   }
 
+  async #distribute() {
+    const read = (name) => fs.readFileSync(path.join(this.directory, name));
+    const server = distribution(this.#tls, {
+      ...{ host: "127.0.0.1", port: this.bind, servername: `t3-origin.${DOMAIN}` },
+      ...{ ca: read("ca.pem"), cert: read("origin.pem"), key: read("origin-key.pem") },
+    });
+    this.#servers.push(server);
+    await new Promise((resolve) => server.listen(this.port, "127.0.0.1", resolve));
+  }
+
+  #cloudfrontTable() {
+    if (!this.cloudfront) return "";
+    const certificate = new crypto.X509Certificate(fs.readFileSync(path.join(this.directory, "origin.pem")));
+    const key = certificate.publicKey.export({ type: "spki", format: "der" });
+    return `[t3_connect.cloudfront]
+origin_client_ca = "${this.ca}"
+origin_client_spki_sha256 = ["${crypto.createHash("sha256").update(key).digest("hex")}"]
+`;
+  }
+
   #write(name, content) {
     const file = path.join(this.directory, name);
     fs.writeFileSync(file, content, { mode: 0o600 });
@@ -156,12 +192,12 @@ redis_namespace = "${this.namespace}"
 deployment_incarnation = "check-1"
 [t3_connect]
 domain = "${DOMAIN}"
-bind = "127.0.0.1:${this.port}"
+bind = "127.0.0.1:${this.bind}"
 public_port = ${this.port}
 tls_cert_chain = "${this.directory}/server.pem"
 tls_private_key = "${this.directory}/server-key.pem"
 state_dir = "${this.directory}/state"
-`;
+${this.#cloudfrontTable()}`;
   }
 
   #tenant(issuer) {
@@ -236,7 +272,7 @@ emails = ["${EMAIL}"]
     for (let attempt = 0; attempt < 100; attempt += 1) {
       if (this.child.exitCode !== null) break;
       const open = await new Promise((resolve) => {
-        const socket = net.connect(this.port, "127.0.0.1");
+        const socket = net.connect(this.bind, "127.0.0.1");
         socket.once("connect", () => resolve(true)).once("error", () => resolve(false));
         socket.once("connect", () => socket.destroy());
       });

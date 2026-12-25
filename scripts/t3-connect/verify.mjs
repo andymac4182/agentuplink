@@ -2,7 +2,10 @@
 // relay test, its host (`t3 serve`) and its client library, unmodified.  Its
 // people sign in at a real OpenID provider, or with passkeys without one.
 //
-//   node scripts/t3-connect/verify.mjs T3CODE_CHECKOUT [OIDC_PROVIDER]
+//   node scripts/t3-connect/verify.mjs T3CODE_CHECKOUT [OIDC_PROVIDER] [--cloudfront]
+//
+// With `--cloudfront`, everything goes through a stand-in for CloudFront, on
+// port 443 if this user may have it.
 //
 // OIDC_PROVIDER is an installed `oidc-provider` package (tried with 9.16.3):
 // `npm install oidc-provider` in a directory of its own, then
@@ -21,16 +24,20 @@ import { promisify } from "node:util";
 import { EMAIL, Stack } from "./stack.mjs";
 
 const run = promisify(execFile);
-const [t3code, provider] = process.argv.slice(2).map((argument) => path.resolve(argument));
+const cloudfront = process.argv.includes("--cloudfront");
+const [t3code, provider] = process.argv
+  .slice(2)
+  .filter((argument) => argument !== "--cloudfront")
+  .map((argument) => path.resolve(argument));
 const root = path.resolve(import.meta.dirname, "../..");
 const redis = process.env.TUNNEL_CATALOG_REDIS_URL;
 if (!t3code || !redis) {
-  console.error("usage: TUNNEL_CATALOG_REDIS_URL=redis://... verify.mjs T3CODE_CHECKOUT [OIDC_PROVIDER]");
+  console.error("usage: TUNNEL_CATALOG_REDIS_URL=redis://... verify.mjs T3CODE_CHECKOUT [OIDC_PROVIDER] [--cloudfront]");
   process.exit(2);
 }
 const binaries = process.env.T3_CONNECT_CHECK_BINARIES ?? path.join(root, "target/debug");
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), "t3-connect-check-"));
-const stack = new Stack({ directory, binaries, redis, provider });
+const stack = new Stack({ directory, binaries, redis, provider, cloudfront });
 const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
 /** The environment of a T3 Code process: no telemetry, and its own home. */

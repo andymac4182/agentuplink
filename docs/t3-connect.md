@@ -95,7 +95,7 @@ clients use. It then belongs to every address, as in
 Behind a TLS terminator, leave out both `tls_` settings, listen on an address
 only the terminator can reach, and set `client_ip_header` to the header it puts
 the client's address in. The terminator must pass WebSockets through and keep
-the `Host` header.
+the `Host` header. For CloudFront, see [Behind CloudFront](#behind-cloudfront).
 
 ### 2. A tenant
 
@@ -273,6 +273,56 @@ T3 Code's `docs/operations/02_connect-setup.md` describes the application: a
 JWT template with the audience `t3-code-relay`, and a public OAuth client.
 Without `[provider]` and `[passkeys]`, hosts keep Clerk's own values and only
 `T3CODE_RELAY_URL` is the tenant's.
+
+## Behind CloudFront
+
+A CloudFront distribution can stand in front, so that addresses are plain host
+names on port 443 while the relay listens on any port. Keep both `tls_` settings,
+leave out `client_ip_header`, and add the client certificate that the
+distribution presents, as for the relay's own [`[cloudfront]`](cloudfront.md):
+
+```toml
+[t3_connect.cloudfront]
+origin_client_ca = "/etc/tunnel/t3/origin-client-ca.pem"
+# SHA-256 of its public key; a second one while you change it
+origin_client_spki_sha256 = ["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]
+```
+
+The listener then ends every connection that does not hold that key before it
+reads a request. Use a key of its own, not the one of the device listener. T3's
+apps have no client certificates: people sign in, apps prove their DPoP key, and
+a machine's connector proves its device key inside its WebSocket. CloudFront
+ends TLS on both sides, so it can read what passes through it.
+
+The [AWS template](../deploy/aws/t3-connect.yaml) has all of these:
+
+| Setting | Why |
+| --- | --- |
+| Alternate name `*.t3.example.com`, with an ACM certificate | One name for every tenant and tunnel. |
+| Managed policies `CachingDisabled` and `AllViewer`, all methods, no function | Answers belong to one person, and `CachingDisabled` also stops one viewer's answer from serving another's request. The relay needs `Host`, `Origin`, `Sec-Fetch-Site`, cookies and `Authorization`. |
+| Origin `t3-origin.t3.example.com`, with the relay's wildcard certificate | AWS wants a certificate for the origin's name or the forwarded `Host`. This one is for both. No tenant can take the name, because labels cannot start with `t3-`. |
+| Response timeout 120 s, one connection attempt, keep-alive 20 s | The longest there is; a repeated request would repeat its proof; less than the 30 s after which the relay closes. |
+| Error caching 0 s | A machine that is back should not stay away for ten seconds more. |
+| Viewer HTTP/2 and 1.1 | Browsers open WebSockets over HTTP/1.1 either way. HTTP/3 would add a protocol and nothing T3 Code uses. |
+
+Who a client is comes from the last address in `X-Forwarded-For`. CloudFront
+[appends](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/RequestAndResponseBehaviorCustomOrigin.html)
+the address of the viewer's own connection there, whatever the viewer sent and
+whichever policy is set. `CloudFront-Viewer-Address` is there only if the policy
+names it, and AWS does not say what happens to one that a viewer sends.
+Connections are counted for each address until CloudFront has shown its key;
+after that requests are, by the viewer's address, up to 256 at once. The listener
+takes 4,096 connections in all.
+
+What CloudFront changes for T3 Code:
+
+| What | Behind CloudFront |
+| --- | --- |
+| A response that sends nothing for 120 s | Ends with 504, or is cut off. T3 Code's event streams send something every 20 s. The relay's own answers take under 10 s. |
+| A WebSocket on which the machine sends nothing for 10 minutes | Closed. T3 Code sends a heartbeat every 20 s, and the relay pings connectors every 10 s. A page that a machine serves through its tunnel with a silent WebSocket of its own loses it. |
+| A `GET` with a body | 403. T3 Code sends none. |
+| Addresses over 8,192 bytes, or 32 KB with all headers | 414 or 494. |
+| `Range` on a response without a length | The whole response. |
 
 ## Run it
 
@@ -648,6 +698,18 @@ It checks that:
 8. `t3 connect --for` files a request that a signed-in person approves.
 
 Forms and redirects are followed by a script there, not by a real browser, and
-the names have no DNS. Not tested: a public deployment, a commercial provider,
+the names have no DNS.
+
+With `--cloudfront` at the end, all of that goes through a stand-in for
+CloudFront that does to requests what AWS documents, on port 443 if it may. The
+Rust tests have one of their own:
+
+```sh
+T3_CONNECT_TEST_CLOUDFRONT=1 cargo test --locked -p tunnel-relay --test t3_connect -- --ignored
+```
+
+puts every test behind it, and the `cloudfront` module checks missing and wrong
+client certificates, both pins, forged address headers and idle sockets in any
+case. Not tested: CloudFront itself, a public deployment, a commercial provider,
 a real Clerk application, a real browser or phone with a passkey, and the web,
 desktop and mobile apps themselves.

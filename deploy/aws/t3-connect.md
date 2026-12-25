@@ -1,59 +1,57 @@
 # T3 Connect on the AWS demo
 
 This adds [T3 Connect](../../docs/t3-connect.md) to the [demo host](README.md):
-the same instance, address, relay and Redis. It is for one group of people,
-at `https://home.t3.agentuplink.dev:8444`. Nothing here has run against AWS
-yet; the relay, its configuration and its commands have been tested locally.
+the same instance, relay and Redis, behind a CloudFront distribution of its
+own. People use it at `https://andymac4182.t3.agentuplink.dev`, and each linked
+machine gets a name like `https://t3-….t3.agentuplink.dev`. No address has a
+port. Nothing here has run against AWS yet; [what was tested](#what-was-tested)
+says how far a local copy went.
 
-It deploys a **release built from `main`** after the pull request that added
-this file was merged, never a build from a branch.
+```text
+apps, browsers, machines ── 443 ──> CloudFront ── 9444, with a client key ──> relay
+```
 
-The address has a port because the phone portal has 443 on the host's one
-address. It is part of every link a machine gets, so changing it later means
-linking each machine again. To have 443 instead, see [Another port](#another-port)
-before you start.
+It deploys a **release built from `main`** that has `[t3_connect.cloudfront]` and
+passkeys, never a build from a branch. The demo's stack, its distribution, the phone portal on 443 and the
+exit nodes stay as they are.
 
 ## Cost
 
-Northern Virginia, in USD before tax, from AWS's pages read on 24 December 2026.
+In USD before tax, from AWS's pages as read on 25 December 2026.
 
 | Item | A month |
 | --- | ---: |
-| Instance, disk, public address | $0. The demo's own. |
-| [Hosted zone](https://aws.amazon.com/route53/pricing/) | $0. The existing one, far below its 10,000 records. |
-| [DNS queries](https://aws.amazon.com/route53/pricing/), $0.40 a million | under $0.10 for a few people |
-| Certificate, from Let's Encrypt | $0 |
-| [Traffic out](https://aws.amazon.com/ec2/pricing/on-demand/), the first 100 GB of an account free each month | $0 below that |
+| Instance, disk, public address, hosted zone | $0. The demo's own. |
+| CloudFront to people: [the first 1 TB and 10 million requests](https://aws.amazon.com/cloudfront/pricing/pay-as-you-go/) of the account | $0 below that |
+| **Machines to CloudFront** to the relay, [per GB](https://aws.amazon.com/cloudfront/pricing/pay-as-you-go/): $0.020 from North America, $0.080 from Australia | $0.40 for 5 GB from Australia |
+| The relay to CloudFront | $0, as from any AWS origin |
+| [Origin mTLS](https://aws.amazon.com/about-aws/whats-new/2026/01/amazon-cloudfront-mutual-tls-for-origins/), WebSockets, plain host names (SNI) | $0 extra |
+| Certificates: ACM for CloudFront, Let's Encrypt for the relay | $0 |
+| [DNS queries](https://aws.amazon.com/route53/pricing/) for names that lead to CloudFront | $0 |
 | CloudFormation, Systems Manager | $0 for these |
-| **Added** | **about $0** |
+| **Added** | **under $1 for a few people** |
 
-What could add to it is traffic: every page and file a person opens on a
-linked machine goes through the host. The price after the first 100 GB was not
-on the page read; look it up before moving large files through it. A second
-public address for port 443 is 730 hours of
-[$0.005](https://aws.amazon.com/vpc/pricing/), **$3.65**.
+The third line is the one to watch. Everything a machine shows, also the file
+someone downloads from it, first goes from the machine to the relay, and
+CloudFront charges for that way in with no free amount. $10 is about 125 GB from
+Australia. Past the free amount, the way out costs $0.085 a GB in North America
+and $0.114 in Australia. The distribution must stay on pay as you go: the Free
+flat-rate plan has no origin mTLS.
 
 ## Before you start
 
-- The pull request is merged, its release is published, and `main`'s checks
-  passed.
-- The release was built from a commit that contains `0ce50834`
-  (`git merge-base --is-ancestor 0ce50834 <release commit>`). Before it, an exit
-  can drop its own data connection under many large HTTP/2 MASQUE calls (close
-  reason `too_many_data_frames`).
+- The release is published and `main`'s checks passed.
 - `agentuplink-check` passes on the operator Mac.
-- An OAuth client at the provider people will sign in with. For GitHub, that
-  is an OAuth app (Settings → Developer settings) with the callback
-  `https://home.t3.agentuplink.dev:8444/oauth/callback`. Its owner creates it
-  and its secret.
-- The installed version's catalog has the current index. If it is older than
-  the [group index](../../docs/exit-fleets.md#upgrade-an-existing-namespace),
-  stop here and do that upgrade first, by itself.
+- `dig +short CAA agentuplink.dev` prints nothing, or allows both `amazon.com`
+  and `letsencrypt.org`.
+
+No index step is needed, whichever release the demo has now; see
+[what was tested](#what-was-tested).
 
 The relay restarts three times below. Each ends the sessions of the demo's
 exit nodes for a few seconds, and they reconnect by themselves.
 
-## 1. DNS and the port, from the operator machine
+## 1. The client key and the stack, from the operator machine
 
 A separate stack. **Do not update the demo's stack**: its image parameter may
 resolve to a newer image and replace the host with its catalog.
@@ -66,25 +64,36 @@ resource() { aws cloudformation describe-stack-resource --stack-name "$DEMO" \
   --logical-resource-id "$1" --query StackResourceDetail.PhysicalResourceId --output text; }
 parameter() { aws cloudformation describe-stacks --stack-name "$DEMO" \
   --query "Stacks[0].Parameters[?ParameterKey=='$1'].ParameterValue" --output text; }
-output() { aws cloudformation describe-stacks --stack-name "$DEMO" \
+output() { aws cloudformation describe-stacks --stack-name "${2:-$DEMO}" \
   --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text; }
 
-# Both must print nothing: the names are unused.
+# Must print nothing: the names are unused.
 aws route53 list-resource-record-sets --hosted-zone-id "$(parameter HostedZoneId)" \
   --query "ResourceRecordSets[?contains(Name, 't3.agentuplink.dev')].Name" --output text
-aws ec2 describe-security-group-rules --filters "Name=group-id,Values=$(resource RelaySecurityGroup)" \
-  --query 'SecurityGroupRules[?FromPort==`8444`].SecurityGroupRuleId' --output text
+
+sh deploy/aws/t3-origin.sh
+```
+
+`t3-origin.sh` makes the key that CloudFront will show the relay, imports it
+into ACM and deletes its own copy. It prints an `ORIGIN_CLIENT_ARN=` line, to set
+here, and two `export` lines for step 3, which are no secrets. It is not the
+demo's key: a pinned key is for [one client](../../docs/cloudfront.md).
+
+```sh
+ORIGIN_CLIENT_ARN=...
 
 aws cloudformation deploy --stack-name "$T3" --template-file deploy/aws/t3-connect.yaml \
   --capabilities CAPABILITY_IAM --no-execute-changeset --parameter-overrides \
   T3Domain=t3.agentuplink.dev "HostedZoneId=$(parameter HostedZoneId)" \
-  "RelayIPv4=$(output RelayIPv4)" "RelaySecurityGroupId=$(resource RelaySecurityGroup)" \
-  "HostRoleName=$(resource HostRole)"
+  "VpcId=$(parameter VpcId)" "RelayIPv4=$(output RelayIPv4)" \
+  "CloudFrontPrefixListId=$(parameter CloudFrontPrefixListId)" \
+  "HostRoleName=$(resource HostRole)" "OriginClientCertificateArn=$ORIGIN_CLIENT_ARN"
 ```
 
-Read the change set it names. It adds three things and changes none: a wildcard
-record, one inbound rule and a policy for one TXT record. Then execute it with
-the command it printed.
+Read the change set it names. It adds seven things and changes none: three
+records, a security group, a certificate, the distribution and a policy for one
+TXT record. Execute it with the command it printed. The certificate and the
+distribution take some minutes. Until step 4 every name answers 502 or 504.
 
 ## 2. Backup, then the new release, on the host
 
@@ -98,7 +107,7 @@ export DEMO_DOMAIN=demo.agentuplink.dev T3_DOMAIN=t3.agentuplink.dev DEMO_ZONE=.
 export RELEASE_TAG=... SOURCE_SHA=... ARCHIVE_SHA256=...
 cat /opt/agentuplink/source-sha           # note it: the version to go back to
 free -m; df -h /                          # 100 MB and 1 GB free are enough
-ss -ltn | grep -w 8444 || echo free
+ss -ltn | grep -w 9444 || echo free
 
 sh source/deploy/aws/t3-connect.sh backup   # prints the backup's directory
 sh source/deploy/aws/install-release.sh
@@ -116,69 +125,110 @@ Try the way back once now, while nobody depends on the new version:
 
 ## 3. Certificate, and T3 Connect on
 
+Paste the two `export` lines of step 1, then:
+
 ```sh
 sh source/deploy/aws/t3-connect.sh certificate
 sh source/deploy/aws/t3-connect.sh enable
 ```
 
-`enable` checks the new configuration before it replaces the old one, restarts
-the relay and asks both parts of it for an answer. Run `agentuplink-check` again.
+`certificate` gets the relay's own certificate for `*.t3.agentuplink.dev` and
+starts a daily timer that renews it, so nothing is due after 90 days. `enable`
+checks the new configuration before it replaces the old one, restarts the relay
+and sees that the new port refuses whoever is not CloudFront. It also sets
+`max_devices_per_user = 64`, because the relay's own 16 is the most that a
+tenant can allow a person. Run `agentuplink-check` again.
 
-Then take back the host's permission to change DNS, from the operator machine:
-the `deploy` command above without `--no-execute-changeset` and with
-`IssueCertificate=no`.
+## 4. Let CloudFront in, from the operator machine
 
-## 4. The tenant
+CloudFront's address list counts as 55 of the 60 rules a security group may
+have, and the demo's group holds it once already. So the port has a group of
+its own, which goes on the instance beside the demo's:
 
-Put the provider's client secret in place without it reaching a command line or
-Session Manager's log. Type it after the prompt:
+```sh
+aws ec2 describe-instances --instance-ids "$(output InstanceId)" \
+  --query 'Reservations[].Instances[].SecurityGroups[].GroupId' --output text
+# Only if that printed one group, the demo's:
+aws ec2 modify-instance-attribute --instance-id "$(output InstanceId)" \
+  --groups "$(resource RelaySecurityGroup)" "$(output OriginSecurityGroupId "$T3")"
+```
+
+## 5. The tenant
+
+On the host:
 
 ```sh
 t3=/etc/agentuplink/relay/t3
-read -rs SECRET && printf '%s\n' "$SECRET" | install -m 600 -o au-relay /dev/stdin "$t3/secrets/home"; unset SECRET
+cat >"$t3/andymac4182.toml" <<'EOF'
+label = "andymac4182"
+name = "Andy's machines"
+max_tunnels_per_user = 64
+[passkeys]
+EOF
+chown au-relay "$t3/andymac4182.toml"
+cd /etc/agentuplink
+t3_connect() { command=$1; shift
+  runuser -u au-relay -- /opt/agentuplink/tunnel-relay t3-connect "$command" --config relay/relay.toml "$@"; }
+t3_connect add --tenant relay/t3/andymac4182.toml
 ```
 
-Write `$t3/home.toml` as in [the guide](../../docs/t3-connect.md#2-a-tenant)
-with `label = "home"`, `client_secret_file = "home"` and **only the people who
-may sign in** under `[access]`. Then:
+It prints the variables for each machine. Then check everything through
+CloudFront, from the operator machine:
 
 ```sh
-chown au-relay "$t3/home.toml"
-cd /etc/agentuplink
-runuser -u au-relay -- /opt/agentuplink/tunnel-relay t3-connect add \
-  --config relay/relay.toml --tenant relay/t3/home.toml
+T3_DOMAIN=t3.agentuplink.dev RELAY_IPV4="$(output RelayIPv4)" \
+  sh deploy/aws/t3-connect-check.sh andymac4182
 ```
 
-It prints the callback address, which must be the one registered, and the
-variables for each machine. Back up `$t3` with the same care as the backup:
-without its `root-secret`, every machine has to be linked again.
+**Invite nobody before all six lines say `ok`.** A passkey belongs to the address
+it was made at. Then, on the host:
 
-## 5. The first machine
+```sh
+t3_connect invite --label andymac4182 --person andy
+```
 
-On the machine that runs T3 Code, follow
-[A host](../../docs/t3-connect.md#4-a-host). Build the connector from the
-release's commit. On a Mac this is its first run there; tests so far were on
-Linux.
+It prints a link that works once, for an hour, for whoever opens it first. Only
+Andy gets one. Open it on the phone or computer that should keep the passkey.
+`t3_connect people --label andymac4182` shows who has one. With no provider
+there is no OAuth app, callback address or client secret.
 
-Then, with a phone and no change to T3's published app:
+Back up `$t3` with the same care as the backup: without its `root-secret`, every
+machine has to be linked again.
+
+## 6. The first machine
+
+On the machine that runs T3 Code, build `t3-connect-connector` from the commit of
+the release, because a release does not have it. Name it in
+`T3CODE_CLOUDFLARED_PATH`, and follow
+[A host](../../docs/t3-connect.md#4-a-host). Then, with a phone and no change to
+T3's published app:
 
 ```sh
 t3 auth pairing create
 ```
 
 prints a code. In the app, add an environment and type the machine's address,
-`https://t3-….t3.agentuplink.dev:8444`, and the code. The part before the domain
-is the `tunnelName` in the machine's T3 Code log.
+`https://t3-….t3.agentuplink.dev`, and the code. The part before the domain is
+the `tunnelName` in the machine's T3 Code log.
 
 ## Afterwards
 
-- **Renew the certificate** before its 90 days are over; nothing does it by
-  itself. Set `IssueCertificate=yes` in the T3 stack, run `certificate`, and set
-  it to `no` again. The relay reads the new files within an hour.
 - **Update** as the demo is updated. T3 Connect needs nothing of its own.
-- **Watch** `free -m` and the account's data transfer for the first days. The
-  host has 1 GiB of memory for everything on it. A relay with T3 Connect and
-  one linked machine took 50 MB in a local check, all of it included.
+- **Renewal** of the relay's certificate shows in
+  `systemctl list-timers agentuplink-t3-certificate.timer` and, if it failed, in
+  `journalctl -u agentuplink-t3-certificate`. The relay reads new files within an
+  hour. ACM renews CloudFront's by itself. If the host should not keep the
+  right to write that one TXT record, set `RenewCertificate=no` in the stack
+  between renewals and disable the timer.
+- **Watch** `free -m` and CloudFront's data transfer for the first days. The host
+  has 1 GiB of memory for everything on it. A relay with T3 Connect and one
+  linked machine took 50 MB in a local check, all of it included. An idle device
+  takes about 0.1 MB in the [fleet measurements](../../docs/exit-fleets.md), so
+  64 more are no concern. They count against the relay's 1,024 like any other.
+- **Change the client key** by running `t3-origin.sh` again and adding the new pin
+  beside the old one in `relay.toml`, with both authorities in
+  `t3/origin-client-ca.pem`. Restart the relay, deploy the stack with the new ARN,
+  and take the old ones out.
 
 ## Back
 
@@ -186,22 +236,52 @@ is the `tunnelName` in the machine's T3 Code log.
 | --- | --- |
 | T3 Connect | `t3-connect.sh disable`. The demo goes on; links and keys stay for the next `enable`. |
 | The release too | `t3-connect.sh restore DIR`, then `agentuplink-check`. |
-| The names and the port | Delete **only** the T3 stack. |
+| The names and CloudFront | Take the security group off the instance, then delete **only** the T3 stack. |
 
 The catalog is not restored: T3 Connect adds only records of kinds that the
 relay already had, under tenants of its own, and an older relay leaves them
-alone. `catalog.rdb` is for a lost disk. Restoring it means
+alone. A release without passkeys cannot read a tenant that has them, so that
+tenant is away until the newer release is back; its machines stay linked.
+`catalog.rdb` is for a lost disk. Restoring it means
 [rebinding the catalog](../../docs/operator.md) and loses every change since.
 
-To remove T3 Connect for good, first run `t3 connect unlink` on each machine,
-then `t3-connect suspend` and `remove` with `--label home`, `disable`, and delete
-the stack, `/etc/agentuplink/relay/t3` and the certificate
-(`certbot delete --cert-name t3.agentuplink.dev`).
+To remove T3 Connect for good:
 
-## Another port
+1. Run `t3 connect unlink` on each machine.
+2. On the host, `t3_connect suspend --label andymac4182`, `t3_connect remove
+   --label andymac4182` and `t3-connect.sh disable`. Then
+   `systemctl disable --now agentuplink-t3-certificate.timer`, delete the unit's
+   two files and `/etc/agentuplink/relay/t3`, and run
+   `certbot delete --cert-name t3.agentuplink.dev`.
+3. From the operator machine:
 
-443 on its own needs a second public address on the instance, for $3.65 a
-month: a secondary private address on its interface, an Elastic IP for it, the
-portal bound to the first private address and T3 Connect to the second, and the
-wildcard record on the new address. `Port` is then 443. It is not scripted. Do
-it before linking the first machine, or not at all.
+```sh
+aws ec2 modify-instance-attribute --instance-id "$(output InstanceId)" \
+  --groups "$(resource RelaySecurityGroup)"
+aws cloudformation delete-stack --stack-name "$T3"
+aws cloudformation wait stack-delete-complete --stack-name "$T3"
+aws acm delete-certificate --certificate-arn "$ORIGIN_CLIENT_ARN"
+```
+
+## What was tested
+
+Locally, on Linux, with none of it on AWS:
+
+- **The update.** A copy of the demo from `local_demo.py`, with both exit nodes,
+  the group and its failover check, went from the 17 December version
+  (`b246d52d`, the last on record) to `512d510f` and back. The new relay served
+  the old exit nodes, and then the new ones, without the
+  [index step](../../docs/exit-fleets.md#upgrade-an-existing-namespace): a catalog
+  this small is searched instead. The way back also passed with T3 Connect's
+  records in the catalog and after the index had been built.
+- **These scripts.** `t3-origin.sh`, `certificate`, `enable` twice, the tenant,
+  `t3-connect-check.sh` and `disable` ran against that copy, which passed its own
+  check after each and had its old configuration back at the end. `aws`,
+  `certbot` and `systemctl` were stand-ins.
+- **CloudFront.** A [stand-in](../../docs/t3-connect.md#behind-cloudfront) that
+  follows AWS's documentation, with an unmodified T3 Code behind it and a
+  passkey in software.
+- **The template** passes `cfn-lint` 1.64.0.
+
+Left for the first run: CloudFront itself, ACM, IAM, the security group, the
+renewal, and the demo's own `[cloudfront]` listener beside the new one.

@@ -28,7 +28,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore, watch},
 };
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower::ServiceExt;
 use tunnel_catalog::RedisCatalog;
@@ -236,10 +236,21 @@ fn certificates(
     ) else {
         return Ok(None);
     };
+    let client_ca = config
+        .cloudfront
+        .as_ref()
+        .map(|cloudfront| cloudfront.origin_client_ca.clone());
     let load = move || -> Result<_, StartError> {
         let (chain, key) = (read(&chain)?, Zeroizing::new(read(&key)?));
-        tunnel_identity::load_server_config_from_pem_with_alpn(&chain, &key, None, &[b"http/1.1"])
-            .map_err(|error| failed("listener certificate", error))
+        // With an authority, a client without its certificate gets no session.
+        let client_ca = client_ca.as_deref().map(read).transpose()?;
+        tunnel_identity::load_server_config_from_pem_with_alpn(
+            &chain,
+            &key,
+            client_ca.as_deref(),
+            &[b"http/1.1"],
+        )
+        .map_err(|error| failed("listener certificate", error))
     };
     let (sender, receiver) = watch::channel(load()?);
     let reload = async move {
@@ -284,7 +295,8 @@ async fn accept(
                 continue;
             }
         };
-        // Behind a terminator every connection is the terminator's.
+        // Behind a terminator every connection is the terminator's.  At
+        // CloudFront's listener anyone can still ask for a handshake.
         let held = match &front.service.config.client_ip_header {
             None => match front.service.shares.connection(peer.ip()) {
                 Some(held) => Some(held),
@@ -312,18 +324,37 @@ async fn connection(
     peer: SocketAddr,
     tls: Option<Arc<rustls::ServerConfig>>,
     front: Arc<Front>,
-    guard: Guard,
+    mut guard: Guard,
     stop: CancellationToken,
 ) {
-    match tls {
-        None => http(socket, peer, front, guard, stop).await,
-        Some(tls) => {
-            let handshake = TlsAcceptor::from(tls).accept(socket);
-            if let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
-                http(stream, peer, front, guard, stop).await;
-            }
+    let Some(tls) = tls else {
+        return http(socket, peer, front, guard, stop).await;
+    };
+    let handshake = TlsAcceptor::from(tls).accept(socket);
+    let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await else {
+        return;
+    };
+    if let Some(cloudfront) = &front.service.config.cloudfront {
+        // The authority alone would let in whatever else it signed.
+        if !has_pinned_key(&stream, &cloudfront.origin_client_spki_sha256) {
+            tracing::debug!("t3-connect: a client certificate that is not CloudFront's");
+            return;
         }
+        // Few addresses carry everyone from here on; requests are counted
+        // by the viewer's.
+        guard._connection = None;
     }
+    http(stream, peer, front, guard, stop).await;
+}
+
+fn has_pinned_key(stream: &TlsStream<TcpStream>, pins: &[String]) -> bool {
+    stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|chain| chain.first())
+        .and_then(|leaf| tunnel_identity::spki_sha256_from_der(leaf).ok())
+        .is_some_and(|key| pins.contains(&key.to_hex()))
 }
 
 async fn http(
@@ -448,6 +479,23 @@ impl Front {
     async fn serve(
         &self,
         peer: SocketAddr,
+        request: Request<Body>,
+        socket: &OnceLock<Held>,
+    ) -> Response {
+        let client = self.client_address(peer, &request);
+        if self.service.config.address_header().is_none() {
+            return self.route(client, request, socket).await;
+        }
+        // The proxy's connections say nothing about who holds how many.
+        match self.service.shares.connection(client.0) {
+            Some(held) => held.until_sent(self.route(client, request, socket).await),
+            None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    }
+
+    async fn route(
+        &self,
+        client: ClientAddress,
         mut request: Request<Body>,
         socket: &OnceLock<Held>,
     ) -> Response {
@@ -463,7 +511,6 @@ impl Front {
             .unwrap_or_default()
             .trim_end_matches('.')
             .to_ascii_lowercase();
-        let client = self.client_address(peer, &request);
         if host == self.relay_host {
             return self.connector(client, request, socket).await;
         }
@@ -553,8 +600,7 @@ impl Front {
         let told = self
             .service
             .config
-            .client_ip_header
-            .as_ref()
+            .address_header()
             .and_then(|name| request.headers().get_all(name).iter().next_back())
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.rsplit(',').next())

@@ -3,7 +3,7 @@
 //! between them.
 
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{
         Arc,
@@ -55,7 +55,7 @@ use tunnel_catalog::{CatalogFixture, RedisCatalog};
 use tunnel_relay::{RunningRelay, ServeConfig, t3_connect};
 use uuid::Uuid;
 
-use crate::provider::Provider;
+use crate::{cloudfront, provider::Provider};
 
 pub const DOMAIN: &str = "t3.test";
 pub const ENVIRONMENT_ID: &str = "env-one";
@@ -74,6 +74,10 @@ pub struct Deployment {
     config: ServeConfig,
     redis: String,
     client_tls: Arc<rustls::ClientConfig>,
+    /// The certificates of the CloudFront in front, if there is one.
+    pub edge: Option<cloudfront::Origin>,
+    /// Who CloudFront says is asking, instead of who is.
+    viewer: watch::Sender<Option<IpAddr>>,
 }
 
 /// A port that stays free until a relay binds it, and between two of them.
@@ -133,6 +137,15 @@ impl Deployment {
 
     /// With more settings at the top of the relay's configuration.
     pub async fn with(settings: &str) -> Self {
+        let edge = std::env::var_os("T3_CONNECT_TEST_CLOUDFRONT").is_some();
+        Self::build(settings, edge).await
+    }
+
+    pub async fn behind_cloudfront() -> Self {
+        Self::build("", true).await
+    }
+
+    async fn build(settings: &str, edge: bool) -> Self {
         let _ = tunnel_identity::install_process_crypto_provider();
         let redis = std::env::var("TUNNEL_CATALOG_REDIS_URL")
             .expect("these tests require TUNNEL_CATALOG_REDIS_URL");
@@ -161,7 +174,10 @@ impl Deployment {
         write("server-key.pem", &key.serialize_pem());
 
         let provider = Provider::start(&certificate.pem(), &key.serialize_pem()).await;
-        let port = free_port();
+        // Clients and tokens know the port of whatever stands in front.
+        let bind = free_port();
+        let edge = edge.then(|| cloudfront::Origin::new(&directory, &ca.pem()));
+        let port = if edge.is_some() { free_port() } else { bind };
         let namespace = format!("test-{}", Uuid::new_v4().simple());
         let config = ServeConfig::parse(&format!(
             r#"
@@ -171,12 +187,14 @@ redis_namespace = "{namespace}"
 deployment_incarnation = "{INCARNATION}"
 [t3_connect]
 domain = "{DOMAIN}"
-bind = "127.0.0.1:{port}"
+bind = "127.0.0.1:{bind}"
 public_port = {port}
 tls_cert_chain = "{directory}/server.pem"
 tls_private_key = "{directory}/server-key.pem"
 state_dir = "{directory}/state"
+{table}
 "#,
+            table = edge.as_ref().map_or("", cloudfront::Origin::table),
             directory = directory.display(),
         ))
         .expect("configuration");
@@ -202,7 +220,20 @@ state_dir = "{directory}/state"
             &[b"http/1.1"],
         )
         .expect("client TLS");
+        let viewer = watch::Sender::new(None);
+        if let Some(edge) = &edge {
+            let listener = TcpListener::bind(("127.0.0.1", port)).await.expect("bind");
+            cloudfront::distribute(
+                listener,
+                (&certificate.pem(), &key.serialize_pem()),
+                edge.cloudfront.clone(),
+                t3_connect.bind,
+                viewer.subscribe(),
+            );
+        }
         let mut deployment = Self {
+            edge,
+            viewer,
             directory,
             provider,
             operator: Operator::new(t3_connect, store, catalog),
@@ -231,6 +262,17 @@ state_dir = "{directory}/state"
             .await
             .expect("T3 Connect");
         self.running = Some((service, relay));
+    }
+
+    /// Where the relay itself listens.
+    pub fn origin(&self) -> SocketAddr {
+        self.config.t3_connect.as_ref().expect("table").bind
+    }
+
+    /// Requests come from here now.
+    pub fn viewer(&self, address: &str) {
+        let address = address.parse().expect("address");
+        self.viewer.send_replace(Some(address));
     }
 
     pub fn relay(&self) -> &RunningRelay {
@@ -351,6 +393,9 @@ subjects = ["ann", "bob"]
         request: http::request::Builder,
         body: &str,
     ) -> Answer {
+        // As browsers do, and CloudFront insists.
+        let reads = request.method_ref() == Some(&http::Method::GET);
+        let body = if reads { "" } else { body };
         let stream = TokioIo::new(self.dial_at(address, name).await);
         let (mut sender, connection) = hyper::client::conn::http1::handshake(stream)
             .await

@@ -40,11 +40,49 @@ pub struct ServiceConfig {
     /// The header whose last value the terminator sets to the client's
     /// address.  Only for a listener nothing but the terminator can reach.
     pub client_ip_header: Option<String>,
+    /// A CloudFront distribution in front of a listener that has TLS.
+    pub cloudfront: Option<CloudFront>,
     /// Holds the root secret and the device authority.
     pub state_dir: PathBuf,
     /// Holds the files that tenants name.  Defaults to `secrets` in
     /// `state_dir`.
     pub secrets_dir: Option<PathBuf>,
+}
+
+/// `[t3_connect.cloudfront]`: only a distribution that holds this client key
+/// gets an answer.  The keys are those of the relay's own `[cloudfront]`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CloudFront {
+    /// PEM CA bundle for the client certificate CloudFront presents.
+    pub origin_client_ca: PathBuf,
+    /// SHA-256 of that certificate's DER `SubjectPublicKeyInfo`, in
+    /// lower-case hex.  A second one is for changing the key.
+    pub origin_client_spki_sha256: Vec<String>,
+}
+
+impl CloudFront {
+    fn validate(&self) -> Result<(), ConfigError> {
+        let pins = &self.origin_client_spki_sha256;
+        let is_pin = |pin: &String| {
+            pin.len() == 64
+                && pin
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        if !(1..=2).contains(&pins.len()) || pins.first() == pins.get(1) || !pins.iter().all(is_pin)
+        {
+            return Err(ConfigError(
+                "t3_connect.cloudfront.origin_client_spki_sha256 requires one or two distinct SHA-256 pins in lower-case hex",
+            ));
+        }
+        if self.origin_client_ca.as_os_str().is_empty() {
+            return Err(ConfigError(
+                "t3_connect.cloudfront.origin_client_ca must name a CA bundle",
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn default_bind() -> SocketAddr {
@@ -89,6 +127,14 @@ impl ServiceConfig {
                 "t3_connect.tls_cert_chain and t3_connect.tls_private_key go together",
             ));
         }
+        if let Some(cloudfront) = &self.cloudfront {
+            if self.tls_cert_chain.is_none() || self.client_ip_header.is_some() {
+                return Err(ConfigError(
+                    "t3_connect.cloudfront needs t3_connect.tls_cert_chain and goes without client_ip_header",
+                ));
+            }
+            cloudfront.validate()?;
+        }
         if let Some(header) = &self.client_ip_header {
             if self.tls_cert_chain.is_some() {
                 return Err(ConfigError(
@@ -102,6 +148,21 @@ impl ServiceConfig {
             }
         }
         Ok(())
+    }
+
+    /// The header whose last value is the client's address, if a proxy stands
+    /// in front that nobody can go round.
+    ///
+    /// CloudFront appends the address of the viewer's own connection to
+    /// `X-Forwarded-For`, whatever the viewer wrote there and whichever
+    /// headers its policy forwards.  `CloudFront-Viewer-Address` is only there
+    /// if the policy names it; without that it would be the viewer's word.
+    pub(crate) fn address_header(&self) -> Option<&str> {
+        if self.cloudfront.is_some() {
+            Some("x-forwarded-for")
+        } else {
+            self.client_ip_header.as_deref()
+        }
     }
 
     #[must_use]
@@ -186,6 +247,50 @@ mod tests {
         ] {
             assert!(config(extra).validate().is_err(), "{extra}");
         }
+    }
+
+    #[test]
+    fn cloudfront_needs_a_key_to_know_it_by() {
+        const TLS: &str = "tls_cert_chain = \"/c\"\ntls_private_key = \"/k\"\n";
+        let (one, two) = ("a".repeat(64), "0".repeat(64));
+        let table = |pins: &[&str]| {
+            format!(
+                "[cloudfront]\norigin_client_ca = \"/ca\"\norigin_client_spki_sha256 = {pins:?}"
+            )
+        };
+        for pins in [&[one.as_str()][..], &[&one, &two]] {
+            let config = config(&format!("{TLS}{}", table(pins)));
+            config.validate().unwrap();
+            assert_eq!(config.address_header(), Some("x-forwarded-for"));
+        }
+        let upper = "A".repeat(64);
+        for pins in [
+            &[][..],
+            &["ab"],
+            &[&upper],
+            &[&one, &one],
+            &[&one, &two, &"1".repeat(64)],
+        ] {
+            assert!(
+                config(&format!("{TLS}{}", table(pins))).validate().is_err(),
+                "{pins:?}"
+            );
+        }
+        for around in ["", "client_ip_header = \"x-ip\"\n"] {
+            assert!(
+                config(&format!("{around}{}", table(&[&one])))
+                    .validate()
+                    .is_err()
+            );
+        }
+        assert!(
+            config(&format!(
+                "{TLS}client_ip_header = \"x-ip\"\n{}",
+                table(&[&one])
+            ))
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]
