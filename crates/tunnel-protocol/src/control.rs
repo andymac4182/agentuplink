@@ -17,13 +17,14 @@ use crate::rotation_control::{
     RecoveryBegin, RecoveryClosed, Resume, Resumed, RotateAbort, RotateAborted,
     RotateCandidateFailed, RotateCommit, RotateCommitted, RotateComplete, RotateDrained,
     RotateFrozen, RotatePrepare, RotateQuiesce, RotateRequest, RotateRetire, RotateRetired,
-    StreamForget, TerminalState, validate_recovery_begin_with_limit, validate_recovery_closed,
-    validate_resume_with_limit, validate_resumed_with_limit, validate_roster_limit,
-    validate_rotate_abort, validate_rotate_aborted, validate_rotate_candidate_failed,
-    validate_rotate_commit, validate_rotate_committed, validate_rotate_complete,
-    validate_rotate_drained_with_limit, validate_rotate_frozen_with_limit, validate_rotate_prepare,
-    validate_rotate_quiesce_with_limit, validate_rotate_request, validate_rotate_retire,
-    validate_rotate_retired, validate_stream_forget,
+    RotateWarm, StreamForget, TerminalState, validate_recovery_begin_with_limit,
+    validate_recovery_closed, validate_resume_with_limit, validate_resumed_with_limit,
+    validate_roster_limit, validate_rotate_abort, validate_rotate_aborted,
+    validate_rotate_candidate_failed, validate_rotate_commit, validate_rotate_committed,
+    validate_rotate_complete, validate_rotate_drained_with_limit,
+    validate_rotate_frozen_with_limit, validate_rotate_prepare, validate_rotate_quiesce_with_limit,
+    validate_rotate_request, validate_rotate_retire, validate_rotate_retired, validate_rotate_warm,
+    validate_stream_forget,
 };
 use crate::sequence::Direction;
 
@@ -1194,6 +1195,7 @@ pub enum ControlMessage {
     RotateAbort(RotateAbort),
     RotateAborted(RotateAborted),
     RotateCandidateFailed(RotateCandidateFailed),
+    RotateWarm(RotateWarm),
     StreamForget(StreamForget),
     HttpStreamForget(HttpStreamForget),
     StreamReclaimed(StreamReclaimed),
@@ -1242,6 +1244,7 @@ impl ControlMessage {
             Self::RotateAbort(message) => &message.message_id,
             Self::RotateAborted(message) => &message.message_id,
             Self::RotateCandidateFailed(message) => &message.message_id,
+            Self::RotateWarm(message) => &message.message_id,
             Self::StreamForget(message) => &message.message_id,
             Self::HttpStreamForget(message) => &message.forget.message_id,
             Self::StreamReclaimed(message) => &message.message_id,
@@ -1301,6 +1304,7 @@ impl ControlMessage {
             | Self::AuthorizationInvalidated(_)
             | Self::PrincipalSessionsEnd(_)
             | Self::RotateCandidateFailed(_)
+            | Self::RotateWarm(_)
             | Self::StreamReclaimed(_)
             | Self::OwnerFence(_) => return None,
         };
@@ -1340,6 +1344,7 @@ impl ControlMessage {
             Self::RotateAbort(_) => "ROTATE_ABORT",
             Self::RotateAborted(_) => "ROTATE_ABORTED",
             Self::RotateCandidateFailed(_) => "ROTATE_CANDIDATE_FAILED",
+            Self::RotateWarm(_) => "ROTATE_WARM",
             Self::StreamForget(_) => "STREAM_FORGET",
             Self::HttpStreamForget(_) => "HTTP_STREAM_FORGET",
             Self::StreamReclaimed(_) => "STREAM_RECLAIMED",
@@ -1516,6 +1521,7 @@ impl ControlMessage {
             Self::RotateAbort(message) => validate_rotate_abort(message)?,
             Self::RotateAborted(message) => validate_rotate_aborted(message)?,
             Self::RotateCandidateFailed(message) => validate_rotate_candidate_failed(message)?,
+            Self::RotateWarm(message) => validate_rotate_warm(message)?,
             Self::StreamForget(message) => validate_stream_forget(message)?,
             Self::HttpStreamForget(message) => validate_http_stream_forget(message)?,
             Self::StreamReclaimed(message) => validate_stream_reclaimed(message)?,

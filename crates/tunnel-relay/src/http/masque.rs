@@ -13,7 +13,7 @@ use std::{
 };
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
-use futures_util::{SinkExt, Stream};
+use futures_util::{Sink, SinkExt, Stream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tunnel_masque::WindowProfile;
 
@@ -65,6 +65,58 @@ impl DeviceSocket {
                 .await
             }
         }
+    }
+
+    /// Send one message and read while the write waits. `receive` gets every
+    /// binary message that arrives in the meantime.
+    pub(super) async fn send_with_reads<F: Future<Output = ()>>(
+        &mut self,
+        message: Message,
+        receive: impl FnMut(bytes::Bytes) -> F,
+    ) -> Result<(), TaskClosureCause> {
+        let message = to_masque_message(message);
+        match self {
+            Self::WebSocket(socket) => {
+                duplex::send_with_reads(&mut Converted(socket), message, receive).await
+            }
+            Self::Masque(socket) => duplex::send_with_reads(socket, message, receive).await,
+        }
+    }
+}
+
+/// A WebSocket with the message type that [`duplex`] uses.
+struct Converted<'a>(&'a mut WebSocket);
+
+impl Stream for Converted<'_> {
+    type Item = Result<tunnel_masque::Message, axum::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut *self.0)
+            .poll_next(cx)
+            .map(|item| item.map(|message| message.map(to_masque_message)))
+    }
+}
+
+impl Sink<tunnel_masque::Message> for Converted<'_> {
+    type Error = axum::Error;
+
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Pin::new(&mut *self.0).poll_ready(cx)
+    }
+
+    fn start_send(
+        mut self: Pin<&mut Self>,
+        message: tunnel_masque::Message,
+    ) -> Result<(), Self::Error> {
+        Pin::new(&mut *self.0).start_send(from_masque_message(message))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Pin::new(&mut *self.0).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Pin::new(&mut *self.0).poll_close(cx)
     }
 }
 

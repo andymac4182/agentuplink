@@ -17,6 +17,7 @@ macro_rules! require {
 }
 
 // Declared after `require!` so the macro is in scope there.
+mod candidate_warm;
 mod e1_34_candidate_redial;
 mod e1_41_candidate_failed;
 
@@ -366,6 +367,8 @@ struct Script {
     release: CancellationToken,
     /// The owner's WELCOME lists `rotate-candidate-failed-v1` (E1-41/E1-51).
     reports_candidate_failure: bool,
+    /// The owner's WELCOME lists `rotate-warm-candidate-v1`.
+    warms_candidates: bool,
 }
 
 // Only a real candidate dial may enable the frozen cases. The initial two
@@ -604,6 +607,21 @@ impl Candidate {
     }
 
     async fn receive(&mut self) -> Proof {
+        let socket = self.take_socket().await?;
+        self.peer = Some(Peer::spawn(socket));
+        Ok(())
+    }
+
+    /// The owner's end of the upgraded candidate, not yet read by anyone.
+    async fn take_socket(
+        &mut self,
+    ) -> Proof<
+        impl futures_util::Stream<Item = Result<Message, axum::Error>>
+        + futures_util::Sink<Message, Error = axum::Error>
+        + Unpin
+        + Send
+        + 'static,
+    > {
         let socket = self
             .socket
             .take()
@@ -620,7 +638,7 @@ impl Candidate {
         use axum::extract::ws::Message as AxumMessage;
         // Adapt only the framework's WebSocket value types; the TLS and
         // WebSocket handshakes above are the actual production dial path.
-        let socket = socket
+        Ok(socket
             .with(|message: Message| {
                 futures_util::future::ready(Ok::<_, axum::Error>(match message {
                     Message::Text(text) => AxumMessage::Text(text.as_str().into()),
@@ -639,9 +657,7 @@ impl Candidate {
                     AxumMessage::Pong(bytes) => Message::Pong(bytes),
                     AxumMessage::Close(_) => Message::Close(None),
                 })
-            });
-        self.peer = Some(Peer::spawn(socket));
-        Ok(())
+            }))
     }
 
     async fn finish(&mut self) -> Proof {
@@ -715,6 +731,14 @@ impl Fixture {
             welcome
                 .supported_features
                 .push(tunnel_protocol::ROTATE_CANDIDATE_FAILED_FEATURE.to_owned());
+        }
+        if script
+            .as_ref()
+            .is_some_and(|script| script.warms_candidates)
+        {
+            welcome
+                .supported_features
+                .push(tunnel_protocol::ROTATE_WARM_CANDIDATE_FEATURE.to_owned());
         }
         let prepared = match script {
             Some(script) => Some(Candidate::prepare(&mut config, Arc::new(script)).await?),

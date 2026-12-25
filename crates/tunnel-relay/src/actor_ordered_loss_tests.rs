@@ -31,6 +31,7 @@ impl Fixture {
         let data = DataRegistration {
             carrier,
             rx,
+            warm: None,
             disconnecting: Arc::clone(&active.disconnecting),
         };
         Self {

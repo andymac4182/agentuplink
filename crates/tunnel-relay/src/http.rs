@@ -508,8 +508,8 @@ use tunnel_cluster::{
 
 use crate::{
     actor::{
-        ConsumerStreamRegistration, DataRegistration, EchoOutcome, RelayError, RelayHandle,
-        SessionKey, TerminalCleanupGuard,
+        ConsumerStreamRegistration, DataPath, DataRegistration, EchoOutcome, RelayError,
+        RelayHandle, SessionKey, TerminalCleanupGuard,
     },
     config::RelayLimits,
     consumer_framing::{ConsumerRecordAssembler, ConsumerRecordCursor, ConsumerRecordLimit},
@@ -549,6 +549,7 @@ pub(crate) mod fs;
 pub(crate) mod masque;
 /// The bounded wait for a slot on a full exit.
 mod waiting;
+mod warm;
 
 /// Per-owner-scope consumer admission permits.
 ///
@@ -5528,12 +5529,33 @@ async fn handle_data(
     ticket: String,
     handle: RelayHandle,
 ) {
-    let mut registration = match handle.attach_data(identity, ticket).await {
+    let path = match &socket {
+        masque::DeviceSocket::WebSocket(_) => DataPath::WebSocket,
+        masque::DeviceSocket::Masque(_) => DataPath::Masque,
+    };
+    let mut registration = match handle.attach_data(identity, ticket, path).await {
         Ok(value) => value,
         Err(_) => return,
     };
     let carrier = registration.carrier.clone();
     let mut cleanup = handle.data_cleanup_guard(carrier.clone());
+    let mut warm = registration
+        .warm
+        .take()
+        .map(|candidate| warm::WarmSocket::new(&carrier, candidate));
+    // What becomes of a binary message once its filler has been taken out.
+    let deliver = |inbound: warm::Inbound, bytes: bytes::Bytes| {
+        let (handle, carrier) = (&handle, &carrier);
+        async move {
+            match inbound {
+                warm::Inbound::Frame => {
+                    let _ = handle.inbound_data(carrier.clone(), bytes).await;
+                }
+                warm::Inbound::Filler => {}
+                warm::Inbound::BothDone => handle.warm_ready(carrier),
+            }
+        }
+    };
     let rx = &mut registration.rx;
     // EC-061: see `handle_control`.  Every break below sets this first.
     // Deliberately uninitialised: every exit from the loop below assigns a
@@ -5543,17 +5565,29 @@ async fn handle_data(
     let closure_cause: TaskClosureCause;
     // E1-10: keep an idle data socket alive through a proxy's idle timeout.
     let mut pings = data_keepalive_ticker();
+    // Set when a limited write was given up, perhaps half way.
+    let mut write_abandoned = false;
     loop {
         tokio::select! {
             inbound = socket.next() => {
                 match inbound {
                     Some(Ok(Message::Binary(bytes))) if bytes.len() <= tunnel_protocol::frame::MAX_FRAME_LEN => {
-                        let _ = handle.inbound_data(carrier.clone(), bytes).await;
+                        let inbound = warm
+                            .as_mut()
+                            .map_or(warm::Inbound::Frame, |warm| warm.inbound(&bytes));
+                        deliver(inbound, bytes).await;
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        if let Err(cause) =
-                            socket.send_data(Message::Pong(payload), &carrier, &handle).await
-                        {
+                        let pong = Message::Pong(payload);
+                        let sent = match warm.as_mut().filter(|warm| warm.limits_writes()) {
+                            Some(warm) => {
+                                let sent = warm.send(&mut socket, pong, deliver).await;
+                                write_abandoned = sent.is_err();
+                                sent
+                            }
+                            None => socket.send_data(pong, &carrier, &handle).await,
+                        };
+                        if let Err(cause) = sent {
                             closure_cause = cause;
                             break;
                         }
@@ -5585,18 +5619,55 @@ async fn handle_data(
                     Some(crate::actor::DataOutbound::Barrier(done)) => {
                         handle.complete_writer_barrier(&carrier, done);
                     }
-                    Some(crate::actor::DataOutbound::Close) | None => { let _ = send_device_socket(&mut socket, Message::Close(None)).await; closure_cause = TaskClosureCause::ServerClose; break; }
+                    Some(crate::actor::DataOutbound::Close) | None => {
+                        let close = send_device_socket(&mut socket, Message::Close(None));
+                        if warm.as_ref().is_some_and(warm::WarmSocket::limits_writes) {
+                            write_abandoned = !warm::within_limit(close).await;
+                        } else {
+                            let _ = close.await;
+                        }
+                        closure_cause = TaskClosureCause::ServerClose;
+                        break;
+                    }
                 }
             }
             _ = pings.tick() => {
-                if let Err(cause) =
-                    socket.send_data(Message::Ping(Default::default()), &carrier, &handle).await
-                {
+                let ping = Message::Ping(Default::default());
+                let sent = match warm.as_mut().filter(|warm| warm.limits_writes()) {
+                    Some(warm) => {
+                        let sent = warm.send(&mut socket, ping, deliver).await;
+                        write_abandoned = sent.is_err();
+                        sent
+                    }
+                    None => socket.send_data(ping, &carrier, &handle).await,
+                };
+                if let Err(cause) = sent {
+                    closure_cause = cause;
+                    break;
+                }
+            }
+            // One filler message for each turn. `yield_now` is not ready when
+            // it is first polled, so a read that is waiting goes first; the
+            // check below does the same for commands.
+            () = tokio::task::yield_now(),
+                if warm.as_ref().is_some_and(warm::WarmSocket::wants_write) =>
+            {
+                if !rx.is_empty() {
+                    continue;
+                }
+                let Some(warm) = warm.as_mut() else { continue };
+                let Some(message) = warm.next_message() else { continue };
+                if let Err(cause) = warm.send(&mut socket, message, deliver).await {
+                    write_abandoned = true;
                     closure_cause = cause;
                     break;
                 }
             }
         }
+    }
+    if write_abandoned {
+        // No Close and no flush: either could wait on the same full buffer.
+        drop(socket);
     }
     finish_data_task(&handle, &mut registration, closure_cause, &mut cleanup).await;
 }

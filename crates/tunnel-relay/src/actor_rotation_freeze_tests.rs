@@ -7652,3 +7652,6 @@ async fn m4_47_a_unary_request_refused_by_a_full_writer_is_not_dispatched() {
         "no request DATA or FIN; the refused call's stream is ended with RESET"
     );
 }
+
+#[path = "actor_warm_tests.rs"]
+mod warm_tests;

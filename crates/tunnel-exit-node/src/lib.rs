@@ -598,6 +598,8 @@ pub struct ConnectionStatus {
     /// RESETs this session had no need to send, because both directions of
     /// the HTTP stream had ended (docs/http-forwarding.md; task row T3C-40).
     pub unneeded_resets: u64,
+    /// Filler this session exchanged on rotation candidates.
+    pub candidate_warm: CandidateWarmCounts,
     /// Current retained-recovery attempt number, or the last completed
     /// attempt carried with a verified successor reset.  This is bounded by
     /// the protocol's maximum recovery attempts and never contains payloads.
@@ -651,6 +653,26 @@ pub struct ConnectionStatus {
     /// Counters only, keyed by the fixed labels of
     /// `tunnel_protocol::open_refusal::CODES`.
     pub open_refusals_sent: OpenRefusalCounts,
+}
+
+/// Filler this session exchanged on rotation candidates, which opens up a new
+/// data socket before real traffic moves to it (docs/protocol.md,
+/// `rotate-warm-candidate-v1`). Counts only. A ramp that was started and not
+/// finished was cut short by the handover or by a lost socket.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct CandidateWarmCounts {
+    /// Ramps this connector started because the owner asked for them.
+    pub ramps_started: u64,
+    /// Ramps that reached their own end.
+    pub ramps_finished: u64,
+    /// Those of them that stopped short because rounds were slow.
+    pub ramps_slow: u64,
+    /// The largest acknowledged round, in bytes.
+    pub largest_round: u64,
+    /// Filler bytes written, and read and dropped.
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
 }
 
 /// How many `REJECTED` refusals of an OPEN this session has sent, per code
@@ -805,6 +827,7 @@ impl Default for ConnectionStatus {
             socket_receive_timeouts: 0,
             late_candidate_readiness_ignored: 0,
             unneeded_resets: 0,
+            candidate_warm: CandidateWarmCounts::default(),
             recovery_attempt: None,
             recovery_attempt_started_at_ms: None,
             recovery_attempt_deadline_ms: None,
@@ -2397,6 +2420,7 @@ impl SessionActor {
             | ControlMessage::RotateAbort(_)
             | ControlMessage::RotateAborted(_)
             | ControlMessage::RotateCandidateFailed(_)
+            | ControlMessage::RotateWarm(_)
             | ControlMessage::StreamForget(_)
             | ControlMessage::HttpStreamForget(_)
             | ControlMessage::StreamReclaimed(_)

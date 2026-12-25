@@ -57,6 +57,9 @@ use tunnel_relay::{
 };
 use tunnel_test_harness::{DeviceFixture, FixturePki, FixtureTopology, OidcFixture};
 
+#[path = "e1_key_proof_client/warm.rs"]
+mod warm;
+
 const BUDGET: Duration = Duration::from_secs(20);
 const CANARY: &str = "e1-06-canary:";
 const PREFIX: &str = "/tunnel";
@@ -91,6 +94,16 @@ async fn deploy_with(
     tap: Option<mpsc::UnboundedSender<Seen>>,
     hold: Option<ControlHold>,
 ) -> Deployment {
+    deploy_configured(hostnames, tap, hold, |_| {}).await
+}
+
+/// [`deploy_with`], with the relay's options changed by `configure`.
+async fn deploy_configured(
+    hostnames: &[&str],
+    tap: Option<mpsc::UnboundedSender<Seen>>,
+    hold: Option<ControlHold>,
+    configure: impl FnOnce(&mut RelayOptions),
+) -> Deployment {
     let pki = FixturePki::new().expect("PKI");
     let topology = FixtureTopology::new(&pki).expect("topology");
     let oidc = OidcFixture::new("https://issuer.e1.test/", "agent-tunnel-e1").expect("OIDC");
@@ -116,8 +129,10 @@ async fn deploy_with(
         )
         .expect("verifier"),
     );
+    let mut options = RelayOptions::new(verifier);
+    configure(&mut options);
     let running = Relay::start_embedded(
-        RelayOptions::new(verifier),
+        options,
         catalog.clone(),
         None,
         ListenerSocketOptions::default(),

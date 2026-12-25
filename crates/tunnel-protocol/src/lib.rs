@@ -57,6 +57,7 @@ mod rotation_attempt;
 pub mod rotation_control;
 pub mod sequence;
 pub mod tcp_ceiling;
+pub mod warm;
 
 pub use control::{
     AuthorizationChallenge, AuthorizationConfirmed, AuthorizationInvalidated,
@@ -82,13 +83,18 @@ pub use owner_fencing::{
 pub use rotation_control::{
     DataAttachmentPurpose, MAX_NEGOTIATED_REPLAY_RANGES, MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES,
     MAX_ROTATION_ROSTER_ENTRIES, ROTATE_CANDIDATE_FAILED_FEATURE, ROTATE_CANDIDATE_FAILED_REASONS,
-    ROTATION_ROSTER_256_FEATURE, RecoveryBegin, RecoveryClosed, RecoverySide, Resume, ResumeStage,
-    Resumed, RotateAbort, RotateAborted, RotateCandidateFailed, RotateCommit, RotateCommitted,
-    RotateComplete, RotateDrained, RotateFrozen, RotatePrepare, RotateQuiesce, RotateRequest,
-    RotateRetire, RotateRetired, StreamForget, combined_closure_digest,
-    negotiated_rotation_roster_limit,
+    ROTATE_WARM_CANDIDATE_FEATURE, ROTATION_ROSTER_256_FEATURE, RecoveryBegin, RecoveryClosed,
+    RecoverySide, Resume, ResumeStage, Resumed, RotateAbort, RotateAborted, RotateCandidateFailed,
+    RotateCommit, RotateCommitted, RotateComplete, RotateDrained, RotateFrozen, RotatePrepare,
+    RotateQuiesce, RotateRequest, RotateRetire, RotateRetired, RotateWarm, StreamForget,
+    combined_closure_digest, negotiated_rotation_roster_limit,
 };
 pub use sequence::{
     Direction, DirectionSnapshot, DirectionState, ReceiveDisposition, RecoveryPlan, RecoveryRanges,
     SequenceError, SequenceLimits, SequenceRange, StreamSnapshot, StreamState, Terminal,
+};
+pub use warm::{
+    MAX_WARM_ATTEMPT_BYTES, MAX_WARM_FILL_LEN, WARM_HEADER_LEN, WARM_WRITE_LIMIT, WarmError,
+    WarmFinish, WarmHeader, WarmKind, WarmProgress, WarmRead, WarmReceiver, WarmSender, WarmStats,
+    is_warm_message,
 };

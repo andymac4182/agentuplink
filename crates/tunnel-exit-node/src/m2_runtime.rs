@@ -53,13 +53,14 @@ use tunnel_protocol::{
     MAX_CONTROL_MESSAGE_BYTES, MAX_FRAME_LEN, MAX_PAYLOAD_LEN, Open, Opened, OwnerFence,
     OwnerFenceState, Ping, Pong, Rejected, RotateAbort, RotateAborted, RotateCandidateFailed,
     RotateCommit, RotateCommitted, RotateComplete, RotateDrained, RotateFrozen, RotatePrepare,
-    RotateQuiesce, RotateRequest, RotateRetire, RotateRetired, decode_control,
+    RotateQuiesce, RotateRequest, RotateRetire, RotateRetired, RotateWarm, decode_control,
     decode_control_with_roster_limit, encode_control_with_roster_limit,
 };
 use url::Url;
 
 mod candidate_redial;
 pub(crate) use candidate_redial::max_dials as max_candidate_dials;
+mod candidate_warm;
 mod forget_barriers;
 #[path = "m2_http.rs"]
 mod m2_http;
@@ -68,6 +69,9 @@ pub(crate) use m2_http::HttpPoolScope;
 mod stream_state;
 use crate::http_forward::{HttpActorRequest, HttpHandlers};
 pub(crate) use candidate_redial::UpgradeRefusal;
+use candidate_warm::{
+    CandidateWarm, FillerWrite, WARM_CLOSE_LIMIT, WarmEvent, WarmReading, WarmTotals, WarmWriting,
+};
 use forget_barriers::{BarrierEvent, ForgetBarriers};
 use m2_http::{DeviceHttpState, FS_STREAM_OPERATION, HTTP_FORWARD_OPERATION};
 use stream_state::{InputEvent, InputState, OutputEvent, OutputState};
@@ -563,6 +567,9 @@ fn m2_hello(config: &RuntimeConfig) -> ControlMessage {
     // E1-41/E1-51: this connector can report a lost rotation candidate.  It
     // does so only on a session whose WELCOME lists the feature back.
     features.push(tunnel_protocol::ROTATE_CANDIDATE_FAILED_FEATURE.to_owned());
+    // The owner may ask for filler on a rotation candidate before traffic
+    // moves to it, only on a session whose WELCOME lists this back.
+    features.push(tunnel_protocol::ROTATE_WARM_CANDIDATE_FEATURE.to_owned());
     let hello = Hello {
         message_id: message_id(),
         connector_id: config.device_id.clone(),
@@ -2428,6 +2435,12 @@ struct M2Actor {
     reports_candidate_failure: bool,
     /// The attempt whose candidate loss was reported; one report an attempt.
     candidate_failure_reported: Option<RotationAttemptIdentity>,
+    /// The owner's WELCOME listed `rotate-warm-candidate-v1`.
+    warms_candidates: bool,
+    /// Filler for the newest rotation attempt, from its PREPARE until the
+    /// next one. Only on a session that negotiated it.
+    candidate_warm: Option<CandidateWarm>,
+    warm_totals: Arc<WarmTotals>,
     recovery: Option<RecoveryRuntime>,
     /// Retain the completed recovery handshake until its immutable episode
     /// deadline so duplicate READY/SNAPSHOT requests can be answered from the
@@ -2686,10 +2699,10 @@ async fn run_m2_session(
         active_key,
         data_sink,
         data_stream,
-        data_budget.clone(),
         events_tx.clone(),
         cancellation.clone(),
         active_local_addr,
+        None,
     );
     let rotation = RotationState::new(
         session.session_id.clone(),
@@ -2753,6 +2766,12 @@ async fn run_m2_session(
             .iter()
             .any(|feature| feature == tunnel_protocol::ROTATE_CANDIDATE_FAILED_FEATURE),
         candidate_failure_reported: None,
+        warms_candidates: welcome
+            .supported_features
+            .iter()
+            .any(|feature| feature == tunnel_protocol::ROTATE_WARM_CANDIDATE_FEATURE),
+        candidate_warm: None,
+        warm_totals: Arc::default(),
         recovery: None,
         completed_recovery: None,
         control_journal: None,
@@ -3036,22 +3055,32 @@ fn spawn_carrier(
     key: CarrierKey,
     socket_sink: ClientSink,
     socket_stream: ClientStream,
-    budget: Arc<QueueBudget>,
     events: mpsc::Sender<ActorEvent>,
     cancellation: CancellationToken,
     local_addr: Option<std::net::SocketAddr>,
+    warm: Option<(WarmReading, WarmWriting)>,
 ) -> Carrier {
+    let (warm_reading, warm_writing) = warm.unzip();
     let (tx, receiver) = mpsc::channel(M2_CARRIER_QUEUE_FRAMES);
     let reader_key = key.clone();
     let reader_events = events.clone();
     let reader_cancel = cancellation.child_token();
     let reader_cancel_for_carrier = reader_cancel.clone();
     let reader = tokio::spawn(async move {
-        carrier_reader_loop(reader_key, socket_stream, reader_events, reader_cancel).await;
+        carrier_reader_loop(
+            reader_key,
+            socket_stream,
+            reader_events,
+            reader_cancel,
+            warm_reading,
+        )
+        .await;
     });
     let writer_key = key.clone();
     let writer_events = events;
     let writer_cancel = cancellation;
+    // `close_carrier` cancels this first, which ends a filler write at once.
+    let writer_warm = warm_writing.map(|warm| (warm, reader_cancel_for_carrier.clone()));
     let writer_failure_announced = Arc::new(AtomicBool::new(false));
     let announced = Arc::clone(&writer_failure_announced);
     let writer = tokio::spawn(async move {
@@ -3062,10 +3091,10 @@ fn spawn_carrier(
             writer_events,
             writer_cancel,
             announced,
+            writer_warm,
         )
         .await;
     });
-    let _ = budget;
     Carrier {
         writer_failure_announced,
         key,
@@ -3119,6 +3148,7 @@ async fn carrier_reader_loop(
     stream: ClientStream,
     events: mpsc::Sender<ActorEvent>,
     cancellation: CancellationToken,
+    mut warm: Option<WarmReading>,
 ) {
     let mut stream = Watched::new(stream);
     let mut peer_closed = false;
@@ -3142,6 +3172,10 @@ async fn carrier_reader_loop(
                 peer_closed = true;
                 break;
             }
+            // Filler ends here. Invalid filler goes on to the actor, where
+            // it is refused like any malformed frame.
+            Some(Ok(Message::Binary(bytes)))
+                if warm.as_mut().is_some_and(|warm| warm.take(&bytes)) => {}
             Some(Ok(message)) => {
                 if !send_carrier_event(
                     &events,
@@ -3171,6 +3205,16 @@ async fn carrier_reader_loop(
     .await;
 }
 
+/// Why the writer loop went round.
+enum WriterTurn {
+    Cancelled,
+    Command(Option<CarrierCommand>),
+    WarmChanged(Result<(), tunnel_protocol::WarmError>),
+    Filler,
+}
+
+/// `warm` is set on a rotation candidate of a session that negotiated
+/// filler, with the token that is cancelled when this carrier closes.
 async fn carrier_writer_loop(
     key: CarrierKey,
     mut sink: ClientSink,
@@ -3178,20 +3222,81 @@ async fn carrier_writer_loop(
     events: mpsc::Sender<ActorEvent>,
     cancellation: CancellationToken,
     writer_failure_announced: Arc<AtomicBool>,
+    mut warm: Option<(WarmWriting, CancellationToken)>,
 ) {
     let mut explicit_close = false;
     loop {
-        let command = tokio::select! {
+        let wants_filler = warm
+            .as_ref()
+            .is_some_and(|(warm, closing)| warm.wants_write() && !closing.is_cancelled());
+        // Commands go before filler, and filler is one message per turn.
+        let turn = tokio::select! {
             biased;
-            _ = cancellation.cancelled() => {
-                let _ = tokio::time::timeout(M2_CLOSE_TIMEOUT, sink.close()).await;
+            _ = cancellation.cancelled() => WriterTurn::Cancelled,
+            command = receiver.recv() => WriterTurn::Command(command),
+            changed = async {
+                match warm.as_mut() {
+                    Some((warm, _)) => warm.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => WriterTurn::WarmChanged(changed),
+            () = std::future::ready(()), if wants_filler => WriterTurn::Filler,
+        };
+        let close_limit = if warm
+            .as_ref()
+            .is_some_and(|(warm, _)| warm.may_block_close())
+        {
+            WARM_CLOSE_LIMIT
+        } else {
+            M2_CLOSE_TIMEOUT
+        };
+        let command = match turn {
+            WriterTurn::Cancelled | WriterTurn::Command(None) => {
+                let _ = tokio::time::timeout(close_limit, sink.close()).await;
                 break;
             }
-            command = receiver.recv() => command,
-        };
-        let Some(command) = command else {
-            let _ = tokio::time::timeout(M2_CLOSE_TIMEOUT, sink.close()).await;
-            break;
+            WriterTurn::Command(Some(command)) => command,
+            WriterTurn::WarmChanged(Ok(())) => continue,
+            WriterTurn::WarmChanged(Err(_)) => {
+                // The reader could not tell that this ACK was wrong. It ends
+                // the session as the malformed frame that it is.
+                let closing = warm.as_ref().map_or(&cancellation, |(_, closing)| closing);
+                let _ = send_carrier_event(
+                    &events,
+                    ActorEvent::Data(CarrierEvent::Message {
+                        key: key.clone(),
+                        message: Box::new(CarrierMessage::Binary(Err(FrameError::InvalidMagic(
+                            tunnel_protocol::warm::WARM_MAGIC,
+                        )))),
+                    }),
+                    closing,
+                )
+                .await;
+                continue;
+            }
+            WriterTurn::Filler => {
+                let Some((warm, closing)) = warm.as_mut() else {
+                    continue;
+                };
+                match warm.write_one(&mut sink, closing).await {
+                    FillerWrite::Written => continue,
+                    // The actor is waiting for this task. Only drop.
+                    FillerWrite::Cancelled => return,
+                    FillerWrite::Failed => {
+                        let closing = closing.clone();
+                        drop(sink);
+                        send_writer_failure(
+                            key,
+                            receiver,
+                            events,
+                            closing,
+                            writer_failure_announced,
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            }
         };
         match command {
             CarrierCommand::Frame(mut frame) => {
@@ -3202,7 +3307,9 @@ async fn carrier_writer_loop(
                 )
                 .await;
                 match result {
-                    Ok(Ok(())) => {}
+                    // Real traffic uses the socket now, so filler is over for
+                    // good and this loop need not watch for it any more.
+                    Ok(Ok(())) => warm = None,
                     _ => {
                         send_writer_failure(
                             key,
@@ -3226,7 +3333,7 @@ async fn carrier_writer_loop(
             }
             CarrierCommand::Close(reply) => {
                 explicit_close = true;
-                let _ = tokio::time::timeout(M2_CLOSE_TIMEOUT, sink.close()).await;
+                let _ = tokio::time::timeout(close_limit, sink.close()).await;
                 let _ = reply.send(());
                 break;
             }
@@ -3260,7 +3367,15 @@ impl M2Actor {
 
     /// Signal each actual freeze edge, including a thaw within the same
     /// actor turn. Ordinary DATA and ACKs need no per-exchange watch update.
+    ///
+    /// Every freeze means that the handover has begun, or that the attempt or
+    /// the old socket is lost, so it also ends filler on the candidate.
     fn apply_admission(&mut self, event: AdmissionEvent) {
+        if matches!(event, AdmissionEvent::Freeze)
+            && let Some(warm) = self.candidate_warm.as_ref()
+        {
+            warm.apply(WarmEvent::Ended);
+        }
         let before = self.admission.writes_frozen();
         self.admission.apply(event);
         let frozen = self.admission.writes_frozen();
@@ -3772,6 +3887,7 @@ impl M2Actor {
             socket_receive_timeouts: self.socket_receive_timeouts,
             late_candidate_readiness_ignored: self.late_candidate_readiness_ignored,
             unneeded_resets: self.unneeded_resets,
+            candidate_warm: self.warm_totals.snapshot(),
             fs: self.fs_counters,
             open_refusals_sent: self.open_refusals_sent,
             recovery_attempt,
@@ -4968,10 +5084,33 @@ impl M2Actor {
             ControlMessage::RotateCandidateFailed(_) => Err(ClientError::Protocol(
                 "connector received a ROTATE_CANDIDATE_FAILED".to_owned(),
             )),
+            ControlMessage::RotateWarm(warm) => self.handle_rotate_warm(warm),
             // Only the device reports adapter outcomes; the owner never sends
             // RESULT_STATUS to a connector.
             ControlMessage::ResultStatus(_) => Err(ClientError::Protocol(
                 "connector received an unsolicited RESULT_STATUS".to_owned(),
+            )),
+        }
+    }
+
+    /// The owner allows filler on this attempt's candidate. The order waits
+    /// for the candidate if that is not installed yet. It has no effect after
+    /// the candidate closed or the handover began, nor when repeated.
+    fn handle_rotate_warm(&mut self, warm: RotateWarm) -> Result<(), ClientError> {
+        if !self.warms_candidates {
+            return Err(ClientError::Protocol(
+                "ROTATE_WARM was not negotiated for this session".to_owned(),
+            ));
+        }
+        match self.candidate_warm.as_ref() {
+            Some(candidate) if candidate.attempt() == &warm.attempt => {
+                candidate.apply(WarmEvent::Allowed {
+                    bytes_per_second: warm.bytes_per_second,
+                });
+                Ok(())
+            }
+            _ => Err(ClientError::Protocol(
+                "ROTATE_WARM attempt mismatch".to_owned(),
             )),
         }
     }
@@ -9516,6 +9655,9 @@ impl M2Actor {
             }
         };
         let pending_attempt = prepare.attempt.clone();
+        if !recovery && self.warms_candidates {
+            self.candidate_warm = Some(CandidateWarm::new(prepare.attempt.clone()));
+        }
         let pending_prepare_message_id = prepare.message_id.clone();
         self.rotation_prepare_message_id = Some(prepare.message_id.clone());
         self.phase_ids.clear();
@@ -9726,14 +9868,19 @@ impl M2Actor {
             ));
         }
         let (sink, stream) = super::split_device_socket(*socket);
+        let warm = self
+            .candidate_warm
+            .as_ref()
+            .filter(|warm| !recovery && warm.attempt() == &attempt)
+            .map(|warm| warm.halves(&self.warm_totals));
         let carrier = spawn_carrier(
             CarrierKey::new(attempt.new_generation, attempt.new_connection_id.clone()),
             sink,
             stream,
-            self.data_budget.clone(),
             self.events.clone(),
             self.cancellation.clone(),
             local_addr,
+            warm,
         );
         self.candidate = Some(carrier);
         if recovery {
@@ -11357,7 +11504,8 @@ impl M2Actor {
     /// upgraded and then could not route, and closed the socket without a
     /// frame, was noticed only at the candidate deadline.  The socket is
     /// polled here without waiting, on the deadline poll.  A relay sends
-    /// nothing on a candidate before the connector's own fences, so any
+    /// nothing on a candidate before the connector has handled `DATA_READY`
+    /// (its filler answers the connector's), so any
     /// frame other than a WebSocket ping or pong is treated as the loss of
     /// the candidate, not delivered.
     ///
@@ -11414,9 +11562,10 @@ impl M2Actor {
     /// handshake deadline (task rows E1-41, E1-51).
     ///
     /// Sent at most once an attempt, only where the owner's WELCOME listed
-    /// the feature, and only in `Preparing`: once the candidate is installed
-    /// and QUIESCE has begun the owner holds the candidate itself and sees
-    /// its close.  The caller has already closed the candidate locally, so
+    /// the feature, and only while the attempt can still be aborted, which is
+    /// until this connector handles COMMIT.  After QUIESCE the owner holds
+    /// the candidate too, but on a stalled path its close can be stuck
+    /// behind filler that was never read.  The caller has already closed the candidate locally, so
     /// the report is true when it is sent.  It is advisory: a full control
     /// queue drops it and the attempt is left to the owner's deadline, as it
     /// was before the message existed.
@@ -11429,7 +11578,10 @@ impl M2Actor {
             return Ok(());
         };
         if !self.reports_candidate_failure
-            || self.rotation.phase() != RotationPhase::Preparing
+            || !matches!(
+                self.rotation.phase(),
+                RotationPhase::Preparing | RotationPhase::Quiescing | RotationPhase::Draining
+            )
             || self.candidate_failure_reported.as_ref() == Some(attempt)
         {
             return Ok(());
@@ -11750,7 +11902,15 @@ impl M2Actor {
             // writer runs in `Retiring` too, so freeze it in every phase
             // rather than let an output reach the placeholder.
             self.apply_admission(AdmissionEvent::Freeze);
-            if !self.recovery_requested && self.rotation.phase() == RotationPhase::Active {
+            // `Preparing` is included because it can last for seconds while
+            // the candidate warms up. The owner may still hold the old
+            // socket, and this report can reach it before the close does.
+            if !self.recovery_requested
+                && matches!(
+                    self.rotation.phase(),
+                    RotationPhase::Active | RotationPhase::Preparing
+                )
+            {
                 self.recovery_requested = true;
                 let request = ControlMessage::RotateRequest(RotateRequest {
                     message_id: message_id(),
@@ -11980,6 +12140,8 @@ mod tests {
     use super::*;
     pub(super) mod c240_actor_loop;
     mod c240_queue_boundary;
+    #[path = "candidate_warm.rs"]
+    mod candidate_warm_tests;
     mod e1_31_forget_behind_refresh;
     mod forget_refresh;
     #[cfg(unix)]
@@ -12148,6 +12310,9 @@ mod tests {
             pending_candidate_close: None,
             reports_candidate_failure: false,
             candidate_failure_reported: None,
+            warms_candidates: false,
+            candidate_warm: None,
+            warm_totals: Arc::default(),
             recovery: None,
             completed_recovery: None,
             control_journal: None,
@@ -24983,11 +25148,9 @@ mod tests {
     }
 
     /// E1-41/E1-51: one attempt is reported once, whatever calls for it
-    /// again, and only while this connector still holds the attempt in
-    /// `Preparing`.  Past that the owner holds the candidate itself, or has
-    /// already decided.
+    /// again, and only while the attempt can still be aborted.
     #[tokio::test]
-    async fn a_candidate_failure_is_reported_once_an_attempt_and_only_while_preparing() {
+    async fn a_candidate_failure_is_reported_once_an_attempt_and_not_once_aborting() {
         let (mut actor, attempt, _active_receiver, mut control_receiver) =
             actor_with_a_dialling_candidate();
         actor.reports_candidate_failure = true;
@@ -25008,7 +25171,7 @@ mod tests {
         assert_eq!(reports[0].reason, "dial_failed");
 
         // A deadline loss is never reported, and nothing is reported once
-        // the attempt has left `Preparing`.
+        // the attempt is aborting.
         let (mut actor, attempt, _active_receiver, mut control_receiver) =
             actor_with_a_dialling_candidate();
         actor.reports_candidate_failure = true;
@@ -25023,7 +25186,7 @@ mod tests {
                 actor.now_ms(),
                 RecoveryReason::CandidateTransportLost,
             )
-            .expect("the attempt leaves Preparing");
+            .expect("the attempt aborts");
         actor
             .report_candidate_failure(&attempt, CandidateLoss::DialFailed)
             .expect("skipped");

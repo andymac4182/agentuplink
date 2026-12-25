@@ -1193,6 +1193,28 @@ pub struct RotateCandidateFailed {
     pub reason: String,
 }
 
+/// The feature a connector names in `HELLO` and an owner echoes in `WELCOME`
+/// when both handle [`RotateWarm`] and the filler in [`crate::warm`].
+pub const ROTATE_WARM_CANDIDATE_FEATURE: &str = "rotate-warm-candidate-v1";
+
+/// ROTATE_WARM asks the connector to send filler on this attempt's candidate
+/// before the rotation goes on, so that the new socket is already fast.
+///
+/// Owner to connector only, queued straight after `DATA_READY`, and only
+/// where [`ROTATE_WARM_CANDIDATE_FEATURE`] was negotiated.  It is not
+/// journaled and has no reply.  A connector ignores an exact repeat, and one
+/// that arrives after the candidate closed or its filler was stopped.
+/// Another attempt's identity is a protocol error.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RotateWarm {
+    pub message_id: String,
+    pub attempt: RotationAttemptIdentity,
+    /// The recent rate from the connector to the owner.  Zero is valid.
+    #[serde(with = "decimal_u64")]
+    pub bytes_per_second: u64,
+}
+
 /// STREAM_FORGET releases one terminal stream after final cursor evidence.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1806,6 +1828,11 @@ pub(crate) fn validate_rotate_candidate_failed(
         });
     }
     Ok(())
+}
+
+pub(crate) fn validate_rotate_warm(message: &RotateWarm) -> Result<(), ControlError> {
+    validate_id("message_id", &message.message_id)?;
+    message.attempt.validate()
 }
 
 pub(crate) fn validate_stream_forget(message: &StreamForget) -> Result<(), ControlError> {
@@ -2613,6 +2640,68 @@ mod tests {
         for extra in [r#","detail":"x"}"#, r#","reply_to":"prepare"}"#] {
             let grown = format!("{}{extra}", encoded.strip_suffix('}').expect("an object"));
             assert!(decode_control(grown.as_bytes()).is_err(), "{grown}");
+        }
+    }
+
+    #[test]
+    fn rotate_warm_round_trips_and_is_never_a_reply() {
+        for bytes_per_second in [0, 67_000_000, u64::MAX] {
+            let warm = ControlMessage::RotateWarm(RotateWarm {
+                message_id: "warm".to_owned(),
+                attempt: attempt(),
+                bytes_per_second,
+            });
+            let encoded = encode_control(&warm).expect("encodes");
+            let text = std::str::from_utf8(&encoded).expect("UTF-8");
+            assert!(text.starts_with(r#"{"type":"ROTATE_WARM","#), "{text}");
+            assert!(
+                text.ends_with(&format!(r#","bytes_per_second":"{bytes_per_second}"}}"#)),
+                "{text}"
+            );
+            assert_eq!(decode_control(&encoded).expect("decodes"), warm);
+            assert_eq!(warm.reply_to(), None);
+            assert_eq!(warm.message_id(), "warm");
+            assert_eq!(warm.kind_name(), "ROTATE_WARM");
+        }
+        let worst = ControlMessage::RotateWarm(RotateWarm {
+            message_id: "m".repeat(64),
+            attempt: worst_attempt(),
+            bytes_per_second: u64::MAX,
+        });
+        assert!(encode_control(&worst).expect("worst case encodes").len() < 1024);
+    }
+
+    #[test]
+    fn rotate_warm_refuses_bad_ids_and_fields() {
+        let good = RotateWarm {
+            message_id: "warm".to_owned(),
+            attempt: attempt(),
+            bytes_per_second: 1,
+        };
+        let no_id = RotateWarm {
+            message_id: String::new(),
+            ..good.clone()
+        };
+        let no_attempt = RotateWarm {
+            attempt: RotationAttemptIdentity::default(),
+            ..good.clone()
+        };
+        for bad in [no_id, no_attempt] {
+            assert!(encode_control(&ControlMessage::RotateWarm(bad)).is_err());
+        }
+        let encoded = encode_control(&ControlMessage::RotateWarm(good)).expect("encodes");
+        let encoded = String::from_utf8(encoded).expect("UTF-8");
+        let rate = r#""bytes_per_second":"1""#;
+        assert!(encoded.contains(rate), "{encoded}");
+        for bad in [
+            r#""bytes_per_second":"1","reply_to":"ready""#,
+            r#""bytes_per_second":"1","detail":"x""#,
+            r#""bytes_per_second":1"#,
+            r#""bytes_per_second":"-1""#,
+            r#""other":"1""#,
+        ] {
+            let text = encoded.replace(rate, bad);
+            assert!(decode_control(text.as_bytes()).is_err(), "{text}");
         }
     }
 

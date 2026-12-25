@@ -11,10 +11,13 @@
 //! The report is advice.  It carries no authority the deadline does not
 //! already have: the only thing it can bring forward is the abort of the
 //! attempt it names, and only while that attempt is the session's current
-//! one, published to the connector, still `Preparing`, with no candidate
-//! attached at the owner and no abort already sent.  Everything else is counted and ignored, and the
-//! deadline (`deadline_wake`) remains the fallback for a report that is
-//! lost, late or never sent.
+//! one, published to the connector, not yet committing, and with no abort
+//! already sent.  If the owner still holds the candidate's socket, the
+//! report is that socket's loss: the connector closed its end, but the close
+//! can be stuck behind unsent filler on a stalled path, or behind a peer
+//! hop.  Everything else is counted and ignored, and the deadline
+//! (`deadline_wake`) remains the fallback for a report that is lost, late or
+//! never sent.
 //!
 //! # Bound
 //!
@@ -38,8 +41,7 @@ pub(super) struct AttemptView<'a> {
     /// A retained-recovery episode is in progress; its candidates are the
     /// coordinator's to replace, not an ordinary rotation's to abort.
     pub(super) recovering: bool,
-    /// A candidate carrier is attached at the owner.  Its loss arrives as
-    /// its own physical close.
+    /// A candidate carrier is attached at the owner.
     pub(super) candidate_attached: bool,
     /// `ROTATE_ABORT` for this attempt was already queued.
     pub(super) abort_sent: bool,
@@ -59,11 +61,9 @@ pub(super) enum Ignored {
     OtherAttempt,
     /// The session is in retained recovery.
     Recovering,
-    /// The attempt is past `Preparing`: quiescing, committed, retiring, or
-    /// already aborting by the deadline.
+    /// The attempt is too far on: committing, retiring, or already aborting
+    /// by the deadline; or past `Preparing` without a candidate.
     NotPreparing,
-    /// The owner holds the candidate.
-    CandidateAttached,
     /// The abort was already sent: a duplicate report, or one that crossed
     /// the owner's own decision.
     AbortSent,
@@ -81,7 +81,6 @@ impl Ignored {
             Self::OtherAttempt => "other_attempt",
             Self::Recovering => "recovering",
             Self::NotPreparing => "not_preparing",
-            Self::CandidateAttached => "candidate_attached",
             Self::AbortSent => "abort_sent",
             Self::Unpublished => "unpublished",
             Self::Refused => "refused",
@@ -93,6 +92,8 @@ impl Ignored {
 pub(super) enum Decision {
     /// Abort the reported attempt now.
     Abort,
+    /// Treat the attached candidate as lost, which aborts the attempt.
+    DropCandidate,
     Ignore(Ignored),
 }
 
@@ -110,11 +111,17 @@ pub(super) fn decide(view: AttemptView<'_>, reported: &RotationAttemptIdentity) 
     if view.abort_sent {
         return Decision::Ignore(Ignored::AbortSent);
     }
+    // Until COMMIT is sent, losing the candidate only costs the attempt.
+    if view.candidate_attached
+        && matches!(
+            view.phase,
+            RotationPhase::Preparing | RotationPhase::Quiescing | RotationPhase::Draining
+        )
+    {
+        return Decision::DropCandidate;
+    }
     if view.phase != RotationPhase::Preparing {
         return Decision::Ignore(Ignored::NotPreparing);
-    }
-    if view.candidate_attached {
-        return Decision::Ignore(Ignored::CandidateAttached);
     }
     if !view.prepare_published {
         return Decision::Ignore(Ignored::Unpublished);
@@ -136,7 +143,7 @@ pub struct CandidateFailureReports {
 impl CandidateFailureReports {
     pub(super) fn record(&mut self, decision: Decision) {
         let counter = match decision {
-            Decision::Abort => &mut self.accepted,
+            Decision::Abort | Decision::DropCandidate => &mut self.accepted,
             Decision::Ignore(_) => &mut self.ignored,
         };
         *counter = counter.saturating_add(1);
@@ -261,16 +268,43 @@ mod tests {
     }
 
     #[test]
-    fn an_attached_candidate_and_a_recovery_episode_are_left_alone() {
+    fn an_attached_candidate_is_dropped_until_commit() {
         let current = attempt("rotation-2", "session");
-        let attached = AttemptView {
-            candidate_attached: true,
-            ..preparing(&current)
-        };
-        assert_eq!(
-            decide(attached, &current),
-            Decision::Ignore(Ignored::CandidateAttached)
-        );
+        for (phase, expected) in [
+            (RotationPhase::Preparing, Decision::DropCandidate),
+            (RotationPhase::Quiescing, Decision::DropCandidate),
+            (RotationPhase::Draining, Decision::DropCandidate),
+            (
+                RotationPhase::Committing,
+                Decision::Ignore(Ignored::NotPreparing),
+            ),
+            (
+                RotationPhase::Retiring,
+                Decision::Ignore(Ignored::NotPreparing),
+            ),
+        ] {
+            let attached = AttemptView {
+                phase,
+                candidate_attached: true,
+                ..preparing(&current)
+            };
+            assert_eq!(decide(attached, &current), expected, "{phase:?}");
+            let sent = AttemptView {
+                abort_sent: true,
+                ..attached
+            };
+            assert_eq!(decide(sent, &current), Decision::Ignore(Ignored::AbortSent));
+            let other = attempt("rotation-1", "session");
+            assert_eq!(
+                decide(attached, &other),
+                Decision::Ignore(Ignored::OtherAttempt)
+            );
+        }
+    }
+
+    #[test]
+    fn a_recovery_episode_is_left_alone() {
+        let current = attempt("rotation-2", "session");
         let recovering = AttemptView {
             recovering: true,
             ..preparing(&current)

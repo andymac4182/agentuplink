@@ -78,6 +78,10 @@ use crate::{
 #[path = "actor_candidate_failure.rs"]
 mod candidate_failure;
 pub use candidate_failure::CandidateFailureReports;
+#[path = "actor_warm.rs"]
+mod warm;
+pub use warm::WarmCandidateCounters;
+pub(crate) use warm::{DataPath, WarmCandidate, WarmLink};
 #[path = "actor_deadline_wake.rs"]
 mod deadline_wake;
 #[path = "actor_fleet_rotation.rs"]
@@ -3150,6 +3154,8 @@ pub(crate) struct ControlRegistration {
 pub(crate) struct DataRegistration {
     pub(crate) carrier: CarrierKey,
     pub(crate) rx: mpsc::Receiver<DataOutbound>,
+    /// Set only on a rotation candidate that is warmed.
+    pub(crate) warm: Option<WarmCandidate>,
     disconnecting: Arc<AtomicBool>,
 }
 
@@ -3188,6 +3194,9 @@ pub(crate) struct QueuePressure {
     data_refusals: AtomicU64,
     control_enqueued: AtomicU64,
     data_enqueued: AtomicU64,
+    /// Encoded data frame bytes, both ways. Filler is not counted.
+    data_enqueued_bytes: AtomicU64,
+    data_received_bytes: AtomicU64,
 }
 
 impl QueuePressure {
@@ -3221,8 +3230,23 @@ impl QueuePressure {
         self.control_enqueued.fetch_add(1, Ordering::AcqRel);
     }
 
-    fn record_data_enqueue(&self) {
+    fn record_data_enqueue(&self, bytes: usize) {
         self.data_enqueued.fetch_add(1, Ordering::AcqRel);
+        self.data_enqueued_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    fn record_data_received(&self, bytes: usize) {
+        self.data_received_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    fn byte_totals(&self, at_ms: u64) -> warm::ByteTotals {
+        warm::ByteTotals {
+            at_ms,
+            outbound: self.data_enqueued_bytes.load(Ordering::Relaxed),
+            inbound: self.data_received_bytes.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -4140,6 +4164,21 @@ impl DeviceSession {
             })
     }
 
+    /// Until when this session's attached candidate may still warm.
+    fn warm_deadline_ms(&self) -> Option<u64> {
+        let candidate = self.rotation.as_ref()?.candidate.as_ref()?;
+        self.warm.deadline_ms(&candidate.context.connection_id)
+    }
+
+    /// Whether this session counts towards
+    /// [`MAX_SCHEDULED_ROTATIONS_PREPARING`]. Warming has its own permits.
+    fn holds_preparing_slot(&self) -> bool {
+        self.rotation
+            .as_ref()
+            .is_some_and(|rotation| rotation.state.phase() == RotationPhase::Preparing)
+            && self.warm_deadline_ms().is_none()
+    }
+
     fn supports_data_recovery(&self) -> bool {
         self.profile.supports_rotation() && self.rotation.is_some()
     }
@@ -4869,6 +4908,8 @@ struct DeviceSession {
     /// send `ROTATE_CANDIDATE_FAILED`.  One arriving on any other session is
     /// a protocol violation.
     candidate_failure_reports: bool,
+    /// Warming of this session's rotation candidates.
+    warm: warm::SessionWarm,
     http_openings: Reservations,
     /// Both peers allow one large reply to use more of the shared pool.
     http_response_growth: bool,
@@ -4951,6 +4992,7 @@ enum Command {
     AttachData {
         identity: TlsIdentity,
         ticket: String,
+        path: DataPath,
         response: oneshot::Sender<Result<DataRegistration, RelayError>>,
     },
     InboundControl {
@@ -4962,6 +5004,8 @@ enum Command {
         prepared: Result<HeldFrame, &'static str>,
     },
     PollWriterBarrier(CarrierKey),
+    /// Both ramps on this rotation candidate have finished.
+    WarmReady(CarrierKey),
     DisconnectControl(SessionKey),
     DisconnectData(CarrierKey),
     DispatchEcho {
@@ -5018,6 +5062,7 @@ enum Command {
     AttachResolved {
         spki: String,
         ticket: Ticket,
+        path: DataPath,
         response: oneshot::Sender<Result<DataRegistration, RelayError>>,
         result: Box<AttachResolvedResult>,
     },
@@ -5194,6 +5239,7 @@ impl Command {
             }
             Self::InboundData { carrier, .. }
             | Self::PollWriterBarrier(carrier)
+            | Self::WarmReady(carrier)
             | Self::DisconnectData(carrier) => {
                 HttpMaintenanceScope::Session(carrier.session.scope())
             }
@@ -5552,6 +5598,29 @@ impl RelayHandle {
         self.parked_claims.load(Ordering::Acquire)
     }
 
+    /// Count `bytes` of data each way on the device's session, as if
+    /// they had been carried.
+    pub(crate) async fn count_data_bytes_for_test(
+        &self,
+        tenant_id: Uuid,
+        device_id: Uuid,
+        bytes: usize,
+    ) {
+        let key = DeviceScope::new(tenant_id, device_id);
+        let (done_tx, done_rx) = oneshot::channel();
+        self.tx
+            .send(Command::TestMutate(Box::new(move |actor| {
+                let session = actor.sessions.get(&key).expect("session");
+                let pressure = session.queue_budget.pressure();
+                pressure.record_data_enqueue(bytes);
+                pressure.record_data_received(bytes);
+                let _ = done_tx.send(());
+            })))
+            .await
+            .expect("actor accepts the test mutation");
+        done_rx.await.expect("the bytes were counted");
+    }
+
     /// Route-test hook (task row M6-C210): put `key`'s session into a frozen
     /// scheduled rotation attempt on the live actor, and wait until it is.
     pub(crate) async fn enter_rotation_freeze_for_test(&self, key: SessionKey) {
@@ -5707,6 +5776,7 @@ impl RelayHandle {
             node_fence,
             scheduled_rotations_deferred: 0,
             candidate_failure_reports: CandidateFailureReports::default(),
+            warm_fleet: warm::WarmFleet::default(),
             #[cfg(test)]
             preparing_scan_sessions: 0,
             actor_load,
@@ -5898,12 +5968,14 @@ impl RelayHandle {
         &self,
         identity: TlsIdentity,
         ticket: String,
+        path: DataPath,
     ) -> Result<DataRegistration, RelayError> {
         let (response, receiver) = oneshot::channel();
         self.tx
             .send(Command::AttachData {
                 identity,
                 ticket,
+                path,
                 response,
             })
             .await
@@ -5965,6 +6037,12 @@ impl RelayHandle {
     /// Called by the FIFO writer after sending every earlier frame.
     pub(crate) fn complete_writer_barrier(&self, carrier: &CarrierKey, done: oneshot::Sender<()>) {
         signal_writer_barrier(&self.tx, carrier, done);
+    }
+
+    /// Tell the actor that a candidate's ramps have finished. A full mailbox
+    /// must not stall the socket task; the maintenance tick finds out too.
+    pub(crate) fn warm_ready(&self, carrier: &CarrierKey) {
+        let _ = self.tx.try_send(Command::WarmReady(carrier.clone()));
     }
 
     pub(crate) async fn disconnect_data(&self, carrier: CarrierKey) -> bool {
@@ -7024,6 +7102,8 @@ struct RelayActor {
     /// E1-41/E1-51: what became of the `ROTATE_CANDIDATE_FAILED` reports
     /// received on sessions that negotiated them.
     candidate_failure_reports: CandidateFailureReports,
+    /// Permits and counters for warming rotation candidates.
+    warm_fleet: warm::WarmFleet,
     /// Sessions visited by [`RelayActor::rotations_preparing`], so a test
     /// can show the count is taken once a tick and not once a due session.
     #[cfg(test)]
@@ -7349,17 +7429,19 @@ impl RelayActor {
             Command::AttachData {
                 identity,
                 ticket,
+                path,
                 response,
             } => {
-                self.begin_attach_data(identity, ticket, response);
+                self.begin_attach_data(identity, ticket, path, response);
             }
             Command::AttachResolved {
                 spki,
                 ticket,
+                path,
                 response,
                 result,
             } => {
-                self.finish_attach_data(spki, ticket, response, *result)
+                self.finish_attach_data(spki, ticket, path, response, *result)
                     .await;
             }
             Command::AttachForwardedData {
@@ -7385,6 +7467,7 @@ impl RelayActor {
                 self.writer_barrier_wake_at(&carrier, monotonic_millis())
                     .await
             }
+            Command::WarmReady(carrier) => self.warm_ready(&carrier),
             Command::DisconnectControl(key) => self.disconnect_control(key).await,
             Command::DisconnectData(carrier) => self.disconnect_data(carrier).await,
             Command::DispatchEcho {
@@ -8221,6 +8304,10 @@ impl RelayActor {
             .features
             .iter()
             .any(|feature| feature == tunnel_protocol::ROTATE_CANDIDATE_FAILED_FEATURE);
+        let advertises_warm_candidate = hello
+            .features
+            .iter()
+            .any(|feature| feature == tunnel_protocol::ROTATE_WARM_CANDIDATE_FEATURE);
         let profile = if hello
             .features
             .iter()
@@ -8400,6 +8487,7 @@ impl RelayActor {
                 overlap_timeout_ms,
                 owner_fencing: cluster_profile,
                 candidate_failure_reports: advertises_candidate_failure,
+                warm_candidate: advertises_warm_candidate,
                 http_open_reservations,
                 http_open_256,
                 http_open_uploads,
@@ -8617,6 +8705,9 @@ impl RelayActor {
                 // Only the M2 WELCOME lists the feature back.
                 candidate_failure_reports: advertises_candidate_failure
                     && matches!(profile, RuntimeProfile::M2),
+                warm: warm::SessionWarm::new(
+                    advertises_warm_candidate && matches!(profile, RuntimeProfile::M2),
+                ),
             },
         );
         // The session now owns this exact token.  Its close path performs the
@@ -8664,6 +8755,7 @@ impl RelayActor {
         &mut self,
         identity: TlsIdentity,
         ticket_value: String,
+        path: DataPath,
         response: oneshot::Sender<Result<DataRegistration, RelayError>>,
     ) {
         if !matches!(identity.role(), CertificateRole::Device { .. }) {
@@ -8748,6 +8840,7 @@ impl RelayActor {
                 Command::AttachResolved {
                     spki,
                     ticket,
+                    path,
                     response,
                     result: Box::new(result),
                 },
@@ -8844,6 +8937,7 @@ impl RelayActor {
                 Command::AttachResolved {
                     spki,
                     ticket,
+                    path: DataPath::Forwarded,
                     response,
                     result: Box::new(result),
                 },
@@ -8856,6 +8950,7 @@ impl RelayActor {
         &mut self,
         spki: String,
         ticket: Ticket,
+        path: DataPath,
         response: oneshot::Sender<Result<DataRegistration, RelayError>>,
         result: AttachResolvedResult,
     ) {
@@ -8903,7 +8998,8 @@ impl RelayActor {
             let _ = response.send(Err(RelayError::Unauthorized));
             return;
         }
-        let result = self.attach_data_verified(spki, ticket.clone(), device_identity, owner_result);
+        let mut result =
+            self.attach_data_verified(spki, ticket.clone(), device_identity, owner_result);
         let should_start_recovery = result.is_ok()
             && matches!(
                 ticket.kind.candidate_purpose(),
@@ -8927,7 +9023,10 @@ impl RelayActor {
                 session_id: ticket.session_id.clone(),
                 epoch: ticket.epoch,
             };
-            self.begin_rotation_quiesce(&key);
+            let now_ms = monotonic_millis();
+            if let Ok(registration) = result.as_mut() {
+                self.rotation_candidate_attached(&key, path, registration, now_ms);
+            }
         }
         if should_start_recovery {
             let key = SessionKey {
@@ -9131,6 +9230,7 @@ impl RelayActor {
         Ok(DataRegistration {
             carrier,
             rx,
+            warm: None,
             disconnecting,
         })
     }
@@ -11612,11 +11712,12 @@ impl RelayActor {
                     Ok(permits) => {
                         let pressure = queue_budget.pressure();
                         for (permit, encoded) in permits.zip(encoded_chunks.drain(..)) {
+                            let bytes = encoded.len();
                             permit.send(DataOutbound::Binary(QueuedBytes::new(
                                 encoded,
                                 queue_budget.clone(),
                             )));
-                            pressure.record_data_enqueue();
+                            pressure.record_data_enqueue(bytes);
                         }
                         pressure.latch_data_depth(data_occupancy(data_tx).depth);
                     }
@@ -12392,7 +12493,8 @@ impl RelayActor {
 
     /// Sessions whose rotation is `Preparing`, scheduled or
     /// connector-requested: PREPARE is out, or its ticket is being issued,
-    /// and no candidate has attached. A session in this phase always fails
+    /// and no candidate has attached. A session that is warming its attached
+    /// candidate holds no slot. A session in this phase always fails
     /// only_authority_due and so appears in the tick's working set. Inspect
     /// it after progressing rotations. Refill wakes reuse the bounded set.
     fn rotations_preparing(&mut self, tick_keys: &[SessionKey]) -> HashSet<SessionKey> {
@@ -12404,8 +12506,7 @@ impl RelayActor {
             .iter()
             .filter(|key| {
                 self.session_for(key)
-                    .and_then(|session| session.rotation.as_ref())
-                    .is_some_and(|rotation| rotation.state.phase() == RotationPhase::Preparing)
+                    .is_some_and(DeviceSession::holds_preparing_slot)
             })
             .cloned()
             .collect()
@@ -12519,6 +12620,13 @@ impl RelayActor {
                 // the next policy tick will rescan and account for it.
                 self.scheduled_rotation_refill.invalidate();
             }
+            if let Some(session) = self.session_mut(key) {
+                let totals = session
+                    .queue_budget
+                    .pressure()
+                    .byte_totals(monotonic_millis());
+                session.warm.start = Some(totals);
+            }
             self.arm_handshake_deadline_wake(key);
         }
         started
@@ -12527,13 +12635,17 @@ impl RelayActor {
     /// Have the candidate handshake deadline of `key`'s attempt polled when
     /// it passes (see [`deadline_wake`]).  The pure machine started that
     /// clock at `prepare`, before any ticket or PREPARE, so the deadline is
-    /// read from it and not recomputed.
+    /// read from it and not recomputed.  While the candidate is warming its
+    /// warm deadline comes first; that wake arms this one again if needed.
     fn arm_handshake_deadline_wake(&mut self, key: &SessionKey) {
-        let Some(deadline_ms) = self
-            .session_for(key)
-            .and_then(|session| session.rotation.as_ref())
-            .and_then(|rotation| rotation.state.handshake_deadline_ms())
-        else {
+        let Some(deadline_ms) = self.session_for(key).and_then(|session| {
+            session.warm_deadline_ms().or_else(|| {
+                session
+                    .rotation
+                    .as_ref()
+                    .and_then(|rotation| rotation.state.handshake_deadline_ms())
+            })
+        }) else {
             return;
         };
         let remaining = Duration::from_millis(deadline_ms.saturating_sub(monotonic_millis()));
@@ -12581,11 +12693,18 @@ impl RelayActor {
             return;
         }
         for key in &due {
-            if self.session_for(key).is_none() {
+            let Some(session) = self.session_for(key) else {
                 continue;
+            };
+            let warming = session.warm_deadline_ms().is_some();
+            if warming {
+                self.quiesce_when_warm(key, now_ms);
             }
             if let Some(reason) = self.poll_recovery_and_rotation_deadline_at(key, now_ms) {
                 self.close_session(key, reason).await;
+            } else if warming {
+                // Still warming: this wake was for something earlier.
+                self.arm_handshake_deadline_wake(key);
             }
         }
         for key in &due {
@@ -13177,13 +13296,18 @@ impl RelayActor {
             // ROTATE_ABORTED for the abandoned attempt is rejected at the
             // session boundary because it names an attempt this session no
             // longer owns.
+            // PREPARING with its candidate attached is also covered: warming
+            // can hold that state for seconds before QUIESCE.
             let abandoned_rotation_attempt = if matches!(
                 rotation.state.phase(),
                 RotationPhase::Quiescing
                     | RotationPhase::Draining
                     | RotationPhase::Committing
                     | RotationPhase::Aborting
-            ) {
+            ) || (rotation.state.phase()
+                == RotationPhase::Preparing
+                && rotation.candidate.is_some())
+            {
                 rotation.attempt.clone()
             } else {
                 None
@@ -13288,6 +13412,7 @@ impl RelayActor {
             }));
             pending_rotation_attempt.or(abandoned_rotation_attempt)
         };
+        self.end_warming(key);
         // A data loss can coalesce a Preparing rotation into retained
         // recovery. That transition releases the scheduled PREPARING slot.
         self.scheduled_rotation_refill
@@ -13952,6 +14077,178 @@ impl RelayActor {
         }
     }
 
+    /// Freeze and drain onto the candidate that has just attached: at once,
+    /// or after it has been warmed.
+    fn rotation_candidate_attached(
+        &mut self,
+        key: &SessionKey,
+        path: DataPath,
+        registration: &mut DataRegistration,
+        now_ms: u64,
+    ) {
+        self.start_warming(key, path, registration, now_ms);
+        self.quiesce_when_warm(key, now_ms);
+    }
+
+    /// Decide whether the candidate that has just attached is warmed, and if
+    /// so tell the connector.  ROTATE_WARM goes out straight after the
+    /// DATA_READY that `attach_data_verified` queued.
+    fn start_warming(
+        &mut self,
+        key: &SessionKey,
+        path: DataPath,
+        registration: &mut DataRegistration,
+        now_ms: u64,
+    ) {
+        let (control, link) = warm::link(&self.warm_fleet.traffic);
+        match self.try_start_warming(key, path, control, now_ms) {
+            Ok(plan) => {
+                self.warm_fleet.count_started();
+                tracing::debug!(
+                    device_id = %key.device_id,
+                    session_id = %key.session_id,
+                    epoch = key.epoch,
+                    outbound_rate = plan.outbound_rate,
+                    inbound_rate = plan.inbound_rate,
+                    bound_ms = plan.bound_ms,
+                    phase = "rotation_warm_started",
+                );
+                self.scheduled_rotation_refill
+                    .remove_preparing(key, MAX_SCHEDULED_ROTATIONS_PREPARING);
+                self.arm_handshake_deadline_wake(key);
+                registration.warm = Some(WarmCandidate {
+                    bytes_per_second: plan.outbound_rate,
+                    link,
+                });
+            }
+            // The connector was not asked for filler, so its socket task
+            // treats any as a malformed frame.
+            Err(skip) => {
+                self.warm_fleet.count_skip(skip);
+                tracing::debug!(
+                    device_id = %key.device_id,
+                    session_id = %key.session_id,
+                    epoch = key.epoch,
+                    reason = skip.as_str(),
+                    phase = "rotation_warm_skipped",
+                );
+            }
+        }
+    }
+
+    fn try_start_warming(
+        &mut self,
+        key: &SessionKey,
+        path: DataPath,
+        control: warm::WarmControl,
+        now_ms: u64,
+    ) -> Result<warm::Plan, warm::Skip> {
+        let Some(session) = self
+            .sessions
+            .get_mut(&key.scope())
+            .filter(|session| session.key == *key)
+        else {
+            return Err(warm::Skip::NotNegotiated);
+        };
+        let handshake_left_ms = session
+            .rotation
+            .as_ref()
+            .and_then(|rotation| rotation.state.handshake_deadline_ms())
+            .map_or(0, |deadline_ms| deadline_ms.saturating_sub(now_ms));
+        let plan = warm::plan(warm::PlanView {
+            negotiated: session.warm.negotiated,
+            path,
+            start: session.warm.start.take(),
+            now: session.queue_budget.pressure().byte_totals(now_ms),
+            handshake_left_ms,
+        })?;
+        let attempt = session
+            .rotation
+            .as_ref()
+            .and_then(|rotation| rotation.attempt.clone())
+            .ok_or(warm::Skip::Time)?;
+        let deadline_ms = now_ms.saturating_add(plan.bound_ms);
+        if !self.warm_fleet.permits.try_take(key, now_ms, deadline_ms) {
+            return Err(warm::Skip::Permits);
+        }
+        let connection_id = attempt.new_connection_id.clone();
+        let queued = wire::encode_control_message(&wire::rotate_warm(attempt, plan.inbound_rate))
+            .is_ok_and(|encoded| {
+                queue_control(&session.control_tx, &session.queue_budget, encoded).is_ok()
+            });
+        if !queued {
+            self.warm_fleet.permits.release(key);
+            return Err(warm::Skip::ControlQueue);
+        }
+        session.warm.on_event(warm::WarmEvent::Start {
+            connection_id,
+            deadline_ms,
+            control,
+        });
+        Ok(plan)
+    }
+
+    /// The one gate in front of [`Self::begin_rotation_quiesce`]: do nothing
+    /// while the candidate is still warming.  Every caller may repeat it.
+    fn quiesce_when_warm(&mut self, key: &SessionKey, now_ms: u64) {
+        let Some(session) = self.session_mut(key) else {
+            return;
+        };
+        let end = session.warm.on_event(warm::WarmEvent::Poll { now_ms });
+        let ended = end.is_some();
+        if let Some(end) = end {
+            self.finish_warming(key, end);
+        }
+        if self
+            .session_for(key)
+            .is_some_and(|session| session.warm_deadline_ms().is_none())
+        {
+            self.begin_rotation_quiesce(key);
+            if ended {
+                // The session's one wake was the warm deadline's. This does
+                // nothing once QUIESCE is out.
+                self.arm_handshake_deadline_wake(key);
+            }
+        }
+    }
+
+    /// The socket task says both ramps have finished.  A message about any
+    /// other candidate than the attached one is stale.
+    fn warm_ready(&mut self, carrier: &CarrierKey) {
+        let attached = self.session_for(&carrier.session).is_some_and(|session| {
+            session
+                .rotation
+                .as_ref()
+                .and_then(|rotation| rotation.candidate.as_ref())
+                .is_some_and(|candidate| carrier.matches_context(&candidate.context))
+        });
+        if attached {
+            self.quiesce_when_warm(&carrier.session, monotonic_millis());
+        }
+    }
+
+    /// The candidate is going away: stop its filler, also in mid-write.
+    fn end_warming(&mut self, key: &SessionKey) {
+        if let Some(end) = self
+            .session_mut(key)
+            .and_then(|session| session.warm.on_event(warm::WarmEvent::End))
+        {
+            self.finish_warming(key, end);
+        }
+    }
+
+    fn finish_warming(&mut self, key: &SessionKey, end: warm::WarmEnd) {
+        self.warm_fleet.permits.release(key);
+        self.warm_fleet.count_end(end);
+        tracing::debug!(
+            device_id = %key.device_id,
+            session_id = %key.session_id,
+            epoch = key.epoch,
+            end = ?end,
+            phase = "rotation_warm_ended",
+        );
+    }
+
     fn begin_rotation_quiesce(&mut self, key: &SessionKey) {
         // FORGET shares the authenticated control FIFO with QUIESCE. If the
         // queue is full, leave the terminal entry in the roster and retry.
@@ -14070,6 +14367,10 @@ impl RelayActor {
         // The writer is frozen from here: what each HTTP stream sequenced so
         // far is exactly what lies below its fence.
         Self::capture_http_freeze(session);
+        let warm_end = session.warm.on_event(warm::WarmEvent::Quiesced);
+        if let Some(end) = warm_end {
+            self.finish_warming(key, end);
+        }
         self.scheduled_rotation_refill
             .remove_preparing(key, MAX_SCHEDULED_ROTATIONS_PREPARING);
     }
@@ -14903,6 +15204,8 @@ impl RelayActor {
             };
             let old = session.active_carrier.take();
             session.active_carrier = Some(candidate);
+            // QUIESCE already ended the warming; keep this socket.
+            let _ = session.warm.on_event(warm::WarmEvent::Promoted);
             session.generation = committed.attempt.new_generation;
             session.connection_id = committed.attempt.new_connection_id.clone();
             Self::prepare_receive_controls_on_commit(session);
@@ -15467,12 +15770,9 @@ impl RelayActor {
             Ok::<(), tunnel_protocol::rotation::RotationError>(())
         });
         if result.is_err() {
-            let still_preparing = self.session_for(key).is_some_and(|session| {
-                session
-                    .rotation
-                    .as_ref()
-                    .is_some_and(|rotation| rotation.state.phase() == RotationPhase::Preparing)
-            });
+            let still_preparing = self
+                .session_for(key)
+                .is_some_and(DeviceSession::holds_preparing_slot);
             self.scheduled_rotation_refill.reconcile_preparing(
                 key,
                 still_preparing,
@@ -15480,12 +15780,9 @@ impl RelayActor {
             );
             return false;
         }
-        let still_preparing = self.session_for(key).is_some_and(|session| {
-            session
-                .rotation
-                .as_ref()
-                .is_some_and(|rotation| rotation.state.phase() == RotationPhase::Preparing)
-        });
+        let still_preparing = self
+            .session_for(key)
+            .is_some_and(DeviceSession::holds_preparing_slot);
         self.scheduled_rotation_refill.reconcile_preparing(
             key,
             still_preparing,
@@ -15637,6 +15934,7 @@ impl RelayActor {
         }
         let now_ms = monotonic_millis();
         let mut decision = Decision::Ignore(Ignored::NoAttempt);
+        let mut candidate = None;
         let _ = self.with_rotation_mut(key, |_session, rotation| {
             decision = candidate_failure::decide(
                 AttemptView {
@@ -15649,6 +15947,13 @@ impl RelayActor {
                 },
                 &report.attempt,
             );
+            if decision == Decision::DropCandidate {
+                candidate = rotation.candidate.as_ref().map(|held| CarrierKey {
+                    session: key.clone(),
+                    generation: held.context.generation,
+                    connection_id: held.context.connection_id.clone(),
+                });
+            }
             if decision != Decision::Abort {
                 return Ok(());
             }
@@ -15678,6 +15983,19 @@ impl RelayActor {
                 );
                 self.emit_rotation_abort(key, CANDIDATE_FAILED_ABORT_REASON);
             }
+            Decision::DropCandidate => {
+                tracing::info!(
+                    device_id = %key.device_id,
+                    session_id = %key.session_id,
+                    epoch = key.epoch,
+                    reason = %report.reason,
+                    phase = "rotation_candidate_lost_reported",
+                );
+                // The same loss that the socket's own close would bring.
+                if let Some(candidate) = candidate {
+                    self.disconnect_data(candidate).await;
+                }
+            }
             Decision::Ignore(ignored) => {
                 tracing::debug!(
                     device_id = %key.device_id,
@@ -15694,6 +16012,7 @@ impl RelayActor {
     /// empty reply target is intentional: a timeout is an owner-generated
     /// decision and must not overwrite a cached FROZEN/DRAINED journal reply.
     fn emit_rotation_abort(&mut self, key: &SessionKey, reason: &str) {
+        self.end_warming(key);
         // The pure state has already moved out of Preparing before this
         // message is emitted. Free the scheduler slot immediately, even if
         // the abort itself has to wait on the bounded control queue.
@@ -17417,6 +17736,10 @@ impl RelayActor {
             ControlMessage::RotateCandidateFailed(report) => {
                 self.handle_rotate_candidate_failed(&key, report).await;
             }
+            ControlMessage::RotateWarm(_) => {
+                // Owner to connector only.
+                self.protocol_failure(&key, "UNEXPECTED_ROTATE_WARM").await;
+            }
             ControlMessage::RecoveryClosed(closed) => {
                 self.handle_recovery_closed(&key, closed).await;
             }
@@ -18931,6 +19254,10 @@ impl RelayActor {
         {
             return self.protocol_failure(&carrier.session, "STALE_DATA").await;
         }
+        session
+            .queue_budget
+            .pressure()
+            .record_data_received(tunnel_protocol::HEADER_LEN + frame.payload.len());
         // A finished unary echo still waiting for the ACK of the relay's FIN
         // stays known to that ACK even after a later stream's FORGET raised
         // the watermark past it; no other frame kind reaches a tombstone.
@@ -20280,7 +20607,7 @@ impl RelayActor {
                 // queue was full of an earlier terminal item. Retry the
                 // single PREPARING attempt from the actor tick; the phase and
                 // message IDs make this idempotent once QUIESCE is queued.
-                self.begin_rotation_quiesce(key);
+                self.quiesce_when_warm(key, monotonic_millis());
             }
             // Parked DATA before the terminals that wait behind it (M6-C190).
             if self.http_maintenance.is_writer_held_session(key) {
@@ -21012,6 +21339,7 @@ impl RelayActor {
         let mut candidate_abort: Option<(RotationAttemptIdentity, String, u64, usize)> = None;
         let mut candidate_failure = false;
         let mut candidate_lost_after_deadline = false;
+        let mut candidate_lost = false;
         // EC-061: stamps are allocated inside the session borrow, immediately
         // before the carrier registrations are cleared, and retained once the
         // borrow ends.  The retained order does not matter -- the sequence
@@ -21051,6 +21379,7 @@ impl RelayActor {
                 active_lost = true;
             }
             if candidate && let Some(rotation) = session.rotation.as_mut() {
+                candidate_lost = true;
                 // Every branch below clears `rotation.candidate`; stamp once,
                 // here, before any of them runs.
                 unregisters.push(Self::owner_unregister_event(
@@ -21189,6 +21518,9 @@ impl RelayActor {
         }
         for event in unregisters {
             self.retain_owner_unregister_event(event);
+        }
+        if candidate_lost {
+            self.end_warming(&key);
         }
         if active_lost
             && self.session_for(&key).is_some_and(|session| {
@@ -21349,6 +21681,7 @@ impl RelayActor {
         {
             return;
         }
+        self.end_warming(key);
         self.scheduled_rotation_refill
             .remove_preparing(key, MAX_SCHEDULED_ROTATIONS_PREPARING);
         self.rotation_phase_allocator.release(&key.scope());
@@ -22166,6 +22499,7 @@ impl RelayActor {
             control_registration_conflicts: self.control_registration_conflicts,
             scheduled_rotations_deferred: self.scheduled_rotations_deferred,
             candidate_failure_reports: self.candidate_failure_reports,
+            warm_candidates: self.warm_fleet.counters(),
             http_writer_parks: self.http_maintenance.writer_parks_total,
             http_writer_reparks: self.http_maintenance.writer_reparks_total,
             http_cancel_refusals: self.http_maintenance.cancel_refusals,
@@ -22822,6 +23156,7 @@ fn queue_sequence_update(
         budget.pressure().record_data_refusal();
         return false;
     }
+    let bytes = encoded.len();
     let queued = QueuedBytes::new(encoded, budget.clone());
     let Ok(permit) = sender.try_reserve() else {
         budget.pressure().record_data_refusal();
@@ -22834,7 +23169,7 @@ fn queue_sequence_update(
         return false;
     }
     permit.send(DataOutbound::Binary(queued));
-    budget.pressure().record_data_enqueue();
+    budget.pressure().record_data_enqueue(bytes);
     budget
         .pressure()
         .latch_data_depth(data_occupancy(sender).depth);
@@ -22938,6 +23273,7 @@ fn enqueue_data(
     budget: &QueueBudget,
     bytes: Vec<u8>,
 ) -> Result<(), QueueRefusal> {
+    let length = bytes.len();
     if let Err(error) = sender.try_send(DataOutbound::Binary(QueuedBytes::new(
         bytes,
         budget.clone(),
@@ -22949,7 +23285,7 @@ fn enqueue_data(
         });
     }
     let pressure = budget.pressure();
-    pressure.record_data_enqueue();
+    pressure.record_data_enqueue(length);
     pressure.latch_data_depth(data_occupancy(sender).depth);
     Ok(())
 }
@@ -25283,6 +25619,7 @@ mod stream_identity_tests {
                 crate::wire::M2_INITIAL_WINDOW_BYTES,
             ),
             candidate_failure_reports: false,
+            warm: Default::default(),
             http_openings: Default::default(),
             http_response_growth: false,
             http_reclaim: Default::default(),
@@ -25361,6 +25698,7 @@ mod stream_identity_tests {
             preparing_scan_sessions: 0,
             scheduled_rotations_deferred: 0,
             candidate_failure_reports: super::CandidateFailureReports::default(),
+            warm_fleet: Default::default(),
             actor_load: Arc::default(),
         };
         (
@@ -27417,6 +27755,7 @@ mod stream_identity_tests {
                         crate::wire::M2_INITIAL_WINDOW_BYTES,
                     ),
                     candidate_failure_reports: false,
+                    warm: Default::default(),
                     http_openings: Default::default(),
                     http_response_growth: false,
                     http_reclaim: Default::default(),
@@ -27462,6 +27801,7 @@ mod stream_identity_tests {
             disconnecting: Default::default(),
             carrier: carrier.clone(),
             rx: data_rx,
+            warm: None,
         };
         data_actor
             .send_data_registration(data_response, Ok(data_registration))
@@ -31764,6 +32104,7 @@ mod stream_identity_tests {
                 crate::wire::M2_INITIAL_WINDOW_BYTES,
             ),
             candidate_failure_reports: false,
+            warm: Default::default(),
             http_openings: Default::default(),
             http_response_growth: false,
             http_reclaim: Default::default(),
@@ -33176,7 +33517,12 @@ mod stream_identity_tests {
             ticket: &str,
         ) -> Option<Result<(), RelayError>> {
             let (response, answer) = oneshot::channel();
-            actor.begin_attach_data(identity.clone(), ticket.to_owned(), response);
+            actor.begin_attach_data(
+                identity.clone(),
+                ticket.to_owned(),
+                super::DataPath::WebSocket,
+                response,
+            );
             tokio::time::timeout(std::time::Duration::from_secs(1), answer)
                 .await
                 .ok()

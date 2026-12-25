@@ -2316,3 +2316,6 @@ async fn a_data_dial_refused_503_by_an_unready_relay_leaves_its_ticket_unredeeme
         .expect("the ready relay upgrades the redial");
     data_ready(&mut control).await;
 }
+
+#[path = "warm_tests.rs"]
+mod warm_tests;

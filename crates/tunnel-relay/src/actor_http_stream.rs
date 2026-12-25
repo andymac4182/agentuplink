@@ -864,11 +864,12 @@ pub(super) fn enqueue_http_chunk(
         http.observe_sequenced(&encoded[tunnel_protocol::HEADER_LEN..]);
         http.trace.head_writer_parked = false;
     }
+    let bytes = encoded.len();
     permit.send(DataOutbound::Binary(QueuedBytes::new(
         encoded,
         budget.clone(),
     )));
-    budget.pressure().record_data_enqueue();
+    budget.pressure().record_data_enqueue(bytes);
     budget
         .pressure()
         .latch_data_depth(data_occupancy(data_tx).depth);
