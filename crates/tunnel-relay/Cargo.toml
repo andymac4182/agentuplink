@@ -55,6 +55,7 @@ toml.workspace = true
 tunnel-fs-core = { path = "../tunnel-fs-core" }
 tunnel-fs-ninep = { path = "../tunnel-fs-ninep" }
 t3-connect-server = { path = "../t3-connect-server", optional = true }
+x509-parser = "0.18.1"
 
 [features]
 default = ["t3-connect"]
@@ -91,7 +92,6 @@ http-body-util = "0.1.5"
 # every target, including targets without the Unix enrollment command.
 rcgen.workspace = true
 time = "0.3.55"
-x509-parser = "0.18.1"
 tokio = { version = "1.54.2", features = ["test-util"] }
 # M6-C57: the provisioning gate's filesystem consumer opens the relay's 9P
 # WebSocket, as tunnel-test-harness's does, with the version already locked.
