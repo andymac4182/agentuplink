@@ -368,6 +368,8 @@ class ClusterTest(unittest.TestCase):
         self.assertIn("aws ssm start-session --region us-east-1 --target i-relay-a", out)
         self.assertIn(f"deploy/check-deployment.py --url https://demo.agentuplink.dev:8443 --expect {self.new}", out)
         self.assertIn("t3-connect.sh restore", out)
+        # The new relay is asked about the host's certificates before the old one stops.
+        self.assertLess(out.index("check-credentials --config"), out.index("systemctl restart agentuplink-relay"))
         self.assertEqual(self.calls("ssm send-command", "elbv2", "cloudformation deploy"), [])
 
     def test_demo_redeploy_names_missing_credentials_first(self) -> None:

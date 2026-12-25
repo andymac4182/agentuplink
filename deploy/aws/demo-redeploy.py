@@ -103,6 +103,9 @@ Ready. Nothing was changed. To redeploy the demo to {commit[:12]}:
      sh source/deploy/aws/t3-connect.sh backup
      sh source/deploy/aws/install-release.sh
      /opt/agentuplink/tunnel-relay --version        # must end: commit={commit}
+     (cd /etc/agentuplink && runuser -u au-relay -- /opt/agentuplink/tunnel-relay check-credentials --config /etc/agentuplink/relay/relay.toml)
+         # Must exit 0. The old relay is still running at this point. If a line says REFUSED, the new
+         # relay will not start with the host's certificates: do NOT restart; restore the backup (step 4).
      systemctl restart agentuplink-relay
      systemctl restart agentuplink-device
      systemctl restart agentuplink-replica
