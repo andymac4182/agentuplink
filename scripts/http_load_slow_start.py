@@ -52,10 +52,16 @@ def run_trial(command, archive, tag, seconds):
         return result
     except (RuntimeError, ValueError, subprocess.SubprocessError):
         return None
-    finally:
-        # A timeout stops the client, not always the container.
+
+
+def remove(command):
+    """A timeout stops the client, not always the container. True when nothing of it is left running."""
+    try:
         subprocess.run(["docker", "rm", "-f", command[command.index("--name") + 1]],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def start(options, image_id, inputs, archive):
@@ -89,14 +95,21 @@ def run(options, image_id, container, inputs):
                     print(f"Stopped at the time limit with {len(waiting) - index} trials left. Continue with --resume.")
                     return 3
                 load, began = round(os.getloadavg()[0], 2), time.monotonic()
-                result = run_trial(trial_command(container, manifest["imageId"], trial, manifest["cpus"]),
-                                   archive, trial["tag"], trial["seconds"])
+                command = trial_command(container, manifest["imageId"], trial, manifest["cpus"])
+                try:
+                    result = run_trial(command, archive, trial["tag"], trial["seconds"])
+                finally:
+                    removed = remove(command)
                 void += result is None
                 row = dict(tag=trial["tag"], hostLoad=load, tookSeconds=round(time.monotonic() - began, 1),
                            at=time.strftime("%Y-%m-%dT%H:%M:%S%z"), result=result)
                 output.write(json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n")
                 output.flush()
                 print(trial["tag"], describe(result), f"{row['tookSeconds']:.0f} s", flush=True)
+                if not removed:
+                    # It could still load the host during the next trial.
+                    print("Stopped, because Docker did not remove the last container. Remove it, then use --resume.")
+                    return 3
     print(f"Saved {options.out}" + (f" with {void} void trials. Repeat them with --resume." if void else ""))
     return int(void > 0)
 
