@@ -5108,3 +5108,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-26T04:36:26+10:00 | T3C-42 | new scope | Keep the session of an exit node from before T3C-40. |
 | 2026-12-26T04:36:26+10:00 | T3C-43 | new scope | Answer clearly while a relay does not know a new tenant yet. |
 | 2026-12-26T05:34:54+10:00 | T3C-40 | first completion | On macOS: 4,592 workspace and public Redis tests, Clippy, formatting, `verify`, `scripts/m7-harness-verify.sh`, `verify.mjs` twice, and the load with real T3 Code before and after. Not yet on GitHub. |
+| 2026-12-26T05:52:08+10:00 | T3C-38 | re-verification | Rebased on `3e8d95f`, on macOS: formatting, Clippy, 4,540 workspace tests, the 59 public-service tests with Redis, and `verify.mjs` against T3 Code `c7ce4ce1` passed. |
