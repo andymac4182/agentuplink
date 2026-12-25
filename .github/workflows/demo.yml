@@ -408,6 +408,7 @@ jobs:
           python3 -I -B deploy/aws/test-migrate-exit-node-groups.py
           python3 -I -B deploy/aws/test-enroll.py
           bash deploy/aws/test-enroll-bootstrap.sh
+          sh deploy/aws/test-survive-upgrades.sh
       - name: Run Node deployment portal contracts
         run: |
           set -euo pipefail

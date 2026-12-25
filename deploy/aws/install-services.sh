@@ -194,7 +194,7 @@ RestartSec=30
 RestartPreventExitStatus=2 3 9
 EOF
 
-systemctl daemon-reload
+sh "$src/survive-upgrades.sh"
 systemd-analyze verify agentuplink-redis.service agentuplink-status.service agentuplink-phone.service
 systemctl enable --now agentuplink-redis.service agentuplink-status.service agentuplink-phone.service
 sleep 2

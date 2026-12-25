@@ -633,6 +633,13 @@ node deploy/aws/verify-enrollment.cjs
   restarts both, takes it up again if `redis_restart_witness_path` is set as well
   and [the relay may write there](../../docs/operator.md#an-existing-server).
   `install-services.sh` does both, for a release from `59c81b64` or later.
+- An automatic package upgrade must not restart Redis and the relay together.
+  `survive-upgrades.sh` tells needrestart to leave Redis alone, has systemd
+  keep starting the relay instead of giving up after five tries, and raises the
+  relay's open-file limit to 4,096. `install-services.sh` runs it; on a host
+  set up before December 26, 2026 run `sh source/deploy/aws/survive-upgrades.sh`
+  once, as root. It restarts nothing. Restart Redis on purpose, with the relay
+  running, to give it a library that an upgrade replaced.
 - For a stopped instance, or a relay without that, first verify continuity. Follow the [operator recovery procedure](../../docs/operator.md) before
   rebinding. Never activate a fresh incarnation over a restored catalog.
 - If upgrading an older group catalog, do not edit Redis records or switch
