@@ -192,6 +192,23 @@ describe('a machine and an AI provider', { skip: REDIS_URL === undefined && 'TES
     }
   });
 
+  it('keeps two customers apart whose machines have the same name', async (t) => {
+    const { w, tokens, ask, running, provider, ann } = await begin(t);
+    provider.pauseMs = 100;
+    const id = await running(ann);
+    const { record } = await w.store.machine('acme', id) ?? assert.fail();
+    await w.store.save({ record: { ...record, tenant: 'bravo' }, expected: 0 });
+    const theirs = aiToken(SECRET, { origin: 'https://bravo.s1.example.com', account: 'ann', machine: id, expiresAt: w.now + 60_000 }, record.runningSince ?? 0);
+    const read = async (answer: Response) => (await answer.text().catch(() => 'cut')).includes('message_stop');
+    const both = async () => [read(await ask(tokens.get(id))), read(await ask(theirs, { tenant: 'bravo' }))];
+    assert.deepEqual(await Promise.all(await both()), [true, true]);
+    assert.deepEqual(provider.asked.map((it) => it.headers['x-api-key']), ['key-of-acme', 'key-of-bravo']);
+    const again = await both();
+    await sleep(150);
+    await w.manager.removeAiKey(w.admin('bravo'), 'anthropic');
+    assert.deepEqual(await Promise.all(again), [true, false]);
+  });
+
   it('uses a new key from the next question on, and says what is wrong with an old one', async (t) => {
     const { w, tokens, ask, running, provider, give, kind, ann } = await begin(t);
     const id = await running(ann);

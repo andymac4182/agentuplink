@@ -4,13 +4,16 @@ export type MachinesErrorCode =
   | 'invalid' | 'not_found' | 'forbidden' | 'not_set_up' | 'repository_not_allowed'
   | 'limit_reached' | 'budget_reached' | 'busy' | 'unsaved_work' | 'changed' | 'unsupported'
   | 'provider_refused' | 'provider_unavailable' | 'machines_exist' | 'unavailable'
-  | 'github_refused' | 'github_unavailable' | 'ai_refused' | 'ai_unavailable';
+  | 'github_refused' | 'github_unavailable' | 'ai_refused' | 'ai_unavailable'
+  | 'settings_outdated' | 'size_gone';
 
 const STATUS: Record<MachinesErrorCode, number> = {
   invalid: 400,
   not_found: 404,
   forbidden: 403,
   not_set_up: 409,
+  settings_outdated: 409,
+  size_gone: 409,
   repository_not_allowed: 403,
   limit_reached: 409,
   budget_reached: 409,
