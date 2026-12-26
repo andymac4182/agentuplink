@@ -406,7 +406,12 @@ impl Forwarder {
             let name = HeaderValue::from_static(Protocol::Tcp.upgrade_token());
             headers.insert(header::SEC_WEBSOCKET_PROTOCOL, name);
         }
-        let settings = WebSocketConfig::default().max_message_size(Some(1024 * 1024));
+        // One TLS record, as on the relay's side. The library fills the whole
+        // buffer with zeros before each read, and its default is 128 KiB. A
+        // larger message still gets the room it needs.
+        let settings = WebSocketConfig::default()
+            .read_buffer_size(16 * 1024)
+            .max_message_size(Some(1024 * 1024));
         match tokio_tungstenite::client_async_with_config(request, stream, Some(settings)).await {
             Ok((socket, _)) => Ok(socket),
             Err(tungstenite::Error::Http(answer)) => {
