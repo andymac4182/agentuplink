@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-26T16:45:18+10:00
+Last updated: 2026-12-26T16:51:58+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1673,6 +1673,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 | ID | Task | Status | Owner | Acceptance scope and evidence | Completed at |
 | --- | --- | --- | --- | --- | --- |
 | PERF-01 | Share bounded transport primitives and test fixtures with mount-rs. Reduce copying, owner lookups and Redis round trips. | in progress | Codex | [Scope and reruns](shared-mesh.md). Test all shared packages, both consumers, real Redis and delayed and impaired peer streams. Rerun the full workspace and hosted M7, rotation and adapter gates before carrying forward any affected historical verification. | — |
+| PERF-02 | Share raw 9P fields without changing either filesystem profile. | implemented awaiting verification | Codex | [Scope](shared-mesh.md). Re-encode the shared fixtures in both codecs at every split and run both package suites. Keep the profile-specific UTF-8 and qid checks. Rerun filesystem acceptance before renewing its historical verification. | — |
 
 ## Updating rules
 
@@ -5241,3 +5242,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-26T16:31:25+10:00 | CONN-01 | new scope | Let the owner of a device open TCP and UDP connections through it with HTTP CONNECT. Asked for by the owner. |
 | 2026-12-26T16:31:25+10:00 | CONN-02, CONN-03, CONN-04 | new scope | What CONN-01 leaves out: HTTP/3, the relay's HTTP proxy, and credentials for servers. |
 | 2026-12-26T16:45:18+10:00 | PERF-01 | new scope | Share tested mesh primitives, reduce redundant work and verify behavior across delayed peer paths. |
+| 2026-12-26T16:51:58+10:00 | PERF-02 | new scope | Factor out the common 9P byte layout and test the two adapters independently. |

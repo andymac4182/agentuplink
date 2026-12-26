@@ -18,7 +18,7 @@ use crate::error::{CodecError, StringField};
 pub const HEADER_LEN: usize = 7;
 
 /// The wire length of a `qid[13]`.
-pub const QID_LEN: usize = 13;
+pub const QID_LEN: usize = ninep_wire::QID_LEN;
 
 /// The reserved tag, used by `Tversion` and by nothing else.
 pub const NOTAG: u16 = 0xFFFF;
@@ -141,30 +141,22 @@ impl Default for Qid {
 /// A bounds-checked, allocation-free reader over one message body.
 #[derive(Clone, Debug)]
 pub struct Reader<'input> {
-    bytes: &'input [u8],
-    at: usize,
+    inner: ninep_wire::Reader<'input>,
 }
 
 impl<'input> Reader<'input> {
     /// Read from the whole of `bytes`.
     #[must_use]
     pub const fn new(bytes: &'input [u8]) -> Self {
-        Self { bytes, at: 0 }
+        Self {
+            inner: ninep_wire::Reader::new(bytes),
+        }
     }
 
     /// How many bytes remain unread.
     #[must_use]
     pub const fn remaining(&self) -> usize {
-        self.bytes.len() - self.at
-    }
-
-    fn take(&mut self, count: usize) -> Result<&'input [u8], CodecError> {
-        if self.remaining() < count {
-            return Err(CodecError::TruncatedBody);
-        }
-        let slice = &self.bytes[self.at..self.at + count];
-        self.at += count;
-        Ok(slice)
+        self.inner.remaining()
     }
 
     /// Read a `u8`.
@@ -172,7 +164,7 @@ impl<'input> Reader<'input> {
     /// # Errors
     /// [`CodecError::TruncatedBody`] if the body ended.
     pub fn u8(&mut self) -> Result<u8, CodecError> {
-        Ok(self.take(1)?[0])
+        self.inner.u8().ok_or(CodecError::TruncatedBody)
     }
 
     /// Read a little-endian `u16`.
@@ -180,8 +172,7 @@ impl<'input> Reader<'input> {
     /// # Errors
     /// [`CodecError::TruncatedBody`] if the body ended.
     pub fn u16(&mut self) -> Result<u16, CodecError> {
-        let bytes = self.take(2)?;
-        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+        self.inner.u16().ok_or(CodecError::TruncatedBody)
     }
 
     /// Read a little-endian `u32`.
@@ -189,8 +180,7 @@ impl<'input> Reader<'input> {
     /// # Errors
     /// [`CodecError::TruncatedBody`] if the body ended.
     pub fn u32(&mut self) -> Result<u32, CodecError> {
-        let bytes = self.take(4)?;
-        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        self.inner.u32().ok_or(CodecError::TruncatedBody)
     }
 
     /// Read a little-endian `u64`.
@@ -198,10 +188,7 @@ impl<'input> Reader<'input> {
     /// # Errors
     /// [`CodecError::TruncatedBody`] if the body ended.
     pub fn u64(&mut self) -> Result<u64, CodecError> {
-        let bytes = self.take(8)?;
-        let mut value = [0u8; 8];
-        value.copy_from_slice(bytes);
-        Ok(u64::from_le_bytes(value))
+        self.inner.u64().ok_or(CodecError::TruncatedBody)
     }
 
     /// Read a `string[s]`, **requiring valid UTF-8**.
@@ -229,7 +216,7 @@ impl<'input> Reader<'input> {
     /// [`CodecError::StringNotUtf8`] naming `field` for invalid UTF-8.
     pub fn string(&mut self, field: StringField) -> Result<&'input str, CodecError> {
         let len = usize::from(self.u16()?);
-        let bytes = self.take(len)?;
+        let bytes = self.raw(len)?;
         core::str::from_utf8(bytes).map_err(|_| CodecError::StringNotUtf8(field))
     }
 
@@ -241,7 +228,7 @@ impl<'input> Reader<'input> {
     /// # Errors
     /// [`CodecError::TruncatedBody`] if the body ended.
     pub fn raw(&mut self, count: usize) -> Result<&'input [u8], CodecError> {
-        self.take(count)
+        self.inner.raw(count).ok_or(CodecError::TruncatedBody)
     }
 
     /// Read a `qid[13]`.
@@ -279,45 +266,47 @@ impl<'input> Reader<'input> {
 /// An appending writer over a caller-owned buffer.
 #[derive(Debug)]
 pub struct Writer<'out> {
-    out: &'out mut Vec<u8>,
+    inner: ninep_wire::Writer<'out>,
 }
 
 impl<'out> Writer<'out> {
     /// Append to `out`.
     pub fn new(out: &'out mut Vec<u8>) -> Self {
-        Self { out }
+        Self {
+            inner: ninep_wire::Writer::new(out),
+        }
     }
 
     /// How many bytes have been written through this writer's buffer in total.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.out.len()
+        self.inner.len()
     }
 
     /// Whether the underlying buffer is empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.out.is_empty()
+        self.inner.is_empty()
     }
 
     /// Append a `u8`.
     pub fn u8(&mut self, value: u8) {
-        self.out.push(value);
+        self.inner.u8(value);
     }
 
     /// Append a little-endian `u16`.
     pub fn u16(&mut self, value: u16) {
-        self.out.extend_from_slice(&value.to_le_bytes());
+        self.inner.u16(value);
     }
 
     /// Append a little-endian `u32`.
     pub fn u32(&mut self, value: u32) {
-        self.out.extend_from_slice(&value.to_le_bytes());
+        self.inner.u32(value);
     }
 
     /// Append a little-endian `u64`.
     pub fn u64(&mut self, value: u64) {
-        self.out.extend_from_slice(&value.to_le_bytes());
+        self.inner.u64(value);
     }
 
     /// Append a `string[s]`.
@@ -328,21 +317,18 @@ impl<'out> Writer<'out> {
     /// # Errors
     /// [`CodecError::StringTooLong`] naming `field`.
     pub fn string(&mut self, field: StringField, value: &str) -> Result<(), CodecError> {
-        let len = u16::try_from(value.len()).map_err(|_| CodecError::StringTooLong(field))?;
-        self.u16(len);
-        self.out.extend_from_slice(value.as_bytes());
-        Ok(())
+        self.inner
+            .string(value)
+            .map_err(|_| CodecError::StringTooLong(field))
     }
 
     /// Append raw bytes with no length prefix.
     pub fn raw(&mut self, value: &[u8]) {
-        self.out.extend_from_slice(value);
+        self.inner.raw(value);
     }
 
     /// Append a `qid[13]`.
     pub fn qid(&mut self, qid: Qid) {
-        self.u8(qid.kind.bits());
-        self.u32(qid.version);
-        self.u64(qid.path);
+        self.inner.qid(qid.kind.bits(), qid.version, qid.path);
     }
 }

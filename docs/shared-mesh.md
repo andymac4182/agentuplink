@@ -1,6 +1,6 @@
 # Shared mesh components
 
-Agent Uplink owns three small workspace crates also usable from mount-rs
+Agent Uplink owns four small workspace crates also usable from mount-rs
 with Cargo Git dependencies pinned to an immutable revision. Keep their
 manifests independent of workspace inheritance and check the Rust 1.95
 consumer before advancing the pin. These packages are unpublished.
@@ -10,6 +10,7 @@ consumer before advancing the pin. These packages are unpublished.
 | `mesh-http` | Remove connection-specific headers, collect a bounded body, slice large owned records and reserve stream and connection bytes together. |
 | `mesh-transport` | Listener capacity, timeouts, overload decisions, request and socket counters, atomic pin snapshots and QUIC connection credit. |
 | `mesh-test-support` | Development fixtures for RESP framing and a loopback UDP path with delay, loss, payload limits and reordering. The optional `quic` feature checks initial receive credit. |
+| `ninep-wire` | Borrowed reads, little-endian fields, qid and counted string encoding. Each product keeps its own error, name and session policy. |
 
 ## Ownership and trust
 
@@ -43,6 +44,7 @@ Run the shared tests from this checkout.
 
 ```sh
 cargo test --locked -p mesh-http -p mesh-transport -p mesh-test-support --all-features
+cargo test --locked -p ninep-wire -p tunnel-fs-ninep
 ```
 
 When updating the pin, run the transport suites in both consumers, their
