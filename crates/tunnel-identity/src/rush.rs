@@ -24,12 +24,18 @@ use tokio::{sync::watch, time::Instant};
 
 /// So many start at any moment without a wait.
 const AT_ONCE: u64 = 64;
-/// The time between two handshakes: at first, at least and at most.  A relay
-/// that turns too many away is worse off than one that starts too many: they
-/// ask again, and asking costs both sides.
+/// The time between two handshakes, at first and at least.
 const FIRST: u64 = 1_000_000;
 const SHORTEST: u64 = 50_000;
-const LONGEST: u64 = 3_000_000;
+/// It is never longer than the processor needs for this many TLS handshakes.
+/// A connection costs about five with all that follows, so this is half of
+/// what the relay can do.  One that turns too many away is worse off than one
+/// that starts too many: they ask again, and asking costs both sides.
+const NEVER_SLOWER: u64 = 10;
+/// What a handshake is taken to cost before the first is over, and at most.
+/// Nobody learns it from those over QUIC, whose work is done elsewhere.
+const COSTS: u64 = 300_000;
+const MOST: u64 = 1_000_000;
 /// A task that runs this much after it was due shows that the relay is behind.
 const LATE: Duration = Duration::from_millis(100);
 /// Between two changes, so that a thousand late tasks count as one.
@@ -52,6 +58,9 @@ pub struct Rush {
     next: AtomicU64,
     between: AtomicU64,
     changed: AtomicU64,
+    /// What one costs the processor.
+    costs: AtomicU64,
+    cores: u64,
 }
 
 impl Rush {
@@ -61,6 +70,8 @@ impl Rush {
             next: AtomicU64::new(0),
             between: AtomicU64::new(FIRST),
             changed: AtomicU64::new(0),
+            costs: AtomicU64::new(COSTS),
+            cores: std::thread::available_parallelism().map_or(1, |cores| cores.get() as u64),
         }
     }
 
@@ -69,7 +80,7 @@ impl Rush {
         // So that the first few find times that were not used.
         u64::try_from(since)
             .unwrap_or(u64::MAX)
-            .saturating_add(AT_ONCE * LONGEST)
+            .saturating_add(AT_ONCE * MOST * NEVER_SLOWER)
     }
 
     /// Wait for the time to start a handshake that came at `came`.  `false`,
@@ -122,6 +133,37 @@ impl Rush {
         Some(Duration::from_nanos(taken.max(earliest).saturating_sub(at)))
     }
 
+    fn longest(&self) -> u64 {
+        let costs = self.costs.load(Relaxed);
+        (costs * NEVER_SLOWER / self.cores).max(SHORTEST)
+    }
+
+    /// Run one, and learn from it what they cost: the time in which it did not
+    /// wait for the other side.
+    pub async fn run<T, E>(&self, handshake: impl Future<Output = Result<T, E>>) -> Result<T, E> {
+        let mut handshake = std::pin::pin!(handshake);
+        let mut spent = Duration::ZERO;
+        let done = std::future::poll_fn(|context| {
+            let started = std::time::Instant::now();
+            let done = handshake.as_mut().poll(context);
+            spent += started.elapsed();
+            done
+        })
+        .await;
+        if done.is_ok() {
+            self.learn(u64::try_from(spent.as_nanos()).unwrap_or(MOST));
+        }
+        done
+    }
+
+    /// The quickest counts, because on a busy computer the others are
+    /// interrupted.  It is forgotten slowly, should the processor slow down.
+    fn learn(&self, spent: u64) {
+        let _ = self.costs.try_update(Relaxed, Relaxed, |costs| {
+            Some(spent.min(costs + costs / 256).min(MOST))
+        });
+    }
+
     /// Times move apart faster than together: a relay that is behind has to
     /// finish what it has started first.
     fn change(&self, now: Instant, late: bool) {
@@ -137,7 +179,7 @@ impl Rush {
                 between / 10 * 9
             };
             self.between
-                .store(between.clamp(SHORTEST, LONGEST), Relaxed);
+                .store(between.clamp(SHORTEST, self.longest()), Relaxed);
         }
     }
 }
@@ -247,6 +289,32 @@ mod tests {
         assert!(came.elapsed() > Duration::from_millis(400));
     }
 
+    #[tokio::test]
+    async fn the_pace_never_falls_far_below_what_the_processor_can_do() {
+        let mut rush = Rush::new();
+        rush.cores = 4;
+        assert_eq!(rush.longest(), COSTS * NEVER_SLOWER / 4);
+        // A computer that costs 200 us, and is interrupted now and then.
+        for n in 0..1_000 {
+            rush.learn(if n % 5 == 0 { 30_000_000 } else { 200_000 });
+        }
+        assert!((500_000..502_000).contains(&rush.longest()));
+        // It has slowed down.
+        for _ in 0..2_000 {
+            rush.learn(800_000);
+        }
+        assert_eq!(rush.longest(), 2_000_000);
+        // Whoever fails tells nothing.  The wait for the other side is none.
+        let failed: Result<(), ()> = rush.run(async { Err(()) }).await;
+        assert!(failed.is_err() && rush.costs.load(Relaxed) == 800_000);
+        let slow = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok::<_, ()>(())
+        };
+        rush.run(slow).await.unwrap();
+        assert!(rush.costs.load(Relaxed) < 800_000);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_second_connection_is_expected_once() {
         let due = Expected::default();
@@ -274,7 +342,7 @@ mod tests {
             let came = Instant::now().checked_sub(LATE).unwrap();
             rush.reserve(Instant::now(), came + PATIENCE, true);
         }
-        assert_eq!(rush.between.load(Relaxed), LONGEST);
+        assert_eq!(rush.between.load(Relaxed), rush.longest());
         // One that came too long ago is not started for nobody.
         let came = Instant::now().checked_sub(PATIENCE * 2).unwrap();
         assert!(!rush.may_start(came, PATIENCE).await);

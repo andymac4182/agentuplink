@@ -481,7 +481,7 @@ async fn to_connect(
     if !may_start().await {
         return;
     }
-    let handshake = TlsAcceptor::from(tls).accept(socket);
+    let handshake = HANDSHAKES.run(TlsAcceptor::from(tls).accept(socket));
     let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await else {
         return;
     };
@@ -527,7 +527,7 @@ async fn connection(
     if !may_start().await {
         return;
     }
-    let handshake = TlsAcceptor::from(tls).accept(socket);
+    let handshake = HANDSHAKES.run(TlsAcceptor::from(tls).accept(socket));
     let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await else {
         return;
     };

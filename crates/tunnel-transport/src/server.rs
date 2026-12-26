@@ -1008,7 +1008,10 @@ async fn accept_tls<IO>(
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let handshake = timeout(timeouts.handshake_timeout, acceptor.accept(stream));
+    let handshake = timeout(
+        timeouts.handshake_timeout,
+        HANDSHAKES.run(acceptor.accept(stream)),
+    );
     match tokio::select! {
         _ = cancel.cancelled() => return None,
         result = handshake => result,
