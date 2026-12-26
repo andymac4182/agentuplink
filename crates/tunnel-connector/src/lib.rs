@@ -31,7 +31,7 @@ pub use io::{BoxError, ReadBody, TunnelIo, WriteBody, reader_body, write_channel
 pub use profile::{
     MAX_ORIGIN_BYTES, ORIGIN_PATH, PROFILE_ID, STREAM_DEADLINE, STREAM_PATH, bridge_config, profile,
 };
-pub use ticket::{DoorKey, TICKET_DAYS, TICKET_HEADER, TICKET_LEN, Ticket};
+pub use ticket::{Door, DoorKey, MOST_REFUSED, TICKET_DAYS, TICKET_HEADER, TICKET_LEN, Ticket};
 pub use token::{ConnectorToken, ConnectorTokenError, LoopbackOrigin, OriginError, SECRET_LEN};
 
 /// Bind a UDP socket for either end of a CONNECT-UDP forwarding path.
@@ -75,16 +75,10 @@ async fn a_full_ipv4_datagram_fits_the_forwarding_socket() {
 pub const ENROLL_PATH: &str = "/agentuplink/connectors";
 
 /// `PUT`, after [`ENROLL_PATH`] and `{tunnel_id}`, with the same credential
-/// and a [`DoorKeyRequest`]: what the relay is to know the tickets of this
+/// and a [`Door`]: what the relay is to know the tickets of this
 /// device's apps by ([`Ticket`]).  Not a part of joining, which ends what is
 /// open.  A relay that knows no tickets has no such path.
 pub const DOOR_KEY_PATH: &str = "/door-key";
-
-#[derive(Debug, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DoorKeyRequest {
-    pub door_key: DoorKey,
-}
 
 /// What a connector sends when it joins.
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]

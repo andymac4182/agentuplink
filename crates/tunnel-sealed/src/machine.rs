@@ -15,7 +15,7 @@ use tokio::{
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_tungstenite::tungstenite::handshake;
-use tunnel_connector::{DoorKey, LoopbackOrigin, TICKET_DAYS};
+use tunnel_connector::{Door, LoopbackOrigin};
 
 use crate::{
     ALPN, Answer, Approved, EXPORTER, FIRST, FIRST_READ, Fingerprint, Hello, Refusal, Store,
@@ -154,11 +154,11 @@ impl Machine {
             .map_err(io::Error::other)?
     }
 
-    /// What this machine makes tickets with, for its relay to know.
+    /// What the relay is to know the tickets of this machine's apps by.
     ///
     /// # Errors
     /// Files that cannot be used.
-    pub async fn door(&self) -> io::Result<DoorKey> {
+    pub async fn door(&self) -> io::Result<Door> {
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || store.door())
             .await
@@ -166,13 +166,14 @@ impl Machine {
     }
 
     /// None when they cannot be made now: an app can do without.
-    async fn tickets(&self) -> Vec<String> {
-        let Ok(door) = self.door().await else {
-            return Vec::new();
-        };
-        let ticket = |_| door.ticket(TICKET_DAYS).ok();
-        let tickets = (0..TICKETS).filter_map(ticket);
-        tickets.map(|it| URL_SAFE_NO_PAD.encode(it)).collect()
+    async fn tickets(&self, app: Fingerprint) -> Vec<String> {
+        let store = self.store.clone();
+        let made = tokio::task::spawn_blocking(move || store.tickets(app, TICKETS)).await;
+        let tickets = made.ok().and_then(Result::ok).unwrap_or_default();
+        tickets
+            .iter()
+            .map(|it| URL_SAFE_NO_PAD.encode(it))
+            .collect()
     }
 
     /// Serve one connection that begins with a request for the WebSocket at
@@ -310,9 +311,9 @@ impl Machine {
         let unpacks = hello.zstd;
         let app = self.check(&exported, hello).await;
         let answer = match app {
-            Ok(_) => Answer::Welcome {
+            Ok(app) => Answer::Welcome {
                 zstd: true,
-                tickets: self.tickets().await,
+                tickets: self.tickets(app).await,
             },
             Err(why) => Answer::Refused { why },
         };

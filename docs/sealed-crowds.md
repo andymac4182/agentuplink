@@ -22,9 +22,10 @@ stranger's exchange ends for it.
    `PUT /agentuplink/connectors/{tunnel_id}/door-key`, under its connector token, when it connects, when the key
    changes and once a week. The relay keeps it for 60 days, where every relay of a deployment finds it. It is no part of
    joining, because joining again ends what is open.
-2. A **ticket** is 16 bytes: `day || random || MAC`. `day` is the last day it is good, as two bytes counted from 1970.
-   `random` is four bytes. `MAC` is the first ten bytes of
-   `HMAC-SHA256(door key, "agentuplink-sealed-ticket-0\0" || day || random)`.
+2. A **ticket** is 16 bytes: `day || random || mark || MAC`. `day` is the last day it is good, as two bytes counted from
+   1970. `random` is two bytes. `mark` is the first two bytes of an HMAC over them, under a key for each app that only the
+   machine has, so to everyone else it is random too. `MAC` is the first ten bytes of
+   `HMAC-SHA256(door key, "agentuplink-sealed-ticket-0\0" || day || random || mark)`.
 3. An app gets eight new ones inside each sealed connection, with `welcome`. They are good for 30 days.
 4. The first 16 of a link's 32 secret bytes are a ticket too, so that a new device can come in during an attack. Links
    look as before. The relay may see that half, and [the other half is enough alone](#what-is-left-of-a-links-secret).
@@ -32,8 +33,12 @@ stranger's exchange ends for it.
    `X-Sealed-Ticket`, and never with the same one twice. The one of a link can be shown again for as long as the link
    lasts.
 6. The relay checks it against the door key and takes it off the request. A bad one or none changes nothing.
-7. Removing an app changes the door key. The relay hears of that within seconds, and tickets from before are worth
-   nothing. The other apps get new ones when they next connect.
+7. **One ticket is worth two places at once** at most, of the 16. An app shows each once, and a link's may be shown again
+   while the relay still counts a broken connection. More with the same ticket are strangers like any other.
+8. **Removing an app takes back its tickets, and nobody else's.** The machine tells the relay the removed app's mark key,
+   with the door key, within seconds. The relay then knows that app's tickets by their marks and refuses them, for as long
+   as they would be good. An app that is away meanwhile keeps its own, and comes in with them. Only after 64 removals
+   within 32 days does the machine change the door key, and then each app needs to come in once for new tickets.
 
 ### Whose place is taken back
 
@@ -65,7 +70,11 @@ to an app of another tenant.
 ## What it does and doesn't change
 
 - **What the relay learns:** that a request comes from an app or a link that the machine knows, and only while the machine
-  is full. Not which one: it never saw the ticket being given, no two are alike, and a day says little about when.
+  is full. Not which one. It never saw the ticket being given, and each says something else.
+- **What the relay can still link:** two visits of one app by what it sees without tickets as well, such as the network
+  address and the times. By tickets only this: the day in a ticket says on which day the app got it, so at a machine that
+  few apps used that day it narrows the choice. A link's ticket is the same each time, for the minutes that a link lasts.
+  And once an app is removed, the relay can tell which of the tickets it saw were that app's.
 - **What a ticket opens:** nothing. The machine never looks at it, and an app still has to prove its key.
 - **Who can misuse one:** the relay and what stands before it, which can refuse service anyway. And an approved app, which
   can take all 16. Its owner can remove it.

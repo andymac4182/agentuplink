@@ -12,8 +12,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tunnel_connector::{
-    ConnectorConfiguration, ConnectorToken, DOOR_KEY_PATH, DoorKey, DoorKeyRequest, ENROLL_PATH,
-    EnrollRequest, HTTP_PROXY, enrollment_bearer,
+    ConnectorConfiguration, ConnectorToken, DOOR_KEY_PATH, Door, ENROLL_PATH, EnrollRequest,
+    HTTP_PROXY, enrollment_bearer,
 };
 use url::Url;
 
@@ -181,15 +181,14 @@ pub(super) async fn join(
     Err(refusal(status))
 }
 
-/// Have the relay know the tickets of this device's apps by `door_key`.
-pub(super) async fn tell_door_key(
+/// Have the relay know the tickets of this device's apps by `door`.
+pub(super) async fn tell_door(
     token: &ConnectorToken,
-    door_key: DoorKey,
+    door: &Door,
     tls: Arc<rustls::ClientConfig>,
     proxy: Option<(String, u16)>,
 ) -> Result<(), JoinError> {
-    let body = serde_json::to_vec(&DoorKeyRequest { door_key })
-        .map_err(|error| unavailable("door key", error))?;
+    let body = serde_json::to_vec(door).map_err(|error| unavailable("door key", error))?;
     let request = by_token(Method::PUT, token, DOOR_KEY_PATH);
     match send(&token.server, request, body, tls, proxy).await? {
         // One from before there were tickets has nothing to remember.

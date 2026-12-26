@@ -22,7 +22,7 @@ use tokio::{
     time::timeout,
 };
 use tokio_util::task::AbortOnDropHandle;
-use tunnel_connector::{DoorKey, LoopbackOrigin, TunnelIo, write_channel};
+use tunnel_connector::{Door, LoopbackOrigin, TunnelIo, write_channel};
 use tunnel_http_bridge::ChannelBody;
 use tunnel_sealed::{Machine, PATH, Store};
 
@@ -113,15 +113,15 @@ impl Sealed {
         Ok(())
     }
 
-    /// What this machine makes its apps' tickets with, once that is another
-    /// one than what the relay was `told`, or once that is long ago.
-    pub(super) async fn door_key_to_tell(&self, told: Option<&(DoorKey, Instant)>) -> DoorKey {
+    /// What the relay is to know this machine's tickets by, once that is
+    /// something else than what it was `told`, or once that is long ago.
+    pub(super) async fn door_to_tell(&self, told: Option<&(Door, Instant)>) -> Door {
         loop {
             let known = told.filter(|(_, at)| at.elapsed() < TELL_AGAIN);
-            if let Ok(key) = self.machine.door().await
-                && known.is_none_or(|(known, _)| *known != key)
+            if let Ok(door) = self.machine.door().await
+                && known.is_none_or(|(known, _)| *known != door)
             {
-                return key;
+                return door;
             }
             tokio::time::sleep(CHECK_DOOR).await;
         }

@@ -321,7 +321,7 @@ impl Connector {
             origin: origin.url(),
         });
 
-        let telling = self.tell_door_key(shared, through);
+        let telling = self.tell_door(shared, through);
         let mut telling = std::pin::pin!(telling);
         let mut readiness = connection.readiness();
         loop {
@@ -343,20 +343,19 @@ impl Connector {
         }
     }
 
-    /// Keep the relay told what this machine makes its apps' tickets with, for
-    /// as long as it is polled.  Without that apps come in as ever, but for
+    /// Keep the relay told what to know this machine's tickets by, for as long
+    /// as it is polled.  Without that apps come in as ever, but for
     /// when strangers have all places.
-    async fn tell_door_key(&self, shared: &Shared, through: Option<(String, u16)>) {
+    async fn tell_door(&self, shared: &Shared, through: Option<(String, u16)>) {
         let Some(sealed) = &shared.sealed else {
             return std::future::pending().await;
         };
         let mut told = None;
         loop {
-            let key = sealed.door_key_to_tell(told.as_ref()).await;
-            let telling =
-                join::tell_door_key(&self.token, key.clone(), self.tls.clone(), through.clone());
+            let door = sealed.door_to_tell(told.as_ref()).await;
+            let telling = join::tell_door(&self.token, &door, self.tls.clone(), through.clone());
             match telling.await {
-                Ok(()) => told = Some((key, Instant::now())),
+                Ok(()) => told = Some((door, Instant::now())),
                 Err(_) => tokio::time::sleep(sealed::TRY_AGAIN).await,
             }
         }

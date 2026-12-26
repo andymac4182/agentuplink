@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Full};
-use tunnel_connector::DoorKey;
+use tokio::io::AsyncReadExt;
+use tunnel_connector::{DoorKey, TICKET_HEADER};
 use tunnel_sealed::{
     Invite, Store,
     app::{self, AppKey, Connection},
@@ -102,7 +103,6 @@ async fn crowd(scene: &Scene) -> Vec<Client> {
 
 /// How many of them still hear of the service.
 async fn left(crowd: &mut [Client]) -> usize {
-    use tokio::io::AsyncReadExt;
     let listens = crowd.iter_mut().map(|client| async move {
         let listening = async {
             // What came before it ended is still to be read.
@@ -177,7 +177,7 @@ async fn a_ticket_that_is_not_the_machines_is_worth_nothing() {
     let mut crowd = crowd(&scene).await;
     let of_another = {
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-        let ticket = DoorKey::generate().and_then(|door| door.ticket(30));
+        let ticket = DoorKey::generate().and_then(|door| door.ticket(30, &door));
         URL_SAFE_NO_PAD.encode(ticket.expect("a ticket"))
     };
     let own = &app.tickets[0];
@@ -191,25 +191,48 @@ async fn a_ticket_that_is_not_the_machines_is_worth_nothing() {
 
     // The relay hears of a removed app within seconds.
     let mut still_open = app.comes_back(&scene).await;
+    let from_before = app.tickets.clone();
     let id = removed.key.id();
     assert!(store(&scene).remove(id).expect("files"));
     tokio::time::sleep(Duration::from_secs(7)).await;
     let refused = open(&scene, &removed.key, None, Some(&removed.tickets[0])).await;
     assert!(app::no_place_left(&refused.expect_err("nobody's ticket")));
-    // Nothing that is open ends for it, and the next tickets are good.
+    // Nothing that is open ends for it.  And whoever was away meanwhile comes
+    // in with what it had, though the crowd is still there.
     use_it(&mut still_open).await;
-    drop((crowd, still_open));
-    app.tickets.clear();
-    let started = Instant::now();
-    while app.tickets.is_empty() {
-        assert!(started.elapsed() < Duration::from_secs(10));
-        if let Ok(mut connection) = open(&scene, &app.key, None, None).await {
-            app.tickets = use_it(&mut connection).await;
-        }
-    }
-    // Until what was open is gone.
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let _crowd = self::crowd(&scene).await;
+    app.tickets = from_before;
     app.comes_back(&scene).await;
+    scene.running.stop().await;
+}
+
+/// Whoever shows one ticket many times, and never says who it is, leaves room
+/// for the other apps.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn one_ticket_many_times_keeps_no_other_app_out() {
+    let scene = Scene::with(true).await;
+    let (one, mut other) = (App::new(&scene).await, App::new(&scene).await);
+    let mut crowd = crowd(&scene).await;
+    let request = SOCKET.replacen("/socket", tunnel_sealed::PATH, 1).replacen(
+        "\r\n",
+        &format!("\r\n{TICKET_HEADER}: {}\r\n", one.tickets[0]),
+        1,
+    );
+    let shows = (0..KEPT).map(|number| {
+        let from = [127, 0, 4, u8::try_from(number + 1).expect("small")];
+        let (scene, request) = (&scene, &request);
+        async move {
+            let mut client = scene.asks(from, request).await;
+            let mut answer = [0; 12];
+            client.read_exact(&mut answer).await.expect("an answer");
+            (answer == *b"HTTP/1.1 101", client)
+        }
+    });
+    let silent = futures_util::future::join_all(shows).await;
+    assert_eq!(silent.iter().filter(|(let_in, _)| *let_in).count(), 2);
+    let mut connection = other.comes_back(&scene).await;
+    use_it(&mut connection).await;
+    assert_eq!(left(&mut crowd).await, PLACES - 3);
+    drop(silent);
     scene.running.stop().await;
 }

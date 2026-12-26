@@ -60,7 +60,9 @@ impl Invite {
     ) -> Result<Self, InviteError> {
         let mut secret = Zeroizing::new([0; SECRET_LEN]);
         rand::fill(&mut *secret).map_err(|_| InviteError)?;
-        let ticket = door.ticket(1).map_err(|_| InviteError)?;
+        // No app has it yet that could be removed.
+        let nobodys = DoorKey::generate().map_err(|_| InviteError)?;
+        let ticket = door.ticket(1, &nobodys).map_err(|_| InviteError)?;
         secret[..TICKET_LEN].copy_from_slice(&ticket);
         Ok(Self {
             hostname,

@@ -13,8 +13,8 @@ use axum::{
 use serde_json::json;
 use tower::ServiceExt;
 use tunnel_connector::{
-    DOOR_KEY_PATH, DeviceRequest, DoorKeyRequest, ENROLL_PATH, EnrollRequest, MAX_REQUEST_BYTES,
-    enrollment_bearer,
+    DOOR_KEY_PATH, DeviceRequest, Door, ENROLL_PATH, EnrollRequest, MAX_REQUEST_BYTES,
+    MOST_REFUSED, enrollment_bearer,
 };
 use uuid::Uuid;
 
@@ -38,7 +38,7 @@ pub fn router(tenant: &Arc<Tenant>) -> Result<Router, String> {
         )
         .route(
             &format!("{ENROLL_PATH}/{{device}}{DOOR_KEY_PATH}"),
-            put(door_key).layer(DefaultBodyLimit::max(1024)),
+            put(door_key).layer(DefaultBodyLimit::max(4096)),
         )
         .route("/", get(front_page))
         .merge(signin::token_routes().layer(axum::middleware::from_fn(signin::for_any_page)))
@@ -95,15 +95,18 @@ async fn door_key(
     if !has_secret(&tenant, device, &headers) {
         return StatusCode::UNAUTHORIZED;
     }
-    let Ok(request) = serde_json::from_slice::<DoorKeyRequest>(&body) else {
+    let Ok(door) = serde_json::from_slice::<Door>(&body) else {
         return StatusCode::BAD_REQUEST;
     };
+    if door.refused.len() > MOST_REFUSED {
+        return StatusCode::BAD_REQUEST;
+    }
     match tenant.address_of(device).await {
         Ok(Some(_)) => {}
         Ok(None) => return StatusCode::GONE,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE,
     }
-    match tenant.store.set_door(device, &request.door_key).await {
+    match tenant.store.set_door(device, &door).await {
         Ok(()) => StatusCode::NO_CONTENT,
         Err(error) => {
             tracing::warn!("public: tickets of {device}: {error}");

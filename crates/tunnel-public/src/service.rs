@@ -947,8 +947,8 @@ impl Front {
         // Between the app and this relay, and nobody else's to see.
         let ticket = request.headers_mut().remove(TICKET_HEADER);
         let known = match ticket.and_then(|ticket| Ticket::read(ticket.as_bytes())) {
-            Some(ticket) => tenant.store.made_by(device, &ticket).await,
-            None => false,
+            Some(ticket) if tenant.store.made_by(device, &ticket).await => Some(ticket),
+            _ => None,
         };
         let held = self
             .service

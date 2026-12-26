@@ -17,13 +17,20 @@ use std::{
 };
 
 use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256, PublicKeyData};
-use tunnel_connector::DoorKey;
+use tunnel_connector::{Door, DoorKey, MOST_REFUSED, TICKET_DAYS, TICKET_LEN};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{Fingerprint, Invite};
 
 const MAX_NAME: usize = 64;
+/// What the relay checks tickets with, and what marks those of each app, which
+/// it only hears for a removed one.
+const DOOR: &str = "door.key";
+const MARKS: &str = "tickets.key";
+/// Until the last ticket of a removed app is out of date, and the clocks of
+/// machine and relay may differ.
+const REFUSED_FOR: u64 = (TICKET_DAYS as u64 + 2) * 24 * 60 * 60;
 
 /// An app that may come in.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -194,29 +201,69 @@ impl Store {
             .map(|key| Fingerprint::of(&key.subject_public_key_info())))
     }
 
-    /// What this machine makes tickets with, made when there is none.
+    /// What the relay is to know the tickets of this machine's apps by.
     ///
     /// # Errors
     /// Files that cannot be used.
-    pub fn door(&self) -> Result<DoorKey> {
-        let path = self.door_at();
+    pub fn door(&self) -> Result<Door> {
+        let marks = self.kept_key(MARKS)?;
+        let mut refused = self.removed()?;
+        refused.sort_unstable();
+        let mark = |app: Fingerprint| marks.mark_of(app.to_string().as_bytes());
+        Ok(Door {
+            door_key: self.kept_key(DOOR)?,
+            refused: refused.into_iter().map(mark).collect(),
+        })
+    }
+
+    /// New ones for an app that comes in.
+    pub(crate) fn tickets(&self, app: Fingerprint, count: usize) -> Result<Vec<[u8; TICKET_LEN]>> {
+        let mark = self.kept_key(MARKS)?.mark_of(app.to_string().as_bytes());
+        let door = self.kept_key(DOOR)?;
+        (0..count)
+            .map(|_| door.ticket(TICKET_DAYS, &mark))
+            .collect()
+    }
+
+    /// The apps that were removed, for as long as they may have tickets, and
+    /// not those that came in again.
+    fn removed(&self) -> Result<Vec<Fingerprint>> {
+        let mut removed = Vec::new();
+        for entry in found(std::fs::read_dir(self.0.join("removed")))?
+            .into_iter()
+            .flatten()
+        {
+            let path = entry?.path();
+            let id = path.file_stem().and_then(|name| name.to_str());
+            let Some(app) = id.and_then(Fingerprint::parse) else {
+                continue;
+            };
+            if valid_until(&path)?.is_none_or(|until| until <= now()) {
+                let _ = std::fs::remove_file(path);
+            } else if !self.is_approved(app)? {
+                removed.push(app);
+            }
+        }
+        Ok(removed)
+    }
+
+    /// One of this machine's keys for tickets, made when there is none.
+    fn kept_key(&self, name: &str) -> Result<DoorKey> {
+        let path = self.0.join(name);
         let read = || {
             let Some(text) = found(read_private(&path))? else {
                 return Ok(None);
             };
             let key = DoorKey::decode(&text);
-            key.map(Some).ok_or_else(|| Error::other("not a door key"))
+            key.map(Some)
+                .ok_or_else(|| Error::other(format!("{name}: not a key")))
         };
         if let Some(key) = read()? {
             return Ok(key);
         }
         self.write(&path, DoorKey::generate()?.encode().as_bytes(), false)?;
         // As for the machine's key.
-        read()?.ok_or_else(|| Error::other("the door key is gone"))
-    }
-
-    fn door_at(&self) -> PathBuf {
-        self.0.join("door.key")
+        read()?.ok_or_else(|| Error::other(format!("{name} is gone")))
     }
 
     pub(crate) fn set_hostname(&self, hostname: &str) -> Result<()> {
@@ -234,7 +281,7 @@ impl Store {
             return Ok(None);
         };
         self.forget_old_invites();
-        let invite = Invite::new(hostname, machine, &self.door()?).map_err(Error::other)?;
+        let invite = Invite::new(hostname, machine, &self.kept_key(DOOR)?).map_err(Error::other)?;
         let waiting = Waiting {
             until: now() + valid.as_secs(),
         };
@@ -369,10 +416,20 @@ impl Store {
                 found(std::fs::remove_file(claim.path()))?;
             }
         }
+        // Its tickets are nobody's then, and the other apps keep theirs.
+        let tickets = Waiting {
+            until: now() + REFUSED_FOR,
+        };
+        let path = self.0.join("removed").join(format!("{app}.json"));
+        self.write(&path, &serde_json::to_vec(&tickets)?, true)?;
         let removed = found(std::fs::remove_file(self.app(app)))?.is_some();
         found(std::fs::remove_file(self.unannounced_at(app)))?;
-        // Its tickets are nobody's then.  The other apps get new ones.
-        found(std::fs::remove_file(self.door_at()))?;
+        if self.removed()?.len() > MOST_REFUSED {
+            // More than a relay takes: nobody's are good then, until each app
+            // comes in again.
+            found(std::fs::remove_file(self.0.join(DOOR)))?;
+            found(std::fs::remove_dir_all(self.0.join("removed")))?;
+        }
         Ok(removed)
     }
 }
@@ -392,6 +449,9 @@ fn shown(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use tunnel_connector::Ticket;
+
     use super::*;
 
     fn store() -> (tempfile::TempDir, Store) {
@@ -559,6 +619,44 @@ mod tests {
         claim(now() + 60);
         store.remove(app).unwrap();
         assert!(store.redeem("secret", app, "x").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_removed_app_loses_its_tickets_and_the_others_do_not() {
+        let (_home, store) = store();
+        let [stays, gone] = [b"1", b"2"].map(|id| Fingerprint::of(id));
+        let comes_in = |app| {
+            let invite = store.invite(Duration::from_secs(60)).unwrap().unwrap();
+            store.redeem(&invite.secret(), app, "x").unwrap().unwrap();
+        };
+        let good = |tickets: &[[u8; TICKET_LEN]]| {
+            let door = store.door().unwrap();
+            let known = |ticket: &&[u8; TICKET_LEN]| {
+                let text = URL_SAFE_NO_PAD.encode(ticket);
+                door.knows(&Ticket::read(text.as_bytes()).unwrap())
+            };
+            tickets.iter().filter(known).count()
+        };
+        comes_in(stays);
+        comes_in(gone);
+        let of = |app| store.tickets(app, 100).unwrap();
+        let (of_stays, of_gone) = (of(stays), of(gone));
+        assert_eq!((good(&of_stays), good(&of_gone)), (100, 100));
+        assert!(store.remove(gone).unwrap());
+        // One may look like the other's.
+        assert!(good(&of_stays) >= 98);
+        assert_eq!(good(&of_gone), 0);
+        assert_eq!(good(&of(gone)), 0, "nor any that it is given meanwhile");
+        // It comes in again, and what it has is good.
+        comes_in(gone);
+        assert_eq!(good(&of(gone)), 100);
+        // More than a relay takes.
+        for id in 0..=MOST_REFUSED {
+            store.remove(Fingerprint::of(&id.to_be_bytes())).unwrap();
+        }
+        assert!(store.door().unwrap().refused.is_empty());
+        assert_eq!(good(&of_gone), 0);
+        assert_eq!(good(&of(stays)), 100);
     }
 
     #[test]
