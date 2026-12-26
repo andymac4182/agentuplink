@@ -136,6 +136,8 @@ pub(crate) struct HttpStreamState {
     chunks: VecDeque<Vec<u8>>,
     /// Fixed by OPEN. Credit advances by the bytes the reader consumes.
     receive_window: usize,
+    /// Only for a WebSocket: whether it needs more than its first window.
+    pub(super) bulk: Option<BulkMark>,
     /// What the relay's whole pool lends this stream for its wide window.
     pub(super) wide_credit: Option<OwnedSemaphorePermit>,
     buffered: usize,
@@ -264,6 +266,42 @@ impl WideCredit {
     pub(super) fn take(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
         let permits = u32::try_from(bytes.div_ceil(1024)).ok()?;
         self.0.clone().try_acquire_many_owned(permits).ok()
+    }
+}
+
+/// What a WebSocket starts with, each way. T3 Code's apps get the end of a
+/// long conversation in one message, and at 200 ms that is no slower.
+const WEBSOCKET_WINDOW: usize = 256 * 1024;
+
+/// Tells a WebSocket that carries a large transfer from one that is only
+/// open. It looks at the clock once for each [`Self::BYTES`], not at each read.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BulkMark {
+    at: std::time::Instant,
+    delivered: u64,
+}
+
+impl BulkMark {
+    /// Eight first windows in this time is one for each half second, so also
+    /// a line with a round trip of 400 ms gets there.
+    const BYTES: u64 = 8 * WEBSOCKET_WINDOW as u64;
+    const WITHIN: std::time::Duration = std::time::Duration::from_secs(4);
+
+    pub(super) fn new() -> Self {
+        Self {
+            at: std::time::Instant::now(),
+            delivered: 0,
+        }
+    }
+
+    fn passes(&mut self, delivered: u64, now: impl FnOnce() -> std::time::Instant) -> bool {
+        if delivered.saturating_sub(self.delivered) < Self::BYTES {
+            return false;
+        }
+        let now = now();
+        let took = now.saturating_duration_since(self.at);
+        *self = Self { at: now, delivered };
+        took <= Self::WITHIN
     }
 }
 
@@ -488,7 +526,11 @@ impl HttpWindows {
 
     /// Return (request, response) only for the new OPEN. Active streams
     /// keep the same grant for their lifetime, including across rotation.
-    pub(super) fn for_open(self) -> (usize, usize) {
+    ///
+    /// A grant is reserved while its stream lives, and a WebSocket lives for
+    /// hours. With whole grants three open apps left every new transfer of
+    /// their exit half a window.
+    pub(super) fn for_open(self, websocket: bool) -> (usize, usize) {
         match self {
             Self::Legacy { request, response } => (request, response),
             Self::Split {
@@ -501,7 +543,12 @@ impl HttpWindows {
                 response_pool,
                 ..
             } => {
-                let grant = response_pool.grant(selected.ceiling(framing));
+                let ceiling = selected.ceiling(framing);
+                let grant = response_pool.grant(if websocket {
+                    ceiling.min(WEBSOCKET_WINDOW)
+                } else {
+                    ceiling
+                });
                 (grant, grant)
             }
         }
@@ -948,6 +995,7 @@ impl HttpStreamState {
                 reserved_open: None,
                 chunks: VecDeque::new(),
                 receive_window,
+                bulk: None,
                 wide_credit: None,
                 buffered: 0,
                 buffered_high_water: 0,
@@ -1385,6 +1433,11 @@ impl RelayActor {
         if len == 0 {
             return;
         }
+        let delivered = http.delivered_bytes;
+        let bulk = http
+            .bulk
+            .as_mut()
+            .is_some_and(|mark| mark.passes(delivered, std::time::Instant::now));
         release_m2_bytes(&session.queue_budget, stream, len);
         stream.receive_bytes = stream.receive_bytes.saturating_add(len);
         // Advertise the released credit.  The update is applied to
@@ -1423,6 +1476,11 @@ impl RelayActor {
                 }
                 _ => {}
             }
+        }
+        if bulk {
+            // Only out of room that new transfers do not need.
+            let whole = HttpWindow::FRAMED_MIB1_BYTES as u64;
+            self.grow_http_response(key, stream_id, operation_id, whole);
         }
     }
 
@@ -1554,8 +1612,8 @@ impl RelayActor {
         false
     }
 
-    /// Raise one reply's window once its head declares a large body. The
-    /// exit then sends the rest without waiting for each window to return.
+    /// Raise one reply's window once its head declares a large body, or a
+    /// WebSocket turns out to carry one. The exit then sends the rest without waiting for each window to return.
     pub(super) fn grow_http_response(
         &mut self,
         key: &SessionKey,
@@ -2497,24 +2555,43 @@ mod tests {
         let normal = QueueBudget::new(4 * 1024 * 1024);
         let small = QueueBudget::new(256 * 1024);
         assert_eq!(
-            HttpWindows::negotiate(&normal, &features).for_open(),
+            HttpWindows::negotiate(&normal, &features).for_open(false),
             (WINDOW, WINDOW)
         );
         for (name, cap) in tunnel_protocol::HTTP_WINDOW_CAPS.into_iter().rev() {
             features.push(name.to_owned());
             assert_eq!(
-                HttpWindows::negotiate(&normal, &features).for_open(),
+                HttpWindows::negotiate(&normal, &features).for_open(false),
                 (cap, cap)
             );
             assert_eq!(
-                HttpWindows::negotiate(&small, &features).for_open(),
+                HttpWindows::negotiate(&small, &features).for_open(false),
                 (8192, 8192)
             );
         }
         assert_eq!(
-            HttpWindows::negotiate(&normal, &features[1..]).for_open(),
+            HttpWindows::negotiate(&normal, &features[1..]).for_open(false),
             (WINDOW, WINDOW)
         );
+    }
+
+    #[test]
+    fn only_a_fast_transfer_makes_a_websocket_a_bulk_one() {
+        use std::time::Duration;
+        let start = std::time::Instant::now();
+        let at = |seconds| move || start + Duration::from_secs(seconds);
+        let mut mark = BulkMark {
+            at: start,
+            delivered: 0,
+        };
+        let step = BulkMark::BYTES;
+        // Too little says nothing, and the clock is not even asked.
+        assert!(!mark.passes(step - 1, || unreachable!()));
+        // The messages of a day add up to as much.
+        assert!(!mark.passes(step, at(86_400)));
+        assert!(!mark.passes(2 * step - 1, || unreachable!()));
+        assert!(mark.passes(2 * step, at(86_404)));
+        assert!(!mark.passes(3 * step, at(86_409)));
     }
 
     #[test]
@@ -2535,15 +2612,15 @@ mod tests {
                     &HttpStreamState::new(false, expected * 1024, HTTP_FORWARD_STREAM_OPERATION).0,
                 );
             }
-            let (window, response) = policy.for_open();
+            let (window, response) = policy.for_open(false);
             assert_eq!(window, response);
             assert_eq!(window, expected * 1024);
             assert_eq!(
-                HttpWindows::negotiate(&budget, &legacy).for_open(),
+                HttpWindows::negotiate(&budget, &legacy).for_open(false),
                 (expected * 1024, fallback * 1024)
             );
             assert_eq!(
-                HttpWindows::negotiate(&budget, &[]).for_open(),
+                HttpWindows::negotiate(&budget, &[]).for_open(false),
                 (expected * 1024, fallback * 1024)
             );
             for _ in 0..4 {
@@ -2591,9 +2668,9 @@ mod tests {
                 let mut policy = HttpWindows::negotiate(&budget, &features);
                 let mut sum = 0;
                 let mut previous = WINDOW;
-                let (request, _) = policy.for_open();
+                let (request, _) = policy.for_open(false);
                 for active in 0..64 {
-                    let (send, receive) = policy.for_open();
+                    let (send, receive) = policy.for_open(false);
                     assert_eq!(send, request);
                     assert!(receive > 0 && receive <= send && receive <= previous);
                     if kib >= 4096 {
@@ -2625,20 +2702,20 @@ mod tests {
         let policy = HttpWindows::negotiate_configured(&budget, &features, selected);
         assert_eq!(selected, tunnel_protocol::HttpWindow::KiB512);
         assert!(policy.is_extended());
-        assert_eq!(policy.for_open(), (512 * 1024, 512 * 1024));
+        assert_eq!(policy.for_open(false), (512 * 1024, 512 * 1024));
 
         let features = vec![split, "http-window-max-512k-v2".to_owned()];
         let selected = tunnel_protocol::HttpWindow::MiB1.select(&features);
         let policy = HttpWindows::negotiate_configured(&budget, &features, selected);
         assert_eq!(selected, tunnel_protocol::HttpWindow::KiB512);
-        assert_eq!(policy.for_open(), (512 * 1024, 512 * 1024));
+        assert_eq!(policy.for_open(false), (512 * 1024, 512 * 1024));
 
         let features = vec!["http-window-max-512k-v2".to_owned()];
         let selected = tunnel_protocol::HttpWindow::MiB1.select(&features);
         let policy = HttpWindows::negotiate_configured(&budget, &features, selected);
         assert!(selected.is_standard());
         assert!(!policy.is_extended());
-        assert_eq!(policy.for_open(), (WINDOW, WINDOW));
+        assert_eq!(policy.for_open(false), (WINDOW, WINDOW));
     }
 
     #[test]
@@ -2667,7 +2744,7 @@ mod tests {
                 true,
                 small_256,
             );
-            assert_eq!(policy.for_open(), (expected, expected));
+            assert_eq!(policy.for_open(false), (expected, expected));
             assert_eq!(
                 HttpWindows::framing_selected(small_256, &features),
                 expected == HttpWindow::FRAMED_MIB1_BYTES
@@ -2698,14 +2775,14 @@ mod tests {
             ordinary.reserve(&state);
             large.reserve(&state);
         }
-        assert_eq!(ordinary.for_open(), (128 * 1024, 128 * 1024));
-        assert_eq!(large.for_open(), (512 * 1024, 512 * 1024));
+        assert_eq!(ordinary.for_open(false), (128 * 1024, 128 * 1024));
+        assert_eq!(large.for_open(false), (512 * 1024, 512 * 1024));
 
         let mut large_256 =
             HttpWindows::negotiate_configured_with_pool(&budget, &features, selected, true, true);
         let mut total = 0;
         for _ in 0..tunnel_http_bridge::stream::ResponseBudget::LARGE_PROFILE_SLOTS {
-            let (_, grant) = large_256.for_open();
+            let (_, grant) = large_256.for_open(false);
             assert!((64 * 1024..=selected.bytes()).contains(&grant));
             total += grant;
             let (state, _) = HttpStreamState::new(false, grant, HTTP_FORWARD_STREAM_OPERATION);
@@ -2721,7 +2798,10 @@ mod tests {
             true,
             false,
         );
-        assert_eq!(fallback.for_open(), (selected.bytes(), selected.bytes()));
+        assert_eq!(
+            fallback.for_open(false),
+            (selected.bytes(), selected.bytes())
+        );
     }
 
     #[test]
@@ -2734,11 +2814,11 @@ mod tests {
         let selected = tunnel_protocol::HttpWindow::KiB512.select(&features);
         let mut policy = HttpWindows::negotiate_configured(&budget, &features, selected);
         let requested = selected.bytes();
-        assert_eq!(policy.for_open(), (requested, requested));
+        assert_eq!(policy.for_open(false), (requested, requested));
 
         let mut grants = Vec::new();
         for _ in 0..64 {
-            let (request, response) = policy.for_open();
+            let (request, response) = policy.for_open(false);
             assert_eq!(request, response, "extended grants stay symmetric");
             assert!(request > 0 && request <= requested);
             grants.push(request);
@@ -2750,12 +2830,12 @@ mod tests {
             grants.iter().sum::<usize>()
                 <= tunnel_http_bridge::stream::ResponseBudget::EXTENDED_POOL_BYTES
         );
-        assert!(policy.for_open().0 < requested);
+        assert!(policy.for_open(false).0 < requested);
 
         // The actor rebuilds this pool from the retained stream table after
         // FORGET, so no reservation survives when the table is empty.
         let fresh = HttpWindows::negotiate_configured(&budget, &features, selected);
-        assert_eq!(fresh.for_open(), (requested, requested));
+        assert_eq!(fresh.for_open(false), (requested, requested));
     }
 
     #[test]

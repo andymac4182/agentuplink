@@ -21,6 +21,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::{
     addresses,
+    forwarding::windows,
     support::{BYTE_STREAMS, DOMAIN, Deployment, HTTP_PROXY, Host},
 };
 
@@ -239,6 +240,34 @@ async fn echoes(socket: &mut Socket, text: &str) -> bool {
     }
     let back = tokio::time::timeout(Duration::from_secs(20), socket.next());
     matches!(back.await.expect("an echo or an end"), Some(Ok(back)) if back == message)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn apps_that_are_only_open_leave_a_transfer_its_whole_window() {
+    let deployment = Deployment::empty().await;
+    deployment
+        .add_file("home", &default_file(&deployment))
+        .await;
+    let (host, token) = join_app(&deployment).await;
+    let running = deployment.connect_host(&token);
+    running.ready().await;
+    let mut apps = Vec::new();
+    for _ in 0..8 {
+        apps.push(open(&deployment).await);
+    }
+    let [narrow, small, half, whole] = windows(&deployment).await;
+    let name = format!("app--home.{DOMAIN}");
+    let seen = deployment.send(&name, Request::get("/seen"), "").await;
+    assert_eq!(seen.status, StatusCode::OK);
+    assert_eq!(windows(&deployment).await, [narrow, small, half, whole + 1]);
+    assert!(small >= 8, "{small}");
+    for app in &mut apps {
+        assert!(echoes(app, "still open").await);
+    }
+    running.stop().await;
+    host.stop();
+    deployment.stop().await;
 }
 
 /// The file of a tenant with T3 Connect that says nothing about the proxy.

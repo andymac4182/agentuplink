@@ -20,6 +20,8 @@ pub(crate) enum HttpRoute {
 pub(crate) enum HttpOpening {
     Ordinary,
     Proxy,
+    /// Opens a WebSocket: open for hours, and mostly quiet.
+    WebSocket,
     BodylessRead,
     FixedPost(u64),
 }

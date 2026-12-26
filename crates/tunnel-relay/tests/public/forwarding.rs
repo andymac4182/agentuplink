@@ -32,7 +32,7 @@ fn wide_windows() -> &'static str {
 
 /// The streams that relay opened, by the bytes each may have under way:
 /// at most 128 KiB, 256, 512 and 1,024.
-async fn windows(deployment: &Deployment) -> [u64; 4] {
+pub async fn windows(deployment: &Deployment) -> [u64; 4] {
     let request = Request::get("/metrics")
         .body(axum::body::Body::empty())
         .expect("request");
