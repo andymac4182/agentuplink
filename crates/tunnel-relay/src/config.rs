@@ -529,46 +529,27 @@ impl PrivateEndpointPolicyConfig {
 #[serde(deny_unknown_fields)]
 pub struct ClusterConfig {
     pub deployment_id: String,
-    #[serde(alias = "peer_udp_bind", alias = "private_peer_bind")]
     pub peer_bind: SocketAddr,
-    #[serde(alias = "peer_cert_chain", alias = "peer_certificate")]
+    #[serde(alias = "peer_certificate")]
     pub peer_tls_cert_chain: PathBuf,
-    #[serde(alias = "peer_private_key", alias = "peer_key")]
+    #[serde(alias = "peer_key")]
     pub peer_tls_private_key: PathBuf,
-    #[serde(alias = "peer_client_ca", alias = "peer_ca")]
+    #[serde(alias = "peer_ca")]
     pub peer_tls_client_ca: PathBuf,
 
     /// At least one operator-installed public-key or trust-bundle path is
     /// required.  Both may be supplied during a signer rotation overlap.
-    #[serde(
-        default,
-        alias = "membership_signer_public_key",
-        alias = "membership_public_key_path"
-    )]
+    #[serde(default)]
     pub membership_signer_public_key_path: Option<PathBuf>,
     /// Identifier paired with the raw/hex public key at
     /// `membership_signer_public_key_path`.  A trust document containing
     /// named keys does not need this field.
-    #[serde(
-        default,
-        alias = "membership_signer_public_key_id",
-        alias = "membership_publisher_key_id"
-    )]
+    #[serde(default)]
     pub membership_signer_key_id: Option<String>,
-    #[serde(
-        default,
-        alias = "membership_signer_trust_bundle",
-        alias = "membership_signer_trust_bundle_path",
-        alias = "membership_trust_bundle_path"
-    )]
+    #[serde(default)]
     pub membership_signer_trust_path: Option<PathBuf>,
 
-    #[serde(alias = "checkpoint_authority_url")]
     pub checkpoint_authority_endpoint: String,
-    #[serde(
-        alias = "checkpoint_authority_trust_bundle",
-        alias = "checkpoint_authority_trust_bundle_path"
-    )]
     pub checkpoint_authority_trust_path: PathBuf,
 
     /// Optional HTTPS client identity, separate from membership signing trust.
@@ -580,47 +561,30 @@ pub struct ClusterConfig {
 
     /// Required local high-water fence file.  The relay opens this path in
     /// persisted cluster mode and never silently creates an empty state.
-    #[serde(
-        alias = "membership_state_path",
-        alias = "membership_version_state_file"
-    )]
     pub membership_version_state_path: PathBuf,
 
-    #[serde(
-        default,
-        alias = "private_endpoint_policy",
-        alias = "signed_endpoint_policy"
-    )]
+    #[serde(default)]
     pub endpoint_policy: PrivateEndpointPolicyConfig,
 
     /// When present, the cluster section repeats the top-level node identity
     /// and is checked against it.  Omitting it uses the existing `node_id`
     /// field, avoiding a breaking change to M1/M2 configuration.
-    #[serde(default, alias = "node_identity")]
+    #[serde(default)]
     pub node_id: Option<String>,
 
     /// Bounds from the M7 membership and peer contracts.  They are exposed as
     /// seconds so the TOML representation stays simple and deterministic.
     #[serde(default = "default_membership_record_lifetime_seconds")]
     pub membership_record_lifetime_seconds: u64,
-    #[serde(
-        default = "default_membership_refresh_seconds",
-        alias = "membership_refresh_interval_seconds"
-    )]
+    #[serde(default = "default_membership_refresh_seconds")]
     pub membership_refresh_seconds: u64,
-    #[serde(
-        default = "default_membership_reconcile_seconds",
-        alias = "membership_revalidation_seconds"
-    )]
+    #[serde(default = "default_membership_reconcile_seconds")]
     pub membership_reconcile_seconds: u64,
     #[serde(default = "default_peer_idle_timeout_seconds")]
     pub peer_idle_timeout_seconds: u64,
     #[serde(default = "default_peer_drain_timeout_seconds")]
     pub peer_drain_timeout_seconds: u64,
-    #[serde(
-        default = "default_checkpoint_timeout_seconds",
-        alias = "checkpoint_request_timeout_seconds"
-    )]
+    #[serde(default = "default_checkpoint_timeout_seconds")]
     pub checkpoint_timeout_seconds: u64,
     #[serde(default = "default_cluster_clock_skew_seconds")]
     pub max_clock_skew_seconds: u64,
@@ -4390,5 +4354,48 @@ profiles = ["http-proxy-v1"]
             cluster.checkpoint_authority_client_private_key.as_deref(),
             Some(Path::new("client.key"))
         );
+    }
+
+    /// Second spellings of `[cluster]` settings, which nothing shipped or
+    /// documented used, are refused by name instead of read or ignored.
+    #[test]
+    fn a_removed_cluster_setting_name_is_refused_by_name() {
+        let input = include_str!("../../../examples/m7-cluster-relay.toml");
+        ServeConfig::parse(input).expect("the example is valid");
+        for name in [
+            "peer_udp_bind",
+            "private_peer_bind",
+            "peer_cert_chain",
+            "peer_private_key",
+            "peer_client_ca",
+            "membership_signer_public_key",
+            "membership_public_key_path",
+            "membership_signer_public_key_id",
+            "membership_publisher_key_id",
+            "membership_signer_trust_bundle",
+            "membership_signer_trust_bundle_path",
+            "membership_trust_bundle_path",
+            "checkpoint_authority_url",
+            "checkpoint_authority_trust_bundle",
+            "checkpoint_authority_trust_bundle_path",
+            "membership_state_path",
+            "membership_version_state_file",
+            "private_endpoint_policy",
+            "signed_endpoint_policy",
+            "node_identity",
+            "membership_refresh_interval_seconds",
+            "membership_revalidation_seconds",
+            "checkpoint_request_timeout_seconds",
+        ] {
+            let error = ServeConfig::parse(
+                &input.replace("\n[cluster]\n", &format!("\n[cluster]\n{name} = \"x\"\n")),
+            )
+            .expect_err(name)
+            .to_string();
+            assert!(
+                error.contains(&format!("unknown field `{name}`")),
+                "{name}: {error}"
+            );
+        }
     }
 }
