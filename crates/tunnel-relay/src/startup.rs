@@ -116,6 +116,17 @@ impl ClusterRelay {
         self.shutdown.clone()
     }
 
+    /// Let the exits go to other relays, for as long as
+    /// `cluster.leave_seconds` allows, and only the first time
+    /// ([`RunningRelay::let_exits_go`]). Callers are still served, so a host
+    /// with a listener of its own closes that one afterwards.
+    pub async fn let_exits_go(&mut self) {
+        let window = std::mem::take(&mut self.leave);
+        if !window.is_zero() {
+            self.running.let_exits_go(window).await;
+        }
+    }
+
     /// Drain and stop: the relay is unready, device ownership leases are
     /// released, the departure is announced, the peer listener stops, and
     /// every task is cancelled and joined (`RunningRelay::shutdown` has the
@@ -124,7 +135,8 @@ impl ClusterRelay {
     /// # Errors
     /// The first failure among the relay, the peer readiness task and the
     /// membership runtime; every one is still joined.
-    pub async fn shutdown(self) -> Result<(), StartupError> {
+    pub async fn shutdown(mut self) -> Result<(), StartupError> {
+        self.let_exits_go().await;
         let Self {
             running,
             device_credentials,
@@ -135,14 +147,11 @@ impl ClusterRelay {
             rekey: _,
             membership_handle,
             shutdown,
-            leave,
+            leave: _,
             liveness,
             beacon_task,
             beacon_guard,
         } = self;
-        if !leave.is_zero() {
-            running.let_exits_go(leave).await;
-        }
         // Unready from here; a peer's probe is still answered until the
         // peer listener stops, after the departure marker (E1-39).
         peer_runtime.begin_ordered_stop();

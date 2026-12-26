@@ -1689,7 +1689,7 @@ struct ClusterServing {
 impl ClusterServing {
     async fn run_until_stopped(self, stop: &mut StopSignals) -> Result<(), Box<dyn Error>> {
         let Self {
-            relay,
+            mut relay,
             mut rekey_trigger,
             #[cfg(feature = "public")]
             public,
@@ -1717,6 +1717,7 @@ impl ClusterServing {
             }
         };
         drain_unless_interrupted(stop, first, async move {
+            relay.let_exits_go().await;
             #[cfg(feature = "public")]
             if let Some(public) = public {
                 public.shutdown().await;
