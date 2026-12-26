@@ -11,11 +11,17 @@ A call that names a group needs what a call that names an exit needs, once for
 each member: whether the caller may use it, and which relay it is connected to.
 
 One Redis script reads the caller, up to 32 members, and each member's grant
-and owner. It serves a single relay and a cluster, and any options of the
+and owner. It serves a single relay and a cluster of relays, and any options of the
 service. The chosen member's record is then judged exactly as the record of a
 call that names the exit, so a revoked grant stops the next call as before.
 A call that waited for a free place reads its exit again. A group of more than
 32 visible members is listed and refused.
+
+The script needs one Redis primary, as the whole catalog does. On a Redis that
+is split over several primaries (cluster mode), the catalog's first write is
+already refused with `CROSSSLOT`, and a namespace may not contain the hash tag
+that would keep its keys together. Tried on three primaries with Redis 7.0.15.
+With that rule lifted for the test, the read of 32 members worked there too.
 
 Before, a relay in a cluster asked for the caller, the list, each member's
 grant and then its owner with two members at a time, and the chosen one again:
