@@ -103,8 +103,10 @@ impl Tuning {
     /// The peer transport's own QUIC settings, or the same with the changes
     /// asked for.
     fn quic(&self, limits: &PeerTransportLimits) -> Option<Arc<quinn::TransportConfig>> {
+        // The relays' own transport takes BBR from its limits. Its other
+        // settings stay, credit that streams share among them.
         let changed = self.stream_window > 0
-            || self.bbr
+            || (self.bbr && self.carrier().is_none())
             || !self.gso
             || self.mtu != 1452
             || self.initial_mtu != 1200

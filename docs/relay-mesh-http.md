@@ -110,7 +110,8 @@ how the sender reacts to loss decides nearly everything.
 
 These numbers are from commit `67972212`, before HTTP/3 between relays got a
 smaller window for each stream, which slows one large HTTP/3 transfer. The
-others had 1.25 MB then and have 384 KiB now.
+others had 1.25 MB then and have 384 KiB now. For later numbers with 0 to 3%
+loss see [HTTP versions on links that lose packets](http-versions-with-loss.md).
 
 ### Far links
 

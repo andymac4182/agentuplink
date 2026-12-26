@@ -34,7 +34,8 @@ one. If UDP is always blocked, `masque-h2` and `websocket` both skip the UDP pro
 
 ## How fast is each transport?
 
-See the [side-by-side measurements](http-distance.md) and
+See the [side-by-side measurements](http-distance.md),
+[links that lose packets](http-versions-with-loss.md) and how to
 [repeat the comparison](http-load.md#compare-websocket-with-masque).
 The HTTP caller can use HTTP/2 in all three tests. Its connection ends
 at the relay. Changing the exit transport changes the next leg.
