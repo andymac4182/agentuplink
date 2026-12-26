@@ -1,8 +1,9 @@
 # End-to-end encryption
 
-Status: a design, as of 26 December 2026. Nothing of it is in agentuplink or in T3 Code, and nobody
-outside has reviewed it. Today the relay can read what it carries. A small test of the riskiest part
-is on the branch `claude/e2e-encryption`; [what it showed](#what-was-tested).
+Status, 26 December 2026: an experiment. The [machine's end](#the-machines-end) is in
+`tunnel-exit-node` and off unless you ask for it. No app speaks it yet, so the relay can still read
+what it carries for everyone. Nobody outside has reviewed it, and its protocol can still change.
+[What was tested](#what-was-tested).
 
 The recommended way is a second encrypted connection, from the app to the machine, inside the one that exists today. The relay and CloudFront keep carrying it but can no longer open it.
 
@@ -19,24 +20,78 @@ It costs three things:
 - **Every app has to change:** web, Mac and phone, and the machine's tunnel program. T3 Code's part belongs in [our fork](https://github.com/andymac4182/t3code).
 - **A new device has to be let in:** by scanning a code that the machine shows, or from a device you already use.
 
-**Encryption alone isn't enough.** T3 Code on a linked machine accepts a new device on the relay's word, unless "approve new devices" is on, and it's off by default. A dishonest relay could simply sign itself in. So the design turns that approval on for every encrypted machine. This comes from reading the code (`CloudLink.ts` and `EnvironmentAuth.ts` in T3 Code). Nobody tried it.
+**Encryption alone isn't enough.** T3 Code on a linked machine accepts a new device on the relay's word, unless "approve new devices" is on, and it's off by default. A dishonest relay could simply sign itself in. So the design turns that approval on for every encrypted machine. [Tried on a real T3 Code](#a-relay-that-signs-itself-in): it works as described.
 
 Nothing here has been reviewed by a security expert. It shouldn't be called secure until someone outside has done that.
 
 ## Open decisions
 
-The first one starts the work. The others can wait until the step they belong to.
+The owner chose this approach on 26 December 2026. The others can wait until the step they belong to.
 
-1. **Whether to take this approach.** Until the owner decides, code stays on its own branch.
-2. **What an app does with a machine that isn't encrypted yet.** Suggested: a clear label, "Not end-to-end
+1. **What an app does with a machine that isn't encrypted yet.** Suggested: a clear label, "Not end-to-end
    encrypted", and a setting for a tenant that refuses such machines. Refusing them straight away
    would cut off everything linked today.
-3. **Where the web app comes from.** Suggested: an address of its own, away from the relay and the
+2. **Where the web app comes from.** Suggested: an address of its own, away from the relay and the
    machine. Whoever serves the page can change what it does.
-4. **When an outside review happens.** Suggested: after the Mac app works, and before anyone is told
+3. **When an outside review happens.** Suggested: after the Mac app works, and before anyone is told
    that it is encrypted.
-5. **Whether plain public addresses need this too.** An address that anyone opens in a browser needs a
-   different method, below. Suggested: later.
+4. **Whether plain public addresses need this too.** An address that anyone opens in a browser needs
+   the [direct way](#the-direct-way-and-opentunnel). Suggested: later.
+
+## The machine's end
+
+```sh
+tunnel-exit-node join https://home.example.com --to 127.0.0.1:3000 --name app --sealed on
+tunnel-exit-node apps invite https://home.example.com --name app
+```
+
+`apps invite` prints a link for one app. It holds the machine's address, the fingerprint of its key and a
+secret that works once, within ten minutes. `apps list` shows who was let in and `apps remove ID` ends it,
+open connections included, within a few seconds.
+
+| `--sealed` | Encrypted connections | What the relay can read |
+| --- | --- | --- |
+| `off`, the default | None. The path belongs to the service, as before | Everything, as before |
+| `on` | For apps that were let in | Whatever comes the old way. The relay can still sign itself in that way |
+| `only` | For apps that were let in | Nothing reaches the service the old way: it answers 403. [CONNECT](connect.md) opens nothing |
+
+The choice is kept for the address until another one is given. With `only`, T3 Connect shows the machine as
+offline and today's apps can't use it, because the relay's own questions to T3 Code are refused too.
+
+A program that starts the connector itself uses
+[`RELAY_CONNECTOR_SEALED`](public-services.md#connector-protocol).
+
+### The protocol
+
+Version 0, which may change without notice.
+
+1. The app opens a WebSocket at `/agentuplink/sealed/0` of the machine's address, or a TLS connection that
+   the relay passes through. The machine takes both, with the same key.
+2. Inside is TLS 1.3 with the key exchange X25519MLKEM768 and ALPN `agentuplink-sealed/0`. The app goes on
+   only if the machine's P-256 key has the SHA-256 from the link. Nothing is resumed.
+3. The app sends its own P-256 public key and a signature over a value that only this TLS connection has
+   (RFC 9266's idea, with a label of our own). An app that is new adds the secret. A signature from
+   another connection is worthless.
+4. The machine answers `welcome`, or `refused` and why. Only then does it read any HTTP/2.
+5. HTTP/2 carries requests, and WebSockets as RFC 8441 has them, to the one service on the machine.
+
+The relay needs no change for the WebSocket. What it tells the machine changes nothing here: the service that
+encrypted connections lead to is the one named on the machine, and the lists of apps and invites are files
+on it, under `sealed` in its state directory.
+
+| Limit | Value |
+| --- | --- |
+| Encrypted connections to one machine | 128 |
+| Time for each step before `welcome` | 15 seconds |
+| Requests at once on one connection | 256 |
+| Bytes in flight for one request, for one connection | 8 MiB, 16 MiB |
+
+### Not there
+
+- An app that speaks it. The code for one end is in `crates/tunnel-sealed`, and a browser version on the branch
+  `claude/e2e-encryption`.
+- Passing a machine on from one device to another, planned key changes, and rounding of sizes.
+- Services that are reached through the [HTTP proxy](http-proxy.md).
 
 ## What the relay can read today
 
@@ -69,14 +124,51 @@ The relay is built not to log contents or credentials. This is about what it cou
 | --- | --- | --- | --- | --- |
 | **TLS inside today's connection (recommended)** | Yes, once the app knows the machine's key | Works with 390 KB of extra code | Yes | Every app changes |
 | **Noise inside today's connection** | The same | Works, with less code | Yes | Every app changes, and the main Rust library says it was never audited |
-| **Certificate on each machine, relay passes TLS through** | From a passive reader only. Whoever controls the domain can get another certificate | Works with no change at all | No | A second way in beside CloudFront |
+| **Certificate on each machine, relay passes TLS through** ([more](#the-direct-way-and-opentunnel)) | From a passive reader only. Whoever controls the domain can get another certificate | Works with no change at all | No | A second way in beside CloudFront |
 | **WebTransport with a pinned certificate** | Yes | Chrome, Firefox and Safari since 26.4 | No, it needs UDP | New transport, and phones need their own |
 | **Direct connection (WebRTC)** | Yes, if the keys are checked | Yes | For setup only | Fails on some networks, so a fallback is still needed |
 | **Encrypt each message (HPKE or MLS)** | Yes | Yes | Yes | Made for stored messages and groups. Terminals and live streams would need a protocol of our own |
 
 **Why TLS and not Noise.** Both would do the job. TLS is what an outside reviewer already knows, the relay's own code uses the same library, and it brings the post-quantum key exchange that agentuplink already requires on its tunnels.
 
-**Why not certificates on the machines.** It's the only way that covers any browser with no change, so it fits public addresses and guest links later. For T3 it protects less, because the operator, or anyone who got into the domain's settings, could get a second certificate. It also publishes every machine's hostname in public logs, and Let's Encrypt allows 50 new names a week for a domain.
+**Why not certificates on the machines.** It's the only way that covers any browser with no change, so it fits public addresses and guest links later. For T3 it protects less, because the operator, or anyone who got into the domain's settings, could get a second certificate. The next section has the rest.
+
+### The direct way, and OpenTunnel
+
+[OpenTunnel](https://github.com/anomalyco/opentunnel) is the clearest example of certificates on the machine. Its source was read at 066cbdf; none of it was run or copied. The machine makes a key and a signing request. The server gets the certificate with a DNS challenge and never holds the key. A visitor's TLS goes through the server as it is, by the name in its first message.
+
+**It doesn't change the pick for T3.** Its certificate says who controls the name, and the relay's operator does. T3's apps have to know the machine's own key, and then a public certificate adds nothing for them.
+
+**It does show a faster way in for the Mac and phone apps.** They can check the machine's key themselves on a TLS connection that the relay passes straight through, in place of a second one inside today's. Same key, same protocol, no certificate. The machine's end already takes it; the relay's side is only a trial on the branch.
+
+| Middle of seven runs, 100 ms each way on both far links | No distance | Australia to US |
+| --- | --- | --- |
+| Today, first answer to a request | 0.03 s | 0.91 s |
+| Encrypted inside today's connection | 0.06 s | 2.22 s |
+| Encrypted, passed straight through | 0.04 s | 1.72 s |
+
+So it saves half a second each time a machine is opened. The inner connection stays the first choice all the same. A web page can't check a key itself, so it needs it. And it works wherever HTTPS does, also through CloudFront and through company networks that open TLS. An app could try the direct way first and fall back.
+
+**For public addresses and guest links it's the right model,** because any browser works with no change. What it takes:
+
+| What | Where it goes |
+| --- | --- |
+| Certificates | One for each machine, for its name and everything below it, so that service names stay out of public logs. The machine's own name still shows there |
+| Issuing | Let's Encrypt allows [50 new ones a week](https://letsencrypt.org/docs/rate-limits/) for a domain. ZeroSSL, which OpenTunnel uses, [announced](https://zerossl.com/p/plans-2027) that its plans' totals will count automatic certificates from early 2027: 3 and no wildcard on the free one |
+| Sign-in for owners and members | To the machine, which has to check something that the relay signed. That trusts the relay about who someone is |
+| Limits on requests, header rules, second tries | To the machine. The relay can still count connections and bytes |
+| Compression | To the service or the machine |
+| Webhooks that wait | Can't, because the relay can't read a request in order to keep it. They stay on the old way |
+| The visitor's address | The relay has to tell the machine, for example with the PROXY protocol |
+
+**One open port can serve this and CONNECT.** CloudFront ends TLS, so both need a way to the relay that doesn't go through it. The relay looks at the first message of a connection without taking it. If that asks for `agentuplink-sealed`, or for a name whose machine has its own certificate, the bytes go to the machine as they are. Everything else, [CONNECT](connect.md#turn-it-on) included, ends at the relay as today. That can be the same listener as `[public.connect] bind`.
+
+- **Fly** passes TCP on for a service without handlers. On port 443 that takes an IPv4 address of its own, [$2 a month](https://docs.fly.io/about/pricing).
+- **AWS** needs one more port open to the internet, and a name that leads to the relay and not to CloudFront. Whoever knows its address can then reach the relay without CloudFront in front.
+
+Both are the owner's decision, and neither is needed for the first version.
+
+**Worth borrowing for the tunnel itself:** a cap on bytes that wait for one slow visitor, with that visitor cut off after a few seconds in place of holding up the others, and renewals spread out so that they don't all come at once.
 
 ### The web browser, honestly
 
@@ -163,10 +255,10 @@ The apps need the encrypted connection in place of their usual one, the pairing 
 
 Everything stays off until it's switched on for a machine.
 
-1. **The machine's end:** `tunnel-exit-node` makes the key, shows the fingerprint and takes encrypted connections. It ships in agentuplink, off by default.
-2. **One shared piece for the apps,** in Rust: the encrypted connection, the check of the machine's key, and two connections so that large transfers don't hold up small ones.
+1. **The machine's end (built, off by default):** `tunnel-exit-node` makes the key, shows the fingerprint, keeps the list of apps and takes encrypted connections.
+2. **One shared piece for the apps (begun),** in Rust: the encrypted connection, the check of the machine's key, and two connections so that large transfers don't hold up small ones.
 3. **The Mac app and pairing:** QR code or link, approval always on, the label, and the stop when a key changes.
-4. **Attack tests:** a relay that swaps keys, replays, downgrades, drops and signs itself in. Each one has to fail in a test that runs with the project's checks.
+4. **Attack tests (begun, for the machine's end):** a relay that swaps keys, replays, downgrades, drops and signs itself in. Each one has to fail in a test that runs with the project's checks.
 5. **Outside review,** then fixes. Only after this does anything say "end-to-end encrypted" to people outside.
 6. **iPhone, then the web app** on its own address, then Android.
 7. **Later:** the normal HTTP proxy for programs, sealed activity, and certificates on machines for public addresses.
@@ -175,31 +267,55 @@ Steps 1 to 3 show whether it's pleasant to use. Step 4 shows whether it holds.
 
 ## What was tested
 
-The riskiest part came first: a real browser doing its own encryption, through a real relay, without getting slow. It works.
+### A dishonest relay
 
-The browser was Chromium 158. The relay and tunnel program were built from main at 398ad790. A stand-in took the place of CloudFront. The distance was simulated at 100 ms each way between CloudFront and the relay, on both sides, which makes about 430 ms from the browser to the machine and back.
+These run with the project's checks, in `crates/tunnel-sealed` and `crates/tunnel-relay/tests/public/sealed.rs`. In each one the test plays the relay.
+
+| The relay | What happens |
+| --- | --- |
+| Records everything | It sees neither the requests nor the answers, nor the secret or the app's name |
+| Puts its own machine in the middle, or the machine's key changed | The app stops before it sends anything |
+| Comes with a key of its own, or makes up a secret | Refused. The service hears nothing |
+| Uses an invite a second time, or 16 at once | One gets in |
+| Replays a recorded connection, or a signature made for another one | Refused |
+| Changes bytes, in either direction | The connection ends. Nobody gets changed data |
+| Cuts an answer short, or restarts | The app gets an error, not half an answer, and connects again |
+| Still lets in an app that was removed on the machine | The machine doesn't, and ends its open connections |
+| Asks the service itself, or by CONNECT, with `only` | 403 |
+
+### A relay that signs itself in
+
+`scripts/t3-connect/dishonest.mjs` runs our T3 Code fork at 00558c9d on a linked machine, and a relay that uses nothing but its own daily signing key.
+
+| T3 Code on the machine | What the relay got |
+| --- | --- |
+| As it is set up | A session with all rights, terminals, files and settings included. Nobody was asked |
+| With "approve new devices" on | Nothing. A person at the machine has to say yes |
+| With `--sealed only` | Nothing. The machine refuses before T3 Code hears of it |
+
+### A real browser
+
+Chromium 158 with the browser version of the app's end, a real relay and `tunnel-exit-node` with `--sealed only`. A stand-in took the place of CloudFront. The distance was simulated at 100 ms each way between CloudFront and the relay, on both sides, which makes about 430 ms from the browser to the machine and back.
 
 | Middle of three runs | Today | Encrypted |
 | --- | --- | --- |
-| Open a machine: first answer and first live message | 1.80 s | 2.29 s |
-| One small request | 0.44 s | 0.44 s |
-| 24 small requests at once | 1.31 s | 0.44 s |
+| Open a machine: first answer and first live message | 1.74 s | 2.29 s |
+| One small request | 0.44 s | 0.53 s |
+| 24 small requests at once | 1.30 s | 0.44 s |
 | A live message there and back | 0.43 s | 0.43 s |
-| Download 4 MiB | 9.5 s | 9.5 s |
-| A small request during that download | 0.44 s | 0.44 s |
-| Upload 4 MiB | 11.8 s | 9.1 s |
+| Download 4 MiB | 2.6 s | 1.3 s |
+| A small request during that download | 0.59 s | 0.44 s |
+| Upload 4 MiB | 1.8 s | 1.3 s |
 
-With no distance, opening took 0.10 s in place of 0.05 s, and the rest was level or a little faster. Transfers are slow both ways because of a tunnel limit that the upload work already fixes.
+One of the three encrypted small requests took 0.43 s and two took 0.53 s. With no distance, opening took 0.07 s in place of 0.05 s. The relay in this run already had the wider windows of the upload work, for both columns. A wrong key, an app that nobody let in and the relay's own request were each refused.
 
-- **The relay read nothing.** The test records what it hands to the machine. A marker in the test data showed up 37 times today and never when encrypted.
-- **A wrong key was refused** before any request was sent.
-- **It lasts.** One connection stayed open for 11 minutes and carried 2,481 messages, none late or changed. The tunnel is set to change its own data socket every five minutes.
-- **One connection isn't enough.** With a single one, a small request waited 2.8 seconds behind the download. A second connection for large transfers fixed it.
-- **Post-quantum key exchange works in the browser,** but needed about 60 lines of our own to join two libraries. That part most needs a reviewer.
+An earlier trial, before the machine's end was built, showed two more things. One connection stayed open for 11 minutes and carried 2,481 messages, none late or changed, while the tunnel changed its own data socket every five minutes. And one connection isn't enough: a small request waited 2.8 seconds behind a download, so apps use a second one for large transfers.
 
-**Not tested:** T3 Code itself over the encrypted connection, the Mac app, any phone, Safari and Firefox, the real AWS relay, lost packets, compression and pairing.
+Post-quantum key exchange in the browser needed about 60 lines of our own to join two libraries. That part most needs a reviewer.
 
-The test is on the branch `claude/e2e-encryption` of agentuplink, in `experiments/e2e`.
+### Not tested
+
+T3 Code itself over the encrypted connection, the Mac app, any phone, Safari and Firefox, the real AWS and Fly relays, lost packets and compression.
 
 ## How others do it
 
@@ -210,6 +326,7 @@ Every product here that keeps its relay blind either encrypts inside the connect
 | [VS Code Remote Tunnels](https://code.visualstudio.com/docs/remote/tunnels) | SSH inside the tunnel | Its page describes no key check by the person. [Forwarded web ports](https://learn.microsoft.com/azure/developer/dev-tunnels/security) aren't end-to-end |
 | [Happy](https://happy.engineering/docs/how-it-works), a phone app for coding agents | Encrypts messages, paired by QR code | [The operator still sees](https://github.com/slopus/happy/blob/main/PRIVACY.md) IDs, times and push tokens |
 | [Claude Code Remote Control](https://code.claude.com/docs/en/remote-control.md) | TLS to Anthropic's servers, which keep the transcript while connected | Its page makes no end-to-end claim |
+| [OpenTunnel](https://github.com/anomalyco/opentunnel) | Certificate on the machine, issued through the server | Anyone with the address gets in. Whoever controls the domain could get another certificate |
 | [Tailscale Funnel](https://tailscale.com/docs/features/tailscale-funnel) | Certificate on the machine | [Hostnames become public](https://tailscale.com/kb/1153/enabling-https) |
 | [Tailscale Tailnet Lock](https://tailscale.com/docs/features/tailnet-lock) | Your devices sign new ones, so Tailscale can't add any | You trust Tailscale the first time |
 | [Home Assistant Cloud](https://nabucasa.com/config/remote) | Certificate on the machine | It says that it could issue another certificate and read everything |
@@ -228,6 +345,7 @@ Read on 26 December 2026. The product pages are linked above.
 - [CloudFront ends and restarts TLS](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/using-https.html)
 - [Mozilla on checking web app code](https://hacks.mozilla.org/2026/05/trustworthy-javascript-for-the-open-web/)
 - [WebTransport and pinned certificates](https://developer.mozilla.org/en-US/docs/Web/API/WebTransport/WebTransport), and [which browsers have them](https://caniuse.com/mdn-api_webtransport_webtransport_options_servercertificatehashes_parameter)
+- [Fly's prices](https://docs.fly.io/about/pricing) and [ZeroSSL's plans for 2027](https://zerossl.com/p/plans-2027)
 - [Let's Encrypt's limits](https://letsencrypt.org/docs/rate-limits/) and [public logs](https://letsencrypt.org/docs/ct-logs/)
 - [BREACH, on compressing secrets](https://www.breachattack.com/)
 - [rustls's audit from 2020](https://cure53.de/pentest-report_rustls.pdf) by Cure53, which found no serious flaw but is older than the version used here

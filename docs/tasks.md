@@ -1614,7 +1614,11 @@ each names; component tests do not close E1-10.
 
 | ID | Task | Status | Owner | Acceptance or evidence | Completed at |
 |---|---|---|---|---|---|
-| E2EE-01 | [ ] Carry T3 Code's traffic so that the relay cannot read it. | planned | unassigned | Waits for the owner to choose the approach. The design recommends TLS from the app to the machine inside today's connection. A test on the branch `claude/e2e-encryption` ran it in Chromium through a relay and `tunnel-exit-node` from `398ad790`, with a stand-in for CloudFront: the relay could read none of a marker it read 37 times on today's path, a wrong key was refused, and only opening a machine took longer. No app, pairing or attack test exists, and nobody outside has reviewed it. | — |
+| E2EE-01 | [ ] Carry T3 Code's traffic so that the relay cannot read it. | in progress | Claude | The owner chose TLS from the app to the machine, inside today's connection. The machine's end is E2EE-02. **Not shown:** T3 Code over it, any app, pairing between devices, a live CloudFront, AWS or Fly, and an outside review, without which nothing here is called secure. Browser trial on the branch `claude/e2e-encryption`. | — |
+| E2EE-02 | [ ] Let a machine take connections that the relay cannot read, off by default. | implemented awaiting verification | Claude | `--sealed off`, `on` or `only`, and `apps invite`, `list` and `remove`. `crates/tunnel-sealed` has both ends and the tests in which the relay reads, swaps keys, replays, changes and cuts; `sealed.rs` and one of `connect.rs` among the public address tests run it through a real relay with restarts of either side. `T3_CONNECT_TEST_SEALED=1` runs every public address test with it on. By hand in Chromium 158, with a stand-in for CloudFront and simulated distance: only opening a machine and one small request took longer than today ([numbers](end-to-end-encryption.md#a-real-browser)). **Not shown:** what E2EE-01 lists, and hosted CI for this change. | — |
+| E2EE-03 | [x] Show whether a relay can sign itself in to T3 Code, and what stops it. | verified local | Claude | `scripts/t3-connect/dishonest.mjs` with the fork at `00558c9d` and a relay that holds only its own daily signing key: it got a session with all rights as T3 Code is set up, and none with "approve new devices" on, nor with `--sealed only`. | 2026-12-26T16:51:42+10:00 |
+| E2EE-04 | [ ] Take sealed connections for services that are reached through the HTTP proxy. | in progress | Claude | Written and tested on a branch; it waits for T3C-59 to be on main. | — |
+| E2EE-05 | [ ] Let the relay pass sealed connections straight through, by their first message. | planned | unassigned | From reading OpenTunnel. A trial on the branch `claude/e2e-encryption` opened a machine half a second sooner at a simulated Australia to US distance. It needs a way to the relay that is not CloudFront, which the owner decides. | — |
 
 ## Deployment to Fly.io and AWS
 
@@ -5246,3 +5250,7 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-26T16:51:58+10:00 | PERF-02 | new scope | Factor out the common 9P byte layout and test the two adapters independently. |
 | 2026-12-26T16:54:26+10:00 | PERF-03 | new scope | The CONNECT-UDP test timed out on macOS. Reproduced the local socket limit outside the tunnel. |
 | 2026-12-26T16:57:40+10:00 | PERF-03 | evidence | 19 connector tests passed. The public UDP test passed with 0, 1, 1,200, 9,000 and 65,507 bytes after sizing the two sending sockets individually. |
+| 2026-12-26T16:51:42+10:00 | E2EE-01 | progress note | The owner chose the approach. |
+| 2026-12-26T16:51:42+10:00 | E2EE-02 | new scope | Let a machine take connections that the relay cannot read, off by default. |
+| 2026-12-26T16:51:42+10:00 | E2EE-03 | new scope and first completion | A relay can sign itself in to T3 Code as it is set up. Approval of new devices or `--sealed only` stops it. |
+| 2026-12-26T16:51:42+10:00 | E2EE-04, E2EE-05 | new scope | Sealed connections on the HTTP proxy, and passed straight through. |
