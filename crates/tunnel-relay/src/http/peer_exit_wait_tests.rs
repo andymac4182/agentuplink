@@ -284,7 +284,12 @@ async fn hold_slots(
     let scope = OwnerScope::new(tenant_id(), exit);
     let mut held = Vec::new();
     for _ in 0..slots {
-        held.push(scoped.try_acquire(scope).await.expect("a free slot"));
+        held.push(
+            scoped
+                .try_acquire(scope, Uuid::nil())
+                .await
+                .expect("a free slot"),
+        );
     }
     held
 }
@@ -598,7 +603,7 @@ async fn a_forwarded_call_asks_for_zstd_bodies_again_and_counts_one_hop() {
     let diagnostics = source.http_forward_diagnostics().clone();
     ingress.finish(WaitOutcome::Admitted).await;
     // The ingress kept the owner's answer for its own end of the stream.
-    let exchanges = diagnostics.snapshot().exchanges;
+    let exchanges = diagnostics.snapshot(&Default::default()).exchanges;
     let labels: Vec<_> = exchanges.iter().map(|record| record.body_zstd).collect();
     assert_eq!(labels, ["on"]);
 }

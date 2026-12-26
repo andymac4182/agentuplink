@@ -421,7 +421,7 @@ impl Retry {
         let Some(_place) = peer.waiting_place() else {
             return Err(refusal.into_response());
         };
-        held.slot.after_wait = None;
+        held.slot.relay.after_wait = None;
         drop(held.relay);
         let deadline = self.began + MAX_MOVE_WAIT;
         self.until = Some(deadline);
@@ -499,7 +499,7 @@ impl Retry {
             return false;
         };
         // It still counts as a call that waited.
-        selection.permit.after_wait = permit.after_wait.take();
+        selection.permit.relay.after_wait = permit.relay.after_wait.take();
         *permit = selection.permit;
         target.device_id = selection.device;
         true

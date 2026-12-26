@@ -145,6 +145,8 @@ pub const TRANSPORT_FAILURE_POLICY: &str = "when the session ends, close control
 
 const PROTOCOL_MAJOR: u16 = 1;
 const PROTOCOL_MINOR: u16 = 0;
+/// When a batch of queued frames is written: what one TLS record holds.
+const WRITE_BATCH_BYTES: usize = 16 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -403,6 +405,7 @@ type SupervisorJoin = JoinHandle<Result<(), ClientError>>;
 // During the handshake the caller answers Ping directly. Once the
 // two halves separate, heartbeats are the carrier's responsibility.
 fn split_device_socket(socket: ClientWebSocket) -> (ClientSink, ClientStream) {
+    limit_unsent(&socket);
     #[cfg(feature = "masque")]
     let socket = {
         let mut socket = socket;
@@ -412,6 +415,30 @@ fn split_device_socket(socket: ClientWebSocket) -> (ClientSink, ClientStream) {
         socket
     };
     socket.split()
+}
+
+/// Leave what cannot be sent yet in this process and not in the kernel, where
+/// it can be megabytes that every small frame waits behind. What is on its
+/// way is not limited, so a transfer keeps its speed. Only Linux has a safe
+/// call for it.
+fn limit_unsent(socket: &ClientWebSocket) {
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        const UNSENT_BYTES: u32 = 128 * 1024;
+        #[cfg(feature = "masque")]
+        let ClientWebSocket::WebSocket(socket) = socket else {
+            return;
+        };
+        let tcp = match socket.get_ref() {
+            MaybeTlsStream::Plain(stream) => stream,
+            MaybeTlsStream::Rustls(stream) => stream.get_ref().0,
+            _ => return,
+        };
+        // A hint: a socket that declines it works as it did before.
+        let _ = socket2::SockRef::from(tcp.get_ref()).set_tcp_notsent_lowat(UNSENT_BYTES);
+    }
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    let _ = socket;
 }
 
 fn socket_local_addr(socket: &ClientWebSocket) -> Option<SocketAddr> {
@@ -1411,7 +1438,8 @@ async fn open_socket_noting_refusal(
         .insert("sec-websocket-protocol", subprotocol_header);
     let mut config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
     config.read_buffer_size = 4 * 1024;
-    config.write_buffer_size = 0;
+    // Only `feed` leaves anything in it; `send` always writes at once.
+    config.write_buffer_size = WRITE_BATCH_BYTES;
     config.max_write_buffer_size = max_message_size.saturating_mul(2).max(64 * 1024);
     config.max_message_size = Some(max_message_size);
     config.max_frame_size = Some(max_message_size + 16);
@@ -3047,6 +3075,15 @@ async fn plain_test_socket(
     Ok(socket)
 }
 
+#[cfg(all(test, target_os = "linux"))]
+fn device_stream(socket: &ClientWebSocket) -> &MaybeTlsStream<StartStream> {
+    #[cfg(feature = "masque")]
+    let ClientWebSocket::WebSocket(socket) = socket else {
+        panic!("a WebSocket");
+    };
+    socket.get_ref()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3239,6 +3276,16 @@ mod tests {
             Some(true),
             "device WebSockets must be opened with TCP_NODELAY set"
         );
+        #[cfg(target_os = "linux")]
+        {
+            // And with a limit on what waits unsent in the kernel (M6-C948).
+            limit_unsent(&socket);
+            let MaybeTlsStream::Plain(tcp) = device_stream(&socket) else {
+                panic!("a plain test socket");
+            };
+            let unsent = socket2::SockRef::from(tcp.get_ref()).tcp_notsent_lowat();
+            assert_eq!(unsent.expect("read the limit"), 128 * 1024);
+        }
         drop(socket);
         server.await.expect("server task");
     }

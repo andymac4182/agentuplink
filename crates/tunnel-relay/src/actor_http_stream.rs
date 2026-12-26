@@ -237,6 +237,13 @@ pub(crate) const STREAM_ROTATION_OBSERVATIONS: usize = 4;
 pub(super) const MAX_WRITE_CHARGE: usize =
     tunnel_protocol::MAX_PAYLOAD_LEN + tunnel_protocol::MAX_FRAME_LEN;
 
+/// A piece of an upload waits at its own call while this much is queued for
+/// the exit's data socket, so that a frame of another call has little ahead
+/// of it: at 300 Mbit/s this is 7 ms (M6-C948). The exit does the same.
+pub(super) const BULK_QUEUE_BYTES: usize = 256 * 1024;
+/// A larger piece than this is part of an upload.
+const SMALL_WRITE_BYTES: usize = 4 * 1024;
+
 /// The most HTTP/2 streams one caller connection may open at once.
 const MAX_CALLER_STREAMS: u32 = 1_024;
 
@@ -521,6 +528,24 @@ pub(super) fn request_handoff_capacity(budget: &QueueBudget) -> usize {
     payload.min(tunnel_http_bridge::HANDOFF_CAPACITY)
 }
 
+/// Whether a write waits at its call: for room in the queue, or, if it is a
+/// piece of an upload, for what is ahead of it. The second is a courtesy to
+/// other calls and must not get a write refused, so it takes no more than
+/// half of what may wait.
+pub(super) fn waits(budget: &QueueBudget, len: usize) -> bool {
+    let waiting = budget.usage.waiting_http_bytes.load(Ordering::Acquire);
+    temporarily_full(budget, len, 0)
+        || (is_behind_bulk(budget, len) && waiting + len <= most_waiting(budget) / 2)
+}
+
+fn is_behind_bulk(budget: &QueueBudget, len: usize) -> bool {
+    len > SMALL_WRITE_BYTES && budget.writer_is_busy()
+}
+
+fn most_waiting(budget: &QueueBudget) -> usize {
+    budget.data_limit().min(4 * 1024 * 1024)
+}
+
 pub(super) fn temporarily_full(budget: &QueueBudget, len: usize, charged: usize) -> bool {
     debug_assert!(len <= tunnel_protocol::MAX_PAYLOAD_LEN);
     let needed = len * 2 + tunnel_protocol::HEADER_LEN;
@@ -574,7 +599,7 @@ impl HttpWrite {
         // charge. Cap that subset of the existing handoffs across the
         // device too, including on smaller configured sessions.
         let bytes = body.len();
-        let limit = budget.data_limit().min(4 * 1024 * 1024);
+        let limit = most_waiting(&budget);
         if budget
             .usage
             .waiting_http_bytes
@@ -629,7 +654,8 @@ impl WaitingWrite {
             let room = budget.usage.room.notified();
             tokio::pin!(room);
             room.as_mut().enable();
-            if !temporarily_full(budget, self.body.len(), 0) {
+            let len = self.body.len();
+            if !temporarily_full(budget, len, 0) && !is_behind_bulk(budget, len) {
                 return !self.closed.is_cancelled();
             }
             tokio::select! {
@@ -2203,14 +2229,13 @@ impl RelayActor {
     }
 
     /// Record that the owner published `STREAM_FORGET` for an HTTP stream.
-    pub(super) fn record_http_forget(stream: &M2Stream, diagnostics: &HttpForwardDiagnostics) {
-        if stream.http.is_some() {
-            diagnostics.record_forget(HttpForgetRecord {
-                stream_id: stream.sequence.stream_id(),
-                operation_id: stream.operation_id.clone(),
-                request_id: stream.request_id.clone(),
-            });
-        }
+    pub(super) fn http_forget_record(stream: &M2Stream) -> Option<HttpForgetRecord> {
+        stream.http.as_ref()?;
+        Some(HttpForgetRecord {
+            stream_id: stream.sequence.stream_id(),
+            operation_id: stream.operation_id.clone(),
+            request_id: stream.request_id.clone(),
+        })
     }
 
     /// The live, payload-free HTTP view of one stream for the snapshot.
@@ -2229,12 +2254,10 @@ impl RelayActor {
         ))
     }
 
-    /// Record the owner stream's bounded high-water marks once, when the
+    /// The owner stream's bounded high-water marks, given once, when the
     /// stream is released.
-    pub(super) fn record_http_owner_stream(
-        stream: &mut M2Stream,
-        diagnostics: &HttpForwardDiagnostics,
-    ) {
+    #[must_use]
+    pub(super) fn http_owner_record(stream: &mut M2Stream) -> Option<HttpOwnerStreamRecord> {
         let snapshot = stream.sequence.snapshot();
         let sent = snapshot.direction(Direction::RelayToConnector);
         let send_credit = stream
@@ -2252,11 +2275,9 @@ impl RelayActor {
             pending_terminal: stream.pending_terminal.is_some(),
             send_credit,
         };
-        let Some(http) = stream.http.as_mut() else {
-            return;
-        };
+        let http = stream.http.as_mut()?;
         if !http.recorded.set() {
-            return;
+            return None;
         }
         let (release, reset_reason) = match (http.send.reset_requested(), http.receive.reset()) {
             (Some(reason), _) | (None, Some(reason)) => ("reset", Some(reason)),
@@ -2287,7 +2308,7 @@ impl RelayActor {
         if record.release != "fin" && crate::http_forward_diagnostics::exchange_log_enabled() {
             log_unfinished_owner_stream(&record, &live, http);
         }
-        diagnostics.record_owner_stream(record);
+        Some(record)
     }
 }
 
@@ -2796,7 +2817,7 @@ mod tests {
                 &diagnostics,
             );
         }
-        let ring = diagnostics.snapshot().rotations;
+        let ring = diagnostics.snapshot(&Default::default()).rotations;
         assert!(
             !ring.iter().any(|observation| observation.stream_id == 1),
             "the ring evicted the first stream's observation in the same rotation"

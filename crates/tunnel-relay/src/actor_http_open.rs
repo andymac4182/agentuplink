@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use tunnel_protocol::{AuthorizationChallenge, Open, Opened, http_open};
 
-use super::{DeviceSession, M2Stream, RelayActor, wire};
+use super::{DeviceSession, M2Stream, RelayActor};
 
 /// The local proxy ingress has a validated HTTP head at admission. A
 /// forwarded admission arrives before its head, so its opening is what the
@@ -296,7 +296,7 @@ impl DeviceSession {
                 .offer(open.stream_id, self.generation, Instant::now())?;
         open.metadata
             .insert(http_open::RESERVATION.into(), anchor.into());
-        let nonce = http_open::nonce(open, &wire::owner_id(&self.owner), self.generation);
+        let nonce = http_open::nonce(open, self.owner_id(), self.generation);
         Some((
             AuthorizationChallenge::new(
                 anchor,
