@@ -9,6 +9,7 @@
 
 mod connect;
 mod error;
+mod inbox;
 mod lease;
 mod line;
 mod reply;

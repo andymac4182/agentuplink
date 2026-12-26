@@ -653,3 +653,233 @@ async fn the_ordering_predicate_can_fail() {
     );
     stage.shutdown().await;
 }
+
+enum End {
+    Revoked,
+    PlannedStop,
+    /// The same, and the exit never reads again.
+    PlannedStopStuck,
+    /// The same as a planned stop, and the exit sends this, which would end its
+    /// socket at any other time.
+    PlannedStopNoise(tokio_tungstenite::tungstenite::Message),
+    /// A planned stop during which a background task panics.
+    FaultWhileStopping,
+    /// The relay stops by itself.
+    Fault(Fault),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    /// A background task of the actor.
+    Panic,
+    /// Its list of cleanups.
+    Overflow,
+    /// A listener or the maintenance task, which stop the relay by the same
+    /// token as a planned stop.
+    Elsewhere,
+}
+
+/// How many of `frames` reach an exit that reads nothing until its session
+/// ends, how many its socket had not taken by then, and whether the socket
+/// task ended by itself while the exit still read nothing.
+async fn frames_after(end: End, frames: usize) -> (usize, usize, bool) {
+    use axum::{Router, extract::ws::WebSocketUpgrade, routing::any};
+    use futures_util::StreamExt as _;
+    use tokio::net::TcpSocket;
+
+    const SMALL: u32 = 16 * 1024;
+    let mut stage = Stage::start("ended-writes").await;
+    let (handle, key) = (stage.handle.clone(), stage.key.clone());
+    let (socket_tx, mut socket_rx) = tokio::sync::mpsc::channel(1);
+    let app = Router::new().route(
+        "/",
+        any(move |upgrade: WebSocketUpgrade| async move {
+            upgrade
+                .write_buffer_size(0)
+                .on_upgrade(move |socket| async move {
+                    let _ = socket_tx.send(socket).await;
+                })
+        }),
+    );
+    // Small kernel buffers, so that the queue and not the kernel holds them.
+    let listener = TcpSocket::new_v4().expect("socket");
+    listener.set_send_buffer_size(SMALL).expect("send buffer");
+    listener
+        .bind("127.0.0.1:0".parse().expect("address"))
+        .expect("bind");
+    let listener = listener.listen(1).expect("listen");
+    let address = listener.local_addr().expect("address");
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let client = TcpSocket::new_v4().expect("socket");
+    client.set_recv_buffer_size(SMALL).expect("receive buffer");
+    let client = client.connect(address).await.expect("connect");
+    let (mut exit, _) = tokio_tungstenite::client_async(format!("ws://{address}/"), client)
+        .await
+        .expect("upgrade");
+    let socket = socket_rx.recv().await.expect("the relay's side");
+    let socket = super::masque::DeviceSocket::WebSocket(Box::new(socket));
+    let mut served = tokio::spawn(super::serve_data(socket, stage.data, handle.clone()));
+
+    let queued = handle
+        .queue_data_for_test(key.clone(), vec![vec![7; 60 * 1024]; frames])
+        .await;
+    assert!(queued > 0);
+    // Until the socket is blocked: the depth no longer changes.
+    let mut waiting = queued;
+    loop {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let now = handle.queue_data_for_test(key.clone(), Vec::new()).await;
+        if now == waiting {
+            break;
+        }
+        waiting = now;
+    }
+    let budget = handle.queue_budget_for_test(key.clone()).await;
+    let written = handle.queue_barrier_for_test(key.clone()).await;
+    let forced = !matches!(end, End::PlannedStop | End::PlannedStopNoise(_));
+    let faulty = matches!(end, End::FaultWhileStopping);
+    if faulty {
+        handle.fail_while_stopping_for_test().await;
+    }
+    let stopping = match end {
+        End::Revoked => {
+            stage
+                .catalog
+                .revoke_device(tenant_id(), device_id(), Utc::now())
+                .await
+                .expect("revoke the device");
+            None
+        }
+        End::Fault(fault) => {
+            match fault {
+                Fault::Panic => handle.fail_for_test(true).await,
+                Fault::Overflow => handle.fail_for_test(false).await,
+                Fault::Elsewhere => handle.fail_elsewhere_for_test(),
+            }
+            None
+        }
+        End::PlannedStop
+        | End::PlannedStopStuck
+        | End::PlannedStopNoise(_)
+        | End::FaultWhileStopping => {
+            let handle = handle.clone();
+            Some(tokio::spawn(async move { handle.shutdown().await }))
+        }
+    };
+    timeout(BUDGET, async {
+        while stage._control_rx.recv().await.is_some() {}
+    })
+    .await
+    .expect("the relay ends the session");
+    if let End::PlannedStopNoise(message) = &end {
+        use futures_util::SinkExt as _;
+        let sent = exit.send(message.clone()).await;
+        sent.expect("the exit still writes");
+    }
+    let patience = match end {
+        End::PlannedStopStuck => Duration::from_secs(8),
+        _ => Duration::from_secs(2),
+    };
+    let ended = match timeout(patience, &mut served).await {
+        Ok(joined) => {
+            joined.expect("the socket task ends in good order");
+            assert_eq!(budget.current(), 0, "no frame keeps its room");
+            true
+        }
+        Err(_) => false,
+    };
+
+    let mut received = 0;
+    let _ = timeout(BUDGET, async {
+        while let Some(Ok(message)) = exit.next().await {
+            received += usize::from(message.is_binary());
+        }
+    })
+    .await;
+    server.abort();
+    match stopping {
+        Some(stopping) => {
+            let stopped = stopping.await.expect("the stop is joined");
+            assert_eq!(stopped.is_err(), faulty, "{stopped:?}");
+        }
+        // After a fault the stop reports it.
+        None => drop(handle.shutdown().await),
+    }
+    // Nobody is told that frames were written that never were.
+    assert_eq!(written.await.is_err(), forced);
+    (received, waiting, ended)
+}
+
+#[tokio::test]
+async fn a_revoked_exit_gets_none_of_the_frames_still_queued() {
+    const FRAMES: usize = 40;
+    let (received, waiting, ended) = frames_after(End::Revoked, FRAMES).await;
+    assert!(waiting > FRAMES / 2, "the test needs a queue: {waiting}");
+    assert!(
+        received <= FRAMES - waiting,
+        "{waiting} of {FRAMES} frames were queued when the exit was revoked, and it got {received}"
+    );
+    assert!(ended, "a blocked write must not outlive the session");
+}
+
+/// What was queued then can be the last frames of calls that are done.
+#[tokio::test]
+async fn a_planned_stop_still_sends_what_was_queued() {
+    const FRAMES: usize = 40;
+    let (received, waiting, _) = frames_after(End::PlannedStop, FRAMES).await;
+    assert!(waiting > FRAMES / 2, "the test needs a queue: {waiting}");
+    assert_eq!(received, FRAMES, "{waiting} were queued at the stop");
+}
+
+/// Nothing that the exit says then counts, so nothing may cut it short.
+#[tokio::test]
+async fn a_planned_stop_sends_everything_whatever_the_exit_says_meanwhile() {
+    const FRAMES: usize = 40;
+    use tokio_tungstenite::tungstenite::Message;
+    for says in [
+        Message::Text("not a data frame".into()),
+        Message::Close(None),
+    ] {
+        let end = End::PlannedStopNoise(says.clone());
+        let (received, waiting, _) = frames_after(end, FRAMES).await;
+        assert!(waiting > FRAMES / 2, "the test needs a queue: {waiting}");
+        assert_eq!(received, FRAMES, "{says:?}: {waiting} were queued");
+    }
+}
+
+/// The sockets already drain when the fault shows up. It ends them all.
+#[tokio::test]
+async fn a_fault_during_a_planned_stop_ends_what_is_still_being_sent() {
+    const FRAMES: usize = 40;
+    let (received, waiting, ended) = frames_after(End::FaultWhileStopping, FRAMES).await;
+    assert!(waiting > FRAMES / 2, "the test needs a queue: {waiting}");
+    assert!(ended, "it went on until the stop's time limit");
+    assert!(received <= FRAMES - waiting, "{received} of {FRAMES}");
+}
+
+/// But not for ever: a stop has a time limit, and an exit that reads nothing
+/// is broken off at it.
+#[tokio::test]
+async fn a_planned_stop_does_not_wait_for_an_exit_that_reads_nothing() {
+    const FRAMES: usize = 40;
+    let (received, waiting, ended) = frames_after(End::PlannedStopStuck, FRAMES).await;
+    assert!(waiting > FRAMES / 2, "the test needs a queue: {waiting}");
+    assert!(ended, "the socket task outlived the stop");
+    assert!(received <= FRAMES - waiting, "{received} of {FRAMES}");
+}
+
+/// Only a stop that was asked for may still write. A relay that is at fault
+/// closes with the same words, but its queue is not to be trusted.
+#[tokio::test]
+async fn a_relay_that_stops_because_of_a_fault_sends_nothing_queued() {
+    const FRAMES: usize = 40;
+    for fault in [Fault::Panic, Fault::Overflow, Fault::Elsewhere] {
+        let (received, waiting, ended) = frames_after(End::Fault(fault), FRAMES).await;
+        assert!(waiting > FRAMES / 2, "the test needs a queue: {waiting}");
+        assert!(
+            received <= FRAMES - waiting,
+            "{fault:?}: {waiting} of {FRAMES} frames were queued, and {received} arrived"
+        );
+        assert!(ended, "a blocked write must not outlive the session");
+    }
+}

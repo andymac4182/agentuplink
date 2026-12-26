@@ -6160,6 +6160,8 @@ async fn start_relay(
         membership_refresh_seconds: 20,
         membership_reconcile_seconds: 1,
         peer_idle_timeout_seconds: 60,
+        tolerated_unreachable_peers: 0,
+        peer_links: None,
         peer_drain_timeout_seconds: 5,
         checkpoint_timeout_seconds: 2,
         max_clock_skew_seconds: tunnel_catalog::clock::MAX_CLUSTER_CLOCK_SKEW_SECONDS,
@@ -6439,6 +6441,7 @@ async fn start_relay(
         device_bind,
         device_masque: harness.device_masque,
         device_masque_congestion: Default::default(),
+        device_tcp_slow_start: Default::default(),
         cloudfront: None,
         oidc_issuer: harness.oidc.issuer.clone(),
         oidc_audience: vec![harness.oidc.audience.clone()],
@@ -6571,6 +6574,7 @@ async fn start_relay(
             ListenerSocketOptions {
                 device_masque: config.device_masque,
                 device_masque_congestion: config.device_masque_congestion,
+                device_masque_restart: None,
                 cloudfront: None,
                 consumer: AcceptedSocketOptions {
                     send_buffer_bytes: consumer_send_buffer_bytes,
@@ -6579,6 +6583,7 @@ async fn start_relay(
                     capacity: Default::default(),
                     turnover: None,
                     stop_accepting: None,
+                    tcp_start: Default::default(),
                 },
                 device: AcceptedSocketOptions {
                     send_buffer_bytes: harness.device_send_buffer_bytes,
@@ -6587,6 +6592,7 @@ async fn start_relay(
                     capacity: Default::default(),
                     turnover: None,
                     stop_accepting: None,
+                    tcp_start: Default::default(),
                 },
                 consumer_upgrade_barrier,
                 consumer_peer_admission_barrier,

@@ -11,13 +11,13 @@ use http_body::Body;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tunnel_http_forward::{
     HttpErrorCode, Method, ResponseEvent, ResponseHead, ResponseReader, requires_zero_body,
 };
 
 use crate::body::{BodySender, ChannelBody};
-use crate::body_zstd::{Collector, Encoder};
+use crate::body_zstd::{BodyZstdAnswer, Collector, Encoder};
 use crate::exchange::{Dir, Exchange};
 use crate::normalize;
 use crate::private::{no_store, private_path};
@@ -36,12 +36,21 @@ use crate::{BridgeConfig, Profile};
 pub struct ExchangeHandle {
     task: JoinHandle<ExchangeReport>,
     consumer: CancellationToken,
+    settled: CancellationToken,
 }
 
 impl ExchangeHandle {
     /// Cancel the exchange as a consumer disconnect would.
     pub fn cancel(&self) {
         self.consumer.cancel();
+    }
+
+    /// Resolves once nobody waits for this exchange any more: it completed,
+    /// failed, or its consumer left. [`Self::report`] can take until the
+    /// exchange's deadline after that, because what a silent device may still
+    /// send is awaited and dropped.
+    pub fn settled(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.settled.clone().cancelled_owned()
     }
 
     /// Wait for both directions to reach a terminal state.
@@ -231,10 +240,13 @@ fn rejected(
         progress_expired: None,
         body_zstd: None,
     };
+    let settled = CancellationToken::new();
+    settled.cancel();
     (
         gateway_response(status, code, execution),
         ExchangeHandle {
             task: tokio::spawn(async move { report }),
+            settled,
             consumer: CancellationToken::new(),
         },
     )
@@ -337,7 +349,9 @@ where
     // Large `no-store` bodies are compressed only as answers. Few callers say
     // it of what they send, and those stay plain.
     let private = private_path(&ingress.head.path) || no_store(&parts.headers);
-    let encoder = Encoder::for_body(body_zstd, private, &parts.headers, declared);
+    let answer = parts.extensions.get::<BodyZstdAnswer>().cloned();
+    let encoder = Encoder::for_body(body_zstd, private, &parts.headers, declared)
+        .map(|encoder| encoder.after(answer.clone(), ingress.record.len()));
     let (head, mut head_rx) = HeadSlot::new();
     let consumer = CancellationToken::new();
     let owner = Arc::new(Owner {
@@ -355,6 +369,8 @@ where
     // its guard is dropped when the task ends, however it ends.
     let ended = CancellationToken::new();
     let run_ended = ended.clone().drop_guard();
+    let settled = CancellationToken::new();
+    let run_settled = settled.clone().drop_guard();
     let exchange = run(
         Arc::clone(&owner),
         ingress.record,
@@ -364,7 +380,9 @@ where
         method,
         profile,
         config,
+        answer,
         from_device,
+        run_settled,
     );
     let task = tokio::spawn(async move {
         let _run_ended = run_ended;
@@ -372,6 +390,7 @@ where
     });
     let handle = ExchangeHandle {
         task,
+        settled,
         consumer: consumer.clone(),
     };
     // Created here, not inside the future, so that dropping a head future
@@ -424,7 +443,9 @@ async fn run<B>(
     method: Method,
     profile: Arc<Profile>,
     config: BridgeConfig,
+    answer: Option<BodyZstdAnswer>,
     from_device: FrameReceiver,
+    settled: DropGuard,
 ) -> ExchangeReport
 where
     B: Body<Data = Bytes> + Send + 'static,
@@ -457,6 +478,8 @@ where
         &owner,
         from_device,
         ResponseReader::new(profile.response.clone(), method).with_body_zstd(config.body_zstd()),
+        // The first response bytes come after the answer to this.
+        answer.filter(|_| config.body_zstd()),
         method,
         config.body_queue(),
         discard_until,
@@ -479,6 +502,7 @@ where
                 owner.fail(Origin::Upstream, HttpErrorCode::DeadlineExceeded);
             }
         }
+        drop(settled);
     };
     tokio::join!(pumps, watchdog);
     exchange.report()
@@ -515,6 +539,7 @@ async fn response_pump(
     owner: &Owner,
     mut from_device: FrameReceiver,
     mut reader: ResponseReader,
+    mut answer: Option<BodyZstdAnswer>,
     method: Method,
     queue: usize,
     discard_until: Instant,
@@ -567,6 +592,9 @@ async fn response_pump(
                 }
             },
             Some(Frame::Data(bytes)) => {
+                if let Some(answer) = answer.take() {
+                    reader = reader.with_body_zstd(answer.agreed());
+                }
                 let mut input: &[u8] = &bytes;
                 loop {
                     let event = match reader.read(&mut input) {

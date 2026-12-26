@@ -134,6 +134,15 @@ only the terminator can reach, and set `client_ip_header` to the header it puts
 the client's address in. The terminator must pass WebSockets through and keep
 the `Host` header. For CloudFront, see [Behind CloudFront](#behind-cloudfront).
 
+Two more settings are for several servers that share a domain, with something in
+front that sends each tenant's names to the one that has it. See
+[Shards](shards.md):
+
+| Setting | What it does |
+| --- | --- |
+| `relay_name` | The host name that connectors open their sessions at, instead of `relay.example.com`. It leads to this server alone. |
+| `nested_addresses` | With `true`, an address is `<name>.<tenant>.example.com` instead of `<name>--<tenant>.example.com`, so one wildcard covers all of a tenant's. The other form goes on working. It needs DNS and a certificate for `*.<tenant>.example.com`, for each tenant. Apps show the new form once a machine is linked again. |
+
 ### A tenant
 
 A tenant is a group of people with their own address, sign-in, keys and devices.
@@ -324,7 +333,10 @@ What CloudFront changes. T3 Code is the example, because it was tried:
 | `add`, `update` `--config … --tenant FILE` | Adds a tenant, or replaces its settings. `update` also makes the relay read the secret files again. |
 | `suspend`, `resume` `--config … --label NAME` | Stops and starts serving a tenant. Its devices keep their addresses. |
 | `remove --config … --label NAME` | Deletes a suspended tenant with every account, address and session. Refuses while it has [cloud machines](cloud-machines.md). |
-| `list --config …` | Shows every tenant with its state and address. |
+| `export --config … --label NAME --out FILE` | Writes a suspended tenant with its keys and records to a file, for [another server](shards.md#move-a-customer). This one no longer serves it. |
+| `import --config … --in FILE` | Takes it in, suspended. Run it at every relay of a cluster. |
+| `take-back --config … --label NAME` | Serves an exported tenant here again, when it was not resumed elsewhere. |
+| `list --config …` | Shows every tenant: its label, state, address, ID and number of addresses. |
 | `addresses --config … --label NAME` | Shows the addresses in a tenant, their owners and who may open them. |
 | `remove-address --config … --label NAME --name ADDRESS` | Ends an address and revokes its device. |
 | `invite --config … --label NAME --person NAME [--email ADDRESS]` | Prints a link that adds one passkey for a person, new or known. A newer link replaces it. |
@@ -400,6 +412,7 @@ same in `x-t3-relay-error` for T3 Code:
 | 403 | `other_origin` | Another site sent the request with a person's cookie |
 | 504 | `device_timeout` | The device did not answer in time |
 | 503 | `busy` | A share is used up; `retry-after` is set |
+| 408 | `client_stalled` | The request came too slowly while others waited for [its place](#when-no-place-is-left); `retry-after` is set |
 
 An unknown name and an offline device are deliberately the same answer.
 
@@ -784,6 +797,21 @@ share when a connector has enrolled from there, and against one small share for
 all other networks when none has. Once the key is proved, the socket counts
 against neither, nor against its address, so a site may have any number of
 machines behind one address.
+
+#### When no place is left
+
+A client can hold a place without using it: it starts an upload and stops, or asks for a file and doesn't read it.
+That is fine while there are others. When a request finds none, such a place goes to it at once:
+
+- It has to be the client's turn, to send more or to read more. Whoever waits for the service is left alone, as with a
+  chat, an event stream, a WebSocket or a long question.
+- First those go whose client did nothing for three seconds, or less than 8 KiB a second. So on a full device a client
+  with a link below 64 kbit/s can lose its place in the middle of a big transfer.
+- After them, one of a site that has four places at the device or more, and more than the one that asks. A site is an
+  IPv4 address or an IPv6 /48. A site with eight places or more gets nobody else's.
+
+Whoever loses a place gets 408 `client_stalled`, or an answer that breaks off. Many sites that each have few places
+and keep moving can still fill a device.
 
 Connectors are devices of the relay and count against its `max_devices`. On a
 relay with other devices they can have three quarters of it.

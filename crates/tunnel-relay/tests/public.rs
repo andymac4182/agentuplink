@@ -47,11 +47,17 @@ mod restart;
 mod sealed;
 #[path = "public/sealed_push.rs"]
 mod sealed_push;
+#[path = "public/shards.rs"]
+mod shards;
 #[path = "public/sign_in.rs"]
 mod sign_in;
 #[path = "public/slow_link.rs"]
 mod slow_link;
+#[path = "public/stalled.rs"]
+mod stalled;
 #[path = "public/support.rs"]
 mod support;
 #[path = "public/tenants.rs"]
 mod tenants;
+#[path = "public/tickets.rs"]
+mod tickets;

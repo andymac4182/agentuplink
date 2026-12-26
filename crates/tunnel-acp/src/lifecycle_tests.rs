@@ -484,7 +484,7 @@ fn a_permission_deadline_resolves_as_cancelled_never_approved() {
             2_000,
         )
         .expect_err("a late approval after the deadline");
-    assert_eq!(late.rule, LifecycleRule::UnknownRequestId);
+    assert_eq!(late.rule, LifecycleRule::PermissionAlreadyCancelled);
 }
 
 #[test]
@@ -555,6 +555,67 @@ fn session_cancel_cancels_that_sessions_permissions_only() {
     assert_eq!(cancelled.len(), 1);
     assert_eq!(cancelled[0].1, RequestId::text("permission-1"));
     assert_eq!(table.pending_in(&agent), 1);
+}
+
+/// A client has to answer what is outstanding when it cancels, so its answer
+/// is expected once. It changes nothing, and a second one or one to a request
+/// that never was is refused as ever.
+#[test]
+fn an_answer_to_a_cancelled_permission_is_known_once() {
+    let mut table = CallbackTable::default();
+    let agent = scope("connection-1", Direction::AgentToHost);
+    let ask = |table: &mut CallbackTable, id: &str| {
+        let kind = PendingKind::Permission;
+        table
+            .register(&agent, RequestId::text(id), kind, Some("session-1"), 0, 60)
+            .expect("register");
+    };
+    let answer = |table: &mut CallbackTable, scope: &IdScope, id: &str| {
+        let outcome = Outcome::Permission(PermissionOutcome::Selected("permit-one".to_owned()));
+        table.resolve(scope, &RequestId::text(id), outcome, 2)
+    };
+    let rule = |answered: Result<Resolution, LifecycleRejection>| {
+        answered.expect_err("nothing is outstanding").rule
+    };
+    ask(&mut table, "permission-1");
+    table.cancel_session_permissions("session-1", 1);
+    assert_eq!(table.resolutions(), 1);
+    let other = scope("connection-2", Direction::AgentToHost);
+    for (scope, id, expected) in [
+        (&other, "permission-1", LifecycleRule::UnknownRequestId),
+        (&agent, "never-asked", LifecycleRule::UnknownRequestId),
+        (
+            &agent,
+            "permission-1",
+            LifecycleRule::PermissionAlreadyCancelled,
+        ),
+        (&agent, "permission-1", LifecycleRule::UnknownRequestId),
+    ] {
+        assert_eq!(rule(answer(&mut table, scope, id)), expected, "{id}");
+    }
+    assert_eq!(table.resolutions(), 1, "the decision stays what it was");
+
+    // An id that is asked again has a request of its own to answer.
+    ask(&mut table, "permission-2");
+    table.cancel_session_permissions("session-1", 1);
+    ask(&mut table, "permission-2");
+    answer(&mut table, &agent, "permission-2").expect("the new request");
+    assert_eq!(
+        rule(answer(&mut table, &agent, "permission-2")),
+        LifecycleRule::UnknownRequestId
+    );
+
+    // Nobody has to answer, so only the newest are remembered.
+    for at in 0..=MAX_CANCELLED_UNANSWERED {
+        ask(&mut table, &format!("many-{at}"));
+        table.cancel_session_permissions("session-1", 1);
+    }
+    for (id, expected) in [
+        ("many-0", LifecycleRule::UnknownRequestId),
+        ("many-1", LifecycleRule::PermissionAlreadyCancelled),
+    ] {
+        assert_eq!(rule(answer(&mut table, &agent, id)), expected, "{id}");
+    }
 }
 
 // ---------------------------------------------------------- the lifecycle

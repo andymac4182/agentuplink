@@ -107,6 +107,8 @@ fn attach(fixture: &mut FreezeFixture, path: DataPath, now_ms: u64) -> Option<Wa
         rx,
         warm: None,
         disconnecting: Default::default(),
+        ended: Default::default(),
+        draining: Default::default(),
         place: None,
     };
     fixture

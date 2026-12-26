@@ -30,6 +30,7 @@ use tokio::{
 use crate::{
     connect::{Dial, Factory, Verified, Verify},
     error::{Error, Kind, Stage},
+    inbox::Inbox,
     reply::ReplyLimits,
     request::{Place, Reply, Request},
 };
@@ -110,7 +111,7 @@ where
         let owner = Owner {
             factory,
             config,
-            incoming,
+            incoming: Inbox(incoming),
             returned,
             back,
             idle: VecDeque::new(),
@@ -210,7 +211,7 @@ type Made<V, D> = Verified<<D as Dial>::Stream, <V as Verify>::Identity>;
 struct Owner<V: Verify, D: Dial> {
     factory: Arc<Factory<V, D>>,
     config: LeaseConfig,
-    incoming: UnboundedReceiver<oneshot::Sender<Answer<D::Stream, V::Identity>>>,
+    incoming: Inbox<oneshot::Sender<Answer<D::Stream, V::Identity>>>,
     /// What callers had, or `None` for one that is closed.
     returned: UnboundedReceiver<Option<Made<V, D>>>,
     back: UnboundedSender<Option<Made<V, D>>>,

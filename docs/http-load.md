@@ -442,6 +442,117 @@ On 26 December 2026, on one Linux machine with four x86-64 cores and nothing els
 **The third run failed one limit, by chance.** The p99 of the delay of events on the long link was above its limit in four of five pairs, though no event is ever compressed. With compression off it also jumps between about 203 and 480 ms, when the connection stalls for a moment. Eight more pairs, each arm first in four of them, gave a median ratio of 0.75. The limits themselves never changed.
 
 In the table, `events` at 200 ms is from the eight pairs. `small`, `json` and `json-1m` at 200 ms, `json-1m` with no delay and everything at 2 ms are from the third run. The rest is from the second. The kernel of that machine has no netem, so a small program delayed the packets by the same times. Not measured: a real distance, a link that loses packets, and Arm processors.
+### Compare the TCP slow start setting
+
+`slow-start` compares the opt-in [`until-loss` start](long-distance-links.md#keep-a-cold-connection-ramping-up)
+with the default (M6-C846). Each trial gets its own container, so the relay,
+the exits, every connection and the kernel's TCP memory are new. The two arms
+differ in one value, which is written to the relay and to both exits. The whole
+order comes from `--seed` and is saved before the first trial.
+
+```sh
+python3 -IB scripts/http-load-packets.py slow-start plan main
+python3 -IB scripts/http-load-packets.py slow-start run main --out target/slow-start-main
+python3 -IB scripts/http-load-packets.py slow-start report target/slow-start-main
+```
+
+| Stage | Trials | Test |
+| --- | ---: | --- |
+| `smoke` | 15 | Five seconds on every link, to show that it works |
+| `main` | 120 | The load of `far-cold` over WebSocket, 60 per arm |
+| `main-h2` | 120 | The same over HTTP/2 MASQUE |
+| `confirm` | 150 | WebSocket with the setting on |
+| `harm` | 560 | 20 pairs on each link below, and 20 over HTTP/2 MASQUE at 200 ms |
+
+[Results so far](long-distance-links.md#what-the-trials-showed): 46 pairs of `main`
+and one pair on six links of `harm`. Neither stage is complete, so there is no verdict.
+
+`main` takes about 75 minutes, `confirm` about 95, and each link of `harm`
+about 28. Use `--links 100m-deep,1g-deep` to run some links only, each time with a
+new `--out`. `--minutes 60` starts no trial after an hour. `--resume` with the
+same `--out` continues, and runs again every trial that has no result. It
+refuses a changed image or script, so do not edit the scripts in between. Choose
+`--blocks` before the first trial, never after seeing results.
+
+Run nothing else on the host. Do not use `--cpus` for a comparison: with
+three CPUs the load itself is the limit.
+
+| Link | Shape, the same in both directions |
+| --- | --- |
+| `far` | The link of the `far` suites: 200 ms on the caller leg and on the exit leg |
+| `clean-200`, `clean-100`, `clean-50`, `clean-20`, `clean-5` | That round trip in milliseconds, no limit |
+| `100m-shallow`, `100m-deep` | 200 ms, 100 Mbit/s, and a queue of 20 or 200 ms |
+| `1g-shallow`, `1g-deep` | The same at 1 Gbit/s |
+| `loss-0.1`, `loss-1` | 200 ms and that percentage of random loss, with a lighter load |
+| `jitter` | 200 ms plus 5 to 30 ms each way, redrawn every 50 ms. No packet overtakes another |
+| `compete` | `100m-deep`, with one other CUBIC flow from relay to exit |
+
+Only the exit's leg is shaped, except on `far`. Every packet is one segment of
+at most 1,500 bytes, so each loss and each place in a queue is one real packet.
+
+**What decides.** A trial fails when it refuses more than 1,000 calls. On `far`
+it also fails when it needs more than 10 seconds to reach 95% of the asked rate,
+because calls that wait for a free slot are slow without being refused. With the
+setting on it also fails when it breaks.
+
+- `main` passes with a two-sided Fisher p under 0.05, fewer failures with the
+  setting on, and at most one of them.
+- `confirm` passes with no failure.
+- `harm` passes if no trial with the setting on breaks or loses a session, the
+  median rate is at most 5% lower, and the median p99 at most 10% higher.
+- On `clean-20` and `clean-5` no socket may switch. The counters of the relay
+  and of the exit under load decide this. The relay counts its sockets to the
+  idle exit too, but that exit's own counters are not read.
+- On `compete` the other flow's rate may also drop by at most 10%, over the
+  whole run, before the return to CUBIC and after it.
+
+An `ssthresh` under 2,000 packets is counted on its own. It is the suspected
+cause, not a failure. There is no verdict with a missing trial or fewer blocks
+than the stage has.
+
+**When a trial goes wrong.** The setting may be the reason, so doubt counts
+against it. The run prints `BROKEN` or `VOID` with one of these reasons:
+
+| Reason | Meaning | What happens |
+| --- | --- | --- |
+| `SETUP` | Docker or the link failed before the relay started | No result. `--resume` runs the trial again |
+| `STOPPED`, `TIMEOUT`, `UNREADABLE` | The container started the trial and then gave no usable result | `--resume` runs it again. With the setting on, that case gets no verdict any more |
+| `NO_LOAD`, `LOAD_UNFINISHED`, `WARMUP` | An exit was not ready, the load did not finish, or an untimed first call failed | A broken trial. It is not run again |
+| `CUT_SHORT` | A fatal error ended the load early | The same |
+| `MEASUREMENT`, `FLOW_STOPPED` | The figures could not be read, or the other flow ended early | The same |
+
+A broken trial has no figures in the medians. With the setting off it does not
+count as a failure, because that would favour the setting. A `harm` case
+leaves out its pair, and allows two such pairs.
+
+A case also gets no verdict if a trial did not test the setting. The run then
+prints `UNTESTED`:
+
+- `NO_COUNTERS`, `UNSUPPORTED`: with the setting on, an end had no
+  slow-start counters or could not use the setting.
+- `NO_RENO`: with the setting on, no socket of one end went to Reno on a link of
+  50 ms or more.
+- `NOT_OFF`: with the setting off, an end had these counters or used Reno.
+
+**What is saved.** `trials.jsonl` has one line per trial. It holds refused and
+other failed calls, answers in each second, p50 and p99, retransmits, queue
+and random drops, the four HyStart counters, and both ends' slow-start counters. For
+each sender of the data connection it holds the algorithm over time and the
+`ssthresh` that ended slow start. `report --trials` prints the main figures as
+CSV. The time to 95% of the asked rate is the first second from which the answers of
+three seconds average that much.
+
+**Limits.**
+
+- The HyStart, timeout and "every socket" counters cover the whole container,
+  including callers and Redis. Use the data connection's own figures for the device link.
+- Sockets are sampled five times a second. A shorter change can be missed.
+- `ss` prints the last measured round trip. On a quiet control socket it can be old.
+- The callers cannot fill 1 Gbit/s. There only the first burst meets the limit.
+- Netem and Linux queues are not a real network. They have no ECN, active queue
+  management or changing capacity.
+- Everything shares one computer's CPU.
+- Twenty exits that connect at once, and a rotation under load, are not covered.
 
 ### Open saved results offline
 
@@ -1976,7 +2087,7 @@ Each column splits the corresponding total in the samples table. A count
 of zero means no samples landed there. Earlier reports have no breakdown.
 
 For a download, the relay decrypts the tunnel records and encrypts the
-response for the HTTPS caller. It also computes a SHA-256 fingerprint of
+response for the HTTPS caller. It also computes an XXH3 fingerprint of
 each received DATA payload. The receiver keeps a bounded set of these
 fingerprints to check duplicates without keeping entire delivered bodies.
 For an upload the exit receives the tunnel DATA and does that check.
@@ -1990,7 +2101,7 @@ acknowledgement cannot certify that an upstream POST ran successfully.
 Why hash the first copy? By the time a duplicate arrives, the receiver
 may already have forwarded and released the original bytes. With
 [64 KiB maximum payloads](../crates/tunnel-protocol/src/frame.rs),
-128 full frames carry 8 MiB. Their SHA-256 values take 4 KiB, plus
+128 full frames carry 8 MiB. Their 16-byte hashes take 2 KiB, plus
 bookkeeping for the frames. This saves memory at the cost of reading every
 payload even when there are no duplicates. For 1,000 replies/s of 4 MiB
 each, the relay has to fingerprint at least 4,000 MiB/s for each exit.
@@ -2069,7 +2180,7 @@ On the M1 Pro, AWS-LC hashed 64 KiB frames 12% faster. The
 [paired HTTP comparison](production-readiness.md#does-a-faster-sha-256-implementation-help-http)
 found a modest reduction in relay CPU per reply and no throughput gain.
 
-### Compare SHA-256 and BLAKE3 over HTTP
+### Compare the replay hash with SHA-256 over HTTP
 
 Use the separate `replay` workflow or run the comparison on a test
 machine with the [local prerequisites](#run-from-source-on-a-mac-or-linux-server).
@@ -2083,7 +2194,9 @@ python3 -IB scripts/http-load-compare.py ./replay-trials
 
 The first command exports the committed sources to a temporary directory.
 It builds the release pair there, applies a [benchmark-only change](../scripts/http-load-replay.patch)
-to that copy and rebuilds. Only the local DATA fingerprint changes.
+to that copy and rebuilds. Only the local DATA fingerprint changes: the
+relay and the exit use XXH3 since task MPATH-08, and the change puts the
+SHA-256 that it replaced back.
 Both builds run the protocol tests and keep the same TLS, identity
 checks and pinned dependency versions. The experiment never installs
 either build. The second command reproduces the table from the reports.
@@ -2093,15 +2206,16 @@ uploads and 4 MiB downloads with 12 calls in flight, three HTTP/2
 generator threads and two exits. Each measurement lasts 18 seconds
 after 64 warm-ups. The profile order changes every two pairs. Compare
 receiver CPU per validated call, latency and throughput on the same
-machine. The [Mac and Linux results](production-readiness.md#sha-256-and-blake3-over-http)
+machine. The [earlier results with BLAKE3](production-readiness.md#sha-256-and-blake3-over-http)
 show why raw hash throughput alone cannot predict HTTP performance.
 The short trials measure performance. Use the separate capacity suite
 to verify rotation and the per-exit floor.
 
 ### Does the replay hash need to change for post-quantum TLS?
 
-Keep SHA-256 for this [replay check](https://agentuplink.dev/docs/production#replay-cost).
-A retransmission has to match a particular
+No. The hash of this [replay check](https://agentuplink.dev/docs/production#replay-cost)
+is XXH3 with a seed that each process draws for itself, and no
+cryptographic hash. A retransmission has to match a particular
 frame the receiver already accepted. The receiver compares the sequence,
 metadata, length and local digest while it still has the fingerprint.
 It never sends or signs that digest. Changing it would leave both the
@@ -2115,7 +2229,7 @@ as the Category 4 reference. [FIPS 204, Table 1](https://nvlpubs.nist.gov/nistpu
 places ML-DSA-65 in Category 3. Deployments requiring Category 3 or
 higher for every collision check would need to review each use in the
 table above. A full SHA-384 replay digest would increase the 128-entry
-digest storage from 4 to 6 KiB per direction. See the [separate AWS
+digest storage from 2 to 6 KiB per direction. See the [separate AWS
 compatibility notes](aws-pqc-compatibility.md) for actual handshake limits.
 
 ### Compare where the receiver hashes DATA
@@ -2517,7 +2631,7 @@ Select `concurrency` for the [six-level comparison](#how-many-requests-should-ru
 The job checks the 24 reports again before publishing
 `concurrency/comparison.md`. Both longer experiments run separately
 from `all`. Neither sets a minimum rate.
-The [`replay` experiment](#compare-sha-256-and-blake3-over-http)
+The [`replay` experiment](#compare-the-replay-hash-with-sha-256-over-http)
 runs only when explicitly selected. Its archive includes the two build
 identities, 16 paired reports and `comparison.md`. The `latency` and `all`
 suites save separate `delayed-caller` and `delayed-tunnel` reports.

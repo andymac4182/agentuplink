@@ -7,12 +7,13 @@
 use std::{cell::RefCell, io::Write, sync::Arc};
 
 use tokio::{
-    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    sync::mpsc::{UnboundedSender, unbounded_channel},
     time::Instant,
 };
 
 use crate::{
     error::Error,
+    inbox::Inbox,
     reply::{Value, Values},
     words::Gone,
 };
@@ -73,7 +74,7 @@ impl Parcel {
 /// A caller's side: its parcel when that is here, and where it comes back.
 pub(crate) struct Caller {
     parcel: Option<Box<Parcel>>,
-    answers: UnboundedReceiver<Box<Parcel>>,
+    answers: Inbox<Box<Parcel>>,
     sent: Arc<Gone>,
 }
 
@@ -188,7 +189,7 @@ impl Caller {
                 sent: Arc::clone(&sent),
                 back,
             })),
-            answers,
+            answers: Inbox(answers),
             sent,
         }
     }
