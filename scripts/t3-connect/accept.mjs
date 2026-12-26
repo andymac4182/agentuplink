@@ -3,9 +3,14 @@
 // says what only a deployed relay and real devices can show.
 //
 //   node scripts/t3-connect/accept.mjs T3CODE_CHECKOUT [PART ...]
+//   node scripts/t3-connect/accept.mjs T3CODE_CHECKOUT --deployed FILE
+//     [--on-host COMMAND] [--ca FILE] [PART ...]
 //
-// Needs what `verify.mjs --cloudfront` needs, and `redis-server` in place of a
-// Redis, because it restarts it.  Parts: use, breaks, redis, remove, reboot.
+// The first starts a relay of its own, and needs what `verify.mjs --cloudfront`
+// needs, with `redis-server` in place of a Redis, because it restarts it.  The
+// second goes to a deployed one, and breaks nothing there unless a part that
+// does is named.  Either starts two machines of its own on this computer, and
+// unlinks them at the end.
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import * as crypto from "node:crypto";
@@ -14,17 +19,33 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline";
-import { promisify } from "node:util";
+import { parseArgs, promisify } from "node:util";
 
+import { Deployed } from "./deployed.mjs";
 import { delay, T3Host, until } from "./host.mjs";
 import { Stack } from "./stack.mjs";
 
 const run = promisify(execFile);
-const [checkout, ...parts] = process.argv.slice(2);
-if (!checkout) {
-  console.error("usage: accept.mjs T3CODE_CHECKOUT [use|breaks|redis|remove|reboot ...]");
+/** What breaks on these people's own machines, and what on the relay's host. */
+const HERE = ["use", "machine"];
+const THERE = ["cloudfront", "relay", "redis", "remove", "reboot"];
+const usage = `usage: accept.mjs T3CODE_CHECKOUT [--deployed FILE [--on-host COMMAND] [--ca FILE]] [PART ...]
+parts: ${[...HERE, ...THERE].join(", ")}
+With --deployed only ${HERE.join(" and ")} run by themselves; the others need --on-host.`;
+const string = { type: "string" };
+const options = { deployed: string, "on-host": string, ca: string };
+const { values: given, positionals } = parseArgs({ options, allowPositionals: true });
+const [checkout, ...named] = positionals;
+const wrong =
+  !checkout ||
+  named.some((part) => ![...HERE, ...THERE].includes(part)) ||
+  (!given.deployed && (given["on-host"] || given.ca)) ||
+  (given.deployed && !given["on-host"] && named.some((part) => THERE.includes(part)));
+if (wrong) {
+  console.error(usage);
   process.exit(2);
 }
+const parts = named.length > 0 ? named : given.deployed ? HERE : [...HERE, ...THERE];
 const t3code = path.resolve(checkout);
 const root = path.resolve(import.meta.dirname, "../..");
 const binaries = process.env.T3_CONNECT_CHECK_BINARIES ?? path.join(root, "target/debug");
@@ -32,6 +53,12 @@ const directory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "t3-con
 /** Within this many seconds an app works again, without anyone's help. */
 const BACK = 60;
 const MIB = 1 << 20;
+/** What a failure quotes may hold sign-ins, codes and invitations. */
+const clean = (text) =>
+  String(text)
+    .replaceAll(/eyJ[\w-]+\.[\w-]+(\.[\w-]+)?/g, "(a token)")
+    .replaceAll(/#[\w.~%=&-]+/g, "#(a secret)")
+    .replaceAll(/\b((?:\w*token|code|ticket|state|code_verifier)["']?[=:]\s*["']?)[\w.~%-]{8,}/gi, "$1(a secret)");
 
 /** A Redis that keeps every write, as a deployed one is set up. */
 class Redis {
@@ -66,14 +93,15 @@ class Redis {
   }
 }
 
-/** A machine's way to a port, which can go silent as a lost network does. */
+/** A machine's way to an address, which can go silent as a lost network does. */
 class Wire {
   #sockets = new Set();
   #silent = false;
 
+  /** `target` has a host and a port. */
   async open(target) {
     const server = net.createServer({ allowHalfOpen: true, pauseOnConnect: true }, (near) => {
-      const far = net.connect({ port: target, host: "127.0.0.1", allowHalfOpen: true });
+      const far = net.connect({ ...target, allowHalfOpen: true });
       const pair = { near, far };
       this.#sockets.add(pair);
       const end = () => {
@@ -131,7 +159,7 @@ class App {
     readline.createInterface({ input: child.stdout }).on("line", (line) => {
       const said = JSON.parse(line);
       if (said.open) open = true;
-      else if ("closed" in said) this.closed ??= said;
+      else if ("closed" in said) this.closed ??= { ...said, at: performance.now() };
       else if ("value" in said) this.#values.get(said.id)?.push(said.value);
       else this.#answers.set(said.id, said);
     });
@@ -200,8 +228,10 @@ class Person extends T3Host {
     this.wires = [new Wire(), new Wire()];
     const [names, proxy] = this.wires;
     this.network = {
-      T3_CONNECT_CHECK_PORT: String(await names.open(this.stack.port)),
-      RELAY_CONNECTOR_PROXY: `http://127.0.0.1:${await proxy.open(Number(new URL(this.stack.proxy).port))}`,
+      NODE_OPTIONS: `--require ${path.join(import.meta.dirname, "route-tunnels.cjs")}`,
+      T3_CONNECT_CHECK_DOMAIN: this.stack.domain,
+      T3_CONNECT_CHECK_PORT: String(await names.open(this.stack.address)),
+      RELAY_CONNECTOR_PROXY: `http://127.0.0.1:${await proxy.open(this.stack.proxy)}`,
     };
   }
 
@@ -262,14 +292,17 @@ class Person extends T3Host {
     const before = await this.last();
     await breaks();
     const broke = performance.now();
+    const { at: cut = broke } = this.app.closed ?? {};
     await until(`${this.name}'s app works again`, BACK, async () => {
       await this.app.open();
       return true;
     });
     this.watch();
-    const seconds = (performance.now() - broke) / 1000;
+    const since = (then) => ((performance.now() - then) / 1000).toFixed(0);
+    // A command on a deployed relay's host takes a while to say that it is done.
+    const back = `back after ${since(broke)} s${given.deployed ? `, ${since(cut)} s after it was cut off` : ""}`;
     await until("the terminal goes on", 10, async () => (await this.last()) > before);
-    return `back after ${seconds.toFixed(0)} s, and the terminal went on`;
+    return `${back}, and the terminal went on`;
   }
 
   /** A long conversation, as T3 Code brings in those of Claude Code. */
@@ -298,6 +331,34 @@ class Person extends T3Host {
 }
 
 const redis = new Redis();
+
+/** A relay of this check's own, and how each part breaks it. */
+class Accepted extends Stack {
+  #faults = {
+    cloudfront: () => this.dropConnections(),
+    relay: async () => {
+      await this.stopServer();
+      await this.serve();
+    },
+    redis: async () => {
+      await redis.stop();
+      await redis.start();
+    },
+    remove: () => this.operate("remove-person", "--label", "home", "--person", "two"),
+    // Last: a relay that does not come back takes everything with it.
+    reboot: async () => {
+      await this.stopServer();
+      await redis.stop();
+      await redis.start();
+      await this.serve();
+    },
+  };
+
+  async breaks(what) {
+    await this.#faults[what]();
+  }
+}
+
 const results = [];
 const step = async (name, action) => {
   const started = performance.now();
@@ -307,7 +368,7 @@ const step = async (name, action) => {
     console.log(`ok   ${name} (${seconds} s)${detail ? `: ${detail}` : ""}`);
     results.push(true);
   } catch (error) {
-    console.log(`FAIL ${name}: ${error.stack}\n${error.stderr ?? ""}`);
+    console.log(clean(`FAIL ${name}: ${error.stack}\n${error.stderr ?? ""}`));
     results.push(false);
     return false;
   }
@@ -317,16 +378,21 @@ const step = async (name, action) => {
 const first = async (name, action) => {
   if (!(await step(name, action))) throw new Error("the rest needs this");
 };
-const wanted = (part) => parts.length === 0 || parts.includes(part);
+const wanted = (part) => parts.includes(part);
 
 let stack;
 let one;
 let two;
 try {
-  await redis.start();
-  const url = `redis://127.0.0.1:${redis.port}/`;
-  const relay = "redis_restart_continuity_seconds = 5";
-  stack = new Stack({ directory, binaries, redis: url, cloudfront: true, relay });
+  if (given.deployed) {
+    const [file, ca] = [given.deployed, given.ca].map((name) => name && path.resolve(name));
+    stack = new Deployed({ file, ca, onHost: given["on-host"], binaries });
+  } else {
+    await redis.start();
+    const url = `redis://127.0.0.1:${redis.port}/`;
+    const relay = "redis_restart_continuity_seconds = 5";
+    stack = new Accepted({ directory, binaries, redis: url, cloudfront: true, relay });
+  }
   await stack.start();
   one = new Person("one", stack);
   two = new Person("two", stack);
@@ -338,12 +404,15 @@ try {
       person.authenticator = await stack.join(invitation);
       await assert.rejects(stack.join(invitation), "an invitation was good for a second passkey");
       await person.signIn();
+      const machines = await person.client("list");
+      assert.deepEqual(machines, [], `${person.name} has machines already, so this is somebody's account`);
     }
   });
   await first("each person links a machine and reaches it", async () => {
     await Promise.all(
       both.map(async (person) => {
-        await person.plugIn();
+        // At a deployed relay the second machine goes the way everybody's does.
+        if (person === one || !given.deployed) await person.plugIn();
         await person.link();
         await person.start();
         await person.connects();
@@ -399,14 +468,7 @@ try {
     });
   }
 
-  if (wanted("breaks")) {
-    await step("the relay restarts", () =>
-      one.survives(async () => {
-        await stack.stopServer();
-        await stack.serve();
-      }),
-    );
-    await step("CloudFront closes every connection", () => one.survives(() => stack.dropConnections()));
+  if (wanted("machine")) {
     await step("the connector on a machine is killed", () =>
       one.survives(async () => process.kill(await one.connector(), "SIGKILL")),
     );
@@ -427,18 +489,16 @@ try {
     });
   }
 
-  if (wanted("redis")) {
-    await step("Redis restarts and keeps its data", () =>
-      one.survives(async () => {
-        await redis.stop();
-        await redis.start();
-      }),
-    );
-  }
+  const breaks = async (part, name) => {
+    if (wanted(part)) await step(name, () => one.survives(() => stack.breaks(part)));
+  };
+  await breaks("cloudfront", "CloudFront closes every connection");
+  await breaks("relay", "the relay restarts");
+  await breaks("redis", "Redis restarts and keeps its data");
   if (wanted("remove")) {
     await step("a person who is removed loses everything at once, and nobody else does", async () => {
       await Promise.all(both.map((person) => person.app.open()));
-      await stack.operate("remove-person", "--label", "home", "--person", "two");
+      await stack.breaks("remove");
       await until("what they had open closes", 10, () => two.app.closed);
       await assert.rejects(two.signIn(), "they signed in again");
       await assert.rejects(two.client("list"));
@@ -449,23 +509,15 @@ try {
       await one.app.call("server.getConfig");
     });
   }
-  // Last: a relay that does not come back takes everything with it.
-  if (wanted("reboot")) {
-    await step("the server restarts: Redis and the relay", () =>
-      one.survives(async () => {
-        await stack.stopServer();
-        await redis.stop();
-        await redis.start();
-        await stack.serve();
-      }),
-    );
-  }
+  await breaks("reboot", "the server restarts: Redis and the relay");
 } catch (error) {
   if (!results.includes(false)) results.push(false);
-  console.error(`FAIL ${error.stack}\n${error.stdout ?? ""}\n${error.stderr ?? ""}`);
+  console.error(clean(`FAIL ${error.stack}\n${error.stdout ?? ""}\n${error.stderr ?? ""}`));
 } finally {
   for (const person of [one, two]) {
     person?.app.close();
+    // Who was removed has no machine left to unlink.
+    if (person?.environmentId) await person.client("unlink", person.environmentId).catch(() => {});
     await person?.stop();
     for (const wire of person?.wires ?? []) wire.close();
   }
@@ -474,6 +526,6 @@ try {
 }
 const failed = results.includes(false);
 console.log(`${results.filter(Boolean).length} of ${results.length} passed`);
-if (failed) console.error(`logs: ${directory}`);
+if (failed) console.error(`logs, and keys of the machines and people it made: ${directory}`);
 else fs.rmSync(directory, { recursive: true, force: true });
 process.exit(failed ? 1 : 0);

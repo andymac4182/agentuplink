@@ -99,7 +99,8 @@ long that took after the fault was over, in the check.
 
 ## Only the deployed relay or a real device can show
 
-Lines 3, 4, 6, 8, 15, 22 and 25. Of the others, CloudFront, DNS, the
+Lines 3, 4, 6, 8, 15, 22 and 25: [the run sheet](t3-connect-run-sheet.md) says
+how to go through them. Of the others, CloudFront, DNS, the
 certificates and their renewal, and the release's own build for the server's
 processor are new there, so every line is run again on it.
 
@@ -114,4 +115,102 @@ node scripts/t3-connect/accept.mjs ../t3code                # everything
 node scripts/t3-connect/accept.mjs ../t3code redis reboot   # joining, and these parts
 ```
 
-The parts are `use`, `breaks`, `redis`, `remove` and `reboot`.
+The parts are `use`, `machine`, `cloudfront`, `relay`, `redis`, `remove` and
+`reboot`, and run in that order. Every run joins two people and links their
+machines first, which is lines 1, 2, 5, 7, 9 and 10.
+
+| Part | Lines | What it breaks |
+| --- | --- | --- |
+| `use` | 13, 14 | Nothing |
+| `machine` | 18, 19, 20, 21 | Its own two machines |
+| `cloudfront` | 17 | Every connection between CloudFront and the relay |
+| `relay`, `redis`, `reboot` | 16, 23, 24 | What they say, for every tenant |
+| `remove` | 11, 12 | Its own second person |
+
+## Run it against a deployed relay
+
+The same check goes to a deployed relay by its real address, and runs its two
+people and their two machines on your computer, a Mac or Linux, in a temporary
+directory. It needs a checkout of T3 Code with its dependencies, the Node that
+pins, `python3`, and the `tunnel-exit-node` of the relay's release. By itself it
+runs only `use` and `machine`, which nobody else at the relay notices.
+
+**It has a tenant of its own, `check`, which exists only for the run.** It refuses
+to run against any other, and stops when one of its people has a machine already.
+
+| | A temporary tenant | Test people in a tenant that is used |
+| --- | --- | --- |
+| Whom a mistake can reach | Its own two people | Everyone in that tenant |
+| Line 11, removing a person | Closes the connections of `check` | Closes everyone's in that tenant, on purpose |
+| What `list` and `addresses` show the operator | Nothing of the check among real machines | The check's machines beside real ones |
+| Adding and removing it | One command each | One for each person |
+| What stays | About 30 small records of its revoked devices in the catalog | The same |
+
+Neither needs a change of DNS, certificates or CloudFront, or costs anything: one
+wildcard covers every tenant.
+
+On the relay's host, in a session of its own (`aws ssm start-session`), because
+`begin` prints invitations. Each works once, within an hour:
+
+```sh
+cd /root/agentuplink-setup
+sh source/deploy/aws/t3-connect-accept.sh begin
+```
+
+The script is newer than that release: copy it from `main` into
+`source/deploy/aws` first if it is not there.
+
+Save what it printed to a file that only you can read, on the computer that runs
+the check, and then:
+
+```sh
+export T3_CONNECT_CHECK_BINARIES=/path/to/the/release/bin   # has tunnel-exit-node
+node scripts/t3-connect/accept.mjs ../t3code --deployed check.txt
+```
+
+It prints no invitation, code or token, unlinks its machines at the end and deletes
+its directory. After a failure it keeps the directory, which holds keys, and says
+where.
+
+**The parts that break something at the relay need two things: their name, and
+`--on-host`**, a command that runs its last word on the relay's host. They cut off
+every tenant and the demo for some seconds, so agree on a time first. With
+Systems Manager, as `on-host.sh`:
+
+```sh
+id=$(aws ssm send-command --instance-ids "$INSTANCE" --document-name AWS-RunShellScript \
+  --parameters "commands=sh /root/agentuplink-setup/source/deploy/aws/t3-connect-accept.sh $1" \
+  --query Command.CommandId --output text)
+sleep 2   # until the command is known there
+aws ssm wait command-executed --command-id "$id" --instance-id "$INSTANCE"
+```
+
+```sh
+export INSTANCE=i-...
+node scripts/t3-connect/accept.mjs ../t3code --deployed check.txt \
+  --on-host 'sh on-host.sh' cloudfront relay redis remove reboot
+```
+
+A second run needs new invitations: `end`, then `begin`. What each part does on the host:
+
+| Part | Command there |
+| --- | --- |
+| `cloudfront` | `ss -K state established "( sport = :9444 )"` |
+| `relay` | `systemctl restart agentuplink-relay.service` |
+| `redis` | `systemctl restart agentuplink-redis.service` |
+| `reboot` | `systemctl stop` of both, then `systemctl start` of both |
+| `remove` | `tunnel-relay public remove-person --label check --person two` |
+
+At the end, whatever happened, on the host:
+
+```sh
+sh source/deploy/aws/t3-connect-accept.sh end
+```
+
+It deletes the tenant with its people, machines and addresses, and lists the
+tenants that are left.
+
+This was tried on the copy, beside another tenant with a person and a linked
+machine. Every part passed, with the published files of
+`v0.1.0-main.51872468459.634a94ffe06f`, and the other tenant was afterwards as it
+had been. It has not run on AWS.

@@ -25,7 +25,7 @@ const REDIRECTS = {
   "t3-mobile": "dev.agentuplink.t3code:/oauth/callback",
 };
 
-const listen = (server) =>
+export const listen = (server) =>
   new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", () => resolve(server.address().port));
@@ -55,6 +55,19 @@ function join(one, other) {
   other.on("error", () => one.destroy());
 }
 
+/** An HTTP proxy that takes a client to where `route` says its target is. */
+export const tunnelsTo = (route) =>
+  net.createServer((client) => {
+    client.once("data", (head) => {
+      const relay = net.connect(route(String(head).match(/^CONNECT (\S+):(\d+) /)), () => {
+        client.write("HTTP/1.1 200 OK\r\n\r\n");
+        join(client, relay);
+      });
+      relay.on("error", () => client.destroy());
+    });
+    client.on("error", () => {});
+  });
+
 function certificates(directory) {
   const openssl = (...args) => execFileSync("openssl", args, { cwd: directory, stdio: "pipe" });
   const curve = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes"];
@@ -78,51 +91,12 @@ function certificates(directory) {
   issue("origin", "cloudfront.invalid", "extendedKeyUsage=clientAuth");
 }
 
-export class Stack {
-  #servers = [];
-  #secret = crypto.randomUUID();
+/** T3 Code's settings for a server, from what `tunnel-relay public add` prints. */
+export const settingsIn = (text) =>
+  Object.fromEntries([...text.matchAll(/^\s*(T3CODE_\w+)=(\S+)$/gm)].map(([, name, value]) => [name, value]));
 
-  /** `relay` is more of the relay's configuration, above its tables. */
-  constructor({ directory, binaries, redis, provider, cloudfront = false, relay = "" }) {
-    Object.assign(this, { directory, binaries, redis, provider, cloudfront, relay });
-    this.namespace = `t3-connect-check-${crypto.randomUUID()}`;
-  }
-
-  async start() {
-    certificates(this.directory);
-    this.bind = await freePort();
-    this.port = this.cloudfront ? await httpsPort() : this.bind;
-    this.relayUrl = new URL(`https://${TENANT}.${DOMAIN}:${this.port}`).origin;
-    if (this.cloudfront) await this.#distribute();
-    this.config = this.#write("relay.toml", await this.#relay());
-    const issuer = this.provider && (await this.#startProvider());
-    this.proxy = `http://127.0.0.1:${await this.#serve(this.#proxy())}`;
-    await this.operate("init");
-    fs.mkdirSync(path.join(this.directory, "state/secrets"), { recursive: true });
-    this.#write("state/secrets/client", this.#secret);
-    fs.copyFileSync(this.ca, path.join(this.directory, "state/secrets/ca.pem"));
-    await this.serve();
-    // While the relay serves, as an operator would.
-    const added = await this.operate("add", "--tenant", this.#write("home.toml", this.#tenant(issuer)));
-    if (added.includes("Warning")) throw new Error(added);
-    this.settings = Object.fromEntries(
-      [...added.matchAll(/^\s*(T3CODE_\w+)=(\S+)$/gm)].map(([, name, value]) => [name, value]),
-    );
-    for (let attempt = 0; ; attempt += 1) {
-      const { status } = await this.browser().visit(`${this.relayUrl}/health`);
-      if (status === 200) break;
-      if (attempt === 50) throw new Error(`the tenant is not served: ${status}`);
-      await new Promise((resolve) => setTimeout(resolve, 200));
-    }
-    if (!this.provider) this.authenticator = await this.join(await this.invite("check", EMAIL));
-  }
-
-  /** The link that an operator sends to a person. */
-  async invite(person, email) {
-    const invited = await this.operate(...["invite", "--label", TENANT], "--person", person, "--email", email);
-    return invited.match(/https:\S+/)[0];
-  }
-
+/** What a person does at a server that serves T3 Connect at `relayUrl`. */
+export class Server {
   /** Open such a link and add a passkey: the person's from then on. */
   async join(address) {
     const authenticator = new Authenticator(new URL(address).origin);
@@ -142,6 +116,83 @@ export class Stack {
   async asPerson(browser, page, authenticator = this.authenticator) {
     if (this.provider) return await signInAtProvider(browser, page, EMAIL);
     return await browser.submit(page, await this.#press(page, authenticator));
+  }
+
+  /** Sign in as one of T3 Code's apps does, up to its access token. */
+  async signIn(client, authenticator) {
+    const verifier = crypto.randomBytes(32).toString("base64url");
+    const state = crypto.randomUUID();
+    const query = new URLSearchParams({
+      response_type: "code",
+      client_id: client,
+      redirect_uri: REDIRECTS[client],
+      scope: "openid profile email offline_access",
+      state,
+      code_challenge: crypto.createHash("sha256").update(verifier).digest("base64url"),
+      code_challenge_method: "S256",
+    });
+    const browser = this.browser();
+    const page = await browser.visit(`${this.relayUrl}/oauth/authorize?${query}`);
+    const asked = await this.asPerson(browser, page, authenticator);
+    const back = new URL(await browser.leave(asked, { answer: "yes" }));
+    if (back.searchParams.get("state") !== state) throw new Error(`answered with ${back}`);
+    const answer = await browser.post(`${this.relayUrl}/oauth/token`, {
+      grant_type: "authorization_code",
+      client_id: client,
+      redirect_uri: REDIRECTS[client],
+      code: back.searchParams.get("code"),
+      code_verifier: verifier,
+    });
+    const { access_token: session } = JSON.parse(answer.body);
+    const { sub: account } = JSON.parse(Buffer.from(session.split(".")[1], "base64url"));
+    return { session, account };
+  }
+}
+
+export class Stack extends Server {
+  domain = DOMAIN;
+  #servers = [];
+  #secret = crypto.randomUUID();
+
+  /** `relay` is more of the relay's configuration, above its tables. */
+  constructor({ directory, binaries, redis, provider, cloudfront = false, relay = "" }) {
+    super();
+    Object.assign(this, { directory, binaries, redis, provider, cloudfront, relay });
+    this.namespace = `t3-connect-check-${crypto.randomUUID()}`;
+  }
+
+  async start() {
+    certificates(this.directory);
+    this.bind = await freePort();
+    this.port = this.cloudfront ? await httpsPort() : this.bind;
+    this.relayUrl = new URL(`https://${TENANT}.${DOMAIN}:${this.port}`).origin;
+    if (this.cloudfront) await this.#distribute();
+    this.config = this.#write("relay.toml", await this.#relay());
+    const issuer = this.provider && (await this.#startProvider());
+    this.address = { host: "127.0.0.1", port: this.port };
+    this.proxy = { host: "127.0.0.1", port: await this.#serve(this.#proxy()) };
+    await this.operate("init");
+    fs.mkdirSync(path.join(this.directory, "state/secrets"), { recursive: true });
+    this.#write("state/secrets/client", this.#secret);
+    fs.copyFileSync(this.ca, path.join(this.directory, "state/secrets/ca.pem"));
+    await this.serve();
+    // While the relay serves, as an operator would.
+    const added = await this.operate("add", "--tenant", this.#write("home.toml", this.#tenant(issuer)));
+    if (added.includes("Warning")) throw new Error(added);
+    this.settings = settingsIn(added);
+    for (let attempt = 0; ; attempt += 1) {
+      const { status } = await this.browser().visit(`${this.relayUrl}/health`);
+      if (status === 200) break;
+      if (attempt === 50) throw new Error(`the tenant is not served: ${status}`);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    if (!this.provider) this.authenticator = await this.join(await this.invite("check", EMAIL));
+  }
+
+  /** The link that an operator sends to a person. */
+  async invite(person, email) {
+    const invited = await this.operate(...["invite", "--label", TENANT], "--person", person, "--email", email);
+    return invited.match(/https:\S+/)[0];
   }
 
   get ca() {
@@ -246,16 +297,7 @@ emails = ["${EMAIL}"]
 
   /** Leads the connector, which asks DNS, to names that no DNS has. */
   #proxy() {
-    return net.createServer((client) => {
-      client.once("data", () => {
-        const relay = net.connect(this.port, "127.0.0.1", () => {
-          client.write("HTTP/1.1 200 OK\r\n\r\n");
-          join(client, relay);
-        });
-        relay.on("error", () => client.destroy());
-      });
-      client.on("error", () => {});
-    });
+    return tunnelsTo(() => this.address);
   }
 
   get #program() {
@@ -293,7 +335,7 @@ emails = ["${EMAIL}"]
     return {
       ...this.settings,
       T3CODE_RELAY_CONNECTOR_PATH: path.join(this.binaries, "tunnel-exit-node"),
-      RELAY_CONNECTOR_PROXY: this.proxy,
+      RELAY_CONNECTOR_PROXY: `http://127.0.0.1:${this.proxy.port}`,
       NODE_EXTRA_CA_CERTS: this.ca,
       NODE_OPTIONS: `--require ${path.join(import.meta.dirname, "route-tunnels.cjs")}`,
       T3_CONNECT_CHECK_PORT: String(this.port),
@@ -304,36 +346,6 @@ emails = ["${EMAIL}"]
   browser() {
     const toRelay = (hostname) => (hostname.endsWith(DOMAIN) ? this.port : undefined);
     return new Browser({ ca: fs.readFileSync(this.ca), toRelay });
-  }
-
-  /** Sign in as one of T3 Code's apps does, up to its access token. */
-  async signIn(client, authenticator) {
-    const verifier = crypto.randomBytes(32).toString("base64url");
-    const state = crypto.randomUUID();
-    const query = new URLSearchParams({
-      response_type: "code",
-      client_id: client,
-      redirect_uri: REDIRECTS[client],
-      scope: "openid profile email offline_access",
-      state,
-      code_challenge: crypto.createHash("sha256").update(verifier).digest("base64url"),
-      code_challenge_method: "S256",
-    });
-    const browser = this.browser();
-    const page = await browser.visit(`${this.relayUrl}/oauth/authorize?${query}`);
-    const asked = await this.asPerson(browser, page, authenticator);
-    const back = new URL(await browser.leave(asked, { answer: "yes" }));
-    if (back.searchParams.get("state") !== state) throw new Error(`answered with ${back}`);
-    const answer = await browser.post(`${this.relayUrl}/oauth/token`, {
-      grant_type: "authorization_code",
-      client_id: client,
-      redirect_uri: REDIRECTS[client],
-      code: back.searchParams.get("code"),
-      code_verifier: verifier,
-    });
-    const { access_token: session } = JSON.parse(answer.body);
-    const { sub: account } = JSON.parse(Buffer.from(session.split(".")[1], "base64url"));
-    return { session, account };
   }
 
   /** CloudFront closes what is open; new connections work. */

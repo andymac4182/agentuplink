@@ -96,7 +96,7 @@ export class T3Host {
       let address;
       child.stdout.on("data", (text) => {
         output += text;
-        address ??= output.match(/https:\/\/home\.[^\s\u001b]+(?=\s)/)?.[0];
+        address ??= output.match(/https:\/\/[^\s\u001b]+(?=\s)/g)?.find((link) => link.startsWith(this.stack.relayUrl));
         if (!address) return;
         child.stdout.removeAllListeners("data").on("data", (more) => (output += more));
         act(address).catch(reject);
