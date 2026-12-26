@@ -2839,6 +2839,15 @@ struct PreparedForward {
 }
 
 impl PreparedForward {
+    /// Whether the exchange is likely to stay open: a tunnel, a WebSocket, or
+    /// a caller that takes nothing but a stream of events.
+    fn may_last(&self) -> bool {
+        let events = |value: &http::HeaderValue| value.as_bytes().starts_with(b"text/event-stream");
+        self.parts.method == http::Method::CONNECT
+            || self.parts.extensions.get::<websocket::Opening>().is_some()
+            || self.parts.headers.get(header::ACCEPT).is_some_and(events)
+    }
+
     fn opening(&self, is_http_proxy: bool, body: &axum::body::Body) -> HttpOpening {
         match (is_http_proxy, &self.parts.method, self.declared) {
             (false, _, _) => HttpOpening::Ordinary,
@@ -4044,6 +4053,7 @@ async fn open_remote_http_exchange(
     request_id: String,
     diagnostic: &PeerOpenDiagnostic,
     ask_body_zstd: bool,
+    may_last: bool,
 ) -> Result<PeerExchange, PeerRuntimeError> {
     let destination = Destination::new(route.owner_token().clone(), service_id);
     let bearer = forwarded_consumer_bearer(bearer_token, route.owner_token().clone())?;
@@ -4061,9 +4071,13 @@ async fn open_remote_http_exchange(
             bytes: Vec::new(),
         }),
     );
-    let exchange = peer
-        .open_with_diagnostics(route, envelope, diagnostic, ask_body_zstd)
-        .await?;
+    let exchange = if may_last {
+        peer.open_with_diagnostics(route, envelope, diagnostic, ask_body_zstd)
+            .await?
+    } else {
+        peer.open_call(route, envelope, diagnostic, ask_body_zstd)
+            .await?
+    };
     diagnostic.mark(PeerOpenDiagnosticStage::Head);
     Ok(exchange)
 }

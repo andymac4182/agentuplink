@@ -26077,6 +26077,7 @@ impl Relay {
                     None => server,
                 };
                 let peer_diagnostics = server.diagnostics();
+                peer_runtime.set_accepted(peer_diagnostics.clone());
                 // The endpoint has already been constructed and validated by the
                 // caller.  Publish Bound from the library lifecycle itself so
                 // readiness cannot depend on an executable-specific setter.

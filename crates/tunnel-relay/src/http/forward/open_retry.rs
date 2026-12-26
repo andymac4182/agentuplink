@@ -222,6 +222,7 @@ pub(super) async fn open_exchange(
         request_id.clone(),
         fault.diagnostic(),
         ask_body_zstd.asks(),
+        prepared.may_last(),
     );
     let exchange = match tokio::time::timeout_at(answer_by, open).await {
         Ok(Ok(exchange)) => exchange,

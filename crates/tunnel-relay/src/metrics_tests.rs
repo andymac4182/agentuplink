@@ -2,13 +2,14 @@
 
 use std::collections::BTreeMap;
 
+use tunnel_transport::PeerCarrier;
 use uuid::Uuid;
 
 use super::*;
 use crate::{
     ConsumerIngressKind, ConsumerWriteScope, ConsumerWriteTimeoutSnapshot, PeerFaultCause,
     PeerFaultEventSnapshot, PeerFaultRole, PeerOpenDiagnosticStage, RelaySessionSnapshot,
-    RelaySnapshot, RelayStreamSnapshot,
+    RelaySnapshot, RelayStreamSnapshot, peer_runtime::peer_choice::Why,
 };
 
 /// Synthetic canary identifiers, one per identifier field the snapshot
@@ -261,6 +262,17 @@ fn rendered() -> String {
         }),
         peer_routes: Some(PeerRouteMetrics {
             connections: vec![("http2", 2), ("http3", 0)],
+            choices: [
+                (PeerCarrier::Http2, Why::NearAndClean),
+                (PeerCarrier::Http3, Why::Far),
+                (PeerCarrier::Http2, Why::NearAndClean),
+            ]
+            .map(|(transport, why)| LinkChoice {
+                node_id: "not-shown".to_owned(),
+                transport,
+                why,
+            })
+            .into(),
             required: 3,
             reachable: 2,
             excused: 1,
@@ -648,6 +660,8 @@ fn e1_14_peer_route_and_beacon_counters_are_scraped() {
     for line in [
         "tunnel_relay_peer_connections{transport=\"http2\"} 2",
         "tunnel_relay_peer_connections{transport=\"http3\"} 0",
+        "tunnel_relay_peer_transport_choices{transport=\"http2\",why=\"near_and_clean\"} 2",
+        "tunnel_relay_peer_transport_choices{transport=\"http3\",why=\"far\"} 1",
         "tunnel_relay_peer_routes_required 3",
         "tunnel_relay_peer_routes_reachable 2",
         "tunnel_relay_peer_routes_excused 1",

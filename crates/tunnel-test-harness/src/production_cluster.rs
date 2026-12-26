@@ -6169,7 +6169,7 @@ async fn start_relay(
         peer_tls_next_private_key: None,
         peer_rekey_convergence_seconds: Some(FIXTURE_PEER_REKEY.convergence_hold.as_secs()),
         peer_rekey_overlap_seconds: Some(FIXTURE_PEER_REKEY.overlap.as_secs()),
-        peer_transport: vec![PeerCarrier::default()],
+        peer_transport: Default::default(),
         peer_accept: None,
         peer_congestion: tunnel_protocol::congestion::MasqueCongestion::default(),
     };

@@ -47,7 +47,7 @@ use crate::{
     body_zstd::{HopOutcome, SessionOutcome, StreamOutcome},
     health::ReadinessChecks,
     http::exit_wait::{ExitWaitTotals, WaitOutcome},
-    peer_runtime::PeerRuntime,
+    peer_runtime::{PeerRuntime, peer_choice::LinkChoice},
     peer_transport_diagnostics::cells::{LabelTable, bump, read},
 };
 
@@ -389,6 +389,8 @@ pub(crate) struct PeerRouteMetrics {
     pub(crate) liveness: Option<crate::RelayLivenessDiagnostics>,
     /// Open connections to other relays over each listed transport (M7-C239).
     pub(crate) connections: Vec<(&'static str, usize)>,
+    /// What the calls to each relay take, and why, where this relay chooses.
+    pub(crate) choices: Vec<LinkChoice>,
 }
 
 /// The fixed `listener` label for a named public listener, or `None` for a
@@ -1101,6 +1103,26 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
                 *connections as u64,
             );
         }
+        if !routes.choices.is_empty() {
+            out.family(
+                "tunnel_relay_peer_transport_choices",
+                "gauge",
+                "Other relays by the transport that calls to them take now, and why.",
+            );
+            let mut counted = std::collections::BTreeMap::new();
+            for choice in &routes.choices {
+                *counted
+                    .entry((choice.transport.as_str(), choice.why.as_str()))
+                    .or_insert(0_u64) += 1;
+            }
+            for ((transport, why), relays) in counted {
+                out.sample(
+                    "tunnel_relay_peer_transport_choices",
+                    &[("transport", transport), ("why", why)],
+                    relays,
+                );
+            }
+        }
         gauge(
             &mut out,
             "tunnel_relay_peer_routes_required",
@@ -1685,6 +1707,7 @@ async fn scrape(State(state): State<MetricsState>) -> Response {
         let readiness = peer.peer_readiness()?.snapshot();
         Some(PeerRouteMetrics {
             connections,
+            choices: peer.link_choices(),
             required: readiness.required_routes,
             reachable: readiness.reachable_routes,
             excused: readiness.excused_routes,

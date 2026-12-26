@@ -619,6 +619,7 @@ impl H3Fixture {
             handler,
         )
         .expect("peer server");
+        server_runtime.set_accepted(server.diagnostics());
         let server_task = tokio::spawn(server.serve(cancel.clone()));
 
         Self {
@@ -783,6 +784,50 @@ async fn real_h3_probe_accepts_authenticated_empty_eof() {
 /// the evidence its next refresh pass is about to discard.  `/readyz` and
 /// public admission are this one call, so before the fix a load balancer
 /// read ready and the relay refused public work at that pass.
+/// Carry enough for the link to be worth a look, and take one.
+async fn busy_look(fixture: &H3Fixture, links: &mut peer_choice::Links) -> peer_choice::Why {
+    let peer = &fixture.client_runtime;
+    let destination = fixture.destination();
+    let sent = || async {
+        let path = peer.client.path_to(&destination).await;
+        path.map_or(0, |path| path.sent)
+    };
+    let before = sent().await;
+    while sent().await < before + 100 {
+        let connection = peer.client.connect(destination.clone()).await;
+        let connection = connection.expect("connected");
+        let request = H3Fixture::health_request();
+        // Whether it is answered does not matter.
+        drop(connection.open(request).await.expect("a stream"));
+    }
+    links.look(peer, vec![fixture.target.clone()]).await;
+    peer.link_choices()[0].why
+}
+
+/// Each look takes what both relays have counted, and one that no longer
+/// answers is noticed at the second.
+#[tokio::test]
+async fn a_link_is_judged_by_what_both_relays_say() {
+    use peer_choice::{Links, Why};
+
+    let fixture = H3Fixture::new(ProbeMode::Runtime, 8).await;
+    let mut links = Links::new();
+    for _ in 0..3 {
+        assert_eq!(busy_look(&fixture, &mut links).await, Why::NotKnown);
+    }
+    fixture.set_mode(ProbeMode::Body);
+    assert_eq!(busy_look(&fixture, &mut links).await, Why::NotKnown);
+    assert_eq!(busy_look(&fixture, &mut links).await, Why::NoAnswer);
+    fixture.set_mode(ProbeMode::Runtime);
+    assert_eq!(busy_look(&fixture, &mut links).await, Why::NotKnown);
+
+    // A relay that has left is forgotten.
+    let peer = Arc::clone(&fixture.client_runtime);
+    links.look(&peer, Vec::new()).await;
+    assert!(peer.link_choices().is_empty());
+    fixture.shutdown().await;
+}
+
 #[tokio::test]
 async fn readiness_is_withheld_from_a_trust_change_until_the_route_is_proven_again() {
     let fixture = H3Fixture::new(ProbeMode::Runtime, 2).await;

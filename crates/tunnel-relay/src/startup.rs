@@ -29,6 +29,7 @@ use crate::{
     device_credentials::DeviceCredentials,
     membership_runtime::PeerInvalidationCallback,
     peer_rekey::{PeerRekey, PeerRekeyConfig},
+    peer_runtime::peer_choice::{LOOK_EVERY, Links},
     redis_connection::{self, RedisConnectionError, RedisConnectionStage, RedisTlsMaterialPaths},
     routing::{OwnerRouter, RelayIdentity},
 };
@@ -591,13 +592,17 @@ pub async fn start_cluster(
     report_peer_transports(&cluster.peer_transport, accepted);
     let mut peer_client_endpoint = peer_endpoint(None, client_bind)?;
     peer_client_endpoint.set_default_client_config(peer_client_config);
-    let peer_client =
+    let mut peer_client =
         PeerClient::new_with_pin_provider(peer_client_endpoint, pins.clone(), peer_limits.clone())?
             .with_local_identity(Arc::clone(&peer_identity))
             .with_carriers(
                 &cluster.peer_transport,
                 peer_identity.tcp_client_config(&peer_ca)?,
             )?;
+    if cluster.peer_transport.is_auto() {
+        let tls = peer_identity.tcp_client_config(&peer_ca)?;
+        peer_client = peer_client.with_nearby(PeerCarrier::Http2, tls)?;
+    }
     let rekey = PeerRekey::new(
         Arc::clone(&peer_identity),
         Arc::clone(&membership),
@@ -742,7 +747,15 @@ pub async fn start_cluster(
     // Private health requests can be served before outbound probes succeed.
     // Public admission remains unready until the first authenticated pass,
     // avoiding a startup dependency cycle between otherwise trusted relays.
-    let peer_task = tokio::spawn(peer_refresh_loop(
+    let choosing = cluster.peer_transport.is_auto().then(|| {
+        peer_choice_loop(
+            Arc::clone(&membership),
+            Arc::clone(&peer_runtime),
+            config.node_id.clone(),
+            shutdown.clone(),
+        )
+    });
+    let refreshing = peer_refresh_loop(
         Arc::clone(&membership),
         pins,
         Arc::clone(&peer_runtime),
@@ -750,7 +763,13 @@ pub async fn start_cluster(
         peer_capacity,
         Duration::from_secs(cluster.membership_reconcile_seconds),
         shutdown.clone(),
-    ));
+    );
+    let peer_task = tokio::spawn(async move {
+        match choosing {
+            Some(choosing) => drop(tokio::join!(refreshing, choosing)),
+            None => refreshing.await,
+        }
+    });
 
     // A relay whose membership no longer entitles it to serve surrenders the
     // device ownership it holds, once confirmed: its served key retired
@@ -1028,6 +1047,29 @@ async fn peer_refresh_loop(
                     }
                 }
             }
+        }
+    }
+}
+
+/// Look at the links to the other relays, and choose what their calls take.
+async fn peer_choice_loop(
+    membership: Arc<MembershipRuntime>,
+    peer: Arc<PeerRuntime>,
+    local_node_id: String,
+    shutdown: CancellationToken,
+) {
+    let mut links = Links::new();
+    let mut ticker = tokio::time::interval(LOOK_EVERY);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let looks = async {
+            ticker.tick().await;
+            let targets = required_peer_routes(&membership, &local_node_id);
+            links.look(&peer, targets).await;
+        };
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = looks => {}
         }
     }
 }
