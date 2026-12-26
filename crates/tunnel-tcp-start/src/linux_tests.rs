@@ -34,7 +34,10 @@ async fn pair_on(address: &str) -> (TcpStream, TcpStream) {
 
 async fn pair_to(listener: &TcpListener, address: SocketAddr) -> (TcpStream, TcpStream) {
     let (client, server) = tokio::join!(TcpStream::connect(address), listener.accept());
-    (client.unwrap(), server.unwrap().0)
+    let client = client.unwrap();
+    // The host's default may be another, as `bbr`.
+    sockopt::set_tcp_congestion(&client, "cubic").unwrap();
+    (client, server.unwrap().0)
 }
 
 fn algorithm(stream: &StartStream) -> String {
