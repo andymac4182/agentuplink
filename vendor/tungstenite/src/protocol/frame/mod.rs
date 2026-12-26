@@ -414,6 +414,30 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_that_never_ends_holds_no_more_than_its_limit() {
+        const LIMIT: usize = 65_536;
+        let claims = |size: usize| {
+            let mut start = vec![0x82, 0x7f];
+            start.extend((size as u64).to_be_bytes());
+            start
+        };
+        // One byte at a time, each followed by a read that has to wait.
+        let mut pieces: Vec<_> =
+            claims(LIMIT).iter().flat_map(|&byte| [vec![byte], vec![]]).collect();
+        pieces.extend((0..1000).flat_map(|_| [vec![7; 3], vec![]]));
+        let mut stream = Pieces(pieces.into());
+        let mut codec = FrameCodec::new(4096);
+        while !stream.0.is_empty() {
+            assert!(blocked(codec.read_frame(&mut stream, Some(LIMIT), false, true)));
+            assert!(codec.in_buffer.capacity() <= LIMIT + super::FrameHeader::MAX_SIZE);
+        }
+
+        let mut stream = Pieces([claims(LIMIT + 1)].into());
+        let refused = FrameCodec::new(4096).read_frame(&mut stream, Some(LIMIT), false, true);
+        assert!(matches!(refused, Err(Error::Capacity(_))));
+    }
+
+    #[test]
     fn frames_survive_any_split() {
         let mut bytes = Vec::new();
         for size in [0_usize, 1, 125, 126, 300] {
