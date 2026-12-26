@@ -1173,7 +1173,11 @@ impl CarrierWriter for PeerHopWriter {
             // await between them, so a dropped write leaks neither.
             if !shared
                 .aggregate
-                .acquire_send(cost, shared.closed_or_stopped())
+                .acquire_send(
+                    || shared.credit.in_flight_bytes(),
+                    cost,
+                    shared.closed_or_stopped(),
+                )
                 .await
             {
                 return Err(CarrierClosed);

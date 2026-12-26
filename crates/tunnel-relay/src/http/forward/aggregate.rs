@@ -11,7 +11,8 @@
 //!
 //! * **send**: encoded bytes this relay has sent and the peer has not yet
 //!   reported consumed.  A writer waits (never fails) when its next chunk
-//!   would take the aggregate above [`HOP_AGGREGATE_BYTES`];
+//!   would take the aggregate above [`HOP_AGGREGATE_BYTES`], or its own
+//!   stream above what is left of it (see [`HopAggregate::acquire_send`]);
 //! * **receive**: encoded bytes received from that peer and still queued
 //!   here.  A compliant peer can never exceed the bound, because its own
 //!   send aggregate for this relay bounds it; a violation closes the stream.
@@ -60,8 +61,15 @@ impl HopAggregate {
 
     /// Wait until `cost` more in-flight bytes fit, then charge them.
     /// Resolves `false` if `stopped` resolves first; nothing is charged then.
+    ///
+    /// A stream may hold as much as it leaves free for all the others, `own`
+    /// being what it holds.  So streams that nobody reads never take the whole
+    /// bound: `n` of them stop at an equal share each, with one more such share
+    /// left for a stream that moves.  A stream that holds nothing may always
+    /// use what is left.
     pub(crate) async fn acquire_send(
         &self,
+        own: impl Fn() -> u64,
         cost: u64,
         stopped: impl std::future::Future<Output = ()>,
     ) -> bool {
@@ -72,11 +80,14 @@ impl HopAggregate {
             notified.as_mut().enable();
             // A single chunk larger than the whole bound still proceeds once
             // nothing else is in flight, so no stream can wedge.
+            let own = own();
             let charged =
                 self.sent_in_flight
                     .try_update(Ordering::AcqRel, Ordering::Acquire, |in_flight| {
-                        (in_flight == 0 || in_flight.saturating_add(cost) <= self.limit)
-                            .then(|| in_flight.saturating_add(cost))
+                        let next = in_flight.saturating_add(cost);
+                        let fair = own == 0
+                            || own.saturating_add(cost) <= self.limit.saturating_sub(in_flight);
+                        (in_flight == 0 || (next <= self.limit && fair)).then_some(next)
                     });
             if let Ok(before) = charged {
                 self.send_high_water
@@ -233,11 +244,23 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_sender_waits_for_the_shared_bound_and_resumes_on_release() {
         let aggregate = HopAggregate::new(100);
-        assert!(aggregate.acquire_send(60, std::future::pending()).await);
-        assert!(aggregate.acquire_send(40, std::future::pending()).await);
+        assert!(
+            aggregate
+                .acquire_send(|| 0, 60, std::future::pending())
+                .await
+        );
+        assert!(
+            aggregate
+                .acquire_send(|| 0, 40, std::future::pending())
+                .await
+        );
         let waiter = {
             let aggregate = Arc::clone(&aggregate);
-            tokio::spawn(async move { aggregate.acquire_send(10, std::future::pending()).await })
+            tokio::spawn(async move {
+                aggregate
+                    .acquire_send(|| 0, 10, std::future::pending())
+                    .await
+            })
         };
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         assert!(!waiter.is_finished(), "the bound is shared and full");
@@ -245,9 +268,48 @@ mod tests {
         assert!(waiter.await.expect("join"));
         assert_eq!(aggregate.current().0, 90);
         // A stopped waiter charges nothing.
-        assert!(!aggregate.acquire_send(50, async {}).await);
+        assert!(!aggregate.acquire_send(|| 0, 50, async {}).await);
         assert_eq!(aggregate.current().0, 90);
         assert_eq!(aggregate.high_water().0, 100);
+    }
+
+    /// However many streams are stuck, one that moves still gets its bytes
+    /// through, a piece at a time.
+    #[tokio::test(start_paused = true)]
+    async fn stuck_streams_leave_room_for_one_that_moves() {
+        const PIECE: u64 = 16 * 1024;
+        const WINDOW: u64 = super::super::PEER_HOP_WINDOW_BYTES as u64;
+        for stuck in [1, 21, 22, 60, 200] {
+            let aggregate = HopAggregate::new(HOP_AGGREGATE_BYTES);
+            let mut held = vec![0; stuck];
+            // Each sends until nothing more is let through.
+            loop {
+                let mut any = false;
+                for held in &mut held {
+                    let own = *held;
+                    if own + PIECE <= WINDOW
+                        && aggregate
+                            .acquire_send(|| own, PIECE, tokio::task::yield_now())
+                            .await
+                    {
+                        *held += PIECE;
+                        any = true;
+                    }
+                }
+                if !any {
+                    break;
+                }
+            }
+            let taken: u64 = held.iter().sum();
+            assert_eq!(aggregate.current().0, taken);
+            for _ in 0..100 {
+                let sent = aggregate.acquire_send(|| 0, PIECE, async {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                });
+                assert!(sent.await, "{stuck} stuck streams hold {taken} bytes");
+                aggregate.release_send(PIECE);
+            }
+        }
     }
 
     #[test]
