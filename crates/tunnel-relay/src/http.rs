@@ -936,6 +936,12 @@ impl HttpState {
         let counters = self.handle.http_forward_diagnostics().call_waits();
         let place = line.place_later(caller, counters).await;
         let place = place.ok_or(NotEntered::Full)?;
+        // A relay that left its group during the wait passes no call on. The
+        // routes read this before the wait, and the owner of an exit on
+        // another relay reads its own side when the call gets there.
+        if !cluster_is_ready(self) {
+            return Err(NotEntered::Unready);
+        }
         // In the meantime the token can have expired, or its key can have been
         // withdrawn.
         let claims = oidc.identify(authorization)?;
@@ -946,6 +952,7 @@ impl HttpState {
 /// Why [`HttpState::enter`] turned a call away. Nothing reached an exit.
 pub(crate) enum NotEntered {
     Full,
+    Unready,
     Refused(OidcError),
 }
 
@@ -959,6 +966,7 @@ impl NotEntered {
     fn response(&self, route: &'static str) -> Response {
         match self {
             Self::Full => admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS),
+            Self::Unready => cluster_unready_error(),
             Self::Refused(error) => consumer_authentication_response(error, route),
         }
     }
@@ -3861,13 +3869,17 @@ fn cluster_unready_response(state: &HttpState) -> Option<Response> {
                 excused_routes = unready.routes.map(|routes| routes.excused_routes),
             );
         }
-        error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "CLUSTER_UNREADY",
-            "cluster readiness unavailable",
-            "not_dispatched",
-        )
+        cluster_unready_error()
     })
+}
+
+fn cluster_unready_error() -> Response {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "CLUSTER_UNREADY",
+        "cluster readiness unavailable",
+        "not_dispatched",
+    )
 }
 
 fn cluster_is_ready(state: &HttpState) -> bool {

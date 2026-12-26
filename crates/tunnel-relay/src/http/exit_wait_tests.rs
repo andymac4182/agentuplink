@@ -50,6 +50,7 @@ struct Claims<'a> {
 
 /// One relay whose exit has a few request slots, all held by the test.
 pub(super) struct Stage {
+    pub(super) state: HttpState,
     pub(super) handle: RelayHandle,
     pub(super) limits: RelayLimits,
     pub(super) signer: Signer,
@@ -120,7 +121,7 @@ impl Stage {
         };
         let router = axum::Router::new()
             .fallback(super::forward::http_proxy_route)
-            .with_state(state);
+            .with_state(state.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
         tokio::spawn(async move {
@@ -134,6 +135,7 @@ impl Stage {
             held.push(scoped.try_acquire(scope).await.expect("a free slot"));
         }
         Self {
+            state,
             handle,
             limits,
             signer,
@@ -573,6 +575,33 @@ async fn a_call_that_gives_way_is_refused_like_one_at_a_full_line() {
     // It had its turn, and only then is found to be unknown.
     let (status, body) = read(other).await;
     assert_eq!(status, 401, "{body}");
+    stage.assert_nothing_is_held(&[]).await;
+}
+
+/// Each route asks before the wait whether the relay is in its group. A relay
+/// that left the group during the wait must not pass the call on.
+#[tokio::test]
+async fn a_relay_that_left_its_group_during_the_wait_passes_no_call_on() {
+    let mut stage = Stage::start(4, Duration::from_secs(5)).await;
+    stage.held.clear();
+    let peer = super::device_proof::tests::unready_peer(Arc::clone(&stage.catalog));
+    let state = HttpState {
+        peer: Some(peer),
+        ..stage.state.clone()
+    };
+    let oidc = state.oidc.clone().expect("the verifier");
+    let all = Arc::clone(&stage.admission)
+        .try_acquire_many_owned(8)
+        .expect("every permit");
+    let freed = async {
+        while stage.diagnostics.call_waits().totals().current != 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        drop(all);
+    };
+    let (entered, ()) = tokio::join!(state.enter(&oidc, &stage.authorization), freed);
+    assert!(matches!(entered, Err(super::NotEntered::Unready)));
+    drop(entered);
     stage.assert_nothing_is_held(&[]).await;
 }
 

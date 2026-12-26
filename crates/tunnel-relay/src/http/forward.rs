@@ -3104,6 +3104,7 @@ async fn http_forward_route_inner(
     let (claims, permit) = match state.enter(oidc, &authorization).await {
         Ok(entered) => entered,
         Err(NotEntered::Full) => return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS),
+        Err(NotEntered::Unready) => return cluster_unready_error(),
         Err(NotEntered::Refused(error)) => {
             return refused_credential(&error, &exports, oidc, headers, request.uri());
         }

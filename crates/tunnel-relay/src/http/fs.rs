@@ -207,11 +207,7 @@ pub(crate) async fn fs_route(
         );
     }
     if !cluster_is_ready(&state) {
-        return fs_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "BACKEND_UNAVAILABLE",
-            "cluster readiness unavailable",
-        );
+        return cluster_unready_fs_error();
     }
     if !is_upgrade(&headers) {
         return serve_descriptor(state, headers, device, service).await;
@@ -293,6 +289,14 @@ fn refused_credential(error: &tunnel_catalog::OidcError) -> Response {
     refusal.with_bearer_challenge(fs_error(refusal.status, code, refusal.message))
 }
 
+fn cluster_unready_fs_error() -> Response {
+    fs_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "BACKEND_UNAVAILABLE",
+        "cluster readiness unavailable",
+    )
+}
+
 /// Who sent the request, and its place on the relay.
 async fn enter(
     state: &HttpState,
@@ -315,6 +319,7 @@ async fn enter(
                 "RESOURCE_EXHAUSTED",
                 "admission capacity exhausted",
             ),
+            NotEntered::Unready => cluster_unready_fs_error(),
         })
 }
 
