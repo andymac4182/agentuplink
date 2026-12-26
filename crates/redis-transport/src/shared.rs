@@ -42,6 +42,7 @@ use tokio::{
 
 use crate::{
     error::{Error, Kind, Sent, Stage, Violation},
+    inbox::Inbox,
     reply::{ReplyLimits, Scan, Scanner, Value, Values},
     request::{Caller, Parcel, Place, Reply, Request},
     words::{Left, Taken},
@@ -128,7 +129,12 @@ impl Shared {
         };
         let (mailbox, incoming) = unbounded_channel();
         let room = Arc::new(Room::new(config));
-        tokio::spawn(Driver::new(stream, incoming, Arc::clone(&room), config));
+        tokio::spawn(Driver::new(
+            stream,
+            Inbox(incoming),
+            Arc::clone(&room),
+            config,
+        ));
         Self {
             mailbox,
             room,
@@ -474,7 +480,7 @@ impl Distance {
 /// The task that owns the connection.
 struct Driver<S> {
     stream: S,
-    mailbox: UnboundedReceiver<Mail>,
+    mailbox: Inbox<Mail>,
     room: Arc<Room>,
     config: SharedConfig,
     /// Room for what comes out of the mailbox in one step.
@@ -528,12 +534,7 @@ pub(crate) fn make_room(bytes: &mut Vec<u8>, more: usize) {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
-    fn new(
-        stream: S,
-        mailbox: UnboundedReceiver<Mail>,
-        room: Arc<Room>,
-        config: SharedConfig,
-    ) -> Self {
+    fn new(stream: S, mailbox: Inbox<Mail>, room: Arc<Room>, config: SharedConfig) -> Self {
         Self {
             stream,
             mailbox,

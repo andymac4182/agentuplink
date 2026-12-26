@@ -113,7 +113,12 @@ impl App {
     }
 
     fn request(&self, method: &str, path: &str) -> http::request::Builder {
-        let url = format!("{}{path}", self.relay_url);
+        // A proof leaves out the query.
+        let url = format!(
+            "{}{}",
+            self.relay_url,
+            path.split('?').next().unwrap_or(path)
+        );
         Request::builder()
             .method(method)
             .uri(path)
@@ -266,7 +271,12 @@ async fn the_newest_key_is_the_devices() {
 }
 
 /// Link `host` as if it were another of the same person's machines.
-async fn link_as(tenant: &Tenant<'_>, session: &str, host: &Host, environment_id: &str) -> Answer {
+pub async fn link_as(
+    tenant: &Tenant<'_>,
+    session: &str,
+    host: &Host,
+    environment_id: &str,
+) -> Answer {
     let challenge = challenge(tenant, session, true).await;
     let mut claims = host.link_claims(&challenge);
     claims["iss"] = format!("t3-env:{environment_id}").into();

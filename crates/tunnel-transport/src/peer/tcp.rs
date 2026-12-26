@@ -435,14 +435,14 @@ trait Io: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Io for T {}
 type BoxIo = Box<dyn Io>;
 
-/// How long a finished connection waits for the peer to close it too.
-const LINGER: Duration = Duration::from_secs(1);
-
 /// The end of a connection this side has finished with.
 ///
 /// Closing a socket that still has unread bytes resets it, and the reset can
-/// destroy answers the peer has not read yet. So this side says it is done,
-/// then reads and drops what the peer had already sent until the peer closes.
+/// destroy answers the peer has not read yet. So does whatever the peer sends
+/// to a closed one, such as room for more, while the network still brings it
+/// the last answer. So this side says it is done, then reads and drops what
+/// arrives until the peer closes too, or has been silent for so long that it
+/// counts as gone.
 #[derive(Default)]
 enum Ending {
     #[default]
@@ -482,6 +482,8 @@ pub(super) struct Watched {
     io: BoxIo,
     heard: Heard,
     ending: Ending,
+    /// How long a peer may be silent when this side has finished.
+    patience: Duration,
 }
 
 impl Watched {
@@ -490,6 +492,7 @@ impl Watched {
             io,
             heard: Heard::new(),
             ending: Ending::Open,
+            patience: super::PEER_LIVENESS_TIMEOUT,
         }
     }
 }
@@ -546,13 +549,16 @@ impl AsyncWrite for Watched {
             match &mut this.ending {
                 Ending::Open => {
                     ready!(Pin::new(&mut this.io).poll_shutdown(context))?;
-                    this.ending = Ending::Lingering(Box::pin(tokio::time::sleep(LINGER)));
+                    this.ending = Ending::Lingering(Box::pin(tokio::time::sleep(this.patience)));
                 }
                 Ending::Lingering(limit) => {
                     let mut dropped = [0_u8; 4096];
                     let mut buffer = ReadBuf::new(&mut dropped);
                     let ended = match Pin::new(&mut this.io).poll_read(context, &mut buffer) {
-                        Poll::Ready(Ok(())) => buffer.filled().is_empty(),
+                        Poll::Ready(Ok(())) => {
+                            limit.as_mut().reset(Instant::now() + this.patience);
+                            buffer.filled().is_empty()
+                        }
                         Poll::Ready(Err(_)) => true,
                         Poll::Pending => {
                             ready!(limit.as_mut().poll(context));
@@ -939,10 +945,11 @@ type ClientDriver = Pin<Box<dyn Future<Output = Result<(), PeerTransportError>> 
 /// takes one more round trip: a peer that stops after the TLS handshake must
 /// not win over another carrier that works. The caller sets the deadline.
 pub(super) async fn start_client(
-    io: Watched,
+    mut io: Watched,
     limits: &PeerTransportLimits,
     answered: bool,
 ) -> Result<(h2::client::SendRequest<Bytes>, TcpLink, ClientDriver), PeerTransportError> {
+    io.patience = limits.effective_liveness_timeout();
     let heard = io.heard.clone();
     let mut builder = h2::client::Builder::new();
     builder
@@ -1038,11 +1045,12 @@ where
     H: PeerRequestHandler,
 {
     let Established {
-        io,
+        mut io,
         identity,
         server_name,
         carrier,
     } = established;
+    io.patience = limits.effective_liveness_timeout();
     pin_provider
         .snapshot()
         .verify(&identity)
@@ -1200,6 +1208,7 @@ where
             .checked_sub(FORCED_JOIN_GRACE)
             .unwrap_or(deadline)
             .max(Instant::now());
+        let mut left = None;
         while drain.state() == PeerConnectionDrain::Planned(PlannedDrainStep::GoAwaySent) {
             tokio::select! {
                 biased;
@@ -1215,12 +1224,12 @@ where
                 }
                 request = connection.accept() => match request {
                     Some(Ok((_, mut reply))) => reply.send_reset(h2::Reason::REFUSED_STREAM),
-                    // The peer leaves, as it was asked to. How it closes the
-                    // socket depends on the carrier, and so does whether that
-                    // reads as an end or as an error. Its callers know what
-                    // became of any request that was still open.
+                    // The peer may close as soon as it has its answers,
+                    // before this side has written its last frame or let go
+                    // of the requests. If one of them turns out to be
+                    // unfinished, the peer left too early.
                     Some(Err(error)) if error.is_io() => {
-                        tracing::debug!(%error, "a relay peer left during a planned drain");
+                        left = Some(connection_error(error));
                         drain.on_event(DrainEvent::H3Complete);
                     }
                     Some(Err(error)) => {
@@ -1244,7 +1253,13 @@ where
                     drain.on_event(DrainEvent::Deadline { streams_outstanding: true });
                 }
                 result = streams.join_next() => match result {
-                    Some(Ok(_)) => {}
+                    Some(Ok(Ok(()))) => {}
+                    Some(Ok(Err(error))) => {
+                        tracing::debug!(?error, "TCP peer stream closed");
+                        if let Some(left) = left.take() {
+                            failure.get_or_insert(left);
+                        }
+                    }
                     Some(Err(error)) => {
                         failure.get_or_insert(PeerTransportError::Task(error));
                     }

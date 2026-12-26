@@ -1,6 +1,6 @@
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque},
     future::Future,
     panic::AssertUnwindSafe,
     sync::{
@@ -304,6 +304,11 @@ const CLEANUP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// 1024 tokens at 20 ms each against a remote Redis fit the 5 s shutdown
 /// budget only when released concurrently (task row M6-C187).
 const OWNER_RELEASE_CONCURRENCY: usize = 8;
+/// Claims that the cleanup worker releases together.  When thousands of
+/// devices come at once, many lose their session again, and each is refused
+/// `OWNER_BUSY` until its claim is gone.  One after the other they waited for
+/// it until the lease ended (M6-C927).
+const RELEASED_TOGETHER: usize = CLEANUP_QUEUE_CAPACITY;
 const RUNNING_RELAY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How many ended sockets the actor looks at before its other work.
 const TERMINAL_CLEANUP_BATCH: usize = 64;
@@ -1554,6 +1559,21 @@ async fn try_release_cleanup_item(catalog: &SharedCatalog, item: &OwnerCleanupIt
     }
 }
 
+/// Release these at once.  Returns those that the catalog did not settle.
+async fn release_together(
+    catalog: &SharedCatalog,
+    items: Vec<OwnerCleanupItem>,
+) -> Vec<OwnerCleanupItem> {
+    futures_util::future::join_all(items.into_iter().map(|item| async move {
+        let settled = try_release_cleanup_item(catalog, &item).await;
+        (!settled).then_some(item)
+    }))
+    .await
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
 /// How often the cleanup worker tries again to release what a failed
 /// catalog left behind ([`OwnerReleaseRetry`]).
 const OWNER_RELEASE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
@@ -1635,22 +1655,25 @@ impl OwnerReleaseRetry {
         true
     }
 
-    /// Release an item now, or keep it behind the ones already kept.
-    async fn release_or_keep(&mut self, catalog: &SharedCatalog, item: OwnerCleanupItem) {
+    /// Release these now, or keep them behind the ones already kept.
+    async fn release_or_keep(&mut self, catalog: &SharedCatalog, items: Vec<OwnerCleanupItem>) {
         let now = tokio::time::Instant::now();
-        // While earlier items wait on the catalog, a new one waits behind
-        // them instead of spending its own deadline on the same outage.
-        if !self.is_empty() && self.keep(item.clone(), now) {
-            return;
+        let mut left = Vec::with_capacity(items.len());
+        for item in items {
+            // While earlier items wait on the catalog, a new one waits behind
+            // them instead of spending its own deadline on the same outage.
+            if self.is_empty() || !self.keep(item.clone(), now) {
+                left.push(item);
+            }
         }
-        if !try_release_cleanup_item(catalog, &item).await
-            && !self.keep(item, tokio::time::Instant::now())
-        {
-            self.failed = true;
-            tracing::warn!(
-                kept = self.items.len(),
-                "owner cleanup retry list is full; lease expiry remains the fencing fallback"
-            );
+        for item in release_together(catalog, left).await {
+            if !self.keep(item, tokio::time::Instant::now()) {
+                self.failed = true;
+                tracing::warn!(
+                    kept = self.items.len(),
+                    "owner cleanup retry list is full; lease expiry remains the fencing fallback"
+                );
+            }
         }
     }
 
@@ -1659,18 +1682,39 @@ impl OwnerReleaseRetry {
     async fn attempt(&mut self, catalog: &SharedCatalog) {
         let mut released = 0_usize;
         let mut lapsed = 0_usize;
-        while let Some((deadline, item)) = self.items.pop_front() {
-            if tokio::time::Instant::now() >= deadline {
-                lapsed = lapsed.saturating_add(1);
-                self.failed = true;
-                continue;
+        // One to see whether the catalog answers again, then many.
+        let mut together = 1;
+        loop {
+            let now = tokio::time::Instant::now();
+            let mut deadlines = Vec::new();
+            let mut items = Vec::new();
+            while items.len() < together
+                && let Some((deadline, item)) = self.items.pop_front()
+            {
+                if now >= deadline {
+                    lapsed = lapsed.saturating_add(1);
+                    self.failed = true;
+                } else {
+                    deadlines.push(deadline);
+                    items.push(item);
+                }
             }
-            if try_release_cleanup_item(catalog, &item).await {
-                released = released.saturating_add(1);
-            } else {
-                self.items.push_front((deadline, item));
+            if items.is_empty() {
                 break;
             }
+            let sent = items.len();
+            let left = release_together(catalog, items).await;
+            released = released.saturating_add(sent - left.len());
+            if !left.is_empty() {
+                // The latest of these deadlines: never earlier than its own,
+                // and they were kept within moments of each other.
+                let deadline = deadlines.pop().expect("one for each item");
+                for item in left.into_iter().rev() {
+                    self.items.push_front((deadline, item));
+                }
+                break;
+            }
+            together = RELEASED_TOGETHER;
         }
         self.next_attempt = tokio::time::Instant::now() + OWNER_RELEASE_RETRY_INTERVAL;
         if released > 0 || lapsed > 0 {
@@ -2588,10 +2632,20 @@ impl CleanupWorker {
                 let Some(item) = item else {
                     break;
                 };
-                retry.release_or_keep(&worker_catalog, item).await;
-                // The item has left the queue either way: a kept one is the
+                let mut items = vec![item];
+                while items.len() < RELEASED_TOGETHER
+                    && let Ok(item) = rx.try_recv()
+                {
+                    items.push(item);
+                }
+                let taken = items.len();
+                if !worker_backlog.is_empty() {
+                    worker_notify.notify_one();
+                }
+                retry.release_or_keep(&worker_catalog, items).await;
+                // They have left the queue either way: a kept one is the
                 // retry list's, and must not hold relay shutdown open.
-                worker_pending.fetch_sub(1, Ordering::AcqRel);
+                worker_pending.fetch_sub(taken, Ordering::AcqRel);
                 if !worker_backlog.is_empty() {
                     worker_notify.notify_one();
                 }
@@ -3049,7 +3103,8 @@ impl UserSessionScope {
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+/// In this order, so that a device is found without its key.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct PendingRegistrationKey {
     device_id: Uuid,
     spki: String,
@@ -5175,6 +5230,15 @@ pub(crate) const fn scheduled_rotations_preparing(max_devices: usize) -> usize {
     }
 }
 
+/// Whether this relay has the session behind a claim of its own.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Custody {
+    Held,
+    /// The device is registering here. Its claim comes before its session.
+    Coming,
+    Gone,
+}
+
 /// Decode on the authenticated carrier's reader. Hashing a large DATA
 /// payload here shares work across exits without queueing another task.
 /// The frame and fingerprint travel together, even through recovery.
@@ -5394,6 +5458,11 @@ enum Command {
         owner: OwnerToken,
         response: oneshot::Sender<HttpGroupAvailability>,
     },
+    /// Ask whether the session behind this claim is still open here.
+    HoldsSession {
+        owner: OwnerToken,
+        response: oneshot::Sender<Custody>,
+    },
     /// Ask for the signal that this device can take an OPEN again.
     HttpOpenReady {
         scope: DeviceScope,
@@ -5465,6 +5534,7 @@ impl Command {
             | Self::MetricsSnapshot { .. }
             | Self::RecordConsumerResponseTimeout { .. }
             | Self::HttpGroupMemberAvailability { .. }
+            | Self::HoldsSession { .. }
             | Self::HttpOpenReady { .. } => HttpMaintenanceScope::None,
             #[cfg(test)]
             Self::TestMutate(_) => HttpMaintenanceScope::None,
@@ -6016,7 +6086,7 @@ impl RelayHandle {
             active_sessions_by_user: HashMap::new(),
             connector_rejected_tenants: Default::default(),
             registering: HashSet::new(),
-            pending_registering: HashSet::new(),
+            pending_registering: BTreeSet::new(),
             tickets: HashMap::new(),
             owner_forgets: HashMap::new(),
             principal_watches: HashMap::new(),
@@ -6930,6 +7000,17 @@ impl RelayHandle {
         self.reply(receiver).await.ok_or(RelayError::Shutdown)
     }
 
+    /// Whether the session behind `owner` is open here.  A relay that stops
+    /// does not know, and its next step says so.
+    pub(crate) async fn holds_session(&self, owner: OwnerToken) -> Custody {
+        let (response, receiver) = oneshot::channel();
+        let command = Command::HoldsSession { owner, response };
+        if self.tx.send(command).await.is_err() {
+            return Custody::Held;
+        }
+        self.reply(receiver).await.unwrap_or(Custody::Held)
+    }
+
     /// Wait until this device can take an OPEN again, or has no session here.
     /// False if that did not happen before `deadline`. This reserves nothing,
     /// so the next OPEN can still be refused.
@@ -7366,7 +7447,7 @@ struct RelayActor {
     /// tenant is learned from the catalog asynchronously, so this bounded
     /// pre-resolution set is keyed by the complete observed credential rather
     /// than collapsing distinct tenant/device pairs onto a UUID.
-    pending_registering: HashSet<PendingRegistrationKey>,
+    pending_registering: BTreeSet<PendingRegistrationKey>,
     tickets: HashMap<String, Ticket>,
     /// Owner-originated STREAM_FORGETs waiting for bounded control-queue
     /// capacity. The complete SessionKey fences a retry from a successor
@@ -8089,6 +8170,20 @@ impl RelayActor {
             Command::HttpGroupMemberAvailability { owner, response } => {
                 let _ = response.send(self.http_group_availability(&owner));
             }
+            Command::HoldsSession { owner, response } => {
+                let scope = DeviceScope::new(owner.tenant_id, owner.device_id);
+                let session = self.sessions.get(&scope);
+                let held = if session.is_some_and(|it| !it.closed && it.owner == owner) {
+                    Custody::Held
+                } else if self.registering.contains(&scope)
+                    || self.pending_registration(owner.device_id)
+                {
+                    Custody::Coming
+                } else {
+                    Custody::Gone
+                };
+                let _ = response.send(held);
+            }
             Command::HttpOpenReady { scope, response } => {
                 let _ = response.send(self.freeze_hold.when_ready(scope));
             }
@@ -8590,6 +8685,17 @@ impl RelayActor {
             )
             .await;
         });
+    }
+
+    /// Whether a device with this id registers over its own TLS connection.
+    /// Its tenant is not known yet.
+    fn pending_registration(&self, device_id: Uuid) -> bool {
+        let first = PendingRegistrationKey {
+            device_id,
+            spki: String::new(),
+        };
+        let mut from = self.pending_registering.range(first..);
+        from.next().is_some_and(|key| key.device_id == device_id)
     }
 
     async fn enqueue_cleanup(&mut self, owner: OwnerToken) {
