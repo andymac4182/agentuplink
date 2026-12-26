@@ -237,10 +237,11 @@ above. Use `set-grant` separately for each user, device and service. A group
 never grants access. An existing direct-only service can stay in place while
 you register a new shared service on each client.
 
-Give every service record in a group the same `proxy_options` and
-`http_body_zstd`. The relay does not compare them when it picks an exit, so a
-call that one member allows can be refused by another. Let callers use a new
-setting only once every member has it.
+Give every service record in a group the same `proxy_options`. The relay does
+not compare them when it picks an exit, so a call that one member allows can be
+refused by another. Let callers use a new setting only once every member has it.
+Give them the same `http_body_zstd` too: a call to a member that refuses it
+stays plain, and one to another member does not.
 
 To address the group, replace the direct exit-node selector with
 `X-Exit-Node-Group-ID`. Keep the same service ID and the same TLS settings.
@@ -363,6 +364,10 @@ slow exit keeps its long calls. By default one busy exit still runs its 64 calls
 and two run about 60 each. Further calls wait like those for a full exit. Raise
 `max_pending_operations` if several busy exits need all their slots.
 
+One busy exit alone runs at most eight ninths of `max_pending_operations`,
+whatever its own limit: 113 of 128, 227 of 256 or 455 of 512. An exit with 256
+slots needs 288 permits to use them all, and one with 512 slots needs 576.
+
 A call whose caller has left gives its permit back, but the relay waits for its
 exit until the deadline. Up to four such calls for each permit are kept that way.
 Each holds 35 to 70 KiB.
@@ -371,6 +376,9 @@ Callers that open a connection for each call can meet
 `listener_max_connections` first, 64 by default. The relay answers those with
 `503 CONNECTION_LIMIT` before it knows which exit they want, so the rule above
 cannot help them. Callers with HTTP/2 share one connection.
+
+Public addresses have permits of their own, and their edge decides who gets a
+stream. It leaves a quarter of them free, so this rule refuses none of its calls.
 
 If an exit disconnects while calls wait for it, each call gets an answer. Calls
 that name the exit get `503 DEVICE_OFFLINE` once they reach the front of the
@@ -455,26 +463,46 @@ Add the new service UUID and fixed origin to the device export. The caller chang
 
 ## Compress bodies inside the tunnel
 
-Bodies can cross the tunnel compressed with zstd. The origin and the caller still see the original bytes and headers. It is off until three switches agree:
+Bodies cross the tunnel compressed with zstd. The origin and the caller still see the original bytes and headers. It is on by default, and each of these switches can turn it off:
 
 | Where | Setting | Default |
 | --- | --- | --- |
-| Relay configuration, top level | `http_body_zstd = true` | off |
-| Catalog service record | `http_body_zstd = true` | off |
-| Exit configuration, `[limits]` | `http_body_zstd = true` | on |
+| Relay configuration, top level | `http_body_zstd = false` | on |
+| Catalog service record | `http_body_zstd = false` | on |
+| Exit configuration, `[limits]` | `http_body_zstd = false` | on |
 
-Only `http-proxy-v1` services can opt in. In a cluster, set the relay switch on every relay: a call stays plain if the relay it enters or the relay that owns the exit has it off. Restart the relay or exit after a change; the setting applies to new sessions.
+> **Turn it off for a service whose bodies mix secrets with text that an outsider can choose.** The length of a compressed piece depends on both. Someone who can see tunnel traffic sizes, choose the text and repeat the call can learn the secret. An example is a page that shows a visitor's search text beside a session token. The tunnel cannot detect this.
 
-**Do not opt in a service whose bodies mix secrets with text that an outsider can choose.** The length of a compressed piece depends on both. Someone who can see tunnel traffic sizes, choose the text and repeat the call can learn the secret. The tunnel cannot detect this.
+Bodies that are likely to hold a password, a session or a token always stay plain: every call whose path is about signing in, tokens or keys, and every answer with `Set-Cookie` or `Cache-Control: no-store`. [The rule](compression.md#why-each-piece-stands-alone) goes by names, so it misses a token on a path that does not say so.
+
+Turn it off for one service, while the relay runs:
+
+```sh
+tunnel-relay set-body-zstd --config /etc/agent-tunnel/relay.toml \
+  --tenant TENANT_UUID --device DEVICE_UUID --service SERVICE_UUID --state off
+```
+
+The next request follows it, with no restart. `--state on` turns it back on. A service that several devices share has a record for each of them, so run it once for each. For a new service, put `http_body_zstd = false` in its record.
+
+Only `http-proxy-v1` services compress bodies. MCP, ACP, computer control and files stay plain, whatever their record says. So do [public addresses](public-services.md), except for a tenant with [`[http_proxy]`](public-services.md#as-a-service-of-the-http-proxy), whose file can turn it off. In a cluster, a call stays plain if the relay it enters or the relay that owns the exit has it off. Restart a relay or an exit after changing its own setting; it applies to new sessions.
+
+**When you upgrade a relay from a version where this was off by default:**
+
+- A service record without the setting now means **on**.
+- No earlier release had this setting, so none can have lost an `http_body_zstd = false`. Only builds of the main branch from December 26, 2026, did: they accepted `false` and did not store it, and the catalog does not show it. If you wrote `false` with such a build, run `set-body-zstd --state off` for that service again, with the new program, before you start a new relay. From this version on, `false` is stored and stays.
+- Relays and exits from before this version keep working beside new ones. Their calls stay plain. Even an exit that could compress gets plain bodies until you upgrade it, because it does not know which bodies hold a token.
+- **Upgrade all relays first. Then use the new settings.** An older relay refuses to start with `http_body_zstd` or `http_body_zstd_min_rtt_ms` in its configuration, and does not take a tenant's file with `http_body_zstd`.
+- **To go back to an older version, take those lines out first.** Records with `http_body_zstd = false` can stay: older relays read them as off.
 
 What to expect:
 
+- **An exit less than 2 ms away gets plain bodies.** That is an exit in the relay's own data centre or on the same machine, where compressing costs more time than it saves. The relay takes the shortest round trip of its Pings to that exit, one every 10 seconds, so the first calls after an exit connects are compressed wherever it is. Set `http_body_zstd_min_rtt_ms` at the top level of the relay configuration to another distance, up to 1000. With `0` it compresses at any distance, for example to pay for less traffic between two zones.
 - Only the leg between relay and exit gets smaller. Calls from the client to the relay, and from the exit to the origin, do not change.
 - It helps most when the connection cannot yet carry a whole body in one round trip: a new connection, a long distance or a large body.
 - Pieces under 512 bytes, such as single chat tokens, go plain. So do images, archives and other content that is compressed already.
 - Request and response size limits apply to the original size.
 
-[Metrics and how to switch it off](operator.md#compressed-http-bodies)
+[Metrics and how to switch it off](operator.md#compressed-http-bodies) · [What else is compressed, and why not](compression.md)
 
 ## Retry rules and limitations
 

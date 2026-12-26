@@ -48,5 +48,11 @@ zeroize = "1.9.2"
 [dev-dependencies]
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "test-util"] }
 
+[features]
+# Minutes in place of hours and days, for `accept.mjs limits` alone
+# (docs/t3-connect-acceptance.md).
+# A build without debug assertions refuses it.
+short-limits = ["tunnel-connector/short-limits"]
+
 [lints]
 workspace = true

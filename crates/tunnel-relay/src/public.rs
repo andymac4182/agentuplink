@@ -18,23 +18,27 @@ use std::{
     sync::Arc,
 };
 
+use chrono::Utc;
 use tunnel_catalog::{CatalogFixture, RedisCatalog, SharedCatalog};
 use tunnel_http_bridge::BridgeConfig;
 use tunnel_http_forward::Profile;
 use tunnel_protocol::HttpWindow;
 use tunnel_public::{
-    Adapter, Operator, RelayAccess, Service, ServiceConfig, State, Store, StoreTls,
+    Adapter, Operator, RelayAccess, Service, ServiceConfig, State, Store, StoreTls, Whereabouts,
+    adapter::BoxFuture,
 };
+use uuid::Uuid;
 
 use crate::{
     DeviceKeyProofConfig, EmbeddedOptions, HTTP_OPEN_SMALL_256_PENDING_OPERATIONS,
     HTTP_OPEN_SMALL_256_PENDING_PER_OWNER, HTTP_OPEN_SMALL_256_STREAMS, HttpForwardExport,
-    HttpForwardExports, HttpOpenProfile, Relay, RelayLimits, RelayOptions, RunningRelay,
-    ServeConfig,
+    HttpForwardExports, HttpOpenProfile, PeerRuntime, Relay, RelayLimits, RelayOptions,
+    RunningRelay, ServeConfig,
     config::PublicEdge,
     health::ReadinessChecks,
     http,
     provisioning::{activate_first_incarnation, load_config, tls_material},
+    routing::OwnerScope,
     startup::{self, StartupError},
 };
 
@@ -112,6 +116,24 @@ pub fn public_edge(config: &ServeConfig) -> Result<PublicEdge, StartupError> {
     })
 }
 
+/// A relay's process among those of its cluster.
+fn process_name(node_id: &str, boot_id: &str) -> String {
+    format!("{node_id}/{boot_id}")
+}
+
+/// The catalog's owner records, as every request to a peer reads them.
+struct Owners(Arc<PeerRuntime>);
+
+impl Whereabouts for Owners {
+    fn elsewhere(&self, tenant: Uuid, device: Uuid) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async move {
+            let scope = OwnerScope::new(tenant, device);
+            let route = self.0.resolve(scope, Utc::now()).await.ok()?;
+            (!route.is_local()).then(|| process_name(route.node_id(), route.boot_id()))
+        })
+    }
+}
+
 /// Start a relay that has no listener of its own, for public addresses alone.
 ///
 /// # Errors
@@ -167,6 +189,17 @@ fn use_wide_windows(limits: &mut RelayLimits) {
     limits.max_queue_bytes = HttpWindow::RELAY_QUEUE_BYTES;
 }
 
+/// The public listener decides itself which client may have how many streams.
+/// These are its own routes' semaphores, so what it holds is nothing the
+/// relay's own consumers wait for.
+///
+/// It gives clients three quarters of them. So enough permits stay free here
+/// that the share of one exit never refuses a call which the edge let in.
+fn admit_what_the_edge_does(limits: &mut RelayLimits, streams: usize) {
+    limits.max_pending_operations = streams;
+    limits.max_pending_operations_per_owner = HTTP_OPEN_SMALL_256_PENDING_PER_OWNER;
+}
+
 /// Serve public addresses from a running relay.  Shut it down before the relay.
 ///
 /// # Errors
@@ -179,15 +212,6 @@ pub async fn start(
 ) -> Result<Service, StartupError> {
     let store = open_store(config).await?;
     start_with_store(config, running, catalog, store).await
-}
-
-/// The relay's own limits, without body compression: these bodies carry whole
-/// HTTP/1.1 connections, credentials included.
-pub(crate) fn edge_limits(config: &ServeConfig) -> RelayLimits {
-    let mut limits = RelayLimits::default();
-    config.apply_limits(&mut limits);
-    limits.http_body_zstd = false;
-    limits
 }
 
 /// [`start`] with the tenants' records behind a connection already made.
@@ -203,12 +227,12 @@ pub async fn start_with_store(
     let public = service_config(config)?;
     let state = load_state(public)?;
     let peer = running.peer_runtime();
-    let mut limits = edge_limits(config);
-    // The public listener decides itself which client may have how many streams.
-    // These are its own routes' semaphores, so what it holds is nothing the
-    // relay's own consumers wait for.
-    limits.max_pending_operations = public.max_streams(config.max_devices);
-    limits.max_pending_operations_per_owner = HTTP_OPEN_SMALL_256_PENDING_PER_OWNER;
+    // Body compression is as for the relay's own consumers. It never touches a
+    // byte stream, which carries whole connections, credentials included:
+    // only the profile of the HTTP proxy can have it.
+    let mut limits = RelayLimits::default();
+    config.apply_limits(&mut limits);
+    admit_what_the_edge_does(&mut limits, public.max_streams(config.max_devices));
     // The byte streams, and the same HTTP proxy that a relay's own consumers
     // call when it serves nothing else.
     let verifier = Arc::new(tunnel_public::edge_verifier(&state)?);
@@ -240,6 +264,10 @@ pub async fn start_with_store(
         consumer,
         proxy,
         devices,
+        cluster: running.peer_runtime().map(|peer| {
+            let name = process_name(&config.node_id, &config.boot_id);
+            (name, Arc::new(Owners(peer)) as Arc<dyn Whereabouts>)
+        }),
         // A relay's other devices keep a quarter of the places.
         max_devices: if config.has_own_listeners() {
             config.max_devices - config.max_devices / 4
@@ -477,6 +505,91 @@ mod tests {
     fn read(options: &[&str]) -> Option<Arguments> {
         let options: Vec<OsString> = options.iter().map(OsString::from).collect();
         Arguments::read(&options, &["--config", "--person"], &["--email"])
+    }
+
+    /// The edge with the relay's admission behind it, as [`start_with_store`]
+    /// builds them.
+    struct BothLimits {
+        edge: tunnel_public::share::Shares,
+        relay: Arc<tokio::sync::Semaphore>,
+        slots: Arc<http::ScopedAdmission>,
+        tenant: Uuid,
+    }
+
+    impl BothLimits {
+        fn new() -> Self {
+            let streams = tunnel_public::share::DEFAULT_STREAMS;
+            let mut limits = RelayLimits::default();
+            admit_what_the_edge_does(&mut limits, streams);
+            let relay = Arc::new(tokio::sync::Semaphore::new(limits.max_pending_operations));
+            Self {
+                edge: tunnel_public::share::Shares::new(100, streams),
+                slots: http::ScopedAdmission::for_limits(&limits, relay.clone()),
+                relay,
+                tenant: Uuid::new_v4(),
+            }
+        }
+
+        /// What the relay takes for a call that has its place at the edge.
+        async fn admit<Place>(&self, place: Place, exit: Uuid) -> impl Sized + use<Place> {
+            let permit = self.relay.clone().try_acquire_owned().expect("a permit");
+            let slot = self.slots.try_acquire(OwnerScope::new(self.tenant, exit));
+            (place, permit, slot.await.expect("a slot"))
+        }
+    }
+
+    /// LOSS-08 beside M6-C896: whatever the edge lets in has a slot at once,
+    /// also from the exit with the most calls when the edge is full.
+    #[tokio::test]
+    async fn the_share_of_an_exit_refuses_no_call_that_the_edge_let_in() {
+        let both = BothLimits::new();
+        let mut held = Vec::new();
+        for exit in 0_u8..=255 {
+            let (tunnel, account) = (Uuid::new_v4(), format!("account {exit}"));
+            let before = held.len();
+            for client in 0_u8..=255 {
+                let client = [198, 51, exit, client].into();
+                let Some(place) = both.edge.stream(client, both.tenant, &account, tunnel) else {
+                    break;
+                };
+                held.push(both.admit(place, tunnel).await);
+            }
+            if held.len() == before {
+                break;
+            }
+        }
+        let streams = tunnel_public::share::DEFAULT_STREAMS;
+        assert_eq!(held.len(), streams - streams / 4, "the edge is full");
+    }
+
+    /// Three silent exits hold all that their account may have. A call to a
+    /// healthy one waits in the edge's line, gets the first place that comes
+    /// back, and then has a slot, though the silent ones keep theirs.
+    #[tokio::test]
+    async fn a_call_in_the_edges_line_gets_a_slot_beside_silent_exits() {
+        let both = BothLimits::new();
+        let mut silent = Vec::new();
+        for exit in 0_u8..3 {
+            let tunnel = Uuid::new_v4();
+            for client in 0_u8..=255 {
+                let client = [198, 51, exit, client].into();
+                let Some(place) = both.edge.stream(client, both.tenant, "ann", tunnel) else {
+                    break;
+                };
+                silent.push(both.admit(place, tunnel).await);
+            }
+        }
+        let healthy = Uuid::new_v4();
+        let client = [203, 0, 113, 9].into();
+        let call = both.edge.stream_soon(client, both.tenant, "ann", healthy);
+        tokio::pin!(call);
+        let moment = std::time::Duration::from_millis(50);
+        assert!(tokio::time::timeout(moment, &mut call).await.is_err());
+        // One of the callers has had enough.
+        drop(silent.pop());
+        let place = tokio::time::timeout(moment, call).await.expect("at once");
+        both.admit(place.expect("a place"), healthy).await;
+        assert!(silent.len() > 100);
     }
 
     #[test]
