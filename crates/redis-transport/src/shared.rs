@@ -43,7 +43,7 @@ use tokio::{
 use crate::{
     error::{Error, Kind, Sent, Stage, Violation},
     reply::{ReplyLimits, Scan, Scanner, Value, Values},
-    request::{Parcel, Place, Reply, Request},
+    request::{Caller, Parcel, Place, Reply, Request},
 };
 
 /// How a [`Shared`] connection groups and bounds its work.
@@ -81,7 +81,7 @@ impl Default for SharedConfig {
             far_batches: 32,
             batch_commands: 64,
             batch_bytes: 16 * 1024,
-            queue_commands: 256,
+            queue_commands: 1024,
             queue_bytes: 4 * 1024 * 1024,
             silence: Duration::from_secs(2),
             handover: Duration::from_millis(50),
@@ -97,12 +97,15 @@ pub struct Script<'a> {
     pub hash: &'a str,
 }
 
+/// A request for the task, or word that the caller of an earlier one left.
+type Mail = Option<Box<Parcel>>;
+
 /// One verified connection, shared by all clones of this handle.
 ///
 /// Dropping the last one ends the connection after the answers it still owes.
 #[derive(Clone)]
 pub struct Shared {
-    mailbox: UnboundedSender<Box<Parcel>>,
+    mailbox: UnboundedSender<Mail>,
     room: Arc<Room>,
     config: SharedConfig,
 }
@@ -159,12 +162,23 @@ impl Shared {
             caller.keep();
             return Err(error);
         }
-        if let Err(refused) = self.mailbox.send(parcel) {
-            caller.put_back(refused.0);
-            caller.keep();
+        if let Err(refused) = self.mailbox.send(Some(parcel)) {
+            if let Some(parcel) = refused.0 {
+                caller.put_back(parcel);
+                caller.keep();
+            }
             return Err(gone(Sent::No));
         }
-        let Some(parcel) = caller.come_back().await else {
+        let mut waits = Waits {
+            shared: self,
+            caller: Some(caller),
+        };
+        let came_back = match &mut waits.caller {
+            Some(caller) => caller.come_back().await.is_some(),
+            None => false,
+        };
+        let mut caller = waits.caller.take().ok_or_else(|| gone(Sent::No))?;
+        let Some(parcel) = caller.parcel_mut().filter(|_| came_back) else {
             // Only when the runtime that ran the task is gone.
             return Err(if caller.had_left() {
                 Error::unanswered(Kind::Closed)
@@ -239,12 +253,33 @@ impl Shared {
         let Some((mut caller, parcel)) = end else {
             return Ok(());
         };
-        if self.mailbox.send(parcel).is_err() {
+        if self.mailbox.send(Some(parcel)).is_err() {
             return Ok(());
         }
         match caller.come_back().await {
             Some(parcel) => std::mem::replace(&mut parcel.outcome, Ok(())),
             None => Ok(()),
+        }
+    }
+}
+
+/// A caller on its answer.  If it leaves before its request did, the task
+/// hears of it and gives the room of the request to others at once.
+struct Waits<'a> {
+    shared: &'a Shared,
+    caller: Option<Caller>,
+}
+
+impl Drop for Waits<'_> {
+    fn drop(&mut self) {
+        let Some(caller) = self.caller.take() else {
+            return;
+        };
+        let waited = !caller.had_left();
+        // Its request counts as abandoned from here on.
+        drop(caller);
+        if waited && !self.shared.room.left.swap(true, Ordering::AcqRel) {
+            let _ = self.shared.mailbox.send(None);
         }
     }
 }
@@ -272,6 +307,8 @@ struct Room {
     in_line: AtomicUsize,
     line: Semaphore,
     freed: Notify,
+    /// Callers left and the task has not looked for their requests yet.
+    left: AtomicBool,
     origin: Instant,
     /// Milliseconds after `origin` since when Redis owes an answer, plus one.
     silent: AtomicU64,
@@ -291,6 +328,7 @@ impl Room {
             in_line: AtomicUsize::new(0),
             line: Semaphore::new(1),
             freed: Notify::new(),
+            left: AtomicBool::new(false),
             origin: Instant::now(),
             silent: AtomicU64::new(0),
         }
@@ -480,9 +518,11 @@ impl Distance {
 /// The task that owns the connection.
 struct Driver<S> {
     stream: S,
-    mailbox: UnboundedReceiver<Box<Parcel>>,
+    mailbox: UnboundedReceiver<Mail>,
     room: Arc<Room>,
     config: SharedConfig,
+    /// Room for what comes out of the mailbox in one step.
+    arrived: Vec<Mail>,
     waiting: VecDeque<Box<Parcel>>,
     owed: VecDeque<Owed>,
     batches: usize,
@@ -509,17 +549,19 @@ struct Driver<S> {
 /// What a quiet connection reads into, and a busy one.
 const QUIET_INPUT: usize = 2 * 1024;
 const BUSY_INPUT: usize = 32 * 1024;
+/// Most that is taken from the mailbox in one step.
+const ARRIVED: usize = 64;
 /// A batch's buffer with more room than this is not kept.
 const KEPT_OUT: usize = 32 * 1024;
 /// Most room made for the rest of a value before that has come.
-const AHEAD: usize = 64 * 1024;
+pub(crate) const AHEAD: usize = 64 * 1024;
 /// The rest of an answer that is read without a stop in between.
 const STRAIGHT: usize = 4 * 1024;
 
 /// Room for `more` bytes.  A small buffer gets just that, as what is asked
 /// for is what the answer will need, and a large one grows by its double.
 #[inline]
-fn make_room(bytes: &mut Vec<u8>, more: usize) {
+pub(crate) fn make_room(bytes: &mut Vec<u8>, more: usize) {
     if bytes.capacity() - bytes.len() < more {
         if bytes.len() + more <= 2 * AHEAD {
             bytes.reserve_exact(more);
@@ -532,7 +574,7 @@ fn make_room(bytes: &mut Vec<u8>, more: usize) {
 impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     fn new(
         stream: S,
-        mailbox: UnboundedReceiver<Box<Parcel>>,
+        mailbox: UnboundedReceiver<Mail>,
         room: Arc<Room>,
         config: SharedConfig,
     ) -> Self {
@@ -541,6 +583,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             mailbox,
             room,
             config,
+            arrived: Vec::new(),
             waiting: VecDeque::new(),
             owed: VecDeque::new(),
             batches: 0,
@@ -591,24 +634,45 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
 
     /// Take what callers have put into the mailbox.
     fn collect(&mut self, context: &mut Context<'_>) {
+        let mut left = false;
         while !self.ending {
-            match self.mailbox.poll_recv(context) {
-                Poll::Ready(Some(parcel)) if parcel.commands > 0 => {
-                    if self.earliest.is_none_or(|due| parcel.deadline < due) {
-                        self.earliest = Some(parcel.deadline);
-                    }
-                    self.waiting.push_back(parcel);
+            match self
+                .mailbox
+                .poll_recv_many(context, &mut self.arrived, ARRIVED)
+            {
+                Poll::Ready(0) => self.ending = true,
+                Poll::Ready(_) => {}
+                Poll::Pending => break,
+            }
+            for mail in self.arrived.drain(..) {
+                let Some(parcel) = mail else {
+                    left = true;
+                    continue;
+                };
+                if self.earliest.is_none_or(|due| parcel.deadline < due) {
+                    self.earliest = Some(parcel.deadline);
                 }
-                Poll::Ready(Some(end)) => {
-                    if self.earliest.is_none_or(|due| end.deadline < due) {
-                        self.earliest = Some(end.deadline);
-                    }
-                    self.drained.push_back(end);
+                if parcel.commands > 0 {
+                    self.waiting.push_back(parcel);
+                } else {
+                    self.drained.push_back(parcel);
                     // Those that were sent before this still count.
                     self.mailbox.close();
                 }
-                Poll::Ready(None) => self.ending = true,
-                Poll::Pending => return,
+            }
+        }
+        if left {
+            self.room.left.store(false, Ordering::SeqCst);
+            let mut freed = 0;
+            self.waiting.retain(|parcel| {
+                let stays = !parcel.abandoned();
+                if !stays {
+                    freed += Room::share(parcel.commands, parcel.bytes.len());
+                }
+                stays
+            });
+            if freed > 0 {
+                self.room.leave(freed);
             }
         }
     }
@@ -773,13 +837,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             let (part, after) = rest.split_at(here);
             rest = after;
             if let Some(parcel) = &mut owed.parcel {
-                let mut room = part.len();
-                if !whole {
-                    // In one step what it will most likely need, or its next
-                    // pieces would each make it grow.
-                    room += self.scanner.likely_left().min(AHEAD);
-                }
-                make_room(&mut parcel.bytes, room);
+                // In one step what it will most likely need, or its next
+                // pieces would each make it grow.
+                let likely = if whole {
+                    part.len().saturating_mul(owed.left - 1)
+                } else {
+                    self.scanner.likely_left()
+                };
+                make_room(&mut parcel.bytes, part.len() + likely.min(AHEAD));
                 parcel.bytes.extend_from_slice(part);
             }
             if !whole {
@@ -926,6 +991,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         if self.out.is_empty() {
             self.out = Vec::new();
         }
+        self.arrived = Vec::new();
         self.waiting.shrink_to(8);
         self.owed.shrink_to(8);
     }
@@ -945,7 +1011,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         for parcel in self.waiting.drain(..) {
             parcel.go_back(Err(Error::unsent(Kind::Closed, Stage::Queue)));
         }
-        while let Some(parcel) = ready!(self.mailbox.poll_recv(context)) {
+        while let Some(mail) = ready!(poll_last(&mut self.mailbox, context)) {
+            let Some(parcel) = mail else {
+                continue;
+            };
             if parcel.commands == 0 {
                 self.drained.push_back(parcel);
             } else {
@@ -974,9 +1043,64 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Future for Driver<S> {
     }
 }
 
-fn broken(error: &std::io::Error) -> Kind {
+/// The next one in a mailbox that is closed, or `None` when no more can come.
+///
+/// `try_recv` is not enough: it finds nothing, too, while a sender is between
+/// its permission and its message.  That message would lie there for as long
+/// as anybody has a sender.
+fn poll_last<T>(mailbox: &mut UnboundedReceiver<T>, context: &mut Context<'_>) -> Poll<Option<T>> {
+    mailbox.poll_recv(context)
+}
+
+pub(crate) fn broken(error: &std::io::Error) -> Kind {
     match error.kind() {
         std::io::ErrorKind::UnexpectedEof => Kind::Closed,
         kind => Kind::Io(kind),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Barrier, task::Waker, thread};
+
+    use super::*;
+
+    /// Threads send as fast as they can while the mailbox closes.  Whatever
+    /// was accepted must come out.  With `try_recv` in [`poll_last`] a message
+    /// is lost in one round of 25 when optimized and one of some hundred here.
+    #[test]
+    fn nothing_accepted_stays_in_a_closed_mailbox() {
+        const SENDERS: usize = 6;
+        for round in 0..300 {
+            let (sender, mut mailbox) = unbounded_channel();
+            let gate = Barrier::new(SENDERS + 1);
+            let (sent, received) = thread::scope(|scope| {
+                let senders: Vec<_> = (0..SENDERS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            gate.wait();
+                            (0..).take_while(|_| sender.send(()).is_ok()).count()
+                        })
+                    })
+                    .collect();
+                gate.wait();
+                for _ in 0..round % 40 * 50 {
+                    std::hint::spin_loop();
+                }
+                mailbox.close();
+                let mut context = Context::from_waker(Waker::noop());
+                let mut received = 0;
+                loop {
+                    match poll_last(&mut mailbox, &mut context) {
+                        Poll::Ready(Some(())) => received += 1,
+                        Poll::Ready(None) => break,
+                        Poll::Pending => thread::yield_now(),
+                    }
+                }
+                let sent = senders.into_iter().map(|sender| sender.join().unwrap());
+                (sent.sum::<usize>(), received)
+            });
+            assert_eq!(sent, received, "round {round}");
+        }
     }
 }
