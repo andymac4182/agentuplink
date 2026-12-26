@@ -139,6 +139,10 @@ pub struct RelayLimits {
     /// On a link that short, compressing costs more time than it saves. Zero
     /// compresses at any distance.
     pub http_body_zstd_min_rtt: Duration,
+    /// Pass compressed response bodies on to a caller whose `Accept-Encoding`
+    /// names zstd, instead of expanding them first. Off by default: it shows
+    /// how well an answer compressed to whoever sees the caller's traffic.
+    pub http_body_zstd_to_callers: bool,
     /// How much the whole relay may promise its HTTP streams above the
     /// ordinary 128 KiB each way, in MiB.  What is promised can end up in this
     /// process, when a reader stops, so this and not the number of streams
@@ -189,6 +193,7 @@ impl Default for RelayLimits {
             http_open_profile: HttpOpenProfile::Standard,
             http_body_zstd: true,
             http_body_zstd_min_rtt: DEFAULT_HTTP_BODY_ZSTD_MIN_RTT,
+            http_body_zstd_to_callers: false,
             http_wide_credit_mib: DEFAULT_HTTP_WIDE_CREDIT_MIB,
             operation_timeout: Duration::from_secs(30),
         }
@@ -1244,6 +1249,10 @@ pub struct ServeConfig {
     /// milliseconds, `0..=1000`. Absent, 2. Zero compresses at any distance.
     #[serde(default = "default_http_body_zstd_min_rtt_ms")]
     pub http_body_zstd_min_rtt_ms: u64,
+    /// Pass compressed response bodies on, as `Content-Encoding: zstd`, to a
+    /// caller whose `Accept-Encoding` names zstd. Off by default.
+    #[serde(default)]
+    pub http_body_zstd_to_callers: bool,
     #[serde(default)]
     pub rotation: RotationConfig,
     /// M7 is opt-in.  Absence preserves the existing M1/M2 configuration
@@ -1783,6 +1792,7 @@ impl ServeConfig {
         limits.http_open_profile = self.http_open_profile;
         limits.http_body_zstd = self.http_body_zstd;
         limits.http_body_zstd_min_rtt = Duration::from_millis(self.http_body_zstd_min_rtt_ms);
+        limits.http_body_zstd_to_callers = self.http_body_zstd_to_callers;
     }
 
     /// Resolve the authoritative endpoint only when opening a connection.
@@ -3816,6 +3826,21 @@ profiles = ["http-proxy-v1"]
         for value in ["\"true\"", "1", "\"v1\""] {
             let input = format!("http_body_zstd = {value}\n{}", valid_toml());
             assert!(ServeConfig::parse(&input).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn callers_get_expanded_bodies_until_the_operator_says_otherwise() {
+        for (line, expected) in [
+            ("", false),
+            ("http_body_zstd_to_callers = false\n", false),
+            ("http_body_zstd_to_callers = true\n", true),
+        ] {
+            let config = ServeConfig::parse(&format!("{line}{}", valid_toml())).unwrap();
+            let mut limits = RelayLimits::default();
+            config.apply_limits(&mut limits);
+            assert_eq!(limits.http_body_zstd_to_callers, expected, "{line:?}");
+            limits.validate().expect("valid limits");
         }
     }
 

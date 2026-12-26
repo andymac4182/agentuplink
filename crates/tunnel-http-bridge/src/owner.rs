@@ -18,6 +18,7 @@ use tunnel_http_forward::{
 
 use crate::body::{BodySender, ChannelBody};
 use crate::body_zstd::{BodyZstdAnswer, Collector, Encoder};
+use crate::callers::{CallerReadsZstd, Packed};
 use crate::exchange::{Dir, Exchange};
 use crate::normalize;
 use crate::private::{no_store, private_path};
@@ -350,6 +351,10 @@ where
     // it of what they send, and those stay plain.
     let private = private_path(&ingress.head.path) || no_store(&parts.headers);
     let answer = parts.extensions.get::<BodyZstdAnswer>().cloned();
+    // The exit leaves every answer on such a path plain.
+    let pack = body_zstd
+        && !private_path(&ingress.head.path)
+        && parts.extensions.get::<CallerReadsZstd>().is_some();
     let encoder = Encoder::for_body(body_zstd, private, &parts.headers, declared)
         .map(|encoder| encoder.after(answer.clone(), ingress.record.len()));
     let (head, mut head_rx) = HeadSlot::new();
@@ -380,7 +385,7 @@ where
         method,
         profile,
         config,
-        answer,
+        (answer, pack),
         from_device,
         run_settled,
     );
@@ -443,7 +448,7 @@ async fn run<B>(
     method: Method,
     profile: Arc<Profile>,
     config: BridgeConfig,
-    answer: Option<BodyZstdAnswer>,
+    (answer, pack): (Option<BodyZstdAnswer>, bool),
     from_device: FrameReceiver,
     settled: DropGuard,
 ) -> ExchangeReport
@@ -479,7 +484,7 @@ where
         from_device,
         ResponseReader::new(profile.response.clone(), method).with_body_zstd(config.body_zstd()),
         // The first response bytes come after the answer to this.
-        answer.filter(|_| config.body_zstd()),
+        (answer.filter(|_| config.body_zstd()), pack),
         method,
         config.body_queue(),
         discard_until,
@@ -513,7 +518,8 @@ fn build_response(
     method: Method,
     queue: usize,
     consumer: &CancellationToken,
-) -> Result<(Response<ChannelBody>, BodySender), HttpErrorCode> {
+    pack: bool,
+) -> Result<(Response<ChannelBody>, BodySender, Option<Packed>), HttpErrorCode> {
     let status = StatusCode::from_u16(head.status).map_err(|_| HttpErrorCode::InvalidHead)?;
     let mut headers = HeaderMap::new();
     for field in &head.headers {
@@ -527,19 +533,23 @@ fn build_response(
         // Generated from the checked typed length, never copied framing.
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
     }
-    let (sender, body) = ChannelBody::channel(queue, head.body_length, Some(consumer.clone()));
+    let packed = pack
+        .then(|| Packed::begin(method, head.status, &mut headers, head.body_length))
+        .flatten();
+    let length = head.body_length.filter(|_| packed.is_none());
+    let (sender, body) = ChannelBody::channel(queue, length, Some(consumer.clone()));
     let mut response = Response::new(body);
     *response.status_mut() = status;
     *response.headers_mut() = headers;
     response.extensions_mut().insert(FromDevice);
-    Ok((response, sender))
+    Ok((response, sender, packed))
 }
 
 async fn response_pump(
     owner: &Owner,
     mut from_device: FrameReceiver,
     mut reader: ResponseReader,
-    mut answer: Option<BodyZstdAnswer>,
+    (mut answer, mut pack): (Option<BodyZstdAnswer>, bool),
     method: Method,
     queue: usize,
     discard_until: Instant,
@@ -548,6 +558,8 @@ async fn response_pump(
     let mut signal = from_device.reset_signal();
     let mut delivery = Delivery::AwaitHead;
     let mut collector = Collector::default();
+    // Set by the head if the body goes to the caller as zstd frames.
+    let mut packed = None;
     let pause = exchange.pause.clone();
     let mut record = BudgetClock::new(ProgressKind::Record, &exchange.budgets);
     let mut fin = BudgetClock::new(ProgressKind::FinAfterEnd, &exchange.budgets);
@@ -594,6 +606,7 @@ async fn response_pump(
             Some(Frame::Data(bytes)) => {
                 if let Some(answer) = answer.take() {
                     reader = reader.with_body_zstd(answer.agreed());
+                    pack &= answer.agreed();
                 }
                 let mut input: &[u8] = &bytes;
                 loop {
@@ -606,12 +619,13 @@ async fn response_pump(
                             break 'frames Exit::Local;
                         }
                     };
-                    let chunk = match event {
+                    let (chunk, raw_len) = match event {
                         ResponseEvent::Head(head) => {
                             exchange.note_response_head();
                             let declared = head.body_length;
-                            match build_response(head, method, queue, &owner.consumer) {
-                                Ok((response, sender)) => {
+                            match build_response(head, method, queue, &owner.consumer, pack) {
+                                Ok((response, sender, how)) => {
+                                    packed = how;
                                     // A response head is only sent after the
                                     // handler returned.
                                     exchange.set_execution(Execution::Dispatched);
@@ -630,7 +644,13 @@ async fn response_pump(
                                 }
                             }
                         }
-                        ResponseEvent::Body(slice) => bytes.slice_ref(slice),
+                        ResponseEvent::Body(slice) => {
+                            let chunk = match &mut packed {
+                                Some(packed) if delivery.sender().is_some() => packed.store(slice),
+                                _ => bytes.slice_ref(slice),
+                            };
+                            (chunk, slice.len() as u64)
+                        }
                         ResponseEvent::BodyZstd(fragment) => {
                             if delivery.sender().is_none() {
                                 // Nobody will read these bytes, so they are
@@ -645,9 +665,17 @@ async fn response_pump(
                             if exchange.is_stopped() {
                                 break 'frames Exit::Local;
                             }
-                            match collector.push(fragment) {
+                            let raw_len = u64::from(fragment.raw_len);
+                            let done = match &mut packed {
+                                Some(packed) => {
+                                    packed.passed();
+                                    collector.push_packed(fragment, &bytes)
+                                }
+                                None => collector.push(fragment),
+                            };
+                            match done {
                                 None => continue,
-                                Some(Ok(chunk)) => chunk,
+                                Some(Ok(chunk)) => (chunk, raw_len),
                                 Some(Err(refusal)) => {
                                     exchange.note_refused_record(refusal);
                                     owner.fail(Origin::Upstream, refusal.code());
@@ -656,12 +684,18 @@ async fn response_pump(
                             }
                         }
                         ResponseEvent::End => {
+                            if let Some(last) = packed.as_ref().and_then(Packed::end)
+                                && let Some(sender) = delivery.sender()
+                            {
+                                // The queue is empty, so this does not wait.
+                                let _ = sender.send(last).await;
+                            }
                             delivery.transition(DeliveryEvent::End);
                             fin.arm();
                             continue;
                         }
                     };
-                    let effect = delivery.transition(DeliveryEvent::Body(chunk.len() as u64));
+                    let effect = delivery.transition(DeliveryEvent::Body(raw_len));
                     // After the last declared byte only END and FIN may
                     // follow, so the FIN-after-END budget covers them from
                     // here.  The consumer may already have released the body

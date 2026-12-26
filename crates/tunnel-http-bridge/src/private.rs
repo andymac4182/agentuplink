@@ -120,7 +120,7 @@ pub(crate) fn private_head(headers: &HeaderMap, declared: Option<u64>) -> Privat
     }
 }
 
-fn is_event_stream(headers: &HeaderMap) -> bool {
+pub(crate) fn is_event_stream(headers: &HeaderMap) -> bool {
     const KIND: &[u8] = b"text/event-stream";
     headers.get(header::CONTENT_TYPE).is_some_and(|value| {
         value

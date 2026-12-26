@@ -416,6 +416,9 @@ impl Bench {
     async fn start_with_silent(switches: Switches, silent: usize, kept: Arc<AtomicUsize>) -> Self {
         let limits = |http_body_zstd| crate::RelayLimits {
             http_body_zstd,
+            // Every test here but one calls without naming zstd, and so gets
+            // the original bytes all the same.
+            http_body_zstd_to_callers: true,
             ..crate::RelayLimits::default()
         };
         // Set once, by the one handler factory call the fixture makes.
@@ -610,6 +613,18 @@ impl Bench {
 
     /// One POST from a new consumer connection.
     async fn post(address: SocketAddr, token: &str, service: Service, body: Bytes) -> Answer {
+        let (status, _, body) = Self::post_reading(address, token, service, body, "gzip").await?;
+        Some((status, body))
+    }
+
+    /// As [`Self::post`], from a caller that reads these content codings.
+    async fn post_reading(
+        address: SocketAddr,
+        token: &str,
+        service: Service,
+        body: Bytes,
+        codings: &str,
+    ) -> Option<(StatusCode, http::HeaderMap, Option<Vec<u8>>)> {
         let socket = TcpStream::connect(address).await.unwrap();
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(socket))
@@ -620,7 +635,8 @@ impl Bench {
             .method("POST")
             .header("host", "relay.example.test")
             .header("authorization", format!("Bearer {token}"))
-            .header("content-type", "application/json");
+            .header("content-type", "application/json")
+            .header("accept-encoding", codings);
         let request = match service {
             Service::Opted | Service::Plain => request
                 .uri("/upload")
@@ -639,9 +655,10 @@ impl Bench {
             .send_request(request.body(Full::new(body)).unwrap())
             .await
             .ok()?;
-        let status = response.status();
-        let body = response.into_body().collect().await.ok();
-        Some((status, body.map(|body| body.to_bytes().to_vec())))
+        let (parts, body) = response.into_parts();
+        let body = body.collect().await.ok();
+        let body = body.map(|body| body.to_bytes().to_vec());
+        Some((parts.status, parts.headers, body))
     }
 
     async fn call(
@@ -795,6 +812,56 @@ async fn bodies_stay_plain_for_a_service_whose_record_refuses() {
         ]
     );
     bench.shutdown().await;
+}
+
+/// A caller that reads zstd gets the exit's own frames, through one relay or
+/// two, and what the tunnel carried plain still arrives plain.
+#[tokio::test]
+async fn a_caller_that_names_zstd_gets_the_frames_as_they_came() {
+    let mut bench = Bench::start(ALL_ON).await;
+    let original = body(5, 300_000);
+    for route in [Route::Local, Route::Forwarded] {
+        for service in Service::ALL {
+            let packed = service == Service::Opted;
+            let address = bench
+                .addresses
+                .iter()
+                .find(|(at, profile, _)| {
+                    *at == route && profile.profile_id() == service.profile_id()
+                })
+                .unwrap()
+                .2;
+            let mut served = Served::default();
+            let reply = Reply::Bridge(original.clone());
+            let (answer, ()) = timeout(BUDGET, async {
+                tokio::join!(
+                    Bench::post_reading(address, &bench.token, service, body(3, 900), "br, zstd"),
+                    bench.exit.serve_one(service, reply, &mut served)
+                )
+            })
+            .await
+            .unwrap();
+            let label = format!("{route:?} {service:?}");
+            let (status, headers, received) = answer.expect(&label);
+            let received = received.expect(&label);
+            assert_eq!(status, StatusCode::OK, "{label}");
+            assert_eq!(headers.contains_key("content-encoding"), packed, "{label}");
+            if packed {
+                assert_eq!(headers["content-encoding"], "zstd", "{label}");
+                assert!(!headers.contains_key("content-length"), "{label}");
+                assert!(received.len() < original.len() / 2, "{label}");
+                assert!(zstd_expand(&received) == original, "{label}");
+            } else {
+                assert!(received == original, "{label}");
+            }
+        }
+    }
+    bench.shutdown().await;
+}
+
+/// The whole body, by a decoder that knows nothing of records.
+fn zstd_expand(body: &[u8]) -> Vec<u8> {
+    zstd::stream::decode_all(body).expect("a valid zstd body")
 }
 
 /// Task row MPATH-02: large uploads whose owner has yet to answer hold little

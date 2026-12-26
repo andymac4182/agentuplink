@@ -485,7 +485,7 @@ Add the new service UUID and fixed origin to the device export. The caller chang
 
 ## Compress bodies inside the tunnel
 
-Bodies cross the tunnel compressed with zstd. The origin and the caller still see the original bytes and headers. It is on by default, and each of these switches can turn it off:
+Bodies cross the tunnel compressed with zstd. The origin and, by default, the caller still see the original bytes and headers. It is on by default, and each of these switches can turn it off:
 
 | Where | Setting | Default |
 | --- | --- | --- |
@@ -519,10 +519,20 @@ Only `http-proxy-v1` services compress bodies. MCP, ACP, computer control and fi
 What to expect:
 
 - **An exit less than 2 ms away gets plain bodies.** That is an exit in the relay's own data centre or on the same machine, where compressing costs more time than it saves. The relay takes the shortest round trip of its Pings to that exit, one every 10 seconds, so the first calls after an exit connects are compressed wherever it is. Set `http_body_zstd_min_rtt_ms` at the top level of the relay configuration to another distance, up to 1000. With `0` it compresses at any distance, for example to pay for less traffic between two zones.
-- Only the leg between relay and exit gets smaller. Calls from the client to the relay, and from the exit to the origin, do not change.
+- Only the leg between relay and exit gets smaller. Calls from the client to the relay, and from the exit to the origin, do not change, unless you let answers [stay compressed to the caller](#leave-answers-compressed-for-callers-that-read-zstd).
 - It helps most when the connection cannot yet carry a whole body in one round trip: a new connection, a long distance or a large body.
 - Pieces under 512 bytes, such as single chat tokens, go plain. So do images, archives and other content that is compressed already.
 - Request and response size limits apply to the original size.
+
+### Leave answers compressed for callers that read zstd
+
+`http_body_zstd_to_callers = true` at the top level of the relay configuration is off by default. With it, a caller whose `Accept-Encoding` names `zstd` gets an answer's compressed pieces as they came from the exit, with `Content-Encoding: zstd`. The relay no longer expands them, and the answer is as small to the caller as it was in the tunnel. It needs a restart, and only the relay that the caller reaches has to have it.
+
+- **Which answers:** a `200` that the tunnel may compress and that has no `Content-Encoding` of its own. So everything above that stays plain in the tunnel stays plain here too. So do `HEAD`, `206`, `304` and every other status, event streams, `Cache-Control: no-transform`, and answers with a digest or a signature of their bytes.
+- **What changes in the head:** `Content-Encoding: zstd` and `Vary: accept-encoding` are added, `Content-Length` and `Accept-Ranges` go, and a strong `ETag` becomes a weak one. An origin that compares `If-Match` or `If-Range` with that tag finds no match, and answers in full.
+- **Who else sees the size:** in the tunnel, the size of a compressed answer shows between relay and exit. With this setting it also shows between caller and relay, for example on the caller's own network. Do not use it on a relay with services that [should have compression off](compression.md#which-services-should-turn-it-off).
+- **A cache in front of the relay** has to keep one copy for each `Accept-Encoding`. One that follows `Vary` does.
+- `q=0` refuses it, and `*` alone does not ask for it. Request bodies do not change.
 
 [Metrics and how to switch it off](operator.md#compressed-http-bodies) · [What else is compressed, and why not](compression.md)
 

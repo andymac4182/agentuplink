@@ -49,12 +49,13 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tunnel_http_bridge::{
-    Addressed, BodyZstdAnswer, BridgeConfig, CarrierClosed, CarrierEvent, CarrierReader,
-    CarrierWriter, ChannelBody, ExchangeReport, Execution, FrameSender, GatewayError,
-    HANDOFF_CAPACITY, InboundEnd, Origin, OutboundEnd, Outcome, PauseController, PauseSignal,
-    PendingHead, PlainBodies, Profile, QueueStats, ResetDetail, ResetNotifier, ResetSignal,
-    SignaledReset, begin_paused, channel, detail_from_reason, detail_from_status, gateway_status,
-    pump_inbound, pump_outbound, rejection_response, reset_reason_for, reset_signal_pair,
+    Addressed, BodyZstdAnswer, BridgeConfig, CallerReadsZstd, CarrierClosed, CarrierEvent,
+    CarrierReader, CarrierWriter, ChannelBody, ExchangeReport, Execution, FrameSender,
+    GatewayError, HANDOFF_CAPACITY, InboundEnd, Origin, OutboundEnd, Outcome, PauseController,
+    PauseSignal, PendingHead, PlainBodies, Profile, QueueStats, ResetDetail, ResetNotifier,
+    ResetSignal, SignaledReset, begin_paused, channel, detail_from_reason, detail_from_status,
+    gateway_status, pump_inbound, pump_outbound, rejection_response, reset_reason_for,
+    reset_signal_pair,
 };
 use tunnel_http_forward::HttpErrorCode;
 use tunnel_protocol::{ResultDetail, reset_reason};
@@ -2918,6 +2919,11 @@ fn prepare_forward(
         {
             value.set_sensitive(true);
         }
+    }
+    if state.limits.http_body_zstd_to_callers
+        && let Some(reads) = CallerReadsZstd::asked(&parts.headers)
+    {
+        parts.extensions.insert(reads);
     }
     strip_default_client_headers(&mut parts.headers, &export.profile.request.headers);
     // M3-04: the device cannot see the authenticated principal, so the

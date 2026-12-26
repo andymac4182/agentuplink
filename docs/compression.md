@@ -17,7 +17,7 @@ This lists every kind of traffic between an app, the relays and an exit, and say
 | Files (`9P2000.L`) | No | See [below](#files) |
 | Public addresses and T3 Connect (`byte-stream-v1`) | No | Each stream holds whole HTTP/1.1 connections, with cookies and sign-in tokens beside the text |
 | HTTP CONNECT | No | The bytes can be anything, and are mostly encrypted or compressed already |
-| App to relay, HTTP proxy | By the service | A service with `pass_through` can answer with a `content-encoding`, which reaches the app unread. Without `pass_through` such a reply is refused. The relay does not compress for the app: that would cost it processor time for each call |
+| App to relay, HTTP proxy | By the service | A service with `pass_through` can answer with a `content-encoding`, which reaches the app unread. Without `pass_through` such a reply is refused. The relay does not compress for the app: that would cost it processor time for each call. It can [pass on what the exit compressed](http-proxy.md#leave-answers-compressed-for-callers-that-read-zstd), which saves it time, but that is off by default |
 
 ## Why each piece stands alone
 
@@ -32,7 +32,7 @@ So the tunnel does four things:
 
 ### How hard a guess is
 
-The outsider has to see the size of each call on the network, which means being on the path between the relay and the exit. They also have to place text of their choice in the same 16 KiB as the secret, again and again, with the rest of the body almost unchanged. We gave an attacker all of that: a page of 8 KB of JSON with a 32-character key and their echoed text. For each next character they compared the size of a right guess with that of the same letters in another order. This is how many of the characters they got right, when they knew all the ones before it. A blind guess is right 6% of the time.
+The outsider has to see the size of each call on the network, which means being on the path between the relay and the exit, or between the caller and the relay where answers [stay compressed for callers](http-proxy.md#leave-answers-compressed-for-callers-that-read-zstd). They also have to place text of their choice in the same 16 KiB as the secret, again and again, with the rest of the body almost unchanged. We gave an attacker all of that: a page of 8 KB of JSON with a 32-character key and their echoed text. For each next character they compared the size of a right guess with that of the same letters in another order. This is how many of the characters they got right, when they knew all the ones before it. A blind guess is right 6% of the time.
 
 | Calls watched for the whole key | Exact sizes | Sizes rounded up to 256 bytes |
 | ---: | ---: | ---: |

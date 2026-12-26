@@ -104,6 +104,10 @@ pub struct BodyZstdTotals {
     /// Those records on the wire, headers included.
     pub expand_wire_bytes: u64,
     pub expand_records: u64,
+    /// As the three above, for records that went to a caller unexpanded.
+    pub passed_on_raw_bytes: u64,
+    pub passed_on_wire_bytes: u64,
+    pub passed_on_records: u64,
     /// Pieces that were tried and sent plain, by [`Miss`].
     pub misses_little_saving: u64,
     pub misses_over_ratio: u64,
@@ -156,6 +160,7 @@ impl Direction {
 
 static COMPRESSED: Direction = Direction::new();
 static EXPANDED: Direction = Direction::new();
+static PASSED_ON: Direction = Direction::new();
 // One count for each variant, at the variant's own index.
 static MISSES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static UNTRIED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -201,6 +206,9 @@ pub fn body_zstd_totals() -> BodyZstdTotals {
         expand_raw_bytes: read(&EXPANDED.raw_bytes),
         expand_wire_bytes: read(&EXPANDED.wire_bytes),
         expand_records: read(&EXPANDED.records),
+        passed_on_raw_bytes: read(&PASSED_ON.raw_bytes),
+        passed_on_wire_bytes: read(&PASSED_ON.wire_bytes),
+        passed_on_records: read(&PASSED_ON.records),
         misses_little_saving: read(&MISSES[Miss::LittleSaving as usize]),
         misses_over_ratio: read(&MISSES[Miss::OverRatio as usize]),
         misses_compressor_failed: read(&MISSES[Miss::CompressorFailed as usize]),
@@ -410,30 +418,39 @@ pub fn count_refused_record(error: CodecError) -> Option<BodyZstdRefusal> {
     Some(refusal)
 }
 
-/// Expand one complete payload to exactly `raw_len` bytes. The prefix check
-/// runs first, so the decompressor only ever sees one frame with one block
-/// and the declared size.
+fn corrupt(payload: &[u8], raw_len: u16) -> BodyZstdRefusal {
+    BodyZstdRefusal::Corrupt {
+        raw_len,
+        // The reader checked the header, so a payload is far below `u32::MAX`.
+        payload_len: u32::try_from(payload.len()).unwrap_or(u32::MAX),
+    }
+}
+
+/// Check that a payload is one frame with one block and the declared size, so
+/// that nothing else ever reaches a decompressor, here or at the caller.
+fn check_frame(payload: &[u8], raw_len: u16) -> Result<(), BodyZstdRefusal> {
+    let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+    if payload.len() < ZSTD_FRAME_PREFIX_LEN
+        || !payload.starts_with(&zstd_frame_prefix(raw_len, len))
+    {
+        return Err(corrupt(payload, raw_len));
+    }
+    Ok(())
+}
+
+/// Expand one complete payload to exactly `raw_len` bytes, after
+/// [`check_frame`].
 fn expand(
     slot: &mut Slot<DCtx<'static>>,
     payload: &[u8],
     raw_len: u16,
 ) -> Result<Vec<u8>, BodyZstdRefusal> {
-    // The reader checked the header, so a payload is far below `u32::MAX`.
-    let payload_len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
-    let corrupt = BodyZstdRefusal::Corrupt {
-        raw_len,
-        payload_len,
-    };
-    if payload.len() < ZSTD_FRAME_PREFIX_LEN
-        || !payload.starts_with(&zstd_frame_prefix(raw_len, payload_len))
-    {
-        return Err(corrupt);
-    }
+    check_frame(payload, raw_len)?;
     let context = slot.get().ok_or(BodyZstdRefusal::Local)?;
     let mut raw = Vec::with_capacity(usize::from(raw_len));
     match context.decompress(&mut raw, payload) {
         Ok(len) if len == usize::from(raw_len) && raw.len() == len => Ok(raw),
-        _ => Err(corrupt),
+        _ => Err(corrupt(payload, raw_len)),
     }
 }
 
@@ -646,7 +663,7 @@ impl Encoder {
 }
 
 /// Whether the head names a format that zstd would not shrink.
-fn already_compressed(headers: &HeaderMap) -> bool {
+pub(crate) fn already_compressed(headers: &HeaderMap) -> bool {
     // Only a service with `pass_through` gets this far with a coding.
     let encoded = headers
         .get_all(header::CONTENT_ENCODING)
@@ -703,10 +720,45 @@ pub(crate) struct Collector {
 }
 
 impl Collector {
-    /// Take one fragment. `Some` once the record is complete.
+    /// Take one fragment. `Some` with the original bytes once the record is
+    /// complete.
     pub(crate) fn push(
         &mut self,
         fragment: ZstdFragment<'_>,
+    ) -> Option<Result<Bytes, BodyZstdRefusal>> {
+        self.take(fragment, |collector, payload, raw_len| {
+            let raw = EXPANDER.with_borrow_mut(|expander| expand(expander, payload, raw_len))?;
+            collector.expanded = true;
+            collector.since_yield += raw.len();
+            EXPANDED.add(raw.len(), RECORD_HEADER_LEN + payload.len());
+            Ok(Bytes::from(raw))
+        })
+    }
+
+    /// As [`Self::push`], and give the frame itself instead of expanding it.
+    /// `whole` is what the fragment is a part of.
+    pub(crate) fn push_packed(
+        &mut self,
+        fragment: ZstdFragment<'_>,
+        whole: &Bytes,
+    ) -> Option<Result<Bytes, BodyZstdRefusal>> {
+        let joined = !self.partial.is_empty();
+        self.take(fragment, |_, payload, raw_len| {
+            check_frame(payload, raw_len)?;
+            PASSED_ON.add(usize::from(raw_len), RECORD_HEADER_LEN + payload.len());
+            Ok(if joined {
+                Bytes::copy_from_slice(payload)
+            } else {
+                whole.slice_ref(payload)
+            })
+        })
+    }
+
+    /// Join the fragments of a record, and `finish` its payload.
+    fn take(
+        &mut self,
+        fragment: ZstdFragment<'_>,
+        finish: impl FnOnce(&mut Self, &[u8], u16) -> Result<Bytes, BodyZstdRefusal>,
     ) -> Option<Result<Bytes, BodyZstdRefusal>> {
         if !fragment.record_done || !self.partial.is_empty() {
             if self.partial.is_empty() {
@@ -724,16 +776,11 @@ impl Collector {
         } else {
             &joined
         };
-        let raw = EXPANDER.with_borrow_mut(|expander| expand(expander, payload, fragment.raw_len));
-        match &raw {
-            Ok(raw) => {
-                self.expanded = true;
-                self.since_yield += raw.len();
-                EXPANDED.add(raw.len(), RECORD_HEADER_LEN + payload.len());
-            }
-            Err(refusal) => refusal.count(),
+        let done = finish(self, payload, fragment.raw_len);
+        if let Err(refusal) = &done {
+            refusal.count();
         }
-        Some(raw.map(Bytes::from))
+        Some(done)
     }
 
     /// Give other tasks a turn after expanding a record. Call this once the

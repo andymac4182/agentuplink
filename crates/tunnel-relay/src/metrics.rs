@@ -809,29 +809,33 @@ fn render_body_zstd(
     totals: &tunnel_http_bridge::BodyZstdTotals,
     outcomes: &crate::body_zstd::OutcomeTotals,
 ) {
-    for (name, help, compress, expand) in [
+    for (name, help, compress, expand, passed_on) in [
         (
             "tunnel_relay_http_body_zstd_raw_bytes_total",
-            "Original HTTP body bytes in BODY_ZSTD records. In a relay, compress is the request direction and expand the response. A process that also hosts an exit reports both together.",
+            "Original HTTP body bytes in BODY_ZSTD records. In a relay, compress is the request direction and expand the response, and passed_on is a response that went to its caller compressed. A process that also hosts an exit reports both together.",
             totals.compress_raw_bytes,
             totals.expand_raw_bytes,
+            totals.passed_on_raw_bytes,
         ),
         (
             "tunnel_relay_http_body_zstd_wire_bytes_total",
             "Bytes the same BODY_ZSTD records took on the wire: payload plus 8 bytes each.",
             totals.compress_wire_bytes,
             totals.expand_wire_bytes,
+            totals.passed_on_wire_bytes,
         ),
         (
             "tunnel_relay_http_body_zstd_records_total",
-            "BODY_ZSTD records made or expanded.",
+            "BODY_ZSTD records made, expanded or passed on.",
             totals.compress_records,
             totals.expand_records,
+            totals.passed_on_records,
         ),
     ] {
         out.family(name, "counter", help);
         out.sample(name, &[("direction", "compress")], compress);
         out.sample(name, &[("direction", "expand")], expand);
+        out.sample(name, &[("direction", "passed_on")], passed_on);
     }
     let untried = [
         ("short_body", totals.untried_short_bodies),
