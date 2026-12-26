@@ -933,9 +933,15 @@ async fn peer_vanished(
 type ClientDriver = Pin<Box<dyn Future<Output = Result<(), PeerTransportError>> + Send>>;
 
 /// Start HTTP/2 on an authenticated connection the relay dialled.
+///
+/// This side can write its first frames, and requests after them, before the
+/// peer has answered any. With `answered`, wait for that answer as well, which
+/// takes one more round trip: a peer that stops after the TLS handshake must
+/// not win over another carrier that works. The caller sets the deadline.
 pub(super) async fn start_client(
     io: Watched,
     limits: &PeerTransportLimits,
+    answered: bool,
 ) -> Result<(h2::client::SendRequest<Bytes>, TcpLink, ClientDriver), PeerTransportError> {
     let heard = io.heard.clone();
     let mut builder = h2::client::Builder::new();
@@ -951,8 +957,25 @@ pub(super) async fn start_client(
         .handshake::<_, Bytes>(io)
         .await
         .map_err(connection_error)?;
+    let mut pings = connection.ping_pong();
+    if let (true, Some(pings)) = (answered, &mut pings) {
+        pings
+            .send_ping(h2::Ping::opaque())
+            .map_err(connection_error)?;
+        std::future::poll_fn(|context| {
+            if let Poll::Ready(pong) = pings.poll_pong(context) {
+                return Poll::Ready(pong.map(|_| ()).map_err(connection_error));
+            }
+            Pin::new(&mut connection).poll(context).map(|ended| {
+                Err(ended.map_or_else(connection_error, |()| {
+                    PeerTransportError::H3("the peer closed before it answered".to_owned())
+                }))
+            })
+        })
+        .await?;
+    }
     let vanished = peer_vanished(
-        connection.ping_pong(),
+        pings,
         heard,
         limits.effective_keep_alive_interval(),
         limits.effective_liveness_timeout(),
@@ -1112,7 +1135,7 @@ where
                             if let Some(diagnostics) = &diagnostics {
                                 diagnostics.requests.record_refused();
                             }
-                            reply.send_reset(super::wire::BUSY);
+                            reply.send_reset(super::wire::busy());
                             return Ok(());
                         };
                         let (head, body) = request.into_parts();

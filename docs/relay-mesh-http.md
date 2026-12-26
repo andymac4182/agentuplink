@@ -30,16 +30,15 @@ your own server reads the same settings: see the
 [embedding guide](embedding-guide.md#4-cluster-mode).
 
 - **Each pair of relays uses the first one of the list that works.** The next
-  one is tried when a transport is refused, or has not connected after a
-  second. What worked is remembered and tried first the next time. A transport
-  that connects and then keeps failing is not left for another one.
-- **It returns to a preferred one by itself.** While a relay uses another one,
-  it tries those before it again beside it: after 30 seconds, then after twice
-  as long each time, up to 10 minutes. One that keeps failing soon after such a
-  return is tried less and less often, so calls do not swing back and forth.
-- **New calls move and open ones stay.** A call is never sent again on another
-  transport. When a connection dies, the calls on it fail, as they do with one
-  transport.
+  one is tried when a transport is refused, or has not answered after a second.
+  A transport that connects and then keeps failing is not left for another one.
+- **The choice holds as long as the connection does.** When that ends, the next
+  one begins with the first of the list again, or with what worked last if that
+  was less than 30 seconds ago. So a pair that fell back stays there while its
+  connection lives, even when the preferred transport works again. Restart
+  either relay to go back sooner.
+- **A call stays where it began.** It is never sent again on another transport.
+  When a connection dies, the calls on it fail, as they do with one transport.
 - **Nothing outside the list is used.** Someone between two relays can block a
   transport and so choose among those listed, but nothing else. List a plain
   one only if you would also use it alone.
