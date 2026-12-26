@@ -2807,6 +2807,9 @@ async fn wait_for_group(
             return resume_after_wait(state, selection, wait).await;
         }
         drop(selection);
+        // The caller's share is judged here as for a new call, which has a
+        // relay-wide permit already. This one takes its own in `resume`, so its
+        // caller can have one more call than its share until then.
         let choice = select_device(
             state,
             consumer,
