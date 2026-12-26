@@ -185,6 +185,7 @@ pub struct MembershipVersionStateStore {
     file: MembershipFenceFile,
     _lock: Arc<File>,
     writer: mpsc::SyncSender<SaveRequest>,
+    digests: mpsc::SyncSender<MembershipRecordDigests>,
 }
 
 /// Saves queued for the writer thread.  The queue is bounded: a caller
@@ -193,15 +194,10 @@ pub struct MembershipVersionStateStore {
 const WRITER_QUEUE: usize = 16;
 
 /// One save and where its outcome goes.
-enum SaveRequest {
-    Fences {
-        state: MembershipVersionState,
-        enqueued_at: Instant,
-        outcome: mpsc::SyncSender<SaveResponse>,
-    },
-    /// Nobody waits for these: without them a restarted relay only waits
-    /// longer (task row M7-C261).
-    Digests(MembershipRecordDigests),
+struct SaveRequest {
+    state: MembershipVersionState,
+    enqueued_at: Instant,
+    outcome: mpsc::SyncSender<SaveResponse>,
 }
 
 struct SaveResponse {
@@ -220,27 +216,12 @@ struct MembershipFenceFile {
 /// request at a time.  It reports an outcome only after the replacement is
 /// durable (or refused), and ends when the last store clone is dropped.
 fn run_writer(file: MembershipFenceFile, requests: mpsc::Receiver<SaveRequest>) {
-    let mut saved = None;
-    for request in requests {
-        let (state, enqueued_at, outcome) = match request {
-            SaveRequest::Fences {
-                state,
-                enqueued_at,
-                outcome,
-            } => (state, enqueued_at, outcome),
-            SaveRequest::Digests(digests) => {
-                // Every pass sends them, and few passes find a new record.
-                if saved.as_ref() != Some(&digests) {
-                    match file.save_digests(&digests) {
-                        Ok(()) => saved = Some(digests),
-                        Err(error) => {
-                            tracing::debug!(%error, "membership record digests were not saved");
-                        }
-                    }
-                }
-                continue;
-            }
-        };
+    for SaveRequest {
+        state,
+        enqueued_at,
+        outcome,
+    } in requests
+    {
         // A caller that stopped waiting still has its save applied whole.
         let mut timing = SaveTiming {
             writer_queue_ms: Some(elapsed_ms(enqueued_at)),
@@ -249,6 +230,34 @@ fn run_writer(file: MembershipFenceFile, requests: mpsc::Receiver<SaveRequest>) 
         let result = file.save_timed(&state, &mut timing);
         timing.writer_finished = Some(Instant::now());
         let _ = outcome.send(SaveResponse { result, timing });
+    }
+}
+
+/// The thread that writes the digests (task row M7-C261).  Nobody waits for
+/// it, and no save of a fence waits behind it: without the digests a restarted
+/// relay only waits longer.
+fn run_digest_writer(file: MembershipFenceFile, requests: mpsc::Receiver<MembershipRecordDigests>) {
+    let mut saved = None;
+    let mut warned = false;
+    for digests in requests {
+        // Every pass sends them, and few passes find a new record.
+        if saved.as_ref() == Some(&digests) {
+            continue;
+        }
+        match file.save_digests(&digests) {
+            Ok(()) => (saved, warned) = (Some(digests), false),
+            // The next pass sends them again.
+            Err(error) => {
+                if !warned {
+                    tracing::warn!(
+                        %error,
+                        "the digests of the accepted membership records were not saved; \
+                         a relay that starts again waits for the next publication"
+                    );
+                }
+                warned = true;
+            }
+        }
     }
 }
 
@@ -278,6 +287,10 @@ impl MembershipVersionStateStore {
         let store = Self::new(path, identity)?;
         let envelope = PersistedMembershipVersionState::empty(&store.file.identity);
         let bytes = encode_envelope(&envelope)?;
+        // The digests of earlier fences say nothing about these.
+        if !store.file.path.exists() {
+            store.file.remove_digests()?;
+        }
         store.file.create_initial(&bytes)?;
         Ok(store)
     }
@@ -322,7 +335,7 @@ impl MembershipVersionStateStore {
         *timing = SaveTiming::default();
         let (outcome, durable) = mpsc::sync_channel(1);
         self.writer
-            .send(SaveRequest::Fences {
+            .send(SaveRequest {
                 state: state.clone(),
                 enqueued_at: Instant::now(),
                 outcome,
@@ -337,9 +350,11 @@ impl MembershipVersionStateStore {
 
     /// Store which records the saved versions stand for, in a file beside the
     /// fences, whose format an older relay goes on reading.  It neither waits
-    /// nor fails: the file is only a help to the next start.
+    /// nor fails: the file is only a help to the next start.  Call it after
+    /// the save of those versions.  While a write is under way it keeps one
+    /// more, and drops others: the next pass sends what is current then.
     pub fn save_record_digests(&self, digests: MembershipRecordDigests) {
-        let _ = self.writer.try_send(SaveRequest::Digests(digests));
+        let _ = self.digests.try_send(digests);
     }
 
     /// The digests of the last save.  A file that is missing, damaged or not
@@ -366,10 +381,17 @@ impl MembershipVersionStateStore {
             .name("membership-fence-writer".to_owned())
             .spawn(move || run_writer(writer_file, requests))
             .map_err(|_| MembershipVersionStateStoreError::Io)?;
+        let (digests, requests) = mpsc::sync_channel(1);
+        let digest_file = file.clone();
+        std::thread::Builder::new()
+            .name("membership-digest-writer".to_owned())
+            .spawn(move || run_digest_writer(digest_file, requests))
+            .map_err(|_| MembershipVersionStateStoreError::Io)?;
         Ok(Self {
             file,
             _lock: lock,
             writer,
+            digests,
         })
     }
 }
@@ -416,6 +438,15 @@ impl MembershipFenceFile {
             path,
             identity: self.identity.clone(),
         })
+    }
+
+    fn remove_digests(&self) -> Result<(), MembershipVersionStateStoreError> {
+        match fs::remove_file(self.beside()?.path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(MembershipVersionStateStoreError::Io)
+            }
+            _ => Ok(()),
+        }
     }
 
     fn save_digests(
@@ -1030,9 +1061,14 @@ mod tests {
         store.save(&state(1, &[("relay-b", 3)])).expect("fences");
         let fences = fs::read(&path).expect("the file of the fences");
         store.save_record_digests(digests(3));
-        // The writer takes one request after the other.
-        store.save(&state(1, &[("relay-b", 3)])).expect("fences");
-        assert_eq!(store.load_record_digests(), digests(3));
+        let saved = || store.load_record_digests() == digests(3);
+        for _ in 0..500 {
+            if saved() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(saved());
         assert_eq!(fs::read(&path).expect("the same file"), fences);
 
         let beside = directory.0.join("membership-state.json.records");
@@ -1052,7 +1088,21 @@ mod tests {
                 MembershipRecordDigests::default()
             );
         }
-        fs::remove_file(&beside).expect("remove");
+        // They end with the fences that they are of.
+        fs::write(&beside, &whole).expect("write");
+        assert_eq!(store.load_record_digests(), digests(3));
+        drop(store);
+        assert_eq!(
+            MembershipVersionStateStore::bootstrap(&path, identity()).err(),
+            Some(MembershipVersionStateStoreError::AlreadyExists)
+        );
+        assert!(beside.exists());
+        fs::rename(&path, directory.0.join("earlier fences")).expect("rename");
+        let next = MembershipVersionStateStore::bootstrap(&path, identity()).expect("bootstrap");
+        assert!(!beside.exists());
+        drop(next);
+        fs::rename(directory.0.join("earlier fences"), &path).expect("rename");
+        let store = MembershipVersionStateStore::open(&path, identity()).expect("open");
         assert_eq!(
             store.load_record_digests(),
             MembershipRecordDigests::default()

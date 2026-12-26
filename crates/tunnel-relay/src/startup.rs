@@ -668,28 +668,6 @@ pub async fn start_cluster(
     membership
         .set_invalidation_callback(Some(membership_pin_callback(&membership, pins.clone())))
         .await;
-    // E1-33: a departure marker this node's previous boot left is deleted
-    // before anything here is served or answered, so no peer can read it
-    // beside a process that serves.  Bounded; a relay that cannot delete it
-    // does not start.  Not before the bootstrap above, which may refuse this
-    // start: the node is then still as gone as its last process said, and
-    // without the marker every peer would wait for confirmations and be
-    // unready until it has them (task row M7-C262).
-    match crate::relay_beacon::clear_departure_marker_before_start(
-        &catalog,
-        &options.deployment_incarnation,
-        &options.node_id,
-    )
-    .await
-    {
-        Ok(true) => tracing::info!("the departure of this node's last process is withdrawn"),
-        Ok(false) => {}
-        Err(error) => {
-            membership_handle.cancel();
-            let _ = membership_handle.shutdown().await;
-            return Err(error.into());
-        }
-    }
     let peer_listener = PeerListenerConfig {
         endpoint: peer_server_endpoint,
         tcp: peer_tcp_listener,

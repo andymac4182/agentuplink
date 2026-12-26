@@ -1697,12 +1697,15 @@ impl PeerReadiness {
         .map(|applied| applied.published)
     }
 
-    /// Whether `boot_id` is the process that last answered a probe of this
-    /// route, as [`Self::record_beacon_boot_at`] recorded it.
-    pub(super) fn has_heard_boot(&self, target: &PeerRouteTarget, boot_id: &str) -> bool {
+    /// Whether `boot_id` follows a process that answered a probe of this
+    /// route, as [`Self::record_beacon_boot_at`] recorded it.  Of a peer that
+    /// never answered this says no.
+    pub(super) fn is_successor_boot(&self, target: &PeerRouteTarget, boot_id: &str) -> bool {
         let table = self.current_table();
         let route = table.routes.get(&target.key());
-        route.is_some_and(|route| route.beacon_boot.as_deref() == Some(boot_id))
+        route
+            .and_then(|route| route.beacon_boot.as_deref())
+            .is_some_and(|heard| heard != boot_id)
     }
 
     /// Whether the route is excused right now and that excuse was begun by

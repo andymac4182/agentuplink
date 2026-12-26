@@ -549,8 +549,8 @@ async fn a_restart_takes_the_record_it_had_accepted_and_no_other() {
     let (issuer, _trusted) = issuer_and_trusted_key();
     let authority = Arc::new(TestCheckpointAuthority::new(Arc::clone(&issuer)));
     let source = TestMembershipSource::new(directory.state_path());
-    // One start of the relay, up to its first look at the records.  The store
-    // is closed after it, so everything it wrote is on disk.
+    // One start of the relay, up to its first look at the records.  When it
+    // took them, it is over once their digests are on disk.
     let start = async |records: Vec<CatalogMembershipRecord>, first: bool| {
         let store = if first {
             open_store(&directory)
@@ -561,13 +561,21 @@ async fn a_restart_takes_the_record_it_had_accepted_and_no_other() {
             let store = MembershipVersionStateStore::open(directory.state_path(), identity);
             Arc::new(store.expect("reopen durable state"))
         };
+        let sha256: [u8; 32] = Sha256::digest(&records[0].bytes).into();
         source.replace(records).await;
         let runtime = build_runtime(&source, &authority, &issuer, Arc::clone(&store), BOOT_ID);
         let started = runtime.bootstrap().await.map(|_| ());
-        // The writer takes one save after the other, so the digests that the
-        // look sent are down once the same fences are.
-        let fences = store.load().expect("fences");
-        store.save(&fences).expect("the same fences");
+        // Nothing here can say that the thread behind the store has written, or
+        // had nothing to write, so give it a moment after the file is right.
+        for _ in 0..500 {
+            let digests = store.load_record_digests();
+            let saved = digests.records.get(NODE_ID).map(|digest| digest.sha256);
+            if started.is_err() || saved == Some(sha256) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
         started
     };
     let conflicts = |started: Result<(), MembershipRuntimeError>, why: &str| {

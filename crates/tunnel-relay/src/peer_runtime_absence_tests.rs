@@ -268,18 +268,40 @@ async fn m7_c262_a_peer_that_came_back_during_a_pass_is_asked_again() {
             asked.await;
             fixture.h3.set_mode(ProbeMode::Runtime);
         };
-        tokio::join!(fixture.pass(), answers_again).0
+        let asked = tokio::join!(fixture.pass(), answers_again).0;
+        // It lets go of the question, which holds one of its two places.
+        fixture.h3.release_probe.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        asked
     };
-    // Its beacon is new to this relay, which has not heard that process.
+    let silent = async |why: &str| {
+        ask().await.expect_err(why);
+        assert_eq!(fixture.state(), PeerProbeState::Unreachable, "{why}");
+        assert!(!fixture.is_ready(), "{why}");
+    };
+    // A beacon beside a peer that this relay never read one of is no sign
+    // that it was started again, and one that it read before is none either.
     fixture.publish_destination_beacon().await;
+    silent("no process of this peer was heard before").await;
+    fixture.pass().await.expect("the peer answers");
+    silent("the process that answered before").await;
+    fixture.pass().await.expect("the peer answers");
+
+    // Another process: it is asked again, and once it answered it counts as
+    // heard.
+    fixture.withdraw_destination_beacon().await;
+    fixture
+        .beacons
+        .publish(
+            DESTINATION_NODE,
+            "its next process",
+            Duration::from_secs(60),
+        )
+        .await;
     ask().await.expect("the second question is answered");
     assert_eq!(fixture.state(), PeerProbeState::Reachable);
     assert!(fixture.is_ready());
-
-    // Now it has, so the same silence counts.
-    ask().await.expect_err("the peer runs and did not answer");
-    assert_eq!(fixture.state(), PeerProbeState::Unreachable);
-    assert!(!fixture.is_ready());
+    silent("the next process, heard by now").await;
     fixture.shutdown().await;
 }
 

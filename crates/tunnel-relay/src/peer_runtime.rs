@@ -1788,14 +1788,14 @@ impl PeerRuntime {
                 }
                 _ => None,
             };
-            // The beacon of a process that has not answered this relay yet:
-            // the peer was started again, perhaps while it was being asked,
-            // so no answer to that says nothing about it.  Ask it once, and
-            // record what comes of that instead (task row M7-C262).
+            // The beacon of another process than the one that answered this
+            // relay last: the peer was started again, perhaps while it was
+            // being asked, so no answer to that says nothing about it.  Ask
+            // it once, and record what comes of that instead (M7-C262).
             if presence
                 .as_ref()
                 .and_then(|presence| presence.beacon_boot.as_deref())
-                .is_some_and(|boot_id| !heard.has_heard_boot(&target, boot_id))
+                .is_some_and(|boot_id| heard.is_successor_boot(&target, boot_id))
             {
                 let expires_at = TokioInstant::now() + RETURNED_PEER_PROBE_TIMEOUT;
                 opening = false;

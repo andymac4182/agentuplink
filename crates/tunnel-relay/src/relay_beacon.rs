@@ -640,6 +640,19 @@ impl RelayLiveness {
         self.departing.load(Ordering::Acquire)
     }
 
+    /// [`clear_departure_marker_before_start`] for this relay's own node.
+    ///
+    /// # Errors
+    /// The same.
+    pub async fn clear_departure_before_serving(&self) -> Result<bool, RelayBeaconError> {
+        clear_departure_marker_before_start(
+            &self.catalog,
+            &self.beacon.deployment_incarnation,
+            &self.beacon.node_id,
+        )
+        .await
+    }
+
     /// The verdict alone of [`Self::observe_peer_presence`].
     #[cfg(test)]
     pub(crate) async fn observe_peer(&self, node_id: &str) -> PeerBeaconObservation {
