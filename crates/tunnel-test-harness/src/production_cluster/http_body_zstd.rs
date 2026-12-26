@@ -105,7 +105,7 @@ pub async fn verify() -> Result<()> {
         );
     }
     println!(
-        "HTTP body compression passed: local=true forwarded=true both_directions=true old_ingress=true old_owner=true old_exit={} not_opted_in=true incompressible=true reserved_post=true corrupt=true cut_carrier=true forwarded_socket=true rotation=true",
+        "HTTP body compression passed: local=true forwarded=true both_directions=true old_ingress=true old_owner=true old_exit={} record_refuses=true incompressible=true reserved_post=true corrupt=true cut_carrier=true forwarded_socket=true rotation=true",
         if std::env::var_os(OLD_EXIT_BIN).is_some() {
             "binary"
         } else {
@@ -451,9 +451,11 @@ struct Bench<'a> {
     exit: Exit,
     /// Does not offer the feature. Only in the main phase.
     old_exit: Option<Exit>,
-    /// `http-proxy-v1` services: `opted` asks for compression in its catalog
-    /// record and `plain` does not. `old` asks for it on the old exit.
+    /// `http-proxy-v1` services: the catalog record of `opted` says nothing
+    /// about compression, `plain` refuses it and `asked` asks for it. `old`
+    /// asks for it on the old exit.
     opted: Uuid,
+    asked: Uuid,
     plain: Uuid,
     old: Uuid,
     calls: AtomicU64,
@@ -469,9 +471,10 @@ impl<'a> Bench<'a> {
         let [first, second, ..] = harness.topology.devices_a.as_slice() else {
             return Err(failed("the fixture needs two tenant-A devices"));
         };
-        let opted = add_service(harness, first, true).await?;
-        let plain = add_service(harness, first, false).await?;
-        let old = add_service(harness, second, true).await?;
+        let opted = add_service(harness, first, None).await?;
+        let asked = add_service(harness, first, Some(true)).await?;
+        let plain = add_service(harness, first, Some(false)).await?;
+        let old = add_service(harness, second, Some(true)).await?;
         let origin = Origin::start().await?;
         // The exit crate does not export this type, so read it as a
         // configuration file would.
@@ -487,7 +490,7 @@ impl<'a> Bench<'a> {
             harness,
             first,
             data,
-            &[opted, plain],
+            &[opted, asked, plain],
             &origin,
             |limits| {
                 if phase == Phase::Main {
@@ -533,6 +536,7 @@ impl<'a> Bench<'a> {
             exit,
             old_exit,
             opted,
+            asked,
             plain,
             old,
             calls: AtomicU64::new(0),
@@ -850,14 +854,14 @@ impl<'a> Bench<'a> {
         for (label, call) in [
             ("old ingress, new owner", self.to(OLD_INGRESS, reply)),
             (
-                "not opted in, local",
+                "record refuses, local",
                 Call {
                     service: self.plain,
                     ..base
                 },
             ),
             (
-                "not opted in, forwarded",
+                "record refuses, forwarded",
                 Call {
                     service: self.plain,
                     ..self.to(INGRESS, reply)
@@ -1437,7 +1441,7 @@ async fn push(pieces: &mpsc::Sender<Bytes>, piece: &[u8]) -> Result<()> {
 async fn add_service(
     harness: &RunningHarness,
     device: &DeviceFixture,
-    opt_in: bool,
+    body_zstd: Option<bool>,
 ) -> Result<Uuid> {
     let consumer = harness
         .topology
@@ -1449,8 +1453,8 @@ async fn add_service(
         "operations": ["http:invoke"],
         (tunnel_relay::HTTP_FORWARD_PROFILE_CAPABILITY): PROFILE_ID,
     });
-    if opt_in {
-        capabilities["http_body_zstd"] = true.into();
+    if let Some(allowed) = body_zstd {
+        capabilities["http_body_zstd"] = allowed.into();
     }
     let redis = |error| HarnessError::Redis(format!("adding a proxy service: {error}"));
     let catalog = harness.production_catalog()?;

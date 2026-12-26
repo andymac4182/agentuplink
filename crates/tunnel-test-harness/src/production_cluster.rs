@@ -6414,7 +6414,8 @@ async fn start_relay(
         http_open_reservations: false,
         http_window_large_pool: false,
         http_open_profile: Default::default(),
-        http_body_zstd: false,
+        // As an operator who sets nothing gets it.
+        http_body_zstd: tunnel_relay::RelayLimits::default().http_body_zstd,
         rotation: harness.rotation_config(),
         cluster: Some(cluster_config),
         recovery: None,

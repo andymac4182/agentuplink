@@ -120,8 +120,8 @@ pub struct RelayLimits {
     /// Select the same profile explicitly in SDK and TOML deployments.
     pub http_open_profile: HttpOpenProfile,
     /// Compress HTTP bodies between this relay and an exit that offers it,
-    /// for `http-proxy-v1` services whose catalog record asks for it. New
-    /// sessions only. Off by default.
+    /// for `http-proxy-v1` services whose catalog record does not refuse it.
+    /// New sessions only. On by default.
     pub http_body_zstd: bool,
     pub operation_timeout: Duration,
 }
@@ -145,7 +145,7 @@ impl Default for RelayLimits {
             http_window_large_pool: false,
             http_open_reservations: false,
             http_open_profile: HttpOpenProfile::Standard,
-            http_body_zstd: false,
+            http_body_zstd: true,
             operation_timeout: Duration::from_secs(30),
         }
     }
@@ -1060,9 +1060,10 @@ pub struct ServeConfig {
     #[serde(default)]
     pub http_open_profile: HttpOpenProfile,
     /// Compress HTTP bodies between this relay and its exits, for
-    /// `http-proxy-v1` services that opted in. Off by default. Setting it to
-    /// false and restarting takes the decoder out of use.
-    #[serde(default)]
+    /// `http-proxy-v1` services whose record does not refuse it. On by
+    /// default. Setting it to false and restarting takes the decoder out of
+    /// use.
+    #[serde(default = "default_http_body_zstd")]
     pub http_body_zstd: bool,
     #[serde(default)]
     pub rotation: RotationConfig,
@@ -2245,6 +2246,10 @@ fn default_consumer_bind() -> SocketAddr {
 
 fn default_device_bind() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 9443))
+}
+
+const fn default_http_body_zstd() -> bool {
+    true
 }
 
 fn default_max_devices() -> usize {
@@ -3431,10 +3436,10 @@ profiles = ["http-proxy-v1"]
     }
 
     #[test]
-    fn body_compression_is_off_until_the_operator_turns_it_on() {
-        assert!(!RelayLimits::default().http_body_zstd);
+    fn body_compression_is_on_until_the_operator_turns_it_off() {
+        assert!(RelayLimits::default().http_body_zstd);
         for (line, expected) in [
-            ("", false),
+            ("", true),
             ("http_body_zstd = false\n", false),
             ("http_body_zstd = true\n", true),
         ] {

@@ -276,7 +276,7 @@ struct NewService {
     #[serde(default)]
     proxy_options: Option<tunnel_http_forward::proxy::Options>,
     #[serde(default)]
-    http_body_zstd: bool,
+    http_body_zstd: Option<bool>,
     #[serde(default)]
     fs_case_sensitivity: Option<String>,
 }
@@ -617,7 +617,6 @@ impl ServicePlan {
             crate::http::forward::HTTP_FORWARD_PROFILE_CAPABILITY,
             crate::provisioning::EXIT_NODE_GROUP_ID_CAPABILITY,
             crate::provisioning::FORWARD_AUTHORIZATION_CAPABILITY,
-            crate::provisioning::HTTP_BODY_ZSTD_CAPABILITY,
             crate::FS_CASE_SENSITIVITY_CAPABILITY,
         ] {
             if let Some(value) = self
@@ -631,6 +630,9 @@ impl ServicePlan {
                 summary.push_str(&format!(" {capability}=true"));
             }
         }
+        summary.push_str(&crate::provisioning::body_zstd_summary(
+            &self.service.capabilities,
+        ));
         summary.push_str(&crate::provisioning::proxy_options_summary(
             &self.service.capabilities,
         ));
@@ -1664,7 +1666,11 @@ mod tests {
                 .to_string()
                 .contains("applies only")
         );
-        for (field, expected) in [("", false), ("http_body_zstd = true\n", true)] {
+        for (field, expected) in [
+            ("", None),
+            ("http_body_zstd = false\n", Some(false)),
+            ("http_body_zstd = true\n", Some(true)),
+        ] {
             let service = write(
                 &dir.0,
                 "proxy-body-zstd.toml",
@@ -1678,9 +1684,14 @@ mod tests {
                 plan.service
                     .capabilities
                     .get(crate::provisioning::HTTP_BODY_ZSTD_CAPABILITY),
-                expected.then_some(&serde_json::Value::Bool(true))
+                expected.map(serde_json::Value::Bool).as_ref()
             );
-            assert_eq!(plan.summary().contains("http_body_zstd=true"), expected);
+            for value in [true, false] {
+                assert_eq!(
+                    plan.summary().contains(&format!(" http_body_zstd={value}")),
+                    expected == Some(value)
+                );
+            }
         }
         let mcp_zstd = write(
             &dir.0,
