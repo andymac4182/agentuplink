@@ -41,9 +41,12 @@ calls in flight, and more while the relay waits for the service.
 other. If `renewals_deferred` in the exit's [status](runtime.md) keeps growing,
 its control connection is too slow.
 
+**Does the link also lose packets?** Buffers do not help with that. See
+[Links that lose packets](lossy-links.md).
+
 These settings help WebSocket and HTTP/2 MASQUE. HTTP/3 MASQUE runs over
 UDP and does not use them. It asks for 4 MiB UDP buffers, which Linux limits to
-`net.core.rmem_max` and `net.core.wmem_max`. [Try BBR](device-transports.md#choose-the-http3-congestion-controller) there.
+`net.core.rmem_max` and `net.core.wmem_max`. [Try BBR](device-transports.md#choose-a-congestion-controller) there.
 
 ## Linux host
 
