@@ -36,10 +36,13 @@ enum Case {
     PausedBulk,
     DroppedHead,
     Dropped(bool),
+    CancelledData(bool),
+    OwnedChunks,
 }
 
 fn endpoints(
     limits: &PeerTransportLimits,
+    client_limits: &PeerTransportLimits,
 ) -> TestResult<(PeerClient, SocketAddr, quinn::Endpoint, ApprovedPeerPins)> {
     let mut params = CertificateParams::default();
     params
@@ -74,12 +77,12 @@ fn endpoints(
     let (chain, key, client_pins) = relay("relay-a")?;
     let mut config =
         load_peer_client_config_from_pem(chain.as_bytes(), key.as_bytes(), ca.pem().as_bytes())?;
-    limits.apply_to_client_config(&mut config)?;
+    client_limits.apply_to_client_config(&mut config)?;
     let mut local = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
     local.set_default_client_config(config);
     let ingress = local.local_addr()?;
     Ok((
-        PeerClient::new(local, owner_pins, limits.clone())?,
+        PeerClient::new(local, owner_pins, client_limits.clone())?,
         ingress,
         server,
         client_pins,
@@ -379,6 +382,87 @@ async fn dropped_write(
     Ok(())
 }
 
+// Cancel the write future after *observing* a prefix. Keep the stream
+// object alive so its own Drop cannot reset the buffered frame for us.
+async fn cancelled_data(
+    response: bool,
+    link: &PeerConnectionHandle,
+    stats: &PeerServerDiagnostics,
+    accepted: &mut mpsc::Receiver<PeerServerStream>,
+) -> TestResult {
+    let mut client = link.open(post("stall")).await?;
+    let mut server = accepted.recv().await.ok_or("listener stopped")?;
+    let before = one_connection(stats);
+    assert_eq!((before.accepted_streams, before.active_streams), (1, 1));
+    let frame = Bytes::from_static(&[0x5a; 64 * 1024]);
+    let first = if response {
+        client.finish().await?;
+        assert!(server.recv_chunk().await?.is_none());
+        server.send_response(Response::new(())).await?;
+        assert_eq!(client.recv_response().await?.status(), StatusCode::OK);
+        tokio::select! {
+            result = server.send_chunk(frame) => panic!("response did not block: {result:?}"),
+            chunk = client.recv_chunk() => chunk?,
+        }
+    } else {
+        tokio::select! {
+            result = client.send_chunk(frame) => panic!("request did not block: {result:?}"),
+            chunk = server.recv_chunk() => chunk?,
+        }
+    }
+    .ok_or("missing DATA prefix")?;
+    assert!((1..=8 * 1024).contains(&first.len()));
+    assert_eq!(first.as_bytes(), &WRITE[..first.len()]);
+    drop(first);
+    assert_eq!(link.body_bytes_charged(), 0);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let received = if response {
+                client.recv_chunk().await
+            } else {
+                server.recv_chunk().await
+            };
+            match received {
+                Ok(Some(_)) => continue,
+                Err(PeerTransportError::H3(message))
+                    if message.contains("H3_REQUEST_CANCELLED") =>
+                {
+                    break;
+                }
+                other => panic!("expected a stream reset after cancelling DATA, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .map_err(|_| "pending DATA remained buffered after cancellation")?;
+    // The listener tracks the handler, which is still waiting for release.
+    // A reset on the wire alone must not record a terminal handler outcome.
+    let reset = one_connection(stats);
+    assert_eq!(reset.connection_id, before.connection_id);
+    assert_eq!((reset.active_streams, reset.completed_streams), (1, 0));
+    assert_eq!((reset.error_streams, reset.cancelled_streams), (0, 0));
+    if response {
+        assert!(reset.frame_tx_reset_stream > before.frame_tx_reset_stream);
+    } else {
+        assert!(reset.frame_rx_reset_stream > before.frame_rx_reset_stream);
+    }
+    exchange(link, &WRITE[..4096]).await?;
+    assert_eq!(one_connection(stats).connection_id, before.connection_id);
+    assert_eq!(link.body_bytes_charged(), 0);
+    drop((client, server));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_partial_request_data_resets_before_stream_drop() -> TestResult {
+    run(Case::CancelledData(false)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_partial_response_data_resets_before_stream_drop() -> TestResult {
+    run(Case::CancelledData(true)).await
+}
+
 // An unfinished HEADERS frame must be reset on drop. The custom body
 // window leaves a valid response header pending until the client reads.
 async fn dropped_head(
@@ -415,6 +499,47 @@ async fn a_dropped_response_head_leaves_the_link_open() -> TestResult {
     run(Case::DroppedHead).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_owner_handoff_reuses_credit_through_both_ends_of_stream() -> TestResult {
+    run(Case::OwnedChunks).await
+}
+
+async fn owned_chunks(
+    link: &PeerConnectionHandle,
+    accepted: &mut mpsc::Receiver<PeerServerStream>,
+) -> TestResult {
+    let (mut upload, mut download) = link.open(post("stall")).await?.split();
+    let (mut reply, mut request) = accepted.recv().await.ok_or("listener stopped")?.split();
+    // Cross the 256 KiB stream budget several times in both directions.
+    let body = payload(1024);
+    let send = async {
+        upload.send_chunked(&body).await?;
+        upload.finish().await
+    };
+    let echo = async {
+        reply.send_response(Response::new(())).await?;
+        while let Some(chunk) = request.recv_owned_chunk().await? {
+            reply.send_chunk(chunk.into_bytes()).await?;
+        }
+        reply.finish().await
+    };
+    let read = async {
+        assert_eq!(download.recv_response().await?.status(), StatusCode::OK);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut offset = 0;
+        while let Some(chunk) = download.recv_owned_chunk_until(deadline).await? {
+            let bytes = chunk.into_bytes();
+            let end = offset + bytes.len();
+            assert_eq!(body.get(offset..end), Some(bytes.as_ref()));
+            offset = end;
+        }
+        assert_eq!(offset, body.len());
+        Ok::<_, PeerTransportError>(())
+    };
+    tokio::try_join!(send, echo, read)?;
+    Ok(())
+}
+
 async fn run(case: Case) -> TestResult {
     let mut limits = PeerTransportLimits::default();
     assert_eq!(limits.max_streams_per_connection, UNREAD + 1);
@@ -425,7 +550,18 @@ async fn run(case: Case) -> TestResult {
         limits.max_chunk_bytes = 1024;
         limits.max_stream_body_bytes = 1024;
     }
-    let (client, ingress, endpoint, pins) = endpoints(&limits)?;
+    let mut client_limits = limits.clone();
+    if let Case::CancelledData(response) = case {
+        // A single frame cannot complete before the receiver consumes it.
+        let receiver = if response {
+            &mut client_limits
+        } else {
+            &mut limits
+        };
+        receiver.max_chunk_bytes = 8 * 1024;
+        receiver.max_stream_body_bytes = 8 * 1024;
+    }
+    let (client, ingress, endpoint, pins) = endpoints(&limits, &client_limits)?;
     let address = endpoint.local_addr()?;
     let delay = match case {
         Case::PausedBulk => Some(peer_delay::start(ingress, address, 80)),
@@ -477,12 +613,39 @@ async fn run(case: Case) -> TestResult {
         let link = client.connect(destination).await?;
         match case {
             Case::Timing(rtt) => measure(&link, rtt).await,
+            Case::OwnedChunks => {
+                let result = owned_chunks(&link, &mut accepted).await;
+                finished.cancel();
+                result?;
+                assert_eq!(link.body_bytes_charged(), 0);
+                Ok(())
+            }
             Case::DroppedHead => {
                 let result = dropped_head(&link, &stats, &mut accepted).await;
                 finished.cancel();
                 result
             }
             Case::PausedBulk => paused_bulk(&link, &stats, &finished).await,
+            Case::CancelledData(response) => {
+                let result = cancelled_data(response, &link, &stats, &mut accepted).await;
+                finished.cancel();
+                result?;
+                // Both handlers return Ok, including the one whose stream
+                // was passed to the test. Wait for both leases to return.
+                loop {
+                    let after = one_connection(&stats);
+                    assert_eq!(after.accepted_streams, 2);
+                    assert_eq!((after.error_streams, after.cancelled_streams), (0, 0));
+                    if after.completed_streams == 2
+                        && after.active_streams == 0
+                        && after.available_stream_permits == after.max_stream_permits
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                Ok(())
+            }
             Case::Dropped(response) => {
                 let result = dropped_write(response, &link, &stats, &mut accepted).await;
                 finished.cancel();

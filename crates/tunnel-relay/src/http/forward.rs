@@ -2542,21 +2542,6 @@ pub(crate) async fn http_proxy_route(State(state): State<HttpState>, request: Re
     http_forward_route_inner(state, request, PublicForwardTarget::HttpProxy).await
 }
 
-/// Forward one call and tell its exit's counts, where calls are counted, how
-/// it was answered.
-async fn http_forward_route_inner(
-    state: HttpState,
-    request: Request,
-    target: PublicForwardTarget,
-) -> Response {
-    let mut watch = None;
-    let response = forward_call(state, request, target, &mut watch).await;
-    if let Some(watch) = watch {
-        watch.answered(failed(response.status().as_u16()));
-    }
-    response
-}
-
 /// Whether an answer says that its exit, or the service behind it, had better
 /// not get the next call.
 fn failed(status: u16) -> bool {
@@ -3096,11 +3081,10 @@ fn refused_credential(
     response
 }
 
-async fn forward_call(
+async fn http_forward_route_inner(
     state: HttpState,
     mut request: Request,
     target: PublicForwardTarget,
-    watch: &mut Option<Arc<CallWatch>>,
 ) -> Response {
     let stage_start = matches!(&target, PublicForwardTarget::HttpProxy).then(Instant::now);
     if let Some(response) = cluster_unready_response(&state) {
@@ -3157,7 +3141,7 @@ async fn forward_call(
         permit,
         stage_start,
     };
-    Box::pin(forward_with_place(state, request, known, watch)).await
+    Box::pin(forward_with_place(state, request, known)).await
 }
 
 /// A call whose caller is known and which has one of the relay's places.
@@ -3170,7 +3154,18 @@ struct KnownCall {
     stage_start: Option<Instant>,
 }
 
-async fn forward_with_place(
+/// Forward one call and tell its exit's counts, where calls are counted, how
+/// it was answered.
+async fn forward_with_place(state: HttpState, request: Request, known: KnownCall) -> Response {
+    let mut watch = None;
+    let response = forward_known_call(state, request, known, &mut watch).await;
+    if let Some(watch) = watch {
+        watch.answered(failed(response.status().as_u16()));
+    }
+    response
+}
+
+async fn forward_known_call(
     state: HttpState,
     request: Request,
     known: KnownCall,
@@ -7246,7 +7241,7 @@ mod waiting_size_tests {
             ("descriptor", size4(super::super::fs::serve_descriptor)),
             ("session", size5(super::super::fs::upgrade_session)),
         ];
-        println!("{sizes:?}, running {}", size4(forward_with_place));
+        println!("{sizes:?}, running {}", size3(forward_with_place));
         for (name, size) in sizes {
             assert!(size <= 4_096, "{name} takes {size} bytes");
         }
