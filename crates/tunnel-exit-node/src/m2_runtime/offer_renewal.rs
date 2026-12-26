@@ -4,7 +4,7 @@
 //! Such an offer is exactly the one that an OPENED carries. It grants nothing
 //! and expires on the same two clocks.
 
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Instant, SystemTime};
 
 use tunnel_protocol::http_open::{RENEW_EVERY, RENEW_FOR};
 use tunnel_protocol::rotation::RotationPhase;
@@ -129,6 +129,8 @@ const _: () = assert!(RENEW_EVERY.as_millis() < RENEW_FOR.as_millis());
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     const SECOND: Duration = Duration::from_secs(1);
