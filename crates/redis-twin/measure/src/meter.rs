@@ -74,6 +74,7 @@ fn instructions() -> u64 {
     values[0]
 }
 
+#[derive(Clone, Copy)]
 pub struct Start {
     when: Instant,
     #[cfg(feature = "cpu")]
@@ -198,13 +199,30 @@ impl Report {
         rule: impl Into<Rule>,
         mut run: impl FnMut() -> Sample,
     ) {
-        let Rule { limit, units } = rule.into();
-        assert!(count != 0 && size != 0 && units != 0 && count.is_multiple_of(units));
         let samples: [Sample; REPEATS] = std::array::from_fn(|_| run());
+        self.series(driver, case, size, unit, count, rule, samples);
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Preserve the same CSV columns and limit checks for single-window diagnostics"
+    )]
+    pub(crate) fn series<const N: usize>(
+        &mut self,
+        driver: &str,
+        case: &str,
+        size: usize,
+        unit: &str,
+        count: usize,
+        rule: impl Into<Rule>,
+        samples: [Sample; N],
+    ) {
+        let Rule { limit, units } = rule.into();
+        assert!(N > 0 && count != 0 && size != 0 && units != 0 && count.is_multiple_of(units));
         let median = |f: fn(&Sample) -> u64| {
             let mut values = samples.each_ref().map(f);
             values.sort_unstable();
-            values[REPEATS / 2]
+            values[N / 2]
         };
         let mut fields: [String; 5] = std::array::from_fn(|_| String::new());
         let mut verdict = if limit.is_some() { "pass" } else { "reference" };
@@ -223,16 +241,30 @@ impl Report {
             }
             let mut totals = samples.each_ref().map(|s| s.values[j]);
             totals.sort_unstable();
-            let total = totals[REPEATS / 2];
-            fields[j] = format!("{:.6}", total as f64 / count as f64);
+            let median_total = totals[N / 2];
+            fields[j] = format!("{:.6}", median_total as f64 / count as f64);
             if let Some(Limit(a, r, b, l, i)) = limit {
                 let budget = [a, r, b, l, i][j];
-                if u128::from(total) > u128::from(budget) * (count / units) as u128 {
+                // The CSV stays comparable across runs. A zero heap limit,
+                // even on one field of a mixed rule, applies to every repeat.
+                let strict = !CPU && budget == 0;
+                let checked = if strict { totals[N - 1] } else { median_total };
+                if u128::from(checked) > u128::from(budget) * (count / units) as u128 {
                     self.failures += 1;
                     verdict = "fail";
+                    let detail = if strict {
+                        let repeat =
+                            samples.iter().position(|s| s.values[j] == checked).unwrap() + 1;
+                        format!(
+                            " (repeat {repeat}/{N}, total={checked}, median={})",
+                            fields[j]
+                        )
+                    } else {
+                        String::new()
+                    };
                     eprintln!(
-                        "OVER BUDGET {driver}/{case}/{size} {name}={} > {:.6} per {unit}",
-                        fields[j],
+                        "OVER BUDGET {driver}/{case}/{size} {name}={:.6} > {:.6} per {unit}{detail}",
+                        checked as f64 / count as f64,
                         budget as f64 / units as f64
                     );
                 }
@@ -241,7 +273,7 @@ impl Report {
         let mode = if CPU { "cpu" } else { "alloc" };
         let ns = median(|s| s.ns) as f64 / count as f64;
         println!(
-            "{driver},{mode},{case},{size},{unit},{count},{REPEATS},{},{ns:.3},{verdict}",
+            "{driver},{mode},{case},{size},{unit},{count},{N},{},{ns:.3},{verdict}",
             fields.join(",")
         );
         self.rows += 1;

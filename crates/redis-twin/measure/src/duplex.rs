@@ -9,6 +9,9 @@ use tokio::{
     time::{Instant, timeout},
 };
 
+#[cfg(all(feature = "views", not(feature = "cpu")))]
+pub(crate) mod cold;
+
 pub trait Client: Sized {
     const LABEL: &'static str;
     const GATE: bool;
@@ -50,7 +53,7 @@ struct Case {
 }
 
 #[cfg(feature = "views")]
-pub(crate) struct Projected(Lane);
+pub(crate) struct Projected(pub(crate) Lane);
 
 #[cfg(feature = "views")]
 pub(crate) struct Retained(redis_twin::Response);
@@ -77,7 +80,17 @@ impl Client for Projected {
         Retained(self.0.query_view(args).await.unwrap())
     }
     async fn pipeline_check(&self, queries: &[Vec<Vec<u8>>]) {
-        self.0.pipeline_check(queries).await;
+        let response = self.0.pipeline_view(queries).await.unwrap();
+        let Frame::Array(values) = response.view() else {
+            panic!("expected a retained pipeline")
+        };
+        assert_eq!(values.len(), queries.len());
+        for (id, value) in values.enumerate() {
+            let Frame::Bulk(Some(bytes)) = value else {
+                panic!("missing retained reply")
+            };
+            assert_eq!(bytes, &[id as u8; 256]);
+        }
     }
 }
 
@@ -162,7 +175,7 @@ fn lane<D: Client>(report: &mut Report, rt: &Runtime, size: usize, projected: bo
     let (io, mut peer) = duplex(64 * 1024);
     let driver = rt.block_on(async {
         let driver = D::open(io).await;
-        for _ in 0..8 {
+        for _ in 0..WARM_ROUNDS {
             burst(&driver, &mut peer, &cases).await;
         }
         driver
@@ -210,7 +223,9 @@ fn lane<D: Client>(report: &mut Report, rt: &Runtime, size: usize, projected: bo
     let bytes = 256 + std::mem::size_of::<Value>() as u64;
     // One array of replies plus N individual payloads. Compare the exact
     // integer batch total, including fractional allocations per command.
-    let limit = D::GATE.then_some(if cfg!(feature = "views") {
+    let limit = D::GATE.then_some(if projected {
+        Limit(0, 0, 0, 0, instructions * width)
+    } else if cfg!(feature = "views") {
         Limit(width + 1, 0, bytes * width, 0, instructions * width)
     } else {
         Limit(width + 4, 0, bytes * width + 160, 4, instructions * width)
@@ -230,8 +245,8 @@ fn lane<D: Client>(report: &mut Report, rt: &Runtime, size: usize, projected: bo
             rt.block_on(async {
                 timeout(Duration::from_secs(30), async {
                     let mut sample = None;
-                    for i in 0..(count / size + 8) {
-                        if i == 8 {
+                    for i in 0..(count / size + WARM_ROUNDS) {
+                        if i == WARM_ROUNDS {
                             sample = Some(Start::now());
                         }
                         tokio::join!(biased;
@@ -494,3 +509,7 @@ pub fn run(report: &mut Report) {
         }
     }
 }
+
+// Cycle through two 32-entry channel blocks and all primary reply slots.
+// Report the initial transitions separately from steady-state costs.
+const WARM_ROUNDS: usize = 64;

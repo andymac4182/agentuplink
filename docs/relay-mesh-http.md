@@ -288,3 +288,83 @@ What this does not show:
 - **Network cards** that do part of the work, and hosts with many cores.
 - **Whole relays at these loads.** The harness runs three real relays on each
   version and checks that they work, not how fast.
+
+## Comparing the relay carriers
+
+Use `http1`, `http2` and `http3` for relay comparisons. Each client warms a
+connection to each peer with one small call before the first phase. The default
+is two Tokio workers per process and 128 streams per peer connection.
+
+| Mode | Path | Default flow control |
+| --- | --- | --- |
+| `http1` | TLS, HTTP/1.1 WebSocket, multiplexed HTTP/2 | 384 KiB per stream, 48 MiB initial HTTP/2 connection window |
+| `http2` | TLS, multiplexed HTTP/2 | Same as `http1` |
+| `http3` | QUIC, HTTP/3 | 258 KiB stream allowance with shared credit, 8 MiB connection budget |
+
+The short `h1` control opens up to 128 separate sockets. The short `h2`
+control uses the h2 library's window defaults. `--conns` controls these
+short modes. Explicit QUIC `--stream-window` turns off shared credit.
+Record those changes separately. On Linux, TCP tries socket-level BBR for
+`cc=bbr` and can fall back. Set `net.ipv4.tcp_congestion_control=bbr`
+in the same variant to require kernel support.
+
+### Reproduce a paired comparison
+
+Build the example at the revision under test. From that checkout on a
+disposable Linux test host, run the namespace harness as root. It appends
+to the output file, so start a fresh directory per run. The simulator sets
+round-trip delay in milliseconds and independent packet loss in percent.
+
+```sh
+cargo build --release --locked -p tunnel-transport --example mesh_bench
+export MESH_BENCH="${CARGO_TARGET_DIR:-$PWD/target}/release/examples/mesh_bench"
+results=$(mktemp -d)
+for wait in 1 0
+do
+  python3 scripts/mesh-bench.py --work "$results/work" \
+    --link 1:0 --link 3:0 --link 10:0 --rate 400 --buffer-ms 50 --rounds 6 \
+    --variant http1:http1 --variant http2:http2 --variant http3:http3 \
+    --phase "call,c=64,dur=6,warm=1500,head=envelope,wait=$wait" \
+    --out "$results/call-$wait.jsonl" || exit 1
+done
+```
+
+Compare matching link and round across carriers. Keep one phase per invocation
+so connection history and network counters belong to that phase. Repeat at
+`c=1` and reverse the wait order to check drift. These are simulated links.
+The fixture excludes route lookup, Redis and work at the final device.
+
+The simulator reports complete IPv4 lengths, including the IP header.
+`MESH_MTU` sets the IP limit. The QUIC `mtu` option is an upper bound on
+the UDP payload, which excludes IP and UDP headers. Allow for the
+headers and any additional encapsulation. Start at 1,200 and let the
+path discover a safe size. The previous simulator had a 1,536-byte read
+limit. Discard impaired-link jumbo results from that simulator. Check
+`max_packet_bytes` per node, invalid packets, queue drops and write
+errors. The latter three invalidate a trial. Configured link loss and
+rate-buffer drops are separate. Memory remains bounded to 131,072
+descriptors and 192 MiB of packet storage per directed pair.
+
+### Read a trial
+
+- `call` defaults to 32 closed-loop callers per peer, 1,000 ms warmup and
+  5 seconds measured. A positive `rate` replaces the concurrency limit with
+  scheduled arrivals. Latency then starts at the scheduled time.
+- The client sends a 1,200-byte envelope. By default the server sends status
+  immediately (`head=early`). `head=envelope` waits for the envelope.
+  `wait=1` holds the body and request end until status arrives. `wait=0`
+  allows both to go ahead. Only `wait=0` supports `head=final`. The difference
+  includes scheduling and buffering as well as the response dependency.
+- Call `done` and `bytes` count successes completed in the window, including
+  warmup spillover. `latency_samples` counts successful calls started or due
+  in that window, including late completions. Default payload is 256 bytes
+  sent plus 1,024 returned, excluding the envelope and framing.
+- For completed downloads try `transfer,dir=down,n=10,bytes=4194304`.
+  Repeat with `dir=up`. The server checks the complete upload length. Each transfer waits
+  for response end and checks the reply length. Divide payload bytes by the load's `elapsed_ns` converted to seconds.
+  The interval includes pauses between transfers. Streaming `bulk` upload
+  counts writes accepted locally.
+- Check exit status, missing rows, `failed`, load errors and progress before
+  comparing. Report medians and ranges across rounds for each mode,
+  workload and link.
+  One aggregate rate cannot establish progress for every caller.
