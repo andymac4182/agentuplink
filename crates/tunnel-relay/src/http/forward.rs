@@ -546,6 +546,8 @@ pub(crate) struct ActorReader {
     peer_reset: watch::Receiver<Option<HttpPeerReset>>,
     signal: ResetSignal,
     pending: Option<tokio::sync::oneshot::Receiver<HttpRead>>,
+    /// The FIN came with the last bytes and is still to be passed on.
+    pending_fin: bool,
     pending_reset: Option<u16>,
     /// The protocol reason code of the most recent RESET this reader produced.
     ///
@@ -647,6 +649,9 @@ impl CarrierReader for ActorReader {
                     self.last_reset_reason = Some(reason);
                     return CarrierEvent::Reset(detail);
                 }
+                if std::mem::take(&mut self.pending_fin) {
+                    return CarrierEvent::Fin;
+                }
                 if self.pending.is_none() {
                     match self
                         .handle
@@ -680,6 +685,10 @@ impl CarrierReader for ActorReader {
                 self.pending = None;
                 match read {
                     HttpRead::Data(data) => return CarrierEvent::Data(Bytes::from(data)),
+                    HttpRead::Last(data) => {
+                        self.pending_fin = true;
+                        return CarrierEvent::Data(Bytes::from(data));
+                    }
                     HttpRead::Fin => return CarrierEvent::Fin,
                     HttpRead::Reset(reason) => self.pending_reset = Some(reason),
                     HttpRead::Closed => match reset_behind_close(&self.peer_reset) {
@@ -765,6 +774,7 @@ fn carriers(
             peer_reset: reader_peer_reset,
             signal,
             pending: None,
+            pending_fin: false,
             pending_reset: None,
             last_reset_reason: None,
         },

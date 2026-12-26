@@ -5589,6 +5589,38 @@ fn prepare_carrier_data(bytes: impl AsRef<[u8]>) -> Result<HeldFrame, &'static s
     HeldFrame::decode(bytes).map_err(|_| "INVALID_FRAME")
 }
 
+/// Frames from one carrier for one command. No more bytes than the largest
+/// single frame may have, and few enough that the actor soon looks at its
+/// other queues again.
+pub(crate) struct InboundBatch {
+    frames: Vec<Result<HeldFrame, &'static str>>,
+    bytes: usize,
+}
+
+impl InboundBatch {
+    const FRAMES: usize = 16;
+
+    pub(crate) fn new(first: &[u8]) -> Self {
+        let mut frames = Vec::with_capacity(4);
+        frames.push(prepare_carrier_data(first));
+        Self {
+            frames,
+            bytes: first.len(),
+        }
+    }
+
+    /// Whether `len` more bytes still fit.
+    pub(crate) fn has_room(&self, len: usize) -> bool {
+        self.frames.len() < Self::FRAMES
+            && self.bytes.saturating_add(len) <= tunnel_protocol::frame::MAX_FRAME_LEN
+    }
+
+    pub(crate) fn push(&mut self, bytes: &[u8]) {
+        self.bytes = self.bytes.saturating_add(bytes.len());
+        self.frames.push(prepare_carrier_data(bytes));
+    }
+}
+
 /// Every command is moved about nine times on its way through the queue, so
 /// what is large and not part of every frame goes in a box. A test holds the
 /// size.
@@ -5607,6 +5639,11 @@ enum Command {
     InboundControl {
         key: SessionKey,
         message: Box<ControlMessage>,
+    },
+    /// Frames that one carrier's socket had ready at once, in their order.
+    InboundFrames {
+        carrier: Arc<CarrierKey>,
+        frames: Vec<Result<HeldFrame, &'static str>>,
     },
     InboundData {
         /// One for each socket, shared by all its frames.
@@ -5863,7 +5900,7 @@ impl Command {
             Self::WatchPrincipalSessions { .. } | Self::PrincipalWatchChecked { .. } => {
                 HttpMaintenanceScope::None
             }
-            Self::InboundData { carrier, .. } => {
+            Self::InboundData { carrier, .. } | Self::InboundFrames { carrier, .. } => {
                 HttpMaintenanceScope::Session(carrier.session.scope())
             }
             Self::PollWriterBarrier(carrier)
@@ -6614,6 +6651,7 @@ impl RelayHandle {
             http_owner_records: OwnerRecords::default(),
             wide_credit,
             http_maintenance: HttpMaintenance::default(),
+            due_readers: Default::default(),
             cleanup: Some(cleanup),
             owner_backlog,
             owner_backlog_notify,
@@ -6942,6 +6980,17 @@ impl RelayHandle {
     ) -> impl Future<Output = Result<(), RelayError>> + Send + '_ {
         let (carrier, prepared) = (carrier.into(), prepare_carrier_data(bytes));
         self.queue(move || Command::InboundData { carrier, prepared })
+    }
+
+    /// Hand over what a carrier's socket had ready at once. The caller bounds
+    /// it by [`InboundBatch`].
+    pub(crate) fn inbound_frames(
+        &self,
+        carrier: Arc<CarrierKey>,
+        batch: InboundBatch,
+    ) -> impl Future<Output = Result<(), RelayError>> + Send + '_ {
+        let frames = batch.frames;
+        self.queue(move || Command::InboundFrames { carrier, frames })
     }
 
     pub(crate) async fn disconnect_control(&self, key: SessionKey) -> bool {
@@ -8054,6 +8103,7 @@ struct RelayActor {
     /// What may still be promised to HTTP streams above the ordinary window.
     wide_credit: http_stream::WideCredit,
     http_maintenance: HttpMaintenance,
+    due_readers: http_stream::DueReaders,
     /// The owner cleanup worker and its dispatcher, as one value: present
     /// until `close_all` takes the worker to shut it down, absent after.
     cleanup: Option<CleanupWorker>,
@@ -8504,7 +8554,10 @@ impl RelayActor {
             }
             Command::InboundControl { key, message } => self.inbound_control(key, *message).await,
             Command::InboundData { carrier, prepared } => {
-                self.inbound_prepared_data(&carrier, prepared).await
+                self.inbound_frames(&carrier, [prepared]).await;
+            }
+            Command::InboundFrames { carrier, frames } => {
+                self.inbound_frames(&carrier, frames).await;
             }
             Command::PollWriterBarrier(carrier) => {
                 self.writer_barrier_wake_at(&carrier, monotonic_millis())
@@ -20870,8 +20923,31 @@ impl RelayActor {
 
     #[cfg(test)]
     async fn inbound_data(&mut self, carrier: CarrierKey, bytes: impl AsRef<[u8]>) {
-        self.inbound_prepared_data(&carrier, prepare_carrier_data(bytes))
+        self.inbound_frames(&carrier, [prepare_carrier_data(bytes)])
             .await;
+    }
+
+    /// Apply frames of one carrier in their order, each with every check that
+    /// it would get in a command of its own: one that ends the session or
+    /// retires the carrier leaves the ones behind it nothing to act on.
+    async fn inbound_frames(
+        &mut self,
+        carrier: &CarrierKey,
+        frames: impl IntoIterator<Item = Result<HeldFrame, &'static str>>,
+    ) {
+        self.due_readers.held = true;
+        for prepared in frames {
+            // A RESET discards what no reader has taken yet, so what came
+            // before it goes to its reader first.
+            if let Ok(held) = &prepared
+                && held.frame().kind == FrameKind::Reset
+            {
+                self.serve_due_readers(&carrier.session);
+                self.due_readers.held = true;
+            }
+            self.inbound_prepared_data(carrier, prepared).await;
+        }
+        self.serve_due_readers(&carrier.session);
     }
 
     async fn inbound_prepared_data(
@@ -21391,6 +21467,8 @@ impl RelayActor {
         let mut status_grace_started = false;
         let mut stream_terminal_receipt_observed = false;
         let mut overloaded_operation = None;
+        let hold_readers = self.due_readers.held;
+        let mut reader_due = false;
         'data: {
             let Some(session) = self.session_mut(key) else {
                 return;
@@ -21938,8 +22016,15 @@ impl RelayActor {
             // batch. Wake once the final state is known. The next read
             // can only run after this command has handled its ACK.
             if !invalid && let Some(http) = stream.http.as_mut() {
-                http.wake_reader();
+                if !hold_readers {
+                    http.wake_reader();
+                } else if http.has_for_waiting_reader() {
+                    reader_due = true;
+                }
             }
+        }
+        if reader_due {
+            self.due_readers.note(received_stream_id);
         }
         if status_grace_started {
             self.refresh_http_status_wake(key, tokio::time::Instant::now());
@@ -27771,6 +27856,7 @@ mod stream_identity_tests {
             http_owner_records: super::OwnerRecords::default(),
             grant_digests: Default::default(),
             wide_credit: super::http_stream::WideCredit::new(2_048),
+            due_readers: Default::default(),
             http_maintenance: super::HttpMaintenance::default(),
             cleanup: None,
             owner_backlog,

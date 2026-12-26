@@ -6492,6 +6492,9 @@ impl DataSocketTask {
                 warm::Inbound::BothDone => handle.warm_ready(carrier),
             }
         };
+        // What followed the last frames on the socket. It goes before the
+        // socket.
+        let mut after_frames = None;
         // Keepalives alone don't keep the task busy.
         let mut awake = false;
         // Whether something has moved since the last look.
@@ -6504,14 +6507,21 @@ impl DataSocketTask {
         loop {
             let event = match woken.take() {
                 Some(event) => event,
-                None if !awake && warm_rests(warm.as_deref()) && after_batch.is_none() => {
+                None if !awake
+                    && warm_rests(warm.as_deref())
+                    && after_batch.is_none()
+                    && after_frames.is_none() =>
+                {
                     return None;
                 }
                 None => tokio::select! {
                     () = ended.cancelled() => DataEvent::Ended,
-                    inbound = socket.next(), if !draining.is_cancelled() => {
-                        DataEvent::Inbound(inbound)
-                    }
+                    inbound = async {
+                        match after_frames.take() {
+                            Some(message) => message,
+                            None => socket.next().await,
+                        }
+                    }, if !draining.is_cancelled() => DataEvent::Inbound(inbound),
                     outbound = async {
                         match after_batch.take() {
                             Some(item) => Some(item),
@@ -6547,10 +6557,24 @@ impl DataSocketTask {
                             if bytes.len() <= tunnel_protocol::frame::MAX_FRAME_LEN =>
                         {
                             (awake, moved) = (true, true);
-                            let inbound = warm
-                                .as_mut()
-                                .map_or(warm::Inbound::Frame, |warm| warm.inbound(&bytes));
-                            deliver(inbound, bytes).await;
+                            if let Some(warm) = warm.as_mut() {
+                                deliver(warm.inbound(&bytes), bytes).await;
+                                continue;
+                            }
+                            after_frames = socket.ready_frame().await;
+                            if after_frames.is_none() {
+                                deliver(warm::Inbound::Frame, bytes).await;
+                                continue;
+                            }
+                            let mut batch = crate::actor::InboundBatch::new(&bytes);
+                            while !draining.is_cancelled()
+                                && let Some(Some(Ok(Message::Binary(bytes)))) = &after_frames
+                                && batch.has_room(bytes.len())
+                            {
+                                batch.push(bytes);
+                                after_frames = socket.ready_frame().await;
+                            }
+                            let _ = handle.inbound_frames(Arc::clone(carrier), batch).await;
                         }
                         Some(Ok(Message::Ping(payload))) => {
                             let pong = Message::Pong(payload);
