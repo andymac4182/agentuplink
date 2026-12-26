@@ -306,15 +306,13 @@ const RUNNING_RELAY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How many ended sockets the actor looks at before its other work.
 const TERMINAL_CLEANUP_BATCH: usize = 64;
 
-/// Room for one event of every guard there can be.  A session has one control
-/// socket, at most three data sockets, and `max_streams_per_device` streams,
-/// whoever admitted them: a caller here, a public address or another relay.
-/// A guard can outlast its stream or session for a moment, so there is room
-/// for twice the streams and four sockets.  The actor reads this queue before
-/// each command, and a new guard needs a command, so the queue cannot grow
-/// beyond the guards that exist.  A whole network of devices can go in one moment, and an event that
-/// found no room would end the relay for all others.  Only what is queued
-/// takes memory.
+/// Room for one event of every guard there usually is.  A session has one
+/// control socket, at most three data sockets, and `max_streams_per_device`
+/// streams, whoever admitted them: a caller here, a public address or another
+/// relay.  A guard can outlast its stream or session for a moment, so there is
+/// room for twice the streams and four sockets.  Nothing bounds how many
+/// sessions of a device end before their guards do, so an event that finds no
+/// room waits for it.  Only what is queued takes memory.
 fn terminal_cleanup_capacity(limits: &crate::config::RelayLimits) -> usize {
     limits
         .max_devices
@@ -2685,6 +2683,8 @@ enum TerminalCleanup {
 struct TerminalCleanupDispatcher {
     tx: mpsc::Sender<TerminalCleanup>,
     overflowed: Arc<AtomicBool>,
+    /// Whether an event had to wait, which is logged once.
+    waited: Arc<AtomicBool>,
     notify: Arc<Notify>,
 }
 
@@ -2693,6 +2693,7 @@ impl TerminalCleanupDispatcher {
         Self {
             tx,
             overflowed: Arc::new(AtomicBool::new(false)),
+            waited: Arc::default(),
             notify: Arc::new(Notify::new()),
         }
     }
@@ -2728,9 +2729,26 @@ impl TerminalCleanupDispatcher {
                 // sessions are no longer live, so a late guard has nothing
                 // to enqueue and must not create a spurious overflow signal.
             }
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                // There is no safe identity-preserving fallback once the
-                // dedicated bounded lane is full. Ask the actor to close all
+            Err(mpsc::error::TrySendError::Full(cleanup)) => {
+                // The lane has room for every guard that the limits allow, so
+                // this is a guard that outlasted its session.  It waits for
+                // room: the actor goes on reading, and there is one waiter
+                // for a guard at most.  Ending every session because one more
+                // of them ended would be the worse answer.
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    if !self.waited.swap(true, Ordering::AcqRel) {
+                        tracing::warn!("terminal cleanup queue full; cleanups wait for room");
+                    }
+                    let dispatcher = self.clone();
+                    runtime.spawn(async move {
+                        if dispatcher.tx.send(cleanup).await.is_ok() {
+                            dispatcher.notify.notify_one();
+                        }
+                    });
+                    return;
+                }
+                // Outside a runtime nothing can wait, and there is no safe
+                // identity-preserving fallback. Ask the actor to close all
                 // current sessions through its normal exact-key path instead
                 // of guessing which owner a dropped event belonged to. Notify
                 // is synchronous and wakes an idle actor even when the
@@ -36755,8 +36773,39 @@ mod cleanup_tests {
         assert_eq!(terminal_cleanup_capacity(&least), TERMINAL_CLEANUP_BATCH);
     }
 
+    /// More ended than the queue holds, and the actor hears of each.
+    #[tokio::test]
+    async fn a_cleanup_that_finds_no_room_waits_for_it() {
+        let (tx, mut rx) = mpsc::channel(TERMINAL_CLEANUP_BATCH);
+        let dispatcher = TerminalCleanupDispatcher::new(tx);
+        let ended = 3 * TERMINAL_CLEANUP_BATCH as u64;
+        for epoch in 0..ended {
+            drop(dispatcher.guard(TerminalCleanup::Control(session_key("ended", epoch))));
+        }
+        let mut heard = std::collections::BTreeSet::new();
+        for _ in 0..ended {
+            let Some(TerminalCleanup::Control(key)) = rx.recv().await else {
+                panic!("a cleanup was lost after {}", heard.len());
+            };
+            heard.insert(key.epoch);
+        }
+        assert!(heard.into_iter().eq(0..ended));
+        assert!(!dispatcher.overflowed.load(Ordering::Acquire));
+
+        // One that waits when the actor has gone does not wait for ever.
+        for epoch in 0..=TERMINAL_CLEANUP_BATCH as u64 {
+            drop(dispatcher.guard(TerminalCleanup::Control(session_key("late", epoch))));
+        }
+        let waiting = Arc::downgrade(&dispatcher.waited);
+        drop((dispatcher, rx));
+        while waiting.strong_count() > 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+
     #[test]
     fn terminal_cleanup_queue_saturation_sets_fail_closed_signal() {
+        // Without a runtime: inside one the event waits for room.
         let (tx, _rx) = mpsc::channel(TERMINAL_CLEANUP_BATCH);
         let dispatcher = TerminalCleanupDispatcher::new(tx);
         for index in 0..TERMINAL_CLEANUP_BATCH {

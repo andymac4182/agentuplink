@@ -173,6 +173,10 @@ struct Stage {
 
 impl Stage {
     async fn start(label: &str) -> Self {
+        Self::start_with(label, |_| {}).await
+    }
+
+    async fn start_with(label: &str, limit: impl FnOnce(&mut crate::RelayLimits)) -> Self {
         let catalog = Arc::new(MemoryCatalog::new());
         catalog
             .seed_fixture(&catalog_fixture())
@@ -181,6 +185,7 @@ impl Stage {
         let mut options = RelayOptions::new(oidc_verifier());
         options.node_id = format!("{label}-node");
         options.boot_id = format!("{label}-boot");
+        limit(&mut options.limits);
         let handle = RelayHandle::spawn(options, catalog.clone());
 
         let device = catalog
@@ -455,6 +460,81 @@ async fn consumer_task_closure_is_recorded_before_the_consumer_stream_unregister
             .get("consumer_stream"),
         Some(&1),
     );
+    stage.shutdown().await;
+}
+
+/// Another relay goes, and with it the streams it forwarded, in the moment in
+/// which the device's own sockets end and those of earlier rotations are still
+/// being closed.  More end than the queue for them holds, and before the actor
+/// runs once.  It hears of each, and the relay goes on.
+#[tokio::test]
+async fn forwarded_streams_and_sockets_that_end_together_do_not_end_the_relay() {
+    const STREAMS: usize = 32;
+    // One device: two events for each stream, and four sockets.
+    const ROOM: usize = 2 * STREAMS + 4;
+    let mut stage = Stage::start_with("ended-together", |limits| {
+        limits.max_devices = 1;
+        limits.max_streams_per_device = STREAMS;
+        limits.max_pending_operations = 4 * STREAMS;
+        limits.max_pending_operations_per_owner = 4 * STREAMS;
+    })
+    .await;
+    let key = stage.key.clone();
+    let consumer = AuthenticatedConsumer {
+        tenant_id: tenant_id(),
+        principal_id: user_id(),
+    };
+    let now = Utc::now();
+    let grant = stage
+        .catalog
+        .authorize(&consumer, device_id(), service_id(), now, now)
+        .await
+        .expect("authorize consumer")
+        .expect("grant snapshot");
+
+    let mut guards = Vec::new();
+    let mut streams = Vec::new();
+    for index in 0..STREAMS {
+        let stream = stage
+            .handle
+            .open_forwarded_echo_stream(
+                consumer.clone(),
+                device_id(),
+                service_id(),
+                grant.clone(),
+                now + ChronoDuration::minutes(1),
+                format!("forwarded-{index}"),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("forwarded stream {index}: {error:?}"));
+        while stage._control_rx.try_recv().is_ok() {}
+        guards.push(stage.handle.echo_cleanup_guard(
+            key.clone(),
+            stream.stream_id,
+            stream.operation_id.clone(),
+            None,
+        ));
+        streams.push(stream);
+    }
+    for generation in 0..ROOM - STREAMS {
+        let mut earlier = stage.data.carrier.clone();
+        earlier.connection_id = format!("candidate-{generation}");
+        guards.push(stage.handle.data_cleanup_guard(earlier));
+    }
+    guards.push(stage.handle.data_cleanup_guard(stage.data.carrier.clone()));
+    guards.push(stage.handle.control_cleanup_guard(key.clone()));
+    assert!(guards.len() > ROOM, "the queue would have held them all");
+    drop(guards);
+
+    let ended = async {
+        while !stage.snapshot().await.sessions.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    };
+    timeout(BUDGET, ended).await.expect("the session ends");
+    let snapshot = stage.snapshot().await;
+    unregister_for(&snapshot, &key, OwnerUnregisterKind::Session);
+    assert!(snapshot.sessions.is_empty(), "and the relay still answers");
     stage.shutdown().await;
 }
 
