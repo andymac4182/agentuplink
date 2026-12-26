@@ -24,6 +24,9 @@ mod load;
 #[cfg(unix)]
 #[path = "relay_groups/run.rs"]
 mod run;
+#[cfg(unix)]
+#[path = "relay_groups/script.rs"]
+mod script;
 
 #[cfg(unix)]
 #[tokio::main]

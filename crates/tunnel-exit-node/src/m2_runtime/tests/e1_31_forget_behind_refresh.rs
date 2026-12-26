@@ -264,6 +264,7 @@ impl Fixture {
                 .handle_http_request(crate::http_forward::HttpActorRequest::Write {
                     stream_id: STREAM,
                     data: body.to_vec(),
+                    fin: false,
                     reply,
                 })
                 .await

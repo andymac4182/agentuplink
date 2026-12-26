@@ -497,7 +497,7 @@ async fn a_wall_clock_step_back_does_not_refuse_a_reserved_read() {
     let before = Utc::now() + chrono::Duration::seconds(1);
     fixture
         .actor
-        .spawn_challenge_read(key, challenge, consumer, service_id, before, spki);
+        .spawn_challenge_read(key, *challenge, consumer, service_id, before, spki);
     let command = tokio::time::timeout(StdDuration::from_secs(2), fixture.actor.rx.recv())
         .await
         .unwrap()
@@ -682,6 +682,30 @@ async fn a_reset_that_beats_its_refusal_still_reports_not_dispatched() {
     let silent = crate::actor::StreamOpenRefusal::default();
     let _undecided = crate::actor::UndecidedOpen::new(&silent);
     assert_eq!(silent.wait().await, None);
+}
+
+/// Only the exit's own words for a late offer, about a stream that was opened
+/// on one, allow another try.
+#[test]
+fn wait05_only_the_exact_refusal_of_a_late_offer_is_one() {
+    use crate::actor::{OFFER_EXPIRED_CODE, stream_open_refusal_code};
+    let late = tunnel_protocol::open_refusal::AUTHORIZATION_WINDOW_EXPIRED;
+    let code = |code: &str, reason: &str, on_offer| {
+        let rejected = Rejected::new("r", "o", "s", EPOCH, 2, "op", code, reason);
+        stream_open_refusal_code(&rejected, on_offer, false)
+    };
+    assert_eq!(code(late.code(), late.reason(), true), OFFER_EXPIRED_CODE);
+    for (code, expected) in [
+        (code(late.code(), late.reason(), false), "DEVICE_REJECTED"),
+        (code(late.code(), "another reason", true), "DEVICE_REJECTED"),
+        (
+            code("STALE_REQUEST", late.reason(), true),
+            "DEVICE_REJECTED",
+        ),
+        (code("RESOURCE_EXHAUSTED", "", true), "RESOURCE_EXHAUSTED"),
+    ] {
+        assert_eq!(code, expected);
+    }
 }
 
 fn stream_limit(open: &Open) -> Rejected {

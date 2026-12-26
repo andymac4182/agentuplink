@@ -603,7 +603,8 @@ pub struct RotationState {
     /// Highest generation ever allocated by this machine.  It is retained
     /// across aborts and recovery so generation reuse is impossible.
     generation_high_watermark: u64,
-    attempt: Option<AttemptState>,
+    /// Boxed: a quiet session has none, and there can be very many of them.
+    attempt: Option<Box<AttemptState>>,
     allocated_connections: BTreeSet<String>,
     used_connection_ids: BTreeSet<String>,
     /// Absolute deadline supplied by RECOVERY_BEGIN and shared by all
@@ -899,7 +900,7 @@ impl RotationState {
         // misreported as forced; the earlier forced closure stays recorded in
         // the runtime's bounded deadline-event history.
         self.retirement_record = RetirementRecord::Ordinary;
-        self.attempt = Some(attempt);
+        self.attempt = Some(Box::new(attempt));
         self.phase = RotationPhase::Preparing;
         self.assert_socket_bound();
         Ok(PrepareResult::Started)
@@ -1613,7 +1614,7 @@ impl RotationState {
         self.generation_high_watermark = attempt.identity.new_generation;
         self.recovery_episode_deadline = Some(recovery_deadline);
         self.recovery_attempts = recovery_attempts;
-        self.attempt = Some(attempt);
+        self.attempt = Some(Box::new(attempt));
         self.phase = RotationPhase::Recovering;
         self.assert_socket_bound();
         Ok(())

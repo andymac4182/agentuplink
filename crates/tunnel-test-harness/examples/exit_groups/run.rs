@@ -23,7 +23,7 @@ pub type Outcome<T = ()> = Result<T, String>;
 
 const USAGE: &str = "exit_groups [--relays 3] [--exits 3 (the nth at relay n mod relays)] \
 [--transport websocket|masque|masque-h2] [--peer-delay-us 0] [--redis-delay-us 0] (each one way) \
-[--relay-settings TOML] [--websockets 1] [--services 1] \
+[--relay-settings TOML] [--cluster-settings TOML] [--websockets 1] [--services 1] \
 [--binaries target/release] \
 [--old 0 --old-binaries target/release] (the first relays, without those settings) \
 [--directory NEW_DIRECTORY] --cases \"CASE;CASE\"
@@ -96,7 +96,7 @@ impl Options {
             transport: take("--transport", "websocket"),
             relay_settings: take("--relay-settings", ""),
             // Follows `profiles` in the relay's file, which has the cluster next.
-            cluster_settings: String::new(),
+            cluster_settings: take("--cluster-settings", ""),
             binaries: take("--binaries", "target/release").into(),
             old: number(take("--old", "0"))?,
             old_binaries: take("--old-binaries", "target/release").into(),

@@ -147,6 +147,7 @@ fn fixture_stream(
         late_response_records: 0,
         send_bytes: 0,
         receive_bytes: 0,
+        opened_at: Instant::now(),
         authorized_until: Some(Instant::now() + StdDuration::from_secs(60)),
         consumer_expires_at,
         challenge_id: None,
@@ -3695,7 +3696,7 @@ async fn http_freeze_is_republished_only_on_its_own_sessions_transition() {
     let unrelated = super::DeviceScope::new(Uuid::from_u128(9_001), Uuid::from_u128(9_002));
 
     let inbound = super::Command::InboundData {
-        carrier: fixture.old_carrier.clone(),
+        carrier: fixture.old_carrier.clone().into(),
         prepared: super::prepare_carrier_data([]),
     };
     assert_eq!(
@@ -6397,7 +6398,7 @@ impl FreezeFixture {
                 result,
             } = command
             {
-                return (key, challenge, *result);
+                return (key, *challenge, *result);
             }
         }
     }

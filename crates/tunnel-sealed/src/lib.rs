@@ -46,6 +46,9 @@ const ALPN: &[u8] = b"agentuplink-sealed/0";
 const EXPORTER: &[u8] = b"EXPORTER-agentuplink-sealed-app-0";
 /// The largest [`Hello`] or [`Answer`].
 const MAX_FRAME: u16 = 4096;
+/// What each end takes as one HTTP/2 frame: with its head, four whole TLS
+/// records.  HTTP/2 begins with 16 KiB, which is one and a bit.
+const LARGE_FRAME: u32 = 4 * 16_384 - 9;
 
 /// The SHA-256 of a public key: a machine's `SubjectPublicKeyInfo`, or the
 /// uncompressed point of an app's P-256 key.

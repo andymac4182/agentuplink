@@ -112,6 +112,8 @@ unpack, so an older app or machine gets plain bodies.
 - What a service sends goes out at once, so streamed answers wait for nothing.
 - That a body is packed, and its real length, are encrypted too. The service and the app's windows see neither.
 - Whoever unpacks holds at most a window of 1 MiB and a piece of 64 KiB, however much a body grows.
+- Each takes memory while it is under way: 0.1 MiB at each end for 1 KiB, and 1.1 MiB to pack and 0.7 to unpack
+  from 256 KiB on, or when nobody knows its length.
 - Left as they are: bodies under 512 bytes or with a `Content-Encoding`, images and archives, answers that set a
   cookie or say `no-store`, and addresses about signing in, tokens or keys, by the same rule as for what the
   relay packs itself. Sizes still show, and say a little more about a packed body.

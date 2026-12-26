@@ -530,6 +530,14 @@ impl OidcVerifier {
         self.validate_token_claims(bearer_token(authorization)?)
     }
 
+    /// Whether these claims hold every scope that such a request needs. This
+    /// says nothing yet about whether the deployment knows the consumer.
+    #[must_use]
+    pub fn holds_scopes(&self, claims: &ValidatedClaims, required_scope: Option<&str>) -> bool {
+        self.require_configured_scopes(claims).is_ok()
+            && required_scope.is_none_or(|scope| claims.scopes.contains(scope))
+    }
+
     /// The consumer that [`OidcVerifier::identify`] proved.
     pub async fn resolve(
         &self,
@@ -646,8 +654,7 @@ impl OidcVerifier {
         // Only a signed token with every required scope can request a
         // service read. An insufficient scope still takes the identity-only
         // path. Defer that refusal until identity and expiry are checked.
-        let scoped = self.require_configured_scopes(&claims).is_ok()
-            && required_scope.is_none_or(|scope| claims.scopes.contains(scope));
+        let scoped = self.holds_scopes(&claims, required_scope);
         let resolved = if let Some(query) = query.filter(|_| scoped) {
             catalog
                 .resolve_consumer_for_service(

@@ -15,15 +15,17 @@ use super::{
     group::{Group, Shared, metrics, private_directory, value},
     hold::{Holder, Plan},
     load::{self, Caller, Sample},
+    script::{self, Witness},
 };
 
 pub type Outcome<T = ()> = Result<T, String>;
 
 const USAGE: &str = "relay_groups [--groups 1] [--relays 3] [--exits 100 (in each group)] \
 [--rps 0 (in all)] [--seconds 60 (at least 2)] [--transport websocket|masque|masque-h2] \
-[--placement any|same|direct (with processes)] [--stop none|term|kill|redis|pause:MILLISECONDS] [--connect-rate 100] \
+[--placement any|same|fixed|direct (with processes)] [--stop none|term|kill|redis|pause:MILLISECONDS|script (steps on stdin)] [--connect-rate 100] \
 [--processes 0 (that hold the exits; 0 is this one)] [--shares 1,1,1 (of the exits, for each relay)] \
-[--relay-settings TOML] [--cluster-settings TOML] [--ready-seconds 90] \
+[--patience 15 (seconds until a caller leaves)] [--samples FILE] [--witness FILE] [--held 0 (exits that connect only by a step)] [--redis-ports 0,0,0 (a way to Redis for each relay)] \
+[--peer-network loopback|linked (over scripts/relay-link.c)] [--relay-settings TOML] [--cluster-settings TOML] [--ready-seconds 90] \
 [--binaries target/release] [--directory NEW_DIRECTORY]";
 
 pub struct Options {
@@ -40,6 +42,15 @@ pub struct Options {
     pub shares: Vec<u32>,
     pub relay_settings: String,
     pub cluster_settings: String,
+    pub patience: u64,
+    pub samples: String,
+    /// Where to write who owned each exit, where its sessions went and what
+    /// its origin served.
+    pub witness: String,
+    /// How many exits only connect when a step says so.
+    pub held: usize,
+    pub redis_ports: Vec<u16>,
+    pub linked: bool,
     pub ready_seconds: u64,
     pub binaries: PathBuf,
     pub directory: Option<PathBuf>,
@@ -59,6 +70,10 @@ impl Options {
         let relays = number(take("--relays", "3"))?;
         let shares = take("--shares", &vec!["1"; relays].join(","));
         let shares = shares.split(',').map(|it| it.parse().map_err(|_| USAGE));
+        let redis_ports = take("--redis-ports", &vec!["0"; relays].join(","));
+        let redis_ports = redis_ports
+            .split(',')
+            .map(|it| it.parse().map_err(|_| USAGE));
         let options = Self {
             groups: number(take("--groups", "1"))?,
             relays,
@@ -71,6 +86,7 @@ impl Options {
             placement: match take("--placement", "any").as_str() {
                 "any" => Placement::Any,
                 "same" => Placement::Same,
+                "fixed" => Placement::Fixed,
                 "direct" => Placement::Direct,
                 _ => return Err(USAGE.to_owned()),
             },
@@ -78,6 +94,12 @@ impl Options {
             connect_rate: number(take("--connect-rate", "100"))?.max(1),
             relay_settings: take("--relay-settings", ""),
             cluster_settings: take("--cluster-settings", ""),
+            patience: number(take("--patience", "15"))? as u64,
+            samples: take("--samples", ""),
+            witness: take("--witness", ""),
+            held: take("--held", "0").parse().map_err(|_| USAGE)?,
+            redis_ports: redis_ports.collect::<Result<_, _>>()?,
+            linked: take("--peer-network", "loopback") == "linked",
             ready_seconds: number(take("--ready-seconds", "90"))? as u64,
             binaries: take("--binaries", "target/release").into(),
             directory: Some(take("--directory", ""))
@@ -88,6 +110,7 @@ impl Options {
             && options.groups > 0
             && options.relays > 0
             && options.shares.len() == options.relays
+            && options.redis_ports.len() == options.relays
             // Half of the time comes before the stop, and is divided by.
             && options.seconds >= 2
             && (options.placement != Placement::Direct || options.processes > 0)
@@ -187,7 +210,7 @@ fn slots(options: &Options) -> usize {
         // buffer has no room for, and QUIC pays for that.
         Placement::Any => (options.exits / 100).clamp(1, 64),
         // Enough that the exits of one relay spread over all others.
-        Placement::Direct => 1,
+        Placement::Direct | Placement::Fixed => 1,
         Placement::Same => (options.relays * 32).min(options.exits),
     }
 }
@@ -400,12 +423,13 @@ pub async fn run() -> Outcome {
     }
 
     let served = Arc::default();
-    let origin = load::origin(served).await?;
+    let witness = Witness::to(&options.witness)?;
+    let origin = load::origin(served, witness.clone(), 0).await?;
     let mut all_targets = Vec::new();
     let mut all_exits = Vec::new();
     for group in &groups {
         let devices = group.relays.iter().map(|relay| relay.device).collect();
-        let targets = Targets::new(devices, options.shares.clone());
+        let targets = Targets::new(devices, options.shares.clone(), witness.clone());
         let ports = if options.processes == 0 {
             exits::balancers(
                 &targets,
@@ -455,7 +479,7 @@ pub async fn run() -> Outcome {
             holders.push(of_group);
         }
     }
-    for n in 0..options.exits {
+    for n in options.held..options.exits {
         if options.processes > 0 {
             break;
         }
@@ -471,7 +495,7 @@ pub async fn run() -> Outcome {
         0
     };
     let until = now() + starting + options.ready_seconds * 1_000;
-    while up(&all_exits).iter().sum::<usize>() < total && now() < until {
+    while up(&all_exits).iter().sum::<usize>() < total - options.held && now() < until {
         sleep(Duration::from_millis(250)).await;
     }
     let errors: u64 = all_exits
@@ -523,6 +547,8 @@ pub async fn run() -> Outcome {
             tls: tls.clone(),
             interval: Duration::from_secs_f64(callers as f64 / options.rps as f64),
             start,
+            stays: options.stop == "script",
+            patience: Duration::from_secs(options.patience),
             samples: sender.clone(),
             waiting: waiting.clone(),
         };
@@ -573,7 +599,19 @@ pub async fn run() -> Outcome {
         Some(ms) => Some(ms.parse::<u64>().map_err(|error| error.to_string())?),
         None => None,
     };
-    if options.stop != "none" {
+    if options.stop == "script" {
+        let watched = script::watch_owners(&groups[0], &all_exits[0], &witness);
+        script::play(
+            &mut groups[0],
+            &shared,
+            &options,
+            &all_targets[0],
+            &all_exits[0],
+            &witness,
+        )
+        .await?;
+        watched.abort();
+    } else if options.stop != "none" {
         match options.stop.as_str() {
             "redis" => groups[0].kill_redis(),
             // Held up, as by a full machine or a snapshot, and then goes on.
@@ -660,6 +698,30 @@ pub async fn run() -> Outcome {
     let mut samples = Vec::new();
     while let Ok(sample) = receiver.try_recv() {
         samples.push(sample);
+    }
+    if !options.samples.is_empty() {
+        // One line for each request, with the time on the clock that the
+        // links' own log uses.
+        let began = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_secs_f64()
+            - start.elapsed().as_secs_f64();
+        let line = |it: &Sample| {
+            let wall = |at: u64| began + at as f64 / 1_000.0;
+            json!([
+                wall(it.offered_at),
+                wall(it.at),
+                it.relay,
+                it.exit,
+                it.status,
+                it.refusal,
+                it.path
+            ])
+            .to_string()
+        };
+        let lines: Vec<_> = samples.iter().map(line).collect();
+        std::fs::write(&options.samples, lines.join("\n")).map_err(|error| error.to_string())?;
     }
     let result = json!({
         "before": summary(&samples, steady, stopped, None),

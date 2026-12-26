@@ -38,10 +38,10 @@ use tokio::{
 /// How often a connection is looked at.  Silence is counted in these steps
 /// and not by the clock, so a pause of this process counts as one step and
 /// does not make its peers look silent.
-const STEP: Duration = Duration::from_millis(250);
+pub(crate) const STEP: Duration = Duration::from_millis(250);
 
 /// The round trips that silence lasts at the least, for a distant peer.
-const ROUND_TRIPS: u32 = 4;
+pub(crate) const ROUND_TRIPS: u32 = 4;
 
 /// When a peer that acknowledges nothing is given up.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -77,7 +77,7 @@ impl PeerSilence {
 
 /// What two looks at a connection tell.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Heard {
+pub(crate) enum Heard {
     /// Something arrived, or nothing was asked.
     Answering,
     /// Nothing arrived for [`PeerSilence::notice`].
@@ -89,7 +89,7 @@ enum Heard {
 
 /// The packets seen on one connection, and the steps since one was due.
 #[derive(Debug, Default)]
-struct Unanswered {
+pub(crate) struct Unanswered {
     received: u64,
     asked: u64,
     steps: u32,
@@ -103,7 +103,13 @@ struct Unanswered {
 
 impl Unanswered {
     /// Take one look, [`STEP`] after the last one.
-    fn look(&mut self, received: u64, asked: u64, rtt: Duration, limits: &PeerSilence) -> Heard {
+    pub(crate) fn look(
+        &mut self,
+        received: u64,
+        asked: u64,
+        rtt: Duration,
+        limits: &PeerSilence,
+    ) -> Heard {
         if received != self.received {
             *self = Self {
                 received,
@@ -171,11 +177,11 @@ fn asked(sent: &quinn::FrameStats) -> u64 {
 /// Publish in `last_look` whether the connection is silent, and return once its
 /// peer is gone.  Never returns without `limits`.
 pub(crate) async fn until_gone(
-    connection: Option<&quinn::Connection>,
+    connection: &quinn::Connection,
     limits: Option<PeerSilence>,
     last_look: &LastLook,
 ) {
-    let (Some(connection), Some(limits)) = (connection, limits) else {
+    let Some(limits) = limits else {
         return std::future::pending().await;
     };
     let mut steps = interval(STEP);
@@ -202,7 +208,7 @@ pub(crate) async fn until_gone(
 #[derive(Clone, Debug)]
 pub(crate) struct LastLook {
     silent: watch::Sender<bool>,
-    /// The packets that had arrived by then.
+    /// What had arrived by the last look that found it silent.
     received: Arc<AtomicU64>,
 }
 
@@ -216,18 +222,29 @@ impl Default for LastLook {
 }
 
 impl LastLook {
-    fn publish(&self, heard: Heard, received: u64) {
-        // First, because whoever reads `silent` compares with this.
-        self.received.store(received, Ordering::Release);
-        self.silent.send_if_modified(|silent| {
-            let now = heard != Heard::Answering;
-            std::mem::replace(silent, now) != now
-        });
+    pub(crate) fn publish(&self, heard: Heard, received: u64) {
+        let now = heard != Heard::Answering;
+        if now {
+            // First, because whoever reads `silent` compares with this.  A
+            // look that heard the peer leaves it alone: until `silent` says
+            // so too, the new count would make the peer look silent.
+            self.received.store(received, Ordering::Release);
+        }
+        self.silent
+            .send_if_modified(|silent| std::mem::replace(silent, now) != now);
     }
 
     /// Whether the peer is silent, when `received` packets have arrived now.
     pub(crate) fn is_silent(&self, received: u64) -> bool {
         *self.silent.borrow() && received == self.received.load(Ordering::Acquire)
+    }
+
+    /// Resolve once a look has found that the peer is not silent.
+    pub(crate) async fn heard_again(&self) {
+        let mut silent = self.silent.subscribe();
+        if silent.wait_for(|silent| !*silent).await.is_err() {
+            std::future::pending().await
+        }
     }
 
     /// Resolve once the peer is silent.  `received` counts the packets that
@@ -296,6 +313,31 @@ mod tests {
         };
         let waited = tokio::time::timeout(WHILE, last.silence(|| 8));
         assert!(tokio::join!(waited, later).0.is_ok());
+    }
+
+    /// Nor is it silent for whoever asks while a look publishes that it was
+    /// heard again.
+    #[test]
+    fn a_look_that_heard_the_peer_never_shows_it_silent() {
+        const LOOKS: u64 = 400_000;
+        let (last, arrived) = (LastLook::default(), AtomicU64::new(0));
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                // Silent at every even count, heard again at every odd one.
+                for look in 0..LOOKS {
+                    arrived.store(look, Ordering::SeqCst);
+                    let heard = [Heard::Silent, Heard::Answering][usize::from(look % 2 == 1)];
+                    last.publish(heard, look);
+                }
+            });
+            loop {
+                let now = arrived.load(Ordering::SeqCst);
+                assert!(now % 2 == 0 || !last.is_silent(now), "at {now}");
+                if now == LOOKS - 1 {
+                    break;
+                }
+            }
+        });
     }
 
     /// When a peer that never answers is given up, if QUIC asks for the first

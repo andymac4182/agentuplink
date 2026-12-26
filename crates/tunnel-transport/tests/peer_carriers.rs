@@ -29,9 +29,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tunnel_transport::{
     ApprovedPeerPins, PeerCarrier, PeerClient, PeerClientStream, PeerCongestion, PeerDestination,
-    PeerServer, PeerServerStream, PeerTcpListener, PeerTransportError, PeerTransportLimits,
-    RotatingPeerIdentity, SharedPeerPins, SpkiSha256, StagedPeerIdentity, TlsIdentity,
-    spki_sha256_from_der,
+    PeerServer, PeerServerStream, PeerSilence, PeerTcpListener, PeerTransportError,
+    PeerTransportLimits, RotatingPeerIdentity, SharedPeerPins, SpkiSha256, StagedPeerIdentity,
+    TlsIdentity, spki_sha256_from_der,
 };
 
 const SERVER_NAME: &str = "relay.test";
@@ -419,8 +419,9 @@ impl Wire {
                     tokio::spawn(async move {
                         let mut buffer = vec![0_u8; 64 * 1024];
                         while let Ok(length @ 1..) = from.read(&mut buffer).await {
-                            if silent.load(Ordering::Acquire) {
-                                continue;
+                            // Kept and not lost, as TCP does while a path is cut.
+                            while silent.load(Ordering::Acquire) {
+                                sleep(Duration::from_millis(5)).await;
                             }
                             record.send_modify(|seen| seen.extend_from_slice(&buffer[..length]));
                             if to.write_all(&buffer[..length]).await.is_err() {
@@ -2030,6 +2031,57 @@ async fn a_peer_that_goes_silent_is_noticed() -> TestResult {
     Ok(())
 }
 
+/// M7-C240: over TCP as over HTTP/3, a call to a peer that stopped answering
+/// costs about a second and the connection ends after about four, although the
+/// kernel would go on acknowledging for a peer that hangs. A quiet one, and one
+/// that is held up for less, keep theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_peer_costs_a_call_a_second_over_tcp_too() -> TestResult {
+    async fn over(carrier: PeerCarrier) -> TestResult {
+        let pki = Pki::new();
+        let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+        let limits = PeerTransportLimits::default().noticing_silence(PeerSilence::default());
+        let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+        let wire = Wire::before(server.tcp).await?;
+        let (client, _) = client(&pki, &a, pins(&[&b]), limits, carrier)?;
+        let to = PeerDestination::new(wire.address, SERVER_NAME);
+
+        // The answer takes longer than silence may last.
+        let mut slow = client.open(to.clone(), post("/hold")).await?;
+        server.held.notified().await;
+        let waited = timeout(Duration::from_secs(5), slow.recv_response()).await;
+        assert!(waited.is_err(), "{carrier}: {waited:?}");
+
+        // Held up for two seconds: the open call goes on.
+        wire.cut.store(true, Ordering::Release);
+        sleep(Duration::from_secs(2)).await;
+        wire.cut.store(false, Ordering::Release);
+        sleep(Duration::from_millis(600)).await;
+        server.release.send_replace(true);
+        slow.finish().await?;
+        timeout(PATIENCE, slow.recv_response()).await??;
+
+        wire.cut.store(true, Ordering::Release);
+        let began = Instant::now();
+        let mut lost = client.open(to.clone(), post("/echo")).await?;
+        let error = timeout(PATIENCE, lost.recv_response()).await?;
+        let took = began.elapsed();
+        assert!(
+            matches!(error, Err(PeerTransportError::Silent)),
+            "{carrier}: {error:?}"
+        );
+        assert!(took >= Duration::from_secs(1), "{carrier}: {took:?}");
+        assert!(took < Duration::from_millis(2_500), "{carrier}: {took:?}");
+        while !client.pool_stats().await.pooled_connections[0].closed {
+            assert!(began.elapsed() < Duration::from_secs(7), "{carrier}");
+            sleep(Duration::from_millis(50)).await;
+        }
+        server.stop().await
+    }
+    let (a, b, c, d) = tokio::join!(over(TCP[0]), over(TCP[1]), over(TCP[2]), over(TCP[3]));
+    a.and(b).and(c).and(d)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replaced_key_is_used_for_new_requests_while_old_ones_finish() -> TestResult {
     let pki = Pki::new();
@@ -2102,6 +2154,57 @@ fn carriers_are_named_in_configuration() {
     }
     assert!("h2c".parse::<PeerCarrier>().is_err());
     assert_eq!(PeerCarrier::default(), PeerCarrier::Http3);
+}
+
+/// Early data reaches a peer before the handshake that then fails, and can be
+/// sent to it twice. A relay lets some calls go to another exit because the way
+/// to the first one failed (`docs/exit-groups-lost-relay.md`). That is safe only
+/// while no link between relays can carry early data.
+#[tokio::test]
+async fn no_link_between_relays_can_carry_early_data() -> TestResult {
+    let pki = Pki::new();
+    let ca = pki.ca.pem();
+    let [server, client] = ["relay-a", "relay-b"].map(|node| pki.identity(&pki.relay(node)));
+    let accepts = server.tcp_server_config(ca.as_bytes())?;
+    assert_eq!(
+        (accepts.max_early_data_size, accepts.send_tls13_tickets),
+        (0, 0)
+    );
+    assert!(!client.tcp_client_config(ca.as_bytes())?.enable_early_data);
+
+    // And over QUIC, with the configurations as a relay makes them.
+    let limits = PeerTransportLimits::default();
+    let mut accepts = server.quinn_server_config(ca.as_bytes())?;
+    limits.apply_to_server_config(&mut accepts)?;
+    let mut dials = client.quinn_client_config(ca.as_bytes())?;
+    limits.apply_to_client_config(&mut dials)?;
+    let (udp, _tcp) = at_one_port().await?;
+    let address = udp.local_addr()?;
+    let listener = quic_endpoint(accepts, udp)?;
+    let accepting = tokio::spawn(async move {
+        while let Some(incoming) = listener.accept().await {
+            let connection = incoming.await.expect("a connection");
+            let mut stream = connection.open_uni().await.expect("a stream");
+            // After the handshake, where a ticket would come.
+            stream.write_all(b"hello").await.expect("a greeting");
+            stream.finish().expect("the end");
+            connection.closed().await;
+        }
+    });
+    let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+    for _ in 0..3 {
+        let connecting = endpoint.connect_with(dials.clone(), address, SERVER_NAME)?;
+        let connecting = connecting
+            .into_0rtt()
+            .map(|_| "early data")
+            .expect_err("none");
+        let connection = connecting.await?;
+        let mut stream = connection.accept_uni().await?;
+        assert_eq!(stream.read_to_end(16).await?, b"hello");
+        connection.close(0_u32.into(), b"done");
+    }
+    accepting.abort();
+    Ok(())
 }
 
 /// Counts what a server says about the `/fail` requests it lets go of.

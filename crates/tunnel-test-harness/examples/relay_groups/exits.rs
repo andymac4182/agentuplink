@@ -34,6 +34,7 @@ use uuid::Uuid;
 use super::{
     group::{Group, Shared, private_directory},
     run::{Options, Outcome},
+    script::Witness,
 };
 
 /// As the catalog's bulk loader takes them, and as many as a user may have.
@@ -68,6 +69,8 @@ pub enum Placement {
     /// Any at random for each session, with nothing in between: as `Same`,
     /// for more exits than this computer has ports for a load balancer.
     Direct,
+    /// Exits take turns over the relays and stay, whatever becomes of theirs.
+    Fixed,
 }
 
 /// Which relays run, for the stand-in load balancer.
@@ -81,11 +84,14 @@ pub struct Targets {
     /// many reads they came.
     pub carried: [AtomicU64; 2],
     pub reads: [AtomicU64; 2],
+    /// Hears of every connection and the relay it goes to.
+    pub witness: Witness,
 }
 
 impl Targets {
-    pub fn new(devices: Vec<SocketAddr>, shares: Vec<u32>) -> Arc<Self> {
+    pub fn new(devices: Vec<SocketAddr>, shares: Vec<u32>, witness: Witness) -> Arc<Self> {
         Arc::new(Self {
+            witness,
             shares,
             up: devices.iter().map(|_| AtomicBool::new(true)).collect(),
             accepted: devices.iter().map(|_| AtomicU64::new(0)).collect(),
@@ -168,6 +174,9 @@ pub async fn balancer(targets: Arc<Targets>, key: Option<u64>) -> Outcome<u16> {
             let relay = key.map_or_else(|| targets.any(), |key| targets.of(key));
             let Some(relay) = relay else { continue };
             targets.accepted[relay].fetch_add(1, Relaxed);
+            targets
+                .witness
+                .say(|| serde_json::json!(["session", key, relay]));
             let targets = targets.clone();
             tokio::spawn(async move {
                 let Ok(relay) = TcpStream::connect(targets.devices[relay]).await else {
@@ -246,6 +255,9 @@ pub async fn balancers(
     placement: Placement,
     slots: usize,
 ) -> Outcome<Vec<u16>> {
+    if placement == Placement::Fixed {
+        return Ok(targets.devices.iter().map(SocketAddr::port).collect());
+    }
     let mut ports = Vec::new();
     for slot in 0..slots {
         let key = (placement == Placement::Same).then_some(slot as u64);

@@ -4437,3 +4437,114 @@ fn preferred_address() {
     let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
     pair.connect();
 }
+
+/// Sends `packets` packets from the client, takes them off the wire and has them deemed lost
+fn hold_until_lost(pair: &mut Pair, client_ch: ConnectionHandle, packets: usize) -> Held {
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s)
+        .write(&vec![0; packets * 1000])
+        .unwrap();
+    pair.drive_client();
+    let held: Vec<_> = pair.server.inbound.drain(..).collect();
+    assert_eq!(held.len(), packets);
+    let events = pair.client_conn_mut(client_ch).stats().path.congestion_events;
+    pair.client_send(client_ch, s).write(&[0; 8000]).unwrap();
+    while pair.client_conn_mut(client_ch).stats().path.congestion_events == events {
+        assert!(pair.step());
+    }
+    held
+}
+
+type Held = Vec<(Instant, Option<EcnCodepoint>, BytesMut)>;
+
+/// Has the client hear again of what the server has received
+fn acknowledge(pair: &mut Pair, client_ch: ConnectionHandle) {
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s).write(&[0; 2000]).unwrap();
+    pair.drive();
+}
+
+/// A window that is not at its minimum, and never the limit
+fn pair_with_window() -> (Pair, ConnectionHandle) {
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(10);
+    let (client_ch, _) = pair.connect();
+    pair.drive();
+    (pair, client_ch)
+}
+
+#[test]
+fn a_slowdown_is_taken_back_when_the_lost_packets_were_only_late() {
+    let _guard = subscribe();
+    let (mut pair, client_ch) = pair_with_window();
+    let before = pair.client_conn_mut(client_ch).stats().path.cwnd;
+    let held = hold_until_lost(&mut pair, client_ch, 3);
+    assert!(pair.client_conn_mut(client_ch).stats().path.cwnd < before);
+    pair.server.inbound.extend(held);
+    acknowledge(&mut pair, client_ch);
+    let path = pair.client_conn_mut(client_ch).stats().path;
+    assert_eq!(path.spurious_congestion_events, 1);
+    assert!(path.cwnd >= before, "{} of {before}", path.cwnd);
+}
+
+#[test]
+fn a_slowdown_stays_when_one_packet_is_really_lost() {
+    let _guard = subscribe();
+    let (mut pair, client_ch) = pair_with_window();
+    let before = pair.client_conn_mut(client_ch).stats().path.cwnd;
+    let mut held = hold_until_lost(&mut pair, client_ch, 3);
+    held.remove(1);
+    pair.server.inbound.extend(held);
+    acknowledge(&mut pair, client_ch);
+    let path = pair.client_conn_mut(client_ch).stats().path;
+    assert_eq!(path.spurious_congestion_events, 0);
+    assert!(path.cwnd < before, "{} of {before}", path.cwnd);
+}
+
+/// Every packet still waited for has arrived in the end here too, but the one that is really lost
+/// was given up before.
+#[test]
+fn a_real_loss_that_was_given_up_is_not_taken_back_by_a_late_packet() {
+    let _guard = subscribe();
+    let (mut pair, client_ch) = pair_with_window();
+    let before = pair.client_conn_mut(client_ch).stats().path.cwnd;
+    let gone = hold_until_lost(&mut pair, client_ch, 1);
+    drop(gone);
+    let reduced = pair.client_conn_mut(client_ch).stats().path.cwnd;
+    assert!(reduced < before);
+    // Long after any probe timeout
+    pair.drive();
+    pair.time += Duration::from_secs(1);
+    let late = hold_until_lost(&mut pair, client_ch, 1);
+    let reduced = pair.client_conn_mut(client_ch).stats().path.cwnd;
+    pair.server.inbound.extend(late);
+    acknowledge(&mut pair, client_ch);
+    let path = pair.client_conn_mut(client_ch).stats().path;
+    assert_eq!(path.congestion_events, 2);
+    assert_eq!(path.spurious_congestion_events, 1);
+    // Back to before the second slowdown, not to before the first
+    assert_eq!((path.cwnd as f64 * 0.7) as u64, reduced);
+}
+
+#[test]
+fn a_late_packet_that_only_acknowledges_is_no_mistaken_slowdown() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    pair.server_send(server_ch, s).write(&[0; 4000]).unwrap();
+    pair.drive_server();
+    pair.drive_client();
+    let held: Vec<_> = pair.server.inbound.drain(..).collect();
+    assert!(!held.is_empty());
+    let c = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, c).write(&[0; 8000]).unwrap();
+    pair.drive();
+    assert!(pair.client_conn_mut(client_ch).stats().path.lost_packets > 0);
+    pair.server.inbound.extend(held);
+    acknowledge(&mut pair, client_ch);
+    let path = pair.client_conn_mut(client_ch).stats().path;
+    assert_eq!(path.congestion_events, 0);
+    assert_eq!(path.spurious_congestion_events, 0);
+}

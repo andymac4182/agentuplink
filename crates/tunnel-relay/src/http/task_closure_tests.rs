@@ -679,17 +679,20 @@ enum Fault {
     Elsewhere,
 }
 
-/// How many of `frames` reach an exit that reads nothing until its session
-/// ends, how many its socket had not taken by then, and whether the socket
-/// task ended by itself while the exit still read nothing.
-async fn frames_after(end: End, frames: usize) -> (usize, usize, bool) {
+type Exit = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+/// A socket between the relay and an exit, with the task that serves it.
+/// Small kernel buffers, so that the relay's queue and not the kernel holds
+/// what the exit doesn't read.
+async fn data_socket() -> (
+    super::masque::DeviceSocket,
+    Exit,
+    tokio::task::JoinHandle<()>,
+) {
     use axum::{Router, extract::ws::WebSocketUpgrade, routing::any};
-    use futures_util::StreamExt as _;
     use tokio::net::TcpSocket;
 
     const SMALL: u32 = 16 * 1024;
-    let mut stage = Stage::start("ended-writes").await;
-    let (handle, key) = (stage.handle.clone(), stage.key.clone());
     let (socket_tx, mut socket_rx) = tokio::sync::mpsc::channel(1);
     let app = Router::new().route(
         "/",
@@ -701,7 +704,6 @@ async fn frames_after(end: End, frames: usize) -> (usize, usize, bool) {
                 })
         }),
     );
-    // Small kernel buffers, so that the queue and not the kernel holds them.
     let listener = TcpSocket::new_v4().expect("socket");
     listener.set_send_buffer_size(SMALL).expect("send buffer");
     listener
@@ -709,16 +711,34 @@ async fn frames_after(end: End, frames: usize) -> (usize, usize, bool) {
         .expect("bind");
     let listener = listener.listen(1).expect("listen");
     let address = listener.local_addr().expect("address");
-    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
     let client = TcpSocket::new_v4().expect("socket");
     client.set_recv_buffer_size(SMALL).expect("receive buffer");
     let client = client.connect(address).await.expect("connect");
-    let (mut exit, _) = tokio_tungstenite::client_async(format!("ws://{address}/"), client)
+    let (exit, _) = tokio_tungstenite::client_async(format!("ws://{address}/"), client)
         .await
         .expect("upgrade");
     let socket = socket_rx.recv().await.expect("the relay's side");
     let socket = super::masque::DeviceSocket::WebSocket(Box::new(socket));
-    let mut served = tokio::spawn(super::serve_data(socket, stage.data, handle.clone()));
+    (socket, exit, server)
+}
+
+/// How many of `frames` reach an exit that reads nothing until its session
+/// ends, how many its socket had not taken by then, and whether the socket
+/// task ended by itself while the exit still read nothing.
+async fn frames_after(end: End, frames: usize) -> (usize, usize, bool) {
+    use futures_util::StreamExt as _;
+
+    let mut stage = Stage::start("ended-writes").await;
+    let (handle, key) = (stage.handle.clone(), stage.key.clone());
+    let (socket, mut exit, server) = data_socket().await;
+    let mut served = tokio::spawn(super::serve_data(
+        socket,
+        stage.data,
+        Arc::new(handle.clone()),
+    ));
 
     let queued = handle
         .queue_data_for_test(key.clone(), vec![vec![7; 60 * 1024]; frames])
@@ -882,4 +902,121 @@ async fn a_relay_that_stops_because_of_a_fault_sends_nothing_queued() {
         );
         assert!(ended, "a blocked write must not outlive the session");
     }
+}
+
+/// The task of a quiet socket holds only its wait. That wait must still hear
+/// everything, each time the socket has gone quiet again.
+#[tokio::test]
+async fn a_socket_that_has_gone_quiet_still_sends_answers_and_ends() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let mut stage = Stage::start("quiet-socket").await;
+    let (handle, key) = (stage.handle.clone(), stage.key.clone());
+    let (socket, mut exit, server) = data_socket().await;
+    let mut served = tokio::spawn(super::serve_data(
+        socket,
+        stage.data,
+        Arc::new(handle.clone()),
+    ));
+    let quiet = super::DATA_QUIET_AFTER * 2 + Duration::from_millis(100);
+    for round in 0..3_u8 {
+        tokio::time::sleep(quiet).await;
+        let queued = handle
+            .queue_data_for_test(key.clone(), vec![vec![round; 100]])
+            .await;
+        assert!(queued <= 1);
+        let sent = timeout(BUDGET, exit.next()).await.expect("a frame in time");
+        assert_eq!(
+            sent.expect("open").expect("frame").into_data()[..],
+            [round; 100]
+        );
+
+        tokio::time::sleep(quiet).await;
+        exit.send(Message::Ping(vec![round].into()))
+            .await
+            .expect("ping");
+        let answer = timeout(BUDGET, exit.next()).await.expect("a pong in time");
+        assert_eq!(
+            answer.expect("open").expect("pong"),
+            Message::Pong(vec![round].into())
+        );
+    }
+    tokio::time::sleep(quiet).await;
+    let revoked = std::time::Instant::now();
+    stage
+        .catalog
+        .revoke_device(tenant_id(), device_id(), Utc::now())
+        .await
+        .expect("revoke the device");
+    timeout(BUDGET, async {
+        while stage._control_rx.recv().await.is_some() {}
+    })
+    .await
+    .expect("the relay ends the session");
+    timeout(Duration::from_secs(2), &mut served)
+        .await
+        .unwrap_or_else(|_| panic!("still open {:?} after the revocation", revoked.elapsed()))
+        .expect("the socket task ends in good order");
+    server.abort();
+    let _ = handle.shutdown().await;
+}
+
+/// A quiet socket's saving is lost without a sound when its task never leaves
+/// its busy half again, and a socket with work must not go to and fro.
+#[tokio::test]
+async fn a_socket_goes_quiet_after_its_work_and_not_during_it() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let times_quiet = || super::TIMES_QUIET.with(std::cell::Cell::get);
+    let stage = Stage::start("goes-quiet").await;
+    let (handle, key) = (stage.handle.clone(), stage.key.clone());
+    let (socket, mut exit, server) = data_socket().await;
+    let served = tokio::spawn(super::serve_data(
+        socket,
+        stage.data,
+        Arc::new(handle.clone()),
+    ));
+    let quiet = super::DATA_QUIET_AFTER * 2 + Duration::from_millis(200);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(times_quiet(), 1, "a new socket starts quiet");
+    for round in 1..=2_u8 {
+        // Work for longer than it takes to go quiet.
+        for _ in 0..15 {
+            let queued = handle
+                .queue_data_for_test(key.clone(), vec![vec![round; 100]])
+                .await;
+            assert!(queued <= 1);
+            let sent = timeout(BUDGET, exit.next()).await.expect("a frame in time");
+            assert!(sent.expect("open").expect("frame").is_binary());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(times_quiet(), usize::from(round), "quiet during its work");
+        tokio::time::sleep(quiet).await;
+        assert_eq!(times_quiet(), usize::from(round) + 1, "still busy");
+    }
+    // A Ping is answered without a busy half second after it.
+    exit.send(Message::Ping(vec![7].into()))
+        .await
+        .expect("ping");
+    let answer = timeout(BUDGET, exit.next()).await.expect("a pong in time");
+    assert!(answer.expect("open").expect("pong").is_pong());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(times_quiet(), 4, "a Ping keeps the socket busy");
+    served.abort();
+    server.abort();
+    let _ = handle.shutdown().await;
+}
+
+/// 20,000 exits hold 20,000 of each. What a read or a write needs belongs in
+/// the future that is made for it.
+#[tokio::test]
+async fn the_task_of_a_quiet_data_socket_stays_small() {
+    let stage = Stage::start("quiet-size").await;
+    let (socket, _exit, server) = data_socket().await;
+    let handle = Arc::new(stage.handle.clone());
+    let task = size_of_val(&super::serve_data(socket, stage.data, handle));
+    assert!(task <= 800, "the data socket's task has {task} bytes");
+    server.abort();
 }

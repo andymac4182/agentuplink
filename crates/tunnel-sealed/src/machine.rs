@@ -22,8 +22,8 @@ use tokio_tungstenite::{
 use tunnel_connector::{Door, LoopbackOrigin};
 
 use crate::{
-    ALPN, Answer, Approved, EXPORTER, FIRST, FIRST_READ, Fingerprint, Hello, PATH, Refusal, Store,
-    ask,
+    ALPN, Answer, Approved, EXPORTER, FIRST, FIRST_READ, Fingerprint, Hello, LARGE_FRAME, PATH,
+    Refusal, Store, ask,
     direct::{Bounds, Handshake, Place},
     invite::MOST_DIRECT,
     link::{self, Io},
@@ -392,6 +392,7 @@ impl Machine {
             .initial_stream_window_size(STREAM_WINDOW)
             .initial_connection_window_size(CONNECTION_WINDOW)
             .max_send_buf_size(1 << 20)
+            .max_frame_size(LARGE_FRAME)
             .max_concurrent_streams(STREAMS)
             .keep_alive_interval(ASK_IF_THERE)
             .keep_alive_timeout(ASK_IF_THERE)

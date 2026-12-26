@@ -368,6 +368,21 @@ impl TwoRelays {
         .expect("the forwarded stream's OPEN is queued at the owner")
     }
 
+    /// How many more OPENs the owner has queued by now.
+    fn more_opens(&mut self) -> usize {
+        let mut opens = 0;
+        while let Ok(message) = self.control_rx.try_recv() {
+            let ControlOutbound::Text(text) = message else {
+                continue;
+            };
+            let (text, mut charge) = text.into_parts();
+            charge.release();
+            let message = wire::parse_control(text.as_bytes()).expect("control message");
+            opens += usize::from(matches!(message, ControlMessage::Open(_)));
+        }
+        opens
+    }
+
     async fn refuse(&self, open: &tunnel_protocol::Open, refusal: OpenRefusal) {
         self.fixture
             .handle
@@ -1045,9 +1060,9 @@ async fn an_owner_whose_lease_ends_during_its_own_read_refuses_the_request() {
 
 // ---- M6-C147: no live owner is the device being offline --------------------
 
-const STRANGER: &str = "peer-refusal-stranger";
+pub(super) const STRANGER: &str = "peer-refusal-stranger";
 
-fn stranger_id() -> Uuid {
+pub(super) fn stranger_id() -> Uuid {
     Uuid::from_u128(0x2200_0000_0000_0000_0000_0000_0000_00c7)
 }
 
@@ -1056,7 +1071,7 @@ type Answer = (u16, bool, serde_json::Value);
 
 impl TwoRelays {
     /// A second tenant member with no grant on the device.
-    async fn seed_a_member_without_a_grant(&self) {
+    pub(super) async fn seed_a_member_without_a_grant(&self) {
         let mut stranger = super::super::catalog_fixture(Utc::now());
         stranger.tenants.clear();
         stranger.devices.clear();
@@ -1085,7 +1100,7 @@ impl TwoRelays {
             .expect("seed the member without a grant");
     }
 
-    fn token_for(&self, subject: &str) -> String {
+    pub(super) fn token_for(&self, subject: &str) -> String {
         let mut header = Header::new(Algorithm::EdDSA);
         header.kid = Some("cleanup".to_owned());
         encode(

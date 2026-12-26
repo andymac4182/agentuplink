@@ -11,7 +11,10 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{OidcVerifier, validate_redis_namespace};
 use tunnel_core::{ConfigError as CoreConfigError, RotationConfig};
-use tunnel_protocol::{HttpWindow, congestion::MasqueCongestion};
+use tunnel_protocol::{
+    HttpWindow,
+    congestion::{MasqueCongestion, TcpCongestion},
+};
 use tunnel_tcp_start::{Mode, TcpStart};
 use tunnel_transport::PeerCarrier;
 
@@ -46,6 +49,8 @@ pub const DEFAULT_EXIT_WAIT: Duration = Duration::from_secs(1);
 /// As [`DEFAULT_EXIT_WAIT`] for the `small-256` profile.
 pub const HTTP_OPEN_SMALL_256_EXIT_WAIT: Duration = Duration::from_secs(2);
 pub const MAX_EXIT_WAIT: Duration = Duration::from_secs(5);
+/// The longest a relay may choose from what it read of an exit group.
+pub const MAX_EXIT_GROUP_LIST: Duration = Duration::from_secs(1);
 /// One part in this many of the relay-wide permits is kept for calls that did
 /// not wait, unless configured.
 const NEW_CALL_RESERVE_PART: usize = 8;
@@ -144,6 +149,13 @@ pub struct RelayLimits {
     pub share_exit_between_callers: Option<bool>,
     /// Which exit of a group a call goes to.
     pub exit_groups: ExitGroups,
+    /// How long a relay may choose from what it last read of a group, at most
+    /// one second. The chosen exit is always checked afresh. Zero reads the
+    /// whole group for each call.
+    pub exit_group_list: Duration,
+    /// Let a group's call go to another exit, once, when the way to its exit's
+    /// relay failed before anything of the request was sent.
+    pub exit_group_move: bool,
     pub max_devices: usize,
     pub max_devices_per_user: usize,
     pub max_queue_messages: usize,
@@ -215,6 +227,8 @@ impl Default for RelayLimits {
             new_call_reserve: None,
             share_exit_between_callers: None,
             exit_groups: ExitGroups::Even,
+            exit_group_list: Duration::ZERO,
+            exit_group_move: false,
             max_devices: 1_024,
             max_devices_per_user: 16,
             max_queue_messages: 128,
@@ -367,6 +381,11 @@ impl RelayLimits {
                 "exit_wait_ms must be 0..=5000; 0 refuses at once",
             ));
         }
+        if self.exit_group_list > MAX_EXIT_GROUP_LIST {
+            return Err(ConfigError::Invalid(
+                "exit_group_list_ms must be 0..=1000; 0 reads the group for each call",
+            ));
+        }
         if self
             .new_call_reserve
             .is_some_and(|reserve| reserve >= self.max_pending_operations)
@@ -450,6 +469,8 @@ pub struct RelayOptions {
     pub public_edge: Option<PublicEdge>,
     pub challenge_interval: Duration,
     pub owner_lease: Duration,
+    /// See [`ServeConfig::device_follow_network`].
+    pub device_follow_network: bool,
     pub rotation: RotationConfig,
     pub shutdown: CancellationToken,
     /// Where the task that owns every session runs, and all that it starts.
@@ -481,6 +502,7 @@ impl RelayOptions {
             public_edge: None,
             challenge_interval: Duration::from_secs(2),
             owner_lease: Duration::from_secs(30),
+            device_follow_network: false,
             rotation: RotationConfig::default(),
             shutdown: CancellationToken::new(),
             session_runtime: None,
@@ -682,11 +704,11 @@ pub struct ClusterConfig {
     pub max_clock_skew_seconds: u64,
 
     /// How many peers may stop answering before this relay stops serving
-    /// (task row M7-C225).  0, the default, stops all public work while one
-    /// running peer cannot be reached.  Above 0, only requests for that
-    /// peer's devices are refused, as long as this relay reaches at least as
-    /// many peers as it misses.
-    #[serde(default)]
+    /// (task row M7-C225).  By default any number may, as long as this relay
+    /// reaches at least as many peers as it misses or there is only one other:
+    /// then only requests for the missing peers' devices are refused.  0 stops
+    /// all public work while one running peer cannot be reached.
+    #[serde(default = "default_tolerated_unreachable_peers")]
     pub tolerated_unreachable_peers: usize,
 
     /// Up to how many connections this relay opens to its peers, and how many
@@ -1129,6 +1151,17 @@ pub struct ServeConfig {
     /// (default) or the opt-in `"bbr"`.
     #[serde(default)]
     pub device_masque_congestion: MasqueCongestion,
+    /// How the relay's operating system paces WebSocket and HTTP/2 replies to
+    /// exits on the relay's own device listener: `"system"` (default),
+    /// `"cubic"` or the opt-in `"bbr"`. Linux only.
+    #[serde(default)]
+    pub device_tcp_congestion: TcpCongestion,
+    /// Keep up with a device that changes network. An HTTP/3 connection may
+    /// move to the device's new address. A device that has to connect again is
+    /// let in as soon as its old session fails to answer for three seconds,
+    /// instead of after 30 seconds of silence. Off by default.
+    #[serde(default)]
+    pub device_follow_network: bool,
     /// How accepted TCP device sockets start: `"system"` (default) or the
     /// opt-in `"until-loss"`, which keeps a socket of a long link on Reno
     /// until its first confirmed loss. Linux only
@@ -1244,6 +1277,17 @@ pub struct ServeConfig {
     /// overloaded beside another. Default `"even"`.
     #[serde(default)]
     pub exit_groups: ExitGroups,
+    /// How long in milliseconds, `0..=1000`, the relay may choose from what
+    /// it last read of a group. The chosen exit is always checked afresh; an
+    /// exit that joins gets its first call that much later. Default 0: read
+    /// the whole group for each call.
+    #[serde(default)]
+    pub exit_group_list_ms: u64,
+    /// Whether a group's call may go to another exit, once, when the way to
+    /// its exit's relay failed before anything of the request was sent.
+    /// Default false.
+    #[serde(default)]
+    pub exit_group_move: bool,
     /// Bounded control/data queue slots per device session.
     #[serde(default = "default_max_queue_messages")]
     pub max_queue_messages: usize,
@@ -1766,6 +1810,7 @@ impl ServeConfig {
         }
         self.apply_limits(&mut options.limits);
         options.rotation = self.rotation.clone();
+        options.device_follow_network = self.device_follow_network;
     }
 
     pub(crate) fn apply_limits(&self, limits: &mut RelayLimits) {
@@ -1816,6 +1861,8 @@ impl ServeConfig {
             .share_exit_between_callers
             .or(limits.share_exit_between_callers);
         limits.exit_groups = self.exit_groups;
+        limits.exit_group_list = Duration::from_millis(self.exit_group_list_ms);
+        limits.exit_group_move = self.exit_group_move;
         limits.max_queue_messages = bounded(
             limits.max_queue_messages,
             defaults.max_queue_messages,
@@ -1951,6 +1998,11 @@ impl ServeConfig {
             ));
         }
         let own_listeners = self.has_own_listeners();
+        if !own_listeners && self.device_tcp_congestion != TcpCongestion::System {
+            return Err(ConfigError::Invalid(
+                "device_tcp_congestion requires the relay's own device listener",
+            ));
+        }
         if own_listeners && (self.oidc_issuer.trim().is_empty() || self.oidc_audience.is_empty())
             || self.redis_namespace.trim().is_empty()
             || self.deployment_incarnation.trim().is_empty()
@@ -2297,6 +2349,7 @@ impl ServeConfig {
         Ok(crate::ListenerSocketOptions {
             device_masque: self.device_masque,
             device_masque_congestion: self.device_masque_congestion,
+            device_follow_network: self.device_follow_network,
             device_masque_restart: self.device_masque_restart(),
             // M6-C193: only consumer HTTP connections turn over; device
             // control and data sockets never do.
@@ -2307,6 +2360,7 @@ impl ServeConfig {
             },
             device: tunnel_transport::AcceptedSocketOptions {
                 capacity,
+                congestion: self.device_tcp_congestion.kernel_name(),
                 tcp_start: TcpStart::new(self.device_tcp_slow_start),
                 ..tunnel_transport::AcceptedSocketOptions::default()
             },
@@ -2358,6 +2412,7 @@ impl ServeConfig {
         }
         self.apply_limits(&mut options.limits);
         options.rotation = self.rotation.clone();
+        options.device_follow_network = self.device_follow_network;
         let listener_options = self
             .listener_options()
             .map_err(|error| crate::RelayError::Config(error.to_string()))?;
@@ -2449,6 +2504,7 @@ impl ServeConfig {
         }
         self.apply_limits(&mut options.limits);
         options.rotation = self.rotation.clone();
+        options.device_follow_network = self.device_follow_network;
         options.cluster = self.cluster.clone();
         crate::Relay::start_with_peer_and_listener_options(
             options,
@@ -2511,6 +2567,7 @@ impl ServeConfig {
         }
         self.apply_limits(&mut options.limits);
         options.rotation = self.rotation.clone();
+        options.device_follow_network = self.device_follow_network;
         options.cluster = self.cluster.clone();
         crate::Relay::start_embedded(
             options,
@@ -2666,6 +2723,10 @@ fn default_peer_drain_timeout_seconds() -> u64 {
 
 fn default_checkpoint_timeout_seconds() -> u64 {
     MAX_CLUSTER_CHECKPOINT_TIMEOUT_SECONDS
+}
+
+fn default_tolerated_unreachable_peers() -> usize {
+    tunnel_cluster::membership::MAX_AUTHORIZED_NODES - 1
 }
 
 fn default_cluster_clock_skew_seconds() -> u64 {
@@ -4153,6 +4214,28 @@ profiles = ["http-proxy-v1"]
             assert_eq!(limits.exit_groups, expected, "{line}");
         }
         assert!(read("exit_groups = \"nearest\"").is_err());
+        for (line, expected) in [("", false), ("exit_group_move = true", true)] {
+            let mut limits = RelayLimits::default();
+            read(line).unwrap().apply_limits(&mut limits);
+            assert_eq!(limits.exit_group_move, expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_group_is_read_for_each_call_unless_a_list_is_kept_for_up_to_a_second() {
+        let read = |line: &str| ServeConfig::parse(&format!("{line}\n{}", valid_toml()));
+        for (line, expected) in [
+            ("", 0),
+            ("exit_group_list_ms = 0", 0),
+            ("exit_group_list_ms = 1000", 1_000),
+        ] {
+            let mut limits = RelayLimits::default();
+            read(line).unwrap().apply_limits(&mut limits);
+            limits.validate().expect("in range");
+            assert_eq!(limits.exit_group_list, Duration::from_millis(expected));
+        }
+        let error = read("exit_group_list_ms = 1001").expect_err("too long");
+        assert!(error.to_string().contains("exit_group_list_ms"), "{error}");
     }
 
     #[test]
@@ -4658,16 +4741,19 @@ profiles = ["http-proxy-v1"]
         );
     }
 
-    /// M7-C223 and M7-C225: both are as before unless they are set, and
-    /// neither takes a number that no cluster can use.
+    /// M7-C223, M7-C225 and M7-C243: lost peers are tolerated unless that is
+    /// turned off, links stay as they were unless they are set, and neither
+    /// takes a number that no cluster can use.
     #[test]
-    fn a_cluster_tolerates_and_widens_nothing_unless_told_to() {
+    fn a_cluster_tolerates_lost_peers_and_widens_nothing_unless_told_to() {
         let with = |line: &str| {
             let toml = valid_cluster_toml().replace("[cluster]\n", &format!("[cluster]\n{line}\n"));
             ServeConfig::parse(&toml).map(|config| config.cluster.expect("cluster"))
         };
         let unset = with("").expect("neither");
-        assert_eq!(unset.tolerated_unreachable_peers, 0);
+        assert_eq!(unset.tolerated_unreachable_peers, 31);
+        let off = with("tolerated_unreachable_peers = 0").expect("off");
+        assert_eq!(off.tolerated_unreachable_peers, 0);
         assert_eq!(unset.peer_links, None);
         for links in [16, 96, 512] {
             let set = with(&format!("peer_links = {links}")).expect("in bounds");
