@@ -69,7 +69,8 @@ use crate::body_zstd::{HopOutcome, RefusedCall, exchange_label, log_refused_call
 use crate::http_forward_diagnostics::{
     HopBytePair, HopLivePair, HttpExchangeRecord, HttpForwardDiagnostics,
 };
-use crate::peer_runtime::PeerBodyZstd;
+use crate::peer_runtime::{PeerBodyZstd, PeerHttpOffer, negotiated_peer_flow};
+use tunnel_protocol::flow::{FlowBudget, FlowCount, ReceiveFlow};
 
 mod aggregate;
 pub(crate) mod authorization;
@@ -106,6 +107,11 @@ const TAG_CREDIT: u8 = 4;
 const TAG_PAUSE: u8 = 5;
 /// The owner's connector refused the stream's OPEN (task row M6-C213).
 const TAG_REFUSED: u8 = 6;
+/// CREDIT for a hop whose windows may grow. Sent only after both relays
+/// offered it, because an older one ends a hop that carries an unknown tag.
+const TAG_GROWN_CREDIT: u8 = 7;
+/// Records that may be on the way for each part of a grown window this large.
+const GROWN_RECORD_BYTES: u64 = 2_048;
 
 /// The consumer-facing refusal codes a `TAG_REFUSED` hop record can carry,
 /// by index: exactly the codes `connector_open_refusal_code` publishes.  An
@@ -739,6 +745,12 @@ enum HopRecord {
         bytes: u64,
         records: u64,
     },
+    /// As `Credit`, and how far the window now reaches above its first size.
+    GrownCredit {
+        bytes: u64,
+        records: u64,
+        grown: u64,
+    },
     /// The sending relay's recorded rotation freeze started (`true`) or
     /// ended.  It carries no credit and consumes no window.
     Pause(bool),
@@ -787,6 +799,17 @@ fn encode_hop(record: &HopRecord) -> Vec<u8> {
             body.extend_from_slice(&records.to_be_bytes());
             body
         }
+        HopRecord::GrownCredit {
+            bytes,
+            records,
+            grown,
+        } => {
+            let mut body = vec![TAG_GROWN_CREDIT];
+            for value in [bytes, records, grown] {
+                body.extend_from_slice(&value.to_be_bytes());
+            }
+            body
+        }
         HopRecord::Pause(paused) => vec![TAG_PAUSE, u8::from(*paused)],
         HopRecord::Refused(code) => {
             let index = HOP_REFUSAL_CODES
@@ -820,6 +843,14 @@ fn decode_hop(body: &[u8]) -> Option<HopRecord> {
             let records = u64::from_be_bytes(rest[8..].try_into().ok()?);
             Some(HopRecord::Credit { bytes, records })
         }
+        TAG_GROWN_CREDIT if rest.len() == 24 => {
+            let value = |at: usize| Some(u64::from_be_bytes(rest[at..at + 8].try_into().ok()?));
+            Some(HopRecord::GrownCredit {
+                bytes: value(0)?,
+                records: value(8)?,
+                grown: value(16)?,
+            })
+        }
         TAG_PAUSE if rest.len() == 1 && rest[0] <= 1 => Some(HopRecord::Pause(rest[0] == 1)),
         TAG_REFUSED if rest.len() == 1 => HOP_REFUSAL_CODES
             .get(usize::from(rest[0]))
@@ -850,6 +881,8 @@ pub(crate) trait PeerRecvHalf: Send + 'static {
         deadline: tokio::time::Instant,
     ) -> impl Future<Output = Result<Option<PeerRecord>, PeerRuntimeError>> + Send + '_;
     fn cancel(&mut self);
+    /// Let the transport carry a window of this many bytes.
+    fn raise_window(&self, _bytes: usize) {}
 }
 
 impl PeerSendHalf for PeerExchangeSend {
@@ -880,6 +913,10 @@ impl PeerRecvHalf for PeerExchangeRecv {
     fn cancel(&mut self) {
         PeerExchangeRecv::cancel(self);
     }
+
+    fn raise_window(&self, bytes: usize) {
+        PeerExchangeRecv::raise_window(self, bytes);
+    }
 }
 
 impl PeerSendHalf for crate::peer_runtime::InboundPeerSend {
@@ -909,6 +946,10 @@ impl PeerRecvHalf for crate::peer_runtime::InboundPeerRecv {
 
     fn cancel(&mut self) {
         crate::peer_runtime::InboundPeerRecv::cancel(self);
+    }
+
+    fn raise_window(&self, bytes: usize) {
+        crate::peer_runtime::InboundPeerRecv::raise_window(self, bytes);
     }
 }
 
@@ -964,12 +1005,46 @@ struct QueueState {
 /// one FIN and one terminal event (RESET or the closed marker).
 const HOP_QUEUE_EVENTS: usize = PEER_HOP_WINDOW_RECORDS + 2;
 
+/// Growing windows for one hop, once both relays offered them.
+pub(crate) struct HopFlow {
+    pub(crate) maximum: u64,
+    pub(crate) budget: FlowBudget,
+    /// What this customer's hops hold together.
+    pub(crate) holder: FlowCount,
+}
+
+/// The windows of a hop above their first size. Its bytes come out of the
+/// relay's budget, so they don't count towards the aggregate for the peer.
+#[derive(Debug, Default)]
+struct Grown {
+    negotiated: bool,
+    /// What the peer allows this side to send.
+    send: AtomicU64,
+    /// What this side allows the peer to send. Raised before the peer learns
+    /// of it, and lowered only by bytes that were already read.
+    receive: AtomicU64,
+}
+
+/// What this side's reader has taken, for the peer.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Consumed {
+    bytes: u64,
+    records: u64,
+    /// `None` on a hop whose windows never grow.
+    grown: Option<u64>,
+}
+
+const fn records_for(grown: u64) -> u64 {
+    PEER_HOP_WINDOW_RECORDS as u64 + grown / GROWN_RECORD_BYTES
+}
+
 /// State shared by one peer hop's writer, reader and tasks.
 struct HopShared {
+    grown: Grown,
     credit: CreditState,
     credit_changed: Notify,
     queue: QueueState,
-    consumed_tx: watch::Sender<(u64, u64)>,
+    consumed_tx: watch::Sender<Consumed>,
     peer_terminal: CancellationToken,
     stop: CancellationToken,
     /// The bounds this stream shares with every HTTP hop to the same peer.
@@ -991,6 +1066,9 @@ impl Drop for HopShared {
     /// Return whatever this stream still holds of the peer aggregate: bytes
     /// sent but never reported consumed, and bytes received but never read.
     fn drop(&mut self) {
+        if self.grown.negotiated {
+            return;
+        }
         self.aggregate.release_send(self.credit.in_flight_bytes());
         self.aggregate
             .release_receive(self.queue.queued_cost.load(Ordering::Acquire));
@@ -1023,20 +1101,20 @@ impl HopShared {
 /// The producing end of a hop's receive queue, owned by the reader task.
 struct HopQueueProducer {
     shared: Arc<HopShared>,
-    events: mpsc::Sender<CarrierEvent>,
+    events: mpsc::Sender<(Instant, CarrierEvent)>,
 }
 
 impl HopQueueProducer {
     /// Whether one more DATA record of `len` payload bytes would exceed the
     /// window this side granted.
     fn over_window(&self, len: usize) -> bool {
+        // Read before the levels: the reader lowers them first.
+        let grown = self.shared.grown.receive.load(Ordering::Acquire);
         let queue = &self.shared.queue;
-        queue
-            .queued_bytes
-            .load(Ordering::Acquire)
-            .saturating_add(len)
-            > PEER_HOP_WINDOW_BYTES
-            || queue.queued_records.load(Ordering::Acquire) >= PEER_HOP_WINDOW_RECORDS
+        let bytes = queue.queued_bytes.load(Ordering::Acquire) as u64;
+        let records = queue.queued_records.load(Ordering::Acquire) as u64;
+        bytes.saturating_add(len as u64) > PEER_HOP_WINDOW_BYTES as u64 + grown
+            || records >= records_for(grown)
     }
 
     /// Queue `event` for the hop's reader.
@@ -1063,7 +1141,7 @@ impl HopQueueProducer {
             // `PeerHopWriter::data` for the other half.
             self.shared.live.add_receive(len);
         }
-        let _ = self.events.try_send(event);
+        let _ = self.events.try_send((Instant::now(), event));
     }
 }
 
@@ -1146,10 +1224,11 @@ impl CarrierWriter for PeerHopWriter {
                 if shared.credit.closed.load(Ordering::Acquire) {
                     return Err(CarrierClosed);
                 }
+                let grown = shared.grown.send.load(Ordering::Acquire);
                 if shared.credit.in_flight_bytes().saturating_add(cost)
-                    <= PEER_HOP_WINDOW_BYTES as u64
+                    <= PEER_HOP_WINDOW_BYTES as u64 + grown
                     && shared.credit.in_flight_records().saturating_add(records)
-                        <= PEER_HOP_WINDOW_RECORDS as u64
+                        <= records_for(grown)
                 {
                     break;
                 }
@@ -1169,10 +1248,11 @@ impl CarrierWriter for PeerHopWriter {
             // so the per-stream window cannot close again while it waits.
             // The aggregate charge and the credit charge below happen with no
             // await between them, so a dropped write leaks neither.
-            if !shared
-                .aggregate
-                .acquire_send(cost, shared.closed_or_stopped())
-                .await
+            if !shared.grown.negotiated
+                && !shared
+                    .aggregate
+                    .acquire_send(cost, shared.closed_or_stopped())
+                    .await
             {
                 return Err(CarrierClosed);
             }
@@ -1246,7 +1326,9 @@ impl CarrierWriter for PeerHopWriter {
 pub(crate) struct PeerHopReader {
     shared: Arc<HopShared>,
     /// The consuming end of the receive queue.
-    events: mpsc::Receiver<CarrierEvent>,
+    events: mpsc::Receiver<(Instant, CarrierEvent)>,
+    /// This side's window and its part of the budget, if it may grow.
+    flow: Option<ReceiveFlow>,
     /// Encoded bytes and records this reader has consumed.  Only this reader
     /// counts them; the hop's writer task learns them from `consumed_tx`.
     consumed_bytes: u64,
@@ -1258,7 +1340,7 @@ impl CarrierReader for PeerHopReader {
     async fn next(&mut self) -> CarrierEvent {
         // Taking an event is cancellation-safe, and nothing awaits between
         // taking a DATA record and accounting for it.
-        let Some(event) = self.events.recv().await else {
+        let Some((arrived, event)) = self.events.recv().await else {
             // The reader task ended without a terminal event (the hop was
             // stopped, or the stream ended after the peer's own
             // terminal).  There is nothing more to deliver, ever.
@@ -1267,7 +1349,9 @@ impl CarrierReader for PeerHopReader {
         if let CarrierEvent::Data(data) = &event {
             let shared = &self.shared;
             let cost = hop_cost(data.len());
-            shared.aggregate.release_receive(cost);
+            if !shared.grown.negotiated {
+                shared.aggregate.release_receive(cost);
+            }
             shared
                 .queue
                 .queued_bytes
@@ -1282,9 +1366,27 @@ impl CarrierReader for PeerHopReader {
             shared.live.sub_receive(data.len());
             // The levels fall before the consumption is reported, so the
             // peer cannot use credit the bound check has not yet seen.
-            shared
-                .consumed_tx
-                .send_replace((self.consumed_bytes, self.consumed_records));
+            let grown = self.flow.as_mut().map(|flow| {
+                let now = Instant::now();
+                let cost = usize::try_from(cost).unwrap_or(usize::MAX);
+                flow.arrived(arrived, cost);
+                flow.consumed(now, cost);
+                let window = flow.window();
+                flow.announced(now, self.consumed_bytes.saturating_add(window));
+                if let Some(hint) = flow.learned()
+                    && flow.has_grown()
+                {
+                    shared.aggregate.learn(hint);
+                }
+                let grown = window.saturating_sub(PEER_HOP_WINDOW_BYTES as u64);
+                shared.grown.receive.store(grown, Ordering::Release);
+                grown
+            });
+            shared.consumed_tx.send_replace(Consumed {
+                bytes: self.consumed_bytes,
+                records: self.consumed_records,
+                grown,
+            });
         }
         event
     }
@@ -1401,6 +1503,7 @@ enum HopWriterEvent {
     Consumed {
         bytes: u64,
         records: u64,
+        grown: Option<u64>,
     },
     /// The peer's own terminal arrived.
     PeerTerminal,
@@ -1456,8 +1559,22 @@ impl HopWriterState {
             }
             (
                 state @ (Self::Open | Self::FinSent | Self::FinDrained),
-                HopWriterEvent::Consumed { bytes, records },
-            ) => (state, send(&HopRecord::Credit { bytes, records })),
+                HopWriterEvent::Consumed {
+                    bytes,
+                    records,
+                    grown,
+                },
+            ) => (
+                state,
+                send(&match grown {
+                    Some(grown) => HopRecord::GrownCredit {
+                        bytes,
+                        records,
+                        grown,
+                    },
+                    None => HopRecord::Credit { bytes, records },
+                }),
+            ),
 
             (Self::Open, HopWriterEvent::Command(HopCommand::Record(body))) => {
                 (Self::Open, Send(body))
@@ -1612,9 +1729,23 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
     mut recv: R,
     deadline: tokio::time::Instant,
     aggregate: Arc<HopAggregate>,
+    flow: Option<HopFlow>,
 ) -> (PeerHopWriter, PeerHopReader, PeerHop) {
-    let (consumed_tx, mut consumed_rx) = watch::channel((0u64, 0u64));
+    let (consumed_tx, mut consumed_rx) = watch::channel(Consumed::default());
+    let maximum = flow.as_ref().map_or(0, |flow| flow.maximum);
+    let flow = flow.map(|flow| {
+        ReceiveFlow::new(
+            PEER_HOP_WINDOW_BYTES as u64,
+            flow.maximum,
+            flow.budget.lease(flow.holder, FlowCount::default()),
+            aggregate.hint(),
+        )
+    });
     let shared = Arc::new(HopShared {
+        grown: Grown {
+            negotiated: flow.is_some(),
+            ..Grown::default()
+        },
         credit: CreditState::default(),
         credit_changed: Notify::new(),
         queue: QueueState::default(),
@@ -1629,7 +1760,9 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
     let (notifier, signal): (ResetNotifier, ResetSignal) = reset_signal_pair();
     let (commands, mut command_rx) = mpsc::channel::<HopCommand>(4);
 
-    let (events, queued_events) = mpsc::channel::<CarrierEvent>(HOP_QUEUE_EVENTS);
+    let (events, queued_events) = mpsc::channel(
+        HOP_QUEUE_EVENTS + usize::try_from(maximum / GROWN_RECORD_BYTES).unwrap_or(0),
+    );
 
     let writer_shared = Arc::clone(&shared);
     let writer_task = tokio::spawn(async move {
@@ -1654,8 +1787,16 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
                     if changed.is_err() {
                         HopWriterEvent::Stop
                     } else {
-                        let (bytes, records) = *consumed_rx.borrow_and_update();
-                        HopWriterEvent::Consumed { bytes, records }
+                        let Consumed {
+                            bytes,
+                            records,
+                            grown,
+                        } = *consumed_rx.borrow_and_update();
+                        HopWriterEvent::Consumed {
+                            bytes,
+                            records,
+                            grown,
+                        }
                     }
                 }
                 () = shared.peer_terminal.cancelled(), if !commands_open => {
@@ -1715,7 +1856,15 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
             events,
         };
         let mut state = HopReaderState::Open;
+        let mut transport_window = 0;
         loop {
+            // The transport tells the peer of half a window at a time.
+            let grown = shared.grown.receive.load(Ordering::Acquire);
+            if grown > transport_window {
+                transport_window = grown;
+                let window = PEER_HOP_WINDOW_BYTES as u64 + grown;
+                recv.raise_window(usize::try_from(window * 2).unwrap_or(usize::MAX));
+            }
             let received = tokio::select! {
                 biased;
                 () = shared.stop.cancelled() => break,
@@ -1746,7 +1895,12 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
                 HopRecord::Refused(_) => HopReaderEvent::Refused,
                 HopRecord::Fin => HopReaderEvent::Fin,
                 HopRecord::Reset(_) => HopReaderEvent::Reset,
-                HopRecord::Credit { .. } | HopRecord::Pause(_) => HopReaderEvent::Control,
+                HopRecord::GrownCredit { .. } if !shared.grown.negotiated => {
+                    HopReaderEvent::Violation
+                }
+                HopRecord::Credit { .. } | HopRecord::GrownCredit { .. } | HopRecord::Pause(_) => {
+                    HopReaderEvent::Control
+                }
             };
             let verdict = match state.step(event) {
                 // After a recorded refusal nothing ran, so DATA is a protocol
@@ -1773,7 +1927,9 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
                     }
                     // The same peer's HTTP hops together may not exceed the
                     // aggregate its own sender bound respects.
-                    if !shared.aggregate.charge_receive(hop_cost(data.len())) {
+                    if !shared.grown.negotiated
+                        && !shared.aggregate.charge_receive(hop_cost(data.len()))
+                    {
                         tracing::debug!(phase = "http_forward_peer_hop_aggregate_violation");
                         state.step(HopReaderEvent::Violation);
                         queue.push(CarrierEvent::Closed);
@@ -1797,7 +1953,21 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
                     queue.push(CarrierEvent::Reset(detail));
                     break;
                 }
-                HopRecord::Credit { bytes, records } => {
+                credit @ (HopRecord::Credit { .. } | HopRecord::GrownCredit { .. }) => {
+                    let (bytes, records) = match credit {
+                        HopRecord::GrownCredit {
+                            bytes,
+                            records,
+                            grown,
+                        } => {
+                            // Never more than both relays agreed on.
+                            let grown = grown.min(maximum);
+                            shared.grown.send.store(grown, Ordering::Release);
+                            (bytes, records)
+                        }
+                        HopRecord::Credit { bytes, records } => (bytes, records),
+                        _ => continue,
+                    };
                     // Only this task moves `peer_consumed_*`, so a load
                     // followed by a store is the whole update.  The writer
                     // charges `sent_bytes` before it sends what a credit can
@@ -1822,7 +1992,9 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
                     shared
                         .live
                         .sub_send(usize::try_from(released).unwrap_or(usize::MAX));
-                    shared.aggregate.release_send(released);
+                    if !shared.grown.negotiated {
+                        shared.aggregate.release_send(released);
+                    }
                     shared.credit_changed.notify_waiters();
                 }
                 HopRecord::Pause(paused) => shared.peer_pause.set(paused),
@@ -1842,6 +2014,7 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
         PeerHopReader {
             shared: Arc::clone(&shared),
             events: queued_events,
+            flow,
             consumed_bytes: 0,
             consumed_records: 0,
             signal,
@@ -3199,11 +3372,12 @@ async fn http_forward_route_inner(
             request_id,
             aggregate,
             body_zstd,
+            flow,
         } => {
             let (to_device_tx, to_device_rx, request_handoff) = channel(HANDOFF_CAPACITY);
             let (_, send, recv) = admission.into_parts();
             let (hop_writer, hop_reader, hop) =
-                spawn_peer_hop(send, recv, exchange_deadline, aggregate);
+                spawn_peer_hop(send, recv, exchange_deadline, aggregate, flow);
             // Publish this hop's live pair while the exchange runs.  The
             // terminated-exchange record below cannot be seen by an
             // observation window shorter than the exchange (task row M8-C22).
@@ -3613,8 +3787,8 @@ async fn open_remote_http_admission(
     bearer_token: &str,
     request_id: String,
     diagnostic: &PeerOpenDiagnostic,
-    ask_body_zstd: bool,
-) -> Result<(RemoteConsumerAdmission, PeerBodyZstd), PeerRuntimeError> {
+    offer: PeerHttpOffer,
+) -> Result<(RemoteConsumerAdmission, PeerBodyZstd, Option<u64>), PeerRuntimeError> {
     let destination = Destination::new(route.owner_token().clone(), service_id);
     let bearer = forwarded_consumer_bearer(bearer_token, route.owner_token().clone())?;
     let envelope = RequestEnvelope::new(
@@ -3632,13 +3806,15 @@ async fn open_remote_http_admission(
         }),
     );
     let exchange = peer
-        .open_with_diagnostics(route, envelope, diagnostic, ask_body_zstd)
+        .open_with_diagnostics(route, envelope, diagnostic, offer)
         .await?;
     let (send, recv) = exchange.split();
     let mut admission = RemoteConsumerAdmission::new(request_id, send, recv);
     diagnostic.mark(PeerOpenDiagnosticStage::Head);
     let response = admission.accept_response().await?;
-    Ok((admission, PeerBodyZstd::read(response.headers())))
+    let headers = response.headers();
+    let flow = negotiated_peer_flow(offer.flow_mib, headers);
+    Ok((admission, PeerBodyZstd::read(headers), flow))
 }
 
 // ---------------------------------------------------------------------------
@@ -3751,6 +3927,8 @@ pub(crate) async fn handle_peer_http_stream(
     let Some(aggregate) = handle.http_hop_aggregates().for_peer(&source_node).await else {
         return Err(PeerRuntimeError::Closed);
     };
+    let tenant_id = grant.tenant_id;
+    let flow_mib = negotiated_peer_flow(handle.flow_window_mib(), request.request().headers());
     let watch = watches_principal_sessions(&export).then(|| (consumer.clone(), grant.tenant_id));
     let asked_body_zstd = PeerBodyZstd::read(request.request().headers());
     let registration = match handle
@@ -3822,20 +4000,25 @@ pub(crate) async fn handle_peer_http_stream(
         admission_context.clone(),
     );
     let (mut send, recv) = request.split();
-    if let Err(error) = send.accept_http_stream(body_zstd).await {
+    let offer = PeerHttpOffer {
+        body_zstd,
+        flow_mib: flow_mib.unwrap_or(0),
+    };
+    if let Err(error) = send.accept_http_stream(offer).await {
         let _ = handle
             .close_echo_stream_with_cause(key, stream_id, operation_id, None)
             .await;
         cleanup.disarm();
         return Err(error);
     }
+    let flow = handle.hop_flow(flow_mib, tenant_id).await;
     fault.mark(PeerOpenDiagnosticStage::Body);
     let token_remaining = (consumer_expires_at - Utc::now())
         .to_std()
         .unwrap_or_default()
         .min(tunnel_http_bridge::MAX_DEADLINE);
     let deadline = tokio::time::Instant::now() + token_remaining;
-    let (hop_writer, hop_reader, hop) = spawn_peer_hop(send, recv, deadline, aggregate);
+    let (hop_writer, hop_reader, hop) = spawn_peer_hop(send, recv, deadline, aggregate, flow);
     // A refused OPEN is told to the ingress before this direction's RESET
     // (task row M6-C213).
     let hop_writer = hop_writer.with_open_refusal(registration.base.open_refusal_handle());
@@ -4715,6 +4898,14 @@ mod tests {
         send_aggregate: &Arc<HopAggregate>,
         receive_aggregate: &Arc<HopAggregate>,
     ) -> (PeerHopWriter, HopPair) {
+        growing_hop_pair(send_aggregate, receive_aggregate, || None)
+    }
+
+    fn growing_hop_pair(
+        send_aggregate: &Arc<HopAggregate>,
+        receive_aggregate: &Arc<HopAggregate>,
+        flow: impl Fn() -> Option<HopFlow>,
+    ) -> (PeerHopWriter, HopPair) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3_600);
         let (forward_tx, forward_rx) = mpsc::unbounded_channel();
         let (back_tx, back_rx) = mpsc::unbounded_channel();
@@ -4727,6 +4918,7 @@ mod tests {
             },
             deadline,
             Arc::clone(send_aggregate),
+            flow(),
         );
         let (receiver_writer, receiver_reader, receiver) = spawn_peer_hop(
             FakeSend { tx: back_tx },
@@ -4736,6 +4928,7 @@ mod tests {
             },
             deadline,
             Arc::clone(receive_aggregate),
+            flow(),
         );
         (
             sender_writer,
@@ -4747,6 +4940,86 @@ mod tests {
                 _receiver_writer: receiver_writer,
             },
         )
+    }
+
+    #[tokio::test]
+    async fn a_hop_grows_out_of_the_relays_budget_and_gives_it_back() {
+        const MIB: u64 = 1024 * 1024;
+        let budget = FlowBudget::new(64 * MIB);
+        let holder = FlowCount::default();
+        let flow = || {
+            Some(HopFlow {
+                maximum: 16 * MIB,
+                budget: budget.clone(),
+                holder: holder.clone(),
+            })
+        };
+        let send = HopAggregate::new(HOP_AGGREGATE_BYTES);
+        let receive = HopAggregate::new(HOP_AGGREGATE_BYTES);
+        let (mut writer, mut pair) = growing_hop_pair(&send, &receive, flow);
+        let writing = tokio::spawn(async move {
+            let mut sent = 0;
+            while sent < 40 * MIB {
+                let chunk = Bytes::from(vec![7_u8; CHUNK]);
+                if writer.data(chunk).await.is_err() {
+                    break;
+                }
+                sent += CHUNK as u64;
+            }
+            sent
+        });
+        // Nothing beyond the first window before the reader takes anything.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let queued = pair._receiver.receive_queue_high_water();
+        assert!(queued <= PEER_HOP_WINDOW_BYTES, "{queued}");
+        assert_eq!(budget.used(), 0);
+        for _ in 0..4 {
+            let event = pair.receiver_reader.next().await;
+            assert!(matches!(event, CarrierEvent::Data(_)), "{event:?}");
+        }
+        // It read a little, so the window reaches 1 MiB. Then it stops.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let queued = pair._receiver.receive_queue_high_water();
+        assert!(queued > PEER_HOP_WINDOW_BYTES, "{queued}");
+        assert!(queued as u64 <= MIB, "{queued}");
+        assert!(!writing.is_finished());
+        assert_eq!(holder.bytes(), budget.used());
+        assert_eq!(budget.used(), MIB - PEER_HOP_WINDOW_BYTES as u64);
+        // The aggregate for older hops of this peer is untouched.
+        assert_eq!((send.current(), receive.current()), ((0, 0), (0, 0)));
+        while budget.used() < 2 * MIB {
+            let event = pair.receiver_reader.next().await;
+            assert!(matches!(event, CarrierEvent::Data(_)), "{event:?}");
+        }
+        assert!(budget.used() <= 16 * MIB);
+        drop(pair);
+        let _ = writing.await;
+        assert_eq!((budget.used(), holder.bytes()), (0, 0));
+    }
+
+    /// A relay that did not offer growth is never told of it.
+    #[tokio::test]
+    async fn grown_credit_on_an_ordinary_hop_ends_it() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (back, _kept) = mpsc::unbounded_channel();
+        let connection = tunnel_cluster::peer_frame::ConnectionBudget::new();
+        let (_writer, mut reader, _hop) = spawn_peer_hop(
+            FakeSend { tx: back },
+            FakeRecv {
+                rx,
+                budget: connection.open_stream().expect("stream"),
+            },
+            tokio::time::Instant::now() + Duration::from_secs(60),
+            HopAggregate::new(HOP_AGGREGATE_BYTES),
+            None,
+        );
+        tx.send(encode_hop(&HopRecord::GrownCredit {
+            bytes: 0,
+            records: 0,
+            grown: 1 << 20,
+        }))
+        .expect("open");
+        assert!(matches!(reader.next().await, CarrierEvent::Closed));
     }
 
     const STREAMS: usize = 40;
@@ -4842,6 +5115,11 @@ mod tests {
                 code: HttpErrorCode::DeadlineExceeded,
                 execution: Execution::NotDispatched,
             }),
+            HopRecord::GrownCredit {
+                bytes: u64::MAX,
+                records: 1,
+                grown: 3,
+            },
             HopRecord::Credit {
                 bytes: 196_608,
                 records: 3,
@@ -5693,6 +5971,7 @@ mod tests {
         let consumed = || HopWriterEvent::Consumed {
             bytes: 9,
             records: 2,
+            grown: None,
         };
         let interrupted = sends(&HopRecord::Reset(reset_detail()));
         let cases: Vec<(
@@ -5811,6 +6090,7 @@ mod tests {
                 HopWriterEvent::Consumed {
                     bytes: 1,
                     records: 1,
+                    grown: None,
                 },
             ),
             (ResetSent, HopWriterEvent::PeerTerminal),
@@ -5835,6 +6115,7 @@ mod tests {
                 HopWriterEvent::Consumed {
                     bytes: 1,
                     records: 1,
+                    grown: None,
                 },
                 HopWriterEvent::PeerTerminal,
                 HopWriterEvent::Stop,
@@ -5990,7 +6271,11 @@ mod tests {
         assert_eq!(shared.queue.queued_bytes.load(Ordering::Acquire), 10);
         assert_eq!(
             *shared.consumed_tx.borrow(),
-            (hop_cost(5), 1),
+            Consumed {
+                bytes: hop_cost(5),
+                records: 1,
+                grown: None,
+            },
             "consumption is reported per record"
         );
         assert_eq!(

@@ -25,6 +25,8 @@ use std::sync::{Arc, OnceLock};
 
 use tokio::sync::{Notify, mpsc, oneshot};
 use tunnel_cluster::peer_frame::CONNECTION_BYTE_BUDGET;
+use tunnel_protocol::flow::{FlowCount, FlowHint};
+use uuid::Uuid;
 
 /// The aggregate bound per direction per peer, in encoded hop bytes.
 pub const HOP_AGGREGATE_BYTES: usize = CONNECTION_BYTE_BUDGET / 2;
@@ -44,6 +46,10 @@ pub(crate) struct HopAggregate {
     receive_high_water: AtomicU64,
     changed: Notify,
     limit: u64,
+    /// What the last long transfer from this peer learned: its round trip in
+    /// nanoseconds, and the bytes it delivered in one.
+    round_trip: AtomicU64,
+    delivered: AtomicU64,
 }
 
 impl HopAggregate {
@@ -55,6 +61,22 @@ impl HopAggregate {
             receive_high_water: AtomicU64::new(0),
             changed: Notify::new(),
             limit: limit as u64,
+            round_trip: AtomicU64::new(0),
+            delivered: AtomicU64::new(0),
+        })
+    }
+
+    pub(crate) fn learn(&self, hint: FlowHint) {
+        let round_trip = u64::try_from(hint.round_trip.as_nanos()).unwrap_or(u64::MAX);
+        self.round_trip.store(round_trip, Ordering::Release);
+        self.delivered.store(hint.delivered, Ordering::Release);
+    }
+
+    pub(crate) fn hint(&self) -> Option<FlowHint> {
+        let round_trip = self.round_trip.load(Ordering::Acquire);
+        (round_trip > 0).then(|| FlowHint {
+            round_trip: std::time::Duration::from_nanos(round_trip),
+            delivered: self.delivered.load(Ordering::Acquire),
         })
     }
 
@@ -150,9 +172,13 @@ fn saturating_release(level: &AtomicU64, bytes: u64) {
 /// finds it full waits for a slot rather than being refused.
 const HOP_AGGREGATE_LOOKUP_QUEUE: usize = 32;
 
-struct HopAggregateLookup {
-    peer_node: String,
-    reply: oneshot::Sender<Arc<HopAggregate>>,
+/// Customers remembered before those without a hop are forgotten.
+const HOLDERS_BEFORE_EVICTION: usize = 1_024;
+
+enum HopAggregateLookup {
+    Peer(String, oneshot::Sender<Arc<HopAggregate>>),
+    /// What one customer's hops hold of the relay's budget.
+    Holder(Uuid, oneshot::Sender<FlowCount>),
 }
 
 /// The aggregates of one relay, keyed by remote peer node identity.
@@ -182,20 +208,30 @@ impl HopAggregates {
     /// the shared bound for the peer cannot be reached, and a stream given a
     /// counter of its own would escape it, so the caller must refuse the hop.
     pub(crate) async fn for_peer(&self, peer_node: &str) -> Option<Arc<HopAggregate>> {
+        self.look_up(|reply| HopAggregateLookup::Peer(peer_node.to_owned(), reply))
+            .await
+    }
+
+    /// The counter of what this customer's hops hold.
+    pub(crate) async fn flow_holder(&self, tenant: Uuid) -> Option<FlowCount> {
+        self.look_up(|reply| HopAggregateLookup::Holder(tenant, reply))
+            .await
+    }
+
+    async fn look_up<T>(
+        &self,
+        lookup: impl FnOnce(oneshot::Sender<T>) -> HopAggregateLookup,
+    ) -> Option<T> {
         let lookups = self.lookups.get_or_init(|| {
             let (lookups, queued) = mpsc::channel(HOP_AGGREGATE_LOOKUP_QUEUE);
             tokio::spawn(run_registry(queued));
             lookups
         });
         let (reply, answer) = oneshot::channel();
-        let lookup = HopAggregateLookup {
-            peer_node: peer_node.to_owned(),
-            reply,
-        };
-        if lookups.send(lookup).await.is_ok()
-            && let Ok(aggregate) = answer.await
+        if lookups.send(lookup(reply)).await.is_ok()
+            && let Ok(found) = answer.await
         {
-            return Some(aggregate);
+            return Some(found);
         }
         if !self.registry_gone_logged.swap(true, Ordering::AcqRel) {
             tracing::warn!(
@@ -209,7 +245,18 @@ impl HopAggregates {
 
 async fn run_registry(mut lookups: mpsc::Receiver<HopAggregateLookup>) {
     let mut map: HashMap<String, Arc<HopAggregate>> = HashMap::new();
-    while let Some(HopAggregateLookup { peer_node, reply }) = lookups.recv().await {
+    let mut holders: HashMap<Uuid, FlowCount> = HashMap::new();
+    while let Some(lookup) = lookups.recv().await {
+        let (peer_node, reply) = match lookup {
+            HopAggregateLookup::Peer(peer_node, reply) => (peer_node, reply),
+            HopAggregateLookup::Holder(tenant, reply) => {
+                if holders.len() >= HOLDERS_BEFORE_EVICTION {
+                    holders.retain(|_, held| held.is_shared());
+                }
+                let _ = reply.send(holders.entry(tenant).or_default().clone());
+                continue;
+            }
+        };
         let aggregate = match map.get(&peer_node) {
             Some(aggregate) => Arc::clone(aggregate),
             None => {

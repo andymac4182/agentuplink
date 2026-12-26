@@ -1902,7 +1902,8 @@ impl PeerRuntime {
         route: &OwnerRoute,
         envelope: RequestEnvelope,
     ) -> Result<PeerExchange, PeerRuntimeError> {
-        self.open_inner(route, envelope, None, None, false).await
+        self.open_inner(route, envelope, None, None, PeerHttpOffer::default())
+            .await
     }
 
     /// Open one request through the ordinary validation/readiness path while
@@ -1923,7 +1924,7 @@ impl PeerRuntime {
             envelope,
             diagnostic,
             Some((barrier, scope, budget)),
-            false,
+            PeerHttpOffer::default(),
         )
         .await
     }
@@ -1932,15 +1933,15 @@ impl PeerRuntime {
     ///
     /// The observer is scoped to this call and does not alter admission,
     /// deadlines, cancellation, or transport error classification.
-    /// `body_zstd` asks the owner to use BODY_ZSTD records on this stream.
+    /// `offer` is what this relay supports for a forwarded HTTP request.
     pub async fn open_with_diagnostics(
         &self,
         route: &OwnerRoute,
         envelope: RequestEnvelope,
         diagnostic: &PeerOpenDiagnostic,
-        body_zstd: bool,
+        offer: PeerHttpOffer,
     ) -> Result<PeerExchange, PeerRuntimeError> {
-        self.open_inner(route, envelope, Some(diagnostic), None, body_zstd)
+        self.open_inner(route, envelope, Some(diagnostic), None, offer)
             .await
     }
 
@@ -1950,7 +1951,7 @@ impl PeerRuntime {
         envelope: RequestEnvelope,
         diagnostic: Option<&PeerOpenDiagnostic>,
         admission_barrier: Option<(&PeerAdmissionBarrier, PeerAdmissionScope, Duration)>,
-        body_zstd: bool,
+        offer: PeerHttpOffer,
     ) -> Result<PeerExchange, PeerRuntimeError> {
         if let Some(diagnostic) = diagnostic {
             diagnostic.set_runtime_stage(PeerOpenDiagnosticStage::Validation);
@@ -1996,9 +1997,7 @@ impl PeerRuntime {
             .header("content-type", "application/octet-stream")
             .body(())
             .map_err(|_| PeerRuntimeError::Closed)?;
-        if body_zstd {
-            set_body_zstd(request.headers_mut());
-        }
+        offer.set(request.headers_mut());
         let readiness_target = PeerRouteTarget::from_verified_binding(binding);
         // A route the refresh pass currently excuses as absent is not
         // routable (E1-14).  Answer at once instead of spending the peer
@@ -2210,7 +2209,7 @@ impl PeerRuntime {
     ) -> Result<Vec<u8>, PeerRuntimeError> {
         let framed_body = frame_consumer_unary_body(body)?;
         let exchange = self
-            .open_inner(route, envelope, diagnostic, None, false)
+            .open_inner(route, envelope, diagnostic, None, PeerHttpOffer::default())
             .await?;
         let (mut send, mut recv) = exchange.split();
         if let Some(diagnostic) = diagnostic {
@@ -2559,6 +2558,11 @@ pub struct PeerExchangeRecv {
 }
 
 impl PeerExchangeRecv {
+    /// See [`PeerClientRecv::raise_window`].
+    pub(crate) fn raise_window(&self, bytes: usize) {
+        self.recv.raise_window(bytes);
+    }
+
     /// Check the same peer trust edge as the receive path after a public
     /// admission paused for an authority read.
     pub(crate) fn admission_lost(&self) -> bool {
@@ -2901,6 +2905,45 @@ impl PeerBodyZstd {
     }
 }
 
+/// On a forwarded HTTP request, and on its answer: how far this relay lets
+/// the hop's windows grow, as one [`tunnel_protocol::flow`] offer. An older
+/// relay ignores it and answers without it.
+pub(crate) const PEER_FLOW_HEADER: &str = "x-agent-tunnel-flow";
+
+/// What one relay offers the other for a forwarded HTTP request.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PeerHttpOffer {
+    /// Use BODY_ZSTD records on this stream.
+    pub body_zstd: bool,
+    /// The largest window to grow to, in MiB, or 0.
+    pub flow_mib: u64,
+}
+
+impl PeerHttpOffer {
+    fn set(self, headers: &mut axum::http::HeaderMap) {
+        if self.body_zstd {
+            set_body_zstd(headers);
+        }
+        if self.flow_mib > 0
+            && let Ok(value) = axum::http::HeaderValue::from_str(
+                &tunnel_protocol::flow::flow_feature(self.flow_mib),
+            )
+        {
+            headers.insert(PEER_FLOW_HEADER, value);
+        }
+    }
+}
+
+/// The largest window, in MiB, that this relay and the other both offer.
+pub(crate) fn negotiated_peer_flow(own_mib: u64, headers: &axum::http::HeaderMap) -> Option<u64> {
+    let offers: Vec<_> = headers
+        .get_all(PEER_FLOW_HEADER)
+        .iter()
+        .map(|value| value.to_str().unwrap_or_default().to_owned())
+        .collect();
+    tunnel_protocol::flow::negotiated_flow(own_mib, &offers)
+}
+
 fn set_body_zstd(headers: &mut axum::http::HeaderMap) {
     headers.insert(
         PEER_BODY_ZSTD_HEADER,
@@ -2927,16 +2970,14 @@ impl InboundPeerSend {
     /// BODY_ZSTD records.
     pub(crate) async fn accept_http_stream(
         &mut self,
-        body_zstd: bool,
+        offer: PeerHttpOffer,
     ) -> Result<(), PeerRuntimeError> {
         let mut response = Response::builder()
             .status(StatusCode::OK)
             .header("content-type", "application/octet-stream")
             .body(())
             .map_err(|_| PeerRuntimeError::Closed)?;
-        if body_zstd {
-            set_body_zstd(response.headers_mut());
-        }
+        offer.set(response.headers_mut());
         self.respond_with_headers(response).await
     }
 
@@ -2993,6 +3034,11 @@ pub struct InboundPeerRecv {
 }
 
 impl InboundPeerRecv {
+    /// See [`PeerServerRecv::raise_window`].
+    pub(crate) fn raise_window(&self, bytes: usize) {
+        self.recv.raise_window(bytes);
+    }
+
     /// Configured peer idle bound. Control heartbeats use a shorter cadence
     /// while retaining this bound for a peer that stops sending anything.
     #[must_use]

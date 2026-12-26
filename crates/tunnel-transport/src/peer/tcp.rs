@@ -39,6 +39,7 @@ use rustls::pki_types::ServerName;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpSocket, TcpStream},
+    sync::watch,
     task::JoinSet,
     time::{Instant, sleep_until, timeout_at},
 };
@@ -56,7 +57,7 @@ use super::{
     PlannedDrainSignal, PlannedDrainStep, SharedPeerPins, StreamLease, body_budget,
     drain_peer_tasks_without_recording_task_errors, join_handle_until, join_handle_until_bounded,
     map_probe_error, spawn_pin_watcher,
-    wire::{H2Body, H2Reply, ServerRx, ServerTx},
+    wire::{H2Body, H2Receive, H2Reply, ServerRx, ServerTx},
 };
 use crate::tls::{TlsIdentity, parse_leaf_identity};
 
@@ -935,7 +936,15 @@ type ClientDriver = Pin<Box<dyn Future<Output = Result<(), PeerTransportError>> 
 pub(super) async fn start_client(
     io: Watched,
     limits: &PeerTransportLimits,
-) -> Result<(h2::client::SendRequest<Bytes>, TcpLink, ClientDriver), PeerTransportError> {
+) -> Result<
+    (
+        h2::client::SendRequest<Bytes>,
+        H2Receive,
+        TcpLink,
+        ClientDriver,
+    ),
+    PeerTransportError,
+> {
     let heard = io.heard.clone();
     let mut builder = h2::client::Builder::new();
     builder
@@ -958,16 +967,65 @@ pub(super) async fn start_client(
     );
     let link = TcpLink::new();
     let driven = link.clone();
+    let (receive, mut windows) = receiving(limits);
+    let streams = limits.max_streams_per_connection;
     let driver = Box::pin(async move {
         let _ended = driven.ended.clone().drop_guard();
-        tokio::select! {
-            biased;
-            () = driven.close.cancelled() => Ok(()),
-            result = connection => result.map_err(connection_error),
-            () = vanished => Err(PeerTransportError::Timeout),
+        tokio::pin!(vanished);
+        loop {
+            tokio::select! {
+                biased;
+                () = driven.close.cancelled() => return Ok(()),
+                result = &mut connection => return result.map_err(connection_error),
+                () = &mut vanished => return Err(PeerTransportError::Timeout),
+                size = windows.next() => {
+                    connection.set_target_window_size(shared_window(size, streams));
+                    windows.told(connection.set_initial_window_size(window(size)).is_ok());
+                }
+            }
         }
     });
-    Ok((sender, link, driver))
+    Ok((sender, receive, link, driver))
+}
+
+/// The windows that the streams of one connection ask for, for its driver.
+struct Windows {
+    wanted: watch::Receiver<usize>,
+    /// The peer still has to answer the change before this one.
+    retry: bool,
+}
+
+/// How long to wait before asking again whether the peer has answered.
+const WINDOW_RETRY: Duration = Duration::from_millis(5);
+
+impl Windows {
+    async fn next(&mut self) -> usize {
+        if self.retry {
+            tokio::time::sleep(WINDOW_RETRY).await;
+        } else if self.wanted.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+        *self.wanted.borrow_and_update()
+    }
+
+    fn told(&mut self, told: bool) {
+        self.retry = !told;
+    }
+}
+
+fn receiving(limits: &PeerTransportLimits) -> (H2Receive, Windows) {
+    let (window, wanted) = watch::channel(limits.stream_window_bytes);
+    let receive = H2Receive {
+        largest: limits.max_chunk_bytes,
+        window: Arc::new(window),
+    };
+    (
+        receive,
+        Windows {
+            wanted,
+            retry: false,
+        },
+    )
 }
 
 fn window(bytes: usize) -> u32 {
@@ -978,11 +1036,14 @@ fn window(bytes: usize) -> u32 {
 /// nobody reads would use it up and hold back all the others. HTTP/3 has no
 /// limit across its streams either.
 fn connection_window(limits: &PeerTransportLimits) -> u32 {
-    window(
-        limits
-            .stream_window_bytes
-            .saturating_mul(limits.max_streams_per_connection),
+    shared_window(
+        limits.stream_window_bytes,
+        limits.max_streams_per_connection,
     )
+}
+
+fn shared_window(stream: usize, streams: usize) -> u32 {
+    window(stream.saturating_mul(streams))
 }
 
 /// The largest DATA frame to receive: never more than one body chunk, which
@@ -1070,6 +1131,7 @@ where
     );
     tokio::pin!(vanished);
     let connection_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (receive, mut windows) = receiving(limits);
     let stream_cancel = cancel.child_token();
     let mut streams = JoinSet::new();
     let mut failure = None;
@@ -1109,7 +1171,7 @@ where
                 let (head, body) = request.into_parts();
                 let stream = PeerServerStream::new(
                     ServerTx::H2(H2Reply::Head(reply)),
-                    ServerRx::H2(Some(H2Body::new(body, limits.max_chunk_bytes))),
+                    ServerRx::H2(Some(H2Body::new(body, receive.clone()))),
                     body_budget(limits, connection_bytes.clone()),
                     Arc::new(StreamLease { _permit: permit }),
                     limits.idle_timeout,
@@ -1125,6 +1187,13 @@ where
                     stream_cancel.child_token(),
                     planned.clone(),
                 ));
+            }
+            size = windows.next() => {
+                connection.set_target_window_size(shared_window(
+                    size,
+                    limits.max_streams_per_connection,
+                ));
+                windows.told(connection.set_initial_window_size(window(size)).is_ok());
             }
             Some(result) = streams.join_next() => match result {
                 Ok(Ok(())) => {}

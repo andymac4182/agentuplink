@@ -5618,6 +5618,9 @@ pub struct RelayHandle {
     peer_fault_diagnostics: PeerFaultDiagnostics,
     http_forward_diagnostics: HttpForwardDiagnostics,
     http_hop_aggregates: crate::http::forward::HopAggregates,
+    /// What the whole relay may promise above first windows.
+    flow_budget: tunnel_protocol::flow::FlowBudget,
+    flow_window_mib: u64,
     actor_completion: ActorCompletion,
     maintenance_completion: ActorCompletion,
     background_failure: Arc<AtomicBool>,
@@ -5866,6 +5869,7 @@ impl RelayHandle {
         let actor_completion_on_drop = CompletionOnDrop::actor(actor_completion.clone());
         let maintenance_completion_on_drop =
             CompletionOnDrop::maintenance(maintenance_completion.clone());
+        let wide_credit = http_stream::WideCredit::new(options.limits.http_wide_credit_mib);
         let mut handle = Self {
             tx: tx.clone(),
             actor_load: actor_load.clone(),
@@ -5878,6 +5882,8 @@ impl RelayHandle {
             peer_fault_diagnostics: PeerFaultDiagnostics::default(),
             http_forward_diagnostics: HttpForwardDiagnostics::default(),
             http_hop_aggregates: crate::http::forward::HopAggregates::default(),
+            flow_budget: wide_credit.budget(),
+            flow_window_mib: options.limits.http_flow_window_mib,
             actor_completion: actor_completion.clone(),
             maintenance_completion: maintenance_completion.clone(),
             background_failure: background_failure.clone(),
@@ -5891,7 +5897,6 @@ impl RelayHandle {
             #[cfg(test)]
             owner_backlog: owner_backlog.clone(),
         };
-        let wide_credit = http_stream::WideCredit::new(options.limits.http_wide_credit_mib);
         let actor = RelayActor {
             #[cfg(test)]
             dispatch_race_delay: None,
@@ -6586,6 +6591,24 @@ impl RelayHandle {
     /// The per-peer aggregate bounds shared by this relay's HTTP peer hops.
     pub(crate) fn http_hop_aggregates(&self) -> &crate::http::forward::HopAggregates {
         &self.http_hop_aggregates
+    }
+
+    /// How far this relay offers to grow a transfer's window, in MiB, or 0.
+    pub(crate) const fn flow_window_mib(&self) -> u64 {
+        self.flow_window_mib
+    }
+
+    /// Growing windows for one hop to another relay.
+    pub(crate) async fn hop_flow(
+        &self,
+        mib: Option<u64>,
+        tenant: Uuid,
+    ) -> Option<crate::http::forward::HopFlow> {
+        Some(crate::http::forward::HopFlow {
+            maximum: mib? * 1024 * 1024,
+            budget: self.flow_budget.clone(),
+            holder: self.http_hop_aggregates.flow_holder(tenant).await?,
+        })
     }
 
     /// Close one consumer stream, carrying the typed first cause the calling

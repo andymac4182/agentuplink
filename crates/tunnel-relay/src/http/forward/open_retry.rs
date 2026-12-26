@@ -34,6 +34,8 @@ pub(super) enum Opened {
         aggregate: Arc<HopAggregate>,
         /// Both relays agreed on BODY_ZSTD records for this hop.
         body_zstd: bool,
+        /// Set when both relays offered windows that grow.
+        flow: Option<HopFlow>,
     },
 }
 
@@ -137,6 +139,10 @@ pub(super) async fn open_exchange(
         return Err(OpenRefusal::Peer(error));
     };
     let ask_body_zstd = prepared.export.body_zstd && state.limits.http_body_zstd;
+    let offer = PeerHttpOffer {
+        body_zstd: ask_body_zstd,
+        flow_mib: state.handle.flow_window_mib(),
+    };
     let open = open_remote_http_admission(
         &peer,
         &route,
@@ -144,20 +150,23 @@ pub(super) async fn open_exchange(
         bearer_token,
         request_id.clone(),
         fault.diagnostic(),
-        ask_body_zstd,
+        offer,
     );
     match timeout(state.limits.operation_timeout, open).await {
-        Ok(Ok((admission, body_zstd))) => {
+        Ok(Ok((admission, body_zstd, flow_mib))) => {
             fault.mark(PeerOpenDiagnosticStage::Body);
             state.handle.http_forward_diagnostics().body_zstd().hop(
                 HopOutcome::at_ingress(ask_body_zstd, body_zstd),
                 &request_id,
             );
+            let tenant = prepared.scope.tenant_id;
+            let flow = state.handle.hop_flow(flow_mib, tenant).await;
             Ok(Opened::Remote {
                 admission: Box::new(admission),
                 request_id,
                 aggregate,
                 body_zstd: ask_body_zstd && body_zstd == PeerBodyZstd::V1,
+                flow,
             })
         }
         Ok(Err(error)) => {

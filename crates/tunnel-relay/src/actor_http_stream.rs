@@ -256,6 +256,10 @@ impl WideCredit {
         Self(FlowBudget::new((mib as u64).saturating_mul(1024 * 1024)))
     }
 
+    pub(super) fn budget(&self) -> FlowBudget {
+        self.0.clone()
+    }
+
     /// The part of a window that is charged.
     pub(super) fn above_standard(window: usize) -> usize {
         window.saturating_sub(HttpWindow::Standard.bytes())

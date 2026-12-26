@@ -13,8 +13,11 @@
 //! * refusing one because every stream place is taken resets it with
 //!   [`BUSY`]. It was not dispatched either, and the connection stays good.
 
+use std::sync::Arc;
+
 use bytes::{Buf, Bytes};
 use http::Response;
+use tokio::sync::watch;
 
 use super::{
     ClientRecvStream, ClientSendStream, PeerTransportError, ServerRecvStream, ServerSendStream,
@@ -76,21 +79,44 @@ async fn send_h2(
     Ok(())
 }
 
+/// How one HTTP/2 connection receives bodies.
+#[derive(Clone)]
+pub(super) struct H2Receive {
+    /// The largest piece of a body to hand to a caller.
+    pub(super) largest: usize,
+    /// The largest window that any stream of the connection has asked for.
+    /// Its driver tells the peer.
+    pub(super) window: Arc<watch::Sender<usize>>,
+}
+
 /// The body of an HTTP/2 message, in pieces a caller accepts. A peer may send
 /// frames of 16 KiB whatever this side's largest chunk is.
 pub(super) struct H2Body {
     stream: h2::RecvStream,
     rest: Bytes,
-    largest: usize,
+    receive: H2Receive,
 }
 
 impl H2Body {
-    pub(super) const fn new(stream: h2::RecvStream, largest: usize) -> Self {
+    pub(super) const fn new(stream: h2::RecvStream, receive: H2Receive) -> Self {
         Self {
             stream,
             rest: Bytes::new(),
-            largest,
+            receive,
         }
+    }
+
+    /// Let the peer keep this many bytes on the way. HTTP/2 announces one
+    /// window for every stream. What a stream may really send is up to the
+    /// credit above it.
+    fn raise_window(&self, bytes: usize) {
+        self.receive.window.send_if_modified(|window| {
+            let raised = bytes > *window;
+            if raised {
+                *window = bytes.checked_next_power_of_two().unwrap_or(bytes);
+            }
+            raised
+        });
     }
 
     async fn next(&mut self) -> Result<Option<Bytes>, PeerTransportError> {
@@ -100,7 +126,10 @@ impl H2Body {
             };
             self.rest = part;
         }
-        Ok(Some(self.rest.split_to(self.rest.len().min(self.largest))))
+        Ok(Some(
+            self.rest
+                .split_to(self.rest.len().min(self.receive.largest)),
+        ))
     }
 }
 
@@ -156,8 +185,7 @@ impl ClientTx {
 
 /// The receive half of an HTTP/2 request: its head, then its body.
 pub(super) enum H2Response {
-    /// The answer to come, and the largest chunk of its body to hand on.
-    Head(h2::client::ResponseFuture, usize),
+    Head(h2::client::ResponseFuture, H2Receive),
     Body(H2Body),
     Ended,
 }
@@ -175,14 +203,14 @@ impl ClientRx {
                 .await
                 .map_err(classify_client_stream_error),
             Self::H2(response) => {
-                let H2Response::Head(head, largest) = response else {
+                let H2Response::Head(head, receive) = response else {
                     return Err(ended());
                 };
                 let (head, body) = head
                     .await
                     .map_err(|error| classify_h2_error(&error))?
                     .into_parts();
-                *response = H2Response::Body(H2Body::new(body, *largest));
+                *response = H2Response::Body(H2Body::new(body, receive.clone()));
                 Ok(Response::from_parts(head, ()))
             }
         }
@@ -197,6 +225,13 @@ impl ClientRx {
                 .map(|mut chunk| chunk.copy_to_bytes(chunk.remaining()))),
             Self::H2(H2Response::Body(body)) => body.next().await,
             Self::H2(_) => Err(ended()),
+        }
+    }
+
+    /// See [`H2Body::raise_window`]. HTTP/3 sets its own windows.
+    pub(super) fn raise_window(&self, bytes: usize) {
+        if let Self::H2(H2Response::Body(body)) = self {
+            body.raise_window(bytes);
         }
     }
 
@@ -311,6 +346,13 @@ impl ServerRx {
                 .map(|mut chunk| chunk.copy_to_bytes(chunk.remaining()))),
             Self::H2(Some(body)) => body.next().await.map_err(server_h2_error),
             Self::H2(None) => Err(ended()),
+        }
+    }
+
+    /// As [`ClientRx::raise_window`].
+    pub(super) fn raise_window(&self, bytes: usize) {
+        if let Self::H2(Some(body)) = self {
+            body.raise_window(bytes);
         }
     }
 

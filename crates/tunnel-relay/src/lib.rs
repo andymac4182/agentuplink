@@ -102,8 +102,8 @@ pub use peer_runtime::peer_readiness::{
     PeerReadiness, PeerReadinessError, PeerReadinessSnapshot, PeerRouteReadiness, PeerRouteTarget,
 };
 pub use peer_runtime::{
-    InboundPeerRequest, PeerBindingProvider, PeerIngressHandler, PeerOpenDiagnosticStage,
-    PeerRuntime, PeerRuntimeError,
+    InboundPeerRequest, PeerBindingProvider, PeerHttpOffer, PeerIngressHandler,
+    PeerOpenDiagnosticStage, PeerRuntime, PeerRuntimeError,
 };
 pub use peer_transport_diagnostics::{
     PeerTransportDiagnosticEventSnapshot, PeerTransportDiagnosticOutcome,

@@ -1507,6 +1507,12 @@ pub struct PeerServerRecv {
 }
 
 impl PeerServerRecv {
+    /// Let the peer keep this many bytes of the stream on the way. The caller
+    /// bounds what it may really send. Only the TCP carriers follow it.
+    pub fn raise_window(&self, bytes: usize) {
+        self.inner.raise_window(bytes);
+    }
+
     /// Configured idle bound for this peer's request body.
     #[must_use]
     pub fn idle_timeout(&self) -> Duration {
@@ -1794,6 +1800,11 @@ pub struct PeerClientRecv {
 }
 
 impl PeerClientRecv {
+    /// As [`PeerServerRecv::raise_window`].
+    pub fn raise_window(&self, bytes: usize) {
+        self.inner.raise_window(bytes);
+    }
+
     /// The configured peer idle bound applied to each read of this stream.
     #[must_use]
     pub fn idle_timeout(&self) -> Duration {
@@ -1992,8 +2003,7 @@ enum RequestSender {
     },
     Http2 {
         sender: h2::client::SendRequest<Bytes>,
-        /// The largest body chunk to hand to a caller.
-        largest: usize,
+        receive: wire::H2Receive,
     },
 }
 
@@ -2018,13 +2028,13 @@ impl RequestSender {
                 let (send, recv) = stream.split();
                 Ok((ClientTx::H3(send), ClientRx::H3(recv)))
             }
-            Self::Http2 { sender, largest } => {
+            Self::Http2 { sender, receive } => {
                 let classify = |error| wire::classify_h2_error(&error);
                 let mut sender = sender.clone().ready().await.map_err(classify)?;
                 let (response, send) = sender.send_request(request, false).map_err(classify)?;
                 Ok((
                     ClientTx::H2(send),
-                    ClientRx::H2(H2Response::Head(response, *largest)),
+                    ClientRx::H2(H2Response::Head(response, receive.clone())),
                 ))
             }
         }
@@ -3686,7 +3696,7 @@ impl PeerClient {
             .snapshot()
             .verify(&identity)
             .map_err(map_probe_error)?;
-        let (sender, link, driver) =
+        let (sender, receive, link, driver) =
             with_checkout_deadline(&self.cancel, deadline, tcp::start_client(io, &self.limits))
                 .await??;
         let cancel = connection_cancel.clone();
@@ -3705,10 +3715,7 @@ impl PeerClient {
         Ok(Dialed {
             link: PeerLink::Tcp(link),
             identity,
-            sender: RequestSender::Http2 {
-                sender,
-                largest: self.limits.max_chunk_bytes,
-            },
+            sender: RequestSender::Http2 { sender, receive },
             driver_task,
         })
     }

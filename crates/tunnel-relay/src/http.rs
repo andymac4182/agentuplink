@@ -533,8 +533,8 @@ use crate::{
     },
     peer_runtime::{
         InboundPeerRequest, OWNER_NOT_READY_RETRY_AFTER_MS, PeerExchangeRecv, PeerExchangeSend,
-        PeerIngressHandler, PeerOpenDiagnostic, PeerOpenDiagnosticStage, PeerRuntime,
-        PeerRuntimeError, STREAM_LIMIT_RETRY_AFTER_MS, device_authentication_context,
+        PeerHttpOffer, PeerIngressHandler, PeerOpenDiagnostic, PeerOpenDiagnosticStage,
+        PeerRuntime, PeerRuntimeError, STREAM_LIMIT_RETRY_AFTER_MS, device_authentication_context,
         forwarded_consumer_bearer,
     },
     peer_transport_diagnostics::{PeerTransportDiagnosticOutcome, PeerTransportDiagnosticRole},
@@ -1603,7 +1603,7 @@ async fn open_remote_consumer_admission(
         )
         .await?
     } else {
-        peer.open_with_diagnostics(route, envelope, diagnostic, false)
+        peer.open_with_diagnostics(route, envelope, diagnostic, PeerHttpOffer::default())
             .await?
     };
     let (send, recv) = exchange.split();
