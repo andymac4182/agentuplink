@@ -400,6 +400,7 @@ same in `x-t3-relay-error` for T3 Code:
 | 403 | `other_origin` | Another site sent the request with a person's cookie |
 | 504 | `device_timeout` | The device did not answer in time |
 | 503 | `busy` | A share is used up; `retry-after` is set |
+| 408 | `client_stalled` | The request came too slowly while others waited for [its place](#when-no-place-is-left); `retry-after` is set |
 
 An unknown name and an offline device are deliberately the same answer.
 
@@ -784,6 +785,21 @@ share when a connector has enrolled from there, and against one small share for
 all other networks when none has. Once the key is proved, the socket counts
 against neither, nor against its address, so a site may have any number of
 machines behind one address.
+
+#### When no place is left
+
+A client can hold a place without using it: it starts an upload and stops, or asks for a file and doesn't read it.
+That is fine while there are others. When a request finds none, such a place goes to it at once:
+
+- It has to be the client's turn, to send more or to read more. Whoever waits for the service is left alone, as with a
+  chat, an event stream, a WebSocket or a long question.
+- First those go whose client did nothing for three seconds, or less than 8 KiB a second. So on a full device a client
+  with a link below 64 kbit/s can lose its place in the middle of a big transfer.
+- After them, one of a site that has four places at the device or more, and more than the one that asks. A site is an
+  IPv4 address or an IPv6 /48. A site with eight places or more gets nobody else's.
+
+Whoever loses a place gets 408 `client_stalled`, or an answer that breaks off. Many sites that each have few places
+and keep moving can still fill a device.
 
 Connectors are devices of the relay and count against its `max_devices`. On a
 relay with other devices they can have three quarters of it.
