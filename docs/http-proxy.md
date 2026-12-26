@@ -212,6 +212,11 @@ above. Use `set-grant` separately for each user, device and service. A group
 never grants access. An existing direct-only service can stay in place while
 you register a new shared service on each client.
 
+Give every service record in a group the same `proxy_options` and
+`http_body_zstd`. The relay does not compare them when it picks an exit, so a
+call that one member allows can be refused by another. Let callers use a new
+setting only once every member has it.
+
 To address the group, replace the direct exit-node selector with
 `X-Exit-Node-Group-ID`. Keep the same service ID and the same TLS settings.
 

@@ -326,7 +326,7 @@ They carry identifiers, counters, durations and the cause's code and bounded mes
 
 **Filler on rotation candidates (M6-C824).** Every `connect-status` event carries `candidate_warm`: `ramps_started`, `ramps_finished`, `ramps_slow` (finished early because rounds became slow), `largest_round` (bytes) and the filler `bytes_sent` and `bytes_received` in this session. A change in it alone does not print an event. The supervisor's `status` answer carries the same object as `session.candidate_warm`. Both are additive within schema version 1. See `ROTATE_WARM` in [protocol.md](protocol.md#control-messages).
 
-**Compressed HTTP bodies (M6-C847).** The exit offers `http-body-zstd-v1` unless `limits.http_body_zstd = false`. The offer alone compresses nothing: the relay must select the feature, and then mark each stream of a service that opted in. After a zstd security advisory, set the limit to false and restart the exit; its decompressor is then never used.
+**Compressed HTTP bodies (M6-C867).** The exit offers `http-body-zstd-v1` unless `limits.http_body_zstd = false`. The offer alone compresses nothing: the relay must select the feature, and then mark each stream of a service that opted in. After a zstd security advisory, set the limit to false and restart the exit; its decompressor is then never used.
 
 Every `connect-status` event carries `http_body_zstd`, and the supervisor's `status` answer carries the same object as `session.http_body_zstd`. Both are additive within schema version 1.
 

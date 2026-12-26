@@ -4830,7 +4830,7 @@ struct RecoveryRuntime {
     local_closed: Option<RecoveryClosed>,
     /// The connector's valid closure record while the control queue has no
     /// place for the `ROTATE_PREPARE` that answers it.  The maintenance tick
-    /// tries again (task row M6-C835).
+    /// tries again (task row M6-C855).
     unanswered_closure: Option<Box<RecoveryClosed>>,
     /// Where this attempt is in the closure, candidate, READY and retry
     /// handshake.  Changed only by [`RecoveryProgress::on_event`].

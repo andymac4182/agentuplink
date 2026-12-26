@@ -2153,7 +2153,7 @@ peer-fault series count only what the relay's diagnostics already record.
 
 ### Compressed HTTP bodies
 
-[HTTP proxy services can opt in](http-proxy.md#compress-bodies-inside-the-tunnel) to compressed bodies on the tunnel leg (M6-C833). Read there first which services must not. The relay's series, all prefixed `tunnel_relay_http_body_zstd_`:
+[HTTP proxy services can opt in](http-proxy.md#compress-bodies-inside-the-tunnel) to compressed bodies on the tunnel leg (M6-C867). Read there first which services must not. The relay's series, all prefixed `tunnel_relay_http_body_zstd_`:
 
 | Series | Counts |
 | --- | --- |

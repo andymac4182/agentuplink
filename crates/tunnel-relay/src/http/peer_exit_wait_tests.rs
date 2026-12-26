@@ -1,5 +1,5 @@
 //! Proxy calls that waited for a slot on this ingress and then found that the
-//! owner, another relay, takes no new call for a moment (task row M6-C842).
+//! owner, another relay, takes no new call for a moment (task row M6-C862).
 //!
 //! The two relays are those of the parent module. This adds a proxy route to
 //! the ingress whose request slots the test holds. The test is the exit, as in

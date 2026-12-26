@@ -397,7 +397,7 @@ async fn agree_on_closures(
 
 /// The owner loses the old connection after the exit has answered ABORT. It
 /// then never sends its final ABORTED, and its recovery names both
-/// connections of the attempt (task row M6-C837).
+/// connections of the attempt (task row M6-C857).
 #[tokio::test]
 async fn a_loss_during_an_abort_can_recover() {
     for candidate_closed_first in [false, true] {

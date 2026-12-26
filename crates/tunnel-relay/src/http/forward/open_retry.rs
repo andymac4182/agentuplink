@@ -1,5 +1,5 @@
 //! The OPEN of a forwarded call, and the further tries of a call that waited
-//! for a full exit (task row M6-C842).
+//! for a full exit (task row M6-C862).
 //!
 //! In a data rotation the owner holds only a few new OPENs, and in a data
 //! recovery none. It refuses the others at once and sends nothing for them. A

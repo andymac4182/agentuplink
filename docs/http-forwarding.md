@@ -72,7 +72,7 @@ The incremental decoder retains at most one unfinished eight-byte record header,
 
 ### Compressed bodies
 
-`BODY_ZSTD` carries the same body bytes as `BODY`, compressed. A stream uses it only when both ends agreed to it at OPEN ([negotiation](protocol.md#compressed-http-bodies-m6-c847)). On any other stream it is an unknown kind and ends the call with `HTTP_BAD_RECORD`.
+`BODY_ZSTD` carries the same body bytes as `BODY`, compressed. A stream uses it only when both ends agreed to it at OPEN ([negotiation](protocol.md#compressed-http-bodies-m6-c867)). On any other stream it is an unknown kind and ends the call with `HTTP_BAD_RECORD`.
 
 Each record stands alone: it is one zstd frame of 512 to 16,384 original bytes, with no history from earlier records. Heads are never compressed. The header must satisfy all three rules before any payload is read:
 

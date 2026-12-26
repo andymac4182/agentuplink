@@ -1,5 +1,5 @@
 //! Proxy calls that waited for a slot and then found that the exit takes no
-//! new call for a moment (task row M6-C842), for exits on this relay. The
+//! new call for a moment (task row M6-C862), for exits on this relay. The
 //! peer route has its own tests in `peer_exit_wait_tests`.
 //!
 //! The relay, its proxy route and its owner actor are real. The test is the

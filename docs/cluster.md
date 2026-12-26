@@ -398,7 +398,7 @@ private profile header never comes from the client. Upgrade the cluster as
 a unit. An old owner cannot acknowledge this profile, so admission fails
 before any 9P request crosses the peer link.
 
-A forwarded HTTP stream can carry [compressed bodies](protocol.md#compressed-http-bodies-m6-c828)
+A forwarded HTTP stream can carry [compressed bodies](protocol.md#compressed-http-bodies-m6-c867)
 only when both relays agree. The ingress asks with the private header
 `x-agent-tunnel-body-zstd: v1`. The owner checks its own catalog record and
 device session, and answers `200` with the same header when it adds the marker

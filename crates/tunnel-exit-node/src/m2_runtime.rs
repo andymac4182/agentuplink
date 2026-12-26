@@ -10441,7 +10441,7 @@ impl M2Actor {
     /// leaves the phase alone so this runtime can release the old carrier.
     /// It sends no `ROTATE_RETIRED`, also for a RETIRE that had to wait: that
     /// reply would come after the deadline, where an owner from before
-    /// M6-C840 ends the session.  The owner completes the attempt without it.
+    /// M6-C860 ends the session.  The owner completes the attempt without it.
     async fn force_retire_at_overlap_deadline(&mut self) -> Result<(), ClientError> {
         let Some(attempt) = self.rotation.status().attempt else {
             return Ok(());
@@ -24944,7 +24944,7 @@ mod tests {
             .await
             .expect("the owner's ABORT settles the crossed attempt");
         assert_eq!(actor.rotation.phase(), RotationPhase::Aborting);
-        // Kept until the final ABORTED (task row M6-C837).
+        // Kept until the final ABORTED (task row M6-C857).
         assert!(actor.pending_candidate_close.is_some());
         let aborted = drain_control_messages(&mut control_receiver)
             .into_iter()
@@ -25200,7 +25200,7 @@ mod tests {
             Admission::Frozen,
             "from ABORT to the final ABORTED the attempt is frozen as before"
         );
-        // Kept until the final ABORTED (task row M6-C837).
+        // Kept until the final ABORTED (task row M6-C857).
         assert!(actor.pending_candidate_close.is_some());
         let late = test_open(3);
         actor
@@ -25665,7 +25665,7 @@ mod tests {
 
     /// Handle `message` while the control queue is full. The reply waits in
     /// the bounded spill and is sent once when the writer catches up.
-    async fn m6c834_reply_past_a_full_queue(
+    async fn m6c854_reply_past_a_full_queue(
         actor: &mut M2Actor,
         control: &mut mpsc::Receiver<crate::QueuedMessage>,
         message: ControlMessage,
@@ -25692,14 +25692,14 @@ mod tests {
         replies.remove(0)
     }
 
-    /// Task row M6-C834: every phase reply of the exit survives a full
+    /// Task row M6-C854: every phase reply of the exit survives a full
     /// control queue, so the relay is never left waiting for one.
     #[tokio::test]
-    async fn m6c834_rotation_replies_survive_a_full_control_queue() {
+    async fn m6c854_rotation_replies_survive_a_full_control_queue() {
         let (mut actor, attempt, old, mut control, _candidate) = m6c195_draining_actor(vec![]);
         let empty = FenceSnapshot::new("snapshot", vec![]);
         let digest = empty.digest().expect("digest");
-        let reply = m6c834_reply_past_a_full_queue(
+        let reply = m6c854_reply_past_a_full_queue(
             &mut actor,
             &mut control,
             ControlMessage::RotateFrozen(RotateFrozen {
@@ -25732,7 +25732,7 @@ mod tests {
             fence_digest: digest.clone(),
             direction,
         };
-        let reply = m6c834_reply_past_a_full_queue(
+        let reply = m6c854_reply_past_a_full_queue(
             &mut actor,
             &mut control,
             ControlMessage::RotateCommit(RotateCommit {
@@ -25752,7 +25752,7 @@ mod tests {
         };
         // The old writer has stopped, so its closure is confirmed at once.
         drop(old);
-        let reply = m6c834_reply_past_a_full_queue(
+        let reply = m6c854_reply_past_a_full_queue(
             &mut actor,
             &mut control,
             ControlMessage::RotateRetire(RotateRetire {
@@ -25770,7 +25770,7 @@ mod tests {
     /// handover is read. A FIN that is waiting must not go to the missing
     /// connection, and the RECOVERY_BEGIN after it must find every other
     /// connection released.
-    async fn m6c834_end_read_after_the_loss(
+    async fn m6c854_end_read_after_the_loss(
         mut actor: M2Actor,
         active: CarrierKey,
         end: ControlMessage,
@@ -25814,7 +25814,7 @@ mod tests {
             .await
             .expect("a second report of the same loss");
         assert!(drain_control_messages(&mut control).is_empty());
-        let successor = CarrierKey::new(active.generation + 2, "m6c834-successor");
+        let successor = CarrierKey::new(active.generation + 2, "m6c854-successor");
         c274_begin_recovery(&mut actor, &active, &successor).await;
         let _receiver = c274_finish_recovery(&mut actor, &successor).await;
         assert_eq!(actor.admission, Admission::Open);
@@ -25822,7 +25822,7 @@ mod tests {
     }
 
     /// A connector that has answered RETIRE, and the COMPLETE it waits for.
-    async fn m6c834_retired_actor() -> (
+    async fn m6c854_retired_actor() -> (
         M2Actor,
         CarrierKey,
         RotateComplete,
@@ -25859,20 +25859,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn m6c834_a_complete_read_after_the_loss_lets_recovery_begin() {
-        let (actor, active, complete, candidate, control) = m6c834_retired_actor().await;
+    async fn m6c854_a_complete_read_after_the_loss_lets_recovery_begin() {
+        let (actor, active, complete, candidate, control) = m6c854_retired_actor().await;
         drop(candidate);
         let end = ControlMessage::RotateComplete(complete);
-        m6c834_end_read_after_the_loss(actor, active, end, control).await;
+        m6c854_end_read_after_the_loss(actor, active, end, control).await;
     }
 
-    /// Task row M6-C835: a COMPLETE past the attempt's deadline ends the
+    /// Task row M6-C855: a COMPLETE past the attempt's deadline ends the
     /// attempt once, and only with the right identity and reply target.
     #[tokio::test]
-    async fn m6c835_a_complete_past_the_deadline_keeps_the_session() {
+    async fn m6c855_a_complete_past_the_deadline_keeps_the_session() {
         for forced in [false, true] {
             let (mut actor, active, mut complete, _candidate, _control) =
-                m6c834_retired_actor().await;
+                m6c854_retired_actor().await;
             complete.forced = forced;
             cross_overlap_deadline_and_grace(&mut actor);
             actor.handle_rotation_deadline().await.expect("a tick");
@@ -25909,7 +25909,7 @@ mod tests {
 
             // The next rotation starts as usual.
             let (_attempt, candidate_key, _receiver) =
-                c274_prepare_rotation(&mut actor, "m6c835").await;
+                c274_prepare_rotation(&mut actor, "m6c855").await;
             assert!(candidate_key.generation > active.generation);
         }
     }
@@ -25917,7 +25917,7 @@ mod tests {
     /// The owner forces the retirement of a connector that never answered
     /// RETIRE. Its COMPLETE always comes after the deadline.
     #[tokio::test]
-    async fn m6c835_a_forced_complete_without_retired_keeps_the_session() {
+    async fn m6c855_a_forced_complete_without_retired_keeps_the_session() {
         let (mut actor, attempt, active, old_closed, _old, _candidate, _control) =
             retiring_connector_actor().await;
         // The journal exists from PREPARE on in a real session.
@@ -25950,7 +25950,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn m6c834_a_final_aborted_read_after_the_loss_lets_recovery_begin() {
+    async fn m6c854_a_final_aborted_read_after_the_loss_lets_recovery_begin() {
         let (mut actor, attempt, old, mut control, candidate) = m6c195_draining_actor(vec![1]);
         actor.streams.insert(1, test_stream());
         let active = actor.active.key.clone();
@@ -25980,7 +25980,7 @@ mod tests {
             reason: aborted.reason,
             closed_connection_id: attempt.new_connection_id,
         });
-        m6c834_end_read_after_the_loss(actor, active, end, control).await;
+        m6c854_end_read_after_the_loss(actor, active, end, control).await;
     }
 
     /// A drain proof can cross the owner's ABORT on the control connection.
