@@ -36,7 +36,7 @@ def check_namespace(mode):
     status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines())
     require(int(status["CapEff"], 16) == 0 and int(status["NoNewPrivs"]) == 1,
             "The load process still has privileges")
-    expected = LINKS + (EXTRA_LINKS if mode == "access" else ())
+    expected = LINKS[:1] if mode == "direct" else LINKS + (EXTRA_LINKS if mode == "access" else ())
     links = query("ip", "-j", "addr", "show")
     # Some kernels create empty fallback tunnels even with --network none.
     # Only ignore these if down and unnumbered.
@@ -83,15 +83,16 @@ def check_queue(options, mode, direction):
 
 
 def counters(mode):
-    stats = {}
-    devices = [("aubuf", "toRelay")] if mode == "access" else [("aubuf", "")]
+    keys = ("bytes", "packets", "drops", "overlimits", "requeues")
+    stats = dict.fromkeys(keys, 0) if mode == "direct" else {}
+    devices = {"access": [("aubuf", "toRelay")], "direct": []}.get(mode, [("aubuf", "")])
     if mode == "access":
         devices.append(("auback", "toExit"))
     for device, direction in devices:
         queues = query("tc", "-j", "-s", "qdisc", "show", "dev", device)
         netem, = [q for q in queues if q["kind"] == "netem" and q["handle"] == "10:"]
         check_queue(netem["options"], mode, direction)
-        for key in ("bytes", "packets", "drops", "overlimits", "requeues"):
+        for key in keys:
             stats[key] = stats.get(key, 0) + netem[key]
             if direction:
                 stats[f"{direction}_{key}"] = netem[key]
@@ -114,7 +115,7 @@ def counters(mode):
     return stats
 
 
-def echo_samples(port, protocol, *, allow_loss):
+def echo_samples(port, protocol, *, allow_loss, delayed=True):
     tcp = protocol == socket.SOCK_STREAM
     samples = []
     with socket.socket(type=protocol) as listener, socket.socket(type=protocol) as client:
@@ -150,7 +151,7 @@ def echo_samples(port, protocol, *, allow_loss):
                 if len(samples) == 3:
                     break
     observed = median(samples) if samples else 0
-    ok = 195 <= observed <= 260 if port in (PORT, CALLER_PORT) else 0 < observed < 20
+    ok = 195 <= observed <= 260 if delayed and port in (PORT, CALLER_PORT) else 0 < observed < 20
     require(len(samples) == 3 and ok, "Check the delayed and undelayed echo round trips")
     return samples
 
@@ -199,7 +200,7 @@ def calibrate(mode):
                        *(((CALLER_PORT, "Caller"),) if mode == "far" else ())):
         for kind, protocol in (("udp", socket.SOCK_DGRAM), ("tcp", socket.SOCK_STREAM)):
             timings[kind + path + "Ms"] = echo_samples(
-                port, protocol, allow_loss=mode == "loss" and port == PORT)
+                port, protocol, allow_loss=mode == "loss" and port == PORT, delayed=mode != "direct")
     time.sleep(.65)
     if mode == "access":
         timings["toRelayMbitSec"] = measure_rate(True, 20, 1250)

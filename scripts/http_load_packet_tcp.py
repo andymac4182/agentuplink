@@ -14,7 +14,7 @@ from http_load_packet_probe import LOOPBACK, PORT, require
 DIRECTIONS = ("toExit", "toRelay")
 COUNTERS = {"bytes_acked": "ackedBytes", "busy": "busyMs", "rwnd_limited": "receiveLimitedMs",
             "sndbuf_limited": "sendLimitedMs", "retrans": "retransmits"}
-METRICS = (*COUNTERS, "notsent", "cwnd", "mss", "snd_wnd")
+METRICS = (*COUNTERS, "bytes_sent", "notsent", "cwnd", "mss", "snd_wnd")
 MAX_OUTPUT = 128 * 1024
 MAX_PROGRESS_SAMPLES = 220
 
@@ -70,6 +70,20 @@ def read_sample():
                                   stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
     after = time.monotonic_ns()
     return before, after, snapshot(raw)
+
+
+def wire_bytes(before, after):
+    """What the kernel sent on the busiest device connection, exit A's data
+    connection, each way. This has TLS records and retransmissions, not headers."""
+    require(before and before.keys() == after.keys(), "TCP flow set changed")
+    ports = {port for port, _ in before}
+    sent = {port: [after[port, d].get("bytes_sent", 0) - before[port, d].get("bytes_sent", 0) for d in DIRECTIONS]
+            for port in ports if all((port, d) in before for d in DIRECTIONS)}
+    require(len(sent) == len(ports) and min(map(min, sent.values())) >= 0, "Incomplete TCP byte counters")
+    total = sum(map(sum, sent.values()))
+    to_exit, to_relay = sent[max(sent, key=lambda port: sum(sent[port]))]
+    require(to_exit > 0 and to_relay > 0, "No TCP bytes on the data connection")
+    return {"toExit": to_exit, "toRelay": to_relay, "other": total - to_exit - to_relay}
 
 
 def _delta(row, baseline):

@@ -676,3 +676,33 @@ test('counter resets and busy fractions above one reject', async () => {
     await close(server);
   }
 });
+
+test('compression counters are read as differences with every label', async () => {
+  let calls = 0;
+  const family = (name, label, keys, value) => keys.map(key =>
+    `tunnel_relay_http_body_zstd_${name}_total{${label}="${key}"} ${value}\n`).join('');
+  const server = await listen((_request, response) => {
+    const n = ++calls;
+    response.end(SERIES + ['raw_bytes', 'wire_bytes', 'records'].map((name, i) =>
+      family(name, 'direction', ['compress', 'expand'], n * (i + 1))).join('') +
+      family('misses', 'reason', ['little_saving', 'over_ratio', 'compressor_failed', 'unexpected_frame'], 4 * n) +
+      family('untried', 'reason', ['short_body', 'compressed_type', 'short_chunk'], 5 * n) +
+      family('failures', 'reason', ['corrupt', 'local', 'header', 'not_negotiated'], 0) +
+      family('streams', 'outcome', ['selected', 'not_allowed', 'session_off'], 6 * n));
+  });
+  try {
+    const {port} = server.address();
+    const first = await sample(port);
+    const second = await sample(port);
+    second.at = first.at + 1_000;
+    const summary = summarize([first, second]);
+    assert.deepEqual(summary.bodyZstdRawBytes, {compress:1, expand:1});
+    assert.deepEqual(summary.bodyZstdWireBytes, {compress:2, expand:2});
+    assert.equal(summary.bodyZstdMisses.little_saving, 4);
+    assert.equal(summary.bodyZstdUntried.short_body, 5);
+    assert.equal(summary.bodyZstdFailures.corrupt, 0);
+    assert.equal(summary.bodyZstdStreams.selected, 6);
+  } finally {
+    await close(server);
+  }
+});

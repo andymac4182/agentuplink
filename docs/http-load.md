@@ -238,6 +238,8 @@ other suites, replace `post` and the output path. Use `--plan` instead of
 | `far` | 12 | Up to 512 concurrent 64 KiB POSTs with 200 ms of packet delay on the caller leg and on the exit leg, 64 MiB TCP ceilings and a 10 second ramp |
 | `far-bulk` | 24 | The same two delayed legs with 1 MiB uploads and 4 MiB replies |
 | `far-rotate` | 2 | The `far` POSTs over WebSocket and HTTP/2 MASQUE for 335 seconds with a required rotation |
+| `zstd` | 100 | [Compressed bodies off and on](#compare-compressed-bodies-off-and-on), in five pairs, with no delay and with 200 ms on both legs |
+| `zstd-smoke` | 20 | One short pair of each `zstd` case. It checks the fixture and decides nothing |
 
 **Reading the result.** Open `comparison.md` first. A row includes
 all matching trials with one link, payload, concurrency and transport.
@@ -358,6 +360,56 @@ load option `--device-port 26318` reserves the listener number for
 the packet filter and rejects simultaneous `--tunnel-rtt-ms` delay.
 The TCP ceilings apply only to that namespace. This test exercises
 neither durable disk writes nor the public AWS demo.
+
+### Compare compressed bodies off and on
+
+This test shows what [body compression](http-proxy.md#compress-bodies-inside-the-tunnel) saves and what it costs (M6-C867). It has not been run yet, so there are no results here.
+
+```sh
+bash deploy/docker/build-source-image.sh --component packet-test --tag agentuplink-packets:local
+python3 -IB scripts/http-load-packets.py zstd-smoke --mtu 1500 --out target/packets-zstd-smoke
+python3 -IB scripts/http-load-packets.py zstd --mtu 1500 --out target/packets-zstd
+```
+
+Keep `--mtu 1500`. The default loopback packet is so large that a new connection carries a whole body at once, which hides the gain on a long link. The timed part of `zstd` takes 33 minutes. Starting and stopping 100 fixtures adds to that: allow 50 to 70 minutes in all, and 5 to 10 for `zstd-smoke`. These totals are estimates. Leave the computer free of other work.
+
+**What differs.** "On" sets `http_body_zstd = true` at the relay and on both service records. "Off" sets both to false. The exits keep their default. Binaries, payloads, calls in flight, link and TCP limits are the same. Off and on run one after the other as a pair. A fixed seed sets the order of links, cases and arms, so `--plan` lists it.
+
+| Case | Request | Reply | In flight |
+| --- | --- | --- | ---: |
+| `small` | none | 256 B | 64 |
+| `json` | 64 KiB of JSON lines | 64 KiB of JSON lines | 32 |
+| `json-1m` | 1 MiB of JSON lines | 1 MiB of JSON lines | 8 |
+| `random` | 64 KiB of random bytes | 64 KiB of random bytes | 32 |
+| `events` | none | 50 events of 160 B, one every 20 ms | 16 |
+
+Each case runs for 10 seconds with no added delay and for 30 seconds with 200 ms on the caller leg and 200 ms on the exit leg. Both use WebSocket.
+
+**The JSON** is synthetic. Each line has an ID, a time, a user, 8 to 35 words, a score and tags. It shrinks **3.05 times** with zstd level 1 in pieces of 16 KiB, which is how the tunnel compresses. That is a saving of 67%. A unit test checks the ratio. Your own content can shrink more or less. Each call takes a different part of a 4 MiB text, and the parts repeat after more than 10,000 calls. The tunnel compresses each piece alone, so this overlap saves nothing.
+
+**What each trial records** in `summary.csv`:
+
+- `wireToExitBytes`, `wireToRelayBytes`: bytes the kernel sent on exit A's data connection, from `ss`. They include TLS records and anything sent again, but no TCP or IP headers. `wireOtherBytes` is the other three device connections.
+- `uploadBodyBytes`, `replyBodyBytes`: original bytes of the verified calls. Both ends check every byte.
+- `verifiedRps`, `p50Ms`, `p99Ms`, `failed`, `refused`, and CPU time per call of the relay and exit A.
+- `eventP50Ms`, `eventP99Ms`: how long after its due time each event reached the caller.
+- `zstd…`: the relay's own counters. In a relay, `compress` is requests and `expand` is replies.
+
+**Proof.** A trial fails with `BODY_ZSTD_MISMATCH` if the counters do not match its arm. "Off" must have no compressed, tried or selected stream. "On" must select every call and refuse no record. It must also compress at least half of the JSON bytes each way, and try the random ones. A case with such a trial is not decided.
+
+**Limits.** These were fixed before the first run. Do not change them after reading a result. Each is a ratio of on to off within one pair.
+
+| Case | Link | Wire bytes per call | Calls/s | p50 | p99 | CPU per call, relay and exit |
+| --- | --- | --- | --- | --- | --- | --- |
+| `json`, `json-1m` | no delay | ≤ 0.50 each way | ≥ 0.80 | ≤ 1.25 | ≤ 1.50 | ≤ 1.50 |
+| `json`, `json-1m` | 200 ms twice | ≤ 0.50 each way | ≥ 0.95 | ≤ 1.05 | ≤ 1.20 | recorded only |
+| `small` | both | ≤ 1.02 to the relay | ≥ 0.95 | ≤ 1.05 | ≤ 1.20 | ≤ 1.10 with no delay |
+| `random` | both | ≤ 1.02 each way | ≥ 0.95 | ≤ 1.05 | ≤ 1.20 | ≤ 1.10 with no delay |
+| `events` | both | ≤ 1.02 to the relay | recorded only | event delay ≤ 1.10 | event delay ≤ 1.25 | ≤ 1.10 with no delay |
+
+A limit passes if at least four of the five pairs are within it. It fails if at most one is. Anything between is unclear. A case also fails if "on" has more failed calls than "off". `comparison.md` starts with the overall verdict: pass only if every limit passes.
+
+With 1 MiB bodies on the long link a trial has few calls, so its p99 is close to its slowest call.
 
 ### Open saved results offline
 
@@ -917,7 +969,7 @@ agentuplink-load local --profiles small --selector a --connection h2 \
 | `upload` | POST | 1 MiB | 256 B | 16 | 4 |
 | `download` | GET | 0 | 4 MiB | 8 | 4 |
 
-Bodies are opaque test data. They do not show what [body compression](http-proxy.md#compress-bodies-inside-the-tunnel) saves: leave it off for these runs, and do not compare a run with it on against one with it off. A JSON payload kind for that purpose is not built yet (M6-C867).
+Bodies are opaque test data. They do not show what [body compression](http-proxy.md#compress-bodies-inside-the-tunnel) saves: leave it off for these runs. The local profiles `json`, `json-1m`, `random` and `events` are for that purpose. Use them through [the comparison](#compare-compressed-bodies-off-and-on), or with `--body-zstd off|on` for one run (M6-C867).
 
 Reply sizes exclude a small receipt identifying the exit and request.
 Counts apply per profile and concurrency level. The default is at least one
