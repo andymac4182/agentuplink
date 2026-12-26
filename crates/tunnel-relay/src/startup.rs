@@ -147,8 +147,14 @@ impl ClusterRelay {
         // of the explicit shutdown request.  `RunningRelay::shutdown`
         // requests the actor's shutdown and then cancels the same token on
         // every path; the cancel below only covers the tasks that share it.
-        membership_handle.cancel();
         let running_result = running.shutdown().await;
+        // The membership runtime ends after the relay, not before it
+        // (MPATH-07).  Its end withdraws every peer pin, which closes the
+        // peer connections: a request forwarded here while the owners were
+        // being released then found a closed connection and no departure
+        // marker, and made the relay that sent it refuse all its callers.
+        // Until here a revoked peer is cut off as at any other time.
+        membership_handle.cancel();
         shutdown.cancel();
         let peer_result = peer_task
             .await

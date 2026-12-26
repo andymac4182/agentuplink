@@ -39,6 +39,10 @@ pub(super) struct GatedCatalog {
     /// Reads of a caller with a whole group, and with one exit.
     group_reads: AtomicUsize,
     exit_reads: AtomicUsize,
+    /// An exit that such a read cannot read.
+    unreadable: watch::Sender<Option<Uuid>>,
+    /// How long a read of a consumer and one of a grant take.
+    delay: watch::Sender<Duration>,
     /// Every read of a consumer fails.
     fails_consumers: bool,
     claims: AtomicUsize,
@@ -58,6 +62,8 @@ impl GatedCatalog {
             reads_groups: AtomicBool::new(false),
             group_reads: AtomicUsize::new(0),
             exit_reads: AtomicUsize::new(0),
+            unreadable: watch::Sender::new(None),
+            delay: watch::Sender::new(Duration::ZERO),
             fails_consumers: false,
             claims: AtomicUsize::new(0),
         }
@@ -88,6 +94,23 @@ impl GatedCatalog {
     /// From now on, one read answers for a caller and a whole group.
     pub(super) fn read_groups_together(&self) {
         self.reads_groups.store(true, Ordering::Release);
+    }
+
+    /// From now on, a common read cannot read this exit.
+    pub(super) fn cannot_read(&self, exit: Uuid) {
+        self.unreadable.send_replace(Some(exit));
+    }
+
+    /// From now on, reads of a consumer and of a grant take this long.
+    pub(super) fn delay(&self, time: Duration) {
+        self.delay.send_replace(time);
+    }
+
+    async fn take_time(&self) {
+        let time = *self.delay.borrow();
+        if !time.is_zero() {
+            tokio::time::sleep(time).await;
+        }
     }
 
     /// Hold this tenant's grant reads until [`Self::release`].
@@ -166,6 +189,7 @@ impl Catalog for GatedCatalog {
     ) -> Result<Option<GrantSnapshot>> {
         self.grant_reads.fetch_add(1, Ordering::AcqRel);
         self.wait_while_held(principal.tenant_id).await;
+        self.take_time().await;
         self.inner
             .authorize(principal, device_id, service_id, read_started_at, at)
             .await
@@ -191,6 +215,7 @@ impl Catalog for GatedCatalog {
                 std::io::Error::other("consumer reads fail").into(),
             ));
         }
+        self.take_time().await;
         self.inner.resolve_consumer(issuer, subject, tenant).await
     }
 
@@ -239,12 +264,27 @@ impl Catalog for GatedCatalog {
         self.group_reads.fetch_add(1, Ordering::AcqRel);
         let (service, group) = (query.service_id, query.group_id.expect("a group"));
         let inner = &self.inner;
-        let visible = inner
-            .exit_group_candidates(&consumer, service, group, started)
-            .await?;
+        let unreadable = *self.unreadable.borrow();
+        let visible = if unreadable.is_some() {
+            // As from an index that is not ready: every exit of the service.
+            let filter = DeviceListFilter {
+                service_id: Some(service),
+                ..DeviceListFilter::default()
+            };
+            inner
+                .list_devices_filtered(&consumer, &filter, started)
+                .await?
+        } else {
+            inner
+                .exit_group_candidates(&consumer, service, group, started)
+                .await?
+        };
         let mut authorized = BTreeMap::new();
         for device in &visible {
             let id = device.device_id;
+            if Some(id) == unreadable {
+                continue;
+            }
             let read = inner
                 .authorized_owner(&consumer, id, service, query.operation, started)
                 .await?;
@@ -253,6 +293,7 @@ impl Catalog for GatedCatalog {
         let read = ServiceCandidates {
             visible,
             authorized: Some(authorized),
+            unreadable: unreadable.into_iter().collect(),
         };
         Ok(Some((consumer, Some(ServiceRead::Group(read)))))
     }

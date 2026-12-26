@@ -66,6 +66,9 @@ impl GroupList {
         began: Instant,
     ) -> Option<Self> {
         let members = scope.members(&read.visible)?;
+        if members.iter().any(|it| read.unreadable.contains(it)) {
+            return None;
+        }
         let mut authorized = read.authorized.clone()?;
         authorized.retain(|device, _| members.binary_search(device).is_ok());
         (!authorized.is_empty()).then(|| Self {

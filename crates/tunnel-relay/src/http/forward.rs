@@ -49,12 +49,12 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tunnel_http_bridge::{
-    Addressed, BridgeConfig, CarrierClosed, CarrierEvent, CarrierReader, CarrierWriter,
-    ChannelBody, ExchangeReport, Execution, FrameSender, GatewayError, HANDOFF_CAPACITY,
-    InboundEnd, Origin, OutboundEnd, Outcome, PauseController, PauseSignal, PendingHead,
-    PlainBodies, Profile, QueueStats, ResetDetail, ResetNotifier, ResetSignal, SignaledReset,
-    begin_paused, channel, detail_from_reason, detail_from_status, gateway_status, pump_inbound,
-    pump_outbound, rejection_response, reset_reason_for, reset_signal_pair,
+    Addressed, BodyZstdAnswer, BridgeConfig, CarrierClosed, CarrierEvent, CarrierReader,
+    CarrierWriter, ChannelBody, ExchangeReport, Execution, FrameSender, GatewayError,
+    HANDOFF_CAPACITY, InboundEnd, Origin, OutboundEnd, Outcome, PauseController, PauseSignal,
+    PendingHead, PlainBodies, Profile, QueueStats, ResetDetail, ResetNotifier, ResetSignal,
+    SignaledReset, begin_paused, channel, detail_from_reason, detail_from_status, gateway_status,
+    pump_inbound, pump_outbound, rejection_response, reset_reason_for, reset_signal_pair,
 };
 use tunnel_http_forward::HttpErrorCode;
 use tunnel_protocol::{ResultDetail, reset_reason};
@@ -62,7 +62,7 @@ use tunnel_protocol::{ResultDetail, reset_reason};
 use tunnel_http_forward::proxy;
 
 use super::exit_load::CallWatch;
-use super::exit_node_group::{Choice, GroupRead, Named, Selection, identify};
+use super::exit_node_group::{Choice, GroupRead, Named, Prefetched, Selection, identify};
 use super::exit_wait::{ExitWait, Target, WaitOutcome};
 use super::waiting::WaitRefusal;
 use super::*;
@@ -3095,7 +3095,9 @@ async fn forward_call(
         }
         (None, PublicForwardTarget::HttpProxy) => None,
     };
-    let mut group_read = None;
+    // The time to choose begins with the read of the caller, also when that
+    // read brings no group. An exit from a kept list is chosen before it.
+    let (mut prefetched, mut chosen) = (None, None);
     let mut read_start = crate::routing::AuthorityReadStart::here();
     let authentication = match (&proxy, pinned_target) {
         (_, Some((device_id, service_id))) => {
@@ -3130,7 +3132,14 @@ async fn forward_call(
             match budget.run(identify).await {
                 Ok(admitted) => admitted.map(|it| {
                     read_start = it.since;
-                    group_read = Some((budget, it.read));
+                    let read = match it.read {
+                        GroupRead::Exit(selection) => {
+                            chosen = Some(selection);
+                            None
+                        }
+                        GroupRead::All(read) => read.map(|read| (read, it.since)),
+                    };
+                    prefetched = Some(Prefetched { budget, read });
                     (it.caller, None)
                 }),
                 Err(response) => return response,
@@ -3200,13 +3209,9 @@ async fn forward_call(
             let (device_id, group) = match target.selector {
                 HttpProxySelector::ExitNode(id) => (id, None),
                 HttpProxySelector::Group(group_id) => {
-                    let choice = match group_read.take() {
-                        Some((_, GroupRead::Exit(selection))) => Ok(Choice::Selected(selection)),
-                        read => {
-                            let read = read.and_then(|(budget, read)| match read {
-                                GroupRead::All(Some(read)) => Some((budget, read, read_start)),
-                                _ => None,
-                            });
+                    let choice = match chosen.take() {
+                        Some(selection) => Ok(Choice::Selected(selection)),
+                        None => {
                             super::exit_node_group::select_device(
                                 &state,
                                 &validated.consumer,
@@ -3214,7 +3219,7 @@ async fn forward_call(
                                 target.service_id,
                                 workload,
                                 None,
-                                read,
+                                prefetched.take(),
                             )
                             .await
                         }
@@ -3271,8 +3276,8 @@ async fn forward_call(
     };
     // Read with the grant and used only once that grant is judged.
     let mut owner_read = pinned
-        .as_ref()
-        .and_then(|read| read.owner.clone())
+        .as_mut()
+        .and_then(|read| read.owner.take())
         .map(|owner| (owner, read_start));
     let mut authorized = match authorize_forward(&state, &target, pinned).await {
         Ok(value) => value,
@@ -3418,7 +3423,7 @@ async fn forward_call(
         exchange_deadline,
     } = prepared;
     let write_mode = ActorWriteMode::for_request(is_http_proxy, declared);
-    let request = http::Request::from_parts(parts, body);
+    let mut request = http::Request::from_parts(parts, body);
     let diagnostics = state.handle.http_forward_diagnostics().clone();
 
     match opened {
@@ -3444,6 +3449,7 @@ async fn forward_call(
                         exchange,
                         answer_by,
                         fault,
+                        asked_body_zstd,
                     } = *unanswered;
                     let (send, recv) = exchange.split();
                     let (tell, answer) = tokio::sync::oneshot::channel();
@@ -3451,6 +3457,9 @@ async fn forward_call(
                         answer_by,
                         handle: state.handle.clone(),
                         fault,
+                        asked_body_zstd,
+                        request_id: request_id.clone(),
+                        body_zstd: body_zstd.clone(),
                         tell,
                         watch: watch.clone(),
                     }));
@@ -3477,10 +3486,11 @@ async fn forward_call(
             let owner_refusal = hop.open_refusal_handle();
             let outbound = tokio::spawn(pump_outbound(to_device_rx, hop_writer));
             let inbound = tokio::spawn(pump_inbound(hop_reader, from_device_tx));
+            request.extensions_mut().insert(body_zstd.clone());
             let (exchange, mut head) = begin_paused(
                 request,
                 export.profile,
-                config.with_body_zstd(body_zstd),
+                config.with_body_zstd(body_zstd.get() != Some(false)),
                 to_device_tx,
                 from_device_rx,
                 owner_freeze,
@@ -3525,7 +3535,7 @@ async fn forward_call(
                     &response_handoff,
                     &body_stats,
                     report,
-                    body_zstd,
+                    body_zstd.agreed(),
                 )
                 .await;
             });
@@ -3983,6 +3993,10 @@ struct PendingAnswer {
     answer_by: tokio::time::Instant,
     handle: RelayHandle,
     fault: PeerFaultObserver,
+    asked_body_zstd: bool,
+    request_id: String,
+    /// Told before any response bytes are read.
+    body_zstd: BodyZstdAnswer,
     tell: tokio::sync::oneshot::Sender<Option<EarlyRefusal>>,
     watch: Option<Arc<CallWatch>>,
 }
@@ -4029,6 +4043,13 @@ impl PeerRecvHalf for OwnerRecv {
         let (next, unanswered) = match head {
             Ok(Ok(response)) => {
                 hear_exit(pending.watch.as_ref(), &response);
+                open_retry::tell_body_zstd(
+                    &pending.handle,
+                    pending.asked_body_zstd,
+                    &response,
+                    &pending.request_id,
+                    &pending.body_zstd,
+                );
                 (OwnerAnswer::Admitted, None)
             }
             Ok(Err(error)) => (OwnerAnswer::Refused, Some(Unanswered::Refused(error))),

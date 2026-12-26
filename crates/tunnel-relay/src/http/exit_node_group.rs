@@ -500,6 +500,14 @@ async fn select(
         return Err(failure_outcome("RESOURCE_EXHAUSTED", "not_dispatched"));
     };
     members.retain(|&device| Some(device) != without);
+    // Never choose among the others: this one might have been the better, and
+    // nobody would hear that it cannot be read.
+    if members
+        .iter()
+        .any(|device| candidates.unreadable.contains(device))
+    {
+        return Err(unavailable());
+    }
 
     let inspect = |device| {
         inspect_member(
@@ -790,6 +798,13 @@ impl SelectionBudget {
     }
 }
 
+/// What identifying the caller has used of the call's time, and the group if
+/// the catalog read it as well.
+pub(super) struct Prefetched {
+    pub(super) budget: SelectionBudget,
+    pub(super) read: Option<(ServiceCandidates, AuthorityReadStart)>,
+}
+
 /// Choose an exit of the group. `without` names an exit to leave out: one that
 /// is recovering at another relay still looks ready from here.
 pub(super) async fn select_device(
@@ -799,10 +814,10 @@ pub(super) async fn select_device(
     service: Uuid,
     workload: bool,
     without: Option<Uuid>,
-    prefetched: Option<(SelectionBudget, ServiceCandidates, AuthorityReadStart)>,
+    prefetched: Option<Prefetched>,
 ) -> Result<Choice, Response> {
     let (budget, candidates) = match prefetched {
-        Some((budget, snapshot, since)) => (budget, Some((snapshot, since))),
+        Some(Prefetched { budget, read }) => (budget, read),
         None => (SelectionBudget::new(state.limits.operation_timeout), None),
     };
     let scope = Scope {

@@ -33,8 +33,9 @@ pub(super) enum Opened {
         hop: RemoteHop,
         request_id: String,
         aggregate: Arc<HopAggregate>,
-        /// Both relays agreed on BODY_ZSTD records for this hop.
-        body_zstd: bool,
+        /// Whether both relays agree on BODY_ZSTD records for this hop. An
+        /// unanswered hop tells it with the owner's answer.
+        body_zstd: BodyZstdAnswer,
     },
 }
 
@@ -58,6 +59,7 @@ pub(super) struct UnansweredHop {
     pub(super) exchange: PeerExchange,
     pub(super) answer_by: tokio::time::Instant,
     pub(super) fault: PeerFaultObserver,
+    pub(super) asked_body_zstd: bool,
 }
 
 /// Why the owner did not take a call.
@@ -180,21 +182,21 @@ pub(super) async fn open_exchange(
         Ok(Err(error)) => return Err(Unanswered::Refused(error).refusal(&state.handle, &fault)),
         Err(_) => return Err(Unanswered::Late.refusal(&state.handle, &fault)),
     };
-    // Whether the bodies may be compressed is part of the owner's answer.
-    if start == RequestStart::AtOnce && !ask_body_zstd {
-        state.handle.http_forward_diagnostics().body_zstd().hop(
-            HopOutcome::at_ingress(false, PeerBodyZstd::Absent),
-            &request_id,
-        );
+    let body_zstd = BodyZstdAnswer::default();
+    if !ask_body_zstd {
+        body_zstd.tell(false);
+    }
+    if start == RequestStart::AtOnce {
         return Ok(Opened::Remote {
             hop: RemoteHop::Unanswered(Box::new(UnansweredHop {
                 exchange,
                 answer_by,
                 fault,
+                asked_body_zstd: ask_body_zstd,
             })),
             request_id,
             aggregate,
-            body_zstd: false,
+            body_zstd,
         });
     }
     let (send, recv) = exchange.split();
@@ -202,22 +204,40 @@ pub(super) async fn open_exchange(
     match tokio::time::timeout_at(answer_by, admission.accept_response()).await {
         Ok(Ok(response)) => {
             hear_exit(watch, &response);
-            let body_zstd = PeerBodyZstd::read(response.headers());
             fault.mark(PeerOpenDiagnosticStage::Body);
-            state.handle.http_forward_diagnostics().body_zstd().hop(
-                HopOutcome::at_ingress(ask_body_zstd, body_zstd),
+            tell_body_zstd(
+                &state.handle,
+                ask_body_zstd,
+                &response,
                 &request_id,
+                &body_zstd,
             );
             Ok(Opened::Remote {
                 hop: RemoteHop::Admitted(Box::new(admission)),
                 request_id,
                 aggregate,
-                body_zstd: ask_body_zstd && body_zstd == PeerBodyZstd::V1,
+                body_zstd,
             })
         }
         Ok(Err(error)) => Err(Unanswered::Refused(error).refusal(&state.handle, &fault)),
         Err(_) => Err(Unanswered::Late.refusal(&state.handle, &fault)),
     }
+}
+
+/// Take what an admitting owner says about BODY_ZSTD records.
+pub(super) fn tell_body_zstd(
+    handle: &RelayHandle,
+    asked: bool,
+    response: &http::Response<()>,
+    request_id: &str,
+    answer: &BodyZstdAnswer,
+) {
+    let said = PeerBodyZstd::read(response.headers());
+    handle
+        .http_forward_diagnostics()
+        .body_zstd()
+        .hop(HopOutcome::at_ingress(asked, said), request_id);
+    answer.tell(asked && said == PeerBodyZstd::V1);
 }
 
 /// The call as it was checked again for its next try.

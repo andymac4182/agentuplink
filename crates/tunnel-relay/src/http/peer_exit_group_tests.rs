@@ -228,5 +228,73 @@ async fn a_grant_withdrawn_while_a_list_is_kept_holds_for_the_next_call() {
         .expect("an answer");
     assert_eq!(status, 404, "{body}");
     assert!(other.open_within(QUIET).await.is_none(), "nothing was sent");
+}
+
+/// The common read may bring exits of other groups, from an index that is not
+/// ready, and exits that can't take this call's workload. One of those that
+/// cannot be read stops no call, but one that could have taken it does.
+#[tokio::test]
+async fn an_exit_that_cannot_be_read_stops_only_the_calls_it_could_have_taken() {
+    let (mut ingress, selector) = grouped("peer-group-unreadable").await;
+    ingress.slots.clear();
+    let group = selector.rsplit(' ').next().expect("a group");
+    let group = Uuid::parse_str(group).expect("a group");
+    let [_, forwarding] = group_capabilities(group);
+    let other = ingress.second_exit(Uuid::new_v4(), Uuid::new_v4()).await;
+    let other = other.key.device_id;
+    ingress.gate.cannot_read(other);
+    let refusal = tunnel_protocol::open_refusal::EXPORT_NOT_ALLOWLISTED;
+    // It is in another group.
+    let call = answer(ingress.send(&selector, 0).await);
+    ingress.relays.refuse_open(refusal, false).await;
+    assert_refused(&call.await.expect("an answer"), 503, "DEVICE_REJECTED", "");
+    // It is in this group, without the capability that the call needs.
+    let services = [
+        member(other, group),
+        ServiceSpec {
+            capabilities: forwarding,
+            ..member(device_id(), group)
+        },
+    ];
+    for service in services {
+        ingress
+            .seed(CatalogFixture {
+                services: vec![service],
+                ..CatalogFixture::default()
+            })
+            .await;
+    }
+    let workload = format!("{selector}\r\nx-authorization: Bearer workload.test");
+    let call = answer(ingress.send(&workload, 0).await);
+    ingress.relays.refuse_open(refusal, false).await;
+    assert_refused(&call.await.expect("an answer"), 503, "DEVICE_REJECTED", "");
+    // A call without a workload could have gone to it.
+    let before = ingress.refusals().await.len();
+    let reply = answer(ingress.send(&selector, 0).await).await;
+    let reply = reply.expect("an answer");
+    assert_refused(&reply, 503, "AUTHORIZATION_UNAVAILABLE", "");
+    assert_eq!(ingress.refusals().await.len(), before, "nothing was sent");
+    ingress.relays.shutdown().await;
+}
+
+/// Neither read takes the whole time that a call has to choose an exit, but
+/// both together do. The first brings no group, as from an older catalog.
+#[tokio::test]
+async fn identifying_the_caller_and_choosing_an_exit_share_one_deadline() {
+    let limits = crate::RelayLimits {
+        operation_timeout: Duration::from_secs(1),
+        ..crate::RelayLimits::default()
+    };
+    let wait = Duration::from_secs(5);
+    let mut ingress = ProxyIngress::build("peer-group-deadline", wait, 1, limits).await;
+    let group = Uuid::new_v4();
+    ingress.join(group).await;
+    ingress.slots.clear();
+    ingress.gate.delay(Duration::from_millis(600));
+    let selector = format!("x-exit-node-group-id: {group}");
+    let reply = answer(ingress.send(&selector, 0).await).await;
+    let reply = reply.expect("an answer");
+    assert_refused(&reply, 503, "AUTHORIZATION_UNAVAILABLE", "");
+    assert!(ingress.refusals().await.is_empty(), "nothing was sent");
     ingress.relays.shutdown().await;
 }

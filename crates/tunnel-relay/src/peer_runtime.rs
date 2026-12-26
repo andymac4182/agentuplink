@@ -59,8 +59,8 @@ use tunnel_transport::{
 use uuid::Uuid;
 
 use self::peer_readiness::{
-    MAX_CONCURRENT_PEER_PROBES, PEER_PROBE_TIMEOUT, PeerListenerState, PeerProbeState,
-    PeerReadiness, PeerReadinessError, PeerRouteTarget,
+    DepartureLook, MAX_CONCURRENT_PEER_PROBES, PEER_PROBE_TIMEOUT, PeerListenerState,
+    PeerProbeState, PeerReadiness, PeerReadinessError, PeerRouteTarget,
 };
 use crate::actor::HttpOpening;
 use crate::http::exit_load::Told;
@@ -1175,67 +1175,86 @@ fn probe_failure_may_be_absence(error: &PeerRuntimeError) -> bool {
     )
 }
 
+/// The pauses before each read of a [`look_for_departure`].
+const DEPARTURE_LOOK_PAUSES: [Duration; 6] = [
+    Duration::ZERO,
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+];
+
 /// Withdraw a route on which a request just failed, and look at once whether
 /// its relay announced an ordered stop (task row MPATH-07).
 ///
-/// The withdrawal comes first and does not wait.  Every relay that sends a
-/// stopped one a last request lost its own readiness here, and refused all
+/// The withdrawal comes first and does not wait.  Every relay that sent a
+/// stopping one a last request lost its own readiness here, and refused all
 /// its callers until its next refresh pass, up to five seconds later plus
-/// that pass's probe.  The marker is in the shared authority before the
-/// stopping relay's peer listener ends, so one read settles it now, under
-/// the rules of a pass: no beacon, and a marker that names the boot whose
-/// beacon was last read beside an answered probe.  Anything else leaves the
-/// route as withdrawn as it is.
+/// that pass's probe.
 async fn withdraw_failed_route(
     readiness: &Arc<PeerReadiness>,
     liveness: Option<&Arc<RelayLiveness>>,
     target: &PeerRouteTarget,
     error: &PeerRuntimeError,
 ) {
-    readiness.mark_route_unreachable(target).await;
     // A peer that says goodbye and has announced its stop is gone as well.
-    if !probe_failure_may_be_absence(error)
-        && !matches!(
+    let may_have_stopped = probe_failure_may_be_absence(error)
+        || matches!(
             error,
             PeerRuntimeError::Transport(PeerTransportError::GoAway)
-        )
-    {
-        return;
-    }
-    let withdrawn = |readiness: &PeerReadiness, target: &PeerRouteTarget| {
-        readiness
-            .route_readiness(target.node_id())
-            .is_some_and(|route| route.state == PeerProbeState::Unreachable)
-    };
-    // One look at a time, however many requests failed together.  It is a
-    // task of its own because the request that failed may be dropped.
-    let Some(look) = liveness.and_then(RelayLiveness::look_for_departure) else {
+        );
+    let Some(liveness) = liveness.filter(|_| may_have_stopped) else {
+        readiness.mark_route_unreachable(target).await;
         return;
     };
-    if !withdrawn(readiness, target) {
-        return;
-    }
-    let (readiness, target) = (Arc::clone(readiness), target.clone());
-    tokio::spawn(async move {
-        let revision = readiness.current_revision();
-        let presence = look.observe(target.node_id()).await;
-        let boot = presence.departed_boot.as_deref().unwrap_or_default();
-        if presence.state != PeerBeaconObservation::Departed
-            || !withdrawn(&readiness, &target)
-            || !readiness.departure_excuses(&target, boot)
-        {
-            return;
+    let (table, liveness) = (Arc::clone(readiness), Arc::clone(liveness));
+    readiness
+        .withdraw_and_look(target, |look| look_for_departure(table, liveness, look))
+        .await;
+}
+
+/// Read a withdrawn peer's presence until its departure marker excuses the
+/// route, under the rules of a pass: no beacon, and a marker that names the
+/// boot whose beacon was last read beside an answered probe.  Anything else
+/// leaves the route as withdrawn as it is.
+///
+/// A relay of a release before MPATH-07 closes its connections shortly before
+/// it writes its marker, so one read can come too early.  A look at a killed
+/// relay takes 1.55 s of pauses and six reads, each of at most
+/// `RELAY_BEACON_OPERATION_DEADLINE`.  While requests go on failing there,
+/// another begins 200 ms after it.  Each peer has one look at a time, and an
+/// answer from the peer makes room for a new one at once.
+async fn look_for_departure(
+    readiness: Arc<PeerReadiness>,
+    liveness: Arc<RelayLiveness>,
+    look: DepartureLook,
+) {
+    for pause in DEPARTURE_LOOK_PAUSES {
+        tokio::time::sleep(pause).await;
+        if !readiness.still_withdrawn(&look) {
+            break;
         }
-        let recorded = readiness.record_departure_at(revision, &target, boot).await;
-        if matches!(recorded, Ok(true)) && readiness.route_excused_by_departure(&target) {
-            look.found();
+        let presence = liveness.observe_peer_presence(look.node_id()).await;
+        // Present only without a beacon beside the marker.
+        let Some(boot) = presence.departed_boot else {
+            continue;
+        };
+        if matches!(
+            readiness.record_departure_of_withdrawn(&look, &boot).await,
+            Ok(true)
+        ) {
+            liveness.note_peer_departure_excuse();
             tracing::warn!(
-                node_id = %target.node_id(),
+                node_id = %look.node_id(),
                 excused_by = "departure",
                 "a request found a peer that announced its stop; its route is excused from readiness and is not routable"
             );
+            return;
         }
-    });
+    }
+    // Requests that fail right after this one do not each start another.
+    tokio::time::sleep(DEPARTURE_LOOK_PAUSES[3]).await;
 }
 
 impl PeerRuntime {
