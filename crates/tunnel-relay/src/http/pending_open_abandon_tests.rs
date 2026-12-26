@@ -308,10 +308,7 @@ impl AbandonedUpgradeStage {
             limits: limits.clone(),
             admission: admission.clone(),
             connects: Arc::default(),
-            scoped_admission: ScopedAdmission::new(
-                limits.max_pending_operations_per_owner,
-                limits.max_pending_operations,
-            ),
+            scoped_admission: ScopedAdmission::for_limits(&limits, admission.clone()),
             peer: None,
             consumer_upgrade_barrier: Some(barrier.clone()),
             peer_admission_barrier: None,

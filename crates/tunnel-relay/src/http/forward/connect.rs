@@ -39,6 +39,7 @@ enum Share {
     All,
     Caller(Uuid, Uuid),
     Exit(Uuid),
+    CallerAtExit(Uuid, Uuid, Uuid),
 }
 
 /// How many connections callers of the proxy hold.
@@ -59,7 +60,7 @@ impl Default for Places {
 #[derive(Debug)]
 pub(super) struct Place {
     counts: watch::Sender<HashMap<Share, usize>>,
-    shares: [Share; 3],
+    shares: [Share; 4],
 }
 
 impl Places {
@@ -70,11 +71,13 @@ impl Places {
         exit: Uuid,
     ) -> Option<Place> {
         let all = (limits.max_pending_operations / 2).max(1);
-        let of_exit = limits.max_pending_operations_per_owner / 2;
+        let of_exit = (limits.max_pending_operations_per_owner / 2).max(1);
+        let caller_at_exit = Share::CallerAtExit(tenant, principal, exit);
         let wanted = [
             (Share::All, all),
             (Share::Caller(tenant, principal), (all / 2).max(1)),
-            (Share::Exit(exit), of_exit.max(1)),
+            (Share::Exit(exit), of_exit),
+            (caller_at_exit, (of_exit / 2).max(1)),
         ];
         let taken = self.0.send_if_modified(|counts| {
             let fits = wanted
@@ -295,8 +298,11 @@ mod tests {
         };
         // One exit, then as many as there are.
         let mut first = count(1, 10..11);
-        assert_eq!(first.len(), 32);
-        assert!(take(2, 10).is_none(), "the exit has places for requests");
+        assert_eq!(first.len(), 16);
+        let other = count(2, 10..11);
+        assert_eq!(other.len(), 16, "the exit has places for other callers");
+        assert!(take(3, 10).is_none(), "the exit has places for requests");
+        drop(other);
         first.extend(count(1, 11..99));
         assert_eq!(first.len(), limits.max_pending_operations / 4);
         let second = count(2, 11..99);

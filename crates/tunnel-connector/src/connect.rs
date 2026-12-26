@@ -245,6 +245,15 @@ fn percent_decoded(text: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
+/// Whether a cloud machine may get its credentials there.
+fn has_credentials(address: Ipv4Addr) -> bool {
+    address.is_link_local()
+        // Alibaba's, Oracle's and Azure's.
+        || address == Ipv4Addr::new(100, 100, 100, 200)
+        || address == Ipv4Addr::new(192, 0, 0, 192)
+        || address == Ipv4Addr::new(168, 63, 129, 16)
+}
+
 /// Addresses that no device opens for anyone, whatever its owner allows.
 /// Cloud machines get their credentials from some, and the others are no
 /// single machine, or are the device under a name its owner did not write.
@@ -252,16 +261,12 @@ fn percent_decoded(text: &str) -> Option<String> {
 pub fn is_never_opened(address: IpAddr) -> bool {
     match address.to_canonical() {
         IpAddr::V4(address) => {
-            address.is_link_local()
+            has_credentials(address)
                 || address.is_unspecified()
                 || address.octets()[0] == 0
                 || address.is_broadcast()
                 || address.is_multicast()
                 || address.octets()[0] >= 240
-                // Alibaba's, Oracle's and Azure's.
-                || address == Ipv4Addr::new(100, 100, 100, 200)
-                || address == Ipv4Addr::new(192, 0, 0, 192)
-                || address == Ipv4Addr::new(168, 63, 129, 16)
         }
         IpAddr::V6(address) => {
             let parts = address.segments();
@@ -269,8 +274,19 @@ pub fn is_never_opened(address: IpAddr) -> bool {
                 let ([a, b], [c, d]) = (high.to_be_bytes(), low.to_be_bytes());
                 IpAddr::V4(Ipv4Addr::new(a, b, c, d))
             };
+            // The NAT64 of a network's own (RFC 8215) has the IPv4 address in one
+            // of these places (RFC 6052, section 2.2).
+            let octets = address.octets();
+            let places = [
+                [6, 7, 9, 10],
+                [7, 9, 10, 11],
+                [9, 10, 11, 12],
+                [12, 13, 14, 15],
+            ];
+            let translated = |place: [usize; 4]| has_credentials(place.map(|at| octets[at]).into());
             address.is_unspecified()
                 || address.is_multicast()
+                || (parts[..3] == [0x64, 0xff9b, 1] && places.into_iter().any(translated))
                 || parts[0] & 0xffc0 == 0xfe80
                 // AWS's, for every service of theirs, Scaleway's and Google's.
                 || parts[..2] == [0xfd00, 0x0ec2]
@@ -343,6 +359,10 @@ mod tests {
             "::a9fe:a9fe",
             "64:ff9b::a9fe:a9fe",
             "2002:a9fe:a9fe::1",
+            "64:ff9b:1::a9fe:a9fe",
+            "64:ff9b:1:a9fe:a9:fe00::",
+            "64:ff9b:1:fa9:fe:a9fe::",
+            "64:ff9b:1:ffff:a9:fea9:fe00:0",
             "fd00:ec2::254",
             "fe80::1",
             "100.100.100.200",
@@ -355,7 +375,14 @@ mod tests {
         ] {
             assert!(is_never_opened(address.parse().unwrap()), "{address}");
         }
-        for address in ["127.0.0.1", "::1", "10.0.0.5", "192.168.1.9", "fd12::5"] {
+        for address in [
+            "127.0.0.1",
+            "::1",
+            "10.0.0.5",
+            "192.168.1.9",
+            "fd12::5",
+            "64:ff9b:1::a00:5",
+        ] {
             assert!(!is_never_opened(address.parse().unwrap()), "{address}");
         }
     }

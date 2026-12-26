@@ -17,9 +17,16 @@
 //! they asked for, holds a place as well as anybody.  While there are others
 //! that is nobody's loss.  Once there are none, such a place goes to the next
 //! who comes from a site that has fewer ([`State::in_the_way`]).
+//!
+//! An app that a machine let in before can show that ([`Ticket`]).  Up to 16
+//! of a machine's places are for such apps.  They are lent to everyone else
+//! until one comes, and then somebody else's exchange ends, so that a crowd of
+//! strangers cannot keep it out ([`State::take_back`]).
+//!
+//! [`Ticket`]: tunnel_connector::Ticket
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt,
     net::{IpAddr, Ipv6Addr},
     sync::Arc,
@@ -35,9 +42,11 @@ use tokio::{
     sync::{oneshot, watch},
     time::Instant,
 };
+use tokio_util::sync::CancellationToken;
+use tunnel_connector::Ticket;
 use uuid::Uuid;
 
-use crate::exchange::{Exchange, Sent, Upload};
+use crate::exchange::{Exchange, Sent, Upload, Why};
 
 /// The streams the edge's routes admit unless `[public]` says otherwise.
 pub const DEFAULT_STREAMS: usize = 512;
@@ -45,10 +54,19 @@ const RESERVED_PER_TENANT: usize = 32;
 const PER_ACCOUNT: usize = 128;
 /// Of the 64 streams a host takes.
 const PER_TUNNEL: usize = 48;
+/// Of these, for apps that show a ticket of the host's.
+const KNOWN_PER_TUNNEL: usize = 16;
+/// Of these, for those that show the same ticket.  An app shows each once, and
+/// a link's again after a broken connection that the relay may still count.
+const PLACES_PER_TICKET: usize = 2;
 const PER_CLIENT: usize = 96;
 /// One client leaves a host's other clients some room.
 const PER_CLIENT_AND_TUNNEL: usize = 32;
 const CONNECTIONS_PER_CLIENT: usize = 256;
+/// One more for each connector's socket that the address has, up to this many:
+/// a fleet behind one address comes back faster the more of it is back, and a
+/// stranger has no connector.
+const CONNECTIONS_PER_FLEET: usize = 2_048;
 /// Of these, what CONNECT may hold.  Such a connection can last a day, and a
 /// host's service needs streams too.
 const CONNECTS_PER_ACCOUNT: usize = 64;
@@ -63,10 +81,25 @@ const WAITING_RESERVED_PER_TENANT: usize = 16;
 const WAITING_PER_ACCOUNT: usize = 64;
 const WAITING_PER_CLIENT: usize = 32;
 
-/// Sockets that have not proved a key yet, of the relay's 32 or more: a
-/// network a connector enrolled from, and every other network together.
-const SOCKETS_PER_KNOWN: usize = 16;
-const SOCKETS_OF_OTHERS: usize = 8;
+/// The relay lets one socket in 64 devices prove its key at once, and 32 at
+/// least.  Of those a network that a connector proved itself from may hold
+/// half, and every other network together a quarter.
+const DEVICES_PER_PROOF: usize = 64;
+const LEAST_PROOFS: usize = 32;
+const MOST_PROOFS: usize = 512;
+/// How long a connection waits for a place, and then a connector's socket for
+/// its turn to prove its key.  A connector gives up after ten seconds, and the
+/// proof has to fit in too.
+const TURN: Duration = Duration::from_secs(3);
+/// As many connections wait for a place, and of one network: an office whose
+/// machines all come back at once.  They have not been answered at all yet,
+/// and cost a file and a few KiB each.  Half of what the listener holds, so
+/// that they never take it all.
+const CONNECTIONS_WAITING: usize = 2_048;
+const CONNECTIONS_WAITING_PER_CLIENT: usize = 1_024;
+/// As many sockets wait to prove their key, and of one network.
+const PROOFS_WAITING: usize = 1_024;
+const PROOFS_WAITING_PER_NETWORK: usize = 512;
 /// One for control and one for data.
 const SOCKETS_PER_CONNECTOR: usize = 2;
 /// A connector has a second data socket for a moment when it changes them.
@@ -75,6 +108,7 @@ const CONNECTORS_PER_SPARE: usize = 32;
 const LEAST_TO_SPARE: usize = 16;
 /// The relay closes a socket that takes longer to prove its key.
 pub const PROOF_TIME: Duration = Duration::from_secs(10);
+const LEAST_TO_PRUNE: usize = 1_024;
 /// Longer than any session goes without a new data socket.
 const KNOWN_FOR: Duration = Duration::from_secs(60 * 60);
 
@@ -121,10 +155,16 @@ enum Share {
     Streams,
     /// A place that only this tenant can have.
     Reserved(Uuid),
+    /// The same, and only lent unless it is for an app with a ticket.
+    Lent(Uuid),
     /// A place that any tenant can have.
     Common,
     Account(Uuid, Arc<str>),
     Tunnel(Uuid),
+    /// Apps with a ticket.  Nobody takes their places back.
+    KnownOfTunnel(Uuid),
+    /// Those of them that show the same one.
+    Ticket(Uuid, Ticket),
     Client(Network),
     ClientOfTunnel(Network, Uuid),
     /// Only counted, for [`State::in_the_way`].
@@ -134,8 +174,14 @@ enum Share {
     ConnectsOfTunnel(Uuid),
     /// `None` is every network no connector enrolled from.
     Sockets(Option<Network>),
+    ConnectionsWaiting,
+    ConnectionsWaitingOf(Network),
+    ProofsWaiting,
+    ProofsWaitingOf(Network),
     /// A connector's socket for as long as it lasts.
     Connectors,
+    /// The same of one network, which is only counted.
+    ConnectorsOf(Network),
     /// As `Streams`, for those that wait.
     Waiting,
     WaitingReserved(Uuid),
@@ -176,11 +222,35 @@ struct Request<'a> {
 }
 
 impl Request<'_> {
+    /// For an app with a ticket, whichever address it comes from.
+    fn known_place(&self, ticket: Ticket) -> Wanted {
+        let site = Network::of(self.client).site();
+        Wanted {
+            either: vec![
+                Share::Reserved(self.tenant),
+                Share::Common,
+                Share::Lent(self.tenant),
+            ],
+            all: vec![
+                Share::Streams,
+                Share::KnownOfTunnel(self.tunnel),
+                Share::Ticket(self.tunnel, ticket),
+                Share::SiteOfTunnel(site, self.tunnel),
+                Share::Tunnel(self.tunnel),
+                Share::Account(self.tenant, self.account.into()),
+            ],
+        }
+    }
+
     /// The tenant's own place, or one that any tenant can have.
     fn place(&self) -> Wanted {
         let client = Network::of(self.client);
         Wanted {
-            either: vec![Share::Reserved(self.tenant), Share::Common],
+            either: vec![
+                Share::Reserved(self.tenant),
+                Share::Lent(self.tenant),
+                Share::Common,
+            ],
             all: vec![
                 Share::Streams,
                 Share::ClientOfTunnel(client, self.tunnel),
@@ -214,15 +284,21 @@ struct State {
     /// How many tenants there are to keep places for.
     tenants: usize,
     connectors: usize,
+    /// How many sockets may prove their key at once.
+    proofs: usize,
     taken: HashMap<Share, usize>,
     /// First come, first served.  None of them fits in what is free: whoever
     /// gives a place back hands it on, so a request that finds one free takes
     /// it from nobody.
     line: VecDeque<Waiter>,
+    /// The same for those that wait for one share alone, a line for each.
+    turns: HashMap<Share, VecDeque<Waiter>>,
     waiters: u64,
     /// Those with a place whose client may keep the service waiting.
     exchanges: HashMap<u64, (Vec<Share>, Arc<Exchange>)>,
     exchanged: u64,
+    /// Those whose places were given on before they had left them.
+    taken_back: HashSet<u64>,
 }
 
 #[derive(Debug)]
@@ -239,19 +315,30 @@ impl State {
         let waiting = (WAITING / 2 / self.tenants).min(WAITING_RESERVED_PER_TENANT);
         match share {
             Share::Streams => self.public,
-            Share::Reserved(_) => reserved,
+            Share::Reserved(_) => reserved - reserved / 4,
+            Share::Lent(_) => reserved / 4,
             Share::Common => self.public - reserved * self.tenants,
             Share::Account(..) => PER_ACCOUNT,
             Share::Tunnel(_) => PER_TUNNEL,
+            Share::KnownOfTunnel(_) => KNOWN_PER_TUNNEL,
+            Share::Ticket(..) => PLACES_PER_TICKET,
             Share::SiteOfTunnel(..) => usize::MAX,
             Share::Client(_) => PER_CLIENT,
             Share::ClientOfTunnel(..) => PER_CLIENT_AND_TUNNEL,
-            Share::Connections(_) => CONNECTIONS_PER_CLIENT,
+            Share::Connections(network) => {
+                let fleet = self.taken.get(&Share::ConnectorsOf(*network));
+                let more = fleet.copied().unwrap_or(0);
+                (CONNECTIONS_PER_CLIENT + more).min(CONNECTIONS_PER_FLEET)
+            }
             Share::ConnectsOfAccount(..) => CONNECTS_PER_ACCOUNT,
             Share::ConnectsOfTunnel(_) => CONNECTS_PER_TUNNEL,
-            Share::Sockets(Some(_)) => SOCKETS_PER_KNOWN,
-            Share::Sockets(None) => SOCKETS_OF_OTHERS,
-            Share::Connectors => self.connectors,
+            Share::Sockets(Some(_)) => self.proofs / 2,
+            Share::Sockets(None) => self.proofs / 4,
+            Share::ConnectionsWaiting => CONNECTIONS_WAITING,
+            Share::ConnectionsWaitingOf(_) => CONNECTIONS_WAITING_PER_CLIENT,
+            Share::ProofsWaiting => PROOFS_WAITING,
+            Share::ProofsWaitingOf(_) => PROOFS_WAITING_PER_NETWORK,
+            Share::Connectors | Share::ConnectorsOf(_) => self.connectors,
             Share::Waiting => WAITING,
             Share::WaitingReserved(_) => waiting,
             Share::WaitingCommon => WAITING - waiting * self.tenants,
@@ -318,6 +405,80 @@ impl State {
         self.exchanges.remove(&goes).map(|(_, exchange)| exchange)
     }
 
+    /// Whose place could be taken back next, to make room for `wanted`: that of
+    /// a stranger who holds what is missing at the same machine or account, or
+    /// one that was only lent.  First whoever is slow, then those of a site
+    /// that has several, then who came last.
+    fn lent(&self, wanted: &Wanted) -> Option<u64> {
+        // Every stream of the relay's has one of `Streams`, whoever's it is.
+        let own = |share: &&Share| matches!(share, Share::Tunnel(_) | Share::Account(..));
+        let own = wanted.all.iter().filter(own);
+        let missing: Vec<_> = own.filter(|share| !self.is_free(share)).collect();
+        let no_pool = !wanted.either.iter().any(|share| self.is_free(share));
+        let of_the_tenant = |share: &Share| matches!(share, Share::Lent(_));
+        let lent = wanted.either.iter().find(|share| of_the_tenant(share));
+        let candidates = self.exchanges.iter().filter_map(|(number, it)| {
+            let (held, exchange) = it;
+            let known = |share: &Share| matches!(share, Share::KnownOfTunnel(_));
+            if held.iter().any(known) {
+                return None;
+            }
+            let gives = missing.iter().filter(|share| held.contains(share)).count();
+            let from_lent = no_pool && lent.is_some_and(|lent| held.contains(lent));
+            if gives == 0 && !from_lent {
+                return None;
+            }
+            let pool = no_pool && wanted.either.iter().any(|share| held.contains(share));
+            let slow = exchange.waits_for_client() == Some(true);
+            let several = Some(self.of_its_site(held)).filter(|theirs| *theirs >= SEVERAL);
+            Some((gives + usize::from(pool), slow, several, *number))
+        });
+        candidates.max().map(|(.., number)| number)
+    }
+
+    /// A place for an app with a ticket, and whose exchanges have to end for
+    /// it.  It has the place at once, and does not wait for them to leave.
+    fn take_back(&mut self, wanted: &Wanted) -> Option<(Vec<Share>, Vec<Arc<Exchange>>)> {
+        // No stranger's place would help with these.
+        let of_known = |it: &&Share| matches!(it, Share::KnownOfTunnel(_) | Share::Ticket(..));
+        if !wanted
+            .all
+            .iter()
+            .filter(of_known)
+            .all(|it| self.is_free(it))
+        {
+            return None;
+        }
+        let mut gone = Vec::new();
+        let taken = loop {
+            if let Some(shares) = self.take(wanted) {
+                break Some(shares);
+            }
+            // One for each limit at most, and not many for one app.
+            let next = (gone.len() < wanted.all.len()).then(|| self.lent(wanted));
+            let Some(number) = next.flatten() else {
+                break None;
+            };
+            let Some((held, exchange)) = self.exchanges.remove(&number) else {
+                break None;
+            };
+            self.give_back(&held);
+            gone.push((number, held, exchange));
+        };
+        if let Some(shares) = taken {
+            self.taken_back
+                .extend(gone.iter().map(|(number, ..)| number));
+            let gone = gone.into_iter().map(|(.., exchange)| exchange);
+            return Some((shares, gone.collect()));
+        }
+        // It was not enough, so nobody has to go.
+        for (number, held, exchange) in gone {
+            self.add(&held);
+            self.exchanges.insert(number, (held, exchange));
+        }
+        None
+    }
+
     fn add(&mut self, shares: &[Share]) {
         for share in shares {
             *self.taken.entry(share.clone()).or_default() += 1;
@@ -335,10 +496,37 @@ impl State {
         }
     }
 
-    /// Those in the line that have a place now.  Once every stream is taken
-    /// again nobody after them has one, and one freed place ends it so.
-    fn grant(&mut self) -> Vec<(oneshot::Sender<Held>, Vec<Share>)> {
+    /// The line for what a waiter wants: its own if that is one share alone.
+    fn line_of(&mut self, turn: Option<&Share>) -> &mut VecDeque<Waiter> {
+        match turn {
+            Some(share) => self.turns.entry(share.clone()).or_default(),
+            None => &mut self.line,
+        }
+    }
+
+    /// Those that have a place now that there is more of these.
+    fn grant(&mut self, freed: &[Share]) -> Vec<(oneshot::Sender<Held>, Vec<Share>)> {
         let mut granted = Vec::new();
+        for share in freed {
+            // The first one is the only one to look at.
+            while self.is_free(share)
+                && let Some(line) = self.turns.get_mut(share)
+                && let Some(waiter) = line.pop_front()
+            {
+                let shares = vec![share.clone()];
+                self.add(&shares);
+                granted.push((waiter.grant, shares));
+            }
+        }
+        if freed.contains(&Share::Streams) {
+            self.grant_streams(&mut granted);
+        }
+        granted
+    }
+
+    /// Once every stream is taken again nobody after them has one, and one
+    /// freed place ends it so.
+    fn grant_streams(&mut self, granted: &mut Vec<(oneshot::Sender<Held>, Vec<Share>)>) {
         let mut blocked = Vec::new();
         while self.is_free(&Share::Streams)
             && let Some(waiter) = self.line.pop_front()
@@ -354,7 +542,6 @@ impl State {
         for waiter in blocked.into_iter().rev() {
             self.line.push_front(waiter);
         }
-        granted
     }
 }
 
@@ -362,12 +549,12 @@ impl State {
 struct Counts(watch::Sender<State>);
 
 impl Counts {
-    /// Make a change that may free places, and hand those on.
-    fn change(self: &Arc<Self>, change: impl FnOnce(&mut State)) {
+    /// Make a change that frees some of these, and hand them on.
+    fn free(self: &Arc<Self>, freed: &[Share], change: impl FnOnce(&mut State)) {
         let mut granted = Vec::new();
         self.0.send_modify(|state| {
             change(state);
-            granted = state.grant();
+            granted = state.grant(freed);
         });
         // Outside, because one that has just left gives its place back here.
         for (grant, shares) in granted {
@@ -380,13 +567,20 @@ impl Counts {
 struct InLine<'a> {
     counts: &'a Counts,
     number: u64,
+    turn: Option<Share>,
     shares: Vec<Share>,
 }
 
 impl Drop for InLine<'_> {
     fn drop(&mut self) {
         self.counts.0.send_modify(|state| {
-            state.line.retain(|waiter| waiter.number != self.number);
+            let line = state.line_of(self.turn.as_ref());
+            line.retain(|waiter| waiter.number != self.number);
+            if let Some(turn) = &self.turn
+                && line.is_empty()
+            {
+                state.turns.remove(turn);
+            }
             state.give_back(&self.shares);
         });
     }
@@ -427,6 +621,21 @@ impl Held {
         exchange
     }
 
+    /// When somebody else needs this place more.
+    pub(crate) async fn has_to_leave(&self) {
+        match &self.exchange {
+            Some((_, exchange)) => exchange.has_to_leave().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Cancel `carried` too when it has to leave.
+    pub(crate) fn ends(&self, carried: CancellationToken) {
+        if let Some((_, exchange)) = &self.exchange {
+            exchange.ends(carried);
+        }
+    }
+
     /// Hold on until a response's body has ended.
     pub fn until_sent(self, response: Response) -> Response {
         if let Some((_, exchange)) = &self.exchange {
@@ -444,9 +653,12 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.counts.change(|state| {
+        self.counts.free(&self.shares, |state| {
             if let Some((number, _)) = &self.exchange {
                 state.exchanges.remove(number);
+                if state.taken_back.remove(number) {
+                    return;
+                }
             }
             state.give_back(&self.shares);
         });
@@ -456,7 +668,13 @@ impl Drop for Held {
 pub struct Shares {
     counts: Arc<Counts>,
     /// Networks with a connector, and when it was last heard of.
-    known: watch::Sender<HashMap<Network, Instant>>,
+    known: watch::Sender<Known>,
+}
+
+#[derive(Debug, Default)]
+struct Known {
+    heard: HashMap<Network, Instant>,
+    prune_at: usize,
 }
 
 /// A connector's socket: its place for as long as it lasts, and one among
@@ -477,19 +695,23 @@ impl Shares {
                 public: streams - streams / 4,
                 tenants: 1,
                 connectors: connectors * SOCKETS_PER_CONNECTOR + spare,
+                proofs: (connectors / DEVICES_PER_PROOF).clamp(LEAST_PROOFS, MOST_PROOFS),
                 taken: HashMap::new(),
                 line: VecDeque::new(),
+                turns: HashMap::new(),
                 waiters: 0,
                 exchanges: HashMap::new(),
                 exchanged: 0,
+                taken_back: HashSet::new(),
             }))),
-            known: watch::Sender::new(HashMap::new()),
+            known: watch::Sender::default(),
         }
     }
 
     /// How many tenants there are to keep places for.
     pub fn divide_between(&self, tenants: usize) {
-        self.counts.change(|state| state.tenants = tenants.max(1));
+        self.counts
+            .free(&[Share::Streams], |state| state.tenants = tenants.max(1));
     }
 
     fn take(&self, wanted: &Wanted) -> Option<Held> {
@@ -499,6 +721,18 @@ impl Shares {
             shares.is_some()
         });
         shares.map(|shares| Held::new(&self.counts, shares))
+    }
+
+    fn take_back(&self, wanted: &Wanted) -> Option<Held> {
+        let mut taken = None;
+        self.counts
+            .0
+            .send_modify(|state| taken = state.take_back(wanted));
+        let (shares, gone) = taken?;
+        for exchange in gone {
+            exchange.end(Why::TakenBack);
+        }
+        Some(Held::new(&self.counts, shares))
     }
 
     /// One request of a client to a host, WebSockets included.
@@ -518,13 +752,15 @@ impl Shares {
         self.take(&request.place())
     }
 
-    /// As [`Self::stream`], after a wait for a place if there is none.
+    /// As [`Self::stream`], after a wait for a place if there is none.  An app
+    /// that the machine knows does not wait for strangers.
     pub async fn stream_soon(
         &self,
         client: IpAddr,
         tenant: Uuid,
         account: &str,
         tunnel: Uuid,
+        known: Option<Ticket>,
     ) -> Option<Held> {
         let request = Request {
             client,
@@ -532,12 +768,22 @@ impl Shares {
             account,
             tunnel,
         };
+        if let Some(ticket) = known
+            && let Some(place) = self.take_back(&request.known_place(ticket))
+        {
+            return Some(place);
+        }
         // Named before the steps that everyone else has to wait for.
         let wanted = request.place();
         if let Some(place) = self.take(&wanted) {
             return Some(place);
         }
-        let room = request.room();
+        self.soon(wanted, request.room(), WAIT).await
+    }
+
+    /// A place now, or the first one that comes back for it while it waits.
+    async fn soon(&self, wanted: Wanted, room: Wanted, wait: Duration) -> Option<Held> {
+        let turn = wanted.all.is_empty().then(|| wanted.either[0].clone());
         let (grant, granted) = oneshot::channel();
         let (mut place, mut line, mut leaves) = (None, None, None);
         // One step, so that no place comes back between the look and the line.
@@ -561,15 +807,17 @@ impl Shares {
                     wanted,
                     grant,
                 };
+                let line_of = state.line_of(turn.as_ref());
                 if leaves.is_some() {
                     // The place is for this one, and not for the next.
-                    state.line.push_front(waiter);
+                    line_of.push_front(waiter);
                 } else {
-                    state.line.push_back(waiter);
+                    line_of.push_back(waiter);
                 }
                 line = Some(InLine {
                     counts: &self.counts,
                     number,
+                    turn,
                     shares,
                 });
             }
@@ -579,9 +827,9 @@ impl Shares {
         }
         let _line = line?;
         if let Some(exchange) = leaves {
-            exchange.end();
+            exchange.end(Why::Stalled);
         }
-        tokio::time::timeout(WAIT, granted).await.ok()?.ok()
+        tokio::time::timeout(wait, granted).await.ok()?.ok()
     }
 
     /// One connection that an account makes through a host of its own.
@@ -606,33 +854,53 @@ impl Shares {
         self.take(&wanted)
     }
 
-    pub fn connection(&self, peer: IpAddr) -> Option<Held> {
-        self.take(&Wanted::one(Share::Connections(Network::of(peer))))
+    /// A connection of this address, when there is a place for it.
+    pub async fn connection(&self, peer: IpAddr) -> Option<Held> {
+        let network = Network::of(peer);
+        let room = Wanted {
+            either: vec![Share::ConnectionsWaiting],
+            all: vec![Share::ConnectionsWaitingOf(network)],
+        };
+        self.soon(Wanted::one(Share::Connections(network)), room, TURN)
+            .await
     }
 
-    /// A connector proved its secret from this address.
+    /// A connector proved its secret or its key from this address.
     pub fn enrolled(&self, client: IpAddr) {
+        let network = Network::of(client);
         self.known.send_modify(|known| {
-            known.retain(|_, heard| heard.elapsed() < KNOWN_FOR);
-            known.insert(Network::of(client), Instant::now());
+            known.heard.insert(network, Instant::now());
+            // Not for each proof: a fleet that comes back brings thousands.
+            if known.heard.len() > known.prune_at {
+                known.heard.retain(|_, heard| heard.elapsed() < KNOWN_FOR);
+                known.prune_at = (2 * known.heard.len()).max(LEAST_TO_PRUNE);
+            }
         });
     }
 
-    /// A place for a connector's socket that may start to prove its key.
-    /// Drop `unproven` once it has, or after [`PROOF_TIME`].
-    pub fn device_socket(&self, client: IpAddr) -> Option<DeviceSocket> {
+    /// A place for a connector's socket that may start to prove its key, when
+    /// it is its turn.  Drop `unproven` once it has, or after [`PROOF_TIME`].
+    pub async fn device_socket(&self, client: IpAddr) -> Option<DeviceSocket> {
         let network = Network::of(client);
         let known = self.known.send_if_modified(|known| {
             known
+                .heard
                 .get_mut(&network)
                 .filter(|heard| heard.elapsed() < KNOWN_FOR)
                 .map(|heard| *heard = Instant::now())
                 .is_some()
         });
-        let network = known.then_some(network);
+        let room = Wanted {
+            either: vec![Share::ProofsWaiting],
+            all: vec![Share::ProofsWaitingOf(network)],
+        };
+        let proof = Wanted::one(Share::Sockets(known.then_some(network)));
         Some(DeviceSocket {
-            place: self.take(&Wanted::one(Share::Connectors))?,
-            unproven: self.take(&Wanted::one(Share::Sockets(network)))?,
+            place: self.take(&Wanted {
+                either: vec![Share::Connectors],
+                all: vec![Share::ConnectorsOf(network)],
+            })?,
+            unproven: self.soon(proof, room, TURN).await?,
         })
     }
 }
@@ -640,6 +908,12 @@ impl Shares {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without a wait.
+    fn device_socket(shares: &Shares, client: &str) -> Option<DeviceSocket> {
+        use futures_util::FutureExt as _;
+        shares.device_socket(ip(client)).now_or_never().flatten()
+    }
 
     fn public(shares: &Shares) -> usize {
         shares.counts.0.borrow().public
@@ -688,11 +962,19 @@ mod tests {
         let client = ip("203.0.113.9");
         let soon = |shares: &Arc<Shares>| {
             let shares = shares.clone();
-            tokio::spawn(async move { shares.stream_soon(client, tenant, "ann", tunnel).await })
+            tokio::spawn(async move {
+                shares
+                    .stream_soon(client, tenant, "ann", tunnel, None)
+                    .await
+            })
         };
         let mut held = Vec::new();
         for _ in 0..PER_CLIENT_AND_TUNNEL {
-            held.push(shares.stream_soon(client, tenant, "ann", tunnel).await);
+            held.push(
+                shares
+                    .stream_soon(client, tenant, "ann", tunnel, None)
+                    .await,
+            );
         }
         assert!(held.iter().all(Option::is_some));
         let started = Instant::now();
@@ -770,7 +1052,7 @@ mod tests {
             .map(|number| waits(&shares, network(1_000 + number), tenant, "ann", tunnel).unwrap())
             .collect();
         let new = ["198.51.100.7", "2001:db8:2::1"];
-        let new = new.map(|client| shares.stream_soon(ip(client), tenant, "ann", tunnel));
+        let new = new.map(|client| shares.stream_soon(ip(client), tenant, "ann", tunnel, None));
         let new = futures_util::future::join_all(new).await;
         assert!(new.iter().all(Option::is_some));
         assert_eq!(going.iter().filter(|it| it.is_finished()).count(), 2);
@@ -782,6 +1064,118 @@ mod tests {
         drop(new);
         let state = shares.counts.0.borrow();
         assert!(state.taken.is_empty() && state.exchanges.is_empty());
+    }
+
+    /// One that nobody has shown yet.
+    fn ticket() -> Ticket {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let door = tunnel_connector::DoorKey::generate().unwrap();
+        let ticket = door.ticket(1, &door).unwrap();
+        Ticket::read(URL_SAFE_NO_PAD.encode(ticket).as_bytes()).unwrap()
+    }
+
+    /// A crowd from many addresses has all of a machine's places, and what a
+    /// ticket is good for: the first 16, at once, each from a stranger.
+    #[tokio::test(start_paused = true)]
+    async fn an_app_with_a_ticket_takes_a_lent_place_back() {
+        let shares = Shares::new(100, DEFAULT_STREAMS);
+        let (tenant, tunnel) = (Uuid::new_v4(), Uuid::new_v4());
+        let client = |n: usize| ip(&format!("198.51.100.{n}"));
+        let mut crowd = Vec::new();
+        for n in 0..PER_TUNNEL {
+            let mut held = shares.stream(client(n), tenant, "ann", tunnel).unwrap();
+            let exchange = held.exchange(&mut http::Request::new(Body::empty()));
+            crowd.push((held, exchange));
+        }
+        let ended = |crowd: &[(Held, Arc<Exchange>)]| {
+            let ended = crowd.iter().filter(|(_, it)| it.told().is_some());
+            ended.count()
+        };
+        let app = |known| shares.stream_soon(ip("203.0.113.1"), tenant, "ann", tunnel, known);
+        assert!(app(None).await.is_none());
+        let one = ticket();
+        let mut apps = Vec::new();
+        for n in 1..=PLACES_PER_TICKET {
+            apps.push(app(Some(one)).await.expect("a place"));
+            assert_eq!(ended(&crowd), n);
+        }
+        // The same one again is no better than none, and costs nobody a place.
+        for _ in 0..KNOWN_PER_TUNNEL {
+            assert!(app(Some(one)).await.is_none());
+        }
+        assert_eq!(ended(&crowd), PLACES_PER_TICKET);
+        for n in PLACES_PER_TICKET + 1..=KNOWN_PER_TUNNEL {
+            let started = Instant::now();
+            let mut held = app(Some(ticket())).await.expect("a place");
+            assert_eq!(started.elapsed(), Duration::ZERO);
+            held.exchange(&mut http::Request::new(Body::empty()));
+            apps.push(held);
+            assert_eq!(ended(&crowd), n);
+        }
+        // Not one more, and no app for another.
+        assert!(app(Some(ticket())).await.is_none());
+        assert_eq!(ended(&crowd), KNOWN_PER_TUNNEL);
+        // Those that came last had to go.
+        assert!(crowd[0].1.told().is_none() && crowd[PER_TUNNEL - 1].1.told().is_some());
+        // They leave late, and give nothing back twice.
+        crowd.retain(|(_, exchange)| exchange.told().is_none());
+        assert!(app(None).await.is_none());
+        drop(apps.pop());
+        assert!(app(None).await.is_some());
+        drop((crowd, apps));
+        let state = shares.counts.0.borrow();
+        assert!(state.taken.is_empty() && state.taken_back.is_empty());
+        assert!(state.exchanges.is_empty());
+    }
+
+    /// Strangers at an account's other machines, and at a tenant's others,
+    /// leave room too.  Nobody loses a place to an app of another account, but
+    /// for the few that were only lent.
+    #[tokio::test(start_paused = true)]
+    async fn a_ticket_is_worth_a_place_when_the_rest_is_full_too() {
+        let shares = Shares::new(100, DEFAULT_STREAMS);
+        let (tenant, tunnel) = (Uuid::new_v4(), Uuid::new_v4());
+        let open = |n: usize, account: &str, tunnel| {
+            let client = IpAddr::from(u32::try_from(n).unwrap().to_be_bytes());
+            let mut held = shares.stream(client, tenant, account, tunnel)?;
+            let exchange = held.exchange(&mut http::Request::new(Body::empty()));
+            Some((held, exchange))
+        };
+        let machines = [tunnel, Uuid::new_v4(), Uuid::new_v4()];
+        let fill = |account: &str| -> Vec<_> {
+            let places = 0..PER_TUNNEL * machines.len();
+            places
+                .filter_map(|n| open(n, account, machines[n % machines.len()]))
+                .collect()
+        };
+        let app = |account| {
+            let machine = Uuid::new_v4();
+            shares.stream_soon(ip("203.0.113.1"), tenant, account, machine, Some(ticket()))
+        };
+        // The account has as many as it may, and room in the pool.
+        let of_ann = fill("ann");
+        assert_eq!(of_ann.len(), PER_ACCOUNT);
+        let ended = |all: &[(Held, Arc<Exchange>)]| {
+            let ended = all.iter().filter(|(_, it)| it.told().is_some());
+            ended.count()
+        };
+        let own = app("ann").await.expect("a place");
+        assert_eq!(ended(&of_ann), 1);
+        // Now nothing is left for anyone.
+        let mut others = Vec::new();
+        for n in 0..public(&shares) {
+            others.extend(open(n, &format!("account {n}"), Uuid::new_v4()));
+        }
+        let lent = shares.counts.0.borrow().limit(&Share::Lent(tenant));
+        let mut apps = Vec::new();
+        for n in 0..lent {
+            apps.push(app("bob").await.unwrap_or_else(|| panic!("number {n}")));
+        }
+        assert!(app("bob").await.is_none());
+        assert_eq!(ended(&of_ann) + ended(&others), 1 + lent);
+        drop((of_ann, own, others, apps));
+        let state = shares.counts.0.borrow();
+        assert!(state.taken.is_empty() && state.taken_back.is_empty());
     }
 
     /// Few uploads that move are nobody's to end, and nor is a request that
@@ -802,7 +1196,7 @@ mod tests {
             held.exchange(&mut http::Request::new(Body::empty()));
             waiting.push(held);
         }
-        let new = || shares.stream_soon(ip("198.51.100.7"), tenant, "ann", tunnel);
+        let new = || shares.stream_soon(ip("198.51.100.7"), tenant, "ann", tunnel, None);
         assert!(new().await.is_none());
         // Until one of them has stood still for too long.
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -825,7 +1219,7 @@ mod tests {
         account: &'a str,
         tunnel: Uuid,
     ) -> Option<impl Future<Output = Option<Held>> + 'a> {
-        let mut soon = Box::pin(shares.stream_soon(client, tenant, account, tunnel));
+        let mut soon = Box::pin(shares.stream_soon(client, tenant, account, tunnel, None));
         let line = shares.counts.0.borrow().line.len();
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         if let std::task::Poll::Ready(place) = soon.as_mut().poll(&mut context) {
@@ -1222,11 +1616,11 @@ mod tests {
         assert_eq!(others.len(), 30_000 - PER_CLIENT);
     }
 
-    #[test]
-    fn strangers_cannot_take_the_sockets_of_connectors() {
+    #[tokio::test]
+    async fn strangers_cannot_take_the_sockets_of_connectors() {
         let shares = Shares::new(100, DEFAULT_STREAMS);
-        let open = |client| shares.device_socket(ip(client));
-        let mut strangers: Vec<_> = (0..SOCKETS_OF_OTHERS)
+        let open = |client| device_socket(&shares, client);
+        let mut strangers: Vec<_> = (0..LEAST_PROOFS / 4)
             .map(|_| open("203.0.113.1").unwrap())
             .collect();
         assert!(open("203.0.113.2").is_none());
@@ -1239,30 +1633,102 @@ mod tests {
         drop(place);
     }
 
-    #[test]
-    fn a_fleet_behind_one_address_waits_only_for_its_proofs() {
+    #[tokio::test]
+    async fn a_fleet_behind_one_address_waits_only_for_its_proofs() {
         let shares = Shares::new(1_000, DEFAULT_STREAMS);
         shares.enrolled(ip("203.0.113.3"));
         let places: Vec<_> = (0..2_000)
-            .map(|_| shares.device_socket(ip("203.0.113.3")).unwrap().place)
+            .map(|_| device_socket(&shares, "203.0.113.3").unwrap().place)
             .collect();
-        let unproven: Vec<_> = std::iter::from_fn(|| shares.device_socket(ip("203.0.113.3")))
+        let unproven: Vec<_> = std::iter::from_fn(|| device_socket(&shares, "203.0.113.3"))
             .take(100)
             .collect();
-        assert_eq!(unproven.len(), SOCKETS_PER_KNOWN);
+        assert_eq!(unproven.len(), LEAST_PROOFS / 2);
         drop(places);
     }
 
-    #[test]
-    fn connectors_leave_the_relay_room_for_other_devices() {
+    #[tokio::test]
+    async fn connectors_leave_the_relay_room_for_other_devices() {
         let shares = Shares::new(1, DEFAULT_STREAMS);
         shares.enrolled(ip("203.0.113.3"));
         let mut open = Vec::new();
-        while let Some(socket) = shares.device_socket(ip("203.0.113.3")) {
+        while let Some(socket) = device_socket(&shares, "203.0.113.3") {
             open.push(socket.place);
         }
         assert_eq!(open.len(), SOCKETS_PER_CONNECTOR + LEAST_TO_SPARE);
         open.pop();
-        assert!(shares.device_socket(ip("203.0.113.3")).is_some());
+        assert!(device_socket(&shares, "203.0.113.3").is_some());
+    }
+
+    /// A stranger's address has a fixed number of connections.  That of a
+    /// fleet has more with each machine that is back.
+    #[tokio::test(start_paused = true)]
+    async fn an_address_with_a_fleet_has_more_connections() {
+        use futures_util::FutureExt as _;
+        let shares = Shares::new(20_000, DEFAULT_STREAMS);
+        let fill = |client| {
+            let client = ip(client);
+            std::iter::from_fn(|| shares.connection(client).now_or_never()?).collect::<Vec<_>>()
+        };
+        let held = fill("203.0.113.3");
+        assert_eq!(held.len(), CONNECTIONS_PER_CLIENT);
+        // One that waits gets the place that a machine brings.
+        let waits = shares.connection(ip("203.0.113.3"));
+        let machine = async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let machines: Vec<_> = (0..100)
+                .map(|_| device_socket(&shares, "203.0.113.3").unwrap().place)
+                .collect();
+            drop(held);
+            machines
+        };
+        let (waited, machines) = tokio::join!(waits, machine);
+        assert!(waited.is_some());
+        assert_eq!(fill("203.0.113.3").len(), CONNECTIONS_PER_CLIENT + 99);
+        assert_eq!(fill("198.51.100.7").len(), CONNECTIONS_PER_CLIENT);
+        drop(machines);
+        assert_eq!(fill("203.0.113.3").len(), CONNECTIONS_PER_CLIENT - 1);
+    }
+
+    /// More machines than can prove their key at once come from one address.
+    /// They take turns, and are not turned away.  One network's cannot fill
+    /// the line of the others.
+    #[tokio::test(start_paused = true)]
+    async fn a_fleet_that_comes_back_takes_turns() {
+        let shares = Shares::new(20_000, DEFAULT_STREAMS);
+        let client = ip("203.0.113.3");
+        shares.enrolled(client);
+        let fleet = async {
+            let proofs = (0..192).map(async |_| {
+                let socket = shares.device_socket(client).await.expect("its turn");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                drop(socket.unproven);
+                socket.place
+            });
+            futures_util::future::join_all(proofs).await
+        };
+        let started = Instant::now();
+        assert_eq!(fleet.await.len(), 192);
+        assert_eq!(started.elapsed(), Duration::from_millis(400));
+
+        // Machines that never prove a key, as many as get in.
+        let stuck: Vec<_> = std::iter::from_fn(|| device_socket(&shares, "203.0.113.3")).collect();
+        let mut waiting = futures_util::stream::FuturesUnordered::new();
+        for _ in 0..PROOFS_WAITING_PER_NETWORK + 10 {
+            waiting.push(shares.device_socket(client));
+        }
+        let turned_away = async {
+            use futures_util::StreamExt as _;
+            let mut count = 0;
+            while let Ok(Some(None)) =
+                tokio::time::timeout(Duration::from_millis(1), waiting.next()).await
+            {
+                count += 1;
+            }
+            count
+        };
+        assert_eq!(turned_away.await, 10);
+        assert!(device_socket(&shares, "198.51.100.7").is_some());
+        drop(stuck);
     }
 }

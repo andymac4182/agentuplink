@@ -27,7 +27,6 @@ serde.workspace = true
 serde_json = "1.0.157"
 serde_urlencoded = "0.7.1"
 sha2 = "0.11.3"
-socket2 = "0.6.7"
 sync_wrapper = "1.0.3"
 tokio = { version = "1.54.2", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
@@ -41,6 +40,7 @@ tunnel-connector = { path = "../tunnel-connector" }
 tunnel-http-bridge = { path = "../tunnel-http-bridge" }
 tunnel-http-forward = { path = "../tunnel-http-forward", features = ["serde"] }
 tunnel-identity = { path = "../tunnel-identity" }
+tunnel-rush = { path = "../tunnel-rush" }
 url = "2.5.9"
 uuid = { version = "1.29.3", features = ["serde", "v4"] }
 webauthn-rs = { version = "0.6.3", default-features = false, features = ["conditional-ui", "danger-allow-state-serialisation"] }

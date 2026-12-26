@@ -45,6 +45,7 @@ pub mod relay_beacon;
 mod round_trip;
 pub mod routing;
 mod runtime;
+pub mod session_threads;
 pub mod startup;
 mod wire;
 
@@ -101,6 +102,7 @@ pub use peer_fault_diagnostics::{
 pub use peer_runtime::peer_readiness::{
     ABSENT_PEER_CONFIRMATIONS, PEER_PROBE_TIMEOUT, PeerListenerState, PeerProbeState,
     PeerReadiness, PeerReadinessError, PeerReadinessSnapshot, PeerRouteReadiness, PeerRouteTarget,
+    RouteRefusal,
 };
 pub use peer_runtime::{
     InboundPeerRequest, PeerBindingProvider, PeerIngressHandler, PeerOpenDiagnosticStage,

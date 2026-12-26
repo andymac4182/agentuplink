@@ -235,6 +235,9 @@ async fn associate(address: SocketAddr) -> io::Result<UdpSocket> {
     };
     let socket = tunnel_connector::bind_udp(any).await?;
     socket.connect(address).await?;
+    // Until the runtime has seen that it can send, it says that it cannot, and
+    // what a client sends at once would be lost.
+    socket.writable().await?;
     Ok(socket)
 }
 
@@ -267,6 +270,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for Until<R> {
 
 fn tcp(socket: TcpStream, body: ChannelBody, open: Open, ended: CancellationToken) -> HttpBody {
     let _ = socket.set_nodelay(true);
+    tunnel_connector::keep_asking(&socket);
     let (from_target, mut to_target) = socket.into_split();
     let (unused, _) = mpsc::channel(1);
     let mut from_client = TunnelIo::new(body, unused);
@@ -343,4 +347,20 @@ fn udp(socket: UdpSocket, mut body: ChannelBody, open: Open, ended: Cancellation
         }
     });
     QueueBody(queue).boxed()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_first_datagram_can_go_at_once() {
+        for _ in 0..50 {
+            let target = tunnel_connector::bind_udp((Ipv4Addr::LOCALHOST, 0).into())
+                .await
+                .unwrap();
+            let socket = associate(target.local_addr().unwrap()).await.unwrap();
+            assert_eq!(socket.try_send(b"first").unwrap(), 5);
+        }
+    }
 }

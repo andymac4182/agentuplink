@@ -45,6 +45,7 @@ pub struct TransportConfig {
 
     pub(crate) persistent_congestion_threshold: u32,
     pub(crate) keep_alive_interval: Option<Duration>,
+    pub(crate) max_probe_wait: Option<Duration>,
     pub(crate) crypto_buffer_size: usize,
     pub(crate) allow_spin: bool,
     pub(crate) datagram_receive_buffer_size: Option<usize>,
@@ -293,6 +294,16 @@ impl TransportConfig {
         self
     }
 
+    /// The longest wait between two probes of a peer that acknowledges nothing
+    ///
+    /// Each unanswered probe doubles the wait for the next one, so a path that comes back is
+    /// noticed after as long again as it was gone. A wait is never shorter than the first one.
+    /// Only for paths whose load the operator controls. `None`, the default, is RFC 9002.
+    pub fn max_probe_wait(&mut self, value: Option<Duration>) -> &mut Self {
+        self.max_probe_wait = value;
+        self
+    }
+
     /// Maximum quantity of out-of-order crypto layer data to buffer
     pub fn crypto_buffer_size(&mut self, value: usize) -> &mut Self {
         self.crypto_buffer_size = value;
@@ -416,6 +427,7 @@ impl Default for TransportConfig {
 
             persistent_congestion_threshold: 3,
             keep_alive_interval: None,
+            max_probe_wait: None,
             crypto_buffer_size: 16 * 1024,
             allow_spin: true,
             datagram_receive_buffer_size: Some(STREAM_RWND as usize),
@@ -453,6 +465,7 @@ impl fmt::Debug for TransportConfig {
             ack_frequency_config,
             persistent_congestion_threshold,
             keep_alive_interval,
+            max_probe_wait,
             crypto_buffer_size,
             allow_spin,
             datagram_receive_buffer_size,
@@ -486,6 +499,7 @@ impl fmt::Debug for TransportConfig {
                 persistent_congestion_threshold,
             )
             .field("keep_alive_interval", keep_alive_interval)
+            .field("max_probe_wait", max_probe_wait)
             .field("crypto_buffer_size", crypto_buffer_size)
             .field("allow_spin", allow_spin)
             .field("datagram_receive_buffer_size", datagram_receive_buffer_size)

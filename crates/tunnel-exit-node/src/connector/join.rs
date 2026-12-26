@@ -12,8 +12,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tunnel_connector::{
-    ConnectorConfiguration, ConnectorToken, ENROLL_PATH, EnrollRequest, HTTP_PROXY,
-    enrollment_bearer,
+    ConnectorConfiguration, ConnectorToken, DOOR_KEY_PATH, Door, ENROLL_PATH, EnrollRequest,
+    HTTP_PROXY, enrollment_bearer,
 };
 use url::Url;
 
@@ -153,11 +153,11 @@ async fn exchange(
 }
 
 /// A request that only the holder of this token can make.
-fn by_token(method: Method, token: &ConnectorToken) -> http::request::Builder {
+fn by_token(method: Method, token: &ConnectorToken, path: &str) -> http::request::Builder {
     let bearer = enrollment_bearer(&token.secret);
     Request::builder()
         .method(method)
-        .uri(format!("{ENROLL_PATH}/{}", token.tunnel_id))
+        .uri(format!("{ENROLL_PATH}/{}{path}", token.tunnel_id))
         .header(header::AUTHORIZATION, format!("Bearer {}", *bearer))
 }
 
@@ -173,7 +173,7 @@ pub(super) async fn join(
         connect: true,
     })
     .map_err(|error| unavailable("enrollment request", error))?;
-    let request = by_token(Method::POST, token);
+    let request = by_token(Method::POST, token, "");
     let (status, body) = send(&token.server, request, body, tls, proxy).await?;
     if status == StatusCode::OK {
         return serde_json::from_slice(&body)
@@ -182,13 +182,29 @@ pub(super) async fn join(
     Err(refusal(status))
 }
 
+/// Have the relay know the tickets of this device's apps by `door`.
+pub(super) async fn tell_door(
+    token: &ConnectorToken,
+    door: &Door,
+    tls: Arc<rustls::ClientConfig>,
+    proxy: Option<(String, u16)>,
+) -> Result<(), JoinError> {
+    let body = serde_json::to_vec(door).map_err(|error| unavailable("door key", error))?;
+    let request = by_token(Method::PUT, token, DOOR_KEY_PATH);
+    match send(&token.server, request, body, tls, proxy).await? {
+        // One from before there were tickets has nothing to remember.
+        (StatusCode::NO_CONTENT | StatusCode::NOT_FOUND, _) => Ok(()),
+        (status, _) => Err(refusal(status)),
+    }
+}
+
 /// End the device and its address.
 pub(super) async fn leave(
     token: &ConnectorToken,
     tls: Arc<rustls::ClientConfig>,
     proxy: Option<(String, u16)>,
 ) -> Result<(), JoinError> {
-    let request = by_token(Method::DELETE, token);
+    let request = by_token(Method::DELETE, token, "");
     match send(&token.server, request, Vec::new(), tls, proxy).await? {
         (StatusCode::NO_CONTENT, _) => Ok(()),
         (status, _) => Err(refusal(status)),

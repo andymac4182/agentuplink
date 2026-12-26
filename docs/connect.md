@@ -66,7 +66,8 @@ allow = [
   are never opened, not even with a rule for a network around them. A name is
   looked up on the device, and what it leads to is checked and then dialed, so a
   name cannot change in between. A name in a rule never leads to the device's own
-  loopback addresses.
+  loopback addresses. It can lead to any other address, so such a rule trusts
+  whoever answers for the name.
 - A file that others can write is ignored, and the device says so.
 - Whoever runs `tunnel-exit-node` as another user or in a container has the file
   of that user, and `localhost` is then the container.
@@ -217,7 +218,7 @@ any path. Extended CONNECT over HTTP/2 is only for public addresses.
 The relay reads the grant again every ten seconds and ends the connection when it
 is gone, and when the token expires. Connections may hold half of the relay's
 `max_pending_operations` and half of a device's `max_pending_operations_per_owner`,
-and one caller half of the first, so requests and other callers keep their places.
+and one caller half of each of these, so requests and other callers keep their places.
 
 Update all relays of a cluster before a service of the HTTP proxy uses `http:connect`:
 an older one that owns the device's session refuses the connection. Connections
@@ -258,6 +259,7 @@ kept for as long as both ends answer pings and not for an hour.
 
 | Limit | Value |
 | --- | --- |
+| A client or a target that has vanished without a word | 2 minutes |
 | Connections through one device | 24 through its own address, and 40 at the device for all its services together |
 | What one connection carries | 1 TiB each way |
 | Connections of one account | 64 |

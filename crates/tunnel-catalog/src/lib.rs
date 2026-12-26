@@ -28,7 +28,7 @@ pub use recovery::{
     RecoveryPolicy, SignedRecoveryApproval, TrustedRecoveryKey, VerifiedRecoveryApproval,
 };
 pub use redis::{
-    AddressAccess, AddressAddition, DurableCatalogObservation, MAX_ADDRESS_NAME,
+    AddressAccess, AddressAddition, DurableCatalogObservation, LANE_CONNECTIONS, MAX_ADDRESS_NAME,
     MAX_REDIS_NAMESPACE_BYTES, PublicAddress, REDIS_OPERATION_TIMEOUT, RedisCatalog,
     RedisMembershipPublisher, RedisRunRebind, RedisTlsOptions, RestartWitness,
     validate_device_addition, validate_redis_namespace, validate_service_addition,
@@ -43,9 +43,10 @@ pub use types::{
     GrantSnapshot, GrantSpec, MAX_ATTACHMENT_TICKETS_PER_DEVICE, MAX_NODE_FENCE_TTL,
     MAX_RELAY_BEACON_TTL, MAX_SIGNED_MEMBERSHIP_BYTES, MAX_SIGNED_MEMBERSHIP_RECORDS,
     MIN_NODE_FENCE_TTL, MIN_RELAY_BEACON_TTL, MembershipRecord, MembershipRole, NodeFenceState,
-    OwnerClaim, OwnerClaimRequest, OwnerToken, PermissionSet, PrincipalIdentity, RelayBeacon,
-    RelayPresence, ServiceCandidates, ServiceId, ServiceOwnerQuery, ServiceQuery, ServiceRead,
-    ServiceRecord, ServiceSpec, SignedMembershipRecord, TenantId, TenantRecord, UserId, UserRecord,
+    OwnerClaim, OwnerClaimRequest, OwnerRead, OwnerToken, PermissionSet, PrincipalIdentity,
+    RelayBeacon, RelayPresence, ServiceCandidates, ServiceId, ServiceOwnerQuery, ServiceQuery,
+    ServiceRead, ServiceRecord, ServiceSpec, SignedMembershipRecord, TenantId, TenantRecord,
+    UserId, UserRecord,
 };
 
 use async_trait::async_trait;
