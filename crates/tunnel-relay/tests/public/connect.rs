@@ -220,6 +220,7 @@ async fn a_device_that_takes_only_what_the_relay_cannot_read_opens_nothing() {
     let sealing = Sealing {
         origin: tunnel_connector::LoopbackOrigin::new("127.0.0.1", 9).expect("an origin"),
         only: true,
+        direct: None,
     };
     let running = laptop
         .deployment

@@ -150,6 +150,89 @@ gets a place all the same: it shows the relay [a ticket](sealed-crowds.md).
 | Requests at once on one connection | 256 |
 | Bytes in flight for one request, for one connection | 8 MiB, 16 MiB |
 
+### Without the relay
+
+An experiment on top of the experiment, and off unless you ask for it. The machine can take the same connections
+itself, at an address and a port that you choose. On a home or office network the app then doesn't need the relay,
+and it works when the relay is down.
+
+```sh
+# Beside the relay's way
+tunnel-exit-node join https://home.example.com --to 127.0.0.1:3000 --name app --sealed on --direct 0.0.0.0:7443
+# With no relay at all
+tunnel-exit-node direct 0.0.0.0:7443 --to 127.0.0.1:3000 --name desk
+tunnel-exit-node apps invite --name desk
+```
+
+`0.0.0.0` is every IPv4 address the machine has, and `[::]` every one. A program that starts the connector sets
+`RELAY_CONNECTOR_DIRECT`, `RELAY_CONNECTOR_DIRECT_FROM` and `RELAY_CONNECTOR_DIRECT_AT`
+([connector protocol](public-services.md#connector-protocol)).
+
+**It is the same connection, over plain TCP:** the same request, the same TLS inside, the same key, the same list of
+apps and the same limits. Nothing new decides who gets in. Only the first request can be read on the network, and it
+says nothing about the machine, the app or the link: how TLS begins, and a pass that looks new each time.
+
+**How an app finds it.** A link names the machine's own addresses beside its name at the relay:
+`agentuplink-sealed-0://HOST/KEY.SECRET?direct=192.168.1.5:7443`. A machine without a relay leaves `HOST` out. After
+that the machine says in each encrypted answer where it is now, so a new address at home reaches the app with the
+next connection by the relay. The relay never hears any of these addresses. An app from before takes such a link for
+a damaged one.
+
+**An address proves nothing, only the key does.** A café can have another machine at `192.168.1.5`. The app checks
+the key before it sends anything of its own, gives up on that one without a warning and goes by the relay. A wrong
+key by the relay still stops the app and says so, because the relay finds the machine by its name.
+
+**What an app should do** (T3 Code's Mac app does, on the branch `sealed-direct` of our fork):
+
+1. Try all of the machine's own addresses at once, and the relay 250 ms later, or at once when all of them refuse.
+2. Take a direct one that opens after the relay's, for everything new. What is under way ends where it began, and an
+   open WebSocket moves when it next opens.
+3. When this computer's addresses change or it wakes, ask every open connection whether it's there and end those
+   that say nothing for 3 seconds. Look for the direct way again.
+4. Never go on without encryption, whatever fails.
+
+**Who can connect at all.** By default only the machine's own networks: private addresses, Tailscale's, and for IPv6
+the same network. Others are cut off before a byte is read, so a port that a router opens by mistake stays shut to
+the internet. That goes by the address a connection comes from. A proxy, some routers and Docker put their own in its
+place, and then everybody looks near. `--direct-from anywhere` turns it off.
+
+**A port open to the internet: advised against for now.**
+
+- Everybody can then reach the code that reads the first request and TLS, before anyone has proved a key. It's
+  widely used code and there is little of it, but nobody outside has reviewed how it's put together here.
+- Whoever looks can tell that something of ours runs at that address, which is often your home's.
+- The relay takes a flood on itself. An open port brings it to your own line, and no limit in the machine helps then.
+
+Away from home, use the relay, or a private network such as Tailscale, whose addresses count as near. If it has to be
+open, forward one port, name it with `--direct-at home.example.com:7443`, and keep the machine's software up to date.
+
+**Not solved:** a machine without a relay whose address changes can't tell the app its new one. It needs a fixed
+address, a name for `--direct-at`, or a new link. macOS and Windows may ask whether the program may take
+connections, and macOS whether the app may look for devices on the network.
+
+| Measured on one computer with four processors, optimized build | Plain http | Encrypted, direct | Encrypted, by a server 80 ms away |
+| --- | --- | --- | --- |
+| New connection to first answer | 15 ms | 27 ms | 187 ms |
+| Small request on an open connection | 0.1 ms | 0.8 ms | 80 ms |
+| 200 MB down, already compressed | 4,054 MB/s | 246 MB/s | 50 MB/s |
+| 200 MB up, already compressed | 669 MB/s | 85 MB/s | 68 MB/s |
+
+The app's end takes most of that time. A gigabit network carries about 117 MB/s, so downloads there are as fast as
+without encryption and uploads reach about three quarters. The server was a stand-in without limits of its own.
+
+`crates/tunnel-exit-node/tests/direct.rs` tests the machine's end over TCP: no relay, a restart, a removed app, strangers
+and a crowd of them, and another machine at the address. `experiments/e2e/hard/direct.mjs` on the branch
+`claude/e2e-encryption` joins it with the Mac app's own code and moves between networks in the middle of work:
+
+| Case | What came of it |
+| --- | --- |
+| The address refuses, or another machine has it | By the server, no later than without a direct address |
+| The address swallows everything | By the server, 250 ms later |
+| The link had no address, and the machine then said one | It moved within a second of a change of network. A 4 MB download and a chat went on where they were |
+| The home network vanishes without a word | Noticed after 5 s, and a chat ran again after 6 s |
+| Home again, and the server is gone | A request answered after 4.4 s |
+| 14 s of constant changes, wrong machines and dead ends | 953 requests right, 6 failed, none wrong |
+
 ### Not there
 
 - An app that people can install. T3 Code's desktop app speaks it on the branch `sealed-connections` of our

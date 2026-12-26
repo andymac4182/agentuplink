@@ -10,7 +10,7 @@ use http_body_util::{BodyExt, Full};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tunnel_connector::LoopbackOrigin;
-use tunnel_exit_node::connector::{Event, Sealing};
+use tunnel_exit_node::connector::{Direct, Event, Sealing};
 use tunnel_sealed::{
     Fingerprint, PATH, Refusal, Store,
     app::{self, AppKey, Connection},
@@ -34,7 +34,11 @@ struct Machine {
 
 fn sealing(host: &Host, only: bool) -> Sealing {
     let origin = LoopbackOrigin::new("127.0.0.1", host.port).expect("an origin");
-    Sealing { origin, only }
+    Sealing {
+        origin,
+        only,
+        direct: None,
+    }
 }
 
 fn address() -> String {
@@ -89,6 +93,73 @@ async fn seen(app: &mut Connection, body: &str) -> std::io::Result<Value> {
     assert_eq!(answer.status(), StatusCode::OK);
     let body = answer.into_body().collect().await?.to_bytes();
     Ok(serde_json::from_slice(&body).expect("JSON"))
+}
+
+/// It takes the same apps at an address of its own, says so where only they can
+/// read it, and goes on there while the relay is gone.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn an_app_hears_from_the_machine_how_to_reach_it_without_the_relay() {
+    let deployment = Deployment::empty().await;
+    addresses::add_home(&deployment).await;
+    let home = deployment.tenant("home");
+    let host = Host::start(&home.relay_url).await;
+    let (token, _) = join(&home, &host, ("app", "service", None), ("ann", "yes"))
+        .await
+        .expect("an address");
+    let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = free.local_addr().unwrap().to_string();
+    drop(free);
+    let with = |direct| Sealing {
+        direct,
+        ..sealing(&host, false)
+    };
+    let direct = Direct::parse(&at, None, None);
+    let running = deployment.connect_sealed(&token, "machine", Some(with(direct)));
+    running.ready().await;
+    let store = Store::in_state(&deployment.directory.join("machine"));
+    let key = AppKey::generate().expect("key");
+    let invite = async {
+        loop {
+            let invite = store.invite(INVITE_LASTS).expect("files").expect("one");
+            if !invite.direct.is_empty() {
+                return invite;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let invite = tokio::time::timeout(Duration::from_secs(5), invite)
+        .await
+        .expect("an invite that says where the machine is");
+    assert_eq!(invite.direct, std::slice::from_ref(&at));
+    let mut app = open(&deployment, &address(), invite.machine, &key, Some(&invite))
+        .await
+        .expect("a connection");
+    seen(&mut app, "").await.expect("an answer");
+    assert_eq!(app.direct(), Some(std::slice::from_ref(&at)));
+
+    let near = tokio::net::TcpStream::connect(&at).await.expect("there");
+    let mut near = app::connect_websocket(near, &at, invite.machine, &key, None, None)
+        .await
+        .expect("a connection");
+    let got = seen(&mut near, "near").await.expect("an answer");
+    assert_eq!(got["body"], "near");
+    // The service knows that it did not start on its own machine.
+    assert!(got["headers"]["x-t3-relay-request"].is_string());
+
+    // Started without it, the machine names the address to nobody any more.
+    running.stop().await;
+    drop((app, near));
+    let running = deployment.connect_sealed(&token, "machine", Some(with(None)));
+    running.ready().await;
+    let mut app = open(&deployment, &address(), invite.machine, &key, None)
+        .await
+        .expect("a connection");
+    seen(&mut app, "").await.expect("an answer");
+    assert_eq!(app.direct(), Some(&[][..]));
+    assert!(tokio::net::TcpStream::connect(&at).await.is_err());
+    let invite = store.invite(INVITE_LASTS).expect("files").expect("one");
+    assert!(invite.direct.is_empty());
 }
 
 async fn plainly(deployment: &Deployment) -> Answer {

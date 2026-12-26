@@ -594,6 +594,9 @@ tunnel-exit-node connector --version  # {"protocol":1,"version":"..."}
 | `NODE_EXTRA_CA_CERTS` | Optional PEM, trusted beside the public CAs |
 | `RELAY_CONNECTOR_SEALED` | Optional: `off` (the default), `on` or `only`. Take [connections that the relay cannot read](end-to-end-encryption.md#the-machines-end), an experiment |
 | `RELAY_CONNECTOR_SEALED_ORIGIN` | The loopback address those lead to, such as `127.0.0.1:3000`. Needed unless that is off |
+| `RELAY_CONNECTOR_DIRECT` | Optional, when those are `on` or `only`: an address and a port of this machine, such as `0.0.0.0:7443`, to take them [without the relay](end-to-end-encryption.md#without-the-relay) too |
+| `RELAY_CONNECTOR_DIRECT_FROM` | Optional: `near` (the default), for this machine's own networks, or `anywhere` |
+| `RELAY_CONNECTOR_DIRECT_AT` | Optional: hosts with ports that lead there as well, with commas between, for apps to be told |
 
 Standard output has one JSON object on each line and nothing else. Standard
 error is text for people and has no meaning. A reader ignores events and
@@ -607,6 +610,7 @@ members it does not know, so version 1 can grow.
 | `origin` | `origin` | The relay moved the service to another loopback address |
 | `rejected` | `code`: `token_unknown`, `device_revoked`, or `key_replaced` when another machine joined with this token later | Only a new token helps. The connector keeps retrying slowly |
 | `sealed` | `key`, `only` | The machine takes connections that the relay cannot read. `key` is the fingerprint of its key |
+| `direct` | `at` | It takes them itself too. These are the hosts and ports that it tells the apps it let in |
 | `app_approved` | `id`, `name` | An app used an invite. The name is what the app calls itself |
 | `heartbeat` | `connected` | Every 15 seconds. Three missing ones mean that it hangs |
 

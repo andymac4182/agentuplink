@@ -112,6 +112,7 @@ impl Scene {
         let sealing = Sealing {
             origin,
             only: false,
+            direct: None,
         };
         let running = if sealed {
             deployment.connect_sealed(&token, "machine", Some(sealing))
