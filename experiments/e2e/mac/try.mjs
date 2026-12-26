@@ -146,6 +146,9 @@ try {
   await host.link();
   await host.start();
   assert.match(await encryption("set", "on"), /on/);
+  // Then the app finds the machine at an address of its own too, and prefers it.
+  const direct = process.argv.find((word) => word.startsWith("--direct="))?.slice(9);
+  if (direct) console.log((await encryption("listen", direct)).trim());
   await open();
 
   let link;

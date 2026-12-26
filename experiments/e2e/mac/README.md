@@ -27,6 +27,10 @@ The app's own T3 Code server looks for installed agents such as Claude or Codex 
 Never start this copy with T3 Code's `start` script or by double click: the script would register it with macOS
 under the installed app's name.
 
+With `--direct=127.0.0.1:7443` the machine also takes the app without the relay (branches `sealed-direct` of T3 Code
+and `claude/sealed-direct` here). Case 8 then fails, because the app no longer minds a silent relay, and the
+cases after it don't run.
+
 ## Steps
 
 1. Get the code. `find . -maxdepth 1 -name '*:*'` must print nothing first. If the folder exists already, stop
