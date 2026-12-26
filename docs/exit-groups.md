@@ -67,12 +67,14 @@ with the list. A call that finds every exit of the list full or offline reads
 the group too. A relay keeps up to 1,024 lists with 8,192 members in all, by a
 digest of the caller, the group and the service.
 
-Same setup as above, median and where the slowest 1% begins in milliseconds:
+Same setup as above, median and where the slowest 1% begins in milliseconds.
+The middle of three runs with 32 members and the mean of two with three, with
+and without a list in turn:
 
 | Members | Each call reads the group | With a list | Redis for each call | 36 callers at once |
 | --- | --- | --- | --- | --- |
-| 3 | 5.9, 9.2 | 5.9, 8.4 | 0.74 → 0.65 ms | 1,482 → 1,661 a second |
-| 32 | 8.2, 14.6 | 6.0, 10.7 | 2.00 → 0.76 ms | 563 → 1,362 a second |
+| 3 | 5.9, 9.5 | 5.3, 9.4 | 0.67 → 0.55 ms | 1,239 → 1,438 a second |
+| 32 | 8.2, 14.4 | 6.2, 10.9 | 1.65 → 0.64 ms | 568 → 1,160 a second |
 
 A call that names an exit on another relay takes 5.4, 7.8 and 0.63 ms of Redis
 there. With an exit or a relay lost halfway through 6 s at 150 calls a second,
