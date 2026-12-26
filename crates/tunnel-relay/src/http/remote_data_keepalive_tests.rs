@@ -452,7 +452,7 @@ async fn mpath10_both_relays_read_a_carrier_that_they_cannot_write_to() {
     let mut queued = 0;
     while timeout(
         Duration::from_millis(500),
-        owner.queue_data_for_test(key.clone(), vec![7; 60 * 1024]),
+        owner.queue_message_for_test(key.clone(), vec![7; 60 * 1024]),
     )
     .await
     .is_ok()

@@ -6005,7 +6005,7 @@ impl RelayHandle {
 
     /// Queue one message for the session's data carrier, as the actor does,
     /// and wait for its place in the queue.
-    pub(crate) async fn queue_data_for_test(&self, key: SessionKey, bytes: Vec<u8>) {
+    pub(crate) async fn queue_message_for_test(&self, key: SessionKey, bytes: Vec<u8>) {
         let (writer, budget) = self
             .mutate_for_test(move |actor| {
                 let session = actor.sessions.get(&key.scope()).expect("session");
