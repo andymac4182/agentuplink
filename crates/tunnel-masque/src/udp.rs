@@ -183,12 +183,7 @@ pub(crate) fn client_socket(addr: SocketAddr) -> io::Result<std::net::UdpSocket>
 }
 
 pub(crate) fn client(addr: SocketAddr) -> io::Result<quinn::Endpoint> {
-    endpoint(
-        client_socket(addr)?,
-        None,
-        None,
-        Arc::new(quinn::TokioRuntime),
-    )
+    endpoint(client_socket(addr)?, None, None, crate::quic_runtime())
 }
 
 pub(crate) fn server(
@@ -216,6 +211,8 @@ pub(crate) fn server(
 /// leaves a relay that is quiet and says it is ready.
 #[derive(Debug)]
 struct OwnThread {
+    /// For everything but the reader.
+    connections: Arc<dyn quinn::Runtime>,
     reads: AtomicBool,
     /// Room for the reader alone.
     reader: mpsc::Sender<Task>,
@@ -240,6 +237,7 @@ impl OwnThread {
                 });
             })?;
         Ok(Self {
+            connections: crate::quic_runtime(),
             reads: AtomicBool::new(false),
             reader,
             ahead: Arc::default(),
@@ -249,7 +247,7 @@ impl OwnThread {
 
 impl quinn::Runtime for OwnThread {
     fn new_timer(&self, at: Instant) -> Pin<Box<dyn quinn::AsyncTimer>> {
-        quinn::TokioRuntime.new_timer(at)
+        self.connections.new_timer(at)
     }
 
     /// An endpoint spawns its reader first, and then a task for each
@@ -264,7 +262,7 @@ impl quinn::Runtime for OwnThread {
                 .map(mpsc::error::TrySendError::into_inner)
         };
         if let Some(task) = task {
-            quinn::TokioRuntime.spawn(task);
+            self.connections.spawn(task);
         }
     }
 
@@ -273,7 +271,7 @@ impl quinn::Runtime for OwnThread {
         socket: std::net::UdpSocket,
     ) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
         Ok(Arc::new(Paced {
-            socket: quinn::TokioRuntime.wrap_udp_socket(socket)?,
+            socket: self.connections.wrap_udp_socket(socket)?,
             connections: tokio::runtime::Handle::current(),
             ahead: self.ahead.clone(),
         }))
@@ -379,7 +377,7 @@ pub(crate) mod tests {
 
     const LONG: Duration = Duration::from_secs(10);
 
-    fn configs() -> (quinn::ServerConfig, quinn::ClientConfig) {
+    pub(crate) fn configs() -> (quinn::ServerConfig, quinn::ClientConfig) {
         let key = rcgen::KeyPair::generate().unwrap();
         let certificate = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
             .unwrap()

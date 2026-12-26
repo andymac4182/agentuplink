@@ -239,7 +239,7 @@ fn endpoint(
         if tuning.io_thread {
             Arc::new(IoThread::start())
         } else {
-            Arc::new(quinn::TokioRuntime)
+            tunnel_masque::quic_runtime()
         },
     )?)
 }
