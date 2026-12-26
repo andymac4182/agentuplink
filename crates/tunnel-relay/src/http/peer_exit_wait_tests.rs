@@ -68,6 +68,7 @@ impl ProxyIngress {
         owner_limits: crate::RelayLimits,
     ) -> Self {
         let http_body_zstd = owner_limits.http_body_zstd;
+        let exit_groups = owner_limits.exit_groups;
         let relays = TwoRelays::start_with(label, owner_limits).await;
         relays
             .fixture
@@ -99,6 +100,7 @@ impl ProxyIngress {
             max_waiting_per_exit: Some(4),
             max_exit_wait: Some(wait),
             http_body_zstd,
+            exit_groups,
             ..crate::config::RelayLimits::default()
         };
         let admission = Arc::new(Semaphore::new(PERMITS));

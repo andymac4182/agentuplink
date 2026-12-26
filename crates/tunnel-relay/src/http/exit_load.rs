@@ -280,6 +280,17 @@ impl CallWatch {
         exit.told_at.store(exit.now(), Relaxed);
     }
 
+    /// What the owner said last, while it counts.
+    #[cfg(test)]
+    pub(super) fn heard(&self) -> Option<Told> {
+        let exit = &self.exit;
+        let age = ExitLoad::since(&exit.told_at, exit.now())?;
+        (age < micros(NEWS)).then(|| Told {
+            unanswered: exit.others.load(Relaxed),
+            open: exit.others_open.load(Relaxed),
+        })
+    }
+
     /// What to say of an exit of this relay, this call included.
     pub(crate) fn tell(&self) -> Told {
         Told {

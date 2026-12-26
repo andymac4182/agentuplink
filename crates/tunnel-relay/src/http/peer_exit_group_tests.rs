@@ -76,3 +76,70 @@ async fn revoke(ingress: &ProxyIngress) {
         .await
         .expect("revoke");
 }
+
+/// With `local-first` at both relays, the owner says how busy its exit is when
+/// it takes a call. The ingress takes its own calls out of that.
+#[tokio::test]
+async fn an_owner_says_how_busy_its_exit_is_only_when_both_relays_count() {
+    use crate::config::ExitGroups::{Even, LocalFirst};
+    for (kind, name) in [(LocalFirst, "peer-group-busy"), (Even, "peer-group-even")] {
+        let limits = crate::RelayLimits {
+            exit_groups: kind,
+            ..crate::RelayLimits::default()
+        };
+        let mut ingress = ProxyIngress::build(name, Duration::from_secs(5), 1, limits).await;
+        let group = Uuid::new_v4();
+        ingress.join(group).await;
+        ingress.gate.read_groups_together();
+        ingress.slots.clear();
+        let exit = OwnerScope::new(tenant_id(), device_id());
+        let counts = ScopedAdmission::for_limits(&crate::RelayLimits {
+            exit_groups: kind,
+            ..crate::RelayLimits::default()
+        });
+        let owner = ingress.relays.fixture.handle.clone();
+        let set = owner.exit_counts().set(Arc::clone(&counts));
+        assert!(set.is_ok(), "the owner has no counts yet");
+        // Two calls of the owner's callers, and one more of the ingress.
+        let own = (counts.watch(exit).await, counts.watch(exit).await);
+        assert_eq!(own.0.is_some(), kind == LocalFirst);
+        let mine = ingress.scoped.watch(exit).await;
+
+        let selector = format!("x-exit-node-group-id: {group}");
+        let call = answer(ingress.send(&selector, 0).await);
+        let open = ingress.relays.next_open().await;
+        assert!(
+            !open.metadata.keys().any(|name| name.contains("load")),
+            "the exit is told nothing: {:?}",
+            open.metadata
+        );
+        let key = ingress.relays.key.clone();
+        let opened = tunnel_protocol::Opened::new(
+            "taken",
+            &open.message_id,
+            &key.session_id,
+            key.epoch,
+            open.stream_id,
+            &open.operation_id,
+            open.initial_receive_window,
+            open.initial_send_window,
+        );
+        owner
+            .inbound_control(key, tunnel_protocol::ControlMessage::Opened(opened))
+            .await
+            .expect("OPENED is delivered");
+        if kind == LocalFirst {
+            let mine = mine.expect("it counts");
+            until(|| async {
+                let heard = mine.heard();
+                heard.is_some_and(|others| (others.unanswered, others.open) == (1, 1))
+            })
+            .await;
+        } else {
+            assert!(mine.is_none());
+        }
+        call.abort();
+        drop(own);
+        ingress.relays.shutdown().await;
+    }
+}
