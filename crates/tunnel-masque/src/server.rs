@@ -22,7 +22,10 @@ use tokio::{
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
-use tunnel_identity::TlsIdentity;
+use tunnel_identity::{
+    TlsIdentity,
+    rush::{Expected, HANDSHAKES},
+};
 
 /// Invoked only after TLS and the fixed destination, method and profile have
 /// been checked. The application makes its own capacity and readiness checks.
@@ -230,17 +233,24 @@ async fn respond(stream: &mut ServerStream, response: Response<()>) -> Result<()
 /// The places for connections that are being set up.
 struct Room {
     all: Arc<Semaphore>,
+    /// Those that anyone can have. The rest is for the second connection of a
+    /// device that has just made its first, which would otherwise lose the
+    /// session.
+    first: Arc<Semaphore>,
     limit: usize,
     /// Those with a connection here. An IPv6 sender has a whole /64.
     senders: HashMap<IpAddr, Arc<Semaphore>>,
+    expected: Expected,
 }
 
 impl Room {
     fn new(limit: usize) -> Self {
         Self {
             all: Arc::new(Semaphore::new(limit)),
+            first: Arc::new(Semaphore::new(limit - limit / 4)),
             limit,
             senders: HashMap::new(),
+            expected: Expected::default(),
         }
     }
 
@@ -252,9 +262,15 @@ impl Room {
         self.all.available_permits() < self.limit - self.limit / 4
     }
 
-    /// A place. One sender leaves a quarter of them to others: a fleet behind
-    /// one address needs many at once, and a stranger with one address must
-    /// not have them all.
+    /// One of the places that are kept, or any other.
+    fn take_expected(&self) -> Option<Place> {
+        let place = self.all.clone().try_acquire_owned().ok()?;
+        Some(Box::new(place))
+    }
+
+    /// A place for one that is not expected. One sender leaves an
+    /// eighth to others: a fleet behind one address needs many at once, and a
+    /// stranger with one address must not have them all.
     fn take(&mut self, sender: IpAddr) -> Option<Place> {
         let sender = match sender.to_canonical() {
             IpAddr::V6(address) => IpAddr::V6((u128::from(address) >> 64 << 64).into()),
@@ -265,7 +281,7 @@ impl Room {
             self.senders
                 .retain(|_, places| Arc::strong_count(places) > 1);
         }
-        let most = self.limit - self.limit / 4;
+        let most = self.limit - self.limit / 4 - self.limit / 8;
         let own = self
             .senders
             .entry(sender)
@@ -273,8 +289,9 @@ impl Room {
             .clone()
             .try_acquire_owned()
             .ok()?;
+        let first = self.first.clone().try_acquire_owned().ok()?;
         let place = self.all.clone().try_acquire_owned().ok()?;
-        Some(Box::new((place, own)))
+        Some(Box::new((place, first, own)))
     }
 }
 
@@ -362,23 +379,32 @@ impl Server {
                 },
                 incoming=self.endpoint.accept(),if accepting=>{
                     let incoming=incoming.ok_or(Error::Closed)?;
+                    let sender=incoming.remote_address().ip();
                     if !incoming.remote_address_validated()&&self.room.is_busy() {
                         // Cannot fail for one that is not validated.
                         let _=incoming.retry();
                         continue;
                     }
-                    let Some(place)=self.room.take(incoming.remote_address().ip()) else {
+                    let expected=self.room.expected.is_expected(sender);
+                    let place=if expected {
+                        HANDSHAKES.started();
+                        self.room.take_expected()
+                    } else {
+                        self.room.take(sender)
+                    };
+                    let Some(place)=place else {
                         incoming.refuse();
                         continue;
                     };
                     let handler=handler.clone();
                     let local=self.local;
                     let token=cancel.clone();
-                    let came=tokio::time::Instant::now();
+                    let second=self.room.expected.clone();
+                    let came=(!expected).then(tokio::time::Instant::now);
                     tasks.spawn(async move {
                         tokio::select!{
                             ()=token.cancelled()=>{},
-                            _=connection(incoming,came,local,handler,profile,place)=>{},
+                            _=connection(incoming,came,second,local,handler,profile,place)=>{},
                         }
                     });
                 }
@@ -407,7 +433,9 @@ async fn next(driver: &mut Driver) -> Result<(http::Request<()>, ServerStream), 
 
 async fn connection(
     incoming: quinn::Incoming,
-    came: tokio::time::Instant,
+    // `None` for one that need not wait for its turn.
+    came: Option<tokio::time::Instant>,
+    second: Expected,
     local: SocketAddr,
     handler: Handler,
     server_profile: WindowProfile,
@@ -415,9 +443,8 @@ async fn connection(
 ) -> Result<(), Error> {
     // A device takes two seconds of silence for a relay that is not there. One
     // that is told that there is no place asks again.
-    if !tunnel_identity::rush::HANDSHAKES
-        .may_start(came, Duration::from_secs(1))
-        .await
+    if let Some(came) = came
+        && !HANDSHAKES.may_start(came, Duration::from_secs(1)).await
     {
         incoming.refuse();
         return Ok(());
@@ -464,18 +491,23 @@ async fn connection(
             Err(Error::Protocol)
         };
         let pending = match params {
-            Ok((role, ticket)) => Some(Incoming::new(
-                role,
-                ticket,
-                identity,
-                local,
-                Pending::H3 {
-                    stream: Box::new(stream),
-                    connection: quic.clone(),
-                },
-                server_profile.is_large() && handshake::large_flow_requested(request.headers()),
-                occupied.clone(),
-            )),
+            Ok((role, ticket)) => {
+                if role == Role::Control {
+                    second.expect(quic.remote_address().ip());
+                }
+                Some(Incoming::new(
+                    role,
+                    ticket,
+                    identity,
+                    local,
+                    Pending::H3 {
+                        stream: Box::new(stream),
+                        connection: quic.clone(),
+                    },
+                    server_profile.is_large() && handshake::large_flow_requested(request.headers()),
+                    occupied.clone(),
+                ))
+            }
             Err(error) => {
                 let status = match error {
                     Error::Refused { status, .. } => status,
@@ -515,15 +547,17 @@ mod tests {
         let sender = |last: u16| IpAddr::from([0x2001, 0xdb8, 0, last, 0, 0, 0, last]);
         let mut fill = |sender| std::iter::from_fn(|| room.take(sender)).collect::<Vec<_>>();
         let first = fill(sender(1));
-        assert_eq!(first.len(), 6);
+        assert_eq!(first.len(), 5);
         // The same /64 is the same sender.
         assert_eq!(fill("2001:db8:0:1::7".parse().unwrap()).len(), 0);
         let second = fill(sender(2));
-        assert_eq!((second.len(), fill(sender(3)).len()), (2, 0));
-        drop(first);
-        assert_eq!(fill(sender(3)).len(), 6);
-        assert!(!room.is_busy(), "a quarter is taken");
-        let more = room.take(sender(3));
+        assert_eq!((second.len(), fill(sender(3)).len()), (1, 0));
+        // Second connections have the rest.
+        let expected: Vec<_> = std::iter::from_fn(|| room.take_expected()).collect();
+        assert_eq!(expected.len(), 2);
+        drop((first, expected));
+        assert!(!room.is_busy(), "one is taken");
+        let more = (room.take(sender(3)), room.take_expected());
         assert!(room.is_busy());
         drop((second, more));
         for n in 10..100 {

@@ -11,18 +11,22 @@
 //! being busy, and a stranger that never answers takes no time from anyone.
 
 use std::{
+    collections::HashMap,
+    net::IpAddr,
     sync::{
-        LazyLock,
+        Arc, LazyLock,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
     time::Duration,
 };
 
-use tokio::time::Instant;
+use tokio::{sync::watch, time::Instant};
 
 /// So many start at any moment without a wait.
 const AT_ONCE: u64 = 64;
-/// The time between two handshakes: at first, at least and at most.
+/// The time between two handshakes: at first, at least and at most.  A relay
+/// that turns too many away is worse off than one that starts too many: they
+/// ask again, and asking costs both sides.
 const FIRST: u64 = 1_000_000;
 const SHORTEST: u64 = 50_000;
 const LONGEST: u64 = 3_000_000;
@@ -30,6 +34,12 @@ const LONGEST: u64 = 3_000_000;
 const LATE: Duration = Duration::from_millis(100);
 /// Between two changes, so that a thousand late tasks count as one.
 const CHANGE: u64 = 50_000_000;
+/// No caller waits longer for its time.
+const LONGEST_WAIT: Duration = Duration::from_secs(10);
+/// As long as a relay waits for the second connection.
+const EXPECTED_FOR: Duration = Duration::from_secs(10);
+/// From here on the addresses that are done with are looked for each time.
+const MOST_ADDRESSES: usize = 4_096;
 
 /// The handshakes of this process, whichever listener they come through.
 pub static HANDSHAKES: LazyLock<Rush> = LazyLock::new(Rush::new);
@@ -85,6 +95,12 @@ impl Rush {
         }
     }
 
+    /// One starts now without asking.  Those that ask start later for it.
+    pub fn started(&self) {
+        let now = Instant::now();
+        let _ = self.reserve(now, now + LONGEST_WAIT, false);
+    }
+
     /// How long until the next free time, which is taken, if it is not after
     /// `last`.
     fn reserve(&self, now: Instant, last: Instant, late: bool) -> Option<Duration> {
@@ -123,6 +139,58 @@ impl Rush {
             self.between
                 .store(between.clamp(SHORTEST, LONGEST), Relaxed);
         }
+    }
+}
+
+/// The second connections that one listener's devices are about to make.
+#[derive(Clone, Debug, Default)]
+pub struct Expected(Arc<watch::Sender<HashMap<IpAddr, Due>>>);
+
+/// How many are due from an address.
+#[derive(Debug)]
+struct Due {
+    count: usize,
+    until: Instant,
+}
+
+impl Expected {
+    /// A device has finished the handshake of its first connection.  It loses
+    /// the session it is given there unless its second one is quick, so the
+    /// next connection from its address need not wait for a time.
+    ///
+    /// Whoever shares the address may be the one to use that.  No more can
+    /// start early than devices have proved their keys.
+    pub fn expect(&self, from: IpAddr) {
+        let now = Instant::now();
+        self.0.send_if_modified(|expected| {
+            if expected.len() >= MOST_ADDRESSES {
+                expected.retain(|_, one| one.until > now);
+            }
+            let until = now + EXPECTED_FOR;
+            let one = expected.entry(from).or_insert(Due { count: 0, until });
+            if one.until <= now {
+                one.count = 0;
+            }
+            one.count += 1;
+            one.until = until;
+            false
+        });
+    }
+
+    /// Whether this connection was due.  True once for each [`Self::expect`].
+    pub fn is_expected(&self, from: IpAddr) -> bool {
+        let now = Instant::now();
+        self.0.send_if_modified(|expected| {
+            let Some(one) = expected.get_mut(&from) else {
+                return false;
+            };
+            let due = one.until > now;
+            one.count -= 1;
+            if !due || one.count == 0 {
+                expected.remove(&from);
+            }
+            due
+        })
     }
 }
 
@@ -166,6 +234,36 @@ mod tests {
         assert!((1_000..1_100).contains(&started), "{started}");
         // All of them ran when they were due, so the next need not wait long.
         assert!(rush.between.load(Relaxed) < FIRST / 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn who_does_not_wait_takes_a_time_too() {
+        let rush = Rush::new();
+        for _ in 0..500 {
+            rush.started();
+        }
+        let came = Instant::now();
+        assert!(rush.may_start(came, PATIENCE).await);
+        assert!(came.elapsed() > Duration::from_millis(400));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_connection_is_expected_once() {
+        let due = Expected::default();
+        let [office, other] = ["203.0.113.3", "203.0.113.4"].map(|ip| ip.parse().unwrap());
+        due.expect(office);
+        due.expect(office);
+        assert!(!due.is_expected(other));
+        assert!(due.is_expected(office) && due.is_expected(office));
+        assert!(!due.is_expected(office));
+        due.expect(office);
+        tokio::time::advance(EXPECTED_FOR).await;
+        assert!(!due.is_expected(office));
+        for n in 0..3 * MOST_ADDRESSES as u32 {
+            due.expect(IpAddr::V4(n.into()));
+            tokio::time::advance(EXPECTED_FOR / 1_000).await;
+        }
+        assert!(due.0.borrow().len() <= MOST_ADDRESSES);
     }
 
     #[tokio::test(start_paused = true)]

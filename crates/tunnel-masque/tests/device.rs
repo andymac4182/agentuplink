@@ -281,9 +281,9 @@ async fn an_accepted_association_leaves_its_place_to_the_next() {
                 assert_eq!(socket.next().await.unwrap().unwrap(), sent, "{carrier:?}");
             }
             // One that nobody has accepted does keep its place.
-            // Over HTTP/3 one address has three quarters of them.
+            // Over HTTP/3 one address has five eighths of them.
             let places = match carrier {
-                Carrier::H3 => PLACES - PLACES / 4,
+                Carrier::H3 => PLACES - PLACES / 4 - PLACES / 8,
                 Carrier::H2 => PLACES,
             };
             let waiting: Vec<_> = (0..places)
@@ -321,6 +321,44 @@ async fn an_accepted_association_leaves_its_place_to_the_next() {
     })
     .await
     .expect("associations timed out");
+}
+
+/// A device's second connection does not wait behind those that anyone can
+/// open, or it would lose the session that it is being given.
+#[tokio::test]
+async fn a_device_finds_a_place_for_its_second_connection() {
+    let handler: Handler = Arc::new(|incoming| {
+        Box::pin(async move {
+            if incoming.ticket() != Some("second") {
+                return std::future::pending().await;
+            }
+            let _socket = incoming.accept(MAX_FRAME_LEN).await.expect("accept");
+            std::future::pending::<()>().await;
+        })
+    });
+    let fixture = Fixture::start("device", handler).await;
+    let dial = |role, ticket| {
+        let (port, tls) = (fixture.h3_port, fixture.client.clone());
+        let limit = if role == Role::Control {
+            MAX_CONTROL_MESSAGE_BYTES
+        } else {
+            MAX_FRAME_LEN
+        };
+        async move { connect("127.0.0.1", port, tls, role, ticket, limit).await }
+    };
+    // All that one address can have, and the last is a device's first one.
+    let mut waiting = JoinSet::new();
+    for _ in 1..PLACES - PLACES / 4 - PLACES / 8 {
+        waiting.spawn(dial(Role::Data, Some("wait")));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    waiting.spawn(dial(Role::Control, None));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let soon = || timeout(Duration::from_millis(500), dial(Role::Data, Some("second")));
+    let _second = soon().await.expect("a place").expect("accepted");
+    assert!(soon().await.is_err(), "there was one second connection");
+    waiting.shutdown().await;
+    fixture.shutdown().await;
 }
 
 /// What still has a connection counts: a refused one until it is closed, and
