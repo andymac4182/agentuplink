@@ -174,6 +174,14 @@ impl Driver {
             if !inbox_armed || !self.rx.get_mut().is_empty() || self.rx.get_mut().is_closed() {
                 inbox_armed = false;
                 if self.output.is_empty() && self.batches < self.window.limit() {
+                    // Pending from an exhausted socket poll does not mean
+                    // the wire was quiet. A parked call can bypass Tokio's
+                    // channel budget. Retry the read before committing one,
+                    // even when older replies are still waiting on the wire.
+                    if self.waiting.front().is_some() && !tokio::task::coop::has_budget_remaining()
+                    {
+                        break;
+                    }
                     progress |= self.gather(cx, &mut inbox_armed);
                 } else if !self.closed {
                     // Incoming deadlines must stay visible even while all
