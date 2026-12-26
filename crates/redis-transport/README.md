@@ -22,7 +22,7 @@ let reply = mine.run(request, deadline).await?;
 - **Sent or not.** One task owns the socket and every deadline. An error says `Sent::No`, `Sent::Unknown` or `Sent::Answered`, decided in the step that hands the bytes over. Nothing is sent twice, except a script's source once after Redis said that it does not know its name.
 - **Bounds.** Commands and bytes that wait, where a caller that leaves gives its room back at once, the bytes, lines, depth and values of an answer, and what is kept for the next command. An answer never takes more memory than it has bytes, twice while it grows.
 - **Distance.** Two batches may be on their way at once. When batches only travel, and do not wait for each other at Redis, the connection finds that out and lets more go, 32 at most.
-- **Silence.** The connection ends when Redis has owed an answer and completed none for two seconds. A slow Redis keeps it, a part of an answer does not. A connection that closes while idle is not used once more. If the runtime that has its task is stopped, every caller hears of it at once.
+- **Silence.** The connection ends when Redis has owed an answer and completed none for two seconds. A slow Redis keeps it, a part of an answer does not. A connection that closes while idle is not used once more. Nor is one on which something came that nobody asked for: before a request leaves a connection that owes nothing, it looks for that, or a stale answer would be taken for the new one's. If the runtime that has its task is stopped, every caller hears of it at once.
 - **Leased connections** go to the next caller only with every answer read and no transaction open. Any other one is closed and a new one takes its place. One that ended while idle is not handed out.
 - **No locks** in the crate, and none on the path of a shared command that finds room in the queue. Tokio has some inside: its timer, which each request on a leased connection sets and a shared connection sets about every two seconds, and its semaphore, for callers that find the queue full.
 
@@ -49,8 +49,8 @@ Instructions for each request without a server (`instructions.py`). Valgrind cou
 
 | Answer | Callers | This crate | Today's batches | redis-rs alone |
 |---|---:|---:|---:|---:|
-| GET 256 B | 1 | 4,763 | 22,427 | 10,020 |
-| GET 256 B | 64 | 2,861 | 8,827 | 8,179 |
+| GET 256 B | 1 | 4,940 | 22,427 | 10,020 |
+| GET 256 B | 64 | 2,880 | 8,827 | 8,179 |
 | script, 3 x 256 B | 64 | 4,377 | 17,657 | 17,109 |
 | 32 pairs of integers | 64 | 34,411 | 132,604 | 131,436 |
 | MGET 128 x 256 B | 64 | 89,006 | 301,914 | 286,850 |
