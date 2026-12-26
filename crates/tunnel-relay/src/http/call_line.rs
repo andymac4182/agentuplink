@@ -685,7 +685,7 @@ mod tests {
         let names = ["ann", "bob", "cat"];
         let mut line = Line::new(LENGTH, Arc::default());
         let mut waiting: Vec<(usize, oneshot::Receiver<_>)> = Vec::new();
-        let mut pushed_out = 0;
+        let mut gave_way = 0;
         // Ann comes first and fills the line. Then all three ask for ever more.
         for step in 0..10_000 {
             let who = if step < LENGTH { 0 } else { step % names.len() };
@@ -696,13 +696,16 @@ mod tests {
             });
             waiting.push((who, granted));
             let before = waiting.len();
+            let newest = waiting.len() - 1;
+            let refused = matches!(
+                waiting[newest].1.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            );
             waiting.retain_mut(|(_, granted)| {
                 matches!(granted.try_recv(), Err(oneshot::error::TryRecvError::Empty))
             });
             assert!(before - waiting.len() <= 1, "one goes for one that comes");
-            if step >= LENGTH && waiting.last().is_some_and(|(last, _)| *last == who) {
-                pushed_out += 1;
-            }
+            gave_way += usize::from(waiting.len() < before && !refused);
             assert_eq!(line.held, waiting.len());
             assert_eq!(line.held, (step + 1).min(LENGTH));
         }
@@ -713,7 +716,10 @@ mod tests {
         each.sort_unstable();
         assert_eq!(each, [21, 21, 22]);
         assert_eq!(line.levels.len(), 22);
-        println!("{pushed_out} came in past a full line");
+        // Ann's calls gave way until the three had the same, and then none
+        // did, although all three went on asking.
+        let ann = waiting.iter().filter(|(who, _)| *who == 0).count();
+        assert_eq!(gave_way, LENGTH - ann);
         // And all of it is given back.
         let relay = Arc::new(Semaphore::new(1));
         while !line.is_empty() {
