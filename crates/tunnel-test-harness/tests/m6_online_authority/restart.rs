@@ -202,7 +202,11 @@ impl Group {
         self.fixture.connect_device().await.is_ok() && self.fixture.canary(phase).await.is_ok()
     }
 
-    async fn serves_within(&mut self, phase: &'static str, bound: Duration) -> GateResult<Duration> {
+    async fn serves_within(
+        &mut self,
+        phase: &'static str,
+        bound: Duration,
+    ) -> GateResult<Duration> {
         let started = Instant::now();
         loop {
             if self.is_answered(phase).await {
