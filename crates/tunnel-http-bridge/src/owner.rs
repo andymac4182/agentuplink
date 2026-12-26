@@ -20,6 +20,7 @@ use crate::body::{BodySender, ChannelBody};
 use crate::body_zstd::{Collector, Encoder};
 use crate::exchange::{Dir, Exchange};
 use crate::normalize;
+use crate::private::private_path;
 use crate::progress::{
     self, BudgetClock, PauseSignal, ProgressKind, WaitMark, track_partial_record,
 };
@@ -333,7 +334,8 @@ where
     // A WebSocket is not compressed: what a caller sends on one is masked, so
     // it does not shrink.
     let body_zstd = config.body_zstd() && !profile.request.opens_websocket(&ingress.head);
-    let encoder = Encoder::for_body(body_zstd, &parts.headers, declared);
+    let private = private_path(&ingress.head.path);
+    let encoder = Encoder::for_body(body_zstd, private, &parts.headers, declared);
     let (head, mut head_rx) = HeadSlot::new();
     let consumer = CancellationToken::new();
     let owner = Arc::new(Owner {

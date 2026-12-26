@@ -18,23 +18,27 @@ use std::{
     sync::Arc,
 };
 
+use chrono::Utc;
 use tunnel_catalog::{CatalogFixture, RedisCatalog, SharedCatalog};
 use tunnel_http_bridge::BridgeConfig;
 use tunnel_http_forward::Profile;
 use tunnel_protocol::HttpWindow;
 use tunnel_public::{
-    Adapter, Operator, RelayAccess, Service, ServiceConfig, State, Store, StoreTls,
+    Adapter, Operator, RelayAccess, Service, ServiceConfig, State, Store, StoreTls, Whereabouts,
+    adapter::BoxFuture,
 };
+use uuid::Uuid;
 
 use crate::{
     DeviceKeyProofConfig, EmbeddedOptions, HTTP_OPEN_SMALL_256_PENDING_OPERATIONS,
     HTTP_OPEN_SMALL_256_PENDING_PER_OWNER, HTTP_OPEN_SMALL_256_STREAMS, HttpForwardExport,
-    HttpForwardExports, HttpOpenProfile, Relay, RelayLimits, RelayOptions, RunningRelay,
-    ServeConfig,
+    HttpForwardExports, HttpOpenProfile, PeerRuntime, Relay, RelayLimits, RelayOptions,
+    RunningRelay, ServeConfig,
     config::PublicEdge,
     health::ReadinessChecks,
     http,
     provisioning::{activate_first_incarnation, load_config, tls_material},
+    routing::OwnerScope,
     startup::{self, StartupError},
 };
 
@@ -110,6 +114,24 @@ pub fn public_edge(config: &ServeConfig) -> Result<PublicEdge, StartupError> {
     })
 }
 
+/// A relay's process among those of its cluster.
+fn process_name(node_id: &str, boot_id: &str) -> String {
+    format!("{node_id}/{boot_id}")
+}
+
+/// The catalog's owner records, as every request to a peer reads them.
+struct Owners(Arc<PeerRuntime>);
+
+impl Whereabouts for Owners {
+    fn elsewhere(&self, tenant: Uuid, device: Uuid) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async move {
+            let scope = OwnerScope::new(tenant, device);
+            let route = self.0.resolve(scope, Utc::now()).await.ok()?;
+            (!route.is_local()).then(|| process_name(route.node_id(), route.boot_id()))
+        })
+    }
+}
+
 /// Start a relay that has no listener of its own, for public addresses alone.
 ///
 /// # Errors
@@ -181,15 +203,6 @@ pub async fn start(
     start_with_store(config, running, catalog, store).await
 }
 
-/// The relay's own limits, without body compression: these bodies carry whole
-/// HTTP/1.1 connections, credentials included.
-pub(crate) fn edge_limits(config: &ServeConfig) -> RelayLimits {
-    let mut limits = RelayLimits::default();
-    config.apply_limits(&mut limits);
-    limits.http_body_zstd = false;
-    limits
-}
-
 /// [`start`] with the tenants' records behind a connection already made.
 ///
 /// # Errors
@@ -203,7 +216,11 @@ pub async fn start_with_store(
     let public = service_config(config)?;
     let state = load_state(public)?;
     let peer = running.peer_runtime();
-    let mut limits = edge_limits(config);
+    // Body compression is as for the relay's own consumers. It never touches a
+    // byte stream, which carries whole connections, credentials included:
+    // only the profile of the HTTP proxy can have it.
+    let mut limits = RelayLimits::default();
+    config.apply_limits(&mut limits);
     // The public listener decides itself which client may have how many streams.
     // These are its own routes' semaphores, so what it holds is nothing the
     // relay's own consumers wait for.
@@ -240,6 +257,10 @@ pub async fn start_with_store(
         consumer,
         proxy,
         devices,
+        cluster: running.peer_runtime().map(|peer| {
+            let name = process_name(&config.node_id, &config.boot_id);
+            (name, Arc::new(Owners(peer)) as Arc<dyn Whereabouts>)
+        }),
         // A relay's other devices keep a quarter of the places.
         max_devices: if config.has_own_listeners() {
             config.max_devices - config.max_devices / 4

@@ -54,7 +54,7 @@ export class OpenApp {
   }
 
   async #answer(id, what, seconds) {
-    const answer = await until(what, seconds, () => this.#answers.get(id) ?? this.closed);
+    const answer = await until(what, seconds, () => this.#answers.get(id) ?? this.closed, 5);
     if (answer === this.closed) throw new Error(`${what}: the app was closed`);
     return { ...answer, values: this.#values.get(id) };
   }
