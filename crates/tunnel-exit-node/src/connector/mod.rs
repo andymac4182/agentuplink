@@ -10,6 +10,7 @@ mod event;
 mod handler;
 mod join;
 mod key;
+mod sealed;
 
 use std::{
     path::{Path, PathBuf},
@@ -25,6 +26,7 @@ use tunnel_connector::{
 
 pub use approval::{Asked, Request, ask, leave};
 pub use event::{Disconnect, Event, Observer, PROTOCOL, Rejection};
+pub use sealed::Sealing;
 
 use crate::{
     ConnectConfig, ConnectOptions, ConnectionConfig, CredentialConfig, DeviceAuth, LocalExport,
@@ -55,6 +57,9 @@ pub struct ConnectorOptions {
     pub extra_ca_file: Option<PathBuf>,
     /// An HTTP proxy, `http://host:port`, to reach the relay through.
     pub proxy: Option<String>,
+    /// Take connections that the relay cannot read.  `None` leaves all as it
+    /// is without them.
+    pub sealing: Option<Sealing>,
 }
 
 /// What the session, the heartbeat and the streams see of each other.
@@ -62,6 +67,7 @@ struct Shared {
     observer: Arc<dyn Observer>,
     connected: watch::Sender<bool>,
     origin: watch::Sender<Option<LoopbackOrigin>>,
+    sealed: Option<sealed::Sealed>,
 }
 
 /// The public CAs as one PEM bundle.
@@ -118,7 +124,14 @@ pub async fn run(
         protocol: PROTOCOL,
         version: env!("CARGO_PKG_VERSION"),
     });
+    let sealed = match options.sealing {
+        Some(sealing) => {
+            Some(sealed::Sealed::open(sealing, &options.state_dir, observer.clone()).await?)
+        }
+        None => None,
+    };
     let shared = Arc::new(Shared {
+        sealed,
         observer,
         connected: watch::Sender::new(false),
         origin: watch::Sender::new(None),
@@ -249,6 +262,9 @@ impl Connector {
             }
         })?;
         shared.origin.send_replace(Some(configuration.origin));
+        if let Some(sealed) = &shared.sealed {
+            sealed.at(&configuration.hostname).await.map_err(failed)?;
+        }
         let mut options = ConnectOptions::new(self.config(&configuration, connection)?);
         options.cancellation = stop.child_token();
         let export = HttpExport {

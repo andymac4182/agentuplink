@@ -392,6 +392,38 @@ def normalised_member(member):
     return member
 
 
+def write_tar(staging, archive):
+    """Pack a staged Unix archive."""
+    with tarfile.open(archive, "w:gz") as handle:
+        for file in sorted(staging.iterdir()):
+            handle.add(file, arcname=file.name, filter=normalised_member)
+
+
+def write_checksum(archive):
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    # Bytes, not text: write_text writes CRLF on Windows, which `shasum -c`
+    # and `sha256sum -c` on macOS and Linux cannot read (M6-C217).
+    archive.with_name(f"{archive.name}.sha256").write_bytes(f"{digest}  {archive.name}\n".encode())
+
+
+# What README.txt says of an archive's programs. `sign_macos_release.py`
+# replaces the first with the second, and `verify_release_archive.py` refuses
+# an archive whose words and signatures disagree (T3C-57).
+MACOS_UNSIGNED = "The programs are not code-signed or notarized for macOS.\n"
+
+
+def macos_signed(team):
+    return f"The programs are signed with the Apple Developer ID of team {team} and notarized by Apple.\n"
+
+
+def platform_note(target):
+    if target.endswith("apple-darwin"):
+        return MACOS_UNSIGNED
+    if target.endswith("windows-msvc"):
+        return "The programs are not Authenticode-signed.\n"
+    return "Linux builds require a compatible glibc (Ubuntu 24.04 build host).\n"
+
+
 def package(root, target, sha, run, output, metadata, binaries=None):
     # Read from the manifest under `root` rather than from the module-level
     # TARGETS, so a caller packaging a different checkout is checked against
@@ -483,7 +515,7 @@ def package(root, target, sha, run, output, metadata, binaries=None):
             if device_only(target, root)
             else "Keep tunnel-exit-node and tunnel-deadman together. Install tunnel-relay on relay hosts and tunnel-authority on a separate operator host; private authority keys never belong on relay hosts.\n"
         )
-        (staging / "README.txt").write_text("Agent Uplink development build. Not production-certified.\n" + keep + "Configure identity, relay and grants before connecting. Start with docs/operator.md in this archive; it and the documents it links describe this build's source commit.\nLinux builds require a compatible glibc (Ubuntu 24.04 build host).\nmacOS binaries are not code-signed or notarized; Windows binaries are not Authenticode-signed.\nSetup and support: https://agentuplink.dev/docs/setup\n")
+        (staging / "README.txt").write_text("Agent Uplink development build. Not production-certified.\n" + keep + "Configure identity, relay and grants before connecting. Start with docs/operator.md in this archive; it and the documents it links describe this build's source commit.\n" + platform_note(target) + "Setup and support: https://agentuplink.dev/docs/setup\n")
         if windows:
             # strict_timestamps=False stores a pre-1980 mtime (crates.io sources
             # carry some, e.g. mtime 1 and 123456789) as 1980-01-01, which ZIP can encode,
@@ -493,13 +525,8 @@ def package(root, target, sha, run, output, metadata, binaries=None):
                     if file.is_file():
                         handle.write(file, file.relative_to(staging))
         else:
-            with tarfile.open(archive, "w:gz") as handle:
-                for file in sorted(staging.iterdir()):
-                    handle.add(file, arcname=file.name, filter=normalised_member)
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    # Bytes, not text: write_text writes CRLF on Windows, which `shasum -c`
-    # and `sha256sum -c` on macOS and Linux cannot read (M6-C217).
-    (output / f"{filename}.sha256").write_bytes(f"{digest}  {filename}\n".encode())
+            write_tar(staging, archive)
+    write_checksum(archive)
     return archive
 
 

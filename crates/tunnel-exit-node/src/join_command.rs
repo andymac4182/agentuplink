@@ -12,21 +12,28 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use tunnel_connector::LoopbackOrigin;
 use tunnel_exit_node::connector::{
-    Asked, ConnectorOptions, Event, Observer, Rejection, Request, ask, leave, run,
+    Asked, ConnectorOptions, Event, Observer, Rejection, Request, Sealing, ask, leave, run,
 };
 use url::Url;
 
 use crate::{
     CliError,
-    connector_command::{config_error, stop_on_signal, text, variable},
+    connector_command::{config_error, sealed_mode, stop_on_signal, text, variable},
 };
 
 const SAVED: &str = "address.json";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Action {
-    Join(Wanted),
-    Leave { server: String, name: String },
+    Join {
+        wanted: Wanted,
+        /// `None` leaves it as it was, and off the first time.
+        sealed: Option<Sealed>,
+    },
+    Leave {
+        server: String,
+        name: String,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -38,12 +45,44 @@ pub(crate) struct Wanted {
     webhooks: Option<String>,
 }
 
+/// Whether the machine takes connections that the relay cannot read, and
+/// whether it takes any other.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Sealed {
+    #[default]
+    Off,
+    On,
+    Only,
+}
+
+impl Sealed {
+    fn parse(text: &str) -> Result<Self, CliError> {
+        match sealed_mode(text) {
+            Some(None) => Ok(Self::Off),
+            Some(Some(false)) => Ok(Self::On),
+            Some(Some(true)) => Ok(Self::Only),
+            None => Err(CliError::usage("--sealed is off, on or only")),
+        }
+    }
+
+    fn at(self, origin: LoopbackOrigin) -> Option<Sealing> {
+        (self != Self::Off).then_some(Sealing {
+            origin,
+            only: self == Self::Only,
+        })
+    }
+}
+
 /// What a machine keeps of an address it has.
 #[derive(Deserialize, Serialize)]
 struct Saved {
     wanted: Wanted,
     token: String,
     hostname: String,
+    /// Kept, so that a start without the option does not turn it off.
+    #[serde(default)]
+    sealed: Sealed,
 }
 
 /// `https://home.example.com`, and nothing after the host.
@@ -64,12 +103,24 @@ fn server(text: &str) -> Result<String, CliError> {
 }
 
 /// `127.0.0.1:3000`, or the port alone.
-fn origin(text: &str) -> Result<LoopbackOrigin, CliError> {
+pub(crate) fn origin(text: &str) -> Option<LoopbackOrigin> {
     let (host, port) = text.rsplit_once(':').unwrap_or(("127.0.0.1", text));
     port.parse()
         .ok()
         .and_then(|port| LoopbackOrigin::new(host.trim_matches(['[', ']']), port).ok())
-        .ok_or_else(|| CliError::usage("--to is a loopback address such as 127.0.0.1:3000"))
+}
+
+/// A server and a name on it, as `join` takes them.
+pub(crate) fn address(text: &str, name: &str) -> Result<(String, String), CliError> {
+    let server = server(text)?;
+    // It becomes a directory.  The relay checks the rest.
+    let plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
+    if name.is_empty() || name.len() > 32 || !name.bytes().all(plain) {
+        return Err(CliError::usage(
+            "a name is 1 to 32 lower-case letters, digits and hyphens",
+        ));
+    }
+    Ok((server, name.to_owned()))
 }
 
 pub(crate) fn parse(command: &str, args: &[OsString]) -> Result<Action, CliError> {
@@ -78,18 +129,20 @@ pub(crate) fn parse(command: &str, args: &[OsString]) -> Result<Action, CliError
         word.to_str()
             .ok_or_else(|| CliError::usage("arguments must be valid UTF-8"))
     });
-    let (mut address, mut name, mut to, mut access, mut webhooks) = (None, None, None, None, None);
+    let (mut place, mut name, mut to, mut access) = (None, None, None, None);
+    let (mut webhooks, mut sealed) = (None, None);
     while let Some(word) = words.next().transpose()? {
         let slot = match word {
             "--name" => &mut name,
             "--to" if joins => &mut to,
             "--access" if joins => &mut access,
             "--webhooks" if joins => &mut webhooks,
+            "--sealed" if joins => &mut sealed,
             _ if word.starts_with('-') => {
                 return Err(CliError::usage(format!("{command} does not know {word}")));
             }
             _ => {
-                if address.replace(word).is_some() {
+                if place.replace(word).is_some() {
                     return Err(CliError::usage(format!("{command} takes one server")));
                 }
                 continue;
@@ -104,15 +157,8 @@ pub(crate) fn parse(command: &str, args: &[OsString]) -> Result<Action, CliError
         }
     }
     let missing = |what: &str| CliError::usage(format!("{command} needs {what}"));
-    let server = server(address.ok_or_else(|| missing("a server"))?)?;
-    let name = name.ok_or_else(|| missing("--name"))?.to_owned();
-    // It becomes a directory.  The relay checks the rest.
-    let plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
-    if name.is_empty() || name.len() > 32 || !name.bytes().all(plain) {
-        return Err(CliError::usage(
-            "a name is 1 to 32 lower-case letters, digits and hyphens",
-        ));
-    }
+    let place = place.ok_or_else(|| missing("a server"))?;
+    let (server, name) = address(place, name.ok_or_else(|| missing("--name"))?)?;
     if !joins {
         return Ok(Action::Leave { server, name });
     }
@@ -120,17 +166,22 @@ pub(crate) fn parse(command: &str, args: &[OsString]) -> Result<Action, CliError
     if !matches!(access, "owner" | "members" | "service") {
         return Err(CliError::usage("--access is owner, members or service"));
     }
-    Ok(Action::Join(Wanted {
-        server,
-        name,
-        origin: origin(to.ok_or_else(|| missing("--to"))?)?,
-        access: access.to_owned(),
-        webhooks: webhooks.map(str::to_owned),
-    }))
+    let origin = origin(to.ok_or_else(|| missing("--to"))?)
+        .ok_or_else(|| CliError::usage("--to is a loopback address such as 127.0.0.1:3000"))?;
+    Ok(Action::Join {
+        wanted: Wanted {
+            server,
+            name,
+            origin,
+            access: access.to_owned(),
+            webhooks: webhooks.map(str::to_owned),
+        },
+        sealed: sealed.map(Sealed::parse).transpose()?,
+    })
 }
 
 /// Where the key and the token of one address are kept.
-fn directory(server: &str, name: &str) -> Result<PathBuf, CliError> {
+pub(crate) fn directory(server: &str, name: &str) -> Result<PathBuf, CliError> {
     let base = match variable("AGENT_UPLINK_HOME") {
         Some(home) => PathBuf::from(home),
         None => std::env::home_dir()
@@ -196,6 +247,7 @@ fn save(directory: &Path, saved: &Saved) -> std::io::Result<()> {
 /// Tells a person what the connector does.
 struct Terminal {
     command: String,
+    invite: String,
 }
 
 impl Observer for Terminal {
@@ -217,6 +269,18 @@ impl Observer for Terminal {
                 };
                 eprintln!("{why} To start over, run: {}", self.command);
             }
+            Event::Sealed { key, only } => {
+                let besides = if *only {
+                    "Nothing else is taken"
+                } else {
+                    "All else is as before"
+                };
+                eprintln!(
+                    "Experiment: this machine takes connections that the relay cannot read. {besides}.\nIts key: {key}\nTo let an app in, run: {}",
+                    self.invite
+                );
+            }
+            Event::AppApproved { name, id } => eprintln!("{name} is approved ({id})."),
             Event::Started { .. } | Event::Origin { .. } | Event::Heartbeat { .. } => {}
         }
     }
@@ -237,21 +301,22 @@ pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
     let extra_ca_file = variable("NODE_EXTRA_CA_CERTS").map(PathBuf::from);
     let proxy = text("RELAY_CONNECTOR_PROXY")?;
     let (server, name) = match &action {
-        Action::Join(wanted) => (&wanted.server, &wanted.name),
+        Action::Join { wanted, .. } => (&wanted.server, &wanted.name),
         Action::Leave { server, name } => (server, name),
     };
     let directory = directory(server, name)?;
     let terminal = Terminal {
         command: format!("tunnel-exit-node leave {server} --name {name}"),
+        invite: format!("tunnel-exit-node apps invite {server} --name {name}"),
     };
     // `leave` may end an address that a `join` still serves.
     let _lock = match &action {
-        Action::Join(_) => Some(lock(&directory)?),
+        Action::Join { .. } => Some(lock(&directory)?),
         Action::Leave { .. } => None,
     };
     let before = saved(&directory)?;
-    let wanted = match action {
-        Action::Join(wanted) => wanted,
+    let (wanted, asked_sealed) = match action {
+        Action::Join { wanted, sealed } => (wanted, sealed),
         Action::Leave { .. } => {
             let before = before.ok_or_else(|| {
                 config_error(format!("this machine has no address {name} at {server}"))
@@ -268,8 +333,9 @@ pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
 
     let stop = CancellationToken::new();
     tokio::spawn(stop_on_signal(stop.clone()));
-    let token = match before {
-        Some(before) if before.wanted == wanted => before.token,
+    let origin = wanted.origin;
+    let mut kept = match before {
+        Some(before) if before.wanted == wanted => before,
         Some(_) => {
             return Err(config_error(format!(
                 "this machine has that address with other options; first run: {}",
@@ -296,12 +362,13 @@ pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
                     wanted,
                     token,
                     hostname,
+                    sealed: Sealed::Off,
                 };
                 save(&directory, &saved).map_err(|error| error.to_string())?;
-                Ok(saved.token)
+                Ok(saved)
             });
             match kept {
-                Ok(token) => token,
+                Ok(saved) => saved,
                 Err(error) => {
                     // The key was for a device that never came to be.
                     let _ = std::fs::remove_dir_all(&directory);
@@ -310,8 +377,13 @@ pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
             }
         }
     };
+    if let Some(sealed) = asked_sealed.filter(|sealed| *sealed != kept.sealed) {
+        kept.sealed = sealed;
+        save(&directory, &kept).map_err(|error| config_error(error.to_string()))?;
+    }
     let options = ConnectorOptions {
-        token,
+        sealing: kept.sealed.at(origin),
+        token: kept.token,
         state_dir: directory,
         extra_ca_file,
         proxy,
@@ -335,13 +407,26 @@ mod tests {
             "join",
             &words("https://home.example.com --to 3000 --name app"),
         );
-        let Ok(Action::Join(wanted)) = parsed else {
+        let Ok(Action::Join { wanted, sealed }) = parsed else {
             panic!("a join");
         };
         assert_eq!(wanted.access, "owner");
         assert_eq!(wanted.server, "https://home.example.com");
         assert_eq!(wanted.origin.url(), "http://127.0.0.1:3000");
         assert_eq!(wanted.webhooks, None);
+        assert_eq!(sealed, None);
+    }
+
+    #[test]
+    fn what_an_older_version_kept_has_no_sealed_connections() {
+        let kept = r#"{"wanted":{"server":"https://home.example.com","name":"app",
+            "origin":{"localHttpHost":"127.0.0.1","localHttpPort":3000},"access":"owner",
+            "webhooks":null},"token":"t","hostname":"app--home.example.com"}"#;
+        let mut kept: Saved = serde_json::from_str(kept).unwrap();
+        assert_eq!(kept.sealed.at(kept.wanted.origin), None);
+        kept.sealed = Sealed::Only;
+        let kept: Saved = serde_json::from_str(&serde_json::to_string(&kept).unwrap()).unwrap();
+        assert!(kept.sealed.at(kept.wanted.origin).unwrap().only);
     }
 
     #[test]
@@ -369,6 +454,7 @@ mod tests {
             "https://home.example.com --to 3000 --name app --access all",
             "https://home.example.com --to 3000 --name app --name b",
             "https://home.example.com --to 3000 --name app --publc",
+            "https://home.example.com --to 3000 --name app --sealed yes",
         ] {
             assert!(parse("join", &words(wrong)).is_err(), "{wrong}");
         }

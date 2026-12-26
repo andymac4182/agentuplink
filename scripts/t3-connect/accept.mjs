@@ -5,6 +5,7 @@
 //   node scripts/t3-connect/accept.mjs T3CODE_CHECKOUT [PART ...]
 //   node scripts/t3-connect/accept.mjs T3CODE_CHECKOUT --deployed FILE
 //     [--on-host COMMAND] [--ca FILE] [PART ...]
+//   Either with `day [--hours N]` keeps an app open for that long, 25 by itself.
 //
 // The first starts a relay of its own, and needs what `verify.mjs --cloudfront`
 // needs, with `redis-server` in place of a Redis, because it restarts it.  The
@@ -29,16 +30,21 @@ const run = promisify(execFile);
 /** What breaks on these people's own machines, and what on the relay's host. */
 const HERE = ["use", "machine"];
 const THERE = ["cloudfront", "relay", "redis", "remove", "reboot"];
-const usage = `usage: accept.mjs T3CODE_CHECKOUT [--deployed FILE [--on-host COMMAND] [--ca FILE]] [PART ...]
-parts: ${[...HERE, ...THERE].join(", ")}
-With --deployed only ${HERE.join(" and ")} run by themselves; the others need --on-host.`;
+/** By itself: it takes as long as `--hours` says, and people sign in for one. */
+const LONG = ["day"];
+const usage = `usage: accept.mjs T3CODE_CHECKOUT [--deployed FILE [--on-host COMMAND] [--ca FILE]] [--hours N] [PART ...]
+parts: ${[...HERE, ...THERE, ...LONG].join(", ")}
+With --deployed only ${HERE.join(" and ")} run by themselves, and ${THERE.join(", ")} need --on-host.
+"day" goes alone, for 25 hours or --hours.`;
 const string = { type: "string" };
-const options = { deployed: string, "on-host": string, ca: string };
+const options = { deployed: string, "on-host": string, ca: string, hours: { ...string, default: "25" } };
 const { values: given, positionals } = parseArgs({ options, allowPositionals: true });
 const [checkout, ...named] = positionals;
 const wrong =
   !checkout ||
-  named.some((part) => ![...HERE, ...THERE].includes(part)) ||
+  named.some((part) => ![...HERE, ...THERE, ...LONG].includes(part)) ||
+  !(Number(given.hours) > 0) ||
+  (named.includes("day") && named.length > 1) ||
   (!given.deployed && (given["on-host"] || given.ca)) ||
   (given.deployed && !given["on-host"] && named.some((part) => THERE.includes(part)));
 if (wrong) {
@@ -268,9 +274,9 @@ class Person extends T3Host {
   /** Lines that a program in a terminal on the machine counts. */
   counted = [];
 
-  async count() {
+  async count(pause = 0.2) {
     const terminal = { threadId: "accept", terminalId: "counter" };
-    const script = "i=0; while :; do i=$((i+1)); echo count-$i-; sleep 0.2; done\n";
+    const script = `i=0; while :; do i=$((i+1)); echo count-$i-; sleep ${pause}; done\n`;
     await this.app.call("terminal.open", { ...terminal, cwd: this.directory, cols: 80, rows: 24 });
     await this.app.call("terminal.write", { ...terminal, data: script });
   }
@@ -303,6 +309,70 @@ class Person extends T3Host {
     const back = `back after ${since(broke)} s${given.deployed ? `, ${since(cut)} s after it was cut off` : ""}`;
     await until("the terminal goes on", 10, async () => (await this.last()) > before);
     return `${back}, and the terminal went on`;
+  }
+
+  /**
+   * The app stays open, and opens again by itself what is closed.  Every hour
+   * it renews its sign-in, and another app opens the machine.  Says what
+   * happened when, goes on after a problem, and fails at the end for it.
+   */
+  async staysOpen(hours) {
+    const start = Date.now();
+    const problems = [];
+    const say = (text) => {
+      const minutes = Math.floor((Date.now() - start) / 60_000);
+      console.log(clean(`     ${new Date().toISOString()} ${Math.floor(minutes / 60)} h ${minutes % 60} min: ${text}`));
+    };
+    /** As long as it takes, up to an hour, but only `BACK` seconds are fine. */
+    const again = async (what, act) => {
+      const began = Date.now();
+      await until(what, 3600, () => act().then(() => true));
+      const took = Math.round((Date.now() - began) / 1000);
+      if (took > BACK) problems.push(`${what}: after ${took} s`);
+      return took;
+    };
+    let [closed, slept, line, moved, renewed] = [0, 0, 0, Date.now(), 0];
+    const reopen = () =>
+      again("the app works", async () => {
+        await this.app.open();
+        this.watch();
+        const now = await this.last();
+        assert.ok(now > line, "the terminal does not go on");
+        [line, moved] = [now, Date.now()];
+      });
+    await reopen();
+    say(`open, at line ${line}`);
+    for (let looked = Date.now(); Date.now() - start < hours * 3_600_000; ) {
+      await delay(5_000);
+      const away = Math.round((Date.now() - looked) / 1000);
+      if (away > 90) {
+        slept += 1;
+        moved = Date.now();
+        say(`this computer did nothing for ${away} s`);
+      }
+      const now = this.app.closed ? line : await this.last();
+      // What was seen need not be kept for a day.
+      this.counted.splice(0, this.counted.length - 5);
+      if (now > line) [line, moved] = [now, Date.now()];
+      const still = Math.round((Date.now() - moved) / 1000);
+      if (this.app.closed || still > 30) {
+        closed += 1;
+        const { closed: code, reason, ended } = this.app.closed ?? {};
+        if (!this.app.closed) problems.push(`the terminal stood still for ${still} s, and the app was not told`);
+        say(`${this.app.closed ? "closed" : "stood still"} at line ${line}: ${JSON.stringify({ code, reason, ended })}`);
+        say(`open again after ${await reopen()} s, at line ${line}`);
+      }
+      // An access token lasts an hour.
+      if (Date.now() - renewed > 55 * 60_000) {
+        await again("the sign-in is renewed", () => this.renew());
+        await again("another app opens the machine", () => this.connects());
+        renewed = Date.now();
+        say(`the sign-in is renewed, and another app opened the machine; line ${line}`);
+      }
+      looked = Date.now();
+    }
+    assert.deepEqual(problems, []);
+    return `closed ${closed} times and open again each time, up to line ${line}; this computer slept ${slept} times`;
   }
 
   /** A long conversation, as T3 Code brings in those of Claude Code. */
@@ -417,7 +487,7 @@ try {
         await person.start();
         await person.connects();
         await person.app.open();
-        await person.count();
+        await person.count(wanted("day") ? 2 : 0.2);
       }),
     );
   });
@@ -465,6 +535,16 @@ try {
       assert.equal(new Set(all.match(/message-\d+ /g)).size, 200);
       const seconds = ((performance.now() - started) / 1000).toFixed(1);
       return `its end shows after ${shown} s, all of it after ${seconds} s`;
+    });
+  }
+
+  if (wanted("day")) {
+    await step(`an app is left open for ${given.hours} hours`, async () => {
+      two.app.close();
+      await two.client("unlink", two.environmentId);
+      await two.stop();
+      two.environmentId = null;
+      return await one.staysOpen(Number(given.hours));
     });
   }
 

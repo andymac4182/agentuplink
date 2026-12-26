@@ -7,12 +7,17 @@ everything under "What should happen" did.
 
 ## Use these builds
 
+AWS is due to move to the first release that contains `b046b029`. Start after that
+move, so that you go through the sheet once. A passkey or a linked machine from before
+it goes on working, and so does the exit node named here. A Mac or phone app built from
+the fork's `custom-t3-connect` needs it: before it, that phone app cannot sign in.
+
 | What | Build |
 | --- | --- |
 | Relay, on AWS | [`v0.1.0-main.51872468459.634a94ffe06f`](https://github.com/andymac4182/agentuplink/releases/tag/v0.1.0-main.51872468459.634a94ffe06f) |
 | Exit node on the Mac | `tunnel-exit-node` of the same release, from the archive that ends in `aarch64-apple-darwin.tar.gz`. Not the one in the test kit, which was built by hand |
 | T3 Code on the machine, and its web app | [Our fork](https://github.com/andymac4182/t3code), as the test kit in `live-test` starts it |
-| Mac app | `T3-Code-0.1.18-arm64.dmg`, built from the fork at `1ae89328`. T3's own app cannot sign in to this server |
+| Mac app | `T3-Code-0.1.18-arm64.dmg`, built from the fork at `1ae89328`, works before and after the move. T3's own app cannot sign in to this server |
 | Phone app | A build from the fork. So far it has only run in the iPhone simulator |
 | Phone app without a sign-in | T3's own, from the App Store. It adds one machine by its address and a pairing code |
 
@@ -65,7 +70,7 @@ address, **Go on**, **Use a passkey**, compare the code, **Yes, sign in**. Then
 `./t3.sh builder connect status` says that other devices can reach this machine.
 
 These files are not signed by a registered Apple developer. A copy that a browser
-saved would be stopped by macOS; one from `gh` is not marked as downloaded. Whoever
+saved [is stopped by macOS](t3-connect-acceptance.md#the-released-files-on-a-mac); one from `gh` is not marked as downloaded. Whoever
 you invite will meet this, so note what macOS says if it says anything.
 
 ## 3. Sign in with each app, and work (lines 4 and 8, 15 minutes)

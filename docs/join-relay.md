@@ -84,8 +84,8 @@ commit the archive was built from, because the release starts after CI finishes
 on main. The source identity is `sourceSha` in the archive's `release.json`,
 not the attested commit.
 
-It does **not** mean the source was reviewed or is safe. It is not code signing:
-macOS and Windows still treat the binaries as unsigned. Anyone with write access
+It does **not** mean the source was reviewed or is safe. It is not code signing,
+which the archive's `README.txt` speaks of. Anyone with write access
 to the repository's workflows can produce an attestation. Older releases have no
 attestation, and the command fails with `HTTP 404` for them; for those, the
 checksum is the only check.
@@ -112,7 +112,8 @@ is for running a relay; as a tester joining one, ignore that pointer and follow
 this page, which those archives also carry as `docs/join-relay.md`.
 
 **On macOS**, check your organization's application policy before
-installation. These builds lack Developer ID signing and notarization.
+installation. The archive's `README.txt` says whether its programs are signed and
+notarized by Apple; without that, macOS stops a copy that a browser downloaded.
 If macOS blocks a binary, use an approved distribution from your operator.
 See [Apple's guide to opening apps safely](https://support.apple.com/en-us/102445).
 
