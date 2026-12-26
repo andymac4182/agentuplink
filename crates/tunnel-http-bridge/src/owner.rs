@@ -370,6 +370,11 @@ where
     B: Body<Data = Bytes> + Send + 'static,
 {
     let (parts, body) = request.into_parts();
+    debug_assert!(
+        normalize::request_head(&parts, &profile.request)
+            .is_ok_and(|again| again.head == ingress.head && again.record == ingress.record),
+        "the head was made from another request or other rules"
+    );
     let method = ingress.head.method;
     let declared = ingress.head.body_length;
     let limit = profile.request.body_limit_for(&ingress.head);

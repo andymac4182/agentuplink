@@ -5,9 +5,11 @@ mod common;
 
 use common::{doc_request_head, doc_response_head, request_policy, response_policy, uesc};
 use tunnel_http_forward::{
-    CodecError, HeaderField, HttpVersion, Method, Profile, RequestHead, RequestPolicy,
-    ResponseHead, ResponsePolicy, encode_request_head, encode_response_head, parse_request_head,
-    parse_response_head, proxy, request_head_json, response_head_json,
+    CodecError, HeaderField, HttpVersion, MAX_HEAD_PAYLOAD_LEN, MAX_HEADER_FIELDS,
+    MAX_HEADER_NAME_LEN, MAX_HEADER_TOTAL_BYTES, MAX_HEADER_VALUE_LEN, Method, Profile,
+    RequestHead, RequestPolicy, ResponseHead, ResponsePolicy, encode_request_head,
+    encode_response_head, parse_request_head, parse_response_head, proxy, request_head_json,
+    response_head_json,
 };
 
 /// A small repeatable generator; no crate is needed for this.
@@ -33,6 +35,7 @@ impl Draw {
                 "\"",
                 "\\",
                 "\n",
+                "\r",
                 "\t",
                 "\u{1}",
                 "\u{7f}",
@@ -53,10 +56,18 @@ impl Draw {
         text
     }
 
+    /// Up to four headers, or now and then enough of them, or long enough
+    /// ones, to be around a limit.
     fn headers(&mut self) -> Vec<HeaderField> {
-        (0..self.next(5))
-            .map(|_| {
-                let name = self.text(&[
+        let (count, long) = match self.next(40) {
+            0 => (MAX_HEADER_FIELDS - 1 + self.next(3), 0),
+            1 => (1, MAX_HEADER_VALUE_LEN),
+            2 => (2 + self.next(2), MAX_HEADER_TOTAL_BYTES / 2 - 64),
+            _ => (self.next(5), 0),
+        };
+        (0..count)
+            .map(|at| {
+                let mut name = self.text(&[
                     "content-type",
                     "accept",
                     "cache-control",
@@ -64,10 +75,46 @@ impl Draw {
                     "x-other",
                     "content-length",
                     "connection",
+                    "keep-alive",
+                    "proxy-connection",
+                    "proxy-authorization",
+                    "te",
+                    "trailer",
+                    "transfer-encoding",
+                    "upgrade",
+                    "expect",
+                    "host",
+                    "tunnel-record",
+                    "sec-websocket-key",
+                    "sec-websocket-version",
+                    "sec-websocket-protocol",
+                    "sec-websocket-accept",
+                    "sec-websocket-extensions",
                     "set-cookie",
                     "",
                 ]);
-                HeaderField::new(name, self.text(&["", "a", "12", "application/json", " b"]))
+                if count > 4 || long > 0 {
+                    // Different names, so that the limits decide.
+                    name = format!("x-{at}");
+                    if self.next(8) == 0 {
+                        name.push_str(&"n".repeat(MAX_HEADER_NAME_LEN - 4 + self.next(4)));
+                    }
+                }
+                let value = if long > 0 {
+                    // A quote takes two bytes in the record.
+                    self.pick(&["a", "\""]).repeat(long - 1 + self.next(4))
+                } else {
+                    self.text(&[
+                        "",
+                        "a",
+                        "12",
+                        "application/json",
+                        " b",
+                        "trailers",
+                        "websocket",
+                    ])
+                };
+                HeaderField::new(name, value)
             })
             .collect()
     }
@@ -112,7 +159,7 @@ fn proxy_profile(pass_through: bool) -> Profile {
 fn a_request_head_is_encoded_exactly_when_its_peer_accepts_it() {
     let policies = request_policies();
     let mut draw = Draw(0x9e37_79b9_7f4a_7c15);
-    let (mut accepted, mut refused) = (0, 0);
+    let (mut accepted, mut refused, mut too_large) = (0, 0, 0);
     for _ in 0..60_000 {
         let head = RequestHead {
             method: draw.pick(&Method::ALL),
@@ -129,8 +176,14 @@ fn a_request_head_is_encoded_exactly_when_its_peer_accepts_it() {
         match encode_request_head(&head, policy, &mut record) {
             Ok(()) => {
                 accepted += 1;
+                assert!(json.len() <= MAX_HEAD_PAYLOAD_LEN);
                 assert_eq!(peer, Ok(head));
                 assert_eq!(&record[6 + 8..], json.as_bytes());
+            }
+            // The peer refuses such a record by its length, before its JSON.
+            Err(CodecError::HeadTooLarge) => {
+                too_large += 1;
+                assert!(json.len() > MAX_HEAD_PAYLOAD_LEN);
             }
             Err(error) => {
                 refused += 1;
@@ -139,14 +192,17 @@ fn a_request_head_is_encoded_exactly_when_its_peer_accepts_it() {
             }
         }
     }
-    assert!(accepted > 1_000 && refused > 1_000, "{accepted} {refused}");
+    assert!(
+        accepted > 1_000 && refused > 1_000 && too_large > 100,
+        "{accepted} {refused} {too_large}"
+    );
 }
 
 #[test]
 fn a_response_head_is_encoded_exactly_when_its_peer_accepts_it() {
     let policies = response_policies();
     let mut draw = Draw(0x2545_f491_4f6c_dd1d);
-    let (mut accepted, mut refused) = (0, 0);
+    let (mut accepted, mut refused, mut too_large) = (0, 0, 0);
     for _ in 0..60_000 {
         let head = ResponseHead {
             status: draw.pick(&[
@@ -162,7 +218,13 @@ fn a_response_head_is_encoded_exactly_when_its_peer_accepts_it() {
         match encode_response_head(&head, policy, method, &mut Vec::new()) {
             Ok(()) => {
                 accepted += 1;
+                assert!(json.len() <= MAX_HEAD_PAYLOAD_LEN);
                 assert_eq!(peer, Ok(head));
+            }
+            // The peer refuses such a record by its length, before its JSON.
+            Err(CodecError::HeadTooLarge) => {
+                too_large += 1;
+                assert!(json.len() > MAX_HEAD_PAYLOAD_LEN);
             }
             Err(error) => {
                 refused += 1;
@@ -170,7 +232,10 @@ fn a_response_head_is_encoded_exactly_when_its_peer_accepts_it() {
             }
         }
     }
-    assert!(accepted > 1_000 && refused > 1_000, "{accepted} {refused}");
+    assert!(
+        accepted > 1_000 && refused > 1_000 && too_large > 100,
+        "{accepted} {refused} {too_large}"
+    );
 }
 
 /// A repeated key is found wherever it stands, also past the number of keys
