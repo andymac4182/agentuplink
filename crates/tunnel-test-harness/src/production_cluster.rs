@@ -6159,6 +6159,7 @@ async fn start_relay(
         peer_transport: PeerCarrier::default(),
         peer_accept: None,
         peer_congestion: tunnel_protocol::congestion::MasqueCongestion::default(),
+        peer_connections: 1,
     };
     let membership_config = MembershipRuntimeConfig::from_cluster_config(
         &cluster_config,

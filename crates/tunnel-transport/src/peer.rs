@@ -35,9 +35,11 @@ use crate::{
     tls::TlsIdentity,
 };
 
+mod lanes;
 mod tcp;
 mod wire;
 
+pub use lanes::MAX_PEER_LANES;
 pub use tcp::{PeerCarrier, PeerTcpListener, UnknownPeerCarrier};
 use wire::{ClientRx, ClientTx, H2Response, ServerRx, ServerTx};
 
@@ -1734,6 +1736,7 @@ pub struct PeerClientSend {
 impl PeerClientSend {
     /// Send one bounded request body chunk.
     pub async fn send_chunk(&mut self, chunk: Bytes) -> Result<(), PeerTransportError> {
+        self._connection.load.moved(chunk.len());
         let result =
             send_client_chunk(&mut self.inner, &self.budget, self.idle_timeout, chunk).await;
         self._connection.observe_stream_result(result)
@@ -1760,6 +1763,7 @@ impl PeerClientSend {
         bytes: &[u8],
         deadline: Instant,
     ) -> Result<(), PeerTransportError> {
+        self._connection.load.moved(bytes.len());
         let result = send_client_chunks_until(&mut self.inner, &self.budget, deadline, bytes).await;
         self._connection.observe_stream_result(result)
     }
@@ -1826,6 +1830,7 @@ impl PeerClientRecv {
     /// Receive one bounded response body chunk.
     pub async fn recv_chunk(&mut self) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
         let result = recv_client_chunk(&mut self.inner, &self.budget, self.idle_timeout).await;
+        self._connection.received(&result);
         self._connection.observe_stream_result(result)
     }
 
@@ -1845,6 +1850,7 @@ impl PeerClientRecv {
         deadline: Instant,
     ) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
         let result = recv_client_chunk_until(&mut self.inner, &self.budget, deadline).await;
+        self._connection.received(&result);
         self._connection.observe_stream_result(result)
     }
 
@@ -1962,6 +1968,8 @@ struct ClientConnection {
     /// ([`ConnectionHandleLease`]).
     handles: Arc<AtomicUsize>,
     connection_bytes: Arc<AtomicUsize>,
+    /// What it carried lately; see [`lanes`].
+    load: Arc<lanes::Load>,
     limits: PeerTransportLimits,
     /// Emergency and local close.  Also cancelled from outside this
     /// connection: by the owning client's shutdown (it is a child of the
@@ -2440,6 +2448,12 @@ impl ClientConnection {
             self.clone(),
             self.limits.idle_timeout,
         ))
+    }
+
+    fn received(&self, chunk: &Result<Option<PeerBodyChunk>, PeerTransportError>) {
+        if let Ok(Some(chunk)) = chunk {
+            self.load.moved(chunk.len());
+        }
     }
 
     /// Cancel this connection's token and close the connection, in that order and
@@ -3347,7 +3361,10 @@ pub struct PeerClient {
     pin_provider: SharedPeerPins,
     limits: PeerTransportLimits,
     connections: Arc<Semaphore>,
+    /// The pool this client uses: the first of `pools`, unless it acts for
+    /// another ([`lanes`]).
     state: Arc<PeerPoolShared>,
+    pools: Arc<[Arc<PeerPoolShared>]>,
     cancel: CancellationToken,
     local_identity: Option<Arc<crate::RotatingPeerIdentity>>,
     /// Set when this client dials over TCP instead of QUIC.
@@ -3375,11 +3392,13 @@ impl PeerClient {
         limits: PeerTransportLimits,
     ) -> Result<Self, PeerTransportError> {
         limits.validate()?;
+        let pools = lanes::fresh_pools(1);
         Ok(Self {
             endpoint,
             pin_provider,
             connections: Arc::new(Semaphore::new(limits.max_connections)),
-            state: PeerPoolShared::new(),
+            state: pools[0].clone(),
+            pools,
             cancel: CancellationToken::new(),
             limits,
             local_identity: None,
@@ -3425,8 +3444,8 @@ impl PeerClient {
         };
         // Clones share one pool, which finds a connection by its destination
         // alone. This client's connections are of another kind.
-        self.state = PeerPoolShared::new();
-        Ok(self)
+        let connections = self.pools.len();
+        Ok(self.with_connections(connections))
     }
 
     /// What this client reaches every destination over.
@@ -3464,14 +3483,28 @@ impl PeerClient {
         answer.await.ok()
     }
 
+    /// As [`Self::ask_pool`], of every pool that is in use.
+    async fn ask_pools<T>(&self, command: impl Fn(oneshot::Sender<T>) -> PoolCommand) -> Vec<T> {
+        let mut answers = Vec::new();
+        for (n, pool) in self.pools.iter().enumerate() {
+            if n > 0 && pool.commands.get().is_none() {
+                continue;
+            }
+            let mut client = self.clone();
+            client.state = pool.clone();
+            answers.extend(client.ask_pool(&command).await);
+        }
+        answers
+    }
+
     /// Close every connection -- pooled or draining -- established under a
     /// local identity generation older than `generation`, and return how many
     /// were closed.  In-flight streams on them end with a transport error.
     pub async fn retire_local_generations_before(&self, generation: u64) -> usize {
         let retired = self
-            .ask_pool(|reply| PoolCommand::TakeGenerationsBefore { generation, reply })
+            .ask_pools(|reply| PoolCommand::TakeGenerationsBefore { generation, reply })
             .await
-            .unwrap_or_default();
+            .concat();
         let count = retired.len();
         let deadline = Instant::now() + Duration::from_secs(1);
         for connection in retired {
@@ -3484,17 +3517,16 @@ impl PeerClient {
     /// peer identity.  Bounded by [`MAX_ROTATION_DRAINING_CONNECTIONS`].
     #[must_use]
     pub fn draining_connection_count(&self) -> usize {
-        self.state
-            .draining
-            .borrow()
-            .iter()
-            .filter(|connection| connection.strong_count() > 0)
-            .count()
+        let draining = |pool: &Arc<PeerPoolShared>| {
+            let draining = pool.draining.borrow();
+            let open = draining.iter().filter(|it| it.strong_count() > 0);
+            open.count()
+        };
+        self.pools.iter().map(draining).sum()
     }
 
-    /// Return a pooled connection, dialing at most once concurrently for this
-    /// destination.
-    pub async fn connect(
+    /// As [`Self::connect`], from this pool.
+    async fn connect_here(
         &self,
         destination: PeerDestination,
     ) -> Result<PeerConnectionHandle, PeerTransportError> {
@@ -3668,12 +3700,14 @@ impl PeerClient {
             uses,
             handles,
             connection_bytes: Arc::new(AtomicUsize::new(0)),
+            load: lanes::Load::new(),
             limits: self.limits.clone(),
             cancel: connection_cancel,
             phase,
             local_generation,
             _connection_permit: connection_permit,
         });
+        self.dial_next_when_busy(&pooled);
         Ok(pooled)
     }
 
@@ -3970,10 +4004,10 @@ impl PeerClient {
     /// state.  It is read-only and does not keep any pooled connection alive.
     pub async fn pool_stats(&self) -> PeerPoolStats {
         let pooled_connections = self
-            .ask_pool(|reply| PoolCommand::List { reply })
+            .ask_pools(|reply| PoolCommand::List { reply })
             .await
-            .unwrap_or_default()
             .iter()
+            .flatten()
             .map(|connection| self.connection_stats(connection))
             .collect();
         PeerPoolStats {
@@ -4003,17 +4037,18 @@ impl PeerClient {
         &self,
         destination: &PeerDestination,
     ) -> Result<(), PeerTransportError> {
-        let destination = destination.clone();
-        let connection = self
-            .ask_pool(|reply| PoolCommand::Take { destination, reply })
-            .await
-            .flatten();
-        if let Some(connection) = connection {
-            connection
-                .shutdown_until(Instant::now() + self.limits.drain_timeout)
-                .await?;
+        let connections = self
+            .ask_pools(|reply| PoolCommand::Take {
+                destination: destination.clone(),
+                reply,
+            })
+            .await;
+        let deadline = Instant::now() + self.limits.drain_timeout;
+        let mut result = Ok(());
+        for connection in connections.into_iter().flatten() {
+            result = result.and(connection.shutdown_until(deadline).await);
         }
-        Ok(())
+        result
     }
 
     /// Close and join every pooled connection whose SPKI pin is absent from
@@ -4024,9 +4059,12 @@ impl PeerClient {
     pub async fn refresh_pins(&self) -> Result<usize, PeerTransportError> {
         let pins = self.pin_provider.snapshot();
         let stale = self
-            .ask_pool(|reply| PoolCommand::TakeUnpinned { pins, reply })
+            .ask_pools(|reply| PoolCommand::TakeUnpinned {
+                pins: pins.clone(),
+                reply,
+            })
             .await
-            .unwrap_or_default();
+            .concat();
         let count = stale.len();
         let deadline = Instant::now() + self.limits.drain_timeout;
         let mut first_error = None;
@@ -4068,10 +4106,21 @@ impl PeerClient {
 
     /// Cancel and join every pooled connection driver task.
     pub async fn shutdown(&self) -> Result<(), PeerTransportError> {
-        let connections = self
-            .ask_pool(|reply| PoolCommand::BeginShutdown { reply })
+        // The first pool's answer cancels them all. Close the other pools'
+        // connections before it, so that none is cancelled and not closed.
+        for connection in self
+            .ask_pools(|reply| PoolCommand::List { reply })
             .await
-            .unwrap_or_default();
+            .iter()
+            .skip(1)
+            .flatten()
+        {
+            connection.close_for_shutdown();
+        }
+        let connections = self
+            .ask_pools(|reply| PoolCommand::BeginShutdown { reply })
+            .await
+            .concat();
         // Already cancelled by the pool task; this covers one that is gone.
         self.cancel.cancel();
         let deadline = Instant::now() + self.limits.drain_timeout;
@@ -4084,7 +4133,7 @@ impl PeerClient {
         if let Some(error) = first_error {
             return Err(error);
         }
-        let _ = self.ask_pool(|reply| PoolCommand::Clear { reply }).await;
+        let _ = self.ask_pools(|reply| PoolCommand::Clear { reply }).await;
         Ok(())
     }
 }

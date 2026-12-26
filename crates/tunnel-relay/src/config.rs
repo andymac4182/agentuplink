@@ -657,6 +657,16 @@ pub struct ClusterConfig {
     /// link that loses packets.
     #[serde(default)]
     pub peer_congestion: MasqueCongestion,
+    /// The most connections this relay opens to each other relay, 1 to 8.
+    /// The second and later ones open only while those before them are busy,
+    /// so small requests do not wait behind a large transfer. Set the same
+    /// on every relay: it also raises how many connections one accepts.
+    #[serde(default = "one")]
+    pub peer_connections: usize,
+}
+
+const fn one() -> usize {
+    1
 }
 
 fn parse_carrier<E: serde::de::Error>(name: &str) -> Result<PeerCarrier, E> {
@@ -692,6 +702,11 @@ impl ClusterConfig {
         if self.peer_bind.port() == 0 {
             return Err(ConfigError::Invalid(
                 "cluster.peer_bind must use a nonzero port",
+            ));
+        }
+        if !(1..=tunnel_transport::MAX_PEER_LANES).contains(&self.peer_connections) {
+            return Err(ConfigError::Invalid(
+                "cluster.peer_connections must be 1..=8",
             ));
         }
         if self.accepted_peer_transports().is_empty() {

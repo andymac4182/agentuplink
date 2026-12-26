@@ -528,6 +528,7 @@ pub async fn start_cluster(
         MasqueCongestion::Cubic => PeerCongestion::Cubic,
         MasqueCongestion::Bbr => PeerCongestion::Bbr,
     };
+    peer_limits.max_connections *= cluster.peer_connections;
     // One replaceable identity slot backs both directions, so a live
     // peer-key rotation (M8-C45) changes what new handshakes present without
     // a restart.  The private key stays in this process's memory.
@@ -572,6 +573,7 @@ pub async fn start_cluster(
     let peer_client =
         PeerClient::new_with_pin_provider(peer_client_endpoint, pins.clone(), peer_limits.clone())?
             .with_local_identity(Arc::clone(&peer_identity))
+            .with_connections(cluster.peer_connections)
             .with_carrier(
                 cluster.peer_transport,
                 peer_identity.tcp_client_config(&peer_ca)?,

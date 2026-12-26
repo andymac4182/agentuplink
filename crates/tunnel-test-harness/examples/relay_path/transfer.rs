@@ -149,7 +149,12 @@ impl Caller {
         read: usize,
     ) -> Outcome<hyper::body::Incoming> {
         let answer = self.ask(connection, false, length).await?;
+        let status = answer.status();
         let mut body = answer.into_body();
+        if !status.is_success() {
+            let text = body.collect().await.map_err(|error| error.to_string())?;
+            return Err(format!("{status}: {:?}", text.to_bytes()));
+        }
         let mut arrived = 0;
         while arrived < read {
             let frame = body.frame().await.ok_or("the body ended")?;

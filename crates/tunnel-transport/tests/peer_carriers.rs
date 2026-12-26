@@ -950,3 +950,99 @@ fn carriers_are_named_in_configuration() {
     assert!("h2c".parse::<PeerCarrier>().is_err());
     assert_eq!(PeerCarrier::default(), PeerCarrier::Http3);
 }
+
+/// A transfer fills its connection. Meanwhile the client opens another, and
+/// requests go there; without a transfer it keeps one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_beside_a_transfer_get_a_connection_of_their_own() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits::default();
+    let server = Server::start(
+        &pki,
+        &b,
+        pins(&[&a]),
+        limits.clone(),
+        &[
+            PeerCarrier::Http3,
+            PeerCarrier::Http2,
+            PeerCarrier::Http1Plain,
+        ],
+    )
+    .await?;
+    for (carrier, most) in [
+        (PeerCarrier::Http3, 2),
+        (PeerCarrier::Http2, 3),
+        (PeerCarrier::Http1Plain, 2),
+        (PeerCarrier::Http2, 1),
+    ] {
+        let (client, _identity) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
+        let client = client.with_connections(most);
+        let address = server.address(carrier);
+        let destination = PeerDestination::new(address, SERVER_NAME);
+        for _ in 0..5 {
+            assert_eq!(
+                exchange(&client, address, "/echo", b"small").await?,
+                b"small"
+            );
+        }
+        assert_eq!(client.pool_stats().await.pooled_connections.len(), 1);
+
+        // Two transfers that go on until they are told to stop.
+        let stop = CancellationToken::new();
+        let mut transfers = Vec::new();
+        for _ in 0..2 {
+            let stream = client.open(destination.clone(), post("/echo")).await?;
+            let (mut send, mut recv) = stream.split();
+            let stop = stop.clone();
+            transfers.push(tokio::spawn(async move {
+                let sending = async {
+                    while !stop.is_cancelled() {
+                        send.send_chunk(Bytes::from_static(&[7; 16 * 1024])).await?;
+                    }
+                    send.finish().await
+                };
+                let receiving = async {
+                    recv.recv_response().await?;
+                    while recv.recv_chunk().await?.is_some() {}
+                    Ok(())
+                };
+                tokio::try_join!(sending, receiving).map(|_| ())
+            }));
+        }
+        let in_use = |stats: &tunnel_transport::PeerPoolStats| {
+            let pooled = stats.pooled_connections.iter();
+            pooled
+                .map(|it| it.max_stream_permits - it.available_stream_permits)
+                .collect::<Vec<_>>()
+        };
+        timeout(PATIENCE, async {
+            while client.pool_stats().await.pooled_connections.len() < most.min(2) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        let held = client.open(destination.clone(), post("/hold")).await?;
+        let used = in_use(&client.pool_stats().await);
+        assert_eq!(used.iter().sum::<usize>(), 3, "{carrier:?}");
+        let connections = used.iter().filter(|streams| **streams > 0).count();
+        assert_eq!(connections > 1, most > 1, "{carrier:?}: {used:?}");
+        drop(held);
+        assert_eq!(
+            exchange(&client, address, "/echo", b"small").await?,
+            b"small"
+        );
+        stop.cancel();
+        for transfer in transfers {
+            timeout(PATIENCE, transfer).await???;
+        }
+        // Shutdown closes and joins all of them.
+        client.shutdown().await?;
+        assert!(client.pool_stats().await.pooled_connections.is_empty());
+        assert_eq!(
+            client.pool_stats().await.available_connection_permits,
+            limits.max_connections
+        );
+    }
+    server.stop().await
+}
