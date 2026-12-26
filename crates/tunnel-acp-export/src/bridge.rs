@@ -1460,6 +1460,12 @@ impl AcpExport {
                     .fetch_add(1, Ordering::Relaxed);
                 Ok(no_body(StatusCode::ACCEPTED))
             }
+            // The agent has its `cancelled` already and hears nothing of this
+            // one. A refusal would end the connection of a client that did
+            // what ACP asks of it.
+            Err(error) if error.rule() == Some(LifecycleRule::PermissionAlreadyCancelled) => {
+                Ok(no_body(StatusCode::ACCEPTED))
+            }
             Err(error) => Ok(supervisor_refusal(&error)),
         }
     }

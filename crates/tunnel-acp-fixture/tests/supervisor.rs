@@ -329,7 +329,7 @@ async fn a_permission_timeout_resolves_as_cancelled_never_approved() {
     )
     .await
     .expect_err("a late approval");
-    assert_eq!(late.rule(), Some(LifecycleRule::UnknownRequestId));
+    assert_eq!(late.rule(), Some(LifecycleRule::PermissionAlreadyCancelled));
 
     let stop = within(ticket.stop_reason()).await.expect("the turn ends");
     assert_eq!(stop, "cancelled");

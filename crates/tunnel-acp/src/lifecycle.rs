@@ -17,12 +17,15 @@
 //! Every refusal carries a [`LifecycleRule`] so a test can assert *which rule*
 //! refused, not merely that something errored.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 /// Sessions per ACP connection (`docs/acp.md`, "Initial bounds").
 pub const MAX_SESSIONS_PER_CONNECTION: usize = 8;
 /// Pending host requests, and separately agent callbacks, per connection.
 pub const MAX_PENDING_PER_DIRECTION: usize = 16;
+/// Cancelled permissions whose answer is still expected. A host answers at
+/// once or never, so this only has to outlast a few cancelled turns.
+pub const MAX_CANCELLED_UNANSWERED: usize = 4 * MAX_PENDING_PER_DIRECTION;
 
 /// Which way a JSON-RPC request travels.
 ///
@@ -118,6 +121,11 @@ pub enum LifecycleRule {
     /// No such outstanding request: never registered, or already resolved.
     /// A duplicate or late response lands here.
     UnknownRequestId,
+    /// An answer to a permission request that was cancelled before the answer
+    /// came. ACP tells a client to answer every request that is outstanding
+    /// when it sends `session/cancel`, so this one is not a mistake: it is
+    /// taken and changes nothing. Only the first such answer lands here.
+    PermissionAlreadyCancelled,
     /// A response whose shape does not match what was outstanding (a
     /// permission answer to a prompt, say).
     CallbackKindMismatch,
@@ -152,6 +160,7 @@ impl LifecycleRule {
             Self::PendingLimit => "ACP_PENDING_LIMIT",
             Self::DuplicatePendingId => "ACP_DUPLICATE_PENDING_ID",
             Self::UnknownRequestId => "ACP_UNKNOWN_REQUEST_ID",
+            Self::PermissionAlreadyCancelled => "ACP_PERMISSION_ALREADY_CANCELLED",
             Self::CallbackKindMismatch => "ACP_CALLBACK_KIND_MISMATCH",
             Self::OptionNotOffered => "ACP_OPTION_NOT_OFFERED",
             Self::DuplicateSession => "ACP_DUPLICATE_SESSION",
@@ -368,6 +377,9 @@ pub struct ExpiredPermission {
 pub struct CallbackTable {
     limit: usize,
     pending: BTreeMap<(IdScope, RequestId), Pending>,
+    /// Permissions this table cancelled and nobody has answered yet, the
+    /// oldest first and never more than [`MAX_CANCELLED_UNANSWERED`].
+    cancelled: VecDeque<(IdScope, RequestId)>,
     resolutions: u64,
     expirations: u64,
 }
@@ -384,6 +396,7 @@ impl CallbackTable {
         Self {
             limit,
             pending: BTreeMap::new(),
+            cancelled: VecDeque::new(),
             resolutions: 0,
             expirations: 0,
         }
@@ -443,6 +456,8 @@ impl CallbackTable {
             PendingKind::Permission => Some(now.saturating_add(timeout)),
             PendingKind::Prompt | PendingKind::Call => None,
         };
+        // The id is in use again, and an answer to it is for this request.
+        self.cancelled.retain(|cancelled| *cancelled != key);
         self.pending.insert(
             key,
             Pending {
@@ -494,8 +509,9 @@ impl CallbackTable {
     ///
     /// # Errors
     /// [`LifecycleRule::UnknownRequestId`] when nothing is outstanding under
-    /// that scope and id — which is what a duplicate, a late and a forged
-    /// response all look like. [`LifecycleRule::CallbackKindMismatch`] when
+    /// that scope and id — which is what a duplicate and a forged response both
+    /// look like. [`LifecycleRule::PermissionAlreadyCancelled`] for the first
+    /// answer to a permission that was cancelled meanwhile. [`LifecycleRule::CallbackKindMismatch`] when
     /// the outcome does not match the kind that was outstanding.
     pub fn resolve(
         &mut self,
@@ -506,6 +522,13 @@ impl CallbackTable {
     ) -> Result<Resolution, LifecycleRejection> {
         let key = (scope.clone(), id.clone());
         let Some(entry) = self.pending.get(&key) else {
+            if let Some(at) = self.cancelled.iter().position(|it| *it == key) {
+                self.cancelled.remove(at);
+                return Err(LifecycleRejection::new(
+                    LifecycleRule::PermissionAlreadyCancelled,
+                    "that permission was cancelled before its answer came",
+                ));
+            }
             return Err(LifecycleRejection::new(
                 LifecycleRule::UnknownRequestId,
                 "no request is outstanding under that scope and id",
@@ -589,6 +612,7 @@ impl CallbackTable {
                 .deadline
                 .unwrap_or(entry.registered_at)
                 .saturating_sub(entry.registered_at);
+            self.cancelled_unanswered(key.clone());
             self.expirations = self.expirations.saturating_add(1);
             self.resolutions = self.resolutions.saturating_add(1);
             out.push(ExpiredPermission {
@@ -625,8 +649,17 @@ impl CallbackTable {
                 Outcome::Permission(PermissionOutcome::Cancelled),
                 now,
             );
+            self.cancelled_unanswered(key.clone());
         }
         keys
+    }
+
+    /// Remember that the host may still answer a permission.
+    fn cancelled_unanswered(&mut self, key: (IdScope, RequestId)) {
+        if self.cancelled.len() >= MAX_CANCELLED_UNANSWERED {
+            self.cancelled.pop_front();
+        }
+        self.cancelled.push_back(key);
     }
 }
 
