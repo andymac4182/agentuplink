@@ -109,6 +109,7 @@ fn catalog_fixture_with_sibling(now: chrono::DateTime<Utc>) -> CatalogFixture {
 /// top-level duplicate cannot pass both the owner preflight and a fresh
 /// `claim_owner` in one catalog.
 struct H3PeerFixture {
+    server_config: quinn::ServerConfig,
     catalog: Arc<MemoryCatalog>,
     handle: RelayHandle,
     raw_client: PeerClient,
@@ -253,7 +254,7 @@ impl H3PeerFixture {
         )
         .expect("peer server TLS config");
         let server_endpoint =
-            quinn::Endpoint::server(server_config, SocketAddr::from(([127, 0, 0, 1], 0)))
+            quinn::Endpoint::server(server_config.clone(), SocketAddr::from(([127, 0, 0, 1], 0)))
                 .expect("peer server endpoint");
         let destination_addr = server_endpoint.local_addr().expect("server address");
         let mut client_endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -332,6 +333,7 @@ impl H3PeerFixture {
         let server_task = tokio::spawn(server.serve(server_cancel.clone()));
 
         Self {
+            server_config,
             catalog,
             handle,
             raw_client,
@@ -381,6 +383,33 @@ impl H3PeerFixture {
             server_result.is_ok(),
             "peer server returned {server_result:?}"
         );
+    }
+
+    /// Put a peer in the owner's place that takes one request and resets it
+    /// with this code, before any answer.
+    async fn reset_the_next_request(&mut self, code: h3::error::Code) -> JoinHandle<()> {
+        self.stop_server().await;
+        let endpoint = quinn::Endpoint::server(self.server_config.clone(), self.destination_addr)
+            .expect("the owner's address is free");
+        tokio::spawn(async move {
+            let connection = endpoint
+                .accept()
+                .await
+                .expect("a dial")
+                .await
+                .expect("a peer connection");
+            let quic = h3_quinn::Connection::new(connection);
+            let mut server = h3::server::builder()
+                .build::<_, Bytes>(quic)
+                .await
+                .expect("an HTTP/3 connection");
+            let resolver = server.accept().await.expect("accept").expect("a request");
+            let (_, mut stream) = resolver.resolve_request().await.expect("a request head");
+            stream.stop_sending(code);
+            stream.stop_stream(code);
+            // Nothing may come again on this connection while it is open.
+            assert!(!matches!(server.accept().await, Ok(Some(_))), "sent once");
+        })
     }
 
     async fn shutdown(mut self) {

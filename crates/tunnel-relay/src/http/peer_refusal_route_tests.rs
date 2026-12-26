@@ -832,6 +832,49 @@ async fn mpath02_a_broken_request_is_answered_before_a_silent_owner() {
     relays.shutdown().await;
 }
 
+/// Task row MPATH-02: a stopping relay resets a request that it never looked
+/// at with `H3_REQUEST_REJECTED`.  The caller hears `not_dispatched`, and the
+/// ingress records no exchange that would call it unknown.  Any other reset
+/// can follow a dispatch, so there both say unknown.
+#[tokio::test]
+async fn mpath02_the_record_agrees_with_the_answer_when_the_owner_resets_a_request() {
+    for (code, execution) in [
+        (h3::error::Code::H3_REQUEST_REJECTED, "not_dispatched"),
+        (h3::error::Code::H3_REQUEST_CANCELLED, "unknown"),
+    ] {
+        let mut relays = TwoRelays::start("mpath02-reset").await;
+        let owner = relays.fixture.reset_the_next_request(code).await;
+        let (head, body) = relays.http_forward_answer().await;
+        assert!(head.starts_with("HTTP/1.1 503"), "{code:?}: {head}\n{body}");
+        assert_eq!(body["code"], "PEER_UNAVAILABLE", "{code:?}: {head}\n{body}");
+        assert_eq!(body["execution"], execution, "{code:?}: {head}\n{body}");
+        // The hop leaves the live list just before its exchange is recorded.
+        timeout(BUDGET, async {
+            let diagnostics = relays.ingress.http_forward_diagnostics();
+            while !diagnostics.snapshot().live_peer_hops.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the hop ends");
+        if execution == "unknown" {
+            let record = relays.recorded().await;
+            assert_ne!(record.execution, "not_dispatched", "{record:?}");
+        } else {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let exchanges = relays
+                .ingress
+                .http_forward_diagnostics()
+                .snapshot()
+                .exchanges;
+            assert!(exchanges.is_empty(), "{exchanges:?}");
+        }
+        assert!(!owner.is_finished(), "the request was not sent again");
+        owner.abort();
+        relays.shutdown().await;
+    }
+}
+
 /// Task row MPATH-01: an owner whose catalog fails the read of a request's
 /// consumer refuses at once, as retryable.  It does not wait on the same
 /// catalog again for the owner.

@@ -3818,7 +3818,9 @@ enum Unanswered {
 }
 
 impl Unanswered {
-    /// Whether the owner's own answer says that nothing ran.
+    /// Whether the owner's own answer says that nothing ran.  It decides
+    /// whether the exchange is recorded, so it must agree with the outcome
+    /// that `peer_failure_response` gives the caller.
     fn not_dispatched(&self) -> bool {
         match self {
             Self::Refused(PeerRuntimeError::RemoteStatus(status)) => {
@@ -3830,6 +3832,10 @@ impl Unanswered {
                     | PeerRuntimeError::RotationFreeze { .. }
                     | PeerRuntimeError::Capacity { .. }
                     | PeerRuntimeError::OwnerChanged { .. }
+                    // Once a request is open, only `H3_REQUEST_REJECTED`
+                    // gives this: a relay that stops, or has no room for the
+                    // stream, resets it so before any handler sees it.
+                    | PeerRuntimeError::Transport(PeerTransportError::GoAway)
             ),
             Self::Late => false,
         }
