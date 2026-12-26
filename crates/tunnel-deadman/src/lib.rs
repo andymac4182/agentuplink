@@ -210,12 +210,6 @@ impl Deadman {
         Some(Self { sentinel })
     }
 
-    /// The sentinel's own process id, for tests that must prove it is gone.
-    #[must_use]
-    pub fn sentinel_pid(&self) -> u32 {
-        self.sentinel.id()
-    }
-
     /// Tell the sentinel not to fire, then wait for it to exit.
     ///
     /// Call this **only after** the supervised child has been killed and
