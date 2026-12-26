@@ -34,7 +34,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     peer_probe::{ApprovedPeerPins, PeerProbeError, verified_peer_identity},
-    peer_silence::{self, PeerSilence},
+    peer_silence::{self, LastLook, PeerSilence},
     tls::TlsIdentity,
 };
 
@@ -1206,7 +1206,7 @@ fn spawn_pin_watcher(
     cancel: CancellationToken,
     idle: Option<ConnectionIdleEviction>,
     silence: Option<PeerSilence>,
-    silent: watch::Sender<bool>,
+    last_look: LastLook,
 ) -> JoinHandle<()> {
     let pin = identity.spki_sha256();
     let mut updates = pins.subscribe();
@@ -1221,7 +1221,7 @@ fn spawn_pin_watcher(
             PeerLink::Quic(connection) => Some(connection),
             PeerLink::Tcp(_) => None,
         };
-        let gone = peer_silence::until_gone(quic, silence, &silent);
+        let gone = peer_silence::until_gone(quic, silence, &last_look);
         tokio::pin!(gone);
         loop {
             if !updates.borrow().contains(pin) {
@@ -1997,7 +1997,7 @@ struct ClientConnection {
     phase: watch::Sender<ClientConnectionPhase>,
     /// Whether the peer acknowledges nothing at the moment
     /// ([`crate::peer_silence`]).
-    silent: watch::Sender<bool>,
+    last_look: LastLook,
     /// The local peer identity generation read immediately before this
     /// connection's handshake began (0 when the client has no rotating
     /// identity).  Read *before* the dial, so a rotation racing the handshake
@@ -2380,12 +2380,24 @@ impl ClientConnection {
             Err(_) if self.phase().identity_retired() => {
                 Err(PeerTransportError::LocalIdentityRetired)
             }
-            Err(PeerTransportError::H3(_) | PeerTransportError::Quic(_))
-                if *self.silent.borrow() =>
-            {
+            Err(PeerTransportError::H3(_) | PeerTransportError::Quic(_)) if self.is_silent() => {
                 Err(PeerTransportError::Silent)
             }
             other => other,
+        }
+    }
+
+    /// Whether the peer acknowledges nothing at the moment.
+    fn is_silent(&self) -> bool {
+        self.last_look.is_silent(self.received())
+    }
+
+    /// The packets that have arrived, as [`LastLook`] counts them.
+    fn received(&self) -> u64 {
+        match &self.connection {
+            PeerLink::Quic(connection) => connection.stats().udp_rx.datagrams,
+            // Nobody looks at these.
+            PeerLink::Tcp(_) => 0,
         }
     }
 
@@ -2397,7 +2409,7 @@ impl ClientConnection {
         tokio::select! {
             biased;
             result = waiting => Some(result),
-            () = peer_silence::silence(self.silent.subscribe()) => None,
+            () = self.last_look.silence(|| self.received()) => None,
         }
     }
 
@@ -3826,9 +3838,7 @@ impl PeerClient {
             .await
             .flatten()
             .is_some_and(|first| {
-                !first.connection.is_closed()
-                    && !first.cancel.is_cancelled()
-                    && !*first.silent.borrow()
+                !first.connection.is_closed() && !first.cancel.is_cancelled() && !first.is_silent()
             })
     }
 
@@ -4035,7 +4045,7 @@ impl PeerClient {
         .await?;
         let uses = Arc::new(AtomicU64::new(0));
         let handles = Arc::new(AtomicUsize::new(0));
-        let silent = watch::Sender::new(false);
+        let last_look = LastLook::default();
         let pin_watcher = spawn_pin_watcher(
             &identity,
             &self.pin_provider,
@@ -4050,7 +4060,7 @@ impl PeerClient {
                 phase: phase.clone(),
             }),
             self.limits.silence,
-            silent.clone(),
+            last_look.clone(),
         );
 
         let (joins, join_requests) = mpsc::channel(CONNECTION_JOIN_QUEUE);
@@ -4076,7 +4086,7 @@ impl PeerClient {
             limits: self.limits.clone(),
             cancel: connection_cancel,
             phase,
-            silent,
+            last_look,
             local_generation,
             carrier,
             runs_over: self.dialers[carrier].carrier(),
@@ -5738,7 +5748,7 @@ where
         cancel.clone(),
         None,
         limits.silence,
-        watch::Sender::new(false),
+        LastLook::default(),
     );
     let places = Places::new(limits);
     // The cell lease is held to the end of this connection: dropping it

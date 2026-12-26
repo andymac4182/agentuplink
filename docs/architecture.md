@@ -52,6 +52,7 @@ for listener roles and actor ownership, and [tasks.md](tasks.md) for verificatio
 | `tunnel-device-key` | Device-side P-256 signing for CSRs, mTLS and protocol key proof using [Secure Enclave or TPM](device-certificate-lifecycle.md#where-the-device-key-lives) |
 | `tunnel-identity`, `tunnel-authority-core` | Certificate identity and key proofs in identity. Consumer and owner values, clock bounds and offline recovery proofs in authority-core. |
 | `tunnel-transport`, `tunnel-relay` | Axum listeners and private HTTP/3 transport. The relay owns admission, device sessions and routing. |
+| `tunnel-rush` | When a relay may start one more TLS handshake, for all its listeners. |
 | `tunnel-catalog`, `tunnel-cluster`, `tunnel-authority` | Redis authorization and coordination, signed membership verification and operator publication. |
 | `tunnel-exit-node` | Device identity, outbound connections, local policy, export supervision and CLI. |
 | HTTP and service crates | `tunnel-http-forward` defines profiles, the record format and validation. `tunnel-http-bridge` runs exchanges. MCP, ACP and CUA have separate policy and export crates. The optional `tunnel-cua-device` owns backend dispatch and per-device registries. |

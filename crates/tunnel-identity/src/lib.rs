@@ -8,7 +8,6 @@
 pub mod peer;
 pub mod pem;
 mod proven;
-pub mod rush;
 mod tls;
 pub use proven::OnKeyProven;
 pub use tls::{
