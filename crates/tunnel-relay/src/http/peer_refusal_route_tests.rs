@@ -26,6 +26,7 @@ use tokio::{
 use tokio_tungstenite::tungstenite::{
     Message as WsMessage, client::IntoClientRequest, http::HeaderValue,
 };
+use tunnel_cluster::peer_frame::PeerRecord;
 use tunnel_protocol::{Rejected, open_refusal::OpenRefusal};
 
 const PROFILE: &str = "mcp-2026-07-28";
@@ -61,6 +62,27 @@ fn owner_exports() -> crate::http::forward::HttpForwardExports {
         .expect("export")
 }
 
+/// An owner that, when `first` is set, waits for the exchange's first record
+/// before it answers anything, and then refuses.
+struct AnswersLast<H> {
+    inner: H,
+    first: Option<mpsc::UnboundedSender<Option<PeerRecord>>>,
+}
+
+impl<H: PeerIngressHandler> PeerIngressHandler for AnswersLast<H> {
+    fn handle(&self, request: InboundPeerRequest) -> PeerIngressHandlerFuture {
+        let Some(first) = self.first.clone() else {
+            return self.inner.handle(request);
+        };
+        Box::pin(async move {
+            let (mut send, mut recv) = request.split();
+            let _ = first.send(recv.recv_message().await?);
+            send.respond(StatusCode::FORBIDDEN).await?;
+            send.finish().await
+        })
+    }
+}
+
 /// The owner relay (the fixture) with one M2 device session, and an ingress
 /// relay's consumer router on a loopback listener.
 struct TwoRelays {
@@ -81,6 +103,14 @@ impl TwoRelays {
 
     /// As [`Self::start`], with the owner relay's own limits.
     async fn start_with(label: &str, owner_limits: crate::RelayLimits) -> Self {
+        Self::start_answering(label, owner_limits, None).await
+    }
+
+    async fn start_answering(
+        label: &str,
+        owner_limits: crate::RelayLimits,
+        first: Option<mpsc::UnboundedSender<Option<PeerRecord>>>,
+    ) -> Self {
         // Set once, by the one handler factory call the fixture makes.
         let oidc_slot: Arc<OnceLock<Arc<OidcVerifier>>> = Arc::default();
         let slot = Arc::clone(&oidc_slot);
@@ -102,7 +132,10 @@ impl TwoRelays {
                         Some(owner_exports()),
                     );
                 runtime.server_handler(RecordingHandler {
-                    inner: production_handler,
+                    inner: AnswersLast {
+                        inner: production_handler,
+                        first: first.clone(),
+                    },
                     returned_errors,
                 })
             },
@@ -674,6 +707,26 @@ async fn m6c144_forwarded_echo_stream_to_an_owner_without_the_device_is_retryabl
     assert_eq!(body["code"], "PEER_UNAVAILABLE", "{body}");
     assert_eq!(body["execution"], "not_dispatched", "{body}");
     assert_eq!(body["retryable"], true, "{body}");
+    relays.shutdown().await;
+}
+
+/// Task row MPATH-02: the request leaves with the envelope instead of a round
+/// trip after it, so an owner that answers nothing until it has read the
+/// request still gets it.  The owner's refusal is then the consumer's answer.
+#[tokio::test]
+async fn mpath02_a_forwarded_request_does_not_wait_for_the_owners_answer() {
+    let (first, mut firsts) = mpsc::unbounded_channel();
+    let relays =
+        TwoRelays::start_answering("mpath02-early", crate::RelayLimits::default(), Some(first))
+            .await;
+    let (head, body) = relays.http_forward_answer().await;
+    let record = firsts
+        .try_recv()
+        .expect("the owner answered after it read")
+        .expect("the request came before the answer");
+    assert!(!record.into_released_body().is_empty());
+    assert!(!head.starts_with("HTTP/1.1 200"), "{head}\n{body}");
+    assert_ne!(body["execution"], "completed", "{head}\n{body}");
     relays.shutdown().await;
 }
 

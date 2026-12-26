@@ -15,6 +15,7 @@ use tokio::time::{Instant, sleep, timeout_at};
 
 use super::super::exit_node_group::select_device;
 use super::*;
+use crate::peer_runtime::PeerExchange;
 
 /// The delays between two tries at another relay's exit. An ingress gets no
 /// signal when the owner is ready again. The delay doubles up to the owner's
@@ -29,12 +30,34 @@ pub(super) enum Opened {
         opening: HttpOpening,
     },
     Remote {
-        admission: Box<RemoteConsumerAdmission>,
+        hop: RemoteHop,
         request_id: String,
         aggregate: Arc<HopAggregate>,
         /// Both relays agreed on BODY_ZSTD records for this hop.
         body_zstd: bool,
     },
+}
+
+/// When the request may follow the envelope to a remote owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RequestStart {
+    /// At once.  A refusal is then final, because the body may have gone.
+    AtOnce,
+    /// Once the owner has admitted it.
+    Admitted,
+}
+
+/// A stream open at the remote owner.
+pub(super) enum RemoteHop {
+    Admitted(Box<RemoteConsumerAdmission>),
+    Unanswered(Box<UnansweredHop>),
+}
+
+/// A stream whose owner has yet to admit or refuse it.
+pub(super) struct UnansweredHop {
+    pub(super) exchange: PeerExchange,
+    pub(super) answer_by: tokio::time::Instant,
+    pub(super) fault: PeerFaultObserver,
 }
 
 /// Why the owner did not take a call.
@@ -92,6 +115,7 @@ pub(super) async fn open_exchange(
     opening: HttpOpening,
     validated: &tunnel_catalog::ValidatedAccessToken,
     bearer_token: &str,
+    start: RequestStart,
 ) -> Result<Opened, OpenRefusal> {
     let service_id = prepared.service_id;
     let Some((peer, route @ OwnerRoute::Remote { .. })) = route else {
@@ -137,7 +161,8 @@ pub(super) async fn open_exchange(
         return Err(OpenRefusal::Peer(error));
     };
     let ask_body_zstd = prepared.export.body_zstd && state.limits.http_body_zstd;
-    let open = open_remote_http_admission(
+    let answer_by = tokio::time::Instant::now() + state.limits.operation_timeout;
+    let open = open_remote_http_exchange(
         &peer,
         &route,
         service_id,
@@ -146,30 +171,47 @@ pub(super) async fn open_exchange(
         fault.diagnostic(),
         ask_body_zstd,
     );
-    match timeout(state.limits.operation_timeout, open).await {
-        Ok(Ok((admission, body_zstd))) => {
+    let exchange = match tokio::time::timeout_at(answer_by, open).await {
+        Ok(Ok(exchange)) => exchange,
+        Ok(Err(error)) => return Err(Unanswered::Refused(error).refusal(state, &fault)),
+        Err(_) => return Err(Unanswered::Late.refusal(state, &fault)),
+    };
+    // Whether the bodies may be compressed is part of the owner's answer.
+    if start == RequestStart::AtOnce && !ask_body_zstd {
+        state.handle.http_forward_diagnostics().body_zstd().hop(
+            HopOutcome::at_ingress(false, PeerBodyZstd::Absent),
+            &request_id,
+        );
+        return Ok(Opened::Remote {
+            hop: RemoteHop::Unanswered(Box::new(UnansweredHop {
+                exchange,
+                answer_by,
+                fault,
+            })),
+            request_id,
+            aggregate,
+            body_zstd: false,
+        });
+    }
+    let (send, recv) = exchange.split();
+    let mut admission = RemoteConsumerAdmission::new(request_id.clone(), send, recv);
+    match tokio::time::timeout_at(answer_by, admission.accept_response()).await {
+        Ok(Ok(response)) => {
+            let body_zstd = PeerBodyZstd::read(response.headers());
             fault.mark(PeerOpenDiagnosticStage::Body);
             state.handle.http_forward_diagnostics().body_zstd().hop(
                 HopOutcome::at_ingress(ask_body_zstd, body_zstd),
                 &request_id,
             );
             Ok(Opened::Remote {
-                admission: Box::new(admission),
+                hop: RemoteHop::Admitted(Box::new(admission)),
                 request_id,
                 aggregate,
                 body_zstd: ask_body_zstd && body_zstd == PeerBodyZstd::V1,
             })
         }
-        Ok(Err(error)) => {
-            state.handle.record_peer_fault(&fault, &error);
-            Err(OpenRefusal::Peer(error))
-        }
-        Err(_) => {
-            state
-                .handle
-                .record_peer_fault_tuple(&fault, fault.stage(), PeerFaultCause::Deadline);
-            Err(OpenRefusal::Peer(PeerRuntimeError::Closed))
-        }
+        Ok(Err(error)) => Err(Unanswered::Refused(error).refusal(state, &fault)),
+        Err(_) => Err(Unanswered::Late.refusal(state, &fault)),
     }
 }
 

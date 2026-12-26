@@ -69,7 +69,7 @@ use crate::body_zstd::{HopOutcome, RefusedCall, exchange_label, log_refused_call
 use crate::http_forward_diagnostics::{
     HopBytePair, HopLivePair, HttpExchangeRecord, HttpForwardDiagnostics,
 };
-use crate::peer_runtime::PeerBodyZstd;
+use crate::peer_runtime::{PeerBodyZstd, PeerExchange};
 
 mod aggregate;
 pub(crate) mod authorization;
@@ -81,7 +81,9 @@ mod websocket;
 pub use aggregate::HOP_AGGREGATE_BYTES;
 pub(crate) use aggregate::{HopAggregate, HopAggregates};
 pub use hold::{HttpRelayHoldPoint, HttpRelayInterposer};
-use open_retry::{Opened, Retry, open_exchange};
+use open_retry::{
+    OpenRefusal, Opened, RemoteHop, RequestStart, Retry, UnansweredHop, open_exchange,
+};
 use owner_relay::{OwnerRequestWriter, OwnerResponseWriter, OwnerVerdict};
 
 /// The peer hop's per-direction window, in encoded record bytes: three
@@ -3179,7 +3181,9 @@ async fn http_forward_route_inner(
     let mut known_route = None;
     let mut admission_us = 0;
     // Nothing has left the caller's body until this loop ends. Only a call
-    // that waited for its slot runs it more than once.
+    // that waited for its slot runs it more than once. For any other call the
+    // loop can end before a remote owner has answered: its refusal is then
+    // the answer to the call below.
     let (prepared, opened) = loop {
         let spare = wait.is_some().then(|| parts.clone());
         let (prepared, grant) =
@@ -3213,6 +3217,13 @@ async fn http_forward_route_inner(
             prepared.opening(is_http_proxy, &body),
             &validated,
             &bearer_token,
+            // A call that waited may move to another exit when its owner
+            // refuses, so its body stays here until the owner has answered.
+            if wait.is_some() {
+                RequestStart::Admitted
+            } else {
+                RequestStart::AtOnce
+            },
         )
         .await
         {
@@ -3258,13 +3269,33 @@ async fn http_forward_route_inner(
 
     match opened {
         Opened::Remote {
-            admission,
+            hop: opened_hop,
             request_id,
             aggregate,
             body_zstd,
         } => {
             let (to_device_tx, to_device_rx, request_handoff) = channel(HANDOFF_CAPACITY);
-            let (_, send, recv) = admission.into_parts();
+            let (send, recv, answer) = match opened_hop {
+                RemoteHop::Admitted(admission) => {
+                    let (_, send, recv) = admission.into_parts();
+                    (send, AwaitingOwner::admitted(recv), None)
+                }
+                // The request follows the envelope at once instead of waiting
+                // a round trip for the owner's answer: the hop's receive half
+                // reads that answer first and reports it here.  What the
+                // owner has not admitted it does not read, and the hop's
+                // window bounds it.
+                RemoteHop::Unanswered(unanswered) => {
+                    let UnansweredHop {
+                        exchange,
+                        answer_by,
+                        fault,
+                    } = *unanswered;
+                    let (send, recv) = exchange.split();
+                    let (recv, answer) = AwaitingOwner::new(recv, answer_by);
+                    (send, recv, Some((answer, fault)))
+                }
+            };
             let (hop_writer, hop_reader, hop) =
                 spawn_peer_hop(send, recv, exchange_deadline, aggregate);
             // Publish this hop's live pair while the exchange runs.  The
@@ -3297,9 +3328,17 @@ async fn http_forward_route_inner(
             tokio::spawn(async move {
                 let _permits = (permit, scope_permit);
                 let (report, _, _) = tokio::join!(exchange.report(), outbound, inbound);
-                // Absent when no head reached the consumer.
-                let body_stats: std::sync::Arc<QueueStats> =
-                    body_stats_rx.await.unwrap_or_default();
+                let body_stats: std::sync::Arc<QueueStats> = match body_stats_rx.await {
+                    Ok(Some(stats)) => stats,
+                    // The owner never admitted this request, so there was no
+                    // exchange to record; its refusal is recorded as a fault.
+                    Ok(None) => {
+                        hop.finish(RELAY_TERMINAL_GRACE).await;
+                        return;
+                    }
+                    // No head reached the consumer.
+                    Err(_) => std::sync::Arc::default(),
+                };
                 if let Some(refusal) = report.body_zstd {
                     let call = RefusedCall {
                         role: "ingress_remote",
@@ -3325,8 +3364,17 @@ async fn http_forward_route_inner(
                 )
                 .await;
             });
+            if let Some((answer, fault)) = answer {
+                // An `Err` here is a hop that was stopped before the owner
+                // answered; the exchange's own head says how that ended.
+                if let Ok(Err(unanswered)) = answer.await {
+                    let _ = body_stats_tx.send(None);
+                    return unanswered.refusal(&state, &fault).into_response();
+                }
+                fault.mark(PeerOpenDiagnosticStage::Body);
+            }
             let response = head.await;
-            let _ = body_stats_tx.send(response.body().stats());
+            let _ = body_stats_tx.send(Some(response.body().stats()));
             // The owner's connector refused the OPEN and the owner said so
             // before its RESET (task row M6-C213): the consumer gets the
             // answer the owner's local consumer gets, not the bridge's
@@ -3667,9 +3715,8 @@ fn record_exchange(
     diagnostics.record_exchange(record);
 }
 
-/// Open a forwarded HTTP stream, and report what the owner answered about
-/// BODY_ZSTD records.
-async fn open_remote_http_admission(
+#[allow(clippy::too_many_arguments)]
+async fn open_remote_http_exchange(
     peer: &PeerRuntime,
     route: &OwnerRoute,
     service_id: Uuid,
@@ -3677,7 +3724,7 @@ async fn open_remote_http_admission(
     request_id: String,
     diagnostic: &PeerOpenDiagnostic,
     ask_body_zstd: bool,
-) -> Result<(RemoteConsumerAdmission, PeerBodyZstd), PeerRuntimeError> {
+) -> Result<PeerExchange, PeerRuntimeError> {
     let destination = Destination::new(route.owner_token().clone(), service_id);
     let bearer = forwarded_consumer_bearer(bearer_token, route.owner_token().clone())?;
     let envelope = RequestEnvelope::new(
@@ -3688,7 +3735,7 @@ async fn open_remote_http_admission(
         20_000,
         None,
         InternalRequest::ConsumerStreams(tunnel_cluster::envelope::ConsumerStreamsRequest {
-            stream_id: request_id.clone(),
+            stream_id: request_id,
             required_scope: crate::HTTP_FORWARD_OPERATION.to_owned(),
             bearer,
             bytes: Vec::new(),
@@ -3697,11 +3744,89 @@ async fn open_remote_http_admission(
     let exchange = peer
         .open_with_diagnostics(route, envelope, diagnostic, ask_body_zstd)
         .await?;
-    let (send, recv) = exchange.split();
-    let mut admission = RemoteConsumerAdmission::new(request_id, send, recv);
     diagnostic.mark(PeerOpenDiagnosticStage::Head);
-    let response = admission.accept_response().await?;
-    Ok((admission, PeerBodyZstd::read(response.headers())))
+    Ok(exchange)
+}
+
+/// Why an owner's admission answer is not an admission.
+enum Unanswered {
+    /// The owner refused the request, or the stream failed before it answered.
+    Refused(PeerRuntimeError),
+    /// No answer came by the deadline.
+    Late,
+}
+
+impl Unanswered {
+    /// Record the fault, and what the call is told.
+    fn refusal(self, state: &HttpState, fault: &PeerFaultObserver) -> OpenRefusal {
+        match self {
+            Self::Refused(error) => {
+                state.handle.record_peer_fault(fault, &error);
+                OpenRefusal::Peer(error)
+            }
+            Self::Late => {
+                state.handle.record_peer_fault_tuple(
+                    fault,
+                    fault.stage(),
+                    PeerFaultCause::Deadline,
+                );
+                OpenRefusal::Peer(PeerRuntimeError::Closed)
+            }
+        }
+    }
+}
+
+/// The receive half of an ingress hop whose owner may have yet to admit it.
+///
+/// The first read then takes the owner's response head and reports it, once.
+/// No record is read before an admission, and none after a refusal.
+struct AwaitingOwner {
+    recv: PeerExchangeRecv,
+    answer: Option<(
+        tokio::sync::oneshot::Sender<Result<(), Unanswered>>,
+        tokio::time::Instant,
+    )>,
+}
+
+impl AwaitingOwner {
+    fn new(
+        recv: PeerExchangeRecv,
+        answer_by: tokio::time::Instant,
+    ) -> (Self, tokio::sync::oneshot::Receiver<Result<(), Unanswered>>) {
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let answer = Some((answer, answer_by));
+        (Self { recv, answer }, answered)
+    }
+
+    fn admitted(recv: PeerExchangeRecv) -> Self {
+        Self { recv, answer: None }
+    }
+}
+
+impl PeerRecvHalf for AwaitingOwner {
+    async fn recv_record(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<PeerRecord>, PeerRuntimeError> {
+        if let Some((answer, answer_by)) = self.answer.take() {
+            let head = tokio::time::timeout_at(answer_by, self.recv.accept_response()).await;
+            let head = match head {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(error)) => Err(Unanswered::Refused(error)),
+                Err(_) => Err(Unanswered::Late),
+            };
+            let refused = head.is_err();
+            let _ = answer.send(head);
+            if refused {
+                return Err(PeerRuntimeError::Closed);
+            }
+        }
+        self.recv.recv_record(deadline).await
+    }
+
+    fn cancel(&mut self) {
+        PeerRecvHalf::cancel(&mut self.recv);
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -2225,19 +2225,25 @@ impl PeerRuntime {
         if let Some(diagnostic) = diagnostic {
             diagnostic.mark(PeerOpenDiagnosticStage::Head);
         }
-        // The owner sends response headers before it consumes the request
-        // body.  Accept them first so a committed-but-not-ready owner can
-        // return its bounded retry classification without receiving any
-        // application bytes.
+        // The body follows the envelope at once instead of waiting a round
+        // trip for the owner's head.  An owner decides admission from the
+        // envelope alone and reads no body before it has admitted the
+        // request, so a refusal is still the typed, not-dispatched answer it
+        // was.  It also ends the body's stream, so the head is read whatever
+        // became of the body, and says more than that failure does.
+        let sent = async {
+            for chunk in framed_body.chunks(tunnel_cluster::peer_frame::MAX_CONSUMER_CHUNK_BODY) {
+                send.send_message(PeerRecordKind::ConsumerChunk, chunk)
+                    .await?;
+            }
+            send.finish().await
+        }
+        .await;
         recv.accept_response().await?;
         if let Some(diagnostic) = diagnostic {
             diagnostic.mark(PeerOpenDiagnosticStage::Body);
         }
-        for chunk in framed_body.chunks(tunnel_cluster::peer_frame::MAX_CONSUMER_CHUNK_BODY) {
-            send.send_message(PeerRecordKind::ConsumerChunk, chunk)
-                .await?;
-        }
-        send.finish().await?;
+        sent?;
         let mut response = ConsumerUnaryResponse::default();
         while let Some(record) = recv.recv_message().await? {
             if record.kind() != PeerRecordKind::ConsumerChunk {
