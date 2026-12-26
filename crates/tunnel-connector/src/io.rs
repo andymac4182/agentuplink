@@ -119,7 +119,9 @@ impl AsyncRead for TunnelIo {
             match ready!(Pin::new(&mut self.read).poll_frame(cx)) {
                 None => self.ended = true,
                 Some(Ok(frame)) => {
-                    if let Ok(data) = frame.into_data() {
+                    if let Ok(data) = frame.into_data()
+                        && !data.is_empty()
+                    {
                         self.pending = data;
                     }
                 }
@@ -131,7 +133,12 @@ impl AsyncRead for TunnelIo {
         }
         let take = self.pending.len().min(buf.remaining());
         buf.put_slice(&self.pending[..take]);
-        self.pending.advance(take);
+        if take == self.pending.len() {
+            // A drained cursor still owns its frame, possibly until the next read.
+            self.pending.clear();
+        } else {
+            self.pending.advance(take);
+        }
         Poll::Ready(Ok(()))
     }
 }
@@ -226,6 +233,21 @@ mod tests {
             TunnelIo::new(right_body, left_tx),
             TunnelIo::new(left_body, right_tx),
         )
+    }
+
+    #[tokio::test]
+    async fn a_drained_frame_is_released_before_the_next_read() {
+        let (sender, body) = write_channel();
+        let frame = Bytes::copy_from_slice(b"abcd");
+        sender.try_send(frame.clone()).unwrap();
+        let mut io = TunnelIo::new(body, sender);
+        let mut bytes = [0; 2];
+        io.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"ab");
+        assert!(!frame.is_unique());
+        io.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"cd");
+        assert!(frame.is_unique());
     }
 
     #[tokio::test]
