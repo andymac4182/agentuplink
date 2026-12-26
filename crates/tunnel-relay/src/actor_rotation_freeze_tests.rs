@@ -6397,7 +6397,7 @@ impl FreezeFixture {
                 result,
             } = command
             {
-                return (key, challenge, *result);
+                return (key, *challenge, *result);
             }
         }
     }

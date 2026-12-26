@@ -5396,21 +5396,24 @@ fn prepare_carrier_data(bytes: impl AsRef<[u8]>) -> Result<HeldFrame, &'static s
     HeldFrame::decode(bytes).map_err(|_| "INVALID_FRAME")
 }
 
+/// Every command is moved about nine times on its way through the queue, so
+/// what is large and not part of every frame goes in a box. A test holds the
+/// size.
 enum Command {
     RegisterControl {
-        identity: TlsIdentity,
-        hello: ControlMessage,
+        identity: Box<TlsIdentity>,
+        hello: Box<ControlMessage>,
         response: oneshot::Sender<Result<ControlRegistration, RelayError>>,
     },
     AttachData {
-        identity: TlsIdentity,
+        identity: Box<TlsIdentity>,
         ticket: String,
         path: DataPath,
         response: oneshot::Sender<Result<DataRegistration, RelayError>>,
     },
     InboundControl {
         key: SessionKey,
-        message: ControlMessage,
+        message: Box<ControlMessage>,
     },
     InboundData {
         carrier: CarrierKey,
@@ -5425,7 +5428,7 @@ enum Command {
         consumer: AuthenticatedConsumer,
         device_id: Uuid,
         service_id: Uuid,
-        grant: GrantSnapshot,
+        grant: Box<GrantSnapshot>,
         body: Vec<u8>,
         consumer_expires_at: chrono::DateTime<Utc>,
         response: oneshot::Sender<EchoOutcome>,
@@ -5459,40 +5462,40 @@ enum Command {
         device_id: Uuid,
         tenant_id: Option<Uuid>,
         spki: String,
-        hello: Hello,
+        hello: Box<Hello>,
         data_connection_id: String,
         response: oneshot::Sender<Result<ControlRegistration, RelayError>>,
         /// The owner-claim guard, parked outside the channel (M6-C170).
-        owner_cleanup: ClaimHandoff,
+        owner_cleanup: Box<ClaimHandoff>,
         result: Box<RegisterResolvedResult>,
     },
     RegisterForwardedControl {
-        device: DeviceIdentity,
+        device: Box<DeviceIdentity>,
         spki: String,
-        hello: Hello,
+        hello: Box<Hello>,
         response: oneshot::Sender<Result<ControlRegistration, RelayError>>,
     },
     AttachResolved {
         spki: String,
-        ticket: Ticket,
+        ticket: Box<Ticket>,
         path: DataPath,
         response: oneshot::Sender<Result<DataRegistration, RelayError>>,
         result: Box<AttachResolvedResult>,
     },
     AttachForwardedData {
-        device: DeviceIdentity,
+        device: Box<DeviceIdentity>,
         spki: String,
         ticket: String,
         response: oneshot::Sender<Result<DataRegistration, RelayError>>,
     },
     CatalogTicketResolved {
         key: SessionKey,
-        attempt: RotationAttemptIdentity,
-        result: Result<AttachmentTicket, String>,
+        attempt: Box<RotationAttemptIdentity>,
+        result: Box<Result<AttachmentTicket, String>>,
     },
     ChallengeAuthorized {
         key: SessionKey,
-        challenge: DeviceChallenge,
+        challenge: Box<DeviceChallenge>,
         // Boxed for the same reason `AttachResolved` boxes its result: this
         // is the largest variant, and carrying it inline makes every command
         // in the queue as big as the widest authorization outcome.
@@ -5504,7 +5507,7 @@ enum Command {
         /// the lease that it left starts.
         renewed: Option<(Instant, Result<bool, MaintenanceAuthorityFailure>)>,
         /// `None` when the device needed no read (M6-C900).
-        identity: Option<Result<Option<DeviceIdentity>, MaintenanceAuthorityFailure>>,
+        identity: Option<Box<Result<Option<DeviceIdentity>, MaintenanceAuthorityFailure>>>,
     },
     DeviceChanges {
         asked: Instant,
@@ -5519,13 +5522,13 @@ enum Command {
     /// an unknown outcome.
     OwnerWriteReconciled {
         key: SessionKey,
-        read: Result<Option<OwnerClaim>, MaintenanceAuthorityFailure>,
+        read: Box<Result<Option<OwnerClaim>, MaintenanceAuthorityFailure>>,
     },
     OpenEchoStream {
         consumer: AuthenticatedConsumer,
         device_id: Uuid,
         service_id: Uuid,
-        grant: GrantSnapshot,
+        grant: Box<GrantSnapshot>,
         consumer_expires_at: chrono::DateTime<Utc>,
         request_id: Option<String>,
         response: oneshot::Sender<Result<ConsumerStreamRegistration, RelayError>>,
@@ -5549,7 +5552,7 @@ enum Command {
         consumer: AuthenticatedConsumer,
         device_id: Uuid,
         service_id: Uuid,
-        grant: GrantSnapshot,
+        grant: Box<GrantSnapshot>,
         consumer_expires_at: chrono::DateTime<Utc>,
         request_id: Option<String>,
         expected: Option<Box<SessionKey>>,
@@ -5561,7 +5564,7 @@ enum Command {
         consumer: AuthenticatedConsumer,
         device_id: Uuid,
         service_id: Uuid,
-        grant: GrantSnapshot,
+        grant: Box<GrantSnapshot>,
         consumer_expires_at: chrono::DateTime<Utc>,
         request_id: Option<String>,
         capabilities: String,
@@ -6576,8 +6579,8 @@ impl RelayHandle {
         let (response, receiver) = oneshot::channel();
         self.tx
             .send(Command::RegisterControl {
-                identity,
-                hello,
+                identity: Box::new(identity),
+                hello: Box::new(hello),
                 response,
             })
             .await
@@ -6599,9 +6602,9 @@ impl RelayHandle {
         let (response, receiver) = oneshot::channel();
         self.tx
             .send(Command::RegisterForwardedControl {
-                device,
+                device: Box::new(device),
                 spki,
-                hello,
+                hello: Box::new(hello),
                 response,
             })
             .await
@@ -6619,7 +6622,7 @@ impl RelayHandle {
         let (response, receiver) = oneshot::channel();
         self.tx
             .send(Command::AttachData {
-                identity,
+                identity: Box::new(identity),
                 ticket,
                 path,
                 response,
@@ -6642,7 +6645,7 @@ impl RelayHandle {
         let (response, receiver) = oneshot::channel();
         self.tx
             .send(Command::AttachForwardedData {
-                device,
+                device: Box::new(device),
                 spki,
                 ticket,
                 response,
@@ -6658,7 +6661,10 @@ impl RelayHandle {
         message: ControlMessage,
     ) -> Result<(), RelayError> {
         self.tx
-            .send(Command::InboundControl { key, message })
+            .send(Command::InboundControl {
+                key,
+                message: Box::new(message),
+            })
             .await
             .map_err(|_| RelayError::Shutdown)
     }
@@ -6751,7 +6757,7 @@ impl RelayHandle {
                 consumer,
                 device_id,
                 service_id,
-                grant,
+                grant: Box::new(grant),
                 consumer_expires_at,
                 request_id,
                 response,
@@ -6844,7 +6850,7 @@ impl RelayHandle {
                     consumer,
                     device_id,
                     service_id,
-                    grant,
+                    grant: Box::new(grant),
                     consumer_expires_at,
                     request_id,
                     expected,
@@ -6913,7 +6919,7 @@ impl RelayHandle {
                 consumer,
                 device_id,
                 service_id,
-                grant,
+                grant: Box::new(grant),
                 consumer_expires_at,
                 request_id,
                 capabilities,
@@ -7369,7 +7375,7 @@ impl RelayHandle {
                 consumer,
                 device_id,
                 service_id,
-                grant,
+                grant: Box::new(grant),
                 body,
                 consumer_expires_at,
                 response,
@@ -8142,7 +8148,7 @@ impl RelayActor {
                         crate::node_fence::NODE_FENCED_REFUSAL.to_owned(),
                     )));
                 } else {
-                    self.begin_register_control(identity, hello, response);
+                    self.begin_register_control(*identity, *hello, response);
                 }
             }
             Command::RegisterResolved {
@@ -8162,7 +8168,7 @@ impl RelayActor {
                         tenant_id,
                         spki,
                     },
-                    hello,
+                    *hello,
                     data_connection_id,
                     response,
                     owner_cleanup,
@@ -8181,7 +8187,7 @@ impl RelayActor {
                         crate::node_fence::NODE_FENCED_REFUSAL.to_owned(),
                     )));
                 } else {
-                    self.begin_register_forwarded_control(device, spki, hello, response);
+                    self.begin_register_forwarded_control(*device, spki, *hello, response);
                 }
             }
             Command::AttachData {
@@ -8190,7 +8196,7 @@ impl RelayActor {
                 path,
                 response,
             } => {
-                self.begin_attach_data(identity, ticket, path, response);
+                self.begin_attach_data(*identity, ticket, path, response);
             }
             Command::AttachResolved {
                 spki,
@@ -8199,7 +8205,7 @@ impl RelayActor {
                 response,
                 result,
             } => {
-                self.finish_attach_data(spki, ticket, path, response, *result)
+                self.finish_attach_data(spki, *ticket, path, response, *result)
                     .await;
             }
             Command::AttachForwardedData {
@@ -8208,16 +8214,16 @@ impl RelayActor {
                 ticket,
                 response,
             } => {
-                self.begin_attach_forwarded_data(device, spki, ticket, response);
+                self.begin_attach_forwarded_data(*device, spki, ticket, response);
             }
             Command::CatalogTicketResolved {
                 key,
                 attempt,
                 result,
             } => {
-                self.finish_catalog_ticket(&key, &attempt, result).await;
+                self.finish_catalog_ticket(&key, &attempt, *result).await;
             }
-            Command::InboundControl { key, message } => self.inbound_control(key, message).await,
+            Command::InboundControl { key, message } => self.inbound_control(key, *message).await,
             Command::InboundData { carrier, prepared } => {
                 self.inbound_prepared_data(carrier, prepared).await
             }
@@ -8241,7 +8247,7 @@ impl RelayActor {
                     consumer,
                     device_id,
                     service_id,
-                    grant,
+                    grant: *grant,
                     body,
                     consumer_expires_at,
                     response,
@@ -8272,14 +8278,15 @@ impl RelayActor {
                 challenge,
                 result,
             } => {
-                self.finish_device_challenge(key, challenge, *result);
+                self.finish_device_challenge(key, *challenge, *result);
             }
             Command::MaintenanceResult {
                 key,
                 renewed,
                 identity,
             } => {
-                self.finish_maintenance_round(key, renewed, identity).await;
+                self.finish_maintenance_round(key, renewed, identity.map(|read| *read))
+                    .await;
             }
             Command::DeviceChanges { asked, answer } => {
                 self.finish_device_changes(asked, *answer);
@@ -8293,7 +8300,7 @@ impl RelayActor {
                     .await;
             }
             Command::OwnerWriteReconciled { key, read } => {
-                self.finish_owner_write_reconciliation(key, read).await;
+                self.finish_owner_write_reconciliation(key, *read).await;
             }
             Command::OpenEchoStream {
                 consumer,
@@ -8308,7 +8315,7 @@ impl RelayActor {
                     consumer,
                     device_id,
                     service_id,
-                    grant,
+                    *grant,
                     consumer_expires_at,
                     request_id,
                     response,
@@ -8372,7 +8379,7 @@ impl RelayActor {
                     consumer,
                     device_id,
                     service_id,
-                    grant,
+                    *grant,
                     consumer_expires_at,
                     request_id,
                     StreamAdmissionReply::Http {
@@ -8396,7 +8403,7 @@ impl RelayActor {
                     consumer,
                     device_id,
                     service_id,
-                    grant,
+                    *grant,
                     consumer_expires_at,
                     request_id,
                     StreamAdmissionReply::Fs {
@@ -8779,10 +8786,10 @@ impl RelayActor {
                     device_id,
                     tenant_id: None,
                     spki: spki.clone(),
-                    hello,
+                    hello: Box::new(hello),
                     data_connection_id,
                     response,
-                    owner_cleanup,
+                    owner_cleanup: Box::new(owner_cleanup),
                     result: Box::new(result),
                 },
             )
@@ -8956,10 +8963,10 @@ impl RelayActor {
                     device_id,
                     tenant_id: Some(tenant_id),
                     spki,
-                    hello,
+                    hello: Box::new(hello),
                     data_connection_id,
                     response,
-                    owner_cleanup,
+                    owner_cleanup: Box::new(owner_cleanup),
                     result: Box::new(result),
                 },
             )
@@ -9670,7 +9677,7 @@ impl RelayActor {
                 &command_tx,
                 Command::AttachResolved {
                     spki,
-                    ticket,
+                    ticket: Box::new(ticket),
                     path,
                     response,
                     result: Box::new(result),
@@ -9767,7 +9774,7 @@ impl RelayActor {
                 &command_tx,
                 Command::AttachResolved {
                     spki,
-                    ticket,
+                    ticket: Box::new(ticket),
                     path: DataPath::Forwarded,
                     response,
                     result: Box::new(result),
@@ -13801,8 +13808,8 @@ impl RelayActor {
                 &command_tx,
                 Command::CatalogTicketResolved {
                     key: key_for_task,
-                    attempt: attempt_for_task,
-                    result,
+                    attempt: Box::new(attempt_for_task),
+                    result: Box::new(result),
                 },
             )
             .await;
@@ -17586,8 +17593,8 @@ impl RelayActor {
                     &command_tx,
                     Command::CatalogTicketResolved {
                         key: key_for_task,
-                        attempt: attempt_for_task,
-                        result,
+                        attempt: Box::new(attempt_for_task),
+                        result: Box::new(result),
                     },
                 )
                 .await;
@@ -19503,7 +19510,7 @@ impl RelayActor {
                 &command_tx,
                 Command::ChallengeAuthorized {
                     key,
-                    challenge,
+                    challenge: Box::new(challenge),
                     result: Box::new(result),
                 },
             )
@@ -22317,7 +22324,10 @@ impl RelayActor {
                     send_background_command(
                         &cancel,
                         &command_tx,
-                        Command::OwnerWriteReconciled { key, read },
+                        Command::OwnerWriteReconciled {
+                            key,
+                            read: Box::new(read),
+                        },
                     )
                     .await;
                     return;
@@ -22380,7 +22390,7 @@ impl RelayActor {
                     Command::MaintenanceResult {
                         key,
                         renewed,
-                        identity,
+                        identity: identity.map(Box::new),
                     },
                 )
                 .await;
@@ -37675,6 +37685,7 @@ mod cleanup_tests {
         assert_eq!(terminal_cleanup_capacity(&least), TERMINAL_CLEANUP_BATCH);
         // docs/relay-capacity.md gives the memory for 20,000 exits from this.
         assert_eq!(std::mem::size_of::<TerminalCleanup>(), 104);
+        assert_eq!(std::mem::size_of::<super::Command>(), 256);
     }
 
     /// The consumer stands still while sockets come and go.  What is live and

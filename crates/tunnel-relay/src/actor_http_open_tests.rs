@@ -363,7 +363,7 @@ async fn a_wall_clock_step_back_does_not_refuse_a_reserved_read() {
     let before = Utc::now() + chrono::Duration::seconds(1);
     fixture
         .actor
-        .spawn_challenge_read(key, challenge, consumer, service_id, before, spki);
+        .spawn_challenge_read(key, *challenge, consumer, service_id, before, spki);
     let command = tokio::time::timeout(StdDuration::from_secs(2), fixture.actor.rx.recv())
         .await
         .unwrap()

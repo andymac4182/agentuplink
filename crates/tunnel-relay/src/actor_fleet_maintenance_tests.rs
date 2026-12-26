@@ -178,7 +178,7 @@ fn http_open_and_dispatch_only_refresh_the_selected_tenant_and_exit() {
             consumer: consumer.clone(),
             device_id,
             service_id,
-            grant: grant.clone(),
+            grant: Box::new(grant.clone()),
             consumer_expires_at: grant.valid_until,
             expected,
             opening: super::HttpOpening::Ordinary,
@@ -197,7 +197,7 @@ fn http_open_and_dispatch_only_refresh_the_selected_tenant_and_exit() {
         service_id,
         body: vec![],
         consumer_expires_at: grant.valid_until,
-        grant,
+        grant: Box::new(grant),
         response: tokio::sync::oneshot::channel().0,
     };
     assert_eq!(
