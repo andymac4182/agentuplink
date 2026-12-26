@@ -974,7 +974,7 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     await assert.rejects(w.start(ann, { repository: 'github.com/other/app' }), refused('repository_not_allowed'));
     await assert.rejects(w.start(ann, { repository: 'github.com/example/app/../../x' }), refused('invalid'));
     await assert.rejects(w.start(ann, { branch: '--upload-pack=x' }), refused('invalid'));
-    await assert.rejects(w.start(ann, { size: 'constructor' }), refused('invalid'));
+    await assert.rejects(w.start(ann, { size: 'constructor' }), refused('size_gone'));
     await assert.rejects(w.manager.changeSettings(ann, {}), refused('forbidden'));
     await assert.rejects(w.manager.changeProvider(ann, {}), refused('forbidden'));
     await assert.rejects(w.start(w.person('ann', 'nobody')), refused('not_set_up'));

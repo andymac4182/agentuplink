@@ -179,6 +179,15 @@ async function within<T>(milliseconds: number, work: Promise<T>): Promise<T> {
 }
 
 /** What of the settings a provider has to be able to give. */
+/** Saved before providers were asked, so nobody knows what a machine costs. */
+const isFromBefore = ({ ownSizes, sizes }: Partial<CustomerSettings>): boolean => (
+  ownSizes === undefined || Object.values(sizes ?? {}).some(({ usdPerHour }: Partial<NamedSize>) => usdPerHour === undefined)
+);
+
+const savedBefore = (): MachinesError => (
+  new MachinesError('settings_outdated', 'An admin has to open the settings for cloud machines and save them once more.')
+);
+
 const wishes = (settings?: CustomerSettings): string => JSON.stringify([settings?.image, settings?.sizes]);
 
 const monthOf = (now: number): string => new Date(now).toISOString().slice(0, 7);
@@ -280,10 +289,12 @@ export class Manager {
       isAdmin,
       provider: account.provider.driver,
       pauseKeeps: account.can.pause?.keeps ?? null,
-      sizes: Object.entries(settings.sizes).map(([name, { usdPerHour, values: _, ...size }]) => ({
+      sizes: isFromBefore(settings) ? [] : Object.entries(settings.sizes).map(([name, { usdPerHour, values: _, ...size }]) => ({
         name, ...size, estimatedUsdPerHour: usdPerHour,
       })),
-      ownSizes: settings.ownSizes,
+      ownSizes: !isFromBefore(settings) && settings.ownSizes,
+      // Their machines go on, and an app says why there are no new ones.
+      ...(isFromBefore(settings) ? { needsSaving: true } : {}),
       pricesCheckedOn: account.can.pricesCheckedOn,
       repositories: settings.repositories,
       limits: settings.limits,
@@ -306,6 +317,9 @@ export class Manager {
     const image = given['image'] === undefined ? settings?.image : imageOf(given['image']);
     if (account === null || image === undefined) {
       throw new MachinesError('not_set_up', 'An admin has to add a provider account and settings first.');
+    }
+    if (!caller.admin && settings !== undefined && isFromBefore(settings)) {
+      throw savedBefore();
     }
     if (!caller.admin && settings?.ownSizes !== true) {
       throw new MachinesError('forbidden', 'An admin has chosen the sizes.');
@@ -675,7 +689,8 @@ export class Manager {
     const { settings, provider, github, ai = {} } = await this.#store.customer(caller.tenant);
     const month = monthOf(this.#now());
     return {
-      settings: settings ?? null,
+      settings: settings === undefined ? null : await this.#shown(caller.tenant, settings),
+      ...(settings !== undefined && isFromBefore(settings) ? { needsSaving: true } : {}),
       provider: provider === undefined ? null : {
         driver: provider.driver,
         keyHint: provider.keyHint ?? null,
@@ -762,7 +777,8 @@ export class Manager {
       }
     }
     const { settings } = customer;
-    const sizes = settings === undefined ? {} : await this.#named(driver, settings.image, Object.fromEntries(
+    // Those from before stay as they are until an admin saves them.
+    const sizes = settings === undefined || isFromBefore(settings) ? settings?.sizes ?? {} : await this.#named(driver, settings.image, Object.fromEntries(
       Object.entries(settings.sizes).map(([size, { values }]) => [size, values]),
     ));
     const provider: Provider = {
@@ -1007,7 +1023,9 @@ export class Manager {
       operationId: record.operationId,
       owner: this.#owner(record.tenant),
       image: settings.image,
-      size: record.sizeValues,
+      // One that a manager from before began to make has no values.
+      size: (record as Partial<MachineRecord>).sizeValues
+        ?? { cpus: record.size.cpus, memoryGb: record.size.memoryGb },
       boot: this.#options.boot(record, this.#accessBoot(record, await this.#store.customer(record.tenant))),
       runUntil: new Date(until),
     });
@@ -2226,6 +2244,9 @@ export class Manager {
   }
 
   async #sizeOf(driver: MachineDriver, settings: CustomerSettings, wanted: string | SizeValues): Promise<NamedSize> {
+    if (isFromBefore(settings)) {
+      throw savedBefore();
+    }
     if (typeof wanted !== 'string') {
       if (!settings.ownSizes) {
         throw new MachinesError('forbidden', 'An admin has chosen the sizes.');
@@ -2234,13 +2255,29 @@ export class Manager {
     }
     const found = Object.hasOwn(settings.sizes, wanted) ? settings.sizes[wanted] : undefined;
     if (found === undefined) {
-      throw new MachinesError('invalid', 'There is no size of this name.');
-    }
-    if ((found as Partial<NamedSize>).usdPerHour === undefined) {
-      // From before providers were asked, so nobody knows what it costs.
-      throw new MachinesError('not_set_up', 'An admin has to save the settings again.');
+      throw new MachinesError('size_gone', 'There is no size of this name any more.');
     }
     return found;
+  }
+
+  /**
+   * For an admin, who only has to save them.  Those from before get what the
+   * provider has that is nearest, or no price when it does not answer.
+   */
+  async #shown(tenant: string, settings: CustomerSettings): Promise<unknown> {
+    if (!isFromBefore(settings)) {
+      return settings;
+    }
+    const driver = await this.#account(tenant).then((account) => account?.driver, () => undefined);
+    const sizes: Record<string, unknown> = {};
+    for (const [name, { cpus, memoryGb, diskGb, arch }] of Object.entries(settings.sizes)) {
+      const values = { cpus, memoryGb, diskGb };
+      const found = driver === undefined ? undefined : await this.#sizing(driver, settings.image, values).catch(() => undefined);
+      sizes[name] = found === undefined ? { values, cpus, memoryGb, diskGb, arch, usdPerHour: null }
+        : { values: sizeValues(found.inputs), ...found.size, usdPerHour: found.usdPerHour };
+    }
+    // There was no such limit, and people could only choose a name.
+    return { ...settings, sizes, ownSizes: false, limits: { ...settings.limits, usdPerHour: settings.limits.usdPerHour ?? null } };
   }
 
   /** Says now what no machine would get, and not when someone waits for one. */

@@ -206,6 +206,12 @@ themselves. Once an admin names some, as `{ "usual": { "values": { … } } }`, p
 those, unless `ownSizes` is `true`. `limits.usdPerHour` holds either to a price for one machine.
 The price of a named size is from the day that it or the provider's key was last saved.
 
+Settings that the first version saved have no prices, so nobody can start a machine with them:
+the answer is `settings_outdated`, and `/v1/machine-options` and an admin's
+`/v1/machine-settings` say `needsSaving`. Machines that exist go on. An admin sees the nearest
+sizes that the provider has, and only has to save them. `size_gone` is the answer to a name
+that is not in the settings any more.
+
 ## What a repository runs first
 
 A repository can say in its `t3.json` what a new copy of it needs, as T3 Code has it for
@@ -347,7 +353,7 @@ told and wants it anyway. An admin's `?everyone=1` lists the whole team's.
 
 A refusal has an `error` for the app to put into words: `limit_reached`,
 `budget_reached`, `repository_not_allowed`, `busy`, `unsaved_work`, `changed`,
-`not_set_up`, `provider_refused`, `provider_unavailable`, `machines_exist`,
+`not_set_up`, `settings_outdated`, `size_gone`, `provider_refused`, `provider_unavailable`, `machines_exist`,
 `github_refused`, `github_unavailable`, `ai_refused`, `ai_unavailable`, `unsupported`, `forbidden`, `not_found`, `invalid`,
 `unavailable`.
 

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { type TestContext, describe, it } from 'node:test';
 
 import {
-  type Caller, type Image, MachinesError, SizeForm, type SizeInput, type SizeValues, type Sizing, sizeValues,
+  type Caller, type CustomerSettings, type Image, MachinesError, SizeForm, type SizeInput, type SizeValues, type Sizing, sizeValues,
 } from '../src/index.ts';
 import { FakeDriver, FakeProvider, driverContract } from '../src/testing/index.ts';
 import { pretendShell } from './shell.ts';
@@ -185,13 +185,41 @@ describe('how large a machine is', { skip: REDIS_URL === undefined && 'TEST_REDI
     }
   });
 
-  it('is not started for a price that nobody knows, with settings from before', async (t) => {
-    const { w, ann } = await begin(t, 'Daytona');
-    const old = { cpus: 1, memoryGb: 1, diskGb: 20, arch: 'x64' };
-    await w.store.changeCustomer('acme', (found) => (
-      { ...found, settings: { ...found.settings, sizes: { standard: old } } } as unknown as typeof found
-    ));
-    await assert.rejects(w.start(ann, { size: 'standard' }), refused('not_set_up'));
-    assert.equal((await w.manager.list(ann)).machines.length, 0);
+  it('is not started for a price that nobody knows, and an admin only has to save the settings from before', async (t) => {
+    const { w, size, ann } = await begin(t, 'Daytona');
+    const mine = await w.start(ann, { size: {} });
+    await w.after(1000);
+    // As the first version kept them, which asked no provider.
+    await w.store.changeCustomer('acme', (found) => {
+      const { limits: { usdPerHour: _, ...limits }, ownSizes: __, ...rest } = found.settings ?? assert.fail();
+      return {
+        ...found, settings: { ...rest, limits, sizes: { standard: { cpus: 4, memoryGb: 8, diskGb: 20, arch: 'x64' } } },
+      } as unknown as typeof found;
+    });
+    for (const wanted of ['standard', 'other', {}, { cpus: 1 }]) {
+      await assert.rejects(w.start(ann, { size: wanted }), refused('settings_outdated'));
+    }
+    await assert.rejects(size({}), refused('settings_outdated'));
+    // Apps can say why, and their machines go on.
+    const options = await w.manager.options(ann) as Record<string, unknown>;
+    assert.deepEqual([options['available'], options['needsSaving'], options['sizes'], options['ownSizes']], [true, true, [], false]);
+    assert.equal((await w.one(ann, mine.id)).state, 'running');
+    await w.manager.pause(ann, mine.id);
+
+    // Another key does not make them new, and does not stop at them.
+    await w.manager.changeProvider(w.admin(), { driver: 'fake', key: 'good' });
+    w.provider.fail('sizing', 'unavailable');
+    type Shown = { needsSaving?: boolean; settings: CustomerSettings };
+    const unknown = await w.manager.customer(w.admin()) as Shown;
+    assert.deepEqual([unknown.needsSaving, unknown.settings.sizes['standard']?.usdPerHour], [true, null]);
+    // It shows what the provider has that is nearest: this one has disks of at most 10 GB.
+    const { needsSaving, settings } = await w.manager.customer(w.admin()) as Shown;
+    assert.deepEqual([needsSaving, settings.ownSizes, settings.limits.usdPerHour, settings.sizes], [true, false, null, { standard: {
+      values: { cpus: 4, memoryGb: 8, diskGb: 10 }, cpus: 4, memoryGb: 8, diskGb: 10, arch: 'x64', usdPerHour: 4 * 0.05 + 8 * 0.016,
+    } }]);
+    await w.manager.changeSettings(w.admin(), settings);
+    assert.equal((await w.manager.customer(w.admin()) as Shown).needsSaving, undefined);
+    assert.equal((await w.start(ann, { size: 'standard' })).state, 'creating');
+    await assert.rejects(w.start(ann, { size: 'other' }), refused('size_gone'));
   });
 });
