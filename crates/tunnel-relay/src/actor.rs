@@ -52,7 +52,7 @@ use crate::{
     config::{RelayLimits, RelayOptions},
     consumer_write_diagnostics::{ConsumerWriteDiagnostics, ConsumerWriteScope},
     http,
-    http_forward_diagnostics::HttpForwardDiagnostics,
+    http_forward_diagnostics::{HttpForwardDiagnostics, OwnerRecords},
     membership_runtime::PeerAdmissionCancellation,
     peer_consumer_transport_diagnostics::{
         PeerConsumerDiagnosticContext, PeerConsumerDiagnosticH3Code, PeerConsumerDiagnosticRole,
@@ -4307,6 +4307,11 @@ impl DataCarrier {
 }
 
 impl DeviceSession {
+    fn owner_id(&self) -> &str {
+        self.owner_id
+            .get_or_init(|| runtime::owner_id(&self.owner).into_boxed_str())
+    }
+
     fn settling_opens(&self) -> bool {
         self.rotation
             .as_ref()
@@ -5039,6 +5044,9 @@ struct RecoveryRuntime {
 struct DeviceSession {
     identity: DeviceIdentity,
     owner: OwnerToken,
+    /// [`runtime::owner_id`] of `owner`, which never changes, from the first
+    /// call on; an idle session holds none.
+    owner_id: std::sync::OnceLock<Box<str>>,
     key: SessionKey,
     control_tx: mpsc::Sender<ControlOutbound>,
     /// The session's one active data socket: its identity and its writer,
@@ -5060,6 +5068,9 @@ struct DeviceSession {
     /// M7-C160: this session's own budget of `connector rejected` lines.
     connector_rejected_log: connector_rejected::RejectedLogWindow,
     streams: HashMap<u64, M2Stream>,
+    /// The streams in `streams` whose `terminal` is set: the only ones that
+    /// can be ready for their FORGET, which every frame looks for.
+    ended: BTreeSet<u64>,
     /// Highest stream ID whose authenticated owner FORGET completed. Stream
     /// IDs never reuse, so late frames at or below this watermark are stale
     /// data and must be ignored rather than treated as a session-wide fault.
@@ -6111,6 +6122,7 @@ impl RelayHandle {
             peer_consumer_diagnostics: handle.peer_consumer_diagnostics.clone(),
             peer_fault_diagnostics: handle.peer_fault_diagnostics.clone(),
             http_forward_diagnostics: handle.http_forward_diagnostics.clone(),
+            http_owner_records: OwnerRecords::default(),
             wide_credit,
             http_maintenance: HttpMaintenance::default(),
             cleanup: Some(cleanup),
@@ -7511,6 +7523,7 @@ struct RelayActor {
     peer_consumer_diagnostics: PeerConsumerDiagnostics,
     peer_fault_diagnostics: PeerFaultDiagnostics,
     http_forward_diagnostics: HttpForwardDiagnostics,
+    http_owner_records: OwnerRecords,
     /// What may still be promised to HTTP streams above the ordinary window.
     wide_credit: http_stream::WideCredit,
     http_maintenance: HttpMaintenance,
@@ -9199,6 +9212,8 @@ impl RelayActor {
                 unary_tombstones: HashMap::new(),
                 connector_rejected_log: connector_rejected::RejectedLogWindow::default(),
                 streams: HashMap::new(),
+                ended: std::collections::BTreeSet::new(),
+                owner_id: std::sync::OnceLock::new(),
                 forgotten_stream_through: 0,
                 late_resets: Default::default(),
                 owner_forget_deadline: crate::actor::FailClosedDeadline::Idle,
@@ -11235,7 +11250,6 @@ impl RelayActor {
     /// stream budget/tombstone intact for the next tick. The same FIFO is used
     /// by QUIESCE, so successful FORGETs precede the next immutable roster.
     fn flush_owner_stream_forgets(&mut self, key: &SessionKey) -> bool {
-        let http_diagnostics = self.http_forward_diagnostics.clone();
         let Some(session) = self.session_for(key) else {
             self.owner_forgets.remove(key);
             return true;
@@ -11262,9 +11276,17 @@ impl RelayActor {
         let candidates = if settling_opens {
             Vec::new()
         } else {
+            debug_assert!(
+                session
+                    .streams
+                    .iter()
+                    .all(|(id, stream)| !stream.terminal || session.ended.contains(id)),
+                "an ended stream is not listed"
+            );
             session
-                .streams
+                .ended
                 .iter()
+                .filter_map(|id| session.streams.get_key_value(id))
                 .filter(|(stream_id, _)| {
                     !self
                         .owner_forgets
@@ -11421,6 +11443,8 @@ impl RelayActor {
                 return false;
             }
 
+            let mut owner_record = None;
+            let mut forget_record = None;
             let removed = if let Some(session) = self.session_mut(key) {
                 let matches = session
                     .streams
@@ -11441,6 +11465,7 @@ impl RelayActor {
                 } else if !matches {
                     false
                 } else if let Some(mut stream) = session.streams.remove(&stream_id) {
+                    session.ended.remove(&stream_id);
                     // The correlated FORGET is queued. On negotiated sessions
                     // the exit may still be waiting on a final data ACK.
                     if !is_rejected_open
@@ -11457,8 +11482,8 @@ impl RelayActor {
                     // A connector RESET can make an HTTP stream reclaimable
                     // before its relay task closes it; its bounded record
                     // is still taken exactly once.
-                    Self::record_http_owner_stream(&mut stream, &http_diagnostics);
-                    Self::record_http_forget(&stream, &http_diagnostics);
+                    owner_record = Self::http_owner_record(&mut stream);
+                    forget_record = Self::http_forget_record(&stream);
                     let received = stream.sequence.direction(Direction::ConnectorToRelay);
                     if received.receive_terminal() == Some(Terminal::Fin)
                         && matches!(
@@ -11488,6 +11513,12 @@ impl RelayActor {
             } else {
                 false
             };
+            if let Some(record) = owner_record {
+                self.http_owner_records.stream(record);
+            }
+            if let Some(record) = forget_record {
+                self.http_owner_records.forget(record);
+            }
             if !removed {
                 // A sent FORGET must never remove a different operation.
                 self.arm_owner_forget_deadline(key);
@@ -12647,7 +12678,6 @@ impl RelayActor {
         // Set with it: the refusal found no live carrier at all.
         let mut carrier_lost = false;
         let mut close_terminal = Terminal::Fin;
-        let http_diagnostics = self.http_forward_diagnostics.clone();
         let disposition = {
             let Some(session) = self.session_mut(key) else {
                 return true;
@@ -12673,8 +12703,10 @@ impl RelayActor {
                     // A connector RESET already ended an HTTP stream; its
                     // bounded high-water record is still taken once here
                     // (or at reclamation while a terminal is deferred).
-                    if stream.pending_terminal.is_none() {
-                        Self::record_http_owner_stream(stream, &http_diagnostics);
+                    if stream.pending_terminal.is_none()
+                        && let Some(record) = Self::http_owner_record(stream)
+                    {
+                        self.http_owner_records.stream(record);
                     }
                     return true;
                 }
@@ -12810,6 +12842,7 @@ impl RelayActor {
         // `release_echo_stream_state` drains the parked records, so the
         // close-site facts are read from live state and not reconstructed.
         let mut credit_held = false;
+        let mut owner_record = None;
         if let Some(session) = self.session_mut(key) {
             let queue_budget = session.queue_budget.clone();
             if let Some(stream) = session.streams.get_mut(&stream_id)
@@ -12830,6 +12863,7 @@ impl RelayActor {
                     ));
                 }
                 stream.terminal = true;
+                session.ended.insert(stream_id);
                 credit_held = stream.credit_held && !stream.pending_records.is_empty();
                 // E1-27: only a record stream ended by the relay's own FIN --
                 // on the wire, or held behind a rotation freeze -- whose
@@ -12874,9 +12908,12 @@ impl RelayActor {
                 // recorded when it is reclaimed, so the record carries the
                 // sequence and carrier the terminal actually used.
                 if stream.pending_terminal.is_none() {
-                    Self::record_http_owner_stream(stream, &http_diagnostics);
+                    owner_record = Self::http_owner_record(stream);
                 }
             }
+        }
+        if let Some(record) = owner_record {
+            self.http_owner_records.stream(record);
         }
         if let Some(event) = pending_unregister {
             self.retain_owner_unregister_event(event);
@@ -16401,7 +16438,7 @@ impl RelayActor {
             deployment_incarnation: session.owner.deployment_incarnation.clone(),
             node_id: session.owner.node_id.clone(),
             boot_id: session.owner.boot_id.clone(),
-            owner_id: runtime::owner_id(&session.owner),
+            owner_id: session.owner_id().to_owned(),
             stream_id,
             operation_id: stream.operation_id.clone(),
             request_id: stream.request_id.clone(),
@@ -16453,7 +16490,7 @@ impl RelayActor {
             deployment_incarnation: session.owner.deployment_incarnation.clone(),
             node_id: session.owner.node_id.clone(),
             boot_id: session.owner.boot_id.clone(),
-            owner_id: runtime::owner_id(&session.owner),
+            owner_id: session.owner_id().to_owned(),
             stream_id,
             operation_id: stream.operation_id.clone(),
             request_id: stream.request_id.clone(),
@@ -20106,6 +20143,7 @@ impl RelayActor {
             stream.authorized_until = None;
             transitioned = !stream.terminal;
             stream.terminal = true;
+            session.ended.insert(challenge.stream_id);
             stream.clean_close.apply(CleanCloseEvent::EndedOtherwise);
             let pending_bytes = stream.pending_record_bytes;
             stream.pending_record_bytes = 0;
@@ -20967,6 +21005,7 @@ impl RelayActor {
                                 if !stream.terminal {
                                     stream_terminal_transitioned = true;
                                     stream.terminal = true;
+                                    session.ended.insert(stream.sequence.stream_id());
                                 }
                             }
                             FrameKind::Ack | FrameKind::WindowUpdate => {}
@@ -21002,6 +21041,7 @@ impl RelayActor {
                         if !stream.terminal {
                             stream_terminal_transitioned = true;
                             stream.terminal = true;
+                            session.ended.insert(stream.sequence.stream_id());
                         }
                     }
                 }
@@ -22915,7 +22955,9 @@ impl RelayActor {
             // An HTTP stream whose record was deferred (a terminal still
             // pending behind a freeze) or never taken is recorded once here,
             // so a session teardown cannot lose it.
-            Self::record_http_owner_stream(&mut stream, &self.http_forward_diagnostics);
+            if let Some(record) = Self::http_owner_record(&mut stream) {
+                self.http_owner_records.stream(record);
+            }
             queue_budget.release(stream.budget_bytes);
             stream.budget_bytes = 0;
             for (_, waiter) in stream.pending_records.drain(..) {
@@ -23583,7 +23625,9 @@ impl RelayActor {
             owner_unregister_events: self.owner_unregister_events.iter().cloned().collect(),
             session_terminal_events: self.session_terminal_events.iter().cloned().collect(),
             stream_terminal_events: self.stream_terminal_events.iter().cloned().collect(),
-            http_forward: self.http_forward_diagnostics.snapshot(),
+            http_forward: self
+                .http_forward_diagnostics
+                .snapshot(&self.http_owner_records),
             rotation_freeze_hold: self.freeze_hold.snapshot(),
             stream_terminal_receipt_events: self
                 .stream_terminal_receipt_events
@@ -26719,6 +26763,8 @@ mod stream_identity_tests {
             unary_tombstones: HashMap::new(),
             connector_rejected_log: Default::default(),
             streams: HashMap::new(),
+            ended: std::collections::BTreeSet::new(),
+            owner_id: std::sync::OnceLock::new(),
             forgotten_stream_through: 0,
             late_resets: Default::default(),
             owner_forget_deadline: crate::actor::FailClosedDeadline::Idle,
@@ -26810,6 +26856,7 @@ mod stream_identity_tests {
             peer_consumer_diagnostics: super::PeerConsumerDiagnostics::default(),
             peer_fault_diagnostics: super::PeerFaultDiagnostics::default(),
             http_forward_diagnostics: super::HttpForwardDiagnostics::default(),
+            http_owner_records: super::OwnerRecords::default(),
             wide_credit: super::http_stream::WideCredit::new(2_048),
             http_maintenance: super::HttpMaintenance::default(),
             cleanup: None,
@@ -26895,7 +26942,7 @@ mod stream_identity_tests {
             assert_eq!(
                 actor
                     .http_forward_diagnostics
-                    .snapshot()
+                    .snapshot(&actor.http_owner_records)
                     .principal_sessions_end_unsupported,
                 1
             );
@@ -26935,7 +26982,7 @@ mod stream_identity_tests {
             assert_eq!(
                 actor
                     .http_forward_diagnostics
-                    .snapshot()
+                    .snapshot(&actor.http_owner_records)
                     .principal_sessions_end_sent,
                 1
             );
@@ -28925,6 +28972,8 @@ mod stream_identity_tests {
                     unary_tombstones: HashMap::new(),
                     connector_rejected_log: Default::default(),
                     streams: HashMap::new(),
+                    ended: std::collections::BTreeSet::new(),
+                    owner_id: std::sync::OnceLock::new(),
                     forgotten_stream_through: 0,
                     late_resets: Default::default(),
                     owner_forget_deadline: crate::actor::FailClosedDeadline::Idle,
@@ -33284,6 +33333,8 @@ mod stream_identity_tests {
             unary_tombstones: HashMap::new(),
             connector_rejected_log: Default::default(),
             streams: HashMap::new(),
+            ended: std::collections::BTreeSet::new(),
+            owner_id: std::sync::OnceLock::new(),
             forgotten_stream_through: 0,
             late_resets: Default::default(),
             owner_forget_deadline: crate::actor::FailClosedDeadline::Idle,

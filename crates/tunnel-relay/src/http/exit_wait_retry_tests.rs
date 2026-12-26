@@ -557,7 +557,7 @@ async fn call_opens_after_a_freeze(before: bool, after: bool) {
         StreamOutcome::ALL.map(|outcome| u64::from(outcome == expected))
     );
     // The relay's own end of the stream agrees with the marker.
-    let exchanges = diagnostics.snapshot().exchanges;
+    let exchanges = diagnostics.snapshot(&Default::default()).exchanges;
     let labels: Vec<_> = exchanges.iter().map(|record| record.body_zstd).collect();
     assert_eq!(labels, [if after { "on" } else { "off" }]);
 }

@@ -4458,7 +4458,7 @@ async fn session_teardown_records_an_http_stream_with_a_deferred_terminal() {
         fixture
             .actor
             .http_forward_diagnostics
-            .snapshot()
+            .snapshot(&fixture.actor.http_owner_records)
             .owner_streams
             .iter()
             .filter(|record| record.stream_id == STREAM_ID)

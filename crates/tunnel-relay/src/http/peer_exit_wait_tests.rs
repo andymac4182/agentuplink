@@ -574,7 +574,7 @@ async fn a_forwarded_call_asks_for_zstd_bodies_again_and_counts_one_hop() {
     let diagnostics = source.http_forward_diagnostics().clone();
     ingress.finish(WaitOutcome::Admitted).await;
     // The ingress kept the owner's answer for its own end of the stream.
-    let exchanges = diagnostics.snapshot().exchanges;
+    let exchanges = diagnostics.snapshot(&Default::default()).exchanges;
     let labels: Vec<_> = exchanges.iter().map(|record| record.body_zstd).collect();
     assert_eq!(labels, ["on"]);
 }

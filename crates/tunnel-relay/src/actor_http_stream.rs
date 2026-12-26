@@ -2200,14 +2200,13 @@ impl RelayActor {
     }
 
     /// Record that the owner published `STREAM_FORGET` for an HTTP stream.
-    pub(super) fn record_http_forget(stream: &M2Stream, diagnostics: &HttpForwardDiagnostics) {
-        if stream.http.is_some() {
-            diagnostics.record_forget(HttpForgetRecord {
-                stream_id: stream.sequence.stream_id(),
-                operation_id: stream.operation_id.clone(),
-                request_id: stream.request_id.clone(),
-            });
-        }
+    pub(super) fn http_forget_record(stream: &M2Stream) -> Option<HttpForgetRecord> {
+        stream.http.as_ref()?;
+        Some(HttpForgetRecord {
+            stream_id: stream.sequence.stream_id(),
+            operation_id: stream.operation_id.clone(),
+            request_id: stream.request_id.clone(),
+        })
     }
 
     /// The live, payload-free HTTP view of one stream for the snapshot.
@@ -2226,12 +2225,10 @@ impl RelayActor {
         ))
     }
 
-    /// Record the owner stream's bounded high-water marks once, when the
+    /// The owner stream's bounded high-water marks, given once, when the
     /// stream is released.
-    pub(super) fn record_http_owner_stream(
-        stream: &mut M2Stream,
-        diagnostics: &HttpForwardDiagnostics,
-    ) {
+    #[must_use]
+    pub(super) fn http_owner_record(stream: &mut M2Stream) -> Option<HttpOwnerStreamRecord> {
         let snapshot = stream.sequence.snapshot();
         let sent = snapshot.direction(Direction::RelayToConnector);
         let send_credit = stream
@@ -2249,11 +2246,9 @@ impl RelayActor {
             pending_terminal: stream.pending_terminal.is_some(),
             send_credit,
         };
-        let Some(http) = stream.http.as_mut() else {
-            return;
-        };
+        let http = stream.http.as_mut()?;
         if !http.recorded.set() {
-            return;
+            return None;
         }
         let (release, reset_reason) = match (http.send.reset_requested(), http.receive.reset()) {
             (Some(reason), _) | (None, Some(reason)) => ("reset", Some(reason)),
@@ -2284,7 +2279,7 @@ impl RelayActor {
         if record.release != "fin" && crate::http_forward_diagnostics::exchange_log_enabled() {
             log_unfinished_owner_stream(&record, &live, http);
         }
-        diagnostics.record_owner_stream(record);
+        Some(record)
     }
 }
 
@@ -2793,7 +2788,7 @@ mod tests {
                 &diagnostics,
             );
         }
-        let ring = diagnostics.snapshot().rotations;
+        let ring = diagnostics.snapshot(&Default::default()).rotations;
         assert!(
             !ring.iter().any(|observation| observation.stream_id == 1),
             "the ring evicted the first stream's observation in the same rotation"
