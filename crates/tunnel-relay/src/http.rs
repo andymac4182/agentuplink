@@ -1182,8 +1182,14 @@ impl HttpState {
         &self,
         oidc: &OidcVerifier,
         authorization: &str,
+        connection: Option<&tunnel_transport::ConnectionStanding>,
     ) -> Result<(ValidatedClaims, OwnedSemaphorePermit), NotEntered> {
         let claims = oidc.identify(authorization)?;
+        // Its connection keeps its place from now on, also while the call
+        // waits for one (M6-C946).
+        if !keeps_its_place(connection) {
+            return Err(NotEntered::Full);
+        }
         let line = &self.scoped_admission.line;
         if let Some(place) = line.place_now() {
             return Ok((claims, place));
@@ -1648,8 +1654,12 @@ fn device_routes_and_state(
     (router, router_state)
 }
 
-async fn list_devices(State(state): State<HttpState>, headers: HeaderMap) -> Response {
-    let (claims, _permit) = match enter(&state, &headers, "devices").await {
+async fn list_devices(
+    State(state): State<HttpState>,
+    connection: Connection,
+    headers: HeaderMap,
+) -> Response {
+    let (claims, _permit) = match enter(&state, &headers, connection.as_deref(), "devices").await {
         Ok(entered) => entered,
         Err(response) => return response,
     };
@@ -1676,10 +1686,11 @@ async fn list_devices(State(state): State<HttpState>, headers: HeaderMap) -> Res
 
 async fn list_services(
     State(state): State<HttpState>,
+    connection: Connection,
     headers: HeaderMap,
     Path(device): Path<String>,
 ) -> Response {
-    let (claims, _permit) = match enter(&state, &headers, "services").await {
+    let (claims, _permit) = match enter(&state, &headers, connection.as_deref(), "services").await {
         Ok(entered) => entered,
         Err(response) => return response,
     };
@@ -1733,6 +1744,7 @@ async fn list_services(
 
 async fn echo(
     State(state): State<HttpState>,
+    connection: Connection,
     headers: HeaderMap,
     Path((device, service)): Path<(String, String)>,
     request: Request,
@@ -1740,7 +1752,7 @@ async fn echo(
     if let Some(response) = cluster_unready_response(&state) {
         return response;
     }
-    let (claims, permit) = match enter(&state, &headers, "echo").await {
+    let (claims, permit) = match enter(&state, &headers, connection.as_deref(), "echo").await {
         Ok(entered) => entered,
         Err(response) => return response,
     };
@@ -2115,6 +2127,7 @@ async fn revalidate_owner_before_upgrade(
 
 async fn echo_stream(
     State(state): State<HttpState>,
+    connection: Connection,
     headers: HeaderMap,
     Path((device, service)): Path<(String, String)>,
     upgrade: WebSocketUpgrade,
@@ -2130,7 +2143,7 @@ async fn echo_stream(
             "not_dispatched",
         );
     }
-    let (claims, permit) = match enter(&state, &headers, "stream").await {
+    let (claims, permit) = match enter(&state, &headers, connection.as_deref(), "stream").await {
         Ok(entered) => entered,
         Err(response) => return response,
     };
@@ -3453,13 +3466,14 @@ async fn service_and_grant_from_read(
 async fn enter(
     state: &HttpState,
     headers: &HeaderMap,
+    connection: Option<&tunnel_transport::ConnectionStanding>,
     route: &'static str,
 ) -> Result<(ValidatedClaims, OwnedSemaphorePermit), Response> {
     let Some(oidc) = state.oidc.as_ref().filter(|_| state.catalog.is_some()) else {
         return Err(catalog_missing_response());
     };
     state
-        .enter(oidc, bearer(headers))
+        .enter(oidc, bearer(headers), connection)
         .await
         .map_err(|refused| refused.response(route))
 }
@@ -3476,6 +3490,16 @@ async fn resolve(
     oidc.resolve(&**catalog, claims, None)
         .await
         .map_err(|error| consumer_authentication_response(&error, route))
+}
+
+/// The connection a request came on, where the listener makes room.
+type Connection = Option<Extension<tunnel_transport::ConnectionStanding>>;
+
+/// A token was good, so the connection keeps its place from now on (M6-C946).
+/// `false` if the listener has just given the place away: the caller will never
+/// see an answer, so nothing may be started for it.
+fn keeps_its_place(connection: Option<&tunnel_transport::ConnectionStanding>) -> bool {
+    connection.is_none_or(tunnel_transport::ConnectionStanding::has_shown_who_it_is)
 }
 
 fn catalog_missing_response() -> Response {

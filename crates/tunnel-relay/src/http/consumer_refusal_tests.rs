@@ -260,7 +260,19 @@ async fn send(
     head: &str,
     authorization: Option<&str>,
 ) -> (u16, serde_json::Value, Vec<String>) {
-    let mut socket = TcpStream::connect(address).await.expect("connect");
+    // macOS resets a connection that finds 128 others waiting to be accepted.
+    // The relay has not seen it, so it may be opened again.
+    let connect = async {
+        loop {
+            match TcpStream::connect(address).await {
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                opened => break opened.expect("connect"),
+            }
+        }
+    };
+    let mut socket = timeout(BUDGET, connect).await.expect("accepted in time");
     let mut request = format!("{head}Host: 127.0.0.1\r\nConnection: close\r\n");
     if head.contains("Upgrade: websocket") {
         request = format!("{head}Host: 127.0.0.1\r\n");
