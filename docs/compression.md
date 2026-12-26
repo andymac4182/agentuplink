@@ -41,13 +41,33 @@ The outsider has to see the size of each call on the network, which means being 
 | 65,536 | 88% | 20% |
 | 262,144 | 87% | 45% |
 
-They read the whole key without a mistake once in 72 tries, at 65,536 calls. Someone who goes back and tries again after a mistake can do better, so take this as a warning and not as a safe distance.
+They read the whole key without a mistake once in 72 tries, at 65,536 calls. Someone who goes back and tries again after a mistake can do better, and so can someone who knows the rest of the page. For them one call is mostly enough to tell a right guess from a wrong one. Take this as a warning and not as a safe distance.
 
 Padding makes it slower and does not end it. It also costs bytes on every call: 4% for steps of 256 bytes. So the tunnel does not pad. Turning compression off for a service that mixes the two is what ends it.
 
+**Blurring the size, looked at and not built.** We also counted the calls that the best possible attacker needs for one guess, one who knows the page and the odds of every size, and may be wrong once in a hundred times:
+
+| Blur of each piece | Calls for one guess, the middle of 40 cases | Extra bytes |
+| --- | ---: | ---: |
+| None | 1 | 0 |
+| Its first 0 to 510 bytes go plain, at random | about 20 | 3% |
+| 0 to 255 random bytes are added | 1,000 | 2% |
+| 0 to 254 bytes are added, as two dice fall | 29,000, and 2,500 in the easiest case | 2% |
+
+A random plain start would work with every relay and exit, but does little: each cut gives the piece another size, and that says as much as before. Added bytes would help. zstd has frames for that which a decompressor skips, but a relay or exit accepts exactly one block that fills the record, and refuses anything after it as corrupt. So this needs a new version of the format at both ends. It would slow an attacker down and not stop one.
+
+### Which services should turn it off
+
+Turn compression off for a service if one of its larger answers, or an upload, holds both of these close together:
+
+- a secret that stays the same from call to call: a session value, a form's hidden token, an API key, a private address
+- text that somebody else can choose: a search term that the page repeats, a comment, a name, a message, a file from outside
+
+Examples are a web app that writes a session value into every page, an admin page that lists keys beside names that users enter, and a page with a hidden form token that also shows what was searched for. Large `no-store` pages are compressed too, so `no-store` does not protect them. A service of files, images, builds, logs without secrets, or an API that carries its token only in headers can stay on. [How to turn it off for one service](http-proxy.md#compress-bodies-inside-the-tunnel).
+
 ### What is left
 
-What is left is a body that holds both a secret and an outsider's text within the same 16 KiB, on a path that says nothing about it. The tunnel cannot see that. The same service has the same problem if it compresses its replies itself, as most web servers do.
+What is left is a body that holds both a secret and an outsider's text within the same 16 KiB, on a path that says nothing about it. A token answer from such a path is one too, if it neither says `no-store` nor sets a cookie. The tunnel cannot see that. The same service has the same problem if it compresses its replies itself, as most web servers do.
 
 ## Fast links and busy relays
 
