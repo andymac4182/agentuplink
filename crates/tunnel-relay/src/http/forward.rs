@@ -3377,7 +3377,7 @@ async fn forward_with_place(state: HttpState, request: Request, known: KnownCall
     // The grant was read after the wait, and the token's key can have been
     // withdrawn during it.
     if let Some(wait) = &mut wait
-        && let Err(error) = oidc.identify(&format!("Bearer {bearer_token}")).await
+        && let Err(error) = oidc.identify(&format!("Bearer {bearer_token}"))
     {
         let headers = request.headers();
         let response = refused_credential(&error, &exports, oidc, headers, request.uri());

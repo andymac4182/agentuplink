@@ -6,10 +6,7 @@ use jsonwebtoken::{
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{cell::RefCell, collections::BTreeSet, error::Error, fmt, sync::Arc, time::Duration};
-use tokio::{
-    sync::{Semaphore, SemaphorePermit, watch},
-    time::Instant,
-};
+use tokio::{sync::watch, time::Instant};
 use uuid::Uuid;
 
 /// Smallest RSA modulus accepted for RS256, in bits.  This is the floor that
@@ -284,42 +281,10 @@ impl VerifiedToken {
     }
 }
 
-/// Callers of [`OidcVerifier::identify`] that may wait for a signature check
-/// at one time. A check takes 20 to 40 us, so on two turns the last one waits
-/// for about 5 ms.
-const MAX_CHECKS_WAITING: usize = 256;
-
-/// The turns for signature checks of tokens a worker thread has not seen.
-/// Anyone who can reach the listener can ask for one, so together they never
-/// take more than half of the processor's cores from known callers.
-struct SignatureChecks {
-    running: Semaphore,
-    waiting: Semaphore,
-}
-
-impl SignatureChecks {
-    fn new() -> Self {
-        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        Self {
-            running: Semaphore::new((cores / 2).max(1)),
-            waiting: Semaphore::new(MAX_CHECKS_WAITING),
-        }
-    }
-
-    async fn turn(&self) -> Result<SemaphorePermit<'_>, OidcError> {
-        if let Ok(turn) = self.running.try_acquire() {
-            return Ok(turn);
-        }
-        let _place = self.waiting.try_acquire().map_err(|_| OidcError::Busy)?;
-        self.running.acquire().await.map_err(|_| OidcError::Busy)
-    }
-}
-
 #[derive(Clone)]
 pub struct OidcVerifier {
     config: Arc<OidcConfig>,
     key_source: OidcKeySource,
-    checks: Arc<SignatureChecks>,
 }
 
 impl fmt::Debug for OidcVerifier {
@@ -344,7 +309,6 @@ impl OidcVerifier {
         Ok(Self {
             config: Arc::new(config),
             key_source: OidcKeySource::Static(snapshot),
-            checks: Arc::new(SignatureChecks::new()),
         })
     }
 
@@ -367,7 +331,6 @@ impl OidcVerifier {
         let verifier = Self {
             config: Arc::new(config),
             key_source: OidcKeySource::Refreshable(receiver),
-            checks: Arc::new(SignatureChecks::new()),
         };
         let publisher = OidcKeyPublisher { sender, valid_for };
         Ok((verifier, publisher))
@@ -433,14 +396,6 @@ impl OidcVerifier {
     /// verified once per thread and key set. Expiry is checked here on every
     /// call. The caller still resolves the user and grant in the catalog.
     fn validate_token_claims(&self, token: &str) -> Result<ValidatedClaims, OidcError> {
-        match self.recall(token)? {
-            Recalled::Known(claims) => Ok(claims),
-            Recalled::New { digest, snapshot } => self.check(token, digest, snapshot),
-        }
-    }
-
-    /// What this thread knows of `token` without checking a signature.
-    fn recall(&self, token: &str) -> Result<Recalled, OidcError> {
         if token.is_empty() || token.len() > self.config.max_token_bytes {
             return Err(OidcError::InvalidToken);
         }
@@ -454,17 +409,8 @@ impl OidcVerifier {
             if claims.expires_at <= Utc::now() {
                 return Err(OidcError::ClaimsRejected);
             }
-            return Ok(Recalled::Known(claims));
+            return Ok(claims);
         }
-        Ok(Recalled::New { digest, snapshot })
-    }
-
-    fn check(
-        &self,
-        token: &str,
-        digest: [u8; 32],
-        snapshot: Arc<OidcKeySnapshot>,
-    ) -> Result<ValidatedClaims, OidcError> {
         let verified_at = Utc::now();
         let claims = self.verify_token_claims(token, &snapshot)?;
         if token.len() <= VERIFIED_MAX_TOKEN_BYTES && claims.scopes.len() <= VERIFIED_MAX_SCOPES {
@@ -569,22 +515,23 @@ impl OidcVerifier {
 
     /// Who a request says it is from, proven by the token's signature alone.
     ///
-    /// It asks no catalog and holds no place on the relay, so a request with
-    /// no valid token never takes either from a caller. A token this thread
-    /// has seen is found by its digest. Any other waits its turn for the
-    /// signature check, or is told [`OidcError::Busy`].
+    /// It asks no catalog, so a request can be judged before it takes a place
+    /// on the relay, and one without a valid token never holds a place. The
+    /// check is made at once: it takes 20 to 40 us for a new token, and any
+    /// line for it could be filled with forged ones.
     ///
     /// The claims are not an identity yet: [`OidcVerifier::resolve_for_scope`]
     /// or [`OidcVerifier::resolve_for_service`] reads that. The scopes are
     /// judged there too, so a missing one is named only to a known consumer.
-    pub async fn identify(&self, authorization: &str) -> Result<ValidatedClaims, OidcError> {
-        let token = bearer_token(authorization)?;
-        if let Recalled::Known(claims) = self.recall(token)? {
-            return Ok(claims);
-        }
-        let _turn = self.checks.turn().await?;
-        // From the start: the keys can have been replaced during the wait.
-        self.validate_token_claims(token)
+    pub fn identify(&self, authorization: &str) -> Result<ValidatedClaims, OidcError> {
+        self.validate_token_claims(bearer_token(authorization)?)
+    }
+
+    /// Whether the keys that count now still prove who `authorization` is
+    /// from: for a request that waited between [`OidcVerifier::identify`] and
+    /// its place.
+    pub fn still_proves(&self, authorization: &str, claims: &ValidatedClaims) -> bool {
+        self.identify(authorization).is_ok_and(|now| now == *claims)
     }
 
     /// The consumer that [`OidcVerifier::identify`] proved.
@@ -865,15 +812,6 @@ impl fmt::Debug for CallerKey {
     }
 }
 
-/// What a thread's table says of a token.
-enum Recalled {
-    Known(ValidatedClaims),
-    New {
-        digest: [u8; 32],
-        snapshot: Arc<OidcKeySnapshot>,
-    },
-}
-
 /// Only a verifier makes these.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -907,9 +845,6 @@ pub enum OidcError {
     UnknownKey,
     InsufficientScope,
     UnknownConsumer,
-    /// Too many tokens nobody has seen yet wait for their signature check.
-    /// It says nothing about this token.
-    Busy,
     Catalog(CatalogError),
 }
 
@@ -935,7 +870,6 @@ impl fmt::Display for OidcError {
             Self::UnknownConsumer => {
                 formatter.write_str("consumer identity is not an active tenant member")
             }
-            Self::Busy => formatter.write_str("too many consumer credentials wait for a check"),
             Self::Catalog(_) => formatter.write_str("consumer identity lookup failed"),
         }
     }
@@ -2119,11 +2053,6 @@ MCowBQYDK2VwAyEA+0dizco+FMBvifqw1ZUJzKYN5gspRlxsvm+MudOfijQ=
             .expect("closed waiter task");
     }
 
-    fn still_waits<F: Future>(call: std::pin::Pin<&mut F>) -> bool {
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        call.poll(&mut context).is_pending()
-    }
-
     #[test]
     fn a_caller_is_its_issuer_and_subject_and_nothing_else() {
         let caller = |issuer: &str, subject: &str, scope: &str, expires_in| {
@@ -2144,68 +2073,9 @@ MCowBQYDK2VwAyEA+0dizco+FMBvifqw1ZUJzKYN5gspRlxsvm+MudOfijQ=
         assert_eq!(format!("{one:?}"), "CallerKey", "no trace of who it is");
     }
 
-    /// While every turn is taken, a caller this thread knows goes straight
-    /// through, a few new ones wait, and the rest are told so. An unsigned
-    /// request is refused at once and takes no turn.
+    /// Keys taken back while a request waits count for it.
     #[tokio::test]
-    async fn new_tokens_wait_for_a_turn_and_known_ones_do_not() {
-        let key = EdKey::generate();
-        let sign = |subject: &str| {
-            let mut claims = claims();
-            claims["sub"] = json!(subject);
-            format!(
-                "Bearer {}",
-                key.sign(&header(Algorithm::EdDSA, ED_KID), &claims)
-            )
-        };
-        let verifier = OidcVerifier::new(config(vec![key.approved(ED_KID)])).expect("verifier");
-        let known = sign("known");
-        verifier.identify(&known).await.expect("a first check");
-
-        let turns = verifier.checks.running.available_permits();
-        assert!(turns >= 1);
-        let held = verifier
-            .checks
-            .running
-            .acquire_many(u32::try_from(turns).unwrap())
-            .await
-            .expect("every turn");
-        verifier.identify(&known).await.expect("known already");
-        rejects(verifier.identify("").await, |error| {
-            matches!(error, OidcError::MissingBearer)
-        });
-
-        let new = sign("new");
-        let mut waiting: Vec<_> = (0..super::MAX_CHECKS_WAITING)
-            .map(|_| Box::pin(verifier.identify(&new)))
-            .collect();
-        for call in &mut waiting {
-            assert!(still_waits(call.as_mut()));
-        }
-        rejects(verifier.identify(&new).await, |error| {
-            matches!(error, OidcError::Busy)
-        });
-        verifier.identify(&known).await.expect("still not in line");
-        // One that leaves makes room for another.
-        waiting.pop();
-        let mut late = Box::pin(verifier.identify(&new));
-        assert!(still_waits(late.as_mut()));
-        waiting.push(late);
-
-        drop(held);
-        for call in waiting {
-            assert_eq!(call.await.expect("a turn").subject, "new");
-        }
-        assert_eq!(verifier.checks.running.available_permits(), turns);
-        assert_eq!(
-            verifier.checks.waiting.available_permits(),
-            super::MAX_CHECKS_WAITING
-        );
-    }
-
-    /// Keys taken back while a token waits for its check count for it.
-    #[tokio::test]
-    async fn a_token_that_waited_meets_the_keys_of_its_turn() {
+    async fn a_request_that_waited_is_proven_by_the_keys_of_now() {
         let fixture = RsaFixture::generate();
         let (verifier, publisher) = OidcVerifier::new_refreshable(
             config(vec![fixture.approved("old-kid")]),
@@ -2213,14 +2083,15 @@ MCowBQYDK2VwAyEA+0dizco+FMBvifqw1ZUJzKYN5gspRlxsvm+MudOfijQ=
         )
         .expect("refreshable RSA verifier");
         let token = format!("Bearer {}", fixture.sign("old-kid", &claims()));
-        let turns = u32::try_from(verifier.checks.running.available_permits()).unwrap();
-        let held = verifier.checks.running.acquire_many(turns).await.unwrap();
-        let mut waiting = Box::pin(verifier.identify(&token));
-        assert!(still_waits(waiting.as_mut()));
+        let proven = verifier.identify(&token).expect("a valid token");
+        assert!(verifier.still_proves(&token, &proven));
         publisher
             .replace(vec![fixture.approved("new-kid")])
             .expect("a new set");
-        drop(held);
-        rejects(waiting.await, unknown_key);
+        assert!(!verifier.still_proves(&token, &proven));
+        rejects(verifier.identify(&token), unknown_key);
+        rejects(verifier.identify(""), |error| {
+            matches!(error, OidcError::MissingBearer)
+        });
     }
 }

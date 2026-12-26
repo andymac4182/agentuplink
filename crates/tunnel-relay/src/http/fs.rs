@@ -288,13 +288,12 @@ fn refused_credential(error: &tunnel_catalog::OidcError) -> Response {
     let code = match refusal.status {
         StatusCode::SERVICE_UNAVAILABLE => "BACKEND_UNAVAILABLE",
         StatusCode::FORBIDDEN => "ACCESS_DENIED",
-        StatusCode::TOO_MANY_REQUESTS => "RESOURCE_EXHAUSTED",
         _ => "UNAUTHENTICATED",
     };
     refusal.with_bearer_challenge(fs_error(refusal.status, code, refusal.message))
 }
 
-/// Who sent the request, before it takes a place on the relay.
+/// Who sent the request, and its place on the relay.
 async fn enter(
     state: &HttpState,
     headers: &HeaderMap,
