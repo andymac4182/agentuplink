@@ -56,7 +56,9 @@ jobs:
           [ "$mine" -lt 3 ] || leave 'it was run again three times'
 
           # On main one run waits behind another, and a later one takes its place.
-          waiting=$(gh api "$WORKFLOW/runs?branch=main&status=pending&per_page=1" --jq .total_count)
+          # One that is older is this very workflow's.
+          waiting=$(gh api "$WORKFLOW/runs?branch=main&status=pending&per_page=10" \
+            --jq '[.workflow_runs[] | select(.id > ${{ github.event.workflow_run.id }})] | length')
           [ "$waiting" = 0 ] || leave 'a newer commit is waiting for its turn'
           [ "$(gh api "$RUN" --jq '"\(.run_attempt) \(.status)"')" = "$ATTEMPT completed" ] ||
             leave 'someone was faster'
