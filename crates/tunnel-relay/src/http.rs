@@ -550,6 +550,8 @@ pub(crate) mod device_proof;
 mod exit_node_group;
 pub(crate) mod exit_wait;
 pub(crate) mod forward;
+/// The two pumps of a device data stream between two relays.
+mod forwarded_data;
 /// The filesystem endpoint: descriptor, WSS upgrade and byte pump.
 pub(crate) mod fs;
 /// The MASQUE carrier for authenticated device control/data sockets.
@@ -3904,7 +3906,7 @@ where
 }
 
 async fn handle_remote_device_data(
-    mut socket: masque::DeviceSocket,
+    socket: masque::DeviceSocket,
     identity: TlsIdentity,
     ticket: String,
     peer: Arc<PeerRuntime>,
@@ -3944,65 +3946,7 @@ async fn handle_remote_device_data(
         ticket_record.as_bytes(),
     )
     .await?;
-    // E1-10: keep an idle data socket alive through a proxy's idle timeout.
-    let mut pings = data_keepalive_ticker();
-    // The device's Ping and Pong stop here, so an idle forwarded data socket
-    // would put nothing on the peer stream and the owner's read would reach
-    // the peer idle bound.  One empty Keepalive record per tick is this
-    // side's proof of life; the owner answers each with one of its own, which
-    // is the owner's.  The bound itself is unchanged: a side that hears
-    // nothing at all for `peer_idle_timeout` still resets the stream.
-    let peer_idle_timeout = recv.idle_timeout();
-    let mut keepalives = peer_keepalive_ticker(peer_idle_timeout);
-    let mut last_peer_inbound = tokio::time::Instant::now();
-    loop {
-        // One absolute deadline until an owner record arrives: a tick or a
-        // device frame must not restart the owner's idle bound.
-        let peer_deadline = last_peer_inbound + peer_idle_timeout;
-        tokio::select! {
-            _ = pings.tick() => {
-                if !send_device_socket(&mut socket, Message::Ping(Default::default())).await { break; }
-            }
-            _ = keepalives.tick() => {
-                // Bounded by the record send budget like a data record, so a
-                // stalled owner ends this carrier instead of parking the loop.
-                send.send_message(PeerRecordKind::Keepalive, &[]).await?;
-            }
-            inbound = socket.next() => {
-                let Some(inbound) = inbound else { break; };
-                let message = inbound.map_err(|_| PeerRuntimeError::Closed)?;
-                match message {
-                    Message::Binary(bytes) if bytes.len() <= tunnel_protocol::frame::MAX_FRAME_LEN => {
-                        send.send_message(PeerRecordKind::CompleteDeviceData, &bytes).await?;
-                    }
-                    Message::Ping(payload) => {
-                        if !send_device_socket(&mut socket, Message::Pong(payload)).await { break; }
-                    }
-                    Message::Close(_) => break,
-                    Message::Pong(_) => {}
-                    _ => break,
-                }
-            }
-            remote = recv.recv_message_until(peer_deadline) => {
-                let Some(record) = remote? else { break; };
-                last_peer_inbound = tokio::time::Instant::now();
-                match record.kind() {
-                    PeerRecordKind::CompleteDeviceData => {
-                        if !send_device_socket(&mut socket, Message::Binary(record.body().to_vec().into())).await { break; }
-                    }
-                    // The owner's answer: it refreshed the deadline above and
-                    // is never answered, so keepalives cannot echo.
-                    PeerRecordKind::Keepalive => {}
-                    PeerRecordKind::Close => break,
-                    _ => break,
-                }
-            }
-        }
-    }
-    send.cancel();
-    recv.cancel();
-    let _ = send_device_socket(&mut socket, Message::Close(None)).await;
-    Ok(())
+    forwarded_data::pump_ingress(socket, &mut send, &mut recv).await
 }
 
 /// Build the owner-side callback installed on the private HTTP/3 listener.
@@ -4838,10 +4782,7 @@ async fn handle_peer_device_data(
         }
     };
     let carrier = registration.carrier.clone();
-    let outbound = &mut registration.rx;
     let mut cleanup = handle.data_cleanup_guard(carrier.clone(), registration.place.take());
-    let peer_idle_timeout = recv.idle_timeout();
-    let mut last_peer_inbound = tokio::time::Instant::now();
     let result: Result<(), PeerRuntimeError> = async {
         if let Err(error) = send.respond(StatusCode::OK).await {
             handle.record_peer_transport_diagnostic(
@@ -4852,95 +4793,15 @@ async fn handle_peer_device_data(
             );
             return Err(error);
         }
-        loop {
-            // One absolute deadline until an ingress record arrives: owner
-            // output must not restart the ingress's idle bound.
-            let peer_deadline = last_peer_inbound + peer_idle_timeout;
-            tokio::select! {
-                inbound = recv.recv_message_until(peer_deadline) => {
-                    let record = match inbound {
-                        Ok(Some(record)) => record,
-                        Ok(None) => {
-                            handle.record_peer_transport_diagnostic(
-                                device_id,
-                                &carrier,
-                                PeerTransportDiagnosticRole::IngressReceive,
-                                PeerTransportDiagnosticOutcome::Closed,
-                            );
-                            break;
-                        }
-                        Err(error) => {
-                            handle.record_peer_transport_diagnostic(
-                                device_id,
-                                &carrier,
-                                PeerTransportDiagnosticRole::IngressReceive,
-                                peer_transport_diagnostic_outcome(&error),
-                            );
-                            Err(error)?
-                        }
-                    };
-                    last_peer_inbound = tokio::time::Instant::now();
-                    if record.kind() == PeerRecordKind::Keepalive {
-                        // The ingress's proof of life while its device is
-                        // idle.  It is not device data: it never reaches the
-                        // actor.  Answer one for one, so the ingress's own
-                        // idle bound on this stream is refreshed, and never
-                        // send one unprompted.
-                        if let Err(error) = send.send_message(PeerRecordKind::Keepalive, &[]).await {
-                            handle.record_peer_transport_diagnostic(
-                                device_id,
-                                &carrier,
-                                PeerTransportDiagnosticRole::OwnerSend,
-                                peer_transport_diagnostic_outcome(&error),
-                            );
-                            Err(error)?
-                        }
-                        continue;
-                    }
-                    if record.kind() == PeerRecordKind::Close {
-                        handle.record_peer_transport_diagnostic(
-                            device_id,
-                            &carrier,
-                            PeerTransportDiagnosticRole::IngressReceive,
-                            PeerTransportDiagnosticOutcome::Closed,
-                        );
-                        break;
-                    }
-                    if record.kind() != PeerRecordKind::CompleteDeviceData {
-                        handle.record_peer_transport_diagnostic(
-                            device_id,
-                            &carrier,
-                            PeerTransportDiagnosticRole::IngressReceive,
-                            PeerTransportDiagnosticOutcome::ProtocolError,
-                        );
-                        break;
-                    }
-                    handle.inbound_data(carrier.clone(), record.body()).await.map_err(|_| PeerRuntimeError::Closed)?;
-                }
-                item = outbound.recv() => {
-                    match item {
-                        Some(crate::actor::DataOutbound::Binary(mut bytes)) => {
-                            let sent = send.send_message(PeerRecordKind::CompleteDeviceData, bytes.as_slice()).await;
-                            if let Err(error) = &sent {
-                                handle.record_peer_transport_diagnostic(
-                                    device_id,
-                                    &carrier,
-                                    PeerTransportDiagnosticRole::OwnerSend,
-                                    peer_transport_diagnostic_outcome(error),
-                                );
-                            }
-                            bytes.release();
-                            sent?;
-                        }
-                        Some(crate::actor::DataOutbound::Barrier(done)) => {
-                            handle.complete_writer_barrier(&carrier, done);
-                        }
-                        Some(crate::actor::DataOutbound::Close) | None => break,
-                    }
-                }
-            }
-        }
-        Ok(())
+        forwarded_data::pump_owner(
+            &handle,
+            device_id,
+            &carrier,
+            &mut registration.rx,
+            &mut send,
+            &mut recv,
+        )
+        .await
     }
     .await;
     if let Err(error) = &result {

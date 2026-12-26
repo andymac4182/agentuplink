@@ -409,6 +409,54 @@ async fn an_idle_forwarded_data_socket_outlives_the_peer_idle_timeout() {
     split.shutdown().await;
 }
 
+/// Task row MPATH-10: while neither relay can write towards a device that does
+/// not read, both still read what it sends. Two relays that stop reading while
+/// they write each wait for the other, once both directions are full, until a
+/// time limit ends the carrier.
+#[tokio::test]
+async fn mpath10_both_relays_read_a_carrier_that_they_cannot_write_to() {
+    let mut split = SplitIngress::start("mpath10-full").await;
+    let owner = split.fixture.handle.clone();
+    let attached = |snapshot: &RelaySnapshot| {
+        find_session(snapshot, device_id()).is_some_and(|session| session.attached_sockets == 2)
+    };
+    let snapshot = wait_snapshot(&owner, attached).await;
+    let session = find_session(&snapshot, device_id()).expect("the session");
+    let key = crate::actor::SessionKey {
+        tenant_id: tenant_id(),
+        device_id: device_id(),
+        session_id: session.session_id.clone(),
+        epoch: session.epoch,
+    };
+    // Fill the owner's queue, the stream between the relays, and the socket.
+    let mut queued = 0;
+    while timeout(
+        Duration::from_millis(500),
+        owner.queue_data_for_test(key.clone(), vec![7; 60 * 1024]),
+    )
+    .await
+    .is_ok()
+    {
+        queued += 1;
+        assert!(queued < 5_000, "the device's socket never fills");
+    }
+
+    // The device's next message reaches the owner, which ends the carrier
+    // for it, because it is no frame.
+    split
+        .data
+        .send(WsMessage::Binary(vec![0; 64].into()))
+        .await
+        .expect("the device can write");
+    timeout(
+        Duration::from_secs(2),
+        wait_snapshot(&owner, |snapshot| !attached(snapshot)),
+    )
+    .await
+    .expect("the owner reads the frame while nothing can be written");
+    split.shutdown().await;
+}
+
 fn keepalive_record() -> Bytes {
     encode_peer_record(PeerRecordKind::Keepalive, &[])
 }
