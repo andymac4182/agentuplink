@@ -580,7 +580,9 @@ mod tests {
         }
         let healthy = Uuid::new_v4();
         let client = [203, 0, 113, 9].into();
-        let call = both.edge.stream_soon(client, both.tenant, "ann", healthy);
+        let call = both
+            .edge
+            .stream_soon(client, both.tenant, "ann", healthy, None);
         tokio::pin!(call);
         let moment = std::time::Duration::from_millis(50);
         assert!(tokio::time::timeout(moment, &mut call).await.is_err());
