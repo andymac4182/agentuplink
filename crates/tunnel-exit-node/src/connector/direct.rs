@@ -30,9 +30,9 @@ const PAUSE: Duration = Duration::from_millis(100);
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum From {
-    /// This machine's own networks: private addresses, and with IPv6 also the
-    /// same network.  A port that a router opens to the internet by mistake
-    /// stays shut to it.
+    /// Private addresses, and with IPv6 also the same network.  A port that a
+    /// router opens to the internet by mistake stays shut to it.  It is no
+    /// proof of who somebody is: at a café everybody has such an address.
     #[default]
     Near,
     Anywhere,
@@ -221,6 +221,10 @@ mod tests {
             ("10.1.2.3", "192.168.1.5", true),
             ("100.101.2.3", "100.64.0.1", true),
             ("127.0.0.1", "127.0.0.1", true),
+            // Containers, and whatever Docker passes on under its own name.
+            ("172.17.0.1", "172.17.0.2", true),
+            ("172.32.0.1", "192.168.1.5", false),
+            ("100.127.255.254", "192.168.1.5", true),
             ("169.254.3.4", "169.254.1.1", true),
             ("::ffff:192.168.1.9", "::ffff:192.168.1.5", true),
             ("203.0.113.9", "192.168.1.5", false),

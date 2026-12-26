@@ -191,10 +191,42 @@ key by the relay still stops the app and says so, because the relay finds the ma
    that say nothing for 3 seconds. Look for the direct way again.
 4. Never go on without encryption, whatever fails.
 
-**Who can connect at all.** By default only the machine's own networks: private addresses, Tailscale's, and for IPv6
-the same network. Others are cut off before a byte is read, so a port that a router opens by mistake stays shut to
-the internet. That goes by the address a connection comes from. A proxy, some routers and Docker put their own in its
-place, and then everybody looks near. `--direct-from anywhere` turns it off.
+**Who can connect at all.** By default only addresses that look near. Others are cut off before a byte is read, so
+a port that a router opens by mistake stays shut to the internet. `--direct-from anywhere` turns it off.
+
+**Near is no proof of who somebody is.** The machine goes by the address that a connection comes from, and by nothing
+else. It doesn't know your home network from another one. On a café's or hotel's Wi-Fi every guest has a private
+address too, so there every stranger counts as near.
+
+| A connection comes from | Near? | What that means |
+| --- | --- | --- |
+| `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` | Always, also when the machine is on another of them | Your home or office with all its parts, its guest Wi-Fi if the router lets it through, every foreign Wi-Fi, a company VPN |
+| `100.64.0.0/10` | Always | Tailscale. Some internet providers use it among customers, who then count too if the provider lets them reach each other |
+| `169.254.0.0/16`, `fe80::/10` | Always | Whoever is on the same cable or Wi-Fi |
+| `fc00::/7` | Always | Private IPv6: a home router's, Tailscale's, a company's |
+| Any other IPv6 address | Only in the same `/64` as the address it reached | Your home's network. A second network at home, such as one for guests, isn't. At some hosting companies other customers share a `/64` |
+| `127.0.0.0/8`, `::1` | Always | Programs on the machine, and everybody who comes through one: a reverse proxy, an SSH or ngrok tunnel |
+| Containers and virtual machines, such as `172.17.0.0/16` | Always | Everything that runs there |
+| Any other IPv4 address | Never | The internet |
+
+A connection that is passed on can carry the address of whoever passes it. Docker does that for published ports in
+some setups, and so do some routers. Then everybody on the internet looks near.
+
+**What a stranger who counts as near can do:** the same as one on the internet could at an open port, and no more.
+They can see that something of ours answers, run the handshake up to the point where an app has to prove itself, take
+some of the machine's time, and learn its public key. That key is always the same, so somebody could recognize a
+laptop by it in two cafés. They can't read a connection, open one without an approved key or an unused link, or push
+out an app that is in.
+
+**So for a laptop that travels,** listen at its Tailscale address in place of `0.0.0.0`, or leave this off. `0.0.0.0`
+takes connections on every network it ever joins. Tailscale's is hidden from most strangers, but some systems also answer there for
+whoever is on the same Wi-Fi and knows the address. A home address such as `192.168.1.5` is no protection: another
+network can hand out the same one.
+
+**Could be tighter, and isn't built.** The app already sends a pass that only an approved app or an unused link can
+make. Here the machine could cut off whoever has none before the handshake. A stranger would then reach neither our
+use of TLS nor the public key. The price is that a removed app or a used link hears no reason at a machine without a
+relay, only that it can't be reached.
 
 **A port open to the internet: advised against for now.**
 
