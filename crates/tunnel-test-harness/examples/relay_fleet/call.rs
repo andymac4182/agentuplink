@@ -259,7 +259,10 @@ fn load(arguments: &Arguments, targets: Vec<Target>) -> Result<Load, Failure> {
         tunnel_identity::load_server_auth_client_config_from_pem_with_alpn(&ca, &[protocol])
             .map_err(|error| error.to_string())
     };
-    let fleet = arguments.fleet()?;
+    let mut fleet = arguments.fleet()?;
+    if arguments.get("other", false)? {
+        fleet.token.clone_from(&fleet.other_token);
+    }
     let sources = match arguments.get("sources", String::new())?.as_str() {
         "" if fleet.host.is_loopback() => (1..=NETWORKS)
             .map(|n| Ipv4Addr::new(127, 0, 9, n))

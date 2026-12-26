@@ -57,6 +57,8 @@ def arguments():
     parser.add_argument("--call-seconds", type=int, default=20)
     parser.add_argument("--few", type=int, default=2, help="busy exits of each kind in the second round of calls")
     parser.add_argument("--callers", type=int, default=256)
+    parser.add_argument("--beside", type=int, default=0,
+                        help="calls a second of another customer meanwhile, to private exits")
     parser.add_argument("--restart", choices=["none", "kill", "stop"], default="none")
     parser.add_argument("--drop", action="store_true",
                         help="end one process with all its exits at once, as when a network goes")
@@ -306,9 +308,18 @@ class Fleet:
                           for kind in KINDS}
                 before, counted = self.snapshot(), self.counts()
                 words = [word for kind, count in counts.items() for word in (f"--{kind}", count)]
+                beside = None
+                if self.options.beside:
+                    private = [word for kind in KINDS if kind != "t3" for word in (f"--{kind}", held[kind])]
+                    beside = self.spawn("beside", self.program("call", *private, "--other", "true", "--rate", self.options.beside,
+                                          "--seconds", self.options.call_seconds, "--callers", 32),
+                                        stdout=subprocess.PIPE)
                 result = json.loads(self.run("call", *words, "--rate", rate, "--up", up, "--down", down,
                                              "--seconds", self.options.call_seconds,
                                              "--callers", self.options.callers))
+                if beside:
+                    result["beside"] = json.loads(beside.communicate()[0])
+                    self.children.remove(beside)
                 after = self.counts()
                 self.report("calls", spread=spread, **result, lost=after["losses"] - counted["losses"],
                             **self.compare(before, self.snapshot()))

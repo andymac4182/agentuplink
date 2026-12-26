@@ -26,6 +26,7 @@ use crate::{Arguments, DOMAIN, Exit, Failure, Fleet, Kind, TENANT, exits_file};
 const ISSUER: &str = "https://issuer.fleet.test/";
 const AUDIENCE: &str = "agent-tunnel";
 const CALLER: &str = "fleet-caller";
+const OTHER: &str = "other-caller";
 /// Who vouches for the people with T3 machines.  Nobody signs in.
 const PEOPLE: &str = "https://people.fleet.test";
 /// Also what the catalog's fleet page takes.
@@ -103,21 +104,24 @@ fn files(arguments: &Arguments) -> Result<(), Failure> {
         }]})
         .to_string(),
     )?;
-    let token = oidc.issue_with(
-        CALLER,
-        OidcTokenOptions {
-            expires_in: Duration::from_secs(12 * 60 * 60),
-            scope: Some("http:invoke".to_owned()),
-            ..OidcTokenOptions::default()
-        },
-    )?;
+    let sign = |subject| {
+        oidc.issue_with(
+            subject,
+            OidcTokenOptions {
+                expires_in: Duration::from_secs(12 * 60 * 60),
+                scope: Some("http:invoke".to_owned()),
+                ..OidcTokenOptions::default()
+            },
+        )
+    };
     let fleet = Fleet {
         host,
         consumer_port: free_port()?,
         device_port: free_port()?,
         public_port: free_port()?,
         origin_port: free_port()?,
-        token,
+        token: sign(CALLER)?,
+        other_token: sign(OTHER)?,
     };
     write("fleet.json", &serde_json::to_string(&fleet)?)?;
     write("plan.json", &serde_json::to_string(&plan)?)?;
@@ -211,11 +215,14 @@ async fn catalog(arguments: &Arguments) -> Result<(), Failure> {
                 display_name: "Fleet".into(),
                 active: true,
             }],
-            identities: vec![PrincipalIdentity {
-                issuer: ISSUER.into(),
-                subject: CALLER.into(),
-                user_id: caller.user_id,
-            }],
+            // Two sign-ins of one user: the same grants, and two callers.
+            identities: [CALLER, OTHER]
+                .map(|subject| PrincipalIdentity {
+                    issuer: ISSUER.into(),
+                    subject: subject.into(),
+                    user_id: caller.user_id,
+                })
+                .into(),
             memberships: vec![MembershipRecord {
                 tenant_id,
                 user_id: caller.user_id,

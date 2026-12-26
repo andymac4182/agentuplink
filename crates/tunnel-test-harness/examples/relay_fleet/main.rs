@@ -74,6 +74,8 @@ pub struct Fleet {
     pub origin_port: u16,
     /// The caller's bearer token.
     pub token: String,
+    /// Another caller's, for the same exits.
+    pub other_token: String,
 }
 
 /// One exit, as `prepare` wrote it.
