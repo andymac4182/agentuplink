@@ -8,7 +8,7 @@ The unmodified `.cargo_vcs_info.json` records upstream commit
 0.0.12 caches the stream ID but defers a stop while a read is pending.
 The peer driver needs to stop a stream even when the peer sends no more
 data. Retain the stream directly and poll a cancellation-safe borrowed
-`read_chunk` instead. Forward a stop synchronously and only once.
+`read_chunks` instead. Forward a stop synchronously and only once.
 Keep the upstream 0-RTT indicator. Recheck idle cancellation, repeated
 cancel and independent-stream progress before dropping this patch.
 
@@ -18,3 +18,10 @@ send FIN after a partial HEADERS or DATA frame, forcing a connection error
 for sibling requests. A completed write still finishes normally. A reset
 discards the unsent buffer and disarms the drop path. The adapter adds no
 new state and leaves unidirectional control streams alone.
+
+A read joins up to 32 chunks that have already arrived. Quinn keeps every
+packet as a chunk of its own, so a large body otherwise costs a lock of the
+connection, a timer and the caller's accounting for every 1.4 KB. A read
+never waits for more than the first chunk, and a chunk alone isn't copied.
+A stream that is no longer read can hold those 32 packets outside flow
+control, where it held one before.

@@ -407,12 +407,22 @@ impl quic::RecvStream for RecvStream {
                 ReadError::ClosedStream,
             ))));
         }
-        let mut read = std::pin::pin!(self.stream.read_chunk(usize::MAX, true));
-        match read.as_mut().poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(chunk)) => Poll::Ready(Ok(chunk.map(|c| c.bytes))),
-            Poll::Ready(Err(error)) => Poll::Ready(Err(convert_read_error_to_stream_error(error))),
-        }
+        // Every packet is a chunk of its own to Quinn. Take the ones that
+        // have already arrived together: it takes the connection's lock once,
+        // and the caller does its work for each chunk once. This never waits
+        // for more, and one chunk alone is passed on as it is.
+        let mut chunks = [const { Bytes::new() }; CHUNKS_IN_ONE_READ];
+        let read = {
+            let mut read = std::pin::pin!(self.stream.read_chunks(&mut chunks));
+            match read.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(read)) => read,
+                Poll::Ready(Err(error)) => {
+                    return Poll::Ready(Err(convert_read_error_to_stream_error(error)))
+                }
+            }
+        };
+        Poll::Ready(Ok(read.map(|read| join_chunks(&mut chunks[..read]))))
     }
 
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
@@ -439,6 +449,22 @@ impl quic::Is0rtt for RecvStream {
     fn is_0rtt(&self) -> bool {
         self.is_0rtt
     }
+}
+
+/// How many chunks one read may join. It also bounds what a stream can hold
+/// outside Quinn's flow control: this many packets.
+const CHUNKS_IN_ONE_READ: usize = 32;
+
+/// Join chunks that follow each other, in an allocation of exactly their size.
+fn join_chunks(chunks: &mut [Bytes]) -> Bytes {
+    if let [only] = chunks {
+        return std::mem::take(only);
+    }
+    let mut joined = Vec::with_capacity(chunks.iter().map(Bytes::len).sum());
+    for chunk in chunks {
+        joined.extend_from_slice(&std::mem::take(chunk));
+    }
+    Bytes::from(joined)
 }
 
 fn convert_read_error_to_stream_error(error: ReadError) -> StreamErrorIncoming {
