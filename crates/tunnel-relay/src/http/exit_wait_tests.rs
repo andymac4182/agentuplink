@@ -93,7 +93,7 @@ impl Stage {
         let shared: tunnel_catalog::SharedCatalog = gate.clone();
         let handle = RelayHandle::spawn(options, Arc::clone(&shared));
         let admission = Arc::new(Semaphore::new(limits.max_pending_operations));
-        let scoped = ScopedAdmission::for_limits(&limits);
+        let scoped = ScopedAdmission::for_limits(&limits, Arc::clone(&admission));
         let exports = HttpForwardServeConfig {
             profiles: vec![tunnel_http_forward::proxy::PROFILE_ID.to_owned()],
             request_body_bytes: None,
@@ -557,7 +557,8 @@ async fn a_backlog_of_one_tenant_leaves_room_for_another_tenants_idle_exit() {
             .expect("every permit");
         stage.gate.hold(stage.tenant);
         stage.held.clear();
-        stage.until_waiting(2).await;
+        // With no permit free, each exit gives out only its first slot.
+        stage.until_waiting(4).await;
         drop(running);
         stage.gate.until_held(PERMITS - reserve).await;
 

@@ -93,7 +93,7 @@ impl ProxyIngress {
             ..crate::config::RelayLimits::default()
         };
         let admission = Arc::new(Semaphore::new(PERMITS));
-        let scoped = ScopedAdmission::for_limits(&limits);
+        let scoped = ScopedAdmission::for_limits(&limits, Arc::clone(&admission));
         let gate = Arc::new(GatedCatalog::new(relays.fixture.catalog.clone()));
         let state = HttpState {
             handle: relays.ingress.clone(),

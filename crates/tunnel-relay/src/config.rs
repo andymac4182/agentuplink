@@ -54,8 +54,8 @@ pub const DEFAULT_HTTP_WIDE_CREDIT_MIB: usize = 2_048;
 /// profile remains capped at 64 even when a relay process is configured to
 /// serve this profile.
 pub const HTTP_OPEN_SMALL_256_STREAMS: usize = 256;
-/// The fewest relay-wide permits for this profile. Two busy exits may each
-/// consume the full owner-local profile at once.
+/// The fewest relay-wide permits for this profile. One busy exit may consume the
+/// full owner-local profile, and two at once about 15/16 of it each.
 pub const HTTP_OPEN_SMALL_256_PENDING_OPERATIONS: usize = 512;
 /// One owner may consume one exit's full stream allowance; the process bound
 /// above still leaves the other busy exit room.
