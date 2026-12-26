@@ -193,9 +193,21 @@ async fn over_limit_consumer_connections_are_counted_in_the_scraped_series() -> 
         .await?;
     let metrics_task = running.serve_metrics(metrics_listener);
 
-    let before = scrape(metrics).await?;
-    let consumer_before = refusals(&before, "consumer")?;
-    let device_before = refusals(&before, "device")?;
+    // A listener has its series once its task has started, which can be after
+    // the first scrape.
+    let (consumer_before, device_before) = timeout(BUDGET, async {
+        loop {
+            let before = scrape(metrics).await?;
+            if let (Ok(consumer), Ok(device)) =
+                (refusals(&before, "consumer"), refusals(&before, "device"))
+            {
+                return TestResult::Ok((consumer, device));
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .map_err(|_| "the listeners' series never appeared")??;
 
     // A permit is taken at accept and held through the handshake and the
     // wait for a first request (15 s by default), so a handshaken connection
