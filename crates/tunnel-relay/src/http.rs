@@ -69,6 +69,11 @@ const MAX_ECHO_WRITE_BYTES: usize = MAX_BODY_BYTES + MAX_ECHO_CANARY_BYTES + 4 +
 // Idle exits keep a control WebSocket even without HTTP traffic. This
 // sets the initial read size only. Message and frame limits stay unchanged.
 const DEVICE_CONTROL_READ_BYTES: usize = 4 * 1024;
+// One TLS record. The library fills the whole buffer with zeros before every
+// read and keeps it for as long as the socket lasts, and its default of
+// 128 KiB was more than half of what an idle exit cost. A larger frame still
+// gets the room it needs. docs/relay-capacity.md has the measurements.
+const DEVICE_DATA_READ_BYTES: usize = 16 * 1024;
 
 /// The phase of a one-shot fixture barrier.  Every barrier below is the same
 /// machine: idle -> armed -> held -> released, with a release from armed for
@@ -3252,10 +3257,9 @@ async fn control(
         .write_buffer_size(0)
         .max_write_buffer_size(MAX_CONTROL_BYTES * 2)
         .on_upgrade(move |mut socket| async move {
-            let Some((identity, _permit)) = admission
-                .authenticate(&mut socket, DeviceProofRole::Control, None)
-                .await
-            else {
+            let authentication =
+                Box::pin(admission.authenticate(&mut socket, DeviceProofRole::Control, None));
+            let Some((identity, _permit)) = authentication.await else {
                 return;
             };
             handle_control_ingress(
@@ -3328,6 +3332,7 @@ async fn data(
         };
     upgrade
         .protocols([accepted_subprotocol])
+        .read_buffer_size(DEVICE_DATA_READ_BYTES)
         .max_message_size(tunnel_protocol::MAX_FRAME_LEN)
         .max_frame_size(tunnel_protocol::MAX_FRAME_LEN)
         .write_buffer_size(0)
@@ -3335,10 +3340,9 @@ async fn data(
         .on_upgrade(move |mut socket| async move {
             // The ticket the upgrade carried is part of a key proof's signed
             // bytes, so a proof cannot be moved to another ticket.
-            let Some((identity, _permit)) = admission
-                .authenticate(&mut socket, DeviceProofRole::Data, Some(&ticket))
-                .await
-            else {
+            let authentication =
+                Box::pin(admission.authenticate(&mut socket, DeviceProofRole::Data, Some(&ticket)));
+            let Some((identity, _permit)) = authentication.await else {
                 return;
             };
             handle_data_ingress(
@@ -3656,12 +3660,15 @@ async fn cluster_readiness_gate(
     }
 }
 
+/// The steps before a socket serves, and the ways to serve it, are futures of
+/// their own here and in what this calls. Otherwise each of tens of thousands
+/// of idle sockets keeps room for the largest of them.
 async fn handle_control_ingress(
     mut socket: masque::DeviceSocket,
     identity: TlsIdentity,
     state: HttpState,
 ) {
-    match remote_device_route(&state, &identity, true).await {
+    match Box::pin(remote_device_route(&state, &identity, true)).await {
         Ok(Some((peer, route))) => {
             // The forwarded attach is answered on its own request stream, and
             // a duplicate exact-scope owner is answered `409 CONFLICT`.  That
@@ -3672,7 +3679,13 @@ async fn handle_control_ingress(
             // transport failure while a local one reported the exact terminal
             // diagnostic, for the same condition.
             let device = identity.role_id().to_owned();
-            let forwarded = handle_remote_device_control(&mut socket, identity, peer, route).await;
+            let forwarded = Box::pin(handle_remote_device_control(
+                &mut socket,
+                identity,
+                peer,
+                route,
+            ))
+            .await;
             if let Err(error) = forwarded {
                 // M6-C38/M6-C43: every owner refusal no retry can fix reaches
                 // the device typed, exactly as the owner-local path closes it.
@@ -3690,7 +3703,7 @@ async fn handle_control_ingress(
             }
             let control_attach_barrier = state.control_attach_barrier.clone();
             let operation_timeout = state.limits.operation_timeout;
-            handle_control(
+            Box::pin(handle_control(
                 socket,
                 identity,
                 state.handle,
@@ -3719,11 +3732,12 @@ async fn handle_data_ingress(
     ticket: String,
     state: HttpState,
 ) {
-    match remote_device_route(&state, &identity, false).await {
+    match Box::pin(remote_device_route(&state, &identity, false)).await {
         Ok(Some((peer, route))) => {
-            if let Err(error) =
-                handle_remote_device_data(socket, identity, ticket, peer, route).await
-            {
+            let forwarded = Box::pin(handle_remote_device_data(
+                socket, identity, ticket, peer, route,
+            ));
+            if let Err(error) = forwarded.await {
                 tracing::debug!(?error, "remote device data forwarding stopped");
             }
         }
@@ -3732,7 +3746,7 @@ async fn handle_data_ingress(
                 let _ = send_device_socket(&mut socket, Message::Close(None)).await;
                 return;
             }
-            handle_data(socket, identity, ticket, state.handle).await;
+            Box::pin(handle_data(socket, identity, ticket, state.handle)).await;
         }
         Err(error) => {
             tracing::debug!(?error, "device data owner lookup failed");
@@ -5347,7 +5361,7 @@ async fn handle_control(
         barrier.wait_before_control_attach(operation_timeout).await;
     }
     let device = identity.role_id().to_owned();
-    let registration = match handle.register_control(identity, hello).await {
+    let registration = match Box::pin(handle.register_control(identity, hello)).await {
         Ok(value) => value,
         Err(error) => {
             // M6-C32: `register_control` answers `Unauthorized` only for an
@@ -5558,7 +5572,7 @@ async fn handle_data(
         masque::DeviceSocket::WebSocket(_) => DataPath::WebSocket,
         masque::DeviceSocket::Masque(_) => DataPath::Masque,
     };
-    let mut registration = match handle.attach_data(identity, ticket, path).await {
+    let mut registration = match Box::pin(handle.attach_data(identity, ticket, path)).await {
         Ok(value) => value,
         Err(_) => return,
     };

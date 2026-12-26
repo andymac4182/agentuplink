@@ -1438,7 +1438,8 @@ async fn serve_connection(
         )
         .await;
     }
-    let Some(tls_stream) = accept_tls(socket.0, acceptor, &cancel, timeouts, listener).await else {
+    let accepted = Box::pin(accept_tls(socket.0, acceptor, &cancel, timeouts, listener));
+    let Some(tls_stream) = accepted.await else {
         return Ok(());
     };
 

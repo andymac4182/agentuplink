@@ -362,7 +362,7 @@ async fn connection(
         };
         Ok::<_, Error>((quic, driver, pending))
     };
-    let (quic, mut driver, pending) = timeout(SETUP, setup)
+    let (quic, mut driver, pending) = timeout(SETUP, Box::pin(setup))
         .await
         .map_err(|_| Error::Transport)??;
     if let Some(request) = pending {

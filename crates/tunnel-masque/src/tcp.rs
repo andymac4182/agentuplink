@@ -318,10 +318,15 @@ where
         .max_pending_accept_reset_streams(MAX_STREAMS as usize)
         .enable_connect_protocol();
 
-    let mut connection = timeout(crate::SETUP, h2_builder.handshake::<IO, Bytes>(io))
-        .await
-        .map_err(|_| Error::Transport)?
-        .map_err(|_| Error::Transport)?;
+    // On the heap, like the handshake: what this function moves from step to
+    // step would otherwise count several times for as long as the device stays.
+    let handshake = Box::pin(h2_builder.handshake::<IO, Bytes>(io));
+    let mut connection = Box::new(
+        timeout(crate::SETUP, handshake)
+            .await
+            .map_err(|_| Error::Transport)?
+            .map_err(|_| Error::Transport)?,
+    );
 
     // The offer and CONNECT are deliberately sequential.  This both keeps
     // admission state bounded and ensures an unnegotiated destination can
@@ -438,7 +443,7 @@ fn status_response(status: StatusCode) -> Response<()> {
 }
 
 async fn finish_connection<IO>(
-    mut connection: h2::server::Connection<IO, Bytes>,
+    mut connection: Box<h2::server::Connection<IO, Bytes>>,
 ) -> Result<(), Error>
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -451,7 +456,9 @@ where
     }
 }
 
-async fn finish_protocol<IO>(mut connection: h2::server::Connection<IO, Bytes>) -> Result<(), Error>
+async fn finish_protocol<IO>(
+    mut connection: Box<h2::server::Connection<IO, Bytes>>,
+) -> Result<(), Error>
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
