@@ -1,7 +1,7 @@
 //! Bounded TLS acceptor and Axum connection supervisor.
 
 use std::{sync::Arc, time::Duration};
-use tunnel_identity::rush::{Expected, HANDSHAKES};
+use tunnel_rush::{Expected, HANDSHAKES};
 
 use axum::{Extension, Router};
 use hyper_util::{
@@ -27,6 +27,7 @@ use tokio::{
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_util::sync::CancellationToken;
+use tunnel_tcp_start::{StartStream, TcpStart};
 
 #[cfg(any(target_os = "macos", all(unix, test)))]
 mod loopback;
@@ -171,12 +172,25 @@ pub struct AcceptedSocketOptions {
     /// the default, never recycles a connection; the relay sets it on the
     /// public consumer listener only.
     pub turnover: Option<crate::ListenerTurnover>,
+    /// While the listener is full, close a connection that has not shown who
+    /// it is from, so that a new one gets its place (M6-C946). A verified
+    /// client certificate shows it. Without one each request carries a
+    /// [`crate::ConnectionStanding`], and whoever knows the caller has to say
+    /// so there.
+    pub strangers_make_room: bool,
     /// Stop accepting without stopping serving (E1-33).  When this token is
     /// cancelled the listening socket is closed at once, so a new connection
     /// is refused by the operating system, and every connection already
     /// accepted is served until the listener's own cancellation.  `None`,
     /// the default, accepts until that cancellation.
     pub stop_accepting: Option<CancellationToken>,
+    /// The kernel's name of the congestion controller for this listener's
+    /// replies. Linux only. A refusal leaves the host's own choice in place.
+    pub congestion: Option<&'static str>,
+    /// How each served socket starts, for the listener of long device links.
+    /// The default leaves every socket alone. Connections over the limit are
+    /// never touched.
+    pub tcp_start: TcpStart,
 }
 
 /// An opt-in callback for an authenticated device connection that negotiated
@@ -193,7 +207,7 @@ pub struct AcceptedSocketOptions {
 /// listener free for handshakes.  Until then the place bounds the connection.
 pub type AuthenticatedH2 = std::sync::Arc<
     dyn Fn(
-            tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+            tokio_rustls::server::TlsStream<StartStream>,
             crate::TlsIdentity,
             tokio::sync::OwnedSemaphorePermit,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
@@ -436,9 +450,100 @@ async fn serve_with_listener_options_and_mode(
     let pressure =
         crate::fairness::ListenerPressure::new(listener_name, socket_options.diagnostics.clone());
 
+    // Without a refusal margin nothing over the limit is accepted.
+    let makes_room = socket_options.strangers_make_room && capacity.refusal_margin > 0;
+    let mut room = makes_room.then(|| {
+        crate::room::Room::<(TcpStream, std::net::SocketAddr)>::new(
+            capacity.max_connections,
+            capacity.refusal_margin,
+        )
+    });
+
     let stop_accepting = socket_options.stop_accepting.clone();
+    let tcp_start = &socket_options.tcp_start;
     let mut accepting_stopped = false;
+    // One that waited in `room` hears why, if a refusal slot is free.
+    let refuse = |stream| {
+        let slot = refusals.clone().try_acquire_owned().ok()?;
+        Some(refuse_over_limit(
+            stream,
+            slot,
+            acceptor.clone(),
+            child_cancel.child_token(),
+            capacity,
+            timeouts,
+            listener_name,
+            socket_options.diagnostics.clone(),
+            pressure.clone(),
+        ))
+    };
+    let serve = |stream: TcpStream,
+                 remote_addr: std::net::SocketAddr,
+                 permit,
+                 placed: Option<crate::room::Placed>| {
+        let routes = AuthenticatedRoutes {
+            router: router.clone(),
+            route_mode: route_mode.clone(),
+            tcp_start: tcp_start.clone(),
+        };
+        let turnover = turnover.map(|policy| {
+            let standing = placed.as_ref().map(|placed| placed.0.clone());
+            crate::fairness::ConnectionTurnover::new(policy, pressure.clone(), standing)
+        });
+        let came = tokio::time::Instant::now();
+        let second = second.clone();
+        let acceptor = acceptor.clone();
+        let cancel = child_cancel.child_token();
+        async move {
+            let expected = second.is_expected(remote_addr.ip());
+            if expected {
+                HANDSHAKES.started();
+            } else if !HANDSHAKES.may_start(came, HANDSHAKE_PATIENCE).await {
+                tracing::debug!(%remote_addr, "too busy for one more handshake");
+                return Ok(());
+            }
+            if let Some(placed) = &placed {
+                placed.0.starts();
+            }
+            let second = (!expected).then_some(second);
+            let served = serve_with_standing(
+                (stream, remote_addr),
+                permit,
+                acceptor,
+                routes,
+                cancel,
+                timeouts,
+                listener_name,
+                turnover,
+                second,
+                placed,
+            );
+            if let Err(error) = served.await {
+                tracing::debug!(%remote_addr, ?error, "TLS/HTTP connection closed");
+            }
+            Ok::<(), TransportError>(())
+        }
+    };
+    let mut turn = None;
     loop {
+        // Only on a listener that makes room: the connections that wait for a
+        // place are here, and not in tasks of their own.
+        if let (Some(turn), Some(room)) = (turn.take(), &mut room) {
+            let refused = match turn {
+                Turn::Free(permit) => {
+                    if let Some(((stream, remote_addr), placed)) = room.next() {
+                        pressure.record_handoff();
+                        tasks.spawn(serve(stream, remote_addr, permit, Some(placed)));
+                    }
+                    None
+                }
+                Turn::Due => room.due(&pressure, refusals.available_permits() > 0),
+            };
+            if let Some(answer) = refused.and_then(|(stream, _)| refuse(stream)) {
+                tasks.spawn(answer);
+            }
+            continue;
+        }
         // M6-C153: take a slot before accepting.  While neither a connection
         // permit nor a refusal slot is free the listener does not accept, so
         // the kernel listen backlog holds the connection; an accepted socket
@@ -457,7 +562,11 @@ async fn serve_with_listener_options_and_mode(
                 }
                 continue;
             }
-            slot = next_slot(&permits, &refusals) => slot,
+            next = next_turn(room.as_ref(), &permits, &refusals) => {
+                turn = Some(next);
+                continue;
+            }
+            slot = next_slot(&permits, &refusals, room.as_ref()) => slot,
         };
         let Some(slot) = slot else { break };
         let (stream, remote_addr) = tokio::select! {
@@ -473,6 +582,10 @@ async fn serve_with_listener_options_and_mode(
                     first_error = Some(error);
                     break;
                 }
+                continue;
+            }
+            next = next_turn(room.as_ref(), &permits, &refusals) => {
+                turn = Some(next);
                 continue;
             }
             result = listener.accept() => match result {
@@ -516,7 +629,12 @@ async fn serve_with_listener_options_and_mode(
                 }
                 Err(_) => Slot::Refuse(refusal),
             },
-            serve => serve,
+            // Those that wait already come first.
+            Slot::Wait if room.as_ref().is_some_and(|room| !room.is_wanted()) => permits
+                .clone()
+                .try_acquire_owned()
+                .map_or(Slot::Wait, Slot::Serve),
+            slot => slot,
         };
         if let Err(error) = configure_accepted_socket(&stream, &socket_options, remote_addr) {
             first_error = Some(error);
@@ -525,39 +643,19 @@ async fn serve_with_listener_options_and_mode(
         let acceptor = acceptor.clone();
         let connection_cancel = child_cancel.child_token();
         match slot {
+            Slot::Wait => {
+                pressure.record_full();
+                let turned_away = room.as_mut().and_then(|room| {
+                    room.waits((stream, remote_addr), remote_addr.ip(), &pressure)
+                });
+                if let Some(answer) = turned_away.and_then(|(stream, _)| refuse(stream)) {
+                    tasks.spawn(answer);
+                }
+            }
             Slot::Serve(permit) => {
-                let router = router.clone();
-                let route_mode = route_mode.clone();
-                let turnover = turnover.map(|policy| {
-                    crate::fairness::ConnectionTurnover::new(policy, pressure.clone())
-                });
-                let came = tokio::time::Instant::now();
-                let second = second.clone();
-                tasks.spawn(async move {
-                    let expected = second.is_expected(remote_addr.ip());
-                    if expected {
-                        HANDSHAKES.started();
-                    } else if !HANDSHAKES.may_start(came, HANDSHAKE_PATIENCE).await {
-                        tracing::debug!(%remote_addr, "too busy for one more handshake");
-                        return Ok(());
-                    }
-                    if let Err(error) = serve_connection(
-                        (stream, remote_addr),
-                        permit,
-                        acceptor,
-                        AuthenticatedRoutes { router, route_mode },
-                        connection_cancel,
-                        timeouts,
-                        listener_name,
-                        turnover,
-                        (!expected).then_some(second),
-                    )
-                    .await
-                    {
-                        tracing::debug!(%remote_addr, ?error, "TLS/HTTP connection closed");
-                    }
-                    Ok::<(), TransportError>(())
-                });
+                let placed = room.as_mut().map(|room| room.placed(remote_addr.ip()));
+                pressure.gave_place();
+                tasks.spawn(serve(stream, remote_addr, permit, placed));
             }
             Slot::Refuse(refusal) => {
                 pressure.record_full();
@@ -565,10 +663,13 @@ async fn serve_with_listener_options_and_mode(
                 // (before any TLS work) in the permit queue, so a permit freed
                 // by turnover reaches a connection that was already waiting.
                 let handoff = turnover.map(|policy| (policy, permits.clone()));
-                let router = router.clone();
+                let routes = AuthenticatedRoutes {
+                    router: router.clone(),
+                    route_mode: route_mode.clone(),
+                    tcp_start: tcp_start.clone(),
+                };
                 let pressure = pressure.clone();
                 let diagnostics = socket_options.diagnostics.clone();
-                let route_mode = route_mode.clone();
                 tasks.spawn(async move {
                     if let Some((policy, permits)) = handoff {
                         let permit = tokio::select! {
@@ -580,17 +681,19 @@ async fn serve_with_listener_options_and_mode(
                             // The refusal slot is not needed any more.
                             drop(refusal);
                             pressure.record_handoff();
-                            let turnover =
-                                crate::fairness::ConnectionTurnover::new(policy, pressure);
-                            if let Err(error) = serve_connection(
+                            let turnover = crate::fairness::ConnectionTurnover::new(
+                                policy, pressure, None,
+                            );
+                            if let Err(error) = serve_with_standing(
                                 (stream, remote_addr),
                                 permit,
                                 acceptor,
-                                AuthenticatedRoutes { router, route_mode },
+                                routes,
                                 connection_cancel,
                                 timeouts,
                                 listener_name,
                                 Some(turnover),
+                                None,
                                 None,
                             )
                             .await
@@ -600,31 +703,18 @@ async fn serve_with_listener_options_and_mode(
                             return Ok(());
                         }
                     }
-                    let _refusal = refusal;
-                    if let Some(diagnostics) = &diagnostics {
-                        diagnostics.record_capacity_refusal();
-                    }
-                    pressure.record_refusal();
-                    if let Some(suppressed) = CAPACITY_REFUSAL_LOG.admit(listener_name) {
-                        tracing::info!(
-                            phase = "listener_capacity",
-                            listener = listener_name,
-                            max_connections = capacity.max_connections,
-                            suppressed,
-                            "refusing connection over the listener connection limit"
-                        );
-                    }
-                    refuse_connection(
+                    refuse_over_limit(
                         stream,
+                        refusal,
                         acceptor,
                         connection_cancel,
-                        capacity.refusal_timeout,
+                        capacity,
                         timeouts,
                         listener_name,
-                        &TLS_REFUSAL_LOG,
+                        diagnostics,
+                        pressure,
                     )
-                    .await;
-                    Ok::<(), TransportError>(())
+                    .await
                 });
             }
         }
@@ -664,19 +754,51 @@ async fn serve_with_listener_options_and_mode(
     first_error.map_or(Ok(()), Err)
 }
 
+/// What there is to do for the connections that wait for a place.
+enum Turn {
+    /// A place is free.
+    Free(tokio::sync::OwnedSemaphorePermit),
+    /// One has waited for long enough, or a stranger has had its time.
+    Due,
+}
+
+/// Never resolves while no connection waits.
+async fn next_turn<C>(
+    room: Option<&crate::room::Room<C>>,
+    permits: &Arc<tokio::sync::Semaphore>,
+    refusals: &tokio::sync::Semaphore,
+) -> Turn {
+    let can_answer = refusals.available_permits() > 0;
+    let Some(due) = room.and_then(|room| room.next_due(can_answer)) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        biased;
+        Ok(permit) = permits.clone().acquire_owned() => Turn::Free(permit),
+        () = tokio::time::sleep_until(due) => Turn::Due,
+    }
+}
+
 /// A connection permit, or a slot to answer one connection over the limit.
 enum Slot {
     Serve(tokio::sync::OwnedSemaphorePermit),
     Refuse(tokio::sync::OwnedSemaphorePermit),
+    /// On a listener that makes room: the connection waits for a place.
+    Wait,
 }
 
 /// Wait for a connection permit, or failing that a refusal slot, preferring a
 /// permit.  `None` only if a semaphore was closed, which this module never
 /// does.
-async fn next_slot(
+async fn next_slot<C>(
     permits: &Arc<tokio::sync::Semaphore>,
     refusals: &Arc<tokio::sync::Semaphore>,
+    room: Option<&crate::room::Room<C>>,
 ) -> Option<Slot> {
+    if let Some(room) = room {
+        room.may_accept().await;
+        return Some(Slot::Wait);
+    }
     if let Ok(permit) = permits.clone().try_acquire_owned() {
         return Some(Slot::Serve(permit));
     }
@@ -739,6 +861,45 @@ fn connection_limit_router() -> Router {
         let _ = axum::body::to_bytes(request.into_body(), MAX_REFUSAL_BODY_BYTES).await;
         connection_limit_response(version)
     })
+}
+
+/// Count and answer one connection over the limit. `_slot` is its refusal slot.
+#[allow(clippy::too_many_arguments)]
+async fn refuse_over_limit(
+    stream: TcpStream,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+    acceptor: TlsAcceptor,
+    cancel: CancellationToken,
+    capacity: ListenerCapacity,
+    timeouts: ListenerTimeouts,
+    listener: &'static str,
+    diagnostics: Option<AcceptedSocketDiagnostics>,
+    pressure: Arc<crate::fairness::ListenerPressure>,
+) -> Result<(), TransportError> {
+    if let Some(diagnostics) = &diagnostics {
+        diagnostics.record_capacity_refusal();
+    }
+    pressure.record_refusal();
+    if let Some(suppressed) = CAPACITY_REFUSAL_LOG.admit(listener) {
+        tracing::info!(
+            phase = "listener_capacity",
+            listener,
+            max_connections = capacity.max_connections,
+            suppressed,
+            "refusing connection over the listener connection limit"
+        );
+    }
+    refuse_connection(
+        stream,
+        acceptor,
+        cancel,
+        capacity.refusal_timeout,
+        timeouts,
+        listener,
+        &TLS_REFUSAL_LOG,
+    )
+    .await;
+    Ok(())
 }
 
 /// Serve one over-capacity connection: TLS, one `503 CONNECTION_LIMIT`
@@ -880,11 +1041,27 @@ fn configure_accepted_socket(
         // This is a hint. A refused option must never stop the listener.
         tracing::debug!(%error, "loopback caller send buffer hint was declined");
     }
+    let socket = SockRef::from(stream);
+    if options.listener == Some("consumer") {
+        // A caller's CONNECT can be silent for a day, and nothing else tells of
+        // one whose machine went to sleep: it would keep its place all along.
+        let asks = socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(30))
+            .with_interval(Duration::from_secs(10));
+        if let Err(error) = socket.set_tcp_keepalive(&asks) {
+            tracing::debug!(%remote_addr, %error, "keepalive could not be set for a caller");
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(name) = options.congestion
+        && let Err(error) = SockRef::from(stream).set_tcp_congestion(name.as_bytes())
+    {
+        tracing::debug!(%remote_addr, %error, "the host refused this congestion controller");
+    }
     if options.send_buffer_bytes.is_none() && options.diagnostics.is_none() {
         return Ok(());
     }
 
-    let socket = SockRef::from(stream);
     if let Some(requested_bytes) = options.send_buffer_bytes {
         socket
             .set_send_buffer_size(requested_bytes as usize)
@@ -960,19 +1137,24 @@ where
     S: hyper::service::Service<http::Request<B>, Response = http::Response<ResBody>>,
     S::Future: Send + 'static,
     S::Error: Send + 'static,
-    ResBody: Send + 'static,
+    ResBody: hyper::body::Body + Unpin + Send + 'static,
 {
-    type Response = http::Response<ResBody>;
+    type Response = http::Response<crate::fairness::WatchedBody<ResBody>>;
     type Error = S::Error;
     type Future = std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
     >;
 
     fn call(&self, request: http::Request<B>) -> Self::Future {
+        use crate::fairness::WatchedBody;
         let Some(turnover) = self.turnover.clone() else {
-            return Box::pin(self.inner.call(request));
+            let response = self.inner.call(request);
+            return Box::pin(async move {
+                Ok(response.await?.map(|body| WatchedBody::new(body, None)))
+            });
         };
         turnover.on_request();
+        let work = turnover.work();
         let version = request.version();
         let response = self.inner.call(request);
         Box::pin(async move {
@@ -988,7 +1170,8 @@ where
                     turnover.goaway.cancel();
                 }
             }
-            Ok(response)
+            drop(work);
+            Ok(response.map(|body| WatchedBody::new(body, Some(turnover))))
         })
     }
 }
@@ -996,6 +1179,7 @@ where
 struct AuthenticatedRoutes {
     router: Router,
     route_mode: ListenerRouteMode,
+    tcp_start: TcpStart,
 }
 
 async fn accept_tls<IO>(
@@ -1043,7 +1227,10 @@ const LISTEN_BACKLOG: u32 = 4_096;
 
 /// How long a connection may wait for its handshake to start. A device gives
 /// up after ten seconds, and the handshake has to fit in too.
-const HANDSHAKE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(4);
+///
+/// The public listener's is the same. In a crowd all times up to the longest
+/// patience are taken, and whoever has less would find none.
+const HANDSHAKE_PATIENCE: std::time::Duration = tunnel_rush::PATIENCE;
 
 /// Open a public listener.
 ///
@@ -1061,6 +1248,38 @@ pub fn listen(address: std::net::SocketAddr) -> std::io::Result<TcpListener> {
     socket.listen(LISTEN_BACKLOG)
 }
 
+/// [`serve_connection`] until the connection has to give its place up.
+#[allow(clippy::too_many_arguments)]
+async fn serve_with_standing(
+    socket: (TcpStream, std::net::SocketAddr),
+    permit: tokio::sync::OwnedSemaphorePermit,
+    acceptor: TlsAcceptor,
+    routes: AuthenticatedRoutes,
+    cancel: CancellationToken,
+    timeouts: ListenerTimeouts,
+    listener: &'static str,
+    turnover: Option<Arc<crate::fairness::ConnectionTurnover>>,
+    second: Option<Expected>,
+    placed: Option<crate::room::Placed>,
+) -> Result<(), TransportError> {
+    let mut routes = routes;
+    let standing = placed.as_ref().map(|placed| placed.0.clone());
+    if let Some(standing) = &standing {
+        routes.router = routes.router.layer(Extension(standing.clone()));
+    }
+    let served = serve_connection(
+        socket, permit, acceptor, routes, cancel, timeouts, listener, turnover, second, standing,
+    );
+    let Some(placed) = placed else {
+        return served.await;
+    };
+    tokio::select! {
+        biased;
+        () = placed.0.told_to_leave() => Ok(()),
+        result = served => result,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_connection(
     socket: (TcpStream, std::net::SocketAddr),
@@ -1074,9 +1293,20 @@ async fn serve_connection(
     turnover: Option<Arc<crate::fairness::ConnectionTurnover>>,
     // Where to say that a device's second connection is due.
     second: Option<Expected>,
+    standing: Option<crate::ConnectionStanding>,
 ) -> Result<(), TransportError> {
-    let AuthenticatedRoutes { router, route_mode } = routes;
-    // Keep the authenticated H2 callback's concrete TcpStream and the
+    // `false` once the listener has given the place away.
+    let shown = || {
+        standing
+            .as_ref()
+            .is_none_or(crate::ConnectionStanding::has_shown_who_it_is)
+    };
+    let AuthenticatedRoutes {
+        router,
+        route_mode,
+        tcp_start,
+    } = routes;
+    // Keep the authenticated H2 callback's concrete StartStream and the
     // pinned origin path intact. Use the peer from accept, never a header.
     #[cfg(target_os = "macos")]
     if let ListenerRouteMode::Direct(None, credit) = &route_mode
@@ -1087,6 +1317,9 @@ async fn serve_connection(
             return Ok(());
         };
         let identity = verified_identity(&tls)?;
+        if identity.is_some() && !shown() {
+            return Ok(());
+        }
         let credit = credit.connection(tls.get_ref().1.alpn_protocol());
         return serve_authenticated_io(
             tls,
@@ -1099,7 +1332,8 @@ async fn serve_connection(
         )
         .await;
     }
-    let accepted = Box::pin(accept_tls(socket.0, acceptor, &cancel, timeouts, listener));
+    let stream = tcp_start.wrap(socket.0);
+    let accepted = Box::pin(accept_tls(stream, acceptor, &cancel, timeouts, listener));
     let Some(tls_stream) = accepted.await else {
         return Ok(());
     };
@@ -1108,6 +1342,9 @@ async fn serve_connection(
         ListenerRouteMode::PinnedOrigin(pins) => {
             if let Err(reason) = verify_origin_peer_pin(&tls_stream, &pins) {
                 tracing::debug!(reason, "origin TLS peer rejected before HTTP serving");
+                return Ok(());
+            }
+            if !shown() {
                 return Ok(());
             }
             // Record only the first authenticated origin connection in this
@@ -1134,6 +1371,9 @@ async fn serve_connection(
         }
         ListenerRouteMode::Direct(h2, credit) => {
             let identity = verified_identity(&tls_stream)?;
+            if identity.is_some() && !shown() {
+                return Ok(());
+            }
             if let Some(second) = second
                 && identity
                     .as_ref()
@@ -1300,6 +1540,7 @@ where
     let goaway = turnover
         .as_ref()
         .map_or_else(CancellationToken::new, |turnover| turnover.goaway.clone());
+    let watched = turnover.clone();
     let service = TurnoverService {
         inner: ObserveFirstRequest {
             inner: TowerToHyperService::new(router.into_service()),
@@ -1341,6 +1582,7 @@ where
             |connection| connection.graceful_shutdown(),
             cancel,
             goaway,
+            watched,
             first_request,
             timeouts,
         )
@@ -1352,6 +1594,7 @@ where
         |connection| connection.graceful_shutdown(),
         cancel,
         goaway,
+        watched,
         first_request,
         timeouts,
     )
@@ -1378,6 +1621,7 @@ async fn drive_connection<C, E>(
     graceful: impl Fn(std::pin::Pin<&mut C>),
     cancel: CancellationToken,
     goaway: CancellationToken,
+    turnover: Option<Arc<crate::fairness::ConnectionTurnover>>,
     first_request: CancellationToken,
     timeouts: ListenerTimeouts,
 ) -> Result<(), TransportError>
@@ -1426,6 +1670,19 @@ where
                     graceful(connection.as_mut());
                 }
             }
+            () = without_work(turnover.as_deref(), !phase.awaits_goaway()) => {
+                // To be asked is all that a connection without an open answer
+                // needs. One that was asked and is still here without work is
+                // not waited for.
+                let Ok(next) = phase.on_event(ServedConnectionEvent::Turnover) else {
+                    return Ok(());
+                };
+                phase = next;
+                if let Some(turnover) = &turnover {
+                    turnover.closes_idle();
+                }
+                graceful(connection.as_mut());
+            }
             _ = first_request.cancelled(), if phase == ServedConnectionPhase::PreRequest => {
                 if let Ok(next) = phase.on_event(ServedConnectionEvent::FirstRequest) {
                     phase = next;
@@ -1439,6 +1696,15 @@ where
                 return Ok(());
             }
         }
+    }
+}
+
+/// Never resolves on a listener without turnover.
+async fn without_work(turnover: Option<&crate::fairness::ConnectionTurnover>, asked: bool) {
+    match turnover {
+        Some(turnover) if asked => turnover.still_idle().await,
+        Some(turnover) => turnover.idle_under_pressure().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -1490,7 +1756,7 @@ enum ServedConnectionPhase {
     /// At least one request was dispatched: the deadline is disarmed for good.
     Serving,
     /// Turnover asked for a graceful close (HTTP/2 GOAWAY); accepted streams
-    /// run to their end.
+    /// run to their end, as long as there is work on them.
     GoingAway,
 }
 
@@ -2080,6 +2346,51 @@ mod tests {
         }
     }
 
+    /// Every Linux kernel offers Reno to every process.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn accepted_sockets_use_the_chosen_congestion_controller() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let _caller = TcpStream::connect(address).await.expect("connect");
+        let (accepted, peer) = listener.accept().await.expect("accept");
+        let current = || {
+            let name = SockRef::from(&accepted).tcp_congestion().expect("name");
+            String::from_utf8_lossy(&name)
+                .trim_end_matches('\0')
+                .to_owned()
+        };
+        let choose = |congestion| {
+            let options = AcceptedSocketOptions {
+                congestion,
+                ..Default::default()
+            };
+            configure_accepted_socket(&accepted, &options, peer).expect("still served");
+        };
+        choose(Some("reno"));
+        assert_eq!(current(), "reno");
+        for kept in [Some("no-such-control"), None] {
+            choose(kept);
+            assert_eq!(current(), "reno", "a refusal changes nothing");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_silent_caller_is_asked_whether_it_is_still_there() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        for (name, asked) in [("consumer", true), ("device", false)] {
+            let _client = TcpStream::connect(address).await.expect("connect");
+            let (stream, peer) = listener.accept().await.expect("accept");
+            let options = AcceptedSocketOptions {
+                listener: Some(name),
+                ..AcceptedSocketOptions::default()
+            };
+            configure_accepted_socket(&stream, &options, peer).expect("configured");
+            assert_eq!(SockRef::from(&stream).keepalive().expect("read"), asked);
+        }
+    }
+
     #[tokio::test]
     async fn accepted_socket_send_buffer_option_is_observed_after_accept() {
         let listener = TcpListener::bind(("127.0.0.1", 0))
@@ -2099,7 +2410,10 @@ mod tests {
                 listener: None,
                 capacity: ListenerCapacity::default(),
                 turnover: None,
+                strangers_make_room: false,
                 stop_accepting: None,
+                congestion: None,
+                tcp_start: TcpStart::default(),
             },
         ));
 
@@ -2152,7 +2466,10 @@ mod tests {
                 listener: None,
                 capacity: ListenerCapacity::default(),
                 turnover: None,
+                strangers_make_room: false,
                 stop_accepting: None,
+                congestion: None,
+                tcp_start: TcpStart::default(),
             },
         ));
 
@@ -2217,7 +2534,10 @@ mod tests {
                     ..ListenerCapacity::default()
                 },
                 turnover: None,
+                strangers_make_room: false,
                 stop_accepting: None,
+                congestion: None,
+                tcp_start: TcpStart::default(),
             },
         ));
 
@@ -2283,7 +2603,10 @@ mod tests {
                 listener: None,
                 capacity: ListenerCapacity::default(),
                 turnover: None,
+                strangers_make_room: false,
                 stop_accepting: None,
+                congestion: None,
+                tcp_start: TcpStart::default(),
             },
         ));
 

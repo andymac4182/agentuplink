@@ -122,7 +122,7 @@ impl LateFixture {
         for stream_id in [STREAM_A, STREAM_B] {
             session.streams.insert(
                 stream_id,
-                M2Stream {
+                Box::new(M2Stream {
                     credit_held: false,
                     open_message_id: format!("late-open-{stream_id}"),
                     operation_id: operation_id(stream_id),
@@ -139,6 +139,7 @@ impl LateFixture {
                     late_response_records: 0,
                     send_bytes: 0,
                     receive_bytes: 0,
+                    opened_at: Instant::now(),
                     authorized_until: Some(Instant::now() + StdDuration::from_secs(60)),
                     consumer_expires_at: now + Duration::minutes(10),
                     challenge_id: None,
@@ -160,7 +161,7 @@ impl LateFixture {
                     authorization_failure_code: None,
                     http: None,
                     open_refusal: Default::default(),
-                },
+                }),
             );
         }
         Self {

@@ -40,12 +40,16 @@ use axum::{
     routing::get,
 };
 use tokio::sync::Semaphore;
+use tunnel_tcp_start::TcpStart;
 
 use crate::{
     RelayHandle,
     body_zstd::{HopOutcome, SessionOutcome, StreamOutcome},
     health::ReadinessChecks,
-    http::exit_wait::{ExitWaitTotals, WaitOutcome},
+    http::{
+        call_line::{LineOutcome, LineTotals},
+        exit_wait::{ExitWaitTotals, WaitOutcome},
+    },
     peer_runtime::PeerRuntime,
     peer_transport_diagnostics::cells::{LabelTable, bump, read},
 };
@@ -353,6 +357,8 @@ pub(crate) struct MetricsInput<'a> {
     pub(crate) late_resets: u64,
     /// Proxy calls that found their exit full (M6-C829).
     pub(crate) exit_waits: ExitWaitTotals,
+    /// Calls that found the relay full (M6-C942).
+    pub(crate) call_waits: LineTotals,
     /// Process-wide body compression work.
     pub(crate) body_zstd: tunnel_http_bridge::BodyZstdTotals,
     /// Why sessions, streams and relay hops use it or not.
@@ -367,6 +373,8 @@ pub(crate) struct MetricsInput<'a> {
     pub(crate) actor_load: crate::actor::ActorLoadSnapshot,
     /// The public listeners' pressure and turnover (M6-C193).
     pub(crate) listeners: Vec<tunnel_transport::ListenerFairnessSnapshot>,
+    /// `None` unless `device_tcp_slow_start = "until-loss"`.
+    pub(crate) tcp_start: Option<tunnel_tcp_start::Snapshot>,
     /// A cluster relay's required peer routes and liveness beacon counters
     /// (task row E1-14); `None` on a relay without peer readiness.
     pub(crate) peer_routes: Option<PeerRouteMetrics>,
@@ -416,7 +424,7 @@ fn render_listener_fairness(
         .iter()
         .filter_map(|listener| listener_label(listener.listener).map(|label| (label, listener)))
         .collect();
-    let families: [ListenerFamily; 5] = [
+    let families: [ListenerFamily; 7] = [
         (
             "tunnel_relay_listener_under_pressure",
             "gauge",
@@ -446,6 +454,18 @@ fn render_listener_fairness(
             "counter",
             "Served keep-alive connections closed after a response to turn their permit over while the listener was under pressure (M6-C193).",
             |listener| listener.recycled,
+        ),
+        (
+            "tunnel_relay_listener_made_room_total",
+            "counter",
+            "Connections closed for a new one on a full public listener before they had shown who they are from (M6-C946).",
+            |listener| listener.made_room,
+        ),
+        (
+            "tunnel_relay_listener_untaken_answers_total",
+            "counter",
+            "Connections closed on the full public listener with an answer that the client had stopped taking, such as a paused download (M6-C946).",
+            |listener| listener.untaken_answers,
         ),
     ];
     for (name, kind, help, value) in families {
@@ -627,6 +647,28 @@ fn render_certificates(out: &mut Writer) {
     }
 }
 
+/// Calls that found the relay full.  Each ends with one `outcome`.
+fn render_call_waits(out: &mut Writer, waits: &LineTotals) {
+    gauge(
+        out,
+        "tunnel_relay_call_wait_current",
+        "Calls waiting for one of this relay's places now.",
+        waits.current,
+    );
+    out.family(
+        "tunnel_relay_call_wait_total",
+        "counter",
+        "Calls that found this relay full, by how the wait ended.",
+    );
+    for (outcome, total) in LineOutcome::ALL.into_iter().zip(waits.outcomes) {
+        out.sample(
+            "tunnel_relay_call_wait_total",
+            &[("outcome", outcome.label())],
+            total,
+        );
+    }
+}
+
 /// Proxy calls that found their exit full.  Each ends with one `outcome`.
 /// The histogram leaves out calls that were refused without a wait.
 fn render_exit_waits(out: &mut Writer, waits: &ExitWaitTotals) {
@@ -800,6 +842,52 @@ fn render_rotation_freeze_times(out: &mut Writer, times: &crate::actor::Rotation
             total.count,
         );
     }
+}
+
+/// What `device_tcp_slow_start = "until-loss"` did to accepted device sockets.
+fn render_tcp_start(out: &mut Writer, counts: &tunnel_tcp_start::Snapshot) {
+    let name = "tunnel_relay_tcp_start_total";
+    out.family(
+        name,
+        "counter",
+        "New TCP device sockets by what the slow start check decided: reno, or why the socket was left alone.",
+    );
+    for (result, count) in counts.results {
+        out.sample(name, &[("result", result)], count);
+    }
+    let name = "tunnel_relay_tcp_start_handover_total";
+    out.family(
+        name,
+        "counter",
+        "TCP device sockets that went from Reno back to CUBIC, by reason.",
+    );
+    for (reason, count) in counts.handovers {
+        out.sample(name, &[("reason", reason)], count);
+    }
+    counter(
+        out,
+        "tunnel_relay_tcp_start_undo_total",
+        "Losses that the kernel took back while a TCP device socket was on Reno.",
+        counts.undos,
+    );
+    gauge(
+        out,
+        "tunnel_relay_tcp_start_active",
+        "TCP device sockets on Reno now.",
+        counts.active,
+    );
+    counter(
+        out,
+        "tunnel_relay_tcp_start_lookup_failed_total",
+        "Failed reads of a TCP device socket's state.",
+        counts.lookups_failed,
+    );
+    counter(
+        out,
+        "tunnel_relay_tcp_start_set_failed_total",
+        "Failed changes of a TCP device socket's algorithm.",
+        counts.sets_failed,
+    );
 }
 
 /// Body compression. Byte totals are for the whole process only: a pair for
@@ -1225,6 +1313,30 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
         "Authority maintenance rounds currently in flight.",
         load.maintenance_in_flight,
     );
+    counter(
+        &mut out,
+        "tunnel_relay_actor_pauses_total",
+        "Policy/maintenance ticks that came at least 5 s late, because the relay or its computer stood still.",
+        load.pauses,
+    );
+    gauge(
+        &mut out,
+        "tunnel_relay_actor_longest_pause_milliseconds",
+        "The longest such delay since the relay started, in milliseconds.",
+        load.longest_pause_millis,
+    );
+    counter(
+        &mut out,
+        "tunnel_relay_actor_stream_renewals_unanswered_total",
+        "Renewals of an open stream's permission whose first read got no answer from the authority.",
+        load.renewals_unanswered,
+    );
+    counter(
+        &mut out,
+        "tunnel_relay_actor_stream_renewals_answered_late_total",
+        "Unanswered renewals for which a repeated read got the grant or a refusal in time; the others ended their stream for want of an answer.",
+        load.renewals_answered_late,
+    );
 
     render_listener_fairness(&mut out, &input.listeners);
 
@@ -1444,6 +1556,10 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
     }
 
     render_exit_waits(&mut out, &input.exit_waits);
+    render_call_waits(&mut out, &input.call_waits);
+    if let Some(tcp_start) = &input.tcp_start {
+        render_tcp_start(&mut out, tcp_start);
+    }
     render_body_zstd(&mut out, &input.body_zstd, &input.body_zstd_outcomes);
     render_rotation_freeze_hold(&mut out, &snapshot.rotation_freeze_hold);
     render_warm_candidates(&mut out, &snapshot.warm_candidates);
@@ -1546,6 +1662,7 @@ struct MetricsState {
     handle: RelayHandle,
     peer: Option<Arc<PeerRuntime>>,
     checks: ReadinessChecks,
+    tcp_start: TcpStart,
     scrape: Arc<Semaphore>,
 }
 
@@ -1554,6 +1671,7 @@ pub(crate) fn router(
     handle: RelayHandle,
     peer: Option<Arc<PeerRuntime>>,
     checks: ReadinessChecks,
+    tcp_start: TcpStart,
 ) -> Router {
     Router::new()
         .route("/metrics", get(scrape))
@@ -1561,6 +1679,7 @@ pub(crate) fn router(
             handle,
             peer,
             checks,
+            tcp_start,
             scrape: Arc::new(Semaphore::new(1)),
         })
 }
@@ -1627,6 +1746,11 @@ async fn scrape(State(state): State<MetricsState>) -> Response {
         snapshot: &snapshot,
         local_proxy: state.handle.http_forward_diagnostics().local_proxy_totals(),
         late_resets: state.handle.http_forward_diagnostics().late_resets(),
+        call_waits: state
+            .handle
+            .http_forward_diagnostics()
+            .call_waits()
+            .totals(),
         exit_waits: state
             .handle
             .http_forward_diagnostics()
@@ -1640,6 +1764,10 @@ async fn scrape(State(state): State<MetricsState>) -> Response {
         public_refusals: public_refusals(),
         actor_load: state.handle.actor_load(),
         listeners: tunnel_transport::listener_fairness(),
+        tcp_start: state
+            .tcp_start
+            .is_configured()
+            .then(|| state.tcp_start.snapshot()),
         peer_routes,
     });
     #[cfg(feature = "t3-connect")]

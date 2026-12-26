@@ -13,6 +13,7 @@ mod actor;
 mod authority_readiness;
 mod body_zstd;
 pub mod build_identity;
+mod busy;
 pub mod catalog_changes;
 pub mod certificate_expiry;
 mod clock_offset;
@@ -46,6 +47,7 @@ mod round_trip;
 pub mod routing;
 mod runtime;
 pub mod session_threads;
+mod silence;
 pub mod startup;
 mod wire;
 
@@ -155,6 +157,9 @@ pub const HTTP_FORWARD_SERVICE_TYPE: &str = "http-forward";
 /// The grant operation (and consumer token scope) for an `http-forward/1`
 /// export.
 pub const HTTP_FORWARD_OPERATION: &str = "http:invoke";
+/// The grant operation (and consumer token scope) for opening connections
+/// through an `http-proxy-v1` export that allows it (docs/connect.md).
+pub const HTTP_CONNECT_OPERATION: &str = "http:connect";
 /// The catalog service type of a filesystem export.
 pub const FS_SERVICE_TYPE: &str = "fs";
 /// The grant operation and consumer token scope that admit a filesystem

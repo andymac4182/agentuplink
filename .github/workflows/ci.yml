@@ -265,17 +265,14 @@ jobs:
         run: |
           set -euo pipefail
           cargo +1.100.1 run --locked -p tunnel-exit-node -- config check --config examples/m1-client.toml
-          cargo +1.100.1 run --locked -p tunnel-exit-node -- check-config examples/client.toml
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             # The relay refuses to start off Unix (task row M6-C83); the
             # relay examples are validated on the Linux and macOS jobs.
             exit 0
           fi
-          cargo +1.100.1 run --locked -p tunnel-relay -- check-config examples/relay.toml
           # Dry-run every runnable serving example with the ServeConfig that
-          # `serve --config` itself constructs. The legacy `check-config` above
-          # parses a different type and cannot validate a serving document, so
-          # without this step an example that fails relay startup ships green.
+          # `serve --config` itself constructs. Without this step an example that
+          # fails relay startup ships green.
           # `serving_examples_are_exactly_the_files_the_ci_dry_run_glob_expands`
           # in crates/tunnel-relay/tests/example_configs.rs keeps this glob and
           # the classified serving examples in step.

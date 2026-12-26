@@ -30,7 +30,7 @@ use super::{
     wire,
 };
 use crate::{
-    actor::{ControlOutbound, DataOutbound, HttpRoute, RelayHandle, SessionKey},
+    actor::{ControlOutbound, DataOutbound, HttpOpening, HttpRoute, RelayHandle, SessionKey},
     body_zstd::StreamOutcome,
     config::RelayLimits,
     runtime::RotationFreezeHoldSnapshot,
@@ -395,7 +395,11 @@ async fn a_group_call_moves_to_another_exit_when_its_exit_recovers() {
         service_id: stage.service,
         service_type: crate::HTTP_FORWARD_SERVICE_TYPE.to_owned(),
         display_name: "exit-wait group".to_owned(),
-        capabilities: super::exit_node_group::group_capabilities(group)[0].clone(),
+        capabilities: super::exit_node_group::group_capabilities(
+            group,
+            super::exit_node_group::Ask::Http,
+        )[0]
+        .clone(),
         version: 2,
         active: true,
     };
@@ -500,7 +504,7 @@ async fn fill_hold(stage: &Stage) -> Vec<JoinHandle<()>> {
             let handle = stage.handle.clone();
             let (consumer, grant) = (consumer.clone(), grant.clone());
             tokio::spawn(async move {
-                let route = HttpRoute::Forwarded(format!("held-{index}"));
+                let route = HttpRoute::Forwarded(format!("held-{index}"), HttpOpening::Ordinary);
                 let expires = Utc::now() + ChronoDuration::minutes(1);
                 let _ = handle
                     .open_http_stream(consumer, device, service, grant, expires, route, false)

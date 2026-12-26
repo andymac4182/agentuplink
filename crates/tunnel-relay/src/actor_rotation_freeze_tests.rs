@@ -147,6 +147,7 @@ fn fixture_stream(
         late_response_records: 0,
         send_bytes: 0,
         receive_bytes: 0,
+        opened_at: Instant::now(),
         authorized_until: Some(Instant::now() + StdDuration::from_secs(60)),
         consumer_expires_at,
         challenge_id: None,
@@ -320,7 +321,7 @@ impl FreezeFixture {
         session.next_stream_id = STREAM_ID + 1;
         session.streams.insert(
             STREAM_ID,
-            fixture_stream(
+            Box::new(fixture_stream(
                 STREAM_ID,
                 OPEN_MESSAGE_ID,
                 OPERATION_ID,
@@ -329,7 +330,7 @@ impl FreezeFixture {
                 &grant,
                 consumer_expires_at,
                 open_pending,
-            ),
+            )),
         );
         Self {
             actor,
@@ -380,7 +381,7 @@ impl FreezeFixture {
             .get_mut(&self.key.scope())
             .expect("fixture session");
         session.next_stream_id = session.next_stream_id.max(stream_id + 1);
-        session.streams.insert(stream_id, stream);
+        session.streams.insert(stream_id, Box::new(stream));
     }
 
     fn stream(&self) -> &M2Stream {
@@ -776,7 +777,6 @@ impl FreezeFixture {
             grant_revision: self.grant.revision,
             received_at: Instant::now(),
             lifetime: StdDuration::from_secs(30),
-            renewal: false,
         };
         self.actor.finish_device_challenge(
             self.key.clone(),
@@ -3555,7 +3555,7 @@ async fn http_budget_wait_is_bounded_and_cancelled_with_the_stream() {
 }
 
 /// A piece of an upload waits at its call while enough of it is queued for
-/// the exit; a small write of any call goes on (M6-C931).
+/// the exit; a small write of any call goes on (M6-C948).
 #[tokio::test]
 async fn an_upload_leaves_the_way_to_the_exit_free_for_small_writes() {
     use super::http_stream::BULK_QUEUE_BYTES;
@@ -3696,7 +3696,7 @@ async fn http_freeze_is_republished_only_on_its_own_sessions_transition() {
     let unrelated = super::DeviceScope::new(Uuid::from_u128(9_001), Uuid::from_u128(9_002));
 
     let inbound = super::Command::InboundData {
-        carrier: fixture.old_carrier.clone(),
+        carrier: fixture.old_carrier.clone().into(),
         prepared: super::prepare_carrier_data([]),
     };
     assert_eq!(
@@ -5449,7 +5449,6 @@ async fn a_unary_echo_invalidated_before_dispatch_is_reset_and_forgotten() {
         grant_revision: fixture.grant.revision,
         received_at: Instant::now(),
         lifetime: StdDuration::from_secs(30),
-        renewal: false,
     };
     if let Some(pending) = fixture
         .actor
@@ -5901,7 +5900,6 @@ async fn e1_27_a_deferred_fin_keeps_the_offer_only_if_it_is_published() {
                     grant_revision: fixture.grant.revision,
                     received_at: Instant::now(),
                     lifetime: StdDuration::from_secs(2),
-                    renewal: false,
                 },
                 result,
             );
@@ -6350,7 +6348,6 @@ impl FreezeFixture {
                 .checked_sub(age)
                 .expect("the host clock has run longer than the simulated freeze"),
             lifetime,
-            renewal: false,
         }
     }
 
@@ -6401,7 +6398,7 @@ impl FreezeFixture {
                 result,
             } = command
             {
-                return (key, challenge, *result);
+                return (key, *challenge, *result);
             }
         }
     }

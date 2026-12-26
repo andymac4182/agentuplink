@@ -1686,6 +1686,9 @@ struct ProductionRelay {
     device_socket_diagnostics: Option<AcceptedSocketDiagnostics>,
     peer_refresh_cancel: CancellationToken,
     peer_refresh: Option<JoinHandle<()>>,
+    /// Taken by each pass of `peer_refresh`, and by a gate that needs none
+    /// meanwhile ([`ProductionRelay::hold_peer_refresh`]).
+    peer_refresh_turn: Arc<tokio::sync::Semaphore>,
     /// This relay's live peer-key rotation coordinator (M8-C45).  Every
     /// production fixture relay serves and dials through a replaceable
     /// identity slot, exactly as `tunnel-relay serve` does, so any of them can
@@ -1902,6 +1905,15 @@ pub(crate) fn require_peer_fault_stage(
 }
 
 impl ProductionRelay {
+    /// Let no readiness pass of this relay run until the answer is dropped.
+    /// One that is under way ends first.
+    async fn hold_peer_refresh(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.peer_refresh_turn)
+            .acquire_owned()
+            .await
+            .map_err(|error| HarnessError::Process(format!("holding the peer refresh: {error}")))
+    }
+
     fn consumer_addr(&self) -> Result<SocketAddr> {
         self.running
             .as_ref()
@@ -2737,6 +2749,7 @@ impl ProductionCluster {
                 Arc::clone(&relay.peer_runtime),
                 relay.node_id.clone(),
                 relay.peer_capacity,
+                Arc::clone(&relay.peer_refresh_turn),
                 FIXTURE_PEER_REFRESH_INTERVAL,
                 cancel.clone(),
             ));
@@ -6441,6 +6454,9 @@ async fn start_relay(
         device_bind,
         device_masque: harness.device_masque,
         device_masque_congestion: Default::default(),
+        device_tcp_congestion: Default::default(),
+        device_follow_network: false,
+        device_tcp_slow_start: Default::default(),
         cloudfront: None,
         oidc_issuer: harness.oidc.issuer.clone(),
         oidc_audience: vec![harness.oidc.audience.clone()],
@@ -6475,13 +6491,18 @@ async fn start_relay(
         },
         max_streams_per_device: tunnel_relay::RelayLimits::default().max_streams_per_device,
         max_pending_operations: tunnel_relay::RelayLimits::default().max_pending_operations,
+        max_waiting_calls: tunnel_relay::RelayLimits::default().max_waiting_calls,
         max_waiting_per_exit: None,
         exit_wait_ms: None,
         new_call_reserve: None,
         share_exit_between_callers: None,
+        exit_groups: Default::default(),
+        exit_group_list_ms: 0,
+        exit_group_move: false,
         max_queue_messages: tunnel_relay::RelayLimits::default().max_queue_messages,
         http_window_kib: harness.http_window_kib,
         http_open_reservations: false,
+        http_open_renew: false,
         http_window_large_pool: false,
         http_wide_credit_mib: tunnel_relay::DEFAULT_HTTP_WIDE_CREDIT_MIB,
         http_open_profile: Default::default(),
@@ -6489,6 +6510,8 @@ async fn start_relay(
         http_body_zstd: tunnel_relay::RelayLimits::default().http_body_zstd,
         // Except that every exit here is near.
         http_body_zstd_min_rtt_ms: 0,
+        // And that a test machine is often busy.
+        http_body_zstd_max_busy_percent: 100,
         rotation: harness.rotation_config(),
         cluster: Some(cluster_config),
         recovery: None,
@@ -6574,6 +6597,7 @@ async fn start_relay(
             ListenerSocketOptions {
                 device_masque: config.device_masque,
                 device_masque_congestion: config.device_masque_congestion,
+                device_follow_network: config.device_follow_network,
                 device_masque_restart: None,
                 cloudfront: None,
                 consumer: AcceptedSocketOptions {
@@ -6582,7 +6606,10 @@ async fn start_relay(
                     listener: None,
                     capacity: Default::default(),
                     turnover: None,
+                    strangers_make_room: false,
                     stop_accepting: None,
+                    congestion: None,
+                    tcp_start: Default::default(),
                 },
                 device: AcceptedSocketOptions {
                     send_buffer_bytes: harness.device_send_buffer_bytes,
@@ -6590,7 +6617,10 @@ async fn start_relay(
                     listener: None,
                     capacity: Default::default(),
                     turnover: None,
+                    strangers_make_room: false,
                     stop_accepting: None,
+                    congestion: None,
+                    tcp_start: Default::default(),
                 },
                 consumer_upgrade_barrier,
                 consumer_peer_admission_barrier,
@@ -6640,6 +6670,7 @@ async fn start_relay(
         device_socket_diagnostics,
         peer_refresh_cancel: CancellationToken::new(),
         peer_refresh: None,
+        peer_refresh_turn: Arc::new(tokio::sync::Semaphore::new(1)),
         rekey,
         liveness,
         departure_barrier,
@@ -7173,6 +7204,7 @@ async fn peer_refresh_loop(
     peer: Arc<PeerRuntime>,
     local_node_id: String,
     configured_capacity: usize,
+    turn: Arc<tokio::sync::Semaphore>,
     interval: Duration,
     shutdown: CancellationToken,
 ) {
@@ -7182,6 +7214,10 @@ async fn peer_refresh_loop(
         tokio::select! {
             _ = shutdown.cancelled() => break,
             _ = ticker.tick() => {
+                let _turn = tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    turn = turn.acquire() => turn,
+                };
                 // Pin publication is driven by verified membership invalidation
                 // above.  Avoid refreshing it here so a focused key-revocation
                 // fixture can hold an explicit withdrawal until restoration;

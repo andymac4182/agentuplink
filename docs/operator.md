@@ -300,7 +300,7 @@ $ export PATH="$PWD/bin:$PATH"
 $ tunnel-exit-node --version
 tunnel-exit-node 0.1.0
 $ tunnel-relay --help
-Usage: tunnel-relay [--help | --version | check-config [PATH] | check-serve-config --config PATH | check-credentials --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH ... | rebuild-exit-node-group-index --config PATH --writers-stopped | recheck-devices --config PATH | serve --config PATH | demo-enrollment --settings PATH]
+Usage: tunnel-relay [--help | --version | check-serve-config --config PATH | check-credentials --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH ... | rebuild-exit-node-group-index --config PATH --writers-stopped | recheck-devices --config PATH | serve --config PATH | demo-enrollment --settings PATH]
 ```
 
 `tunnel-relay` has no `--version`; use `PROVENANCE.txt`.
@@ -555,6 +555,12 @@ filesystem route uses its contract's codes (`UNAUTHENTICATED`,
 which check failed. The relay's log does: one `consumer request refused` line
 per refusal, naming the route and the stage (section 5, M6-C52). The project
 ships no issuer and no token tool.
+
+The relay checks a token's signature, issuer, audience and expiry before the
+request takes one of its places (M6-C944). So on a full relay a request without a
+valid token still gets `401`, and only a valid one gets `429 ADMISSION_LIMIT`.
+Whether the user is known and the token has the route's scope needs the catalog,
+so that is said only to a request with a place.
 
 Keep private keys owner-only and outside source control. Use separate CAs for
 server identity, device clients and cluster peers
@@ -852,9 +858,9 @@ tested; the Redis durability settings the design needs are in
 When `serve`, `activate-first-incarnation`, `provision-catalog`,
 `recovery-observe` or `recover` cannot open Redis, the error names where and
 how it failed, in fixed words only (M6-C72): `Redis catalog connection failed;
-stage=STAGE [lane=N/6] class=CLASS`. It never prints the URL, a host name, a
-password or text from Redis. The relay opens one connection and then six lane
-connections; `lane=` appears only when a lane failed, so `lane=3/6` means the
+stage=STAGE [lane=N/10] class=CLASS`. It never prints the URL, a host name, a
+password or text from Redis. The relay opens one connection and then ten lane
+connections; `lane=` appears only when a lane failed, so `lane=3/10` means the
 first connection and two lanes worked. `stage` is one of `tls_setup`,
 `connection_establishment` (DNS, TCP, TLS handshake and `AUTH`), `ping`,
 `primary_identity` (`INFO server`), `authority_profile` or
@@ -1401,8 +1407,9 @@ a saturated host (M6-C182) and raised other users' latency about 17×
 client must wait at least the refusal's `retry_after_ms` (or `Retry-After`,
 in seconds) before its next attempt. The shipped clients: `tunnel-exit-node
 connect` treats a `CONNECTION_LIMIT` refusal of its WebSocket upgrade as a
-retryable transport failure and never retries sooner than the hint (it floors
-its own backoff at `retry_after_ms`, capped at 300 s; since M7-C176 it reads `Retry-After` as digits only and takes a body's code from either a flat `code` or the filesystem contract's `error.code`, so a contract-shaped `503` such as `ROTATION_FREEZE` is never mistaken for a connection limit). The Rust demo clients
+retryable transport failure and never retries sooner than the hint (it adds
+its own backoff to `retry_after_ms`, which it caps at 300 s, so that everyone
+who was refused at once comes back spread out; since M7-C176 it reads `Retry-After` as digits only and takes a body's code from either a flat `code` or the filesystem contract's `error.code`, so a contract-shaped `503` such as `ROTATION_FREEZE` is never mistaken for a connection limit). The Rust demo clients
 (`mcp-demo-client`, `acp-demo-client`) have no retry loop of their own: a
 refusal ends the demo with an error. The TypeScript
 client (`packages/client`) retries nothing itself; since M6-C200 it reports
@@ -1423,13 +1430,7 @@ between half and all of `listener_turnover_max_age_seconds` (default 10,
 No response or upgraded connection is cut. Each connection's age limit is
 drawn between 50% and 100% of `listener_turnover_max_age_seconds`, so
 connections are recycled continuously rather than in bursts. A connection over
-the limit first waits up to 500 ms for a freed permit before it is refused, so
-the freed permit goes to a client that was waiting. That wait also slows a
-flood that ignores `retry_after_ms`: beyond about `2 x
-listener_refusal_margin` new connections a second, excess connections wait in
-the kernel backlog and can time out connecting instead of getting the `503`.
-Limit connections per source at the edge (deploy-fly.md section 1) or raise
-`listener_refusal_margin` if that matters to you. Clients must therefore expect a
+the limit waits for a freed permit, see below. Clients must therefore expect a
 keep-alive connection to be closed after a complete response while the relay
 is busy, and reconnect; every HTTP client library does. The device listener
 never does this. Outside pressure nothing changes. This bounds how long a
@@ -1439,14 +1440,54 @@ The consumer listener also resumes TLS 1.3 sessions (stateless tickets, no
 early data) unless `consumer_tls_client_ca` is set, so these reconnects are
 cheaper for clients that resume.
 
+A connection without work is closed too while the listener is full, once it had
+none for `listener_turnover_max_age_seconds` (M6-C945). Work is a request that is
+being answered, an answer that waits for its own source, such as a quiet event
+stream, or an answer of which the client takes at least 16 KiB in that time.
+
+**Who gives way first (M6-C946).** A connection that arrives at a full listener
+gets a place in this order:
+
+1. The place of a connection that hasn't shown yet who it is from. On the
+   consumer listener a request with a valid token shows it, on the device
+   listener a client certificate. Such a connection is closed at once, but never
+   within two seconds of the start of its handshake, or half a second while 256
+   wait. The address with the most of them gives way first, and of these the
+   oldest. An IPv6 address counts as its /64.
+2. On the consumer listener, the place of a connection without work, as above.
+3. There too, the place of a caller with a valid token whose client has stopped
+   taking an answer, such as a paused download. That happens only once no new
+   connection has got a place for three times
+   `listener_turnover_max_age_seconds`, 30 s by default. The download ends early
+   then.
+
+`tunnel_relay_listener_made_room_total{listener}` counts the first, and
+`tunnel_relay_listener_untaken_answers_total{listener}` the answers that ended
+early. To give paused downloads longer, raise
+`listener_turnover_max_age_seconds`. If a listener is often full, raise
+`listener_max_connections`. While it has room, nothing is closed for any of this.
+
+Until a place is free a new connection waits, 10 seconds at most and 256 at one
+time on each listener. A free place goes to the address that holds and waits for
+the fewest. If callers with valid tokens, or devices, hold every place and none
+comes free, `503 CONNECTION_LIMIT` follows after half a second or more.
+
+Each new connection costs a handshake, so while thousands a second arrive calls
+are slower: with a relay on two cores a typical one took 53 ms in place of 4.
+
+The relay goes by the address that it sees. Behind a proxy or a content network
+that is the front's own address, and callers of one office or mobile network
+share one too. They then have no better place than any other from there. So let
+the front limit connections for each client itself.
+
 **Open-file limit (M6-C155).** The two public TCP listeners can hold
 `2 x (listener_max_connections + listener_refusal_margin)` sockets
-(160 with the defaults). The startup check also reserves
+(160 with the defaults), and each 256 more that wait for a place. The startup check also reserves
 `2 x max_devices + 8` for upgraded sockets, including scheduled replacements.
-At the default 1,024 devices this adds 2,056, for a total of **2,216**.
+At the default 1,024 devices this adds 2,056, for a total of **2,728**.
 Enabling MASQUE adds one shared QUIC socket. Each of its HTTP/2 connections
 keeps a place in the device TCP pool, or one of its device's, until it is
-closed. The default warning threshold becomes **2,217**. `[public]` adds 4,096
+closed. The default warning threshold becomes **2,729**. `[public]` adds 4,096
 connections for its listener and as many for `[public.connect] bind`; its
 devices are among `max_devices`. A relay for public addresses alone counts only
 these and its devices, **6,152** with the defaults.
@@ -1771,7 +1812,9 @@ Every setting follows from how the binaries stop and reconnect
   (measured by the M6-C23 review: exit `7` after 60.7 s). A relay with the
   M6-C68 fix ends such a session within 30 s of the device's last frame
   (section 3.1), inside the client's 60 s `OWNER_BUSY` window, so the client
-  reconnects without exiting. The unit settings stay, because they are what
+  reconnects without exiting. Since LOSS-09 a client that has served in this
+  process does not exit over `OWNER_BUSY` at all; it asks less often after
+  60 s of refusals. The unit settings stay, because they are what
   keeps the state visible and self-healing wherever the relay does not let
   go in time -- an older relay, or a device attached through a non-owner
   cluster relay (not yet covered): a restart cannot help while the relay
@@ -1811,6 +1854,48 @@ listener now requires ML-DSA-65 for every certificate in its chain, where a
 relay built before that accepted RSA and ECDSA. Without this check the first
 sign is a relay that exits on every start. `check-serve-config` does not
 cover it, because it reads no credential.
+
+**Save the settings for cloud machines once more (T3C-61).** This is only for a
+tenant whose admin set up [cloud machines](cloud-machines.md) before providers
+described their own sizes. After the machine manager's upgrade nobody of that
+tenant can start a new machine until an admin opens **Machines and limits** in
+T3 Code's settings, looks at the sizes and presses **Save**, or sends the
+settings again with `PUT /v1/machine-settings`. Until then the apps say so, and
+the call that starts a machine answers `settings_outdated`. Machines that exist
+go on, and can be paused, resumed and deleted. Upgrade the apps too: an older
+one that asks for a size of a name that is gone gets `size_gone`.
+
+**Look for settings that no longer load (M6-C899).** A relay or an exit node
+whose file still has one of these refuses to start. Before step 1 run the
+**new** binaries' `tunnel-relay check-serve-config --config PATH` on the relay
+host and `tunnel-exit-node config check --config PATH` on each device host;
+both refuse such a file and change nothing.
+
+- `subscribe_ms`, in an exit node's `[exports.ID.acp.deadlines]`: set
+  `connection_subscribe_ms` and `session_subscribe_ms` to its value. The error
+  gives the line and not the name.
+- The commands `tunnel-relay check-config` and `tunnel-exit-node check-config`
+  are gone from both programs. The two commands above check the files that are
+  used; `tunnel-authority check-config` stays.
+- 23 second names in a relay's `[cluster]`. The error gives the name:
+
+| Set this | It no longer loads as |
+|---|---|
+| `peer_bind` | `peer_udp_bind`, `private_peer_bind` |
+| `peer_tls_cert_chain` | `peer_cert_chain` |
+| `peer_tls_private_key` | `peer_private_key` |
+| `peer_tls_client_ca` | `peer_client_ca` |
+| `membership_signer_public_key_path` | `membership_signer_public_key`, `membership_public_key_path` |
+| `membership_signer_key_id` | `membership_signer_public_key_id`, `membership_publisher_key_id` |
+| `membership_signer_trust_path` | `membership_signer_trust_bundle`, `membership_signer_trust_bundle_path`, `membership_trust_bundle_path` |
+| `checkpoint_authority_endpoint` | `checkpoint_authority_url` |
+| `checkpoint_authority_trust_path` | `checkpoint_authority_trust_bundle`, `checkpoint_authority_trust_bundle_path` |
+| `membership_version_state_path` | `membership_state_path`, `membership_version_state_file` |
+| `endpoint_policy` | `private_endpoint_policy`, `signed_endpoint_policy` |
+| `node_id` | `node_identity` |
+| `membership_refresh_seconds` | `membership_refresh_interval_seconds` |
+| `membership_reconcile_seconds` | `membership_revalidation_seconds` |
+| `checkpoint_timeout_seconds` | `checkpoint_request_timeout_seconds` |
 
 1. Stop the service (`systemctl stop`, or `launchctl bootout`). Stopping a
    relay ends the device sessions it owns; the devices back off and
@@ -1872,6 +1957,37 @@ notice data from elsewhere, or edited data, that a Redis which kept running
 loaded at the same number. After any restore into a running Redis, run
 `tunnel-relay recheck-devices` at once (section 2.5). Without it, a device that
 the loaded data has as revoked can stay connected for up to 75 seconds.
+
+**A short gap in Redis (M6-C906).** If Redis is silent, hangs or can't be
+reached for a few seconds, connected devices stay connected and the relay
+confirms them all when Redis answers again. No setting is needed, and it holds
+for one relay and for a group. A Redis that *restarted* must also be accepted,
+which is the next paragraph's subject: a group of relays, and a single one
+without `redis_restart_continuity_seconds`, still refuse it, and their devices
+end.
+
+| While Redis gives no answer | What happens |
+| --- | --- |
+| A connected device | Stays, for a gap of up to about 11 seconds. In a longer one it ends between 11 and 21 seconds after the gap began, and joins again when Redis is back |
+| A new request | Refused with 503 until Redis answers. Nothing is let in without it |
+| An open request or download | Goes on through a gap of about a second. In a longer one it ends, at the latest about 3 seconds after Redis last confirmed it. The device stays |
+| A device that joins, or lost its own connection | Waits until Redis answers |
+| A device with an echo under way, one that is just resuming a lost data connection, or one that is taking over from another session | May end, and joins again |
+
+How long a gap may be, and how soon the next may come, was measured with 20,000
+devices and a Redis 2 ms away: three gaps of 8 and 10 seconds in a row, with
+Redis answering for 12 seconds after each, ended none. A Redis that falls silent
+for 3 seconds again and again, and answers for a third of a second in between,
+leaves no time to renew that many leases: most of the devices end 21 to 30
+seconds after it began.
+
+A device that you revoke while the relay hears nothing gets nothing new. What it
+has open ends within those 3 seconds, and its connection with the first answer,
+usually within a second or two. If no answer comes, the connection ends like any
+other: as a rule 21 seconds after Redis last renewed its lease, and after 30 at
+most. Neither time can be set in `relay.toml`. A program that embeds the relay
+can choose `challenge_interval` (2 seconds, 5 at most), which makes the 3 seconds
+up to 6, and `owner_lease` (30 seconds, 18 at least).
 
 **Redis restarts (one relay, M6-C65).** Redis draws a new run id every time it
 starts, and the namespace is bound to the run it was activated or last
@@ -2195,12 +2311,13 @@ peer-fault series count only what the relay's diagnostics already record.
 | `untried_total{reason}` | Sent plain without trying. `short_body`: the body declares under 512 bytes. `compressed_type`: an image, archive or other compressed format. `short_chunk`: the source gave under 512 bytes at once, as a stream of chat tokens does. `private`: a sign-in, token or key call, an answer with `Set-Cookie`, or a short answer or an event stream with `no-store` |
 | `failures_total{reason}` | Received records that ended their call. `corrupt`: bad content. `header`: a size or ratio limit was broken. `not_negotiated`: the stream had not agreed to compressed records. `local`: this process could not make a decompressor, usually for lack of memory |
 | `sessions_total{outcome}` | New exit sessions: `selected`, `relay_off`, `no_rotation`, `not_offered`, `offered_twice` |
-| `streams_total{outcome}` | HTTP streams this relay opened as owner: `selected`, `not_allowed`, `session_off`, `near_exit` |
-| `hops_total{role,outcome}` | Streams forwarded between relays, at the `ingress` and at the `owner` |
+| `streams_total{outcome}` | HTTP streams this relay opened as owner: `selected`, `not_allowed`, `session_off`, `near_exit`, `busy_relay` |
+| `hops_total{role,outcome}` | Streams forwarded between relays, at the `ingress` and at the `owner`. `busy_relay` at the ingress: it was too busy to ask for compression |
 
 - Byte totals cover the whole process. There is no figure for one tenant or stream, because it would show how well that content compressed. A process that hosts a relay and an exit reports both together.
-- If nothing compresses, read `sessions_total` first (`relay_off` or `not_offered`), then `streams_total` (`not_allowed` means that the service's record refuses it, that the service is not an `http-proxy-v1` one, or that the relay in front of the owner has its switch off; `near_exit` means that the exit is closer than `http_body_zstd_min_rtt_ms`).
+- If nothing compresses, read `sessions_total` first (`relay_off` or `not_offered`), then `streams_total` (`not_allowed` means that the service's record refuses it, that the service is not an `http-proxy-v1` one, or that the relay in front of the owner has its switch off; `near_exit` means that the exit is closer than `http_body_zstd_min_rtt_ms`, and `busy_relay` that the relay was busier than `http_body_zstd_max_busy_percent`).
 - If streams are `selected` and `records_total` still does not move, read `untried_total` and `misses_total`. They say whether the content was too small, already compressed or not worth it. A relay compresses requests, and only at the relay that the client called. Exits compress responses, so for those read the same counts in the exit's status.
+- A steady rise of `busy_relay` means that the relay runs near its limit. Give it more cores or add a relay. The log has a line with the phase `http_body_zstd_busy` for each change, with `busy`.
 - A rising `corrupt`, `header` or `not_negotiated` count means a defective or hostile peer. Its calls fail with `HTTP_BAD_RECORD`. To find it, search the relay log for the phase `http_body_zstd_refused`. Each line has the tenant, device, reason, `role` and `direction`, with the session and stream at the relay that owns the exit, and the `request_id` of a forwarded call. `direction="response"` points at that device's exit; `request` points at the relay in front of the owner. Update or isolate that peer. There is no need to switch the feature off for everyone.
 - The relay writes at most 20 of these lines per reason in 10 seconds, and `suppressed` counts the rest. `AGENT_TUNNEL_HTTP_EXCHANGE_LOG=1` writes every one, and also adds `body_zstd` to each failed-exchange record.
 - An exit that refuses a request record prints `http-body-zstd-refused` on stderr with its session, stream and service, at most 5 lines per session in 10 seconds.

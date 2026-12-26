@@ -9,7 +9,7 @@ Five checks cover the following release requirements.
                 allowlist, provenance (`sources`), and `bans`.  A *list* of
                 licences is not evidence; a policy that rejects an unknown one
                 is.
-  `provenance`  The lockfile and the three patched crates under `vendor/`.
+  `provenance`  The lockfile and the four patched crates under `vendor/`.
                 A registry crate's provenance is its checksum in `Cargo.lock`;
                 a vendored crate's is its `.cargo_vcs_info.json` commit and
                 the licence text actually sitting in the directory.
@@ -70,7 +70,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import heapq
 import json
+import multiprocessing
 import os
 import re
 import shutil
@@ -81,6 +83,7 @@ import time
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -123,10 +126,11 @@ OFFLINE: list[str] = ["--offline"]
 CRATES_FLOOR = 300
 HISTORY_BLOBS_FLOOR = 1500
 
-# The three patched crates. `[patch.crates-io]` in Cargo.toml redirects these
+# The four patched crates. `[patch.crates-io]` in Cargo.toml redirects these
 # to `vendor/`, so their provenance is a vendored directory rather than a
 # registry checksum and has to be checked by hand.
-VENDORED = ("h3", "h3-quinn", "quinn-proto")
+VENDORED = ("h3", "h3-quinn", "quinn-proto", "tungstenite")
+VENDORED_PATHS = {"tungstenite": ""}
 
 # Size cap for a single blob, and exceeding it is a **FAIL**, not a skip.
 #
@@ -240,6 +244,33 @@ SECRET_PATTERNS: dict[str, re.Pattern[bytes]] = {
         rb"[A-Za-z0-9+/]{16,}={0,2})"
     ),
     "jwt": re.compile(rb"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b"),
+}
+
+# Text that every match of a pattern contains, whichever alternative matched.
+# `scan_bytes` looks for it first, because a plain search is many times faster
+# than a pattern that starts with `\b`, and the history holds gigabytes of old
+# versions of one tracker.  A pattern runs in full wherever any of its texts
+# is present.  `--self-test` fails for a pattern without an entry, and for one
+# whose own fixture contains none of its texts.
+SECRET_LITERALS: dict[str, tuple[bytes, ...]] = {
+    "pem-private-key": (_BEGIN,),
+    "aws-access-key-id": (b"AKIA", b"ASIA"),
+    "aws-secret-access-key": (b"aws_secret_access_key",),
+    "github-token": (b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_"),
+    "github-fine-grained-pat": (b"github_pat_",),
+    "gitlab-pat": (b"glpat-",),
+    "slack-token": (b"xoxb-", b"xoxa-", b"xoxp-", b"xoxr-", b"xoxs-"),
+    "google-api-key": (b"AIza",),
+    "anthropic-api-key": (b"sk-ant-",),
+    "openai-api-key": (b"sk-",),
+    "stripe-live-key": (b"k_live_",),
+    "npm-token": (b"npm_",),
+    "pypi-token": (b"pypi-",),
+    "ssh-private-key-body": (_BEGIN,),
+    "url-inline-password": (b"://",),
+    "redis-requirepass": (b"requirepass",),
+    "http-auth-header": (b"uthorization:",),
+    "jwt": (b".eyJ",),
 }
 
 # **What this scanner does NOT cover, stated because "0 findings" is only
@@ -1102,10 +1133,11 @@ def vendored_vcs_verdict(directory: Path, crate: str) -> tuple[str, str | None]:
         return "malformed", (
             f"vendor/{crate}/.cargo_vcs_info.json records no 40-hex sha1 ({sha!r})"
         )
-    if info.get("path_in_vcs") != crate:
+    # A crate at the top of its repository records an empty path.
+    if info.get("path_in_vcs") != VENDORED_PATHS.get(crate, crate):
         return sha, (
             f"vendor/{crate}/.cargo_vcs_info.json names path_in_vcs "
-            f"{info.get('path_in_vcs')!r}, not {crate!r}: it describes another crate"
+            f"{info.get('path_in_vcs')!r}, not {VENDORED_PATHS.get(crate, crate)!r}: it describes another crate"
         )
     return sha, None
 
@@ -1204,6 +1236,8 @@ ALLOWLIST_HITS: dict[int, int] = {}
 def scan_bytes(data: bytes, where: str, path: str, blob: str) -> list[Finding]:
     findings: list[Finding] = []
     for name, pattern in SECRET_PATTERNS.items():
+        if not any(literal in data for literal in SECRET_LITERALS[name]):
+            continue
         for match in pattern.finditer(data):
             raw = match.group(0)
             digest = hashlib.sha256(raw).hexdigest()
@@ -1266,6 +1300,119 @@ def history_floor_verdict(examined: int) -> tuple[bool, str]:
             f"{HISTORY_BLOBS_FLOOR} floor. Check history enumeration."
         )
     return True, f"  history coverage: {examined} blobs (floor {HISTORY_BLOBS_FLOOR})"
+
+
+def scan_blobs(repo: Path, blobs: list[tuple[str, str]]) -> tuple[int, list[Finding]]:
+    """Read `blobs` through one `git cat-file --batch` and scan each."""
+    findings: list[Finding] = []
+    batch = subprocess.Popen(
+        ["git", "cat-file", "--batch"],
+        cwd=str(repo),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
+    assert batch.stdin and batch.stdout
+
+    def read_exactly(count: int) -> bytes:
+        """Read exactly `count` bytes from the batch stream, or raise.
+
+        **Not `stdout.read(count)`.** The first version of this loop opened the
+        pipe with `bufsize=0`, whose `read(n)` is a single syscall and may
+        legitimately return fewer bytes than asked for. A short read left the
+        stream one blob out of step, so the *next* header line parsed as blob
+        content and the scan died with a `ValueError` on a stray hash. A quieter
+        variant of the same bug would have desynchronised without crashing and
+        scanned garbage while reporting a blob count -- a scan that scanned
+        nothing, wearing the size of a scan that scanned everything.
+        """
+        chunks: list[bytes] = []
+        remaining = count
+        while remaining > 0:
+            chunk = batch.stdout.read(remaining)  # type: ignore[union-attr]
+            if not chunk:
+                raise RuntimeError(
+                    f"git cat-file --batch ended {remaining} bytes early; the object "
+                    "stream is out of step and the scan result cannot be trusted"
+                )
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
+    scanned = 0
+    try:
+        for sha, path in blobs:
+            batch.stdin.write((sha + "\n").encode())
+            batch.stdin.flush()
+            header = batch.stdout.readline().decode(errors="replace").split()
+            if len(header) != 3 or header[1] != "blob":
+                raise RuntimeError(
+                    f"unexpected git cat-file header {header!r} for {sha}; refusing to "
+                    "continue rather than scan a desynchronised stream"
+                )
+            data = read_exactly(int(header[2]))
+            read_exactly(1)  # the record's trailing newline
+            scanned += 1
+            findings.extend(scan_bytes(data, "history", path, sha))
+    finally:
+        batch.stdin.close()
+        batch.wait(timeout=60)
+    return scanned, findings
+
+
+def scan_history(
+    repo: Path, blobs: list[tuple[str, str]], sizes: dict[str, int], workers: int | None = None
+) -> tuple[int, list[Finding]]:
+    """Scan every blob, with one process for each processor.
+
+    One process took 12 to 14 minutes in CI once the history held 9.5 GB, most
+    of it old versions of docs/tasks.md, and the job ran out of its time.  A
+    worker that fails or dies raises here: part of a scan is not a scan.
+    """
+    workers = min(workers or os.cpu_count() or 1, len(blobs))
+    if workers <= 1 or "fork" not in multiprocessing.get_all_start_methods():
+        return scan_blobs(repo, blobs)
+    # The largest first, each to the worker with the least to read so far.
+    shares: list[list[tuple[str, str]]] = [[] for _ in range(workers)]
+    loads = [(0, index) for index in range(workers)]
+    for sha, path in sorted(blobs, key=lambda blob: sizes[blob[0]], reverse=True):
+        load, index = heapq.heappop(loads)
+        shares[index].append((sha, path))
+        heapq.heappush(loads, (load + sizes[sha] + 1, index))
+
+    def work(share: list[tuple[str, str]], answer: Any) -> None:
+        ALLOWLIST_HITS.clear()
+        try:
+            scanned, findings = scan_blobs(repo, share)
+            answer.send((None, scanned, [vars(f) for f in findings], dict(ALLOWLIST_HITS)))
+        except Exception as error:  # noqa: BLE001 -- the parent raises it
+            answer.send((f"{type(error).__name__}: {error}", 0, [], {}))
+
+    context = multiprocessing.get_context("fork")
+    running = []
+    for share in shares:
+        ours, theirs = context.Pipe(duplex=False)
+        process = context.Process(target=work, args=(share, theirs))
+        process.start()
+        theirs.close()
+        running.append((process, ours))
+    scanned, found, failures = 0, [], []
+    for process, ours in running:
+        try:
+            failure, count, findings, hits = ours.recv()
+        except EOFError:
+            failure, count, findings, hits = "it ended without an answer", 0, [], {}
+        process.join()
+        if failure:
+            failures.append(failure)
+        scanned += count
+        found.extend(Finding(**finding) for finding in findings)
+        for index, times in hits.items():
+            ALLOWLIST_HITS[index] = ALLOWLIST_HITS.get(index, 0) + times
+    if failures:
+        raise RuntimeError(f"{len(failures)} of {workers} scan workers failed: {failures[0]}")
+    order = {blob: index for index, blob in enumerate(blobs)}
+    found.sort(key=lambda finding: order[(finding.blob, finding.path)])
+    return scanned, found
 
 
 def check_secrets(repo: Path | None = None) -> Result:
@@ -1346,59 +1493,7 @@ def check_secrets(repo: Path | None = None) -> Result:
         result.passed = False
         return result
 
-    findings: list[Finding] = []
-    # Read the blobs in batches through one `git cat-file --batch`.
-    batch = subprocess.Popen(
-        ["git", "cat-file", "--batch"],
-        cwd=str(repo),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-    )
-    assert batch.stdin and batch.stdout
-
-    def read_exactly(count: int) -> bytes:
-        """Read exactly `count` bytes from the batch stream, or raise.
-
-        **Not `stdout.read(count)`.** The first version of this loop opened the
-        pipe with `bufsize=0`, whose `read(n)` is a single syscall and may
-        legitimately return fewer bytes than asked for. A short read left the
-        stream one blob out of step, so the *next* header line parsed as blob
-        content and the scan died with a `ValueError` on a stray hash. A quieter
-        variant of the same bug would have desynchronised without crashing and
-        scanned garbage while reporting a blob count -- a scan that scanned
-        nothing, wearing the size of a scan that scanned everything.
-        """
-        chunks: list[bytes] = []
-        remaining = count
-        while remaining > 0:
-            chunk = batch.stdout.read(remaining)  # type: ignore[union-attr]
-            if not chunk:
-                raise RuntimeError(
-                    f"git cat-file --batch ended {remaining} bytes early; the object "
-                    "stream is out of step and the scan result cannot be trusted"
-                )
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        return b"".join(chunks)
-
-    scanned = 0
-    try:
-        for sha, path in blobs:
-            batch.stdin.write((sha + "\n").encode())
-            batch.stdin.flush()
-            header = batch.stdout.readline().decode(errors="replace").split()
-            if len(header) != 3 or header[1] != "blob":
-                raise RuntimeError(
-                    f"unexpected git cat-file header {header!r} for {sha}; refusing to "
-                    "continue rather than scan a desynchronised stream"
-                )
-            data = read_exactly(int(header[2]))
-            read_exactly(1)  # the record's trailing newline
-            scanned += 1
-            findings.extend(scan_bytes(data, "history", path, sha))
-    finally:
-        batch.stdin.close()
-        batch.wait(timeout=60)
+    scanned, findings = scan_history(repo, blobs, {sha: kinds[sha][1] for sha, _ in blobs})
 
     # The scan reports how many blobs it actually read back, not how many it
     # intended to. These two figures diverging is the symptom of the
@@ -2151,6 +2246,67 @@ def control_secret_patterns_are_not_universal() -> tuple[bool, str]:
         "`requirepass`, a commented-out `requirepass`, and two SHOUTING_PLACEHOLDER "
         "Bearer headers** -- so a finding means something"
     )
+
+
+def control_the_quick_search_hides_no_pattern() -> tuple[bool, str]:
+    """`scan_bytes` skips a pattern when none of its texts is there.
+
+    A wrong text in SECRET_LITERALS would switch a pattern off in silence, so
+    every spelling must be found through `scan_bytes` itself.
+    """
+    if set(SECRET_LITERALS) != set(SECRET_PATTERNS):
+        return False, f"different names: {sorted(set(SECRET_LITERALS) ^ set(SECRET_PATTERNS))}"
+    spellings = {name: list(fixtures) for name, fixtures in SECRET_CONTROL_FIXTURES.items()}
+    spellings["aws-access-key-id"].append(b"ASIA" + b"IOSFODNN7EXAMPLE")
+    spellings["github-token"] += [b"gh" + kind + b"_" + b"0" * 36 for kind in (b"o", b"u", b"s", b"r")]
+    spellings["slack-token"] += [b"xox" + kind + b"-1234567890-abc" for kind in (b"a", b"p", b"r", b"s")]
+    spellings["stripe-live-key"].append(b"rk_live_" + b"E" * 24)
+    spellings["openai-api-key"].append(b"sk-proj-" + b"D" * 40)
+    spellings["http-auth-header"].append(b"authorization: Bearer " + b"abc123def456" * 3)
+    hidden = [
+        f"{name}[{index}]"
+        for name, texts in spellings.items()
+        for index, text in enumerate(texts)
+        if not SECRET_PATTERNS[name].search(text)
+        or name not in {f.pattern_name for f in scan_bytes(b"x\n" + text + b"\n", "control", "c", "c")}
+    ]
+    if hidden:
+        return False, f"spellings that a scan does not report: {hidden}"
+    total = sum(len(texts) for texts in spellings.values())
+    return True, f"a scan reports all {total} spellings of the {len(spellings)} patterns"
+
+
+def control_a_shared_scan_misses_nothing() -> tuple[bool, str]:
+    """Several processes find what one finds, and one that fails is an error."""
+    if "fork" not in multiprocessing.get_all_start_methods():
+        return True, "this system scans in one process"
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        blobs, sizes = [], {}
+        for args in (["init", "-q"],):
+            subprocess.run(["git", *args], cwd=tmp, check=True, capture_output=True, timeout=120)
+        for index in range(9):
+            data = f"file {index}\n".encode() * (index + 1)
+            if index % 4 == 0:
+                data += b"ghp_" + str(index).encode() * 36 + b"\n"
+            sha = subprocess.run(
+                ["git", "hash-object", "-w", "--stdin"],
+                cwd=tmp, input=data, check=True, capture_output=True, timeout=120,
+            ).stdout.decode().strip()
+            blobs.append((sha, f"file-{index}"))
+            sizes[sha] = len(data)
+        alone = scan_history(repo, blobs, sizes, workers=1)
+        shared = scan_history(repo, blobs, sizes, workers=4)
+        if alone[0] != 9 or len(alone[1]) != 3 or shared != alone:
+            return False, f"one process read {alone[0]} with {len(alone[1])} findings, four read {shared[0]} with {len(shared[1])}"
+        gone = "0" * 40
+        try:
+            scan_history(repo, [*blobs, (gone, "gone")], {**sizes, gone: 1}, workers=4)
+        except RuntimeError:
+            pass
+        else:
+            return False, "a process that could not read its blob did not fail the scan"
+    return True, "four processes report the 3 planted tokens in 9 files as one does, and one that fails stops the scan"
 
 
 def control_history_scan_finds_a_deleted_secret() -> tuple[bool, str]:
@@ -3022,6 +3178,8 @@ CONTROLS: dict[str, list[tuple[str, object]]] = {
     ],
     "secrets": [
         ("every pattern matches its own synthetic fixture", control_every_secret_pattern_fires),
+        ("the quick search hides no pattern", control_the_quick_search_hides_no_pattern),
+        ("a scan in several processes misses nothing", control_a_shared_scan_misses_nothing),
         ("no pattern matches benign text", control_secret_patterns_are_not_universal),
         (
             "a secret deleted from the tip is still found in history",

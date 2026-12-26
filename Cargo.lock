@@ -2065,11 +2065,39 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "mesh-cache"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "crossbeam-queue",
+ "tokio",
+]
+
+[[package]]
+name = "mesh-cache-distributed"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "mesh-cache",
+ "redis-twin",
+ "tokio",
+]
+
+[[package]]
 name = "mesh-http"
 version = "0.1.0"
 dependencies = [
  "bytes",
  "http",
+ "mesh-cache",
+]
+
+[[package]]
+name = "mesh-redis"
+version = "0.1.0"
+dependencies = [
+ "tokio",
 ]
 
 [[package]]
@@ -2832,6 +2860,7 @@ dependencies = [
  "atomic-waker",
  "bytes",
  "crossbeam-queue",
+ "mesh-redis",
  "tokio",
 ]
 
@@ -4098,8 +4127,6 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 [[package]]
 name = "tungstenite"
 version = "0.29.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c01152af293afb9c7c2a57e4b559c5620b421f6d133261c60dd2d0cdb38e6b8"
 dependencies = [
  "bytes",
  "data-encoding",
@@ -4236,6 +4263,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "mesh-cache",
  "rcgen",
  "rustls",
  "thiserror 2.0.21",
@@ -4275,6 +4303,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "chrono",
+ "event-listener",
  "ring",
  "serde",
  "serde_json",
@@ -4284,12 +4313,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "tunnel-connect"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "futures-util",
+ "h2",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "tokio",
+ "tokio-util",
+ "tunnel-connector",
+]
+
+[[package]]
 name = "tunnel-connector"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
  "bytes",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -4428,6 +4476,7 @@ dependencies = [
  "tunnel-mcp-export",
  "tunnel-protocol",
  "tunnel-sealed",
+ "tunnel-tcp-start",
  "tunnel-transport",
  "url",
  "uuid",
@@ -4499,7 +4548,6 @@ dependencies = [
  "rustls-webpki",
  "sha2",
  "thiserror 2.0.21",
- "tokio",
  "x509-parser",
 ]
 
@@ -4525,6 +4573,8 @@ dependencies = [
  "tokio-util",
  "tunnel-identity",
  "tunnel-protocol",
+ "tunnel-rush",
+ "tunnel-tcp-start",
 ]
 
 [[package]]
@@ -4593,6 +4643,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tokio",
  "xxhash-rust",
 ]
 
@@ -4619,7 +4670,6 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "sha2",
- "socket2",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
@@ -4628,10 +4678,12 @@ dependencies = [
  "tower",
  "tracing",
  "tunnel-catalog",
+ "tunnel-connect",
  "tunnel-connector",
  "tunnel-http-bridge",
  "tunnel-http-forward",
  "tunnel-identity",
+ "tunnel-rush",
  "url",
  "uuid",
  "webauthn-rs",
@@ -4649,6 +4701,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "chrono",
+ "foldhash",
  "futures-util",
  "h3",
  "h3-quinn",
@@ -4683,6 +4736,7 @@ dependencies = [
  "tunnel-acp",
  "tunnel-catalog",
  "tunnel-cluster",
+ "tunnel-connect",
  "tunnel-connector",
  "tunnel-core",
  "tunnel-cua",
@@ -4697,6 +4751,7 @@ dependencies = [
  "tunnel-protocol",
  "tunnel-public",
  "tunnel-sealed",
+ "tunnel-tcp-start",
  "tunnel-transport",
  "url",
  "uuid",
@@ -4704,6 +4759,14 @@ dependencies = [
  "winapi-util",
  "x509-parser",
  "zeroize",
+]
+
+[[package]]
+name = "tunnel-rush"
+version = "0.1.0"
+dependencies = [
+ "mesh-cache",
+ "tokio",
 ]
 
 [[package]]
@@ -4731,6 +4794,17 @@ dependencies = [
  "uuid",
  "zeroize",
  "zstd",
+]
+
+[[package]]
+name = "tunnel-tcp-start"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "serde",
+ "tokio",
+ "toml",
+ "tracing",
 ]
 
 [[package]]
@@ -4823,6 +4897,9 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tunnel-identity",
+ "tunnel-masque",
+ "tunnel-rush",
+ "tunnel-tcp-start",
 ]
 
 [[package]]

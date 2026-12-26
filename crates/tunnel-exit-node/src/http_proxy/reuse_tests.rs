@@ -7,6 +7,10 @@ use tokio::{
     task::JoinSet,
 };
 
+/// More than the exit reads ahead of its caller, and little enough for the
+/// socket.
+const LARGE: usize = 200_000;
+
 struct Fixture {
     origin: String,
     requests: Arc<AtomicUsize>,
@@ -68,9 +72,19 @@ async fn handle(socket: TcpStream, id: u8, count: Arc<AtomicUsize>) {
             "/reset" => return,
             "/close" => "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
             "/partial" | "/broken" => "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n",
+            "/says-5" => {
+                "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nKeep-Alive: timeout=5, max=9\r\n\r\n"
+            }
+            "/large" => {
+                "HTTP/1.1 200 OK\r\nContent-Length: 200001\r\nKeep-Alive: timeout=5\r\n\r\n"
+            }
+            "/says-1" => "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nKeep-Alive: timeout=1\r\n\r\n",
             _ => "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n",
         };
         let mut bytes = response.as_bytes().to_vec();
+        if path == "/large" {
+            bytes.resize(bytes.len() + LARGE, b'x');
+        }
         bytes.push(id);
         if socket.write_all(&bytes).await.is_err() || matches!(path, "/close" | "/broken") {
             return;
@@ -190,12 +204,15 @@ async fn early_response_retires_incomplete_upload_and_a_new_request_dials() {
 async fn bound_is_shared_across_callers_and_the_age_limit_survives_refreshes() {
     let server = Fixture::start().await;
     let export = server.export(false);
-    // The first 64 distinct callers fill the idle budget.
+    // The first 64 distinct callers fill the idle budget. The connection that
+    // waited longest makes room for the next one.
     for id in 1..=65 {
         assert_eq!(socket(&export, get("/", Some(id))).await, id);
     }
-    assert_eq!(socket(&export, get("/", Some(65))).await, 66);
-    assert_eq!(socket(&export, get("/", Some(1))).await, 1);
+    for id in [65, 2, 64] {
+        assert_eq!(socket(&export, get("/", Some(id))).await, id);
+    }
+    assert_eq!(socket(&export, get("/", Some(1))).await, 66);
     // Keep the first connection under its idle timeout, but pass 60s
     // in total. Pause only for virtual jumps, never during socket I/O.
     for _ in 0..61 {
@@ -204,7 +221,132 @@ async fn bound_is_shared_across_callers_and_the_age_limit_survives_refreshes() {
         tokio::time::resume();
         socket(&export, get("/", Some(1))).await;
     }
-    assert_ne!(socket(&export, get("/", Some(1))).await, 1);
+    assert_ne!(socket(&export, get("/", Some(1))).await, 66);
+}
+
+#[test]
+fn a_service_says_how_long_and_the_setting_only_shortens_it() {
+    let keeps = |setting: Option<u8>, lines: &[&str]| {
+        let mut headers = HeaderMap::new();
+        for line in lines {
+            headers.append("keep-alive", HeaderValue::from_str(line).unwrap());
+        }
+        idle::keep_for(setting, &headers).as_secs()
+    };
+    for (line, seconds) in [
+        ("timeout=5", 4),
+        ("timeout=1", 0),
+        ("timeout=2", 1),
+        ("max=100, TimeOut = 15", 14),
+        ("timeout=61", 60),
+        ("timeout=75", 60),
+        ("timeout=86400", 60),
+        // Nothing that can be used.
+        ("", 2),
+        ("timeout", 2),
+        ("timeout=", 2),
+        ("timeout=0", 2),
+        ("timeout=-5", 2),
+        ("timeout=+5", 2),
+        ("timeout=5.5", 2),
+        ("timeout=\"5\"", 2),
+        ("timeout=5s", 2),
+        ("timeout=86401", 2),
+        ("timeout=99999999999999999999", 2),
+        ("timeout=5, timeout=50", 2),
+        ("timeout=5; max=9", 2),
+        ("xtimeout=9", 2),
+    ] {
+        assert_eq!(keeps(None, &[line]), seconds, "{line}");
+    }
+    assert_eq!(keeps(None, &[]), 2);
+    assert_eq!(keeps(None, &["timeout=5", "timeout=5"]), 2);
+    assert_eq!(keeps(Some(30), &[]), 30);
+    assert_eq!(keeps(Some(30), &["timeout=5"]), 4);
+    assert_eq!(keeps(Some(3), &["timeout=5"]), 3);
+    assert_eq!(keeps(Some(30), &["timeout=x"]), 30);
+    assert_eq!(keeps(Some(0), &["timeout=5"]), 0);
+}
+
+#[tokio::test]
+async fn a_connection_is_kept_as_long_as_the_service_or_the_owner_says() {
+    let server = Fixture::start().await;
+    let later = async |seconds| {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::time::resume();
+    };
+    let kept = async |setting, path, seconds| {
+        let export = HttpProxyConfig {
+            upstream: server.origin.clone(),
+            keep_idle_seconds: setting,
+            ..Default::default()
+        }
+        .export()
+        .unwrap();
+        let first = socket(&export, get(path, Some(1))).await;
+        later(seconds).await;
+        first == socket(&export, get(path, Some(1))).await
+    };
+    assert!(kept(None, "/", 1).await);
+    assert!(!kept(None, "/", 2).await);
+    assert!(kept(None, "/says-5", 3).await);
+    assert!(!kept(None, "/says-5", 4).await);
+    assert!(!kept(None, "/says-1", 0).await);
+    assert!(kept(Some(30), "/", 29).await);
+    assert!(!kept(Some(30), "/", 30).await);
+    assert!(!kept(Some(30), "/says-5", 4).await);
+    assert!(!kept(Some(0), "/", 0).await);
+    assert!(
+        HttpProxyConfig {
+            upstream: server.origin.clone(),
+            keep_idle_seconds: Some(61),
+            ..Default::default()
+        }
+        .validate()
+        .is_err()
+    );
+}
+
+/// The service's time runs from its last byte. A caller who takes seconds to
+/// read what has long arrived must not make the exit think that it is early.
+#[tokio::test]
+async fn a_slow_reader_does_not_lengthen_the_time() {
+    let server = Fixture::start().await;
+    let export = server.export(false);
+    let pass = async |seconds| {
+        // Let the socket and its driver finish what they can.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::time::resume();
+    };
+    let read = async |before, after| {
+        let response = call(&export, get("/large", Some(1))).await;
+        let mut body = response.into_body();
+        let mut bytes = body
+            .frame()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap()
+            .to_vec();
+        pass(before).await;
+        bytes.extend_from_slice(&body.collect().await.unwrap().to_bytes());
+        assert_eq!(bytes.len(), LARGE + 1);
+        pass(after).await;
+        bytes[LARGE]
+    };
+    // Kept for 4 seconds after the last byte: read at once, or in between.
+    let first = read(0, 3).await;
+    assert_eq!(read(1, 2).await, first);
+    assert_eq!(read(2, 2).await, first);
+    // The last answer was read 2 seconds late and then rested 2 more.
+    let second = read(5, 0).await;
+    assert_ne!(second, first);
+    // This one took longer to read than the service waits.
+    assert_ne!(read(0, 0).await, second);
 }
 
 #[tokio::test]
@@ -260,6 +402,6 @@ async fn idle_sockets_are_expired_and_a_changed_dns_answer_cannot_reuse_one() {
         scope: HttpPoolScope::for_test(1),
         candidate: 0,
     };
-    assert!(proxy.idle.take(key, &approved).await.is_none());
+    assert!(proxy.idle.take(key, &approved).is_none());
     assert_eq!(other.requests.load(Ordering::Relaxed), 0);
 }

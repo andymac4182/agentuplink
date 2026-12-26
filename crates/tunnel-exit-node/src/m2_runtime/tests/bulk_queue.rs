@@ -1,4 +1,4 @@
-//! A large transfer leaves the way to the writer free for others (M6-C931).
+//! A large transfer leaves the way to the writer free for others (M6-C948).
 use super::{output_progress::confirmed_stream, *};
 use tunnel_protocol::MAX_PAYLOAD_LEN;
 

@@ -21,9 +21,9 @@ use crate::{
     addresses::{add_home, join},
     beside::OWN_LISTENERS,
     cloudfront,
-    cluster::Relays,
+    cluster::{Relays, boot, nodes},
     sign_in,
-    support::{Connector, DOMAIN, Deployment, Host, Tenant, free_port},
+    support::{Connector, DOMAIN, Deployment, Host, Tenant, free_port, start_proxy},
 };
 
 const SOON: Duration = Duration::from_secs(5);
@@ -669,6 +669,58 @@ async fn a_device_on_one_relay_is_connected_to_through_another() {
     for stream in &mut open {
         ends(stream, LATER).await;
     }
+    laptop.running.stop().await;
+    laptop.host.stop();
+    pair.stop().await;
+    laptop.deployment.stop().await;
+}
+
+/// While a cluster is updated, a relay may carry requests for its devices and
+/// no connections.  Those then go among the byte streams, as they did.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_relay_from_before_connections_carries_them_as_before() {
+    let port = greeter().await;
+    let mut deployment = Deployment::connecting_directly(OWN_LISTENERS).await;
+    add_home(&deployment).await;
+    let pair = Relays::start(&mut deployment, 2).await;
+    let [asked, owner] = [0, 1];
+    let (_, store) = deployment.shared().await;
+    let node = &nodes(2)[owner];
+    let said = store.key("http-proxy-relay", &[&format!("{node}/{}", boot(node))]);
+    let mut redis = deployment.plain_redis().await;
+    let older = tokio::spawn(async move {
+        loop {
+            let say = format!("SET {said} 1 EX 60\r\n");
+            redis.write_all(say.as_bytes()).await.expect("said");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    deployment.proxy = start_proxy(vec![pair.addresses[owner].port()]).await;
+    deployment.until_status("home", StatusCode::OK).await;
+    let laptop = Laptop::of(deployment, 0, "owner", &[format!("tcp:{port}")]).await;
+    let computer = async |relay: usize| {
+        let whose = format!("ann-{relay}");
+        let at = pair.addresses[relay].port();
+        let computer = laptop.computer_at(at, &whose, false).await;
+        laptop.signs_in(&computer, "ann").await;
+        computer
+    };
+    let mut open = Vec::new();
+    for relay in [asked, owner] {
+        let computer = computer(relay).await;
+        let mut stream = computer.open(&tcp(port)).await.expect("a connection");
+        greeted(&mut stream).await;
+        repeats(&mut stream, &vec![7; 300_000]).await;
+        let refused = computer.open(&tcp(1)).await.err().expect("a refusal");
+        assert!(refused.to_string().contains("does not open"), "{refused}");
+        open.push(stream);
+    }
+    rules(&laptop.deployment, &[]);
+    for stream in &mut open {
+        ends(stream, LATER).await;
+    }
+    older.abort();
     laptop.running.stop().await;
     laptop.host.stop();
     pair.stop().await;

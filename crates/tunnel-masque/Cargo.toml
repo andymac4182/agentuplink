@@ -17,18 +17,23 @@ http = "1.6.0"
 h2 = "0.4.21"
 tokio-rustls.workspace = true
 quinn.workspace = true
-# The generator of connection IDs that a restarted listener knows again.
+# The generator of connection IDs that a restarted listener knows again, and
+# two types of the `crypto::Session` trait that quinn does not re-export.
 quinn-proto = { version = "0.11", default-features = false }
 rustls.workspace = true
-socket2 = "0.6.7"
+socket2 = { version = "0.6.7", features = ["all"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["macros", "net", "rt", "sync", "time"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 tunnel-identity = { path = "../tunnel-identity" }
-tunnel-protocol = { path = "../tunnel-protocol" }
+tunnel-rush = { path = "../tunnel-rush" }
+tunnel-protocol = { path = "../tunnel-protocol", features = ["network"] }
+tunnel-tcp-start = { path = "../tunnel-tcp-start" }
 
 [dev-dependencies]
 rcgen.workspace = true
+# Drivers of two connections that really run at once.
+tokio = { version = "1.54.2", features = ["rt-multi-thread"] }
 
 [lints]
 workspace = true

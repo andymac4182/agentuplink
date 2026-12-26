@@ -967,6 +967,11 @@ memberships remains ambiguous. Service selectors cannot resolve it.
 | Two local exits | Read identity, members, invocation grants and owners together. Choose a ready exit locally, then recheck that exact service and grant | Check grant, live owner and device credential together | 3 |
 
 These totals exclude script loading, background work and renewals.
+The pinned read looks at each key once when the call is allowed, and at no
+other service of the device. At the first value that an allowed call would not
+have, the full script reads everything again and gives the answer, in the
+same atomic run. A refusal therefore costs Redis more than it did, but
+less than an allowed call used to.
 The group optimization requires one or two visible devices with the
 standard HTTP proxy service metadata for that group. Other groups
 return the full listing. The relay checks matching members in pairs.
@@ -4629,14 +4634,15 @@ target CPU before choosing a different implementation.
 
 ##### SHA-256 and BLAKE3 over HTTP
 
-**Keep SHA-256 for replay checks.** BLAKE3 reduced receiver CPU time
-on the [four-core Linux x86-64 runner](https://github.com/andymac4182/agentuplink/actions/runs/50117269496).
+**These results led to no change.** Task MPATH-08 later replaced SHA-256
+with XXH3. BLAKE3 reduced receiver CPU time on the
+[four-core Linux x86-64 runner](https://github.com/andymac4182/agentuplink/actions/runs/50117269496).
 On the M1 Pro, it cost more CPU in both directions and slowed large
 replies. Neither machine reached the capacity target with either hash.
 We have no matched comparison on Graviton.
 
-The [experiment](http-load.md#compare-sha-256-and-blake3-over-http)
-changed only the local DATA fingerprint in a temporary build. TLS,
+The [experiment](http-load.md#compare-the-replay-hash-with-sha-256-over-http), which now
+compares XXH3 with SHA-256, changed only the local DATA fingerprint in a temporary build. TLS,
 certificates, connection counts and replay rules stayed the same.
 Each machine ran eight pairs of trials in alternating order with
 two exits and 12 calls in flight. All 327,303 calls matched their
@@ -4663,7 +4669,7 @@ adjacent runs to account for changes in machine load.
 | Mac M1 Pro | 26.15.1 | `c96e1c196a1c` / `2e8355f8717e` | `839804896d45` / `9d8fa78b83af` |
 
 The build identifiers are prefixes of the executables' SHA-256 checksums.
-Only the experimental executable uses BLAKE3 for replay. The
+Only the experimental executable used BLAKE3 for replay. The
 [post-quantum TLS decision](http-load.md#does-the-replay-hash-need-to-change-for-post-quantum-tls)
 is independent of these timings.
 

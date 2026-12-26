@@ -818,6 +818,13 @@ impl SupervisorError {
         self.cause.code()
     }
 
+    /// Whether the session ended because this host moved or slept
+    /// (`[connection] follow_network`).
+    fn host_moved(&self) -> bool {
+        self.cause == Cause::TransportError
+            && [crate::NETWORK_CHANGED, crate::HOST_SLEPT].contains(&self.message.as_str())
+    }
+
     #[must_use]
     pub fn exit_code(&self) -> u8 {
         self.cause.exit_code()
@@ -1105,10 +1112,21 @@ impl Cause {
     }
 }
 
-/// How long after this process's own session ended an `OWNER_BUSY` refusal
-/// is still read as that session's lease rather than another connector. An
-/// attempt that failed otherwise counts like a session, because the relay may
-/// have registered it before this side gave up.
+/// How long this process may be refused as `OWNER_BUSY` after a session of its
+/// own before that reads as another connector rather than as that session's
+/// lease. An attempt that failed otherwise counts like a session, because the
+/// relay may have registered it before this side gave up.
+///
+/// It runs from the **first refusal** after that, not from its end (LOSS-09).
+/// One wait between attempts can be as long as the window, so after a long
+/// time without a network, or without a relay, the first refusal of all came
+/// too late: 171 of 20,000 exits left for good.
+///
+/// A device that has served in this process stays in any case, as after a
+/// violation (M6-C895), because how long it was refused cannot tell another
+/// connector from a relay that is slow to let go. It only asks less often from
+/// then on. A second connector that never had a session still ends.
+///
 /// The relay bounds its owner lease to 18..=30 s (`owner_lease` in
 /// `tunnel-relay`'s config), which is how long a **dead relay's** owner
 /// record outlives it (measured about 30 s); twice the maximum covers that.
@@ -1125,7 +1143,7 @@ impl Cause {
 /// [`SupervisorOptions::owner_busy_startup_grace`] is on --
 /// `OWNER_BUSY` is terminal, so a second connector for the same device still
 /// exits 7; the only witness of that rule with reconnect on is the unit test
-/// `owner_busy_is_retried_only_within_the_window_after_our_own_session`.
+/// `owner_busy_never_ends_a_device_that_has_served`.
 const OWNER_BUSY_RECONNECT_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 // M6-C68: a relay that lost the device's path evicts it after at most
 // `DEVICE_CONTROL_IDLE_TIMEOUT` of silence plus its bounded 5 s disconnect
@@ -1412,31 +1430,47 @@ enum ReconnectDecision {
 }
 
 impl ReconnectDecision {
-    /// Never retry sooner than the relay asked (task row M6-C194): a
-    /// `CONNECTION_LIMIT` refusal's `retry_after_ms` is a floor on the
-    /// backoff delay.  The hint is already capped by the library.
+    /// Never retry sooner than the relay asked (task row M6-C194).  A shorter
+    /// backoff delay starts after a `CONNECTION_LIMIT` refusal's
+    /// `retry_after_ms`.  A mere floor would undo its jitter: a first delay is
+    /// at most a second, so everyone who was told to wait a second would come
+    /// back in the same instant.  A longer delay already does what the relay
+    /// asked and stays, because in a crowd every added second counts.  The
+    /// hint is already capped by the library.
     fn honouring(self, retry_after: Option<std::time::Duration>) -> Self {
         match (self, retry_after) {
-            (Self::Retry { attempt, delay }, Some(floor)) => Self::Retry {
+            (Self::Retry { attempt, delay }, Some(hint)) => Self::Retry {
                 attempt,
-                delay: delay.max(floor),
+                delay: if delay > hint { delay } else { hint + delay },
             },
             (decision, _) => decision,
         }
     }
 }
 
+/// A session this old has worked: the failures before it no longer count for
+/// the wait.  T3 machines have the same rule.
+pub(crate) const WORKED: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The loop's memory between sessions.
 #[derive(Debug, Default)]
 struct ReconnectState {
     /// Consecutive attempts that failed, or whose session did not stay ready
-    /// for `max` (so a relay that accepts and drops at once still backs off).
+    /// for `max`.  This is what is reported and what `max_attempts` limits.
     failures: u32,
+    /// Attempts that failed in a row, and sessions in a row that did not stay
+    /// ready for `max`.  Each has a wait that grows by itself: a relay that
+    /// accepts and drops at once is met with longer and longer waits, and one
+    /// that serves again owes nothing to the time when it did not (M6-C941).
+    failed: u32,
+    ended_soon: u32,
     /// Sessions that became ready in this process.
     sessions: u64,
     /// When this process last lost a ready session, or an attempt that may
     /// have registered.  The relay may hold either for a while.
     last_own_end: Option<tokio::time::Instant>,
+    /// The first `OWNER_BUSY` refusal since then.
+    refused_since: Option<tokio::time::Instant>,
     /// When the supervisor started; `None` only in tests that do not say.
     started: Option<tokio::time::Instant>,
 }
@@ -1452,8 +1486,22 @@ impl ReconnectState {
     /// retrying against the first one for good.
     fn may_have_registered(&mut self, cause: Cause, now: tokio::time::Instant) {
         if cause.reconnect_class() == ReconnectClass::Retryable {
-            self.last_own_end = Some(now);
+            self.own_end(now);
         }
+    }
+
+    /// The session ended because this host moved or slept: neither the relay
+    /// nor the path failed. On a train the wait would otherwise double with
+    /// every network.
+    fn moved(&mut self) {
+        self.failures = 0;
+        self.failed = 0;
+        self.ended_soon = 0;
+    }
+
+    fn own_end(&mut self, now: tokio::time::Instant) {
+        self.last_own_end = Some(now);
+        self.refused_since = None;
     }
 
     fn decide(
@@ -1466,12 +1514,21 @@ impl ReconnectState {
     ) -> ReconnectDecision {
         if let Some(lasted) = ready {
             self.sessions += 1;
-            self.last_own_end = Some(now);
+            self.own_end(now);
+            if lasted >= WORKED {
+                // Its end is the first of the next row.
+                self.failed = 1;
+            }
             if lasted >= policy.max {
                 self.failures = 0;
+                self.ended_soon = 0;
             }
         }
         let class = cause.reconnect_class();
+        let refused_for = match class {
+            ReconnectClass::OwnerBusy => now.duration_since(*self.refused_since.get_or_insert(now)),
+            _ => std::time::Duration::ZERO,
+        };
         let retryable = match class {
             ReconnectClass::Retryable | ReconnectClass::RetryableAtMax => true,
             ReconnectClass::Terminal => false,
@@ -1481,9 +1538,8 @@ impl ReconnectState {
             ReconnectClass::OwnerBusy => {
                 // This process's own previous session, or -- when the host
                 // asked for the grace -- a previous process's.
-                let own_session = self
-                    .last_own_end
-                    .is_some_and(|ended| now.duration_since(ended) < OWNER_BUSY_RECONNECT_WINDOW);
+                let own_session = self.sessions != 0
+                    || (self.last_own_end.is_some() && refused_for < OWNER_BUSY_RECONNECT_WINDOW);
                 let previous_process = policy.tolerance.owner_busy_startup_grace
                     && self.started.is_some_and(|started| {
                         now.duration_since(started) < OWNER_BUSY_STARTUP_GRACE
@@ -1495,6 +1551,12 @@ impl ReconnectState {
             return ReconnectDecision::Exit;
         }
         self.failures = self.failures.saturating_add(1);
+        let row = match ready {
+            Some(_) => &mut self.ended_soon,
+            None => &mut self.failed,
+        };
+        *row = row.saturating_add(1);
+        let row = *row;
         if policy.max_attempts != 0 && self.failures > policy.max_attempts {
             return ReconnectDecision::Exit;
         }
@@ -1504,10 +1566,13 @@ impl ReconnectState {
                 ReconnectClass::RetryableAtMax | ReconnectClass::Violation => {
                     policy.delay_at_max(random)
                 }
-                ReconnectClass::OwnerBusy => policy.delay_owner_busy(self.failures, random),
-                ReconnectClass::Retryable | ReconnectClass::Terminal => {
-                    policy.delay(self.failures, random)
+                // No dead session is held that long. Somebody else has the
+                // place, so ask less often from here on.
+                ReconnectClass::OwnerBusy if refused_for >= OWNER_BUSY_RECONNECT_WINDOW => {
+                    policy.delay_at_max(random)
                 }
+                ReconnectClass::OwnerBusy => policy.delay_owner_busy(row, random),
+                ReconnectClass::Retryable | ReconnectClass::Terminal => policy.delay(row, random),
             },
         }
     }
@@ -1743,6 +1808,19 @@ where
     }
 }
 
+/// End the backoff once the host is on a `fresh` network, but not before
+/// `earliest`.
+async fn retry_when_fresh(
+    fresh: impl std::future::Future<Output = ()>,
+    earliest: tokio::time::Instant,
+    reconnect_now: &ReconnectNow,
+) -> std::convert::Infallible {
+    fresh.await;
+    tokio::time::sleep_until(earliest).await;
+    reconnect_now.request();
+    std::future::pending().await
+}
+
 /// The process-wide count of sockets ended by the receive deadline: a
 /// session's own count dies with it, and the timeout that ends a session is
 /// exactly the one a host wants to still see afterwards.
@@ -1783,6 +1861,8 @@ struct SupervisorPublisher {
     /// Receive-deadline timeouts of the sessions that have ended, and of the
     /// one last reported: their sum is the snapshot's cumulative count.
     receive_timeouts: ReceiveTimeouts,
+    /// For the counters of the TCP sockets, which outlive a session too.
+    connection: crate::ConnectionConfig,
     /// `disconnect` requests (M0-03), until `run` merges them into the
     /// stop requests.
     disconnect: Option<tokio::sync::mpsc::Receiver<()>>,
@@ -1851,6 +1931,7 @@ impl SupervisorPublisher {
                         .unwrap_or_default(),
                 })
                 .collect(),
+            tcp_start: config.connection.tcp_start_counts(),
             ..SupervisorStatus::default()
         };
         let phase = SupervisorPhase::Starting;
@@ -1873,6 +1954,7 @@ impl SupervisorPublisher {
             phase,
             server,
             receive_timeouts: ReceiveTimeouts::default(),
+            connection: config.connection.clone(),
             disconnect,
             _lock: lock,
         })
@@ -1890,6 +1972,7 @@ impl SupervisorPublisher {
     ) {
         self.receive_timeouts.observe(&event);
         let receive_timeouts = self.receive_timeouts.total();
+        let tcp_start = self.connection.tcp_start_counts();
         match self.phase.clone().on_event(event) {
             Ok(phase) => {
                 self.phase = phase;
@@ -1897,6 +1980,7 @@ impl SupervisorPublisher {
                 self.status.send_modify(|status| {
                     phase.project(status);
                     status.socket_receive_timeouts = receive_timeouts;
+                    status.tcp_start = tcp_start;
                     change(status);
                 });
             }
@@ -2020,6 +2104,8 @@ async fn run_supervised<S: StopSource, O: Observer>(
     let mut retry: Option<u32> = None;
     loop {
         publisher.advance(SupervisorEvent::ConnectStarted);
+        let follows = config.connection.follow_network;
+        let before = follows.then(tunnel_protocol::network::here);
         let end = run_one_session(
             &config,
             stop,
@@ -2046,6 +2132,9 @@ async fn run_supervised<S: StopSource, O: Observer>(
                 (error, ready, retry_after)
             }
         };
+        if error.host_moved() {
+            state.moved();
+        }
         let decision = state.decide(
             &policy,
             error.cause,
@@ -2067,6 +2156,25 @@ async fn run_supervised<S: StopSource, O: Observer>(
             return Err(error);
         };
         let session_id = ready.as_ref().map(|(id, _)| id.as_str());
+        // A network that came while an attempt was failing has to be tried
+        // again. A session that ended has nothing to catch up on, and keeps
+        // its jitter.
+        let known = before.map(|before| match ready {
+            None => before,
+            Some(_) => tunnel_protocol::network::here(),
+        });
+        // A new address does not shorten the wait that a relay asked for.
+        let earliest = tokio::time::Instant::now()
+            + retry_after.map_or(std::time::Duration::ZERO, |hint| {
+                hint + policy.delay(1, jitter_random())
+            });
+        let fresh = async {
+            match known {
+                Some(known) => tunnel_protocol::network::fresh(known).await,
+                None => std::future::pending().await,
+            }
+        };
+        let fresh = retry_when_fresh(fresh, earliest, reconnect_now);
         let wait = wait_for_backoff(stop, reconnect_now, delay, || {
             publisher.advance_with(
                 SupervisorEvent::BackoffStarted {
@@ -2093,8 +2201,13 @@ async fn run_supervised<S: StopSource, O: Observer>(
                 message: &error.message,
                 delay_ms: millis(delay),
             });
-        })
-        .await?;
+        });
+        let wait = tokio::select! {
+            // First, so that it is registered when `fresh` wakes it.
+            biased;
+            wait = wait => wait?,
+            never = fresh => match never {},
+        };
         if let BackoffWait::Stop(signal) = wait {
             return offline_stop.end(
                 signal,
@@ -2730,6 +2843,13 @@ impl ConnectStatusEmitter {
     }
 }
 
+/// A socket's algorithm could not be changed at least once.
+fn tcp_start_failed(status: &crate::ConnectionStatus) -> bool {
+    status
+        .tcp_start
+        .is_some_and(|counts| counts.sets_failed > 0)
+}
+
 fn should_emit_connect_status(
     previous: &crate::ConnectionStatus,
     current: &crate::ConnectionStatus,
@@ -2748,6 +2868,7 @@ fn should_emit_connect_status(
             || previous.late_candidate_readiness_ignored
                 != current.late_candidate_readiness_ignored
             || previous.http_body_zstd.problems() != current.http_body_zstd.problems()
+            || tcp_start_failed(previous) != tcp_start_failed(current)
             || previous.recovery_attempt != current.recovery_attempt
             || previous.recovery_attempt_started_at_ms != current.recovery_attempt_started_at_ms
             || previous.recovery_attempt_deadline_ms != current.recovery_attempt_deadline_ms
@@ -3546,6 +3667,26 @@ mod tests {
         }
     }
 
+    /// The first socket whose algorithm could not be changed prints one
+    /// event. Ordinary decisions print none.
+    #[test]
+    fn a_first_failed_algorithm_change_emits_one_status_event() {
+        let mut current = crate::ConnectionStatus {
+            session_id: Some("session".to_owned()),
+            control_local_addr: Some("127.0.0.1:1".parse().expect("address")),
+            tcp_start: Some(crate::TcpStartCounts::default()),
+            ..crate::ConnectionStatus::default()
+        };
+        let mut emitter = ConnectStatusEmitter::new(&current);
+        for (sets_failed, reno, printed) in [(0, 1, false), (1, 1, true), (2, 2, false)] {
+            let counts = current.tcp_start.as_mut().expect("counts");
+            counts.sets_failed = sets_failed;
+            counts.reno = reno;
+            let now = tokio::time::Instant::now();
+            assert_eq!(emitter.observe(&current, now), printed, "{sets_failed}");
+        }
+    }
+
     // ---------------------------------------------- bounded stop-path waits
     //
     // Every wait on the stop path goes through `bounded`, with the next stop
@@ -3885,7 +4026,7 @@ mod tests {
         }));
         let answer = async |answer: Message| {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let address = listener.local_addr().unwrap();
             let (relay, exit) = tokio::join!(
                 async {
                     let (stream, _) = listener.accept().await.unwrap();
@@ -3893,7 +4034,13 @@ mod tests {
                     relay.send(answer).await.unwrap();
                     relay
                 },
-                async { tokio_tungstenite::connect_async(url).await.unwrap().0 }
+                async {
+                    let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                    let stream = tunnel_tcp_start::TcpStart::default().wrap(stream);
+                    let stream = tokio_tungstenite::MaybeTlsStream::Plain(stream);
+                    let opened = tokio_tungstenite::client_async(format!("ws://{address}"), stream);
+                    opened.await.unwrap().0
+                }
             );
             let mut exit = crate::ClientWebSocket::from(exit);
             let result =
@@ -4079,7 +4226,7 @@ mod tests {
     }
 
     #[test]
-    fn owner_busy_is_retried_only_within_the_window_after_our_own_session() {
+    fn owner_busy_never_ends_a_device_that_has_served() {
         let policy = policy(1_000, 60_000, 0);
         let start = tokio::time::Instant::now();
         let mut fresh = ReconnectState::default();
@@ -4115,11 +4262,78 @@ mod tests {
                 &policy,
                 Cause::OwnerBusy,
                 None,
-                lost + OWNER_BUSY_RECONNECT_WINDOW,
+                lost + std::time::Duration::from_secs(30) + OWNER_BUSY_RECONNECT_WINDOW,
                 0
             ),
-            ReconnectDecision::Exit
+            ReconnectDecision::Retry {
+                attempt: 3,
+                delay: policy.delay_at_max(0)
+            }
         );
+    }
+
+    /// LOSS-09: an exit that could not reach the relay for long waits up to a
+    /// minute between attempts.  Its first refusal then came more than a
+    /// minute after its session, and ended it for good.
+    #[test]
+    fn the_first_refusal_after_a_long_outage_does_not_end_an_exit() {
+        let policy = policy(1_000, 60_000, 0);
+        let lost = tokio::time::Instant::now();
+        let mut state = ReconnectState::default();
+        let mut decide = |cause, ready, after_s| {
+            let at = lost + std::time::Duration::from_secs(after_s);
+            state.decide(&policy, cause, ready, at, u64::MAX)
+        };
+        let ready = Some(std::time::Duration::from_secs(5));
+        decide(Cause::TransportError, ready, 0);
+        for after_s in [1, 3, 7, 15, 31, 63, 123, 183] {
+            decide(Cause::TransportError, None, after_s);
+        }
+        // The lease of its own session may be what refuses it, so it asks
+        // often, although it was once unable to dial.
+        for (cause, after_s) in [
+            (Cause::OwnerBusy, 243),
+            (Cause::OwnerBusy, 248),
+            (Cause::TransportError, 253),
+            (Cause::OwnerBusy, 302),
+        ] {
+            let decision = decide(cause, None, after_s);
+            let ReconnectDecision::Retry { delay, .. } = decision else {
+                panic!("{cause:?} after {after_s} s: {decision:?}");
+            };
+            assert_eq!(
+                delay <= OWNER_BUSY_RETRY_CEILING,
+                cause == Cause::OwnerBusy,
+                "{cause:?} after {after_s} s: {delay:?}"
+            );
+        }
+        // Somebody else has the place, and may give it up one day.
+        let ReconnectDecision::Retry { delay, .. } = decide(Cause::OwnerBusy, None, 303) else {
+            panic!("a device that has served stays");
+        };
+        assert!(delay > OWNER_BUSY_RETRY_CEILING, "{delay:?}");
+    }
+
+    /// Refused for longer than the window, it asks seldom.  Once it has served
+    /// again, the next refusal is about that session, and it asks often.
+    #[test]
+    fn a_new_session_ends_the_count_of_busy_refusals() {
+        let policy = policy(1_000, 60_000, 0);
+        let start = tokio::time::Instant::now();
+        let mut state = ReconnectState::default();
+        let mut wait = |cause, ready: Option<u64>, after_s| {
+            let at = start + std::time::Duration::from_secs(after_s);
+            let ready = ready.map(std::time::Duration::from_secs);
+            match state.decide(&policy, cause, ready, at, 0) {
+                ReconnectDecision::Retry { delay, .. } => delay,
+                ReconnectDecision::Exit => panic!("a device that has served stays"),
+            }
+        };
+        wait(Cause::TransportError, Some(5), 0);
+        wait(Cause::OwnerBusy, None, 1);
+        assert_eq!(wait(Cause::OwnerBusy, None, 61), policy.max / 2);
+        wait(Cause::TransportError, Some(5), 100);
+        assert!(wait(Cause::OwnerBusy, None, 101) <= OWNER_BUSY_RETRY_CEILING);
     }
 
     /// A relay that 20,000 exits returned to at once registered some whose
@@ -4144,7 +4358,7 @@ mod tests {
             // Neither being refused nor failing to reach the relay moves the
             // window: a second process would then retry for good.
             (Cause::TransportError, false, 120),
-            (Cause::OwnerBusy, true, 129),
+            (Cause::OwnerBusy, true, 144),
         ] {
             let decision = decide(cause, hello_sent, after_s);
             assert!(
@@ -4152,7 +4366,7 @@ mod tests {
                 "{cause:?} after {after_s} s: {decision:?}"
             );
         }
-        assert_eq!(decide(Cause::OwnerBusy, true, 130), ReconnectDecision::Exit);
+        assert_eq!(decide(Cause::OwnerBusy, true, 145), ReconnectDecision::Exit);
     }
 
     /// A second process for a device that is connected already is refused as
@@ -4286,7 +4500,7 @@ mod tests {
         let published = policy(1_000, 60_000, 0);
         assert_eq!(published.delay(1, 0).as_millis(), 500);
         assert_eq!(published.delay(1, 500).as_millis(), 1_000);
-        // A relay's retry hint is still a floor on it.
+        // A shorter delay starts after a relay's retry hint.
         let mut state = ReconnectState::default();
         assert_eq!(
             state
@@ -4305,14 +4519,92 @@ mod tests {
         );
     }
 
-    /// Consecutive failures double the ceiling; a session that stayed ready
-    /// for `max_delay` resets it, a shorter one does not (a relay that
-    /// accepts and drops at once still backs off).
+    /// A relay that sent everyone away is not asked again sooner because the
+    /// network changed at the same time.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_network_does_not_shorten_the_wait_a_relay_asked_for() {
+        let second = std::time::Duration::from_secs(1);
+        for (asked, expected) in [(0, 2), (5, 5)] {
+            let reconnect_now = ReconnectNow::default();
+            let began = tokio::time::Instant::now();
+            let woken = reconnect_now.waiting.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            let fresh = tokio::time::sleep(second * 2);
+            let retry = retry_when_fresh(fresh, began + second * asked, &reconnect_now);
+            tokio::select! {
+                () = woken => {}
+                never = retry => match never {},
+            }
+            assert_eq!(began.elapsed(), second * expected);
+        }
+    }
+
     #[test]
-    fn a_connection_limit_retry_hint_is_a_floor_on_the_backoff() {
+    fn a_move_ends_both_rows_of_failures() {
+        let policy = policy(1_000, 60_000, 0);
+        let now = tokio::time::Instant::now();
+        let mut state = ReconnectState::default();
+        let second = Some(std::time::Duration::from_secs(1));
+        for ready in [None, None, None, second, second, second] {
+            state.decide(&policy, Cause::TransportError, ready, now, 0);
+        }
+        // On a train: a session of a second, and then the next network.
+        state.moved();
+        for (ready, attempt) in [(second, 1), (None, 2)] {
+            assert_eq!(
+                state.decide(&policy, Cause::TransportError, ready, now, 0),
+                ReconnectDecision::Retry {
+                    attempt,
+                    delay: policy.delay(1, 0)
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_host_that_moved_is_told_from_a_path_that_failed() {
+        let ended = |scope: &'static str| {
+            let detail = scope.to_owned();
+            SupervisorError::from_client(ClientError::Transport { scope, detail })
+        };
+        for scope in [crate::NETWORK_CHANGED, crate::HOST_SLEPT] {
+            let error = ended(scope);
+            assert!(error.host_moved() && error.retryable, "{error}");
+        }
+        assert!(!ended("control read").host_moved());
+        assert!(!SupervisorError::from_client(ClientError::OwnerBusy).host_moved());
+    }
+
+    /// Everyone who is refused at once has to come back spread out.
+    #[test]
+    fn a_retry_hint_keeps_the_jitter() {
+        let policy = ReconnectPolicy::new(
+            &crate::ReconnectConfig::default(),
+            false,
+            Tolerance::default(),
+        );
+        let now = tokio::time::Instant::now();
+        let mut starts = std::collections::BTreeMap::<u128, u32>::new();
+        for device in 0..10_000 {
+            let decision = ReconnectState::default()
+                .decide(&policy, Cause::TransportError, None, now, device * 7_919)
+                .honouring(Some(std::time::Duration::from_secs(1)));
+            let ReconnectDecision::Retry { delay, .. } = decision else {
+                panic!("not retried");
+            };
+            *starts.entry(delay.as_millis() / 100).or_default() += 1;
+        }
+        let busiest = starts.values().max().unwrap();
+        assert!(*busiest < 2_500, "in one tenth of a second: {starts:?}");
+        assert_eq!(starts.first_key_value().unwrap().0, &15);
+    }
+
+    #[test]
+    fn a_connection_limit_retry_hint_comes_before_the_backoff() {
         // M6-C194 (a): the default policy's first delay is 500..=1000 ms; a
         // relay at its connection limit asks for 1000 ms, so the retry never
-        // comes sooner, and a longer hint wins over a shorter backoff.
+        // comes sooner.
         let policy = ReconnectPolicy::new(
             &crate::ReconnectConfig::default(),
             false,
@@ -4349,7 +4641,16 @@ mod tests {
         else {
             panic!("not retried");
         };
-        assert_eq!(delay, std::time::Duration::from_secs(7));
+        assert_eq!(delay, std::time::Duration::from_millis(7_500));
+        // A delay that is longer already is what the relay asked for.
+        let waiting = || ReconnectDecision::Retry {
+            attempt: 4,
+            delay: std::time::Duration::from_secs(5),
+        };
+        assert_eq!(
+            waiting().honouring(Some(std::time::Duration::from_secs(1))),
+            waiting()
+        );
         // No hint, no change.
         let mut state = ReconnectState::default();
         let ReconnectDecision::Retry { delay, .. } = state
@@ -4464,6 +4765,9 @@ mod tests {
         assert_eq!(timeouts.total(), 3);
     }
 
+    /// Consecutive failures double the ceiling; a session that stayed ready
+    /// for `max_delay` resets it, a shorter one does not (a relay that
+    /// accepts and drops at once still backs off).
     #[test]
     fn backoff_grows_is_capped_and_resets_only_after_a_stable_session() {
         let policy = policy(1_000, 60_000, 0);
@@ -4515,6 +4819,86 @@ mod tests {
             ReconnectDecision::Retry { attempt: 1, .. }
         ));
         assert_eq!(state.sessions, 2);
+    }
+
+    /// A relay that serves again owes nothing to the time when it did not
+    /// (M6-C941).  In a crash of a full relay the exits that had failed most
+    /// often before it stayed away longest.
+    #[test]
+    fn an_old_outage_does_not_hold_up_an_exits_next_return() {
+        let policy = policy(1_000, 60_000, 0);
+        let now = tokio::time::Instant::now();
+        let mut state = ReconnectState::default();
+        let mut wait = |ready: Option<u64>| {
+            let ready = ready.map(std::time::Duration::from_secs);
+            match state.decide(&policy, Cause::TransportError, ready, now, 0) {
+                // The least of its spread, which is half of the ceiling.
+                ReconnectDecision::Retry { delay, .. } => 2 * delay.as_millis() / 1_000,
+                ReconnectDecision::Exit => panic!("it may not give up"),
+            }
+        };
+        let outage: Vec<_> = (0..8).map(|_| wait(None)).collect();
+        assert_eq!(outage, [1, 2, 4, 8, 16, 32, 60, 60]);
+        // Served for five seconds, and then the relay restarts.
+        assert_eq!(wait(Some(5)), 1);
+        assert_eq!([wait(None), wait(None)], [2, 4]);
+        // One that was dropped at once has not worked, and clears nothing.
+        assert_eq!([wait(Some(4)), wait(None)], [2, 8]);
+        // Sessions that keep ending soon still wait longer each time.
+        let soon: Vec<_> = (0..5).map(|_| wait(Some(5))).collect();
+        assert_eq!(soon, [4, 8, 16, 32, 60]);
+        assert_eq!(wait(Some(60)), 1);
+    }
+
+    /// A refusal that lasts is no outage: a revoked exit ends, and one that
+    /// can't trust its relay waits as long as before, however well its last
+    /// session worked.
+    #[test]
+    fn a_session_that_worked_makes_no_refused_exit_quicker() {
+        let mut policy = policy(1_000, 60_000, 0);
+        policy.tolerance.resilience = Resilience::Unattended;
+        let now = tokio::time::Instant::now();
+        let mut state = ReconnectState::default();
+        let worked = Some(std::time::Duration::from_secs(3_600));
+        state.decide(&policy, Cause::TransportError, worked, now, 0);
+        assert!(matches!(
+            state.decide(&policy, Cause::RelayUntrusted, None, now, 0),
+            ReconnectDecision::Retry { delay, .. } if delay >= policy.max / 2
+        ));
+        assert_eq!(
+            state.decide(&policy, Cause::CredentialError, None, now, 0),
+            ReconnectDecision::Exit
+        );
+    }
+
+    /// 20,000 exits at a relay that turns them all away, at one that lets them
+    /// in and drops them after a second, and at one that does both in turn.
+    #[test]
+    fn a_fleet_waits_longer_and_longer_for_a_relay_that_keeps_failing() {
+        let mut policy = policy(1_000, 60_000, 0);
+        policy.tolerance.resilience = Resilience::Unattended;
+        let start = tokio::time::Instant::now();
+        let second = Some(std::time::Duration::from_secs(1));
+        for ways in [[None, None], [second, second], [None, second]] {
+            let mut knocks = vec![0_u32; 600];
+            for _ in 0..20_000 {
+                let (mut state, mut at) = (ReconnectState::default(), std::time::Duration::ZERO);
+                for ready in ways.iter().cycle() {
+                    let Some(knocks) = knocks.get_mut(at.as_secs() as usize) else {
+                        break;
+                    };
+                    *knocks += 1;
+                    at += ready.unwrap_or_default();
+                    let random = jitter_random();
+                    match state.decide(&policy, Cause::TransportError, *ready, start + at, random) {
+                        ReconnectDecision::Retry { delay, .. } => at += delay,
+                        ReconnectDecision::Exit => panic!("it may not give up"),
+                    }
+                }
+            }
+            let busiest = knocks[300..].iter().max().expect("seconds");
+            assert!(*busiest < 1_500, "{busiest} in one second, {ways:?}");
+        }
     }
 
     /// `max_attempts` bounds consecutive retries; `--no-reconnect` and a

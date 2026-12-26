@@ -19,6 +19,7 @@ bytes = "1.12.2"
 http = "1.6.0"
 http-body = "1.1.0"
 chrono = { version = "0.4.46", features = ["clock"] }
+foldhash = "0.2.0"
 futures-util = "0.3.34"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["http1", "server", "client"] }
@@ -38,6 +39,8 @@ uuid = { version = "1.29.3", features = ["v4", "serde"] }
 tunnel-core.workspace = true
 tunnel-catalog = { path = "../tunnel-catalog" }
 tunnel-cluster = { path = "../tunnel-cluster" }
+tunnel-connect = { path = "../tunnel-connect" }
+tunnel-connector = { path = "../tunnel-connector" }
 tunnel-http-bridge = { path = "../tunnel-http-bridge" }
 tunnel-acp = { path = "../tunnel-acp" }
 # M5: the `computer-v1` profile tables (pure; no screen or input dependency).
@@ -46,6 +49,7 @@ tunnel-http-forward = { path = "../tunnel-http-forward", features = ["serde"] }
 tunnel-masque = { path = "../tunnel-masque" }
 tunnel-mcp = { path = "../tunnel-mcp" }
 tunnel-protocol = { path = "../tunnel-protocol" }
+tunnel-tcp-start = { path = "../tunnel-tcp-start" }
 tunnel-transport = { path = "../tunnel-transport" }
 serde.workspace = true
 toml.workspace = true
@@ -116,7 +120,6 @@ rustls.workspace = true
 serde_urlencoded = "0.7.1"
 t3-connect = { path = "../t3-connect" }
 tunnel-public = { path = "../tunnel-public" }
-tunnel-connector = { path = "../tunnel-connector" }
 tunnel-exit-node = { path = "../tunnel-exit-node" }
 tunnel-sealed = { path = "../tunnel-sealed" }
 tunnel-identity = { path = "../tunnel-identity" }

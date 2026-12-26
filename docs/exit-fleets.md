@@ -86,7 +86,8 @@ changed, it checks an exit's identity with each lease renewal and
 also selects up to one quarter of eligible sessions each tick, rounded
 up with a minimum target of 64 and capped by the remaining candidates.
 The cursor advances on dispatch. Renewals and uncertain writes take
-priority. The relay runs up to 64 maintenance rounds at once and refills
+priority. The relay runs up to 256 maintenance rounds at once while a renewal
+is in line, 64 while there are only identity checks, and refills
 free slots as replies arrive. Missed ticks coalesce.
 
 That happens after a change by a relay or tool of a release before M6-C900, and
@@ -139,14 +140,14 @@ pending output, barrier or retention deadline keeps the tick active. Use
 the session state and lease checks for health. Counting identical status
 notifications does not measure liveness.
 
-The relay starts each control WebSocket with a 4 KiB read buffer. It
-retains the 128 KiB initial data reader and the configured frame and
-message limits. A larger control message still fits within those limits.
-The smaller initial allocation saves 124 KiB of buffer capacity per exit,
-about 2.37 GiB at 20,000 exits. Actual resident memory depends on the
-allocator, operating system and traffic.
+The relay keeps no read buffer for a WebSocket on which nothing moves
+([patch](../vendor/tungstenite/UPSTREAM_PATCH.md)). A read takes up to 4 KiB
+on a control socket and 16 KiB on a data socket, within the configured frame
+and message limits. [Relay capacity](relay-capacity.md#memory-for-an-exit) has
+what an idle exit takes now.
 
-In four alternating pairs of direct Mac runs with 512 connected exits
+Earlier versions gave each control socket 4 KiB and each data socket 128 KiB
+at the start. In four alternating pairs of direct Mac runs of those with 512 connected exits
 and eight concurrent requests to one member, the smaller control reader
 reduced median sampled relay memory from 105 to 47 MiB at idle and from
 112 to 90 MiB at the peak of the ramp. All 195,784 replies matched their
@@ -288,27 +289,23 @@ window. Keep the cap at 32 and measure the primary under real traffic.
 
 ### Short Redis interruptions
 
-If an identity lookup times out on a settled idle exit, the relay can
-keep both sockets open during one fresh identity and owner check. It
-first removes that exit from group selection and refuses direct work.
-A second exit can still serve the group if it passes all its own
-checks. A Redis outage can affect both members.
+While Redis gives no answer the relay keeps its exits connected, idle or
+busy, and removes each that it can't confirm from group selection. When Redis
+answers, it reads them 64 at a time and takes them back. A second exit can
+still serve the group if it passes all its own checks. A Redis outage can
+affect both members.
 
-The two reads share a two-second deadline. A successful read cannot
-extend the existing lease. The relay closes the session on a denial,
-changed owner, second error, missed deadline or lost socket. Active
-streams, pending work, rotations and renewals do not qualify. See
+A read never extends the existing lease. The relay closes the session on a
+denial, a changed owner or a lost socket, and before the lease ends. See
+[what a gap looks like](operator.md#4-service-installation-upgrade-backup-and-recovery),
 [the exact conditions](cluster.md#idle-identity-confirmation) and
 [maintenance counters](production-monitoring.md).
 
-In a direct 32-exit test with local TLS Redis, we paused command
-processing after checking all owners. The relay kept all 32 sessions
-through a 2,650 ms pause, recorded 32 timeouts and verified all 36
-subsequent requests. The earlier build lost all 32 sessions. A 5,200 ms
-pause caused both builds to close all sessions. No requests ran during
-the pauses. The outcomes depend on when a pause falls relative to
-identity checks and renewals. These trials establish no outage tolerance
-for an active service.
+With 20,000 exits, 300 calls a second and Redis 0.2 ms or 2 ms away, a restart,
+3 s without Redis, a freeze of 3 s and 20 s of a Redis that is silent for 1 s
+and back for 0.3 s cost none its session, in six gaps of each kind at each
+distance. One relay ran them all; a group of relays has not been measured at
+this size.
 
 ## Upgrade an existing namespace
 
@@ -1299,14 +1296,14 @@ process high water mark since startup.
 | Observation | Inspect next |
 | --- | --- |
 | The longest policy tick grows with fleet size | Compare the interval mean with the high water mark since startup. Check actor queue depth and latency near rotation. |
-| The maintenance queue stays high and the oldest lease ages | Compare due checks and identity checks per second with the intended schedule. Check Redis script time, command latency, AOF writes and fsync. The relay starts at most 64 maintenance rounds concurrently. |
+| The maintenance queue stays high and the oldest lease ages | Compare due checks and identity checks per second with the intended schedule. Check Redis script time, command latency, AOF writes and fsync. The relay starts at most 256 maintenance rounds concurrently, 64 of them once no renewal is in line. |
 | Lease age stays low but responses slow down | Compare time to first byte against body time. Check HTTP and tunnel credit, throughput and CPU for the caller, relay, exit and origin separately. |
 | Fewer owners or a new session appears | Check Redis availability and owner fencing. Reconcile interrupted writes before retrying. |
 
 Each timed stage in `report.json` includes
 `metrics.optional.maintenance`. The counters cover the sample interval.
 The gauge ranges cover the samples taken, so a short queue spike can
-go unseen. The fixture checks a maximum of 64 concurrent maintenance
+go unseen. The fixture checks a maximum of 256 concurrent maintenance
 operations, at most one queued item per stable session and a sampled
 confirmed lease age below its 30-second lease. Stages covering a full
 lease also need policy ticks, identity checks and at least one due

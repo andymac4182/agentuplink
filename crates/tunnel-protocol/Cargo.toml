@@ -16,6 +16,15 @@ sha2 = "0.11.3"
 # Tells a repeated frame from a changed one; already in the lock file through
 # the Redis client.
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
+tokio = { version = "1.54.2", features = ["time"], optional = true }
+
+[features]
+default = []
+# Notice a change of network. Only the exit needs it.
+network = ["dep:tokio"]
+
+[dev-dependencies]
+tokio = { version = "1.54.2", features = ["macros", "rt", "test-util", "time"] }
 
 [lints]
 workspace = true

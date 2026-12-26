@@ -5,7 +5,7 @@ or Cargo patches.** Enabling the [MASQUE client](device-transports.md)
 or embedding a relay requires [three root overrides](#distribution). To build a smaller endpoint, start with
 `tunnel-protocol` and choose the supporting libraries below.
 
-The workspace has 40 members. Six libraries separate device signing, identity,
+The workspace has 45 members. Six libraries separate device signing, identity,
 authority values, device-side computer-use dispatch, CONNECT-UDP and direct
 service calling
 from the runtimes and fixtures. HTTP profiles and filesystem records now
@@ -25,15 +25,16 @@ fit together and where each service crosses the private HTTP/3 link.
 | A filesystem tool | [`tunnel-fs-core`](../crates/tunnel-fs-core/src/lib.rs) for paths, capabilities, descriptors, limits and outcomes. [`tunnel-fs-ninep`](../crates/tunnel-fs-ninep/src/lib.rs) adds the message and record codecs and session state. | Check negotiated capabilities and supply transport. Only devices serving files need the host adapter. |
 | A computer-use device | [`tunnel-cua-device`](../crates/tunnel-cua-device/src/lib.rs) for dispatch, leases and session state. [`tunnel-cua-export`](../crates/tunnel-cua-export/src/lib.rs) manages the backend process. | Select a permitted local endpoint, enforce policy and opt in explicitly. |
 | A direct device transport | [`tunnel-masque`](../crates/tunnel-masque/src/lib.rs) for HTTP/3 and HTTP/2 CONNECT-UDP, bounded capsules and socket adaptation | Supply mTLS identity, role and admission. Use the [client feature](device-transports.md) for transport selection and session management. |
+| A server that must not start more TLS handshakes than it can finish | [`tunnel-rush`](../crates/tunnel-rush/src/lib.rs) says when the next may start | Ask it before each handshake, on every listener of the process |
 | A custom device | [`tunnel-exit-node`](../crates/tunnel-exit-node/src/lib.rs) with `ConnectOptions`, [`HttpHandlers::with_export`](../crates/tunnel-exit-node/src/http_forward.rs) and `connect_with_http_handlers` | Configure the matching local export, identity and cancellation. M2 is the default. Built-in exporters still compile. |
+| Local caching or a bounded mesh cache | [`mesh-cache`](../crates/mesh-cache/README.md) and [`mesh-cache-distributed`](../crates/mesh-cache-distributed/README.md) | Choose byte limits, a store and a maximum local age. Keep versioned names, placement policy and cross-process invalidation in the application. The Redis store is optional. |
 | A direct HTTPS service caller | [`tunnel-caller`](../crates/tunnel-caller/src/lib.rs) for bounded origins, service routes, target IDs, authorization and response collection | Choose the origin trust roots, target and service route. For repeated proxy calls, share a [bounded HTTP/2 caller](sdks.md#reuse-a-connection-for-repeated-http-requests) within one tenant. The caller uses AWS-LC server-auth TLS and does not open device sockets or link the relay runtime. |
 | A server embedding a relay | [`tunnel-relay`](../crates/tunnel-relay/src/lib.rs) and its `EmbeddedIngress` API, or the [Node bindings](embedding.md) | Supply the cluster, Redis, trust and lifecycle configuration. An embedded relay is a full participant. |
 | A relay whose services have public addresses | [`tunnel-public`](../crates/tunnel-public/src/lib.rs) has the tenants, sign-in, joining and edge of [public services](public-services.md) as a service beside a relay. | Lend it consumer and device routers over your relay's actor, as [`tunnel-relay`](../crates/tunnel-relay/src/public.rs) does. Supply Redis, an identity provider, a wildcard name and its certificate. An `Adapter` adds another program's contract. |
 | A T3 Connect server or client | [`t3-connect`](../crates/t3-connect/src/lib.rs) is such an adapter. Its `contract` module has T3 Code's wire types, signed tokens and DPoP proofs. | As above. |
 
 [`tunnel-core`](../crates/tunnel-core/src/lib.rs) is a small configuration
-library. It holds the bootstrap `ClientConfig` and `RelayConfig`, rotation
-settings and socket counts. The production configurations live with their
+library. It holds the rotation settings. The production configurations live with their
 runtimes. Adding every shared type to core would force a codec user to carry
 TOML parsing and couple unrelated release decisions. For relay or MASQUE builds outside
 this workspace, include the [transport patches](#distribution).
@@ -147,6 +148,8 @@ flowchart LR
     relay --> masque
     masque --> tls
     masque --> protocol["tunnel-protocol"]
+    transport --> rush["tunnel-rush"]
+    masque --> rush
     publisher["tunnel-authority"] --> tls
     cluster["tunnel-cluster"] --> values["tunnel-authority-core"]
     catalog["tunnel-catalog"] --> values

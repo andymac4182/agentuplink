@@ -1,5 +1,6 @@
 //! Opening offers, independent carrier arrival, cancellation and expiry.
 use super::*;
+use crate::m2_runtime::reserved_openings::HTTP_OPEN_ANCHOR_LIFETIME;
 
 #[path = "cancel_reservations.rs"]
 mod cancel_reservations;
@@ -174,7 +175,7 @@ fn http_open_anchor_indexes_release_and_expire_together() {
     actor.offer_http_open_anchor("anchor".to_owned(), 1, 1, expires);
     assert_eq!(
         actor.openings.anchor_by_stream.get(&1),
-        Some(&"anchor".to_owned())
+        Some(&vec!["anchor".to_owned()])
     );
     assert!(
         actor
@@ -226,6 +227,49 @@ fn http_open_anchor_indexes_release_and_expire_together() {
             .values()
             .all(|ids| !ids.contains("expired"))
     );
+}
+
+/// A call that comes just before its offer ends is admitted. One that comes
+/// just after is refused in the exact words that let the relay open it once
+/// more (task row WAIT-05), and nothing of it is kept.
+#[tokio::test]
+async fn an_open_just_before_and_just_after_the_end_of_its_offer() {
+    const LIFETIME: Duration = Duration::from_secs(2);
+    for (age, admitted) in [
+        (LIFETIME - Duration::from_millis(400), true),
+        (LIFETIME, false),
+        (LIFETIME + Duration::from_millis(1), false),
+    ] {
+        let (mut actor, _key, _carrier, mut control) =
+            test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+        register_http_test_export(&mut actor);
+        actor.http_open_enabled = true;
+        let made = Instant::now().checked_sub(age).expect("instant");
+        let made_wall = SystemTime::now().checked_sub(age).expect("wall clock");
+        let expires = DualDeadline::new(made, made_wall, LIFETIME).expect("deadline");
+        actor.offer_http_open_anchor("anchor".to_owned(), 1, 1, expires);
+        let mut open = http_open(2, 1_024);
+        open.metadata.insert(
+            tunnel_protocol::http_open::RESERVATION.to_owned(),
+            "anchor".to_owned(),
+        );
+        actor
+            .handle_control(ControlMessage::Open(open))
+            .await
+            .expect("the session goes on");
+        let refusals: Vec<_> = drain_control_messages(&mut control)
+            .into_iter()
+            .filter_map(|message| match message {
+                ControlMessage::Rejected(rejected) => Some((rejected.code, rejected.reason)),
+                _ => None,
+            })
+            .collect();
+        let late = open_refusal::AUTHORIZATION_WINDOW_EXPIRED;
+        let expected = (late.code().to_owned(), late.reason().to_owned());
+        let expected = if admitted { vec![] } else { vec![expected] };
+        assert_eq!(refusals, expected, "{age:?}");
+        assert_eq!(actor.streams.contains_key(&2), admitted, "{age:?}");
+    }
 }
 
 #[tokio::test]
@@ -828,4 +872,215 @@ async fn confirmation_waits_for_a_queued_reserved_open_and_is_applied_once_admit
         .expect("held confirmation applies after admission");
     assert!(actor.streams[&2].auth.confirmed());
     assert!(actor.openings.pending_auth.is_empty());
+}
+
+fn sent_offers(
+    control: &mut mpsc::Receiver<crate::QueuedMessage>,
+) -> Vec<tunnel_protocol::HttpOpenOffer> {
+    drain_control_messages(control)
+        .into_iter()
+        .filter_map(|message| match message {
+            ControlMessage::HttpOpenOffer(offer) => Some(offer),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Make the next offer due without waiting for it.
+fn come_due(actor: &mut M2Actor) {
+    if let offer_renewal::Renewal::Warm { next, .. } = &mut actor.openings.renewal {
+        *next = Instant::now();
+    }
+}
+
+#[tokio::test]
+async fn a_call_that_asks_has_the_exit_offer_later_slots_on_its_own() {
+    for asks in [true, false] {
+        let (mut actor, key, _carrier, mut control) =
+            test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+        register_http_test_export(&mut actor);
+        actor.http_open_enabled = true;
+        actor.openings.renewal = offer_renewal::Renewal::negotiated(true);
+        let mut open = http_open(7, 1_024);
+        if asks {
+            open.metadata.insert(
+                tunnel_protocol::http_open::RENEW_KEY.to_owned(),
+                tunnel_protocol::http_open::RENEW.to_owned(),
+            );
+        }
+        actor
+            .handle_control(ControlMessage::Open(open))
+            .await
+            .expect("OPEN is admitted");
+        assert!(sent_offers(&mut control).is_empty(), "OPENED carries one");
+        assert_eq!(actor.openings.renewal.next().is_some(), asks);
+        come_due(&mut actor);
+        actor.renew_http_open_offer().expect("a due offer");
+        let offers = sent_offers(&mut control);
+        assert_eq!(offers.len(), usize::from(asks));
+        let Some(offer) = offers.first() else {
+            continue;
+        };
+        assert_eq!((offer.generation, offer.stream_id), (1, 7));
+        actor.renew_http_open_offer().expect("not due again");
+        assert!(sent_offers(&mut control).is_empty());
+
+        // Data for a later stream is held under the newest offer, and an
+        // OPEN that names it gets that offer's own clock.
+        let expires = actor.openings.anchors[&offer.message_id].expires;
+        assert_eq!(
+            actor
+                .anchor_for_early_frame(9, 1)
+                .map(|held| held.monotonic),
+            Some(expires.monotonic)
+        );
+        actor
+            .escrow_http_open_frame(key, Frame::data(1, 1, 9, 1, 0, vec![1]).into(), expires)
+            .expect("early data is held");
+        let mut later = http_open(9, 1_024);
+        later.metadata.insert(
+            tunnel_protocol::http_open::RESERVATION.to_owned(),
+            offer.message_id.clone(),
+        );
+        let reserved = actor
+            .take_http_open_reservation(&later)
+            .expect("the offer is valid")
+            .expect("the OPEN names it");
+        assert_eq!(reserved.auth_deadline.monotonic, expires.monotonic);
+        // The offer's own stream was used already.
+        let mut used = http_open(7, 1_024);
+        used.metadata.insert(
+            tunnel_protocol::http_open::RESERVATION.to_owned(),
+            offer.message_id.clone(),
+        );
+        assert!(actor.take_http_open_reservation(&used).is_err());
+    }
+}
+
+/// The exit's own clock ends an offer, whatever its owner does.
+#[tokio::test]
+async fn an_offer_of_its_own_ends_after_two_seconds_and_keeps_no_timer_busy() {
+    let (mut actor, _key, _carrier, mut control) =
+        test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+    register_http_test_export(&mut actor);
+    actor.http_open_enabled = true;
+    actor.openings.renewal = offer_renewal::Renewal::negotiated(true);
+    actor.openings.last_opened_stream = 7;
+    actor
+        .openings
+        .renewal
+        .asked(Instant::now(), SystemTime::now());
+    assert!(actor.maintenance_idle());
+    come_due(&mut actor);
+    actor.renew_http_open_offer().expect("a due offer");
+    let offer = sent_offers(&mut control).remove(0);
+    assert!(
+        actor.maintenance_idle(),
+        "a quiet session with an offer out takes no 100 ms tick"
+    );
+    let anchor = actor.openings.anchors.get_mut(&offer.message_id).unwrap();
+    assert_eq!(
+        anchor.expires.monotonic - anchor.expires.started,
+        HTTP_OPEN_ANCHOR_LIFETIME.min(Duration::from_millis(actor.config.limits.grant_timeout_ms))
+    );
+    let old = Instant::now()
+        .checked_sub(HTTP_OPEN_ANCHOR_LIFETIME)
+        .expect("instant");
+    anchor.expires = DualDeadline::new(old, SystemTime::now(), HTTP_OPEN_ANCHOR_LIFETIME).unwrap();
+    let mut open = http_open(8, 1_024);
+    open.metadata.insert(
+        tunnel_protocol::http_open::RESERVATION.to_owned(),
+        offer.message_id,
+    );
+    assert!(actor.take_http_open_reservation(&open).is_err());
+}
+
+#[tokio::test]
+async fn a_session_that_is_moving_or_busy_offers_nothing() {
+    for state in ["frozen", "closing", "full", "unused"] {
+        let (mut actor, _key, _carrier, mut control) =
+            test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 1);
+        register_http_test_export(&mut actor);
+        actor.http_open_enabled = true;
+        actor.openings.renewal = offer_renewal::Renewal::negotiated(true);
+        actor.openings.last_opened_stream = u64::from(state != "unused");
+        actor
+            .openings
+            .renewal
+            .asked(Instant::now(), SystemTime::now());
+        come_due(&mut actor);
+        match state {
+            "frozen" => actor.apply_admission(AdmissionEvent::Freeze),
+            "closing" => actor.apply_admission(AdmissionEvent::GoAway),
+            "full" => actor
+                .control_queue
+                .try_send_with_deadline(Message::Text("held".into()), None)
+                .expect("fill the control writer"),
+            _ => {}
+        }
+        actor.renew_http_open_offer().expect("no failure");
+        assert!(actor.openings.anchors.is_empty(), "{state}");
+        if state != "full" {
+            assert!(sent_offers(&mut control).is_empty(), "{state}");
+        }
+        assert!(actor.openings.renewal.next().is_some(), "it looks again");
+    }
+}
+
+/// A closed lid or a paused virtual machine: the offer waits past its time.
+/// Nobody asked for it, so the session goes on without it.
+#[tokio::test]
+async fn a_late_offer_of_its_own_is_left_out_and_the_session_goes_on() {
+    let (mut actor, _key, _carrier, control) =
+        test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+    register_http_test_export(&mut actor);
+    actor.http_open_enabled = true;
+    actor.openings.renewal = offer_renewal::Renewal::negotiated(true);
+    actor.openings.last_opened_stream = 7;
+    actor
+        .openings
+        .renewal
+        .asked(Instant::now(), SystemTime::now());
+    come_due(&mut actor);
+    actor.renew_http_open_offer().expect("a due offer");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    actor
+        .control_queue
+        .try_send(Message::Text("after".into()))
+        .expect("the writer has room");
+    let (client, mut peer) = super::test_websocket_pair().await.expect("a socket");
+    let (sink, _stream) = client.split();
+    let (failure, mut failed) = mpsc::channel(1);
+    let stop = CancellationToken::new();
+    let writer = tokio::spawn(crate::writer_loop(
+        sink,
+        control,
+        failure,
+        stop.clone(),
+        None,
+    ));
+    let first = tokio::time::timeout(Duration::from_secs(5), peer.next())
+        .await
+        .expect("the writer goes on")
+        .expect("the socket is open")
+        .expect("a message");
+    assert_eq!(
+        first,
+        Message::Text("after".into()),
+        "without the late offer"
+    );
+    assert!(failed.try_recv().is_err());
+    stop.cancel();
+    writer.await.expect("joined").expect("no failure");
+}
+
+/// Its owner uses an offer for longer than such an exit keeps it.
+#[test]
+fn an_exit_with_a_short_permission_time_offers_nothing_of_its_own() {
+    let mut limits = crate::config::LimitsConfig::default();
+    assert!(offer_renewal::supported(&limits));
+    limits.grant_timeout_ms = 2_000;
+    assert!(offer_renewal::supported(&limits));
+    limits.grant_timeout_ms = 1_999;
+    assert!(!offer_renewal::supported(&limits));
 }

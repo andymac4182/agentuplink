@@ -17,14 +17,20 @@
 //! deadline for all of this, two seconds after its first try. It gives its
 //! relay-wide permit back before it waits for anything, so a device on its way
 //! takes no place from another. The calls for one device share one look for it.
+//!
+//! Where `exit_group_move` is on, a group's call goes to another exit when the
+//! way to its exit's relay failed (task row GROUP-05). That is certain to send
+//! nothing twice because the request only ever follows an open that succeeded:
+//! see `docs/exit-groups-lost-relay.md`.
 
 use tokio::time::{Instant, sleep, timeout_at};
 
 use super::super::exit_node_group::select_device;
 use super::*;
-use crate::peer_runtime::PeerExchange;
+use crate::peer_runtime::{ForwardHints, PeerExchange};
 use crate::routing::{MAX_MOVE_WAIT, OwnerRoutingError, Whereabouts};
 use tunnel_catalog::OwnerToken;
+use tunnel_transport::PeerTransportError;
 
 /// The delays between two tries at another relay's exit. An ingress gets no
 /// signal when the owner is ready again. The delay doubles up to the owner's
@@ -77,7 +83,7 @@ pub(super) struct UnansweredHop {
     pub(super) exchange: PeerExchange,
     pub(super) answer_by: tokio::time::Instant,
     pub(super) fault: PeerFaultObserver,
-    pub(super) asked_body_zstd: bool,
+    pub(super) asked_body_zstd: AskBodyZstd,
 }
 
 /// Why the owner did not take a call.
@@ -125,6 +131,32 @@ impl OpenRefusal {
         )
     }
 
+    /// Whether the way to the exit's relay failed. This says nothing of what
+    /// was sent, see [`Refused::unsent`]. Every answer about permission or trust
+    /// is final, as is anything that is not listed here.
+    fn way_failed(&self) -> bool {
+        matches!(
+            self,
+            Self::Peer(
+                PeerRuntimeError::PeerAbsent { .. }
+                    | PeerRuntimeError::Transport(
+                        PeerTransportError::Capacity
+                            | PeerTransportError::GoAway
+                            | PeerTransportError::Timeout
+                            | PeerTransportError::Silent
+                            | PeerTransportError::Quic(_)
+                            | PeerTransportError::H3(_)
+                    )
+                    | PeerRuntimeError::NotReached(
+                        PeerTransportError::Timeout
+                            | PeerTransportError::Silent
+                            | PeerTransportError::Quic(_)
+                            | PeerTransportError::H3(_)
+                    )
+            )
+        )
+    }
+
     /// Whether the owner that was asked said that it has the exit no more.
     fn ends_owner(&self) -> bool {
         matches!(
@@ -159,6 +191,7 @@ pub(super) async fn open_exchange(
     validated: &tunnel_catalog::ValidatedAccessToken,
     bearer_token: &str,
     start: RequestStart,
+    watch: Option<&Arc<CallWatch>>,
 ) -> Result<Opened, OpenRefusal> {
     let service_id = prepared.service_id;
     let Some((peer, route @ OwnerRoute::Remote { .. })) = route else {
@@ -203,7 +236,16 @@ pub(super) async fn open_exchange(
         state.handle.record_peer_fault(&fault, &error);
         return Err(OpenRefusal::Peer(error));
     };
-    let ask_body_zstd = prepared.export.body_zstd && state.limits.http_body_zstd;
+    // This relay packs what the caller sends and unpacks the answer.
+    let ask_body_zstd = AskBodyZstd::new(
+        prepared.export.body_zstd && state.limits.http_body_zstd,
+        state
+            .handle
+            .http_forward_diagnostics()
+            .body_zstd()
+            .busy()
+            .is_busy(),
+    );
     let answer_by = tokio::time::Instant::now() + state.limits.operation_timeout;
     let open = open_remote_http_exchange(
         &peer,
@@ -212,7 +254,12 @@ pub(super) async fn open_exchange(
         bearer_token,
         request_id.clone(),
         fault.diagnostic(),
-        ask_body_zstd,
+        ForwardHints {
+            body_zstd: ask_body_zstd.asks(),
+            opening,
+            reopens: opening == HttpOpening::BodylessRead && state.limits.http_open_reservations,
+        },
+        prepared.ask.operation(),
     );
     let exchange = match tokio::time::timeout_at(answer_by, open).await {
         Ok(Ok(exchange)) => exchange,
@@ -220,7 +267,7 @@ pub(super) async fn open_exchange(
         Err(_) => return Err(Unanswered::Late.refusal(&state.handle, &fault)),
     };
     let body_zstd = BodyZstdAnswer::default();
-    if !ask_body_zstd {
+    if !ask_body_zstd.asks() {
         body_zstd.tell(false);
     }
     if start == RequestStart::AtOnce {
@@ -240,6 +287,7 @@ pub(super) async fn open_exchange(
     let mut admission = RemoteConsumerAdmission::new(request_id.clone(), send, recv);
     match tokio::time::timeout_at(answer_by, admission.accept_response()).await {
         Ok(Ok(response)) => {
+            hear_exit(watch, &response);
             fault.mark(PeerOpenDiagnosticStage::Body);
             tell_body_zstd(
                 &state.handle,
@@ -263,7 +311,7 @@ pub(super) async fn open_exchange(
 /// Take what an admitting owner says about BODY_ZSTD records.
 pub(super) fn tell_body_zstd(
     handle: &RelayHandle,
-    asked: bool,
+    asked: AskBodyZstd,
     response: &http::Response<()>,
     request_id: &str,
     answer: &BodyZstdAnswer,
@@ -273,7 +321,7 @@ pub(super) fn tell_body_zstd(
         .http_forward_diagnostics()
         .body_zstd()
         .hop(HopOutcome::at_ingress(asked, said), request_id);
-    answer.tell(asked && said == PeerBodyZstd::V1);
+    answer.tell(asked.asks() && said == PeerBodyZstd::V1);
 }
 
 /// The call as it was checked again for its next try.
@@ -295,6 +343,10 @@ pub(super) struct Refused {
     /// Who had the exit, as far as this relay knew.
     pub(super) owner: Option<OwnerToken>,
     pub(super) refusal: OpenRefusal,
+    /// Nothing of the request has been handed to a link, because the open did
+    /// not succeed. At the most the owner has the envelope, which calls no
+    /// service.
+    pub(super) unsent: bool,
 }
 
 /// The further tries of one call.
@@ -337,6 +389,11 @@ impl Retry {
         if let (Some(wait), Some(reason)) = (&mut *wait, refused.refusal.not_ready()) {
             return self
                 .when_ready(state, target, held, wait, reason, refused.refusal)
+                .await;
+        }
+        if state.limits.exit_group_move && refused.unsent && refused.refusal.way_failed() {
+            return self
+                .past_lost_relay(state, target, held, wait, refused.refusal)
                 .await;
         }
         let next = self.after_move(state, target, held, refused).await;
@@ -386,6 +443,45 @@ impl Retry {
         Err(refusal.into_response())
     }
 
+    /// The one try of a group's call at another exit after the way to the first
+    /// one failed. The time that took counts.
+    async fn past_lost_relay(
+        &mut self,
+        state: &HttpState,
+        target: &mut ForwardTarget<'_>,
+        held: Held<'_>,
+        wait: &mut Option<ExitWait>,
+        refusal: OpenRefusal,
+    ) -> Result<NextTry, Response> {
+        let deadline = wait.as_ref().map_or_else(
+            || self.began + state.limits.operation_timeout,
+            ExitWait::deadline,
+        );
+        self.until = Some(deadline);
+        let mut answer = None;
+        if self
+            .move_to_another_exit(state, target, held.slot, deadline)
+            .await
+        {
+            match timeout_at(deadline, check_again(state, target)).await {
+                Ok(Ok((authorized, route))) => {
+                    return Ok(NextTry {
+                        authorized,
+                        route,
+                        permit: held.relay,
+                    });
+                }
+                Ok(Err(response)) => answer = Some(response),
+                Err(_) => {}
+            }
+        }
+        let response = answer.unwrap_or_else(|| refusal.into_response());
+        if let Some(wait) = wait {
+            wait.refused(response.status());
+        }
+        Err(response)
+    }
+
     /// The next try of a call whose exit is on its way to another relay.
     async fn after_move(
         &mut self,
@@ -398,6 +494,7 @@ impl Retry {
             scope,
             owner,
             refusal,
+            unsent: _,
         } = refused;
         let peer = state.peer.as_ref().filter(|_| refusal.while_moving());
         let Some(peer) = peer else {
@@ -406,7 +503,7 @@ impl Retry {
         let Some(_place) = peer.waiting_place() else {
             return Err(refusal.into_response());
         };
-        held.slot.after_wait = None;
+        held.slot.relay.after_wait = None;
         drop(held.relay);
         let deadline = self.began + MAX_MOVE_WAIT;
         self.until = Some(deadline);
@@ -456,8 +553,8 @@ impl Retry {
         }
     }
 
-    /// A recovering exit may take long. Let a group call use another exit
-    /// that has a free slot now. It keeps its own slot until it has the other.
+    /// A recovering exit may take long, and a lost relay's exit does not come
+    /// back. Let a group call use another exit that has a free slot now. It keeps its own slot until it has the other.
     async fn move_to_another_exit(
         &mut self,
         state: &HttpState,
@@ -476,7 +573,7 @@ impl Retry {
             &target.validated.consumer,
             group,
             service,
-            target.workload,
+            target.ask,
             Some(target.device_id),
             None,
         );
@@ -484,7 +581,7 @@ impl Retry {
             return false;
         };
         // It still counts as a call that waited.
-        selection.permit.after_wait = permit.after_wait.take();
+        selection.permit.relay.after_wait = permit.relay.after_wait.take();
         *permit = selection.permit;
         target.device_id = selection.device;
         true
@@ -584,6 +681,51 @@ mod tests {
             ),
         ] {
             assert_eq!(refusal.not_ready(), expected);
+        }
+    }
+
+    #[test]
+    fn only_a_failed_way_lets_a_call_go_to_another_exit() {
+        use PeerRuntimeError::{NotReached, Transport};
+        let text = String::new;
+        let retry_after_ms = 250;
+        for error in [
+            PeerRuntimeError::PeerAbsent { retry_after_ms },
+            Transport(PeerTransportError::Timeout),
+            Transport(PeerTransportError::Silent),
+            Transport(PeerTransportError::Capacity),
+            Transport(PeerTransportError::GoAway),
+            Transport(PeerTransportError::Quic(text())),
+            Transport(PeerTransportError::H3(text())),
+            NotReached(PeerTransportError::Timeout),
+            NotReached(PeerTransportError::Quic(text())),
+            NotReached(PeerTransportError::H3(text())),
+        ] {
+            assert!(OpenRefusal::Peer(error).way_failed());
+        }
+        for error in [
+            PeerRuntimeError::RemoteStatus(StatusCode::UNAUTHORIZED),
+            PeerRuntimeError::RemoteStatus(StatusCode::FORBIDDEN),
+            PeerRuntimeError::RemoteStatus(StatusCode::SERVICE_UNAVAILABLE),
+            PeerRuntimeError::PeerIdentityMismatch,
+            PeerRuntimeError::MembershipExpired,
+            PeerRuntimeError::Membership(text()),
+            PeerRuntimeError::Closed,
+            Transport(PeerTransportError::PinsUnavailable),
+            Transport(PeerTransportError::Authentication(text())),
+            Transport(PeerTransportError::PolicyRejected),
+            Transport(PeerTransportError::LocalIdentityRetired),
+            Transport(PeerTransportError::Cancelled),
+            NotReached(PeerTransportError::Authentication(text())),
+        ] {
+            assert!(!OpenRefusal::Peer(error).way_failed());
+        }
+        for refusal in [
+            OpenRefusal::LocalTimeout,
+            OpenRefusal::Local(RelayError::Forbidden),
+            OpenRefusal::Local(RelayError::DeviceOffline),
+        ] {
+            assert!(!refusal.way_failed());
         }
     }
 }

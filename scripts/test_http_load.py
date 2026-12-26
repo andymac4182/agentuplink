@@ -5,6 +5,9 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
+import socket
+import sys
 import tempfile
 import tomllib
 from types import SimpleNamespace
@@ -147,6 +150,42 @@ class Plans(unittest.TestCase):
         for transport in ("websocket", "masque-h2"):
             with self.assertRaises(load.LoadError):
                 load.plan(parse("local", "--tunnel-transport", transport, "--masque-congestion", "bbr"))
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("ss"), "asks Linux's ss")
+    def test_the_congestion_in_use_comes_from_the_kernel(self):
+        def choose(sock, name):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_CONGESTION, name.encode())
+
+        with socket.create_server(("127.0.0.1", 0)) as listener, tempfile.TemporaryDirectory() as directory:
+            port = listener.getsockname()[1]
+            config = Path(directory) / "client.toml"
+            config.write_text(f'relay_url = "wss://127.0.0.1:{port}/v1/tunnel/control"\n')
+            layout = SimpleNamespace(device_port=port, client_a_config=config)
+            with socket.create_connection(("127.0.0.1", port)) as dialled, listener.accept()[0] as accepted:
+                choose(dialled, "reno")
+                choose(accepted, "cubic")
+                self.assertEqual(load.tcp_congestion_in_use(layout), {"relay": ["cubic"], "exit": ["reno"]})
+
+    def test_tcp_congestion_selects_both_ends_and_requires_tcp(self):
+        for transport, extra in (("websocket", {}), ("masque-h2", {"device_masque": True})):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                layout = SimpleNamespace(root=root, device_port=8443, client_a_config=root / "a.toml",
+                                         client_b_config=root / "b.toml")
+                (root / "relay").mkdir()
+                relay = root / "relay/relay.toml"
+                relay.write_text('consumer_bind = "127.0.0.1:1"\n')
+                for path in (layout.client_a_config, layout.client_b_config):
+                    path.write_text('relay_url = "wss://127.0.0.1:8443/v1/tunnel/control"\n'
+                                    '[connection]\ntransport = "websocket"\ndevice_auth = "mtls"\n')
+                load.configure_local_transport(layout, transport, tcp_congestion="bbr")
+                for path in (layout.client_a_config, layout.client_b_config):
+                    self.assertEqual(tomllib.loads(path.read_text())["connection"],
+                                     {"transport": transport, "tcp_congestion": "bbr", "device_auth": "mtls"})
+                self.assertEqual(tomllib.loads(relay.read_text()),
+                                 {"consumer_bind": "127.0.0.1:1", "device_tcp_congestion": "bbr", **extra})
+        with self.assertRaises(load.LoadError):
+            load.plan(parse("local", "--tunnel-transport", "masque", "--tcp-congestion", "bbr"))
 
     def test_recovery_is_one_bounded_local_burst(self):
         for payload in ("upload", "download"):
@@ -696,7 +735,8 @@ class Plans(unittest.TestCase):
                     path.write_text("[service]\n" + marker)
                 load.configure_body_zstd(layout, enabled)
                 self.assertEqual(tomllib.loads(relay.read_text()), {
-                    "name": "test", "http_body_zstd": enabled, "http_body_zstd_min_rtt_ms": 0})
+                    "name": "test", "http_body_zstd": enabled, "http_body_zstd_min_rtt_ms": 0,
+                    "http_body_zstd_max_busy_percent": 100})
                 for path in (layout.records, layout.add_service):
                     self.assertIs(tomllib.loads(path.read_text())["service"]["http_body_zstd"], enabled)
         for bad in (["aws", "--body-zstd", "on"], ["aws", "--profiles", "json"],
@@ -706,12 +746,12 @@ class Plans(unittest.TestCase):
         self.assertTrue(load.plan(parse("local", "--profiles", "json,events", "--path-timing")))
 
     def test_relay_counters_prove_which_arm_compressed(self):
-        def zstd(raw=0, records=0, misses=0, untried=0, selected=0, failures=0, near=0):
+        def zstd(raw=0, records=0, misses=0, untried=0, selected=0, failures=0, near=0, busy=0):
             return dict(bodyZstdRawBytes=dict(compress=raw, expand=raw),
                         bodyZstdRecords=dict(compress=records, expand=records),
                         bodyZstdMisses=dict(little_saving=misses), bodyZstdUntried=dict(short_body=untried),
                         bodyZstdFailures=dict(corrupt=failures), 
-                        bodyZstdStreams=dict(selected=selected, near_exit=near))
+                        bodyZstdStreams=dict(selected=selected, near_exit=near, busy_relay=busy))
 
         good = zstd(raw=2 * 65536, records=8, selected=2)
         for arm, profile, metrics, proven in (
@@ -723,6 +763,9 @@ class Plans(unittest.TestCase):
             # A near exit goes without only where the relay decides.
             ("on", "json", zstd(near=2), False), ("default", "json", zstd(near=2), True),
             ("default", "json", good, True), ("default", "json", zstd(near=1), False),
+            # So does a busy relay, for some calls or for all.
+            ("default", "json", zstd(selected=1, busy=1), True), ("default", "json", zstd(busy=1), False),
+            ("on", "json", dict(good, bodyZstdStreams=dict(selected=2, near_exit=0, busy_relay=1)), False),
             ("default", "json", zstd(raw=65536, records=8, selected=1, near=1), False),
             ("default", "json", zstd(), False),
             ("on", "json", {}, False), ("off", "json", None, False), (None, "json", None, True),

@@ -17,6 +17,7 @@ use tunnel_protocol::{ControlMessage, Hello};
 use uuid::Uuid;
 
 use super::{
+    ControlSocket,
     gated_catalog::{CLAIMS, DEVICES, GatedCatalog},
     handle_control, masque, wire,
 };
@@ -118,7 +119,17 @@ impl Stage {
             any(move |upgrade: WebSocketUpgrade| async move {
                 upgrade.on_upgrade(move |socket| async move {
                     let socket = masque::DeviceSocket::WebSocket(Box::new(socket));
-                    handle_control(socket, identity, relay, None, BUDGET).await;
+                    let task = handle_control(Box::new(ControlSocket {
+                        socket,
+                        identity,
+                        handle: Arc::new(relay),
+                        control_attach_barrier: None,
+                        operation_timeout: BUDGET,
+                    }));
+                    // 20,000 exits hold 20,000 of these.
+                    let size = size_of_val(&task);
+                    assert!(size <= 800, "the control socket's task has {size} bytes");
+                    task.await;
                     ended_tx.send_modify(|ended| *ended += 1);
                 })
             }),

@@ -1699,6 +1699,7 @@ fn peer_admission_harness_error(stage: &str, error: PeerRuntimeError) -> Harness
         PeerRuntimeError::Transport(PeerTransportError::LocalIdentityRetired) => "identity_retired",
         PeerRuntimeError::Transport(PeerTransportError::Cancelled) => "cancelled",
         PeerRuntimeError::Transport(_) => "transport",
+        PeerRuntimeError::NotReached(_) => "not_reached",
         PeerRuntimeError::Routing(_) => "routing",
         PeerRuntimeError::Membership(_) => "membership",
         PeerRuntimeError::InvalidEndpoint(_) => "invalid_endpoint",

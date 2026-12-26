@@ -2,7 +2,10 @@
 # Run the patched protocol tests independently of the product feature graph.
 exclude = ["vendor/quinn-proto"]
 members = [
+    "crates/mesh-cache",
+    "crates/mesh-cache-distributed",
     "crates/mesh-http",
+    "crates/mesh-redis",
     "crates/mesh-transport",
     "crates/mesh-test-support",
     "crates/ninep-wire",
@@ -17,6 +20,7 @@ members = [
     "crates/tunnel-caller",
     "crates/tunnel-catalog",
     "crates/tunnel-cluster",
+    "crates/tunnel-connect",
     "crates/tunnel-connector",
     "crates/tunnel-core",
     "crates/tunnel-cua",
@@ -42,7 +46,9 @@ members = [
     "crates/tunnel-protocol",
     "crates/tunnel-public",
     "crates/tunnel-relay",
+    "crates/tunnel-rush",
     "crates/tunnel-sealed",
+    "crates/tunnel-tcp-start",
     "crates/tunnel-test-harness",
     "crates/tunnel-transport",
 ]
@@ -163,6 +169,8 @@ rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"
 h3 = { path = "vendor/h3" }
 h3-quinn = { path = "vendor/h3-quinn" }
 quinn-proto = { path = "vendor/quinn-proto" }
+# Our patch: a WebSocket on which nothing moves keeps no buffers.
+tungstenite = { path = "vendor/tungstenite" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

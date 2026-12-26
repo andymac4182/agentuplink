@@ -5,9 +5,7 @@
 //! joins again whenever that ends.  Another program can run it and read
 //! [`Event`]s; nothing it prints for people has a meaning.
 
-mod allow;
 mod approval;
-mod connect;
 mod event;
 mod forward;
 mod handler;
@@ -22,13 +20,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tunnel_connector::{
     ConnectorConfiguration, ConnectorToken, LoopbackOrigin, bridge_config, certificate_pem, profile,
 };
 
-pub use allow::{Rule, Rules};
+pub use crate::connect::{Rule, Rules};
 pub use approval::{Asked, Request, ask, leave};
 pub use event::{Disconnect, Event, Observer, PROTOCOL, Rejection};
 pub use forward::{Connection, Datagrams, ForwardError, ForwardOptions, Forwarder, SignIn};
@@ -36,7 +34,8 @@ pub use sealed::Sealing;
 
 use crate::{
     ClientError, ConnectConfig, ConnectOptions, ConnectionConfig, CredentialConfig, DeviceAuth,
-    LimitsConfig, LocalExport, LocalExportKind, Readiness,
+    HttpProxyConfig, LimitsConfig, LocalExport, LocalExportKind, Readiness,
+    connect::{Opener, Places, follow},
     credentials::PinnedCredentials,
     http_forward::{HttpExport, HttpHandlers},
 };
@@ -60,6 +59,11 @@ const REJECTED_DELAY: Duration = Duration::from_secs(60);
 /// relay ask the others more often than it brings them back sooner.
 const BUSY_MAX: Duration = Duration::from_secs(10);
 const BUSY_FOR: Duration = Duration::from_secs(60);
+/// See [`Waits`].
+const SOON: Duration = Duration::from_secs(60);
+const SOON_MAX: Duration = Duration::from_secs(8);
+/// A session this old has worked.
+const WORKED: Duration = crate::supervisor::WORKED;
 /// A session this old is no part of a row of short ones.
 const STABLE_SESSION: Duration = Duration::from_secs(30);
 const STOP_BUDGET: Duration = Duration::from_secs(4);
@@ -89,9 +93,8 @@ struct Shared {
     observer: Arc<dyn Observer>,
     connected: watch::Sender<bool>,
     origin: watch::Sender<Option<LoopbackOrigin>>,
-    rules: watch::Sender<Rules>,
     /// For connections that people open through this device.
-    places: Arc<Semaphore>,
+    opener: Arc<Opener>,
     sealed: Option<sealed::Sealed>,
 }
 
@@ -155,17 +158,24 @@ pub async fn run(
         }
         None => None,
     };
+    let (allowed, rules) = watch::channel(Rules::default());
+    let mut opener = Opener::new(rules, Places::default(), {
+        let observer = observer.clone();
+        move |text| observer.note(text)
+    });
+    // The relay says who asks for a connection, and can read what they send.
+    opener.closed = sealed.as_ref().is_some_and(sealed::Sealed::only);
+    let opener = Arc::new(opener);
     let shared = Arc::new(Shared {
         sealed,
         observer,
         connected: watch::Sender::new(false),
         origin: watch::Sender::new(None),
-        rules: watch::Sender::new(Rules::default()),
-        places: Arc::new(Semaphore::new(connect::MOST)),
+        opener,
     });
     let rules = async {
         if let Some(path) = &options.allow_file {
-            allow::follow(path, &shared.rules, |text| shared.observer.note(text)).await;
+            follow(path, &allowed, |text| shared.observer.note(text)).await;
         }
         std::future::pending::<()>().await;
     };
@@ -232,7 +242,7 @@ async fn serve(
             }
             Ended::Disconnected(code, detail, busy) => {
                 let most = wait(BACKOFF_MAX, busy, had_one.map(|it| it.elapsed()));
-                let delay = waits.pause(served, most);
+                let delay = waits.pause(served, most, Instant::now());
                 shared.observer.note(&detail);
                 shared.observer.event(&Event::Disconnected {
                     code,
@@ -271,8 +281,13 @@ fn random_byte() -> u8 {
 /// How long to wait after each try.  Tries that fail in a row wait longer and
 /// longer, and so do sessions that end soon in a row, each for itself: a relay
 /// that serves again owes nothing to the time when it did not (M6-C913).
+///
+/// A relay whose session worked until just now is likely to be back soon, and
+/// busy with everyone else.  For [`SOON`] after it a failure waits no longer
+/// than [`SOON_MAX`], and from then on the longest wait (M6-C937).
 struct Waits {
     failed: Duration,
+    soon_until: Option<Instant>,
     ended_soon: Duration,
 }
 
@@ -280,6 +295,7 @@ impl Default for Waits {
     fn default() -> Self {
         Self {
             failed: BACKOFF_BASE,
+            soon_until: None,
             ended_soon: BACKOFF_BASE,
         }
     }
@@ -288,8 +304,8 @@ impl Default for Waits {
 impl Waits {
     /// The same as [`Self::next`], so spread that a fleet does not come back
     /// all at once, and `most` at most.
-    fn pause(&mut self, served: Option<Duration>, most: Duration) -> Duration {
-        match self.next(served) {
+    fn pause(&mut self, served: Option<Duration>, most: Duration, now: Instant) -> Duration {
+        match self.next(served, now) {
             BACKOFF_BASE if served.is_some() => {
                 FIRST_SPREAD.mul_f64(f64::from(random_byte()) / 255.0)
             }
@@ -298,11 +314,24 @@ impl Waits {
     }
 
     /// After a try whose session served for `served`, if it came to one.
-    fn next(&mut self, served: Option<Duration>) -> Duration {
+    fn next(&mut self, served: Option<Duration>, now: Instant) -> Duration {
         let wait = match served {
-            None => &mut self.failed,
+            None => {
+                match self.soon_until {
+                    Some(until) if now < until => self.failed = self.failed.min(SOON_MAX),
+                    Some(_) => {
+                        self.soon_until = None;
+                        self.failed = BACKOFF_MAX;
+                    }
+                    None => {}
+                }
+                &mut self.failed
+            }
             Some(served) => {
-                self.failed = BACKOFF_BASE;
+                if served >= WORKED {
+                    self.failed = BACKOFF_BASE;
+                    self.soon_until = Some(now + SOON);
+                }
                 if served >= STABLE_SESSION {
                     self.ended_soon = BACKOFF_BASE;
                 }
@@ -395,6 +424,10 @@ impl Connector {
                 .map_err(failed)?;
             handlers = handlers.with_export(service.service_id.to_string(), export);
         }
+        if let Some(service) = &configuration.connect {
+            let export = shared.opener.clone().export().map_err(failed)?;
+            handlers = handlers.with_export(service.service_id.to_string(), export);
+        }
         let mut connection = crate::connect_with_http_handlers(options, handlers)
             .await
             .map_err(refused)?;
@@ -482,6 +515,13 @@ impl Connector {
                     );
                     (service.service_id, Some(proxy))
                 }))
+                .chain(configuration.connect.as_ref().map(|service| {
+                    let proxy = HttpProxyConfig {
+                        options: service.options.clone(),
+                        ..HttpProxyConfig::default()
+                    };
+                    (service.service_id, Some(proxy))
+                }))
                 .map(|(service_id, proxy)| {
                     let export = LocalExport {
                         kind: LocalExportKind::HttpForward,
@@ -553,17 +593,71 @@ mod tests {
 
     #[test]
     fn an_old_outage_does_not_hold_up_the_next_return() {
-        let mut waits = Waits::default();
-        let outage: Vec<_> = (0..8).map(|_| waits.next(None).as_secs()).collect();
+        let (mut waits, now) = (Waits::default(), Instant::now());
+        let outage: Vec<_> = (0..8).map(|_| waits.next(None, now).as_secs()).collect();
         assert_eq!(outage, [1, 2, 4, 8, 16, 30, 30, 30]);
         // It is served again, and five seconds later there is a short break.
         let served = Some(Duration::from_secs(5));
-        assert_eq!(waits.next(served), BACKOFF_BASE);
-        assert_eq!(waits.next(None), BACKOFF_BASE);
+        assert_eq!(waits.next(served, now), BACKOFF_BASE);
+        assert_eq!(waits.next(None, now), BACKOFF_BASE);
         // Sessions that keep ending soon still wait longer each time.
-        let soon: Vec<_> = (0..5).map(|_| waits.next(served).as_secs()).collect();
+        let soon: Vec<_> = (0..5).map(|_| waits.next(served, now).as_secs()).collect();
         assert_eq!(soon, [2, 4, 8, 16, 30]);
-        assert_eq!(waits.next(Some(STABLE_SESSION)), BACKOFF_BASE);
+        assert_eq!(waits.next(Some(STABLE_SESSION), now), BACKOFF_BASE);
+    }
+
+    /// The last few of a fleet had been turned away four times by the relay
+    /// that all came back to, and then waited up to 16 s although it had room.
+    #[test]
+    fn a_machine_stays_near_a_relay_that_has_just_served_it() {
+        let after = |served| {
+            let (mut waits, mut now) = (Waits::default(), Instant::now());
+            waits.next(Some(served), now);
+            let mut waited = Vec::new();
+            for _ in 0..12 {
+                let wait = waits.next(None, now);
+                waited.push(wait.as_secs());
+                now += wait;
+            }
+            waited
+        };
+        assert_eq!(after(WORKED), [1, 2, 4, 8, 8, 8, 8, 8, 8, 8, 30, 30]);
+        // One that dropped it at once has not served it.
+        let dropped = after(WORKED / 2);
+        assert_eq!(dropped, [1, 2, 4, 8, 16, 30, 30, 30, 30, 30, 30, 30]);
+    }
+
+    /// 20,000 machines lose a relay that then stays full for ten minutes.
+    /// Once the first minute is over they try no more often than they would
+    /// have with waits that only double.
+    #[test]
+    fn a_relay_that_stays_full_gets_no_more_tries_after_the_first_minute() {
+        let tries = |doubling: bool| {
+            let mut minutes = [0_u32; 10];
+            for _ in 0..20_000 {
+                let (mut waits, start) = (Waits::default(), Instant::now());
+                let mut at = waits.pause(Some(STABLE_SESSION), BACKOFF_MAX, start);
+                if doubling {
+                    waits.soon_until = None;
+                }
+                // The last short wait may begin when the minute ends.
+                let minute = |at: Duration| Some(at.checked_sub(SOON + SOON_MAX)?.as_secs() / 60);
+                while minute(at) < Some(10) {
+                    if let Some(minute) = minute(at) {
+                        minutes[minute as usize] += 1;
+                    }
+                    at += waits.pause(None, BACKOFF_MAX, start + at);
+                }
+            }
+            minutes
+        };
+        let (new, doubling) = (tries(false), tries(true));
+        for (new, doubling) in new.iter().zip(doubling) {
+            assert!(
+                f64::from(*new) < 1.03 * f64::from(doubling),
+                "{new} {doubling}"
+            );
+        }
     }
 
     /// 20,000 machines at a relay that turns them all away, and at one that
@@ -573,10 +667,12 @@ mod tests {
         for served in [None, Some(Duration::from_secs(1))] {
             let mut knocks = vec![0_u32; 300];
             for _ in 0..20_000 {
-                let (mut waits, mut now) = (Waits::default(), Duration::ZERO);
-                while let Some(knocks) = knocks.get_mut(now.as_secs() as usize) {
+                let (mut waits, start) = (Waits::default(), Instant::now());
+                let mut at = Duration::ZERO;
+                while let Some(knocks) = knocks.get_mut(at.as_secs() as usize) {
                     *knocks += 1;
-                    now += served.unwrap_or_default() + waits.pause(served, BACKOFF_MAX);
+                    at += served.unwrap_or_default();
+                    at += waits.pause(served, BACKOFF_MAX, start + at);
                 }
             }
             let busiest = knocks[120..].iter().max().expect("seconds");
@@ -590,7 +686,7 @@ mod tests {
         let served = Some(Duration::from_secs(3_600));
         let mut tries = [0_u32; 31];
         for _ in 0..20_000 {
-            let pause = Waits::default().pause(served, BACKOFF_MAX);
+            let pause = Waits::default().pause(served, BACKOFF_MAX, Instant::now());
             tries[pause.as_millis() as usize / 100] += 1;
         }
         let busiest = tries.iter().max().expect("tenths");

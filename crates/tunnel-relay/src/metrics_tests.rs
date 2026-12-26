@@ -167,6 +167,10 @@ fn rendered() -> String {
             heads: 2,
             stage_microseconds: [11, 22, 33, 44, 55, 66],
         },
+        call_waits: LineTotals {
+            current: 5,
+            outcomes: [71, 72, 73, 74],
+        },
         exit_waits: ExitWaitTotals {
             current: 4,
             outcomes: [51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61],
@@ -195,8 +199,8 @@ fn rendered() -> String {
         },
         body_zstd_outcomes: crate::body_zstd::OutcomeTotals {
             sessions: [911, 912, 913, 914, 915],
-            streams: [921, 922, 923, 924],
-            hops: [931, 932, 933, 934, 935, 936, 937, 938, 939],
+            streams: [921, 922, 923, 924, 925],
+            hops: [931, 932, 933, 934, 935, 936, 937, 938, 939, 940],
         },
         consumer_refusals: BTreeMap::from([
             (("echo", "identity"), 6),
@@ -228,6 +232,10 @@ fn rendered() -> String {
             maintenance_oldest_confirmed_lease_age_millis: 29_000,
             maintenance_queued: 7,
             maintenance_in_flight: 5,
+            pauses: 2,
+            longest_pause_millis: 41_000,
+            renewals_unanswered: 6,
+            renewals_answered_late: 2,
         },
         listeners: vec![
             tunnel_transport::ListenerFairnessSnapshot {
@@ -237,6 +245,8 @@ fn rendered() -> String {
                 capacity_refusals: 31,
                 handoffs: 9,
                 recycled: 17,
+                made_room: 13,
+                untaken_answers: 3,
             },
             tunnel_transport::ListenerFairnessSnapshot {
                 listener: "a-fixture-name-canary",
@@ -245,8 +255,18 @@ fn rendered() -> String {
                 capacity_refusals: 5,
                 handoffs: 5,
                 recycled: 5,
+                made_room: 5,
+                untaken_answers: 5,
             },
         ],
+        tcp_start: Some(tunnel_tcp_start::Snapshot {
+            results: std::array::from_fn(|at| (TCP_START_RESULTS[at], 971 + at as u64)),
+            handovers: std::array::from_fn(|at| (TCP_START_HANDOVERS[at], 981 + at as u64)),
+            undos: 985,
+            active: 986,
+            lookups_failed: 987,
+            sets_failed: 988,
+        }),
         peer_routes: Some(PeerRouteMetrics {
             connections: vec![("http2", 2), ("http3", 0)],
             required: 3,
@@ -277,6 +297,8 @@ fn m6c193_listener_pressure_and_turnover_are_scraped() {
         "tunnel_relay_listener_capacity_refusals_total{listener=\"consumer\"} 31",
         "tunnel_relay_listener_fairness_handoffs_total{listener=\"consumer\"} 9",
         "tunnel_relay_listener_fairness_recycled_total{listener=\"consumer\"} 17",
+        "tunnel_relay_listener_made_room_total{listener=\"consumer\"} 13",
+        "tunnel_relay_listener_untaken_answers_total{listener=\"consumer\"} 3",
     ] {
         assert!(text.lines().any(|l| l == line), "missing {line}:\n{text}");
     }
@@ -386,15 +408,17 @@ fn m6c24_a_scrape_reports_the_aggregates() {
         "tunnel_relay_http_body_zstd_streams_total{outcome=\"not_allowed\"} 922",
         "tunnel_relay_http_body_zstd_streams_total{outcome=\"session_off\"} 923",
         "tunnel_relay_http_body_zstd_streams_total{outcome=\"near_exit\"} 924",
+        "tunnel_relay_http_body_zstd_streams_total{outcome=\"busy_relay\"} 925",
         "tunnel_relay_http_body_zstd_hops_total{role=\"ingress\",outcome=\"selected\"} 931",
         "tunnel_relay_http_body_zstd_hops_total{role=\"ingress\",outcome=\"not_asked\"} 932",
-        "tunnel_relay_http_body_zstd_hops_total{role=\"ingress\",outcome=\"declined\"} 933",
-        "tunnel_relay_http_body_zstd_hops_total{role=\"ingress\",outcome=\"bad_header\"} 934",
-        "tunnel_relay_http_body_zstd_hops_total{role=\"owner\",outcome=\"selected\"} 935",
-        "tunnel_relay_http_body_zstd_hops_total{role=\"owner\",outcome=\"not_asked\"} 936",
-        "tunnel_relay_http_body_zstd_hops_total{role=\"owner\",outcome=\"service_off\"} 937",
-        "tunnel_relay_http_body_zstd_hops_total{role=\"owner\",outcome=\"session_off\"} 938",
-        "tunnel_relay_http_body_zstd_hops_total{role=\"owner\",outcome=\"bad_header\"} 939",
+        "tunnel_relay_http_body_zstd_hops_total{role=\"ingress\",outcome=\"busy_relay\"} 933",
+        "tunnel_relay_http_body_zstd_hops_total{role=\"ingress\",outcome=\"declined\"} 934",
+        "tunnel_relay_http_body_zstd_hops_total{role=\"ingress\",outcome=\"bad_header\"} 935",
+        "tunnel_relay_http_body_zstd_hops_total{role=\"owner\",outcome=\"selected\"} 936",
+        "tunnel_relay_http_body_zstd_hops_total{role=\"owner\",outcome=\"not_asked\"} 937",
+        "tunnel_relay_http_body_zstd_hops_total{role=\"owner\",outcome=\"service_off\"} 938",
+        "tunnel_relay_http_body_zstd_hops_total{role=\"owner\",outcome=\"session_off\"} 939",
+        "tunnel_relay_http_body_zstd_hops_total{role=\"owner\",outcome=\"bad_header\"} 940",
         "tunnel_relay_consumer_refusals_total{route=\"echo\",stage=\"identity\"} 6",
         "tunnel_relay_consumer_refusals_total{route=\"echo\",stage=\"grant\"} 1",
         "tunnel_relay_consumer_refusals_total{route=\"stream\",stage=\"rotation_freeze\"} 8",
@@ -438,6 +462,10 @@ fn m6c24_a_scrape_reports_the_aggregates() {
         "tunnel_relay_actor_maintenance_oldest_confirmed_lease_age_milliseconds 29000",
         "tunnel_relay_actor_maintenance_queued 7",
         "tunnel_relay_actor_maintenance_in_flight 5",
+        "tunnel_relay_actor_pauses_total 2",
+        "tunnel_relay_actor_longest_pause_milliseconds 41000",
+        "tunnel_relay_actor_stream_renewals_unanswered_total 6",
+        "tunnel_relay_actor_stream_renewals_answered_late_total 2",
     ] {
         assert!(
             text.lines().any(|candidate| candidate == line),
@@ -506,6 +534,52 @@ fn m0_03_every_membership_readiness_state_has_a_fixed_label() {
     );
 }
 
+const TCP_START_RESULTS: [&str; 8] = [
+    "reno",
+    "short_rtt",
+    "not_cubic",
+    "finite_ssthresh",
+    "no_rtt",
+    "unsupported",
+    "lookup_failed",
+    "set_failed",
+];
+const TCP_START_HANDOVERS: [&str; 4] = ["loss", "loss_slow", "sample_failed", "stale"];
+
+#[test]
+fn device_tcp_start_counters_are_rendered_by_fixed_label() {
+    // The names of the crate are the label values.
+    let names = tunnel_tcp_start::Snapshot::default();
+    assert_eq!(names.results.map(|(name, _)| name), TCP_START_RESULTS);
+    assert_eq!(names.handovers.map(|(name, _)| name), TCP_START_HANDOVERS);
+    let text = rendered();
+    let mut lines = Vec::new();
+    for (at, name) in TCP_START_RESULTS.iter().enumerate() {
+        lines.push(format!(
+            "tunnel_relay_tcp_start_total{{result=\"{name}\"}} {}",
+            971 + at
+        ));
+    }
+    for (at, name) in TCP_START_HANDOVERS.iter().enumerate() {
+        lines.push(format!(
+            "tunnel_relay_tcp_start_handover_total{{reason=\"{name}\"}} {}",
+            981 + at
+        ));
+    }
+    lines.extend(
+        [
+            "tunnel_relay_tcp_start_undo_total 985",
+            "tunnel_relay_tcp_start_active 986",
+            "tunnel_relay_tcp_start_lookup_failed_total 987",
+            "tunnel_relay_tcp_start_set_failed_total 988",
+        ]
+        .map(str::to_owned),
+    );
+    for line in lines {
+        assert!(text.lines().any(|found| found == line), "{line} in {text}");
+    }
+}
+
 /// A relay without signed membership renders no membership series at all,
 /// rather than a `starting` that would never change.
 #[test]
@@ -521,6 +595,10 @@ fn m0_03_a_relay_without_membership_renders_no_membership_series() {
         local_proxy: crate::http_forward_diagnostics::LocalProxyTotals {
             heads: 2,
             stage_microseconds: [11, 22, 33, 44, 55, 66],
+        },
+        call_waits: LineTotals {
+            current: 5,
+            outcomes: [71, 72, 73, 74],
         },
         exit_waits: ExitWaitTotals {
             current: 4,
@@ -556,10 +634,16 @@ fn m0_03_a_relay_without_membership_renders_no_membership_series() {
             maintenance_oldest_confirmed_lease_age_millis: 0,
             maintenance_queued: 0,
             maintenance_in_flight: 0,
+            pauses: 0,
+            longest_pause_millis: 0,
+            renewals_unanswered: 0,
+            renewals_answered_late: 0,
         },
         listeners: Vec::new(),
+        tcp_start: None,
         peer_routes: None,
     });
+    assert!(!text.contains("tcp_start"), "{text}");
     assert!(
         !text.contains("tunnel_relay_membership_readiness"),
         "{text}"
@@ -668,6 +752,11 @@ fn exit_waits_and_rotation_series_are_scraped() {
     let text = rendered();
     for line in [
         "tunnel_relay_exit_wait_current 4",
+        "tunnel_relay_call_wait_current 5",
+        "tunnel_relay_call_wait_total{outcome=\"admitted\"} 71",
+        "tunnel_relay_call_wait_total{outcome=\"timed_out\"} 72",
+        "tunnel_relay_call_wait_total{outcome=\"line_full\"} 73",
+        "tunnel_relay_call_wait_total{outcome=\"caller_left\"} 74",
         "tunnel_relay_exit_wait_total{outcome=\"admitted\"} 51",
         "tunnel_relay_exit_wait_total{outcome=\"timed_out\"} 52",
         "tunnel_relay_exit_wait_total{outcome=\"exit_queue_full\"} 53",

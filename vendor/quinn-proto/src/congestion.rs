@@ -59,6 +59,18 @@ pub trait Controller: Send + Sync {
         lost_bytes: u64,
     );
 
+    /// Packets were incorrectly deemed lost
+    ///
+    /// Every packet that was deemed lost since the last [`Self::on_congestion_confirmed`] has been
+    /// acknowledged after all.
+    fn on_spurious_congestion_event(&mut self) {}
+
+    /// A congestion event was no mistake
+    ///
+    /// A packet that was deemed lost has not arrived in time, or the network marked one. What the
+    /// controller did about it must stay.
+    fn on_congestion_confirmed(&mut self) {}
+
     /// The known MTU for the current network path has been updated
     fn on_mtu_update(&mut self, new_mtu: u16);
 

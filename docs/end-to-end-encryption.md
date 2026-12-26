@@ -112,6 +112,8 @@ unpack, so an older app or machine gets plain bodies.
 - What a service sends goes out at once, so streamed answers wait for nothing.
 - That a body is packed, and its real length, are encrypted too. The service and the app's windows see neither.
 - Whoever unpacks holds at most a window of 1 MiB and a piece of 64 KiB, however much a body grows.
+- Each takes memory while it is under way: 0.1 MiB at each end for 1 KiB, and 1.1 MiB to pack and 0.7 to unpack
+  from 256 KiB on, or when nobody knows its length.
 - Left as they are: bodies under 512 bytes or with a `Content-Encoding`, images and archives, answers that set a
   cookie or say `no-store`, and addresses about signing in, tokens or keys, by the same rule as for what the
   relay packs itself. Sizes still show, and say a little more about a packed body.
@@ -125,10 +127,13 @@ the machine has proved its key, so nothing that a relay could repeat ever change
 
 **A crowd of strangers doesn't push an app out.** Anyone can open a connection, and an app far away needs some
 round trips to show who it is. So its request also carries `X-Sealed-Pass`: base64url of
-`HMAC-SHA256(k, "agentuplink-sealed-pass-0\0" || first TLS message)`. `k` is the fingerprint of the app's key, or
-for a new link the SHA-256 of its secret as text. Both only travel encrypted, so strangers can't make a pass, and
+`HMAC-SHA256(k, "agentuplink-sealed-pass-1\0" || first TLS message)`. `k` is
+`SHA-256("agentuplink-sealed-pass-key-1\0" || x)`, where `x` is the app's public key as an uncompressed point, or for
+a new link its secret as text. Both only travel encrypted, so strangers can't make a pass, and
 to the relay each one looks new. A pass gives a place to finish the handshake in. It lets nobody in, and one that
-somebody read and repeats never costs an app a connection it has. An app has a key of its own for each machine,
+somebody read and repeats never costs an app a connection it has. Update app and machine
+soon after each other: with a version before 27 December 2026 on one side they still connect, but the pass counts for
+nothing, so in a crowd that app waits like a stranger. An app has a key of its own for each machine,
 because a machine that knew it could make passes for another one.
 
 The relay carries only 48 streams to one machine at once, for everybody. It takes a stranger's back as soon as the

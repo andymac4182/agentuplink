@@ -22,7 +22,7 @@ use std::{
 
 use bytes::Bytes;
 use http::{Request, Response};
-use mesh_http::{Body, BodyBudget, Chunk, LimitExceeded};
+use mesh_http::{Body, BodyBudget, Chunk, LimitExceeded, ReceivedChunk};
 use mesh_transport::requests::{RequestCounters, RequestGuard, RequestOutcome};
 use thiserror::Error;
 use tokio::{
@@ -34,7 +34,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     peer_probe::{ApprovedPeerPins, PeerProbeError, verified_peer_identity},
-    peer_silence::{self, PeerSilence},
+    peer_silence::{self, LastLook, PeerSilence},
     tls::TlsIdentity,
 };
 
@@ -42,32 +42,29 @@ mod choice;
 mod tcp;
 mod wire;
 
+pub use mesh_transport::flow::{
+    DEFAULT_PEER_CONNECTION_BODY_BYTES, DEFAULT_PEER_STREAM_BODY_BYTES,
+    DEFAULT_PEER_STREAMS_PER_CONNECTION,
+};
 pub use tcp::{PeerCarrier, PeerTcpListener, UnknownPeerCarrier};
-use wire::{ClientRx, ClientTx, H2Response, ServerRx, ServerTx};
+use wire::{ClientRx, ClientTx, H2Response, H3Tx, ServerRx, ServerTx};
 
 /// The default maximum size of one body chunk exposed by this transport.
 pub const DEFAULT_PEER_BODY_CHUNK_BYTES: usize = 64 * 1024;
-
-/// The default maximum body bytes counted for one request direction.
-pub const DEFAULT_PEER_STREAM_BODY_BYTES: usize = 256 * 1024;
-
-/// The default maximum body bytes counted across one HTTP/3 connection.
-pub const DEFAULT_PEER_CONNECTION_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// The default receive window of one stream over TCP: how much a peer may send
 /// on it before this side has read any. A forwarded request has at most
 /// 192 KiB on the way, and HTTP/2 may hold back credit for half of this one.
 /// HTTP/3 has credit of its own ([`mesh_transport::flow`]).
 pub const DEFAULT_PEER_STREAM_WINDOW_BYTES: usize = 384 * 1024;
-/// How long a client begins with the less preferred carrier that worked last.
+/// How long a client stays with a less preferred carrier before it tries a
+/// preferred one again.
 pub const DEFAULT_PREFERRED_CARRIER_RETRY: Duration = Duration::from_secs(30);
 
 /// The default number of simultaneously admitted peer connections.
 pub const DEFAULT_PEER_CONNECTIONS: usize = 16;
-
-/// The default number of simultaneously admitted request streams per peer
-/// connection.
-pub const DEFAULT_PEER_STREAMS_PER_CONNECTION: usize = 128;
+/// The round trip a QUIC connection assumes until it has measured one.
+const PEER_INITIAL_RTT: Duration = Duration::from_millis(100);
 
 /// The default number of distinct destinations retained by a client pool.
 pub const DEFAULT_PEER_DESTINATIONS: usize = 32;
@@ -186,21 +183,22 @@ pub struct PeerTransportLimits {
     /// [`PEER_KEEP_ALIVE_INTERVAL`] by default.  The value in force is
     /// [`Self::effective_keep_alive_interval`].
     pub keep_alive_interval: Duration,
+    /// Receive window of one stream over TCP. Streams do not share a smaller
+    /// one: a few that nobody reads would then hold back all the others.
+    pub stream_window_bytes: usize,
+    /// How this side's sending reacts to loss.
+    pub congestion: PeerCongestion,
+    /// How long a client stays with a carrier that is not the first of its
+    /// list before it tries the ones before it again
+    /// ([`PeerClient::with_carriers`]). Each further try waits twice as long,
+    /// up to twenty times this.
+    pub preferred_carrier_retry: Duration,
     /// Give a peer that acknowledges nothing up long before the liveness
     /// timeout ([`PeerSilence`]).  `None`, the default, leaves it to QUIC.
     pub silence: Option<PeerSilence>,
     /// Whether requests to one destination are spread over several
     /// connections, as [`Self::spreading_over`] says.
     pub spread: bool,
-    /// Receive window of one stream over TCP. Streams do not share a smaller
-    /// one: a few that nobody reads would then hold back all the others.
-    pub stream_window_bytes: usize,
-    /// How this side's sending reacts to loss.
-    pub congestion: PeerCongestion,
-    /// How long a client remembers that a carrier other than the first of its
-    /// list worked ([`PeerClient::with_carriers`]). A connection it makes in
-    /// that time begins there, and a later one begins with the first again.
-    pub preferred_carrier_retry: Duration,
 }
 
 /// How a relay decides how fast to send to a peer.
@@ -233,11 +231,11 @@ impl Default for PeerTransportLimits {
             drain_timeout: DEFAULT_PEER_DRAIN_TIMEOUT,
             liveness_timeout: PEER_LIVENESS_TIMEOUT,
             keep_alive_interval: PEER_KEEP_ALIVE_INTERVAL,
-            silence: None,
-            spread: false,
             stream_window_bytes: DEFAULT_PEER_STREAM_WINDOW_BYTES,
             congestion: PeerCongestion::default(),
             preferred_carrier_retry: DEFAULT_PREFERRED_CARRIER_RETRY,
+            silence: None,
+            spread: false,
         }
     }
 }
@@ -295,11 +293,11 @@ impl PeerTransportLimits {
             drain_timeout: DEFAULT_PEER_DRAIN_TIMEOUT,
             liveness_timeout: PEER_LIVENESS_TIMEOUT,
             keep_alive_interval: PEER_KEEP_ALIVE_INTERVAL,
-            silence: None,
-            spread: false,
             stream_window_bytes: DEFAULT_PEER_STREAM_WINDOW_BYTES,
             congestion: PeerCongestion::default(),
             preferred_carrier_retry: DEFAULT_PREFERRED_CARRIER_RETRY,
+            silence: None,
+            spread: false,
         };
         limits.validate()?;
         Ok(limits)
@@ -433,9 +431,12 @@ impl PeerTransportLimits {
         )
     }
 
-    fn connection_window(&self) -> Result<quinn::VarInt, PeerTransportError> {
-        mesh_transport::flow::connection_window(self.max_connection_body_bytes)
-            .map_err(|_| PeerTransportError::InvalidLimits)
+    fn windows(&self) -> mesh_transport::flow::PeerWindows {
+        mesh_transport::flow::PeerWindows {
+            stream_bytes: self.max_stream_body_bytes,
+            connection_bytes: self.max_connection_body_bytes,
+            streams: self.max_streams_per_connection,
+        }
     }
 
     fn quic_transport_config(&self) -> Result<Arc<quinn::TransportConfig>, PeerTransportError> {
@@ -443,48 +444,31 @@ impl PeerTransportLimits {
         let idle_timeout = quinn::IdleTimeout::try_from(self.effective_liveness_timeout())
             .map_err(|_| PeerTransportError::InvalidLimits)?;
         let keep_alive = self.effective_keep_alive_interval();
-        let streams = quinn::VarInt::from_u64(self.max_streams_per_connection as u64)
-            .map_err(|_| PeerTransportError::InvalidLimits)?;
-        // `configure_quic_connection` already uses 16 for H3 control/QPACK
-        // unidirectional streams.  Advertise that same bounded value during
-        // the handshake instead of briefly exposing Quinn's default of 100.
-        let uni_streams = quinn::VarInt::from_u32(16);
-        // Set MAX_DATA before the handshake. Reducing the receive window
-        // on a live connection cannot retract credit already advertised.
-        let window = self.connection_window()?;
         let mut transport = quinn::TransportConfig::default();
         if self.congestion == PeerCongestion::Bbr {
             transport
                 .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
         }
-        let stream_window = mesh_transport::flow::peer_stream_window(
-            self.max_stream_body_bytes,
-            self.max_connection_body_bytes,
-            self.max_streams_per_connection,
-        )
-        .map_err(|_| PeerTransportError::InvalidLimits)?;
+        // Advertise the same limits before and after the handshake.
+        // Credit already seen by a peer cannot be retracted.
+        let share = self
+            .windows()
+            .apply_initial(&mut transport)
+            .map_err(|_| PeerTransportError::InvalidLimits)?;
         transport
-            .stream_receive_window(stream_window)
-            .receive_window(window)
-            .send_window(window.into_inner())
             // Liveness, not stream quietness: with keep-alive on both ends a
             // healthy connection never reaches this, however quiet its
             // streams are.  An unused pooled connection is closed by the
             // client's own idle eviction instead (`ConnectionIdleEviction`).
             .max_idle_timeout(Some(idle_timeout))
             .keep_alive_interval(Some(keep_alive))
+            // Relays are near each other. QUIC's guess of a third of a second
+            // makes a handshake that loses a packet wait a full second.
+            .initial_rtt(PEER_INITIAL_RTT)
             // A path that was cut answers within a second of its mend, instead
             // of after as long again as it was cut.
-            .max_probe_wait(self.silence.map(|silence| silence.notice))
-            .max_concurrent_bidi_streams(streams)
-            .max_concurrent_uni_streams(uni_streams);
-        // Match peer_stream_window's framing profile. Explicit stream
-        // limits and small connection budgets must keep their full initial
-        // allowance even if the peer cannot negotiate shared credit.
-        if self.max_streams_per_connection <= DEFAULT_PEER_STREAMS_PER_CONNECTION
-            && self.max_stream_body_bytes == DEFAULT_PEER_STREAM_BODY_BYTES
-            && self.max_connection_body_bytes >= DEFAULT_PEER_CONNECTION_BODY_BYTES
-        {
+            .max_probe_wait(self.silence.map(|silence| silence.notice));
+        if share {
             transport.share_stream_receive_window();
         }
         Ok(Arc::new(transport))
@@ -1204,7 +1188,7 @@ fn spawn_pin_watcher(
     cancel: CancellationToken,
     idle: Option<ConnectionIdleEviction>,
     silence: Option<PeerSilence>,
-    silent: watch::Sender<bool>,
+    last_look: LastLook,
 ) -> JoinHandle<()> {
     let pin = identity.spki_sha256();
     let mut updates = pins.subscribe();
@@ -1214,12 +1198,15 @@ fn spawn_pin_watcher(
         // must not be able to postpone the idle sample.
         let mut mark = None;
         let mut next_sample = idle.as_ref().map(|_| Instant::now());
-        // Over TCP nothing says yet whether the peer still acknowledges.
-        let quic = match &connection {
-            PeerLink::Quic(connection) => Some(connection),
-            PeerLink::Tcp(_) => None,
+        let gone = async {
+            match &connection {
+                PeerLink::Quic(connection) => {
+                    peer_silence::until_gone(connection, silence, &last_look).await;
+                }
+                // Its driver asks, because it holds the only way to.
+                PeerLink::Tcp(_) => std::future::pending().await,
+            }
         };
-        let gone = peer_silence::until_gone(quic, silence, &silent);
         tokio::pin!(gone);
         loop {
             if !updates.borrow().contains(pin) {
@@ -1282,17 +1269,10 @@ fn configure_quic_connection(
     connection: &quinn::Connection,
     limits: &PeerTransportLimits,
 ) -> Result<(), PeerTransportError> {
-    let window = limits.connection_window()?;
-    let streams = quinn::VarInt::from_u64(limits.max_streams_per_connection as u64)
-        .map_err(|_| PeerTransportError::InvalidLimits)?;
-    let uni_streams = quinn::VarInt::from_u64(16).map_err(|_| PeerTransportError::InvalidLimits)?;
-    // Keep live limits consistent with the initial transport configuration.
-    // Changing this after the handshake cannot reclaim advertised credit.
-    connection.set_receive_window(window);
-    connection.set_send_window(window.into_inner());
-    connection.set_max_concurrent_bi_streams(streams);
-    connection.set_max_concurrent_uni_streams(uni_streams);
-    Ok(())
+    limits
+        .windows()
+        .apply_live(connection)
+        .map_err(|_| PeerTransportError::InvalidLimits)
 }
 
 /// Server-side stream with a request body and response body on the same
@@ -1492,7 +1472,16 @@ impl PeerServerRecv {
 
     /// Receive one bounded request body chunk.
     pub async fn recv_chunk(&mut self) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
-        recv_server_chunk(&mut self.inner, &self.budget, self.idle_timeout).await
+        self.recv_chunk_until(Instant::now() + self.idle_timeout)
+            .await
+    }
+
+    /// Receive one request body chunk without allocating a shared reservation.
+    /// The inline charge lasts until the chunk is dropped or handed off.
+    /// Use [`ReceivedChunk::into_shared`] to keep the charge across clones.
+    pub async fn recv_owned_chunk(&mut self) -> Result<Option<ReceivedChunk>, PeerTransportError> {
+        self.recv_owned_chunk_until(Instant::now() + self.idle_timeout)
+            .await
     }
 
     /// Receive one bounded request body chunk under an absolute deadline
@@ -1506,6 +1495,16 @@ impl PeerServerRecv {
         &mut self,
         deadline: Instant,
     ) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
+        self.recv_owned_chunk_until(deadline)
+            .await
+            .map(|chunk| chunk.map(|owned| PeerBodyChunk(owned.into_shared())))
+    }
+
+    /// Like [`Self::recv_chunk_until`], with a single-owner charge.
+    pub async fn recv_owned_chunk_until(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<Option<ReceivedChunk>, PeerTransportError> {
         recv_server_chunk_until(&mut self.inner, &self.budget, deadline).await
     }
 
@@ -1609,20 +1608,12 @@ async fn send_server_chunks_until(
     Ok(())
 }
 
-async fn recv_server_chunk(
-    stream: &mut ServerRx,
-    budget: &Arc<BodyBudget>,
-    idle_timeout: Duration,
-) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
-    recv_server_chunk_until(stream, budget, Instant::now() + idle_timeout).await
-}
-
 /// Read one bounded request body chunk against an absolute deadline.
 async fn recv_server_chunk_until(
     stream: &mut ServerRx,
     budget: &Arc<BodyBudget>,
     deadline: Instant,
-) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
+) -> Result<Option<ReceivedChunk>, PeerTransportError> {
     let chunk = match timeout_at(deadline, stream.recv_data()).await {
         Ok(result) => result?,
         Err(_) => {
@@ -1633,12 +1624,12 @@ async fn recv_server_chunk_until(
     let Some(chunk) = chunk else {
         return Ok(None);
     };
-    let received = budget.receive(chunk).inspect_err(|error| {
+    let received = budget.receive_owned(chunk).inspect_err(|error| {
         if matches!(error, LimitExceeded::Chunk { .. }) {
             stream.cancel();
         }
     })?;
-    Ok(Some(PeerBodyChunk(received)))
+    Ok(Some(received))
 }
 
 /// Client-side request/response stream before splitting its directions.
@@ -1845,8 +1836,16 @@ impl PeerClientRecv {
 
     /// Receive one bounded response body chunk.
     pub async fn recv_chunk(&mut self) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
-        let result = recv_client_chunk(&mut self.inner, &self.budget, self.idle_timeout).await;
-        self._connection.observe_stream_result(result)
+        self.recv_chunk_until(Instant::now() + self.idle_timeout)
+            .await
+    }
+
+    /// Receive one response body chunk without allocating a shared reservation.
+    /// The inline charge lasts until the chunk is dropped or handed off.
+    /// Use [`ReceivedChunk::into_shared`] to keep the charge across clones.
+    pub async fn recv_owned_chunk(&mut self) -> Result<Option<ReceivedChunk>, PeerTransportError> {
+        self.recv_owned_chunk_until(Instant::now() + self.idle_timeout)
+            .await
     }
 
     /// Receive one bounded response body chunk under an absolute deadline
@@ -1864,6 +1863,16 @@ impl PeerClientRecv {
         &mut self,
         deadline: Instant,
     ) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
+        self.recv_owned_chunk_until(deadline)
+            .await
+            .map(|chunk| chunk.map(|owned| PeerBodyChunk(owned.into_shared())))
+    }
+
+    /// Like [`Self::recv_chunk_until`], with a single-owner charge.
+    pub async fn recv_owned_chunk_until(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<Option<ReceivedChunk>, PeerTransportError> {
         let result = recv_client_chunk_until(&mut self.inner, &self.budget, deadline).await;
         self._connection.observe_stream_result(result)
     }
@@ -1932,20 +1941,12 @@ async fn send_client_chunks_until(
     Ok(())
 }
 
-async fn recv_client_chunk(
-    stream: &mut ClientRx,
-    budget: &Arc<BodyBudget>,
-    idle_timeout: Duration,
-) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
-    recv_client_chunk_until(stream, budget, Instant::now() + idle_timeout).await
-}
-
 /// Read one bounded response body chunk against an absolute deadline.
 async fn recv_client_chunk_until(
     stream: &mut ClientRx,
     budget: &Arc<BodyBudget>,
     deadline: Instant,
-) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
+) -> Result<Option<ReceivedChunk>, PeerTransportError> {
     let chunk = match timeout_at(deadline, stream.recv_data()).await {
         Ok(result) => result?,
         Err(_) => {
@@ -1956,12 +1957,12 @@ async fn recv_client_chunk_until(
     let Some(chunk) = chunk else {
         return Ok(None);
     };
-    let received = budget.receive(chunk).inspect_err(|error| {
+    let received = budget.receive_owned(chunk).inspect_err(|error| {
         if matches!(error, LimitExceeded::Chunk { .. }) {
             stream.cancel();
         }
     })?;
-    Ok(Some(PeerBodyChunk(received)))
+    Ok(Some(received))
 }
 
 struct ClientConnection {
@@ -1995,7 +1996,7 @@ struct ClientConnection {
     phase: watch::Sender<ClientConnectionPhase>,
     /// Whether the peer acknowledges nothing at the moment
     /// ([`crate::peer_silence`]).
-    silent: watch::Sender<bool>,
+    last_look: LastLook,
     /// The local peer identity generation read immediately before this
     /// connection's handshake began (0 when the client has no rotating
     /// identity).  Read *before* the dial, so a rotation racing the handshake
@@ -2055,7 +2056,7 @@ impl RequestSender {
                     let _ = dispatched.set(sender);
                 }
                 let (send, recv) = stream.split();
-                Ok((ClientTx::H3(send), ClientRx::H3(recv)))
+                Ok((ClientTx::H3(H3Tx::new(send)), ClientRx::H3(recv)))
             }
             Self::Http2 { sender, largest } => {
                 let classify = |error| wire::classify_h2_error(&error);
@@ -2378,12 +2379,23 @@ impl ClientConnection {
             Err(_) if self.phase().identity_retired() => {
                 Err(PeerTransportError::LocalIdentityRetired)
             }
-            Err(PeerTransportError::H3(_) | PeerTransportError::Quic(_))
-                if *self.silent.borrow() =>
-            {
+            Err(PeerTransportError::H3(_) | PeerTransportError::Quic(_)) if self.is_silent() => {
                 Err(PeerTransportError::Silent)
             }
             other => other,
+        }
+    }
+
+    /// Whether the peer acknowledges nothing at the moment.
+    fn is_silent(&self) -> bool {
+        self.last_look.is_silent(self.received())
+    }
+
+    /// How often something has arrived, as [`LastLook`] counts it.
+    fn received(&self) -> u64 {
+        match &self.connection {
+            PeerLink::Quic(connection) => connection.stats().udp_rx.datagrams,
+            PeerLink::Tcp(link) => link.received(),
         }
     }
 
@@ -2395,7 +2407,7 @@ impl ClientConnection {
         tokio::select! {
             biased;
             result = waiting => Some(result),
-            () = peer_silence::silence(self.silent.subscribe()) => None,
+            () = self.last_look.silence(|| self.received()) => None,
         }
     }
 
@@ -2895,7 +2907,13 @@ impl PeerPoolShared {
 struct DrainingConnection {
     connection: std::sync::Weak<ClientConnection>,
     local_generation: u64,
+    /// Replaced because its peer was silent, and not because of its key.
+    silent: bool,
 }
+
+/// A connection beside the one in use is only tried while this many
+/// connection permits are free: its own, and one for whoever else dials.
+const PERMITS_TO_TRY: usize = 2;
 
 /// The most connections a client keeps draining under a superseded local
 /// peer identity at once.
@@ -2973,12 +2991,29 @@ enum PoolCommand {
     },
     /// Forget every pooled connection.
     Clear { reply: oneshot::Sender<()> },
+    /// Use `connection` in place of a silent one, for new requests to its
+    /// destination. Answers whether the pool took it.
+    Replace {
+        connection: Arc<ClientConnection>,
+        reply: oneshot::Sender<bool>,
+    },
+    /// Use `connection`, over a carrier that comes earlier in the list, for
+    /// new requests to its destination. Answers whether the pool took it.
+    Prefer {
+        connection: Arc<ClientConnection>,
+        reply: oneshot::Sender<bool>,
+    },
 }
 
 /// The pool's answer to a checkout.
 enum Checkout {
     /// The pooled connection is usable as it is.
-    Reuse(PeerConnectionHandle),
+    Reuse {
+        handle: PeerConnectionHandle,
+        /// It is time to see whether a carrier that comes earlier in the list
+        /// works again. Told to one caller each time.
+        try_earlier: bool,
+    },
     /// The caller holds the destination's dial turn.
     Dial {
         destination: PeerDestination,
@@ -2990,6 +3025,9 @@ enum Checkout {
         local_generation: u64,
         /// The carrier to begin with: what worked last.
         begin_with: usize,
+        /// A connection to this peer is still finishing its requests, and the
+        /// peer has said that it closes and takes no more.
+        peer_closes: bool,
         turn: DialTurn,
     },
 }
@@ -3078,6 +3116,13 @@ struct PeerPool {
     draining: Vec<DrainingConnection>,
     /// Where `draining` is published for synchronous readers.
     draining_view: watch::Sender<Vec<std::sync::Weak<ClientConnection>>>,
+    /// Connections that new requests left for a better carrier.  Nothing is
+    /// wrong with them, and their requests may be long, so nothing ends them:
+    /// each closes when its last handle and stream let go of it.  They are
+    /// known here only to be closed when their key is retired.
+    left: Vec<std::sync::Weak<ClientConnection>>,
+    /// The client's connection permits.
+    permits: Arc<Semaphore>,
     /// Which carrier works for each destination. Empty for a client that has
     /// only one.
     choices: choice::Choices,
@@ -3088,9 +3133,12 @@ impl PeerPool {
         limits: PeerTransportLimits,
         cancel: CancellationToken,
         draining_view: watch::Sender<Vec<std::sync::Weak<ClientConnection>>>,
+        permits: Arc<Semaphore>,
         choices: choice::Choices,
     ) -> Self {
         Self {
+            left: Vec::new(),
+            permits,
             choices,
             limits,
             cancel,
@@ -3160,9 +3208,15 @@ impl PeerPool {
                 }
                 let _ = reply.send(self.connections.values().cloned().collect());
             }
+            PoolCommand::Prefer { connection, reply } => {
+                let _ = reply.send(self.prefer(connection));
+            }
             PoolCommand::Clear { reply } => {
                 self.connections.clear();
                 let _ = reply.send(());
+            }
+            PoolCommand::Replace { connection, reply } => {
+                let _ = reply.send(self.replace_silent(connection));
             }
         }
     }
@@ -3233,7 +3287,7 @@ impl PeerPool {
             if matches!(self.dials.get(&link), Some(DialSlot::Dialing { .. })) {
                 continue;
             }
-            if !self.begin_rotation_drain(&connection) {
+            if !self.begin_drain(&connection, false) {
                 return;
             }
             self.connections.remove(&link);
@@ -3266,13 +3320,22 @@ impl PeerPool {
         let room = self.limits.max_streams_per_connection
             - (self.limits.max_streams_per_connection / 16).max(1);
         let same = |other: &PeerDestination| {
+            #[cfg(test)]
+            steps::count(1, 0);
             other.address == destination.address && other.server_name == destination.server_name
         };
         let links = || self.dials.keys().filter(|it| same(it));
+        // While the first one is silent, the peer is, and the request hears
+        // so at once. Once that has been replaced, so are the others.
+        let silent = |it: &PeerDestination| {
+            let connection = self.connections.get(it);
+            connection.is_some_and(|connection| connection.is_silent())
+        };
+        let all = silent(destination);
         // Only what would be the answer is looked at closely.
         let with_room = links().fold(None, |first, it| {
             let sooner = first.is_none_or(|first| it.link < first);
-            if sooner && self.used(it) < room {
+            if sooner && self.used(it) < room && (all || !silent(it)) {
                 Some(it.link)
             } else {
                 first
@@ -3309,6 +3372,8 @@ impl PeerPool {
     /// between its checkout and its stream, so a link may seem full early and
     /// never late.
     fn used(&self, link: &PeerDestination) -> usize {
+        #[cfg(test)]
+        steps::count(0, 1);
         let waiting = match self.dials.get(link) {
             Some(DialSlot::Dialing { waiters, .. }) => waiters.len() + 1,
             Some(DialSlot::Idle) | None => 0,
@@ -3424,7 +3489,7 @@ impl PeerPool {
                 // is full, a superseded predecessor (still approved during the
                 // overlap) keeps serving.
                 let current = connection.local_generation >= local_generation && !peer_closes;
-                let draining = !current && has_successor && self.begin_rotation_drain(&connection);
+                let draining = !current && has_successor && self.begin_drain(&connection, false);
                 if peer_closes && !draining {
                     // It would refuse the request, and there is no room for
                     // another connection beside it until one has drained.
@@ -3432,11 +3497,16 @@ impl PeerPool {
                     return Served::Reused;
                 }
                 if !draining {
+                    let room = self.permits.available_permits() >= PERMITS_TO_TRY;
+                    let try_earlier = self.choices.try_earlier(&connection, room);
                     let handle = PeerConnectionHandle {
                         inner: connection,
                         _lease: lease,
                     };
-                    let _ = reply.send(Ok(Checkout::Reuse(handle)));
+                    let _ = reply.send(Ok(Checkout::Reuse {
+                        handle,
+                        try_earlier,
+                    }));
                     return Served::Reused;
                 }
                 self.connections.remove(destination);
@@ -3446,12 +3516,22 @@ impl PeerPool {
             // shuts it down before it dials.
             None => self.connections.remove(destination),
         };
+        // This request may not be the first that looks for the successor of a
+        // relay that is closing.
+        let peer_closes = self
+            .draining
+            .iter()
+            .filter_map(|draining| draining.connection.upgrade())
+            .any(|draining| {
+                draining.destination == *destination && draining.peer_closes_over_tcp()
+            });
         let (outcome, turn_ended) = oneshot::channel();
         match reply.send(Ok(Checkout::Dial {
             destination: destination.clone(),
             previous,
             local_generation,
-            begin_with: self.choices.begin_with(destination, Instant::now()),
+            begin_with: self.choices.begin_with(destination),
+            peer_closes,
             turn: DialTurn { outcome },
         })) {
             Ok(()) => Served::TurnGranted(turn_ended),
@@ -3459,10 +3539,53 @@ impl PeerPool {
         }
     }
 
+    /// Take a connection that was made beside the pooled one because the peer
+    /// was silent on that. What the pooled one carries ends there.
+    fn replace_silent(&mut self, connection: Arc<ClientConnection>) -> bool {
+        let destination = connection.destination.clone();
+        let idle = matches!(self.dials.get(&destination), Some(DialSlot::Idle));
+        if self.cancel.is_cancelled() || !idle {
+            return false;
+        }
+        match self.connections.get(&destination).cloned() {
+            Some(pooled)
+                if pooled.is_silent()
+                    && pooled.local_generation <= connection.local_generation
+                    && self.begin_drain(&pooled, true) => {}
+            _ => return false,
+        }
+        self.choices.connected(&connection);
+        self.connections.insert(destination, connection);
+        true
+    }
+
+    /// Take a connection that was made beside the pooled one, over a carrier
+    /// that comes earlier in the list. What the pooled one carries ends there,
+    /// and so does what the handles given out for it still open.
+    fn prefer(&mut self, connection: Arc<ClientConnection>) -> bool {
+        let destination = connection.destination.clone();
+        let idle = matches!(self.dials.get(&destination), Some(DialSlot::Idle));
+        let better = self.connections.get(&destination).is_some_and(|pooled| {
+            pooled.carrier > connection.carrier
+                && pooled.local_generation <= connection.local_generation
+        });
+        if self.cancel.is_cancelled() || connection.has_ended() || !idle || !better {
+            return false;
+        }
+        self.choices.connected(&connection);
+        if let Some(pooled) = self.connections.insert(destination, connection) {
+            self.left.retain(|left| left.strong_count() > 0);
+            self.left.push(Arc::downgrade(&pooled));
+        }
+        true
+    }
+
     /// Move `connection` into the bounded drain set, or refuse when the set
     /// is full.  A drained connection closes when its last stream lease is
-    /// returned, at the drain budget, or when its generation is retired.
-    fn begin_rotation_drain(&mut self, connection: &Arc<ClientConnection>) -> bool {
+    /// returned, at the drain budget, or when its generation is retired.  One
+    /// that was only `silent` has no budget: should its peer answer again,
+    /// nothing is wrong with it, and its requests may be long.
+    fn begin_drain(&mut self, connection: &Arc<ClientConnection>, silent: bool) -> bool {
         // A handle can outlive its connection.
         self.draining.retain(|entry| {
             let connection = entry.connection.upgrade();
@@ -3476,31 +3599,42 @@ impl PeerPool {
             self.publish_draining();
             return true;
         }
+        let of_its_kind = self.draining.iter().filter(|entry| entry.silent == silent);
+        // With several links, the eighth that is kept for replacements.
         let most = if self.limits.spread {
             self.limits.for_successors()
         } else {
             MAX_ROTATION_DRAINING_CONNECTIONS
         };
-        if self.draining.len() >= most {
+        if of_its_kind.count() >= most {
             self.publish_draining();
             return false;
         }
         self.draining.push(DrainingConnection {
             connection: Arc::downgrade(connection),
             local_generation: connection.local_generation,
+            silent,
         });
         self.publish_draining();
         let weak = Arc::downgrade(connection);
         let permits = connection.stream_permits.clone();
         let permit_count =
             u32::try_from(self.limits.max_streams_per_connection).unwrap_or(u32::MAX);
-        let budget = self.limits.drain_timeout;
+        let budget = (!silent).then_some(self.limits.drain_timeout);
         let cancel = self.cancel.clone();
+        let ended = connection.cancel.clone();
         tokio::spawn(async move {
-            let deadline = Instant::now() + budget;
+            let budget = async {
+                match budget {
+                    Some(budget) => tokio::time::sleep(budget).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 _ = cancel.cancelled() => {}
-                _ = timeout_at(deadline, permits.acquire_many_owned(permit_count)) => {}
+                _ = ended.cancelled() => {}
+                _ = budget => {}
+                _ = permits.acquire_many_owned(permit_count) => {}
             }
             if let Some(connection) = weak.upgrade() {
                 let _ = connection
@@ -3524,6 +3658,13 @@ impl PeerPool {
             }
         });
         self.publish_draining();
+        self.left.retain(|connection| match connection.upgrade() {
+            Some(connection) if connection.local_generation < generation => {
+                retired.push(connection);
+                false
+            }
+            connection => connection.is_some(),
+        });
         let stale: Vec<PeerDestination> = self
             .connections
             .iter()
@@ -3665,6 +3806,7 @@ impl PeerClient {
                     self.limits.clone(),
                     self.cancel.clone(),
                     self.state.draining.clone(),
+                    self.connections.clone(),
                     choice::Choices::new(&self.dialers, &self.limits),
                 ),
             ));
@@ -3732,6 +3874,36 @@ impl PeerClient {
         self.connect_to(destination, self.limits.spread).await
     }
 
+    /// [`Self::connect`], to find out whether a silent peer answers again.
+    ///
+    /// The packets that went unanswered are sent again after longer and longer
+    /// waits, so an old connection may learn seconds late that its path works.
+    /// This connects anew beside it. Whichever hears from the peer first is
+    /// returned, and what the old connection carries stays on it.
+    pub async fn connect_past_silence(
+        &self,
+        destination: PeerDestination,
+    ) -> Result<PeerConnectionHandle, PeerTransportError> {
+        let pooled = self.connect(destination.clone()).await?;
+        if !pooled.inner.is_silent() {
+            return Ok(pooled);
+        }
+        let dialed = tokio::select! {
+            biased;
+            () = pooled.inner.last_look.heard_again() => return Ok(pooled),
+            dialed = self.dial_beside(&pooled.inner) => dialed?,
+        };
+        drop(pooled);
+        let lease = ConnectionHandleLease::dialed(&dialed.uses, &dialed.handles);
+        if self.replace_silent(&dialed).await {
+            return Ok(PeerConnectionHandle {
+                inner: dialed,
+                _lease: lease,
+            });
+        }
+        self.connect(destination).await
+    }
+
     /// Whether requests to one peer are spread over several connections.
     #[must_use]
     pub const fn spreads(&self) -> bool {
@@ -3749,9 +3921,7 @@ impl PeerClient {
             .await
             .flatten()
             .is_some_and(|first| {
-                !first.connection.is_closed()
-                    && !first.cancel.is_cancelled()
-                    && !*first.silent.borrow()
+                !first.connection.is_closed() && !first.cancel.is_cancelled() && !first.is_silent()
             })
     }
 
@@ -3787,16 +3957,33 @@ impl PeerClient {
         let checkout = with_checkout_deadline(&self.cancel, deadline, checkout)
             .await?
             .map_err(|_| PeerTransportError::Cancelled)??;
-        let (destination, previous, local_generation, begin_with, turn) = match checkout {
-            Checkout::Reuse(handle) => return Ok(handle),
-            Checkout::Dial {
-                destination,
-                previous,
-                local_generation,
-                begin_with,
-                turn,
-            } => (destination, previous, local_generation, begin_with, turn),
-        };
+        let (destination, previous, local_generation, begin_with, peer_closes, turn) =
+            match checkout {
+                Checkout::Reuse {
+                    handle,
+                    try_earlier,
+                } => {
+                    if try_earlier {
+                        self.try_earlier_carriers(&handle.inner);
+                    }
+                    return Ok(handle);
+                }
+                Checkout::Dial {
+                    destination,
+                    previous,
+                    local_generation,
+                    begin_with,
+                    peer_closes,
+                    turn,
+                } => (
+                    destination,
+                    previous,
+                    local_generation,
+                    begin_with,
+                    peer_closes,
+                    turn,
+                ),
+            };
         // An error below drops `turn`, which ends it as a failed dial.
         if let Some(previous) = previous {
             // How the predecessor ended says nothing about this dial: one
@@ -3808,7 +3995,20 @@ impl PeerClient {
         let order = choice::order(self.dialers.len(), begin_with);
         let dialed = self
             .dial(destination, local_generation, deadline, &order)
-            .await?;
+            .await
+            .map_err(|error| match error {
+                // Nobody has taken over from the peer that is closing. The
+                // caller learns what it would have learned on the old
+                // connection: the peer closes, and this request never ran.
+                PeerTransportError::Timeout
+                | PeerTransportError::Quic(_)
+                | PeerTransportError::H3(_)
+                    if peer_closes =>
+                {
+                    PeerTransportError::GoAway
+                }
+                error => error,
+            })?;
         self.finish_dial(turn, dialed).await
     }
 
@@ -3876,16 +4076,40 @@ impl PeerClient {
         // free permit immediately, otherwise wait a short bounded grace
         // that stays well inside a probe's budget, and report exhaustion as
         // typed capacity either way.
-        let connection_permit = match self.connections.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
-                let grace = deadline.min(Instant::now() + CAPACITY_RELEASE_GRACE);
-                match timeout_at(grace, self.connections.clone().acquire_owned()).await {
-                    Ok(Ok(permit)) => permit,
-                    Ok(Err(_)) | Err(_) => return Err(PeerTransportError::Capacity),
-                }
-            }
-        };
+        let connection_permit = self.connection_permit(deadline).await?;
+        self.dial_with(
+            connection_permit,
+            destination,
+            local_generation,
+            deadline,
+            order,
+        )
+        .await
+    }
+
+    async fn connection_permit(
+        &self,
+        deadline: Instant,
+    ) -> Result<OwnedSemaphorePermit, PeerTransportError> {
+        if let Ok(permit) = self.connections.clone().try_acquire_owned() {
+            return Ok(permit);
+        }
+        let grace = deadline.min(Instant::now() + CAPACITY_RELEASE_GRACE);
+        match timeout_at(grace, self.connections.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(_)) | Err(_) => Err(PeerTransportError::Capacity),
+        }
+    }
+
+    /// [`Self::dial`] with a connection permit in hand.
+    async fn dial_with(
+        &self,
+        connection_permit: OwnedSemaphorePermit,
+        destination: PeerDestination,
+        local_generation: u64,
+        deadline: Instant,
+        order: &[usize],
+    ) -> Result<Arc<ClientConnection>, PeerTransportError> {
         let choice::Reached {
             carrier,
             dialed:
@@ -3898,13 +4122,13 @@ impl PeerClient {
             cancel: connection_cancel,
             phase,
             stream_permits: driver_stream_permits,
+            last_look,
         } = choice::first_to_connect(&self.dialers, order, |carrier| {
             self.reach(&destination, deadline, carrier)
         })
         .await?;
         let uses = Arc::new(AtomicU64::new(0));
         let handles = Arc::new(AtomicUsize::new(0));
-        let silent = watch::Sender::new(false);
         let pin_watcher = spawn_pin_watcher(
             &identity,
             &self.pin_provider,
@@ -3919,7 +4143,7 @@ impl PeerClient {
                 phase: phase.clone(),
             }),
             self.limits.silence,
-            silent.clone(),
+            last_look.clone(),
         );
 
         let (joins, join_requests) = mpsc::channel(CONNECTION_JOIN_QUEUE);
@@ -3945,7 +4169,7 @@ impl PeerClient {
             limits: self.limits.clone(),
             cancel: connection_cancel,
             phase,
-            silent,
+            last_look,
             local_generation,
             carrier,
             runs_over: self.dialers[carrier].carrier(),
@@ -3964,9 +4188,10 @@ impl PeerClient {
         let cancel = self.cancel.child_token();
         let phase = watch::Sender::new(ClientConnectionPhase::Live);
         let stream_permits = Arc::new(Semaphore::new(self.limits.max_streams_per_connection));
+        let last_look = LastLook::default();
         let dialed = match &self.dialers[carrier] {
             choice::Dialer::Tcp(dialer) => {
-                self.dial_tcp(dialer, destination, deadline, &cancel)
+                self.dial_tcp(dialer, destination, deadline, &cancel, &last_look)
                     .await?
             }
             choice::Dialer::Quic => {
@@ -3980,6 +4205,7 @@ impl PeerClient {
             cancel,
             phase,
             stream_permits,
+            last_look,
         })
     }
 
@@ -3991,6 +4217,7 @@ impl PeerClient {
         destination: &PeerDestination,
         deadline: Instant,
         connection_cancel: &CancellationToken,
+        last_look: &LastLook,
     ) -> Result<Dialed, PeerTransportError> {
         let (io, identity) = with_checkout_deadline(
             &self.cancel,
@@ -4005,7 +4232,7 @@ impl PeerClient {
         let (sender, link, driver) = with_checkout_deadline(
             &self.cancel,
             deadline,
-            tcp::start_client(io, &self.limits, self.dialers.len() > 1),
+            tcp::start_client(io, &self.limits, self.dialers.len() > 1, last_look.clone()),
         )
         .await??;
         let cancel = connection_cancel.clone();
@@ -5393,6 +5620,18 @@ where
                 requested_mode = PeerShutdownMode::PlannedDrain;
                 break;
             }
+            // Before the next one: it holds its memory until then, and there may
+            // always be a next one.
+            Some(result) = tasks.join_next() => {
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::debug!(?error, "peer connection closed"),
+                    Err(error) => {
+                        supervisor_error = Some(PeerTransportError::Task(error));
+                        break;
+                    }
+                }
+            }
             incoming = async {
                 tokio::select! {
                     incoming = endpoint.accept() => incoming.map(|incoming| Incoming::Quic(Box::new(incoming))),
@@ -5505,16 +5744,6 @@ where
                     }
                 });
             }
-            Some(result) = tasks.join_next() => {
-                match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => tracing::debug!(?error, "peer connection closed"),
-                    Err(error) => {
-                        supervisor_error = Some(PeerTransportError::Task(error));
-                        break;
-                    }
-                }
-            }
         }
     }
 
@@ -5607,7 +5836,7 @@ where
         cancel.clone(),
         None,
         limits.silence,
-        watch::Sender::new(false),
+        LastLook::default(),
     );
     let places = Places::new(limits);
     // The cell lease is held to the end of this connection: dropping it
@@ -5642,6 +5871,18 @@ where
             _ = planned.draining(), if mode == PeerShutdownMode::PlannedDrain => {
                 drain.on_event(DrainEvent::PlannedRequested);
                 break;
+            }
+            // Before the next one: it holds its memory until then, and there may
+            // always be a next one.
+            Some(result) = stream_tasks.join_next() => {
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::debug!(?error, "HTTP/3 peer stream closed"),
+                    Err(error) => {
+                        connection_error = Some(PeerTransportError::Task(error));
+                        break;
+                    }
+                }
             }
             result = h3_connection.accept() => {
                 let resolver = match result {
@@ -5703,16 +5944,6 @@ where
                     )
                     .await
                 });
-            }
-            Some(result) = stream_tasks.join_next() => {
-                match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => tracing::debug!(?error, "HTTP/3 peer stream closed"),
-                    Err(error) => {
-                        connection_error = Some(PeerTransportError::Task(error));
-                        break;
-                    }
-                }
             }
         }
     }
@@ -6056,7 +6287,7 @@ where
         let budget = body_budget(&limits, connection_bytes);
         let (send, recv) = stream.split();
         let stream = PeerServerStream::new(
-            ServerTx::H3(send),
+            ServerTx::H3(H3Tx::new(send)),
             ServerRx::H3(recv),
             budget,
             Arc::new(StreamLease { _permit: permit }),
@@ -6094,9 +6325,75 @@ fn request_outcome(cancelled: bool, result: &Result<(), PeerTransportError>) -> 
 #[path = "peer_resolver_lifecycle_tests.rs"]
 mod resolver_lifecycle_tests;
 
+/// What [`PeerPool::link_with_room`] does, counted, because a time says little
+/// on a busy machine.
+#[cfg(test)]
+mod steps {
+    use std::cell::Cell;
+
+    thread_local! {
+        static TAKEN: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    /// Destinations compared, and links looked at closely.
+    pub(super) fn count(compared: usize, looked_at: usize) {
+        let (a, b) = TAKEN.get();
+        TAKEN.set((a + compared, b + looked_at));
+    }
+
+    pub(super) fn take() -> (usize, usize) {
+        TAKEN.replace((0, 0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Task row M7-C224. The way to a link with room is looked for on every
+    /// request, so it may grow with the number of links and no faster.
+    #[test]
+    fn finding_a_link_with_room_takes_a_few_steps_for_each_link() {
+        const STREAMS: usize = 8;
+        let limits = PeerTransportLimits {
+            max_connections: 512,
+            max_destinations: 512,
+            max_streams_per_connection: STREAMS,
+            ..PeerTransportLimits::default()
+        };
+        let choices = || choice::Choices::new(&[], &limits);
+        for links in [32_usize, 128, 448] {
+            let (view, _) = watch::channel(Vec::new());
+            let stop = CancellationToken::new();
+            let permits = Arc::new(Semaphore::new(links));
+            let mut pool = PeerPool::new(limits.clone(), stop, view, permits, choices());
+            let to = PeerDestination::new("127.0.0.1:1".parse().unwrap(), "peer.test");
+            for link in 0..links {
+                // Its dial is out, and as many wait for it as it can carry.
+                let (_, outcome) = oneshot::channel();
+                let waiters = (0..STREAMS)
+                    .map(|_| CheckoutWaiter {
+                        pins: SharedPeerPins::empty().snapshot(),
+                        local_identity: None,
+                        reply: oneshot::channel().0,
+                    })
+                    .collect();
+                let full = DialSlot::Dialing { outcome, waiters };
+                let to = PeerDestination { link, ..to.clone() };
+                pool.dials.insert(to, full);
+            }
+            steps::take();
+            let found = pool.link_with_room(&to);
+            // The last eighth is not for a further link.
+            assert_eq!(found, (links < 448).then_some(links));
+            let (compared, looked_at) = steps::take();
+            assert!(looked_at <= links, "{looked_at} looks at {links} links");
+            assert!(
+                compared <= 4 * links,
+                "{compared} comparisons for {links} links"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn dialling_with_no_published_pins_is_its_own_typed_refusal() {
@@ -6288,6 +6585,7 @@ mod tests {
             },
             CancellationToken::new(),
             watch::Sender::new(Vec::new()),
+            Arc::new(Semaphore::new(4)),
             choice::Choices::new(&[choice::Dialer::Quic], &PeerTransportLimits::default()),
         )
     }

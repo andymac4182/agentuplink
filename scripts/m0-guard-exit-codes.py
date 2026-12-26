@@ -840,7 +840,10 @@ CASES: list[Case] = [
             )
         ],
         frozenset(
-            {"supervisor::tests::owner_busy_is_retried_only_within_the_window_after_our_own_session"}
+            {
+                "supervisor::tests::failed_dials_never_open_the_owner_busy_window",
+                "supervisor::tests::owner_busy_never_ends_a_device_that_has_served",
+            }
         ),
     ),
     Case(
@@ -860,18 +863,58 @@ CASES: list[Case] = [
         ),
     ),
     Case(
-        # OWNER_BUSY retried without end after our own session: a device
-        # held by another connector would never exit.
-        "OWNER_BUSY is retried only inside the stale-lease window",
+        # OWNER_BUSY retried without end by a process that never had a
+        # session, because one of its attempts may have registered: a second
+        # connector would never exit. This limit is only for such a process;
+        # LOSS-09 took it away from one that has served.
+        "without a session, OWNER_BUSY is retried only inside the stale-lease window",
         [
             (
                 SUPERVISOR,
-                "                    .is_some_and(|ended| now.duration_since(ended) < OWNER_BUSY_RECONNECT_WINDOW);",
-                "                    .is_some_and(|_| true);",
+                "(self.last_own_end.is_some() && refused_for < OWNER_BUSY_RECONNECT_WINDOW);",
+                "self.last_own_end.is_some();",
             )
         ],
         frozenset(
-            {"supervisor::tests::owner_busy_is_retried_only_within_the_window_after_our_own_session"}
+            {"supervisor::tests::owner_busy_is_retried_after_an_attempt_that_may_have_registered"}
+        ),
+    ),
+    Case(
+        # LOSS-09: a device that has served and is refused as busy for longer
+        # than the window ends for good. 171 of 20,000 did, at a relay that
+        # was slow to free their old sessions.
+        "OWNER_BUSY never ends a device that has served",
+        [
+            (
+                SUPERVISOR,
+                "                let own_session = self.sessions != 0\n",
+                "                let own_session = false\n",
+            )
+        ],
+        frozenset(
+            {
+                "supervisor::tests::owner_busy_never_ends_a_device_that_has_served",
+                "supervisor::tests::the_first_refusal_after_a_long_outage_does_not_end_an_exit",
+            }
+        ),
+    ),
+    Case(
+        # A device that has served, and whose place another connector has,
+        # asks without end. Past the window it must ask at the longest delay,
+        # or it would knock every few seconds for as long as the other stays.
+        "past the window, OWNER_BUSY is retried at the longest delay",
+        [
+            (
+                SUPERVISOR,
+                "ReconnectClass::OwnerBusy if refused_for >= OWNER_BUSY_RECONNECT_WINDOW => {",
+                "ReconnectClass::OwnerBusy if false && refused_for >= OWNER_BUSY_RECONNECT_WINDOW => {",
+            )
+        ],
+        frozenset(
+            {
+                "supervisor::tests::owner_busy_never_ends_a_device_that_has_served",
+                "supervisor::tests::the_first_refusal_after_a_long_outage_does_not_end_an_exit",
+            }
         ),
     ),
     Case(

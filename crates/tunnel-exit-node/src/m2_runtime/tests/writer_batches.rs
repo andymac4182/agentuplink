@@ -1,4 +1,4 @@
-//! Queued frames for the relay are written together (M6-C930).
+//! Queued frames for the relay are written together (M6-C947).
 use super::*;
 use futures_util::{FutureExt, Sink};
 use std::{

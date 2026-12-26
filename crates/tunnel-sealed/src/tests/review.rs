@@ -4,7 +4,10 @@
 use std::sync::atomic::AtomicBool;
 
 use super::*;
-use crate::{FIRST, pass};
+use crate::{
+    FIRST,
+    pass::{self, PassKey},
+};
 
 /// The home's machine as after a restart, which counts whom it announces.
 async fn that_counts(home: &Home) -> (Arc<Machine>, Arc<AtomicUsize>) {
@@ -23,7 +26,11 @@ async fn that_counts(home: &Home) -> (Arc<Machine>, Arc<AtomicUsize>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_app_is_approved_without_a_word() {
     let mut approved = 0;
-    for round in 0..60 {
+    // An approval waits for the disk: well under a millisecond on some, 30 on
+    // others.  The first round times one that nobody disturbs, and the crowd
+    // comes at moments from the start of that to well after its end.
+    let mut usual = Duration::ZERO;
+    for round in 0..30 {
         let mut home = Home::new().await;
         let (machine, told) = that_counts(&home).await;
         home.machine = machine;
@@ -44,7 +51,15 @@ async fn no_app_is_approved_without_a_word() {
             async move { open(app, invite.machine, &key, Some(&invite)).await }
         });
         let request = kept.recv().await.unwrap();
-        tokio::time::sleep(Duration::from_micros(round * 20)).await;
+        if round == 0 {
+            let asked = std::time::Instant::now();
+            while told.load(Ordering::SeqCst) == 0 {
+                assert!(asked.elapsed() < Duration::from_secs(10), "no approval");
+                tokio::time::sleep(Duration::from_micros(50)).await;
+            }
+            usual = asked.elapsed();
+        }
+        tokio::time::sleep(usual * round / 20).await;
         let mut crowd = Vec::new();
         for _ in 0..crate::room::OF_ONE_APP * 2 {
             let (mut one, end) = duplex(1 << 14);
@@ -52,12 +67,13 @@ async fn no_app_is_approved_without_a_word() {
             one.write_all(&request).await.unwrap();
             crowd.push(one);
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(usual.max(Duration::from_millis(10)) * 2).await;
         if served.is_finished() {
             assert!(matches!(served.await.unwrap(), Ended::Crowded));
         }
         let there = home.store.approved().unwrap().len();
-        approved += there;
+        // The first round is approved whatever the crowd does.
+        approved += if round == 0 { 0 } else { there };
         let said = async {
             while told.load(Ordering::SeqCst) < there {
                 tokio::time::sleep(Duration::from_millis(2)).await;
@@ -77,13 +93,17 @@ async fn no_app_is_approved_without_a_word() {
 async fn an_approval_is_announced_after_a_restart() {
     let home = Home::new().await;
     let app = Fingerprint::of(b"an app");
-    let redeemed = home.store.redeem(&home.invite().secret(), app, "Test");
+    let redeemed = home
+        .store
+        .redeem(&home.invite().secret(), app, &PassKey::of(b"1"), "Test");
     assert!(redeemed.unwrap().is_some());
     assert_eq!(that_counts(&home).await.1.load(Ordering::SeqCst), 1);
     assert_eq!(that_counts(&home).await.1.load(Ordering::SeqCst), 0);
     // Nor one that is gone again.
     let gone = Fingerprint::of(b"gone");
-    let redeemed = home.store.redeem(&home.invite().secret(), gone, "Test");
+    let redeemed = home
+        .store
+        .redeem(&home.invite().secret(), gone, &PassKey::of(b"1"), "Test");
     assert!(redeemed.unwrap().is_some());
     home.store.remove(gone).unwrap();
     assert_eq!(that_counts(&home).await.1.load(Ordering::SeqCst), 0);
@@ -93,9 +113,14 @@ async fn an_approval_is_announced_after_a_restart() {
 /// at once.  Whichever of the two uses it, the other is the same app.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_app_is_not_told_that_it_used_its_own_invite() {
+    // Few at once: with all 200 the slowest one takes as long as the test, and
+    // on a slow disk that is more than a machine waits for an app.
+    let few = Arc::new(tokio::sync::Semaphore::new(16));
     let mut rounds = tokio::task::JoinSet::new();
     for round in 0..200 {
+        let few = few.clone();
         rounds.spawn(async move {
+            let _one = few.acquire_owned().await.unwrap();
             let home = Home::new().await;
             let (invite, key) = (home.invite(), AppKey::generate().unwrap());
             let come = |after, key| {
@@ -140,7 +165,7 @@ async fn come(stranger: Stranger, machine: Fingerprint, io: DuplexStream) {
             let mut request = format!("ws://{HOST}{PATH}").into_client_request().unwrap();
             let headers = request.headers_mut();
             headers.insert(FIRST, "FgMBAAA".parse().unwrap());
-            let made_up = pass::pass(Fingerprint::of(b"made up"), b"FgMBAAA");
+            let made_up = PassKey::of(b"made up").pass(b"FgMBAAA");
             headers.insert(pass::PASS, made_up.parse().unwrap());
             let _open = tokio_tungstenite::client_async(request, io).await;
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -311,4 +336,22 @@ fn late(a: DuplexStream, b: DuplexStream, by: Duration) {
             let _ = to.shutdown().await;
         });
     }
+}
+
+/// Machines let apps in before they kept what those make their passes with.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_from_before_makes_good_passes_once_it_came_in_again() {
+    let home = Home::new().await;
+    let key = home.approved().await;
+    let known = || home.store.expected().iter().any(|it| it.id == key.id());
+    assert!(known());
+    home.store.forget_passes();
+    assert!(!known());
+    let (app, end) = duplex(1 << 16);
+    home.serve(end);
+    let mut http = open(app, home.machine.fingerprint(), &key, None)
+        .await
+        .unwrap();
+    ask(&mut http, "").await.unwrap();
+    assert!(known());
 }

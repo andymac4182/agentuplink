@@ -85,7 +85,7 @@ The relay bearer and workload credential have deliberately different paths:
 | `X-Exit-Node-ID` or `X-Exit-Node-Group-ID` | relay | consumed by relay |
 | `X-Service-ID` | relay | consumed by relay |
 
-The exact request allowlist is `accept`, `content-type`, `accept-language`, `if-modified-since`, `if-none-match`, and `range`. The exact response allowlist is `content-type`, `content-language`, `etag`, `last-modified`, `accept-ranges`, `content-range`, `cache-control`, and `retry-after`. Each is singleton. `Host` comes from the fixed origin. Cookies, WebSockets and further headers need the [settings below](#settings-of-a-service). The relay authorization, proxy credentials, other upgrades, redirects, and forwarding headers are unavailable; origin `Authorization` exists only through the explicit workload mapping described above.
+The exact request allowlist is `accept`, `content-type`, `accept-language`, `if-modified-since`, `if-none-match`, and `range`. The exact response allowlist is `content-type`, `content-language`, `etag`, `last-modified`, `accept-ranges`, `content-range`, `cache-control`, and `retry-after`. Each is singleton. `Host` comes from the fixed origin. Cookies, WebSockets and further headers need the [settings below](#settings-of-a-service). The relay authorization, proxy credentials, `CONNECT` and other upgrades without a setting for them, redirects, and forwarding headers are unavailable; origin `Authorization` exists only through the explicit workload mapping described above.
 
 Use GET, HEAD, POST, PUT, PATCH, DELETE or OPTIONS. The target is a path beginning with `/`. Root, trailing slashes, nested paths, safe percent-encoded data and ordinary non-credential query keys retain their original bytes. Absolute URLs, authority-form targets, `*`, backslashes, controls, encoded traversal or delimiters, ambiguous paths, and credential query names fail closed. Avoid form-style `+` and `;` in queries.
 
@@ -126,6 +126,7 @@ timeout_seconds = 900
 | --- | --- | --- |
 | `pass_through` | passes requests and answers [as they are](#passing-requests-as-they-are); needs an `https` or loopback origin | the rules above |
 | `websockets` | carries WebSockets of HTTP/1.1 callers, and the `Origin` header | refused |
+| `connect` | [opens TCP and UDP connections](connect.md#through-the-http-proxy) through the exit, as far as its `connect_allow` says, for callers with a grant for `http:connect` | refused |
 | `cookies` | passes `Cookie` to the origin and `Set-Cookie` back; needs an `https` or loopback origin | dropped |
 | `request_headers`, `response_headers` | passes these headers too, at most 24 each | the lists above |
 | `request_body_bytes`, `response_body_bytes` | the largest body, up to 1 GiB | 1 MiB and 16 MiB, or the relay's own limits |
@@ -174,6 +175,29 @@ If the origin does not accept, or closes without an answer, the exit answers 502
 with `agent-uplink-error: service_unreachable`. A GET, HEAD, OPTIONS or TRACE without a
 body is sent once more if the origin closed a connection that it had answered on
 before, and not a byte came for this request.
+
+At a public address the relay does the same when an exit's connection ends with a
+request on its way, for example because the exit goes to another relay of the
+cluster. The relay that the client asked decides, and it sends a request at most twice:
+
+| Request | The service has certainly not seen it | The service may have seen it |
+| --- | --- | --- |
+| GET or HEAD, no body, no `Upgrade` | once more | once more |
+| Any other method, no body | once more | never |
+| With `Upgrade`, a WebSocket's too | once more, through the proxy only | never |
+| With a body, whatever the method | never | never |
+
+- "Certainly" is what the exit's relay says: `not_dispatched`. Without that word the
+  service may have seen the request.
+- Only a request without an answer goes again. Once the head of an answer is here, the
+  client gets that answer. If it breaks off later, the client sees it break off.
+- The second try goes to the relay where the exit is by then, and waits for it as any
+  request does, for up to two seconds.
+- If the second try brings no answer either, the client gets what the first one came to:
+  502, and there is no third.
+- Both tries together have the 300 seconds of one call until an answer begins.
+- A public address names one exit. A call to an [exit group](#active-active-client-groups) can't come
+  this way, so a group's own second choice never adds to these two tries.
 
 ## Safe curl request
 
@@ -265,7 +289,9 @@ HEADERS
 ```
 
 Each ingress relay rotates through authorized, eligible devices in UUID order
-for this tenant, caller, group and service. The relay checks fresh ownership,
+for this tenant, caller, group and service. With `exit_groups = "local-first"`
+in its file it prefers its own exits and
+[leaves them only when they are overloaded](exit-groups.md#which-exit-a-call-goes-to). The relay checks fresh ownership,
 uses its local session state or a verified peer route, and rechecks the
 selected service and grant before opening a stream. During a scheduled
 handover, the relay first tries every eligible ready sibling. When
@@ -286,18 +312,21 @@ in-flight response.
   online member, an authorized caller receives HTTP 503 before dispatch.
 - With no visible authorized member, the relay returns HTTP 404. Mixed or
   duplicate selectors are rejected. Direct calls never fall over to a sibling.
-- The relay checks up to 32 visible members per request, two at a time.
-  It checks the service grant before looking up each member's availability.
-  The order in which replies arrive cannot change the round-robin order.
+- One Redis script reads the caller, up to 32 visible members, and each
+  member's grant and owner, on a single relay and with peers alike. The chosen
+  member's grant is then judged as for a call that names the exit. A call that
+  [waited](#when-an-exit-is-full) reads its exit again.
   A failed lookup or timeout stops dispatch, even if a sibling is ready.
   The relay also refuses larger groups before dispatch.
+  See [what a group costs](exit-groups.md#what-a-call-costs).
 - Before reading the body, the ingress relay reserves one request slot on
   the next eligible exit in turn. If A has reached its per-owner limit on
   this relay, a new group request can go to B. When no permitted
   candidate has a free slot, the call [waits briefly](#when-an-exit-is-full).
   After that the relay returns HTTP 429 with `ADMISSION_LIMIT`
-  and `not_dispatched`. A full relay can also reject the request at its
-  global limit. Each relay tracks its own slots. This check cannot predict
+  and `not_dispatched`. A full relay lets the request [wait
+  too](#when-the-relay-itself-is-full), and rejects it when it finds no place. It checks the token's signature first, so a request without a
+  valid token gets `401` there too and takes no slot. Each relay tracks its own slots. This check cannot predict
   a later refusal at a remote owner, on the stream or at the destination.
 - Each relay keeps up to 1,024 independent round-robin positions. A restart
   or eviction resets the position. Sessions, grants and bearer tokens are
@@ -340,7 +369,7 @@ The relay's metrics [count how each wait ended](production-monitoring.md#calls-t
 and how long it took.
 
 To turn the wait off, set either setting to `0`. A full exit then refuses at
-once. Other routes, such as MCP, always refuse at once.
+once. Other routes, such as MCP, always refuse a call to a full exit at once.
 
 `max_pending_operations` limits the running calls on the whole relay. It can be
 1 to 8,192, and at least 512 with `small-256`. Its default stays 128. Raise it
@@ -376,6 +405,40 @@ relay. A caller that opens a connection for each call can still use up
 well above `max_pending_operations`. Calls through [public addresses](public-services.md) are not counted this
 way, because all their clients are one catalog user, and the edge has a limit for
 each client.
+
+### When the relay itself is full
+
+A relay runs `max_pending_operations` calls at once. The next ones wait up to 2
+seconds in a line of `max_waiting_calls`, and get `429 ADMISSION_LIMIT` when the
+line is full or their time is over. It can be 0 to 8,192. The default is 1,024,
+which covers a second of silence from Redis at 1,000 calls a second. `0` refuses
+such calls at once. The line covers the HTTP proxy, MCP, the echo routes, the
+filesystem and the lists of devices and services.
+
+- The relay has read no body and asked Redis nothing for a waiting call. It
+  holds its head and at most 4 KiB of the relay's own. The rest of a full line's
+  memory is that of its connections: with small heads the relay grew by 27 MiB
+  while 1,024 calls waited. A head can be up to 32 KiB. The line itself takes no
+  memory while nobody waits.
+- When Redis answers again, the line empties at the relay's own pace, since only
+  calls with a place ask Redis. At 1,000 calls a second and 1.2 seconds of
+  silence that took 0.9 seconds, with 2.5 times the usual commands.
+- A caller is one issuer and subject, so one person's or one program's sign-in.
+  It is not the customer: only Redis knows that, and a waiting call doesn't ask
+  it. A customer with many sign-ins gets a turn for each of them.
+  One with 1,024 sign-ins can still fill the line with a call of each. The next
+  caller is then refused at once, as without a line.
+  Later the relay could remember the customer from a caller's last admitted
+  call, and share out the turns by that.
+- Free places go round the callers that wait, one each in turn. In a full line a
+  caller displaces the newest call of the caller with the most, unless it would
+  then have as many itself. The displaced call gets the same `429` as one that
+  finds the line full. It is marked `not_dispatched`, so it is safe to send again.
+- The relay checks the token again after the wait. If it expired meanwhile, or
+  its signing key was withdrawn, the call gets `401`. A call that waited for a
+  full exit is checked the same way.
+- Calls that waited for a full exit get every other place while both kinds wait.
+- A call leaves the line when its caller goes away.
 
 When permits run short, the last ones go to exits with few open calls. An exit
 gets another call only while it has at most eight open for each permit that is
@@ -513,12 +576,13 @@ Only `http-proxy-v1` services compress bodies. MCP, ACP, computer control and fi
 - A service record without the setting now means **on**.
 - No earlier release had this setting, so none can have lost an `http_body_zstd = false`. Only builds of the main branch from December 26, 2026, did: they accepted `false` and did not store it, and the catalog does not show it. If you wrote `false` with such a build, run `set-body-zstd --state off` for that service again, with the new program, before you start a new relay. From this version on, `false` is stored and stays.
 - Relays and exits from before this version keep working beside new ones. Their calls stay plain. Even an exit that could compress gets plain bodies until you upgrade it, because it does not know which bodies hold a token.
-- **Upgrade all relays first. Then use the new settings.** An older relay refuses to start with `http_body_zstd` or `http_body_zstd_min_rtt_ms` in its configuration, and does not take a tenant's file with `http_body_zstd`.
+- **Upgrade all relays first. Then use the new settings.** An older relay refuses to start with `http_body_zstd`, `http_body_zstd_min_rtt_ms` or `http_body_zstd_max_busy_percent` in its configuration, and does not take a tenant's file with `http_body_zstd`.
 - **To go back to an older version, take those lines out first.** Records with `http_body_zstd = false` can stay: older relays read them as off.
 
 What to expect:
 
 - **An exit less than 2 ms away gets plain bodies.** That is an exit in the relay's own data centre or on the same machine, where compressing costs more time than it saves. The relay takes the shortest round trip of its Pings to that exit, one every 10 seconds, so the first calls after an exit connects are compressed wherever it is. Set `http_body_zstd_min_rtt_ms` at the top level of the relay configuration to another distance, up to 1000. With `0` it compresses at any distance, for example to pay for less traffic between two zones.
+- **A relay that is at least 85% busy opens new calls without compression**, until its load has fallen to about half of that. Set `http_body_zstd_max_busy_percent` at the top level of the relay configuration to another limit, from 1 to 100. `100` never stops. [What it does, measured](compression.md#a-busy-relay).
 - Only the leg between relay and exit gets smaller. Calls from the client to the relay, and from the exit to the origin, do not change.
 - It helps most when the connection cannot yet carry a whole body in one round trip: a new connection, a long distance or a large body.
 - Pieces under 512 bytes, such as single chat tokens, go plain. So do images, archives and other content that is compressed already.
@@ -544,9 +608,28 @@ The exit consumes this value internally. It never sends it as an HTTP
 header. Each request still goes through normal authentication, grants,
 ownership and stream admission.
 
-Each export holds at most 64 idle sockets, including pending returns.
-An idle socket expires after two seconds. Its reuse lifetime ends at
-60 seconds or 8,192 completed requests. An in-flight request keeps its
+Each export holds at most 64 idle sockets. When it has 64, the one that
+waited longest makes room for the next.
+A socket stays idle for two seconds, or as long as the service says in
+`Keep-Alive: timeout=`, less one second. The time runs from the service's last
+byte, not from when a slow caller has read it. The second is there because a request that meets the
+service's own close is lost. A header that is doubled or isn't a whole number
+of seconds from 1 to a day counts as none. The owner can set the time for a
+service, from 0, which keeps none, to 60:
+
+```toml
+[exports."88888888-8888-4888-8888-888888888888".proxy]
+upstream = "https://orders.example.com"
+keep_idle_seconds = 30
+```
+
+A shorter time from the service still holds. Set it for a service that is far
+from the exit or uses HTTPS, and only below the service's own limit where the
+service doesn't say it. nginx keeps 75 seconds and says nothing by default.
+An older exit refuses to start with this setting.
+
+The reuse lifetime of a socket ends at 60 seconds or 8,192 completed
+requests. An in-flight request keeps its
 socket until the exchange ends. Missing or malformed scope, workload
 authorization translation, a close response, cancellation, early
 response during upload or an incomplete response prevent reuse.

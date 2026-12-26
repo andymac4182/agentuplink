@@ -8,5 +8,6 @@ export { type Caller, type DriverFactory, type Log, Manager, type ManagerOptions
 export { type AiProvider, anthropic } from './ai.ts';
 export { type PassFor, accessTicket, aiToken, machinePass, t3Settings, tellEnded } from './pass.ts';
 export { Vault } from './secrets.ts';
+export * from './size.ts';
 export { RedisStore, type Store } from './store.ts';
 export { Worker } from './worker.ts';

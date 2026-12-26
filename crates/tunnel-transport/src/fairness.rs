@@ -26,6 +26,14 @@
 //! A `101 Switching Protocols` response never carries the close, and nothing
 //! is ever cut mid-response.  Outside pressure nothing changes.
 //!
+//! **Work.** Turnover is decided when a request is answered, so it does not
+//! reach a connection on which nothing is answered any more.  Under pressure
+//! a connection without work for [`ListenerTurnover::max_age`] is closed too.
+//! Work is a request that is being answered, an answer that waits for its own
+//! source, such as an event stream, or an answer of which the client takes at
+//! least [`WORK_BYTES`] in that time.  Such a connection is asked to finish
+//! first and closed half a second later, even if an answer is still untaken.
+//!
 //! **Hand-off.** A freed permit must reach a client that was waiting, not the
 //! recycled client's own immediate reconnect, which is usually already in the
 //! listen backlog when the permit frees.  So on a listener with turnover, a
@@ -50,13 +58,18 @@
 //! or payload is retained.
 
 use std::{
+    pin::Pin,
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
+    task::{Context, Poll, ready},
     time::{Duration, Instant},
 };
 
+use bytes::Buf;
+use hyper::body::{Body, Frame, SizeHint};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use mesh_transport::RecordSocketDiagnostics;
@@ -84,6 +97,11 @@ pub struct ListenerFairnessSnapshot {
     pub handoffs: u64,
     /// Served connections closed for turnover while under pressure.
     pub recycled: u64,
+    /// Connections closed for a new one before a request on them had shown
+    /// who it is from.
+    pub made_room: u64,
+    /// Connections closed with an answer that the client had stopped taking.
+    pub untaken_answers: u64,
 }
 
 /// The process-wide per-name counters behind [`listener_fairness`].
@@ -94,6 +112,8 @@ struct NamedCounters {
     capacity_refusals: AtomicU64,
     handoffs: AtomicU64,
     recycled: AtomicU64,
+    made_room: AtomicU64,
+    untaken_answers: AtomicU64,
 }
 
 static PROCESS_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -133,6 +153,8 @@ pub fn listener_fairness() -> Vec<ListenerFairnessSnapshot> {
                 capacity_refusals: counters.capacity_refusals.load(Ordering::Acquire),
                 handoffs: counters.handoffs.load(Ordering::Acquire),
                 recycled: counters.recycled.load(Ordering::Acquire),
+                made_room: counters.made_room.load(Ordering::Acquire),
+                untaken_answers: counters.untaken_answers.load(Ordering::Acquire),
             }
         })
         .collect();
@@ -146,6 +168,11 @@ pub(crate) struct ListenerPressure {
     last_full_ms: AtomicU64,
     episode_start_ms: AtomicU64,
     episode: AtomicU64,
+    /// Since when no connection has got a place, or zero.
+    starved_ms: AtomicU64,
+    /// Sent when an episode begins. Connections wait for it, so on a listener
+    /// with room none of them has a timer for this.
+    begins: watch::Sender<()>,
     named: Arc<NamedCounters>,
     diagnostics: Option<crate::AcceptedSocketDiagnostics>,
 }
@@ -159,6 +186,8 @@ impl ListenerPressure {
             last_full_ms: AtomicU64::new(0),
             episode_start_ms: AtomicU64::new(0),
             episode: AtomicU64::new(0),
+            starved_ms: AtomicU64::new(0),
+            begins: watch::Sender::new(()),
             named: named(listener),
             diagnostics,
         })
@@ -170,13 +199,33 @@ impl ListenerPressure {
     pub(crate) fn record_full(&self) {
         let now = now_mark();
         let last = self.last_full_ms.load(Ordering::Acquire);
-        if last == 0 || now.saturating_sub(last) > window_ms() {
+        let begins = last == 0 || now.saturating_sub(last) > window_ms();
+        if begins {
             self.episode_start_ms.store(now, Ordering::Release);
             self.episode.fetch_add(1, Ordering::AcqRel);
             self.named.pressure_episodes.fetch_add(1, Ordering::AcqRel);
         }
+        if self.starved_ms.load(Ordering::Acquire) == 0 {
+            self.starved_ms.store(now, Ordering::Release);
+        }
         self.last_full_ms.store(now, Ordering::Release);
         self.named.last_full_ms.store(now, Ordering::Release);
+        if begins {
+            self.begins.send_replace(());
+        }
+    }
+
+    /// A new connection got a place.
+    pub(crate) fn gave_place(&self) {
+        self.starved_ms.store(0, Ordering::Release);
+    }
+
+    /// For how long, in milliseconds, none has got one although some wanted it.
+    fn starved_for(&self, now: u64) -> u64 {
+        match self.starved_ms.load(Ordering::Acquire) {
+            0 => 0,
+            since => now.saturating_sub(since),
+        }
     }
 
     /// Count one `503 CONNECTION_LIMIT` refusal.
@@ -186,10 +235,16 @@ impl ListenerPressure {
 
     /// Count one over-limit connection served with a handed-off permit.
     pub(crate) fn record_handoff(&self) {
+        self.gave_place();
         self.named.handoffs.fetch_add(1, Ordering::AcqRel);
         if let Some(diagnostics) = &self.diagnostics {
             diagnostics.record_fairness_handoff();
         }
+    }
+
+    /// Count one connection that gave its place to a new one.
+    pub(crate) fn record_made_room(&self) {
+        self.named.made_room.fetch_add(1, Ordering::AcqRel);
     }
 
     /// The current episode and its start, or `None` when not under pressure.
@@ -244,6 +299,18 @@ fn pack_episode_mark(episode: u64, requests_before_episode: u64) -> u64 {
     (episode << BASELINE_BITS) | requests_before_episode.min(BASELINE_MASK)
 }
 
+/// How much of its answers a client has to take for it to count as work.  A
+/// link that carries less than this in ten seconds is slower than any phone's.
+const WORK_BYTES: u64 = 16 * 1024;
+
+/// How long a connection that was asked to finish may take when it has no work.
+const TIME_TO_FINISH: Duration = Duration::from_millis(500);
+
+/// The open answer of a caller that has shown who it is may stay untaken until
+/// for this many times [`ListenerTurnover::max_age`] nobody else has given way
+/// either.
+const KNOWN_ANSWER_AGES: u32 = 3;
+
 /// One served connection's turnover state.
 #[derive(Debug)]
 pub(crate) struct ConnectionTurnover {
@@ -258,12 +325,26 @@ pub(crate) struct ConnectionTurnover {
     episode_mark: AtomicU64,
     /// Set by the one response that recycles this connection.
     recycled: AtomicBool,
+    /// Requests being answered, and answers that wait for their source.
+    working: AtomicU32,
+    /// Answers whose end the client has not taken yet.
+    answers: AtomicU32,
+    /// Who is behind the connection, where the listener asks.
+    standing: Option<crate::ConnectionStanding>,
+    /// When there was last any work.
+    worked_ms: AtomicU64,
+    /// What the client took since then.
+    taken: AtomicU64,
     /// Cancelled once an HTTP/2 connection is to send GOAWAY.
     pub(crate) goaway: CancellationToken,
 }
 
 impl ConnectionTurnover {
-    pub(crate) fn new(policy: ListenerTurnover, pressure: Arc<ListenerPressure>) -> Arc<Self> {
+    pub(crate) fn new(
+        policy: ListenerTurnover,
+        pressure: Arc<ListenerPressure>,
+        standing: Option<crate::ConnectionStanding>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             policy,
             age_budget: jittered_age(policy.max_age, random_u64()),
@@ -272,6 +353,11 @@ impl ConnectionTurnover {
             requests: AtomicU64::new(0),
             episode_mark: AtomicU64::new(pack_episode_mark(0, 0)),
             recycled: AtomicBool::new(false),
+            working: AtomicU32::new(0),
+            answers: AtomicU32::new(0),
+            standing,
+            worked_ms: AtomicU64::new(now_mark()),
+            taken: AtomicU64::new(0),
             goaway: CancellationToken::new(),
         })
     }
@@ -279,6 +365,82 @@ impl ConnectionTurnover {
     /// Count one dispatched request.
     pub(crate) fn on_request(&self) {
         self.requests.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Something is being worked on until the guard is dropped.
+    pub(crate) fn work(self: &Arc<Self>) -> Work {
+        self.working.fetch_add(1, Ordering::AcqRel);
+        Work(self.clone())
+    }
+
+    fn worked(&self) {
+        self.taken.store(0, Ordering::Release);
+        self.worked_ms.store(now_mark(), Ordering::Release);
+    }
+
+    fn client_took(&self, bytes: u64) {
+        if self.taken.fetch_add(bytes, Ordering::AcqRel) + bytes >= WORK_BYTES {
+            self.worked();
+        }
+    }
+
+    /// How much longer this connection may be without work, at least.
+    fn idle_left(&self) -> Duration {
+        if self.working.load(Ordering::Acquire) > 0 {
+            return self.policy.max_age;
+        }
+        let now = now_mark();
+        let idle = now.saturating_sub(self.worked_ms.load(Ordering::Acquire));
+        let known = self.standing.as_ref();
+        let (limit, since) = if self.answers.load(Ordering::Acquire) > 0
+            && known.is_some_and(crate::ConnectionStanding::is_known)
+        {
+            (
+                self.policy.max_age * KNOWN_ANSWER_AGES,
+                idle.min(self.pressure.starved_for(now)),
+            )
+        } else {
+            (self.policy.max_age, idle)
+        };
+        limit.saturating_sub(Duration::from_millis(since))
+    }
+
+    /// Resolves when the listener is full and this connection was without work
+    /// for too long. Until the listener is full it only waits to be told so.
+    pub(crate) async fn idle_under_pressure(&self) {
+        let mut begins = self.pressure.begins.subscribe();
+        loop {
+            begins.borrow_and_update();
+            if self.pressure.current(now_mark()).is_none() {
+                // The sender is as old as `self`, so it is never gone.
+                let _ = begins.changed().await;
+                continue;
+            }
+            let left = self.idle_left();
+            if left.is_zero() {
+                return;
+            }
+            tokio::time::sleep(left).await;
+        }
+    }
+
+    /// Resolves when a connection that was asked to finish still is without
+    /// work a moment later, and the listener still is full. A request that
+    /// crossed the question is work.
+    pub(crate) async fn still_idle(&self) {
+        tokio::time::sleep(TIME_TO_FINISH).await;
+        self.idle_under_pressure().await;
+        if self.answers.load(Ordering::Acquire) > 0 {
+            let counted = &self.pressure.named.untaken_answers;
+            counted.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// The connection is closed for want of work.
+    pub(crate) fn closes_idle(&self) {
+        if !self.recycled.swap(true, Ordering::AcqRel) {
+            self.pressure.record_recycle();
+        }
     }
 
     /// Whether this connection is to close after the response now being
@@ -327,6 +489,90 @@ impl ConnectionTurnover {
     }
 }
 
+/// Holds [`ConnectionTurnover::work`].
+pub(crate) struct Work(Arc<ConnectionTurnover>);
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        self.0.worked();
+        self.0.working.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A response body that tells whether the client or its own source is slow.
+///
+/// Hyper asks for the next frame only when the client has room for it, so a
+/// body that was asked and has nothing waits for its source, and one that is
+/// not asked waits for the client.
+pub struct WatchedBody<B> {
+    body: B,
+    turnover: Option<Arc<ConnectionTurnover>>,
+    /// Asked, and waiting for the source.
+    waits: Option<Work>,
+    /// The last frame's size, taken once the next one is asked for.
+    handed: u64,
+}
+
+impl<B> WatchedBody<B> {
+    pub(crate) fn new(body: B, turnover: Option<Arc<ConnectionTurnover>>) -> Self {
+        if let Some(turnover) = &turnover {
+            turnover.answers.fetch_add(1, Ordering::AcqRel);
+        }
+        Self {
+            body,
+            turnover,
+            waits: None,
+            handed: 0,
+        }
+    }
+}
+
+impl<B> Drop for WatchedBody<B> {
+    fn drop(&mut self) {
+        if let Some(turnover) = &self.turnover {
+            turnover.answers.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl<B: Body + Unpin> Body for WatchedBody<B> {
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = &mut *self;
+        let Some(turnover) = &this.turnover else {
+            return Pin::new(&mut this.body).poll_frame(context);
+        };
+        if this.handed > 0 {
+            turnover.client_took(std::mem::take(&mut this.handed));
+        }
+        let polled = Pin::new(&mut this.body).poll_frame(context);
+        if polled.is_pending() && this.waits.is_none() {
+            this.waits = Some(turnover.work());
+        }
+        let frame = ready!(polled);
+        this.waits = None;
+        if let Some(Ok(frame)) = &frame
+            && let Some(data) = frame.data_ref()
+        {
+            this.handed = data.remaining() as u64;
+        }
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,6 +586,7 @@ mod tests {
                 max_requests: 3,
             },
             pressure.clone(),
+            None,
         );
         for _ in 0..10 {
             turnover.on_request();
