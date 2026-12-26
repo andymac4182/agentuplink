@@ -104,6 +104,25 @@ a restart it comes back with that key and needs no link. A reinstall that lost t
 needs a new link, and the old entry should be removed. So should a lost device's, which also ends its open
 connections.
 
+**Bodies are packed with zstd before they are encrypted.** The relay cannot shrink what it cannot read, and its
+own compression leaves WebSockets alone, so it never tries. Each end says in the encrypted handshake that it can
+unpack, so an older app or machine gets plain bodies.
+
+- Each body is a zstd frame of its own. It shares nothing with another body, person or connection.
+- What a service sends goes out at once, so streamed answers wait for nothing.
+- That a body is packed, and its real length, are encrypted too. The service and the app's windows see neither.
+- Whoever unpacks holds at most a window of 1 MiB and a piece of 64 KiB, however much a body grows.
+- Left as they are: bodies under 512 bytes or with a `Content-Encoding`, images and archives, answers that set a
+  cookie or say `no-store`, and addresses about signing in, tokens or keys. Sizes still show, and say a little
+  more about a packed body.
+- WebSockets keep the compression that an app and its service agree on. T3 Code has one, and it works as before
+  in here. zstd made a chat of 4,000 messages 9% smaller than that at best, which is not worth a second kind.
+
+**Opening costs one round trip more than an unencrypted connection.** The app's first TLS message goes along with
+the request for the WebSocket, in the header `X-Sealed-Hello`. A machine that read it says so in its answer, and
+otherwise the app sends it again. Nothing of the app's own is in it. Its key and its first request follow once
+the machine has proved its key, so nothing that a relay could repeat ever changes anything.
+
 | Limit | Value |
 | --- | --- |
 | Connections that haven't shown who they are | 128. One more, and the longest there leaves |
@@ -301,6 +320,26 @@ Everything stays off until it's switched on for a machine.
 Steps 1 to 3 show whether it's pleasant to use. Step 4 shows whether it holds.
 
 ## What was tested
+
+### Size and speed
+
+T3 Code's own desktop code on one Linux computer, with a debug build of the machine's end, over a simulated line
+of 20 Mbit/s with the relay beside the machine. `experiments/e2e/hard/speed.mjs` and `sizes.mjs` on the branch
+`claude/e2e-encryption`. A chat made up from real documents, not a recorded one.
+
+| Until the first byte, for a round trip of | 0 ms | 30 ms | 80 ms |
+| --- | ---: | ---: | ---: |
+| Unencrypted to the machine, new connection | 11 ms | 98 ms | 250 ms |
+| Encrypted, before the first message went with the request | 43 ms | 171 ms | 420 ms |
+| Encrypted now, new connection | 18 ms | 136 ms | 337 ms |
+| Unencrypted, open connection | 3 ms | 32 ms | 82 ms |
+| Encrypted, open connection | 4 ms | 33 ms | 83 ms |
+
+| What crosses the line | Unencrypted | Encrypted, without zstd | Encrypted, with zstd |
+| --- | ---: | ---: | ---: |
+| 5 MB of program text, either way, at 80 ms | 2.09 s | 2.10 s | 0.62 s |
+| 4,000 small chat messages at once, 2.9 MB of text | 501 KB | 639 KB | The same: T3 Code packs them |
+| Opening a long chat, 547 KB of text | 206 KB | 207 KB | The same |
 
 ### A dishonest relay
 
