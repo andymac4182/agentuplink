@@ -153,8 +153,8 @@ async fn many_calls_that_do_not_wait_for_each_other_are_no_overload() {
         advance(MS).await;
     }
     // Until enough of them have shown how many fit.
-    let late = left.iter().filter(|&&now| now >= 2_000).count();
-    assert!(late < 150, "{late} of {} after two seconds", left.len());
+    let late = left.iter().filter(|&&now| now >= 1_000).count();
+    assert!(late < 200, "{late} of {} after a second", left.len());
     // Now each takes twice as long, and more and more calls leave.
     let mut leave = 0;
     for _ in 0..400 {
@@ -197,7 +197,8 @@ async fn a_burst_leaves_once_it_is_more_than_the_exit_has_shown_to_fit() {
     assert!((4..=5).contains(&of_four), "{of_four}");
     // It has more workers now, and later fewer.
     bursts(&mut relay, 8).await;
-    assert_eq!(stay(&mut relay), 8);
+    let of_eight = stay(&mut relay);
+    assert!((8..=12).contains(&of_eight), "{of_eight}");
     bursts(&mut relay, 3).await;
     let of_three = stay(&mut relay);
     assert!((3..=4).contains(&of_three), "{of_three}");
@@ -715,7 +716,7 @@ async fn what_was_learned_while_an_exit_was_slow_fades_when_it_recovers() {
     assert!(left * 2 > all, "{left} of {all} left a slow one");
     served.width = 8;
     let [left, all] = served.offered(&mut relay, every, 4_000 * MS).await;
-    assert!(left * 3 < all, "{left} of {all} left while it recovered");
+    assert!(left * 2 < all, "{left} of {all} left while it recovered");
     let [left, all] = served.offered(&mut relay, every, 3_000 * MS).await;
     assert!(
         left * 20 < all,

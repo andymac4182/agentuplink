@@ -39,9 +39,13 @@ const FORGET: Duration = Duration::from_secs(60);
 const WHOLE: u32 = 1_024;
 /// Calls that an exit runs side by side are counted in parts of this.
 const PART: u32 = 16;
+/// So many side by side, in the same parts, promise half as many again.
+const WIDE: u32 = 8 * PART;
 /// One call in this many stays although no more have been seen to fit. Else
 /// an exit whose calls all leave in time would never show that more do.
-const TRY_ONE_MORE: usize = 32;
+const TRY_ONE_MORE: usize = 128;
+/// The same while the last one that did found no queue.
+const TRY_MORE: usize = 8;
 /// Never fewer entries than this before a walk over all of them.
 const SWEEP: usize = 256;
 
@@ -101,12 +105,16 @@ pub(crate) struct ExitLoad {
     quickest: AtomicU32,
     /// What a call takes that began beside no other, or that was as quick.
     alone: AtomicU32,
+    /// By how much lone calls differ from `alone`, on average.
+    uneven: AtomicU32,
     /// How many calls the exit runs side by side before they wait for each
     /// other, as far as their times have shown, in parts of a call. 0 before
     /// one that began beside another has shown anything.
     fits: AtomicU32,
     /// The last call at more than `fits` waited for no other.
     fitted: AtomicBool,
+    /// One did not, and none has been seen to wait since.
+    rising: AtomicBool,
     /// The share of calls that failed lately, of [`WHOLE`].
     failing: AtomicU32,
     /// The calls of others there, as the owner said, and when.
@@ -137,6 +145,8 @@ struct View {
     quickest: u64,
     /// See [`ExitLoad::fits`].
     fits: u32,
+    /// See [`ExitLoad::rising`].
+    rising: bool,
     /// It runs as many calls as it may.
     full: bool,
     standing: Standing,
@@ -167,8 +177,10 @@ impl ExitLoad {
             first_byte: AtomicU32::new(0),
             quickest: AtomicU32::new(0),
             alone: AtomicU32::new(0),
+            uneven: AtomicU32::new(0),
             fits: AtomicU32::new(0),
             fitted: AtomicBool::new(false),
+            rising: AtomicBool::new(false),
             failing: AtomicU32::new(0),
             others: AtomicU32::new(0),
             others_open: AtomicU32::new(0),
@@ -211,8 +223,10 @@ impl ExitLoad {
         self.first_byte.store(0, Relaxed);
         self.quickest.store(0, Relaxed);
         self.alone.store(0, Relaxed);
+        self.uneven.store(0, Relaxed);
         self.fits.store(0, Relaxed);
         self.fitted.store(false, Relaxed);
+        self.rising.store(false, Relaxed);
         self.failing.store(0, Relaxed);
     }
 
@@ -222,6 +236,14 @@ impl ExitLoad {
     /// that did take longer may have waited, or be a long one, so that
     /// several are needed to bring the number down.
     fn learn(&self, depth: u32, took: u32) {
+        let usual = self.alone.load(Relaxed);
+        if usual == 0 {
+            self.uneven.store(took / 8, Relaxed);
+        } else if depth <= 1 {
+            let uneven = self.uneven.load(Relaxed);
+            let now = uneven - uneven / 10 + took.abs_diff(usual) / 10;
+            self.uneven.store(now, Relaxed);
+        }
         let _ = self.alone.try_update(Relaxed, Relaxed, |old| {
             // One beside others that is much quicker: the service is now.
             match old {
@@ -237,17 +259,21 @@ impl ExitLoad {
         let depth = depth.saturating_mul(PART);
         let less = depth - PART;
         let fits = self.fits.load(Relaxed);
-        let quick = took <= usual.saturating_add(usual / 4);
+        // Beyond what they differ by anyway, it has waited.
+        let uneven = self.uneven.load(Relaxed).saturating_mul(2);
+        let quick = took <= usual.saturating_add(uneven.clamp(usual / 16, usual / 4));
         if quick && depth <= fits {
             return;
         }
+        self.rising.store(quick, Relaxed);
         let again = self.fitted.swap(quick && fits > 0, Relaxed);
         let now = match (fits, quick) {
             (0, false) => less,
             (0, true) => depth,
             (_, true) if again => {
                 self.fitted.store(false, Relaxed);
-                depth
+                // Where so many fit there is mostly no queue at all.
+                depth + if depth >= WIDE { depth / 2 } else { 0 }
             }
             (_, false) if fits > less => fits - (fits - less).div_ceil(4),
             _ => return,
@@ -328,6 +354,7 @@ impl ExitLoad {
             first_byte,
             quickest: u64::from(self.quickest.load(Relaxed)),
             fits: self.fits.load(Relaxed),
+            rising: self.rising.load(Relaxed),
             full: open >= places,
             standing,
         }
@@ -624,7 +651,8 @@ impl Loads {
         fewest(&mut good_there);
         fewest(&mut unknown);
         fewest(&mut bad);
-        let more = self.throw(TRY_ONE_MORE) == 0;
+        let rising = good_here.first().is_some_and(|(_, view)| view.rising);
+        let more = self.throw(if rising { TRY_MORE } else { TRY_ONE_MORE }) == 0;
         let crosses = match (good_here.first(), &other) {
             (Some((_, here)), Some((_, there))) => overloaded(here, there, self.places, more),
             (None, _) => true,
