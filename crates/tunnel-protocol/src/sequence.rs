@@ -2250,6 +2250,52 @@ mod tests {
         Frame::data(EPOCH, GENERATION, 7, sequence, 0, vec![byte])
     }
 
+    /// 16 MiB granted, 12 sent, 8 acknowledged. A new carrier replays exactly
+    /// the 4 MiB between, late and repeated limits change nothing, and the
+    /// sender still ends at what was granted.
+    #[test]
+    fn a_grown_window_survives_a_new_carrier() {
+        const FRAME: usize = 64 * 1024;
+        const MIB: u64 = 1024 * 1024;
+        let frame = |sequence| Frame::data(EPOCH, GENERATION, 7, sequence, 0, vec![1; FRAME]);
+        let limits = SequenceLimits::default().for_flow(16 * MIB);
+        for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
+            let mut sender = StreamState::with_limits(7, 128 * 1024, limits).unwrap();
+            let mut receiver = StreamState::with_limits(7, 128 * 1024, limits).unwrap();
+            let grant = Frame::window_update(EPOCH, GENERATION, 7, 16 * MIB);
+            receiver.send_frame(direction.opposite(), &grant).unwrap();
+            sender.receive_frame(direction.opposite(), &grant).unwrap();
+            for sequence in 1..=192 {
+                sender.send_frame(direction, &frame(sequence)).unwrap();
+            }
+            for sequence in 1..=128 {
+                receiver.receive_frame(direction, &frame(sequence)).unwrap();
+            }
+            let plan = sender
+                .reconcile_for_carrier(&receiver.snapshot(), EPOCH, GENERATION + 1)
+                .unwrap();
+            let replay = plan.replay(direction);
+            assert_eq!(replay.len(), 64);
+            assert_eq!(replay[0].sequence, 129);
+            assert!(replay.iter().all(|it| it.generation == GENERATION + 1));
+            sender.apply_ack(direction, 128).unwrap();
+            assert_eq!(sender.direction(direction).acknowledged_bytes(), 8 * MIB);
+            for late in [4 * MIB, 128 * 1024, 16 * MIB] {
+                sender.apply_window_update(direction, late).unwrap();
+                assert_eq!(sender.direction(direction).send_credit(), 16 * MIB);
+            }
+            for replayed in replay {
+                receiver.receive_frame(direction, replayed).unwrap();
+            }
+            for sequence in 193..=256 {
+                sender.send_frame(direction, &frame(sequence)).unwrap();
+                receiver.receive_frame(direction, &frame(sequence)).unwrap();
+            }
+            assert!(sender.send_frame(direction, &frame(257)).is_err());
+            assert_eq!(receiver.direction(direction).received_bytes(), 16 * MIB);
+        }
+    }
+
     #[test]
     fn ownership_transfer_matches_borrowed_sequence_replay_and_delivery() {
         for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
