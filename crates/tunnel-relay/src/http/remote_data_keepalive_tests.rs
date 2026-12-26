@@ -875,6 +875,65 @@ async fn a_late_ack_does_not_cut_a_planned_stop_short() {
     split.ingress.shutdown().await.expect("ingress shutdown");
 }
 
+/// What the other relay says during a planned stop counts for nothing: an end
+/// or a wrong record from it must not cost the exit what is still queued.
+#[tokio::test]
+async fn a_planned_stop_sends_everything_whatever_the_ingress_says_meanwhile() {
+    const FRAMES: usize = 60;
+    const FRAME: usize = 60 * 1024;
+    for (kind, name) in [
+        (PeerRecordKind::Close, "stopping-close"),
+        (PeerRecordKind::CompleteControlText, "stopping-text"),
+    ] {
+        let fixture = H3PeerFixture::new().await;
+        let mut control = register_control(&fixture, DEVICE_SPKI, device_id(), name).await;
+        let mut stream = open_raw(&fixture, InternalRoute::DeviceData).await;
+        let owner = current_target_owner(&fixture).await;
+        admit_device_data(&mut stream, &owner.token, &control.ticket, name, name).await;
+        wait_snapshot(&fixture.handle, |snapshot| {
+            find_session(snapshot, device_id()).is_some_and(|session| session.sockets == 2)
+        })
+        .await;
+        let key = crate::actor::SessionKey {
+            tenant_id: tenant_id(),
+            device_id: device_id(),
+            session_id: control.session_id.clone(),
+            epoch: control.epoch,
+        };
+        let handle = &fixture.handle;
+        handle
+            .queue_data_for_test(key.clone(), vec![vec![7; FRAME]; FRAMES])
+            .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let waiting = handle.queue_data_for_test(key.clone(), Vec::new()).await;
+        assert!(waiting > FRAMES / 4, "the test needs a queue: {waiting}");
+        let written = handle.queue_barrier_for_test(key).await;
+        let stopping = {
+            let handle = handle.clone();
+            tokio::spawn(async move { handle.shutdown().await })
+        };
+        timeout(BUDGET, async { while control.rx.recv().await.is_some() {} })
+            .await
+            .expect("the owner ends its sessions");
+        stream
+            .send_chunk(encode_peer_record(kind, b""))
+            .await
+            .expect("the ingress still writes");
+        // Long enough for the owner to have read it.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut received = 0;
+        while let Ok(Ok(Some(chunk))) = timeout(BUDGET, stream.recv_chunk()).await {
+            received += chunk.as_bytes().len();
+        }
+        assert_eq!(received / FRAME, FRAMES, "{kind:?}: {waiting} were queued");
+        written.await.expect("the barrier behind the frames is met");
+        stopping
+            .await
+            .expect("the stop is joined")
+            .expect("the owner stops in good order");
+    }
+}
+
 /// And an exit that never reads is broken off when the stop's time is over.
 #[tokio::test]
 async fn a_planned_stop_breaks_off_an_exit_behind_an_ingress_that_reads_nothing() {
