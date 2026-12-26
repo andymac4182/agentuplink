@@ -149,6 +149,29 @@ export function driverContract(name: string, prepare: () => Promise<DriverSetup>
       assert.equal((await driver.get(id)).state, 'running');
     });
 
+    it('runs a program on a machine', async (t) => {
+      const run = driver.run?.bind(driver);
+      if (run === undefined) {
+        t.skip('this provider runs nothing');
+        return;
+      }
+      const { id } = await driver.create(request());
+      await until(id, 'running');
+      const said = await run(id, ['sh', '-c', 'echo "$1"; echo no >&2; exit 3', 'sh', 'it’s “here”; $HOME'], 20);
+      assert.deepEqual(said, { exitCode: 3, output: 'it’s “here”; $HOME\n' });
+      const startedAt = Date.now();
+      const stopped = await run(id, ['sleep', '60'], 1).catch(() => ({ exitCode: -1 }));
+      assert.notEqual(stopped.exitCode, 0);
+      assert.ok(Date.now() - startedAt < 15_000, 'it was not stopped in time');
+      await assert.rejects(run(id, ['sh', '-c', 'head -c 200000 /dev/zero | tr "\\0" x'], 20), DriverError);
+      await driver.pause?.(id);
+      if (driver.pause !== undefined) {
+        await until(id, 'paused');
+        await assert.rejects(run(id, ['true'], 5), DriverError);
+      }
+      await assert.rejects(run(`none-${id}`, ['true'], 5), fails('not_found'));
+    });
+
     it('stops a machine whose time ran out, with no manager', async (t) => {
       if (driver.describe().runUntil === 'manager') {
         t.skip('only the manager stops these');

@@ -2,7 +2,7 @@
 
 import {
   type CreateRequest, type DriverDescription, DriverError, type DriverErrorCode, type Machine, type MachineDriver,
-  type MachinePage, checkCreate,
+  type MachinePage, type Ran, checkCreate,
 } from '../driver.ts';
 
 interface Held {
@@ -14,7 +14,7 @@ interface Held {
   files: Map<string, string>;
 }
 
-type Call = 'create' | 'get' | 'list' | 'delete' | 'pause' | 'resume' | 'renew';
+type Call = 'create' | 'get' | 'list' | 'delete' | 'pause' | 'resume' | 'renew' | 'run';
 
 interface Fault {
   code: DriverErrorCode;
@@ -32,6 +32,8 @@ export class FakeProvider {
   running = Infinity;
   pageSize = 2;
   description: Partial<DriverDescription> = {};
+  /** What a program on a machine answers. */
+  answer: (command: readonly string[], id: string) => Ran = () => ({ exitCode: 127, output: '' });
   /** Holds up the calls of drivers with this key. */
   slow?: { key: string; until: Promise<void> };
   #made = 0;
@@ -159,6 +161,15 @@ export class FakeDriver implements MachineDriver {
       const held = this.#held(id);
       held.endsAt = until.getTime();
       return this.#shown(held);
+    });
+  }
+
+  async run(id: string, command: readonly string[]): Promise<Ran> {
+    return this.#call('run', () => {
+      if (this.#held(id).machine.state !== 'running') {
+        throw new DriverError('conflict', 'it does not run');
+      }
+      return this.#provider.answer(command, id);
     });
   }
 

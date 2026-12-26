@@ -62,10 +62,10 @@ must drop any that a client sent.
 | `GET /v1/machines` | The person's machines, and a `cursor` |
 | `GET /v1/machines/changes?after=` | Waits up to 25 seconds for the next change after a cursor. `reset` means: read the list again |
 | `POST /v1/machines/{id}/pause`, `/resume`, `/extend` | |
-| `DELETE /v1/machines/{id}` | |
+| `DELETE /v1/machines/{id}` | Refuses with `unsaved_work` unless nothing would be lost, and says what in `work` |
 | `GET`, `PUT /v1/machine-settings` | Admins: sizes, image, repositories, limits, idle time |
 | `PUT`, `DELETE /v1/machine-provider` | Admins: the customer's own account at a provider |
-| `POST /internal/machines/{id}/report` | What a machine says: `busy`, and how much is `unsaved` |
+| `POST /internal/machines/{id}/report` | What a machine says: whether an agent is `busy` |
 | `POST /internal/person-left` | Pauses the machines of someone who was taken off |
 
 `?version=` on a change says which version the app saw. If there is a newer one,
@@ -88,8 +88,8 @@ A refusal has an `error` for the app to put into words: `limit_reached`,
   and what was not used is given back. So the limit holds although many machines
   start together. It is an estimate from the provider's prices: set a limit with the
   provider too.
-- **An idle machine is paused** after 30 minutes, and deleted after 7 days if it said
-  that nothing on it is unsaved. One that never said so is kept.
+- **An idle machine is paused** after 30 minutes, and deleted after 7 days if nothing
+  on it is [unsaved](#unsaved-work). Otherwise it is kept until someone decides.
 - **A machine stops by itself** within 30 minutes if the manager is gone.
 - **The provider is asked again** until it has done what was wanted. A start that
   cannot work, or that no provider has room for within 30 minutes, fails, and what
@@ -100,13 +100,33 @@ A refusal has an `error` for the app to put into words: `limit_reached`,
 - **One process works at a time.** Another one waits, and takes over within 15
   seconds.
 
+### Unsaved work
+
+Just before a pause, and when someone deletes a running machine, the manager runs
+[`unsaved.mjs`](../packages/machine-manager/machine/unsaved.mjs) on it. The program goes
+along with the call, so an image needs only `node` and `git`. It has to run as the user
+that the agents run as, and repositories belong in `/workspace` or the home folder.
+
+It counts files that are not committed, commits, tags and stashes that no remote has,
+files that git was told not to check, a merge or rebase under way, and files that are in
+no repository. It looks at every repository, worktree and submodule. Only what a remote
+says that it has now counts as saved, its pull requests included. A remote on the machine
+itself does not count.
+
+A machine is kept whenever the answer is not a plain zero: a remote that does not answer,
+a repository that cannot be read, a look that takes over a minute, an agent that was still
+at work, or a provider that runs no programs.
+
+It does not see files that git ignores, such as `.env`, hidden files in the home folder,
+commits that only a reflog remembers, or a T3 Code conversation. These go with the machine.
+
 Redis holds everything, under `{machines:<namespace>:<tenant>}:`. Like the relay's
 own records it needs Redis persistence.
 
 ## Adding a provider
 
 A driver has five calls: `describe`, `create`, `get`, `list` and `delete`. It adds
-`pause`, `resume` and `renew` where the provider can. [`driver.ts`](../packages/machine-manager/src/driver.ts)
+`pause`, `resume`, `renew` and `run` where the provider can. [`driver.ts`](../packages/machine-manager/src/driver.ts)
 says what each has to promise. Then it passes the shared tests:
 
 ```ts
@@ -115,7 +135,7 @@ import { driverContract } from '@agentuplink/machine-manager/testing';
 
 They ask for the same machine twice, lose an answer, start a second manager, delete
 twice, pause with work on the disk, let a machine's time run out with no manager, and
-check each error. They fail if anything is left at the provider.
+run a program, check each error. They fail if anything is left at the provider.
 
 ## How many machines
 

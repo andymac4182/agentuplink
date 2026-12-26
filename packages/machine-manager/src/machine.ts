@@ -77,8 +77,10 @@ export interface MachineRecord {
   activeAt: number;
   busy: boolean;
   pausedAt?: number;
-  /** Files and commits that are nowhere else.  Absent when the machine has not said. */
+  /** Files and commits that are nowhere else, as of the pause.  Absent when nobody could tell. */
   unsaved?: number;
+  /** The same in words, as the machine put them. */
+  work?: string[];
 
   microsPerHour: number;
   /** Of the stretches that ended. */
@@ -118,6 +120,7 @@ export interface MachineView {
   pausedAt?: string;
   busy: boolean;
   unsaved: number | null;
+  work: string[];
   estimatedCostUsd: number;
 }
 
@@ -150,6 +153,7 @@ export function view({ record, version }: Stored, now: number, forAdmin = false)
     ...(record.pausedAt === undefined ? {} : { pausedAt: iso(record.pausedAt) }),
     busy: record.busy,
     unsaved: record.unsaved ?? null,
+    work: record.work ?? [],
     estimatedCostUsd: Math.round(costMicros(record, now) / 10_000) / 100,
   };
 }

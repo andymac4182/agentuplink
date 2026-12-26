@@ -15,6 +15,14 @@ const refused = (code: MachinesErrorCode, details: object = {}) => (error: unkno
   return true;
 };
 
+/** What a look for unsaved work answers, by the machine's own ID. */
+function finds(w: World, unsaved: (id: string) => number | null, ...work: string[]): void {
+  w.provider.answer = (_, id) => {
+    const operationId = w.provider.held.get(id)?.machine.operationId ?? '';
+    return { exitCode: 0, output: JSON.stringify({ unsaved: unsaved(operationId.replace(/^m-/u, '')), work }) };
+  };
+}
+
 async function world(t: TestContext, settings: object = {}): Promise<World> {
   const made = await World.start(settings);
   t.after(() => made.stop());
@@ -48,7 +56,7 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     const ann = w.person('ann');
     const { id } = await w.running(ann);
     for (let minutes = 0; minutes < 120; minutes += 5) {
-      await w.manager.report('acme', id, { busy: true, unsaved: 3 });
+      await w.manager.report('acme', id, { busy: true });
       await w.pass(5 * MINUTE);
     }
     assert.equal((await w.one(ann, id)).state, 'running');
@@ -178,11 +186,16 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     const w = await world(t);
     const ann = w.person('ann');
     const { id } = await w.running(ann);
-    await assert.rejects(w.manager.remove(ann, id), refused('unsaved_work', { unsaved: null }));
-    await w.manager.report('acme', id, { busy: true, unsaved: 3 });
+    // It runs no program, so nobody can tell.
+    await assert.rejects(w.manager.remove(ann, id), refused('unsaved_work', { unsaved: null, work: [] }));
+    finds(w, () => 3, 'app: 3 files\nnot \u202ecommitted');
+    await assert.rejects(
+      w.manager.remove(ann, id), refused('unsaved_work', { unsaved: 3, work: ['app: 3 files not  committed'] }),
+    );
+    await w.manager.report('acme', id, { busy: true });
     await assert.rejects(w.manager.remove(ann, id), refused('busy'));
     await assert.rejects(w.manager.pause(ann, id), refused('busy'));
-    await assert.rejects(w.manager.remove(ann, id, { confirmed: ['busy'] }), refused('unsaved_work', { unsaved: 3 }));
+    await assert.rejects(w.manager.remove(ann, id, { confirmed: ['busy'] }), refused('unsaved_work', { unsaved: null }));
     await w.manager.remove(ann, id, { confirmed: ['busy', 'unsaved_work'] });
     await w.manager.tick();
     assert.equal(w.provider.held.size, 0);
@@ -194,7 +207,7 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     const w = await world(t);
     const ann = w.person('ann');
     const [saved, unknown] = [await w.running(ann), await w.running(ann)];
-    await w.manager.report('acme', saved.id, { busy: false, unsaved: 0 });
+    finds(w, (id) => (id === saved.id ? 0 : null));
     await w.pass(35 * MINUTE);
     await w.after(6 * DAY);
     assert.equal(w.provider.held.size, 2);
@@ -203,6 +216,68 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     assert.deepEqual([...w.provider.held.values()].map(({ machine }) => machine.operationId), [`m-${unknown.id}`]);
     assert.equal((await w.one(ann, saved.id)).reason, 'expired');
     assert.equal((await w.one(ann, unknown.id)).reason, 'unsaved_work');
+  });
+
+  it('looks for unsaved work before a pause, and again after the machine ran', async (t) => {
+    const w = await world(t);
+    const ann = w.person('ann');
+    const { id } = await w.running(ann);
+    finds(w, () => 2, 'app: 2 commits not pushed');
+    await w.manager.pause(ann, id);
+    await w.manager.tick();
+    const paused = await w.one(ann, id);
+    assert.deepEqual([paused.state, paused.unsaved, paused.work], ['paused', 2, ['app: 2 commits not pushed']]);
+    // A paused machine cannot be asked, and nothing on it changes.
+    finds(w, () => 0);
+    await assert.rejects(w.manager.remove(ann, id), refused('unsaved_work', { unsaved: 2 }));
+
+    await w.manager.resume(ann, id);
+    await w.manager.tick();
+    const resumed = await w.one(ann, id);
+    assert.deepEqual([resumed.state, resumed.unsaved, resumed.work], ['running', null, []]);
+    await w.manager.remove(ann, id);
+    await w.manager.tick();
+    assert.equal((await w.one(ann, id)).state, 'deleted');
+  });
+
+  it('pauses all the same when the look fails, and keeps the machine', async (t) => {
+    const w = await world(t);
+    const ann = w.person('ann');
+    const machines = [await w.running(ann), await w.running(ann), await w.running(ann)];
+    const answers = ['{"unsaved":"0"}', '[]', '{"unsaved":0}'];
+    w.provider.answer = (_, id) => ({
+      exitCode: id === 'fake-3' ? 1 : 0, output: answers[Number(id.slice('fake-'.length)) - 1] ?? '',
+    });
+    for (const { id } of machines) {
+      await w.manager.pause(ann, id);
+    }
+    await w.manager.tick();
+    for (const { id } of machines) {
+      const { state, unsaved } = await w.one(ann, id);
+      assert.deepEqual([state, unsaved], ['paused', null]);
+    }
+    await w.after(8 * DAY);
+    await w.manager.tick();
+    assert.equal(w.provider.held.size, 3);
+  });
+
+  it('does not believe a look while an agent works', async (t) => {
+    const w = await world(t);
+    const ann = w.person('ann');
+    const { id } = await w.running(ann);
+    finds(w, () => 0);
+    await w.manager.report('acme', id, { busy: true });
+    await w.manager.pause(ann, id, { confirmed: ['busy'] });
+    await w.manager.tick();
+    const { state, unsaved } = await w.one(ann, id);
+    assert.deepEqual([state, unsaved], ['paused', null]);
+  });
+
+  it('asks no machine for someone who may not delete it', async (t) => {
+    const w = await world(t);
+    const { id } = await w.running(w.person('ann'));
+    await assert.rejects(w.manager.remove(w.person('bob'), id), refused('not_found'));
+    assert.ok(!w.provider.calls.includes('run'));
   });
 
   it('does not start twice when an answer is lost or the manager dies', async (t) => {

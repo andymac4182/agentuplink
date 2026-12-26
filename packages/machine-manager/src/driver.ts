@@ -79,6 +79,14 @@ export interface MachineDriver {
   pause?(id: string): Promise<Machine>;
   resume?(id: string, until: Date): Promise<Machine>;
   renew?(id: string, until: Date): Promise<Machine>;
+  /** Runs a program on a running machine, as whoever its agents run as. */
+  run?(id: string, command: readonly string[], seconds: number): Promise<Ran>;
+}
+
+export interface Ran {
+  exitCode: number;
+  /** What it printed, at most {@link MAX_OUTPUT_BYTES}. */
+  output: string;
 }
 
 export type DriverErrorCode =
@@ -98,6 +106,9 @@ export class DriverError extends Error {
     this.retryAfterSeconds = retryAfterSeconds;
   }
 }
+
+/** A machine that prints more than this gets an error for an answer. */
+export const MAX_OUTPUT_BYTES = 64 * 1024;
 
 /** AWS Lambda MicroVMs take no more. */
 export const MAX_BOOT_BYTES = 4096;
