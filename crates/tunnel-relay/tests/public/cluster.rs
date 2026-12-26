@@ -16,7 +16,10 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair, SanType};
 use serde_json::json;
-use tokio::{io::AsyncWriteExt, sync::watch};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt},
+    sync::watch,
+};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use tunnel_cluster::membership::{
@@ -39,6 +42,7 @@ use tunnel_transport::{
 use crate::{
     beside::{self, OWN_LISTENERS},
     links::{connector, hostname, link},
+    passkeys,
     support::{
         Answer, Deployment, ENVIRONMENT_ID, Host, INCARNATION, by_byte_streams, free_port,
         start_proxy, start_steered_proxy,
@@ -170,6 +174,8 @@ fn bindings(nodes: &[String], peers: &[Peer]) -> BTreeMap<String, VerifiedPeerBi
 /// Relays that serve one deployment together.
 pub struct Relays {
     relays: Vec<(Service, RunningRelay)>,
+    peers: Vec<Peer>,
+    bindings: watch::Sender<BTreeMap<String, VerifiedPeerBinding>>,
     /// Where each serves T3 Connect.
     pub addresses: Vec<SocketAddr>,
 }
@@ -187,9 +193,11 @@ impl Relays {
         deployment.stop_relay().await;
         let nodes = nodes(count);
         let (peers, ca) = peers(&nodes);
-        let bindings = Arc::new(bindings(&nodes, &peers));
+        let bindings = watch::Sender::new(bindings(&nodes, &peers));
         let mut all = Self {
             relays: Vec::new(),
+            peers: Vec::new(),
+            bindings: bindings.clone(),
             addresses: Vec::new(),
         };
         for (index, node) in nodes.iter().enumerate() {
@@ -216,7 +224,7 @@ impl Relays {
             let pins = others.map(|other| spki_sha256_from_der(&other.der).expect("a key"));
             let pins = ApprovedPeerPins::new(pins).expect("pins");
             let limits = PeerTransportLimits::default();
-            let known = bindings.clone();
+            let known = bindings.subscribe();
             let runtime = PeerRuntime::new(
                 PeerClient::new(client, pins.clone(), limits.clone()).expect("a client"),
                 Arc::new(
@@ -227,7 +235,7 @@ impl Relays {
                     .expect("a router"),
                 ),
                 Arc::new(move |node: &str, _boot: &str, _now| {
-                    let binding = known.get(node).cloned();
+                    let binding = known.borrow().get(node).cloned();
                     async move {
                         binding.ok_or_else(|| PeerRuntimeError::Membership("unknown".to_owned()))
                     }
@@ -268,8 +276,15 @@ impl Relays {
             all.addresses.push(service.address());
             all.relays.push((service, relay));
         }
+        all.peers = peers;
         deployment.proxy = start_proxy(all.addresses.iter().map(SocketAddr::port).collect()).await;
         all
+    }
+
+    /// Sign the membership again, for relays that run longer than it lasts.
+    fn renew(&self) {
+        let nodes = nodes(u8::try_from(self.peers.len()).expect("a few"));
+        self.bindings.send_replace(bindings(&nodes, &self.peers));
     }
 
     /// Stop the first as an update does; the others go on.
@@ -719,6 +734,174 @@ async fn a_host_that_goes_back_and_forth_is_reached_at_once() {
     assert!(late.is_empty());
 }
 
+/// A host leaves its relay with requests on their way to it.  Those that only
+/// read are answered from its next relay.  The host may have acted on any
+/// other, so it gets that one once and its sender is told.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_read_on_its_way_to_a_host_that_moves_is_sent_again() {
+    if by_byte_streams() {
+        return;
+    }
+    let mut deployment = Deployment::direct(OWN_LISTENERS).await;
+    deployment.add("home", "").await;
+    let relays = Relays::start(&mut deployment, 3).await;
+    let (steer, ports) = steered(&mut deployment, &relays, &["home"]).await;
+    let home = deployment.tenant("home");
+    let session = home.session("ann").await;
+    let host = Host::start(&home.relay_url).await;
+    let linked = link(&home, &session, &host).await;
+    let name = hostname(&linked);
+    let running = connector(&home, &linked);
+    running.ready().await;
+
+    // The last has a body.
+    let kinds = [("GET", ""), ("HEAD", ""), ("POST", ""), ("PUT", "x")];
+    let sent = futures_util::future::join_all((0..12).map(|n| {
+        let (deployment, name, address) = (&deployment, &name, relays.addresses[n % 3]);
+        async move {
+            let (method, body) = kinds[n / 3];
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("/slow/{method}{n}"))
+                .header(header::HOST, name);
+            let answer = deployment.try_send_to(address, name, request, body).await;
+            (method, format!("{method}{n}"), seen_or_why(answer))
+        }
+    }));
+    let moves = async {
+        let mut arrived = host.hooks.subscribe();
+        let all = arrived.wait_for(|notes| notes.len() == 12);
+        let all = tokio::time::timeout(Duration::from_secs(5), all).await;
+        drop(all.expect("in time").expect("a host"));
+        steer.send_replace(ports[1]);
+        running.stop().await;
+        let running = connector(&home, &linked);
+        running.ready().await;
+        running
+    };
+    let (answers, running) = tokio::join!(sent, moves);
+    let notes = host.hooks.borrow().clone();
+    running.stop().await;
+    host.stop();
+    relays.stop().await;
+    deployment.stop().await;
+    for (method, id, (status, why)) in answers {
+        let times = notes.iter().filter(|note| **note == id).count();
+        let wanted = match method {
+            "GET" | "HEAD" => (StatusCode::OK, 2),
+            _ => (StatusCode::BAD_GATEWAY, 1),
+        };
+        assert_eq!((status, times), wanted, "{id}: {why}");
+    }
+}
+
+/// The same moves while each caller posts without a body, or opens a WebSocket
+/// and says something.  The host gets each post at most once, and a WebSocket
+/// that opened after a second try works like any other.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_host_that_goes_back_and_forth_gets_nothing_twice() {
+    let mut deployment = Deployment::direct(OWN_LISTENERS).await;
+    deployment.add("home", "").await;
+    let relays = Relays::start(&mut deployment, 3).await;
+    let (steer, ports) = steered(&mut deployment, &relays, &["home"]).await;
+    let home = deployment.tenant("home");
+    let session = home.session("ann").await;
+    let host = Host::start(&home.relay_url).await;
+    let linked = link(&home, &session, &host).await;
+    let name = hostname(&linked);
+    let mut running = connector(&home, &linked);
+    running.ready().await;
+
+    let began = Instant::now();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let posts = futures_util::future::join_all((0..9).map(|n| {
+        let (deployment, name, stop) = (&deployment, &name, &stop);
+        let address = relays.addresses[n % 3];
+        async move {
+            let mut answers = Vec::new();
+            while !stop.is_cancelled() {
+                let id = format!("n{n}x{}", answers.len());
+                let request = Request::post(format!("/upload/{id}")).header(header::HOST, name);
+                let answer = deployment.try_send_to(address, name, request, "");
+                answers.push((id, seen_or_why(answer.await)));
+            }
+            answers
+        }
+    }));
+    let sockets = futures_util::future::join_all((0..6).map(|n| {
+        let (deployment, name, stop) = (&deployment, &name, &stop);
+        let address = relays.addresses[n % 3];
+        async move {
+            let mut opened = Vec::new();
+            while !stop.is_cancelled() {
+                let stream = deployment.dial_at(address, name).await;
+                let url = format!("wss://{name}/ws");
+                let Ok((mut socket, _)) = tokio_tungstenite::client_async(url, stream).await else {
+                    continue;
+                };
+                let open = began.elapsed();
+                let message = Message::text("hello");
+                let said = async {
+                    socket.send(message.clone()).await.ok()?;
+                    socket.next().await?.ok()
+                };
+                let back = tokio::time::timeout(Duration::from_secs(5), said).await;
+                let echoed = back.ok().flatten() == Some(message);
+                opened.push((open, began.elapsed(), echoed));
+            }
+            opened
+        }
+    }));
+    let moves = async {
+        let mut left = Vec::new();
+        for next in [1, 0, 1, 0] {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            left.push(began.elapsed());
+            steer.send_replace(ports[next]);
+            running.stop().await;
+            running = connector(&home, &linked);
+            running.ready().await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        stop.cancel();
+        (left, running)
+    };
+    let (posts, sockets, (left, running)) = tokio::join!(posts, sockets, moves);
+    let notes = host.hooks.borrow().clone();
+    running.stop().await;
+    host.stop();
+    relays.stop().await;
+    deployment.stop().await;
+
+    let posts: Vec<_> = posts.into_iter().flatten().collect();
+    let sockets: Vec<_> = sockets.into_iter().flatten().collect();
+    let failed = posts.iter().filter(|it| it.1.0 != StatusCode::OK).count();
+    let silent: Vec<_> = sockets.iter().filter(|it| !it.2).collect();
+    eprintln!(
+        "{} posts, {failed} failed; {} WebSockets opened, {} were cut off",
+        posts.len(),
+        sockets.len(),
+        silent.len()
+    );
+    for (id, (status, why)) in &posts {
+        let times = notes
+            .iter()
+            .filter(|it| **it == format!("{id} began"))
+            .count();
+        assert!(times <= 1, "{id} arrived {times} times");
+        assert!(times == 1 || *status != StatusCode::OK, "{id}: {why}");
+    }
+    // Opened on the old session, which says so a moment later.
+    let going = Duration::from_millis(100);
+    for (open, ended, _) in silent {
+        let moved = left.iter().any(|at| open <= &(*at + going) && at <= ended);
+        assert!(moved, "open at {open:?}, silent until {ended:?}: {left:?}");
+    }
+    assert!(!sockets.is_empty());
+}
+
 /// Uploads whose first bytes the relay already has when the host moves.  The
 /// host gets each at most once, and takes none for whole that is not.
 #[tokio::test(flavor = "multi_thread")]
@@ -1142,5 +1325,41 @@ async fn paused_readers_hold_up_nobody_between_relays() {
     running.stop().await;
     host.stop();
     pair.stop().await;
+    deployment.stop().await;
+}
+
+/// Not a test of its own: three relays for `accept.mjs --cluster`, which
+/// starts this and says on stdin whom to invite.  They stop with stdin.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "serves scripts/t3-connect/accept.mjs --cluster"]
+async fn relays_for_t3_code() {
+    if std::env::var_os("T3_CONNECT_CLUSTER").is_none() {
+        return;
+    }
+    let mut deployment = Deployment::direct(OWN_LISTENERS).await;
+    let settings = deployment.operator.add(&passkeys::file("home")).await;
+    deployment.until_status("home", StatusCode::OK).await;
+    let relays = Relays::start(&mut deployment, 3).await;
+    deployment.until_status("home", StatusCode::OK).await;
+    let ports: Vec<_> = relays.addresses.iter().map(SocketAddr::port).collect();
+    let say = |value: serde_json::Value| println!("cluster {value}");
+    say(json!({
+        "settings": settings.expect("a tenant"),
+        "ca": deployment.directory.join("ca.pem"),
+        "ports": ports,
+    }));
+    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    let mut renew = tokio::time::interval(Duration::from_secs(15));
+    loop {
+        tokio::select! {
+            line = lines.next_line() => {
+                let Some(person) = line.expect("stdin") else { break };
+                let invited = deployment.operator.invite("home", &person, None).await;
+                say(json!({ "invited": invited.expect("an invitation") }));
+            }
+            _ = renew.tick() => relays.renew(),
+        }
+    }
+    relays.stop().await;
     deployment.stop().await;
 }
