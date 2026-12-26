@@ -5,9 +5,9 @@
 //! This crate implements **implementation gate 3 only**: the message encoding
 //! and decoding this product actually uses, `msize` negotiation, an incremental
 //! split-tolerant decoder, tag and fid quotas, and the session lifecycle as a
-//! pure state machine.  It depends on nothing but the gate-1 core.  There is no
-//! socket, no relay wiring, no filesystem access, no async runtime and no clock
-//! here, and no test in it opens a file or a port.
+//! pure state machine.  It depends only on the gate-1 core and the shared
+//! `ninep-wire` byte primitives. It uses no sockets, relay, filesystem,
+//! async runtime or clock. Its tests open no files or ports.
 //!
 //! # Where it sits
 //!

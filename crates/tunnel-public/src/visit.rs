@@ -189,6 +189,43 @@ pub async fn admit(
     }
 }
 
+/// The browser session behind a request of a page of this address, and its
+/// account, if that may be here now.  The address may not be for everyone:
+/// one that is has no sessions.
+pub async fn visitor(
+    tenant: &Tenant,
+    address: &PublicAddress,
+    request: &Parts,
+) -> Result<Option<(String, String)>, AccessError> {
+    let Some(id) = cookie(&request.headers, COOKIE) else {
+        return Ok(None);
+    };
+    // A page of a neighbour sends the cookie too, and always says who it is.
+    if !request.headers.contains_key(header::ORIGIN) || !from_here(tenant, address, request) {
+        return Ok(None);
+    }
+    let account = account_of(tenant, address, id).await?;
+    Ok(account.map(|account| (id.to_owned(), account)))
+}
+
+/// The account of a browser session, as long as it may be at this address.
+pub async fn account_of(
+    tenant: &Tenant,
+    address: &PublicAddress,
+    id: &str,
+) -> Result<Option<String>, AccessError> {
+    let session = tenant.store.read::<Session>(id).await?;
+    let Some(session) = session.filter(|session| {
+        address.access != AddressAccess::Service
+            && session.device == address.device_id
+            && session.generation == address.generation
+    }) else {
+        return Ok(None);
+    };
+    let enters = may_enter(tenant, address, &session.account, session.signed_in_at).await?;
+    Ok(enters.then_some(session.account))
+}
+
 /// Whether a page of this very address sent the request, or a person opened
 /// it.  A browser names the origin of everything else that could do harm.
 fn from_here(tenant: &Tenant, address: &PublicAddress, request: &Parts) -> bool {

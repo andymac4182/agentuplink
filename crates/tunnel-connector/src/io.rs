@@ -3,6 +3,7 @@
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
 use http_body::{Body, Frame};
@@ -20,6 +21,8 @@ pub type ReadBody = UnsyncBoxBody<Bytes, BoxError>;
 /// Chunks a writer may have queued before it waits.  Flow control belongs to
 /// the tunnel; this only decouples the two tasks.
 const WRITE_QUEUE: usize = 4;
+/// How long a cancelled exchange may take to let go of its body.
+const CANCELLED_WITHIN: Duration = Duration::from_secs(5);
 /// The largest chunk one write queues.
 const MAX_CHUNK: usize = 32 * 1024;
 
@@ -79,6 +82,22 @@ impl TunnelIo {
             pending: Bytes::new(),
             ended: false,
             write: PollSender::new(write),
+        }
+    }
+}
+
+impl TunnelIo {
+    /// End the stream so that the other side can tell it from one that is
+    /// done.  Merely dropping it may end what was written in good order.
+    pub fn abort(self) {
+        let Self { read, write, .. } = self;
+        // This cancels the exchange, and what was written goes with it.
+        drop(read);
+        if let Some(sender) = write.get_ref().cloned() {
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(CANCELLED_WITHIN, sender.closed()).await;
+                drop(write);
+            });
         }
     }
 }

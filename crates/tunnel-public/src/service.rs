@@ -18,14 +18,15 @@ use axum::{
     body::Body,
     response::{IntoResponse, Json, Response},
 };
-use http::{Request, StatusCode, header};
+use http::{Method, Request, StatusCode, header};
 use hyper::{body::Incoming, service::service_fn};
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use serde_json::json;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore, watch},
+    time::Instant,
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -36,6 +37,7 @@ use zeroize::Zeroizing;
 use crate::{
     adapter::Adapter,
     config::{ServiceConfig, split_label},
+    connect,
     edge::unavailable,
     health, held,
     keys::State,
@@ -133,7 +135,14 @@ impl Service {
         adapters: Vec<Arc<dyn Adapter>>,
     ) -> Result<Self, StartError> {
         config.validate().map_err(|error| failed("config", error))?;
-        let certificates = certificates(&config)?;
+        let certificates = certificates(&config, Listens::ToAll)?;
+        let direct = match config.connect.and_then(|connect| connect.bind) {
+            Some(bind) => {
+                let certificates = self::certificates(&config, Listens::ToConnect)?;
+                Some((bind_to(bind).await?, certificates))
+            }
+            None => None,
+        };
         let edge_key = state.edge_key().map_err(|error| failed("keys", error))?;
         let RelayAccess {
             catalog,
@@ -181,6 +190,11 @@ impl Service {
             tasks.spawn(until(&stop, reload));
             config
         });
+        let direct = direct.and_then(|(listener, certificates)| {
+            let (config, reload) = certificates?;
+            tasks.spawn(until(&stop, reload));
+            Some((listener, config))
+        });
         let trouble = watch::Sender::new(None);
         let health = trouble.subscribe();
         tasks.spawn(until(
@@ -194,10 +208,22 @@ impl Service {
             service: shared,
             devices,
         };
+        let front = Arc::new(front);
+        if let Some((listener, tls)) = direct {
+            tasks.spawn(accept(
+                listener,
+                Some(tls),
+                Listens::ToConnect,
+                front.clone(),
+                tasks.clone(),
+                stop.clone(),
+            ));
+        }
         tasks.spawn(accept(
             listener,
             tls,
-            Arc::new(front),
+            Listens::ToAll,
+            front,
             tasks.clone(),
             stop.clone(),
         ));
@@ -243,12 +269,27 @@ pub fn until(
     }
 }
 
+/// What a listener is for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Listens {
+    ToAll,
+    /// `[public.connect] bind`: CONNECT and nothing else, from anyone, also
+    /// when the other listener is behind CloudFront.
+    ToConnect,
+}
+
+/// The name a client asked for in TLS.  A CONNECT names only its target, so
+/// this is what says through which device.
+#[derive(Clone, Debug)]
+struct AskedName(String);
+
 pub(crate) type Tls = watch::Receiver<Arc<rustls::ServerConfig>>;
 
 /// The listener's TLS configuration and the task that follows its files.
 #[allow(clippy::type_complexity)]
 pub(crate) fn certificates(
     config: &ServiceConfig,
+    listens: Listens,
 ) -> Result<Option<(Tls, impl Future<Output = ()> + Send + 'static)>, StartError> {
     let (Some(chain), Some(key)) = (
         config.tls_cert_chain.clone(),
@@ -256,10 +297,11 @@ pub(crate) fn certificates(
     ) else {
         return Ok(None);
     };
-    let client_ca = config
-        .cloudfront
-        .as_ref()
-        .map(|cloudfront| cloudfront.origin_client_ca.clone());
+    let (cloudfront, protocols): (_, &'static [&'static [u8]]) = match listens {
+        Listens::ToAll => (config.cloudfront.as_ref(), &[b"http/1.1"]),
+        Listens::ToConnect => (None, &[b"h2", b"http/1.1"]),
+    };
+    let client_ca = cloudfront.map(|cloudfront| cloudfront.origin_client_ca.clone());
     let load = move || -> Result<_, StartError> {
         let (chain, key) = (read(&chain)?, Zeroizing::new(read(&key)?));
         // With an authority, a client without its certificate gets no session.
@@ -268,7 +310,7 @@ pub(crate) fn certificates(
             &chain,
             &key,
             client_ca.as_deref(),
-            &[b"http/1.1"],
+            protocols,
         )
         .map_err(|error| failed("listener certificate", error))
     };
@@ -288,14 +330,28 @@ pub(crate) fn certificates(
 }
 
 pub(crate) async fn bind(config: &ServiceConfig) -> Result<TcpListener, StartError> {
-    TcpListener::bind(config.bind)
+    bind_to(config.bind).await
+}
+
+async fn bind_to(address: SocketAddr) -> Result<TcpListener, StartError> {
+    TcpListener::bind(address)
         .await
-        .map_err(|error| failed(&config.bind.to_string(), error))
+        .map_err(|error| failed(&address.to_string(), error))
+}
+
+/// Have the system ask whether a silent client is still there.  Nothing else
+/// tells of one whose machine went to sleep in the middle of a CONNECT.
+fn keep_asking(socket: &TcpStream) {
+    let asks = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10));
+    let _ = socket2::SockRef::from(socket).set_tcp_keepalive(&asks);
 }
 
 async fn accept(
     listener: TcpListener,
     tls: Option<Tls>,
+    listens: Listens,
     front: Arc<Front>,
     tasks: TaskTracker,
     stop: CancellationToken,
@@ -323,14 +379,21 @@ async fn accept(
         };
         // Behind a terminator every connection is the terminator's.  At
         // CloudFront's listener anyone can still ask for a handshake.
-        let held = match &front.service.config.client_ip_header {
-            None => match front.service.shares.connection(peer.ip()) {
+        let terminated = match listens {
+            Listens::ToAll => front.service.config.client_ip_header.is_some(),
+            Listens::ToConnect => false,
+        };
+        let held = match terminated {
+            false => match front.service.shares.connection(peer.ip()) {
                 Some(held) => Some(held),
                 None => continue,
             },
-            Some(_) => None,
+            true => None,
         };
         let _ = socket.set_nodelay(true);
+        if front.service.config.connect.is_some() {
+            keep_asking(&socket);
+        }
         let guard = Guard {
             _permit: permit,
             _connection: held,
@@ -340,9 +403,55 @@ async fn accept(
         let tls = tls.as_ref().map(|tls| tls.borrow().clone());
         let stop = stop.clone();
         tasks.spawn(async move {
-            connection(socket, peer, tls, front, guard, stop).await;
+            match (listens, tls) {
+                (Listens::ToConnect, Some(tls)) => {
+                    to_connect(socket, peer, tls, front, guard, stop).await;
+                }
+                (_, tls) => connection(socket, peer, tls, front, guard, stop).await,
+            }
         });
     }
+}
+
+/// A connection to the listener that is for CONNECT alone.
+async fn to_connect(
+    socket: TcpStream,
+    peer: SocketAddr,
+    tls: Arc<rustls::ServerConfig>,
+    front: Arc<Front>,
+    guard: Guard,
+    stop: CancellationToken,
+) {
+    let handshake = TlsAcceptor::from(tls).accept(socket);
+    let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await else {
+        return;
+    };
+    let Some(AskedName(name)) = asked_name(&stream) else {
+        return;
+    };
+    let multiplexed = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+    let service = move |request: Request<Incoming>| {
+        let (front, name) = (front.clone(), name.clone());
+        async move {
+            front
+                .connect_only(peer, &name, request.map(Body::new))
+                .await
+        }
+    };
+    let stream = Guarded {
+        stream,
+        _guard: guard,
+    };
+    if multiplexed {
+        serve_http2(stream, service, stop).await;
+    } else {
+        serve_http(stream, service, stop).await;
+    }
+}
+
+fn asked_name(stream: &TlsStream<TcpStream>) -> Option<AskedName> {
+    let name = stream.get_ref().1.server_name()?;
+    Some(AskedName(name.trim_end_matches('.').to_ascii_lowercase()))
 }
 
 async fn connection(
@@ -354,7 +463,7 @@ async fn connection(
     stop: CancellationToken,
 ) {
     let Some(tls) = tls else {
-        return http(socket, peer, front, guard, stop).await;
+        return http(socket, peer, None, front, guard, stop).await;
     };
     let handshake = TlsAcceptor::from(tls).accept(socket);
     let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await else {
@@ -370,7 +479,9 @@ async fn connection(
         // by the viewer's.
         guard._connection = None;
     }
-    http(stream, peer, front, guard, stop).await;
+    // CloudFront asks for its own name, and passes no CONNECT on.
+    let name = asked_name(&stream).filter(|_| front.service.config.cloudfront.is_none());
+    http(stream, peer, name, front, guard, stop).await;
 }
 
 pub(crate) fn has_pinned_key(stream: &TlsStream<TcpStream>, pins: &[String]) -> bool {
@@ -386,13 +497,17 @@ pub(crate) fn has_pinned_key(stream: &TlsStream<TcpStream>, pins: &[String]) -> 
 async fn http(
     stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
     peer: SocketAddr,
+    name: Option<AskedName>,
     front: Arc<Front>,
     guard: Guard,
     stop: CancellationToken,
 ) {
     let socket = guard.socket.clone();
-    let service = move |request: Request<Incoming>| {
+    let service = move |mut request: Request<Incoming>| {
         let (front, socket) = (front.clone(), socket.clone());
+        if let Some(name) = &name {
+            request.extensions_mut().insert(name.clone());
+        }
         async move { front.serve(peer, lingering(request), &socket).await }
     };
     serve_http(
@@ -492,6 +607,57 @@ async fn serve_http<F: Future<Output = Response> + Send + 'static>(
     }
 }
 
+/// CONNECTs that share one connection.  The connection's window holds all of
+/// theirs, so targets that do not read hold up no other.
+const STREAMS_PER_CONNECTION: u32 = 32;
+const STREAM_WINDOW: u32 = 256 * 1024;
+const CONNECTION_WINDOW: u32 = STREAMS_PER_CONNECTION * STREAM_WINDOW;
+const HTTP2_PING: Duration = Duration::from_secs(30);
+/// How long a connection stays through which nobody is connected.  Anyone can
+/// make one, and answer its pings for ever.
+const HTTP2_IDLE: Duration = Duration::from_secs(30);
+
+async fn serve_http2<F: Future<Output = Response> + Send + 'static>(
+    stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    service: impl Fn(Request<Incoming>) -> F + Clone + Send + 'static,
+    stop: CancellationToken,
+) {
+    let open = connect::Streams::default();
+    let streams = open.clone();
+    let service = service_fn(move |mut request: Request<Incoming>| {
+        request.extensions_mut().insert(streams.clone());
+        let response = service(request);
+        async move { Ok::<_, Infallible>(response.await) }
+    });
+    let connection = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+        .timer(TokioTimer::new())
+        .enable_connect_protocol()
+        .max_concurrent_streams(STREAMS_PER_CONNECTION)
+        .initial_stream_window_size(STREAM_WINDOW)
+        .initial_connection_window_size(CONNECTION_WINDOW)
+        .max_send_buf_size(STREAM_WINDOW as usize)
+        .keep_alive_interval(HTTP2_PING)
+        .keep_alive_timeout(HTTP2_PING)
+        .serve_connection(TokioIo::new(stream), service);
+    tokio::pin!(connection);
+    let unused = async {
+        let mut since = Instant::now();
+        while since.elapsed() < HTTP2_IDLE {
+            tokio::time::sleep(HTTP2_IDLE / 6).await;
+            if open.any() {
+                since = Instant::now();
+            }
+        }
+    };
+    tokio::select! {
+        _ = connection.as_mut() => return,
+        () = stop.cancelled() => {}
+        () = unused => {}
+    }
+    connection.as_mut().graceful_shutdown();
+    let _ = tokio::time::timeout(DRAIN, connection).await;
+}
+
 /// Decides by host name whose request it is.  Nothing in the request can
 /// change that decision later.
 struct Front {
@@ -526,6 +692,20 @@ impl Front {
         mut request: Request<Body>,
         socket: &OnceLock<Held>,
     ) -> Response {
+        if request.method() == Method::CONNECT {
+            // Its URI is the target's and not ours.
+            let name = request.extensions().get::<AskedName>().cloned();
+            return match name.filter(|_| self.service.config.connect.is_some()) {
+                Some(AskedName(name)) => self.connect(client, &name, request).await,
+                // What follows it may be meant for the target, and is no
+                // request.
+                None => (
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    [(header::CONNECTION, "close")],
+                )
+                    .into_response(),
+            };
+        }
         let host = request
             .uri()
             .host()
@@ -545,6 +725,14 @@ impl Front {
             return StatusCode::MISDIRECTED_REQUEST.into_response();
         };
         if let Some((name, tenant)) = split_label(label) {
+            if self.service.config.connect.is_some() {
+                let (parts, body) = request.into_parts();
+                let asked = connect::asked(&parts);
+                request = Request::from_parts(parts, body);
+                if asked.is_some() {
+                    return self.connect(client, &host, request).await;
+                }
+            }
             return match self.registry.by_label(tenant) {
                 Found::Open(open) => self.address(&open.tenant, name, client, request).await,
                 Found::Closed | Found::Unknown => unavailable(TunnelError::Down),
@@ -573,6 +761,54 @@ impl Front {
             )
                 .into_response(),
         }
+    }
+
+    /// A request to the listener that takes nothing but CONNECT.
+    async fn connect_only(&self, peer: SocketAddr, name: &str, request: Request<Body>) -> Response {
+        let (parts, body) = request.into_parts();
+        let asks = connect::asked(&parts).is_some();
+        // A client may use one connection for every name its certificate
+        // covers.  Where the request has a name of ours, that one counts.
+        let names_us = connect::is_connect(&parts) || {
+            let written = parts.uri.host().or_else(|| {
+                let host = parts.headers.get(header::HOST)?.to_str().ok()?;
+                Some(host.split(':').next().unwrap_or(host))
+            });
+            written.is_some_and(|written| written.eq_ignore_ascii_case(name))
+        };
+        if !asks {
+            let words = "This port takes HTTP CONNECT and nothing else.\n";
+            return (StatusCode::NOT_FOUND, words).into_response();
+        }
+        if !names_us {
+            return StatusCode::MISDIRECTED_REQUEST.into_response();
+        }
+        let request = Request::from_parts(parts, body);
+        self.connect(ClientAddress(peer.ip()), name, request).await
+    }
+
+    /// Open a connection through the device whose address is `host`.
+    async fn connect(&self, client: ClientAddress, host: &str, request: Request<Body>) -> Response {
+        let version = request.version();
+        let (parts, body) = request.into_parts();
+        let Some(asked) = connect::asked(&parts) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let request = Request::from_parts(parts, body);
+        let found = self
+            .service
+            .config
+            .label_of(host)
+            .and_then(split_label)
+            .and_then(|(name, tenant)| match self.registry.by_label(tenant) {
+                Found::Open(open) => Some((name.to_owned(), open.tenant.clone())),
+                Found::Closed | Found::Unknown => None,
+            });
+        // Whose names there are is nobody's business who is not signed in.
+        let Some((name, tenant)) = found else {
+            return connect::Problem::SignIn.answer(asked.form, version);
+        };
+        connect::serve(tenant, &self.service.shares, &name, client, asked, request).await
     }
 
     /// A connector's sockets.  Which tenant's it is shows when it proves its

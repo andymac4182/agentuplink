@@ -73,7 +73,7 @@ class SigningTests(unittest.TestCase):
             self.assertNotIn(MACOS_UNSIGNED, (after / "README.txt").read_text())
             files = {p.relative_to(before) for p in before.rglob("*") if p.is_file()}
             self.assertEqual(files, {p.relative_to(after) for p in after.rglob("*") if p.is_file()})
-            changed = {str(f) for f in files if (before / f).read_bytes() != (after / f).read_bytes()}
+            changed = {f.as_posix() for f in files if (before / f).read_bytes() != (after / f).read_bytes()}
             self.assertEqual(changed, {"README.txt", *(f"bin/{name}" for name in binaries_for(target))})
         signing = [c for c in self.commands if c[0] == "codesign"]
         self.assertEqual(len(signing), 8)

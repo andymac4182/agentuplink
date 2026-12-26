@@ -33,6 +33,7 @@ use tunnel_connector::{JOIN_RESULT_PATH, JOINS_PATH, JoinAnswer, JoinRequest};
 mod passkey;
 
 use crate::{
+    connect,
     digest::{base64url, from_base64url, sha256},
     grants::{ACCESS_SECONDS, Grant, Issued, random_id},
     identity::{AccessError, Person},
@@ -89,6 +90,9 @@ impl AnswerAt {
 }
 
 fn client(tenant: &Tenant, id: &str) -> Option<Client> {
+    if id == connect::CLIENT_ID && tenant.service.config.connect.is_some() {
+        return Some(connect::client());
+    }
     let clients = tenant.adapter.as_ref()?.clients();
     clients.into_iter().find(|client| client.id == id)
 }
@@ -142,6 +146,9 @@ enum Purpose {
     Device {
         id: String,
         user_code: String,
+        /// The app that waits; none for a device that joins.
+        #[serde(default)]
+        client_id: String,
         #[serde(default)]
         join: Option<Join>,
     },
@@ -786,6 +793,20 @@ async fn ask(app: &Tenant, person: Person, browser: String, purpose: Purpose, at
             join: Some(join),
             ..
         } => (join.describe(app, &who, user_code), None),
+        Purpose::Device {
+            user_code,
+            client_id,
+            ..
+        } if client_id == connect::CLIENT_ID => (
+            format!(
+                "<p>Let a computer connect through your machines on {server} as <b>{who}</b>?</p>\
+                 <p>It can then reach whatever those machines allow, such as their screens.</p>\
+                 <p>Its terminal shows this code:</p><p class=\"code\">{}</p>\
+                 <p><small>If someone sent you this code, or you did not start this, choose No.</small></p>",
+                escape(user_code)
+            ),
+            None,
+        ),
         Purpose::Device { user_code, .. } => (
             format!(
                 "<p>Sign a machine in as <b>{who}</b>? It becomes part of your account on {server}.</p>\
@@ -1238,7 +1259,8 @@ async fn revoke(State(app): AppState, body: Bytes) -> Result<StatusCode, Refusal
 async fn user_information(State(app): AppState, headers: HeaderMap) -> Response {
     let token = authorization(&headers, "bearer").unwrap_or_default();
     let found = async {
-        let Some(grant) = app.identity.grants().by_access_token(token).await? else {
+        let grant = app.identity.grants().by_access_token(token).await?;
+        let Some(grant) = grant.filter(|grant| grant.client_id != connect::CLIENT_ID) else {
             return Ok(None);
         };
         let person = app.identity.person_behind(&grant).await?;
@@ -1519,11 +1541,13 @@ async fn device_submit(
         };
         let device = app.store.read::<Device>(&pointer.device).await?;
         Ok::<_, StoreError>(match device {
-            Some(device) if device.answer.is_none() => Ok((pointer.device, device.join)),
+            Some(device) if device.answer.is_none() => {
+                Ok((pointer.device, device.client_id, device.join))
+            }
             _ => Err(unknown()),
         })
     };
-    let (id, join) = match found.await {
+    let (id, client_id, join) = match found.await {
         Ok(Ok(found)) => found,
         Ok(Err(response)) => return response,
         Err(error) => return store_failed(&error),
@@ -1531,6 +1555,7 @@ async fn device_submit(
     let purpose = Purpose::Device {
         id,
         user_code,
+        client_id,
         join,
     };
     let browser = this_browser(&headers);

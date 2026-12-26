@@ -11,11 +11,18 @@
 //!   directions of a byte stream ([`TunnelIo`]).  The HTTP a service sees is
 //!   inside that stream, untouched by any allowlist.
 
+mod capsule;
+mod connect;
 mod identity;
 mod io;
 mod profile;
 mod token;
 
+pub use capsule::{CapsuleError, CapsuleIo, Capsules, MAX_DATAGRAM, Piece, datagram};
+pub use connect::{
+    CONNECT_CLIENT_ID, CONNECT_PATH, Protocol, TARGET_HEADER, TEMPLATE, THIS_DEVICE, Target,
+    TargetError, TargetHost, is_never_opened,
+};
 pub use identity::{
     DeviceRequest, DeviceRequestError, MAX_REQUEST_BYTES, certificate_pem, enrollment_bearer,
 };
@@ -24,6 +31,42 @@ pub use profile::{
     MAX_ORIGIN_BYTES, ORIGIN_PATH, PROFILE_ID, STREAM_DEADLINE, STREAM_PATH, bridge_config, profile,
 };
 pub use token::{ConnectorToken, ConnectorTokenError, LoopbackOrigin, OriginError, SECRET_LEN};
+
+/// Bind a UDP socket for either end of a CONNECT-UDP forwarding path.
+/// On Apple platforms the default send buffer can be smaller than one
+/// legal datagram. Keep any larger caller or system default intact.
+pub async fn bind_udp(address: std::net::SocketAddr) -> std::io::Result<tokio::net::UdpSocket> {
+    let socket = tokio::net::UdpSocket::bind(address).await?;
+    #[cfg(target_vendor = "apple")]
+    {
+        let options = socket2::SockRef::from(&socket);
+        if options.send_buffer_size()? < MAX_DATAGRAM {
+            options.set_send_buffer_size(MAX_DATAGRAM)?;
+        }
+    }
+    Ok(socket)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test]
+async fn a_full_ipv4_datagram_fits_the_forwarding_socket() {
+    let socket = bind_udp((std::net::Ipv4Addr::LOCALHOST, 0).into())
+        .await
+        .unwrap();
+    let data = vec![0x3a; 65_507];
+    let address = socket.local_addr().unwrap();
+    assert_eq!(socket.send_to(&data, address).await.unwrap(), data.len());
+    let mut received = vec![0; MAX_DATAGRAM];
+    let (count, peer) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        socket.recv_from(&mut received),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(peer, address);
+    assert_eq!(&received[..count], data);
+}
 
 /// `POST`: a connector joins with [`EnrollRequest`] and its token's
 /// credential, and gets [`ConnectorConfiguration`].  `{tunnel_id}` follows.

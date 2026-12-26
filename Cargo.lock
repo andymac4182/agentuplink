@@ -2050,6 +2050,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "mesh-http"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+]
+
+[[package]]
+name = "mesh-test-support"
+version = "0.1.0"
+dependencies = [
+ "quinn",
+]
+
+[[package]]
+name = "mesh-transport"
+version = "0.1.0"
+dependencies = [
+ "quinn",
+ "rustix",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2157,6 +2182,10 @@ checksum = "d153beb7d5c973f4b9395be8a83054a28968b61188f1dd1a2cc2321af22daea2"
 dependencies = [
  "libloading",
 ]
+
+[[package]]
+name = "ninep-wire"
+version = "0.1.0"
 
 [[package]]
 name = "nohash-hasher"
@@ -4227,6 +4256,7 @@ dependencies = [
  "rcgen",
  "serde",
  "serde_json",
+ "socket2",
  "tokio",
  "tokio-util",
  "tunnel-http-bridge",
@@ -4381,6 +4411,7 @@ dependencies = [
 name = "tunnel-fs-ninep"
 version = "0.1.0"
 dependencies = [
+ "ninep-wire",
  "tunnel-fs-core",
 ]
 
@@ -4527,6 +4558,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "chrono",
+ "futures-util",
  "http",
  "http-body-util",
  "hyper",
@@ -4539,6 +4571,7 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "sha2",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "tokio-util",

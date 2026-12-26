@@ -24,8 +24,9 @@ use tunnel_catalog::{
     PrincipalIdentity, PublicAddress, RedisCatalog, ServiceSpec, TenantRecord, UserRecord,
 };
 use tunnel_connector::{
-    ConnectorConfiguration, DeviceRequest, LoopbackOrigin, ORIGIN_PATH, PROFILE_ID, STREAM_PATH,
-    TunnelIo, bridge_config, certificate_pem, profile, write_channel,
+    CONNECT_PATH, ConnectorConfiguration, DeviceRequest, LoopbackOrigin, ORIGIN_PATH, PROFILE_ID,
+    STREAM_PATH, TARGET_HEADER, Target, TunnelIo, bridge_config, certificate_pem, profile,
+    write_channel,
 };
 use tunnel_http_bridge::BridgeConfig;
 use tunnel_http_forward::Profile;
@@ -83,6 +84,16 @@ impl fmt::Display for TunnelError {
 }
 
 impl std::error::Error for TunnelError {}
+
+/// Why a device opened no connection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConnectError {
+    Tunnel(TunnelError),
+    /// The device's owner has no rule for the target.
+    NotAllowed,
+    /// The device's program is older than this.
+    TooOld,
+}
 
 /// Why a connector could not join.
 #[derive(Debug)]
@@ -357,11 +368,16 @@ impl Tunnels {
     /// Open one byte stream to the service on a device.
     pub async fn open(&self, tunnel_id: Uuid) -> Result<TunnelIo, TunnelError> {
         let (sender, body) = write_channel();
-        let response = self.call(tunnel_id, STREAM_PATH, Body::new(body)).await?;
+        let request = Request::post(STREAM_PATH);
+        let response = self.call(tunnel_id, request, Body::new(body)).await?;
         if response.status() == StatusCode::OK {
             return Ok(TunnelIo::new(response.into_body(), sender));
         }
-        Err(refusal(tunnel_id, response).await)
+        Err(refusal(
+            tunnel_id,
+            response.status(),
+            code_of(response).await,
+        ))
     }
 
     /// Tell a connected device where its service listens now.  One that is not
@@ -372,33 +388,63 @@ impl Tunnels {
         origin: &LoopbackOrigin,
     ) -> Result<(), TunnelError> {
         let body = serde_json::to_vec(origin).map_err(|_| TunnelError::OriginUnreachable)?;
+        let body = Body::new(Full::new(Bytes::from(body)));
         let response = self
-            .call(
-                tunnel_id,
-                ORIGIN_PATH,
-                Body::new(Full::new(Bytes::from(body))),
-            )
+            .call(tunnel_id, Request::post(ORIGIN_PATH), body)
             .await?;
         if response.status() == StatusCode::NO_CONTENT {
             return Ok(());
         }
-        Err(refusal(tunnel_id, response).await)
+        Err(refusal(
+            tunnel_id,
+            response.status(),
+            code_of(response).await,
+        ))
     }
 
+    /// Have a device open a connection of its own to `target`.
+    pub async fn connect(
+        &self,
+        tunnel_id: Uuid,
+        target: &Target,
+    ) -> Result<TunnelIo, ConnectError> {
+        let (sender, body) = write_channel();
+        let request = Request::post(CONNECT_PATH).header(TARGET_HEADER, target.to_string());
+        let response = self
+            .call(tunnel_id, request, Body::new(body))
+            .await
+            .map_err(ConnectError::Tunnel)?;
+        let status = response.status();
+        if status == StatusCode::OK {
+            return Ok(TunnelIo::new(response.into_body(), sender));
+        }
+        let code = code_of(response).await;
+        Err(match (status, &code) {
+            (StatusCode::FORBIDDEN, None) => ConnectError::NotAllowed,
+            (StatusCode::GATEWAY_TIMEOUT, None) => ConnectError::Tunnel(TunnelError::Timeout),
+            (StatusCode::SERVICE_UNAVAILABLE, None) => ConnectError::Tunnel(TunnelError::Busy),
+            // A device from before there was such a request knows no such path.
+            (_, Some(code)) if code == INVALID_HEAD => ConnectError::TooOld,
+            _ => ConnectError::Tunnel(refusal(tunnel_id, status, code)),
+        })
+    }
+
+    /// Send a request with only a path to a device.
     async fn call(
         &self,
         tunnel_id: Uuid,
-        path: &str,
+        request: http::request::Builder,
         body: Body,
     ) -> Result<http::Response<Body>, TunnelError> {
         let token = self.token().ok_or(TunnelError::Down)?;
-        let request = Request::post(format!(
-            "/v1/devices/{tunnel_id}/services/{tunnel_id}/http{path}"
-        ))
-        .header(header::HOST, "relay")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .body(body)
-        .map_err(|_| TunnelError::Down)?;
+        let path = request.uri_ref().map(http::Uri::path).unwrap_or_default();
+        let path = format!("/v1/devices/{tunnel_id}/services/{tunnel_id}/http{path}");
+        let request = request
+            .uri(path)
+            .header(header::HOST, "relay")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(body)
+            .map_err(|_| TunnelError::Down)?;
         match tokio::time::timeout(
             self.relay.open_timeout,
             self.relay.consumer.clone().oneshot(request),
@@ -433,25 +479,34 @@ impl Tunnels {
     }
 }
 
-/// The relay answers its own refusals with a JSON code; the connector
-/// answers with a bare status.
-async fn refusal(tunnel_id: Uuid, response: http::Response<Body>) -> TunnelError {
-    let status = response.status();
+/// `http-forward/1`'s code for a request its receiver does not take.
+const INVALID_HEAD: &str = "HTTP_INVALID_HEAD";
+
+/// The code in a refusal of the relay's own.  The connector answers with a
+/// bare status, which has none.
+async fn code_of(response: http::Response<Body>) -> Option<String> {
     let body = Limited::new(response.into_body(), 4096)
         .collect()
         .await
         .map(http_body_util::Collected::to_bytes)
         .unwrap_or_default();
-    if status == StatusCode::BAD_GATEWAY && body.is_empty() {
-        return TunnelError::OriginUnreachable;
+    if body.is_empty() {
+        return None;
     }
     let code = serde_json::from_slice::<serde_json::Value>(&body)
         .ok()
         .and_then(|body| {
             let code = body.get("code").or_else(|| body.pointer("/error/code"))?;
             code.as_str().map(str::to_owned)
-        })
-        .unwrap_or_default();
+        });
+    Some(code.unwrap_or_default())
+}
+
+fn refusal(tunnel_id: Uuid, status: StatusCode, code: Option<String>) -> TunnelError {
+    if status == StatusCode::BAD_GATEWAY && code.is_none() {
+        return TunnelError::OriginUnreachable;
+    }
+    let code = code.unwrap_or_default();
     if matches!(code.as_str(), "ADMISSION_LIMIT" | "STREAM_LIMIT") {
         return TunnelError::Busy;
     }
