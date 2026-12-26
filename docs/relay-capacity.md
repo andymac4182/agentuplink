@@ -115,6 +115,25 @@ could is not known until the exits run elsewhere (M6-C884). The
 mix the machine moved memory to disk, and small calls to all 20,000 fell to 719
 in the slowest second.
 
+### How fast Redis has to save
+
+Redis saves its log to disk before it answers (`appendfsync always`), and a
+question that arrives during a save waits for it. So the time of a save sets
+how many calls a relay can take. 3,000 exits on one machine, 1,000 small calls
+a second to all of them in turn, with the renewals and rotations of about
+15,000 exits (QUIET-01):
+
+| A save takes | Calls answered a second | p99 (ms) |
+| --- | ---: | ---: |
+| 1.7 ms | 980 | 157 |
+| 3 ms | 752 to 984 | 160 to 414 |
+| 5 ms | 802 | 1,234 |
+
+One relay with 20,000 exits and 1,000 calls a second therefore needs a save in
+less than about 3 ms, and 2 ms leaves some room. Before the relay asked Redis
+less often, 3 ms gave 590 calls a second. Measure the disk of the Redis server
+before choosing it: a network disk often takes longer than a local one.
+
 ### A relay that crashes
 
 The relay was killed with 20,000 exits connected and started again. It served
