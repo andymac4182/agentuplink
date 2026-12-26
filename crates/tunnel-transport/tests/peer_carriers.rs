@@ -216,6 +216,18 @@ impl Server {
                     assert!(identity.role_id().starts_with("relay-"));
                     let mut stream = stream;
                     match request.uri().path() {
+                        "/owned" => {
+                            // Finish reading before the reply, so a full send and a
+                            // full receive never compete for the same stream budget.
+                            let (mut send, mut recv) = stream.split();
+                            let mut body = Vec::new();
+                            while let Some(chunk) = recv.recv_owned_chunk().await? {
+                                body.extend_from_slice(chunk.as_ref());
+                            }
+                            send.send_response(Response::new(())).await?;
+                            send.send_chunk(Bytes::from(body)).await?;
+                            send.finish().await
+                        }
                         "/hold" => {
                             held.notify_one();
                             let _ = released.wait_for(|released| *released).await;
@@ -510,6 +522,68 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window == needle)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_carrier_charges_owned_data_once_and_returns_credit() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    const SIZE: usize = 4096;
+    let limits = PeerTransportLimits {
+        max_chunk_bytes: SIZE,
+        max_stream_body_bytes: SIZE,
+        max_connection_body_bytes: SIZE,
+        ..PeerTransportLimits::default()
+    };
+    let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+    for carrier in PeerCarrier::ALL {
+        // TCP carries DATA over HTTP/2, including inside WebSockets. Have
+        // its reader split one larger response into bounded application chunks.
+        let mut receive = limits.clone();
+        if carrier != PeerCarrier::Http3 {
+            receive.max_chunk_bytes = SIZE / 4;
+        }
+        let largest = receive.max_chunk_bytes;
+        let (client, _) = client(&pki, &a, pins(&[&b]), receive, carrier)?;
+        timeout(PATIENCE, async {
+            let destination = PeerDestination::new(server.address(carrier), SERVER_NAME);
+            let link = client.connect(destination).await?;
+            for value in [0x37, 0x91] {
+                let payload = (0..SIZE)
+                    .map(|i| (i as u8) ^ ((i >> 8) as u8) ^ value)
+                    .collect::<Vec<_>>();
+                let (mut send, mut recv) = link.open(post("/owned")).await?.split();
+                send.send_chunked(&payload).await?;
+                send.finish().await?;
+                assert_eq!(link.body_bytes_charged(), 0, "{carrier}");
+                assert_eq!(recv.recv_response().await?.status(), StatusCode::OK);
+                let deadline = Instant::now() + PATIENCE;
+                let mut held = Vec::new();
+                let mut total = 0;
+                while let Some(chunk) = recv.recv_owned_chunk_until(deadline).await? {
+                    assert!(chunk.as_ref().len() <= largest, "{carrier}");
+                    let end = total + chunk.as_ref().len();
+                    assert_eq!(payload.get(total..end), Some(chunk.as_ref()), "{carrier}");
+                    held.push(chunk);
+                    total = end;
+                    assert_eq!(link.body_bytes_charged(), total, "{carrier}");
+                }
+                assert_eq!(total, SIZE, "{carrier}");
+                let last = held.pop().expect("reply data").into_shared();
+                let kept = last.clone();
+                drop(last);
+                drop(held);
+                assert_eq!(link.body_bytes_charged(), kept.as_ref().len(), "{carrier}");
+                let bytes = kept.into_bytes();
+                assert!(!bytes.is_empty());
+                assert_eq!(link.body_bytes_charged(), 0, "{carrier}");
+            }
+            Ok::<_, PeerTransportError>(())
+        })
+        .await??;
+        timeout(PATIENCE, client.shutdown()).await??;
+    }
+    server.stop().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
