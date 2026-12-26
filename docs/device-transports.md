@@ -188,7 +188,14 @@ target/debug/tunnel-exit-node config check --config client.toml
 target/debug/tunnel-exit-node connect --config client.toml
 ```
 
-### Choose the HTTP/3 congestion controller
+### Choose a congestion controller
+
+**On a link that loses packets, BBR can carry many times more than CUBIC, on
+every transport.** On a clean link the two are about equal. See
+[Links that lose packets](lossy-links.md) for the measurements and for what BBR
+does to other traffic on the same link.
+
+#### HTTP/3
 
 CUBIC is the default. It treats each lost packet as congestion, which is
 slow to recover over a long round trip. BBR estimates the link's bandwidth
@@ -209,14 +216,90 @@ masque_congestion = "bbr"
 ```
 
 The two ends do not negotiate this, so you can change one at a time. It
-applies to HTTP/3 only. WebSocket and HTTP/2 use the operating system's TCP
-controller. Validation rejects `masque_congestion` with those transports,
+applies to HTTP/3 only, on every operating system. Validation rejects `masque_congestion` with those transports,
 and `device_masque_congestion` without `device_masque = true`. With `auto`,
 it takes effect if HTTP/3 is selected.
 
 In [paired tests at 200 ms](http-distance.md#http3-with-bbr), BBR carried three
-times the 64 KiB calls of CUBIC on a clean link. We have not tested how it
-shares a link with other traffic.
+times the 64 KiB calls of CUBIC on a clean link.
+
+#### WebSocket and HTTP/2
+
+These run on TCP, so the operating system has the controller. On Linux each
+end can ask for BBR on its device connections alone:
+
+```toml
+# relay.toml, top level: replies to the exits
+device_tcp_congestion = "bbr"
+```
+
+```toml
+# client.toml: uploads to the relay
+[connection]
+tcp_congestion = "bbr"
+```
+
+The values are `"system"` (default, whatever the host uses), `"cubic"` and
+`"bbr"`. Validation rejects `tcp_congestion` with `transport = "masque"`, and
+`device_tcp_congestion` on a relay without its own device listener.
+
+**Behind a proxy that ends TCP, the relay's setting does not reach the
+device.** Behind CloudFront or Fly Proxy the relay's connection ends at the
+proxy, which uses a controller of its own towards the device. The exit's
+setting still covers uploads as far as that proxy.
+
+An ordinary process may use only what an administrator allows. If BBR is
+missing, the relay or exit prints a warning at startup and keeps the host's own
+controller. To offer it on a Linux host:
+
+```sh
+sudo modprobe tcp_bbr
+sudo tee /etc/sysctl.d/90-agentuplink-bbr.conf >/dev/null <<'CONF'
+net.ipv4.tcp_allowed_congestion_control = reno cubic bbr
+CONF
+sudo sysctl --system
+```
+
+This allows BBR without making it the default for anything else. macOS and
+Windows offer no such choice for one connection. An exit there can use HTTP/3
+with `masque_congestion = "bbr"` instead.
+
+### When a machine changes network
+
+A laptop that moves from Wi-Fi to a phone is unreachable for about 30 seconds
+by default. The exit waits 25 seconds for a sign of life, and the relay refuses
+it as busy until the old session has been silent for 30. Turn this on at both
+ends to shorten that:
+
+```toml
+# relay.toml, top level
+device_follow_network = true
+```
+
+```toml
+# client.toml
+[connection]
+follow_network = true
+```
+
+* **HTTP/3 keeps the connection.** The exit asks its own routing table once a
+  second which address it would use, without sending anything. When that
+  changes it goes on from a new socket, and QUIC proves the new path before the
+  relay uses it ([RFC 9000, section 9](https://www.rfc-editor.org/rfc/rfc9000#section-9)).
+  Calls in flight continue. In three trials all 22,235 calls succeeded.
+* **WebSocket and HTTP/2 reconnect at once.** TCP cannot move. When the exit's
+  address is gone and it has another route, it ends the session and connects
+  again. The relay asks the old session for a sign of life and lets it go after
+  three seconds. Calls were back after 5 to 6 seconds. Calls in flight get their
+  usual explicit outcome.
+* **A second machine gains nothing.** A device that still answers keeps its
+  place, and only a connection that proved the same device key makes the relay
+  ask.
+* **A load balancer** that spreads UDP by address may send a moved connection to
+  another relay. That exit then reconnects as before. The same happens if only
+  one end has the setting.
+* **Not tested yet:** a real laptop between Wi-Fi and a phone, macOS, Windows, and
+  a cluster of relays.
 
 ### When auto can switch
 

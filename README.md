@@ -155,6 +155,7 @@ restoration of arbitrary backups.
 | [HTTP proxy](docs/http-proxy.md) | Pass an ordinary path and query to a fixed device service using two routing headers |
 | [HTTP load testing](docs/http-load.md) | Compare HTTP/1.1 and HTTP/2, connection reuse, payload size, exit balance and rotation latency |
 | [Long-distance links](docs/long-distance-links.md) | Raise the TCP limits that slow a relay and exit on different continents |
+| [Links that lose packets](docs/lossy-links.md) | Keep tunnels fast on Wi-Fi and phone links, and across a change of network |
 | [Device transports](docs/device-transports.md) | Choose WebSocket, MASQUE over UDP or TCP, or automatic selection |
 | [Direct private CA walkthrough](docs/direct-pki.md) | Create and verify disposable ML-DSA-65 issuer, server, peer and exit-node identities |
 | [Device certificates](docs/device-certificate-lifecycle.md) | Approve a first device, bind its key to one identity and renew or revoke access |
