@@ -424,8 +424,6 @@ pub struct RelayLiveness {
     /// Set before the departure is published and never cleared: from then
     /// on this process writes no beacon.
     departing: AtomicBool,
-    /// A failed request has started the one look for a departure marker.
-    departure_look: AtomicBool,
     departures_published: AtomicU64,
     departure_failures: AtomicU64,
     peer_departures_observed: AtomicU64,
@@ -478,7 +476,6 @@ impl RelayLiveness {
             read_failures: AtomicU64::new(0),
             last_write_ok: AtomicBool::new(false),
             departing: AtomicBool::new(false),
-            departure_look: AtomicBool::new(false),
             departures_published: AtomicU64::new(0),
             departure_failures: AtomicU64::new(0),
             peer_departures_observed: AtomicU64::new(0),
@@ -677,38 +674,10 @@ impl RelayLiveness {
         }
     }
 
-    /// Begin one look for a departure marker outside a refresh pass, unless
-    /// one is under way (task row MPATH-07).
-    pub(crate) fn look_for_departure(self: &Arc<Self>) -> Option<DepartureLook> {
-        self.departure_look
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok()
-            .map(|_| DepartureLook(Arc::clone(self)))
-    }
-
     /// Count one route excused by its peer's departure marker.
     pub(crate) fn note_peer_departure_excuse(&self) {
         self.peer_departures_observed
             .fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-/// The one look for a departure marker that a failed request may start.
-pub(crate) struct DepartureLook(Arc<RelayLiveness>);
-
-impl DepartureLook {
-    pub(crate) async fn observe(&self, node_id: &str) -> PeerPresenceObservation {
-        self.0.observe_peer_presence(node_id).await
-    }
-
-    pub(crate) fn found(&self) {
-        self.0.note_peer_departure_excuse();
-    }
-}
-
-impl Drop for DepartureLook {
-    fn drop(&mut self) {
-        self.0.departure_look.store(false, Ordering::Release);
     }
 }
 

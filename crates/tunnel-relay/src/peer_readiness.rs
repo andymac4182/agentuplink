@@ -363,6 +363,13 @@ struct RequiredRoute {
     /// was answered (E1-33).  Compared with a departure marker's boot;
     /// never exposed.  Kept across absence: it is what the marker must name.
     beacon_boot: Option<String>,
+    /// How often the peer has answered a probe or shown another boot.  A
+    /// marker read before the latest of these is older than it.  Follows the
+    /// route key across route-set replacements.
+    answers: u64,
+    /// Whether a look for this peer's departure marker is under way outside
+    /// the refresh passes.  Follows the route key as `marks` does.
+    looking: Arc<AtomicBool>,
 }
 
 impl RequiredRoute {
@@ -398,6 +405,27 @@ impl RequiredRoute {
             && self
                 .last_absence
                 .is_some_and(|last_absence| last_absence.elapsed() <= freshness)
+    }
+}
+
+/// The one look for a withdrawn route's departure marker that is under way
+/// outside the refresh passes.  Another can begin once this is dropped.
+#[derive(Debug)]
+pub(super) struct DepartureLook {
+    target: PeerRouteTarget,
+    answers: u64,
+    looking: Arc<AtomicBool>,
+}
+
+impl DepartureLook {
+    pub(super) fn node_id(&self) -> &str {
+        self.target.node_id()
+    }
+}
+
+impl Drop for DepartureLook {
+    fn drop(&mut self) {
+        self.looking.store(false, SeqCst);
     }
 }
 
@@ -503,8 +531,9 @@ enum RouteTableChange {
     /// `RecordAbsence`, and only while the route is withdrawn.  Otherwise it
     /// changes nothing, not even the confirmations.
     RecordDepartureOfWithdrawn {
-        revision: PeerReadinessRevision,
         target: PeerRouteTarget,
+        /// [`RequiredRoute::answers`] before the marker was read.
+        answers: u64,
         departed_boot: String,
     },
     /// The boot identifier of the beacon read while the route's probe was
@@ -655,6 +684,12 @@ impl RouteTable {
                         } else {
                             probe
                         };
+                        if matches!(
+                            probe,
+                            PeerProbeState::Reachable | PeerProbeState::CapacityExhausted
+                        ) {
+                            required.answers = required.answers.saturating_add(1);
+                        }
                         required.state = probe;
                         required.proven_spki =
                             proven_spki.filter(|_| probe == PeerProbeState::Reachable);
@@ -686,7 +721,11 @@ impl RouteTable {
                 {
                     published = false;
                 } else {
-                    self.required_route_mut(&target)?.beacon_boot = Some(boot_id);
+                    let required = self.required_route_mut(&target)?;
+                    if required.beacon_boot.as_ref() != Some(&boot_id) {
+                        required.answers = required.answers.saturating_add(1);
+                        required.beacon_boot = Some(boot_id);
+                    }
                 }
             }
             RouteTableChange::RecordAbsence {
@@ -738,20 +777,19 @@ impl RouteTable {
                 }
             }
             RouteTableChange::RecordDepartureOfWithdrawn {
-                revision,
                 target,
+                answers,
                 departed_boot,
             } => {
                 published = false;
-                if revision == self.revision
-                    && seen.trust == self.folded.trust
-                    && seen.probe_resets == self.folded.probe_resets
+                if seen.trust == self.folded.trust && seen.probe_resets == self.folded.probe_resets
                 {
                     let required = self.required_route_mut(&target)?;
-                    // A pass that has reached the peer again since the marker
-                    // was read has the newer answer, and leaves the route in
-                    // another state.
-                    if required.state == PeerProbeState::Unreachable
+                    // Checked here, where every earlier change is applied: an
+                    // answer that came after the marker was read is newer
+                    // than the marker, also if the route was withdrawn again.
+                    if required.answers == answers
+                        && required.state == PeerProbeState::Unreachable
                         && required.beacon_boot.as_deref() == Some(departed_boot.as_str())
                     {
                         required.state = PeerProbeState::Absent;
@@ -822,6 +860,10 @@ impl RouteTable {
                 || (Arc::new(AtomicU64::new(0)), 0),
                 |installed| (Arc::clone(&installed.marks), installed.marks_folded),
             );
+            let (looking, answers) = installed.map_or_else(
+                || (Arc::new(AtomicBool::new(false)), 0),
+                |installed| (Arc::clone(&installed.looking), installed.answers),
+            );
             // Keep a route's probe evidence when the new signed target still
             // approves the key that evidence was proven with. A record that
             // only adds a key -- a staged rotation overlap -- or retires a
@@ -855,6 +897,8 @@ impl RouteTable {
                 last_absence,
                 excused_by_departure,
                 beacon_boot,
+                answers,
+                looking,
             });
         }
         if !next.is_empty() {
@@ -1432,24 +1476,23 @@ impl PeerReadiness {
         .map(|applied| applied.published)
     }
 
-    /// Record that a request which failed on the route read, without a beacon
-    /// beside it, the departure marker of `marker_boot` (task row MPATH-07).
-    /// `true` when that excused the route: it is still withdrawn, and that
-    /// boot is the one recorded by [`Self::record_beacon_boot_at`].  Nothing
-    /// changes otherwise.
-    pub async fn record_departure_of_withdrawn_at(
+    /// Record that `look` read, without a beacon beside it, the departure
+    /// marker of `marker_boot`.  `true` when that excused the route: the peer
+    /// has not answered since the look began, the route is still withdrawn,
+    /// and that boot is the one recorded by [`Self::record_beacon_boot_at`].
+    /// Nothing changes otherwise.
+    pub(super) async fn record_departure_of_withdrawn(
         &self,
-        revision: PeerReadinessRevision,
-        target: &PeerRouteTarget,
+        look: &DepartureLook,
         marker_boot: &str,
     ) -> Result<bool, PeerReadinessError> {
         self.change(
             RouteTableChange::RecordDepartureOfWithdrawn {
-                revision,
-                target: target.clone(),
+                target: look.target.clone(),
+                answers: look.answers,
                 departed_boot: marker_boot.to_owned(),
             },
-            Some(target),
+            Some(&look.target),
         )
         .await
         .map(|applied| applied.published)
@@ -1542,18 +1585,71 @@ impl PeerReadiness {
     /// sees the route unreachable from that step on.  What is awaited is
     /// only the owner writing it into the published table.
     pub async fn mark_route_unreachable(&self, target: &PeerRouteTarget) {
-        let marked = self
-            .shared
+        if self.issue_unreachable_mark(target) {
+            let _ = self.fold().await;
+        }
+    }
+
+    /// The atomic step of [`Self::mark_route_unreachable`].
+    fn issue_unreachable_mark(&self, target: &PeerRouteTarget) -> bool {
+        self.shared
             .table
             .borrow()
             .routes
             .get(&target.key())
             .filter(|required| required.target.matches_route_observation(target))
             .map(|required| required.marks.fetch_add(1, SeqCst))
-            .is_some();
-        if marked {
-            let _ = self.fold().await;
+            .is_some()
+    }
+
+    /// Withdraw a route as [`Self::mark_route_unreachable`] does, and begin
+    /// the one look for its peer's departure marker, unless one is under way
+    /// (task row MPATH-07).  Both happen before this first awaits, so a
+    /// caller that is cancelled in the middle loses neither.
+    pub(super) async fn withdraw_and_look<F>(
+        &self,
+        target: &PeerRouteTarget,
+        look: impl FnOnce(DepartureLook) -> F,
+    ) where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        if !self.issue_unreachable_mark(target) {
+            return;
         }
+        if let Some(begun) = self.begin_departure_look(target) {
+            tokio::spawn(look(begun));
+        }
+        let _ = self.fold().await;
+    }
+
+    fn begin_departure_look(&self, observation: &PeerRouteTarget) -> Option<DepartureLook> {
+        let table = self.shared.table.borrow();
+        let required = table
+            .routes
+            .get(&observation.key())
+            .filter(|required| required.target.matches_route_observation(observation))?;
+        required
+            .looking
+            .compare_exchange(false, true, SeqCst, SeqCst)
+            .ok()?;
+        Some(DepartureLook {
+            // The signed target.  The request's own names only the one key
+            // that its binding was chosen by.
+            target: required.target.clone(),
+            answers: required.answers,
+            looking: Arc::clone(&required.looking),
+        })
+    }
+
+    /// Whether the route is still withdrawn, with no answer from its peer
+    /// since `look` began.
+    pub(super) fn still_withdrawn(&self, look: &DepartureLook) -> bool {
+        self.current_table()
+            .routes
+            .get(&look.target.key())
+            .is_some_and(|required| {
+                required.answers == look.answers && required.state == PeerProbeState::Unreachable
+            })
     }
 
     /// Whether the route this verified binding names is excused as absent
@@ -2932,44 +3028,88 @@ mod tests {
     /// A failed open toward an excused peer is what its absence predicts.  It
     /// neither ends the excuse nor gives the route any proof, in either order
     /// of issue, and the withdrawal bookkeeping stays consistent.
+    fn begin_look(readiness: &PeerReadiness, route: &PeerRouteTarget) -> DepartureLook {
+        readiness
+            .begin_departure_look(route)
+            .expect("no look is under way")
+    }
+
     /// MPATH-07: what a failed request read about its peer is older than what
     /// a pass has found since, as when the peer restarts meanwhile.
     #[tokio::test]
     async fn mpath07_a_marker_read_before_the_peer_came_back_changes_nothing() {
         let (readiness, _alive, peer) = ready_with_two_routes(DEFAULT_PEER_PROBE_TTL).await;
         let revision = readiness.current_revision();
-        let record =
-            |boot: &'static str| readiness.record_departure_of_withdrawn_at(revision, &peer, boot);
         readiness
             .record_beacon_boot_at(revision, &peer, "boot-1")
             .await
             .expect("boot");
         // Reachable: a marker says nothing about it.
-        assert!(!record("boot-1").await.expect("reachable"));
+        let look = begin_look(&readiness, &peer);
+        assert!(!readiness.still_withdrawn(&look));
+        assert!(
+            !readiness
+                .record_departure_of_withdrawn(&look, "boot-1")
+                .await
+                .expect("reachable")
+        );
         assert!(readiness.is_ready());
 
         readiness.mark_route_unreachable(&peer).await;
+        assert!(readiness.still_withdrawn(&look));
         // Another boot's marker neither excuses nor counts.
         for _ in 0..3 {
-            assert!(!record("boot-0").await.expect("another boot"));
+            let excused = readiness.record_departure_of_withdrawn(&look, "boot-0");
+            assert!(!excused.await.expect("another boot"));
         }
         assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Unreachable);
         assert!(!readiness.is_ready());
 
-        // The peer is back, and answered, before the read is recorded.
-        assert!(
-            readiness
-                .record_probe_proven_at(revision, &peer, "b")
-                .await
-                .expect("the peer is back")
-        );
-        assert!(!record("boot-1").await.expect("older than the answer"));
+        // The peer is back.  Its answer waits in the owner's queue when the
+        // older marker is recorded, and is applied first.
+        let mut answer = Box::pin(readiness.record_probe_proven_at(revision, &peer, "b"));
+        assert!(futures_util::poll!(answer.as_mut()).is_pending());
+        assert!(readiness.still_withdrawn(&look), "control: not applied yet");
+        let mut older = Box::pin(readiness.record_departure_of_withdrawn(&look, "boot-1"));
+        assert!(futures_util::poll!(older.as_mut()).is_pending());
+        assert!(answer.await.expect("the peer is back"));
+        assert!(!older.await.expect("older than the answer"));
         assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Reachable);
         assert!(readiness.is_ready());
 
-        // It stops again, and this time nothing contradicts the marker.
+        // Withdrawn again, before a pass has read the new boot: the marker is
+        // still older than the answer.
         readiness.mark_route_unreachable(&peer).await;
-        assert!(record("boot-1").await.expect("departed"));
+        assert!(!readiness.still_withdrawn(&look));
+        assert!(
+            !readiness
+                .record_departure_of_withdrawn(&look, "boot-1")
+                .await
+                .expect("older than the answer")
+        );
+        assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Unreachable);
+        drop(look);
+
+        // The same with the boot of the new process queued before it.
+        let look = begin_look(&readiness, &peer);
+        let mut boot = Box::pin(readiness.record_beacon_boot_at(revision, &peer, "boot-2"));
+        assert!(futures_util::poll!(boot.as_mut()).is_pending());
+        for marker in ["boot-1", "boot-2"] {
+            let excused = readiness.record_departure_of_withdrawn(&look, marker);
+            assert!(!excused.await.expect("older than the boot"), "{marker}");
+        }
+        boot.await.expect("boot");
+        assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Unreachable);
+        drop(look);
+
+        // Then that one stops, and nothing contradicts its marker.
+        let look = begin_look(&readiness, &peer);
+        assert!(
+            readiness
+                .record_departure_of_withdrawn(&look, "boot-2")
+                .await
+                .expect("departed")
+        );
         assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Absent);
         assert!(readiness.is_ready());
         assert!(!route_carries_any_proof(&readiness, "peer-bb"));
@@ -2981,6 +3121,126 @@ mod tests {
             .expect("answered");
         assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Reachable);
         assert!(!readiness.route_excused_by_departure(&peer));
+    }
+
+    /// MPATH-07: while a peer changes its key the signed route names two, and
+    /// the binding of a request one of them.
+    #[tokio::test]
+    async fn mpath07_a_request_that_knows_one_of_two_keys_settles_the_route() {
+        let (readiness, alive, old) = ready_with_two_routes(DEFAULT_PEER_PROBE_TTL).await;
+        let mut both = old.clone();
+        both.approved_spki_sha256
+            .extend(target("peer-bb", "c").approved_spki_sha256);
+        both.approved_spki_sha256.sort();
+        let revision = readiness
+            .replace_required_routes_with_revision([alive, both.clone()])
+            .await
+            .expect("two keys");
+        readiness
+            .record_probe_proven_at(revision, &both, "b")
+            .await
+            .expect("probe");
+        readiness
+            .record_beacon_boot_at(revision, &both, "boot-1")
+            .await
+            .expect("boot");
+        assert!(readiness.is_ready());
+
+        readiness.mark_route_unreachable(&old).await;
+        assert!(!readiness.is_ready());
+        let look = begin_look(&readiness, &old);
+        assert!(
+            readiness
+                .record_departure_of_withdrawn(&look, "boot-1")
+                .await
+                .expect("known by one key")
+        );
+        assert!(readiness.is_ready());
+        assert!(readiness.route_excused_by_departure(&old));
+    }
+
+    /// MPATH-07: many requests that fail together at two peers start one look
+    /// for each, also when their callers have left, and a look that finds
+    /// nothing reads a fixed number of times.
+    #[tokio::test(start_paused = true)]
+    async fn mpath07_each_peer_has_one_look_at_a_time_and_few_reads() {
+        use crate::{
+            peer_runtime::{PeerRuntimeError, withdraw_failed_route},
+            relay_beacon::tests::{BeaconFault, SwitchableBeacons, liveness_for},
+        };
+
+        let (readiness, one, two) = ready_with_two_routes(DEFAULT_PEER_PROBE_TTL).await;
+        let readiness = Arc::new(readiness);
+        let revision = readiness.current_revision();
+        let beacons = SwitchableBeacons::new();
+        for route in [&one, &two] {
+            let boot = format!("{}-boot-1", route.node_id());
+            readiness
+                .record_beacon_boot_at(revision, route, &boot)
+                .await
+                .expect("boot");
+            beacons
+                .publish(route.node_id(), &boot, Duration::from_secs(60))
+                .await;
+        }
+        let liveness = liveness_for(&beacons, "survivor");
+        let error = PeerRuntimeError::Transport(tunnel_transport::PeerTransportError::Timeout);
+        let fail = |route: PeerRouteTarget| {
+            let (readiness, liveness, error) = (&readiness, &liveness, &error);
+            async move {
+                withdraw_failed_route(readiness, Some(liveness), &route, error).await;
+            }
+        };
+
+        // Their callers all leave while the withdrawal waits for the owner.
+        beacons.gate_reads(true);
+        for route in [&one, &two].repeat(50) {
+            let mut caller = Box::pin(fail(route.clone()));
+            assert!(futures_util::poll!(caller.as_mut()).is_pending());
+        }
+        assert!(!readiness.is_ready(), "withdrawn before anything waited");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(beacons.reads_now_peak_and_all(), (2, 2, 2));
+        // Both stop.  The reads that wait see it.
+        for route in [&one, &two] {
+            let boot = format!("{}-boot-1", route.node_id());
+            beacons
+                .depart(route.node_id(), &boot, Duration::from_secs(60))
+                .await;
+        }
+        beacons.gate_reads(false);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(readiness.is_ready(), "both are excused");
+        assert_eq!(readiness.snapshot().excused_by_departure_routes, 2);
+        assert_eq!(beacons.reads_now_peak_and_all(), (0, 2, 2));
+
+        // They come back, and then one of them fails without a word, for a
+        // minute, under a steady stream of requests that still dial it.
+        for route in [&one, &two] {
+            readiness
+                .record_probe_at(revision, route, PeerProbeState::Reachable)
+                .await
+                .expect("back");
+            let boot = format!("{}-boot-2", route.node_id());
+            beacons
+                .publish(route.node_id(), &boot, Duration::from_secs(60))
+                .await;
+        }
+        for fault in [BeaconFault::None, BeaconFault::Fail] {
+            beacons.set_reads(fault);
+            // The last look has ended, with the pause after it.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let (_, _, before) = beacons.reads_now_peak_and_all();
+            fail(one.clone()).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            for _ in 0..100 {
+                fail(one.clone()).await;
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let (now, peak, after) = beacons.reads_now_peak_and_all();
+            assert_eq!((now, peak, after - before), (0, 2, 6), "{fault:?}");
+            assert!(!readiness.is_ready());
+        }
     }
 
     #[tokio::test]

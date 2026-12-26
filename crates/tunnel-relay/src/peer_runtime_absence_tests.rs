@@ -625,13 +625,14 @@ async fn e1_33_a_departed_peer_is_excused_on_the_first_pass() {
 /// beacon never does.
 #[tokio::test]
 async fn mpath07_a_failed_request_excuses_a_peer_that_announced_its_stop() {
-    for (marker, beacon_gone, excused) in [
+    let cases = [
         (Some(DESTINATION_BEACON_BOOT), true, true),
         (Some("predecessor-boot"), true, false),
         (Some("predecessor-boot"), false, false),
         (None, true, false),
         (None, false, false),
-    ] {
+    ];
+    let cases = cases.map(|(marker, beacon_gone, excused)| async move {
         let mut fixture = AbsenceFixture::ready().await;
         fixture.publish_destination_beacon().await;
         fixture.pass().await.expect("control: the peer answers");
@@ -697,7 +698,8 @@ async fn mpath07_a_failed_request_excuses_a_peer_that_announced_its_stop() {
             }
         }
         fixture.shutdown_stopped().await;
-    }
+    });
+    futures_util::future::join_all(cases).await;
 }
 
 /// E1-33: a marker left by a boot this relay did not see running excuses

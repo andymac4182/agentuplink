@@ -1328,36 +1328,52 @@ impl Deployment {
     }
 
     /// Call the device through the other hosts while host `index` stops in
-    /// order, and for a second after it has gone (task row MPATH-07).  Calls
-    /// may fail while the device moves, but no host may go on refusing them
-    /// all because the stopped one is away.  Each did, for five to ten
-    /// seconds, when a call was on its way to the stopping relay at the wrong
-    /// moment.
+    /// order, until each has served it again without that host (task row
+    /// MPATH-07).
+    ///
+    /// Calls may be refused while the device moves, but no host may go on
+    /// answering that its cluster is unready because the stopped one is away.
+    /// Each did, for five to ten seconds, when a call was on its way to the
+    /// stopping relay at the wrong moment.  And every call ends, those that
+    /// were open when the host stopped too: served whole, or refused.
     async fn survivors_keep_serving(&self, index: usize, exited: &CancellationToken) -> Gate {
         const PATIENCE: Duration = Duration::from_secs(1);
         let ask = |instance: usize| async move {
-            let mut refused_since = None;
-            let mut gone_since = None;
+            let label = format!("host {instance}, while host {index} stopped");
+            let body = format!("beside-{index}-{}", Uuid::new_v4().simple());
+            let served = format!("{CANARY}{body}");
+            let deadline = Instant::now() + STEP;
+            let mut unready_since = None;
             loop {
-                let unready = match self.echo(0, instance, b"while a host stops").await {
-                    Ok((503, answer)) => {
-                        String::from_utf8_lossy(&answer).contains("CLUSTER_UNREADY")
+                let after_exit = exited.is_cancelled();
+                let call = self.echo(0, instance, body.as_bytes());
+                let (status, answer) = timeout(Duration::from_secs(10), call)
+                    .await
+                    .map_err(|_| format!("{label}: a call never ended"))?
+                    .map_err(|error| format!("{label}: a call ended without an answer: {error}"))?;
+                if status == 200 {
+                    require(
+                        answer == served.as_bytes(),
+                        format!("{label}: an echo returned other bytes"),
+                    )?;
+                    if after_exit {
+                        return Ok(());
                     }
-                    _ => false,
-                };
-                let now = Instant::now();
-                if !unready {
-                    refused_since = None;
-                } else if now - *refused_since.get_or_insert(now) > PATIENCE {
-                    return fail(format!(
-                        "host {instance} refused every call for {PATIENCE:?} while host {index} stopped"
-                    ));
-                }
-                if exited.is_cancelled()
-                    && now - *gone_since.get_or_insert(now) > PATIENCE
-                    && !unready
-                {
-                    return Ok(());
+                    unready_since = None;
+                } else {
+                    let refusal: Value = serde_json::from_slice(&answer).unwrap_or_default();
+                    let code = refusal["code"].as_str().unwrap_or_default().to_owned();
+                    // Without a code it is Envoy that found no ready host.
+                    if !code.is_empty() && code != "CLUSTER_UNREADY" {
+                        // A ready relay said this about the device or its owner.
+                        unready_since = None;
+                    } else if unready_since.get_or_insert_with(Instant::now).elapsed() > PATIENCE {
+                        return fail(format!("{label}: unready for {PATIENCE:?}"));
+                    }
+                    require(
+                        Instant::now() < deadline,
+                        format!("{label}: the device was not served again: {status} {code}"),
+                    )?;
                 }
                 sleep(Duration::from_millis(2)).await;
             }
