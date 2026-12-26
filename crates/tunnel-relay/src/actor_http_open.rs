@@ -9,11 +9,14 @@ use tunnel_protocol::{AuthorizationChallenge, Open, Opened, http_open};
 
 use super::{DeviceSession, M2Stream, RelayActor, wire};
 
-/// Only the local proxy ingress has a validated HTTP head at admission.
-/// An HTTP/3 admission arrives before its head, so it cannot make that claim.
+/// The local proxy ingress has a validated HTTP head at admission. A
+/// forwarded admission arrives before its head, so its opening is what the
+/// ingress relay said the head will be. Neither is trusted to be true: the
+/// exit checks the actual method and body against the OPEN before it runs
+/// anything.
 pub(crate) enum HttpRoute {
     Local(HttpOpening),
-    Forwarded(String),
+    Forwarded(String, HttpOpening),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,6 +28,32 @@ pub(crate) enum HttpOpening {
 }
 
 impl HttpOpening {
+    /// What an ingress relay tells the owner about a forwarded request, or
+    /// `None` when there is nothing the owner could use.
+    pub(crate) fn peer_value(self) -> Option<String> {
+        match self {
+            Self::BodylessRead => Some("read".to_owned()),
+            Self::FixedPost(len) => Some(format!("post={len}")),
+            Self::Ordinary | Self::Proxy => None,
+        }
+    }
+
+    /// The opposite of [`Self::peer_value`]. Anything else is an ordinary
+    /// opening, which is always correct and only slower.
+    pub(crate) fn from_peer_value(value: &str) -> Self {
+        if value == "read" {
+            return Self::BodylessRead;
+        }
+        let Some(len) = value.strip_prefix("post=") else {
+            return Self::Ordinary;
+        };
+        match len.parse::<u64>() {
+            // One spelling for each length, so no sign and no leading zero.
+            Ok(parsed @ 1..) if parsed.to_string() == len => Self::FixedPost(parsed),
+            _ => Self::Ordinary,
+        }
+    }
+
     /// Only the busy profile has enough guaranteed credit to allow an
     /// entire bounded POST. Leave every other write on ordinary admission.
     fn set_hint(

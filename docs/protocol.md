@@ -279,8 +279,8 @@ not wait indefinitely as if it were temporary writer backpressure.
 An M2 exit advertises `http-open-v1`. The relay selects it only when
 configured for reservations and able to preserve the two-second window.
 The first eligible OPEN carries `http_read=bodyless-v1`. This hint is
-specific to the owner relay's HTTP proxy GET and HEAD paths with input
-already complete. The ordinary `body_length` field describes inline
+specific to HTTP proxy GET and HEAD requests with input already complete,
+at the owner relay or [forwarded by another one](cluster.md). The ordinary `body_length` field describes inline
 bytes and is insufficient to make this decision. A matched
 `http-open-256-v1` session can instead carry `http_post_bytes` with
 one canonical decimal length in 1–65,536 for a configured proxy POST.
