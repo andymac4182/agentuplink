@@ -1,5 +1,6 @@
-//! `[http_proxy]`: a tenant whose devices are services of the relay's HTTP
-//! proxy.  `T3_CONNECT_TEST_HTTP_PROXY=1` runs every other test that way too.
+//! Devices as services of the relay's HTTP proxy.  T3 Connect's are unless
+//! `[http_proxy]` says no, so every other test runs that way too, and with
+//! `T3_CONNECT_TEST_BYTE_STREAMS=1` the other way.
 
 use std::time::Duration;
 
@@ -11,12 +12,15 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use http::{Method, Request, StatusCode, header};
-use tokio::{net::TcpListener, sync::mpsc};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::{
     addresses,
-    support::{DOMAIN, Deployment, HTTP_PROXY, Host},
+    support::{BYTE_STREAMS, DOMAIN, Deployment, HTTP_PROXY, Host},
 };
 
 type Seen = (String, Vec<(String, Vec<u8>)>, Bytes);
@@ -63,7 +67,7 @@ async fn origin(
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn a_service_behind_the_proxy_gets_what_a_client_sent() {
     let deployment = Deployment::empty().await;
-    let file = deployment.settings("home", "").replace(HTTP_PROXY, "");
+    let file = deployment.settings("home", "").replace(BYTE_STREAMS, "");
     let (native, _) = file.split_once("[adapter]").expect("an adapter");
     let with_proxy = format!("{native}\n{HTTP_PROXY}");
     deployment.add_file("home", &with_proxy).await;
@@ -207,47 +211,109 @@ async fn is_proxied(deployment: &Deployment) -> bool {
     seen["headers"]["upgrade"].is_null()
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
-async fn devices_move_to_the_proxy_and_back_without_joining_anew() {
-    let deployment = Deployment::empty().await;
-    let file = deployment.settings("home", "").replace(HTTP_PROXY, "");
-    let (native, _) = file.split_once("[adapter]").expect("an adapter");
-    let with = |table: &str| format!("{native}\n{table}");
-    deployment.add_file("home", native).await;
+type Socket = tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>;
+
+async fn open(deployment: &Deployment) -> Socket {
+    let name = format!("app--home.{DOMAIN}");
+    let stream = deployment.dial(&name).await;
+    let (socket, _) = tokio_tungstenite::client_async(format!("wss://{name}/ws"), stream)
+        .await
+        .expect("WebSocket");
+    socket
+}
+
+/// Whether what is sent comes back.
+async fn echoes(socket: &mut Socket, text: &str) -> bool {
+    let message = Message::text(text);
+    if socket.send(message.clone()).await.is_err() {
+        return false;
+    }
+    let back = tokio::time::timeout(Duration::from_secs(20), socket.next());
+    matches!(back.await.expect("an echo or an end"), Some(Ok(back)) if back == message)
+}
+
+/// The file of a tenant with T3 Connect that says nothing about the proxy.
+fn default_file(deployment: &Deployment) -> String {
+    deployment.settings("home", "").replace(BYTE_STREAMS, "")
+}
+
+async fn join_app(deployment: &Deployment) -> (Host, String) {
     let home = deployment.tenant("home");
     let host = Host::start(&home.relay_url).await;
     let asked = ("app", "service", None);
     let (token, _) = addresses::join(&home, &host, asked, ("ann", "yes"))
         .await
         .expect("an address");
+    (host, token)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn t3_connects_devices_are_behind_the_proxy_until_one_line_says_no() {
+    let deployment = Deployment::empty().await;
+    let file = default_file(&deployment);
+    let off = file.replace("[adapter]", &format!("{BYTE_STREAMS}\n[adapter]"));
+    deployment.add_file("home", &file).await;
+    let (host, token) = join_app(&deployment).await;
+    let first = deployment.connect_host(&token);
+    first.ready().await;
+    assert!(is_proxied(&deployment).await, "it needs no setting");
+    let mut before = open(&deployment).await;
+
+    // Off is at once, for a device that stays connected, and on again too.
+    // What is open goes on either way.
+    deployment.update(&off).await;
+    assert!(!is_proxied(&deployment).await);
+    assert!(echoes(&mut before, "opened through the proxy").await);
+    let mut between = open(&deployment).await;
+    deployment.update(&file).await;
+    assert!(is_proxied(&deployment).await);
+    assert!(echoes(&mut before, "still").await);
+    assert!(echoes(&mut between, "opened as a byte stream").await);
+    first.stop().await;
+
+    // One that joins while it is off takes nothing, and does when it is back.
+    deployment.update(&off).await;
+    let second = deployment.connect_host(&token);
+    second.ready().await;
+    deployment.update(&file).await;
+    assert!(!is_proxied(&deployment).await);
+    second.stop().await;
+    let third = deployment.connect_host(&token);
+    third.ready().await;
+    assert!(is_proxied(&deployment).await);
+    third.stop().await;
+    host.stop();
+    deployment.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_tenant_without_an_adapter_chooses_the_proxy_and_its_settings() {
+    let deployment = Deployment::empty().await;
+    let file = default_file(&deployment);
+    let (native, _) = file.split_once("[adapter]").expect("an adapter");
+    let with = |table: &str| format!("{native}\n{table}");
+    let name = format!("app--home.{DOMAIN}");
+    deployment.add_file("home", native).await;
+    let (host, token) = join_app(&deployment).await;
     let first = deployment.connect_host(&token);
     first.ready().await;
     assert!(!is_proxied(&deployment).await);
-    let name = format!("app--home.{DOMAIN}");
-    let open = async || {
-        let stream = deployment.dial(&name).await;
-        let (socket, _) = tokio_tungstenite::client_async(format!("wss://{name}/ws"), stream)
-            .await
-            .expect("WebSocket");
-        socket
-    };
-    let mut socket = open().await;
+    let mut socket = open(&deployment).await;
 
     // A device that is connected has not taken the new service.  Nothing of
     // its is cut off, and it goes on as before.
     deployment.update(&with(HTTP_PROXY)).await;
     assert!(!is_proxied(&deployment).await);
-    let message = Message::text("still here");
-    socket.send(message.clone()).await.expect("send");
-    assert_eq!(socket.next().await.expect("open").expect("frame"), message);
+    assert!(echoes(&mut socket, "still here").await);
     first.stop().await;
 
     // It takes it when it connects again, with the token it has.
     let second = deployment.connect_host(&token);
     second.ready().await;
     assert!(is_proxied(&deployment).await);
-    let mut socket = open().await;
+    let mut socket = open(&deployment).await;
 
     // Other settings are another service, which this device has not taken.
     let limited = format!("{HTTP_PROXY}\nrequest_body_bytes = 3");
@@ -275,6 +341,110 @@ async fn devices_move_to_the_proxy_and_back_without_joining_anew() {
         .await;
     assert_eq!(long.status, StatusCode::OK);
     third.stop().await;
+    host.stop();
+    deployment.stop().await;
+}
+
+/// Many chats and large uploads at once while the switch goes back and forth
+/// and then the relay restarts.  Nothing may arrive changed, stop, or stay
+/// broken.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn chats_and_uploads_go_on_while_the_path_changes_under_them() {
+    // With the uploads, what one client may hold of one device but for two.
+    const CHATS: usize = 24;
+    const UPLOADS: usize = 6;
+    let mut deployment = Deployment::empty().await;
+    let file = default_file(&deployment);
+    let off = file.replace("[adapter]", &format!("{BYTE_STREAMS}\n[adapter]"));
+    let name = format!("app--home.{DOMAIN}");
+    deployment.add_file("home", &file).await;
+    let (host, token) = join_app(&deployment).await;
+    let running = deployment.connect_host(&token);
+    running.ready().await;
+
+    let chats = futures_util::future::join_all((0..CHATS).map(|_| open(&deployment))).await;
+    let stop = tokio_util::sync::CancellationToken::new();
+    let chatting: Vec<_> = (0..)
+        .zip(chats)
+        .map(|(chat, mut socket): (usize, _)| {
+            let stop = stop.clone();
+            tokio::spawn(async move {
+                let mut said = 0_usize;
+                let mut slowest = Duration::ZERO;
+                while !stop.is_cancelled() {
+                    let text = format!("{chat}:{said}:{}", "x".repeat(said * 997 % 20_000));
+                    let asked = std::time::Instant::now();
+                    assert!(echoes(&mut socket, &text).await, "chat {chat} broke");
+                    slowest = slowest.max(asked.elapsed());
+                    said += 1;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                (said, slowest, socket)
+            })
+        })
+        .collect();
+    let uploading = async {
+        let bodies = (0..UPLOADS).map(async |upload| {
+            for round in 0..6 {
+                let piece = format!("{upload}/{round}/");
+                let body = piece.repeat(8 * 1024 * 1024 / piece.len());
+                let answer = deployment.send(&name, Request::post("/large"), &body);
+                let answer = answer.await;
+                assert_eq!(answer.status, StatusCode::OK);
+                assert!(answer.body == body.as_bytes(), "{upload}/{round} changed");
+            }
+        });
+        futures_util::future::join_all(bodies).await;
+    };
+    let switching = async {
+        for settings in [&off, &file, &off, &file] {
+            deployment.update(settings).await;
+        }
+    };
+    tokio::join!(uploading, switching);
+    stop.cancel();
+    let mut sockets = Vec::new();
+    for chat in chatting {
+        let (said, slowest, socket) = chat.await.expect("a chat");
+        assert!(said > 20, "only {said} messages");
+        assert!(
+            slowest < Duration::from_secs(5),
+            "{slowest:?} for one message"
+        );
+        sockets.push(socket);
+    }
+    assert!(is_proxied(&deployment).await);
+
+    // The relay restarts under them.  Each ends, and none hangs.
+    let started = std::time::Instant::now();
+    deployment.restart().await;
+    let ends = sockets.into_iter().map(async |mut socket| {
+        let end = tokio::time::timeout(Duration::from_secs(10), socket.next());
+        assert!(!matches!(
+            end.await.expect("an end"),
+            Some(Ok(Message::Text(_)))
+        ));
+    });
+    futures_util::future::join_all(ends).await;
+    deployment.until_status("home", StatusCode::OK).await;
+    let answers = async {
+        while deployment
+            .send(&name, Request::get("/seen"), "")
+            .await
+            .status
+            != StatusCode::OK
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), answers)
+        .await
+        .expect("the device is back");
+    println!("back {:?} after the restart began", started.elapsed());
+    assert!(is_proxied(&deployment).await);
+    assert!(echoes(&mut open(&deployment).await, "and again").await);
+    running.stop().await;
     host.stop();
     deployment.stop().await;
 }

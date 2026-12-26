@@ -32,12 +32,13 @@ const run = promisify(execFile);
 const HERE = ["use", "work", "machine"];
 const THERE = ["cloudfront", "relay", "redis", "remove", "reboot"];
 /** What needs a tenant's file, which a deployed relay's operator has. */
-const ITS_OWN = ["path"];
+const ITS_OWN = ["path", "load", "hammer", "older"];
 /** By itself: it takes as long as `--hours` says, and people sign in for one. */
 const LONG = ["day"];
 const usage = `usage: accept.mjs T3CODE_CHECKOUT [--deployed FILE [--on-host COMMAND] [--ca FILE]] [--hours N] [PART ...]
 parts: ${[...HERE, ...ITS_OWN, ...THERE, ...LONG].join(", ")}
-With --deployed only ${HERE.join(", ")} run by themselves, ${THERE.join(", ")} need --on-host, and ${ITS_OWN} cannot run.
+With --deployed only ${HERE.join(", ")} run by themselves, ${THERE.join(", ")} need --on-host, and ${ITS_OWN.join(", ")} cannot run.
+"older" needs T3_CONNECT_OLDER_BINARIES, directories with an older tunnel-relay each, and ":" between them.
 "day" goes alone, for 25 hours or --hours.`;
 const string = { type: "string" };
 const options = { deployed: string, "on-host": string, ca: string, hours: { ...string, default: "25" } };
@@ -47,6 +48,7 @@ const wrong =
   !checkout ||
   named.some((part) => ![...HERE, ...ITS_OWN, ...THERE, ...LONG].includes(part)) ||
   !(Number(given.hours) > 0) ||
+  (named.includes("older") && !process.env.T3_CONNECT_OLDER_BINARIES) ||
   (named.includes("day") && named.length > 1) ||
   (given.deployed && named.some((part) => ITS_OWN.includes(part))) ||
   (!given.deployed && (given["on-host"] || given.ca)) ||
@@ -55,7 +57,9 @@ if (wrong) {
   console.error(usage);
   process.exit(2);
 }
-const parts = named.length > 0 ? named : given.deployed ? HERE : [...HERE, ...ITS_OWN, ...THERE];
+const older = (process.env.T3_CONNECT_OLDER_BINARIES ?? "").split(":").filter(Boolean);
+const ownParts = ITS_OWN.filter((part) => part !== "older" || older.length > 0);
+const parts = named.length > 0 ? named : given.deployed ? HERE : [...HERE, ...ownParts, ...THERE];
 const t3code = path.resolve(checkout);
 const root = path.resolve(import.meta.dirname, "../..");
 const binaries = process.env.T3_CONNECT_CHECK_BINARIES ?? path.join(root, "target/debug");
@@ -97,10 +101,10 @@ class Redis {
     );
   }
 
-  async stop() {
+  async stop(signal = "SIGTERM") {
     if (!this.child || this.child.exitCode !== null || this.child.signalCode !== null) return;
     const exited = new Promise((resolve) => this.child.once("exit", resolve));
-    this.child.kill("SIGTERM");
+    this.child.kill(signal);
     await exited;
   }
 }
@@ -199,7 +203,7 @@ class App {
   }
 
   async #answer(id, what, seconds) {
-    const answer = await until(what, seconds, () => this.#answers.get(id) ?? this.closed);
+    const answer = await until(what, seconds, () => this.#answers.get(id) ?? this.closed, 5);
     if (answer === this.closed) throw new Error(`${what}: the app was closed`);
     return { ...answer, values: this.#values.get(id) };
   }
@@ -388,6 +392,137 @@ class Person extends T3Host {
     return `closed ${closed} times and open again each time, up to line ${line}; this computer slept ${slept} times`;
   }
 
+  async sends(size) {
+    const file = { type: "file", name: "large.bin", mimeType: "application/octet-stream", sizeBytes: size };
+    const { relativeUrl } = await this.app.call("attachments.createUploadUrl", file);
+    return await this.app.upload(relativeUrl, size);
+  }
+
+  /** Many apps at once, whose terminals answer while large files go up. */
+  async crowd(count) {
+    await this.app.open();
+    const apps = Array.from({ length: count }, () => new App(this));
+    try {
+      await Promise.all(apps.map((app) => app.open()));
+      const terminals = await Promise.all(
+        apps.map(async (app, at) => {
+          const terminal = { threadId: "accept", terminalId: `crowd-${at}` };
+          await app.call("terminal.open", { ...terminal, cwd: this.directory, cols: 80, rows: 24 });
+          return { app, terminal, shown: app.subscribe("terminal.attach", terminal) };
+        }),
+      );
+      const took = [];
+      let busy = true;
+      const typing = terminals.map(async ({ app, terminal, shown }, at) => {
+        for (let line = 0; busy || line < 20; line += 1) {
+          const started = performance.now();
+          await app.call("terminal.write", { ...terminal, data: `echo $((${line} + 100000))-${at}-\n` });
+          await until("a terminal answers", 15, () => JSON.stringify(shown).includes(`${line + 100000}-${at}-`), 10);
+          took.push(performance.now() - started);
+        }
+      });
+      const sent = await Promise.all([0, 1, 2].map(() => this.sends(50 * MIB))).finally(() => (busy = false));
+      assert.deepEqual(sent.map(({ status }) => status), [204, 204, 204]);
+      await Promise.all(typing);
+      took.sort((a, b) => a - b);
+      const at = (part) => took[Math.floor((took.length - 1) * part)].toFixed(0);
+      assert.ok(took.at(-1) < 5_000, `a line took ${at(1)} ms`);
+      return `${took.length} lines, half within ${at(0.5)} ms, the slowest ${at(1)} ms`;
+    } finally {
+      for (const app of apps) app.close();
+    }
+  }
+
+  /**
+   * Everything a person does at once, while things are killed one after another
+   * and sooner than they recover.  Then all of it has to work by itself.
+   */
+  async hammered(kill, count) {
+    await this.app.open();
+    const threadId = await this.converse(200, 60_000);
+    const reads = async (app) => {
+      const values = app.subscribe("orchestration.subscribeThread", { threadId, eventLogId: "none", acceptBoundedSnapshot: true });
+      await until("the conversation shows", 30, () => values.length > 0 || app.closed, 20);
+      const end = JSON.stringify(values);
+      const cursor = end.match(/"historyCursor":"([^"]+)"/)?.[1];
+      assert.ok(cursor, "the conversation has no beginning");
+      const all = end + JSON.stringify(await app.history(threadId, cursor));
+      assert.equal(new Set(all.match(/message-\d+ /g)).size, 200);
+    };
+    const uploader = new App(this);
+    const sends = async (size) => {
+      const file = { type: "file", name: "large.bin", mimeType: "application/octet-stream", sizeBytes: size };
+      const { relativeUrl } = await uploader.call("attachments.createUploadUrl", file);
+      return (await uploader.upload(relativeUrl, size)).status;
+    };
+    const apps = Array.from({ length: count }, () => new App(this));
+    const did = { opened: 0, read: 0, uploaded: 0, interrupted: 0 };
+    let killing = true;
+    /** What an app does when it is closed: open again, for as long as it takes. */
+    const keep = async (app, act) => {
+      while (killing) {
+        try {
+          if (!app.child || app.closed) {
+            await app.open();
+            did.opened += 1;
+          }
+          await act(app);
+        } catch {
+          did.interrupted += 1;
+          await delay(200);
+        }
+      }
+    };
+    const terminal = { threadId: "accept", terminalId: "counter" };
+    const busy = [
+      ...apps.map((app, at) =>
+        keep(app, async () => {
+          if (at % 4 === 0) {
+            await reads(app);
+            did.read += 1;
+          } else {
+            const shown = app.subscribe("terminal.attach", terminal);
+            await until("the terminal shows", 15, () => app.closed || JSON.stringify(shown).includes("count-"), 20);
+            await delay(500);
+          }
+        }),
+      ),
+      keep(uploader, async () => {
+        assert.equal(await sends(50 * MIB), 204);
+        did.uploaded += 1;
+      }),
+    ];
+    try {
+      await delay(3_000);
+      await kill();
+    } finally {
+      killing = false;
+    }
+    const stopped = performance.now();
+    // An act that hangs instead of failing shows here.
+    await Promise.race([
+      Promise.all(busy),
+      delay(BACK * 1000, null, { ref: false }).then(() => {
+        throw new Error("an app hangs");
+      }),
+    ]);
+    await until("every app works again", BACK, async () => {
+      await Promise.all([uploader, ...apps].map(async (app) => (app.child && !app.closed) || (await app.open())));
+      return true;
+    });
+    await Promise.all(apps.map(async (app) => await app.call("server.getConfig")));
+    const back = ((performance.now() - stopped) / 1000).toFixed(1);
+    assert.equal(await sends(50 * MIB), 204);
+    await reads(apps[0]);
+    for (const app of [uploader, ...apps]) app.close();
+    await this.app.open();
+    this.watch();
+    const line = await this.last();
+    await until("the terminal goes on", 10, async () => (await this.last()) > line);
+    const { opened, read, uploaded, interrupted } = did;
+    return `all back ${back} s after the last; ${opened} opened, ${read} conversations read, ${uploaded} uploads through, ${interrupted} interrupted`;
+  }
+
   /** Whether requests to this machine go through the HTTP proxy. */
   async proxied() {
     const { status } = await this.stack.browser().send(`${this.endpoint}api/auth/session`, "PROPFIND", {});
@@ -573,14 +708,9 @@ try {
 
   if (wanted("use")) {
     await step("a file of 50 MiB, the largest T3 Code takes, is uploaded", async () => {
-      const send = async (size) => {
-        const file = { type: "file", name: "large.bin", mimeType: "application/octet-stream", sizeBytes: size };
-        const { relativeUrl } = await one.app.call("attachments.createUploadUrl", file);
-        return await one.app.upload(relativeUrl, size);
-      };
-      const { status } = await send(50 * MIB);
+      const { status } = await one.sends(50 * MIB);
       assert.equal(status, 204);
-      const refused = await send(60 * MIB);
+      const refused = await one.sends(60 * MIB);
       assert.equal(refused.status, 413);
       return `a larger one is told: ${refused.body}`;
     });
@@ -619,11 +749,11 @@ try {
     await step("a linked machine moves between the HTTP proxy and byte streams, and back", async () => {
       const { proxied } = stack;
       const { environmentId, endpoint } = one;
+      // Off and on again are at once for a machine that has taken the service
+      // already; any other takes it when it connects again.
       const settled = (on) => until(`it goes ${on ? "through the proxy" : "as byte streams"}`, 30, async () => (await one.proxied()) === on);
       const told = [];
       await settled(proxied);
-      // Off is at once.  So is on for a machine that has taken the service
-      // already; any other takes it when it connects again.
       told.push(`off: ${await one.survives(() => stack.throughProxy(false))}`);
       await settled(false);
       await one.app.open();
@@ -640,6 +770,84 @@ try {
       await settled(proxied);
       const [listed] = await one.client("list");
       assert.deepEqual([listed.environmentId, listed.endpoint.httpBaseUrl], [environmentId, endpoint]);
+      return told.join("; ");
+    });
+  }
+
+  if (wanted("load")) {
+    await step("12 apps, each with its own terminal, stay quick beside three uploads of 50 MiB", () => one.crowd(12));
+    await step("the relay restarts while an upload is on its way", async () => {
+      await one.app.open();
+      const sending = new App(one);
+      await sending.open();
+      let arrived = 0;
+      const file = { type: "file", name: "large.bin", mimeType: "application/octet-stream", sizeBytes: 50 * MIB };
+      const cut = (async () => {
+        for (;;) {
+          const { relativeUrl } = await sending.call("attachments.createUploadUrl", file);
+          assert.equal((await sending.upload(relativeUrl, file.sizeBytes)).status, 204);
+          arrived += 1;
+        }
+      })().catch(() => {});
+      await delay(1_000);
+      const back = await one.survives(() => stack.breaks("relay"));
+      await cut;
+      sending.close();
+      const { status } = await one.sends(50 * MIB);
+      assert.equal(status, 204);
+      return `${back}; ${arrived} arrived before, one was cut off, and the next one arrived`;
+    });
+  }
+
+  if (wanted("hammer")) {
+    const relay = async () => {
+      await stack.stopServer("SIGKILL");
+      await stack.serve();
+    };
+    const connector = async () => process.kill(await one.connector(), "SIGKILL");
+    const kept = async () => {
+      await redis.stop("SIGKILL");
+      await redis.start();
+    };
+    await step("12 apps, uploads and long conversations while the relay, the connector and Redis are killed 12 times", () =>
+      one.hammered(async () => {
+        const kills = [relay, connector, kept, relay, relay, () => Promise.all([relay(), connector()]), kept, connector, connector, relay, kept, relay];
+        for (const [at, kill] of kills.entries()) {
+          await kill().catch((error) => {
+            // The connector may not be back from the last time.
+            if (!/no connector runs|ESRCH/.test(error.message)) throw error;
+          });
+          await delay(300 + ((at * 700) % 2_500));
+        }
+      }, 12),
+    );
+    await step("the other person's machine was not harmed", () => two.connects());
+  }
+
+  if (wanted("older")) {
+    await step("the relay goes back to an older one and forward again with chats open", async () => {
+      const { binaries } = stack;
+      const told = [];
+      for (const directory_ of older) {
+        for (const [program, on] of [[path.resolve(directory_), false], [binaries, stack.proxied]]) {
+          const swap = async () => {
+            await stack.stopServer();
+            stack.program = program;
+            await stack.serve();
+          };
+          const others = two.survives(async () => {
+            // One of the two breaks the relay for both.
+            while (stack.program !== program) await delay(20);
+          });
+          const back = await one.survives(swap);
+          await others;
+          assert.equal(await one.proxied(), on, "it went the other way");
+          const { status } = await one.sends(20 * MIB);
+          assert.equal(status, 204);
+          await Promise.all(both.map((person) => person.connects()));
+          told.push(`${path.basename(program)}: ${back}`);
+        }
+      }
       return told.join("; ");
     });
   }

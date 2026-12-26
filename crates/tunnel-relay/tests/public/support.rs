@@ -58,10 +58,17 @@ use crate::{cloudfront, provider::Provider};
 
 pub const DOMAIN: &str = "t3.test";
 pub const ENVIRONMENT_ID: &str = "env-one";
-/// The settings with which a tenant's services are HTTP proxies.
-/// `T3_CONNECT_TEST_HTTP_PROXY=1` gives them to every tenant of these tests.
+/// The settings that T3 Connect gives a tenant's services, for one without it.
 pub const HTTP_PROXY: &str = "[http_proxy]\npass_through = true\nwebsockets = true";
+/// What turns them off.  `T3_CONNECT_TEST_BYTE_STREAMS=1` does for every
+/// tenant of these tests that has T3 Connect.
+pub const BYTE_STREAMS: &str = "[http_proxy]\nenabled = false";
 pub const INCARNATION: &str = "test-1";
+
+/// Whether tenants get [`BYTE_STREAMS`].
+pub fn by_byte_streams() -> bool {
+    std::env::var_os("T3_CONNECT_TEST_BYTE_STREAMS").is_some()
+}
 
 /// A relay that serves nothing but T3 Connect, and who runs it.
 pub struct Deployment {
@@ -352,11 +359,7 @@ kind = "t3-connect"
 web_origins = ["https://app.example.test"]
 "#,
             issuer = self.provider.issuer,
-            http_proxy = if std::env::var_os("T3_CONNECT_TEST_HTTP_PROXY").is_some() {
-                HTTP_PROXY
-            } else {
-                ""
-            },
+            http_proxy = if by_byte_streams() { BYTE_STREAMS } else { "" },
         )
     }
 

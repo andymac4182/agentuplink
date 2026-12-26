@@ -45,6 +45,7 @@ use tunnel_http_forward::{Profile, proxy};
 use uuid::Uuid;
 
 use crate::{
+    cluster::Cluster,
     digest::sha256,
     jwt::SigningKey,
     keys::{Keys, State},
@@ -181,6 +182,8 @@ pub struct Relay {
     pub edge_key: SigningKey,
     /// Until the connector has dialed the service.
     pub open_timeout: Duration,
+    /// The other relays of the cluster, if there is one.
+    pub cluster: Option<Arc<Cluster>>,
 }
 
 /// One tenant's view of the relay.  Nothing here can name another tenant.
@@ -570,6 +573,11 @@ impl Tunnels {
     /// which service.  `None` means a byte stream for each connection.
     pub async fn http_proxy(&self, tunnel_id: Uuid) -> Option<HttpProxyTarget> {
         let service_id = self.taken_service(tunnel_id).await?;
+        if let Some(cluster) = &self.relay.cluster
+            && !cluster.can_proxy(self.tenant, tunnel_id).await
+        {
+            return None;
+        }
         Some(HttpProxyTarget {
             device_id: tunnel_id,
             service_id,
