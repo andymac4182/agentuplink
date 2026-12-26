@@ -1387,8 +1387,9 @@ a saturated host (M6-C182) and raised other users' latency about 17×
 client must wait at least the refusal's `retry_after_ms` (or `Retry-After`,
 in seconds) before its next attempt. The shipped clients: `tunnel-exit-node
 connect` treats a `CONNECTION_LIMIT` refusal of its WebSocket upgrade as a
-retryable transport failure and never retries sooner than the hint (it floors
-its own backoff at `retry_after_ms`, capped at 300 s; since M7-C176 it reads `Retry-After` as digits only and takes a body's code from either a flat `code` or the filesystem contract's `error.code`, so a contract-shaped `503` such as `ROTATION_FREEZE` is never mistaken for a connection limit). The Rust demo clients
+retryable transport failure and never retries sooner than the hint (it adds
+its own backoff to `retry_after_ms`, which it caps at 300 s, so that everyone
+who was refused at once comes back spread out; since M7-C176 it reads `Retry-After` as digits only and takes a body's code from either a flat `code` or the filesystem contract's `error.code`, so a contract-shaped `503` such as `ROTATION_FREEZE` is never mistaken for a connection limit). The Rust demo clients
 (`mcp-demo-client`, `acp-demo-client`) have no retry loop of their own: a
 refusal ends the demo with an error. The TypeScript
 client (`packages/client`) retries nothing itself; since M6-C200 it reports

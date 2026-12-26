@@ -476,20 +476,19 @@ pub(super) async fn connect_m2(
         &options.cancellation,
     )
     .await?;
-    let (data_ready, pinged) =
-        super::receive_data_ready(&mut control, &options.cancellation).await?;
+    let data_ready = super::receive_data_ready(&mut control, &options.cancellation).await?;
     validate_data_ready_m2(&data_ready, &session, &welcome)?;
+    super::ask_for_a_sign_of_life(&mut control).await?;
     let rotation_config =
         negotiated_rotation_config(&options.config, &welcome, negotiated_small_256)?;
     let control_local_addr = super::socket_local_addr(&control);
     let active_local_addr = super::socket_local_addr(&data);
-    let path = options
+    let control_path = options
         .config
         .connection
         .follow_network
         .then(|| super::tcp_path(&control))
         .flatten();
-    let control_socket = super::ControlSocket { path, pinged };
     let (control_sink, control_stream) = super::split_device_socket(control);
     let (data_sink, data_stream) = super::split_device_socket(data);
     let ready_info = SessionInfo {
@@ -525,7 +524,7 @@ pub(super) async fn connect_m2(
             rotation_config,
             control_sink,
             control_stream,
-            control_socket,
+            control_path,
             data_sink,
             data_stream,
             actor_cancel,
@@ -2630,7 +2629,7 @@ async fn run_m2_session(
     rotation_config: RotationConfig,
     control_sink: ClientSink,
     mut control_stream: ClientStream,
-    control_socket: super::ControlSocket,
+    control_path: Option<super::TcpPath>,
     data_sink: ClientSink,
     data_stream: ClientStream,
     cancellation: CancellationToken,
@@ -2893,13 +2892,13 @@ async fn run_m2_session(
         M2_DEADLINE_POLL,
     );
     deadline_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut control_watch = Watched::new(&mut control_stream, control_socket.pinged);
+    let mut control_watch = Watched::asked(&mut control_stream);
     let network_lost = async move {
         if !follow_network {
             std::future::pending::<()>().await;
         }
         let moved = async {
-            match control_socket.path {
+            match control_path {
                 Some((remote, local)) => tunnel_protocol::network::lost(remote, local).await,
                 None => std::future::pending().await,
             }
@@ -3223,7 +3222,7 @@ async fn carrier_reader_loop(
     cancellation: CancellationToken,
     mut warm: Option<WarmReading>,
 ) {
-    let mut stream = Watched::new(stream, false);
+    let mut stream = Watched::new(stream);
     let mut peer_closed = false;
     let mut silent = false;
     loop {
@@ -23163,7 +23162,7 @@ mod tests {
             RotationConfig::default(),
             control_sink,
             control_stream,
-            crate::ControlSocket::default(),
+            None,
             data_sink,
             data_stream,
             cancellation.clone(),
@@ -23351,7 +23350,7 @@ mod tests {
             RotationConfig::default(),
             control_sink,
             control_stream,
-            crate::ControlSocket::default(),
+            None,
             data_sink,
             data_stream,
             cancellation.clone(),
@@ -23480,7 +23479,7 @@ mod tests {
             rotation_config,
             control_sink,
             control_stream,
-            crate::ControlSocket::default(),
+            None,
             data_sink,
             data_stream,
             cancellation.clone(),
@@ -23593,7 +23592,7 @@ mod tests {
             rotation_config,
             control_sink,
             control_stream,
-            crate::ControlSocket::default(),
+            None,
             data_sink,
             data_stream,
             cancellation.clone(),
@@ -23920,7 +23919,7 @@ mod tests {
             rotation_config,
             control_sink,
             control_stream,
-            crate::ControlSocket::default(),
+            None,
             data_sink,
             data_stream,
             cancellation.clone(),
@@ -24176,7 +24175,7 @@ mod tests {
             RotationConfig::default(),
             control_sink,
             control_stream,
-            crate::ControlSocket::default(),
+            None,
             data_sink,
             data_stream,
             cancellation.clone(),

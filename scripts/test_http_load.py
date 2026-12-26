@@ -5,6 +5,9 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
+import socket
+import sys
 import tempfile
 import tomllib
 from types import SimpleNamespace
@@ -147,6 +150,21 @@ class Plans(unittest.TestCase):
         for transport in ("websocket", "masque-h2"):
             with self.assertRaises(load.LoadError):
                 load.plan(parse("local", "--tunnel-transport", transport, "--masque-congestion", "bbr"))
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("ss"), "asks Linux's ss")
+    def test_the_congestion_in_use_comes_from_the_kernel(self):
+        def choose(sock, name):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_CONGESTION, name.encode())
+
+        with socket.create_server(("127.0.0.1", 0)) as listener, tempfile.TemporaryDirectory() as directory:
+            port = listener.getsockname()[1]
+            config = Path(directory) / "client.toml"
+            config.write_text(f'relay_url = "wss://127.0.0.1:{port}/v1/tunnel/control"\n')
+            layout = SimpleNamespace(device_port=port, client_a_config=config)
+            with socket.create_connection(("127.0.0.1", port)) as dialled, listener.accept()[0] as accepted:
+                choose(dialled, "reno")
+                choose(accepted, "cubic")
+                self.assertEqual(load.tcp_congestion_in_use(layout), {"relay": ["cubic"], "exit": ["reno"]})
 
     def test_tcp_congestion_selects_both_ends_and_requires_tcp(self):
         for transport, extra in (("websocket", {}), ("masque-h2", {"device_masque": True})):

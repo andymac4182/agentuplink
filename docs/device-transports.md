@@ -304,8 +304,8 @@ follow_network = true
 * **A second machine gains nothing.** A device that still answers keeps its
   place, and only a connection that proved the same device key makes the relay
   ask. The two cannot take turns either: whoever has the place answers. Only a
-  copy of the key on a link so bad that no answer comes through for three seconds
-  could take it.
+  copy of the key could take it, and only from a machine whose link is so bad that
+  for three seconds no answer comes through or nothing more can be sent to it.
 * **A load balancer** that spreads UDP by address may send a moved connection to
   another relay. That exit then reconnects as before. The same happens if only
   one end has the setting.

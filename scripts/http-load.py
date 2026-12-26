@@ -667,6 +667,21 @@ def configure_local_transport(layout, transport, congestion="cubic", tcp_congest
         demo.prepare._write(path, updated)
 
 
+def congestion_names(listing):
+    """The controllers in `ss -tinH`, whose second line of each socket starts with the options in use."""
+    known = set(Path("/proc/sys/net/ipv4/tcp_available_congestion_control").read_text().split())
+    return sorted({word for line in listing.splitlines() for word in line.split() if word in known})
+
+
+def tcp_congestion_in_use(layout):
+    """What the kernel says about both ends of every device connection."""
+    exit_port = urlsplit(tomllib.loads(layout.client_a_config.read_text(encoding="utf-8"))["relay_url"]).port
+    return {side: congestion_names(subprocess.run(
+                ["ss", "-tinH", "state", "established", f"( {field} = :{port} )"],
+                capture_output=True, text=True, check=True, timeout=10).stdout)
+            for side, field, port in (("relay", "sport", layout.device_port), ("exit", "dport", exit_port))}
+
+
 @contextmanager
 def delayed_tunnel(layout, rtt_ms, transport="websocket"):
     # Two local exits, each with two steady sockets plus one during rotation.
@@ -1897,6 +1912,12 @@ def local_profile(args, stages, report, profile, layout, *, udp_stats=None):
         stack.start()
         if stack.fleet is not None:
             stack.fleet.connect()
+        if args.tcp_congestion != "system":
+            # The kernel may refuse a choice, and the programs then go on
+            # with another. A report must not name what was only asked for.
+            report["tcpCongestionInUse"] = tcp_congestion_in_use(layout)
+            require(report["tcpCongestionInUse"] == dict(relay=[args.tcp_congestion], exit=[args.tcp_congestion]),
+                    "The device connections do not use the requested congestion controller.")
         all_profiles = profile == "all"
         for stage in stages:
             if all_profiles or stage["profile"] == profile:

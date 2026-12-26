@@ -1397,13 +1397,15 @@ enum ReconnectDecision {
 
 impl ReconnectDecision {
     /// Never retry sooner than the relay asked (task row M6-C194): a
-    /// `CONNECTION_LIMIT` refusal's `retry_after_ms` is a floor on the
-    /// backoff delay.  The hint is already capped by the library.
+    /// `CONNECTION_LIMIT` refusal's `retry_after_ms` comes before the backoff
+    /// delay.  A mere floor would undo the jitter: a first delay is at most a
+    /// second, so everyone who was told to wait a second would come back in
+    /// the same instant.  The hint is already capped by the library.
     fn honouring(self, retry_after: Option<std::time::Duration>) -> Self {
         match (self, retry_after) {
-            (Self::Retry { attempt, delay }, Some(floor)) => Self::Retry {
+            (Self::Retry { attempt, delay }, Some(hint)) => Self::Retry {
                 attempt,
-                delay: delay.max(floor),
+                delay: hint + delay,
             },
             (decision, _) => decision,
         }
@@ -4157,7 +4159,7 @@ mod tests {
         let published = policy(1_000, 60_000, 0);
         assert_eq!(published.delay(1, 0).as_millis(), 500);
         assert_eq!(published.delay(1, 500).as_millis(), 1_000);
-        // A relay's retry hint is still a floor on it.
+        // A relay's retry hint comes before it.
         let mut state = ReconnectState::default();
         assert_eq!(
             state
@@ -4176,14 +4178,35 @@ mod tests {
         );
     }
 
-    /// Consecutive failures double the ceiling; a session that stayed ready
-    /// for `max_delay` resets it, a shorter one does not (a relay that
-    /// accepts and drops at once still backs off).
+    /// Everyone who is refused at once has to come back spread out.
     #[test]
-    fn a_connection_limit_retry_hint_is_a_floor_on_the_backoff() {
+    fn a_retry_hint_keeps_the_jitter() {
+        let policy = ReconnectPolicy::new(
+            &crate::ReconnectConfig::default(),
+            false,
+            Tolerance::default(),
+        );
+        let now = tokio::time::Instant::now();
+        let mut starts = std::collections::BTreeMap::<u128, u32>::new();
+        for device in 0..10_000 {
+            let decision = ReconnectState::default()
+                .decide(&policy, Cause::TransportError, None, now, device * 7_919)
+                .honouring(Some(std::time::Duration::from_secs(1)));
+            let ReconnectDecision::Retry { delay, .. } = decision else {
+                panic!("not retried");
+            };
+            *starts.entry(delay.as_millis() / 100).or_default() += 1;
+        }
+        let busiest = starts.values().max().unwrap();
+        assert!(*busiest < 2_500, "in one tenth of a second: {starts:?}");
+        assert_eq!(starts.first_key_value().unwrap().0, &15);
+    }
+
+    #[test]
+    fn a_connection_limit_retry_hint_comes_before_the_backoff() {
         // M6-C194 (a): the default policy's first delay is 500..=1000 ms; a
         // relay at its connection limit asks for 1000 ms, so the retry never
-        // comes sooner, and a longer hint wins over a shorter backoff.
+        // comes sooner.
         let policy = ReconnectPolicy::new(
             &crate::ReconnectConfig::default(),
             false,
@@ -4220,7 +4243,7 @@ mod tests {
         else {
             panic!("not retried");
         };
-        assert_eq!(delay, std::time::Duration::from_secs(7));
+        assert_eq!(delay, std::time::Duration::from_millis(7_500));
         // No hint, no change.
         let mut state = ReconnectState::default();
         let ReconnectDecision::Retry { delay, .. } = state
@@ -4335,6 +4358,9 @@ mod tests {
         assert_eq!(timeouts.total(), 3);
     }
 
+    /// Consecutive failures double the ceiling; a session that stayed ready
+    /// for `max_delay` resets it, a shorter one does not (a relay that
+    /// accepts and drops at once still backs off).
     #[test]
     fn backoff_grows_is_capped_and_resets_only_after_a_stable_session() {
         let policy = policy(1_000, 60_000, 0);

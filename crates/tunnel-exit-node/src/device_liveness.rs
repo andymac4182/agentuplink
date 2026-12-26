@@ -8,11 +8,12 @@
 //! forgot the flow, the network changed.  A device that only reads would
 //! otherwise stay "ready" on it for as long as it has nothing to write.
 //!
-//! The deadline is **armed by the socket's first Ping**, which may come before
-//! the session starts to read here.  A relay from
-//! before the data-socket keepalive sends none there, and an idle data
-//! socket on it is silent by design; it is never timed out, which is what
-//! this client did on every socket before.
+//! The deadline of the control socket runs from the start, because the client
+//! asks for a Pong there as soon as the session is ready.  That of a data
+//! socket is **armed by the socket's first Ping**.  A relay from before the
+//! data-socket keepalive sends none there, and an idle data socket on it is
+//! silent by design; it is never timed out, which is what this client did on
+//! every socket before.
 
 use std::{
     future::poll_fn,
@@ -44,8 +45,8 @@ pub(crate) enum Received<T> {
 /// A device socket's read half with the receive deadline applied.
 pub(crate) struct Watched<S> {
     stream: S,
-    /// `Some` once a Ping has been seen: the deadline of the silence that
-    /// began at the last frame.
+    /// `Some` once a Ping has been seen or sent: the deadline of the silence
+    /// that began at the last frame.
     deadline: Option<Pin<Box<Sleep>>>,
 }
 
@@ -53,12 +54,18 @@ impl<S, E> Watched<S>
 where
     S: Stream<Item = Result<Message, E>> + Unpin,
 {
-    /// `pinged` says that the socket has had its first Ping already.
-    pub(crate) fn new(stream: S, pinged: bool) -> Self {
-        let until = Instant::now() + DEVICE_SOCKET_RECEIVE_TIMEOUT;
+    pub(crate) fn new(stream: S) -> Self {
         Self {
             stream,
-            deadline: pinged.then(|| Box::pin(tokio::time::sleep_until(until))),
+            deadline: None,
+        }
+    }
+
+    /// The same for a socket on which this client has just sent a Ping.
+    pub(crate) fn asked(stream: S) -> Self {
+        Self {
+            stream,
+            deadline: Some(Box::pin(tokio::time::sleep(DEVICE_SOCKET_RECEIVE_TIMEOUT))),
         }
     }
 
@@ -115,7 +122,7 @@ mod tests {
         let frames: Frames = Box::pin(futures_util::stream::poll_fn(move |context| {
             receiver.poll_recv(context)
         }));
-        (Sender(sender), Watched::new(frames, false))
+        (Sender(sender), Watched::new(frames))
     }
 
     fn ping() -> Result<Message, ()> {
@@ -152,6 +159,16 @@ mod tests {
                 .is_none(),
             "a relay that sends no keepalive is not held to one"
         );
+    }
+
+    /// The path may go before the relay's first Ping.
+    #[tokio::test(start_paused = true)]
+    async fn silence_after_a_question_trips_without_any_ping() {
+        let frames = futures_util::stream::pending::<Result<Message, ()>>();
+        let mut socket = Watched::asked(frames);
+        let asked = Instant::now();
+        assert!(matches!(socket.next().await, Received::Silent));
+        assert_eq!(asked.elapsed(), DEVICE_SOCKET_RECEIVE_TIMEOUT);
     }
 
     #[tokio::test(start_paused = true)]

@@ -2091,9 +2091,9 @@ async fn loss02_a_device_that_answers_keeps_its_place_and_a_lost_one_gives_it_up
     );
 }
 
-/// Task row LOSS-05: a device that loses its path seconds after it connected
-/// notices, as one that loses it later does.  Its deadline starts at the
-/// relay's first Ping, which came only after ten seconds.
+/// Task row LOSS-05: a device that loses its path as soon as it has connected
+/// notices, as one that loses it later does.  The cut comes before the relay's
+/// first Ping, which used to start the device's deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires TEST_REDIS_URL and TUNNEL_EXIT_NODE_BIN; run by scripts/m6-reconnect-verify.sh"]
 async fn loss05_a_path_lost_soon_after_connecting_is_noticed() {
@@ -2103,7 +2103,6 @@ async fn loss05_a_path_lost_soon_after_connecting_is_noticed() {
     let _relay = deployment.serve("serve");
     let mut client = deployment.connect();
     client.wait_for("session 1", "ready", 1);
-    tokio::time::sleep(Duration::from_secs(3)).await;
     proxy.cut().await;
     let cut = Instant::now();
     // Two and a half keepalive intervals of silence, and scheduling slack.

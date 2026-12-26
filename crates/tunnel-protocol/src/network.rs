@@ -34,26 +34,39 @@ pub fn source(remote: SocketAddr) -> io::Result<IpAddr> {
     Ok(socket.local_addr()?.ip())
 }
 
-/// Wait until `remote` is reached from another address than `from`, and
-/// return it. A time without any route is not a change.
+/// Call `moved` each time `remote` is reached from another address than
+/// before. A time without any route is not a change. `probe` is [`source`],
+/// but for tests.
 ///
-/// `None` says that this host is on a network without `remote`'s kind of
-/// address, as from a home with IPv6 to a phone without. Only the relay's
-/// other address can be reached from there.
-pub async fn changed(remote: SocketAddr, from: IpAddr) -> Option<IpAddr> {
+/// Asks once a second. A move whose `moved` failed is tried again then, and so
+/// is a first question that failed: the address in use is not known after it,
+/// so the next answer counts as a move.
+///
+/// Returns when this host is on a network without `remote`'s kind of address,
+/// as from a home with IPv6 to a phone without. Only the relay's other address
+/// can be reached from there.
+pub async fn follow(
+    remote: SocketAddr,
+    mut probe: impl FnMut(SocketAddr) -> io::Result<IpAddr>,
+    mut moved: impl FnMut() -> io::Result<()>,
+) {
     // A network can hand out its two kinds of address a moment apart.
     const PATIENCE: u32 = 3;
     let mut ticks = checks();
+    ticks.tick().await;
+    let mut from = probe(remote).ok();
     let mut without = 0;
-    loop {
+    while without < PATIENCE {
         ticks.tick().await;
-        match source(remote) {
-            Ok(now) if now != from => return Some(now),
-            Err(_) if !has_address(from) && other_family(remote) => without += 1,
+        match probe(remote) {
+            Err(_) if !from.is_some_and(has_address) && other_family(remote) => without += 1,
+            Ok(now) if from != Some(now) => {
+                without = 0;
+                if moved().is_ok() {
+                    from = Some(now);
+                }
+            }
             _ => without = 0,
-        }
-        if without == PATIENCE {
-            return None;
         }
     }
 }
@@ -126,13 +139,60 @@ mod tests {
         (Ipv4Addr::LOCALHOST, 9).into()
     }
 
+    /// The seconds at which `follow` reported a move. Each answer of `probe`
+    /// is for one second, and the last one stays. `fails` moves fail first.
+    async fn moves(answers: &[Option<u8>], mut fails: u32) -> Vec<u64> {
+        let began = tokio::time::Instant::now();
+        let mut answers = answers.iter().copied();
+        let mut last = None;
+        let probe = |_| -> io::Result<IpAddr> {
+            last = answers.next().unwrap_or(last);
+            let end = last.ok_or(io::ErrorKind::NetworkUnreachable)?;
+            Ok(Ipv4Addr::new(192, 0, 2, end).into())
+        };
+        let mut seen = Vec::new();
+        let moved = || {
+            seen.push(began.elapsed().as_secs());
+            if fails > 0 {
+                fails -= 1;
+                return Err(io::ErrorKind::AddrInUse.into());
+            }
+            Ok(())
+        };
+        // Without a route in the other family it never ends by itself.
+        let _ = tokio::time::timeout(CHECK * 20, follow(remote(), probe, moved)).await;
+        seen
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn only_another_address_is_a_change() {
-        let here = source(remote()).unwrap();
-        assert!(here.is_loopback());
-        let stay = tokio::time::timeout(CHECK * 10, changed(remote(), here));
-        assert!(stay.await.is_err());
-        assert_eq!(changed(remote(), AWAY).await, Some(here));
+    async fn only_another_address_is_a_move() {
+        assert!(moves(&[Some(1)], 0).await.is_empty());
+        assert!(moves(&[Some(1), None, Some(1)], 0).await.is_empty());
+        assert_eq!(moves(&[Some(1), None, Some(2)], 0).await, [2]);
+        // There and back again.
+        assert_eq!(
+            moves(&[Some(1), Some(2), Some(1), Some(2)], 0).await,
+            [1, 2, 3]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_question_that_fails_does_not_end_the_watch() {
+        assert_eq!(moves(&[None, Some(1), Some(1), Some(2)], 0).await, [1, 3]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_move_that_fails_is_tried_again_each_second() {
+        assert_eq!(moves(&[Some(1), Some(2)], 3).await, [1, 2, 3, 4]);
+        // Back before it worked: nothing has moved.
+        assert_eq!(moves(&[Some(1), Some(2), Some(1)], 3).await, [1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_real_question_finds_no_move_on_a_host_that_stays() {
+        assert!(source(remote()).unwrap().is_loopback());
+        let stay = follow(remote(), source, || panic!("this host stays"));
+        assert!(tokio::time::timeout(CHECK * 10, stay).await.is_err());
     }
 
     #[tokio::test(start_paused = true)]

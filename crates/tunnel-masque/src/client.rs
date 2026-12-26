@@ -9,6 +9,7 @@ use bytes::Bytes;
 use h3::ConnectionState;
 use quinn::{ConnectionError, Endpoint, crypto::rustls::QuicClientConfig};
 use std::{
+    io,
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
@@ -123,24 +124,21 @@ async fn open_quic(
 /// keeps it while this address changes ([RFC 9000, section
 /// 9](https://www.rfc-editor.org/rfc/rfc9000#section-9)). It has to hear from
 /// the new address first. A new socket sends at once.
-async fn follow(endpoint: Endpoint, remote: SocketAddr, mut from: IpAddr) {
-    loop {
-        let Some(now) = network::changed(remote, from).await else {
-            // Not reachable from here at this address. End the session, so
-            // that the next one looks the relay's name up again.
-            endpoint.close(0_u32.into(), b"network changed");
-            return;
-        };
-        from = now;
-        let Ok(local) = endpoint.local_addr() else {
-            return;
-        };
-        // On an error the endpoint keeps its socket, which is bound to no
-        // address and so already sends by the new route.
-        if let Ok(socket) = udp::client_socket(SocketAddr::new(local.ip(), 0)) {
-            let _ = endpoint.rebind(socket);
-        }
-    }
+async fn follow(
+    endpoint: Endpoint,
+    remote: SocketAddr,
+    probe: impl FnMut(SocketAddr) -> io::Result<IpAddr>,
+) {
+    // Until this works the endpoint keeps its socket, which is bound to no
+    // address and so already sends by the new route.
+    let rebind = || {
+        let local = endpoint.local_addr()?;
+        endpoint.rebind(udp::client_socket(SocketAddr::new(local.ip(), 0))?)
+    };
+    network::follow(remote, probe, rebind).await;
+    // Not reachable from here at this address. End the session, so that the
+    // next one looks the relay's name up again.
+    endpoint.close(0_u32.into(), b"network changed");
 }
 
 /// Establish one H3 CONNECT-UDP request. For a data carrier the attachment
@@ -223,9 +221,8 @@ async fn dial(
     let remote = connection.remote_address();
     let follow = quic
         .follow_network
-        .then(|| network::source(remote).ok())
-        .flatten()
-        .map(|from| AbortOnDropHandle::new(tokio::spawn(follow(endpoint.clone(), remote, from))));
+        .then(|| follow(endpoint.clone(), remote, network::source))
+        .map(|follow| AbortOnDropHandle::new(tokio::spawn(follow)));
     let conn = h3_quinn::Connection::new(connection.clone());
     let (mut driver, mut sender) = h3::client::builder()
         .send_grease(false)
@@ -313,15 +310,15 @@ mod tests {
         let remote: SocketAddr = (std::net::Ipv4Addr::LOCALHOST, 9).into();
         let endpoint = udp::client((std::net::Ipv4Addr::UNSPECIFIED, 0).into()).unwrap();
         let before = endpoint.local_addr().unwrap();
-        let start = |from| {
-            let task = tokio::spawn(follow(endpoint.clone(), remote, from));
-            AbortOnDropHandle::new(task)
+        let start = |mut answers: std::vec::IntoIter<&'static str>| {
+            let probe = move |_| Ok(answers.next().unwrap_or("192.0.2.2").parse().unwrap());
+            AbortOnDropHandle::new(tokio::spawn(follow(endpoint.clone(), remote, probe)))
         };
-        let here = start(network::source(remote).unwrap());
+        let stays = start(vec!["192.0.2.2"].into_iter());
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(endpoint.local_addr().unwrap(), before, "nothing changed");
-        drop(here);
-        let _moved = start("192.0.2.1".parse().unwrap());
+        drop(stays);
+        let _moves = start(vec!["192.0.2.1"].into_iter());
         timeout(Duration::from_secs(5), async {
             while endpoint.local_addr().unwrap() == before {
                 tokio::time::sleep(Duration::from_millis(5)).await;

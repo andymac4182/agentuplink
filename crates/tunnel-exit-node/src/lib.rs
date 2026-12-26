@@ -1173,7 +1173,7 @@ pub async fn connect(options: ConnectOptions) -> Result<ConnectionHandle, Client
 
     // Data attachment is authenticated by mTLS and the one-use ticket. No
     // application bytes are sent on the data socket before DATA_READY.
-    let (data_ready, _) = receive_data_ready(&mut control, &options.cancellation).await?;
+    let data_ready = receive_data_ready(&mut control, &options.cancellation).await?;
     validate_data_ready(&data_ready, &session, &welcome)?;
 
     let (control_sink, control_stream) = split_device_socket(control);
@@ -1556,15 +1556,6 @@ async fn open_socket_noting_refusal(
 /// The far and near addresses of a connection.
 type TcpPath = (std::net::SocketAddr, std::net::IpAddr);
 
-/// What the session needs to know of the control socket that it takes over.
-#[derive(Clone, Copy, Debug, Default)]
-struct ControlSocket {
-    /// With `follow_network`, and none for HTTP/3.
-    path: Option<TcpPath>,
-    /// The relay's first Ping has come, so silence means that it is gone.
-    pinged: bool,
-}
-
 /// The path of a socket that runs on TCP. HTTP/3 has none here: it moves with
 /// the host by itself.
 fn tcp_path(socket: &ClientWebSocket) -> Option<TcpPath> {
@@ -1600,6 +1591,21 @@ fn choose_tcp_congestion(
 
 #[cfg(not(target_os = "linux"))]
 fn choose_tcp_congestion<S>(_: &S, _: tunnel_protocol::congestion::TcpCongestion) {}
+
+/// Ask the relay for a Pong, which every relay sends. From here on silence
+/// means that the path is gone. The relay's own Pings say the same, but the
+/// first may have been taken by the handshake or not have come before the path
+/// went (task row LOSS-05).
+async fn ask_for_a_sign_of_life(socket: &mut ClientWebSocket) -> Result<(), ClientError> {
+    let ping = Message::Ping(Default::default());
+    socket
+        .send(ping)
+        .await
+        .map_err(|error| ClientError::Transport {
+            scope: "control ping",
+            detail: sanitize_error(&error.to_string()),
+        })
+}
 
 async fn send_control_direct(
     socket: &mut ClientWebSocket,
@@ -1728,14 +1734,12 @@ fn classify_initial_control_close(frame: &CloseFrame) -> Option<ClientError> {
         ))
 }
 
-/// Also says whether the relay's first Ping has come already.
 async fn receive_data_ready(
     socket: &mut ClientWebSocket,
     cancellation: &CancellationToken,
-) -> Result<(DataReady, bool), ClientError> {
+) -> Result<DataReady, ClientError> {
     let deadline = tokio::time::sleep(HANDSHAKE_TIMEOUT);
     tokio::pin!(deadline);
-    let mut pinged = false;
     loop {
         let next = tokio::select! {
             _ = &mut deadline => return Err(ClientError::HandshakeTimeout),
@@ -1747,7 +1751,7 @@ async fn receive_data_ready(
                 let message = decode_control(text.as_bytes())
                     .map_err(|error| ClientError::Protocol(error.to_string()))?;
                 match message {
-                    ControlMessage::DataReady(ready) => return Ok((ready, pinged)),
+                    ControlMessage::DataReady(ready) => return Ok(ready),
                     ControlMessage::Ping(ping) => {
                         let pong = ControlMessage::Pong(Pong::new(
                             message_id(),
@@ -1767,7 +1771,6 @@ async fn receive_data_ready(
                 }
             }
             Some(Ok(Message::Ping(payload))) => {
-                pinged = true;
                 socket.send(Message::Pong(payload)).await.map_err(|error| {
                     ClientError::Transport {
                         scope: "control pong",

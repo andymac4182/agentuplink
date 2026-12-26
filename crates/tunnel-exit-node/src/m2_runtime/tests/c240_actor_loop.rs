@@ -792,7 +792,7 @@ impl Fixture {
                 RotationConfig::default(),
                 control_sink,
                 control_stream,
-                crate::ControlSocket::default(),
+                None,
                 data_sink,
                 data_stream,
                 cancellation.clone(),
