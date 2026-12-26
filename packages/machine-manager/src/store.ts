@@ -34,6 +34,12 @@ export interface SaveLimits {
   monthlyMicros: number | null;
 }
 
+const CHANGE_CUSTOMER = `
+  if (redis.call('GET', KEYS[1]) or '') ~= ARGV[1] then return 0 end
+  redis.call('SET', KEYS[1], ARGV[2])
+  return 1
+`;
+
 export const NO_LIMITS: SaveLimits = { runningPerUser: null, running: null, monthlyMicros: null };
 
 export interface Save {
@@ -75,7 +81,8 @@ export interface Unknown {
 
 export interface Store {
   customer(tenant: string): Promise<Customer>;
-  saveCustomer(tenant: string, customer: Customer): Promise<void>;
+  /** `change` may run again, on what someone else has written meanwhile. */
+  changeCustomer(tenant: string, change: (customer: Customer) => Customer): Promise<void>;
   tenants(): Promise<string[]>;
 
   save(change: Save): Promise<Saved>;
@@ -245,9 +252,17 @@ export class RedisStore implements Store {
     return found === null ? {} : JSON.parse(found) as Customer;
   }
 
-  async saveCustomer(tenant: string, customer: Customer): Promise<void> {
-    await this.#redis.set(this.#key(tenant, 'customer'), JSON.stringify(customer));
-    await this.#redis.sAdd(this.#tenants(), tenant);
+  async changeCustomer(tenant: string, change: (customer: Customer) => Customer): Promise<void> {
+    const key = this.#key(tenant, 'customer');
+    for (;;) {
+      const found = await this.#redis.get(key);
+      const next = JSON.stringify(change(found === null ? {} : JSON.parse(found) as Customer));
+      // Whole, so a key that an admin has just taken away does not come back.
+      if (await this.#redis.eval(CHANGE_CUSTOMER, { keys: [key], arguments: [found ?? '', next] }) === 1) {
+        await this.#redis.sAdd(this.#tenants(), tenant);
+        return;
+      }
+    }
   }
 
   async tenants(): Promise<string[]> {

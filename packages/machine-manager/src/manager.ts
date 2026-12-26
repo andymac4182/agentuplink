@@ -522,8 +522,7 @@ export class Manager {
   async changeSettings(caller: Caller, body: unknown): Promise<unknown> {
     this.#adminOnly(caller);
     const settings = settingsOf(body);
-    const customer = await this.#store.customer(caller.tenant);
-    await this.#store.saveCustomer(caller.tenant, { ...customer, settings });
+    await this.#store.changeCustomer(caller.tenant, (customer) => ({ ...customer, settings }));
     return this.customer(caller);
   }
 
@@ -572,7 +571,12 @@ export class Manager {
         keyHint: key.length >= 16 ? key.slice(-4) : '',
       }),
     };
-    await this.#store.saveCustomer(caller.tenant, { ...customer, provider });
+    await this.#store.changeCustomer(caller.tenant, (found) => {
+      if (found.provider?.sealedKey !== customer.provider?.sealedKey || found.provider?.driver !== customer.provider?.driver) {
+        throw new MachinesError('changed', 'Someone else has just changed the provider. Look again.');
+      }
+      return { ...found, provider };
+    });
     return this.customer(caller);
   }
 
@@ -624,8 +628,7 @@ export class Manager {
   async removeProvider(caller: Caller): Promise<void> {
     this.#adminOnly(caller);
     await this.#noMachines(caller.tenant);
-    const { settings } = await this.#store.customer(caller.tenant);
-    await this.#store.saveCustomer(caller.tenant, settings === undefined ? {} : { settings });
+    await this.#store.changeCustomer(caller.tenant, ({ provider: _, ...customer }) => customer);
   }
 
   async #noMachines(tenant: string): Promise<void> {
