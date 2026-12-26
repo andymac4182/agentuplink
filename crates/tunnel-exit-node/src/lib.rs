@@ -130,10 +130,13 @@ pub use tokio_util::sync::CancellationToken as ConnectCancellation;
 /// the M6-06 review).
 pub const CLI_DIAGNOSTIC_EXIT_CODES: [u8; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 130];
 
-/// What one connect call does on a transport failure. A later caller can explicitly create a fresh
-/// session; the library never reconnects or replays an operation itself.
-pub const TRANSPORT_FAILURE_POLICY: &str =
-    "close control and data and require a fresh session; no retained replay or automatic reconnect";
+/// What one connect call does once its session has ended for good.
+///
+/// The loss of one data socket is not such an end: the session replaces the
+/// socket and replays what the other side had not acknowledged. After the
+/// end nothing is replayed. A caller can create a fresh session; the library
+/// never reconnects by itself.
+pub const TRANSPORT_FAILURE_POLICY: &str = "when the session ends, close control and data and require a fresh session; nothing is replayed after the end, and there is no automatic reconnect";
 
 const PROTOCOL_MAJOR: u16 = 1;
 const PROTOCOL_MINOR: u16 = 0;

@@ -1291,10 +1291,10 @@ impl ReconnectPolicy {
 }
 
 /// The `failure_policy` a `ready` or `stopped` event publishes. The library's
-/// [`TRANSPORT_FAILURE_POLICY`] says "no automatic reconnect", which is
+/// [`TRANSPORT_FAILURE_POLICY`] says "there is no automatic reconnect", which is
 /// true of one `connect` call and was true of this binary before M6-C23; with
 /// the reconnect loop on it is not, so the event says what this process does.
-const RECONNECTING_FAILURE_POLICY: &str = "close control and data and require a fresh session; no retained replay; a retryable end is retried as a fresh session after bounded backoff";
+const RECONNECTING_FAILURE_POLICY: &str = "when the session ends, close control and data and require a fresh session; nothing is replayed after the end; a retryable end is retried as a fresh session after bounded backoff";
 
 impl ReconnectPolicy {
     fn failure_policy(&self) -> &'static str {

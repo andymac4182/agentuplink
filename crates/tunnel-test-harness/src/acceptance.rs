@@ -929,21 +929,14 @@ async fn verify_proxy_drop_and_fresh_session(
     // the relay no longer dispatches to that session.
     let old = clients.remove(0);
     let mut readiness = old.readiness();
-    let transport_closed = timeout(Duration::from_secs(5), async {
-        loop {
-            if matches!(
-                &*readiness.borrow(),
-                tunnel_exit_node::Readiness::Closed { .. }
-            ) {
-                return true;
-            }
-            if readiness.changed().await.is_err() {
-                return true;
-            }
-        }
-    })
+    // It has to say so itself.  A session that only disappears, as after a
+    // panic, ends the channel too, and that is no orderly end.
+    let transport_closed = timeout(
+        Duration::from_secs(5),
+        readiness.wait_for(|state| matches!(state, tunnel_exit_node::Readiness::Closed { .. })),
+    )
     .await
-    .unwrap_or(false);
+    .is_ok_and(|state| state.is_ok());
     assert_named(
         transport_closed,
         "connector ended its session when the control socket was cut",
@@ -954,7 +947,14 @@ async fn verify_proxy_drop_and_fresh_session(
         "one cut ended the session, and the connector opened no other socket",
     )?;
     evidence.proxy_closes = after.closes;
-    let _ = timeout(Duration::from_secs(5), old.stop()).await;
+    let ended = timeout(Duration::from_secs(5), old.stop())
+        .await
+        .map_err(|_| HarnessError::Timeout("joining the ended session timed out".to_owned()))?;
+    if !matches!(ended, Err(tunnel_exit_node::ClientError::Transport { .. })) {
+        return Err(HarnessError::Process(format!(
+            "a cut control socket ended the session with {ended:?}, not a transport failure"
+        )));
+    }
     evidence.disconnects += 1;
     let small_body = b"proxy-after-close".to_vec();
     let unavailable_started = Instant::now();
