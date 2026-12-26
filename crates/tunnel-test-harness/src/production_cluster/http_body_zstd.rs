@@ -851,6 +851,19 @@ impl<'a> Bench<'a> {
             .ok_or_else(|| failed("the old exit is missing"))?;
         let reply = Reply::Json(REPLY);
         let base = self.to(OWNER, reply);
+        let asked = Call {
+            service: self.asked,
+            ..base
+        };
+        self.check(
+            "asked for in the record",
+            asked,
+            json(7, UPLOAD),
+            false,
+            [Wire::Compressed; 2],
+            true,
+        )
+        .await?;
         for (label, call) in [
             ("old ingress, new owner", self.to(OLD_INGRESS, reply)),
             (

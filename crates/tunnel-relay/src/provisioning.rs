@@ -545,7 +545,8 @@ pub(crate) fn service_capabilities(
                 })?;
             }
             if service.http_body_zstd == Some(true)
-                && profile != tunnel_http_forward::proxy::PROFILE_ID {
+                && profile != tunnel_http_forward::proxy::PROFILE_ID
+            {
                 return Err(ProvisioningError::Records(
                     "service.http_body_zstd applies only when service.http_forward_profile is \"http-proxy-v1\""
                         .into(),
