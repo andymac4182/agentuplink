@@ -132,7 +132,7 @@ if redis.call('GET', KEYS[4]) ~= ARGV[3] then return {'generation'} end
 local next_generation = decimal_increment(ARGV[3])
 if not next_generation then return {'overflow'} end
 redis.call('DEL', KEYS[5])
-redis.call('SET', KEYS[4], next_generation)
+commit_generation(KEYS[4], next_generation, nil, 'kept')
 return {'ok', next_generation}
 "#;
 

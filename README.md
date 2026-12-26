@@ -147,6 +147,7 @@ restoration of arbitrary backups.
 | [Distroless images](deploy/docker/README.md) | Run the relay and exit node in non-root Linux containers |
 | [Tunnel protocol](docs/protocol.md) | Pairing, rotation, replay, failure semantics, limits |
 | [T3 Connect](docs/t3-connect.md) | Reach T3 Code on your machines through your own relay, signed in with passkeys or your own identity provider |
+| [Cloud machines](docs/cloud-machines.md) | Start and pause machines at a provider for the people of a tenant. First step, with Docker |
 | [Join an existing relay](docs/join-relay.md) | Testers: download a release, get a device certificate from an operator, connect, and call the echo |
 | [Operator guide](docs/operator.md) | Download, verify, credentials, deployment, readiness and diagnostics, executed by a docs check; what the alpha cannot do yet |
 | [Production deployment goal](docs/production-readiness.md) | Current readiness review, release-blocking work, candidate checks and deployment completion criteria |

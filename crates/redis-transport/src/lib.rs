@@ -4,21 +4,32 @@
 //! that means, for example whether a caller is authorized or a lease still
 //! holds, is its user's to decide.  It never sends a command twice by itself.
 //!
-//! Under construction: nothing uses it yet.
+//! Nothing uses it yet.
 #![forbid(unsafe_code)]
 
+mod connect;
 mod error;
+mod inbox;
+mod lease;
+mod line;
 mod reply;
 mod request;
 mod shared;
+mod words;
 
+mod atomics {
+    pub(crate) use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
+}
+
+pub use connect::{ConnectConfig, Dial, Endpoint, Factory, Fresh, Login, Stream, Verified, Verify};
 pub use error::{Error, ErrorLine, Kind, Sent, ServerError, Stage, Violation};
+pub use lease::{LeaseConfig, Leased, Leases};
 pub use reply::{ReplyLimits, Value, Values};
 pub use request::{Place, Reply, Request};
 pub use shared::{Script, Shared, SharedConfig};
 
 /// Share a stream whose server the caller has already verified.  For tests
-/// and measurements; a connection factory comes next.
+/// and measurements: everybody else has a [`Factory`].
 #[doc(hidden)]
 pub fn share_verified<S>(stream: S, config: SharedConfig) -> Shared
 where

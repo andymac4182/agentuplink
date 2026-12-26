@@ -7,7 +7,7 @@
 
 pub(crate) mod helpers;
 
-use crate::{Direction, FaultAction, FaultScript, ProxyConfig, ProxyHandle, TcpProxy};
+use crate::{ConnectionId, ProxyConfig, ProxyHandle, TcpProxy};
 use crate::{Harness, HarnessError, HarnessOptions, OidcTokenOptions, Result, RunningHarness};
 use futures_util::future::join_all;
 use helpers::{
@@ -21,22 +21,13 @@ use std::{
 };
 use tokio::time::{sleep, timeout};
 use tunnel_catalog::{Catalog, DeviceSummary};
-use tunnel_exit_node::{ConnectConfig, ConnectOptions, ConnectionHandle, TransportProfile};
+use tunnel_exit_node::{ConnectOptions, ConnectionHandle};
 use tunnel_relay::RelayLimits;
 use uuid::Uuid;
 
 const SUITE_TIMEOUT: Duration = Duration::from_secs(150);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const REVOCATION_DEADLINE: Duration = Duration::from_secs(5);
-
-/// Keep the legacy M1 acceptance on its explicit finite profile now that new
-/// library callers default to M2.  The fixtures still prove the original M1
-/// contract and must not accidentally start a rotation runtime.
-fn m1_options(config: ConnectConfig) -> ConnectOptions {
-    let mut options = ConnectOptions::new(config);
-    options.profile = TransportProfile::M1;
-    options
-}
 
 /// Run the M1 acceptance gate against the harness's real durable catalog,
 /// real relay TLS listeners, and five real connector sessions.
@@ -84,21 +75,7 @@ async fn run_with_cleanup(
     let bind_budget = deadline.saturating_duration_since(Instant::now());
     let proxy = timeout(
         bind_budget,
-        TcpProxy::bind(
-            device_addr,
-            ProxyConfig {
-                fault_script: FaultScript::default()
-                    .with_rule(
-                        Direction::ClientToTarget,
-                        FaultAction::CloseAfterBytes(64 * 1024),
-                    )
-                    .with_rule(
-                        Direction::TargetToClient,
-                        FaultAction::CloseAfterBytes(64 * 1024),
-                    ),
-                ..ProxyConfig::default()
-            },
-        ),
+        TcpProxy::bind(device_addr, ProxyConfig::default()),
     )
     .await
     .map_err(|_| HarnessError::Timeout("binding acceptance proxy timed out".to_owned()))??;
@@ -257,7 +234,7 @@ async fn connect_all(
     clients: &mut Vec<ConnectionHandle>,
 ) -> Result<()> {
     for profile in profiles {
-        let mut handle = tunnel_exit_node::connect(m1_options(profile.config.clone()))
+        let mut handle = tunnel_exit_node::connect(ConnectOptions::new(profile.config.clone()))
             .await
             .map_err(|error| {
                 HarnessError::Process(format!("device connector failed to connect: {error}"))
@@ -914,56 +891,70 @@ async fn verify_proxy_drop_and_fresh_session(
     let path = format!("/v1/devices/{}/services/{service}/echo", device.id);
     let token = harness.oidc.issue(&harness.topology.consumers_a[0].name)?;
     let body = vec![0xC3; 63 * 1024];
-    let started = Instant::now();
-    let mut close_seen = false;
-    while started.elapsed() < Duration::from_secs(10) {
-        let _ = consumer_request(
-            consumer_addr,
-            &harness.pki.server_ca.certificate_der,
-            &token,
-            "POST",
-            &path,
-            body.clone(),
-        )
-        .await;
-        let stats = proxy.stats();
-        if stats.closes > 0 {
-            close_seen = true;
-            evidence.proxy_closes = stats.closes;
-            break;
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    assert_named(
-        close_seen,
-        "TLS-pass-through proxy forced a transport close",
+    let response = consumer_request(
+        consumer_addr,
+        &harness.pki.server_ca.certificate_der,
+        &token,
+        "POST",
+        &path,
+        body.clone(),
+    )
+    .await?;
+    assert_echo(
+        &response,
+        &profiles[0].canary,
+        &body,
+        "large echo through the proxy",
     )?;
+    evidence.echo_requests += 1;
 
-    // The connector treats a data/control transport failure as a terminal
-    // session.  Stop the old handle even if its supervisor already observed
-    // the close, then prove the relay no longer dispatches to that session.
+    // Cut the control socket, and only that.  The connector can replace a
+    // data socket within its session, so a cut that might have hit either one
+    // would not say which rule ended the session.  The control socket is the
+    // proxy's first connection: the data socket needs the ticket that the
+    // relay's WELCOME carries on it.
+    let control = ConnectionId(1);
+    let before = proxy.stats();
+    let active = proxy.connections();
+    assert_named(
+        before.closes == 0
+            && active.len() >= 2
+            && active.iter().any(|connection| connection.id == control),
+        "control and data sockets were both open before the cut",
+    )?;
+    proxy.close(control).await?;
+
+    // The loss of the control socket is terminal for the session.  Stop the
+    // old handle even if its supervisor already observed the close, then prove
+    // the relay no longer dispatches to that session.
     let old = clients.remove(0);
     let mut readiness = old.readiness();
-    let transport_closed = timeout(Duration::from_secs(5), async {
-        loop {
-            if matches!(
-                &*readiness.borrow(),
-                tunnel_exit_node::Readiness::Closed { .. }
-            ) {
-                return true;
-            }
-            if readiness.changed().await.is_err() {
-                return true;
-            }
-        }
-    })
+    // It has to say so itself.  A session that only disappears, as after a
+    // panic, ends the channel too, and that is no orderly end.
+    let transport_closed = timeout(
+        Duration::from_secs(5),
+        readiness.wait_for(|state| matches!(state, tunnel_exit_node::Readiness::Closed { .. })),
+    )
     .await
-    .unwrap_or(false);
+    .is_ok_and(|state| state.is_ok());
     assert_named(
         transport_closed,
-        "connector observed the proxy data/control transport closure",
+        "connector ended its session when the control socket was cut",
     )?;
-    let _ = timeout(Duration::from_secs(5), old.stop()).await;
+    let after = proxy.stats();
+    assert_named(
+        after.closes == 1 && after.accepted == before.accepted,
+        "one cut ended the session, and the connector opened no other socket",
+    )?;
+    evidence.proxy_closes = after.closes;
+    let ended = timeout(Duration::from_secs(5), old.stop())
+        .await
+        .map_err(|_| HarnessError::Timeout("joining the ended session timed out".to_owned()))?;
+    if !matches!(ended, Err(tunnel_exit_node::ClientError::Transport { .. })) {
+        return Err(HarnessError::Process(format!(
+            "a cut control socket ended the session with {ended:?}, not a transport failure"
+        )));
+    }
     evidence.disconnects += 1;
     let small_body = b"proxy-after-close".to_vec();
     let unavailable_started = Instant::now();
@@ -992,7 +983,7 @@ async fn verify_proxy_drop_and_fresh_session(
     // establish a fresh epoch after the proxy-induced pair failure.
     profiles[0].config.relay_url =
         format!("wss://localhost:{}/v1/tunnel/control", device_addr.port());
-    let mut fresh = tunnel_exit_node::connect(m1_options(profiles[0].config.clone()))
+    let mut fresh = tunnel_exit_node::connect(ConnectOptions::new(profiles[0].config.clone()))
         .await
         .map_err(|error| {
             HarnessError::Process(format!("fresh post-proxy connector failed: {error}"))
@@ -1067,7 +1058,7 @@ async fn verify_disconnect_and_fresh_session(
         sleep(Duration::from_millis(100)).await;
     }
 
-    let mut fresh = tunnel_exit_node::connect(m1_options(profiles[index].config.clone()))
+    let mut fresh = tunnel_exit_node::connect(ConnectOptions::new(profiles[index].config.clone()))
         .await
         .map_err(|error| {
             HarnessError::Process(format!("fresh connector failed to connect: {error}"))
@@ -1189,7 +1180,7 @@ async fn verify_cli_smoke(
     let mut fresh = None;
     let retry_started = Instant::now();
     while retry_started.elapsed() < Duration::from_secs(10) {
-        match tunnel_exit_node::connect(m1_options(profile.config.clone())).await {
+        match tunnel_exit_node::connect(ConnectOptions::new(profile.config.clone())).await {
             Ok(mut candidate) => match timeout(REQUEST_TIMEOUT, candidate.wait_ready()).await {
                 Ok(Ok(_)) => {
                     fresh = Some(candidate);

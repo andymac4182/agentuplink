@@ -6,6 +6,7 @@
 //! scenario cannot have its control owner or data socket replaced by an
 //! adversarial probe.
 
+use crate::acceptance::helpers::consumer_request_with_timeout;
 use crate::{
     CertificateMaterial, FixturePki, FixtureTopology, HarnessError, Result, RunningHarness,
 };
@@ -20,8 +21,8 @@ use tokio_tungstenite::{
 };
 use tunnel_catalog::{Catalog, CatalogFixture, CredentialRecord, FixtureDevice, RedisCatalog};
 use tunnel_protocol::{
-    ControlMessage, DataReady, Frame, Hello, ServiceAdvertisement, Welcome, decode_control,
-    encode_control,
+    AuthorizationChallenge, ControlMessage, DataReady, Frame, FrameKind, Hello, Opened,
+    ServiceAdvertisement, Welcome, decode_control, encode_control,
 };
 use uuid::Uuid;
 
@@ -33,6 +34,8 @@ const TICKET_TTL: Duration = Duration::from_secs(10);
 const OPERATION_DEADLINE: Duration = Duration::from_secs(4);
 const QUIET_SOCKET_WINDOW: Duration = Duration::from_millis(250);
 const ADMISSION_DEVICE_COUNT: usize = 6;
+/// What the connector without rotation puts in front of its echo.
+const NO_ROTATION_MARKER: &[u8] = b"no-rotation:";
 
 type DeviceSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 type HandshakeResponse = tokio_tungstenite::tungstenite::http::Response<Option<Vec<u8>>>;
@@ -64,6 +67,7 @@ pub async fn verify(
         )));
     }
     verify_positive_control(harness, device_addr, &devices[5]).await?;
+    verify_echo_without_rotation(harness, consumer_addr, device_addr).await?;
 
     // TLS failures happen before an HTTP upgrade.  Each assertion checks that
     // the error is an authentication/handshake failure, rather than accepting
@@ -174,6 +178,293 @@ fn as_chrono(value: time::OffsetDateTime) -> Result<DateTime<Utc>> {
     DateTime::from_timestamp(value.unix_timestamp(), value.nanosecond()).ok_or_else(|| {
         HarnessError::InvalidInput("certificate validity is outside chrono range".to_owned())
     })
+}
+
+/// The oldest HELLO the relay accepts, without `ordered-rotation-v1`, still
+/// serves an echo from end to end.
+///
+/// No released connector sends it.  The relay keeps accepting it, so it is
+/// driven here by hand on both sockets, as a connector of that kind would.
+async fn verify_echo_without_rotation(
+    harness: &RunningHarness,
+    consumer_addr: SocketAddr,
+    device_addr: SocketAddr,
+) -> Result<()> {
+    let fixture = harness
+        .topology
+        .devices_b
+        .first()
+        .ok_or_else(|| HarnessError::InvalidInput("tenant B has no device".to_owned()))?;
+    let consumer = harness
+        .topology
+        .consumers_b
+        .first()
+        .ok_or_else(|| HarnessError::InvalidInput("tenant B has no consumer".to_owned()))?;
+    let service = *harness
+        .topology
+        .service_ids
+        .get(&fixture.id)
+        .ok_or_else(|| HarnessError::InvalidInput("device has no service".to_owned()))?;
+    let device = AdmissionDevice {
+        id: fixture.id,
+        certificate: fixture.certificate.clone(),
+    };
+    let ControlSession {
+        socket: mut control,
+        welcome,
+    } = open_control_for_service(harness, device_addr, &device, service).await?;
+    let mut data = open_data(harness, device_addr, &device, &welcome.attachment_ticket).await?;
+    let ready = receive_data_ready(&mut control).await?;
+    validate_data_ready(&ready, &welcome)?;
+
+    let token = harness.oidc.issue(&consumer.name)?;
+    let path = format!("/v1/devices/{}/services/{service}/echo", device.id);
+    let body = b"echo-without-rotation".to_vec();
+    let mut expected = NO_ROTATION_MARKER.to_vec();
+    expected.extend_from_slice(&body);
+    let request = consumer_request_with_timeout(
+        consumer_addr,
+        &harness.pki.server_ca.certificate_der,
+        &token,
+        "POST",
+        &path,
+        body,
+        OPERATION_DEADLINE,
+    );
+    let response = tokio::select! {
+        response = request => response?,
+        error = answer_one_echo(&mut control, &mut data, &welcome, service) => return Err(error),
+    };
+    if response.status != hyper::StatusCode::OK || response.body != expected {
+        return Err(HarnessError::Http(format!(
+            "echo without rotation returned status {} and {} bytes",
+            response.status,
+            response.body.len()
+        )));
+    }
+    close_socket(data).await;
+    close_socket(control).await;
+    Ok(())
+}
+
+/// Serve one echo as a connector without rotation does: accept the OPEN,
+/// challenge it, and answer the request once the relay has confirmed the
+/// grant.  Then keep both sockets open.  It returns only what went wrong.
+async fn answer_one_echo(
+    control: &mut DeviceSocket,
+    data: &mut DeviceSocket,
+    welcome: &Welcome,
+    service: Uuid,
+) -> HarnessError {
+    let mut challenge: Option<AuthorizationChallenge> = None;
+    let mut confirmed = false;
+    let mut request = Vec::new();
+    let mut last_sequence = 0;
+    let mut ended = false;
+    let mut answered = false;
+    loop {
+        let step = tokio::select! {
+            item = control.next() => {
+                echo_control_step(control, item, welcome, service, &mut challenge, &mut confirmed)
+                    .await
+            }
+            item = data.next() => {
+                echo_data_step(data, item, welcome, &challenge, &mut request, &mut last_sequence)
+                    .await
+                    .map(|fin| ended |= fin)
+            }
+        };
+        if let Err(error) = step {
+            return error;
+        }
+        // The two sockets are read independently, so the request can be here
+        // before the confirmation that allows an answer.
+        if let Some(challenge) = &challenge
+            && confirmed
+            && ended
+            && !answered
+        {
+            if let Err(error) =
+                send_echo(data, welcome, challenge.stream_id, last_sequence, &request).await
+            {
+                return error;
+            }
+            answered = true;
+        }
+    }
+}
+
+type SocketItem = Option<std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>;
+
+async fn echo_control_step(
+    control: &mut DeviceSocket,
+    item: SocketItem,
+    welcome: &Welcome,
+    service: Uuid,
+    challenge: &mut Option<AuthorizationChallenge>,
+    confirmed: &mut bool,
+) -> Result<()> {
+    let text = match item {
+        Some(Ok(Message::Text(text))) => text,
+        Some(Ok(Message::Ping(_) | Message::Pong(_))) => return Ok(()),
+        _ => {
+            return Err(HarnessError::Http(
+                "echo without rotation lost its control socket".to_owned(),
+            ));
+        }
+    };
+    match decode_control(text.as_bytes())
+        .map_err(|error| HarnessError::Http(format!("decoding control message: {error}")))?
+    {
+        ControlMessage::Open(open) => {
+            if challenge.is_some()
+                || open.session_id != welcome.session_id
+                || open.epoch != welcome.epoch
+                || open.service_id != service.to_string()
+            {
+                return Err(HarnessError::Http(
+                    "echo without rotation received an unexpected OPEN".to_owned(),
+                ));
+            }
+            let next = AuthorizationChallenge::new(
+                Uuid::new_v4().to_string(),
+                welcome.session_id.clone(),
+                welcome.epoch,
+                open.stream_id,
+                Uuid::new_v4().to_string(),
+                Uuid::new_v4().to_string(),
+                open.service_id.clone(),
+                open.metadata
+                    .get("permission_digest")
+                    .cloned()
+                    .unwrap_or_default(),
+                open.metadata
+                    .get("grant_revision")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or_default(),
+            );
+            let opened = Opened::new(
+                Uuid::new_v4().to_string(),
+                open.message_id,
+                welcome.session_id.clone(),
+                welcome.epoch,
+                open.stream_id,
+                open.operation_id,
+                open.initial_receive_window,
+                open.initial_send_window,
+            );
+            send_control(control, &ControlMessage::Opened(opened)).await?;
+            send_control(
+                control,
+                &ControlMessage::AuthorizationChallenge(next.clone()),
+            )
+            .await?;
+            *challenge = Some(next);
+            Ok(())
+        }
+        ControlMessage::AuthorizationConfirmed(answer) => {
+            let matches = challenge.as_ref().is_some_and(|challenge| {
+                answer.reply_to == challenge.message_id
+                    && answer.stream_id == challenge.stream_id
+                    && answer.challenge_id == challenge.challenge_id
+                    && answer.nonce == challenge.nonce
+            });
+            if !matches {
+                return Err(HarnessError::Http(
+                    "confirmation did not match the challenge".to_owned(),
+                ));
+            }
+            *confirmed = true;
+            Ok(())
+        }
+        other => Err(HarnessError::Http(format!(
+            "echo without rotation received {}",
+            other.kind_name()
+        ))),
+    }
+}
+
+/// Take one frame of the request.  True once the relay has ended it.
+async fn echo_data_step(
+    data: &mut DeviceSocket,
+    item: SocketItem,
+    welcome: &Welcome,
+    challenge: &Option<AuthorizationChallenge>,
+    request: &mut Vec<u8>,
+    last_sequence: &mut u64,
+) -> Result<bool> {
+    let bytes = match item {
+        Some(Ok(Message::Binary(bytes))) => bytes,
+        Some(Ok(Message::Ping(_) | Message::Pong(_))) => return Ok(false),
+        _ => {
+            return Err(HarnessError::Http(
+                "echo without rotation lost its data socket".to_owned(),
+            ));
+        }
+    };
+    let frame = Frame::decode(&bytes)
+        .map_err(|error| HarnessError::Http(format!("decoding data frame: {error}")))?;
+    if frame.epoch != welcome.epoch
+        || frame.generation != welcome.generation
+        || challenge
+            .as_ref()
+            .is_none_or(|challenge| challenge.stream_id != frame.stream_id)
+    {
+        return Err(HarnessError::Http(
+            "data frame did not belong to the open stream".to_owned(),
+        ));
+    }
+    match frame.kind {
+        FrameKind::Data | FrameKind::Fin => {
+            if frame.sequence != *last_sequence + 1 {
+                return Err(HarnessError::Http(
+                    "request frames were out of order".to_owned(),
+                ));
+            }
+            *last_sequence = frame.sequence;
+            request.extend_from_slice(&frame.payload);
+            let ack = Frame::ack(
+                welcome.epoch,
+                welcome.generation,
+                frame.stream_id,
+                frame.sequence,
+            );
+            send_frame(data, &ack).await?;
+            Ok(frame.kind == FrameKind::Fin)
+        }
+        FrameKind::Ack | FrameKind::WindowUpdate => Ok(false),
+        FrameKind::Reset => Err(HarnessError::Http(
+            "relay reset the echo without rotation".to_owned(),
+        )),
+    }
+}
+
+async fn send_echo(
+    data: &mut DeviceSocket,
+    welcome: &Welcome,
+    stream_id: u64,
+    ack: u64,
+    body: &[u8],
+) -> Result<()> {
+    // Without rotation an echo carries the bare bytes: no length in front.
+    let mut answer = NO_ROTATION_MARKER.to_vec();
+    answer.extend_from_slice(body);
+    let (epoch, generation) = (welcome.epoch, welcome.generation);
+    send_frame(
+        data,
+        &Frame::data(epoch, generation, stream_id, 1, ack, answer),
+    )
+    .await?;
+    send_frame(data, &Frame::fin(epoch, generation, stream_id, 2, ack)).await
+}
+
+async fn send_frame(data: &mut DeviceSocket, frame: &Frame) -> Result<()> {
+    let bytes = frame
+        .encode()
+        .map_err(|error| HarnessError::Http(format!("encoding data frame: {error}")))?;
+    data.send(Message::Binary(bytes.into()))
+        .await
+        .map_err(|error| HarnessError::Http(format!("sending data frame: {error}")))
 }
 
 async fn verify_missing_client_certificate(
@@ -512,6 +803,15 @@ async fn open_control(
     device_addr: SocketAddr,
     device: &AdmissionDevice,
 ) -> Result<ControlSession> {
+    open_control_for_service(harness, device_addr, device, device.id).await
+}
+
+async fn open_control_for_service(
+    harness: &RunningHarness,
+    device_addr: SocketAddr,
+    device: &AdmissionDevice,
+    service: Uuid,
+) -> Result<ControlSession> {
     let tls = client_tls(&device.certificate, &harness.pki.server_ca.certificate_pem)?;
     let (mut socket, _) = connect_socket(
         device_addr,
@@ -522,7 +822,7 @@ async fn open_control(
     )
     .await
     .map_err(|error| HarnessError::Http(format!("valid control admission failed: {error}")))?;
-    send_hello(&mut socket, device.id, device.id).await?;
+    send_hello(&mut socket, service, device.id).await?;
     let welcome = receive_welcome(&mut socket).await?;
     validate_welcome(&welcome)?;
     Ok(ControlSession { socket, welcome })
@@ -546,11 +846,7 @@ async fn open_data(
     .map_err(|error| HarnessError::Http(format!("valid data admission failed: {error}")))
 }
 
-async fn send_hello(
-    socket: &mut DeviceSocket,
-    certificate_id: Uuid,
-    claimed_id: Uuid,
-) -> Result<()> {
+async fn send_hello(socket: &mut DeviceSocket, service_id: Uuid, claimed_id: Uuid) -> Result<()> {
     let mut hello = Hello::new(
         Uuid::new_v4().to_string(),
         claimed_id.to_string(),
@@ -563,7 +859,7 @@ async fn send_hello(
         "echo".to_owned(),
     ];
     hello.services = vec![ServiceAdvertisement::new(
-        certificate_id.to_string(),
+        service_id.to_string(),
         "echo",
         "1",
         ["echo", "data", "fin", "ack"],

@@ -39,7 +39,7 @@ use tunnel_catalog::{
     OwnerClaimRequest, OwnerToken, SharedCatalog, SignedMembershipRecord,
 };
 use tunnel_core::RotationConfig;
-use tunnel_exit_node::{ConnectOptions, ConnectionHandle, TransportProfile};
+use tunnel_exit_node::{ConnectOptions, ConnectionHandle};
 use uuid::Uuid;
 
 /// The relay's current defaults are intentionally named here so a future
@@ -2300,7 +2300,6 @@ async fn run_lease_withdrawal(
         tunnel_exit_node::connect(ConnectOptions {
             config: profile.config.clone(),
             cancellation: CancellationToken::new(),
-            profile: TransportProfile::M2,
         }),
     )
     .await
@@ -3359,7 +3358,6 @@ async fn connect_rotation_client(
         tunnel_exit_node::connect(ConnectOptions {
             config,
             cancellation: CancellationToken::new(),
-            profile: TransportProfile::M2,
         }),
     )
     .await
