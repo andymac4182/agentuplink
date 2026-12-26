@@ -64,6 +64,7 @@ use self::peer_readiness::{
     PeerRouteTarget, ProbeFailure, RouteRefusal,
 };
 use crate::actor::HttpOpening;
+use crate::http::exit_load::Told;
 use crate::owner_task::OwnerTask;
 use crate::relay_beacon::{PeerBeaconObservation, RelayLiveness};
 use crate::{
@@ -170,6 +171,12 @@ const PEER_RETRY_AFTER_MS_HEADER: &str = "x-agent-tunnel-retry-after-ms";
 /// so the stream then stays plain.
 pub(crate) const PEER_BODY_ZSTD_HEADER: &str = "x-agent-tunnel-body-zstd";
 const PEER_BODY_ZSTD_V1: &str = "v1";
+/// On the owner's acceptance of a forwarded HTTP request: the calls that its
+/// exit has not answered yet and all that it runs, whichever relay they came
+/// through, as `unanswered,open`. A hint for the choice of an exit in a
+/// group, which an older relay ignores. It ends here: only
+/// [`PeerExchangeRecv::accept_response`] reads it, and takes it off.
+pub(crate) const PEER_EXIT_LOAD_HEADER: &str = "x-agent-tunnel-exit-load";
 /// On a forwarded HTTP request: what the request will be, so that the owner
 /// can open it on an exit's offer without waiting for the head
 /// ([`HttpOpening::peer_value`]). It grants nothing. An older relay ignores
@@ -2313,7 +2320,7 @@ impl PeerRuntime {
     /// Route to the owner that the caller's own authority read returned,
     /// `since` the wall time it was started at.  The same checks and epoch
     /// fence apply as to a read made here.
-    async fn resolve_read(
+    pub(crate) async fn resolve_read(
         &self,
         scope: OwnerScope,
         owner: tunnel_catalog::OwnerRead,
@@ -3134,7 +3141,7 @@ impl PeerExchangeRecv {
 
     /// Accept the owner's response headers before reading records.
     pub async fn accept_response(&mut self) -> Result<Response<()>, PeerRuntimeError> {
-        let response =
+        let mut response =
             match recv_client_response(&mut self.recv, self.admission_context.as_ref()).await {
                 Ok(response) => response,
                 Err(error) => {
@@ -3142,6 +3149,7 @@ impl PeerExchangeRecv {
                     return Err(error);
                 }
             };
+        take_exit_load(&mut response);
         if !response.status().is_success() {
             if let Some(retry_after_ms) = owner_not_ready_retry_after(&response) {
                 return Err(PeerRuntimeError::OwnerNotReady { retry_after_ms });
@@ -3454,6 +3462,25 @@ impl PeerBodyZstd {
     }
 }
 
+/// Take what an owner says of its exit off the head that answers a forwarded
+/// call, and keep it beside the head as a [`Told`].  Only the relays' own link
+/// carries that head: the caller's and the exit's headers travel as records
+/// behind it.  An older owner says nothing, and anything but one pair of
+/// plain numbers counts as nothing.
+fn take_exit_load(response: &mut Response<()>) {
+    let told = {
+        let mut values = response.headers().get_all(PEER_EXIT_LOAD_HEADER).iter();
+        match (values.next(), values.next()) {
+            (Some(value), None) => value.to_str().ok().and_then(Told::read),
+            _ => None,
+        }
+    };
+    response.headers_mut().remove(PEER_EXIT_LOAD_HEADER);
+    if let Some(told) = told {
+        response.extensions_mut().insert(told);
+    }
+}
+
 /// What an ingress relay tells the owner about a forwarded HTTP request.
 /// Every part is optional, and an older owner ignores each of them.
 #[derive(Clone, Copy, Debug)]
@@ -3522,6 +3549,7 @@ impl InboundPeerSend {
     pub(crate) async fn accept_http_stream(
         &mut self,
         body_zstd: bool,
+        exit: Option<Told>,
     ) -> Result<(), PeerRuntimeError> {
         let mut response = Response::builder()
             .status(StatusCode::OK)
@@ -3530,6 +3558,9 @@ impl InboundPeerSend {
             .map_err(|_| PeerRuntimeError::Closed)?;
         if body_zstd {
             set_body_zstd(response.headers_mut());
+        }
+        if let Some(value) = exit.and_then(|told| told.to_string().try_into().ok()) {
+            response.headers_mut().insert(PEER_EXIT_LOAD_HEADER, value);
         }
         self.respond_with_headers(response).await
     }
@@ -4094,6 +4125,33 @@ mod tests {
         PeerRecordDecoder,
     };
     use tunnel_transport::DEFAULT_PEER_BODY_CHUNK_BYTES;
+
+    /// The relays' own hint is read once and taken off, so that nothing behind
+    /// this point can pass it on. Anything odd counts as no hint.
+    #[test]
+    fn exit_load_is_taken_off_an_owners_answer() {
+        let told = crate::http::exit_load::Told {
+            unanswered: 3,
+            open: 17,
+        };
+        for (values, expected) in [
+            (&["3,17"][..], Some(told)),
+            (&[], None),
+            (&["3"], None),
+            (&["3,17,1"], None),
+            (&["-3,17"], None),
+            (&["3,17", "3,17"], None),
+        ] {
+            let mut answer = Response::builder().header("x-kept", "1");
+            for value in values {
+                answer = answer.header(PEER_EXIT_LOAD_HEADER, *value);
+            }
+            let mut answer = answer.body(()).unwrap();
+            take_exit_load(&mut answer);
+            assert_eq!(answer.extensions().get(), expected.as_ref(), "{values:?}");
+            assert_eq!(answer.headers().len(), 1);
+        }
+    }
 
     #[test]
     fn the_body_zstd_header_counts_only_once_and_only_as_v1() {
