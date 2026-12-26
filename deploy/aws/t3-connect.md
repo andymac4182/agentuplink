@@ -12,7 +12,9 @@ apps, browsers, machines ── 443 ──> CloudFront ── 9444, with a clien
 ```
 
 It deploys a **release built from `main` at `8b7d77aa` or later**, never a build
-from a branch. `v0.1.0-main.51823101956.4642aa7a5081` is the first that fits. A
+from a branch. `v0.1.0-main.51823101956.4642aa7a5081` is the first that fits, and
+`v0.1.0-main.51872468459.634a94ffe06f` the first that comes back by itself after
+Redis and the relay restarted together. A
 release from before `8b7d77aa` knows T3 Connect under its old names,
 `[t3_connect]` and `tunnel-relay t3-connect`: `enable` stops at it, and it
 refuses the tenant of step 5. The demo's stack, its distribution, the phone portal
@@ -300,6 +302,12 @@ Locally, on Linux:
   the records in the catalog; a restart of Redis under the older relay; the new
   release and `enable` again; and `t3 connect unlink`, `suspend`, `remove` and
   `disable`.
+- **The update of a host that runs T3 Connect**, from the release from `4642aa7a`
+  to the one from `634a94ff`, with their published files: `backup`,
+  `install-release.sh`, three restarts, `enable`, which added
+  what the recovery needs, a restart of Redis and the relay together, after which
+  a linked machine answered within 3 seconds, and `restore`. The demo's own check
+  and `t3-connect-check.sh` passed after each step.
 - **Stand-ins** took the place of `aws`, `certbot`, `systemctl`, the release's
   download and [CloudFront](../../docs/public-services.md#behind-cloudfront), which
   follows AWS's documentation.
