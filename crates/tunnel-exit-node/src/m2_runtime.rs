@@ -5092,6 +5092,10 @@ impl M2Actor {
             if self.cancellation.is_cancelled() || turn.elapsed() >= READY_TIME {
                 break;
             }
+            // `try_recv` never yields. Without this a full queue would keep the
+            // worker thread for many turns in a row, and every other task of
+            // that thread would wait. Nothing is taken yet, so nothing is lost.
+            tokio::task::consume_budget().await;
             let request = requests.try_recv();
             let event = match &request {
                 Ok(_) => None,

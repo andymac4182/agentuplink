@@ -2992,6 +2992,48 @@ mod tests {
         assert!(actor.streams[&1].output.fin());
     }
 
+    /// Taking queued messages costs a task nothing of its turn with tokio, so
+    /// a queue that is always full must not keep the thread from the others.
+    #[tokio::test]
+    async fn a_full_queue_leaves_other_tasks_their_turns() {
+        let (mut actor, _key, _carrier, _control) =
+            super::super::tests::test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let (requests, mut queued) = mpsc::channel(64);
+        let (_events, mut events) = mpsc::channel(1);
+        let turns = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = std::rc::Rc::clone(&turns);
+        let neighbour = async move {
+            loop {
+                counted.set(counted.get() + 1);
+                tokio::task::yield_now().await;
+            }
+        };
+        let local = tokio::task::LocalSet::new();
+        local.spawn_local(neighbour);
+        local
+            .run_until(async {
+                for _ in 0..80 {
+                    while queued.len() < 40 {
+                        let (reply, _) = oneshot::channel();
+                        requests
+                            .try_send(HttpActorRequest::Finish {
+                                stream_id: 1,
+                                reply,
+                            })
+                            .unwrap();
+                    }
+                    let now = Instant::now() + Duration::from_secs(60);
+                    actor
+                        .drain_ready(now, &mut queued, &mut events)
+                        .await
+                        .unwrap();
+                }
+            })
+            .await;
+        // 1,280 messages, at most 128 for each turn of the session.
+        assert!(turns.get() >= 9, "{} turns", turns.get());
+    }
+
     /// Queued messages follow the one in hand only until the turn's time or
     /// count is up, or a stop: control and the deadlines wait no longer.
     #[tokio::test]
