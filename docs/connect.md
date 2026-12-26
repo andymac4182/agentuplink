@@ -207,6 +207,15 @@ kept for as long as both ends answer pings and not for an hour.
 A connection that breaks on one side is reset on the other, so that a service
 never takes half of an upload for the whole.
 
+A client is told of such a break only in the forms with capsules, where an end is
+said. A plain `CONNECT` or a `binary` WebSocket ends for it as if the target had
+closed.
+
+A plain `CONNECT` over HTTP/2 has one doubt left. A client that ends its stream
+and also cancels it within about 5 milliseconds counts as one that broke off,
+because the relay sees both as one. Leave the stream alone after its end, close
+the connection, or use the form with capsules.
+
 ## Distance and UDP
 
 Measured on Linux with a link emulator that adds delay, loss and a rate of
