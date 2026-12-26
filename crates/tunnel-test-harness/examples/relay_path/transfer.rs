@@ -1,0 +1,252 @@
+//! The service behind the exit node, and the caller's transfers.
+
+use std::{
+    convert::Infallible,
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use axum::{
+    Router,
+    body::Body,
+    extract::Path,
+    routing::{get, post},
+};
+use bytes::Bytes;
+use futures_util::StreamExt;
+use http_body_util::{BodyExt, StreamBody, combinators::BoxBody};
+use hyper::{Request, body::Frame};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use serde_json::json;
+use tokio::{net::TcpStream, sync::mpsc, time::timeout};
+
+use super::run::Outcome;
+
+pub const ORIGIN_PORT: u16 = 9_900;
+const PIECE: usize = 256 * 1024;
+
+fn pieces(mut length: usize) -> impl futures_util::Stream<Item = Result<Bytes, Infallible>> {
+    let piece = Bytes::from(vec![0x5a; PIECE]);
+    futures_util::stream::poll_fn(move |_| {
+        let next = length.min(PIECE);
+        length -= next;
+        std::task::Poll::Ready((next > 0).then(|| Ok(piece.slice(..next))))
+    })
+}
+
+async fn download(Path(length): Path<usize>) -> axum::response::Response {
+    axum::response::Response::builder()
+        .header("content-length", length)
+        .header("content-type", "application/octet-stream")
+        .body(Body::from_stream(pieces(length)))
+        .expect("a fixed response")
+}
+
+async fn upload(body: Body) -> String {
+    let mut body = body.into_data_stream();
+    let mut length = 0;
+    while let Some(Ok(piece)) = body.next().await {
+        length += piece.len();
+    }
+    length.to_string()
+}
+
+/// `GET /bytes/N` answers with N bytes, and `POST /count` with how many came.
+pub async fn origin() -> Outcome {
+    let service = Router::new()
+        .route("/bytes/{length}", get(download))
+        .route("/count", post(upload));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", ORIGIN_PORT))
+        .await
+        .map_err(|error| error.to_string())?;
+    axum::serve(listener, service)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+pub struct Caller {
+    pub relay: SocketAddr,
+    pub tls: Arc<rustls::ClientConfig>,
+    pub http2: bool,
+    pub token: String,
+    pub service: String,
+    pub device: String,
+}
+
+type Payload = BoxBody<Bytes, Infallible>;
+
+#[derive(Clone)]
+enum Sender {
+    One(mpsc::Sender<hyper::client::conn::http1::SendRequest<Payload>>),
+    Two(hyper::client::conn::http2::SendRequest<Payload>),
+}
+
+pub struct Connection {
+    sender: Sender,
+    idle: Option<mpsc::Receiver<hyper::client::conn::http1::SendRequest<Payload>>>,
+}
+
+/// What one transfer did.
+pub struct Done {
+    pub seconds: f64,
+    pub first_byte: f64,
+    /// Bytes that had arrived, and when, about every 50 ms. Only downloads.
+    pub course: Vec<(f64, usize)>,
+}
+
+impl Caller {
+    pub async fn connect(&self) -> Outcome<Connection> {
+        let text = |error: &dyn std::fmt::Display| error.to_string();
+        let stream = TcpStream::connect(self.relay)
+            .await
+            .map_err(|error| text(&error))?;
+        stream.set_nodelay(true).map_err(|error| text(&error))?;
+        let name = "localhost".to_owned().try_into().map_err(|_| "a name")?;
+        let stream = tokio_rustls::TlsConnector::from(self.tls.clone())
+            .connect(name, stream)
+            .await
+            .map_err(|error| text(&error))?;
+        let io = TokioIo::new(stream);
+        if self.http2 {
+            let (sender, connection) =
+                hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                    // A caller that wants speed sets these; the relay's own
+                    // limits are what is measured.
+                    .initial_stream_window_size(256 << 20)
+                    .initial_connection_window_size(1 << 30)
+                    .max_send_buf_size(4 << 20)
+                    .handshake(io)
+                    .await
+                    .map_err(|error| text(&error))?;
+            tokio::spawn(connection);
+            return Ok(Connection {
+                sender: Sender::Two(sender),
+                idle: None,
+            });
+        }
+        let (sender, connection) = hyper::client::conn::http1::Builder::new()
+            .max_buf_size(4 << 20)
+            .handshake(io)
+            .await
+            .map_err(|error| text(&error))?;
+        tokio::spawn(connection);
+        let (back, idle) = mpsc::channel(1);
+        back.try_send(sender)
+            .map_err(|_| "a new channel is empty")?;
+        Ok(Connection {
+            sender: Sender::One(back),
+            idle: Some(idle),
+        })
+    }
+
+    /// Send or fetch `length` bytes on `connection`.
+    pub async fn transfer(
+        &self,
+        connection: &mut Connection,
+        up: bool,
+        length: usize,
+    ) -> Outcome<Done> {
+        let (method, path) = if up {
+            ("POST", "/count".to_owned())
+        } else {
+            ("GET", format!("/bytes/{length}"))
+        };
+        let mut request = Request::builder()
+            .method(method)
+            .uri(format!("https://localhost{path}"))
+            .header("authorization", format!("Bearer {}", self.token))
+            .header("x-service-id", &self.service)
+            .header("x-exit-node-id", &self.device);
+        if !self.http2 {
+            request = request.uri(path).header("host", "localhost");
+        }
+        let body: Payload = if up {
+            request = request
+                .header("content-length", length)
+                .header("content-type", "application/octet-stream");
+            BodyExt::boxed(StreamBody::new(
+                pieces(length).map(|piece| piece.map(Frame::data)),
+            ))
+        } else {
+            http_body_util::Empty::new().boxed()
+        };
+        let request = request.body(body).map_err(|error| error.to_string())?;
+        let began = Instant::now();
+        let answer = match &mut connection.sender {
+            Sender::Two(sender) => {
+                sender.ready().await.map_err(|error| error.to_string())?;
+                sender.send_request(request).await
+            }
+            Sender::One(back) => {
+                let idle = connection.idle.as_mut().ok_or("no connection")?;
+                let mut sender = idle.recv().await.ok_or("the connection ended")?;
+                sender.ready().await.map_err(|error| error.to_string())?;
+                let answer = sender.send_request(request).await;
+                let _ = back.try_send(sender);
+                answer
+            }
+        }
+        .map_err(|error| format!("{method}: {error}"))?;
+        let first_byte = began.elapsed().as_secs_f64();
+        let status = answer.status();
+        let mut body = answer.into_body();
+        if !status.is_success() || up {
+            let bytes = body
+                .collect()
+                .await
+                .map_err(|error| error.to_string())?
+                .to_bytes();
+            let text = String::from_utf8_lossy(&bytes[..bytes.len().min(400)]).into_owned();
+            if status != 200 || text != length.to_string() {
+                return Err(format!("{method} answered {status}: {text}"));
+            }
+            return Ok(Done {
+                seconds: began.elapsed().as_secs_f64(),
+                first_byte,
+                course: Vec::new(),
+            });
+        }
+        let (mut arrived, mut course) = (0, Vec::new());
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|error| format!("after {arrived} bytes: {error}"))?;
+            arrived += frame.data_ref().map_or(0, Bytes::len);
+            let at = began.elapsed().as_secs_f64();
+            if course.last().is_none_or(|(last, _)| at - last > 0.05) {
+                course.push((at, arrived));
+            }
+        }
+        if arrived != length {
+            return Err(format!("{arrived} of {length} bytes arrived"));
+        }
+        Ok(Done {
+            seconds: began.elapsed().as_secs_f64(),
+            first_byte,
+            course,
+        })
+    }
+}
+
+impl Done {
+    /// MB/s over the second half of a download's bytes.
+    fn later(&self) -> Option<f64> {
+        let (end, all) = *self.course.last()?;
+        let (from, some) = self
+            .course
+            .iter()
+            .find(|(_, arrived)| *arrived >= all / 2)?;
+        (end - from > 0.1).then(|| (all - some) as f64 / 1e6 / (end - from))
+    }
+
+    pub fn facts(&self, length: usize) -> serde_json::Value {
+        let round = |value: f64| (value * 1_000.0).round() / 1_000.0;
+        json!({"seconds": round(self.seconds), "first_byte": round(self.first_byte),
+            "mb_s": round(length as f64 / 1e6 / self.seconds), "later_mb_s": self.later().map(round)})
+    }
+}
+
+pub async fn within<T>(limit: Duration, work: impl Future<Output = Outcome<T>>) -> Outcome<T> {
+    timeout(limit, work)
+        .await
+        .unwrap_or_else(|_| Err("too slow".to_owned()))
+}

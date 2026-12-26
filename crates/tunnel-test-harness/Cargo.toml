@@ -24,6 +24,10 @@ name = "relay_fleet"
 path = "examples/relay_fleet/main.rs"
 required-features = ["fleet"]
 
+[[example]]
+name = "relay_path"
+path = "examples/relay_path/main.rs"
+
 [dependencies]
 axum = "0.8.9"
 async-trait = "0.1.92"
