@@ -147,7 +147,10 @@ return {{identity}, found}
     )
 });
 pub(super) static DEVICE_SCRIPT: LazyLock<CachedReadOnlyScript> =
-    LazyLock::new(|| CachedReadOnlyScript::new(&DEVICE_SOURCE));
+    LazyLock::new(|| CachedReadOnlyScript::new(&DEVICE_ONCE_SOURCE));
+/// [`DEVICE_SOURCE`] behind a body that reads each key once (M6-C952).
+pub(super) static DEVICE_ONCE_SOURCE: LazyLock<String> =
+    LazyLock::new(|| super::once::in_front_of(super::once::CONSUMER_DEVICE, &DEVICE_SOURCE));
 
 impl RedisCatalog {
     #[allow(clippy::too_many_arguments)]
