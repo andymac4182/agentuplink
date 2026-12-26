@@ -21,22 +21,13 @@ use std::{
 };
 use tokio::time::{sleep, timeout};
 use tunnel_catalog::{Catalog, DeviceSummary};
-use tunnel_exit_node::{ConnectConfig, ConnectOptions, ConnectionHandle, TransportProfile};
+use tunnel_exit_node::{ConnectOptions, ConnectionHandle};
 use tunnel_relay::RelayLimits;
 use uuid::Uuid;
 
 const SUITE_TIMEOUT: Duration = Duration::from_secs(150);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const REVOCATION_DEADLINE: Duration = Duration::from_secs(5);
-
-/// Keep the legacy M1 acceptance on its explicit finite profile now that new
-/// library callers default to M2.  The fixtures still prove the original M1
-/// contract and must not accidentally start a rotation runtime.
-fn m1_options(config: ConnectConfig) -> ConnectOptions {
-    let mut options = ConnectOptions::new(config);
-    options.profile = TransportProfile::M1;
-    options
-}
 
 /// Run the M1 acceptance gate against the harness's real durable catalog,
 /// real relay TLS listeners, and five real connector sessions.
@@ -257,7 +248,7 @@ async fn connect_all(
     clients: &mut Vec<ConnectionHandle>,
 ) -> Result<()> {
     for profile in profiles {
-        let mut handle = tunnel_exit_node::connect(m1_options(profile.config.clone()))
+        let mut handle = tunnel_exit_node::connect(ConnectOptions::new(profile.config.clone()))
             .await
             .map_err(|error| {
                 HarnessError::Process(format!("device connector failed to connect: {error}"))
@@ -992,7 +983,7 @@ async fn verify_proxy_drop_and_fresh_session(
     // establish a fresh epoch after the proxy-induced pair failure.
     profiles[0].config.relay_url =
         format!("wss://localhost:{}/v1/tunnel/control", device_addr.port());
-    let mut fresh = tunnel_exit_node::connect(m1_options(profiles[0].config.clone()))
+    let mut fresh = tunnel_exit_node::connect(ConnectOptions::new(profiles[0].config.clone()))
         .await
         .map_err(|error| {
             HarnessError::Process(format!("fresh post-proxy connector failed: {error}"))
@@ -1067,7 +1058,7 @@ async fn verify_disconnect_and_fresh_session(
         sleep(Duration::from_millis(100)).await;
     }
 
-    let mut fresh = tunnel_exit_node::connect(m1_options(profiles[index].config.clone()))
+    let mut fresh = tunnel_exit_node::connect(ConnectOptions::new(profiles[index].config.clone()))
         .await
         .map_err(|error| {
             HarnessError::Process(format!("fresh connector failed to connect: {error}"))
@@ -1189,7 +1180,7 @@ async fn verify_cli_smoke(
     let mut fresh = None;
     let retry_started = Instant::now();
     while retry_started.elapsed() < Duration::from_secs(10) {
-        match tunnel_exit_node::connect(m1_options(profile.config.clone())).await {
+        match tunnel_exit_node::connect(ConnectOptions::new(profile.config.clone())).await {
             Ok(mut candidate) => match timeout(REQUEST_TIMEOUT, candidate.wait_ready()).await {
                 Ok(Ok(_)) => {
                     fresh = Some(candidate);

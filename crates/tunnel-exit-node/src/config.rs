@@ -1,4 +1,4 @@
-//! Configuration owned by the runnable M1 client.
+//! Configuration owned by the runnable client.
 //!
 //! `tunnel_core::ClientConfig` is retained for the bootstrap `check-config`
 //! compatibility command.  A live connector uses [`RuntimeConfig`] instead:

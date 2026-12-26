@@ -31,7 +31,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    ClientError, ConnectConfig, ConnectOptions, M1_TRANSPORT_FAILURE_POLICY,
+    ClientError, ConnectConfig, ConnectOptions, TRANSPORT_FAILURE_POLICY,
     renewal::{self, RenewalError},
     supervisor_ipc::SupervisorStatus,
 };
@@ -1291,7 +1291,7 @@ impl ReconnectPolicy {
 }
 
 /// The `failure_policy` a `ready` or `stopped` event publishes. The library's
-/// [`M1_TRANSPORT_FAILURE_POLICY`] says "no automatic reconnect", which is
+/// [`TRANSPORT_FAILURE_POLICY`] says "no automatic reconnect", which is
 /// true of one `connect` call and was true of this binary before M6-C23; with
 /// the reconnect loop on it is not, so the event says what this process does.
 const RECONNECTING_FAILURE_POLICY: &str = "close control and data and require a fresh session; no retained replay; a retryable end is retried as a fresh session after bounded backoff";
@@ -1301,7 +1301,7 @@ impl ReconnectPolicy {
         if self.enabled {
             RECONNECTING_FAILURE_POLICY
         } else {
-            M1_TRANSPORT_FAILURE_POLICY
+            TRANSPORT_FAILURE_POLICY
         }
     }
 }
@@ -2177,7 +2177,6 @@ async fn run_one_session<S: StopSource, O: Observer>(
     let options = ConnectOptions {
         config: config.clone(),
         cancellation: cancellation.clone(),
-        profile: crate::TransportProfile::M2,
     };
     let hello_sent = AtomicBool::new(false);
     let connect = crate::connect_and_note_hello(options, handlers, &hello_sent);
