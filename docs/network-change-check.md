@@ -107,3 +107,19 @@ setting off said FAIL for both moves. Keep the output, `steps.jsonl` and the
 commit. `exit-node.log` holds device and session identifiers, so do not publish
 it. A single FAIL is a finding: write it down, and do not repeat the step until it
 passes.
+
+## What was tried without a Mac
+
+On 26 December the script ran against a real relay on Linux, one round for each
+transport. The machine got another address twice, and the exit node and the script
+were stopped together for 45 seconds.
+
+| Transport | `follow_network` | First move | Second move | After the stop |
+| --- | --- | ---: | ---: | ---: |
+| WebSocket | on | 6.4 s | 4.3 s | 0.6 s |
+| HTTP/2 | on | 6.6 s | 6.4 s | 0.9 s |
+| HTTP/3 | on | 0.0 s, no new session | 0.0 s, no new session | 0.9 s |
+| WebSocket | off | 32.0 s, FAIL | 31.3 s, FAIL | not run |
+
+A stopped program is not a sleep: on a Mac the program's own clock stands still
+too. Only the real check shows that.
