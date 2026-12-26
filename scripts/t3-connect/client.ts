@@ -372,8 +372,8 @@ const commands: Record<string, () => unknown> = {
 };
 
 const errors = await source("errors/index.ts");
-if (phone) {
-  // The app does this before its first screen.
+if (phone || command === "stay") {
+  // The app does this before its first screen, and an error's message needs it.
   await (await load(require.resolve("gt-i18n"))).initializeGT({ defaultLocale: "en" });
 }
 const answer = (result: unknown): never => {
