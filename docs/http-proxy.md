@@ -551,8 +551,25 @@ ownership and stream admission.
 
 Each export holds at most 64 idle sockets. When it has 64, the one that
 waited longest makes room for the next.
-An idle socket expires after two seconds. Its reuse lifetime ends at
-60 seconds or 8,192 completed requests. An in-flight request keeps its
+A socket stays idle for two seconds, or as long as the service says in
+`Keep-Alive: timeout=`, less one second, because a request that meets the
+service's own close is lost. A header that is doubled or isn't a whole number
+of seconds from 1 to a day counts as none. The owner can set the time for a
+service, from 0, which keeps none, to 60:
+
+```toml
+[exports."88888888-8888-4888-8888-888888888888".proxy]
+upstream = "https://orders.example.com"
+keep_idle_seconds = 30
+```
+
+A shorter time from the service still holds. Set it for a service that is far
+from the exit or uses HTTPS, and only below the service's own limit where the
+service doesn't say it. nginx keeps 75 seconds and says nothing by default.
+An older exit refuses to start with this setting.
+
+The reuse lifetime of a socket ends at 60 seconds or 8,192 completed
+requests. An in-flight request keeps its
 socket until the exchange ends. Missing or malformed scope, workload
 authorization translation, a close response, cancellation, early
 response during upload or an incomplete response prevent reuse.

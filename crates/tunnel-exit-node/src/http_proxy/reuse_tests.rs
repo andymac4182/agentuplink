@@ -68,6 +68,10 @@ async fn handle(socket: TcpStream, id: u8, count: Arc<AtomicUsize>) {
             "/reset" => return,
             "/close" => "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
             "/partial" | "/broken" => "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n",
+            "/says-5" => {
+                "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nKeep-Alive: timeout=5, max=9\r\n\r\n"
+            }
+            "/says-1" => "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nKeep-Alive: timeout=1\r\n\r\n",
             _ => "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n",
         };
         let mut bytes = response.as_bytes().to_vec();
@@ -208,6 +212,90 @@ async fn bound_is_shared_across_callers_and_the_age_limit_survives_refreshes() {
         socket(&export, get("/", Some(1))).await;
     }
     assert_ne!(socket(&export, get("/", Some(1))).await, 66);
+}
+
+#[test]
+fn a_service_says_how_long_and_the_setting_only_shortens_it() {
+    let keeps = |setting: Option<u8>, lines: &[&str]| {
+        let mut headers = HeaderMap::new();
+        for line in lines {
+            headers.append("keep-alive", HeaderValue::from_str(line).unwrap());
+        }
+        idle::keep_for(setting, &headers).as_secs()
+    };
+    for (line, seconds) in [
+        ("timeout=5", 4),
+        ("timeout=1", 0),
+        ("timeout=2", 1),
+        ("max=100, TimeOut = 15", 14),
+        ("timeout=61", 60),
+        ("timeout=75", 60),
+        ("timeout=86400", 60),
+        // Nothing that can be used.
+        ("", 2),
+        ("timeout", 2),
+        ("timeout=", 2),
+        ("timeout=0", 2),
+        ("timeout=-5", 2),
+        ("timeout=+5", 2),
+        ("timeout=5.5", 2),
+        ("timeout=\"5\"", 2),
+        ("timeout=5s", 2),
+        ("timeout=86401", 2),
+        ("timeout=99999999999999999999", 2),
+        ("timeout=5, timeout=50", 2),
+        ("timeout=5; max=9", 2),
+        ("xtimeout=9", 2),
+    ] {
+        assert_eq!(keeps(None, &[line]), seconds, "{line}");
+    }
+    assert_eq!(keeps(None, &[]), 2);
+    assert_eq!(keeps(None, &["timeout=5", "timeout=5"]), 2);
+    assert_eq!(keeps(Some(30), &[]), 30);
+    assert_eq!(keeps(Some(30), &["timeout=5"]), 4);
+    assert_eq!(keeps(Some(3), &["timeout=5"]), 3);
+    assert_eq!(keeps(Some(30), &["timeout=x"]), 30);
+    assert_eq!(keeps(Some(0), &["timeout=5"]), 0);
+}
+
+#[tokio::test]
+async fn a_connection_is_kept_as_long_as_the_service_or_the_owner_says() {
+    let server = Fixture::start().await;
+    let later = async |seconds| {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::time::resume();
+    };
+    let kept = async |setting, path, seconds| {
+        let export = HttpProxyConfig {
+            upstream: server.origin.clone(),
+            keep_idle_seconds: setting,
+            ..Default::default()
+        }
+        .export()
+        .unwrap();
+        let first = socket(&export, get(path, Some(1))).await;
+        later(seconds).await;
+        first == socket(&export, get(path, Some(1))).await
+    };
+    assert!(kept(None, "/", 1).await);
+    assert!(!kept(None, "/", 2).await);
+    assert!(kept(None, "/says-5", 3).await);
+    assert!(!kept(None, "/says-5", 4).await);
+    assert!(!kept(None, "/says-1", 0).await);
+    assert!(kept(Some(30), "/", 29).await);
+    assert!(!kept(Some(30), "/", 30).await);
+    assert!(!kept(Some(30), "/says-5", 4).await);
+    assert!(!kept(Some(0), "/", 0).await);
+    assert!(
+        HttpProxyConfig {
+            upstream: server.origin.clone(),
+            keep_idle_seconds: Some(61),
+            ..Default::default()
+        }
+        .validate()
+        .is_err()
+    );
 }
 
 #[tokio::test]
