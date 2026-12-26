@@ -216,6 +216,8 @@ service's place. `device_offline`, `service_unreachable`, `device_timeout` and
 `busy` are answers visitors got, by the `agent-uplink-error` they carried.
 `client_stalled` counts clients that lost their place to another while the
 service waited for them; many of them mean a device whose places are all taken.
+`place_taken_back` counts places that went to an app with a
+[ticket](sealed-crowds.md) for the same reason. More than a few mean a crowd.
 `sent_again` is no failure: the service had closed the connection without an
 answer, and the relay repeated a request that is safe to repeat. A rise in
 `service_unreachable` with devices connected points at the service behind them.
