@@ -206,7 +206,9 @@ fn proxy(from: &str, to: &str, delay: Duration) {
     let listener = std::net::TcpListener::bind(from).unwrap();
     for near in listener.incoming() {
         let near = near.unwrap();
-        let far = std::net::TcpStream::connect(to).unwrap();
+        let Ok(far) = std::net::TcpStream::connect(to) else {
+            continue;
+        };
         near.set_nodelay(true).unwrap();
         far.set_nodelay(true).unwrap();
         let (mut near_read, mut far_write) = (near.try_clone().unwrap(), far.try_clone().unwrap());

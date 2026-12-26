@@ -865,13 +865,13 @@ impl RunBinding {
 pub(super) struct LaneGroup {
     loss_generation: AtomicU64,
     binding: RunBinding,
-    went_back: AtomicU64,
+    went_back: watch::Sender<u64>,
 }
 
 impl LaneGroup {
     /// How often a lane went back to redis-rs by itself.
-    pub(super) fn went_back(&self) -> u64 {
-        self.went_back.load(Ordering::Relaxed)
+    pub(super) fn went_back(&self) -> watch::Receiver<u64> {
+        self.went_back.subscribe()
     }
 
     pub(super) fn binding(&self) -> &RunBinding {
@@ -1201,7 +1201,7 @@ impl LaneActor {
     fn go_back(&mut self) {
         if let (Connector::Transport(_), Connector::RedisRs(_)) = (&self.connector, &self.home) {
             self.connector = self.home.clone();
-            self.group.went_back.fetch_add(1, Ordering::Relaxed);
+            self.group.went_back.send_modify(|times| *times += 1);
         }
     }
 
@@ -4060,7 +4060,7 @@ mod tests {
             discover_the_loss(Over::Transport, &lane, "severed lane").await;
             ping(&lane).await.expect("connects again");
             assert!(on_the_transport().await);
-            assert_eq!(group.went_back(), round - 1);
+            assert_eq!(*group.went_back().borrow(), round - 1);
 
             server.script_reply.send_replace(Some(b"?what\r\n"));
             let error = write().await.expect_err("unreadable");
@@ -4071,7 +4071,7 @@ mod tests {
             server.script_reply.send_replace(None);
             write().await.expect("redis-rs");
             assert!(!on_the_transport().await);
-            assert_eq!(group.went_back(), round);
+            assert_eq!(*group.went_back().borrow(), round);
         }
         server.shutdown().await;
     }

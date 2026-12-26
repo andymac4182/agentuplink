@@ -307,7 +307,8 @@ pub enum RedisRunRebind {
 ///
 /// The lane for everything else stays with redis-rs: it runs transactions,
 /// which a shared connection of the transport refuses.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum RedisTransport {
     #[default]
     Off,
@@ -742,7 +743,7 @@ impl RedisCatalog {
     /// because an answer could not be read.  It stays there until
     /// [`Self::use_transport`] is called again.
     #[must_use]
-    pub fn lanes_gone_back(&self) -> u64 {
+    pub fn lanes_gone_back(&self) -> tokio::sync::watch::Receiver<u64> {
         self.lane_group.went_back()
     }
 

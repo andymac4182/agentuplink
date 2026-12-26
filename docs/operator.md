@@ -888,6 +888,29 @@ name took about 2 seconds. Before M6-C73 the connection budget was redis-rs's
 one-second default, so that lookup alone failed `activate-first-incarnation`
 with `stage=connection_establishment class=timeout`.
 
+<a id="redis-transport"></a>
+#### The client that talks to Redis (REDIS-01)
+
+`redis_transport`, a top-level key, decides which of the relay's connections to
+Redis go over the workspace's own client,
+[`redis-transport`](../crates/redis-transport/README.md), in place of redis-rs:
+
+- `"off"`, the same as no key: none.
+- `"maintenance"`: the two that renew owners and check devices.
+- `"authorization"`: those, and the four that authorize.
+
+**Leave it off for now.** It is being compared, see the
+[plan](redis-transport-switch.md). Redis holds the same data either way, and
+the relays of a cluster can differ.
+
+To change it while the relay serves, edit the key and send `SIGHUP`. No device
+is disconnected and no call fails for it. The relay logs `Redis transport in
+use: maintenance`. If a new connection isn't good, those that have none stay as
+they were and the line says so. An answer that the new client can't read ends
+that connection, the one that takes its place is redis-rs's again, and the
+relay logs it. Without `[cluster]`, put the key in the file before the start,
+even as `"off"`: otherwise `SIGHUP` ends the relay, as it always has.
+
 ### 2.5 Day-2 catalog changes: more users and devices, grants, revocation
 
 `provision-catalog` runs once per namespace. After that, the day-2
@@ -1692,7 +1715,9 @@ workflow and its publication gap.
 
    A refusal names why (`peer rekey refused: ...`) and changes nothing.
    `SIGHUP` on a relay with no `peer_tls_next_*` configured logs that and
-   changes nothing. A relay without `[cluster]` does not handle `SIGHUP`.
+   changes nothing. A relay without `[cluster]` handles `SIGHUP` only if its
+   configuration has [`redis_transport`](#redis-transport), and every relay that
+   handles it reads that key again too.
    A relay embedded in a Node server installs no signal handler; its host
    calls `relay.reloadPeerKeys()`, which runs this same step and returns the
    digest ([embedding.md](embedding.md#rotating-the-peer-key)).
@@ -1794,7 +1819,7 @@ Every setting follows from how the binaries stop and reconnect
 
 A non-cluster `serve` stopped while serving, with a device connected,
 printed its `stopping` and `stopped` lines and exited `0` for both SIGTERM
-and SIGINT (dogfood run; M6-C60). SIGHUP is not handled by `connect` or by a non-cluster `serve`; a cluster `serve` handles it only to stage a configured successor peer identity (section 3.4). Neither binary reloads its configuration.
+and SIGINT (dogfood run; M6-C60). SIGHUP is not handled by `connect`, nor by a non-cluster `serve` without [`redis_transport`](#redis-transport); a cluster `serve` handles it only to stage a configured successor peer identity (section 3.4) and to read `redis_transport` again. Neither binary reloads the rest of its configuration.
 runtime.md lists what is measured and what is not; in short, the handshake,
 startup and backoff phases, a live stop and a reconnect across a relay
 restart are measured on the real binaries, the second-signal and bound logic

@@ -26,6 +26,7 @@ import datetime
 import json
 import os
 from pathlib import Path
+import re
 import resource
 import shutil
 import signal
@@ -62,12 +63,15 @@ def arguments():
                         help="end one process with all its exits at once, as when a network goes")
     parser.add_argument("--restart-seconds", type=int, default=600)
     parser.add_argument("--faults", default="", help="after the calls, one after another, like "
-                        "redis-pause:2,redis-restart,redis-full:3,redis-cut,relay-pause:5,revoke:20,revoke-many:500")
+                        "redis-pause:2,redis-restart,redis-full:3,redis-cut,relay-pause:5,revoke:20,revoke-many:500,"
+                        "redis-transport:maintenance")
     parser.add_argument("--revoke-with", type=Path, help="another release's tunnel-relay to revoke with")
     parser.add_argument("--settings", default="", help="lines for the top of the relay's configuration")
     parser.add_argument("--relay", type=Path, default=ROOT / "target/release/tunnel-relay")
     parser.add_argument("--program", type=Path, default=ROOT / "target/release/examples/relay_fleet")
     parser.add_argument("--saves", type=Path, help="scripts/count-saves.c, built: counts Redis's disk saves")
+    parser.add_argument("--redis-through", default="", help="a program between the relay and Redis, like "
+                        "'speed proxy {listen} {redis} 2' for one that is 2 ms away")
     parser.add_argument("--save-ms", type=float, default=0, help="with --saves: what a save takes at least")
     parser.add_argument("--out", type=Path, help="also write the lines here")
     parser.add_argument("--log", type=Path, help="keep what the programs print here")
@@ -133,6 +137,14 @@ class Fleet:
         counts = [word for kind in KINDS for word in (f"--{kind}", str(getattr(self.options, kind)))]
         self.run("prepare", "--step", "catalog", *counts)
         self.report("prepared", seconds=round(time.monotonic() - started, 1))
+        if self.options.redis_through:
+            config = self.directory / "relay.toml"
+            text = config.read_text()
+            redis = re.search(r"rediss://[^\n\"]*?([\w.]+:\d+)/", text)[1]
+            with socket.create_server(("127.0.0.1", 0)) as free:
+                listen = f"127.0.0.1:{free.getsockname()[1]}"
+            self.spawn("through", self.options.redis_through.format(listen=listen, redis=redis).split())
+            config.write_text(text.replace(redis, f"{redis.split(':')[0]}:{listen.split(':')[1]}"))
         self.origin = self.spawn("origin", self.program("origin"))
         self.start_relay()
 
@@ -324,6 +336,8 @@ class Fleet:
     def fault(self, what):
         """Something goes wrong. How many exits notice, and when are all back?"""
         name, _, amount = what.partition(":")
+        if name == "redis-transport":
+            return self.change_transport(amount)
         amount = float(amount or 1)
         before, counted, started = self.snapshot(), self.counts(), time.monotonic()
         more = {}
@@ -367,6 +381,32 @@ class Fleet:
         after = self.counts()
         self.report("fault", what=what, lost=after["losses"] - counted["losses"], lowest=lowest, target=target,
                     ready=after["ready"], seconds=round(time.monotonic() - started, 1), **more,
+                    **self.compare(before, self.snapshot()))
+
+    def change_transport(self, which):
+        """Change the setting in the running relay, there and back ten times, under calls."""
+        path = self.directory / "relay.toml"
+        original = path.read_text()
+        lines = [line for line in original.splitlines(True) if not line.startswith("redis_transport")]
+        if len(lines) == len(original.splitlines()):
+            raise SystemExit("redis-transport needs --settings 'redis_transport = \"off\"'")
+        before, counted = self.snapshot(), self.counts()
+        words = [word for kind in KINDS for word in (f"--{kind}", counted.get(kind, 0))]
+        calls = subprocess.Popen([str(it) for it in self.program(
+            "call", *words, "--rate", 500, "--up", 256, "--down", 256, "--seconds", self.options.call_seconds,
+            "--callers", self.options.callers)], stdout=subprocess.PIPE, text=True)
+        log = self.logs / "relay.log"
+        since, asked = log.stat().st_size, 0
+        for each in ([which, "off"] * 10 + [which]):
+            time.sleep(self.options.call_seconds / 25)
+            path.write_text(f'redis_transport = "{each}"\n' + "".join(lines))
+            self.relay.send_signal(signal.SIGHUP)
+            asked += 1
+        result = json.loads(calls.communicate()[0])
+        changed = log.read_bytes()[since:].decode(errors="replace").count("Redis transport in use")
+        after = self.counts()
+        self.report("transport", which=which, signals=asked, changed=changed, **result,
+                    lost=after["losses"] - counted["losses"], ready=after["ready"],
                     **self.compare(before, self.snapshot()))
 
     def devices(self, count):
