@@ -71,6 +71,10 @@ Resources:
         InstanceType: t4g.nano
         MetadataOptions: { HttpTokens: required, InstanceMetadataTags: enabled }
         InstanceInitiatedShutdownBehavior: terminate
+        # How trial.sh sees at the end that no disk is left.
+        TagSpecifications:
+          - ResourceType: volume
+            Tags: [{ Key: Trial, Value: front-trial }]
         NetworkInterfaces:
           - DeviceIndex: 0
             AssociatePublicIpAddress: true
@@ -81,8 +85,10 @@ Resources:
             #!/bin/sh
             set -eu
             test "${LetsEncryptTerms}" = accepted
-            # Gone by tomorrow, also if nobody deletes the stack.
-            shutdown -h +720
+            # Gone after six hours, also if nobody deletes the stack.  The
+            # console output shows the time.
+            shutdown -h +360
+            shutdown --show || true
             metadata=http://169.254.169.254/latest
             token=$(curl -fsS -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 300' "$metadata/api/token")
             shard=$(curl -fsS -H "X-aws-ec2-metadata-token: $token" "$metadata/meta-data/tags/instance/Shard")
@@ -93,11 +99,13 @@ Resources:
             echo "${SourceSha256}  /root/trial.py" | sha256sum -c
             echo "${OriginClientCa}" | base64 -d >/root/ca.pem
             # The record for this host is made after the host.
-            for attempt in 1 2 3 4 5; do
+            for attempt in 1 2 3 4; do
                 sleep 60
                 certbot certonly --standalone --non-interactive --agree-tos \
                     --register-unsafely-without-email -d "$name" && break
             done
+            # The certificate stays good without the account that asked for it.
+            certbot unregister --non-interactive && echo "trial: certificate account closed"
             exec python3 -I /root/trial.py shard --name "$shard" --client-ca /root/ca.pem \
                 --chain "/etc/letsencrypt/live/$name/fullchain.pem" \
                 --key "/etc/letsencrypt/live/$name/privkey.pem"

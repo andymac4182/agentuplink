@@ -3,6 +3,8 @@
 import asyncio
 import contextlib
 import io
+import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -107,6 +109,109 @@ class Trial(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(code, 1)
         self.assertNotIn("ok  ", said)
+
+
+ZONE = "Z0TRIAL"
+TENANT = {
+    "ETag": "E1",
+    "DistributionTenant": {
+        "Id": "dt_1", "DistributionId": "D1", "Name": "andy", "ConnectionGroupId": "cg_1", "Enabled": True,
+        "Domains": [{"Domain": "andy.front-trial.agentuplink.dev", "Status": "active"}],
+        "Customizations": {"Certificate": {"Arn": "arn:c"}},
+        "Parameters": [{"Name": "shard", "Value": "one"}],
+    },
+}
+
+
+def record(kind, name, value):
+    return {"Name": name, "Type": kind, "TTL": 300, "ResourceRecords": [{"Value": value}]}
+
+
+class Steps(unittest.TestCase):
+    """trial.sh against a program that stands in for the AWS CLI."""
+
+    def setUp(self):
+        held = tempfile.TemporaryDirectory()
+        self.addCleanup(held.cleanup)
+        self.at = pathlib.Path(held.name)
+        self.state = self.at / "state"
+        self.state.mkdir()
+        for name, value in (("zone", ZONE), ("tenant", "dt_1"), ("client-arn", "arn:client")):
+            (self.state / name).write_text(value)
+        aws = self.at / "aws"
+        aws.write_text(
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys\n"
+            f"at = pathlib.Path({str(self.at)!r})\n"
+            "said = sys.argv[1:]\n"
+            "for word in said:\n"
+            "    if word.startswith('file://'):\n"
+            "        said.append(pathlib.Path(word[7:]).read_text())\n"
+            "        break\n"
+            "with open(at / 'calls', 'a') as calls: calls.write(json.dumps(said) + '\\n')\n"
+            "answer = json.loads((at / 'answers').read_text()).get(' '.join(said[:2]), '')\n"
+            "if answer == 'refused': sys.exit(254)\n"
+            "print(answer)\n"
+        )
+        aws.chmod(0o755)
+
+    def run_step(self, *step, **answers):
+        answers = {name.replace("__", " ").replace("_", "-"): given for name, given in answers.items()}
+        (self.at / "answers").write_text(json.dumps(answers))
+        (self.at / "calls").write_text("")
+        script = pathlib.Path(__file__).with_name("trial.sh")
+        environment = {**os.environ, "PATH": f"{self.at}:{os.environ['PATH']}", "TRIAL_STATE": str(self.state)}
+        done = subprocess.run(["sh", str(script), *step], env=environment, capture_output=True, text=True)
+        calls = [json.loads(line) for line in (self.at / "calls").read_text().splitlines()]
+        return done, calls
+
+    def test_a_move_says_again_all_that_the_tenant_had(self):
+        done, calls = self.run_step("move", "two", cloudfront__get_distribution_tenant=json.dumps(TENANT))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(calls[-1][:2], ["cloudfront", "update-distribution-tenant"])
+        self.assertEqual(
+            json.loads(calls[-1][-1]),
+            {
+                "Id": "dt_1", "DistributionId": "D1", "ConnectionGroupId": "cg_1", "Enabled": True,
+                "Domains": [{"Domain": "andy.front-trial.agentuplink.dev"}],
+                "Customizations": {"Certificate": {"Arn": "arn:c"}},
+                "Parameters": [{"Name": "shard", "Value": "two"}], "IfMatch": "E1",
+            },
+        )
+
+    def test_starting_needs_the_terms(self):
+        done, calls = self.run_step("start")
+        self.assertEqual((done.returncode, calls), (1, []))
+
+    def test_the_end_deletes_the_trials_records_alone(self):
+        ours = record("CNAME", "_a.andy.front-trial.agentuplink.dev.", "_b.x.acm-validations.aws.")
+        others = [
+            record("CNAME", "_a.t3.agentuplink.dev.", "_b.x.acm-validations.aws."),
+            record("A", "demo.agentuplink.dev.", "192.0.2.1"),
+            record("CNAME", "mac.front-trial.agentuplink.dev.", "d1.cloudfront.net."),
+            {"Name": "agentuplink.dev.", "Type": "NS", "TTL": 1, "ResourceRecords": []},
+        ]
+        zone = json.dumps({"ResourceRecordSets": [ours, *others]})
+        done, calls = self.run_step("end", route53__list_resource_record_sets=zone)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        deleted = [call[3] for call in calls if call[1] == "delete-stack"]
+        self.assertEqual(deleted, ["front-trial-andy", "front-trial", "front-trial-shards"])
+        [batch] = [json.loads(call[-1]) for call in calls if call[1] == "change-resource-record-sets"]
+        self.assertEqual(batch, {"Changes": [{"Action": "DELETE", "ResourceRecordSet": ours}]})
+        [certificate] = [call for call in calls if call[1] == "delete-certificate"]
+        self.assertEqual(certificate[-1], "arn:client")
+
+    def test_gone_only_when_every_answer_is_nothing(self):
+        done, _ = self.run_step("gone", acm__list_certificates="refused")
+        self.assertEqual(done.returncode, 1, done.stdout)
+        done, _ = self.run_step("gone", cloudfront__list_distribution_tenants="tenant\tdt_1\tandy")
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn("dt_1", done.stderr)
+        self.assertTrue(self.state.exists())
+        done, calls = self.run_step("gone", cloudfront__list_distributions="None")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(len(calls), 8)
+        self.assertFalse(self.state.exists())
 
 
 if __name__ == "__main__":

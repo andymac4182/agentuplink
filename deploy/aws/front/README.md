@@ -2,7 +2,7 @@
 
 CloudFront in front of [shards](../../../docs/shards.md), so that a customer's
 name says nothing about the shard and stays when they move to another one.
-Nothing here has run on AWS yet. [The trial](#the-trial) is what to do first.
+Nothing here has run on AWS yet. [The trial](../../../docs/cloudfront-saas-trial.md) is what to do first.
 
 ```text
 andy.t3.example.com ──────> CloudFront: andy is on syd1 ──> origin.syd1.shards.example.com
@@ -56,79 +56,8 @@ AWS's pages do not say three things that all of this rests on. The trial asks:
 | Does it show the shard its client certificate? | The shards need another way to know CloudFront, such as a secret header. |
 | How long until a customer who moved is answered by the new shard everywhere? | It is the length of a move's stop. Many minutes would mean moving at night. |
 
-It uses names that nothing else uses, touches neither the demo nor
-`t3.agentuplink.dev`, and holds nobody's data. **It costs under $1**: two `t4g.nano`
-hosts with a disk and a public address are about $0.02 an hour together, and they end
-themselves after 12 hours. The distribution, one tenant, the certificates and the
-DNS records cost nothing for so little.
-
-Whoever runs it accepts the terms of Let's Encrypt for two names, with the parameter
-`LetsEncryptTerms`. On the operator machine, in a checkout of `main`:
-
-```sh
-export AWS_REGION=us-east-1
-ZONE=...                                  # the hosted zone of agentuplink.dev
-PUBLIC=front-trial.agentuplink.dev
-SHARDS=shards-trial.agentuplink.dev
-output() { aws cloudformation describe-stacks --stack-name "$1" \
-  --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text; }
-deploy() { stack=$1; file=$2; shift 2; aws cloudformation deploy --stack-name "$stack" \
-  --template-file "deploy/aws/front/$file" --parameter-overrides "HostedZoneId=$ZONE" "$@"; }
-
-# 1. A client key for the trial alone.  Prints the two values used below.
-sh deploy/aws/t3-origin.sh
-ORIGIN_CLIENT_ARN=...  T3_ORIGIN_CA=...
-
-# 2. Two stand-in shards.  About five minutes until they have certificates.
-VPC=$(aws ec2 describe-vpcs --filters Name=is-default,Values=true \
-  --query 'Vpcs[0].VpcId' --output text)
-SUBNET=$(aws ec2 describe-subnets --filters "Name=vpc-id,Values=$VPC" \
-  Name=default-for-az,Values=true --query 'Subnets[0].SubnetId' --output text)
-LIST=$(aws ec2 describe-managed-prefix-lists --filters \
-  Name=prefix-list-name,Values=com.amazonaws.global.cloudfront.origin-facing \
-  --query 'PrefixLists[0].PrefixListId' --output text)
-deploy front-trial-shards trial.yaml "VpcId=$VPC" "SubnetId=$SUBNET" \
-  "ShardDomain=$SHARDS" "CloudFrontPrefixListId=$LIST" "OriginClientCa=$T3_ORIGIN_CA" \
-  "SourceCommit=$(git rev-parse HEAD)" \
-  "SourceSha256=$(openssl dgst -sha256 -r deploy/aws/front/trial.py | cut -d' ' -f1)" \
-  LetsEncryptTerms=accepted
-
-# 3. The front, and a customer on the first shard.  Note how long the second takes.
-deploy front-trial front.yaml "PublicDomain=$PUBLIC" "ShardDomain=$SHARDS" \
-  "OriginClientCertificateArn=$ORIGIN_CLIENT_ARN"
-customer() { deploy front-trial-andy customer.yaml "Host=andy.$PUBLIC" "Shard=$1" \
-  "DistributionId=$(output front-trial DistributionId)" \
-  "ConnectionGroupId=$(output front-trial ConnectionGroupId)" \
-  "RoutingEndpoint=$(output front-trial RoutingEndpoint)"; }
-time customer one
-
-# 4. The first two questions, for a customer's name and a machine's.
-python3 deploy/aws/front/trial.py ask "andy.$PUBLIC" "mac.andy.$PUBLIC"
-
-# 5. The third one, both ways.
-tenant=$(output front-trial-andy TenantId)
-move() { python3 deploy/aws/front/trial.py switch "mac.andy.$PUBLIC" --to "$1" -- \
-  sh -c 'aws cloudfront update-distribution-tenant --id "$1" --parameters "Name=shard,Value=$2" \
-    --if-match "$(aws cloudfront get-distribution-tenant --identifier "$1" --query ETag --output text)"' \
-  move "$tenant" "$1"; }
-move two
-move one
-```
-
-`switch` measures from one place. Run it from a second one as well, such as a phone's
-connection, because each of CloudFront's locations changes by itself.
-
-Afterwards, the same day:
-
-```sh
-for stack in front-trial-andy front-trial front-trial-shards; do
-  aws cloudformation delete-stack --stack-name "$stack"
-  aws cloudformation wait stack-delete-complete --stack-name "$stack"
-done
-aws acm delete-certificate --certificate-arn "$ORIGIN_CLIENT_ARN"
-```
-
-ACM's validation records stay in the zone; delete the two below `front-trial`.
+[Its steps](../../../docs/cloudfront-saas-trial.md) are one script, `trial.sh`. It costs well
+under $1, touches neither the demo nor `t3.agentuplink.dev`, and removes everything at the end.
 
 ## The front itself
 

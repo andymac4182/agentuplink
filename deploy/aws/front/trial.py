@@ -226,6 +226,40 @@ async def switch(options):
     return 0
 
 
+# What trial.sh gives AWS.  An update may turn off what it leaves out, so it says
+# again all that the tenant had.
+
+
+def moved(options):
+    answer = json.load(sys.stdin)
+    was = answer["DistributionTenant"]
+    kept = ("Id", "DistributionId", "Customizations", "ConnectionGroupId")
+    update = {key: was[key] for key in kept if was.get(key)}
+    update["Domains"] = [{"Domain": each["Domain"]} for each in was["Domains"]]
+    update["Enabled"] = was["Enabled"]
+    update["Parameters"] = [{"Name": "shard", "Value": options.shard}]
+    json.dump({**update, "IfMatch": answer["ETag"]}, sys.stdout)
+    return 0
+
+
+def validations(options):
+    """Delete ACM's own records below the trial's domain, and no others."""
+    records = json.load(sys.stdin)["ResourceRecordSets"]
+    ending = f".{options.domain}."
+    found = [
+        each
+        for each in records
+        if each["Type"] == "CNAME"
+        and each["Name"].startswith("_")
+        and each["Name"].endswith(ending)
+        and all(value["Value"].endswith(".acm-validations.aws.") for value in each["ResourceRecords"])
+    ]
+    changes = [{"Action": "DELETE", "ResourceRecordSet": each} for each in found]
+    if changes:
+        json.dump({"Changes": changes}, sys.stdout)
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -248,7 +282,12 @@ def main():
     for each in (of, to):
         each.add_argument("--connect", metavar="HOST:PORT", help="ask there, not the DNS")
         each.add_argument("--ca", help="trust this authority alone")
+    commands.add_parser("moved").add_argument("shard")
+    commands.add_parser("validations").add_argument("domain")
     options = parser.parse_args()
+    plain = {"moved": moved, "validations": validations}
+    if options.action in plain:
+        return plain[options.action](options)
     return asyncio.run({"shard": shard, "ask": ask, "switch": switch}[options.action](options))
 
 
