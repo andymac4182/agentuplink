@@ -49,13 +49,12 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tunnel_http_bridge::{
-    Addressed, BridgeConfig, CarrierClosed, CarrierEvent, CarrierReader, CarrierWriter,
-    ChannelBody, ExchangeReport, Execution, FrameSender, GatewayError, HANDOFF_CAPACITY,
-    InboundEnd, Origin, OutboundEnd, Outcome, PauseController, PauseSignal, PendingHead,
-    PlainBodies, Profile, QueueStats, ResetDetail, ResetNotifier, ResetSignal, SignaledReset,
-    begin_paused, channel,
-    detail_from_reason, detail_from_status, gateway_status, pump_inbound, pump_outbound,
-    rejection_response, reset_reason_for, reset_signal_pair,
+    Addressed, BodyZstdAnswer, BridgeConfig, CarrierClosed, CarrierEvent, CarrierReader,
+    CarrierWriter, ChannelBody, ExchangeReport, Execution, FrameSender, GatewayError,
+    HANDOFF_CAPACITY, InboundEnd, Origin, OutboundEnd, Outcome, PauseController, PauseSignal,
+    PendingHead, PlainBodies, Profile, QueueStats, ResetDetail, ResetNotifier, ResetSignal,
+    SignaledReset, begin_paused, channel, detail_from_reason, detail_from_status, gateway_status,
+    pump_inbound, pump_outbound, rejection_response, reset_reason_for, reset_signal_pair,
 };
 use tunnel_http_forward::HttpErrorCode;
 use tunnel_protocol::{ResultDetail, reset_reason};
@@ -3385,7 +3384,7 @@ async fn http_forward_route_inner(
         exchange_deadline,
     } = prepared;
     let write_mode = ActorWriteMode::for_request(is_http_proxy, declared);
-    let request = http::Request::from_parts(parts, body);
+    let mut request = http::Request::from_parts(parts, body);
     let diagnostics = state.handle.http_forward_diagnostics().clone();
 
     match opened {
@@ -3411,6 +3410,7 @@ async fn http_forward_route_inner(
                         exchange,
                         answer_by,
                         fault,
+                        asked_body_zstd,
                     } = *unanswered;
                     let (send, recv) = exchange.split();
                     let (tell, answer) = tokio::sync::oneshot::channel();
@@ -3418,6 +3418,9 @@ async fn http_forward_route_inner(
                         answer_by,
                         handle: state.handle.clone(),
                         fault,
+                        asked_body_zstd,
+                        request_id: request_id.clone(),
+                        body_zstd: body_zstd.clone(),
                         tell,
                     }));
                     let recv = OwnerRecv {
@@ -3443,10 +3446,11 @@ async fn http_forward_route_inner(
             let owner_refusal = hop.open_refusal_handle();
             let outbound = tokio::spawn(pump_outbound(to_device_rx, hop_writer));
             let inbound = tokio::spawn(pump_inbound(hop_reader, from_device_tx));
+            request.extensions_mut().insert(body_zstd.clone());
             let (exchange, mut head) = begin_paused(
                 request,
                 export.profile,
-                config.with_body_zstd(body_zstd),
+                config.with_body_zstd(body_zstd.get() != Some(false)),
                 to_device_tx,
                 from_device_rx,
                 owner_freeze,
@@ -3491,7 +3495,7 @@ async fn http_forward_route_inner(
                     &response_handoff,
                     &body_stats,
                     report,
-                    body_zstd,
+                    body_zstd.agreed(),
                 )
                 .await;
             });
@@ -3946,6 +3950,10 @@ struct PendingAnswer {
     answer_by: tokio::time::Instant,
     handle: RelayHandle,
     fault: PeerFaultObserver,
+    asked_body_zstd: bool,
+    request_id: String,
+    /// Told before any response bytes are read.
+    body_zstd: BodyZstdAnswer,
     tell: tokio::sync::oneshot::Sender<Option<EarlyRefusal>>,
 }
 
@@ -3982,7 +3990,16 @@ impl PeerRecvHalf for OwnerRecv {
         let answer_by = pending.answer_by.min(deadline);
         let head = tokio::time::timeout_at(answer_by, self.recv.accept_response()).await;
         let (next, unanswered) = match head {
-            Ok(Ok(_)) => (OwnerAnswer::Admitted, None),
+            Ok(Ok(response)) => {
+                open_retry::tell_body_zstd(
+                    &pending.handle,
+                    pending.asked_body_zstd,
+                    &response,
+                    &pending.request_id,
+                    &pending.body_zstd,
+                );
+                (OwnerAnswer::Admitted, None)
+            }
             Ok(Err(error)) => (OwnerAnswer::Refused, Some(Unanswered::Refused(error))),
             Err(_) => (OwnerAnswer::Refused, Some(Unanswered::Late)),
         };
