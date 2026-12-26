@@ -23,7 +23,7 @@ pub type Outcome<T = ()> = Result<T, String>;
 
 const USAGE: &str = "exit_groups [--relays 3] [--exits 3 (the nth at relay n mod relays)] \
 [--transport websocket|masque|masque-h2] [--peer-delay-us 0] [--redis-delay-us 0] (each one way) \
-[--relay-settings TOML] [--websockets 1] \
+[--relay-settings TOML] [--websockets 1] [--services 1] \
 [--binaries target/release] \
 [--old 0 --old-binaries target/release] (the first relays, without those settings) \
 [--directory NEW_DIRECTORY] --cases \"CASE;CASE\"
@@ -36,7 +36,10 @@ A case is name=value pairs with commas between them:
   up=0 down=256               bytes of the bodies
   seconds=5
   ms=5 or ms=5:5:50           what each exit's service works on a call
+  other=50                    the same for the exits' other service, which every
+                              second call is to, with --services 2
   places=0 or places=8:8:8    how many calls it works on at once, 0 for any
+  other_places=0              the same for the exits' other service, else as places
   fault=-:error:closes:silent how it fails
   patience=20                 seconds that a caller waits for an answer
   sockets=0                   WebSockets to the group beside the calls
@@ -58,6 +61,7 @@ pub struct Options {
     peer_delay: Duration,
     redis_delay: Duration,
     websockets: bool,
+    services: usize,
     group: Uuid,
     cases: Vec<BTreeMap<String, String>>,
 }
@@ -102,6 +106,7 @@ impl Options {
             peer_delay: Duration::from_micros(number(take("--peer-delay-us", "0"))? as u64),
             redis_delay: Duration::from_micros(number(take("--redis-delay-us", "0"))? as u64),
             websockets: take("--websockets", "0") != "0",
+            services: if take("--services", "1") == "2" { 2 } else { 1 },
             group: Uuid::new_v4(),
         };
         if given.is_empty() && options.relays > 0 && options.exits > 0 && !options.cases.is_empty()
@@ -265,10 +270,28 @@ pub async fn run() -> Outcome {
     for number in 0..options.exits {
         origins.push(Origin::start(number).await?);
     }
+    let mut others = Vec::new();
+    for number in 0..if options.services > 1 {
+        options.exits
+    } else {
+        0
+    } {
+        others.push(Origin::start(number).await?);
+    }
     let ports: Vec<_> = origins.iter().map(|it| it.port).collect();
+    let more: Vec<_> = others.iter().map(|it| it.port).collect();
     // The nth exit connects straight to relay n mod relays, and stays there.
     let devices: Vec<_> = group.relays.iter().map(|it| it.device.port()).collect();
-    let exits = exits::register(&shared, &group, &options, &ports, &devices, options.exits).await?;
+    let exits = exits::register(
+        &shared,
+        &group,
+        &options,
+        &ports,
+        &more,
+        &devices,
+        options.exits,
+    )
+    .await?;
     let stops: Vec<_> = exits.iter().map(|_| CancellationToken::new()).collect();
     for (exit, stop) in exits.iter().zip(&stops) {
         tokio::spawn(Arc::clone(exit).run(start, stop.clone()));
@@ -291,6 +314,7 @@ pub async fn run() -> Outcome {
             options: &options,
             case,
             origins: &origins,
+            others: &others,
             exits: &exits,
             stops: &stops,
             tls: tls.clone(),
@@ -350,6 +374,7 @@ struct Case<'a> {
     options: &'a Options,
     case: &'a BTreeMap<String, String>,
     origins: &'a [Arc<Origin>],
+    others: &'a [Arc<Origin>],
     exits: &'a [Arc<Exit>],
     stops: &'a [CancellationToken],
     tls: Arc<rustls::ClientConfig>,
@@ -426,6 +451,20 @@ impl Case<'_> {
             });
             origin.most.store(0, Relaxed);
         }
+        for (n, (origin, ms)) in self
+            .others
+            .iter()
+            .zip(self.each("other", "0", count))
+            .enumerate()
+        {
+            let ms: f64 = ms.parse().map_err(|_| bad("other"))?;
+            let places = self.get("other_places", &places[n]);
+            origin.behave(Manner {
+                micros: (ms * 1_000.0) as u64,
+                width: places.parse().map_err(|_| bad("other_places"))?,
+                fault: Fault::None,
+            });
+        }
         let ask = Ask {
             to: match self.get("to", "group") {
                 "group" => To::Group,
@@ -453,6 +492,7 @@ impl Case<'_> {
             relays: self.options.relays,
             group: self.options.group,
             service: group.service,
+            other: (!self.others.is_empty()).then_some(group.other),
             token: group.token.clone(),
             tls: self.tls.clone(),
             samples,
@@ -547,6 +587,15 @@ impl Case<'_> {
             }
         }
         let mut result = self.summary(&calls, seconds, &before, &after);
+        // Shows a moment in which everything stood still.
+        let mut slowest = vec![0; seconds as usize * 4];
+        for call in &calls {
+            let part = call.offered.duration_since(measured).as_millis() / 250;
+            if let Some(slowest) = slowest.get_mut(part as usize) {
+                *slowest = call.micros.div_ceil(1_000).max(*slowest);
+            }
+        }
+        result["slowest_ms_each_quarter_second"] = json!(slowest);
         if let Some(renewals) = renewals {
             let (delays, failed) = renewals.await.map_err(|error| error.to_string())??;
             result["renewals"] =
@@ -605,6 +654,18 @@ impl Case<'_> {
             let of = |usage: &Usage| usage.commands.get(name).map_or(0, part);
             (of(after) - of(before)) as f64 / units
         };
+        // Each kind of command: how many, and Redis's microseconds for them.
+        let commands: BTreeMap<_, _> = after
+            .commands
+            .keys()
+            .map(|name| {
+                (
+                    name,
+                    [more(name, |it| it.0), more(name, |it| it.1)].map(round),
+                )
+            })
+            .filter(|(_, [count, _])| *count > 0.0)
+            .collect();
         let scripts = more("evalsha", |it| it.0) + more("eval", |it| it.0);
         let script_us = more("evalsha", |it| it.1) + more("eval", |it| it.1);
         json!({
@@ -612,6 +673,12 @@ impl Case<'_> {
             "calls": calls.len(), "good": good.len(), "failed": failed,
             "per_second": round(good.len() as f64 / seconds as f64),
             "ms": spread(good.iter().map(|it| it.micros).collect()),
+            "ms_of_other": spread(
+                good.iter().filter(|it| it.other).map(|it| it.micros).collect(),
+            ),
+            "ms_of_first": spread(
+                good.iter().filter(|it| !it.other).map(|it| it.micros).collect(),
+            ),
             "crossed": round(crossed.len() as f64 / (crossed.len() + stayed.len()).max(1) as f64),
             "ms_stayed": spread(stayed), "ms_crossed": spread(crossed),
             "at_exits": at_exits,
@@ -619,7 +686,7 @@ impl Case<'_> {
             "relay_us_each_call": relay_us,
             "relays_us": round(relay_us.iter().sum::<f64>()),
             "redis_us": round((after.redis - before.redis) * 1e6 / units),
-            "scripts": round(scripts), "script_us": round(script_us),
+            "commands": commands, "scripts": round(scripts), "script_us": round(script_us),
         })
     }
 }

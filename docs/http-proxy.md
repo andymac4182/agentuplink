@@ -265,7 +265,9 @@ HEADERS
 ```
 
 Each ingress relay rotates through authorized, eligible devices in UUID order
-for this tenant, caller, group and service. The relay checks fresh ownership,
+for this tenant, caller, group and service. With `exit_groups = "local-first"`
+in its file it prefers its own exits and
+[leaves them only when they are overloaded](exit-groups.md#which-exit-a-call-goes-to). The relay checks fresh ownership,
 uses its local session state or a verified peer route, and rechecks the
 selected service and grant before opening a stream. During a scheduled
 handover, the relay first tries every eligible ready sibling. When

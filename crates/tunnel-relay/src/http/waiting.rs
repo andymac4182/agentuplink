@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use super::{
     OwnerScope, ScopedAdmission, ScopedAdmissionPermit, ScopedAdmissionRequest,
+    exit_load::Behind,
     exit_node_group::{Scope, Selection, Turns},
 };
 
@@ -109,6 +110,7 @@ pub(super) type Answer = Result<Selection, WaitRefusal>;
 pub(super) struct Wait {
     pub(super) tenant: Uuid,
     pub(super) exits: Vec<Uuid>,
+    pub(super) service: Uuid,
     /// The group whose round-robin position the chosen exit advances.
     pub(super) group: Option<Scope>,
     pub(super) reply: oneshot::Sender<Answer>,
@@ -216,12 +218,17 @@ impl Waiters {
     pub(super) fn serve(
         &mut self,
         turns: &mut Turns,
-        mut acquire: impl FnMut(OwnerScope) -> Option<ScopedAdmissionPermit>,
+        mut acquire: impl FnMut(Behind) -> Option<ScopedAdmissionPermit>,
     ) {
         let exits: Vec<_> = self.queues.keys().copied().collect();
         for exit in exits {
             while let Some(&id) = self.queues.get(&exit).and_then(VecDeque::front) {
-                let Some(permit) = acquire(exit) else { break };
+                let Some(service) = self.calls.get(&id).map(|call| call.service) else {
+                    break;
+                };
+                let Some(permit) = acquire(Behind { exit, service }) else {
+                    break;
+                };
                 let Some(call) = self.remove(id) else { break };
                 let device = exit.device_id;
                 // A caller that has just left drops the permit with the
@@ -269,6 +276,7 @@ impl ScopedAdmission {
         &self,
         tenant: Uuid,
         exits: Vec<Uuid>,
+        service: Uuid,
         group: Option<Scope>,
         deadline: Instant,
     ) -> Answer {
@@ -284,6 +292,7 @@ impl ScopedAdmission {
         let wait = Wait {
             tenant,
             exits,
+            service,
             group,
             reply,
         };
@@ -373,7 +382,8 @@ mod tests {
         let exits = exits.iter().copied().map(id).collect();
         let call = Arc::clone(registry);
         let deadline = Instant::now() + MAX_WAIT;
-        let task = tokio::spawn(async move { call.wait(id(tenant), exits, None, deadline).await });
+        let task =
+            tokio::spawn(async move { call.wait(id(tenant), exits, id(9), None, deadline).await });
         until(|| async { registry.waiting().await == before + 1 }).await;
         task
     }
@@ -391,7 +401,7 @@ mod tests {
     async fn wait(registry: &ScopedAdmission, tenant: u128, exit: u128) -> Answer {
         let deadline = Instant::now() + MAX_WAIT;
         registry
-            .wait(id(tenant), vec![id(exit)], None, deadline)
+            .wait(id(tenant), vec![id(exit)], id(9), None, deadline)
             .await
     }
 
@@ -589,6 +599,7 @@ mod tests {
         registry
             .requests()
             .send(ScopedAdmissionRequest::Wait(Wait {
+                service: id(9),
                 tenant: id(TENANT),
                 exits: vec![id(1)],
                 group: None,
@@ -638,7 +649,7 @@ mod tests {
                 .map(|_| {
                     let registry = Arc::clone(&registry);
                     tokio::spawn(async move {
-                        let call = registry.wait(id(TENANT), vec![id(1)], None, deadline);
+                        let call = registry.wait(id(TENANT), vec![id(1)], id(9), None, deadline);
                         call.await.map(drop)
                     })
                 })

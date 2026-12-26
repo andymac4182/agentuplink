@@ -18,7 +18,9 @@ use uuid::Uuid;
 
 use super::{
     HttpState, OwnerRoute, OwnerScope, ScopedAdmission, ScopedAdmissionPermit,
-    ScopedAdmissionRequest, catalog_error, error_response, failure_outcome,
+    ScopedAdmissionRequest, catalog_error, error_response,
+    exit_load::{self, Behind, Loads, Member},
+    failure_outcome,
     forward::{forwards_workload, proxy_group_capability_matches},
     is_no_live_owner, peer_failure_response,
 };
@@ -53,6 +55,10 @@ pub(super) struct Selection {
 pub(super) struct Turn {
     scope: Scope,
     tiers: [Vec<Uuid>; 2],
+    /// Where the members are, with `local-first`.
+    places: Vec<Member>,
+    /// The member that this call finds out about, if it gets that one.
+    finds_out: Vec<Uuid>,
     reply: oneshot::Sender<Option<Selection>>,
 }
 
@@ -75,6 +81,45 @@ pub(super) struct Turns {
 }
 
 impl Turns {
+    /// Put the members in the order of `local-first`, see [`Loads::order`].
+    pub(super) fn arrange(&self, turn: &mut Turn, loads: &mut Loads) {
+        let Turn {
+            scope,
+            tiers,
+            places,
+            finds_out,
+            ..
+        } = turn;
+        for tier in tiers {
+            let members: Vec<_> = self
+                .in_turn(scope, tier)
+                .filter_map(|device| places.iter().find(|it| it.device == device).copied())
+                .collect();
+            tier.clear();
+            for (device, tries) in loads.order(scope.tenant, scope.service, &members) {
+                tier.push(device);
+                if tries {
+                    finds_out.push(device);
+                }
+            }
+        }
+    }
+
+    /// Members arrive sorted in UUID order. Start after the previous
+    /// winner even if it has since disconnected or lost its grant.
+    fn in_turn<'a>(
+        &self,
+        scope: &Scope,
+        members: &'a [Uuid],
+    ) -> impl Iterator<Item = Uuid> + use<'a> {
+        let next = self
+            .last
+            .get(scope)
+            .map_or(0, |id| members.partition_point(|candidate| candidate <= id));
+        let (before, after) = members.split_at(next);
+        after.iter().chain(before).copied()
+    }
+
     /// No awaits between looking up the next member and reserving capacity.
     /// Visit each authorized member at most once (at most 32 total), and
     /// take at most one permit. A full group does not consume a turn.
@@ -84,31 +129,38 @@ impl Turns {
             scope,
             tiers,
             reply,
+            places: _,
+            finds_out,
         }: Turn,
-        mut acquire: impl FnMut(OwnerScope) -> Option<ScopedAdmissionPermit>,
+        arranged: bool,
+        mut acquire: impl FnMut(Behind) -> Option<ScopedAdmissionPermit>,
     ) {
         if reply.is_closed() {
             return;
         }
-        // Members arrive sorted in UUID order. Start after the previous
-        // winner even if it has since disconnected or lost its grant.
         // Rotate each tier separately. A ready exit with a permit wins
         // over one waiting for capacity or handover. Selection finishes before
         // any OPEN or request body, so this cannot retry a dispatched call.
-        let selection = tiers.iter().find_map(|members| {
-            let next = self
-                .last
-                .get(&scope)
-                .map_or(0, |id| members.partition_point(|candidate| candidate <= id));
-            let (before, after) = members.split_at(next);
-            after.iter().chain(before).find_map(|&device| {
-                let permit = acquire(OwnerScope::new(scope.tenant, device))?;
-                Some(Selection {
-                    device,
-                    permit,
-                    read: None,
-                })
+        let mut take = |device| {
+            let permit = acquire(Behind {
+                exit: OwnerScope::new(scope.tenant, device),
+                service: scope.service,
+            })?;
+            if finds_out.contains(&device) {
+                exit_load::finds_out(permit.watch.as_ref());
+            }
+            Some(Selection {
+                device,
+                permit,
+                read: None,
             })
+        };
+        let selection = tiers.iter().find_map(|members| {
+            if arranged {
+                members.iter().copied().find_map(&mut take)
+            } else {
+                self.in_turn(&scope, members).find_map(&mut take)
+            }
         });
         let Some(selected) = selection else {
             let _ = reply.send(None);
@@ -141,6 +193,7 @@ impl ScopedAdmission {
         &self,
         scope: Scope,
         tiers: [Vec<Uuid>; 2],
+        places: Vec<Member>,
     ) -> Result<Choice, Response> {
         if tiers[0].is_empty() {
             return Err(failure_outcome("DEVICE_OFFLINE", "not_dispatched"));
@@ -151,6 +204,8 @@ impl ScopedAdmission {
             .send(ScopedAdmissionRequest::Group(Turn {
                 scope,
                 tiers,
+                places,
+                finds_out: Vec::new(),
                 reply,
             }))
             .await
@@ -204,12 +259,26 @@ fn unavailable() -> Response {
     failure_outcome("AUTHORIZATION_UNAVAILABLE", "not_dispatched")
 }
 
+/// Whether a member can take a call. With `local-first`, also whether it is
+/// connected here, and its owner's epoch.
+#[derive(Clone, Copy)]
+struct Found {
+    state: HttpGroupAvailability,
+    place: Option<(bool, u64)>,
+}
+
+const OFFLINE: Found = Found {
+    state: HttpGroupAvailability::Offline,
+    place: None,
+};
+
 async fn availability(
     state: &HttpState,
     scope: Scope,
     device: Uuid,
     read: Option<(Option<tunnel_catalog::OwnerClaim>, AuthorityReadStart)>,
-) -> Result<HttpGroupAvailability, Response> {
+) -> Result<Found, Response> {
+    let counts = state.scoped_admission.local_first.is_some();
     let owner = if let Some(peer) = &state.peer {
         // A cached route can survive a handover. A group request always
         // starts from a fresh owner read and the signed peer binding.
@@ -219,11 +288,11 @@ async fn availability(
             None => peer.resolve_fresh(exit, Utc::now()).await,
         };
         match route {
-            Err(error) if is_no_live_owner(&error) => return Ok(HttpGroupAvailability::Offline),
+            Err(error) if is_no_live_owner(&error) => return Ok(OFFLINE),
             Err(error) => return Err(peer_failure_response(error)),
             Ok(OwnerRoute::Remote {
                 peer: Some(binding),
-                ..
+                owner,
             }) => {
                 let target = PeerRouteTarget::from_verified_binding(&binding);
                 let state = if peer
@@ -236,14 +305,17 @@ async fn availability(
                     // freeze. Admission still goes to the exact owner.
                     HttpGroupAvailability::Ready
                 };
-                return Ok(state);
+                return Ok(Found {
+                    state,
+                    place: counts.then_some((false, owner.token.epoch)),
+                });
             }
             Ok(OwnerRoute::Remote { peer: None, .. }) => return Err(unavailable()),
             Ok(OwnerRoute::Local { owner }) => owner,
         }
     } else {
         let Some(owner) = read.and_then(|(owner, _)| owner) else {
-            return Ok(HttpGroupAvailability::Offline);
+            return Ok(OFFLINE);
         };
         owner
     };
@@ -251,13 +323,18 @@ async fn availability(
         return Err(unavailable());
     }
     if owner.lease_expires_at <= Utc::now() {
-        return Ok(HttpGroupAvailability::Offline);
+        return Ok(OFFLINE);
     }
-    state
+    let epoch = owner.token.epoch;
+    let state = state
         .handle
         .http_group_availability(owner.token)
         .await
-        .map_err(|_| unavailable())
+        .map_err(|_| unavailable())?;
+    Ok(Found {
+        state,
+        place: counts.then_some((true, epoch)),
+    })
 }
 
 /// Grants and owners read together with the member list.
@@ -275,6 +352,8 @@ struct Candidates {
     /// A member waiting for rotation or journal space. The flag allows
     /// the negotiated proxy to hold overflow when ready exits are full.
     deferred: Vec<(Uuid, bool)>,
+    /// Where those are that can take a call.
+    places: Vec<Member>,
 }
 
 impl Candidates {
@@ -286,7 +365,7 @@ impl Candidates {
         check: impl Fn(Uuid) -> F,
     ) -> Result<Option<Self>, Response>
     where
-        F: Future<Output = Result<Option<HttpGroupAvailability>, Response>>,
+        F: Future<Output = Result<Option<Found>, Response>>,
     {
         let mut authorized = None::<Self>;
         let mut observe = |device, status| {
@@ -313,7 +392,7 @@ impl Candidates {
         check: impl Fn(Uuid) -> F,
     ) -> Result<Option<Self>, Response>
     where
-        F: Future<Output = Result<Option<HttpGroupAvailability>, Response>>,
+        F: Future<Output = Result<Option<Found>, Response>>,
     {
         let checks = members.iter().map(|&device| check(device));
         let found = futures_util::future::join_all(checks).await;
@@ -326,7 +405,16 @@ impl Candidates {
         Ok(authorized)
     }
 
-    fn observe(&mut self, device: Uuid, state: HttpGroupAvailability) {
+    fn observe(&mut self, device: Uuid, Found { state, place }: Found) {
+        if let Some((here, epoch)) = place
+            && state != HttpGroupAvailability::Offline
+        {
+            self.places.push(Member {
+                device,
+                here,
+                epoch,
+            });
+        }
         match state {
             HttpGroupAvailability::Ready => self.ready.push(device),
             HttpGroupAvailability::ScheduledFreeze => self.deferred.push((device, false)),
@@ -411,7 +499,7 @@ async fn select(
     } else {
         Candidates::inspect(&members, inspect).await?
     };
-    let Some(found) = found else {
+    let Some(mut found) = found else {
         return Err(error_response(
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
@@ -419,9 +507,10 @@ async fn select(
             "not_dispatched",
         ));
     };
+    let places = std::mem::take(&mut found.places);
     let mut choice = state
         .scoped_admission
-        .reserve_member(scope, found.tiers())
+        .reserve_member(scope, found.tiers(), places)
         .await?;
     if let Choice::Selected(selection) = &mut choice {
         selection.read = take_read(&mut candidates, scope, selection.device);
@@ -460,7 +549,7 @@ async fn inspect_member(
     scope: Scope,
     device: Uuid,
     checked: Option<(&AuthorizedMembers, AuthorityReadStart)>,
-) -> Result<Option<HttpGroupAvailability>, Response> {
+) -> Result<Option<Found>, Response> {
     let catalog = state.catalog.as_ref().ok_or_else(unavailable)?;
     // List visibility alone is not a grant to invoke HTTP. Check before
     // consulting presence, then repeat the ordinary exact service check
@@ -515,11 +604,8 @@ pub(super) async fn still_available(
     scope: Scope,
     device: Uuid,
 ) -> Result<bool, Response> {
-    let status = inspect_member(state, consumer, scope, device, None).await?;
-    Ok(!matches!(
-        status,
-        None | Some(HttpGroupAvailability::Offline)
-    ))
+    let found = inspect_member(state, consumer, scope, device, None).await?;
+    Ok(found.is_some_and(|found| found.state != HttpGroupAvailability::Offline))
 }
 
 /// One deadline covers all group work, including a listing that Redis
@@ -617,6 +703,10 @@ mod tests {
         Uuid::from_u128(n)
     }
 
+    fn at(state: HttpGroupAvailability) -> Found {
+        Found { state, ..OFFLINE }
+    }
+
     fn scope() -> Scope {
         Scope {
             tenant: id(1),
@@ -646,7 +736,7 @@ mod tests {
                 _ => unreachable!(),
             }
             finished.set(finished.get() + 1);
-            Ok((device != id(4)).then_some(Ready))
+            Ok((device != id(4)).then_some(at(Ready)))
         });
         let [chosen, fallback] = inspect.await.expect("reads").expect("authorized").tiers();
         assert!(fallback.is_empty());
@@ -662,7 +752,7 @@ mod tests {
                 if device == failed {
                     Err(unavailable())
                 } else {
-                    Ok(Some(HttpGroupAvailability::Ready))
+                    Ok(Some(at(HttpGroupAvailability::Ready)))
                 }
             })
             .await;
@@ -673,7 +763,7 @@ mod tests {
             .unwrap();
         assert!(denied.is_none());
         let offline = Candidates::inspect(&pair, |_| async {
-            Ok(Some(HttpGroupAvailability::Offline))
+            Ok(Some(at(HttpGroupAvailability::Offline)))
         })
         .await
         .unwrap();
@@ -698,7 +788,7 @@ mod tests {
         ] {
             let mut candidates = Candidates::default();
             for (key, state) in [id(1), id(2), id(3)].into_iter().zip(states) {
-                candidates.observe(key, state);
+                candidates.observe(key, at(state));
             }
             assert_eq!(candidates.tiers(), [expected, vec![]]);
         }
@@ -712,7 +802,7 @@ mod tests {
             scope: Scope,
             tiers: [Vec<Uuid>; 2],
         ) -> Result<Selection, Response> {
-            match self.reserve_member(scope, tiers).await? {
+            match self.reserve_member(scope, tiers, Vec::new()).await? {
                 Choice::Selected(selection) => Ok(selection),
                 Choice::Full { .. } => Err(super::super::admission_limit_response(1)),
             }
@@ -741,7 +831,7 @@ mod tests {
                 (5, Offline),
                 (6, Ready),
             ] {
-                peers.observe(id(n), state);
+                peers.observe(id(n), at(state));
             }
             peers.tiers()
         };
@@ -764,9 +854,9 @@ mod tests {
         assert_eq!(registry.tracked_scopes().await, 0);
 
         let mut frozen = Candidates::default();
-        frozen.observe(id(1), ScheduledFreeze);
-        frozen.observe(id(2), ProxyHold);
-        frozen.observe(id(3), Offline);
+        frozen.observe(id(1), at(ScheduledFreeze));
+        frozen.observe(id(2), at(ProxyHold));
+        frozen.observe(id(3), at(Offline));
         assert_eq!(frozen.tiers(), [vec![id(1), id(2)], vec![]]);
     }
 
@@ -842,6 +932,8 @@ mod tests {
             .send(ScopedAdmissionRequest::Group(Turn {
                 scope: group,
                 tiers: [devices(), vec![id(13)]],
+                places: Vec::new(),
+                finds_out: Vec::new(),
                 reply,
             }))
             .await

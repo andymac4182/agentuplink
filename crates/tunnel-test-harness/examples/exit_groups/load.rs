@@ -46,6 +46,8 @@ pub struct Sample {
     /// The exit it came through.
     pub exit: Option<usize>,
     pub refusal: String,
+    /// To the exits' other service.
+    pub other: bool,
 }
 
 /// Everything a caller needs.
@@ -55,6 +57,8 @@ pub struct Callers {
     pub relays: usize,
     pub group: Uuid,
     pub service: Uuid,
+    /// The exits' other service, for every second call.
+    pub other: Option<Uuid>,
     pub token: String,
     pub tls: Arc<rustls::ClientConfig>,
     pub samples: mpsc::UnboundedSender<Sample>,
@@ -108,6 +112,10 @@ impl Callers {
             .ok()?;
         tokio::spawn(connection);
         Some(sender)
+    }
+
+    fn other(&self, number: usize) -> Option<Uuid> {
+        self.other.filter(|_| number % 2 == 1)
     }
 
     /// The header that names the exit or the group.
@@ -215,6 +223,7 @@ impl Callers {
             status,
             exit,
             refusal,
+            other: self.other(number).is_some(),
         });
         connection.filter(|_| status != 0)
     }
@@ -234,7 +243,10 @@ impl Callers {
             .uri(format!("/down/{}", ask.down))
             .header("host", "localhost")
             .header("authorization", format!("Bearer {}", self.token))
-            .header("x-service-id", self.service.to_string())
+            .header(
+                "x-service-id",
+                self.other(number).unwrap_or(self.service).to_string(),
+            )
             .header(name, target)
             .body(Full::new(Bytes::from(vec![b'x'; ask.up])))
             .ok()?;

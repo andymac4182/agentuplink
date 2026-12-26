@@ -30,11 +30,12 @@ use tunnel_http_bridge::{
 };
 use tunnel_http_forward::{
     CodecError, HeaderRule, HttpErrorCode, Method, RECORD_HEADER_LEN, RecordHeader, RecordKind,
-    RecordPosition, RecordTracker, RequestEvent, RequestPolicy, RequestReader, ResponsePolicy,
-    ResponseReader,
+    RecordPosition, RecordTracker, RequestEvent, RequestPolicy, RequestReader, ResponseEvent,
+    ResponsePolicy, ResponseReader,
 };
 
 use super::hold::{HttpRelayHoldPoint, HttpRelayInterposer};
+use crate::http::exit_load::CallWatch;
 
 /// The first owner-side validation failure of one relayed exchange.
 #[derive(Debug, Default)]
@@ -308,6 +309,8 @@ pub(crate) struct OwnerResponseWriter<W> {
     /// The owner→device direction, reset with the owner's detail.
     other: FrameSender,
     body_zstd: bool,
+    /// Told of the first byte, and dropped with the exchange.
+    watch: Option<Arc<CallWatch>>,
 }
 
 impl<W: CarrierWriter> OwnerResponseWriter<W> {
@@ -326,7 +329,15 @@ impl<W: CarrierWriter> OwnerResponseWriter<W> {
             verdict,
             other,
             body_zstd: false,
+            watch: None,
         }
+    }
+
+    /// Count this call among those of its exit.
+    #[must_use]
+    pub(crate) fn with_watch(mut self, watch: Option<Arc<CallWatch>>) -> Self {
+        self.watch = watch;
+        self
     }
 
     /// As [`OwnerRequestWriter::with_body_zstd`], for the response.
@@ -350,6 +361,11 @@ impl<W: CarrierWriter> OwnerResponseWriter<W> {
         let mut input = chunk;
         loop {
             match reader.read(&mut input) {
+                Ok(Some(ResponseEvent::Head(head))) => {
+                    if let Some(watch) = &self.watch {
+                        watch.answered(super::failed(head.status));
+                    }
+                }
                 Ok(Some(_)) => {}
                 Ok(None) => return Ok(()),
                 Err(error) => {
@@ -361,6 +377,10 @@ impl<W: CarrierWriter> OwnerResponseWriter<W> {
     }
 
     async fn fail(&mut self, code: HttpErrorCode) {
+        // Counts only when no head came first.
+        if let Some(watch) = &self.watch {
+            watch.answered(true);
+        }
         let detail = ResetDetail {
             code,
             execution: Execution::Unknown,
@@ -403,6 +423,16 @@ impl<W: CarrierWriter> CarrierWriter for OwnerResponseWriter<W> {
     }
 
     fn reset(&mut self, detail: ResetDetail) -> impl Future<Output = ()> + Send {
+        // The exit was lost or took too long. Any other end before a head is
+        // the caller's doing.
+        if let Some(watch) = &self.watch
+            && matches!(
+                detail.code,
+                HttpErrorCode::StreamInterrupted | HttpErrorCode::DeadlineExceeded
+            )
+        {
+            watch.answered(true);
+        }
         self.inner.reset(detail)
     }
 }
@@ -898,6 +928,75 @@ mod tests {
         response.data(Bytes::from(bytes.clone())).await.unwrap();
         response.finish().await.unwrap();
         assert_eq!(hop.bytes(), bytes);
+    }
+
+    /// What the owner learns of its exit from a forwarded call, as from one
+    /// that entered here: the status counts, and not that some bytes came.
+    #[tokio::test]
+    async fn a_forwarded_answer_counts_by_its_status_once_its_head_is_whole() {
+        let (_, policy) = policies();
+        let writer = || {
+            let watch = CallWatch::alone();
+            let (to_device, rx, _) = channel(1 << 16);
+            let writer = OwnerResponseWriter::new(
+                Recorder::default(),
+                policy.clone(),
+                watch::channel(Some(Method::Post)).1,
+                Arc::new(OwnerVerdict::default()),
+                to_device,
+            )
+            .with_watch(Some(Arc::clone(&watch)));
+            (writer, watch, rx)
+        };
+        for (status, failed) in [
+            (200, false),
+            (404, false),
+            (429, true),
+            (500, true),
+            (503, true),
+        ] {
+            let head = ResponseHead {
+                status,
+                headers: vec![],
+                body_length: Some(3),
+            };
+            let mut bytes = Vec::new();
+            encode_response_head(&head, &policy, Method::Post, &mut bytes).unwrap();
+            let (last, first) = bytes.split_last().unwrap();
+            let (mut response, watch, _rx) = writer();
+            for byte in first {
+                response
+                    .data(Bytes::copy_from_slice(&[*byte]))
+                    .await
+                    .unwrap();
+                assert_eq!(watch.counted_as_failed(), None, "{status}");
+            }
+            response
+                .data(Bytes::copy_from_slice(&[*last]))
+                .await
+                .unwrap();
+            assert_eq!(watch.counted_as_failed(), Some(failed), "{status}");
+            // A body that breaks off later changes nothing.
+            let mut body = Vec::new();
+            encode_body(b"too long", &mut body);
+            assert!(response.data(Bytes::from(body)).await.is_err());
+            assert_eq!(watch.counted_as_failed(), Some(failed), "{status}");
+        }
+        let (mut response, watch, _rx) = writer();
+        assert!(response.data(Bytes::from(vec![0xff; 64])).await.is_err());
+        assert_eq!(watch.counted_as_failed(), Some(true), "a broken head");
+        for (code, counts) in [
+            (HttpErrorCode::StreamInterrupted, Some(true)),
+            (HttpErrorCode::DeadlineExceeded, Some(true)),
+            // The caller left, or sent something that is not allowed.
+            (HttpErrorCode::Cancelled, None),
+            (HttpErrorCode::BadRecord, None),
+        ] {
+            let (mut response, watch, _rx) = writer();
+            let execution = Execution::Unknown;
+            response.reset(ResetDetail { code, execution }).await;
+            assert_eq!(watch.counted_as_failed(), counts, "{code:?}");
+        }
     }
 
     #[tokio::test]
