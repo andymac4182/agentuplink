@@ -3,11 +3,12 @@
 
 use crate::{
     Error, HEADER_LIMIT, QuicProfile, Role, SETUP, Socket, WindowProfile, WindowSettings,
-    apply_quic_window, handshake, quic_config, socket::ServerStream, target::offer_port, tcp, udp,
+    apply_quic_window, handshake, quic_config, socket::ServerStream, target::offer_port, tcp,
+    tls::ServerTls, udp,
 };
 use bytes::Bytes;
 use http::Response;
-use quinn::{Endpoint, crypto::rustls::QuicServerConfig};
+use quinn::Endpoint;
 use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 use tokio::{
     sync::{Semaphore, watch},
@@ -258,9 +259,7 @@ impl Server {
         }
         let mut tls = (*tls).clone();
         tls.alpn_protocols = vec![b"h3".to_vec()];
-        tls.max_early_data_size = 0;
-        tls.send_tls13_tickets = 0;
-        let config = QuicServerConfig::try_from(tls).map_err(|_| Error::Protocol)?;
+        let config = ServerTls::new(tls).ok_or(Error::Protocol)?;
         let mut server = quinn::ServerConfig::with_crypto(Arc::new(config));
         server
             .transport_config(quic_config(quic))
@@ -351,12 +350,11 @@ async fn connection(
     let occupied = Occupied::new(place);
     let setup = async {
         let quic = incoming.await.map_err(|_| Error::Transport)?;
-        let chain = quic
+        let identity = quic
             .peer_identity()
-            .ok_or(Error::Protocol)?
-            .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
-            .map_err(|_| Error::Protocol)?;
-        let identity = tunnel_identity::parse_leaf_identity(&chain).map_err(|_| Error::Protocol)?;
+            .and_then(|identity| identity.downcast::<TlsIdentity>().ok())
+            .map(|identity| *identity)
+            .ok_or(Error::Protocol)?;
         if !identity.role().is_device() {
             return Err(Error::Protocol);
         }

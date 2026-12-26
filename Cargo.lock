@@ -4473,6 +4473,7 @@ dependencies = [
  "h3-quinn",
  "http",
  "quinn",
+ "quinn-proto",
  "rcgen",
  "rustls",
  "socket2",
