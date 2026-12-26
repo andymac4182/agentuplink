@@ -426,7 +426,7 @@ impl Groups {
 
     pub(super) fn reaches(&mut self, destination: &PeerDestination) -> bool {
         let group = self.group(destination);
-        !group.dialing.is_empty() || group.open.iter().any(|open| !open.cancel.is_cancelled())
+        !group.dialing.is_empty() || group.open.iter().any(|open| open.room().is_some())
     }
 
     /// The lane for a new request.
@@ -514,7 +514,7 @@ impl Groups {
             (Some(lane), _, _) => Lane::Dial(lane),
             (None, Some((lane, _)), _) => Lane::Dial(lane),
             (None, None, Some((_, lane))) => Lane::Wait(lane),
-            // Nothing is open or being dialed, so `new` has the first lane.
+            // Nothing is usable or being dialed: try, whatever was refused before.
             (None, None, None) => Lane::Dial(0),
         }
     }

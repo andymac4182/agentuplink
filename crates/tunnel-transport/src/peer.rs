@@ -2697,6 +2697,10 @@ pub struct PeerConnectionHandle {
 impl PeerConnectionHandle {
     /// Return the destination selected by the caller's membership snapshot.
     #[must_use]
+    #[expect(
+        clippy::misnamed_getters,
+        reason = "callers know the peer, not which of its lanes this is"
+    )]
     pub fn destination(&self) -> &PeerDestination {
         &self.inner.origin
     }

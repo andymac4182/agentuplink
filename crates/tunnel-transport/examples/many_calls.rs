@@ -426,13 +426,10 @@ async fn main() -> Result<(), Error> {
         ["serve", directory, address] => serve(Path::new(directory), address.parse()?).await,
         ["load", directory, address, options @ ..] => {
             let options = options
-                .chunks_exact(2)
-                .map(|pair| {
-                    (
-                        pair[0].trim_start_matches('-').to_owned(),
-                        pair[1].to_owned(),
-                    )
-                })
+                .as_chunks()
+                .0
+                .iter()
+                .map(|[name, value]| (name.trim_start_matches('-').to_owned(), value.to_string()))
                 .collect();
             load(Path::new(directory), address.parse()?, &options).await
         }

@@ -3721,6 +3721,7 @@ fn record_exchange(
 
 /// Open a forwarded HTTP stream, and report what the owner answered about
 /// BODY_ZSTD records.
+#[allow(clippy::too_many_arguments)]
 async fn open_remote_http_admission(
     peer: &PeerRuntime,
     route: &OwnerRoute,
