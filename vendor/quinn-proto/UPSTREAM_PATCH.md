@@ -64,12 +64,25 @@ read-ahead cap. A fully consumed open stream no longer ties up a loan.
 
 On a crowded link where all active first bursts would exceed the send
 window, a new writer is limited to 2B until the reader consumes 2B.
-Otherwise the cap starts at D and grows up to S + E. The delay target is
-W times the minimum measured RTT above 3 ms, divided by 154 ms and
-clamped to [0, W]. Use the larger of D and this target. A shorter sample
-can pause future writes without retracting advertised wire credit.
-The delay scale is an empirical tuning choice. Recheck it on the actual
-inter-host path with concurrent small requests and bulk traffic.
+The delay target T is the larger of D and W times the minimum RTT
+above 3 ms divided by 154 ms, with the RTT contribution capped at W.
+A shorter sample can reduce future writes without retracting wire credit.
+
+Let R be the remaining connection credit above the reserve plus this
+stream's outstanding bytes. Counting those bytes back into R makes a
+stream's allowance independent of how many writes its data is split into.
+A stream that has consumed less than D can use spare room above three
+quarters of U, or one fifth of R divided among the open send streams,
+whichever is larger. Its target is T. After consuming D it may use one
+fifth of R and its target is at least U/6. This lets a draining stream
+use a short, fast path without front-loading the same credit to every
+new reader. Give each allowance a floor of 2B, then take the smallest
+of that allowance, the target, S + E and max(2D, bytes consumed).
+
+All these caps are local to the sender. The wire format and absolute
+memory limits are unchanged. Already delivered bytes cannot be revoked.
+These fractions are workload trade-offs. Test both idle bulk throughput
+and latency under pressure on the actual inter-host path.
 
 A write may spend the larger of the remaining connection surplus and
 the unused part of this stream's protected share. Ordinary QUIC and
