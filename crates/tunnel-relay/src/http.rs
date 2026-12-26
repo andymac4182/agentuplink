@@ -4743,6 +4743,7 @@ async fn handle_peer_device_data(
     };
     let carrier = registration.carrier.clone();
     let outbound = &mut registration.rx;
+    let ended = &registration.ended;
     let mut cleanup = handle.data_cleanup_guard(carrier.clone(), registration.place.take());
     let peer_idle_timeout = recv.idle_timeout();
     let mut last_peer_inbound = tokio::time::Instant::now();
@@ -4761,6 +4762,7 @@ async fn handle_peer_device_data(
             // output must not restart the ingress's idle bound.
             let peer_deadline = last_peer_inbound + peer_idle_timeout;
             tokio::select! {
+                () = ended.cancelled() => break,
                 inbound = recv.recv_message_until(peer_deadline) => {
                     let record = match inbound {
                         Ok(Some(record)) => record,
@@ -4823,6 +4825,7 @@ async fn handle_peer_device_data(
                 }
                 item = outbound.recv() => {
                     match item {
+                        Some(crate::actor::DataOutbound::Binary(_)) if ended.is_cancelled() => {}
                         Some(crate::actor::DataOutbound::Binary(mut bytes)) => {
                             let sent = send.send_message(PeerRecordKind::CompleteDeviceData, bytes.as_slice()).await;
                             if let Err(error) = &sent {
@@ -5578,7 +5581,7 @@ async fn finish_control_task(
 }
 
 async fn handle_data(
-    mut socket: masque::DeviceSocket,
+    socket: masque::DeviceSocket,
     identity: TlsIdentity,
     ticket: String,
     handle: RelayHandle,
@@ -5587,10 +5590,18 @@ async fn handle_data(
         masque::DeviceSocket::WebSocket(_) => DataPath::WebSocket,
         masque::DeviceSocket::Masque(_) => DataPath::Masque,
     };
-    let mut registration = match Box::pin(handle.attach_data(identity, ticket, path)).await {
-        Ok(value) => value,
-        Err(_) => return,
+    let Ok(registration) = Box::pin(handle.attach_data(identity, ticket, path)).await else {
+        return;
     };
+    Box::pin(serve_data(socket, registration, handle)).await;
+}
+
+/// Carry one attached data socket until either side ends it.
+async fn serve_data(
+    mut socket: masque::DeviceSocket,
+    mut registration: DataRegistration,
+    handle: RelayHandle,
+) {
     let carrier = registration.carrier.clone();
     let mut cleanup = handle.data_cleanup_guard(carrier.clone(), registration.place.take());
     let mut warm = registration
@@ -5611,6 +5622,7 @@ async fn handle_data(
         }
     };
     let rx = &mut registration.rx;
+    let ended = &registration.ended;
     // EC-061: see `handle_control`.  Every break below sets this first.
     // Deliberately uninitialised: every exit from the loop below assigns a
     // cause before it breaks, and leaving this without a default makes the
@@ -5623,6 +5635,14 @@ async fn handle_data(
     let mut write_abandoned = false;
     loop {
         tokio::select! {
+            // The session is gone. What is still queued was admitted under
+            // an ownership or a credential that may be gone with it.
+            () = ended.cancelled() => {
+                let close = send_device_socket(&mut socket, Message::Close(None));
+                write_abandoned = !warm::within_limit(close).await;
+                closure_cause = TaskClosureCause::ServerClose;
+                break;
+            }
             inbound = socket.next() => {
                 match inbound {
                     Some(Ok(Message::Binary(bytes))) if bytes.len() <= tunnel_protocol::frame::MAX_FRAME_LEN => {
@@ -5657,13 +5677,24 @@ async fn handle_data(
             }
             outbound = rx.recv() => {
                 match outbound {
+                    // The branch above ends this loop on the next turn.
+                    Some(crate::actor::DataOutbound::Binary(_)) if ended.is_cancelled() => {}
                     Some(crate::actor::DataOutbound::Binary(bytes)) => {
                         let (bytes, mut charge) = bytes.into_parts();
-                        let sent = socket.send_data(
+                        let write = socket.send_data(
                             Message::Binary(bytes.into()),
                             &carrier,
                             &handle,
-                        ).await;
+                        );
+                        let sent = tokio::select! {
+                            biased;
+                            sent = write => sent,
+                            // Blocked, perhaps half way. Nothing may follow it.
+                            () = ended.cancelled() => {
+                                write_abandoned = true;
+                                Err(TaskClosureCause::ServerClose)
+                            }
+                        };
                         charge.release();
                         if let Err(cause) = sent {
                             closure_cause = cause;

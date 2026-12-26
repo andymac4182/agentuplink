@@ -33,6 +33,7 @@ impl Fixture {
             rx,
             warm: None,
             disconnecting: Arc::clone(&active.disconnecting),
+            ended: Default::default(),
             place: None,
         };
         Self {

@@ -653,3 +653,94 @@ async fn the_ordering_predicate_can_fail() {
     );
     stage.shutdown().await;
 }
+
+/// How many of `frames` reach an exit that reads nothing until its device is
+/// revoked, how many its socket had not taken by then, and whether the socket
+/// task ended by itself while the exit still read nothing.
+async fn frames_after_revocation(frames: usize) -> (usize, usize, bool) {
+    use axum::{Router, extract::ws::WebSocketUpgrade, routing::any};
+    use futures_util::StreamExt as _;
+    use tokio::net::TcpSocket;
+
+    const SMALL: u32 = 16 * 1024;
+    let mut stage = Stage::start("ended-writes").await;
+    let (handle, key) = (stage.handle.clone(), stage.key.clone());
+    let (socket_tx, mut socket_rx) = tokio::sync::mpsc::channel(1);
+    let app = Router::new().route(
+        "/",
+        any(move |upgrade: WebSocketUpgrade| async move {
+            upgrade
+                .write_buffer_size(0)
+                .on_upgrade(move |socket| async move {
+                    let _ = socket_tx.send(socket).await;
+                })
+        }),
+    );
+    // Small kernel buffers, so that the queue and not the kernel holds them.
+    let listener = TcpSocket::new_v4().expect("socket");
+    listener.set_send_buffer_size(SMALL).expect("send buffer");
+    listener
+        .bind("127.0.0.1:0".parse().expect("address"))
+        .expect("bind");
+    let listener = listener.listen(1).expect("listen");
+    let address = listener.local_addr().expect("address");
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let client = TcpSocket::new_v4().expect("socket");
+    client.set_recv_buffer_size(SMALL).expect("receive buffer");
+    let client = client.connect(address).await.expect("connect");
+    let (mut exit, _) = tokio_tungstenite::client_async(format!("ws://{address}/"), client)
+        .await
+        .expect("upgrade");
+    let socket = socket_rx.recv().await.expect("the relay's side");
+    let socket = super::masque::DeviceSocket::WebSocket(Box::new(socket));
+    let mut served = tokio::spawn(super::serve_data(socket, stage.data, handle.clone()));
+
+    let queued = handle
+        .queue_data_for_test(key.clone(), vec![vec![7; 60 * 1024]; frames])
+        .await;
+    assert!(queued > 0);
+    // Until the socket is blocked: the depth no longer changes.
+    let mut waiting = queued;
+    loop {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let now = handle.queue_data_for_test(key.clone(), Vec::new()).await;
+        if now == waiting {
+            break;
+        }
+        waiting = now;
+    }
+    stage
+        .catalog
+        .revoke_device(tenant_id(), device_id(), Utc::now())
+        .await
+        .expect("revoke the device");
+    timeout(BUDGET, async {
+        while stage._control_rx.recv().await.is_some() {}
+    })
+    .await
+    .expect("the relay ends the session of a revoked exit");
+    let ended = timeout(Duration::from_secs(2), &mut served).await.is_ok();
+
+    let mut received = 0;
+    let _ = timeout(BUDGET, async {
+        while let Some(Ok(message)) = exit.next().await {
+            received += usize::from(message.is_binary());
+        }
+    })
+    .await;
+    server.abort();
+    let _ = handle.shutdown().await;
+    (received, waiting, ended)
+}
+
+#[tokio::test]
+async fn a_revoked_exit_gets_none_of_the_frames_still_queued() {
+    const FRAMES: usize = 40;
+    let (received, waiting, ended) = frames_after_revocation(FRAMES).await;
+    assert!(waiting > FRAMES / 2, "the test needs a queue: {waiting}");
+    assert!(
+        received <= FRAMES - waiting,
+        "{waiting} of {FRAMES} frames were queued when the exit was revoked, and it got {received}"
+    );
+    assert!(ended, "a blocked write must not outlive the session");
+}

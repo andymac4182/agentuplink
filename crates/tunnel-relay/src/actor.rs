@@ -3204,6 +3204,9 @@ pub(crate) struct DataRegistration {
     /// Set only on a rotation candidate that is warmed.
     pub(crate) warm: Option<WarmCandidate>,
     disconnecting: Arc<AtomicBool>,
+    /// Cancelled when the session ends. What is still queued then must not
+    /// be written any more.
+    pub(crate) ended: CancellationToken,
     /// For the guard of this socket.
     pub(crate) place: Option<CleanupPlace>,
 }
@@ -4904,6 +4907,32 @@ struct RecoveryRuntime {
     unclassified_frames: VecDeque<(CarrierKey, HeldFrame, usize)>,
 }
 
+/// The end of one device session, as its data sockets see it.
+///
+/// Closing a session removes it from the actor at once, but its data sockets
+/// are other tasks, each with a queue of frames that were admitted before.
+/// They check this before each write, so an exit that is revoked, or whose
+/// owner lease is lost, gets no more than the frame already being written.
+/// Dropping the session ends it too, whatever dropped it.
+#[derive(Debug, Default)]
+struct SessionEnd(CancellationToken);
+
+impl SessionEnd {
+    fn token(&self) -> CancellationToken {
+        self.0.clone()
+    }
+
+    fn now(&self) {
+        self.0.cancel();
+    }
+}
+
+impl Drop for SessionEnd {
+    fn drop(&mut self) {
+        self.now();
+    }
+}
+
 struct DeviceSession {
     identity: DeviceIdentity,
     owner: OwnerToken,
@@ -4992,6 +5021,8 @@ struct DeviceSession {
     /// only by [`LeaseMaintenance::on_event`].
     lease_maintenance: LeaseMaintenance,
     closed: bool,
+    /// Tells every data socket of this session to write nothing more.
+    end: SessionEnd,
     /// M3-16: the connector advertised `principal-sessions-end-v1` in HELLO.
     /// A connector that did not (the v0.1.0 tester release among them)
     /// refuses an unknown control kind by ending its whole session, so the
@@ -5801,6 +5832,20 @@ impl RelayHandle {
             session.active_carrier = Some(carrier.0);
         })
         .await;
+    }
+
+    /// Queue data frames for the session's exit as an admitted call would.
+    /// Returns how many of them its socket has not taken yet.
+    pub(crate) async fn queue_data_for_test(&self, key: SessionKey, frames: Vec<Vec<u8>>) -> usize {
+        self.mutate_for_test(move |actor| {
+            let session = actor.sessions.get(&key.scope()).expect("session");
+            let tx = session.data_tx().expect("an active carrier");
+            for frame in frames {
+                queue_data(tx, &session.queue_budget, frame).expect("room in the queue");
+            }
+            data_occupancy(tx).depth
+        })
+        .await
     }
 
     async fn mutate_for_test<T: Send + 'static>(
@@ -8988,6 +9033,7 @@ impl RelayActor {
                 last_lease_renewal: Instant::now(),
                 lease_maintenance: crate::actor::LeaseMaintenance::Idle,
                 closed: false,
+                end: Default::default(),
                 principal_sessions_end: advertises_principal_sessions_end,
                 http_windows: http_stream::HttpWindows::negotiate_configured_with_pool(
                     &queue_budget,
@@ -9446,6 +9492,7 @@ impl RelayActor {
             connection_id: ticket.connection_id.clone(),
         };
         let context = carrier.context();
+        let ended = session.end.token();
         if let Some(purpose) = ticket.kind.candidate_purpose() {
             let Some(rotation) = session.rotation.as_mut() else {
                 return Err(RelayError::Conflict("rotation candidate is not expected"));
@@ -9544,6 +9591,7 @@ impl RelayActor {
             rx,
             warm: None,
             disconnecting,
+            ended,
             place: None,
         })
     }
@@ -22449,6 +22497,9 @@ impl RelayActor {
         let Some(mut session) = self.remove_session(&key.scope()) else {
             return;
         };
+        // Before anything else, the release of the owner above all: no data
+        // socket of this session writes another queued frame.
+        session.end.now();
         self.deadline_wakes.remove(key);
         self.http_maintenance.status_wakes.remove(key);
         self.http_maintenance.writer_held.remove(key);
@@ -26409,6 +26460,7 @@ mod stream_identity_tests {
             last_lease_renewal: std::time::Instant::now(),
             lease_maintenance: crate::actor::LeaseMaintenance::Idle,
             closed: false,
+            end: Default::default(),
             principal_sessions_end: false,
             http_windows: super::http_stream::HttpWindows::legacy(
                 crate::wire::M2_INITIAL_WINDOW_BYTES,
@@ -28550,6 +28602,7 @@ mod stream_identity_tests {
                     last_lease_renewal: std::time::Instant::now(),
                     lease_maintenance: crate::actor::LeaseMaintenance::Idle,
                     closed: false,
+                    end: Default::default(),
                     principal_sessions_end: false,
                     http_windows: super::http_stream::HttpWindows::legacy(
                         crate::wire::M2_INITIAL_WINDOW_BYTES,
@@ -28601,6 +28654,7 @@ mod stream_identity_tests {
         drop(data_receiver);
         let data_registration = DataRegistration {
             disconnecting: Default::default(),
+            ended: Default::default(),
             carrier: carrier.clone(),
             rx: data_rx,
             warm: None,
@@ -32902,6 +32956,7 @@ mod stream_identity_tests {
             last_lease_renewal: std::time::Instant::now(),
             lease_maintenance: crate::actor::LeaseMaintenance::Idle,
             closed: false,
+            end: Default::default(),
             principal_sessions_end: false,
             http_windows: super::http_stream::HttpWindows::legacy(
                 crate::wire::M2_INITIAL_WINDOW_BYTES,

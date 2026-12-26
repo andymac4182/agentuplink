@@ -602,3 +602,68 @@ async fn a_keepalive_in_place_of_the_data_ticket_is_an_unexpected_record() {
     );
     fixture.shutdown().await;
 }
+
+/// A forwarded data stream whose ingress reads nothing: when the exit is
+/// revoked, the owner sends no frame that was still queued for it.
+#[tokio::test]
+async fn a_revoked_exit_behind_another_relay_gets_no_queued_frame() {
+    const FRAMES: usize = 60;
+    const FRAME: usize = 60 * 1024;
+    let fixture = H3PeerFixture::new().await;
+    let mut control = register_control(&fixture, DEVICE_SPKI, device_id(), "ended-forwarded").await;
+    let mut stream = open_raw(&fixture, InternalRoute::DeviceData).await;
+    let owner = current_target_owner(&fixture).await;
+    admit_device_data(
+        &mut stream,
+        &owner.token,
+        &control.ticket,
+        "ended-forwarded-request",
+        "ended-forwarded-stream",
+    )
+    .await;
+    wait_snapshot(&fixture.handle, |snapshot| {
+        find_session(snapshot, device_id()).is_some_and(|session| session.sockets == 2)
+    })
+    .await;
+    let key = crate::actor::SessionKey {
+        tenant_id: tenant_id(),
+        device_id: device_id(),
+        session_id: control.session_id.clone(),
+        epoch: control.epoch,
+    };
+    let mut waiting = fixture
+        .handle
+        .queue_data_for_test(key.clone(), vec![vec![7; FRAME]; FRAMES])
+        .await;
+    loop {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let now = fixture
+            .handle
+            .queue_data_for_test(key.clone(), Vec::new())
+            .await;
+        if now == waiting {
+            break;
+        }
+        waiting = now;
+    }
+    assert!(waiting > FRAMES / 4, "the test needs a queue: {waiting}");
+    fixture
+        .catalog
+        .revoke_device(tenant_id(), device_id(), Utc::now())
+        .await
+        .expect("revoke the device");
+    timeout(BUDGET, async { while control.rx.recv().await.is_some() {} })
+        .await
+        .expect("the owner ends the session of a revoked exit");
+
+    let mut received = 0;
+    while let Ok(Ok(Some(chunk))) = timeout(Duration::from_secs(2), stream.recv_chunk()).await {
+        received += chunk.as_bytes().len();
+    }
+    assert!(
+        received / FRAME <= FRAMES - waiting,
+        "{waiting} of {FRAMES} frames were queued at the revocation, and {} arrived",
+        received / FRAME
+    );
+    fixture.shutdown().await;
+}
