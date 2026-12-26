@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T06:47:05+10:00
+Last updated: 2026-12-27T07:25:05+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5540,3 +5540,6 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T07:35:00+10:00 | M7-C255 | new scope and first completion | Both tests fail on main and pass with the change. |
 | 2026-12-27T01:11:31+10:00 | M6-C899 | new scope and first completion | On Linux: clippy and all tests of the workspace, the catalog's tests on a real Redis, the gates `verify`, `verify-m2`, `verify-m7-admission` and `verify-m7-membership-hint-drop`, the release scripts' tests, and the release check's `cli` part with two of its controls on built programs. Under eight copies at once `verify-m7-membership-hint-drop` fails about 3 times in 16, with `CLUSTER_UNREADY` where it expects `PEER_UNTRUSTED`, on main without this change just as often. macOS, Windows and the dependency check are left to CI. |
 | 2026-12-27T07:02:22+10:00 | M6-C945 | follow-up of the review | Connections wait for one shared signal, sent when the listener becomes full, in place of a look each second. A single arrival is now enough for the place of an idle one. The 198 tests of the transport and the relay's 1,691 pass on Linux, the turnover ones 18 times in groups of six at once; an upload whose client pauses is among them. |
+| 2026-12-27T07:19:58+10:00 | M6-04 | defect fixed | The history scan had grown to 9.5 GB, 7.7 GB of it old versions of this file, and the job ran out of its 20 minutes. It now runs in one process for each processor, and skips a pattern where a text that each of its matches contains is absent. The old and the new `scan_bytes` agreed on all 18,288 blobs and 99 raw matches. The scan took 63 seconds on a busy Mac. Two new self-tests each failed when the shortcut they guard was broken. |
+| 2026-12-27T07:19:58+10:00 | E2EE-02 | test fixed | `no_app_is_approved_without_a_word` let its crowd in at most 1.2 ms after the request, but an approval waits for the disk and took about 30 ms on a Mac, so no app was ever approved there and the test failed. It now times one approval first. With the announcement moved back to the connection, it failed 3 times out of 3. |
+| 2026-12-27T01:29:44+10:00 | M6-C867 | progress note (row stays open) | A relay whose worker threads are at least 85% busy opens calls without compression, until they are below 45% (`http_body_zstd_max_busy_percent`, 100 turns it off). [compression.md](compression.md) has the measurements and what a server throttled from outside shows. |

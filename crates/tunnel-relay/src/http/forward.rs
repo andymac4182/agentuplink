@@ -66,7 +66,7 @@ use super::exit_wait::{ExitWait, Target, WaitOutcome};
 use super::waiting::WaitRefusal;
 use super::*;
 use crate::actor::{HttpOpening, HttpPeerReset, HttpRead, HttpRoute, HttpStreamRegistration};
-use crate::body_zstd::{HopOutcome, RefusedCall, exchange_label, log_refused_call};
+use crate::body_zstd::{AskBodyZstd, HopOutcome, RefusedCall, exchange_label, log_refused_call};
 use crate::http_forward_diagnostics::{
     HopBytePair, HopLivePair, HttpExchangeRecord, HttpForwardDiagnostics,
 };
@@ -4129,7 +4129,7 @@ struct PendingAnswer {
     given_up: ResetSignal,
     handle: RelayHandle,
     fault: PeerFaultObserver,
-    asked_body_zstd: bool,
+    asked_body_zstd: AskBodyZstd,
     request_id: String,
     /// Told before any response bytes are read.
     body_zstd: BodyZstdAnswer,

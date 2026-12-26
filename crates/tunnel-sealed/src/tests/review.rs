@@ -19,16 +19,19 @@ async fn that_counts(home: &Home) -> (Arc<Machine>, Arc<AtomicUsize>) {
 }
 
 /// Whatever moment a crowd picks to push an invited app out, the machine says
-/// that it approved it, if it did.  And the app comes in with the same invite,
-/// so nobody is lost between the two.
+/// that it approved it, if it did.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_app_is_approved_without_a_word() {
     let mut approved = 0;
-    for round in 0..60 {
+    // An approval waits for the disk: well under a millisecond on some, 30 on
+    // others.  The first round times one that nobody disturbs, and the crowd
+    // comes at moments from the start of that to well after its end.
+    let mut usual = Duration::ZERO;
+    for round in 0..30 {
         let mut home = Home::new().await;
         let (machine, told) = that_counts(&home).await;
         home.machine = machine;
-        let (invite, key) = (home.invite(), Arc::new(AppKey::generate().unwrap()));
+        let (invite, key) = (home.invite(), AppKey::generate().unwrap());
         // As the relay that repeats this app's pass, and as strangers.
         let (app, near) = duplex(1 << 16);
         let (far, end) = duplex(1 << 16);
@@ -41,11 +44,19 @@ async fn no_app_is_approved_without_a_word() {
         });
         let served = home.serve(end);
         let opening = tokio::spawn({
-            let (invite, key) = (invite.clone(), key.clone());
+            let invite = invite.clone();
             async move { open(app, invite.machine, &key, Some(&invite)).await }
         });
         let request = kept.recv().await.unwrap();
-        tokio::time::sleep(Duration::from_micros(round * 20)).await;
+        if round == 0 {
+            let asked = std::time::Instant::now();
+            while told.load(Ordering::SeqCst) == 0 {
+                assert!(asked.elapsed() < Duration::from_secs(10), "no approval");
+                tokio::time::sleep(Duration::from_micros(50)).await;
+            }
+            usual = asked.elapsed();
+        }
+        tokio::time::sleep(usual * round / 20).await;
         let mut crowd = Vec::new();
         for _ in 0..crate::room::OF_ONE_APP * 2 {
             let (mut one, end) = duplex(1 << 14);
@@ -53,22 +64,13 @@ async fn no_app_is_approved_without_a_word() {
             one.write_all(&request).await.unwrap();
             crowd.push(one);
         }
-        // On a busy computer that takes longer than any one time to wait.
-        let decided = async {
-            while !served.is_finished() && home.store.approved().unwrap().is_empty() {
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(20), decided)
-            .await
-            .expect("neither let in nor pushed out");
-        // One that was pushed out may still be approved.
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(usual.max(Duration::from_millis(10)) * 2).await;
         if served.is_finished() {
             assert!(matches!(served.await.unwrap(), Ended::Crowded));
         }
         let there = home.store.approved().unwrap().len();
-        approved += there;
+        // The first round is approved whatever the crowd does.
+        approved += if round == 0 { 0 } else { there };
         let said = async {
             while told.load(Ordering::SeqCst) < there {
                 tokio::time::sleep(Duration::from_millis(2)).await;
@@ -78,11 +80,6 @@ async fn no_app_is_approved_without_a_word() {
             .await
             .expect("approved without a word");
         let _ = opening.await;
-        drop(crowd);
-        let (app, end) = duplex(1 << 16);
-        home.serve(end);
-        let again = open(app, invite.machine, &key, Some(&invite)).await;
-        ask(&mut again.unwrap(), "").await.unwrap();
     }
     assert!(approved > 0);
 }

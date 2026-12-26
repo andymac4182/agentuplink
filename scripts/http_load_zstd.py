@@ -43,7 +43,7 @@ COUNTERS = {"RawBytes": ("compress", "expand"), "WireBytes": ("compress", "expan
             "Misses": ("little_saving", "over_ratio", "compressor_failed", "unexpected_frame"),
             "Untried": ("short_body", "compressed_type", "short_chunk", "private"),
             "Failures": ("corrupt", "local", "header", "not_negotiated"),
-            "Streams": ("selected", "not_allowed", "session_off", "near_exit")}
+            "Streams": ("selected", "not_allowed", "session_off", "near_exit", "busy_relay")}
 
 
 def number(value):
