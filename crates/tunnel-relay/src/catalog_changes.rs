@@ -63,7 +63,7 @@
 //! record written here is therefore used by the next registration or request
 //! with no restart.  A revoked grant refuses the next request; a revoked
 //! device or credential also closes its live session at the owner actor's
-//! next maintenance re-check (a 500 ms tick, at most 64 sessions a tick).
+//! next maintenance tick (500 ms), which reads the devices that changed first.
 //!
 //! Output carries identifiers, the SPKI pin and timestamps only; no record
 //! body, certificate, key or token is printed or logged.
@@ -794,6 +794,7 @@ fn credential_write_error(plan: &CredentialPlan, error: CatalogError) -> Provisi
 }
 
 const ADD_USER_USAGE: &str = "add-user requires --config PATH --records PATH [--dry-run]";
+const RECHECK_USAGE: &str = "recheck-devices requires --config PATH";
 const ADD_DEVICE_USAGE: &str = "add-device requires --config PATH --records PATH [--dry-run]";
 const ADD_CREDENTIAL_USAGE: &str =
     "add-credential requires --config PATH --records PATH [--dry-run]";
@@ -833,6 +834,24 @@ pub async fn rebuild_exit_node_group_index(args: &[OsString]) -> Result<String, 
         .map_err(|error| refused("rebuild-exit-node-group-index", "group index", error))?;
     Ok(format!(
         "Rebuilt {count} exit group memberships in namespace {}.",
+        config.redis_namespace
+    ))
+}
+
+/// `tunnel-relay recheck-devices`, for whoever changed a record by hand: the
+/// catalog's own commands tell the relays which device to look at (M6-C900).
+pub async fn recheck_devices(args: &[OsString]) -> Result<String, Box<dyn Error>> {
+    let [flag, path] = args else {
+        return Err(ProvisioningError::Usage(RECHECK_USAGE).into());
+    };
+    if flag != "--config" || path.is_empty() {
+        return Err(ProvisioningError::Usage(RECHECK_USAGE).into());
+    }
+    let config = load_config(Path::new(path))?;
+    let checked = connect(&config).await?.recheck_devices().await;
+    checked.map_err(|error| refused("recheck-devices", "devices", error))?;
+    Ok(format!(
+        "Every relay checks its connected devices of namespace {} now.",
         config.redis_namespace
     ))
 }

@@ -17,6 +17,7 @@ use http::HeaderMap;
 use http::header::{CONNECTION, SEC_WEBSOCKET_ACCEPT, UPGRADE};
 use http_body::Body;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
 
 use crate::{BodySender, BridgeConfig, ConfigError, MAX_DEADLINE, ProgressBudgets};
 
@@ -89,13 +90,47 @@ where
     I: AsyncRead + AsyncWrite,
     B: Body<Data = Bytes>,
 {
+    carry(connection, to_tunnel, from_tunnel, None::<()>).await
+}
+
+/// [`splice`] for the consumer's end.  Once the service has ended the
+/// connection, nothing that the consumer still sends can reach it, and `place`
+/// is dropped: a consumer that ignores the end keeps nobody else out.
+///
+/// # Errors
+/// As [`splice`].
+pub async fn splice_consumer<I, B, P>(
+    connection: I,
+    to_tunnel: BodySender,
+    from_tunnel: B,
+    place: P,
+) -> io::Result<()>
+where
+    I: AsyncRead + AsyncWrite,
+    B: Body<Data = Bytes>,
+{
+    carry(connection, to_tunnel, from_tunnel, Some(place)).await
+}
+
+async fn carry<I, B, P>(
+    connection: I,
+    to_tunnel: BodySender,
+    from_tunnel: B,
+    place: Option<P>,
+) -> io::Result<()>
+where
+    I: AsyncRead + AsyncWrite,
+    B: Body<Data = Bytes>,
+{
     let (mut reader, mut writer) = tokio::io::split(connection);
     let answered = AtomicBool::new(false);
+    let over = CancellationToken::new();
     let outbound = async {
         let mut buffer = BytesMut::new();
         loop {
             buffer.reserve(CHUNK);
-            match reader.read_buf(&mut buffer).await {
+            let read = over.run_until_cancelled(reader.read_buf(&mut buffer));
+            match read.await.unwrap_or(Ok(0)) {
                 Ok(0) => {
                     to_tunnel.finish();
                     return Ok(());
@@ -110,8 +145,13 @@ where
                 Err(error) => return Err(error),
             }
             let chunk = buffer.split().freeze();
-            if to_tunnel.send(chunk).await.is_err() {
-                return Err(io::ErrorKind::BrokenPipe.into());
+            match over.run_until_cancelled(to_tunnel.send(chunk)).await {
+                Some(Ok(())) => {}
+                Some(Err(_)) => return Err(io::ErrorKind::BrokenPipe.into()),
+                None => {
+                    to_tunnel.finish();
+                    return Ok(());
+                }
             }
         }
     };
@@ -133,18 +173,31 @@ where
             }
         }
     };
-    let (mut outbound, mut inbound) = (std::pin::pin!(outbound), std::pin::pin!(inbound));
     let late = |_| io::Error::from(io::ErrorKind::TimedOut);
-    tokio::select! {
-        first = &mut outbound => {
-            first?;
-            tokio::time::timeout(LINGER, inbound).await.map_err(late)?
-        }
-        first = &mut inbound => {
-            first?;
-            tokio::time::timeout(LINGER, outbound).await.map_err(late)?
+    {
+        let (mut outbound, mut inbound) = (std::pin::pin!(outbound), std::pin::pin!(inbound));
+        tokio::select! {
+            first = &mut outbound => {
+                first?;
+                return tokio::time::timeout(LINGER, inbound).await.map_err(late)?;
+            }
+            first = &mut inbound => {
+                first?;
+                if place.is_none() {
+                    return tokio::time::timeout(LINGER, outbound).await.map_err(late)?;
+                }
+                over.cancel();
+                outbound.await?;
+            }
         }
     }
+    drop(place);
+    // Unread bytes would reset the connection, and the end of what the
+    // consumer was sent could be lost on its way.
+    let mut unread = vec![0; CHUNK];
+    let rest = async { while matches!(reader.read(&mut unread).await, Ok(1..)) {} };
+    let _ = tokio::time::timeout(LINGER, rest).await;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -216,6 +269,30 @@ mod tests {
         spliced.await.expect("join").expect("a clean end");
         let end = std::future::poll_fn(|cx| std::pin::Pin::new(&mut sent).poll_frame(cx)).await;
         assert!(end.is_none(), "an end, not a failure");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_consumer_that_ignores_the_end_keeps_no_place() {
+        let (near, mut far) = tokio::io::duplex(64);
+        let (to_tunnel, mut sent) = ChannelBody::channel(4, None, None);
+        let (arrives, from_tunnel) = ChannelBody::channel(4, None, None);
+        let (place, free) = tokio::sync::oneshot::channel::<()>();
+        let spliced = tokio::spawn(splice_consumer(near, to_tunnel, from_tunnel, place));
+        arrives.send(Bytes::from_static(b"last")).await.unwrap();
+        arrives.finish();
+        let began = tokio::time::Instant::now();
+        assert!(free.await.is_err(), "dropped");
+        let end = std::future::poll_fn(|cx| std::pin::Pin::new(&mut sent).poll_frame(cx)).await;
+        assert!(end.is_none(), "the service's end is let go as well");
+        assert_eq!(began.elapsed(), Duration::ZERO);
+        // It still gets all that was for it, whatever it sends meanwhile.
+        far.write_all(&[1; 1000]).await.unwrap();
+        let mut last = Vec::new();
+        far.read_to_end(&mut last).await.unwrap();
+        assert_eq!(last, b"last");
+        assert!(!spliced.is_finished());
+        spliced.await.unwrap().unwrap();
+        assert_eq!(began.elapsed(), LINGER);
     }
 
     #[tokio::test]
