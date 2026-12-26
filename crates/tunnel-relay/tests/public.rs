@@ -20,6 +20,8 @@ mod connect;
 mod failures;
 #[path = "public/forwarding.rs"]
 mod forwarding;
+#[path = "public/gaps.rs"]
+mod gaps;
 #[path = "public/http_proxy.rs"]
 mod http_proxy;
 #[path = "public/links.rs"]
