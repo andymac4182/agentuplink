@@ -112,7 +112,7 @@ impl HttpProxyConfig {
         }
         let (_, rules) = watch::channel(rules);
         // This library writes nothing; the relay logs every connection.
-        Ok(Some(Opener::new(rules, places, |_| {})))
+        Ok(Some(Arc::new(Opener::new(rules, places, |_| {}))))
     }
 
     fn carries_credentials(&self) -> bool {

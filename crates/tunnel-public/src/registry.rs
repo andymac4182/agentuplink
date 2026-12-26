@@ -382,10 +382,9 @@ fn same_access(one: &TenantSettings, other: &TenantSettings) -> bool {
 async fn end_old(tenant: Arc<Tenant>, ended: CancellationToken) {
     let catalog = tenant.tunnels.catalog();
     let work = async {
-        for device in catalog.public_addresses(tenant.id).await? {
-            let address = catalog.public_address(tenant.id, device).await?;
-            if address.is_some_and(|it| it.generation < tenant.settings.key_generation) {
-                tenant.tunnels.revoke(device).await?;
+        for address in catalog.public_address_records(tenant.id).await? {
+            if address.generation < tenant.settings.key_generation {
+                tenant.tunnels.revoke(address.device_id).await?;
             }
         }
         Ok::<_, tunnel_catalog::CatalogError>(())

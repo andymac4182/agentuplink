@@ -10,6 +10,7 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use tokio::sync::watch;
+use tunnel_http_bridge::Relays;
 use uuid::Uuid;
 
 use crate::{
@@ -25,6 +26,12 @@ const KNOWN_FOR: i64 = 60;
 const SAY_AGAIN: Duration = Duration::from_secs(20);
 /// More processes than a cluster has in the life of one of them.
 const MAX_KNOWN: usize = 1024;
+
+/// The name of a relay's process, which is never used again.
+#[must_use]
+pub fn process_name(node_id: &str, boot_id: &str) -> String {
+    format!("{node_id}/{boot_id}")
+}
 
 /// Where devices are connected.
 pub trait Whereabouts: Send + Sync {
@@ -76,18 +83,22 @@ impl Cluster {
 
     /// Whether requests for a device can go through the proxy.
     pub async fn can_proxy(&self, tenant: Uuid, device: Uuid) -> bool {
-        self.knows(tenant, device, REQUESTS).await
+        self.asked(tenant, device, REQUESTS).await
     }
 
     /// Whether the proxy can have a device open connections.
     pub async fn can_connect(&self, tenant: Uuid, device: Uuid) -> bool {
-        self.knows(tenant, device, CONNECTIONS).await
+        self.asked(tenant, device, CONNECTIONS).await
     }
 
-    async fn knows(&self, tenant: Uuid, device: Uuid, wanted: u32) -> bool {
-        let Some(relay) = self.whereabouts.elsewhere(tenant, device).await else {
-            return true;
-        };
+    async fn asked(&self, tenant: Uuid, device: Uuid, wanted: u32) -> bool {
+        match self.whereabouts.elsewhere(tenant, device).await {
+            Some(relay) => self.knows(relay, wanted).await,
+            None => true,
+        }
+    }
+
+    async fn knows(&self, relay: String, wanted: u32) -> bool {
         if let Some(known) = self.known.borrow().get(&relay) {
             return *known >= wanted;
         }
@@ -104,5 +115,23 @@ impl Cluster {
             });
         }
         said >= wanted
+    }
+}
+
+/// The device may have moved since the path was chosen, so whoever opens the
+/// request asks again about the relay that it goes to.
+impl Relays for Cluster {
+    fn take_it(&self, node_id: &str, boot_id: &str) -> BoxFuture<'_, bool> {
+        Box::pin(self.knows(process_name(node_id, boot_id), REQUESTS))
+    }
+}
+
+/// The same for connections.
+pub struct Connections(pub Arc<Cluster>);
+
+impl Relays for Connections {
+    fn take_it(&self, node_id: &str, boot_id: &str) -> BoxFuture<'_, bool> {
+        let relay = process_name(node_id, boot_id);
+        Box::pin(self.0.knows(relay, CONNECTIONS))
     }
 }

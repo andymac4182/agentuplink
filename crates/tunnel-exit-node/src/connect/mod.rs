@@ -71,6 +71,8 @@ pub(crate) struct Opener {
     places: Places,
     /// Told what is opened and what is not.
     note: Box<dyn Fn(&str) + Send + Sync>,
+    /// Whatever the rules say, for a device that trusts no relay.
+    pub(crate) closed: bool,
 }
 
 impl Opener {
@@ -78,12 +80,13 @@ impl Opener {
         rules: watch::Receiver<Rules>,
         places: Places,
         note: impl Fn(&str) + Send + Sync + 'static,
-    ) -> Arc<Self> {
-        Arc::new(Self {
+    ) -> Self {
+        Self {
             rules,
             places,
             note: Box::new(note),
-        })
+            closed: false,
+        }
     }
 
     /// A service that does nothing else.
@@ -105,9 +108,21 @@ pub(crate) async fn open(
     request: Request<ChannelBody>,
 ) -> Result<Response<HttpBody>, HttpHandlerError> {
     let target = Target::in_path(request.uri().path()).and_then(|(_, target)| target);
+    open_to(shared, target, request.into_body()).await
+}
+
+/// Open a connection for whoever is at the other end of `body`.
+pub(crate) async fn open_to(
+    shared: &Arc<Opener>,
+    target: Option<Target>,
+    body: ChannelBody,
+) -> Result<Response<HttpBody>, HttpHandlerError> {
     let Some(target) = target else {
         return empty(StatusCode::BAD_REQUEST);
     };
+    if shared.closed {
+        return empty(StatusCode::FORBIDDEN);
+    }
     let Ok(place) = shared.places.0.clone().try_acquire_owned() else {
         return empty(StatusCode::SERVICE_UNAVAILABLE);
     };
@@ -147,7 +162,6 @@ pub(crate) async fn open(
         _ended: ended.clone().drop_guard(),
     };
     tokio::spawn(end_when_not_allowed(shared.clone(), target, ended.clone()));
-    let body = request.into_body();
     Ok(Response::new(match socket {
         Socket::Tcp(socket) => tcp(socket, body, open, ended),
         Socket::Udp(socket) => udp(socket, body, open, ended),

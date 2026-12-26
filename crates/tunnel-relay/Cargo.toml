@@ -119,6 +119,7 @@ serde_urlencoded = "0.7.1"
 t3-connect = { path = "../t3-connect" }
 tunnel-public = { path = "../tunnel-public" }
 tunnel-exit-node = { path = "../tunnel-exit-node" }
+tunnel-sealed = { path = "../tunnel-sealed" }
 tunnel-identity = { path = "../tunnel-identity" }
 
 [lints]

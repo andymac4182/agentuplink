@@ -25,16 +25,29 @@ use crate::{
 
 /// Room for `*<count>\r\n` with one digit, which most commands have.
 const HEAD: usize = 4;
-/// Parcels a thread keeps for its next commands, and the most room that their
+/// Callers a thread keeps for its next commands, and the most room that their
 /// buffers have together.
-const KEPT: usize = 128;
-const KEPT_BYTES: usize = 256 * 1024;
+const KEPT: usize = 1024;
+const KEPT_BYTES: usize = 1024 * 1024;
+/// After so many commands a thread gives up half of the callers that it had
+/// no use for in all that time.
+const LOOK_BACK: u32 = 1024;
 const FIRST_BUFFER: usize = 512;
 /// A buffer with more room than this is not kept.
 const KEPT_BUFFER: usize = 128 * 1024;
 /// A buffer with more room than this does not stay with a much smaller answer,
 /// which its caller may hold for long.
 const LOOSE_BUFFER: usize = 8 * 1024;
+
+/// Room for `more` bytes of a request.  How many there will be nobody knows,
+/// so a small buffer grows in large steps.
+#[inline]
+fn widen(bytes: &mut Vec<u8>, more: usize) {
+    if bytes.capacity() - bytes.len() < more {
+        let step = (bytes.capacity() * 3).clamp(FIRST_BUFFER, 4 * LOOSE_BUFFER);
+        bytes.reserve(more.max(step));
+    }
+}
 
 /// What goes to the connection's task and comes back.
 pub(crate) struct Parcel {
@@ -70,9 +83,60 @@ pub(crate) struct Caller {
     sent: Arc<AtomicBool>,
 }
 
+/// What a thread keeps.  The last one kept is the next one used, so those at
+/// the bottom are the ones that only a larger crowd needed.
 struct Kept {
     callers: Vec<Caller>,
     bytes: usize,
+    /// So many at the bottom have no buffer.
+    bare: usize,
+    /// The fewest there were since the last look back, and when the next is.
+    fewest: usize,
+    until: u32,
+}
+
+impl Kept {
+    fn take(&mut self) -> Option<Caller> {
+        self.until -= 1;
+        if self.until == 0 {
+            self.look_back();
+        }
+        let caller = self.callers.pop();
+        self.fewest = self.fewest.min(self.callers.len());
+        self.bare = self.bare.min(self.callers.len());
+        self.bytes -= caller.as_ref().map_or(0, Caller::room);
+        caller
+    }
+
+    #[cold]
+    fn look_back(&mut self) {
+        let idle = self.fewest.min(self.callers.len()).div_ceil(2);
+        for caller in self.callers.drain(..idle) {
+            self.bytes -= caller.room();
+        }
+        self.bare = self.bare.saturating_sub(idle);
+        self.fewest = self.callers.len();
+        self.until = LOOK_BACK;
+    }
+
+    fn keep(&mut self, mut caller: Caller) {
+        if self.callers.len() >= KEPT {
+            return;
+        }
+        let room = caller.room();
+        while self.bytes + room > KEPT_BYTES {
+            // The one that was used the longest ago gives up its buffer.
+            let Some(oldest) = self.callers.get_mut(self.bare) else {
+                caller.give_up_buffer();
+                break;
+            };
+            self.bytes -= oldest.room();
+            oldest.give_up_buffer();
+            self.bare += 1;
+        }
+        self.bytes += caller.room();
+        self.callers.push(caller);
+    }
 }
 
 thread_local! {
@@ -80,6 +144,9 @@ thread_local! {
         RefCell::new(Kept {
             callers: Vec::new(),
             bytes: 0,
+            bare: 0,
+            fewest: 0,
+            until: LOOK_BACK,
         })
     };
 }
@@ -87,15 +154,16 @@ thread_local! {
 impl Caller {
     fn take() -> Self {
         KEPT_HERE
-            .try_with(|kept| {
-                let mut kept = kept.borrow_mut();
-                let caller = kept.callers.pop()?;
-                kept.bytes -= caller.room();
-                Some(caller)
-            })
+            .try_with(|kept| kept.borrow_mut().take())
             .ok()
             .flatten()
             .unwrap_or_else(Self::new)
+    }
+
+    fn give_up_buffer(&mut self) {
+        if let Some(parcel) = self.parcel_mut() {
+            parcel.bytes = Vec::new();
+        }
     }
 
     fn room(&self) -> usize {
@@ -159,7 +227,7 @@ impl Caller {
         }
         let changed = KEPT_HERE.try_with(|kept| {
             let mut kept = kept.borrow_mut();
-            let Kept { callers, bytes } = &mut *kept;
+            let Kept { callers, bytes, .. } = &mut *kept;
             let Some(other) = callers.last_mut().and_then(Caller::parcel_mut) else {
                 return false;
             };
@@ -187,14 +255,7 @@ impl Caller {
         if parcel.bytes.capacity() > KEPT_BUFFER {
             parcel.bytes = Vec::new();
         }
-        let room = parcel.bytes.capacity();
-        let _ = KEPT_HERE.try_with(|kept| {
-            let mut kept = kept.borrow_mut();
-            if kept.callers.len() < KEPT && kept.bytes + room <= KEPT_BYTES {
-                kept.bytes += room;
-                kept.callers.push(self);
-            }
-        });
+        let _ = KEPT_HERE.try_with(|kept| kept.borrow_mut().keep(self));
     }
 }
 
@@ -207,6 +268,10 @@ pub struct Request {
     /// Where the last command begins, and its arguments so far.
     head: usize,
     arguments: usize,
+    /// Where its commands may run by their names, and whether that takes a
+    /// look at their arguments too.
+    place: Place,
+    look: bool,
 }
 
 /// Where a command may run.
@@ -232,9 +297,11 @@ impl Request {
             caller: Some(Caller::take()),
             head: 0,
             arguments: 0,
+            place: Place::Shared,
+            look: false,
         };
-        request.begin();
-        request.arg(name)
+        request.begin(name);
+        request
     }
 
     /// One more command after this one.  Nobody else's comes in between, but
@@ -242,8 +309,8 @@ impl Request {
     #[must_use]
     pub fn and(mut self, name: &str) -> Self {
         self.finish();
-        self.begin();
-        self.arg(name)
+        self.begin(name);
+        self
     }
 
     /// The same command with one more argument.
@@ -277,15 +344,21 @@ impl Request {
         self.caller.as_mut()?.parcel_mut()
     }
 
-    fn begin(&mut self) {
+    fn begin(&mut self, name: &str) {
+        match place_by_name(name.as_bytes()) {
+            Some(place) => self.place = self.place.max(place),
+            None => self.look = true,
+        }
         self.arguments = 0;
         let mut head = 0;
         if let Some(parcel) = self.parcel() {
             head = parcel.bytes.len();
+            widen(&mut parcel.bytes, HEAD);
             parcel.bytes.extend_from_slice(b"*0\r\n");
             parcel.commands = if head == 0 { 1 } else { parcel.commands + 1 };
         }
         self.head = head;
+        self.push(name.as_bytes());
     }
 
     fn push(&mut self, argument: &[u8]) {
@@ -308,7 +381,7 @@ impl Request {
             at -= 1;
             head[at] = b'$';
             let bytes = &mut parcel.bytes;
-            bytes.reserve(argument.len() + 24 - at + 2);
+            widen(bytes, argument.len() + 24 - at + 2);
             bytes.extend_from_slice(&head[at..]);
             bytes.extend_from_slice(argument);
             bytes.extend_from_slice(b"\r\n");
@@ -357,6 +430,9 @@ impl Request {
     /// tests compare the names here with what a Redis says of itself.
     #[must_use]
     pub fn place(&self) -> Place {
+        if !self.look {
+            return self.place;
+        }
         let parcel = self
             .caller
             .as_ref()
@@ -419,6 +495,19 @@ impl<'a> Iterator for Arguments<'a> {
         };
         self.0 = &self.0[digits(argument.len()) + argument.len() + 5..];
         Some(argument)
+    }
+}
+
+/// Where a command may run whatever its arguments are.  `None` if they matter.
+#[inline]
+fn place_by_name(name: &[u8]) -> Option<Place> {
+    // The most common ones need no more than this.
+    let first = name.first().map_or(b'_', u8::to_ascii_lowercase);
+    match (first, name.len()) {
+        (b'e', 5..) | (b'f' | b'g' | b'i' | b'l' | b't' | b'z', _) => Some(Place::Shared),
+        (b'h' | b'm', ..=4) | (b's', ..=3) => Some(Place::Shared),
+        (b'c' | b's' | b'x', 5..) => None,
+        _ => Some(place_of(std::iter::once(name))),
     }
 }
 
@@ -603,6 +692,15 @@ mod tests {
         let request = |words: &[&str]| Request::new(words[0]).args(&words[1..]);
         for (words, expected) in [
             (&["get", "k"][..], Place::Shared),
+            (&["EXEC"], Place::Leased),
+            (&["mulTI"], Place::Leased),
+            (&["monitor"], Place::Refused),
+            (&["discard"], Place::Leased),
+            (&["Quit"], Place::Refused),
+            (&["reset"], Place::Refused),
+            (&["ssubscribe", "x"], Place::Refused),
+            (&["sync"], Place::Refused),
+            (&["set", "k", "v"], Place::Shared),
             (&["EVALSHA", "h", "0"], Place::Shared),
             (
                 &["xRead", "COUNT", "1", "STREAMS", "block", "0"],
@@ -632,6 +730,8 @@ mod tests {
             (&[""], Place::Shared),
         ] {
             assert_eq!(request(words).place(), expected, "{words:?}");
+            let slow = place_of(words.iter().map(|word| word.as_bytes()));
+            assert_eq!(slow, expected, "{words:?}");
             // Hidden between harmless ones it is still seen.
             let between = request(&["GET", "k"]).and(words[0]).args(&words[1..]);
             assert_eq!(between.place(), expected, "{words:?} last");
@@ -650,7 +750,15 @@ mod tests {
         let kept: Vec<_> = (0..KEPT * 2).map(|_| Request::new("PING")).collect();
         drop(kept);
         KEPT_HERE.with(|kept| assert_eq!(kept.borrow().callers.len(), KEPT));
-        let large: Vec<_> = (0..9)
+        // A thread that needs fewer keeps fewer.
+        for _ in 0..12 * LOOK_BACK {
+            drop(Request::new("PING"));
+        }
+        KEPT_HERE.with(|kept| {
+            let few = kept.borrow().callers.len();
+            assert!((1..4).contains(&few), "{few}");
+        });
+        let large: Vec<_> = (0..20)
             .map(|_| Request::new("SET").arg(vec![b'x'; 100_000]))
             .collect();
         drop(large);

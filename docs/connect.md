@@ -221,8 +221,9 @@ and one caller half of the first, so requests and other callers keep their place
 
 Update all relays of a cluster before a service of the HTTP proxy uses `http:connect`:
 an older one that owns the device's session refuses the connection. Connections
-through a device's own address look after this themselves. Until the device's relay
-is updated they get 503, and nobody sends that relay something it does not know.
+through a device's own address look after this themselves. Where the device or its
+relay has only the first version, `074b6aa7`, they go the way that version has, as
+a `POST` to `/connect` among the byte streams. The device's rules hold on both ways.
 
 ## Envoy as a client
 

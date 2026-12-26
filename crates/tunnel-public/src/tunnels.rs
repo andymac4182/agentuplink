@@ -37,16 +37,16 @@ use tunnel_catalog::{
 };
 use tunnel_connect::Refusal;
 use tunnel_connector::{
-    ConnectorConfiguration, DeviceRequest, HTTP_PROXY, HttpProxyService, LoopbackOrigin,
-    ORIGIN_PATH, PROFILE_ID, STREAM_PATH, Target, TunnelIo, bridge_config, certificate_pem,
-    profile, write_channel,
+    CONNECT_PATH, ConnectorConfiguration, DeviceRequest, HTTP_PROXY, HttpProxyService,
+    LoopbackOrigin, ORIGIN_PATH, PROFILE_ID, STREAM_PATH, TARGET_HEADER, Target, TunnelIo,
+    bridge_config, certificate_pem, profile, write_channel,
 };
-use tunnel_http_bridge::{Addressed, BridgeConfig, FromDevice, PlainBodies};
+use tunnel_http_bridge::{Addressed, BridgeConfig, FromDevice, PlainBodies, Relays};
 use tunnel_http_forward::{Profile, proxy};
 use uuid::Uuid;
 
 use crate::{
-    cluster::Cluster,
+    cluster::{Cluster, Connections},
     digest::sha256,
     jwt::SigningKey,
     keys::{Keys, State},
@@ -618,7 +618,8 @@ impl Tunnels {
         held: Option<Arc<dyn Any + Send + Sync>>,
     ) -> Result<Response, TunnelError> {
         let (device_id, service_id) = (target.device_id, target.service_id);
-        self.address(&mut request, device_id, service_id, &ended, held)?;
+        let relays = self.relay.cluster.clone().map(|it| it as Arc<dyn Relays>);
+        self.address(&mut request, device_id, service_id, &ended, held, relays)?;
         if !self.body_zstd {
             request.extensions_mut().insert(PlainBodies);
         }
@@ -661,6 +662,7 @@ impl Tunnels {
         service_id: Uuid,
         ended: &CancellationToken,
         held: Option<Arc<dyn Any + Send + Sync>>,
+        relays: Option<Arc<dyn Relays>>,
     ) -> Result<(), TunnelError> {
         request.extensions_mut().insert(Addressed {
             device_id: device_id.to_string(),
@@ -668,6 +670,7 @@ impl Tunnels {
             bearer: self.token().ok_or(TunnelError::Down)?,
             ended: ended.clone(),
             held,
+            relays,
         });
         Ok(())
     }
@@ -676,22 +679,22 @@ impl Tunnels {
     /// relay's HTTP proxy.
     pub async fn connect(&self, device_id: Uuid, target: &Target) -> Result<TunnelIo, Refusal> {
         let taken = self.taken(device_id).await.ok_or(Refusal::Unavailable)?;
-        let Some(service_id) = taken.connect.filter(|_| self.connects) else {
-            return Err(self.without_connect_service(device_id).await);
+        let cluster = self.relay.cluster.as_ref();
+        let service = match (taken.connect.filter(|_| self.connects), cluster) {
+            (Some(_), Some(cluster)) if !cluster.can_connect(self.tenant, device_id).await => None,
+            (service, _) => service,
         };
-        if let Some(cluster) = &self.relay.cluster
-            && !cluster.can_connect(self.tenant, device_id).await
-        {
-            tracing::info!(%device_id, "public: the device's relay is too old to connect through");
-            return Err(Refusal::Unavailable);
-        }
+        let Some(service_id) = service else {
+            return self.connect_as_before(device_id, target).await;
+        };
         let (sender, body) = write_channel();
         let mut request = Request::connect(target.path())
             .body(Body::new(body))
             .map_err(|_| Refusal::BadTarget)?;
         // What ends the connection is for its carrier to see to.
         let ended = CancellationToken::new();
-        self.address(&mut request, device_id, service_id, &ended, None)?;
+        let relays = cluster.map(|it| Arc::new(Connections(it.clone())) as Arc<dyn Relays>);
+        self.address(&mut request, device_id, service_id, &ended, None, relays)?;
         let proxy = self.relay.proxy.clone();
         let opened = tokio::time::timeout(self.relay.open_timeout, proxy.oneshot(request)).await;
         let Ok(response) = opened.map_err(|_| Refusal::Timeout)?;
@@ -710,18 +713,26 @@ impl Tunnels {
         Err(refused(device_id, status, &code).into())
     }
 
-    /// Why a device has no service to connect through: one that is not there
-    /// says nothing about its program.  A device answers this request, which
-    /// asks for nothing, with 400.
-    async fn without_connect_service(&self, device_id: Uuid) -> Refusal {
-        let request = Request::post(ORIGIN_PATH);
-        match self.call(device_id, request, Body::empty()).await {
-            Err(error) => error.into(),
-            Ok(response) => match (response.status(), code_of(response).await) {
-                (_, None) => Refusal::TooOld,
-                (status, Some(code)) => refused(device_id, status, &code).into(),
-            },
+    /// The same among the byte streams, for a device or its relay from before
+    /// connections went through the proxy.
+    async fn connect_as_before(
+        &self,
+        device_id: Uuid,
+        target: &Target,
+    ) -> Result<TunnelIo, Refusal> {
+        let (sender, body) = write_channel();
+        let request = Request::post(CONNECT_PATH).header(TARGET_HEADER, target.to_string());
+        let response = self.call(device_id, request, Body::new(body)).await?;
+        let status = response.status();
+        if status == StatusCode::OK {
+            return Ok(TunnelIo::new(response.into_body(), sender));
         }
+        Err(match code_of(response).await {
+            None => Refusal::of_device(status),
+            // One from before there was any CONNECT knows no such path.
+            Some(code) if code == INVALID_HEAD => Refusal::TooOld,
+            Some(code) => refused(device_id, status, &code).into(),
+        })
     }
 
     /// Send a request with only a path to a device.
@@ -773,6 +784,9 @@ impl Tunnels {
         Some(token)
     }
 }
+
+/// `http-forward/1`'s code for a request that its receiver does not take.
+const INVALID_HEAD: &str = "HTTP_INVALID_HEAD";
 
 /// The code in a refusal of the relay's own.  The connector answers with a
 /// bare status, which has none.

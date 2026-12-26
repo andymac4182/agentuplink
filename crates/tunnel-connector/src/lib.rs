@@ -20,8 +20,8 @@ mod token;
 
 pub use capsule::{CapsuleError, CapsuleIo, Capsules, MAX_DATAGRAM, Piece, datagram};
 pub use connect::{
-    CONNECT_CLIENT_ID, Protocol, TEMPLATE, THIS_DEVICE, Target, TargetError, TargetHost,
-    is_never_opened,
+    CONNECT_CLIENT_ID, CONNECT_PATH, Protocol, TARGET_HEADER, TEMPLATE, THIS_DEVICE, Target,
+    TargetError, TargetHost, is_never_opened,
 };
 pub use identity::{
     DeviceRequest, DeviceRequestError, MAX_REQUEST_BYTES, certificate_pem, enrollment_bearer,

@@ -9,6 +9,17 @@ use std::{
     str::FromStr,
 };
 
+/// `POST` opens one stream to the [`Target`] in [`TARGET_HEADER`], among the
+/// byte streams of a public address.  Devices and relays from before the
+/// connections went through the HTTP proxy know only this way, so each side
+/// uses it with such a one.  `200` means that the device opened it, `403` that
+/// its owner does not allow it, `502` that nothing answers there and `504` that
+/// it took too long.
+pub const CONNECT_PATH: &str = "/connect";
+
+/// Names the [`Target`], as `tcp:127.0.0.1:5900`.
+pub const TARGET_HEADER: &str = "uplink-target";
+
 /// Where a client asks for a target at a device's address, and where the
 /// relay asks the device for it, before the protocol, the host and the port
 /// (RFC 9298, section 2).
