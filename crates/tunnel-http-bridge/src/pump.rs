@@ -7,14 +7,27 @@ use std::pin::Pin;
 use bytes::Bytes;
 use http_body::Body;
 use tunnel_http_forward::{
-    END_RECORD, HttpErrorCode, MAX_BODY_PAYLOAD_LEN, RecordKind, encode_record,
+    END_RECORD, HttpErrorCode, RECORD_HEADER_LEN, RecordKind, encode_record,
 };
+use tunnel_protocol::HEADER_LEN;
 
 use crate::body::BodySender;
 use crate::body_zstd::Encoder;
 use crate::exchange::Exchange;
 use crate::progress::{self, BudgetClock, ProgressKind, WaitMark};
 use crate::stream::SendError;
+
+/// The most a TLS record carries.
+const TLS_RECORD_LEN: usize = 16 * 1024;
+/// The header of a client's WebSocket message shorter than 64 KiB: opcode,
+/// lengths and mask.  A relay's has no mask and is shorter.
+const WEBSOCKET_HEADER_LEN: usize = 8;
+/// The most body bytes in one plain record.  Its frame, sent as a WebSocket
+/// message, then fills four TLS records.  The largest record there is needs a
+/// fifth for its last 78 bytes, and that one costs a write on this side and a
+/// read and a wake-up on the other.
+pub(crate) const BODY_CHUNK_LEN: usize =
+    4 * TLS_RECORD_LEN - WEBSOCKET_HEADER_LEN - HEADER_LEN - RECORD_HEADER_LEN;
 
 /// Why a pump stopped early.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -77,7 +90,7 @@ async fn send_body_records(
     encoder: &mut Option<Encoder>,
     data: Bytes,
 ) -> Result<(), PumpError> {
-    for (index, chunk) in data.chunks(MAX_BODY_PAYLOAD_LEN).enumerate() {
+    for (index, chunk) in data.chunks(BODY_CHUNK_LEN).enumerate() {
         // next_frame charged the first chunk. A single large body frame
         // can otherwise keep this pump busy for many ready queue writes.
         if index != 0 {
@@ -348,7 +361,7 @@ mod tests {
     #[tokio::test]
     async fn each_body_record_uses_one_handoff_and_returns_its_credit() {
         use crate::stream::{Frame, channel};
-        use tunnel_http_forward::{MAX_RECORD_LEN, RECORD_HEADER_LEN, RecordHeader};
+        use tunnel_http_forward::{MAX_RECORD_LEN, RecordHeader};
 
         let (peer, mut rx, stats) = channel(2 * MAX_RECORD_LEN);
         let exchange = Exchange::new(
@@ -357,12 +370,12 @@ mod tests {
             crate::progress::PauseSignal::never(),
             crate::BridgeConfig::default().progress(),
         );
-        let source = Bytes::from(vec![9; MAX_BODY_PAYLOAD_LEN + 17]);
+        let source = Bytes::from(vec![9; BODY_CHUNK_LEN + 17]);
         send_body_records(&exchange, &mut None, source)
             .await
             .unwrap();
-        assert_eq!(stats.queued(), MAX_RECORD_LEN + RECORD_HEADER_LEN + 17);
-        for len in [MAX_BODY_PAYLOAD_LEN, 17] {
+        assert_eq!(stats.queued(), BODY_CHUNK_LEN + 17 + 2 * RECORD_HEADER_LEN);
+        for len in [BODY_CHUNK_LEN, 17] {
             let Some(Frame::Data(data)) = rx.recv().await else {
                 panic!("expected DATA");
             };
@@ -374,6 +387,32 @@ mod tests {
             assert_eq!(owned.as_ptr(), original);
         }
         assert_eq!(stats.queued(), 0);
+    }
+
+    /// What a full record becomes on a WebSocket, header by header.
+    #[tokio::test]
+    async fn a_full_record_fills_whole_tls_records_on_a_websocket() {
+        use crate::stream::{Frame, channel};
+        use tunnel_http_forward::MAX_RECORD_LEN;
+        use tunnel_protocol::frame::Frame as WireFrame;
+
+        let (peer, mut rx, _) = channel(2 * MAX_RECORD_LEN);
+        let exchange = Exchange::new(
+            peer,
+            crate::status::Execution::Dispatched,
+            crate::progress::PauseSignal::never(),
+            crate::BridgeConfig::default().progress(),
+        );
+        let source = Bytes::from(vec![9; 100_000]);
+        send_body_records(&exchange, &mut None, source)
+            .await
+            .unwrap();
+        let Some(Frame::Data(record)) = rx.recv().await else {
+            panic!("expected DATA");
+        };
+        let frame = WireFrame::data(1, 1, 1, 1, 0, record).encode().unwrap();
+        assert!(u16::try_from(frame.len()).is_ok());
+        assert_eq!(WEBSOCKET_HEADER_LEN + frame.len(), 4 * TLS_RECORD_LEN);
     }
 
     #[tokio::test]
@@ -391,7 +430,7 @@ mod tests {
             crate::progress::PauseSignal::never(),
             crate::BridgeConfig::default().progress(),
         );
-        let source = Bytes::from(vec![0; RECORDS * MAX_BODY_PAYLOAD_LEN]);
+        let source = Bytes::from(vec![0; RECORDS * BODY_CHUNK_LEN]);
         let mut plain = None;
         let (result, ()) = tokio::join!(
             biased;
@@ -401,7 +440,7 @@ mod tests {
             },
         );
         assert_eq!(result, Err(PumpError::Stopped));
-        assert!((MAX_RECORD_LEN..RECORDS * MAX_RECORD_LEN).contains(&stats.queued()));
+        assert!((BODY_CHUNK_LEN..RECORDS * BODY_CHUNK_LEN).contains(&stats.queued()));
     }
 
     fn head(declared: Option<u64>) -> (DeliveryEvent, ChannelBody) {
