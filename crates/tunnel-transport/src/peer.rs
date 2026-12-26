@@ -354,7 +354,10 @@ impl PeerTransportLimits {
         // on a live connection cannot retract credit already advertised.
         let window = self.connection_window()?;
         let mut transport = quinn::TransportConfig::default();
+        let stream_window = mesh_transport::flow::stream_window(self.max_stream_body_bytes)
+            .map_err(|_| PeerTransportError::InvalidLimits)?;
         transport
+            .stream_receive_window(stream_window)
             .receive_window(window)
             .send_window(window.into_inner())
             // Liveness, not stream quietness: with keep-alive on both ends a

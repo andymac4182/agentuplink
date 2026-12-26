@@ -99,15 +99,27 @@ fn endpoints_with_client_limits(
 
 // Use raw Quinn on the configured endpoints to observe connection credit before
 // the peer adapters run. A fresh stream isolates MAX_DATA from MAX_STREAM_DATA.
-async fn check_initial_credit(server_receives: bool) -> TestResult {
-    const WINDOW: usize = 256 * 1024;
+async fn check_initial_credit(server_receives: bool, stalled: usize) -> TestResult {
+    const STREAM: usize = 4096;
+    let body_bytes = if stalled == 0 {
+        256 * 1024 + 1
+    } else {
+        stalled * STREAM
+    };
+    let window = body_bytes + 3 * 1024;
+    let stream_bytes = if stalled == 0 {
+        window.div_ceil(2)
+    } else {
+        STREAM
+    };
     let small = PeerTransportLimits {
-        max_stream_body_bytes: WINDOW / 2,
-        max_connection_body_bytes: WINDOW,
+        max_chunk_bytes: STREAM,
+        max_stream_body_bytes: stream_bytes,
+        max_connection_body_bytes: body_bytes,
         ..limits()
     };
     let large = limits();
-    assert!(large.max_connection_body_bytes > WINDOW);
+    assert!(large.max_connection_body_bytes > window);
     let (server_limits, client_limits) = if server_receives {
         (&small, &large)
     } else {
@@ -131,7 +143,12 @@ async fn check_initial_credit(server_receives: bool) -> TestResult {
         (accepted?, dialed?)
     };
 
-    mesh_test_support::flow::check_initial_credit(&sender, &receiver, WINDOW).await?;
+    if stalled == 0 {
+        mesh_test_support::flow::check_initial_credit(&sender, &receiver, window).await?;
+    } else {
+        mesh_test_support::flow::check_unread_streams(&sender, &receiver, stalled, stream_bytes)
+            .await?;
+    }
     sender.close(0u32.into(), b"done");
     client.shutdown().await?;
     Ok(())
@@ -140,7 +157,23 @@ async fn check_initial_credit(server_receives: bool) -> TestResult {
 #[tokio::test]
 async fn peer_quic_initial_credit_is_bounded_and_reopens_in_both_directions() -> TestResult {
     for server_receives in [true, false] {
-        timeout(BOUND, check_initial_credit(server_receives)).await??;
+        timeout(BOUND, check_initial_credit(server_receives, 0)).await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn peer_quic_full_body_leaves_control_credit() -> TestResult {
+    for server_receives in [true, false] {
+        timeout(BOUND, check_initial_credit(server_receives, 1)).await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn peer_quic_unread_streams_leave_the_next_stream_its_share() -> TestResult {
+    for server_receives in [true, false] {
+        timeout(BOUND, check_initial_credit(server_receives, 8)).await??;
     }
     Ok(())
 }

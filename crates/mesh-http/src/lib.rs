@@ -93,10 +93,19 @@ impl BodyBudget {
     /// share one reservation. Empty frames need no accounting metadata.
     pub fn receive(self: &Arc<Self>, mut input: impl Buf) -> Result<Chunk, LimitExceeded> {
         let length = input.remaining();
+        if length == 0 {
+            return Ok(Chunk {
+                bytes: Bytes::new(),
+                _charge: None,
+            });
+        }
         let charge = self.reserve(length)?;
+        // A short QUIC view can own an entire packet slab. Keep only the
+        // bytes charged here, reusing an exact, uniquely owned allocation.
+        let bytes = collector::detach(input.copy_to_bytes(length));
         Ok(Chunk {
-            bytes: input.copy_to_bytes(length),
-            _charge: (length != 0).then(|| Arc::new(charge)),
+            bytes: Bytes::from(bytes),
+            _charge: Some(Arc::new(charge)),
         })
     }
 
@@ -210,6 +219,34 @@ fn reserve_counter(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn received_slices_do_not_retain_unbudgeted_parents() {
+        let budget = BodyBudget::new(Arc::default(), 64, 64, 64);
+        let mut held = Vec::new();
+        let mut parents = Vec::new();
+        for value in 0..64 {
+            let parent = Bytes::from(vec![value; 65536]);
+            held.push(budget.receive(parent.slice(100..101)).unwrap());
+            parents.push(parent);
+        }
+        assert_eq!(budget.connection_bytes(), 64);
+        assert!(parents.iter().all(Bytes::is_unique));
+        for (i, chunk) in held.iter().enumerate() {
+            assert_eq!(chunk.as_ref(), &[i as u8]);
+        }
+        drop(held);
+        assert_eq!(budget.connection_bytes(), 0);
+    }
+
+    #[test]
+    fn exactly_sized_owned_frames_keep_their_storage() {
+        let budget = BodyBudget::new(Arc::default(), 8192, 8192, 8192);
+        let data = Bytes::from(vec![2; 8192]);
+        let start = data.as_ptr();
+        let frame = budget.receive(data).unwrap();
+        assert_eq!(frame.as_ref().as_ptr(), start);
+    }
 
     #[test]
     fn zero_length_receive_chunks_do_not_retain_budget_metadata() {

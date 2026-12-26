@@ -380,6 +380,57 @@ fn client_with_address(
 const DELAY_PATH: &str = "/e1/delay";
 const PAYLOAD: usize = 131_123;
 
+#[tokio::test]
+async fn bounded_probe_exchanges_a_fragmented_body_and_releases_its_driver() -> TestResult {
+    use tunnel_transport::{PeerProbeError, PeerProbeLimits, peer_probe, serve_peer_probe};
+    let pki = FixturePki::new();
+    let client = pki.issue_peer("probe-client");
+    let server = pki.issue_peer("probe-server");
+    let server_config = load_peer_server_config_from_pem(
+        pki.chain(&server).as_bytes(),
+        server.private_key_pem.as_bytes(),
+        pki.ca_pem.as_bytes(),
+    )?;
+    let remote = quinn::Endpoint::server(server_config, "127.0.0.1:0".parse()?)?;
+    let address = remote.local_addr()?;
+    let limits = PeerProbeLimits::new(PAYLOAD, SETUP_TIMEOUT, 2)?;
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn(serve_peer_probe(
+        remote,
+        ApprovedPeerPins::new([spki_sha256_from_der(&client.der)?])?,
+        limits.clone(),
+        cancel.clone(),
+    ));
+    let mut local = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+    local.set_default_client_config(load_peer_client_config_from_pem(
+        pki.chain(&client).as_bytes(),
+        client.private_key_pem.as_bytes(),
+        pki.ca_pem.as_bytes(),
+    )?);
+    let approved = ApprovedPeerPins::new([spki_sha256_from_der(&server.der)?])?;
+    let input = Bytes::from(vec![0x56; PAYLOAD]);
+    let reply = peer_probe(
+        &local,
+        address,
+        SERVER_NAME,
+        input.clone(),
+        limits.clone(),
+        &approved,
+    )
+    .await?;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.body, input);
+    let large = Bytes::from(vec![0; PAYLOAD + 1]);
+    assert!(matches!(
+        peer_probe(&local, address, SERVER_NAME, large, limits, &approved).await,
+        Err(PeerProbeError::BodyTooLarge { .. })
+    ));
+    timeout(SETUP_TIMEOUT, local.wait_idle()).await?;
+    cancel.cancel();
+    timeout(SETUP_TIMEOUT, task).await???;
+    Ok(())
+}
+
 /// Loopback mTLS transport only. Every stream carries a distinct body.
 #[tokio::test]
 #[ignore = "opt-in simulated peer latency"]

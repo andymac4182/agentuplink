@@ -298,20 +298,19 @@ async fn receive_body<S>(
 where
     S: h3::quic::BidiStream<Bytes>,
 {
-    let mut body = Vec::new();
-    while let Some(mut chunk) = stream
+    let mut body = mesh_http::BoundedBody::new(maximum);
+    while let Some(chunk) = stream
         .recv_data()
         .await
         .map_err(|error| PeerProbeError::H3(error.to_string()))?
     {
         let observed = body.len().saturating_add(chunk.remaining());
-        if observed > maximum {
+        if body.push_detached_buf(chunk).is_err() {
             stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
             return Err(PeerProbeError::BodyTooLarge { observed, maximum });
         }
-        body.extend_from_slice(chunk.copy_to_bytes(chunk.remaining()).as_ref());
     }
-    Ok(Bytes::from(body))
+    Ok(Bytes::from(body.into_vec()))
 }
 
 /// Send one bounded HTTP/3 request body and receive the peer's echoed body.
@@ -334,60 +333,64 @@ pub async fn peer_probe(
         });
     }
 
-    let connecting = endpoint
-        .connect(address, server_name)
-        .map_err(|error| PeerProbeError::Quic(error.to_string()))?;
-    let connection = timeout(limits.timeout, connecting)
-        .await
-        .map_err(|_| PeerProbeError::Timeout)?
-        .map_err(|error| PeerProbeError::Quic(error.to_string()))?;
-    let identity = verified_peer_identity(&connection)?;
-    verify_peer(&identity, approved_pins)?;
+    // One deadline covers the handshake, H3 setup, upload and response.
+    timeout(limits.timeout, async {
+        let connecting = endpoint
+            .connect(address, server_name)
+            .map_err(|error| PeerProbeError::Quic(error.to_string()))?;
+        let connection = connecting
+            .await
+            .map_err(|error| PeerProbeError::Quic(error.to_string()))?;
+        let identity = verified_peer_identity(&connection)?;
+        verify_peer(&identity, approved_pins)?;
 
-    let quic = h3_quinn::Connection::new(connection);
-    let mut builder = h3::client::builder();
-    builder.max_field_section_size(16 * 1024);
-    let (mut driver, mut sender) = timeout(limits.timeout, builder.build::<_, _, Bytes>(quic))
-        .await
-        .map_err(|_| PeerProbeError::Timeout)?
-        .map_err(|error| PeerProbeError::H3(error.to_string()))?;
-    let driver_task = tokio::spawn(async move {
-        let _ = driver.wait_idle().await;
-    });
-
-    let result = timeout(limits.timeout, async {
-        let request = Request::builder()
-            .method("POST")
-            .uri("https://agent-tunnel.peer/probe")
-            .body(())
-            .map_err(|error| PeerProbeError::H3(error.to_string()))?;
-        let mut stream = sender
-            .send_request(request)
+        let quic = h3_quinn::Connection::new(connection);
+        let mut builder = h3::client::builder();
+        builder.max_field_section_size(16 * 1024);
+        let (mut driver, mut sender) = builder
+            .build::<_, _, Bytes>(quic)
             .await
             .map_err(|error| PeerProbeError::H3(error.to_string()))?;
-        stream
-            .send_data(request_body)
-            .await
-            .map_err(|error| PeerProbeError::H3(error.to_string()))?;
-        stream
-            .finish()
-            .await
-            .map_err(|error| PeerProbeError::H3(error.to_string()))?;
-        let response = stream
-            .recv_response()
-            .await
-            .map_err(|error| PeerProbeError::H3(error.to_string()))?;
-        let body = receive_client_body(&mut stream, limits.max_body_bytes).await?;
-        Ok::<_, PeerProbeError>(PeerProbeResponse {
-            status: response.status(),
-            body,
-            peer_identity: identity,
-        })
+        let exchange = async {
+            let request = Request::builder()
+                .method("POST")
+                .uri("https://agent-tunnel.peer/probe")
+                .body(())
+                .map_err(|error| PeerProbeError::H3(error.to_string()))?;
+            let mut stream = sender
+                .send_request(request)
+                .await
+                .map_err(|error| PeerProbeError::H3(error.to_string()))?;
+            stream
+                .send_data(request_body)
+                .await
+                .map_err(|error| PeerProbeError::H3(error.to_string()))?;
+            stream
+                .finish()
+                .await
+                .map_err(|error| PeerProbeError::H3(error.to_string()))?;
+            let response = stream
+                .recv_response()
+                .await
+                .map_err(|error| PeerProbeError::H3(error.to_string()))?;
+            let body = receive_client_body(&mut stream, limits.max_body_bytes).await?;
+            Ok::<_, PeerProbeError>(PeerProbeResponse {
+                status: response.status(),
+                body,
+                peer_identity: identity,
+            })
+        };
+        // Polling the driver here keeps its lifetime inside the operation,
+        // including when its caller drops the future during a pending write.
+        tokio::pin!(exchange);
+        tokio::select! {
+            biased;
+            result = &mut exchange => result,
+            _ = driver.wait_idle() => exchange.await,
+        }
     })
     .await
-    .map_err(|_| PeerProbeError::Timeout)?;
-    driver_task.abort();
-    result
+    .map_err(|_| PeerProbeError::Timeout)?
 }
 
 async fn receive_client_body<S>(
@@ -397,20 +400,19 @@ async fn receive_client_body<S>(
 where
     S: h3::quic::BidiStream<Bytes>,
 {
-    let mut body = Vec::new();
-    while let Some(mut chunk) = stream
+    let mut body = mesh_http::BoundedBody::new(maximum);
+    while let Some(chunk) = stream
         .recv_data()
         .await
         .map_err(|error| PeerProbeError::H3(error.to_string()))?
     {
         let observed = body.len().saturating_add(chunk.remaining());
-        if observed > maximum {
+        if body.push_detached_buf(chunk).is_err() {
             stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
             return Err(PeerProbeError::BodyTooLarge { observed, maximum });
         }
-        body.extend_from_slice(chunk.copy_to_bytes(chunk.remaining()).as_ref());
     }
-    Ok(Bytes::from(body))
+    Ok(Bytes::from(body.into_vec()))
 }
 
 pub(crate) fn verified_peer_identity(
