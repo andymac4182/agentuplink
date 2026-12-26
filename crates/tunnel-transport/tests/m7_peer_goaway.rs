@@ -1504,6 +1504,7 @@ async fn a_refusal_is_told_without_waiting_for_a_goaway() -> TestResult {
         let connection = client.connect(destination).await?;
         // The refusal can be there before the request is known to be sent.
         let opened = connection.open(request()).await;
+        let told_early = opened.is_err();
         timeout(CASE_TIMEOUT, refusals.wait_for(|refused| *refused > 0)).await??;
         // What the owner says later has arrived, so the refusal has too.  It
         // is only to be told now, and that takes no waiting at all.
@@ -1530,6 +1531,9 @@ async fn a_refusal_is_told_without_waiting_for_a_goaway() -> TestResult {
         match (goaway, answer) {
             (GoAwayFrame::First, Err(PeerTransportError::GoAway))
             | (GoAwayFrame::Lost | GoAwayFrame::Late, Err(PeerTransportError::Capacity)) => {}
+            // The GOAWAY went first, on a stream of its own, so the refusal can
+            // be read before it.
+            (GoAwayFrame::First, Err(PeerTransportError::Capacity)) if told_early => {}
             (_, answer) => return Err(format!("{goaway:?}: {answer:?}").into()),
         }
         if matches!(goaway, GoAwayFrame::Lost) {
