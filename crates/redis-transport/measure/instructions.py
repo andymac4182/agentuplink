@@ -11,8 +11,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 CASES = {0: "GET 256 B", 1: "script, 3 x 256 B", 2: "32 pairs of integers", 5: "MGET 128 x 256 B", 9: "SET 4 KiB", 10: "64 x GET 256 B in one request"}
-CLIENTS = ["ours", "today", "plain"]
-CALLERS = [1, 64, 512]
+CLIENTS = ["ours", "twin", "today", "plain"]
+CALLERS = [1, 8, 64, 256, 512]
 
 
 def instructions(program: Path, *arguments: object) -> int:
@@ -33,15 +33,17 @@ def each(program: Path, client: str, case: int, callers: int) -> float:
 
 def main() -> None:
     program = Path(sys.argv[1]).resolve()
-    clients = sys.argv[2:] or CLIENTS
-    work = [(client, case, callers) for case in CASES for callers in CALLERS for client in clients]
+    # `instructions.py <program> [clients] [cases]`, each a list with commas.
+    clients = sys.argv[2].split(",") if len(sys.argv) > 2 else CLIENTS
+    cases = [int(case) for case in sys.argv[3].split(",")] if len(sys.argv) > 3 else list(CASES)
+    work = [(client, case, callers) for case in cases for callers in CALLERS for client in clients]
     with ThreadPoolExecutor(4) as pool:
         found = dict(zip(work, pool.map(lambda one: each(program, *one), work)))
     print("| Case | Callers | " + " | ".join(clients) + " |\n|---|---:|" + "---:|" * len(clients))
-    for case, name in CASES.items():
+    for case in cases:
         for callers in CALLERS:
             row = " | ".join(f"{found[client, case, callers]:,.0f}" for client in clients)
-            print(f"| {name} | {callers} | {row} |")
+            print(f"| {CASES[case]} | {callers} | {row} |")
 
 
 if __name__ == "__main__":

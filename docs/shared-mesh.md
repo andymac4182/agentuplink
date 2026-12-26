@@ -17,7 +17,7 @@ the last pending write. The two 9P adapters use `ninep-wire` from
 | Crate | Responsibility |
 | --- | --- |
 | `mesh-http` | Remove connection-specific headers, collect a bounded body, slice large owned records and reserve stream and connection bytes together. |
-| `mesh-transport` | Listener capacity, timeouts, overload decisions, request and socket counters, atomic pin snapshots and QUIC connection credit. |
+| `mesh-transport` | Listener capacity, timeouts, overload decisions, request and socket counters, atomic pin snapshots, QUIC credit and HTTP/3 DATA transfers. |
 | `mesh-test-support` | Development fixtures for RESP framing and a loopback UDP path with delay, loss, payload limits and reordering. The `quic` feature checks initial receive credit. The `listener` feature reads one non-pipelined loopback HTTP/1.1 response at a time. |
 | `ninep-wire` | Borrowed reads, little-endian fields, qid and counted string encoding. Each product keeps its own error, name and session policy. |
 
@@ -51,6 +51,18 @@ HTTP/3 write may retain that allocation past cancellation. Drop the send
 half on cancellation. Returning application credit does not prove delivery.
 
 ## HTTP/3 under pressure
+
+Use `mesh_transport::flow::PeerWindows` for the initial receive offer
+and the live per-stream limits. The peer adapter owns overload decisions,
+connection liveness and error classification. The two `h3_body` modules
+accept an absolute deadline and one application budget. Dropping a pending
+send resets that direction before the reservation is released, even when
+the stream itself stays alive. Ending the stream partway through a DATA
+frame could otherwise also interrupt unrelated requests.
+
+Keep single-owner inbound charges inline with `mesh_http::ReceivedChunk`.
+Transferring a chunk to a shared body promotes the charge to a shared
+reservation only if needed. No additional receive credit is acquired.
 
 Apply both windows before the handshake. The default connection keeps
 8 MiB plus 3 KiB for control traffic. At 128 bidirectional and 16

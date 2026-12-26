@@ -40,7 +40,7 @@ use tunnel_connector::{
     LoopbackOrigin, ORIGIN_PATH, PROFILE_ID, STREAM_PATH, TARGET_HEADER, Target, TunnelIo,
     bridge_config, certificate_pem, profile, write_channel,
 };
-use tunnel_http_bridge::{Addressed, BridgeConfig, FromDevice, PlainBodies};
+use tunnel_http_bridge::{Addressed, BridgeConfig, FromDevice, PlainBodies, Relays};
 use tunnel_http_forward::{Profile, proxy};
 use uuid::Uuid;
 
@@ -611,6 +611,7 @@ impl Tunnels {
             bearer: self.token().ok_or(TunnelError::Down)?,
             ended: ended.clone(),
             held,
+            relays: self.relay.cluster.clone().map(|it| it as Arc<dyn Relays>),
         });
         if !self.body_zstd {
             request.extensions_mut().insert(PlainBodies);
