@@ -607,6 +607,60 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     assert.deepEqual([(await w.one(ann, id)).state, w.provider.held.size], ['deleted', 0]);
   });
 
+  it('waits for a delete that may still happen before it decides anew', async (t) => {
+    const w = await world(t);
+    const ann = w.person('ann');
+    const { id } = await w.running(ann);
+    finds(w, () => 0);
+    await w.manager.remove(ann, id);
+    w.provider.fail('delete', 'uncertain');
+    await w.after(1000);
+    finds(w, () => 1);
+    await w.pass(MINUTE, 1000);
+    // Its person is not told that it is kept, for it may yet go.
+    assert.deepEqual([(await w.one(ann, id)).state, w.provider.calls.includes('pause')], ['deleting', false]);
+    await w.pass(2 * MINUTE, 1000);
+    const { state, unsaved } = await w.one(ann, id);
+    assert.deepEqual([state, unsaved, w.provider.held.size], ['paused', 1, 1]);
+  });
+
+  it('does not pause a machine that was resumed while the sweep read the list', async (t) => {
+    const w = await world(t);
+    const ann = w.person('ann');
+    const { id } = await w.running(ann);
+    await w.manager.pause(ann, id);
+    await w.after(1000);
+    const [held] = [...w.provider.held.values()];
+    assert.ok(held !== undefined);
+    const wakes = (): void => {
+      w.provider.wake(held);
+      held.endsAt = w.now + 30 * MINUTE;
+    };
+    wakes();
+    w.now += 1000;
+    await w.manager.sweep();
+    assert.deepEqual([(await w.one(ann, id)).state, w.provider.countRunning()], ['paused', 0]);
+    // Others wake it again, and its person comes back right after the list was read.
+    wakes();
+    w.now += 1000;
+    const { manager, store } = w;
+    let isRead = false;
+    await w.open(new Proxy(store, {
+      get: (_, name) => {
+        const found = Reflect.get(store, name, store) as unknown;
+        return typeof found !== 'function' ? found : async (...given: unknown[]): Promise<unknown> => {
+          if (name === 'unknown' && !isRead) {
+            isRead = true;
+            await manager.resume(ann, id);
+            await manager.tick();
+          }
+          return Reflect.apply(found, store, given) as unknown;
+        };
+      },
+    })).sweep();
+    assert.deepEqual([isRead, (await w.one(ann, id)).state, w.provider.countRunning()], [true, 'running', 1]);
+  });
+
   it('believes no look that is too old by the time it is used', async (t) => {
     const w = await world(t);
     const ann = w.person('ann');
