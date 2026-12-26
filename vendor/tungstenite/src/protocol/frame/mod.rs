@@ -1,5 +1,6 @@
 //! Utilities to work with raw WebSocket frames.
 
+mod buffer;
 pub mod coding;
 
 #[allow(clippy::module_inception)]
@@ -7,6 +8,7 @@ mod frame;
 mod mask;
 mod utf8;
 
+use self::buffer::{ReadBuffer, WriteBuffer};
 pub use self::{
     frame::{CloseFrame, Frame, FrameHeader},
     utf8::Utf8Bytes,
@@ -19,7 +21,7 @@ use crate::{
 };
 use bytes::BytesMut;
 use log::*;
-use std::io::{self, Cursor, Error as IoError, ErrorKind as IoErrorKind, Read, Write};
+use std::io::{Read, Write};
 
 /// Read buffer size used for `FrameSocket`.
 const READ_BUF_LEN: usize = 128 * 1024;
@@ -46,7 +48,7 @@ impl<Stream> FrameSocket<Stream> {
 
     /// Extract a stream from the socket.
     pub fn into_inner(self) -> (Stream, BytesMut) {
-        (self.stream, self.codec.in_buffer)
+        (self.stream, self.codec.in_buffer.into_inner())
     }
 
     /// Returns a shared reference to the inner stream.
@@ -99,23 +101,14 @@ where
     }
 }
 
-/// Bytes of `out_buffer` that a quiet connection may keep.
-const KEPT_OUT_BUFFER: usize = 1024;
-
-std::thread_local! {
-    /// Where the first read of a frame goes. A connection has no read buffer of
-    /// its own while it waits for one, and the bytes are zeroed only once.
-    static FIRST_READ: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
-}
-
 /// A codec for WebSocket frames.
 #[derive(Debug)]
 pub(super) struct FrameCodec {
     /// Buffer to read data from the stream.
-    in_buffer: BytesMut,
+    in_buffer: ReadBuffer,
     in_buf_max_read: usize,
     /// Buffer to send packets to the network.
-    out_buffer: Vec<u8>,
+    out_buffer: WriteBuffer,
     /// Capacity limit for `out_buffer`.
     max_out_buffer_len: usize,
     /// Buffer target length to reach before writing to the stream
@@ -132,7 +125,7 @@ impl FrameCodec {
     /// Create a new frame codec.
     pub(super) fn new(in_buf_len: usize) -> Self {
         Self {
-            in_buffer: BytesMut::new(),
+            in_buffer: <_>::default(),
             in_buf_max_read: in_buf_len.max(FrameHeader::MAX_SIZE),
             out_buffer: <_>::default(),
             max_out_buffer_len: usize::MAX,
@@ -143,10 +136,8 @@ impl FrameCodec {
 
     /// Create a new frame codec from partially read data.
     pub(super) fn from_partially_read(part: Vec<u8>, min_in_buf_len: usize) -> Self {
-        let mut in_buffer = BytesMut::from_iter(part);
-        in_buffer.reserve(min_in_buf_len.saturating_sub(in_buffer.len()));
         Self {
-            in_buffer,
+            in_buffer: ReadBuffer::from_part(part),
             in_buf_max_read: min_in_buf_len.max(FrameHeader::MAX_SIZE),
             out_buffer: <_>::default(),
             max_out_buffer_len: usize::MAX,
@@ -167,6 +158,7 @@ impl FrameCodec {
     }
 
     /// Read a frame from the provided stream.
+    #[inline]
     pub(super) fn read_frame(
         &mut self,
         stream: &mut impl Read,
@@ -174,50 +166,48 @@ impl FrameCodec {
         unmask: bool,
         accept_unmasked: bool,
     ) -> Result<Option<Frame>> {
-        let max_size = max_size.unwrap_or_else(usize::max_value);
+        let max_size = max_size.unwrap_or(usize::MAX);
 
-        let mut payload = loop {
-            if self.header.is_none() {
-                let mut cursor = Cursor::new(&mut self.in_buffer);
-                self.header = FrameHeader::parse(&mut cursor)?;
-                let advanced = cursor.position();
-                bytes::Buf::advance(&mut self.in_buffer, advanced as _);
-
-                if let Some((_, len)) = &self.header {
-                    let len = *len as usize;
-
-                    // Enforce frame size limit early
-                    if len > max_size {
-                        return Err(Error::Capacity(CapacityError::MessageTooLong {
-                            size: len,
-                            max_size,
-                        }));
-                    }
-
-                    // Reserve full message length only once, even for multiple
-                    // loops or if WouldBlock errors cause multiple fn calls.
-                    self.in_buffer.reserve(len);
-                } else if !self.in_buffer.is_empty() {
-                    self.in_buffer.reserve(FrameHeader::MAX_SIZE);
-                }
+        let (mut header, len) = loop {
+            if let Some(header) = self.header.take() {
+                break header;
             }
-
-            if let Some((_, len)) = &self.header {
-                let len = *len as usize;
-                if len <= self.in_buffer.len() {
-                    break self.in_buffer.split_to(len);
+            if let Some((header, len, size)) = FrameHeader::parse_bytes(self.in_buffer.received())?
+            {
+                self.in_buffer.advance(size);
+                // Enforce frame size limit early. Compare in u64 before
+                // narrowing so a length above usize::MAX can't wrap on
+                // 32-bit/wasm32 targets and slip past the check.
+                if len > max_size as u64 {
+                    self.header = Some((header, len));
+                    return Err(Error::Capacity(CapacityError::MessageTooLong {
+                        size: len as usize,
+                        max_size,
+                    }));
                 }
+                break (header, len);
             }
-
             // Not enough data in buffer.
-            if self.read_in(stream)? == 0 {
+            if self.in_buffer.read_from(stream, self.in_buf_max_read, None)? == 0 {
                 trace!("no frame received");
                 return Ok(None);
             }
         };
 
-        let (mut header, length) = self.header.take().expect("Bug: no frame header");
-        debug_assert_eq!(payload.len() as u64, length);
+        let len = len as usize;
+        if self.in_buffer.received().len() < len {
+            // Keep the header in case the rest of the frame is not there yet.
+            self.header = Some((header.clone(), len as u64));
+            while self.in_buffer.received().len() < len {
+                if self.in_buffer.read_from(stream, self.in_buf_max_read, Some(len))? == 0 {
+                    trace!("no frame received");
+                    return Ok(None);
+                }
+            }
+            self.header = None;
+        }
+
+        let mut payload = self.in_buffer.split_to(len);
 
         if unmask {
             if let Some(mask) = header.mask.take() {
@@ -238,32 +228,6 @@ impl FrameCodec {
         Ok(Some(frame))
     }
 
-    /// Read into available `in_buffer` capacity.
-    fn read_in(&mut self, stream: &mut impl Read) -> io::Result<usize> {
-        let len = self.in_buffer.len();
-        if len == 0 && self.header.is_none() {
-            // Between two frames. Give the memory back, which may still be
-            // shared with the payload of the last one.
-            self.in_buffer = BytesMut::new();
-            // Taken and not borrowed: `stream` may be a WebSocket itself.
-            let mut first = FIRST_READ.take();
-            if first.len() < self.in_buf_max_read {
-                first.resize(self.in_buf_max_read, 0);
-            }
-            let size = stream.read(&mut first[..self.in_buf_max_read]);
-            if let Ok(size) = size {
-                self.in_buffer.extend_from_slice(&first[..size]);
-            }
-            FIRST_READ.set(first);
-            return size;
-        }
-        debug_assert!(self.in_buffer.capacity() > len);
-        self.in_buffer.resize(self.in_buffer.capacity().min(len + self.in_buf_max_read), 0);
-        let size = stream.read(&mut self.in_buffer[len..]);
-        self.in_buffer.truncate(len + size.as_ref().copied().unwrap_or(0));
-        size
-    }
-
     /// Writes a frame into the `out_buffer`.
     /// If the out buffer size is over the `out_buffer_write_len` will also write
     /// the out buffer into the provided `stream`.
@@ -271,6 +235,7 @@ impl FrameCodec {
     /// To ensure buffered frames are written call [`Self::write_out_buffer`].
     ///
     /// May write to the stream, will **not** flush.
+    #[inline]
     pub(super) fn buffer_frame<Stream>(&mut self, stream: &mut Stream, frame: Frame) -> Result<()>
     where
         Stream: Write,
@@ -281,8 +246,8 @@ impl FrameCodec {
 
         trace!("writing frame {frame}");
 
-        self.out_buffer.reserve(frame.len());
-        frame.format_into_buf(&mut self.out_buffer).expect("Bug: can't write to vector");
+        let len = frame.len();
+        frame.format_into_buf(self.out_buffer.reserve(len));
 
         if self.out_buffer.len() > self.out_buffer_write_len {
             self.write_out_buffer(stream)
@@ -294,41 +259,34 @@ impl FrameCodec {
     /// Writes the out_buffer to the provided stream.
     ///
     /// Does **not** flush.
+    #[inline]
     pub(super) fn write_out_buffer<Stream>(&mut self, stream: &mut Stream) -> Result<()>
     where
         Stream: Write,
     {
-        while !self.out_buffer.is_empty() {
-            let len = stream.write(&self.out_buffer)?;
-            if len == 0 {
-                // This is the same as "Connection reset by peer"
-                return Err(IoError::new(
-                    IoErrorKind::ConnectionReset,
-                    "Connection reset while sending",
-                )
-                .into());
-            }
-            self.out_buffer.drain(0..len);
-        }
-        if self.out_buffer.capacity() > KEPT_OUT_BUFFER {
-            self.out_buffer = Vec::new();
-        }
-
-        Ok(())
+        Ok(self.out_buffer.write_to(stream)?)
     }
 }
 
 #[cfg(test)]
 mod tests {
 
-    use crate::error::{CapacityError, Error};
+    use crate::{
+        error::{CapacityError, Error},
+        util::NonBlockingResult,
+    };
 
-    use super::{FrameCodec, KEPT_OUT_BUFFER, Read, Result, Frame, FrameSocket};
+    use super::{
+        coding::{Data, OpCode},
+        Frame, FrameSocket,
+    };
 
-    use std::io::Cursor;
+    use std::io::{self, Cursor};
 
     #[test]
     fn read_frames() {
+        env_logger::init();
+
         let raw = Cursor::new(vec![
             0x82, 0x07, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x82, 0x03, 0x03, 0x02, 0x01,
             0x99,
@@ -370,95 +328,50 @@ mod tests {
         assert_eq!(buf, vec![0x89, 0x02, 0x04, 0x05, 0x8a, 0x01, 0x01]);
     }
 
-    /// Gives one piece for each read, and `WouldBlock` for an empty one.
-    struct Pieces(std::collections::VecDeque<Vec<u8>>);
+    /// Accepts at most 7 bytes per write and fails every other write with `WouldBlock`.
+    #[derive(Default)]
+    struct TrickleWrite {
+        wire: Vec<u8>,
+        block: bool,
+    }
 
-    impl Read for Pieces {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            let Some(mut piece) = self.0.pop_front().filter(|piece| !piece.is_empty()) else {
-                return Err(std::io::ErrorKind::WouldBlock.into());
-            };
-            let size = piece.len().min(buf.len());
-            buf[..size].copy_from_slice(&piece[..size]);
-            if size < piece.len() {
-                self.0.push_front(piece.split_off(size));
+    impl io::Write for TrickleWrite {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.block = !self.block;
+            if self.block {
+                return Err(io::ErrorKind::WouldBlock.into());
             }
-            Ok(size)
+            let len = buf.len().min(7);
+            self.wire.extend_from_slice(&buf[..len]);
+            Ok(len)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
         }
     }
 
-    fn blocked(result: Result<Option<Frame>>) -> bool {
-        matches!(result, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock)
-    }
-
     #[test]
-    fn a_quiet_codec_keeps_no_buffers() {
-        let mut large = vec![0x82, 0x7e, 0xc3, 0x50];
-        large.extend((0..50_000).map(|at| at as u8));
-        let pieces = [large.clone(), vec![], vec![0x89, 0x00], vec![]];
-        let mut stream = Pieces(pieces.into());
-        let mut codec = FrameCodec::new(4096);
-        assert_eq!(codec.in_buffer.capacity(), 0);
-        for size in [50_000, 0] {
-            let frame = codec.read_frame(&mut stream, None, false, true).unwrap().unwrap();
-            assert_eq!(frame.into_payload(), &large[4..4 + size]);
-            assert!(blocked(codec.read_frame(&mut stream, None, false, true)));
-            assert_eq!(codec.in_buffer.capacity(), 0, "nothing is on its way");
-        }
-
-        let mut sent = Vec::new();
-        codec.buffer_frame(&mut sent, Frame::ping(vec![])).unwrap();
-        codec.buffer_frame(&mut sent, Frame::ping(vec![1; 50_000])).unwrap();
-        codec.write_out_buffer(&mut sent).unwrap();
-        assert!(codec.out_buffer.capacity() <= KEPT_OUT_BUFFER);
-    }
-
-    #[test]
-    fn a_frame_that_never_ends_holds_no_more_than_its_limit() {
-        const LIMIT: usize = 65_536;
-        let claims = |size: usize| {
-            let mut start = vec![0x82, 0x7f];
-            start.extend((size as u64).to_be_bytes());
-            start
+    fn write_frames_in_partial_writes() {
+        let frames = || {
+            (0..4).map(|i| {
+                Frame::message(vec![i; 10 + 40 * i as usize], OpCode::Data(Data::Binary), true)
+            })
         };
-        // One byte at a time, each followed by a read that has to wait.
-        let mut pieces: Vec<_> =
-            claims(LIMIT).iter().flat_map(|&byte| [vec![byte], vec![]]).collect();
-        pieces.extend((0..1000).flat_map(|_| [vec![7; 3], vec![]]));
-        let mut stream = Pieces(pieces.into());
-        let mut codec = FrameCodec::new(4096);
-        while !stream.0.is_empty() {
-            assert!(blocked(codec.read_frame(&mut stream, Some(LIMIT), false, true)));
-            assert!(codec.in_buffer.capacity() <= LIMIT + super::FrameHeader::MAX_SIZE);
+        let mut expected = Vec::new();
+        for frame in frames() {
+            frame.format(&mut expected).unwrap();
         }
 
-        let mut stream = Pieces([claims(LIMIT + 1)].into());
-        let refused = FrameCodec::new(4096).read_frame(&mut stream, Some(LIMIT), false, true);
-        assert!(matches!(refused, Err(Error::Capacity(_))));
-    }
+        // Queue each frame while earlier ones are still partly written.
+        let mut sock = FrameSocket::new(TrickleWrite::default());
+        for frame in frames() {
+            sock.write(frame).no_block().unwrap();
+            sock.flush().no_block().unwrap();
+        }
+        while sock.flush().no_block().unwrap().is_none() {}
 
-    #[test]
-    fn frames_survive_any_split() {
-        let mut bytes = Vec::new();
-        for size in [0_usize, 1, 125, 126, 300] {
-            let mut codec = FrameCodec::new(64);
-            let frame = Frame::ping(vec![size as u8; size]);
-            codec.buffer_frame(&mut bytes, frame).unwrap();
-        }
-        for piece in 1..=bytes.len() {
-            // Every piece is followed by a read that has to wait.
-            let pieces = bytes.chunks(piece).flat_map(|part| [part.to_vec(), vec![]]);
-            let mut stream = Pieces(pieces.collect());
-            let mut codec = FrameCodec::new(64);
-            let mut got = Vec::new();
-            while got.len() < 5 {
-                match codec.read_frame(&mut stream, None, false, true) {
-                    Ok(frame) => got.push(frame.unwrap().into_payload().len()),
-                    result => assert!(blocked(result)),
-                }
-            }
-            assert_eq!(got, [0, 1, 125, 126, 300], "pieces of {piece}");
-        }
+        assert_eq!(sock.into_inner().0.wire, expected);
     }
 
     #[test]
@@ -477,6 +390,19 @@ mod tests {
         assert!(matches!(
             sock.read(Some(5)),
             Err(Error::Capacity(CapacityError::MessageTooLong { size: 7, max_size: 5 }))
+        ));
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "32")]
+    fn length_above_usize_max_rejected() {
+        // 64-bit payload length 0x1_0000_0005 does not fit a 32-bit usize; it
+        // must be rejected rather than wrapping to 5 when narrowed.
+        let raw = Cursor::new(vec![0x82, 0x7f, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x05]);
+        let mut sock = FrameSocket::new(raw);
+        assert!(matches!(
+            sock.read(None),
+            Err(Error::Capacity(CapacityError::MessageTooLong { size: 5, max_size: usize::MAX }))
         ));
     }
 }

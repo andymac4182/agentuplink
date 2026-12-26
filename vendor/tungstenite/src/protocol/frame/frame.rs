@@ -2,7 +2,7 @@ use log::*;
 use std::{
     default::Default,
     fmt,
-    io::{Cursor, ErrorKind, Read, Write},
+    io::{Cursor, Write},
     mem,
     result::Result as StdResult,
     str::Utf8Error,
@@ -17,7 +17,7 @@ use crate::{
     error::{Error, ProtocolError, Result},
     protocol::frame::Utf8Bytes,
 };
-use bytes::{Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 
 /// A struct representing the close command.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -74,14 +74,12 @@ impl FrameHeader {
     /// Returns `None` if insufficient data and does not consume anything in this case.
     /// Payload size is returned along with the header.
     pub fn parse(cursor: &mut Cursor<impl AsRef<[u8]>>) -> Result<Option<(Self, u64)>> {
-        let initial = cursor.position();
-        match Self::parse_internal(cursor) {
-            ret @ Ok(None) => {
-                cursor.set_position(initial);
-                ret
-            }
-            ret => ret,
-        }
+        let start = cursor.position();
+        let bytes = cursor.get_ref().as_ref();
+        let bytes = bytes.get(usize::try_from(start).unwrap_or(usize::MAX)..).unwrap_or_default();
+        let Some((header, length, size)) = Self::parse_bytes(bytes)? else { return Ok(None) };
+        cursor.set_position(start + size as u64);
+        Ok(Some((header, length)))
     }
 
     /// Get the size of the header formatted with given payload length.
@@ -92,35 +90,36 @@ impl FrameHeader {
 
     /// Format a header for given payload size.
     pub fn format(&self, length: u64, output: &mut impl Write) -> Result<()> {
-        let code: u8 = self.opcode.into();
-
-        let one = {
-            code | if self.is_final { 0x80 } else { 0 }
-                | if self.rsv1 { 0x40 } else { 0 }
-                | if self.rsv2 { 0x20 } else { 0 }
-                | if self.rsv3 { 0x10 } else { 0 }
-        };
-
-        let lenfmt = LengthFormat::for_length(length);
-
-        let two = { lenfmt.length_byte() | if self.mask.is_some() { 0x80 } else { 0 } };
-
-        output.write_all(&[one, two])?;
-        match lenfmt {
-            LengthFormat::U8(_) => (),
-            LengthFormat::U16 => {
-                output.write_all(&(length as u16).to_be_bytes())?;
-            }
-            LengthFormat::U64 => {
-                output.write_all(&length.to_be_bytes())?;
-            }
-        }
-
-        if let Some(ref mask) = self.mask {
-            output.write_all(mask)?;
-        }
-
+        let mut buf = [0; Self::MAX_SIZE];
+        self.format_buf(length, &mut &mut buf[..]);
+        output.write_all(&buf[..self.len(length)])?;
         Ok(())
+    }
+
+    #[inline]
+    fn format_buf(&self, length: u64, output: &mut impl BufMut) {
+        let code: u8 = self.opcode.into();
+        let first = code
+            | if self.is_final { 0x80 } else { 0 }
+            | if self.rsv1 { 0x40 } else { 0 }
+            | if self.rsv2 { 0x20 } else { 0 }
+            | if self.rsv3 { 0x10 } else { 0 };
+        let lenfmt = LengthFormat::for_length(length);
+        let second = lenfmt.length_byte() | if self.mask.is_some() { 0x80 } else { 0 };
+        let start = u16::from_be_bytes([first, second]);
+
+        match lenfmt {
+            LengthFormat::U8(_) => output.put_u16(start),
+            LengthFormat::U16 => output.put_u32(u32::from(start) << 16 | length as u32),
+            LengthFormat::U64 => {
+                output.put_u16(start);
+                output.put_u64(length);
+            }
+        }
+
+        if let Some(mask) = self.mask {
+            output.put_u32(u32::from_be_bytes(mask));
+        }
     }
 
     /// Generate a random frame mask and store this in the header.
@@ -132,74 +131,43 @@ impl FrameHeader {
 }
 
 impl FrameHeader {
-    /// Internal parse engine.
-    /// Returns `None` if insufficient data.
-    /// Payload size is returned along with the header.
-    fn parse_internal(cursor: &mut impl Read) -> Result<Option<(Self, u64)>> {
-        let (first, second) = {
-            let mut head = [0u8; 2];
-            if cursor.read(&mut head)? != 2 {
-                return Ok(None);
-            }
-            trace!("Parsed headers {head:?}");
-            (head[0], head[1])
+    /// The header at the start of `bytes`, the payload length and the size of the header.
+    #[inline(always)]
+    pub(super) fn parse_bytes(bytes: &[u8]) -> Result<Option<(Self, u64, usize)>> {
+        let &[first, second, ref rest @ ..] = bytes else { return Ok(None) };
+        let length_byte = second & 0x7f;
+        let extra = LengthFormat::for_byte(length_byte).extra_bytes();
+        let size = 2 + extra + if second & 0x80 != 0 { 4 } else { 0 };
+        if bytes.len() < size {
+            return Ok(None);
+        }
+
+        let length = match extra {
+            0 => length_byte.into(),
+            2 => u16::from_be_bytes([rest[0], rest[1]]).into(),
+            _ => u64::from_be_bytes(rest[..8].try_into().expect("8 bytes")),
         };
-
-        trace!("First: {first:b}");
-        trace!("Second: {second:b}");
-
-        let is_final = first & 0x80 != 0;
-
-        let rsv1 = first & 0x40 != 0;
-        let rsv2 = first & 0x20 != 0;
-        let rsv3 = first & 0x10 != 0;
-
-        let opcode = OpCode::from(first & 0x0F);
-        trace!("Opcode: {opcode:?}");
-
-        let masked = second & 0x80 != 0;
-        trace!("Masked: {masked:?}");
-
-        let length = {
-            let length_byte = second & 0x7F;
-            let length_length = LengthFormat::for_byte(length_byte).extra_bytes();
-            if length_length > 0 {
-                const SIZE: usize = mem::size_of::<u64>();
-                assert!(length_length <= SIZE, "length exceeded size of u64");
-                let start = SIZE - length_length;
-                let mut buffer = [0; SIZE];
-                match cursor.read_exact(&mut buffer[start..]) {
-                    Err(ref err) if err.kind() == ErrorKind::UnexpectedEof => return Ok(None),
-                    Err(err) => return Err(err.into()),
-                    Ok(()) => u64::from_be_bytes(buffer),
-                }
-            } else {
-                u64::from(length_byte)
-            }
-        };
-
-        let mask = if masked {
-            let mut mask_bytes = [0u8; 4];
-            if cursor.read(&mut mask_bytes)? != 4 {
-                return Ok(None);
-            } else {
-                Some(mask_bytes)
-            }
+        let mask = if second & 0x80 != 0 {
+            Some(rest[extra..extra + 4].try_into().expect("4 bytes"))
         } else {
             None
         };
-
+        let opcode = OpCode::from(first & 0x0F);
         // Disallow bad opcode
-        match opcode {
-            OpCode::Control(Control::Reserved(_)) | OpCode::Data(Data::Reserved(_)) => {
-                return Err(Error::Protocol(ProtocolError::InvalidOpcode(first & 0x0F)))
-            }
-            _ => (),
+        if let OpCode::Control(Control::Reserved(op)) | OpCode::Data(Data::Reserved(op)) = opcode {
+            return Err(Error::Protocol(ProtocolError::InvalidOpcode(op)));
         }
 
-        let hdr = FrameHeader { is_final, rsv1, rsv2, rsv3, opcode, mask };
-
-        Ok(Some((hdr, length)))
+        let header = FrameHeader {
+            is_final: first & 0x80 != 0,
+            rsv1: first & 0x40 != 0,
+            rsv2: first & 0x20 != 0,
+            rsv3: first & 0x10 != 0,
+            opcode,
+            mask,
+        };
+        trace!("Parsed header {header:?}, length {length}");
+        Ok(Some((header, length, size)))
     }
 }
 
@@ -359,8 +327,9 @@ impl Frame {
         Ok(())
     }
 
-    pub(crate) fn format_into_buf(mut self, buf: &mut Vec<u8>) -> Result<()> {
-        self.header.format(self.payload.len() as u64, buf)?;
+    #[inline]
+    pub(crate) fn format_into_buf(mut self, buf: &mut BytesMut) {
+        self.header.format_buf(self.payload.len() as u64, buf);
 
         let len = buf.len();
         buf.extend_from_slice(&self.payload);
@@ -368,8 +337,6 @@ impl Frame {
         if let Some(mask) = self.header.mask.take() {
             apply_mask(&mut buf[len..], mask);
         }
-
-        Ok(())
     }
 }
 
@@ -460,7 +427,7 @@ mod tests {
     use super::*;
 
     use super::super::coding::{Data, OpCode};
-    use std::io::Cursor;
+    use std::io::{Cursor, Read};
 
     #[test]
     fn parse() {
@@ -485,9 +452,27 @@ mod tests {
     #[test]
     fn format_into_buf() {
         let frame = Frame::ping(vec![0x01, 0x02]);
-        let mut buf = Vec::with_capacity(frame.len());
-        frame.format_into_buf(&mut buf).unwrap();
+        let mut buf = BytesMut::with_capacity(frame.len());
+        frame.format_into_buf(&mut buf);
         assert_eq!(buf, vec![0x89, 0x02, 0x01, 0x02]);
+    }
+
+    #[test]
+    fn format_into_buf_writes_the_same_bytes_as_format() {
+        for len in [0, 125, 126, 65_535, 65_536] {
+            for masked in [false, true] {
+                let mut frame = Frame::message(vec![7; len], OpCode::Data(Data::Binary), true);
+                if masked {
+                    frame.set_random_mask();
+                }
+                let mut expected = Vec::new();
+                frame.clone().format(&mut expected).unwrap();
+
+                let mut buf = BytesMut::new();
+                frame.format_into_buf(&mut buf);
+                assert_eq!(buf, expected, "payload of {len} bytes, masked: {masked}");
+            }
+        }
     }
 
     #[test]

@@ -541,6 +541,7 @@ impl WebSocketContext {
     /// Does **not** flush.
     ///
     /// Returns true if the write contents indicate we should flush immediately.
+    #[inline]
     fn _write<Stream>(&mut self, stream: &mut Stream, data: Option<Frame>) -> Result<bool>
     where
         Stream: Read + Write,
@@ -752,6 +753,7 @@ impl WebSocketContext {
     }
 
     /// Write a single frame into the write-buffer.
+    #[inline]
     fn buffer_frame<Stream>(&mut self, stream: &mut Stream, mut frame: Frame) -> Result<()>
     where
         Stream: Read + Write,
@@ -774,7 +776,7 @@ impl WebSocketContext {
         let empty_or_pong = self
             .additional_send
             .as_ref()
-            .map_or(true, |f| f.header().opcode == OpCode::Control(OpCtl::Pong));
+            .is_none_or(|f| f.header().opcode == OpCode::Control(OpCtl::Pong));
         if empty_or_pong {
             self.additional_send.replace(add);
         }
@@ -833,6 +835,7 @@ trait CheckConnectionReset {
 }
 
 impl<T> CheckConnectionReset for Result<T> {
+    #[inline]
     fn check_connection_reset(self, state: WebSocketState) -> Self {
         match self {
             Err(Error::Io(io_error)) => Err({
