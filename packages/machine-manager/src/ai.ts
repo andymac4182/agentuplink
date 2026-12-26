@@ -16,6 +16,8 @@ const SECOND = 1000;
 const MAX_BODY = 32 * 1024 * 1024;
 /** How often a request that goes on is held against the machine's record. */
 const LOOK_AGAIN_MS = 5 * SECOND;
+/** A short outage ends no answer, but a key that was taken away does not outlive a long one. */
+const UNKNOWN_AT_MOST = 6;
 /** Without a byte.  Anthropic sends one every few seconds while it thinks. */
 const SILENT_MS = 10 * 60 * SECOND;
 /** Of one event, or an answer in one piece, that is read for its token counts. */
@@ -257,9 +259,16 @@ export async function passOn(
     upstream?.destroy();
     answer?.destroy();
   };
+  let unknown = 0;
   const looks = setInterval(() => {
-    void isStillGood().catch(() => true).then((isGood) => {
-      if (!isGood) {
+    void isStillGood().then((isGood) => {
+      unknown = 0;
+      return isGood;
+    }, () => {
+      unknown += 1;
+      return unknown < UNKNOWN_AT_MOST;
+    }).then((isGood) => {
+      if (!isGood && !isCut) {
         isCut = true;
         stop();
         response.destroy();

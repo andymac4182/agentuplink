@@ -106,7 +106,7 @@ async function begin(t: TestContext) {
   const kind = async (answer: Response): Promise<string> => (
     `${answer.status} ${((await answer.json()) as { error?: { type?: string } }).error?.type ?? ''}`
   );
-  return { w, provider, tokens, ask, running, give, kind, ann: w.person('ann') };
+  return { w, provider, server, tokens, ask, running, give, kind, ann: w.person('ann') };
 }
 
 const until = async (what: string, holds: () => boolean | Promise<boolean>): Promise<void> => {
@@ -392,5 +392,66 @@ describe('a machine and an AI provider', { skip: REDIS_URL === undefined && 'TES
     await until('it is all logged', () => w.logs.filter((it) => /ai_(asked|refused)/u.test(it)).length === 4);
     const kept = `${w.logs.join()}${JSON.stringify(await w.store.machines('acme', null))}`;
     assert.ok(!kept.includes(secret) && !kept.includes('key-of-acme') && !kept.includes(tokens.get(id) ?? 'x'));
+  });
+
+  it('goes on through a short outage of the list, and not through a long one', async (t) => {
+    const { w, provider, tokens, ask, running, ann } = await begin(t);
+    const id = await running(ann);
+    provider.pauseMs = 60;
+    for (const [looks, isWhole] of [[3, true], [Infinity, false]] as const) {
+      const answer = await ask(tokens.get(id));
+      let failed = 0;
+      const broken = t.mock.method(w.store, 'machine', async () => {
+        failed += 1;
+        if (failed === looks) {
+          broken.mock.restore();
+        }
+        throw new Error('no Redis');
+      });
+      assert.equal(await answer.text().then((it) => it.includes('message_stop'), () => false), isWhole);
+      assert.equal(failed, isWhole ? 3 : 6);
+      broken.mock.restore();
+      assert.equal(provider.asked.at(-1)?.isDone, isWhole);
+    }
+  });
+
+  it('survives a manager that dies while it answers, with nothing left at the provider', async (t) => {
+    const { w, provider, tokens, ask, running, ann, server } = await begin(t);
+    const id = await running(ann);
+    provider.pauseMs = 60;
+    const answers = await Promise.all(Array.from({ length: 8 }, () => ask(tokens.get(id))));
+    server.closeAllConnections();
+    assert.deepEqual(await Promise.all(answers.map((it) => it.text().then(() => 'whole', () => 'broken'))), Array(8).fill('broken'));
+    await until('nothing is asked any more', () => provider.asked.every((it) => it.isLeft));
+    // The next one knows the token, and what an admin has just done.
+    w.open();
+    provider.pauseMs = 0;
+    assert.match(await (await ask(tokens.get(id))).text(), /message_stop/u);
+    await w.manager.removeAiKey(w.admin(), 'anthropic');
+    w.open();
+    assert.equal((await ask(tokens.get(id))).status, 403);
+    assert.equal(provider.asked.length, 9);
+  });
+
+  it('swaps another ticket when the answer to the first one was lost', async (t) => {
+    const { w, tokens, ask, ann } = await begin(t);
+    const whole = w.provider.answers;
+    let lost = 0;
+    w.provider.answers = async (command, ...more) => {
+      const answer = await whole?.(command, ...more);
+      if (command[2] === 'give' && command[3] !== undefined && lost < 2) {
+        lost += 1;
+        tokens.clear();
+        throw new Error('the manager was killed here');
+      }
+      return answer ?? { exitCode: 0, output: '{}' };
+    };
+    const { id } = await w.running(ann);
+    for (let tries = 0; !tokens.has(id); tries += 1) {
+      assert.ok(tries < 20);
+      await w.after(MINUTE / 2);
+    }
+    assert.equal(lost, 2);
+    assert.equal((await ask(tokens.get(id))).status, 200);
   });
 });

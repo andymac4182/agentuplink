@@ -1213,7 +1213,12 @@ export class Manager {
         return null;
       }
       const { ticket: _, ticketUntil: __, nextAt: ___, ...rest } = found.git;
-      const isRight = said.checkout !== undefined && (ticket === undefined || said.hasAccess === true);
+      // The swap worked, but what came back never reached the machine, or it lost it since.
+      const isLost = ticket === undefined ? needsToken && said.hasAccess === false : said.hasAccess !== true;
+      if (isLost) {
+        delete rest.gotAt;
+      }
+      const isRight = said.checkout !== undefined && !isLost;
       const tries = isRight ? 0 : rest.tries + 1;
       const again = isRight ? (rest.gotAt ?? at) + TOKEN_USED_FOR : at + Math.min(
         // What is public is there without the App.

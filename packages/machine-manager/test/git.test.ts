@@ -55,7 +55,7 @@ async function begin(t: TestContext, { withApp = true, write = true } = {}) {
       return { exitCode: 0, output: '{"ended":true}' };
     }
     if (shown === undefined) {
-      return { exitCode: 0, output: JSON.stringify({ checkout: machine.checkout }) };
+      return { exitCode: 0, output: JSON.stringify({ checkout: machine.checkout, hasAccess: machine.token !== undefined }) };
     }
     const ticket = JSON.parse(shown) as Ticket;
     machine.tickets.push(ticket);
@@ -218,6 +218,38 @@ describe('a machine and its repository', { skip: REDIS_URL === undefined && 'TES
     assert.equal(github.tokens.size, 1);
     assert.equal(got.at(-1)?.git?.token, machine.token);
     assert.equal(got.at(-1)?.ai?.token, `token-of-${id}`);
+  });
+
+  it('gets another token when the answer with the first one is lost, or the machine loses it', async (t) => {
+    const { w, machine, ann } = await begin(t);
+    const whole = w.provider.answers ?? assert.fail();
+    let lost = 0;
+    w.provider.answers = async (command, id) => {
+      const answer = await whole(command, id);
+      if (command[2] === 'give' && command[3] !== undefined && lost < 2) {
+        // GitHub gave one, and the manager died before it was told.
+        lost += 1;
+        assert.ok(machine.token !== undefined);
+        machine.token = undefined;
+        throw new Error('the manager was killed here');
+      }
+      return answer;
+    };
+    const { id } = await w.running(ann);
+    await w.pass(MINUTE, 5000);
+    assert.equal(lost, 2);
+    assert.ok(machine.token !== undefined);
+    // What holds it on the machine starts again, which the next look sees.
+    machine.checkout = 'waiting';
+    for (let gone = 0; gone < 42; gone += 2) {
+      await w.manager.report('acme', id, { busy: true });
+      await w.pass(2 * MINUTE);
+    }
+    const { length } = machine.tickets;
+    machine.token = undefined;
+    await w.pass(2 * MINUTE, 5000);
+    assert.equal(machine.tickets.length, length + 1);
+    assert.ok(machine.token !== undefined);
   });
 
   it('does not lose a machine when GitHub or the image does not answer', async (t) => {

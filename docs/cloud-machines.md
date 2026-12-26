@@ -90,12 +90,14 @@ server, and the `tunnel-exit-node` of this repository:
 cp packages/machine-manager/machine/{Dockerfile,start.mjs,access.mjs} target/debug/tunnel-exit-node "$BUILD"
 docker build -t agentuplink-t3-machine "$BUILD"      # which also has t3/, unpacked
 TUNNEL_CATALOG_REDIS_URL=redis://127.0.0.1:6379 \
-  node scripts/t3-connect/machine.mjs agentuplink-t3-machine
+  node scripts/t3-connect/machine.mjs agentuplink-t3-machine ../t3code
 ```
 
 That starts a relay and the manager, signs a person in, and asks for a machine as an app
 does. It waits until T3 Code has joined the person's account, reaches it through its tunnel,
-has it fetch a repository from a pretend GitHub and push to it, pauses and resumes it, checks
+has it fetch a repository from a pretend GitHub and push to it, and has Claude Code work on it
+with a pretend Anthropic. With a checkout of T3 Code, an app then starts a thread on it. It
+looks for the customer's key on the whole machine and in its memory. Then it pauses and resumes it, checks
 that it is not deleted with work on it, and then that it is off the person's list.
 
 ## How a machine joins
@@ -169,6 +171,55 @@ the App at GitHub. Whoever leaves the team has their machines paused, which ends
 The manager has only been tested with a pretend GitHub, which checks signatures, tokens and
 real `git` requests as GitHub's documents describe them.
 
+## Its AI provider
+
+Each customer adds **an API key of their own**, and the agents on its machines work with it.
+Anthropic's is the only one so far, for Claude Code. Without a key, whoever uses a machine
+can sign in to Claude Code there themselves.
+
+1. In the [Claude Console](https://platform.claude.com) an admin makes a workspace for cloud
+   machines alone, **sets its monthly spend limit there**, and makes a key in it. That limit is
+   the one that holds. The manager cannot see it, or whether there is one.
+2. They give the key: `PUT /v1/machine-ai-keys/anthropic` with `key`. The manager tries it with
+   a request that costs nothing and keeps it sealed. Nobody is shown it again, only its last
+   four characters, who gave it and when.
+3. They can set `monthlyAiTokens` for the customer, and `monthlyAiTokensPerMachine`, under
+   `limits` in the settings.
+
+Those two are a second line. They count tokens, in units of one input token: output counts
+five, a read from the cache a tenth, and a write to it 1.25 or 2. An answer that has begun is
+not cut when a limit is reached, what a manager was passing on when it died is not counted,
+and neither is what Anthropic charges by the use, as for a web search.
+
+**The key never reaches a machine.** A machine asks at its customer's own address,
+`/v1/machine-ai/anthropic/…`, with a token of its own. The relay checks who signed that, and
+the manager puts the key in its place and sends the request on. So prompts and code pass
+through the relay and the manager, which keep and log none of it: only how many tokens.
+
+- The token comes with the one for the repository, by the same ticket, and is as secret. It is
+  signed for one machine and one run of it, and ends after an hour. A new one comes after 40
+  minutes.
+- With every request the manager looks whether that run still goes on, whether its person is
+  still in the team, and whether the customer has a key. So a token from before a pause is
+  worth nothing. A request that goes on is looked at every 5 seconds, and cut when any of that
+  is over or an admin put another key there. If the manager cannot reach Redis, that takes up
+  to 30 seconds.
+- A machine can ask for messages, for a count of their tokens, and for the list of models, and
+  for nothing else of the customer's account. At most 64 requests go on at once.
+- A machine whose agent waits for an answer counts as used, and is not paused.
+
+**A repository cannot have the token sent elsewhere by its settings.** Claude Code's managed
+settings on a machine name the address, and turn off other services and proxies, which go
+before those of a repository. But a program that runs on the machine as its person can ask for
+the token, as Claude Code does. It is then good for that customer's models, from anywhere, for
+as long as the machine runs and an hour at most.
+
+`DELETE /v1/machine-ai-keys/anthropic` takes the key away. To be sure that a key is dead,
+delete it in the Console too. The AI provider's key is sealed for one customer and one
+provider: its record moved to another opens nothing.
+
+The manager has only been tested with a pretend Anthropic, and with the real Claude Code.
+
 ## The calls
 
 An app sends them to its tenant's own address, signed with the access token and the key
@@ -192,6 +243,7 @@ body, with `Authorization: Bearer <the shared secret>`, `x-agentuplink-tenant`,
 | `GET`, `PUT /v1/machine-settings` | Admins: sizes, image, repositories, limits, idle time |
 | `PUT`, `DELETE /v1/machine-provider` | Admins: the customer's own account at a provider |
 | `GET`, `PUT`, `DELETE /v1/machine-github` | Admins: the customer's own [GitHub App](#its-repository), and what it opens |
+| `PUT`, `DELETE /v1/machine-ai-keys/{provider}` | Admins: the customer's own key at an [AI provider](#its-ai-provider) |
 | `GET /v1/unknown-machines` | Admins: machines at the provider that the list does not have, with age and size |
 | `POST /v1/unknown-machines/{id}/keep` | Admins: it stays, and is no longer counted in `unknownMachines` of the settings |
 | `DELETE /v1/unknown-machines/{id}?confirm=unsaved_work` | Admins: it goes, with whatever is on it |
@@ -200,12 +252,13 @@ body, with `Authorization: Bearer <the shared secret>`, `x-agentuplink-tenant`,
 machine. T3 Code's apps connect to every environment of an account by themselves, so an app
 has to leave these out until someone opens one, and call `extend` while someone uses it.
 
-Three more are the relay's own, and it passes no app's request on to them:
+Four more are the relay's own, and it passes no app's request on to them:
 
 | Call | What it does |
 | --- | --- |
 | `POST /internal/machines/{id}/report` | Whether an agent is `busy`, and the `environmentId` |
-| `POST /internal/machines/{id}/token` | Swaps a machine's `ticket` for a token of its repository |
+| `POST /internal/machines/{id}/access` | Swaps a machine's `ticket` for its tokens |
+| `/internal/machines/{id}/ai/{provider}/…` | What a machine asks an AI provider |
 | `POST /internal/person-left` | Pauses the machines of someone who was taken off with `remove-person` |
 
 `?version=` on a change says which version the app saw. If there is a newer one,
@@ -215,7 +268,7 @@ told and wants it anyway. An admin's `?everyone=1` lists the whole team's.
 A refusal has an `error` for the app to put into words: `limit_reached`,
 `budget_reached`, `repository_not_allowed`, `busy`, `unsaved_work`, `changed`,
 `not_set_up`, `provider_refused`, `provider_unavailable`, `machines_exist`,
-`github_refused`, `github_unavailable`, `unsupported`, `forbidden`, `not_found`, `invalid`,
+`github_refused`, `github_unavailable`, `ai_refused`, `ai_unavailable`, `unsupported`, `forbidden`, `not_found`, `invalid`,
 `unavailable`.
 
 ## How it behaves
@@ -391,7 +444,7 @@ with three. So an app has to read the list and connect only to what someone open
 - A screen for admins, who set the provider and the limits by a call until then
 - The phone app's screen on a real phone. It does not call `extend`, so a machine pauses
   while someone only reads on it
-- AI access for a new machine, which its first thread needs
+- Agents other than Claude Code with a customer's key
 - Git hosts other than github.com, `gh` for pull requests, and adding a GitHub App with one
   press instead of its key
 - Moving a tenant's machines to another cluster

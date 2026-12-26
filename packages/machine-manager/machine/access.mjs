@@ -78,6 +78,7 @@ class Holder {
     this.checkout = existsSync(FETCHED) ? 'ready' : 'waiting';
     this.access = undefined;
     this.ai = undefined;
+    this.isWhole = false;
     this.listeners = [];
   }
 
@@ -103,11 +104,18 @@ class Holder {
         this.access = said.git;
         await this.end(before);
       }
+      this.isWhole = said.isPart !== true;
     }
     this.waits = false;
     this.waitsForAi = false;
     this.listeners.splice(0).forEach((resolve) => resolve());
-    return response.ok && said.isPart !== true;
+    return response.ok && this.isWhole;
+  }
+
+  /** False also when this has started again since, with nothing in its memory. */
+  holdsAll() {
+    const held = [this.access, this.ai].filter((it) => it !== undefined);
+    return this.isWhole && held.length > 0 && held.every(({ expiresAt }) => Date.now() < expiresAt);
   }
 
   /** Without a key of the customer's, whoever uses the machine can sign in to Claude Code themselves. */
@@ -186,8 +194,8 @@ class Holder {
     if (forget !== undefined) {
       return { ended: await this.forget() };
     }
-    const hasAccess = give === null ? undefined : await this.give(give).catch(() => false);
-    return { checkout: this.checkout, ...(hasAccess === undefined ? {} : { hasAccess }) };
+    const hasAccess = give === null ? this.holdsAll() : await this.give(give).catch(() => false);
+    return { checkout: this.checkout, hasAccess };
   }
 
   async fetchOnce() {
