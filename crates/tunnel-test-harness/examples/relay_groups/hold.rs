@@ -4,7 +4,7 @@
 
 use std::{
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 use super::{
     exits::{self, Exit, Placement, Targets},
+    machines,
     run::Outcome,
 };
 
@@ -40,6 +41,10 @@ pub struct Plan {
     pub directory: PathBuf,
     pub devices: Vec<Uuid>,
     pub per_second: f64,
+    pub websockets: bool,
+    /// Tokens of machines with T3 Code, after the devices.
+    pub machines: Vec<String>,
+    pub public_ca: PathBuf,
 }
 
 pub struct Holder {
@@ -49,8 +54,17 @@ pub struct Holder {
 
 impl Holder {
     /// Start one and copy what it reports to `mirrors`, in the plan's order.
-    pub async fn start(plan: &Plan, mirrors: Vec<Arc<Exit>>, start: Instant) -> Outcome<Self> {
-        let program = std::env::current_exe().map_err(|error| error.to_string())?;
+    /// `program` is this one, or the same of another version.
+    pub async fn start(
+        program: Option<&Path>,
+        plan: &Plan,
+        mirrors: Vec<Arc<Exit>>,
+        start: Instant,
+    ) -> Outcome<Self> {
+        let program = match program {
+            Some(program) => program.to_owned(),
+            None => std::env::current_exe().map_err(|error| error.to_string())?,
+        };
         let mut process = Command::new(program)
             .arg(HOLD)
             // Else glibc fills the large, unused part of each receive buffer.
@@ -74,13 +88,13 @@ impl Holder {
                 };
                 let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(0);
                 if exit.sessions.swap(sessions, Relaxed) != sessions {
-                    exit.ready_at.store(now, Relaxed);
+                    exit.came(now);
                 }
                 exit.errors.store(errors, Relaxed);
                 exit.tries.store(tries, Relaxed);
                 exit.refused_for.store(refused_for, Relaxed);
                 if exit.ready.swap(ready == 1, Relaxed) && ready == 0 {
-                    exit.lost_at.store(now, Relaxed);
+                    exit.went(now);
                 }
             }
             for exit in mirrors {
@@ -104,9 +118,10 @@ impl Holder {
             .map_err(|error| error.to_string())
     }
 
-    /// Take a relay out of this process's load balancer.
-    pub async fn take_out(&mut self, relay: usize) -> Outcome {
-        self.say(&relay.to_string()).await
+    /// Take a relay out of this process's load balancer, or put it back.
+    pub async fn set(&mut self, relay: usize, up: bool) -> Outcome {
+        self.say(&format!("{}{relay}", if up { "+" } else { "" }))
+            .await
     }
 }
 
@@ -125,14 +140,14 @@ pub async fn hold() -> Outcome {
             plan.service,
             &plan.directory,
             &plan.ca,
-            &plan.transport,
+            (&plan.transport, plan.websockets),
             plan.origin,
             port,
         )?;
         let direct = (plan.placement == Placement::Direct).then(|| targets.clone());
         Ok(Arc::new(Exit::new(*device, config, direct)))
     });
-    let held = held.collect::<Outcome<Vec<_>>>()?;
+    let mut held = held.collect::<Outcome<Vec<_>>>()?;
     let (start, stop) = (Instant::now(), CancellationToken::new());
     {
         let (held, stop) = (held.clone(), stop.clone());
@@ -143,6 +158,19 @@ pub async fn hold() -> Outcome {
                 sleep(pause).await;
             }
         });
+    }
+    for token in plan.machines {
+        let exit = Arc::new(Exit::new(Uuid::new_v4(), Default::default(), None));
+        held.push(exit.clone());
+        let (directory, ca) = (plan.directory.clone(), plan.public_ca.clone());
+        tokio::spawn(machines::hold(
+            exit,
+            token,
+            directory,
+            ca,
+            start,
+            stop.clone(),
+        ));
     }
     tokio::spawn(async move {
         let mut told = vec![(false, 0, 0, 0, 0); held.len()];
@@ -178,8 +206,12 @@ pub async fn hold() -> Outcome {
         }
     });
     while let Ok(Some(line)) = input.next_line().await {
-        if let Ok(relay) = line.parse() {
-            targets.set(relay, false);
+        let (up, relay) = match line.strip_prefix('+') {
+            Some(relay) => (true, relay),
+            None => (false, &*line),
+        };
+        if let Ok(relay) = relay.parse() {
+            targets.set(relay, up);
         }
     }
     stop.cancel();

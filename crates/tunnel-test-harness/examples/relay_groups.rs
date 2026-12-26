@@ -6,9 +6,14 @@
 //!
 //! ```sh
 //! cargo build --release --locked --bins -p tunnel-relay -p tunnel-authority
-//! cargo run --release --locked -p tunnel-test-harness --features masque \
+//! cargo run --release --locked -p tunnel-test-harness --features fleet \
 //!   --example relay_groups -- --relays 8 --exits 800 --rps 400 --stop kill
 //! ```
+//!
+//! `--stop roll` updates every relay of the first group, one after the other,
+//! from the programs in `--first-binaries` to those in `--binaries`.  With
+//! `--t3`, this computer has to know T3's names:
+//! `127.0.0.1 home.groups.test relay.groups.test` in `/etc/hosts`.
 #[cfg(unix)]
 #[path = "relay_groups/exits.rs"]
 mod exits;
@@ -22,8 +27,14 @@ mod hold;
 #[path = "relay_groups/load.rs"]
 mod load;
 #[cfg(unix)]
+#[path = "relay_groups/machines.rs"]
+mod machines;
+#[cfg(unix)]
 #[path = "relay_groups/run.rs"]
 mod run;
+#[cfg(unix)]
+#[path = "relay_groups/streams.rs"]
+mod streams;
 
 #[cfg(unix)]
 #[tokio::main]

@@ -275,7 +275,7 @@ impl Caller {
 }
 
 /// The `code` and `execution` of an error envelope, wherever it holds them.
-fn reasons(body: &serde_json::Value) -> Vec<String> {
+pub fn reasons(body: &serde_json::Value) -> Vec<String> {
     let serde_json::Value::Object(fields) = body else {
         return Vec::new();
     };
