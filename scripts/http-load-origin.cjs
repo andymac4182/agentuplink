@@ -2,6 +2,7 @@
 // data is reflected. The shared demo accepts only four fixed payload pairs.
 'use strict';
 const http = require('node:http');
+const {createCipheriv} = require('node:crypto');
 const {setTimeout: delay} = require('node:timers/promises');
 
 const FLEET = ['0:256', '65536:65536', '1048576:256', '0:4194304'];
@@ -25,6 +26,95 @@ function localPayload(size, fill) {
     body.writeUInt32LE(word >>> 0, offset);
   }
   return body;
+}
+
+// Bodies for the compression comparison (M6-C867). Every request takes another
+// slice of one corpus, so both ends know the bytes without sending them. The
+// tunnel compresses each piece on its own, so shared text saves nothing extra.
+const CORPUS_BYTES = 4 * 1024 * 1024;
+const EVENTS = Object.freeze({bytes:160, count:50, intervalMs:20});
+const BODY_TYPES = {fixed:'application/octet-stream', random:'application/octet-stream',
+  json:'application/json', events:'text/event-stream'};
+const WORDS = (`the to and of a in is for on that with this it as be are was not or by from at an can will
+  have has you your we our when if new all more one file list user group order report status update error
+  request service account payment export import project review message account region window number change
+  result server client version format session address network storage process schedule customer delivery
+  invoice product department meeting question answer summary morning evening river garden mountain window
+  copper silver yellow quiet rapid simple narrow bright heavy early later before after between without during
+  please check again open close start stop move build write read send keep find show turn hold carry bring
+  forty seven twelve hundred thousand quarter margin ledger parcel harbour lantern orchard thimble walnut
+  granite velvet compass meadow whistle saddle kettle ribbon pepper anchor marble cobalt juniper saffron`).split(/\s+/);
+const corpora = new Map();
+
+// The same bytes in every process: an AES-CTR key stream of a zero key.
+function keyStream(size) {
+  return createCipheriv('aes-256-ctr', Buffer.alloc(32), Buffer.alloc(16)).update(Buffer.alloc(size));
+}
+
+function corpus(kind) {
+  if (corpora.has(kind)) return corpora.get(kind);
+  const random = keyStream(CORPUS_BYTES);
+  let value = {body:random, starts:Array.from({length:CORPUS_BYTES / 64}, (_, i) => i * 64)};
+  if (kind !== 'random') {
+    let cursor = 0;
+    const next = below => {
+      cursor = (cursor + 4) % CORPUS_BYTES;
+      return random.readUInt32LE(cursor) % below;
+    };
+    const hex = bytes => {
+      cursor = (cursor + 32) % (CORPUS_BYTES - 64);
+      return random.toString('hex', cursor, cursor + bytes);
+    };
+    // Squaring favours the first words, as common words are in real text.
+    const word = () => WORDS[Math.floor((next(1e6) / 1e6) ** 2 * WORDS.length)];
+    const words = count => Array.from({length:count}, word).join(' ');
+    const line = () => {
+      if (kind === 'events') {
+        const head = `data: {"id":"${hex(8)}","text":" ${word()}","pad":"`;
+        return head + hex(EVENTS.bytes).slice(0, EVENTS.bytes - head.length - 4) + '"}\n\n';
+      }
+      return JSON.stringify({id:hex(8), created_at:new Date(1767225600000 + next(2 ** 31)).toISOString(),
+        user:{id:next(100000), name:word() + ' ' + word(), role:['viewer', 'editor', 'owner'][next(3)]},
+        text:words(8 + next(28)), score:next(10000) / 10000, tags:[word(), word()], read:next(2) === 1}) + '\n';
+    };
+    const lines = [], starts = [];
+    for (let size = 0; size < CORPUS_BYTES;) {
+      starts.push(size);
+      lines.push(line());
+      size += lines.at(-1).length;
+    }
+    value = {body:Buffer.from(lines.join('')), starts};
+  }
+  corpora.set(kind, value);
+  return value;
+}
+
+// Give a function from phase and call number to that call's body. The two
+// directions of one call start half a corpus apart.
+function bodySource(kind, size, reply) {
+  if (kind === 'fixed' || !size) {
+    const body = localPayload(size, reply ? 0x7a : 0x78);
+    return () => body;
+  }
+  const {body, starts} = corpus(kind);
+  const choices = starts.filter(start => start + size <= body.length);
+  const offset = reply ? choices.length >> 1 : 0;
+  return (phase, index) => {
+    const start = choices[(offset + phase * 101 + index * 7919) % choices.length];
+    return body.subarray(start, start + size);
+  };
+}
+
+// Event n is due a fixed time after the origin was ready. The caller knows
+// that time from the ETag, so it can tell how late each event arrives.
+async function sendEvents(res, body, readyNs) {
+  for (let n = 0; n < EVENTS.count; ++n) {
+    const due = readyNs + BigInt(n * EVENTS.intervalMs) * 1_000_000n;
+    for (let left; (left = due - process.hrtime.bigint()) > 0n;) await delay(Math.ceil(Number(left) / 1e6));
+    if (res.destroyed) return;
+    res.write(body.subarray(n * EVENTS.bytes, (n + 1) * EVENTS.bytes));
+  }
+  res.end();
 }
 
 // A single 4 MiB write can queue the full reply on every busy socket.
@@ -67,11 +157,13 @@ async function validBody(request, expected) {
 }
 
 function createOrigin({label, uploadBytes, downloadBytes, delayMs, close = false, pathTiming = false,
-  allProfiles = false}) {
+  allProfiles = false, body = 'fixed'}) {
   const shared = !allProfiles && uploadBytes === undefined && downloadBytes === undefined;
   const allPair = allProfiles && ((uploadBytes === undefined && downloadBytes === undefined) ||
     (uploadBytes === 0 && downloadBytes === 0));
-  if (typeof close !== 'boolean' || typeof pathTiming !== 'boolean' ||
+  if (!Object.hasOwn(BODY_TYPES, body) || body !== 'fixed' && (shared || allProfiles) ||
+      body === 'events' && !(pathTiming && downloadBytes === EVENTS.bytes * EVENTS.count) ||
+      typeof close !== 'boolean' || typeof pathTiming !== 'boolean' ||
       typeof allProfiles !== 'boolean' || pathTiming && shared || !Object.hasOwn(NAMES, label) ||
       !inRange(delayMs, 2000) || allProfiles && !allPair ||
       (!shared && !allProfiles && (!inRange(uploadBytes, 1048576) || !inRange(downloadBytes, 8388608)))) {
@@ -79,9 +171,14 @@ function createOrigin({label, uploadBytes, downloadBytes, delayMs, close = false
   }
   const name = shared || label === 'l' ? NAMES[label] : 'local-demo-' + label;
   // One reusable buffer per direction, never one allocation per large transfer.
-  const payload = shared ? Buffer.alloc : localPayload;
-  const upload = payload(shared || allProfiles ? 1048576 : uploadBytes, 0x78);
-  const download = payload(shared || allProfiles ? 4194304 : downloadBytes, 0x7a);
+  // Compared bodies are slices of one buffer that both directions share.
+  const source = (size, reply) => {
+    if (!shared) return bodySource(body, size, reply);
+    const fixed = Buffer.alloc(size, reply ? 0x7a : 0x78);
+    return () => fixed;
+  };
+  const upload = source(shared || allProfiles ? 1048576 : uploadBytes, false);
+  const download = source(shared || allProfiles ? 4194304 : downloadBytes, true);
   const phases = {}, receipts = {};
   const responseCounters = pathTiming ? {
     clientErrors: 0,
@@ -187,9 +284,9 @@ function createOrigin({label, uploadBytes, downloadBytes, delayMs, close = false
       if (--active === 0) drained?.();
     });
     if (up) {
-      const body = await validBody(req, upload.subarray(0,up));
-      if (body === 'aborted') return abort();
-      if (body !== 'accepted') return reject();
+      const verdict = await validBody(req, upload(phase, index).subarray(0,up));
+      if (verdict === 'aborted') return abort();
+      if (verdict !== 'accepted') return reject();
     }
     const pathBody = pathTiming ? process.hrtime.bigint() : undefined;
     mark(phase, index, req.socket);
@@ -198,16 +295,20 @@ function createOrigin({label, uploadBytes, downloadBytes, delayMs, close = false
     if (res.destroyed) return;
     const prefix = label + ':' + phase + ':' + index + '\n';
     const responseHeaders = {
-      'content-type':'application/octet-stream', 'content-length':prefix.length + down,
+      'content-type':BODY_TYPES[body],
+      ...(body === 'events' ? {} : {'content-length':prefix.length + down}),
     };
+    let pathReady;
     if (pathTiming) {
-      const pathReady = process.hrtime.bigint();
+      pathReady = process.hrtime.bigint();
       responseHeaders.etag = `\"${pathEntry}:${pathBody}:${pathReady}\"`;
     }
     res.writeHead(200, responseHeaders);
     if (response && response[0] < MAX_COUNTER) ++response[0];
     res.write(prefix);
-    sendBody(res, download.subarray(0, down));
+    const reply = download(phase, index).subarray(0, down);
+    if (body === 'events') return sendEvents(res, reply, pathReady);
+    sendBody(res, reply);
   }
 
   const server = http.createServer({maxHeaderSize:8192, headersTimeout:5000, requestTimeout:5000},
@@ -252,16 +353,17 @@ async function main(argv) {
   const [port, label, upload, download, wait, ...flags] = argv;
   const options = new Set();
   for (const flag of flags) {
-    if (!['--all', '--close', '--path-timing'].includes(flag) || options.has(flag)) {
+    if (!['--all', '--close', '--path-timing', '--json', '--random', '--events'].includes(flag) || options.has(flag)) {
       throw Error('Invalid origin arguments');
     }
     options.add(flag);
   }
-  if (![port,upload,download,wait].every(n => /^(0|[1-9]\d*)$/.test(n)) ||
+  const bodies = ['json', 'random', 'events'].filter(kind => options.has('--' + kind));
+  if (bodies.length > 1 || ![port,upload,download,wait].every(n => /^(0|[1-9]\d*)$/.test(n)) ||
       !inRange(+port, 65535) || !+port || !['a','b'].includes(label)) throw Error('Invalid origin arguments');
   const {server, summary} = createOrigin({label, uploadBytes:+upload, downloadBytes:+download,
     delayMs:+wait, allProfiles:options.has('--all'), close:options.has('--close'),
-    pathTiming:options.has('--path-timing')});
+    pathTiming:options.has('--path-timing'), body:bodies[0] ?? 'fixed'});
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(+port, '127.0.0.1', resolve);
@@ -313,7 +415,7 @@ async function main(argv) {
   }
 }
 
-module.exports = {createOrigin, localPayload};
+module.exports = {createOrigin, localPayload, bodySource, BODY_TYPES, EVENTS};
 if (require.main === module) {
   main(process.argv.slice(2)).catch(() => {
     console.error('Synthetic loopback origin unavailable.');

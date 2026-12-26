@@ -203,15 +203,6 @@ pub async fn start(
     start_with_store(config, running, catalog, store).await
 }
 
-/// The relay's own limits, without body compression: these bodies carry whole
-/// HTTP/1.1 connections, credentials included.
-pub(crate) fn edge_limits(config: &ServeConfig) -> RelayLimits {
-    let mut limits = RelayLimits::default();
-    config.apply_limits(&mut limits);
-    limits.http_body_zstd = false;
-    limits
-}
-
 /// [`start`] with the tenants' records behind a connection already made.
 ///
 /// # Errors
@@ -225,7 +216,11 @@ pub async fn start_with_store(
     let public = service_config(config)?;
     let state = load_state(public)?;
     let peer = running.peer_runtime();
-    let mut limits = edge_limits(config);
+    // Body compression is as for the relay's own consumers. It never touches a
+    // byte stream, which carries whole connections, credentials included:
+    // only the profile of the HTTP proxy can have it.
+    let mut limits = RelayLimits::default();
+    config.apply_limits(&mut limits);
     // The public listener decides itself which client may have how many streams.
     // These are its own routes' semaphores, so what it holds is nothing the
     // relay's own consumers wait for.

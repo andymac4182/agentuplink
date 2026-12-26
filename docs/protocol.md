@@ -1357,7 +1357,7 @@ Schedule stream traffic fairly, with bounded priority for latency-sensitive acti
 The [`BODY_ZSTD` record](http-forwarding.md#compressed-bodies) needs one agreement for the session and one for each stream.
 
 - **Session.** The exit lists `http-body-zstd-v1` once in HELLO. A relay with the feature on lists it once in WELCOME. The relay treats a repeated offer as no offer. The exit refuses the session if WELCOME selects the feature twice or without an offer.
-- **Stream.** The owner adds the metadata `http_body_zstd=v1` to the OPEN of an HTTP stream whose service opted in. It covers both directions for the life of the stream. A reserved opening includes it in the nonce, so the two ends cannot disagree about it.
+- **Stream.** The owner adds the metadata `http_body_zstd=v1` to the OPEN of an HTTP stream whose service allows it, unless the exit is [so near](http-proxy.md#compress-bodies-inside-the-tunnel) that plain bodies are faster. It covers both directions for the life of the stream. A reserved opening includes it in the nonce, so the two ends cannot disagree about it.
 
 An older exit does not offer the feature and an older relay does not select it. Either way bodies travel as plain `BODY` records. The exit ignores a marker with another value, or on a session that did not select the feature, and counts it. Any `BODY_ZSTD` record on such a stream ends the call.
 

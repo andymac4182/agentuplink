@@ -67,6 +67,11 @@ pub struct TenantSettings {
     /// for each connection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_proxy: Option<HttpProxySettings>,
+    /// Whether the bodies of those services may be compressed between the
+    /// relay and the device.  Only if this is true, unlike for the services
+    /// that the relay's operator adds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_body_zstd: Option<bool>,
 }
 
 /// `[http_proxy]`.  With settings it is written as they are, which is all that
@@ -326,6 +331,15 @@ impl TenantSettings {
                 return Err("[managed_devices] does nothing without an [adapter], whose apps prove which device they are on".into());
             }
         }
+        let proxied = match &self.http_proxy {
+            Some(HttpProxySettings::On(_)) => true,
+            Some(HttpProxySettings::Off) => false,
+            // It is the adapter's to say.
+            None => self.adapter.is_some(),
+        };
+        if self.http_body_zstd.is_some() && !proxied {
+            return Err("http_body_zstd does nothing without [http_proxy]: a byte stream is never compressed".into());
+        }
         if let Some(HttpProxySettings::On(options)) = &self.http_proxy {
             let checked = options.validate();
             checked.map_err(|error| format!("http_proxy: {error}"))?;
@@ -549,6 +563,23 @@ email_domains = ["@corp.example"]
         }
         let on = read("[http_proxy]\nenabled = true\npass_through = true\nwebsockets = true\n");
         assert_eq!(on.unwrap(), settings);
+        assert!(without.get("http_body_zstd").is_none());
+        for on in [true, false] {
+            let with = |table: &str| {
+                TenantSettings::parse(&format!(
+                    "label = \"home\"\nname = \"Home\"\nhttp_body_zstd = {on}\n[passkeys]\n{table}"
+                ))
+            };
+            let settings = with("[http_proxy]\npass_through = true\n").unwrap();
+            assert_eq!(settings.http_body_zstd, Some(on));
+            assert!(with("[adapter]\nkind = \"any\"\n").is_ok());
+            for streams in [
+                "",
+                "[http_proxy]\nenabled = false\n[adapter]\nkind = \"any\"\n",
+            ] {
+                assert!(with(streams).is_err(), "a byte stream is never compressed");
+            }
+        }
         for wrong in [
             "[http_proxy]\nenabled = \"no\"\n",
             "[http_proxy]\nenabled = false\nupstream = \"http://127.0.0.1\"\n",
