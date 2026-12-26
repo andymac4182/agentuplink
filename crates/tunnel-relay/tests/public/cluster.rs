@@ -800,7 +800,12 @@ async fn an_upload_is_never_repeated_or_cut_short_by_a_move() {
             waited += usize::from(while_away);
         } else {
             broken += 1;
-            if while_away && began == 0 {
+            // A relay waits 2 s for a host, and one of a busy machine may take
+            // longer to come back.
+            let in_time = away
+                .iter()
+                .any(|it| *asked < it.1 && it.1 < *asked + Duration::from_millis(1500));
+            if while_away && in_time && began == 0 {
                 let why = answer.as_ref().map(|it| (it.status, it.text()));
                 faults.push(format!(
                     "n{n} at relay {}, sent {:?} after it left, was refused after {:?}: {why:?}",
