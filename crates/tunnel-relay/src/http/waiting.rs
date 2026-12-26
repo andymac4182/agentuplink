@@ -12,7 +12,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -30,8 +30,8 @@ use super::{
 /// What dropped permits and departed callers tell the admission task.
 #[derive(Default)]
 pub(super) struct Signal {
-    /// Some scope entry may have become idle.
-    pub(super) released: AtomicBool,
+    /// Permits dropped since the last walk: some entry may have become idle.
+    pub(super) released: AtomicUsize,
     /// Some waiting caller has left.
     pub(super) departed: AtomicBool,
     pub(super) wake: Notify,

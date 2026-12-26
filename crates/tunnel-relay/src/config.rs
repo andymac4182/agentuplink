@@ -48,6 +48,9 @@ const NEW_CALL_RESERVE_PART: usize = 8;
 /// Records one stream may have in flight, or replies one session may await.
 /// These are per-stream bounds and do not follow the relay-wide permits.
 const STANDARD_RECORDS_PER_STREAM: usize = 128;
+/// The default of [`RelayLimits::http_wide_credit_mib`]: more than the streams
+/// a relay admits by default can be granted.
+pub const DEFAULT_HTTP_WIDE_CREDIT_MIB: usize = 2_048;
 /// The opt-in owner-local HTTP profile's stream ceiling.  The ordinary
 /// profile remains capped at 64 even when a relay process is configured to
 /// serve this profile.
@@ -124,6 +127,12 @@ pub struct RelayLimits {
     /// for `http-proxy-v1` services whose catalog record asks for it. New
     /// sessions only. Off by default.
     pub http_body_zstd: bool,
+    /// How much the whole relay may promise its HTTP streams above the
+    /// ordinary 128 KiB each way, in MiB.  What is promised can end up in this
+    /// process, when a reader stops, so this and not the number of streams
+    /// bounds it.  A stream that opens while it is used up gets the ordinary
+    /// window for as long as it lasts.
+    pub http_wide_credit_mib: usize,
     pub operation_timeout: Duration,
 }
 
@@ -147,6 +156,7 @@ impl Default for RelayLimits {
             http_open_reservations: false,
             http_open_profile: HttpOpenProfile::Standard,
             http_body_zstd: false,
+            http_wide_credit_mib: DEFAULT_HTTP_WIDE_CREDIT_MIB,
             operation_timeout: Duration::from_secs(30),
         }
     }
@@ -302,6 +312,11 @@ impl RelayLimits {
         if self.http_window_large_pool && self.http_window_kib.is_standard() {
             return Err(ConfigError::Invalid(
                 "http_window_large_pool requires http_window_kib = 512 or 1024",
+            ));
+        }
+        if !(1..=1_048_576).contains(&self.http_wide_credit_mib) {
+            return Err(ConfigError::Invalid(
+                "http_wide_credit_mib must be 1..=1048576",
             ));
         }
         if self.operation_timeout.is_zero() || self.operation_timeout > Duration::from_secs(300) {
@@ -1101,6 +1116,10 @@ pub struct ServeConfig {
     /// Opt in to the separately negotiated 32 MiB aggregate HTTP pool.
     #[serde(default)]
     pub http_window_large_pool: bool,
+    /// What the relay may promise all HTTP streams together above 128 KiB each
+    /// way, in MiB ([`RelayLimits::http_wide_credit_mib`]).
+    #[serde(default = "default_http_wide_credit_mib")]
+    pub http_wide_credit_mib: usize,
     /// Opt in on new sessions only. Old exits retain their ordinary challenge.
     #[serde(default)]
     pub http_open_reservations: bool,
@@ -1645,6 +1664,7 @@ impl ServeConfig {
         limits.max_queue_bytes = self.max_queue_bytes;
         limits.http_window_kib = self.http_window_kib;
         limits.http_window_large_pool = self.http_window_large_pool;
+        limits.http_wide_credit_mib = self.http_wide_credit_mib;
         limits.http_open_reservations = self.http_open_reservations;
         limits.http_open_profile = self.http_open_profile;
         limits.http_body_zstd = self.http_body_zstd;
@@ -1963,25 +1983,40 @@ impl ServeConfig {
         Ok(())
     }
 
-    /// Descriptor floor for the public listeners and upgraded device sockets
-    /// (M6-C155/M6-C601). Each TCP listener has a serving pool and refusal
-    /// margin. MASQUE adds one shared QUIC socket. Its HTTP/2 connections use
-    /// the device TCP pool.
-    /// Every admitted device holds one control and one data WebSocket, and
+    /// Descriptor floor for the listeners and upgraded device sockets
+    /// (M6-C155/M6-C601). Each of the relay's own two TCP listeners has a
+    /// serving pool and refusal margin. MASQUE adds one shared QUIC socket;
+    /// its HTTP/2 connections keep a place in the device listener's pool, or
+    /// one of a device's, until they are closed. `[public]` has a listener
+    /// with a pool of its own and, with `connect.bind`, a second one.
+    /// Every admitted device, whichever listener it came through, holds one
+    /// control and one data socket, and
     /// scheduled rotation can hold a bounded extra data socket. Redis, peer
     /// and metrics connections need additional descriptors.
     pub fn upgraded_device_descriptor_demand(&self) -> u64 {
         let steady = self.max_devices.saturating_mul(2) as u64;
-        let rotation = crate::actor::MAX_SCHEDULED_ROTATIONS_PREPARING as u64;
+        let rotation = crate::actor::scheduled_rotations_preparing(self.max_devices) as u64;
         steady.saturating_add(rotation)
     }
 
     pub fn listener_descriptor_demand(&self) -> u64 {
-        let limit = self.listener_max_connections as u64;
-        let tcp = 2 * (limit + self.listener_refusal_margin as u64);
-        let udp = u64::from(self.device_masque);
-        tcp.saturating_add(udp)
+        let own = if self.has_own_listeners() {
+            let limit = self.listener_max_connections as u64;
+            2 * (limit + self.listener_refusal_margin as u64) + u64::from(self.device_masque)
+        } else {
+            0
+        };
+        own.saturating_add(self.public_descriptor_demand())
             .saturating_add(self.upgraded_device_descriptor_demand())
+    }
+
+    /// What the listeners of `[public]` can hold besides devices.
+    fn public_descriptor_demand(&self) -> u64 {
+        #[cfg(feature = "public")]
+        if let Some(public) = &self.public {
+            return public.max_connections() as u64;
+        }
+        0
     }
 
     /// The startup warning for a soft `RLIMIT_NOFILE` (`None`: unlimited)
@@ -1991,22 +2026,31 @@ impl ServeConfig {
         let demand = self.listener_descriptor_demand();
         let soft = soft_limit?;
         (soft < demand).then(|| {
-            let extra = if self.device_masque {
-                " + 1 MASQUE QUIC socket"
-            } else {
-                ""
-            };
+            let mut parts = Vec::new();
+            if self.has_own_listeners() {
+                parts.push(format!(
+                    "2 x (listener_max_connections {} + listener_refusal_margin {})",
+                    self.listener_max_connections, self.listener_refusal_margin,
+                ));
+                if self.device_masque {
+                    parts.push("1 MASQUE QUIC socket".to_owned());
+                }
+            }
+            let public = self.public_descriptor_demand();
+            if public > 0 {
+                parts.push(format!("{public} connections to public addresses"));
+            }
+            parts.push(format!(
+                "2 x max_devices {} + {} transient rotation data sockets",
+                self.max_devices,
+                crate::actor::scheduled_rotations_preparing(self.max_devices),
+            ));
             format!(
                 "tunnel-relay warning: open-file soft limit {soft} is below the {demand} descriptors \
-                 the public listeners and upgraded device WebSockets can hold (2 x \
-                 (listener_max_connections {} + listener_refusal_margin {}){extra} + \
-                 2 x max_devices {} + {} transient rotation data sockets). Accept will fail \
-                 with EMFILE under load. Raise it (ulimit -n, LimitNOFILE=), lower \
-                 listener_max_connections, or lower max_devices.",
-                self.listener_max_connections,
-                self.listener_refusal_margin,
-                self.max_devices,
-                crate::actor::MAX_SCHEDULED_ROTATIONS_PREPARING,
+                 the listeners and connected devices can hold ({}). Accept will fail \
+                 with EMFILE under load. Raise it (ulimit -n, LimitNOFILE=), or lower \
+                 max_devices or listener_max_connections.",
+                parts.join(" + "),
             )
         })
     }
@@ -2319,6 +2363,10 @@ fn default_max_pending_operations_per_owner() -> usize {
 
 fn default_max_queue_messages() -> usize {
     RelayLimits::default().max_queue_messages
+}
+
+fn default_http_wide_credit_mib() -> usize {
+    DEFAULT_HTTP_WIDE_CREDIT_MIB
 }
 
 fn default_listener_max_connections() -> usize {
@@ -3118,8 +3166,9 @@ consumer_tls_private_key = "consumer-key.pem"
 
         let fleet = ServeConfig::parse(&format!("max_devices = 25000\n{}", valid_toml()))
             .expect("fleet-sized device limit");
-        assert_eq!(fleet.upgraded_device_descriptor_demand(), 50_008);
-        assert_eq!(fleet.listener_descriptor_demand(), 50_168);
+        // Two sockets for each, and as many more as may rotate at once.
+        assert_eq!(fleet.upgraded_device_descriptor_demand(), 50_196);
+        assert_eq!(fleet.listener_descriptor_demand(), 50_356);
 
         let mut masque = config;
         masque.device_masque = true;
@@ -3133,6 +3182,44 @@ consumer_tls_private_key = "consumer-key.pem"
         masque.listener_max_connections = 1;
         masque.listener_refusal_margin = 0;
         assert_eq!(masque.listener_descriptor_demand(), 2_059);
+    }
+
+    /// Connections to public addresses have a pool of their own, with or
+    /// without the relay's other listeners, and devices count once.
+    #[cfg(feature = "public")]
+    #[test]
+    fn descriptor_limit_warning_counts_public_addresses() {
+        const PUBLIC: &str = "[public]\ndomain = \"t3.example.test\"\nstate_dir = \"public\"\n\
+            tls_cert_chain = \"chain.pem\"\ntls_private_key = \"key.pem\"\n";
+        const TO_CONNECT: &str = "[public.connect]\nbind = \"127.0.0.1:8447\"\n";
+        let alone = valid_toml()
+            .lines()
+            .filter(|line| !line.contains("oidc_") && !line.contains("_tls_"))
+            .fold(String::new(), |all, line| all + line + "\n");
+        let with = |own: &str, public: &str| {
+            ServeConfig::parse(&format!("{own}\n{PUBLIC}{public}")).expect("valid")
+        };
+
+        let devices = 2_056;
+        for (config, listeners) in [
+            (with(&alone, ""), 4_096),
+            (with(&alone, TO_CONNECT), 2 * 4_096),
+            (with(valid_toml(), ""), 160 + 4_096),
+            (with(valid_toml(), TO_CONNECT), 160 + 2 * 4_096),
+        ] {
+            let demand = listeners + devices;
+            assert_eq!(config.listener_descriptor_demand(), demand);
+            assert!(config.descriptor_limit_warning(Some(demand)).is_none());
+            let warning = config
+                .descriptor_limit_warning(Some(demand - 1))
+                .expect("a limit below demand warns");
+            assert!(warning.contains("public addresses"), "{warning}");
+            assert_eq!(
+                warning.contains("2 x (listener_max_connections"),
+                config.has_own_listeners(),
+                "{warning}"
+            );
+        }
     }
 
     /// M6-C153: the listener limit and refusal margin are configurable,

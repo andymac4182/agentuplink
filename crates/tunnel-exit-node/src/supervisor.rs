@@ -23,7 +23,10 @@
 //! pinned ([`crate::credentials::PinnedCredentials::from_pem`]) -- no
 //! credential file.
 
-use std::time::SystemTime;
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::SystemTime,
+};
 
 use tokio_util::sync::CancellationToken;
 
@@ -152,7 +155,7 @@ impl Resilience {
     fn classify(self, error: SupervisorError) -> SupervisorError {
         let published = match (self, error.cause) {
             (Self::Published, Cause::RelayUntrusted) => Cause::CredentialError,
-            (Self::Published, Cause::TlsVersionUnsupported) => Cause::ProtocolError,
+            (Self::Published, Cause::TlsVersionUnsupported) => Cause::ProtocolUnsupported,
             _ => return error,
         };
         SupervisorError {
@@ -538,6 +541,8 @@ pub enum Cause {
     ResourceExhausted,
     Cancelled,
     ProtocolError,
+    /// The relay stated that it does not speak this client's protocol major.
+    ProtocolUnsupported,
     SupervisorFailed,
     SignalError,
     /// This client could not validate the certificate the endpoint at
@@ -585,7 +590,7 @@ impl Cause {
             Self::OwnerBusy => "OWNER_BUSY",
             Self::ResourceExhausted => "RESOURCE_EXHAUSTED",
             Self::Cancelled => "CANCELLED",
-            Self::ProtocolError => "PROTOCOL_ERROR",
+            Self::ProtocolError | Self::ProtocolUnsupported => "PROTOCOL_ERROR",
             Self::SupervisorFailed => "SUPERVISOR_FAILED",
             Self::SignalError => "SIGNAL_ERROR",
             Self::RelayUntrusted => "RELAY_UNTRUSTED",
@@ -677,7 +682,10 @@ impl Cause {
             Self::SupervisorRunning | Self::SupervisorLockFailed => 9,
             Self::SupervisorAbsent => 8,
             Self::Cancelled => 130,
-            Self::ProtocolError | Self::SupervisorFailed | Self::SignalError => 1,
+            Self::ProtocolError
+            | Self::ProtocolUnsupported
+            | Self::SupervisorFailed
+            | Self::SignalError => 1,
         }
     }
 
@@ -690,6 +698,7 @@ impl Cause {
             ClientError::Credential(_) => Self::CredentialError,
             ClientError::Invalid(_) => Self::InvalidInvocation,
             ClientError::Protocol(_) => Self::ProtocolError,
+            ClientError::ProtocolUnsupported(_) => Self::ProtocolUnsupported,
             ClientError::Transport { .. }
             | ClientError::ConnectionLimit { .. }
             | ClientError::RetryAfter { .. } => Self::TransportError,
@@ -1007,6 +1016,8 @@ enum SessionEnd {
         /// The least wait the relay asked for before a retry: a
         /// `CONNECTION_LIMIT` refusal's `retry_after_ms` (M6-C194).
         retry_after: Option<std::time::Duration>,
+        /// Whether the relay may have registered it: its HELLO went out.
+        hello_sent: bool,
     },
 }
 
@@ -1025,6 +1036,9 @@ enum ReconnectClass {
     /// Retryable only while the owner slot the relay reports busy can be
     /// this process's own previous session, whose lease has not yet lapsed.
     OwnerBusy,
+    /// Terminal for `connect` until a session was ready in this process, and
+    /// otherwise as [`ReconnectClass::RetryableAtMax`] (M6-C895).
+    Violation,
     Terminal,
 }
 
@@ -1063,12 +1077,19 @@ impl Cause {
             // library's own doc says the caller must start a fresh session.
             Self::ResourceExhausted => ReconnectClass::Retryable,
             Self::OwnerBusy => ReconnectClass::OwnerBusy,
-            // Our own cancellation; a protocol violation (version skew or a
-            // defect: TLS rules out corruption); a panicked supervisor; a
+            // The peer broke the protocol: a defect on either side, met under
+            // load or in a rare order, or something on the way. It says
+            // nothing about this device. On an operator's first attempt it is
+            // more likely the wrong address, so `connect` reports it then.
+            // A device that has served must not leave for good over it.
+            Self::ProtocolError => ReconnectClass::Violation,
+            // Our own cancellation; a relay that stated that it does not
+            // speak this client's protocol major; a panicked supervisor; a
             // broken signal subsystem. A retry repeats each of them.
-            Self::Cancelled | Self::ProtocolError | Self::SupervisorFailed | Self::SignalError => {
-                ReconnectClass::Terminal
-            }
+            Self::Cancelled
+            | Self::ProtocolUnsupported
+            | Self::SupervisorFailed
+            | Self::SignalError => ReconnectClass::Terminal,
             // Supervisor IPC causes arise before the first attempt (the
             // profile lock) or in `status`, never from a session.
             Self::SupervisorAbsent
@@ -1085,7 +1106,9 @@ impl Cause {
 }
 
 /// How long after this process's own session ended an `OWNER_BUSY` refusal
-/// is still read as that session's lease rather than another connector.
+/// is still read as that session's lease rather than another connector. An
+/// attempt that failed otherwise counts like a session, because the relay may
+/// have registered it before this side gave up.
 /// The relay bounds its owner lease to 18..=30 s (`owner_lease` in
 /// `tunnel-relay`'s config), which is how long a **dead relay's** owner
 /// record outlives it (measured about 30 s); twice the maximum covers that.
@@ -1411,13 +1434,28 @@ struct ReconnectState {
     failures: u32,
     /// Sessions that became ready in this process.
     sessions: u64,
-    /// When this process's most recent ready session ended.
-    last_ready_end: Option<tokio::time::Instant>,
+    /// When this process last lost a ready session, or an attempt that may
+    /// have registered.  The relay may hold either for a while.
+    last_own_end: Option<tokio::time::Instant>,
     /// When the supervisor started; `None` only in tests that do not say.
     started: Option<tokio::time::Instant>,
 }
 
 impl ReconnectState {
+    /// An attempt sent its HELLO and then failed with `cause`, before a
+    /// session was ready.  Unless the relay refused it, it may have taken the
+    /// owner slot: a relay that a whole fleet returns to answers late.  Without
+    /// this the next refusal, a minute after the session, ended the supervisor.
+    ///
+    /// An attempt that never got as far as a HELLO must not come here.  Failed
+    /// dials would otherwise keep a second process for the same device
+    /// retrying against the first one for good.
+    fn may_have_registered(&mut self, cause: Cause, now: tokio::time::Instant) {
+        if cause.reconnect_class() == ReconnectClass::Retryable {
+            self.last_own_end = Some(now);
+        }
+    }
+
     fn decide(
         &mut self,
         policy: &ReconnectPolicy,
@@ -1428,7 +1466,7 @@ impl ReconnectState {
     ) -> ReconnectDecision {
         if let Some(lasted) = ready {
             self.sessions += 1;
-            self.last_ready_end = Some(now);
+            self.last_own_end = Some(now);
             if lasted >= policy.max {
                 self.failures = 0;
             }
@@ -1437,11 +1475,14 @@ impl ReconnectState {
         let retryable = match class {
             ReconnectClass::Retryable | ReconnectClass::RetryableAtMax => true,
             ReconnectClass::Terminal => false,
+            ReconnectClass::Violation => {
+                self.sessions != 0 || policy.tolerance.resilience == Resilience::Unattended
+            }
             ReconnectClass::OwnerBusy => {
                 // This process's own previous session, or -- when the host
                 // asked for the grace -- a previous process's.
                 let own_session = self
-                    .last_ready_end
+                    .last_own_end
                     .is_some_and(|ended| now.duration_since(ended) < OWNER_BUSY_RECONNECT_WINDOW);
                 let previous_process = policy.tolerance.owner_busy_startup_grace
                     && self.started.is_some_and(|started| {
@@ -1460,7 +1501,9 @@ impl ReconnectState {
         ReconnectDecision::Retry {
             attempt: self.failures,
             delay: match class {
-                ReconnectClass::RetryableAtMax => policy.delay_at_max(random),
+                ReconnectClass::RetryableAtMax | ReconnectClass::Violation => {
+                    policy.delay_at_max(random)
+                }
                 ReconnectClass::OwnerBusy => policy.delay_owner_busy(self.failures, random),
                 ReconnectClass::Retryable | ReconnectClass::Terminal => {
                     policy.delay(self.failures, random)
@@ -1994,11 +2037,14 @@ async fn run_supervised<S: StopSource, O: Observer>(
                 error,
                 ready,
                 retry_after,
-            } => (
-                policy.tolerance.resilience.classify(error),
-                ready,
-                retry_after,
-            ),
+                hello_sent,
+            } => {
+                let error = policy.tolerance.resilience.classify(error);
+                if hello_sent {
+                    state.may_have_registered(error.cause, tokio::time::Instant::now());
+                }
+                (error, ready, retry_after)
+            }
         };
         let decision = state.decide(
             &policy,
@@ -2133,7 +2179,8 @@ async fn run_one_session<S: StopSource, O: Observer>(
         cancellation: cancellation.clone(),
         profile: crate::TransportProfile::M2,
     };
-    let connect = crate::connect_with_http_handlers(options, handlers);
+    let hello_sent = AtomicBool::new(false);
+    let connect = crate::connect_and_note_hello(options, handlers, &hello_sent);
     tokio::pin!(connect);
     // `biased`, connect first: when the attempt completes in the same poll
     // as a stop request, the session **is** ready (`connect_m2` published
@@ -2153,6 +2200,7 @@ async fn run_one_session<S: StopSource, O: Observer>(
                     error: attempt_error(error, config, unix_now()),
                     ready: None,
                     retry_after,
+                    hello_sent: hello_sent.load(Ordering::Relaxed),
                 });
             }
         },
@@ -2233,6 +2281,7 @@ async fn run_one_session<S: StopSource, O: Observer>(
                 error,
                 ready: Some((session_id.unwrap_or_default(), lasted)),
                 retry_after: None,
+                hello_sent: true,
             })
         }
     }
@@ -3742,7 +3791,7 @@ mod tests {
     /// change to any arm must change this table and the document together.
     #[test]
     fn reconnect_classification_matches_the_documented_table() {
-        use ReconnectClass::{OwnerBusy, Retryable, RetryableAtMax, Terminal};
+        use ReconnectClass::{OwnerBusy, Retryable, RetryableAtMax, Terminal, Violation};
         let table = [
             (Cause::InvalidInvocation, Terminal),
             (Cause::ConfigError, Terminal),
@@ -3755,7 +3804,8 @@ mod tests {
             (Cause::OwnerBusy, OwnerBusy),
             (Cause::ResourceExhausted, Retryable),
             (Cause::Cancelled, Terminal),
-            (Cause::ProtocolError, Terminal),
+            (Cause::ProtocolError, Violation),
+            (Cause::ProtocolUnsupported, Terminal),
             (Cause::SupervisorFailed, Terminal),
             (Cause::SignalError, Terminal),
             (Cause::RelayUntrusted, RetryableAtMax),
@@ -3768,6 +3818,114 @@ mod tests {
         let refused = SupervisorError::from_client(ClientError::TlsRefused("synthetic"));
         assert_eq!(refused.cause.reconnect_class(), Terminal);
         assert!(!refused.retryable);
+    }
+
+    /// M6-C895: a violation ends `connect` only before its first session.
+    /// 33 of 20,000 exits had stayed away for good after a relay's restart.
+    #[test]
+    fn a_device_that_has_served_comes_back_after_a_violation() {
+        let published = policy(1_000, 60_000, 0);
+        let mut unattended = published;
+        unattended.tolerance.resilience = Resilience::Unattended;
+        let now = tokio::time::Instant::now();
+        let at_max = |attempt| ReconnectDecision::Retry {
+            attempt,
+            delay: std::time::Duration::from_secs(30),
+        };
+        let mut state = ReconnectState::default();
+        let mut decide = |policy, cause, ready| state.decide(policy, cause, ready, now, 0);
+        assert_eq!(
+            decide(&published, Cause::ProtocolError, None),
+            ReconnectDecision::Exit
+        );
+        assert_eq!(decide(&unattended, Cause::ProtocolError, None), at_max(1));
+        // A session that was ready and then met one, and the attempts after.
+        let ready = Some(std::time::Duration::from_secs(1));
+        assert_eq!(decide(&published, Cause::ProtocolError, ready), at_max(2));
+        assert_eq!(decide(&published, Cause::ProtocolError, None), at_max(3));
+        // What the relay states about the version or this device stands.
+        for policy in [&published, &unattended] {
+            for cause in [Cause::ProtocolUnsupported, Cause::CredentialError] {
+                assert_eq!(decide(policy, cause, None), ReconnectDecision::Exit);
+            }
+        }
+    }
+
+    /// M6-C895: a relay of another version, met after a good session, says so
+    /// in its WELCOME or in its close.  Both end the exit.  A WELCOME had been
+    /// taken for a violation, which a device that has served retries for good.
+    #[tokio::test]
+    async fn a_relay_of_another_version_ends_a_reconnect_both_ways() {
+        use futures_util::SinkExt as _;
+        use tokio_tungstenite::tungstenite::{
+            Message,
+            protocol::{CloseFrame, frame::coding::CloseCode},
+        };
+        let welcome = |major: u16| {
+            let text = serde_json::json!({
+                "type": "WELCOME",
+                "message_id": "welcome",
+                "reply_to": "hello",
+                "session_id": "session",
+                "epoch": "1",
+                "protocol_major": major,
+                "protocol_minor": 0,
+                "generation": "1",
+                "connection_id": "connection",
+                "attachment_ticket": "ticket",
+                "max_frame_payload": 65_536,
+                "max_control_message": 32_768,
+                "heartbeat_interval_ms": "15000",
+                "heartbeat_timeout_ms": "45000",
+            });
+            Message::Text(text.to_string().into())
+        };
+        let close = Message::Close(Some(CloseFrame {
+            code: CloseCode::from(tunnel_protocol::CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_CODE),
+            reason: tunnel_protocol::CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_REASON.into(),
+        }));
+        let answer = async |answer: Message| {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let (relay, exit) = tokio::join!(
+                async {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut relay = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    relay.send(answer).await.unwrap();
+                    relay
+                },
+                async { tokio_tungstenite::connect_async(url).await.unwrap().0 }
+            );
+            let mut exit = crate::ClientWebSocket::from(exit);
+            let result =
+                crate::receive_welcome(&mut exit, "hello", &CancellationToken::new()).await;
+            drop(relay);
+            result
+        };
+        // The control: the same WELCOME of this version is taken.
+        let taken = answer(welcome(crate::PROTOCOL_MAJOR)).await;
+        assert!(taken.is_ok(), "{taken:?}");
+
+        let mut unattended = policy(1_000, 60_000, 0);
+        unattended.tolerance.resilience = Resilience::Unattended;
+        let now = tokio::time::Instant::now();
+        for refusal in [welcome(crate::PROTOCOL_MAJOR + 1), close] {
+            let error = answer(refusal).await.expect_err("another version");
+            let error = SupervisorError::from_client(error);
+            assert_eq!(error.cause, Cause::ProtocolUnsupported);
+            assert_eq!(error.code(), "PROTOCOL_ERROR");
+            assert!(!error.retryable);
+            for policy in [&policy(1_000, 60_000, 0), &unattended] {
+                let mut state = ReconnectState::default();
+                let ready = Some(std::time::Duration::from_secs(60));
+                let lost = state.decide(policy, Cause::TransportError, ready, now, 0);
+                assert!(matches!(lost, ReconnectDecision::Retry { .. }), "{lost:?}");
+                assert_eq!(
+                    state.decide(policy, error.cause, None, now, 0),
+                    ReconnectDecision::Exit
+                );
+            }
+        }
     }
 
     /// Review round 2, item 2: an endpoint whose certificate this client
@@ -3790,7 +3948,7 @@ mod tests {
             (
                 ClientError::TlsVersionUnsupported,
                 "TLS_VERSION_UNSUPPORTED",
-                Cause::ProtocolError,
+                Cause::ProtocolUnsupported,
                 "PROTOCOL_ERROR",
             ),
         ] {
@@ -3963,6 +4121,58 @@ mod tests {
             ),
             ReconnectDecision::Exit
         );
+    }
+
+    /// A relay that 20,000 exits returned to at once registered some whose
+    /// attempt had just run out of time.  They were refused as busy more than
+    /// a minute after their session, and ended for good.
+    #[test]
+    fn owner_busy_is_retried_after_an_attempt_that_may_have_registered() {
+        let policy = policy(1_000, 60_000, 0);
+        let mut state = ReconnectState::default();
+        let lost = tokio::time::Instant::now();
+        let mut decide = |cause, hello_sent, after_s| {
+            let at = lost + std::time::Duration::from_secs(after_s);
+            if hello_sent {
+                state.may_have_registered(cause, at);
+            }
+            state.decide(&policy, cause, None, at, 0)
+        };
+        for (cause, hello_sent, after_s) in [
+            (Cause::TransportError, true, 0),
+            (Cause::DeadlineExceeded, true, 70),
+            (Cause::OwnerBusy, true, 85),
+            // Neither being refused nor failing to reach the relay moves the
+            // window: a second process would then retry for good.
+            (Cause::TransportError, false, 120),
+            (Cause::OwnerBusy, true, 129),
+        ] {
+            let decision = decide(cause, hello_sent, after_s);
+            assert!(
+                matches!(decision, ReconnectDecision::Retry { .. }),
+                "{cause:?} after {after_s} s: {decision:?}"
+            );
+        }
+        assert_eq!(decide(Cause::OwnerBusy, true, 130), ReconnectDecision::Exit);
+    }
+
+    /// A second process for a device that is connected already is refused as
+    /// busy, and now and then cannot dial.  With no startup grace the first
+    /// refusal ends it, whatever failed before.
+    #[test]
+    fn failed_dials_never_open_the_owner_busy_window() {
+        let policy = policy(1_000, 60_000, 0);
+        let mut state = ReconnectState::default();
+        let start = tokio::time::Instant::now();
+        for after_s in (0..300).step_by(5) {
+            let at = start + std::time::Duration::from_secs(after_s);
+            let dial = state.decide(&policy, Cause::TransportError, None, at, 0);
+            assert!(matches!(dial, ReconnectDecision::Retry { .. }), "{dial:?}");
+            assert_eq!(
+                state.decide(&policy, Cause::OwnerBusy, None, at, 0),
+                ReconnectDecision::Exit
+            );
+        }
     }
 
     /// Review round 2, item 1: a process started again right after its

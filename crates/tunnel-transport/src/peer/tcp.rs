@@ -35,6 +35,7 @@ use std::{
 use bytes::{Buf, Bytes};
 use futures_util::{Sink, Stream};
 use http::{Request, Response, StatusCode};
+use mesh_transport::requests::RequestGuard;
 use rustls::pki_types::ServerName;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -51,11 +52,11 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use super::{
     ConnectionDrain, DiagnosticsSlot, DrainEvent, FORCED_JOIN_GRACE, PeerConnectionDrain,
-    PeerDestination, PeerRequestHandler, PeerRequestPolicy, PeerServerRequestDiagnosticsGuard,
+    PeerDestination, PeerRequestHandler, PeerRequestPolicy, PeerServerConnectionDiagnostics,
     PeerServerStream, PeerShutdownMode, PeerTransportError, PeerTransportLimits,
-    PlannedDrainSignal, PlannedDrainStep, SharedPeerPins, StreamLease, body_budget,
-    drain_peer_tasks_without_recording_task_errors, join_handle_until, join_handle_until_bounded,
-    map_probe_error, spawn_pin_watcher,
+    PlannedDrainSignal, PlannedDrainStep, SharedPeerPins, StreamLease, VerifyPinSnapshot,
+    body_budget, drain_peer_tasks_without_recording_task_errors, join_handle_until,
+    join_handle_until_bounded, map_probe_error, request_outcome, spawn_pin_watcher,
     wire::{H2Body, H2Reply, ServerRx, ServerTx},
 };
 use crate::tls::{TlsIdentity, parse_leaf_identity};
@@ -1097,11 +1098,11 @@ where
                     None => break,
                 };
                 if let Some(diagnostics) = &diagnostics {
-                    diagnostics.accepted_streams.fetch_add(1, Ordering::AcqRel);
+                    diagnostics.requests.record_accepted();
                 }
                 let Ok(permit) = stream_permits.clone().try_acquire_owned() else {
                     if let Some(diagnostics) = &diagnostics {
-                        diagnostics.cancelled_streams.fetch_add(1, Ordering::AcqRel);
+                        diagnostics.requests.record_refused();
                     }
                     reply.send_reset(super::wire::BUSY);
                     continue;
@@ -1121,7 +1122,7 @@ where
                     pin_provider.clone(),
                     policy.clone(),
                     handler.clone(),
-                    PeerServerRequestDiagnosticsGuard::new(diagnostics.clone()),
+                    diagnostics.clone(),
                     stream_cancel.child_token(),
                     planned.clone(),
                 ));
@@ -1260,7 +1261,7 @@ async fn serve_stream<P, H>(
     pin_provider: SharedPeerPins,
     policy: Arc<P>,
     handler: Arc<H>,
-    mut diagnostics: PeerServerRequestDiagnosticsGuard,
+    diagnostics: Option<Arc<PeerServerConnectionDiagnostics>>,
     cancel: CancellationToken,
     planned: PlannedDrainSignal,
 ) -> Result<(), PeerTransportError>
@@ -1268,6 +1269,8 @@ where
     P: PeerRequestPolicy,
     H: PeerRequestHandler,
 {
+    let mut diagnostics =
+        RequestGuard::new(diagnostics.as_ref().map(|connection| &connection.requests));
     let result = async {
         if !pin_provider.snapshot().contains(identity.spki_sha256()) {
             stream.cancel();
@@ -1296,6 +1299,9 @@ where
         }
     }
     .await;
-    diagnostics.finish(cancel.is_cancelled() || planned.is_draining(), &result);
+    diagnostics.finish(request_outcome(
+        cancel.is_cancelled() || planned.is_draining(),
+        &result,
+    ));
     result
 }

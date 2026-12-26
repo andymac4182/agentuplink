@@ -22,6 +22,7 @@ pub use fairness::{
     ListenerFairnessSnapshot, ListenerTurnover, MAX_TURNOVER_MAX_AGE, MAX_TURNOVER_MAX_REQUESTS,
     MIN_TURNOVER_MAX_AGE, PRESSURE_WINDOW, listener_fairness,
 };
+pub use mesh_http::Body as PeerSendBody;
 pub use peer::{
     DEFAULT_PEER_BODY_CHUNK_BYTES, DEFAULT_PEER_CONNECTION_BODY_BYTES, DEFAULT_PEER_CONNECTIONS,
     DEFAULT_PEER_DESTINATIONS, DEFAULT_PEER_HANDSHAKE_TIMEOUT, DEFAULT_PEER_HEADER_BYTES,
@@ -49,15 +50,15 @@ pub use server::{
     DEFAULT_PRE_REQUEST_TIMEOUT, DEFAULT_REFUSAL_MARGIN, DEFAULT_REFUSAL_TIMEOUT,
     Http2RequestWindow, ListenerCapacity, ListenerTimeouts, MAX_LISTENER_CONNECTIONS,
     MAX_REFUSAL_BODY_BYTES, MAX_REFUSAL_MARGIN, ServeIoOptions, TransportError, VerifiedOrigin,
-    accept_error_backoff, log_tls_refusal, serve, serve_io, serve_io_with_options,
+    accept_error_backoff, listen, log_tls_refusal, serve, serve_io, serve_io_with_options,
     serve_with_authenticated_h2, serve_with_http2_window, serve_with_listener_options,
     serve_with_pinned_origin, serve_with_socket_options, transient_accept_error,
 };
 pub use tls::{
     CertificateRole, ClientTlsConfigError, KeyProofError, KeyProofSigner, KeyProofVerifier,
-    MAX_KEY_PROOF_CHAIN, ProviderAlreadyInstalled, SanName, SpkiSha256, TlsConfigError,
-    TlsIdentity, TlsIdentityError, install_process_crypto_provider, leaf_identity_from_der,
-    load_client_config_from_pem, load_client_config_from_pem_with_alpn,
+    MAX_KEY_PROOF_CHAIN, OnKeyProven, ProviderAlreadyInstalled, SanName, SpkiSha256,
+    TlsConfigError, TlsIdentity, TlsIdentityError, install_process_crypto_provider,
+    leaf_identity_from_der, load_client_config_from_pem, load_client_config_from_pem_with_alpn,
     load_consumer_server_config_from_pem, load_direct_device_client_config_from_pem_with_alpn,
     load_direct_device_server_config_from_pem, load_direct_device_server_config_from_pem_with_alpn,
     load_peer_client_config_from_pem, load_peer_server_config_from_pem, load_quinn_client_config,

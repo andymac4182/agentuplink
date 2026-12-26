@@ -837,14 +837,15 @@ struct OwnerSession {
 impl OwnerSession {
     fn new(
         handle: &crate::RelayHandle,
-        registration: crate::actor::HttpStreamRegistration,
+        mut registration: crate::actor::HttpStreamRegistration,
         admission: Option<crate::membership_runtime::PeerAdmissionCancellation>,
     ) -> Self {
-        let base = &registration.base;
+        let base = &mut registration.base;
         let cleanup = handle.echo_cleanup_guard(
             base.key.clone(),
             base.stream_id,
             base.operation_id.clone(),
+            base.place.take(),
             admission.clone(),
         );
         Self {

@@ -647,7 +647,8 @@ async fn two_relays_that_stop_together_both_stop() -> TestResult {
 /// same connection, in either direction.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn streams_that_nobody_reads_do_not_block_the_others() -> TestResult {
-    const UNREAD: usize = 20;
+    // All but the one that is called beside them.
+    const UNREAD: usize = 127;
     let pki = Pki::new();
     let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
     let limits = PeerTransportLimits::default();

@@ -1239,6 +1239,11 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
                 .into(),
         );
     }
+    // M6-C155: an open-file limit below what the listeners can hold turns a
+    // connection flood into EMFILE at accept; say so before serving.
+    if let Some(warning) = config.descriptor_limit_warning(soft_descriptor_limit()) {
+        eprintln!("{warning}");
+    }
     // A relay for public addresses alone has no consumers of its own to verify.
     let oidc = if config.has_own_listeners() {
         Some(startup::oidc_verifier(&config).await.map_err(boxed)?)
@@ -1271,13 +1276,8 @@ async fn start_with(
     if config.cluster.is_some() && config.public.is_some() {
         options.public_edge = Some(tunnel_relay::public::public_edge(config).map_err(boxed)?);
     }
-    let consumer_listener = TcpListener::bind(config.consumer_bind).await?;
-    let device_listener = TcpListener::bind(config.device_bind).await?;
-    // M6-C155: an open-file limit below what the listeners can hold turns a
-    // connection flood into EMFILE at accept; say so before serving.
-    if let Some(warning) = config.descriptor_limit_warning(soft_descriptor_limit()) {
-        eprintln!("{warning}");
-    }
+    let consumer_listener = tunnel_transport::listen(config.consumer_bind)?;
+    let device_listener = tunnel_transport::listen(config.device_bind)?;
     if config.http_window_large_pool
         && let Some(warning) = tunnel_protocol::tcp_ceiling::warning("tunnel-relay")
     {

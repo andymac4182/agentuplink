@@ -8,10 +8,15 @@ license = "MIT"
 publish = false
 
 [features]
+listener = ["dep:tokio"]
 quic = ["dep:quinn"]
 
 [dependencies]
+tokio = { version = "1.47.1", default-features = false, features = ["io-util", "time"], optional = true }
 quinn = { version = "0.11.11", default-features = false, optional = true }
+
+[dev-dependencies]
+tokio = { version = "1.47.1", default-features = false, features = ["macros", "rt"] }
 
 [lints.rust]
 unsafe_code = "forbid"

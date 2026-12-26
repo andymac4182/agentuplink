@@ -48,6 +48,9 @@ async fn stranded_handle() -> (RelayHandle, JoinHandle<mpsc::Receiver<Command>>)
     let (tx, mut parked) = mpsc::channel(8);
     let mut handle = real.clone();
     handle.tx = tx;
+    // Ended sockets still find their queue, so it is the command that strands.
+    let (cleanup_tx, cleanups) = mpsc::channel(super::TERMINAL_CLEANUP_BATCH);
+    handle.terminal_cleanup = super::TerminalCleanupDispatcher::new(cleanup_tx);
     handle.actor_completion = ActorCompletion::default();
     handle.maintenance_completion = ActorCompletion::default();
     handle.maintenance_completion.mark_done(false);
@@ -56,6 +59,7 @@ async fn stranded_handle() -> (RelayHandle, JoinHandle<mpsc::Receiver<Command>>)
     handle.maintenance_task = None;
     let completion = handle.actor_completion.clone();
     let owner = tokio::spawn(async move {
+        let _cleanups = cleanups;
         // Wait until the caller's send has stored its command, then end
         // without reading it: the command is stranded behind a finished
         // owner, which is what a panic or abort leaves behind.

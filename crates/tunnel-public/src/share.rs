@@ -20,11 +20,8 @@ use http_body_util::BodyExt;
 use tokio::{sync::watch, time::Instant};
 use uuid::Uuid;
 
-/// Streams for clients of the edge, of the 512 its routes admit.  The rest is for
-/// idle connections and for the server's own requests to hosts.
-const PUBLIC: usize = 384;
-/// The most of them that are kept for tenants that hold none.
-const RESERVED: usize = PUBLIC / 2;
+/// The streams the edge's routes admit unless `[public]` says otherwise.
+pub const DEFAULT_STREAMS: usize = 512;
 const RESERVED_PER_TENANT: usize = 32;
 const PER_ACCOUNT: usize = 128;
 /// Of the 64 streams a host takes.
@@ -38,16 +35,18 @@ const CONNECTIONS_PER_CLIENT: usize = 256;
 const CONNECTS_PER_ACCOUNT: usize = 64;
 const CONNECTS_PER_TUNNEL: usize = 24;
 
-/// Sockets that have not proved a key yet, of the relay's 32: a network a
-/// connector enrolled from, and every other network together.
+/// Sockets that have not proved a key yet, of the relay's 32 or more: a
+/// network a connector enrolled from, and every other network together.
 const SOCKETS_PER_KNOWN: usize = 16;
 const SOCKETS_OF_OTHERS: usize = 8;
 /// One for control and one for data.
 const SOCKETS_PER_CONNECTOR: usize = 2;
 /// A connector has a second data socket for a moment when it changes them.
-const SOCKETS_TO_SPARE: usize = 16;
+/// One more socket for each this many connectors, and never fewer than 16.
+const CONNECTORS_PER_SPARE: usize = 32;
+const LEAST_TO_SPARE: usize = 16;
 /// The relay closes a socket that takes longer to prove its key.
-const PROOF_TIME: Duration = Duration::from_secs(10);
+pub const PROOF_TIME: Duration = Duration::from_secs(10);
 /// Longer than any session goes without a new data socket.
 const KNOWN_FOR: Duration = Duration::from_secs(60 * 60);
 
@@ -75,6 +74,10 @@ impl fmt::Display for Network {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum Share {
+    /// Every place that a client's stream has, whichever kind it is.  What is
+    /// kept for each tenant changes with their number, and those who came
+    /// before keep what they have.
+    Streams,
     /// A place that only this tenant can have.
     Reserved(Uuid),
     /// A place that any tenant can have.
@@ -135,13 +138,27 @@ pub struct Shares {
     /// Networks with a connector, and when it was last heard of.
     known: watch::Sender<HashMap<Network, Instant>>,
     connectors: usize,
+    /// Streams for clients.  The rest is for idle connections and for the
+    /// server's own requests to hosts.
+    public: usize,
+}
+
+/// A connector's socket: its place for as long as it lasts, and one among
+/// those that have not proved a key.
+#[derive(Debug)]
+pub struct DeviceSocket {
+    pub place: Held,
+    pub unproven: Held,
 }
 
 impl Shares {
-    /// With room for the sockets of this many connectors.
-    pub fn new(connectors: usize) -> Self {
+    /// With room for the sockets of this many connectors, and for clients in
+    /// three quarters of `streams`.
+    pub fn new(connectors: usize, streams: usize) -> Self {
+        let spare = (connectors / CONNECTORS_PER_SPARE).max(LEAST_TO_SPARE);
         Self {
-            connectors: connectors * SOCKETS_PER_CONNECTOR + SOCKETS_TO_SPARE,
+            public: streams - streams / 4,
+            connectors: connectors * SOCKETS_PER_CONNECTOR + spare,
             counts: Arc::new(Counts(watch::Sender::new(HashMap::new()))),
             tenants: watch::Sender::new(1),
             known: watch::Sender::new(HashMap::new()),
@@ -158,7 +175,7 @@ impl Shares {
         let taken = self.counts.0.send_if_modified(|counts| {
             let fits = wanted
                 .iter()
-                .all(|(share, most)| counts.get(share).is_none_or(|count| count < most));
+                .all(|(share, most)| counts.get(share).copied().unwrap_or(0) < *most);
             if fits {
                 for (share, _) in &wanted {
                     *counts.entry(share.clone()).or_default() += 1;
@@ -211,11 +228,12 @@ impl Shares {
     ) -> Option<Held> {
         let client = Network::of(client);
         let tenants = *self.tenants.borrow();
-        let reserved = (RESERVED / tenants).min(RESERVED_PER_TENANT);
-        let common = PUBLIC - reserved * tenants;
+        let reserved = (self.public / 2 / tenants).min(RESERVED_PER_TENANT);
+        let common = self.public - reserved * tenants;
         let place = |place| {
             let mut wanted = vec![
                 place,
+                (Share::Streams, self.public),
                 (Share::Account(tenant, account.into()), PER_ACCOUNT),
                 (Share::Tunnel(tunnel), PER_TUNNEL),
                 (Share::Client(client), PER_CLIENT),
@@ -243,7 +261,8 @@ impl Shares {
     }
 
     /// A place for a connector's socket that may start to prove its key.
-    pub fn device_socket(&self, client: IpAddr) -> Option<Held> {
+    /// Drop `unproven` once it has, or after [`PROOF_TIME`].
+    pub fn device_socket(&self, client: IpAddr) -> Option<DeviceSocket> {
         let network = Network::of(client);
         let known = self.known.send_if_modified(|known| {
             known
@@ -257,13 +276,10 @@ impl Shares {
         } else {
             (Share::Sockets(None), SOCKETS_OF_OTHERS)
         };
-        let socket = self.take(vec![(Share::Connectors, self.connectors)])?;
-        let unproven = self.take(vec![share])?;
-        tokio::spawn(async move {
-            tokio::time::sleep(PROOF_TIME).await;
-            drop(unproven);
-        });
-        Some(socket)
+        Some(DeviceSocket {
+            place: self.take(vec![(Share::Connectors, self.connectors)])?,
+            unproven: self.take(vec![share])?,
+        })
     }
 }
 
@@ -285,7 +301,7 @@ mod tests {
 
     #[test]
     fn one_client_leaves_a_host_and_the_server_room() {
-        let shares = Shares::new(100);
+        let shares = Shares::new(100, DEFAULT_STREAMS);
         let (one, two) = (Uuid::new_v4(), Uuid::new_v4());
         let tenant = Uuid::new_v4();
         let take = |client, account, tunnel| shares.stream(ip(client), tenant, account, tunnel);
@@ -307,7 +323,7 @@ mod tests {
 
     #[test]
     fn connections_leave_a_hosts_service_room() {
-        let shares = Shares::new(100);
+        let shares = Shares::new(100, DEFAULT_STREAMS);
         let (tenant, tunnel) = (Uuid::new_v4(), Uuid::new_v4());
         let client = ip("203.0.113.9");
         let held: Vec<_> = (0..PER_TUNNEL)
@@ -321,7 +337,7 @@ mod tests {
 
     #[test]
     fn a_greedy_tenant_leaves_every_other_one_its_places() {
-        let shares = Shares::new(100);
+        let shares = Shares::new(100, DEFAULT_STREAMS);
         shares.divide_between(3);
         let (greedy, modest) = (Uuid::new_v4(), Uuid::new_v4());
         let client = |n: usize| IpAddr::from([10, 0, u8::try_from(n % 250).unwrap(), 1]);
@@ -333,36 +349,107 @@ mod tests {
                 Uuid::new_v4(),
             )
         };
-        let held: Vec<_> = (0..PUBLIC * 2).filter_map(|n| open(greedy, n)).collect();
-        assert_eq!(held.len(), PUBLIC - 2 * RESERVED_PER_TENANT);
-        let kept: Vec<_> = (0..PUBLIC).filter_map(|n| open(modest, n)).collect();
+        let held: Vec<_> = (0..shares.public * 2)
+            .filter_map(|n| open(greedy, n))
+            .collect();
+        assert_eq!(held.len(), shares.public - 2 * RESERVED_PER_TENANT);
+        let kept: Vec<_> = (0..shares.public).filter_map(|n| open(modest, n)).collect();
         assert_eq!(kept.len(), RESERVED_PER_TENANT);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn strangers_cannot_take_the_sockets_of_connectors() {
-        let shares = Shares::new(100);
-        let open = |client| shares.device_socket(ip(client)).is_some();
-        for _ in 0..SOCKETS_OF_OTHERS {
-            assert!(open("203.0.113.1"));
-        }
-        assert!(!open("203.0.113.2"));
-        shares.enrolled(ip("203.0.113.3"));
-        assert!(open("203.0.113.3"));
-        tokio::time::sleep(PROOF_TIME * 2).await;
-        assert!(open("203.0.113.2"));
+    /// With so many tenants nothing is kept for each, and a limit of nothing
+    /// had let one through for each of them.
+    #[test]
+    fn more_tenants_than_places_get_no_place_each() {
+        let shares = Shares::new(100, DEFAULT_STREAMS);
+        shares.divide_between(shares.public);
+        let open = |n: usize| {
+            let client = IpAddr::from(u32::try_from(n).unwrap().to_be_bytes());
+            shares.stream(client, Uuid::new_v4(), "ann", Uuid::new_v4())
+        };
+        let held: Vec<_> = (0..shares.public * 2).filter_map(open).collect();
+        assert_eq!(held.len(), shares.public);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn connectors_leave_the_relay_room_for_other_devices() {
-        let shares = Shares::new(1);
+    /// What is kept for a tenant that has just come may be in use still.
+    #[test]
+    fn another_tenant_does_not_add_places() {
+        let shares = Shares::new(100, DEFAULT_STREAMS);
+        let open = |tenant, n: usize| {
+            let client = IpAddr::from(u32::try_from(n).unwrap().to_be_bytes());
+            shares.stream(client, tenant, &format!("account {n}"), Uuid::new_v4())
+        };
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut held: Vec<_> = (0..shares.public * 2)
+            .filter_map(|n| open(first, n))
+            .collect();
+        assert_eq!(held.len(), shares.public);
+        shares.divide_between(2);
+        assert!(open(second, 0).is_none());
+        // The first places that come back are the second tenant's.
+        held.truncate(shares.public - 5);
+        assert!(open(first, 0).is_none());
+        let kept: Vec<_> = (0..10).filter_map(|n| open(second, n)).collect();
+        assert_eq!(kept.len(), 5);
+    }
+
+    #[test]
+    fn more_streams_do_not_give_one_client_more() {
+        let shares = Shares::new(20_000, 40_000);
+        let (tenant, client) = (Uuid::new_v4(), ip("203.0.113.9"));
+        let open =
+            |n: usize| shares.stream(client, tenant, &format!("account {n}"), Uuid::new_v4());
+        let held: Vec<_> = (0..1_000).filter_map(open).collect();
+        assert_eq!(held.len(), PER_CLIENT);
+        let others: Vec<_> = (0..30_000_u32)
+            .filter_map(|n| {
+                let client = IpAddr::from(n.to_be_bytes());
+                shares.stream(client, tenant, &format!("account {n}"), Uuid::new_v4())
+            })
+            .collect();
+        assert_eq!(others.len(), 30_000 - PER_CLIENT);
+    }
+
+    #[test]
+    fn strangers_cannot_take_the_sockets_of_connectors() {
+        let shares = Shares::new(100, DEFAULT_STREAMS);
+        let open = |client| shares.device_socket(ip(client));
+        let mut strangers: Vec<_> = (0..SOCKETS_OF_OTHERS)
+            .map(|_| open("203.0.113.1").unwrap())
+            .collect();
+        assert!(open("203.0.113.2").is_none());
+        shares.enrolled(ip("203.0.113.3"));
+        assert!(open("203.0.113.3").is_some());
+        // One of them proved its key, and goes on.
+        let DeviceSocket { place, unproven } = strangers.pop().unwrap();
+        drop(unproven);
+        assert!(open("203.0.113.2").is_some());
+        drop(place);
+    }
+
+    #[test]
+    fn a_fleet_behind_one_address_waits_only_for_its_proofs() {
+        let shares = Shares::new(1_000, DEFAULT_STREAMS);
+        shares.enrolled(ip("203.0.113.3"));
+        let places: Vec<_> = (0..2_000)
+            .map(|_| shares.device_socket(ip("203.0.113.3")).unwrap().place)
+            .collect();
+        let unproven: Vec<_> = std::iter::from_fn(|| shares.device_socket(ip("203.0.113.3")))
+            .take(100)
+            .collect();
+        assert_eq!(unproven.len(), SOCKETS_PER_KNOWN);
+        drop(places);
+    }
+
+    #[test]
+    fn connectors_leave_the_relay_room_for_other_devices() {
+        let shares = Shares::new(1, DEFAULT_STREAMS);
         shares.enrolled(ip("203.0.113.3"));
         let mut open = Vec::new();
-        while let Some(held) = shares.device_socket(ip("203.0.113.3")) {
-            open.push(held);
-            tokio::time::sleep(PROOF_TIME * 2).await;
+        while let Some(socket) = shares.device_socket(ip("203.0.113.3")) {
+            open.push(socket.place);
         }
-        assert_eq!(open.len(), SOCKETS_PER_CONNECTOR + SOCKETS_TO_SPARE);
+        assert_eq!(open.len(), SOCKETS_PER_CONNECTOR + LEAST_TO_SPARE);
         open.pop();
         assert!(shares.device_socket(ip("203.0.113.3")).is_some());
     }

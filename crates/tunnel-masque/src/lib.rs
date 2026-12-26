@@ -17,7 +17,7 @@ mod udp;
 pub use udp::grow_udp_buffers;
 
 pub use client::{connect, connect_with_profile};
-pub use server::{Handler, Incoming, Server};
+pub use server::{Handler, Incoming, Place, Server};
 pub use socket::Socket;
 pub use tcp::{connect_h2, connect_h2_with_profile, serve_h2};
 
