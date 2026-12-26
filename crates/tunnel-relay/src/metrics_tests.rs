@@ -230,6 +230,8 @@ fn rendered() -> String {
             maintenance_in_flight: 5,
             pauses: 2,
             longest_pause_millis: 41_000,
+            renewals_unanswered: 6,
+            renewals_answered_late: 2,
         },
         listeners: vec![
             tunnel_transport::ListenerFairnessSnapshot {
@@ -452,6 +454,8 @@ fn m6c24_a_scrape_reports_the_aggregates() {
         "tunnel_relay_actor_maintenance_in_flight 5",
         "tunnel_relay_actor_pauses_total 2",
         "tunnel_relay_actor_longest_pause_milliseconds 41000",
+        "tunnel_relay_actor_stream_renewals_unanswered_total 6",
+        "tunnel_relay_actor_stream_renewals_answered_late_total 2",
     ] {
         assert!(
             text.lines().any(|candidate| candidate == line),
@@ -618,6 +622,8 @@ fn m0_03_a_relay_without_membership_renders_no_membership_series() {
             maintenance_in_flight: 0,
             pauses: 0,
             longest_pause_millis: 0,
+            renewals_unanswered: 0,
+            renewals_answered_late: 0,
         },
         listeners: Vec::new(),
         tcp_start: None,

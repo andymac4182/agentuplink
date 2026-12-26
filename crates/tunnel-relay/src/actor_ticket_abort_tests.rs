@@ -13,7 +13,7 @@
 
 use chrono::Utc;
 use tokio::sync::mpsc::error::TryRecvError;
-use tunnel_catalog::{AttachmentTicket, AttachmentTicketLocator};
+use tunnel_catalog::{AttachmentTicket, AttachmentTicketLocator, CatalogError};
 use tunnel_protocol::ControlMessage;
 use tunnel_protocol::rotation::{RecoveryReason, RotationPhase};
 use tunnel_protocol::rotation_control::{
@@ -234,7 +234,11 @@ async fn the_handshake_deadline_retires_an_unpublished_attempt_without_an_abort(
         .finish_catalog_ticket(&key, &attempt, Ok(ticket(&key, "late")))
         .await;
     actor
-        .finish_catalog_ticket(&key, &attempt, Err("late synthetic error".to_owned()))
+        .finish_catalog_ticket(
+            &key,
+            &attempt,
+            Err(CatalogError::Conflict("late synthetic error")),
+        )
         .await;
     assert!(
         actor.sessions.contains_key(&key.scope()),
@@ -409,7 +413,11 @@ async fn a_ticket_failure_that_arrives_while_an_abort_completes_keeps_the_sessio
     let abort = force_the_abort(&mut actor, &mut registration, &key, &attempt);
 
     actor
-        .finish_catalog_ticket(&key, &attempt, Err("late synthetic error".to_owned()))
+        .finish_catalog_ticket(
+            &key,
+            &attempt,
+            Err(CatalogError::Conflict("late synthetic error")),
+        )
         .await;
 
     assert!(
@@ -445,7 +453,11 @@ async fn a_completed_abort_releases_the_reservation() {
         .finish_catalog_ticket(&key, &attempt, Ok(ticket(&key, "late")))
         .await;
     actor
-        .finish_catalog_ticket(&key, &attempt, Err("late synthetic error".to_owned()))
+        .finish_catalog_ticket(
+            &key,
+            &attempt,
+            Err(CatalogError::Conflict("late synthetic error")),
+        )
         .await;
     assert!(actor.sessions.contains_key(&key.scope()));
     assert_eq!(pending_attempt(&actor, &key), Some(next.clone()));
@@ -473,9 +485,76 @@ async fn a_ticket_that_arrives_after_the_session_closed_does_nothing() {
         .finish_catalog_ticket(&key, &attempt, Ok(ticket(&key, "late")))
         .await;
     actor
-        .finish_catalog_ticket(&key, &attempt, Err("late synthetic error".to_owned()))
+        .finish_catalog_ticket(
+            &key,
+            &attempt,
+            Err(CatalogError::Conflict("late synthetic error")),
+        )
         .await;
 
     assert!(!actor.sessions.contains_key(&key.scope()));
     assert!(actor.tickets.is_empty());
+}
+
+/// Redis is away when a scheduled rotation asks for its ticket: the attempt
+/// ends, unheard of by the exit, and its session and data connection stay
+/// (M6-C906). A refusal is an answer and still ends the session.
+#[tokio::test]
+async fn a_ticket_without_an_answer_ends_only_its_attempt() {
+    let lost = tunnel_catalog::UnknownWriteCause::ConnectionLost;
+    for (error, stays) in [
+        (
+            CatalogError::Database(
+                std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into(),
+            ),
+            true,
+        ),
+        (CatalogError::WriteOutcomeUnknown(lost), true),
+        (CatalogError::Conflict("synthetic refusal"), false),
+    ] {
+        let (mut actor, mut registration, key) = due("no-answer").await;
+        let attempt = start_pending(&mut actor, &key);
+        let what = error.to_string();
+        actor
+            .finish_catalog_ticket(&key, &attempt, Err(error))
+            .await;
+        assert_eq!(actor.sessions.contains_key(&key.scope()), stays, "{what}");
+        if !stays {
+            continue;
+        }
+        assert_eq!(phase(&actor, &key), Some(RotationPhase::Active));
+        assert_eq!(pending_attempt(&actor, &key), None);
+        assert!(queued(&mut registration).is_empty());
+        assert!(!actor.sessions[&key.scope()].holds_preparing_slot());
+        the_next_rotation_prepares(&mut actor, &mut registration, &key, &attempt).await;
+    }
+}
+
+/// While Redis is silent nothing could give a rotation its ticket. It stays
+/// due, and starts when Redis answers.
+#[tokio::test]
+async fn no_scheduled_rotation_starts_while_redis_is_silent() {
+    let (mut actor, _registration, key) = due("silent").await;
+    let session = actor.sessions.get_mut(&key.scope()).unwrap();
+    session.last_rotation = ago(6);
+    for (answered, starts) in [(2, false), (0, true)] {
+        let changes = tunnel_catalog::DeviceChanges {
+            mark: tunnel_catalog::DeviceChangeMark {
+                redis_run: "run".into(),
+                number: 1,
+            },
+            devices: Some(Vec::new()),
+            more: false,
+        };
+        actor.finish_device_changes(ago(answered), Ok(Some(changes)));
+        actor.tick().await;
+        assert_eq!(pending_attempt(&actor, &key).is_some(), starts);
+        assert!(actor.sessions.contains_key(&key.scope()));
+    }
+}
+
+fn ago(seconds: u64) -> std::time::Instant {
+    let now = std::time::Instant::now();
+    now.checked_sub(std::time::Duration::from_secs(seconds))
+        .unwrap()
 }

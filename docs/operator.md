@@ -1912,6 +1912,30 @@ loaded at the same number. After any restore into a running Redis, run
 `tunnel-relay recheck-devices` at once (section 2.5). Without it, a device that
 the loaded data has as revoked can stay connected for up to 75 seconds.
 
+**A short gap in Redis (M6-C906).** If Redis is silent, hangs or can't be
+reached for a few seconds, connected devices stay connected and the relay
+confirms them all when Redis answers again. No setting is needed, and it holds
+for one relay and for a group. A Redis that *restarted* must also be accepted,
+which is the next paragraph's subject: a group of relays, and a single one
+without `redis_restart_continuity_seconds`, still refuse it, and their devices
+end.
+
+| While Redis gives no answer | What happens |
+| --- | --- |
+| A connected device | Stays, for a gap of up to about 11 seconds. In a longer one it ends between 11 and 21 seconds after the gap began, and joins again when Redis is back |
+| A new request | Refused with 503 until Redis answers. Nothing is let in without it |
+| An open request or download | Goes on through a gap of about a second. In a longer one it ends, at the latest about 3 seconds after Redis last confirmed it. The device stays |
+| A device that joins, or lost its own connection | Waits until Redis answers |
+| A device with an echo under way, one that is just resuming a lost data connection, or one that is taking over from another session | May end, and joins again |
+
+A device that you revoke while the relay hears nothing gets nothing new. What it
+has open ends within those 3 seconds, and its connection with the first answer,
+usually within a second or two. If no answer comes, the connection ends like any
+other: as a rule 21 seconds after Redis last renewed its lease, and after 30 at
+most. Neither time can be set in `relay.toml`. A program that embeds the relay
+can choose `challenge_interval` (2 seconds, 5 at most), which makes the 3 seconds
+up to 6, and `owner_lease` (30 seconds, 18 at least).
+
 **Redis restarts (one relay, M6-C65).** Redis draws a new run id every time it
 starts, and the namespace is bound to the run it was activated or last
 re-bound on (section 2.3), so after a restart the relay needs proof that Redis
