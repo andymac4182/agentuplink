@@ -59,10 +59,14 @@ const WAITING_PER_CLIENT: usize = 32;
 const DEVICES_PER_PROOF: usize = 64;
 const LEAST_PROOFS: usize = 32;
 const MOST_PROOFS: usize = 512;
-/// How long a connector's socket waits for its turn to prove its key.  A
-/// connector gives up after ten seconds, and the proof has to fit in too.
-pub(crate) const PROOF_WAIT: Duration = Duration::from_secs(5);
-/// As many sockets wait for that, and of one network.
+/// How long a connection waits for a place, and then a connector's socket for
+/// its turn to prove its key.  A connector gives up after ten seconds, and the
+/// proof has to fit in too.
+const TURN: Duration = Duration::from_secs(3);
+/// As many connections wait for a place, and of one network.  They have not
+/// been answered at all yet.
+const CONNECTIONS_WAITING: usize = 1_024;
+/// As many sockets wait to prove their key, and of one network.
 const PROOFS_WAITING: usize = 512;
 const PROOFS_WAITING_PER_NETWORK: usize = 128;
 /// One for control and one for data.
@@ -118,6 +122,8 @@ enum Share {
     ConnectsOfTunnel(Uuid),
     /// `None` is every network no connector enrolled from.
     Sockets(Option<Network>),
+    ConnectionsWaiting,
+    ConnectionsWaitingOf(Network),
     ProofsWaiting,
     ProofsWaitingOf(Network),
     /// A connector's socket for as long as it lasts.
@@ -137,6 +143,7 @@ type Wanted = Vec<(Share, usize)>;
 #[derive(Debug)]
 enum Asked {
     Stream(Request),
+    Connection(Network),
     /// A connector's socket, whose network is known or not.
     Proof {
         network: Network,
@@ -203,6 +210,9 @@ impl State {
             ref more,
         } = *match *asked {
             Asked::Stream(ref request) => request,
+            Asked::Connection(network) => {
+                return vec![vec![(Share::Connections(network), CONNECTIONS_PER_CLIENT)]];
+            }
             Asked::Proof { network, known } => {
                 let of_network = if known {
                     (Share::Sockets(Some(network)), self.proofs / 2)
@@ -234,6 +244,12 @@ impl State {
     fn room(&self, asked: &Asked) -> Vec<Wanted> {
         let request = match *asked {
             Asked::Stream(ref request) => request,
+            Asked::Connection(network) => {
+                return vec![vec![
+                    (Share::ConnectionsWaiting, CONNECTIONS_WAITING),
+                    (Share::ConnectionsWaitingOf(network), CONNECTIONS_PER_CLIENT),
+                ]];
+            }
             Asked::Proof { network, .. } => {
                 return vec![vec![
                     (Share::ProofsWaiting, PROOFS_WAITING),
@@ -513,13 +529,9 @@ impl Shares {
         self.take(|state| state.places(&asked))
     }
 
-    pub fn connection(&self, peer: IpAddr) -> Option<Held> {
-        self.take(|_| {
-            vec![vec![(
-                Share::Connections(Network::of(peer)),
-                CONNECTIONS_PER_CLIENT,
-            )]]
-        })
+    /// A connection of this address, when there is a place for it.
+    pub async fn connection(&self, peer: IpAddr) -> Option<Held> {
+        self.soon(Asked::Connection(Network::of(peer)), TURN).await
     }
 
     /// A connector proved its secret or its key from this address.
@@ -549,9 +561,7 @@ impl Shares {
         });
         Some(DeviceSocket {
             place: self.take(|_| vec![vec![(Share::Connectors, self.connectors)]])?,
-            unproven: self
-                .soon(Asked::Proof { network, known }, PROOF_WAIT)
-                .await?,
+            unproven: self.soon(Asked::Proof { network, known }, TURN).await?,
         })
     }
 }

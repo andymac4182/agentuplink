@@ -407,26 +407,29 @@ async fn accept(
             Listens::ToAll => front.service.config.client_ip_header.is_some(),
             Listens::ToConnect => false,
         };
-        let held = match terminated {
-            false => match front.service.shares.connection(peer.ip()) {
-                Some(held) => Some(held),
-                None => continue,
-            },
-            true => None,
-        };
         let _ = socket.set_nodelay(true);
         if front.service.config.connect.is_some() {
             keep_asking(&socket);
         }
-        let places = Arc::new(Places {
-            listener: watch::Sender::new(Some((permit, held))),
-            proven: Notify::new(),
-            connector: OnceLock::new(),
-        });
         let front = front.clone();
         let tls = tls.as_ref().map(|tls| tls.borrow().clone());
         let stop = stop.clone();
         tasks.spawn(async move {
+            let held = if terminated {
+                None
+            } else {
+                let place = tokio::select! {
+                    () = stop.cancelled() => return,
+                    place = front.service.shares.connection(peer.ip()) => place,
+                };
+                let Some(place) = place else { return };
+                Some(place)
+            };
+            let places = Arc::new(Places {
+                listener: watch::Sender::new(Some((permit, held))),
+                proven: Notify::new(),
+                connector: OnceLock::new(),
+            });
             match (listens, tls) {
                 (Listens::ToConnect, Some(tls)) => {
                     to_connect(socket, peer, tls, front, places, stop).await;
@@ -728,7 +731,7 @@ impl Front {
             return self.route(client, request, places).await;
         }
         // The proxy's connections say nothing about who holds how many.
-        match self.service.shares.connection(client.0) {
+        match self.service.shares.connection(client.0).await {
             Some(held) => held.until_sent(self.route(client, request, places).await),
             None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }
