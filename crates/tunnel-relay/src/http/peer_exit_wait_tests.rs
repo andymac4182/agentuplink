@@ -99,7 +99,7 @@ impl ProxyIngress {
         let scoped = ScopedAdmission::for_limits(&limits, Arc::clone(&admission));
         let gate = Arc::new(GatedCatalog::new(relays.fixture.catalog.clone()));
         let state = HttpState {
-            handle: relays.ingress.clone(),
+            handle: Arc::new(relays.ingress.clone()),
             catalog: Some(gate.clone()),
             oidc: Some(Arc::clone(&relays.oidc)),
             limits,

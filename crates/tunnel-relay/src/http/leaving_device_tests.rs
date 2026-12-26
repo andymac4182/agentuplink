@@ -122,7 +122,7 @@ impl Stage {
                     handle_control(Box::new(ControlSocket {
                         socket,
                         identity,
-                        handle: relay,
+                        handle: Arc::new(relay),
                         control_attach_barrier: None,
                         operation_timeout: BUDGET,
                     }))

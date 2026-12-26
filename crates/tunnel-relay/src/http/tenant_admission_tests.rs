@@ -378,7 +378,7 @@ impl Stage {
         let admission = Arc::new(Semaphore::new(limits.max_pending_operations));
         let scoped = ScopedAdmission::for_limits(&limits, Arc::clone(&admission));
         let state = HttpState {
-            handle: handle.clone(),
+            handle: Arc::new(handle.clone()),
             catalog: Some(catalog.clone()),
             oidc: Some(oidc),
             limits: limits.clone(),

@@ -718,7 +718,11 @@ async fn frames_after(end: End, frames: usize) -> (usize, usize, bool) {
         .expect("upgrade");
     let socket = socket_rx.recv().await.expect("the relay's side");
     let socket = super::masque::DeviceSocket::WebSocket(Box::new(socket));
-    let mut served = tokio::spawn(super::serve_data(socket, stage.data, handle.clone()));
+    let mut served = tokio::spawn(super::serve_data(
+        socket,
+        stage.data,
+        Arc::new(handle.clone()),
+    ));
 
     let queued = handle
         .queue_data_for_test(key.clone(), vec![vec![7; 60 * 1024]; frames])

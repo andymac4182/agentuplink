@@ -302,7 +302,7 @@ impl AbandonedUpgradeStage {
         let max_permits = limits.max_pending_operations;
         let admission = Arc::new(Semaphore::new(max_permits));
         let state = HttpState {
-            handle: handle.clone(),
+            handle: Arc::new(handle.clone()),
             catalog: Some(catalog.clone()),
             oidc: Some(oidc),
             limits: limits.clone(),

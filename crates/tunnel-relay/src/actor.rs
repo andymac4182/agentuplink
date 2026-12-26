@@ -3241,39 +3241,46 @@ impl Drop for QueueCharge {
     }
 }
 
+/// A queued message is one pointer. tokio's queue keeps 32 places from the
+/// start, and an exit has two queues that are empty nearly all the time.
 #[derive(Debug)]
-pub(crate) struct QueuedText {
-    text: String,
+struct Charged<T> {
+    content: T,
     charge: QueueCharge,
 }
+
+#[derive(Debug)]
+pub(crate) struct QueuedText(Box<Charged<String>>);
 
 impl QueuedText {
     fn new(text: String, budget: QueueBudget) -> Self {
         let bytes = text.len();
-        Self {
-            text,
+        Self(Box::new(Charged {
+            content: text,
             charge: QueueCharge::new(budget, bytes),
-        }
+        }))
+    }
+
+    fn text(&self) -> &str {
+        &self.0.content
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8] {
-        self.text.as_bytes()
+        self.0.content.as_bytes()
     }
 
     pub(crate) fn release(&mut self) {
-        self.charge.release();
+        self.0.charge.release();
     }
 
     pub(crate) fn into_parts(self) -> (String, QueueCharge) {
-        (self.text, self.charge)
+        let Charged { content, charge } = *self.0;
+        (content, charge)
     }
 }
 
 #[derive(Debug)]
-pub(crate) struct QueuedBytes {
-    bytes: Vec<u8>,
-    charge: QueueCharge,
-}
+pub(crate) struct QueuedBytes(Box<Charged<Vec<u8>>>);
 
 impl QueuedBytes {
     /// A queued frame that is charged to `budget`, as `queue_data` does it.
@@ -3285,22 +3292,23 @@ impl QueuedBytes {
 
     fn new(bytes: Vec<u8>, budget: QueueBudget) -> Self {
         let length = bytes.len();
-        Self {
-            bytes,
+        Self(Box::new(Charged {
+            content: bytes,
             charge: QueueCharge::for_writer(budget, length),
-        }
+        }))
     }
 
     pub(crate) fn as_slice(&self) -> &[u8] {
-        &self.bytes
+        &self.0.content
     }
 
     pub(crate) fn release(&mut self) {
-        self.charge.release();
+        self.0.charge.release();
     }
 
     pub(crate) fn into_parts(self) -> (Vec<u8>, QueueCharge) {
-        (self.bytes, self.charge)
+        let Charged { content, charge } = *self.0;
+        (content, charge)
     }
 }
 
@@ -24519,7 +24527,7 @@ struct ControlSlot<'a> {
 
 impl ControlSlot<'_> {
     fn text(&self) -> &str {
-        &self.queued.text
+        self.queued.text()
     }
 
     fn send(self) {
