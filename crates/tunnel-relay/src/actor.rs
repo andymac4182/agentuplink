@@ -43,8 +43,8 @@ use tunnel_protocol::{
     OwnerFenced, ReceiveDisposition, RecoveryClosed, StreamSnapshot, StreamState, Terminal,
 };
 use tunnel_transport::{
-    CertificateRole, PeerServer, PeerServerDiagnostics, PeerTransportError, PeerTransportLimits,
-    SharedPeerPins, TlsIdentity,
+    CertificateRole, PeerServer, PeerServerDiagnostics, PeerTcpListener, PeerTransportError,
+    PeerTransportLimits, SharedPeerPins, TlsIdentity,
 };
 use uuid::Uuid;
 
@@ -25088,11 +25088,15 @@ impl Drop for RunningRelay {
     }
 }
 
-/// Inputs required to run the private relay-to-relay HTTP/3 listener. The
+/// Inputs required to run the private relay-to-relay listener. The
 /// endpoint and peer mTLS configuration are constructed by the deployment
 /// boundary; dynamic pins come only from verified membership reconciliation.
 pub struct PeerListenerConfig {
+    /// Accepts HTTP/3. An endpoint without a server configuration accepts
+    /// none, for a relay that takes only TCP carriers.
     pub endpoint: quinn::Endpoint,
+    /// Accepts HTTP/2 and HTTP/1.1, when this relay takes either.
+    pub tcp: Option<PeerTcpListener>,
     pub pins: SharedPeerPins,
     pub limits: PeerTransportLimits,
 }
@@ -25487,6 +25491,10 @@ impl Relay {
                     cancel.cancel();
                     RelayError::Transport(error.to_string())
                 })?;
+                let server = match peer.tcp {
+                    Some(listener) => server.with_tcp(listener),
+                    None => server,
+                };
                 let peer_diagnostics = server.diagnostics();
                 // The endpoint has already been constructed and validated by the
                 // caller.  Publish Bound from the library lifecycle itself so

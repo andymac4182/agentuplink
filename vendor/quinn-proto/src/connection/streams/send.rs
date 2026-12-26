@@ -58,17 +58,23 @@ impl Send {
         }
     }
 
+    /// Whether the stream still takes data, apart from any limit
+    pub(super) fn writable(&self) -> Result<(), WriteError> {
+        if !self.is_writable() {
+            return Err(WriteError::ClosedStream);
+        }
+        match self.stop_reason {
+            Some(error_code) => Err(WriteError::Stopped(error_code)),
+            None => Ok(()),
+        }
+    }
+
     pub(super) fn write<S: BytesSource>(
         &mut self,
         source: &mut S,
         limit: u64,
     ) -> Result<Written, WriteError> {
-        if !self.is_writable() {
-            return Err(WriteError::ClosedStream);
-        }
-        if let Some(error_code) = self.stop_reason {
-            return Err(WriteError::Stopped(error_code));
-        }
+        self.writable()?;
         let budget = self.max_data - self.pending.offset();
         if budget == 0 {
             return Err(WriteError::Blocked);
