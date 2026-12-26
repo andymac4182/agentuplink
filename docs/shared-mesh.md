@@ -23,9 +23,13 @@ the last pending write. The two 9P adapters use `ninep-wire` from
 
 ## Ownership and trust
 
-A snapshot can contain 2,048 dynamic peer pins. A rejected update leaves
-the prior set live. The signed Agent Uplink membership record still has its
-own 32-node limit. A pin is only part of authentication. The two consumers
+Before the transport integration (including `451e23b1`), Agent Uplink
+accepted 64 dynamic peer pins. The shared transport accepts 2,048 for
+parity with mount-rs and to allow overlapping keys during rotation. This
+is a storage bound. Agent Uplink still limits signed membership to 32
+nodes. Rejection leaves the prior set live. Every successful replacement
+advances the revision in the same update, including concurrent refreshes.
+A pin is only part of authentication. The two consumers
 continue to decide membership, identity, route freshness and authorization
 independently.
 
@@ -37,15 +41,23 @@ A retry after an uncertain write can repeat a side effect.
 
 ## Buffers and latency
 
+On receive, detach slices from larger buffers and release empty frames
+immediately. The shared quota covers payload bytes. Stream counts and
+transport windows bound other resources separately.
+
 Use borrowed input for an unbounded source. For owned input, bound and
 charge the entire backing allocation until its last slice drops. A pending
 HTTP/3 write may retain that allocation past cancellation. Drop the send
 half on cancellation. Returning application credit does not prove delivery.
 
 Apply the receive window before the handshake and on the live connection.
-QUIC cannot retract credit already advertised. Allow at least 3 KiB of
-aggregate credit for HTTP/3 control streams while retaining the application's
-exact body limits. Use one deadline across the whole operation.
+QUIC cannot retract credit already advertised. Set the aggregate
+window to the configured body budget plus 3 KiB of headroom for HTTP/3
+control and QPACK. Bound each stream by its own budget with a 1 KiB
+minimum for control traffic. QUIC shares connection credit across streams,
+so this headroom is not a dedicated reservation. Application body limits
+stay exact. The probe uses one deadline for the handshake, setup, request
+and response, and drops the driver with the exchange.
 
 ## Verification
 
@@ -55,7 +67,7 @@ Run the shared tests from this checkout.
 cargo test --locked -p mesh-http -p mesh-transport -p mesh-test-support --all-features
 cargo test --locked -p ninep-wire -p tunnel-fs-ninep
 cargo test --locked -p tunnel-transport --test m6_listener_capacity --test m6_listener_turnover --test m7_listener_permits
-cargo test --locked -p tunnel-transport --test e1_peer_liveness mesh_bursts -- --ignored --test-threads=1
+cargo test --locked -p tunnel-transport --test e1_peer_liveness -- --include-ignored --test-threads=1
 ```
 
 Each impairment profile runs four waves of eight streams. Check the
@@ -81,5 +93,6 @@ disposable Redis primary for the public relay test.
 
 ```sh
 cargo test --locked -p tunnel-connector --lib
+cargo test --locked -p tunnel-exit-node forward_command
 cargo test --locked -p tunnel-relay --test public -- --ignored --exact connect::datagrams_reach_what_the_device_allows
 ```
