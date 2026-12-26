@@ -3609,6 +3609,39 @@ async fn remote_device_route(
     }
 }
 
+/// How long a device's data socket is held for an owner that does not answer.
+/// Shorter than the ten seconds after which owner and device give this socket
+/// up and start another.
+const DATA_ROUTE_WAIT: Duration = Duration::from_secs(8);
+
+/// [`remote_device_route`] for a data socket.  Where unreachable peers are
+/// tolerated, a relay stays ready while it cannot reach the owner of some
+/// devices.  A device that replaces a data socket it lost to the same cut may
+/// come here.  Closing its socket would cost it one of its three attempts, and
+/// the next one starts only ten seconds later, so the socket waits a while for
+/// the owner to answer (task row M7-C239).
+async fn reachable_data_route(
+    state: &HttpState,
+    identity: &TlsIdentity,
+) -> Result<Option<(Arc<PeerRuntime>, OwnerRoute)>, DeviceRouteError> {
+    let deadline = tokio::time::Instant::now() + DATA_ROUTE_WAIT;
+    loop {
+        let found = remote_device_route(state, identity, false).await?;
+        let Some((peer, route)) = &found else {
+            return Ok(found);
+        };
+        if !peer.misses(route) {
+            return Ok(found);
+        }
+        while peer.misses(route) {
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(found);
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
 fn cluster_unready_response(state: &HttpState) -> Option<Response> {
     (!cluster_is_ready(state)).then(|| {
         // E1-34: which prerequisite was missing when public work was refused.
@@ -3754,7 +3787,7 @@ async fn handle_data_ingress(
     ticket: String,
     state: HttpState,
 ) {
-    match Box::pin(remote_device_route(&state, &identity, false)).await {
+    match Box::pin(reachable_data_route(&state, &identity)).await {
         Ok(Some((peer, route))) => {
             let forwarded = Box::pin(handle_remote_device_data(
                 socket, identity, ticket, peer, route,

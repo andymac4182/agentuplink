@@ -1067,8 +1067,8 @@ fn silence_limits() -> PeerTransportLimits {
 }
 
 /// M7-C237: a request toward a peer that has just vanished fails after about
-/// a second, everything else on the connection after four to nine, and a new
-/// connection is not waited for longer than three.  The liveness timeout is
+/// a second, everything else on the connection after about six, at the other
+/// end too once that has something to ask, and a new connection is not waited for longer than three.  The liveness timeout is
 /// the production 15 s throughout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_vanished_peer_costs_a_new_request_about_a_second() -> TestResult {
@@ -1111,17 +1111,25 @@ async fn a_vanished_peer_costs_a_new_request_about_a_second() -> TestResult {
     let closed = cut_at.elapsed();
     assert!(matches!(error, PeerTransportError::Silent), "{error}");
     assert!(
-        closed >= Duration::from_secs(4) && closed < Duration::from_millis(9_500),
+        closed >= Duration::from_secs(4) && closed < Duration::from_millis(7_500),
         "{closed:?}"
     );
     drop((admitted, open, stream, connection));
+    // The accepting side finds out by itself: it asks after five quiet
+    // seconds, and has nothing else to tell it before 15.
+    let bound = Duration::from_secs(12).saturating_sub(cut_at.elapsed());
+    let ended = || server.connections() == 0;
+    wait_until("the accepting side giving the link up", bound, ended).await?;
+    let given_up = cut_at.elapsed();
 
     let asked = Instant::now();
     let error = client.connect(destination).await.err();
     assert!(error.is_some(), "a vanished peer was reached");
     let dialled = asked.elapsed();
     assert!(dialled < Duration::from_secs(4), "{dialled:?}");
-    eprintln!("noticed after {noticed:?}, closed after {closed:?}, dialled for {dialled:?}");
+    eprintln!(
+        "noticed after {noticed:?}, closed after {closed:?} and {given_up:?} at the other end"
+    );
     // Nothing reached the peer after it was gone, and nothing was repeated.
     assert_eq!(server.handlers_completed.load(Ordering::Acquire), 1);
     let _ = client.shutdown().await;
@@ -1200,8 +1208,8 @@ async fn a_link_that_was_cut_off_for_less_than_four_seconds_is_kept() -> TestRes
             let asked = connection.open(request(ECHO_PATH)).await?;
             sleep(cut).await;
             path.mend();
-            // It is asked again within about as long as the cut.  Until then
-            // the link is silent, and new requests on it fail.
+            // It is asked again at least once a second, whatever the length
+            // of the cut.  Until then new requests on it fail.
             let mended = Instant::now();
             let answered = loop {
                 if let Ok(mut again) = connection.open(request(ECHO_PATH)).await
@@ -1210,7 +1218,7 @@ async fn a_link_that_was_cut_off_for_less_than_four_seconds_is_kept() -> TestRes
                 {
                     break true;
                 }
-                if cut > Duration::from_secs(4) || mended.elapsed() > cut + Duration::from_secs(2) {
+                if cut > Duration::from_secs(4) || mended.elapsed() > Duration::from_secs(2) {
                     break false;
                 }
                 sleep(Duration::from_millis(50)).await;

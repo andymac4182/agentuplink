@@ -52,7 +52,8 @@ use tunnel_cluster::{
 use tunnel_transport::{
     PeerClient, PeerClientRecv, PeerClientSend, PeerClientStream, PeerDestination,
     PeerHandlerFuture, PeerOpenProgress, PeerRequestHandler, PeerRequestPolicy, PeerServerRecv,
-    PeerServerSend, PeerServerStream, PeerTransportError, PeerTransportOpenStage, TlsIdentity,
+    PeerServerSend, PeerServerStream, PeerSilence, PeerTransportError, PeerTransportOpenStage,
+    TlsIdentity,
 };
 use uuid::Uuid;
 
@@ -1555,6 +1556,22 @@ impl PeerRuntime {
         })
     }
 
+    /// Whether the owner that `route` names is such a peer.
+    pub(crate) fn misses(&self, route: &OwnerRoute) -> bool {
+        let OwnerRoute::Remote {
+            peer: Some(binding),
+            ..
+        } = route
+        else {
+            return false;
+        };
+        let target = PeerRouteTarget::from_verified_binding(binding);
+        self.readiness.as_ref().is_some_and(|readiness| {
+            readiness.tolerates_unreachable()
+                && readiness.route_refusal(&target) == Some(RouteRefusal::Gone)
+        })
+    }
+
     /// Whether one of `targets` that the last pass did not reach answers now.
     pub(crate) async fn unreachable_route_answers(&self, targets: Vec<PeerRouteTarget>) -> bool {
         let Some(readiness) = &self.readiness else {
@@ -1570,7 +1587,8 @@ impl PeerRuntime {
                     )
                 })
         });
-        let expires_at = TokioInstant::now() + Duration::from_secs(1);
+        // A new link asks again after a second, so give it more than one.
+        let expires_at = TokioInstant::now() + PeerSilence::default().connect;
         let answers = stream::iter(missing.map(|target| async move {
             self.probe_route_until(&target, expires_at, &mut false)
                 .await

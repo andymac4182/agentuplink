@@ -44,9 +44,9 @@ pub struct PeerSilence {
     /// head fail.
     pub notice: Duration,
     /// How long a peer may be held up or cut off and still keep its
-    /// connection.  The first question after that is the last one.  QUIC asks
-    /// a peer that does not answer after twice the time each time, so the end
-    /// comes at the latest a second after twice this.
+    /// connection.  The first question after that is the last one.  A peer
+    /// that does not answer is asked again at least once in every
+    /// [`Self::notice`], so the end comes about two seconds after this.
     pub close: Duration,
     /// The longest a new connection may take instead of the ordinary
     /// handshake timeout.

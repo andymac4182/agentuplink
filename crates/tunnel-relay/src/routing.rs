@@ -410,7 +410,7 @@ enum RouteCacheCommand {
     /// replaces, is dropped, or evicts the entry.
     Store {
         scope: OwnerScope,
-        entry: CachedOwner,
+        entry: Box<CachedOwner>,
         now: DateTime<Utc>,
     },
     /// The device was found at no relay.  Answers since when, if this router
@@ -465,7 +465,7 @@ impl RouteCache {
                     let _ = reply.send(entry);
                 }
                 RouteCacheCommand::Store { scope, entry, now } => {
-                    store_route(&mut cache, scope, entry, now);
+                    store_route(&mut cache, scope, *entry, now);
                 }
                 RouteCacheCommand::Left { scope, now, reply } => {
                     let known = cache
@@ -501,6 +501,7 @@ impl RouteCache {
     }
 
     async fn store(&self, scope: OwnerScope, entry: CachedOwner, now: DateTime<Utc>) {
+        let entry = Box::new(entry);
         self.send(RouteCacheCommand::Store { scope, entry, now })
             .await;
     }

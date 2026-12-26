@@ -229,7 +229,7 @@ impl Caller {
         let (status, refusal) = match &mut connection {
             None => (0, "not connected".to_owned()),
             Some(sender) => {
-                let asked = timeout(Duration::from_secs(15), self.ask(sender, exit, &path));
+                let asked = timeout(Duration::from_secs(30), self.ask(sender, exit, &path));
                 let answer = asked.await.ok().flatten();
                 answer.unwrap_or((0, "no answer".to_owned()))
             }

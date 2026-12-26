@@ -414,6 +414,9 @@ impl PeerTransportLimits {
             // client's own idle eviction instead (`ConnectionIdleEviction`).
             .max_idle_timeout(Some(idle_timeout))
             .keep_alive_interval(Some(keep_alive))
+            // A path that was cut answers within a second of its mend, instead
+            // of after as long again as it was cut.
+            .max_probe_wait(self.silence.map(|silence| silence.notice))
             .max_concurrent_bidi_streams(streams)
             .max_concurrent_uni_streams(uni_streams);
         // Match peer_stream_window's framing profile. Explicit stream
@@ -995,10 +998,6 @@ fn record_connection_use(uses: &AtomicU64) -> bool {
 /// no request stream, on which no request has been opened for
 /// `idle_timeout`, is closed by this side.
 struct ConnectionIdleEviction {
-    /// When a peer that acknowledges nothing is given up, and where that is
-    /// published.
-    silence: Option<PeerSilence>,
-    silent: watch::Sender<bool>,
     /// Checkouts and opens counted on the connection;
     /// [`CONNECTION_EVICTED`] once claimed.
     uses: Arc<AtomicU64>,
@@ -1093,15 +1092,16 @@ impl ConnectionIdleEviction {
 }
 
 /// Watch one peer connection for the reasons this side closes it without
-/// being asked: its peer's pin is withdrawn, or (pooled client connections
-/// only) its peer went silent or it has gone unused for the configured idle
-/// timeout.
+/// being asked: its peer's pin is withdrawn, its peer went silent, or (pooled
+/// client connections only) it has gone unused for the configured idle timeout.
 fn spawn_pin_watcher(
     identity: &TlsIdentity,
     pins: &SharedPeerPins,
     connection: &quinn::Connection,
     cancel: CancellationToken,
     idle: Option<ConnectionIdleEviction>,
+    silence: Option<PeerSilence>,
+    silent: watch::Sender<bool>,
 ) -> JoinHandle<()> {
     let pin = identity.spki_sha256();
     let mut updates = pins.subscribe();
@@ -1111,14 +1111,7 @@ fn spawn_pin_watcher(
         // must not be able to postpone the idle sample.
         let mut mark = None;
         let mut next_sample = idle.as_ref().map(|_| Instant::now());
-        let gone = async {
-            match &idle {
-                Some(idle) => {
-                    peer_silence::until_gone(&connection, idle.silence, &idle.silent).await;
-                }
-                None => std::future::pending().await,
-            }
-        };
+        let gone = peer_silence::until_gone(&connection, silence, &silent);
         tokio::pin!(gone);
         loop {
             if !updates.borrow().contains(pin) {
@@ -3133,8 +3126,9 @@ impl PeerPool {
             .filter(|(_, connection)| connection.local_generation < generation)
             .map(|(link, connection)| (link.clone(), connection.clone()))
             .collect();
-        // Those with room first, because new requests would go to them.
-        superseded.sort_by_key(|(link, _)| self.used(link));
+        // The first link to each peer, which the probe goes over, and then
+        // those with room, because new requests would go to them.
+        superseded.sort_by_key(|(link, _)| (link.link > 0, self.used(link)));
         for (link, connection) in superseded {
             // Every link that is given up needs a permit for its successor.
             if self.permits_taken() >= self.limits.max_connections {
@@ -3968,9 +3962,9 @@ impl PeerClient {
                 max_streams: self.limits.max_streams_per_connection,
                 idle_timeout: self.limits.idle_timeout,
                 phase: phase.clone(),
-                silence: self.limits.silence,
-                silent: silent.clone(),
             }),
+            self.limits.silence,
+            silent.clone(),
         );
 
         let (joins, join_requests) = mpsc::channel(CONNECTION_JOIN_QUEUE);
@@ -5213,9 +5207,19 @@ where
         .map_err(|_| PeerTransportError::Timeout)?
         .map_err(|error| PeerTransportError::H3(error.to_string()))?;
     // No idle eviction on the accepting side: the dialling side owns the
-    // pooled connection and closes it when unused, and a dialler that
-    // vanished is detected by the QUIC liveness timeout.
-    let pin_watcher = spawn_pin_watcher(&identity, pin_provider, &connection, cancel.clone(), None);
+    // pooled connection and closes it when unused.  A dialler that vanished
+    // is detected by its silence where that is noticed, and by the QUIC
+    // liveness timeout otherwise.  What it carried, the data sockets of this
+    // relay's devices for one, can only come back once that is known.
+    let pin_watcher = spawn_pin_watcher(
+        &identity,
+        pin_provider,
+        &connection,
+        cancel.clone(),
+        None,
+        limits.silence,
+        watch::Sender::new(false),
+    );
     let stream_permits = Arc::new(Semaphore::new(limits.max_streams_per_connection));
     // The cell lease is held to the end of this connection: dropping it
     // removes the entry registered here.
@@ -5930,8 +5934,6 @@ mod tests {
     /// stream out, for the E1-23 claim/checkout races.
     fn idle_eviction_fixture(idle_timeout: Duration) -> ConnectionIdleEviction {
         ConnectionIdleEviction {
-            silence: None,
-            silent: watch::Sender::new(false),
             uses: Arc::new(AtomicU64::new(0)),
             handles: Arc::new(AtomicUsize::new(0)),
             stream_permits: Arc::new(Semaphore::new(4)),

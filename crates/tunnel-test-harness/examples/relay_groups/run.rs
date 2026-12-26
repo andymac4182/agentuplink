@@ -279,7 +279,9 @@ fn course(samples: &[Sample], from: u64, to: u64) -> Vec<serde_json::Value> {
                 (at - from) / 1_000,
                 answered,
                 count("ended") - answered,
-                span["p50_ms"]
+                span["p50_ms"],
+                span["p95_ms"],
+                span["failed"]
             ])
         })
         .collect()
@@ -631,7 +633,7 @@ pub async fn run() -> Outcome {
         "after_in_the_first_group": summary(&samples, stopped, ended, Some(0)),
         "after_in_the_others": summary(&samples, stopped, ended, Some(1)),
         "last_10_seconds": summary(&samples, ended.saturating_sub(10_000), ended, None),
-        "every_second_answered_failed_p50": course(&samples, stopped, ended),
+        "every_second_answered_failed_p50_p95_why": course(&samples, stopped, ended),
         "most_waiting_at_once": waiting.most.load(Relaxed),
         "stop": options.stop, "process_ended_after_ms": stop_ms,
         "exits_up_at_the_least": least, "exits_up_at_the_end": online,
