@@ -30,6 +30,7 @@ pub mod peer_readiness;
 pub(crate) mod peer_runtime_probe_tests;
 
 use axum::http::{Request, Response, StatusCode};
+use bytes::Bytes;
 use chrono::{DateTime, TimeZone, Utc};
 use futures_util::stream::{self, StreamExt};
 use tokio::{
@@ -45,8 +46,8 @@ use tunnel_cluster::{
     },
     membership::VerifiedPeerBinding,
     peer_frame::{
-        ConnectionBudget, PeerFrameError, PeerRecord, PeerRecordDecoder, PeerRecordKind,
-        StreamBudget,
+        ConnectionBudget, EncodedRecord, PeerFrameError, PeerRecord, PeerRecordDecoder,
+        PeerRecordKind, StreamBudget,
     },
 };
 use tunnel_transport::{
@@ -2433,9 +2434,9 @@ impl PeerExchange {
                 },
             ));
         }
-        let record = budget.record_from_slice(PeerRecordKind::CompleteControlText, &bytes)?;
+        let record = budget.encode_parts(PeerRecordKind::CompleteControlText, &[&bytes])?;
         if let Err(error) =
-            send_record(&mut send, &budget, record, admission_context.as_ref()).await
+            send_record(&mut send, &budget, &record, admission_context.as_ref()).await
         {
             observe_route_error(route_hook.as_ref(), &error).await;
             return Err(error);
@@ -2505,11 +2506,20 @@ impl PeerExchangeSend {
         kind: PeerRecordKind,
         body: &[u8],
     ) -> Result<(), PeerRuntimeError> {
-        let record = self.budget.record_from_slice(kind, body)?;
+        self.send_parts(kind, &[body]).await
+    }
+
+    /// [`Self::send_message`] for a body the caller holds in pieces.
+    pub(crate) async fn send_parts(
+        &mut self,
+        kind: PeerRecordKind,
+        parts: &[&[u8]],
+    ) -> Result<(), PeerRuntimeError> {
+        let record = self.budget.encode_parts(kind, parts)?;
         let result = send_record(
             &mut self.send,
             &self.budget,
-            record,
+            &record,
             self.admission_context.as_ref(),
         )
         .await;
@@ -2964,11 +2974,20 @@ impl InboundPeerSend {
         kind: PeerRecordKind,
         body: &[u8],
     ) -> Result<(), PeerRuntimeError> {
-        let record = self.budget.record_from_slice(kind, body)?;
+        self.send_parts(kind, &[body]).await
+    }
+
+    /// [`Self::send_message`] for a body the caller holds in pieces.
+    pub(crate) async fn send_parts(
+        &mut self,
+        kind: PeerRecordKind,
+        parts: &[&[u8]],
+    ) -> Result<(), PeerRuntimeError> {
+        let record = self.budget.encode_parts(kind, parts)?;
         send_server_record(
             &mut self.send,
             &self.budget,
-            record,
+            &record,
             self.admission_context.as_ref(),
         )
         .await
@@ -3132,32 +3151,26 @@ fn send_failure_cancels_stream(result: &Result<(), PeerRuntimeError>) -> bool {
 async fn send_record(
     send: &mut PeerClientSend,
     budget: &StreamBudget,
-    record: PeerRecord,
+    record: &EncodedRecord,
     admission_cancellation: Option<&PeerAdmissionCancellation>,
 ) -> Result<(), PeerRuntimeError> {
     let deadline = record_send_deadline(budget, admission_cancellation);
-    let encoded = record
-        .encode_charged(budget)
-        .map_err(|error| PeerRuntimeError::Frame(PeerFrameError::from(error)))?;
-    send_client_chunks(send, encoded.as_ref(), deadline, admission_cancellation).await
+    send_client_chunks(send, record.wire(), deadline, admission_cancellation).await
 }
 
 async fn send_server_record(
     send: &mut PeerServerSend,
     budget: &StreamBudget,
-    record: PeerRecord,
+    record: &EncodedRecord,
     admission_cancellation: Option<&PeerAdmissionCancellation>,
 ) -> Result<(), PeerRuntimeError> {
     let deadline = record_send_deadline(budget, admission_cancellation);
-    let encoded = record
-        .encode_charged(budget)
-        .map_err(|error| PeerRuntimeError::Frame(PeerFrameError::from(error)))?;
-    send_server_chunks(send, encoded.as_ref(), deadline, admission_cancellation).await
+    send_server_chunks(send, record.wire(), deadline, admission_cancellation).await
 }
 
 async fn send_client_chunks(
     send: &mut PeerClientSend,
-    bytes: &[u8],
+    bytes: Bytes,
     deadline: TokioInstant,
     admission_cancellation: Option<&PeerAdmissionCancellation>,
 ) -> Result<(), PeerRuntimeError> {
@@ -3190,7 +3203,7 @@ async fn send_client_chunks(
 
 async fn send_server_chunks(
     send: &mut PeerServerSend,
-    bytes: &[u8],
+    bytes: Bytes,
     deadline: TokioInstant,
     admission_cancellation: Option<&PeerAdmissionCancellation>,
 ) -> Result<(), PeerRuntimeError> {

@@ -20,6 +20,7 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use http::{Request, Response};
+use mesh_http::Body;
 use thiserror::Error;
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
@@ -1413,8 +1414,11 @@ impl PeerServerSend {
     /// The bytes remain one application payload; only the HTTP/3 body
     /// representation is fragmented at the configured transport limit.
     pub async fn send_chunked(&mut self, bytes: &[u8]) -> Result<(), PeerTransportError> {
-        self.send_chunked_until(bytes, Instant::now() + self.idle_timeout)
-            .await
+        self.send_chunked_until(
+            Bytes::copy_from_slice(bytes),
+            Instant::now() + self.idle_timeout,
+        )
+        .await
     }
 
     /// Send one logical response body under an absolute deadline supplied by
@@ -1422,10 +1426,10 @@ impl PeerServerSend {
     /// [`PeerClientSend::send_chunked_until`] for the shared contract.
     pub async fn send_chunked_until(
         &mut self,
-        bytes: &[u8],
+        bytes: Bytes,
         deadline: Instant,
     ) -> Result<(), PeerTransportError> {
-        send_server_chunks_until(&mut self.inner, &self.budget, deadline, bytes).await
+        send_server_chunks_until(&mut self.inner, &self.budget, deadline, Body::Owned(bytes)).await
     }
 
     /// Send one already bounded response body chunk.
@@ -1550,7 +1554,8 @@ async fn send_server_chunks<S>(
 where
     S: h3::quic::SendStream<Bytes>,
 {
-    send_server_chunks_until(stream, budget, Instant::now() + idle_timeout, bytes).await
+    let deadline = Instant::now() + idle_timeout;
+    send_server_chunks_until(stream, budget, deadline, Body::Borrowed(bytes)).await
 }
 
 /// Write one logical body as bounded chunks that all share one absolute
@@ -1560,13 +1565,13 @@ async fn send_server_chunks_until<S>(
     stream: &mut h3::server::RequestStream<S, Bytes>,
     budget: &BodyBudget,
     deadline: Instant,
-    bytes: &[u8],
+    bytes: Body<'_>,
 ) -> Result<(), PeerTransportError>
 where
     S: h3::quic::SendStream<Bytes>,
 {
-    for chunk in bounded_body_chunks(bytes, budget.max_chunk_bytes) {
-        send_server_chunk_until(stream, budget, deadline, Bytes::copy_from_slice(chunk)).await?;
+    for chunk in bytes.chunks(budget.max_chunk_bytes) {
+        send_server_chunk_until(stream, budget, deadline, chunk).await?;
     }
     Ok(())
 }
@@ -1754,8 +1759,11 @@ impl PeerClientSend {
     /// The bytes remain one application payload; only the HTTP/3 body
     /// representation is fragmented at the configured transport limit.
     pub async fn send_chunked(&mut self, bytes: &[u8]) -> Result<(), PeerTransportError> {
-        self.send_chunked_until(bytes, Instant::now() + self.idle_timeout)
-            .await
+        self.send_chunked_until(
+            Bytes::copy_from_slice(bytes),
+            Instant::now() + self.idle_timeout,
+        )
+        .await
     }
 
     /// Send one logical body under an absolute deadline supplied by the
@@ -1767,10 +1775,12 @@ impl PeerClientSend {
     /// stream and returns [`PeerTransportError::Timeout`].
     pub async fn send_chunked_until(
         &mut self,
-        bytes: &[u8],
+        bytes: Bytes,
         deadline: Instant,
     ) -> Result<(), PeerTransportError> {
-        let result = send_client_chunks_until(&mut self.inner, &self.budget, deadline, bytes).await;
+        let result =
+            send_client_chunks_until(&mut self.inner, &self.budget, deadline, Body::Owned(bytes))
+                .await;
         self._connection.observe_stream_result(result)
     }
 
@@ -1914,7 +1924,8 @@ async fn send_client_chunks<S>(
 where
     S: h3::quic::SendStream<Bytes>,
 {
-    send_client_chunks_until(stream, budget, Instant::now() + idle_timeout, bytes).await
+    let deadline = Instant::now() + idle_timeout;
+    send_client_chunks_until(stream, budget, deadline, Body::Borrowed(bytes)).await
 }
 
 /// Write one logical request body as bounded chunks that all share one
@@ -1923,19 +1934,15 @@ async fn send_client_chunks_until<S>(
     stream: &mut h3::client::RequestStream<S, Bytes>,
     budget: &BodyBudget,
     deadline: Instant,
-    bytes: &[u8],
+    bytes: Body<'_>,
 ) -> Result<(), PeerTransportError>
 where
     S: h3::quic::SendStream<Bytes>,
 {
-    for chunk in bounded_body_chunks(bytes, budget.max_chunk_bytes) {
-        send_client_chunk_until(stream, budget, deadline, Bytes::copy_from_slice(chunk)).await?;
+    for chunk in bytes.chunks(budget.max_chunk_bytes) {
+        send_client_chunk_until(stream, budget, deadline, chunk).await?;
     }
     Ok(())
-}
-
-fn bounded_body_chunks(bytes: &[u8], max_chunk_bytes: usize) -> impl Iterator<Item = &[u8]> {
-    bytes.chunks(max_chunk_bytes)
 }
 
 async fn recv_client_chunk<S>(
@@ -5660,13 +5667,21 @@ mod tests {
         assert_eq!(budget.connection_bytes.load(Ordering::Acquire), 0);
     }
 
+    fn body_chunks(body: &[u8], maximum: usize) -> Vec<Bytes> {
+        let shared = Body::Owned(Bytes::copy_from_slice(body)).chunks(maximum);
+        let copied = Body::Borrowed(body).chunks(maximum);
+        let shared: Vec<Bytes> = shared.collect();
+        assert_eq!(shared, copied.collect::<Vec<_>>());
+        shared
+    }
+
     #[test]
     fn bounded_body_chunks_preserve_order_and_configured_boundaries() {
         let maximum = DEFAULT_PEER_BODY_CHUNK_BYTES;
         let mut body = Vec::with_capacity(maximum + 72);
         body.extend((0..maximum + 72).map(|index| (index % 251) as u8));
 
-        let chunks: Vec<&[u8]> = bounded_body_chunks(&body, maximum).collect();
+        let chunks = body_chunks(&body, maximum);
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].len(), maximum);
         assert_eq!(chunks[1].len(), 72);
@@ -5678,9 +5693,9 @@ mod tests {
             .collect();
         assert_eq!(reconstructed, body);
 
-        let smaller: Vec<&[u8]> = bounded_body_chunks(&body[..23], 7).collect();
+        let smaller = body_chunks(&body[..23], 7);
         assert_eq!(
-            smaller.iter().map(|chunk| chunk.len()).collect::<Vec<_>>(),
+            smaller.iter().map(Bytes::len).collect::<Vec<_>>(),
             [7, 7, 7, 2]
         );
         assert_eq!(smaller.concat(), &body[..23]);
@@ -5689,15 +5704,10 @@ mod tests {
     #[test]
     fn bounded_body_chunks_exact_limit_has_no_empty_tail() {
         let body = vec![0x5a; DEFAULT_PEER_BODY_CHUNK_BYTES];
-        let chunks: Vec<&[u8]> =
-            bounded_body_chunks(&body, DEFAULT_PEER_BODY_CHUNK_BYTES).collect();
+        let chunks = body_chunks(&body, DEFAULT_PEER_BODY_CHUNK_BYTES);
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0], body.as_slice());
-        assert!(
-            bounded_body_chunks(&[], DEFAULT_PEER_BODY_CHUNK_BYTES)
-                .next()
-                .is_none()
-        );
+        assert!(body_chunks(&[], DEFAULT_PEER_BODY_CHUNK_BYTES).is_empty());
     }
 
     #[test]

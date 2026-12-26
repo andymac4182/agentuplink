@@ -757,6 +757,11 @@ const EXECUTIONS: [Execution; 3] = [
     Execution::Unknown,
 ];
 
+/// The tag a DATA payload is sent behind, and none for a record that is
+/// already encoded.
+const DATA_TAG: &[u8] = &[TAG_DATA];
+const NO_TAG: &[u8] = &[];
+
 fn encode_hop(record: &HopRecord) -> Vec<u8> {
     match record {
         HopRecord::Data(data) => {
@@ -798,11 +803,13 @@ fn encode_hop(record: &HopRecord) -> Vec<u8> {
     }
 }
 
-fn decode_hop(body: &[u8]) -> Option<HopRecord> {
+/// Decode one hop record; a DATA payload shares the record's allocation.
+fn decode_hop(body: impl Into<Bytes>) -> Option<HopRecord> {
+    let body: Bytes = body.into();
     let (&tag, rest) = body.split_first()?;
     match tag {
         TAG_DATA if !rest.is_empty() && rest.len() <= MAX_HOP_DATA => {
-            Some(HopRecord::Data(Bytes::copy_from_slice(rest)))
+            Some(HopRecord::Data(body.slice(1..)))
         }
         TAG_FIN if rest.is_empty() => Some(HopRecord::Fin),
         TAG_RESET if rest.len() == 4 => {
@@ -837,7 +844,7 @@ fn hop_cost(payload: usize) -> u64 {
 pub(crate) trait PeerSendHalf: Send + 'static {
     fn send_record<'a>(
         &'a mut self,
-        body: &'a [u8],
+        parts: &'a [&'a [u8]],
     ) -> impl Future<Output = Result<(), PeerRuntimeError>> + Send + 'a;
     fn finish(&mut self) -> impl Future<Output = Result<(), PeerRuntimeError>> + Send + '_;
     fn cancel(&mut self);
@@ -855,9 +862,9 @@ pub(crate) trait PeerRecvHalf: Send + 'static {
 impl PeerSendHalf for PeerExchangeSend {
     fn send_record<'a>(
         &'a mut self,
-        body: &'a [u8],
+        parts: &'a [&'a [u8]],
     ) -> impl Future<Output = Result<(), PeerRuntimeError>> + Send + 'a {
-        self.send_message(PeerRecordKind::ConsumerChunk, body)
+        self.send_parts(PeerRecordKind::ConsumerChunk, parts)
     }
 
     fn finish(&mut self) -> impl Future<Output = Result<(), PeerRuntimeError>> + Send + '_ {
@@ -885,9 +892,9 @@ impl PeerRecvHalf for PeerExchangeRecv {
 impl PeerSendHalf for crate::peer_runtime::InboundPeerSend {
     fn send_record<'a>(
         &'a mut self,
-        body: &'a [u8],
+        parts: &'a [&'a [u8]],
     ) -> impl Future<Output = Result<(), PeerRuntimeError>> + Send + 'a {
-        self.send_message(PeerRecordKind::ConsumerChunk, body)
+        self.send_parts(PeerRecordKind::ConsumerChunk, parts)
     }
 
     fn finish(&mut self) -> impl Future<Output = Result<(), PeerRuntimeError>> + Send + '_ {
@@ -1068,6 +1075,7 @@ impl HopQueueProducer {
 }
 
 enum HopCommand {
+    Data(Bytes),
     Record(Vec<u8>),
     Fin,
     Reset(ResetDetail),
@@ -1209,7 +1217,7 @@ impl CarrierWriter for PeerHopWriter {
                 .in_flight_high_water
                 .fetch_max(in_flight, Ordering::AcqRel);
             for (permit, piece) in permits.zip(pieces) {
-                permit.send(HopCommand::Record(encode_hop(&HopRecord::Data(piece))));
+                permit.send(HopCommand::Data(piece));
             }
             Ok(())
         }
@@ -1412,6 +1420,8 @@ enum HopWriterEvent {
 enum HopWriterEffect {
     /// Send this encoded hop record.
     Send(Vec<u8>),
+    /// Send this payload as one DATA record.
+    SendData(Bytes),
     Nothing,
 }
 
@@ -1439,7 +1449,7 @@ impl HopWriterState {
 
     /// The only place the writer's state changes.
     fn on_event(self, event: HopWriterEvent) -> Result<(Self, HopWriterEffect), HopWriterRefused> {
-        use HopWriterEffect::{Nothing, Send};
+        use HopWriterEffect::{Nothing, Send, SendData};
         let send = |record: &HopRecord| Send(encode_hop(record));
         Ok(match (self, event) {
             // A stop or a failed send while the terminal RESET is in flight
@@ -1462,6 +1472,9 @@ impl HopWriterState {
             (Self::Open, HopWriterEvent::Command(HopCommand::Record(body))) => {
                 (Self::Open, Send(body))
             }
+            (Self::Open, HopWriterEvent::Command(HopCommand::Data(data))) => {
+                (Self::Open, SendData(data))
+            }
             (Self::Open, HopWriterEvent::Command(HopCommand::Fin)) => {
                 (Self::FinSent, send(&HopRecord::Fin))
             }
@@ -1477,9 +1490,12 @@ impl HopWriterState {
             // DATA after FIN is impossible from the bridge; drop it rather
             // than violate the peer's directional grammar.  A second FIN is
             // dropped likewise.
-            (Self::FinSent, HopWriterEvent::Command(HopCommand::Record(_) | HopCommand::Fin)) => {
-                (Self::FinSent, Nothing)
-            }
+            (
+                Self::FinSent,
+                HopWriterEvent::Command(
+                    HopCommand::Data(_) | HopCommand::Record(_) | HopCommand::Fin,
+                ),
+            ) => (Self::FinSent, Nothing),
             (Self::FinSent, HopWriterEvent::CommandsClosed) => (Self::FinDrained, Nothing),
             (Self::Open | Self::FinSent, HopWriterEvent::Command(HopCommand::Reset(detail))) => {
                 (Self::ResetSent, send(&HopRecord::Reset(detail)))
@@ -1662,11 +1678,12 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
                     HopWriterEvent::PeerTerminal
                 }
             };
-            let body = match state.on_event(event) {
+            let (tag, body) = match state.on_event(event) {
                 Ok((next, effect)) => {
                     state = next;
                     match effect {
-                        HopWriterEffect::Send(body) => body,
+                        HopWriterEffect::Send(body) => (NO_TAG, Bytes::from(body)),
+                        HopWriterEffect::SendData(data) => (DATA_TAG, data),
                         HopWriterEffect::Nothing => continue,
                     }
                 }
@@ -1680,10 +1697,11 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
                     break HopWriterEnd::Cancel;
                 }
             };
+            let parts: [&[u8]; 2] = [tag, &body];
             let sent = tokio::select! {
                 biased;
                 () = shared.stop.cancelled() => Err(None),
-                sent = send.send_record(&body) => sent.map_err(Some),
+                sent = send.send_record(&parts) => sent.map_err(Some),
             };
             let after_send = match sent {
                 Ok(()) => continue,
@@ -1735,12 +1753,13 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
                     break;
                 }
             };
-            let Some(decoded) = decode_hop(record.body()) else {
+            // The queue below charges what it keeps to the hop's window and to
+            // the peer's aggregate; the record's own charge ends here.
+            let Some(decoded) = decode_hop(record.into_released_body()) else {
                 state.step(HopReaderEvent::Violation);
                 queue.push(CarrierEvent::Closed);
                 break;
             };
-            drop(record);
             let event = match &decoded {
                 HopRecord::Data(_) => HopReaderEvent::Data,
                 HopRecord::Refused(_) => HopReaderEvent::Refused,
@@ -4708,9 +4727,9 @@ mod tests {
     impl PeerSendHalf for FakeSend {
         fn send_record<'a>(
             &'a mut self,
-            body: &'a [u8],
+            parts: &'a [&'a [u8]],
         ) -> impl Future<Output = Result<(), PeerRuntimeError>> + Send + 'a {
-            let sent = self.tx.send(body.to_vec());
+            let sent = self.tx.send(parts.concat());
             async move { sent.map_err(|_| PeerRuntimeError::Closed) }
         }
 
@@ -4891,12 +4910,12 @@ mod tests {
                 records: 3,
             },
         ] {
-            assert_eq!(decode_hop(&encode_hop(&record)), Some(record));
+            assert_eq!(decode_hop(encode_hop(&record)), Some(record));
         }
-        assert_eq!(decode_hop(&[]), None);
-        assert_eq!(decode_hop(&[TAG_DATA]), None);
-        assert_eq!(decode_hop(&[TAG_FIN, 0]), None);
-        assert_eq!(decode_hop(&[9]), None);
+        assert_eq!(decode_hop(Vec::new()), None);
+        assert_eq!(decode_hop(vec![TAG_DATA]), None);
+        assert_eq!(decode_hop(vec![TAG_FIN, 0]), None);
+        assert_eq!(decode_hop(vec![9]), None);
         // An unregistered reason, or one that disagrees with the detail, is
         // not a private extension: it is rejected.
         let mut reset = encode_hop(&HopRecord::Reset(ResetDetail {
@@ -4904,11 +4923,11 @@ mod tests {
             execution: Execution::Unknown,
         }));
         reset[1..3].copy_from_slice(&reset_reason::ADAPTER_FAILURE.to_be_bytes());
-        assert_eq!(decode_hop(&reset), None);
+        assert_eq!(decode_hop(reset.clone()), None);
         reset[1..3].copy_from_slice(&9_999u16.to_be_bytes());
-        assert_eq!(decode_hop(&reset), None);
+        assert_eq!(decode_hop(reset.clone()), None);
         let oversized = vec![TAG_DATA; MAX_CONSUMER_PEER_BODY + 1];
-        assert_eq!(decode_hop(&oversized), None);
+        assert_eq!(decode_hop(oversized), None);
     }
 
     /// M6-C213: the owner's `Refused` hop record round-trips each code the
@@ -4919,13 +4938,13 @@ mod tests {
     fn m6c213_refused_hop_records_round_trip_only_known_codes() {
         for code in HOP_REFUSAL_CODES {
             let record = HopRecord::Refused(code);
-            assert_eq!(decode_hop(&encode_hop(&record)), Some(record));
+            assert_eq!(decode_hop(encode_hop(&record)), Some(record));
         }
-        assert_eq!(decode_hop(&[TAG_REFUSED]), None);
-        assert_eq!(decode_hop(&[TAG_REFUSED, 3]), None);
-        assert_eq!(decode_hop(&[TAG_REFUSED, 0, 0]), None);
+        assert_eq!(decode_hop(vec![TAG_REFUSED]), None);
+        assert_eq!(decode_hop(vec![TAG_REFUSED, 3]), None);
+        assert_eq!(decode_hop(vec![TAG_REFUSED, 0, 0]), None);
         assert_eq!(
-            decode_hop(&encode_hop(&HopRecord::Refused("AUTHORIZATION_REVOKED"))),
+            decode_hop(encode_hop(&HopRecord::Refused("AUTHORIZATION_REVOKED"))),
             None
         );
     }

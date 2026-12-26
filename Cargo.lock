@@ -4724,6 +4724,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "mesh-http",
  "quinn",
  "rcgen",
  "rustix",

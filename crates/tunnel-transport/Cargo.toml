@@ -11,6 +11,7 @@ publish = false
 tunnel-identity = { path = "../tunnel-identity", features = ["peer-support"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "tokio", "ws"] }
 bytes = "1.12.2"
+mesh-http = { path = "../mesh-http" }
 h3 = "0.0.9"
 h3-quinn = "0.0.12"
 http = "1.6.0"
