@@ -376,6 +376,18 @@ pub(crate) async fn keep_draining(tenant: Arc<Tenant>) {
     }
 }
 
+/// Resolve the current address only for a queued request. A missing slot
+/// also ends a pass that has skipped a group until the next drain.
+async fn for_delivery<T>(
+    queued: Result<Option<T>, StoreError>,
+    address: impl Future<Output = Result<Option<PublicAddress>, AccessError>>,
+) -> Result<Option<(T, PublicAddress)>, AccessError> {
+    let Some(queued) = queued? else {
+        return Ok(None);
+    };
+    Ok(address.await?.map(|address| (queued, address)))
+}
+
 /// Deliver in order until the queue is empty or the device is gone.  Two
 /// drains may overlap, on two relays too: each request is claimed by one.  The
 /// other waits for the outcome, because its connection may be the newer one.
@@ -386,14 +398,10 @@ async fn drain(tenant: &Tenant, name: &str) {
     let mut later = HashSet::new();
     let mut index = 0;
     while started.elapsed() < DRAIN_BUDGET {
-        let next = async {
-            let queued = tenant.store.held_at(name, index, Utc::now()).await?;
-            let address = tenant.address(name).await?;
-            Ok::<_, AccessError>(queued.zip(address))
-        };
-        let (queued, address) = match next.await {
-            Ok(Some(next)) => next,
-            Ok(None) | Err(_) => return,
+        // held_at also expires stale rows and cleans up empty queues.
+        let next = tenant.store.held_at(name, index, Utc::now()).await;
+        let Ok(Some((queued, address))) = for_delivery(next, tenant.address(name)).await else {
+            return;
         };
         if later.contains(&queued.request.group) {
             index += 1;
@@ -461,9 +469,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn what_is_open_to_anyone_is_only_what_it_says() {
-        let address = PublicAddress {
+    fn hook_address() -> PublicAddress {
+        PublicAddress {
             tenant_id: Uuid::nil(),
             device_id: Uuid::nil(),
             name: "a".into(),
@@ -473,7 +480,35 @@ mod tests {
             access: AddressAccess::Owner,
             hold: "/hooks".into(),
             generation: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_queued_request_resolves_its_address() {
+        let reads = std::cell::Cell::new(0);
+        let resolve = async |reply| {
+            reads.set(reads.get() + 1);
+            reply
         };
+
+        let empty = for_delivery(Ok(None::<u8>), resolve(Ok(Some(hook_address())))).await;
+        assert_eq!(empty, Ok(None));
+        let failed = for_delivery::<u8>(Err(StoreError::Contended), resolve(Ok(None))).await;
+        assert_eq!(failed, Err(AccessError::Store));
+        assert_eq!(reads.get(), 0);
+
+        let queued = for_delivery(Ok(Some(1)), resolve(Ok(Some(hook_address())))).await;
+        assert_eq!(queued, Ok(Some((1, hook_address()))));
+        let gone = for_delivery(Ok(Some(2)), resolve(Ok(None))).await;
+        assert_eq!(gone, Ok(None));
+        let offline = for_delivery(Ok(Some(3)), resolve(Err(AccessError::Store))).await;
+        assert_eq!(offline, Err(AccessError::Store));
+        assert_eq!(reads.get(), 3);
+    }
+
+    #[test]
+    fn what_is_open_to_anyone_is_only_what_it_says() {
+        let address = hook_address();
         let is = |method: &str, uri: &str| {
             let request = Request::builder().method(method).uri(uri);
             is_webhook(&address, &request.body(Body::empty()).unwrap())
