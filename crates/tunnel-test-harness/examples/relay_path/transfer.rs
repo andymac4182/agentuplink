@@ -19,7 +19,7 @@ use http_body_util::{BodyExt, StreamBody, combinators::BoxBody};
 use hyper::{Request, body::Frame};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::json;
-use tokio::{net::TcpStream, sync::mpsc, time::timeout};
+use tokio::{sync::mpsc, time::timeout};
 
 use super::run::Outcome;
 
@@ -98,8 +98,26 @@ pub struct Done {
 
 impl Caller {
     pub async fn connect(&self) -> Outcome<Connection> {
+        self.connect_with(None).await
+    }
+
+    /// `kernel` bounds what the system takes for a caller that reads nothing.
+    /// Otherwise it goes on taking long after the caller has stopped.
+    pub async fn connect_with(&self, kernel: Option<u32>) -> Outcome<Connection> {
         let text = |error: &dyn std::fmt::Display| error.to_string();
-        let stream = TcpStream::connect(self.relay)
+        let socket = if self.relay.is_ipv4() {
+            tokio::net::TcpSocket::new_v4()
+        } else {
+            tokio::net::TcpSocket::new_v6()
+        }
+        .map_err(|error| text(&error))?;
+        if let Some(bytes) = kernel {
+            socket
+                .set_recv_buffer_size(bytes)
+                .map_err(|error| text(&error))?;
+        }
+        let stream = socket
+            .connect(self.relay)
             .await
             .map_err(|error| text(&error))?;
         stream.set_nodelay(true).map_err(|error| text(&error))?;
@@ -290,40 +308,83 @@ impl Done {
     }
 }
 
-/// Small calls on a connection of their own, 25 each second, beside whatever
-/// else runs.
+/// Small calls beside whatever else runs, one every 20 ms whether the ones
+/// before it have been answered or not.
 pub struct SmallCalls {
-    stop: tokio::sync::oneshot::Sender<()>,
-    calls: tokio::task::JoinHandle<Outcome<Vec<(f64, f64)>>>,
+    ready: Vec<Connection>,
+    caller: Caller,
+}
+
+/// Each has a connection of its own, so one waits only when a call takes
+/// longer than all their turns together.
+const SMALL_CALLERS: usize = 40;
+const SMALL_CALL_EVERY: Duration = Duration::from_millis(20);
+
+/// How many milliseconds each call took, and how many seconds in it began.
+type Took = Vec<(f64, f64)>;
+
+pub struct RunningCalls {
+    stop: tokio::sync::watch::Sender<bool>,
+    calls: Vec<tokio::task::JoinHandle<Outcome<Took>>>,
 }
 
 impl SmallCalls {
-    pub async fn start(caller: &Caller) -> Outcome<Self> {
-        let caller = caller.clone();
-        let mut connection = caller.connect().await?;
-        caller.transfer(&mut connection, false, 100).await?;
-        let (stop, mut stopped) = tokio::sync::oneshot::channel();
-        let calls = tokio::spawn(async move {
-            let mut every = tokio::time::interval(Duration::from_millis(40));
-            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let (began, mut took) = (Instant::now(), Vec::new());
-            loop {
-                tokio::select! {
-                    _ = &mut stopped => return Ok(took),
-                    _ = every.tick() => {}
-                }
-                let at = began.elapsed().as_secs_f64();
-                let done = caller.transfer(&mut connection, false, 100).await?;
-                took.push((done.seconds * 1_000.0, at));
-            }
-        });
-        Ok(Self { stop, calls })
+    /// Connect, and make one call on each connection.
+    pub async fn prepare(caller: &Caller) -> Outcome<Self> {
+        // Few at a time: a device takes 32 streams at once.
+        use futures_util::{StreamExt as _, TryStreamExt as _};
+        let ready = futures_util::stream::iter(0..SMALL_CALLERS)
+            .map(|_| async {
+                let mut connection = caller.connect().await?;
+                caller.transfer(&mut connection, false, 100).await?;
+                Outcome::Ok(connection)
+            })
+            .buffer_unordered(8)
+            .try_collect()
+            .await?;
+        Ok(Self {
+            ready,
+            caller: caller.clone(),
+        })
     }
 
+    pub fn start(self) -> RunningCalls {
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let began = Instant::now();
+        let calls = (0_u32..).zip(self.ready).map(|(turn, mut connection)| {
+            let (caller, mut stopped) = (self.caller.clone(), stopped.clone());
+            tokio::spawn(async move {
+                let first = tokio::time::Instant::now() + SMALL_CALL_EVERY * turn;
+                let every = SMALL_CALL_EVERY * SMALL_CALLERS as u32;
+                let mut every = tokio::time::interval_at(first, every);
+                let mut took = Vec::new();
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = stopped.wait_for(|stopped| *stopped) => return Ok(took),
+                        _ = every.tick() => {}
+                    }
+                    let at = began.elapsed().as_secs_f64();
+                    let done = caller.transfer(&mut connection, false, 100).await?;
+                    took.push((done.seconds * 1_000.0, at));
+                }
+            })
+        });
+        RunningCalls {
+            calls: calls.collect(),
+            stop,
+        }
+    }
+}
+
+impl RunningCalls {
     /// How long they took, in milliseconds.
     pub async fn stop(self) -> Outcome<serde_json::Value> {
-        let _ = self.stop.send(());
-        let mut took = self.calls.await.map_err(|error| error.to_string())??;
+        self.stop.send_replace(true);
+        let mut took = Vec::new();
+        for calls in self.calls {
+            took.extend(calls.await.map_err(|error| error.to_string())??);
+        }
         took.sort_by(|a, b| a.0.total_cmp(&b.0));
         let tenth = |value: f64| (value * 10.0).round() / 10.0;
         // The slowest, and how many seconds in they started.

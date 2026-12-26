@@ -1,0 +1,153 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Two disposable Graviton hosts with 50 Gbit/s for transfers between two relays. Delete the stack after collecting results.
+Metadata:
+  com.aws.cloudformation.Context:
+    ref:
+      - at: docs/far-link-ec2-run.md
+        has: Price limit, steps, pass marks and teardown.
+    must:
+      - Do not reference a running relay, demo, production catalog or existing customer identity.
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  PublicSubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Existing subnet in this VPC with an internet gateway for outbound HTTPS and 4 free addresses.
+  ShutdownMinutes:
+    Type: Number
+    Description: Both hosts end themselves this long after they start.
+    Default: 115
+    MinValue: 10
+    MaxValue: 115
+  ImageId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id
+Resources:
+  HostRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns: [!Ref TestChannels]
+  TestChannels:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: ssm:UpdateInstanceInformation
+            Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+          - Effect: Allow
+            Action:
+              - ssmmessages:CreateControlChannel
+              - ssmmessages:OpenControlChannel
+              - ssmmessages:CreateDataChannel
+              - ssmmessages:OpenDataChannel
+            Resource: '*' # These channel actions have no resource ARN.
+            Condition:
+              StringEquals:
+                aws:RequestedRegion: !Ref AWS::Region
+  HostProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref HostRole]
+  TestNetwork:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Outbound HTTPS, and the two test hosts between themselves
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0 # Package mirrors, GitHub and Systems Manager use changing addresses.
+          Description: Systems Manager, package mirrors and source downloads
+  # The only way in: from one member of this group to the other.
+  FromTheOther:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt TestNetwork.GroupId
+      SourceSecurityGroupId: !GetAtt TestNetwork.GroupId
+      IpProtocol: '-1'
+      Description: The two test hosts, by their private addresses
+  ToTheOther:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !GetAtt TestNetwork.GroupId
+      DestinationSecurityGroupId: !GetAtt TestNetwork.GroupId
+      IpProtocol: '-1'
+      Description: The two test hosts, by their private addresses
+  Host:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref ImageId
+        EbsOptimized: true
+        InstanceInitiatedShutdownBehavior: terminate
+        IamInstanceProfile:
+          Arn: !GetAtt HostProfile.Arn
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs:
+              VolumeSize: 40
+              VolumeType: gp3
+              Encrypted: true
+              DeleteOnTermination: true
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -eu
+            # The hosts end by themselves, whatever becomes of the session.
+            shutdown -P +${ShutdownMinutes} || { poweroff; exit 1; }
+            touch /run/agentuplink-shutdown-scheduled
+  FirstHost:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: c7gn.4xlarge
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          SubnetId: !Ref PublicSubnetId
+          GroupSet: [!GetAtt TestNetwork.GroupId]
+          AssociatePublicIpAddress: true # Outbound HTTPS only. Nothing may come in.
+          SecondaryPrivateIpAddressCount: 1 # For the relay on this host.
+      LaunchTemplate:
+        LaunchTemplateId: !Ref Host
+        Version: !GetAtt Host.LatestVersionNumber
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-first'
+  SecondHost:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: c7gn.4xlarge
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          SubnetId: !Ref PublicSubnetId
+          GroupSet: [!GetAtt TestNetwork.GroupId]
+          AssociatePublicIpAddress: true # Outbound HTTPS only. Nothing may come in.
+          SecondaryPrivateIpAddressCount: 1 # For the relay on this host.
+      LaunchTemplate:
+        LaunchTemplateId: !Ref Host
+        Version: !GetAtt Host.LatestVersionNumber
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-second'
+Outputs:
+  FirstInstanceId:
+    Value: !Ref FirstHost
+  FirstAddress:
+    Value: !GetAtt FirstHost.PrivateIp
+  SecondInstanceId:
+    Value: !Ref SecondHost
+  SecondAddress:
+    Value: !GetAtt SecondHost.PrivateIp

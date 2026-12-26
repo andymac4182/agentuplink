@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import pathlib
+import shlex
 import shutil
 import subprocess
 import sys
@@ -27,6 +28,80 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 def run(*command, check=True):
     return subprocess.run([str(part) for part in command], check=check, capture_output=True, text=True).stdout
+
+
+def second_host(options, tag, spaces):
+    """Four namespaces on two hosts, two on each. The relays reach each other
+    over the hosts' own network, and everything else goes through a VXLAN
+    beside it."""
+    def there(*command, check=True):
+        # As ssh does, it hands what it is given to a shell.
+        return run(*options.second_host.split(), shlex.join(map(str, command)), check=check)
+
+    ways = [run, run, there, there]
+    own, other = options.host_addresses.split(",")
+    delay = float(options.link.split(":")[0]) / 2
+    for host, near, local, remote in ((run, 0, own, other), (there, 2, other, own)):
+        first, second = spaces[near], spaces[near + 1]
+        for space in (first, second):
+            host("ip", "netns", "add", space)
+            host("ip", "-n", space, "link", "set", "lo", "up")
+        host("ip", "-n", first, "link", "add", "near", "type", "bridge")
+        host("ip", "link", "add", "near", "netns", second, "type", "veth",
+             "peer", "name", "port", "netns", first)
+        host("ip", "link", "add", f"{tag}v", "type", "vxlan", "id", "78", "dstport", "4789",
+             "local", local, "remote", remote, "dev", options.link_device)
+        host("ip", "link", "set", f"{tag}v", "netns", first)
+        for port in ("port", f"{tag}v"):
+            host("ip", "-n", first, "link", "set", port, "master", "near", "up")
+        for node in (near, near + 1):
+            host("ip", "-n", spaces[node], "addr", "add", f"10.78.0.{node + 1}/24", "dev", "near")
+            host("ip", "-n", spaces[node], "link", "set", "near", "up", "mtu", "1400")
+    for node, address in zip((1, 2), options.link_addresses.split(",")):
+        host, space, name = ways[node], spaces[node], f"{tag}l"
+        # The same hardware address as the host's own, which AWS insists on.
+        host("ip", "link", "add", "link", options.link_device, "name", name, "netns", space,
+             "type", "ipvlan", "mode", "l2")
+        host("ip", "-n", space, "addr", "add", address, "dev", name)
+        host("ip", "-n", space, "link", "set", name, "up")
+        if delay:
+            host("ip", "netns", "exec", space, "tc", "qdisc", "add", "dev", name, "root",
+                 "netem", "delay", f"{delay}ms", "limit", "1000000")
+    return ways
+
+
+def start_link(options, work, tag):
+    """A program that delays what passes between four network devices."""
+    rtt, loss = (float(part) for part in options.link.split(":"))
+    run("cc", "-O2", "-o", work / "mesh-link", ROOT / "scripts/mesh-link.c", "-lpthread")
+    log = work / "link.log"
+    link = subprocess.Popen(
+        [str(part) for part in (work / "mesh-link", 4, int(rtt * 500), int(loss * 10_000),
+                                options.rate, int(options.buffer_ms * 1_000), 1, f"{tag}l")],
+        stdout=log.open("w"))
+    while "ready" not in log.read_text():
+        time.sleep(0.01)
+    return link, log
+
+
+def one_host(tag, spaces):
+    """All four namespaces on this host, each with a device of that program."""
+    for node, space in enumerate(spaces):
+        run("ip", "netns", "add", space)
+        run("ip", "-n", space, "link", "set", "lo", "up")
+    run("ip", "-n", spaces[0], "link", "add", "near", "type", "bridge")
+    for node, space in enumerate(spaces):
+        if node:
+            run("ip", "link", "add", "near", "netns", space, "type", "veth",
+                "peer", "name", f"port{node}", "netns", spaces[0])
+            run("ip", "-n", spaces[0], "link", "set", f"port{node}", "master", "near", "up")
+        run("ip", "-n", space, "addr", "add", f"10.78.0.{node + 1}/24", "dev", "near")
+        run("ip", "-n", space, "link", "set", "near", "up")
+        name = f"{tag}l{node}"
+        run("ip", "link", "set", name, "netns", space)
+        run("ip", "-n", space, "addr", "add", f"10.77.0.{node + 1}/24", "dev", name)
+        run("ip", "-n", space, "link", "set", name, "up", "mtu", "1500")
+        run("ip", "-n", space, "link", "set", name, "txqueuelen", "20000")
 
 
 def main():
@@ -41,6 +116,13 @@ def main():
     parser.add_argument("--target", default=os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
     parser.add_argument("--name", default="", help="a word for the result lines")
     parser.add_argument("--out", type=pathlib.Path)
+    parser.add_argument("--second-host", default="",
+                        help="what goes in front of a shell command to run it as root on a second host, such as "
+                             "\"ssh root@HOST\". It then has the second relay and the exit node. Needs the next "
+                             "three, and leaves out --rate and loss")
+    parser.add_argument("--link-device", default="", help="the network device of both hosts")
+    parser.add_argument("--host-addresses", default="", help="of this host and the second one on it, with a comma")
+    parser.add_argument("--link-addresses", default="", help="a further address of each host with its prefix length")
     parser.add_argument("--keep", action="store_true", help="keep the logs")
     parser.add_argument("rest", nargs="*")
     options = parser.parse_args()
@@ -51,49 +133,33 @@ def main():
     tag = f"pb{os.getpid() % 100_000}x"
     spaces = [f"{tag}{node}" for node in range(4)]
     link = None
+    ways = [run] * 4
     try:
-        rtt, loss = (float(part) for part in options.link.split(":"))
-        run("cc", "-O2", "-o", work / "mesh-link", ROOT / "scripts/mesh-link.c", "-lpthread")
-        log = work / "link.log"
-        link = subprocess.Popen(
-            [str(part) for part in (work / "mesh-link", 4, int(rtt * 500), int(loss * 10_000),
-                                    options.rate, int(options.buffer_ms * 1_000), 1, f"{tag}l")],
-            stdout=log.open("w"))
-        while "ready" not in log.read_text():
-            time.sleep(0.01)
         far = options.far.split(",")
-        for node, space in enumerate(spaces):
-            run("ip", "netns", "add", space)
-            run("ip", "-n", space, "link", "set", "lo", "up")
-        run("ip", "-n", spaces[0], "link", "add", "near", "type", "bridge")
-        for node, space in enumerate(spaces):
-            if node:
-                run("ip", "link", "add", "near", "netns", space, "type", "veth",
-                    "peer", "name", f"port{node}", "netns", spaces[0])
-                run("ip", "-n", spaces[0], "link", "set", f"port{node}", "master", "near", "up")
-            run("ip", "-n", space, "addr", "add", f"10.78.0.{node + 1}/24", "dev", "near")
-            run("ip", "-n", space, "link", "set", "near", "up")
-            name = f"{tag}l{node}"
-            run("ip", "link", "set", name, "netns", space)
-            run("ip", "-n", space, "addr", "add", f"10.77.0.{node + 1}/24", "dev", name)
-            run("ip", "-n", space, "link", "set", name, "up", "mtu", "1500")
-            run("ip", "-n", space, "link", "set", name, "txqueuelen", "20000")
+        if options.second_host:
+            ways = second_host(options, tag, spaces)
+        else:
+            link, log = start_link(options, work, tag)
+            one_host(tag, spaces)
+        for host, node, space in zip(ways, range(4), spaces):
             values = [f"net.ipv4.tcp_congestion_control={options.congestion}"]
             if options.tcp_buffer:
                 values += [f"net.ipv4.tcp_rmem=4096 131072 {options.tcp_buffer}",
                            f"net.ipv4.tcp_wmem=4096 16384 {options.tcp_buffer}"]
-            run("ip", "netns", "exec", space, "sysctl", "-qw", *values, *options.sysctl)
+            host("ip", "netns", "exec", space, "sysctl", "-qw", *values, *options.sysctl)
             # Every program knows the others as `localhost`, which is the name
             # in the certificates.
             home = {1: "10.78.0.1", 2: "10.78.0.1", 3: f"10.{77 if 'exit' in far else 78}.0.3"}.get(node, "127.0.0.1")
-            etc = pathlib.Path("/etc/netns") / space
-            etc.mkdir(parents=True)
-            (etc / "hosts").write_text(f"{home} localhost\n")
+            host("mkdir", "-p", f"/etc/netns/{space}")
+            host("sh", "-c", f"echo {home} localhost > /etc/netns/{space}/hosts")
         command = ["ip", "netns", "exec", spaces[0], str(release / "examples/relay_path"),
                    "--tag", tag, "--directory", str(work / "run"), "--far", options.far,
                    *options.rest]
         if "--binaries" not in options.rest:
             command += ["--binaries", str(release)]
+        if options.second_host:
+            addresses = ",".join(part.split("/")[0] for part in options.link_addresses.split(","))
+            command += ["--second-host", options.second_host, "--link-addresses", addresses]
         with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as process:
             for line in process.stdout:
                 facts = json.loads(line)
@@ -108,9 +174,13 @@ def main():
             link.terminate()
             link.wait()
             print(log.read_text(), file=sys.stderr)
-        for space in spaces:
-            run("ip", "netns", "del", space, check=False)
-            shutil.rmtree(pathlib.Path("/etc/netns") / space, ignore_errors=True)
+        for host, space in zip(ways, spaces):
+            for process in host("ip", "netns", "pids", space, check=False).split():
+                host("kill", "-9", process, check=False)
+            host("ip", "netns", "del", space, check=False)
+            host("rm", "-r", f"/etc/netns/{space}", check=False)
+        if options.second_host and not options.keep:
+            ways[3]("rm", "-r", str(work / "run"), check=False)
         if options.keep:
             print(work, file=sys.stderr)
         else:

@@ -1,3 +1,4 @@
+use crate::production_cluster::{FLOW_WINDOW, number_from_env};
 use crate::{HarnessError, Result};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, StatusCode, body::Bytes};
@@ -199,7 +200,10 @@ pub(crate) fn write_device_profile(
         )]
         .into_iter()
         .collect(),
-        limits: LimitsConfig::default(),
+        limits: LimitsConfig {
+            http_flow_window_mib: number_from_env(FLOW_WINDOW, 0)?,
+            ..LimitsConfig::default()
+        },
         rotation: RotationConfig::default(),
         reconnect: Default::default(),
         supervisor: Default::default(),

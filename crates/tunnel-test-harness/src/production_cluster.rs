@@ -6080,6 +6080,22 @@ fn peer_transport_from_env() -> Result<PeerCarrier> {
     }
 }
 
+/// A number that a check is run with, so that every cluster check can run with
+/// a setting that is off by default. `usual` when the variable is not set.
+pub(crate) fn number_from_env(name: &str, usual: u64) -> Result<u64> {
+    match std::env::var(name) {
+        Ok(number) => number.parse().map_err(|_| {
+            HarnessError::InvalidInput(format!("{name} takes a number, not {number:?}"))
+        }),
+        Err(_) => Ok(usual),
+    }
+}
+
+/// How far a relay and an exit let one transfer's window grow, in MiB.
+pub(crate) const FLOW_WINDOW: &str = "AGENTUPLINK_HARNESS_FLOW_WINDOW_MIB";
+/// Connections from each relay to each other one.
+const PEER_CONNECTIONS: &str = "AGENTUPLINK_HARNESS_PEER_CONNECTIONS";
+
 #[allow(clippy::too_many_arguments)]
 async fn start_relay(
     harness: &RunningHarness,
@@ -6353,7 +6369,8 @@ async fn start_relay(
             )
             .map_err(|error| {
                 HarnessError::Process(format!("peer transport {}: {error}", node.node_id))
-            })?;
+            })?
+            .with_connections(number_from_env(PEER_CONNECTIONS, 1)? as usize);
     let rekey = tunnel_relay::peer_rekey::PeerRekey::new(
         Arc::clone(&peer_identity),
         Arc::clone(&membership),
@@ -6492,6 +6509,7 @@ async fn start_relay(
     // heartbeat bounds are derived from this configured lease, so the fixture
     // must name it rather than inherit it silently.
     options.owner_lease = PRODUCTION_OWNER_LEASE;
+    options.limits.http_flow_window_mib = number_from_env(FLOW_WINDOW, 0)?;
     if let Some(max_pending_operations) = max_pending_operations {
         options.limits.max_pending_operations = max_pending_operations;
     }

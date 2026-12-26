@@ -42,10 +42,7 @@ pub struct Relay {
 pub struct Group {
     pub relays: Vec<Relay>,
     pub catalog: Arc<RedisCatalog>,
-    pub tenant: Uuid,
-    pub caller: Uuid,
-    pub service: Uuid,
-    pub token: String,
+    pub customers: Vec<Customer>,
     directory: PathBuf,
     redis: Child,
     redis_port: u16,
@@ -161,31 +158,18 @@ impl Group {
             .map_err(|error| format!("activating the cluster: {error}"))?;
         let run_id = recovery.bound_redis_run_id();
 
-        let (tenant, caller, service) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let customers = (0..options.customers)
+            .map(|n| Customer::new(shared, n))
+            .collect::<Outcome<Vec<_>>>()?;
         recovery
-            .provision_initial_catalog(&caller_records(shared, tenant, caller))
+            .provision_initial_catalog(&caller_records(shared, &customers))
             .await
             .map_err(|error| format!("the catalog: {error}"))?;
-        let token = shared
-            .oidc
-            .issue_with(
-                CALLER,
-                tunnel_test_harness::OidcTokenOptions {
-                    expires_in: Duration::from_secs(3_600),
-                    scope: Some("http:invoke".to_owned()),
-                    tenant_id: Some(tenant),
-                    ..Default::default()
-                },
-            )
-            .map_err(|error| error.to_string())?;
 
         let mut group = Self {
             relays: Vec::new(),
             catalog: Arc::new(recovery),
-            tenant,
-            caller,
-            service,
-            token,
+            customers,
             redis,
             redis_port,
             // Replaced below, once its files exist.
@@ -219,7 +203,7 @@ impl Group {
         let relays = 2_u16;
         let network = &options.network;
         let hosts = (0..relays)
-            .flat_map(|n| Network::both(2 + n))
+            .flat_map(|n| network.both(2 + n))
             .chain(["127.0.0.1".to_owned()])
             .map(|host| format!("\"{host}\""))
             .collect::<Vec<_>>()
@@ -430,15 +414,15 @@ allowed_ports = [{ports}]
             .join(format!("state/{}-versions.json", relay.name));
         if !state.exists() {
             command(binary(), &["initialize", "--config", text(&relay.config)])?;
+            if self.network.is_second(node) {
+                // The file is over there.
+                fs::write(&state, "").map_err(|error| error.to_string())?;
+            }
         }
         let output = self.directory.join(format!("{}.log", relay.name));
         relay.process = Some(
             binary()
                 .args(["serve", "--config", text(&relay.config)])
-                .env(
-                    "RUST_LOG",
-                    std::env::var("PATH_LOG").unwrap_or_else(|_| "warn".to_owned()),
-                )
                 .stdout(log(&output)?)
                 .stderr(log(&output)?)
                 .spawn()
@@ -464,12 +448,6 @@ allowed_ports = [{ports}]
             .is_some_and(|process| matches!(process.try_wait(), Ok(None)))
     }
 
-    /// The processes of the relays, in order.
-    pub fn processes(&self) -> Vec<u32> {
-        let running = self.relays.iter().filter_map(|it| it.process.as_ref());
-        running.map(Child::id).collect()
-    }
-
     pub fn stop(&mut self) {
         let relays = self.relays.iter_mut().filter_map(|it| it.process.as_mut());
         for process in relays.chain([&mut self.authority, &mut self.redis]) {
@@ -493,28 +471,70 @@ struct Names {
     run_id: String,
 }
 
-fn caller_records(shared: &Shared, tenant: Uuid, caller: Uuid) -> CatalogFixture {
+/// A customer: one caller, and one or more exit nodes with a service each.
+pub struct Customer {
+    pub tenant: Uuid,
+    pub caller: Uuid,
+    pub token: String,
+    subject: String,
+}
+
+impl Customer {
+    fn new(shared: &Shared, number: usize) -> Outcome<Self> {
+        let tenant = Uuid::new_v4();
+        let subject = format!("{CALLER}-{number}");
+        let token = shared
+            .oidc
+            .issue_with(
+                &subject,
+                tunnel_test_harness::OidcTokenOptions {
+                    expires_in: Duration::from_secs(3_600),
+                    scope: Some("http:invoke".to_owned()),
+                    tenant_id: Some(tenant),
+                    ..Default::default()
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            tenant,
+            caller: Uuid::new_v4(),
+            token,
+            subject,
+        })
+    }
+}
+
+fn caller_records(shared: &Shared, customers: &[Customer]) -> CatalogFixture {
+    let customers = || customers.iter();
     CatalogFixture {
-        tenants: vec![TenantRecord {
-            tenant_id: tenant,
-            display_name: "Relay path".to_owned(),
-            active: true,
-        }],
-        users: vec![UserRecord {
-            user_id: caller,
-            display_name: "Relay path caller".to_owned(),
-        }],
-        identities: vec![PrincipalIdentity {
-            issuer: shared.oidc.issuer.clone(),
-            subject: CALLER.to_owned(),
-            user_id: caller,
-        }],
-        memberships: vec![MembershipRecord {
-            tenant_id: tenant,
-            user_id: caller,
-            role: MembershipRole::Member,
-            active: true,
-        }],
+        tenants: customers()
+            .map(|customer| TenantRecord {
+                tenant_id: customer.tenant,
+                display_name: "Relay path".to_owned(),
+                active: true,
+            })
+            .collect(),
+        users: customers()
+            .map(|customer| UserRecord {
+                user_id: customer.caller,
+                display_name: "Relay path caller".to_owned(),
+            })
+            .collect(),
+        identities: customers()
+            .map(|customer| PrincipalIdentity {
+                issuer: shared.oidc.issuer.clone(),
+                subject: customer.subject.clone(),
+                user_id: customer.caller,
+            })
+            .collect(),
+        memberships: customers()
+            .map(|customer| MembershipRecord {
+                tenant_id: customer.tenant,
+                user_id: customer.caller,
+                role: MembershipRole::Member,
+                active: true,
+            })
+            .collect(),
         ..CatalogFixture::default()
     }
 }
@@ -569,38 +589,32 @@ pub async fn wait_for_port(address: SocketAddr) -> Outcome {
     Ok(())
 }
 
-pub fn resident(process: u32) -> u64 {
-    let status = fs::read_to_string(format!("/proc/{process}/status")).unwrap_or_default();
-    let line = status.lines().find_map(|line| line.strip_prefix("VmRSS:"));
-    let number = line.and_then(|line| line.split_whitespace().next()?.parse::<u64>().ok());
-    number.unwrap_or(0) / 1024
-}
-
-pub fn cpu_seconds(process: u32) -> f64 {
-    let stat = fs::read_to_string(format!("/proc/{process}/stat")).unwrap_or_default();
-    let fields: Vec<_> = stat.rsplit(") ").next().unwrap_or("").split(' ').collect();
-    let ticks = |index: usize| fields.get(index).and_then(|it| it.parse::<f64>().ok());
-    (ticks(11).unwrap_or(0.0) + ticks(12).unwrap_or(0.0)) / 100.0
-}
-
 impl Group {
     /// Write the exit node's configuration and its records.
     pub async fn register_exit(
         &self,
         shared: &Shared,
         options: &Options,
-        settings: &str,
-    ) -> Outcome<Uuid> {
+        number: usize,
+    ) -> Outcome<(Uuid, Uuid)> {
+        let customer = &self.customers[number % self.customers.len()];
+        let service = Uuid::new_v4();
+        // An exit node keeps its lock beside its configuration.
+        private_directory(&shared.path(&format!("exit-{number}")))?;
+        let settings = &options.exit_settings;
         let device = Uuid::new_v4();
         let owner = Uuid::new_v4();
         let text = |error: tunnel_test_harness::HarnessError| error.to_string();
         let leaf = shared
             .pki
-            .issue(CertificateProfile::device(self.tenant, device))
+            .issue(CertificateProfile::device(customer.tenant, device))
             .map_err(text)?;
         let chain = leaf.certificate_pem.clone() + &shared.pki.device_ca.certificate_pem;
-        let chain = shared.write("exit.pem", chain.as_bytes())?;
-        let key = shared.write("exit.key", leaf.private_key_pem.as_bytes())?;
+        let chain = shared.write(&format!("exit-{number}/exit.pem"), chain.as_bytes())?;
+        let key = shared.write(
+            &format!("exit-{number}/exit.key"),
+            leaf.private_key_pem.as_bytes(),
+        )?;
         let relay = &self.relays[1];
         let config = format!(
             r#"
@@ -627,16 +641,15 @@ timeout_seconds = 120
             key = key.display(),
             directory = shared.directory.display(),
             transport = options.transport,
-            service = self.service,
             origin = super::transfer::ORIGIN_PORT,
         );
-        shared.write("exit.toml", config.as_bytes())?;
+        shared.write(&format!("exit-{number}/exit.toml"), config.as_bytes())?;
         let time = |at: time::OffsetDateTime| {
             chrono::DateTime::from_timestamp(at.unix_timestamp(), 0).ok_or("a certificate's time")
         };
         let row = (
             FixtureDevice {
-                tenant_id: self.tenant,
+                tenant_id: customer.tenant,
                 device_id: device,
                 owner_user_id: owner,
                 display_name: "Exit".to_owned(),
@@ -644,7 +657,7 @@ timeout_seconds = 120
                 last_seen_at: None,
             },
             CredentialRecord {
-                tenant_id: self.tenant,
+                tenant_id: customer.tenant,
                 device_id: device,
                 credential_id: Uuid::new_v4(),
                 spki_fingerprint: leaf.spki_fingerprint_sha256().map_err(text)?,
@@ -655,9 +668,9 @@ timeout_seconds = 120
                 active: true,
             },
             ServiceSpec {
-                tenant_id: self.tenant,
+                tenant_id: customer.tenant,
                 device_id: device,
-                service_id: self.service,
+                service_id: service,
                 service_type: tunnel_relay::HTTP_FORWARD_SERVICE_TYPE.to_owned(),
                 display_name: "Exit proxy".to_owned(),
                 capabilities: json!({
@@ -672,10 +685,10 @@ timeout_seconds = 120
                 active: true,
             },
             GrantSpec {
-                tenant_id: self.tenant,
-                principal_id: self.caller,
+                tenant_id: customer.tenant,
+                principal_id: customer.caller,
                 device_id: device,
-                service_id: self.service,
+                service_id: service,
                 permissions: PermissionSet {
                     operations: BTreeSet::from([tunnel_relay::HTTP_FORWARD_OPERATION.to_owned()]),
                 },
@@ -694,7 +707,7 @@ timeout_seconds = 120
             user_id: owner,
         };
         let membership = MembershipRecord {
-            tenant_id: self.tenant,
+            tenant_id: customer.tenant,
             user_id: owner,
             role: MembershipRole::Member,
             active: true,
@@ -703,6 +716,6 @@ timeout_seconds = 120
             .add_fleet_fixture_page(&user, &identity, &membership, &[row])
             .await
             .map_err(|error| format!("registering the exit: {error}"))?;
-        Ok(device)
+        Ok((device, service))
     }
 }

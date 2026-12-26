@@ -10,8 +10,8 @@ use tokio::time::sleep;
 use tunnel_test_harness::{FixturePki, OidcFixture};
 
 use super::{
-    group::{Group, Shared, cpu_seconds, private_directory, resident},
-    network::{Leg, Network},
+    group::{Group, Shared, private_directory},
+    network::{Leg, Network, Used, cpu_seconds},
     transfer::{Caller, SmallCalls, within},
 };
 
@@ -20,7 +20,7 @@ pub type Outcome<T = ()> = Result<T, String>;
 const USAGE: &str = "relay_path --tag NAMESPACES --directory NEW_DIRECTORY [--far caller,relay,exit] \
 [--through other|same] [--transport websocket|masque|masque-h2] [--http 1|2] \
 [--runs down|up|both|stall:BYTES:AT_ONCE,idle:SECONDS:1] [--rounds 3] [--relay-settings TOML] \
-[--cluster-settings TOML] [--exit-settings TOML] [--binaries target/release[,SECOND_RELAY[,EXIT]]]; a line === in relay or cluster settings begins those of the second relay";
+[--customers 1] [--exits 1] [--second-host COMMAND --link-addresses RELAY,RELAY] [--cluster-settings TOML] [--exit-settings TOML] [--binaries target/release[,SECOND_RELAY[,EXIT]]]; a line === in relay or cluster settings begins those of the second relay";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Way {
@@ -51,9 +51,13 @@ pub struct Options {
     rounds: usize,
     pub relay_settings: String,
     pub cluster_settings: String,
-    exit_settings: String,
+    pub exit_settings: String,
     /// For the first relay and everything else, and for the second relay.
     pub binaries: Vec<PathBuf>,
+    pub customers: usize,
+    /// Of each customer. The first one of all makes the transfers, and all
+    /// take turns at stopping.
+    exits: usize,
     directory: PathBuf,
 }
 
@@ -99,6 +103,15 @@ impl Options {
             network: Network {
                 tag: take("--tag", ""),
                 far: legs.collect::<Outcome<_>>()?,
+                link: take("--link-addresses", "")
+                    .split(',')
+                    .filter(|address| !address.is_empty())
+                    .map(|address| address.parse().map_err(|_| USAGE.to_owned()))
+                    .collect::<Outcome<_>>()?,
+                second_host: take("--second-host", "")
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect(),
             },
             same: take("--through", "other") == "same",
             transport: take("--transport", "websocket"),
@@ -112,6 +125,8 @@ impl Options {
                 .split(',')
                 .map(PathBuf::from)
                 .collect(),
+            customers: take("--customers", "1").parse().map_err(|_| USAGE)?,
+            exits: take("--exits", "1").parse().map_err(|_| USAGE)?,
             directory: take("--directory", "").into(),
         };
         if given.is_empty() && !options.network.tag.is_empty() {
@@ -196,35 +211,45 @@ fn start(mut command: Command, log: &std::path::Path) -> Outcome<Running> {
     Ok(Running(child))
 }
 
-/// What the relays, the exit node and this caller have used: seconds of
-/// processor time.
-fn processor(group: &Group, exit: &Running) -> [f64; 4] {
-    let relays: Vec<_> = group.processes().into_iter().map(cpu_seconds).collect();
+/// What the relays, the exit nodes and this caller use.
+fn used(network: &Network) -> [Used; 4] {
+    let own = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let own = Used {
+        cpu_seconds: cpu_seconds(&own),
+        mib: 0,
+    };
     [
-        relays[0],
-        relays[1],
-        cpu_seconds(exit.0.id()),
-        cpu_seconds(std::process::id()),
+        network.used(2, "tunnel-relay"),
+        network.used(3, "tunnel-relay"),
+        network.used(4, "tunnel-exit-node"),
+        own,
     ]
+}
+
+/// Of the relays and all exit nodes together, in MiB.
+fn memory(used: &[Used; 4]) -> [u64; 3] {
+    [used[0].mib, used[1].mib, used[2].mib]
 }
 
 pub async fn run() -> Outcome {
     let options = Options::read()?;
     let shared = shared(&options.directory)?;
+    let network = &options.network;
     let mut group = Group::prepare(&shared, &options).await?;
-    for relay in 0..2 {
-        group.start_relay(relay)?;
-    }
     let service = PathBuf::from(std::env::args().next().ok_or("no name")?);
     let service = service.canonicalize().map_err(|error| error.to_string())?;
     let mut command = options.network.command(4, &service);
     command.arg("origin");
     let _service = start(command, &shared.path("origin.log"))?;
     // An address in the exit's hosts file leads its `localhost` to its relay.
-    let device = group
-        .register_exit(&shared, &options, &options.exit_settings)
-        .await?;
-    let exit_config = shared.path("exit.toml");
+    let mut devices = Vec::new();
+    for number in 0..options.customers * options.exits {
+        devices.push(group.register_exit(&shared, &options, number).await?);
+    }
+    network.share(&shared.directory)?;
+    for relay in 0..2 {
+        group.start_relay(relay)?;
+    }
 
     let tls = tunnel_transport::load_server_auth_client_config_from_pem_with_alpn(
         shared.pki.server_ca.certificate_pem.as_bytes(),
@@ -235,18 +260,34 @@ pub async fn run() -> Outcome {
         }],
     )
     .map_err(|error| error.to_string())?;
-    let caller = Caller {
+    let callers = group.customers.iter().cycle().zip(&devices);
+    let callers = callers.map(|(customer, (device, service))| Caller {
         // The exit is on the second relay.
         relay: group.relays[usize::from(options.same)].consumer,
-        tls,
+        tls: tls.clone(),
         http2: options.http2,
-        token: group.token.clone(),
-        service: group.service.to_string(),
+        token: customer.token.clone(),
+        service: service.to_string(),
         device: device.to_string(),
-    };
+    });
+    let callers: Vec<_> = callers.collect();
+    let caller = &callers[0];
     let began = Instant::now();
     let limit = Duration::from_secs(60);
-    let mut exit = None::<Running>;
+    let start_exit = |number: usize| {
+        let binaries = &options.binaries;
+        let program = binaries.get(2).unwrap_or(&binaries[0]);
+        let program = program.join("tunnel-exit-node");
+        let mut command = options.network.command(4, &program);
+        command
+            .args(["connect", "--config"])
+            .arg(shared.path(&format!("exit-{number}/exit.toml")));
+        start(command, &shared.path(&format!("exit-{number}.log")))
+    };
+    let mut exits = Vec::new();
+    for number in 0..devices.len() {
+        exits.push(start_exit(number)?);
+    }
     // The authority publishes every 20 seconds, and a relay that finds nothing
     // yet ends.
     loop {
@@ -255,32 +296,19 @@ pub async fn run() -> Outcome {
                 group.start_relay(relay)?;
             }
         }
-        if exit
-            .as_mut()
-            .is_none_or(|it| !matches!(it.0.try_wait(), Ok(None)))
-        {
-            let mut command = options.network.command(
-                4,
-                &options
-                    .binaries
-                    .get(2)
-                    .unwrap_or(&options.binaries[0])
-                    .join("tunnel-exit-node"),
-            );
-            command.args(["connect", "--config"]).arg(&exit_config).env(
-                "RUST_LOG",
-                std::env::var("PATH_LOG").unwrap_or_else(|_| "warn".to_owned()),
-            );
-            exit = Some(start(command, &shared.path("exit.log"))?);
+        for (number, exit) in exits.iter_mut().enumerate() {
+            if !matches!(exit.0.try_wait(), Ok(None)) {
+                *exit = start_exit(number)?;
+            }
         }
-        let ask = async {
+        let ask = futures_util::future::try_join_all(callers.iter().map(|caller| async {
             let mut connection = caller.connect().await?;
             caller.transfer(&mut connection, false, 1_000).await
-        };
+        }));
         match within(Duration::from_secs(5), ask).await {
             Ok(_) => break,
             Err(error) if began.elapsed() > limit => {
-                let exit = std::fs::read_to_string(shared.path("exit.log")).unwrap_or_default();
+                let exit = std::fs::read_to_string(shared.path("exit-0.log")).unwrap_or_default();
                 return Err(format!(
                     "nothing answered: {error}\nrelay 0: {}\nrelay 1: {}\nexit: {}",
                     group.log_of(0),
@@ -291,7 +319,6 @@ pub async fn run() -> Outcome {
             Err(_) => sleep(Duration::from_millis(500)).await,
         }
     }
-    let exit = exit.ok_or("no exit")?;
     say("ready", json!({"after_seconds": began.elapsed().as_secs()}));
 
     for round in 0..options.rounds {
@@ -303,24 +330,32 @@ pub async fn run() -> Outcome {
         } in &options.runs
         {
             if way == Way::Stall {
-                for _ in 0..at_once {
-                    let mut connection = caller.connect().await?;
+                use futures_util::{StreamExt as _, TryStreamExt as _};
+                let readers = callers.iter().cycle().take(at_once);
+                let readers = futures_util::stream::iter(readers).map(|caller| async move {
+                    let mut connection = caller.connect_with(Some(256 << 10)).await?;
                     let reading = caller.stall(&mut connection, length, 1_000_000);
-                    stalled.push((within(limit, reading).await?, connection));
+                    Outcome::Ok((within(limit, reading).await?, connection))
+                });
+                let readers = readers.buffer_unordered(10).try_collect::<Vec<_>>();
+                stalled.extend(readers.await?);
+                // Twice, to see that the senders have stopped as well.
+                let mut held = Vec::new();
+                for _ in 0..2 {
+                    sleep(Duration::from_secs(2)).await;
+                    held.push(memory(&used(network)));
                 }
-                sleep(Duration::from_secs(1)).await;
-                let relays = group.processes();
                 say(
                     "stalled",
-                    json!({"round": round, "bytes": length, "readers": at_once,
-                        "memory_mib_relay0_relay1_exit":
-                            [resident(relays[0]), resident(relays[1]), resident(exit.0.id())]}),
+                    json!({"round": round, "bytes": length, "readers": stalled.len(),
+                        "memory_mib_relay0_relay1_exit": held}),
                 );
                 continue;
             }
             let up = way == Way::Up;
-            let small = SmallCalls::start(&caller).await?;
+            let small = SmallCalls::prepare(caller).await?;
             if way == Way::Idle {
+                let small = small.start();
                 sleep(Duration::from_secs(length as u64)).await;
                 say(
                     "idle",
@@ -336,7 +371,8 @@ pub async fn run() -> Outcome {
             for connection in &mut connections {
                 within(limit, caller.transfer(connection, false, 1_000)).await?;
             }
-            let before = processor(&group, &exit);
+            let small = small.start();
+            let before = used(network);
             let began = Instant::now();
             let transfers = connections.iter_mut().enumerate().map(|(n, connection)| {
                 let up = up || (way == Way::Both && n % 2 == 1);
@@ -344,11 +380,17 @@ pub async fn run() -> Outcome {
             });
             let done = futures_util::future::join_all(transfers).await;
             let seconds = began.elapsed().as_secs_f64();
-            let after = processor(&group, &exit);
+            let after = used(network);
             let small = small.stop().await?;
+            // A transfer that failed moved fewer bytes than it was asked to, so
+            // there is no speed to tell.
+            let failed = done.iter().filter(|done| done.is_err()).count();
+            let rate = (failed == 0).then(|| ((length * at_once) as f64 / 1e6 / seconds).round());
             let per_gb = |n: usize| {
                 let bytes = (length * at_once) as f64 / 1e9;
-                ((after[n] - before[n]) / bytes * 100.0).round() / 100.0
+                (failed == 0).then(|| {
+                    ((after[n].cpu_seconds - before[n].cpu_seconds) / bytes * 100.0).round() / 100.0
+                })
             };
             let facts: Vec<_> = done
                 .iter()
@@ -357,19 +399,17 @@ pub async fn run() -> Outcome {
                     Err(error) => json!({ "error": error }),
                 })
                 .collect();
-            let relays = group.processes();
             say(
                 "transfer",
                 json!({"round": round, "up": up, "both": way == Way::Both,
                     "small_calls_ms": small, "stalled": stalled.len(), "bytes": length, "at_once": at_once,
-                    "mb_s": ((length * at_once) as f64 / 1e6 / seconds).round(), "each": facts,
+                    "failed": failed, "mb_s": rate, "each": facts,
                     "cpu_s_per_gb_relay0_relay1_exit_caller": [per_gb(0), per_gb(1), per_gb(2), per_gb(3)],
-                    "memory_mib_relay0_relay1_exit":
-                        [resident(relays[0]), resident(relays[1]), resident(exit.0.id())]}),
+                    "memory_mib_relay0_relay1_exit": memory(&after)}),
             );
         }
     }
-    drop(exit);
+    drop(exits);
     group.stop();
     Ok(())
 }

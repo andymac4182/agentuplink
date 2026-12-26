@@ -115,9 +115,17 @@ http_flow_window_mib = 128
 A window follows what the reader takes in a round trip, so a near or slow one
 stays small. What it grows by comes out of one budget for the process:
 `http_wide_credit_mib` on the relay (2,048) and `limits.http_flow_credit_mib` on
-the exit (512). One customer never holds more than is still free. An old relay
-or exit keeps the ordinary window. HTTP/3 between relays still ends at 15 MB/s
-at 80 ms.
+the exit (512). What unread requests on TCP connections between relays may hold
+counts against the relay's budget too. One customer never holds more than is
+still free, and what all customers get before their readers have read anything
+is a quarter of the budget at most. A CONNECT grows to 16 MiB at most, and UDP
+through one not at all. An old relay or exit keeps the ordinary window. HTTP/3
+between relays still ends at 15 MB/s at 80 ms.
+
+**Requests at once.** A pair of relays carries 128 requests at a time for each
+of its `peer_connections`, stopped ones included, and refuses more with
+`PEER_UNAVAILABLE`. With one connection and 80 ms between them, short calls
+take 165 ms, so that is about 775 calls a second. Four connections take 512.
 
 A TCP connection has to allow as much: 128 MiB on the way needs a ceiling of
 256 MiB, set as above with `268435456`. Linux also limits what all sockets of
@@ -127,9 +135,21 @@ the host hold together, in pages of 4 KiB:
 cat /proc/sys/net/ipv4/tcp_mem
 ```
 
-Past the second number every connection slows down. With growing windows the
-relay keeps at most 256 KiB unsent for each caller, so that callers who stop
-reading do not use it up. In a test, 50 of them had held an upload beside them
+Past the second number every connection of the host slows down, and stays slow
+until the total is under the first one. Callers who stop reading get there:
+with a machine's default of 998 MiB, 100 stopped downloads held 900 MiB in the
+sockets of the relays, the exit and the service, and an upload beside them fell
+from 89 to 5 MB/s. With room for 6 GiB nothing slowed down:
+
+```sh
+sudo sysctl -w net.ipv4.tcp_mem="1000000 1500000 2000000"
+```
+
+It counts for the whole host and can't be set for one container. With growing windows the
+relay stops writing to a caller while Linux holds about 256 KiB for it that it
+has not sent yet, so that callers who stop reading use up less of it. This is a
+mark and not a ceiling: one write may pass it, and what is sent and not yet
+acknowledged comes on top. The numbers above still have to fit your callers. In a test, 50 of them had held an upload beside them
 to 18 MB/s. With the limit it ran at 166 MB/s.
 
 **A link that loses packets** needs another congestion control. At 80 ms with
@@ -144,10 +164,21 @@ sudo sysctl -w net.ipv4.tcp_congestion_control=bbr
 `peer_congestion = "bbr"` under `[cluster]` sets it for the connections between
 relays alone. It needs the module too.
 
-Measured on December 26, 2026 with `scripts/path-bench.py`: two relays 80 ms
-apart, HTTP/2 between them, on a 4-core virtual machine that also ran the
-caller, the exit and the service. Its processor was the limit at about
-400 MB/s, at every distance from 1 to 200 ms.
+### Where it breaks
+
+Measured on December 26, 2026 with `scripts/path-bench.py`, in runs of a few
+seconds: two relays 80 ms apart, HTTP/2 between them over 4 connections, on one
+4-core virtual machine that also ran the caller, the exit and the service. Its
+processor was the limit at about 375 MB/s (376 to 391 in three fresh starts).
+
+| Pushed | Holds | Gives |
+| --- | --- | --- |
+| Distance | 400 ms: 250 MB/s once under way | 800 ms: 52 MB/s when 200 MB ended, still growing |
+| Loss with CUBIC | | 0.1%: 1 MB/s. 1%: 0.2 MB/s, and small calls take 2.6 s |
+| Loss with BBR | 1%: 26 MB/s first, then 67. 3%: 22 and 46 | 10%: 3 MB/s, small calls 445 ms |
+| Readers that stop | 500 at once: 1.5 GiB on the busiest relay, 1.2 on the other, 0.7 on the exit | 512 requests, stopped or not, is what 4 connections take |
+| Next to 400 of them | Small calls stay at 166 ms, an upload at 86 MB/s | A download of the same customer starts slowly: 100 MB in 10 s |
+| A budget of 64 MiB and 100 stopped readers | Nothing is refused, an upload runs at 62 MB/s | The next download runs at 6 MB/s |
 
 ## Choose a size
 
