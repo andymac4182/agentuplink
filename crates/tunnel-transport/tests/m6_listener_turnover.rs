@@ -172,6 +172,10 @@ impl Fixture {
             .route("/slow", get(|| async { Response::new(slow_body()) }))
             .route("/quiet", get(|| async { Response::new(quiet_body()) }))
             .route("/late", get(late_answer))
+            .route(
+                "/upload",
+                axum::routing::post(|body: String| async { body }),
+            )
             .route("/big", get(|| async { vec![7_u8; BIG_BODY] }))
             .route("/upgrade", any(echo_upgrade));
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -859,13 +863,13 @@ async fn under_pressure_a_connection_without_work_gives_its_place_up() -> TestRe
 }
 
 /// Work keeps a connection: a quiet event stream, an answer that takes its
-/// time, and a download that its client takes slowly but steadily. All are
+/// time, an upload whose client pauses, and a download that its client takes slowly but steadily. All are
 /// three times as old as the budget at their end, and whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn under_pressure_work_is_never_cut() -> TestResult {
     use http_body_util::BodyExt;
 
-    let fixture = Fixture::start(full(3), Some(ONE_SECOND)).await?;
+    let fixture = Fixture::start(full(4), Some(ONE_SECOND)).await?;
     let tls = connect(fixture.address, fixture.http2.clone()).await?;
     let (sender, driver) =
         hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
@@ -890,6 +894,18 @@ async fn under_pressure_work_is_never_cut() -> TestResult {
             .expect("request");
         async move { sender.send_request(request).await }
     };
+    // A client that pauses in the middle of what it sends.
+    let mut uploading = fixture.connect().await?;
+    let upload = tokio::spawn(async move {
+        uploading
+            .write_all(b"POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 8\r\n\r\nfour")
+            .await?;
+        uploading.flush().await?;
+        tokio::time::sleep(QUIET).await;
+        uploading.write_all(b"more").await?;
+        uploading.flush().await?;
+        read_http1(&mut uploading).await
+    });
     let quiet = tokio::spawn(ask("/quiet"));
     let late = tokio::spawn(ask("/late"));
     let stop = CancellationToken::new();
@@ -901,6 +917,7 @@ async fn under_pressure_work_is_never_cut() -> TestResult {
     let answers = [http1.remove(0).await??, http1.remove(0).await??];
     assert!(String::from_utf8_lossy(&answers[0].body).contains("event"));
     assert_eq!(answers[1].body, QUICK_BODY.as_bytes());
+    assert_eq!(upload.await??.body, b"fourmore");
     let _ = driver.await;
 
     // About 32 KiB every 300 ms, for longer than three budgets.
@@ -944,4 +961,24 @@ async fn connect_when_served(fixture: &Fixture) -> TestResult<TlsStream<TcpStrea
         }
     }
     Err("never got a place".into())
+}
+
+/// One client that comes back only now and then gets in at its first try once
+/// the others are without work for long enough: they are not looked at on a
+/// timer that would have to fall into the moment after its arrival.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_single_arrival_is_enough_for_an_idle_place() -> TestResult {
+    let fixture = Fixture::start(full(2), Some(ONE_SECOND)).await?;
+    let mut idle = Vec::new();
+    for _ in 0..2 {
+        let mut stream = fixture.connect().await?;
+        assert_eq!(get_http1(&mut stream, "/quick").await?.status, 200);
+        idle.push(stream);
+    }
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    let mut late = fixture.connect().await?;
+    assert_eq!(get_http1(&mut late, "/quick").await?.status, 200);
+    assert_eq!(fixture.diagnostics.capacity_refusals(), 0);
+    drop((idle, late));
+    fixture.shutdown().await
 }
