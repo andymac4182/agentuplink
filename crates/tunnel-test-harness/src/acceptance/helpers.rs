@@ -211,7 +211,7 @@ pub(crate) fn write_device_profile(
 
     // Keep the file intentionally explicit rather than relying on a second
     // serializer path in the test harness.  This is the exact shape accepted
-    // by `tunnel-exit-node config check`/`check-config`.
+    // by `tunnel-exit-node config check`.
     let config_text = format!(
         "device_id = {device_id}\nrelay_url = {relay_url}\n\n[credentials]\nclient_certificate = {certificate}\nclient_key = {key}\nserver_ca = {server_ca}\n\n[exports.{service}]\ntype = \"echo\"\ndevice_canary = {canary}\n",
         device_id = toml_string(&config.device_id),

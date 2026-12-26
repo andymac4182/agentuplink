@@ -22,7 +22,7 @@ if __name__ == "__main__":
     original = text.split(prefix, 1)[1].split('"', 1)[0]
     client = str(args.client_dir.resolve(strict=True)) if args.client_dir else "../" + original
     text = text.replace(prefix + original + '"', 'redis-twin = { path = ' + json.dumps(client))
-    text = text.replace("[features]", '[features]\ncompetitor = ["dep:redis-transport"]')
+    text = text.replace("[features]", '[features]\ncompetitor = ["dep:redis-transport"]\ntransport-leases = ["competitor"]')
     if not args.views:
         text = text.replace('default = ["views"]', 'default = []')
     text = text.rstrip() + "\nredis-transport = { optional = true, path = " + json.dumps(str(external)) + " }\n"

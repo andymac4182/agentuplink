@@ -4,7 +4,7 @@ use redis_transport::{Reply, Request, Shared, Value, share_verified};
 use std::{hint::black_box, time::Duration};
 use tokio::{io::DuplexStream, time::Instant};
 
-pub struct Transport<const PROJECT: bool>(Shared);
+pub struct Transport<const PROJECT: bool>(pub(crate) Shared);
 
 pub enum Data {
     Owned(Vec<u8>),

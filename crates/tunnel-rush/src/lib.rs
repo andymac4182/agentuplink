@@ -40,6 +40,9 @@ const MOST: u64 = 1_000_000;
 const LATE: Duration = Duration::from_millis(100);
 /// Between two changes, so that a thousand late tasks count as one.
 const CHANGE: u64 = 50_000_000;
+/// How long whoever dials over TCP waits for its time: the same on every
+/// listener, because a crowd at one with more takes all times of the others.
+pub const PATIENCE: Duration = Duration::from_secs(3);
 /// No caller waits longer for its time.
 const LONGEST_WAIT: Duration = Duration::from_secs(10);
 /// As long as a relay waits for the second connection.
