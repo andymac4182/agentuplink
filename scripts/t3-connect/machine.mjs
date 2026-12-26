@@ -9,12 +9,14 @@
 // Also needs Docker, openssl, `npm ci` in packages/machine-manager,
 // `cargo build -p tunnel-relay`, and a Redis at TUNNEL_CATALOG_REDIS_URL.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { DockerDriver, Manager, RedisStore, Vault, machinePass, serve, t3Settings, tellEnded } from "../../packages/machine-manager/src/index.ts";
+import { DockerDriver, Manager, RedisStore, Vault, gitTicket, machinePass, serve, t3Settings, tellEnded } from "../../packages/machine-manager/src/index.ts";
+import { PretendGitHub } from "../../packages/machine-manager/src/testing/github.ts";
 import { App } from "./app.mjs";
 import { until } from "./host.mjs";
 import { EMAIL, Stack } from "./stack.mjs";
@@ -54,6 +56,12 @@ const step = async (name, action) => {
 const driver = new DockerDriver({ network: "host" });
 const namespace = `t3-machine-check-${crypto.randomUUID()}`;
 let store;
+// Not loopback, where no work counts as saved.
+const github = await PretendGitHub.start(execFileSync("docker", [
+  "network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}",
+], { encoding: "utf8" }).trim());
+github.add("example/app", "feature");
+github.installed.add("example/app");
 let failed = false;
 const left = async () => {
   const [tenant] = (await store?.tenants()) ?? [];
@@ -77,11 +85,16 @@ try {
     vault: new Vault(crypto.randomBytes(32)),
     installation: namespace,
     drivers: { docker: { needsKey: false, open: () => driver } },
-    boot: ({ id: machine, origin, user }) => JSON.stringify({
+    boot: ({ id: machine, origin, user }, git) => JSON.stringify({
+      git,
       join: machinePass(secret, { origin, account: user, machine, expiresAt: Date.now() + 60_000 }),
       env: { ...env, NODE_EXTRA_CA_CERTS: "/tmp/ca.pem", NODE_OPTIONS: "--require /tmp/route.cjs" },
       wait: Object.keys(files),
     }),
+    gitTicket: ({ id: machine, origin, user }, ticket, expiresAt) => gitTicket(
+      secret, { origin, account: user, machine, expiresAt }, ticket,
+    ),
+    github: github.server,
     // As the manager does, but with the check's own certificate authority.
     ended: ({ id: machine, origin, user, environmentId: environment }) => tellEnded(
       secret,
@@ -96,6 +109,10 @@ try {
     image: { kind: "oci", ref: image },
     sizes: { standard: { cpus: 2, memoryGb: 4, diskGb: 20 } },
     repositories: ["github.com/example/*"],
+  });
+  await ann.ok("PUT", "/v1/machine-github", { clientId: github.clientId, privateKey: github.privateKey });
+  assert.deepEqual(await ann.ok("GET", "/v1/machine-github"), {
+    owners: [{ owner: "example", repositories: ["example/app"], more: 0 }],
   });
   const get = async (url, headers = {}) => await stack.browser().send(url, "GET", headers);
   const listed = async () => {
@@ -121,7 +138,7 @@ try {
   let id;
   await step("the manager starts a machine", async () => {
     ({ id } = await ann.ok("POST", "/v1/machines", {
-      requestId: "one", size: "standard", repository: "github.com/example/app",
+      requestId: "one", size: "standard", repository: "github.com/example/app", branch: "feature",
     }));
     await act(id, "running");
     for (const [file, content] of Object.entries(files)) {
@@ -149,10 +166,27 @@ try {
     return JSON.stringify(said).slice(0, 300);
   });
 
+  await step("it has its repository, as a project in T3 Code, and pushes to it", async () => {
+    await until("it is fetched", 60, async () => {
+      await manager.tick();
+      const { machines: [machine] } = await ann.ok("GET", "/v1/machines");
+      return machine.checkout === "ready";
+    });
+    const projects = await inside("node", "-e", `
+      const { DatabaseSync } = require("node:sqlite");
+      const data = new DatabaseSync(process.env.HOME + "/.t3/userdata/statev2.sqlite", { readOnly: true });
+      console.log(data.prepare("SELECT workspace_root FROM projection_projects").all().map((it) => it.workspace_root).join());
+    `);
+    assert.equal(projects.trim(), "/workspace/app");
+    await inside("sh", "-c", "cd /workspace/app && echo hello > hello.txt && git add . && git commit -qm 'From a machine' && git push -q");
+    assert.match(github.last("example/app", "feature"), /^our-machines\[bot\] .* From a machine$/u);
+  });
+
   await step("it pauses, and says that nothing is lost", async () => {
     await ann.ok("POST", `/v1/machines/${id}/pause`);
     const { unsaved, work } = await act(id, "paused");
     assert.deepEqual({ unsaved, work }, { unsaved: 0, work: [] });
+    assert.equal(github.tokens.size, 0, "its token has ended");
     assert.ok(!(await answers().catch(() => false)), "a paused machine answers");
   });
 
@@ -165,12 +199,17 @@ try {
   });
 
   await step("it is not deleted with work on it, and then it is", async () => {
-    await inside("sh", "-c", "cd /workspace && git init -q app && echo hello > app/notes.txt");
+    // It got another token when it resumed, or nobody could tell that all is pushed.
+    await until("it has access", 30, async () => {
+      await manager.tick();
+      return github.tokens.size === 1;
+    });
+    await inside("sh", "-c", "echo hello > /workspace/app/notes.txt");
     const { status, body } = await ann.ask("DELETE", `/v1/machines/${id}`);
     assert.equal(status, 409, body);
     const { error, unsaved, work } = JSON.parse(body);
     assert.deepEqual([error, unsaved, work], ["unsaved_work", 1, ["app: 1 file not committed"]]);
-    await inside("rm", "-r", "/workspace/app");
+    await inside("rm", "/workspace/app/notes.txt");
     await ann.ok("DELETE", `/v1/machines/${id}`);
     await act(id, "deleted");
   });
@@ -192,6 +231,7 @@ try {
   server.closeAllConnections();
   server.close();
   await store?.close();
+  await github.stop();
   await stack.stop();
   if (!failed) fs.rmSync(directory, { recursive: true });
   else console.error("logs:", directory);

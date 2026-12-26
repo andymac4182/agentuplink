@@ -47,15 +47,17 @@ export class PretendGitHub {
     });
   }
 
-  static async start(): Promise<PretendGitHub> {
+  /** `host`: an address of this computer. */
+  static async start(host = '127.0.0.1'): Promise<PretendGitHub> {
     const made = new PretendGitHub();
-    made.#server.listen(0, '127.0.0.1');
+    made.#server.listen(0, host);
     await once(made.#server, 'listening');
     return made;
   }
 
   get url(): string {
-    return `http://127.0.0.1:${(this.#server.address() as AddressInfo).port}`;
+    const { address, port } = this.#server.address() as AddressInfo;
+    return `http://${address}:${port}`;
   }
 
   /** As `ManagerOptions.github` takes it. */

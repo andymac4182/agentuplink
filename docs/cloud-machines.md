@@ -87,7 +87,7 @@ T3 Code and the connector. Its build folder needs a Linux build of T3 Code from
 server, and the `tunnel-exit-node` of this repository:
 
 ```sh
-cp packages/machine-manager/machine/{Dockerfile,start.mjs} target/debug/tunnel-exit-node "$BUILD"
+cp packages/machine-manager/machine/{Dockerfile,start.mjs,git-access.mjs} target/debug/tunnel-exit-node "$BUILD"
 docker build -t agentuplink-t3-machine "$BUILD"      # which also has t3/, unpacked
 TUNNEL_CATALOG_REDIS_URL=redis://127.0.0.1:6379 \
   node scripts/t3-connect/machine.mjs agentuplink-t3-machine
@@ -95,8 +95,8 @@ TUNNEL_CATALOG_REDIS_URL=redis://127.0.0.1:6379 \
 
 That starts a relay and the manager, signs a person in, and asks for a machine as an app
 does. It waits until T3 Code has joined the person's account, reaches it through its tunnel,
-pauses and resumes it, checks that it is not deleted with work on it, and then that it is
-off the person's list.
+has it fetch a repository from a pretend GitHub and push to it, pauses and resumes it, checks
+that it is not deleted with work on it, and then that it is off the person's list.
 
 ## How a machine joins
 
@@ -118,6 +118,53 @@ person's list. It tries for a day.
 Whoever has the secret can add a machine to any account of the relay. Keep it as you keep
 the relay's own keys.
 
+## Its repository
+
+A machine fetches the repository it was asked for into `/workspace`, once, switches to the
+branch or makes it, and adds it to T3 Code as a project. `checkout` in the list says how far
+it is: `waiting`, `ready`, `no_access` or `failed`. It keeps trying while it runs.
+
+A public repository needs nothing more. For a private one, and to push, each customer adds a
+**GitHub App of their own**, as they add their own account at a provider. There is no App of
+ours that could open every customer's code, and none can claim another's.
+
+1. An admin registers an App in their organization at GitHub, private to it and without a
+   webhook, that may read and write the contents of repositories. They install it on the
+   repositories they choose.
+2. They give its client ID and a private key: `PUT /v1/machine-github` with `clientId`,
+   `privateKey` and `write` (`false` lets machines only fetch). The manager tries it at
+   GitHub first and keeps the key sealed, like a provider's.
+3. A machine then gets a token for its own repository alone, which GitHub ends after an hour.
+   Both have to allow the repository: the App, and `repositories` in the settings.
+
+**The token is in the machine's memory and nowhere else.**
+
+- The manager signs a *ticket* and hands it to the machine through the provider. It works once
+  and for a minute, so one that a provider logs is worth nothing. The machine shows it at the
+  customer's own address (`POST /v1/machine-git`), the relay checks who signed it, and the
+  manager asks GitHub for the token only then.
+- [`git-access.mjs`](../packages/machine-manager/machine/git-access.mjs) holds the token, and
+  git asks it, as a credential helper, for this one repository. The next token comes after 40
+  minutes, while the old one still works.
+- Before a pause, after the look for unsaved work, and before a delete, the machine ends its
+  token at GitHub. So what a provider saves of its memory holds none that works. A machine that
+  stops by itself cannot do that, and GitHub ends its token within the hour.
+- The key and the tokens are in no log. The manager's log says which machine got access to
+  which repository, and when.
+
+An agent on a machine can use the token as git does, to read and push to that repository. Rules
+that protect a branch at GitHub hold for it too, and changes to `.github/workflows` are
+refused. Commits carry the App's name, `name[bot]`, unless someone sets another.
+
+**An admin sees** the App, its key's fingerprint as GitHub shows it, and whether machines may
+push (`GET /v1/machine-settings`), the repositories it opens now (`GET /v1/machine-github`),
+and when each machine last got access (`gitAccessAt` with `?everyone=1`). `DELETE
+/v1/machine-github` gives no machine another token. To end those there are at once, suspend
+the App at GitHub. Whoever leaves the team has their machines paused, which ends the tokens.
+
+The manager has only been tested with a pretend GitHub, which checks signatures, tokens and
+real `git` requests as GitHub's documents describe them.
+
 ## The calls
 
 An app sends them to its tenant's own address, signed with the access token and the key
@@ -137,9 +184,10 @@ body, with `Authorization: Bearer <the shared secret>`, `x-agentuplink-tenant`,
 | `GET /v1/machines` | The person's machines, and a `cursor` |
 | `GET /v1/machines/changes?after=` | Waits up to 25 seconds for the next change after a cursor. `reset` means: read the list again |
 | `POST /v1/machines/{id}/pause`, `/resume`, `/extend` | |
-| `DELETE /v1/machines/{id}` | Refuses with `unsaved_work` unless nothing would be lost, and says what in `work` |
+| `DELETE /v1/machines/{id}` | Refuses with `unsaved_work` unless nothing would be lost, and says what in `work`. A paused machine always needs the confirmation |
 | `GET`, `PUT /v1/machine-settings` | Admins: sizes, image, repositories, limits, idle time |
 | `PUT`, `DELETE /v1/machine-provider` | Admins: the customer's own account at a provider |
+| `GET`, `PUT`, `DELETE /v1/machine-github` | Admins: the customer's own [GitHub App](#its-repository), and what it opens |
 | `GET /v1/unknown-machines` | Admins: machines at the provider that the list does not have, with age and size |
 | `POST /v1/unknown-machines/{id}/keep` | Admins: it stays, and is no longer counted in `unknownMachines` of the settings |
 | `DELETE /v1/unknown-machines/{id}?confirm=unsaved_work` | Admins: it goes, with whatever is on it |
@@ -148,11 +196,12 @@ body, with `Authorization: Bearer <the shared secret>`, `x-agentuplink-tenant`,
 machine. T3 Code's apps connect to every environment of an account by themselves, so an app
 has to leave these out until someone opens one, and call `extend` while someone uses it.
 
-Two more are the relay's own, and it passes no app's request on to them:
+Three more are the relay's own, and it passes no app's request on to them:
 
 | Call | What it does |
 | --- | --- |
 | `POST /internal/machines/{id}/report` | Whether an agent is `busy`, and the `environmentId` |
+| `POST /internal/machines/{id}/token` | Swaps a machine's `ticket` for a token of its repository |
 | `POST /internal/person-left` | Pauses the machines of someone who was taken off with `remove-person` |
 
 `?version=` on a change says which version the app saw. If there is a newer one,
@@ -162,7 +211,8 @@ told and wants it anyway. An admin's `?everyone=1` lists the whole team's.
 A refusal has an `error` for the app to put into words: `limit_reached`,
 `budget_reached`, `repository_not_allowed`, `busy`, `unsaved_work`, `changed`,
 `not_set_up`, `provider_refused`, `provider_unavailable`, `machines_exist`,
-`unsupported`, `forbidden`, `not_found`, `invalid`, `unavailable`.
+`github_refused`, `github_unavailable`, `unsupported`, `forbidden`, `not_found`, `invalid`,
+`unavailable`.
 
 ## How it behaves
 
@@ -308,7 +358,9 @@ with three. So an app has to read the list and connect only to what someone open
 - A screen for admins, who set the provider and the limits by a call until then
 - The phone app's screen on a real phone. It does not call `extend`, so a machine pauses
   while someone only reads on it
-- Git and AI access for a new machine, its repository, and its first thread
+- AI access for a new machine, which its first thread needs
+- Git hosts other than github.com, `gh` for pull requests, and adding a GitHub App with one
+  press instead of its key
 - Moving a tenant's machines to another cluster
 - Saving unpushed work before a pause
 - Drivers for Daytona, E2B and Vercel
