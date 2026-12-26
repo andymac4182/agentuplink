@@ -339,7 +339,12 @@ impl Machine {
         };
         match tokio::task::spawn_blocking(redeem).await {
             Ok(Ok(Some(_))) => Ok(app),
-            Ok(Ok(None)) => Err(Refusal::InviteInvalid),
+            // Another connection of the same app may have used it meanwhile.
+            Ok(Ok(None)) => match self.approved(app).await {
+                Ok(true) => Ok(app),
+                Ok(false) => Err(Refusal::InviteInvalid),
+                Err(_) => Err(Refusal::Unavailable),
+            },
             _ => Err(Refusal::Unavailable),
         }
     }

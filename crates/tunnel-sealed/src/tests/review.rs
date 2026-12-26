@@ -89,6 +89,40 @@ async fn an_approval_is_announced_after_a_restart() {
     assert_eq!(that_counts(&home).await.1.load(Ordering::SeqCst), 0);
 }
 
+/// An app that lost its connection while its invite was being used comes back
+/// at once.  Whichever of the two uses it, the other is the same app.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_app_is_not_told_that_it_used_its_own_invite() {
+    let mut rounds = tokio::task::JoinSet::new();
+    for round in 0..200 {
+        rounds.spawn(async move {
+            let home = Home::new().await;
+            let (invite, key) = (home.invite(), AppKey::generate().unwrap());
+            let come = |after, key| {
+                let (home, invite) = (&home, &invite);
+                async move {
+                    tokio::time::sleep(Duration::from_micros(after)).await;
+                    let (app, end) = duplex(1 << 16);
+                    home.serve(end);
+                    let mut http = open(app, invite.machine, key, Some(invite)).await.unwrap();
+                    let answer = ask(&mut http, "").await.map(drop).ok();
+                    answer.ok_or_else(|| http.refusal())
+                }
+            };
+            let (first, again) = tokio::join!(come(0, &key), come(round * 50, &key));
+            assert_eq!((first, again), (Ok(()), Ok(())), "{round}");
+            // Another app gets nothing from it.
+            let other = AppKey::generate().unwrap();
+            let refused = Err(Some(Refusal::InviteInvalid));
+            assert_eq!(come(0, &other).await, refused);
+            assert!(!home.store.is_approved(other.id()).unwrap());
+        });
+    }
+    while let Some(round) = rounds.join_next().await {
+        round.unwrap();
+    }
+}
+
 /// What each of a crowd does before it waits.
 #[derive(Clone, Copy, Debug)]
 enum Stranger {
