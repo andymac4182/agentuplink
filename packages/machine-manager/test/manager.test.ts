@@ -2,11 +2,13 @@
 
 import assert from 'node:assert/strict';
 import { type TestContext, describe, it } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import { createClient } from '@redis/client';
 
 import { MachinesError, type MachinesErrorCode, RedisStore } from '../src/index.ts';
-import { DAY, MINUTE, REDIS_URL, World } from './support.ts';
+import type { Customer } from '../src/store.ts';
+import { DAY, MINUTE, REDIS_URL, SETTINGS, World } from './support.ts';
 
 const refused = (code: MachinesErrorCode, details: object = {}) => (error: unknown): boolean => {
   assert.ok(error instanceof MachinesError, String(error));
@@ -994,6 +996,42 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     const { provider } = await w.store.customer('new');
     assert.throws(() => w.vault.open('acme', 'fake', provider?.sealedKey ?? ''));
     await assert.rejects(w.manager.removeProvider(admin), refused('machines_exist', { machines: 1 }));
+  });
+
+  it('loses nothing that one admin writes while another one does', async (t) => {
+    const w = await world(t);
+    const admin = w.admin();
+    const change = (key: string) => w.manager.changeProvider(admin, { driver: 'fake', key });
+    const { promise, resolve } = Promise.withResolvers<void>();
+    w.provider.slow = { key: 'good-new-key', until: promise };
+    // The provider takes its time to answer, and the settings change meanwhile.
+    const slow = change('good-new-key');
+    await sleep(20);
+    await w.manager.changeSettings(admin, { ...SETTINGS, idleMinutes: 77 });
+    resolve();
+    await slow;
+    const customer = await w.store.customer('acme');
+    assert.equal(customer.settings?.idleMinutes, 77);
+    assert.equal(w.vault.open('acme', 'fake', customer.provider?.sealedKey ?? ''), 'good-new-key');
+
+    // A key that was taken away meanwhile does not come back.
+    const again = Promise.withResolvers<void>();
+    w.provider.slow = { key: 'good-late-key', until: again.promise };
+    const late = change('good-late-key');
+    await sleep(20);
+    await w.manager.removeProvider(admin);
+    again.resolve();
+    await assert.rejects(late, refused('changed'));
+    assert.equal((await w.store.customer('acme')).provider, undefined);
+
+    // Many at once, from two managers.
+    const other = await RedisStore.connect(REDIS_URL ?? '', w.namespace, () => {});
+    t.after(() => other.close());
+    await Promise.all(Array.from({ length: 20 }, async (_, at) => {
+      const store = at % 2 === 0 ? w.store : other;
+      await store.changeCustomer('acme', (found) => ({ ...found, [`x${at}`]: 1 } as Customer));
+    }));
+    assert.equal(Object.keys(await w.store.customer('acme')).filter((it) => it.startsWith('x')).length, 20);
   });
 
   it('lets no customer’s slow provider hold up another', async (t) => {
