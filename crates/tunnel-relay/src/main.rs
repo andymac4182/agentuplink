@@ -9,6 +9,7 @@ mod demo_certificate;
 #[cfg(unix)]
 mod demo_enrollment;
 
+use chrono::Utc;
 use std::{
     env,
     error::Error,
@@ -1543,6 +1544,7 @@ fn continuity_stage(error: &tunnel_catalog::CatalogError) -> String {
 /// recovery.  It never exits the relay: while Redis is refused, requests
 /// fail closed as they would without it.
 async fn restart_continuity_loop(catalog: RedisCatalog, interval: Duration) {
+    let now = || Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The first tick completes at once; startup already wrote a token.
@@ -1568,19 +1570,26 @@ async fn restart_continuity_loop(catalog: RedisCatalog, interval: Duration) {
         if current != rebinds {
             rebinds = current;
             eprintln!(
-                "tunnel-relay: Redis authority restarted; namespace re-bound to the new Redis run: rebinds={current}"
+                "tunnel-relay: Redis authority restarted; namespace re-bound to the new Redis run: rebinds={current} at={}",
+                now()
             );
         }
         match result {
             Ok(()) => {
                 if failing.take().is_some() {
-                    eprintln!("tunnel-relay: Redis authority continuity restored");
+                    eprintln!(
+                        "tunnel-relay: Redis authority continuity restored at={}",
+                        now()
+                    );
                 }
             }
             Err(error) => {
                 let line = continuity_stage(&error);
                 if failing.as_deref() != Some(line.as_str()) {
-                    eprintln!("tunnel-relay: Redis authority continuity check failed; {line}");
+                    eprintln!(
+                        "tunnel-relay: Redis authority continuity check failed; {line} at={}",
+                        now()
+                    );
                     failing = Some(line);
                 }
             }
