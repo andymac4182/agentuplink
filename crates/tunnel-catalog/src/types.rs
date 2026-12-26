@@ -300,7 +300,9 @@ pub enum ServiceRead {
 }
 
 /// An indexed device and its grant read in the same operation as the
-/// consumer. They retain the ordinary visibility and grant semantics.
+/// consumer. They retain the ordinary visibility and grant semantics. With a
+/// live grant the device lists the requested service alone, so its
+/// `services` and `grant_revision` say nothing about its other services.
 #[derive(Debug)]
 pub struct DeviceService {
     pub device_id: DeviceId,

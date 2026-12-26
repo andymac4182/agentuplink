@@ -34,6 +34,7 @@ mod device_changes;
 mod fleet_fixture;
 mod group_rebuild;
 mod lane;
+mod once;
 mod recovery;
 mod recovery_fleet;
 mod recovery_scanner;
@@ -6028,7 +6029,7 @@ mod tests {
             ),
             (
                 &*super::service_owners::DEVICE_SCRIPT,
-                super::service_owners::DEVICE_SOURCE.as_str(),
+                super::service_owners::DEVICE_ONCE_SOURCE.as_str(),
             ),
             (&*super::LIST_DEVICES_SCRIPT, super::SCRIPT_LIST_DEVICES),
             (&*super::CURRENT_OWNER_SCRIPT, super::SCRIPT_CURRENT_OWNER),
