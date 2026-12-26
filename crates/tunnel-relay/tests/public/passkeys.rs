@@ -249,12 +249,12 @@ impl Phone {
         submit(tenant, cookie, "/oauth/passkey", &form).await
     }
 
-    async fn tries(&mut self, tenant: &Tenant<'_>) -> Answer {
+    pub async fn tries(&mut self, tenant: &Tenant<'_>) -> Answer {
         let (attempt, page) = Attempt::begin_here(tenant, WEB).await;
         self.answer(tenant, &attempt.cookie, &page).await
     }
 
-    async fn signs_in(
+    pub async fn signs_in(
         &mut self,
         tenant: &Tenant<'_>,
         client: (&'static str, &'static str),
@@ -295,6 +295,7 @@ async fn invite(deployment: &Deployment, label: &str, person: &str) -> String {
     invited.expect("an invitation")
 }
 
+/// A tenant's file with passkeys alone.
 pub fn file(label: &str) -> String {
     format!(
         "label = \"{label}\"\nname = \"The {label} server\"\n\
@@ -310,7 +311,7 @@ async fn with_passkeys(labels: &[&str]) -> Deployment {
     deployment
 }
 
-fn is_consent(answer: &Answer) -> bool {
+pub fn is_consent(answer: &Answer) -> bool {
     answer.status == StatusCode::OK && answer.text().contains("action=\"/oauth/consent\"")
 }
 

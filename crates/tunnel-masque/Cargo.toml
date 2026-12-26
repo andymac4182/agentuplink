@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+aws-lc-rs = "1.20.0"
 bytes = "1.12.2"
 futures-util = { version = "0.3.34", features = ["sink", "std"] }
 h3 = { version = "0.0.9", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
@@ -16,6 +17,8 @@ http = "1.6.0"
 h2 = "0.4.21"
 tokio-rustls.workspace = true
 quinn.workspace = true
+# The generator of connection IDs that a restarted listener knows again.
+quinn-proto = { version = "0.11", default-features = false }
 rustls.workspace = true
 socket2 = "0.6.7"
 thiserror = "2.0.21"

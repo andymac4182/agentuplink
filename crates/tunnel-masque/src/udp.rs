@@ -2,18 +2,20 @@
 //! the relay peer transport, every other relay's traffic), and
 //! the kernel drops what does not fit while its reader is busy.
 
+use aws_lc_rs::hmac;
 use futures_util::task::AtomicWaker;
+use quinn_proto::{ConnectionId, ConnectionIdGenerator, InvalidCid};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use std::{
-    io,
+    fmt, io,
     net::SocketAddr,
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll, ready},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 
@@ -35,13 +37,137 @@ pub fn grow_udp_buffers(socket: &std::net::UdpSocket) {
     }
 }
 
+/// What a listener needs to tell devices that its predecessor's connections
+/// are gone (RFC 9000, section 10.3).  UDP says nothing when a process ends,
+/// so without it a device waits for its own timeout.
+///
+/// Whoever knows it can end any connection of the listener.  Two listeners
+/// that run at the same time must not share it: a packet that reaches the
+/// wrong one would end a live connection.
+#[derive(Clone)]
+pub struct RestartSecret(hmac::Key);
+
+impl RestartSecret {
+    /// Derive it from a secret that outlives the process, such as the
+    /// listener's private key, and what names this listener among others.
+    #[must_use]
+    pub fn derive(secret: &[u8], listener: &[u8]) -> Self {
+        let mut context = hmac::Context::with_key(&hmac::Key::new(hmac::HMAC_SHA256, secret));
+        context.update(b"agentuplink MASQUE restart v1\0");
+        context.update(listener);
+        Self(hmac::Key::new(hmac::HMAC_SHA256, context.sign().as_ref()))
+    }
+
+    fn part(&self, name: &[u8]) -> hmac::Tag {
+        hmac::sign(&self.0, name)
+    }
+}
+
+impl fmt::Debug for RestartSecret {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("RestartSecret(..)")
+    }
+}
+
+/// How many of these answers a listener gives at once, and how many a second
+/// after that.  All devices of a full relay ask within a few seconds.  Each
+/// answer is smaller than the packet it answers, so whoever asks in another's
+/// name sends that other less than it could itself.
+const RESETS_AT_ONCE: u64 = 16_384;
+const RESETS_A_SECOND: u64 = 8_192;
+
+/// A name is this many random bytes and as many that prove them.
+///
+/// Quinn's own generator has three random bytes.  A restarted listener soon
+/// has so many connections that one of them has the name of an old one, about
+/// one in 2,000 of a full relay's.  It then gets that device's packets, drops
+/// them, and the device hears nothing.
+const ID_PART: usize = 6;
+
+/// Names connections so that the next process knows them for its own, and
+/// lets through no more unknown ones than may be answered.  Quinn asks
+/// `validate` only of a packet that it would answer with a reset.  Its own
+/// limit is one length of time between two answers, which drops nearly all of
+/// a burst.
+struct AnsweredIds {
+    ids: hmac::Key,
+    since: Instant,
+    /// When the allowance is whole again, in nanoseconds after `since`.
+    whole_at: AtomicU64,
+}
+
+impl AnsweredIds {
+    fn new(ids: hmac::Key) -> Self {
+        Self {
+            ids,
+            since: Instant::now(),
+            whole_at: AtomicU64::new(0),
+        }
+    }
+
+    fn may_answer(&self, now: Instant) -> bool {
+        const EACH: u64 = 1_000_000_000 / RESETS_A_SECOND;
+        let now = u64::try_from((now - self.since).as_nanos()).unwrap_or(u64::MAX);
+        self.whole_at
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |whole_at| {
+                let whole_at = whole_at.max(now).saturating_add(EACH);
+                (whole_at - now <= RESETS_AT_ONCE * EACH).then_some(whole_at)
+            })
+            .is_ok()
+    }
+}
+
+impl ConnectionIdGenerator for AnsweredIds {
+    fn generate_cid(&mut self) -> ConnectionId {
+        let mut id = [0; 2 * ID_PART];
+        let (random, proof) = id.split_at_mut(ID_PART);
+        aws_lc_rs::rand::fill(random).expect("the system has random bytes");
+        proof.copy_from_slice(&hmac::sign(&self.ids, random).as_ref()[..ID_PART]);
+        ConnectionId::new(&id)
+    }
+
+    fn validate(&self, cid: &ConnectionId) -> Result<(), InvalidCid> {
+        let (random, proof) = cid.split_at_checked(ID_PART).ok_or(InvalidCid)?;
+        let own = hmac::sign(&self.ids, random).as_ref()[..ID_PART] == *proof;
+        // Nothing secret hangs on the time this takes: whoever finds a name
+        // can only use up the allowance, as with one that was given to it.
+        (own && self.may_answer(Instant::now()))
+            .then_some(())
+            .ok_or(InvalidCid)
+    }
+
+    fn cid_len(&self) -> usize {
+        2 * ID_PART
+    }
+
+    fn cid_lifetime(&self) -> Option<Duration> {
+        None
+    }
+}
+
+fn endpoint_config(restart: Option<&RestartSecret>) -> quinn::EndpointConfig {
+    let Some(secret) = restart else {
+        return quinn::EndpointConfig::default();
+    };
+    let reset = hmac::Key::new(hmac::HMAC_SHA256, secret.part(b"reset").as_ref());
+    // The relay knows a connection ID of its own by a hash with this key, and
+    // answers no other.
+    let ids = hmac::Key::new(hmac::HMAC_SHA256, secret.part(b"connection id").as_ref());
+    let mut config = quinn::EndpointConfig::new(Arc::new(reset));
+    config
+        .cid_generator(move || Box::new(AnsweredIds::new(ids.clone())))
+        .min_reset_interval(Duration::ZERO);
+    config
+}
+
 fn endpoint(
     socket: std::net::UdpSocket,
     server: Option<quinn::ServerConfig>,
+    restart: Option<&RestartSecret>,
     runtime: Arc<dyn quinn::Runtime>,
 ) -> io::Result<quinn::Endpoint> {
     grow_udp_buffers(&socket);
-    quinn::Endpoint::new(quinn::EndpointConfig::default(), server, socket, runtime)
+    quinn::Endpoint::new(endpoint_config(restart), server, socket, runtime)
 }
 
 /// Like the socket of [`quinn::Endpoint::client`], dual-stack for IPv6.
@@ -57,12 +183,21 @@ pub(crate) fn client_socket(addr: SocketAddr) -> io::Result<std::net::UdpSocket>
 }
 
 pub(crate) fn client(addr: SocketAddr) -> io::Result<quinn::Endpoint> {
-    endpoint(client_socket(addr)?, None, Arc::new(quinn::TokioRuntime))
+    endpoint(
+        client_socket(addr)?,
+        None,
+        None,
+        Arc::new(quinn::TokioRuntime),
+    )
 }
 
-pub(crate) fn server(config: quinn::ServerConfig, addr: SocketAddr) -> io::Result<quinn::Endpoint> {
+pub(crate) fn server(
+    config: quinn::ServerConfig,
+    addr: SocketAddr,
+    restart: Option<&RestartSecret>,
+) -> io::Result<quinn::Endpoint> {
     let socket = std::net::UdpSocket::bind(addr)?;
-    endpoint(socket, Some(config), Arc::new(OwnThread::start()?))
+    endpoint(socket, Some(config), restart, Arc::new(OwnThread::start()?))
 }
 
 /// Reads a listener's one socket on a thread of its own.
@@ -73,6 +208,12 @@ pub(crate) fn server(config: quinn::ServerConfig, addr: SocketAddr) -> io::Resul
 ///
 /// The thread ends with the endpoint, which is when its last connection has
 /// drained, or with the runtime that the endpoint was made on.
+///
+/// If it ends before, nothing reads. After an error of the socket Quinn then
+/// has no more connections to accept, so the listener ends and the relay with
+/// it. A panic while it reads aborts the process: it leaves the endpoint's lock
+/// poisoned, and Quinn panics on that once more while it cleans up. Neither
+/// leaves a relay that is quiet and says it is ready.
 #[derive(Debug)]
 struct OwnThread {
     reads: AtomicBool,
@@ -231,7 +372,7 @@ impl quinn::AsyncUdpSocket for Paced {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::time::{sleep, timeout};
@@ -259,7 +400,7 @@ mod tests {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let own = OwnThread::start().unwrap();
         let ahead = own.ahead.clone();
-        let listener = endpoint(socket, Some(server), Arc::new(own)).unwrap();
+        let listener = endpoint(socket, Some(server), None, Arc::new(own)).unwrap();
         let mut dialler = super::client("127.0.0.1:0".parse().unwrap()).unwrap();
         dialler.set_default_client_config(client);
         (listener, ahead, dialler)
@@ -349,6 +490,76 @@ mod tests {
         }
     }
 
+    /// A socket that works until it is told how to end its reader.
+    #[derive(Debug)]
+    pub(crate) struct Breaking {
+        socket: Arc<dyn quinn::AsyncUdpSocket>,
+        how: std::sync::OnceLock<End>,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) enum End {
+        Error,
+        Panic,
+    }
+
+    impl Breaking {
+        pub(crate) fn end(&self, how: End) {
+            self.how.set(how).unwrap();
+            // It looks when something comes in.
+            let wake = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            wake.send_to(b"now", self.socket.local_addr().unwrap())
+                .unwrap();
+        }
+    }
+
+    impl quinn::AsyncUdpSocket for Breaking {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+            self.socket.clone().create_io_poller()
+        }
+
+        fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> io::Result<()> {
+            self.socket.try_send(transmit)
+        }
+
+        fn poll_recv(
+            &self,
+            context: &mut Context<'_>,
+            bufs: &mut [io::IoSliceMut<'_>],
+            meta: &mut [quinn::udp::RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            match self.how.get() {
+                Some(End::Error) => Poll::Ready(Err(io::Error::other("the socket is gone"))),
+                Some(End::Panic) => panic!("the reader dies"),
+                None => self.socket.poll_recv(context, bufs, meta),
+            }
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            self.socket.local_addr()
+        }
+    }
+
+    /// A listener as the relay has it, whose reader can be made to die, and a
+    /// client's configuration for it.
+    pub(crate) fn breaking() -> (quinn::Endpoint, Arc<Breaking>, quinn::ClientConfig) {
+        let (server, client) = configs();
+        let own = OwnThread::start().unwrap();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = Arc::new(Breaking {
+            socket: quinn::Runtime::wrap_udp_socket(&own, socket).unwrap(),
+            how: std::sync::OnceLock::new(),
+        });
+        let listener = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            Some(server),
+            socket.clone(),
+            Arc::new(own),
+        )
+        .unwrap();
+        (listener, socket, client)
+    }
+
     /// Has 64 KiB more at every turn, as under a flood.
     #[derive(Debug)]
     struct Flooded;
@@ -417,6 +628,46 @@ mod tests {
             }
             assert_eq!(ahead.bytes.load(Ordering::Acquire), FLOOD);
         }
+    }
+
+    fn key(byte: u8) -> hmac::Key {
+        hmac::Key::new(hmac::HMAC_SHA256, &[byte])
+    }
+
+    /// A packet for an old connection must not reach a new one instead.
+    #[test]
+    fn a_restarted_relay_gives_no_name_a_second_time() {
+        let names = || {
+            let mut ids = AnsweredIds::new(key(7));
+            let names: std::collections::HashSet<_> =
+                (0..50_000).map(|_| ids.generate_cid()).collect();
+            assert_eq!(names.len(), 50_000);
+            assert!(names.iter().take(100).all(|id| ids.validate(id).is_ok()));
+            names
+        };
+        assert!(names().is_disjoint(&names()));
+    }
+
+    #[test]
+    fn a_full_relay_is_answered_at_once_and_a_flood_is_not() {
+        let mut ids = AnsweredIds::new(key(7));
+        let own = ids.generate_cid();
+        let stranger = AnsweredIds::new(key(8)).generate_cid();
+        // Another relay's names cost none of the allowance.
+        for _ in 0..2 * RESETS_AT_ONCE {
+            assert!(ids.validate(&stranger).is_err());
+        }
+        let at = |seconds| ids.since + Duration::from_secs(seconds);
+        let answered = |now| {
+            (0..4 * RESETS_AT_ONCE)
+                .filter(|_| ids.may_answer(now))
+                .count() as u64
+        };
+        assert_eq!(answered(at(1)), RESETS_AT_ONCE);
+        assert_eq!(answered(at(2)), RESETS_A_SECOND);
+        // Quiet time saves up no more than one burst.
+        assert_eq!(answered(at(3_600)), RESETS_AT_ONCE);
+        assert!(ids.validate(&own).is_err());
     }
 
     #[test]
