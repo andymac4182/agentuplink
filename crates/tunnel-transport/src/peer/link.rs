@@ -221,6 +221,8 @@ struct Shared {
     window: AtomicUsize,
     /// How much this side takes of a call before it was read.
     takes: usize,
+    /// The largest piece of a body that a reader here accepts.
+    largest: usize,
     /// The peer takes no new calls.
     leaving: AtomicBool,
 }
@@ -272,6 +274,7 @@ fn halves(id: u32, call: Arc<Call>, shared: &Arc<Shared>) -> (Tx, Rx) {
             call,
             shared: shared.clone(),
             read: 0,
+            rest: Bytes::new(),
             ended: false,
         },
     )
@@ -387,6 +390,8 @@ pub(super) struct Rx {
     shared: Arc<Shared>,
     /// Bytes read since the last credit for the peer.
     read: usize,
+    /// What is left of a frame that is larger than a reader here accepts.
+    rest: Bytes,
     ended: bool,
 }
 
@@ -422,18 +427,28 @@ impl Rx {
     }
 
     pub(super) async fn receive(&mut self) -> Result<Option<Bytes>, PeerTransportError> {
+        let largest = self.shared.largest;
+        if !self.rest.is_empty() {
+            return Ok(Some(self.rest.split_to(self.rest.len().min(largest))));
+        }
         if self.ended {
             return Ok(None);
         }
         match self.next().await {
-            In::Data(bytes) => {
+            In::Data(mut bytes) => {
                 self.read += bytes.len();
                 // Give credit back in halves of the window, so that a steady
                 // reader sends little and never lets the sender run dry.
                 if self.read >= self.shared.takes / 2 {
-                    let bytes = u32::try_from(self.read).unwrap_or(u32::MAX);
+                    let credit = u32::try_from(self.read).unwrap_or(u32::MAX);
                     self.read = 0;
-                    let _ = self.shared.out.send(Out::Credit { id: self.id, bytes });
+                    let _ = self.shared.out.send(Out::Credit {
+                        id: self.id,
+                        bytes: credit,
+                    });
+                }
+                if bytes.len() > largest {
+                    self.rest = bytes.split_off(largest);
                 }
                 Ok(Some(bytes))
             }
@@ -634,6 +649,8 @@ pub(super) struct Bounds {
     pub(super) calls: usize,
     /// Body bytes of one call that this side takes before they were read.
     pub(super) window: usize,
+    /// The largest piece of a body that a reader accepts.
+    pub(super) largest: usize,
     /// After how long without a word to ask for a sign of life.
     pub(super) interval: Duration,
     /// After how long without one the peer is gone.
@@ -694,6 +711,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Connection<T> {
                 free,
                 window: AtomicUsize::new(FIRST_WINDOW),
                 takes: bounds.window,
+                largest: bounds.largest,
                 leaving: AtomicBool::new(false),
             }),
             wanted,

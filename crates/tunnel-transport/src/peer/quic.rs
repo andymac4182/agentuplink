@@ -89,40 +89,22 @@ fn unreadable(_: head::BadHead) -> PeerTransportError {
     PeerTransportError::H3("a head that cannot be read".to_owned())
 }
 
-/// The half that sends. The head waits for the first bytes of the body, so
-/// both leave in one packet.
+/// The half that sends.
 pub(super) struct Tx {
     stream: quinn::SendStream,
-    head: Option<Bytes>,
     ended: bool,
 }
 
 impl Tx {
-    async fn flush(&mut self) -> Result<(), PeerTransportError> {
-        if let Some(head) = self.head.take() {
-            self.stream.write_chunk(head).await.map_err(write_error)?;
-        }
-        Ok(())
-    }
-
     pub(super) async fn answer(&mut self, answer: &Response<()>) -> Result<(), PeerTransportError> {
-        self.head = Some(framed(head::encode_answer(answer))?);
-        self.flush().await
+        self.send(framed(head::encode_answer(answer))?).await
     }
 
     pub(super) async fn send(&mut self, chunk: Bytes) -> Result<(), PeerTransportError> {
-        match self.head.take() {
-            Some(head) => self
-                .stream
-                .write_all_chunks(&mut [head, chunk])
-                .await
-                .map_err(write_error),
-            None => self.stream.write_chunk(chunk).await.map_err(write_error),
-        }
+        self.stream.write_chunk(chunk).await.map_err(write_error)
     }
 
     pub(super) async fn finish(&mut self) -> Result<(), PeerTransportError> {
-        self.flush().await?;
         self.ended = true;
         self.stream
             .finish()
@@ -148,15 +130,28 @@ impl Drop for Tx {
 pub(super) struct Rx {
     stream: quinn::RecvStream,
     largest: usize,
+    /// What was read beyond the largest piece a reader accepts.
+    rest: Bytes,
 }
 
 impl Rx {
+    const fn new(stream: quinn::RecvStream, largest: usize) -> Self {
+        Self {
+            stream,
+            largest,
+            rest: Bytes::new(),
+        }
+    }
+
     pub(super) async fn answer(&mut self) -> Result<Response<()>, PeerTransportError> {
         let head = read_head(&mut self.stream).await?;
         head::decode_answer(&head).map_err(unreadable)
     }
 
     pub(super) async fn receive(&mut self) -> Result<Option<Bytes>, PeerTransportError> {
+        if !self.rest.is_empty() {
+            return Ok(Some(self.piece()));
+        }
         // A packet holds little of a large body. Take all that is there at
         // once, so that whoever reads wakes once for it.
         let mut parts: [Bytes; 32] = std::array::from_fn(|_| Bytes::new());
@@ -174,7 +169,12 @@ impl Rx {
         for part in &parts[..count] {
             whole.put_slice(part);
         }
-        Ok(Some(whole.freeze()))
+        self.rest = whole.freeze();
+        Ok(Some(self.piece()))
+    }
+
+    fn piece(&mut self) -> Bytes {
+        self.rest.split_to(self.rest.len().min(self.largest))
     }
 
     pub(super) fn stop(&mut self, code: u32) {
@@ -209,13 +209,14 @@ impl Opener {
             .open_bi()
             .await
             .map_err(|error| PeerTransportError::Quic(error.to_string()))?;
-        let tx = Tx {
+        // At once, because the caller may wait for an answer before it sends.
+        // A body that follows soon still shares its packet.
+        let mut tx = Tx {
             stream: send,
-            head: Some(head),
             ended: false,
         };
-        let largest = self.largest;
-        Ok((tx, Rx { stream, largest }))
+        tx.send(head).await?;
+        Ok((tx, Rx::new(stream, self.largest)))
     }
 
     /// Whether the peer has said that it takes no more calls.
@@ -293,12 +294,11 @@ pub(super) async fn accept(
 ) -> Result<(Request<()>, Tx, Rx), PeerTransportError> {
     let tx = Tx {
         stream: send,
-        head: None,
         ended: false,
     };
     let head = read_head(&mut stream).await?;
     let request = head::decode_request(&head).map_err(unreadable)?;
-    Ok((request, tx, Rx { stream, largest }))
+    Ok((request, tx, Rx::new(stream, largest)))
 }
 
 pub(super) fn refuse(mut send: quinn::SendStream, mut receive: quinn::RecvStream, code: u32) {

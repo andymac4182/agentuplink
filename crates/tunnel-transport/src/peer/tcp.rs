@@ -1069,6 +1069,7 @@ fn call_bounds(limits: &PeerTransportLimits) -> link::Bounds {
     link::Bounds {
         calls: limits.max_streams_per_connection,
         window: limits.stream_window_bytes.max(64 * 1024),
+        largest: limits.max_chunk_bytes,
         interval: limits.effective_keep_alive_interval(),
         liveness: limits.effective_liveness_timeout(),
     }

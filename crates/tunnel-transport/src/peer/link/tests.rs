@@ -5,6 +5,7 @@ type Pipe = tokio::io::DuplexStream;
 const BOUNDS: Bounds = Bounds {
     calls: 128,
     window: 256 * 1024,
+    largest: 64 * 1024,
     interval: Duration::from_secs(5),
     liveness: Duration::from_secs(15),
 };
