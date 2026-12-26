@@ -2139,7 +2139,10 @@ async fn redis_pinned_service_lookup_preserves_indices_grant_and_tenant() {
     );
     let started = Utc::now();
     let pin = read(device, service, started).await;
-    assert_eq!(pin.device.unwrap().services.len(), 2);
+    // The device is listed with the service that was asked for (M6-C952).
+    let listed = pin.device.unwrap().services;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].service_id, service);
     let grant = pin.grant.unwrap();
     assert_eq!(
         (
