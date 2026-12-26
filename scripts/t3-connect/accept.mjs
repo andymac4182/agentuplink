@@ -21,12 +21,12 @@ import * as http from "node:http";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import * as readline from "node:readline";
 import { parseArgs, promisify } from "node:util";
 
 import { Deployed } from "./deployed.mjs";
 import { delay, T3Host, until } from "./host.mjs";
 import { limits, shortSessions } from "./limits.mjs";
+import { OpenApp } from "./open-app.mjs";
 import { listen, Stack } from "./stack.mjs";
 
 const run = promisify(execFile);
@@ -164,92 +164,6 @@ class Wire {
   }
 }
 
-/** An app that a person has open. */
-class App {
-  #next = 1;
-  #answers = new Map();
-  #values = new Map();
-
-  constructor(host) {
-    this.host = host;
-  }
-
-  async open() {
-    this.close();
-    const command = this.host.clientCommand("stay", this.host.environmentId);
-    const child = spawn(process.execPath, command, { env: this.host.environment() });
-    this.child = child;
-    this.closed = null;
-    let errors = "";
-    let open = false;
-    child.stderr.on("data", (text) => (errors += text));
-    // It may end while something is said to it.
-    child.stdin.on("error", () => {});
-    readline.createInterface({ input: child.stdout }).on("line", (line) => {
-      const said = JSON.parse(line);
-      if (said.open) open = true;
-      else if ("closed" in said) this.closed ??= { ...said, at: performance.now() };
-      else if ("value" in said) this.#values.get(said.id)?.push(said.value);
-      else this.#answers.set(said.id, said);
-    });
-    const ended = () => {
-      if (this.child === child) this.closed ??= { ended: errors.slice(-2000) };
-    };
-    child.once("exit", ended);
-    await until("the app opens", 30, () => {
-      if (this.closed) open = "never";
-      return open;
-    });
-    if (open === "never") throw new Error(`the app did not open: ${JSON.stringify(this.closed)}`);
-  }
-
-  close() {
-    this.child?.kill("SIGKILL");
-    this.child = null;
-  }
-
-  #say(request) {
-    const id = this.#next++;
-    this.#values.set(id, []);
-    this.child.stdin.write(`${JSON.stringify({ id, ...request })}\n`);
-    return id;
-  }
-
-  async #answer(id, what, seconds) {
-    const answer = await until(what, seconds, () => this.#answers.get(id) ?? this.closed, 5);
-    if (answer === this.closed) throw new Error(`${what}: the app was closed`);
-    return { ...answer, values: this.#values.get(id) };
-  }
-
-  async call(tag, payload = {}) {
-    const answer = await this.#answer(this.#say({ tag, payload }), tag, 120);
-    assert.ok("ok" in answer, `${tag}: ${JSON.stringify(answer)}`);
-    return answer.ok;
-  }
-
-  /** The values so far of a subscription that goes on. */
-  subscribe(tag, payload) {
-    return this.#values.get(this.#say({ tag, payload }));
-  }
-
-  async upload(url, size) {
-    return await this.#answer(this.#say({ upload: size, url }), "the upload", 120);
-  }
-
-  /** A page of a web server on the machine, as T3 Code's preview gets it. */
-  async preview(port, page) {
-    const answer = await this.#answer(this.#say({ preview: port, path: page }), "the preview", 120);
-    assert.ok("ok" in answer, answer.failed);
-    return answer.ok;
-  }
-
-  async history(thread, cursor) {
-    const answer = await this.#answer(this.#say({ history: thread, cursor }), "the history", 120);
-    assert.ok("ok" in answer, answer.failed);
-    return answer.values;
-  }
-}
-
 /** A person: an invitation, a machine with its own network, and an app. */
 class Person extends T3Host {
   constructor(name, stack) {
@@ -257,7 +171,7 @@ class Person extends T3Host {
     fs.mkdirSync(home);
     super({ t3code, stack, directory: home });
     this.name = name;
-    this.app = new App(this);
+    this.app = new OpenApp(this);
   }
 
   async plugIn() {
@@ -414,7 +328,7 @@ class Person extends T3Host {
   /** Many apps at once, whose terminals answer while large files go up. */
   async crowd(count) {
     await this.app.open();
-    const apps = Array.from({ length: count }, () => new App(this));
+    const apps = Array.from({ length: count }, () => new OpenApp(this));
     try {
       await Promise.all(apps.map((app) => app.open()));
       const terminals = await Promise.all(
@@ -462,18 +376,18 @@ class Person extends T3Host {
       const all = end + JSON.stringify(await app.history(threadId, cursor));
       assert.equal(new Set(all.match(/message-\d+ /g)).size, 200);
     };
-    const uploader = new App(this);
+    const uploader = new OpenApp(this);
     const sends = async (size) => {
       const file = { type: "file", name: "large.bin", mimeType: "application/octet-stream", sizeBytes: size };
       const { relativeUrl } = await uploader.call("attachments.createUploadUrl", file);
       return (await uploader.upload(relativeUrl, size)).status;
     };
-    const apps = Array.from({ length: count }, () => new App(this));
+    const apps = Array.from({ length: count }, () => new OpenApp(this));
     const page = Buffer.from(Array.from({ length: 160_000 }, (_, at) => `line ${at} of a page that is previewed\n`).join(""));
     const server = http.createServer((_, response) => response.end(page));
     const port = await listen(server);
     const digest = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
-    const viewers = [new App(this), new App(this)];
+    const viewers = [new OpenApp(this), new OpenApp(this)];
     const wrong = [];
     /** A cut connection leaves the beginning of a page, and nothing else. */
     const views = async (app) => {
@@ -844,7 +758,7 @@ try {
     await step("12 apps, each with its own terminal, stay quick beside three uploads of 50 MiB", () => one.crowd(12));
     await step("the relay restarts while an upload is on its way", async () => {
       await one.app.open();
-      const sending = new App(one);
+      const sending = new OpenApp(one);
       await sending.open();
       let arrived = 0;
       const file = { type: "file", name: "large.bin", mimeType: "application/octet-stream", sizeBytes: 50 * MIB };

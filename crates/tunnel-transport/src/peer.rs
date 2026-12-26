@@ -2957,6 +2957,9 @@ enum Checkout {
         lane: u16,
         /// The caller's own, back to it.
         place: Option<lanes::Kept>,
+        /// The pooled connection still works, but its peer has said that it
+        /// closes and takes no more requests.
+        peer_closes: bool,
         turn: DialTurn,
     },
 }
@@ -3358,6 +3361,7 @@ impl PeerPool {
                 ConnectionHandleLease::checkout(&connection.uses, &connection.handles)
                     .map(|lease| (connection.clone(), lease, peer_closes))
             });
+        let mut replaces_closing = false;
         let previous = match usable {
             Some((connection, lease, peer_closes)) => {
                 // Same local identity: reuse.  A superseded local identity, or
@@ -3392,6 +3396,7 @@ impl PeerPool {
                     return Served::Reused;
                 }
                 self.remove(destination);
+                replaces_closing = peer_closes;
                 None
             }
             // An unusable pooled connection is replaced: the turn holder
@@ -3405,6 +3410,7 @@ impl PeerPool {
             begin_with: self.choices.begin_with(destination),
             lane: destination.lane,
             place,
+            peer_closes: replaces_closing,
             turn: DialTurn { outcome },
         })) {
             Ok(()) => Served::TurnGranted(turn_ended),
@@ -3933,29 +3939,39 @@ impl PeerClient {
         let checkout = with_checkout_deadline(&self.cancel, deadline, checkout)
             .await?
             .map_err(|_| PeerTransportError::Cancelled)??;
-        let (previous, local_generation, begin_with, lane, place, turn) = match checkout {
-            Checkout::Reuse {
-                handle,
-                try_earlier,
-                further,
-            } => {
-                if let Some(lane) = further {
-                    self.dial_ahead(destination.on_lane(lane));
+        let (previous, local_generation, begin_with, lane, place, peer_closes, turn) =
+            match checkout {
+                Checkout::Reuse {
+                    handle,
+                    try_earlier,
+                    further,
+                } => {
+                    if let Some(lane) = further {
+                        self.dial_ahead(destination.on_lane(lane));
+                    }
+                    if try_earlier {
+                        self.try_earlier_carriers(&handle.inner);
+                    }
+                    return Ok(handle);
                 }
-                if try_earlier {
-                    self.try_earlier_carriers(&handle.inner);
-                }
-                return Ok(handle);
-            }
-            Checkout::Dial {
-                previous,
-                local_generation,
-                begin_with,
-                lane,
-                place,
-                turn,
-            } => (previous, local_generation, begin_with, lane, place, turn),
-        };
+                Checkout::Dial {
+                    previous,
+                    local_generation,
+                    begin_with,
+                    lane,
+                    place,
+                    peer_closes,
+                    turn,
+                } => (
+                    previous,
+                    local_generation,
+                    begin_with,
+                    lane,
+                    place,
+                    peer_closes,
+                    turn,
+                ),
+            };
         // An error below drops `turn`, which ends it as a failed dial.
         if let Some(previous) = previous {
             // How the predecessor ended says nothing about this dial: one
@@ -3972,7 +3988,20 @@ impl PeerClient {
                 deadline,
                 &order,
             )
-            .await?;
+            .await
+            .map_err(|error| match error {
+                // Nobody has taken over from the peer that is closing. The
+                // caller learns what it would have learned on the old
+                // connection: the peer closes, and this request never ran.
+                PeerTransportError::Timeout
+                | PeerTransportError::Quic(_)
+                | PeerTransportError::H3(_)
+                    if peer_closes =>
+                {
+                    PeerTransportError::GoAway
+                }
+                error => error,
+            })?;
         self.finish_dial(turn, dialed, place).await
     }
 

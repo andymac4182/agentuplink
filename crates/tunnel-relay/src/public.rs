@@ -44,8 +44,6 @@ use crate::{
 
 /// The routes `serve` never mounts still have a bound.
 const UNUSED_CONNECTIONS: usize = 1;
-/// The most hosts a tenant's settings can give one account.
-const MAX_DEVICES_PER_USER: usize = 64;
 
 /// What a tenant's `[adapter]` may name.
 #[must_use]
@@ -162,7 +160,9 @@ pub async fn start_relay(
 /// streams, which has the largest windows, unless its file chose limits.
 fn use_wide_windows(limits: &mut RelayLimits) {
     let usual = RelayLimits::default();
-    limits.max_devices_per_user = MAX_DEVICES_PER_USER;
+    // Each tenant's settings say how many an account may have, and a host
+    // cannot join past that.
+    limits.max_devices_per_user = limits.max_devices;
     if limits.http_open_profile != HttpOpenProfile::Standard
         || limits.http_window_kib != usual.http_window_kib
         || limits.max_streams_per_device != usual.max_streams_per_device

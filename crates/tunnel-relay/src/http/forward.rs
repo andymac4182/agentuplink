@@ -82,7 +82,7 @@ mod websocket;
 pub use aggregate::HOP_AGGREGATE_BYTES;
 pub(crate) use aggregate::{HopAggregate, HopAggregates};
 pub use hold::{HttpRelayHoldPoint, HttpRelayInterposer};
-use open_retry::{Opened, Retry, open_exchange};
+use open_retry::{Held, OpenRefusal, Opened, Refused, Retry, open_exchange};
 use owner_relay::{OwnerRequestWriter, OwnerResponseWriter, OwnerVerdict};
 
 /// The peer hop's per-direction window, in encoded record bytes: three
@@ -2913,14 +2913,15 @@ fn prepare_forward(
 /// Which relay owns the exit. `None` on a relay without peers.
 type ForwardRoute = Option<(Arc<PeerRuntime>, OwnerRoute)>;
 
-async fn owner_route(state: &HttpState, scope: OwnerScope) -> Result<ForwardRoute, Response> {
+async fn owner_route(
+    state: &HttpState,
+    scope: OwnerScope,
+) -> Result<ForwardRoute, PeerRuntimeError> {
     let Some(peer) = state.peer.clone() else {
         return Ok(None);
     };
-    match peer.resolve(scope, Utc::now()).await {
-        Ok(route) => Ok(Some((peer, route))),
-        Err(error) => Err(peer_failure_response(error)),
-    }
+    let route = super::consumer_route(state, &peer, scope).await?;
+    Ok(Some((peer, route)))
 }
 
 async fn http_forward_route_inner(
@@ -3199,9 +3200,10 @@ async fn http_forward_route_inner(
     let mut known_route = None;
     let mut admission_us = 0;
     // Nothing has left the caller's body until this loop ends. Only a call
-    // that waited for its slot runs it more than once.
+    // that waited for its slot, or whose exit is on its way to another relay,
+    // runs it more than once.
     let (prepared, opened) = loop {
-        let spare = wait.is_some().then(|| parts.clone());
+        let spare = (wait.is_some() || state.peer.is_some()).then(|| parts.clone());
         let (prepared, grant) =
             match prepare_forward(&state, &target, proxy_path.as_deref(), parts, authorized) {
                 Ok(prepared) => prepared,
@@ -3212,31 +3214,24 @@ async fn http_forward_route_inner(
                     return response;
                 }
             };
-        let tried = known_route.is_some();
         let route = match known_route.take() {
             Some(route) => route,
-            None => match owner_route(&state, prepared.scope).await {
-                Ok(route) => route,
-                Err(response) => {
-                    if let Some(wait) = &mut wait {
-                        wait.refused(response.status());
-                    }
-                    return response;
-                }
-            },
+            None => owner_route(&state, prepared.scope).await,
         };
         // The owner can have changed since the sender chose this way for it.
-        if let Some((_, route @ OwnerRoute::Remote { .. })) = &route
+        if let Ok(Some((_, route @ OwnerRoute::Remote { .. }))) = &route
             && let Some(relays) = addressed.as_ref().and_then(|it| it.relays.as_ref())
         {
             let takes = relays.take_it(route.node_id(), route.boot_id());
             // The answer can take longer than a call that waits has left, and
             // no further try begins after that.
-            let takes = match wait.as_ref().map(ExitWait::deadline) {
+            let tried = retry.until();
+            let until = tried.or_else(|| wait.as_ref().map(ExitWait::deadline));
+            let takes = match until {
                 Some(deadline) => tokio::time::timeout_at(deadline, takes)
                     .await
                     .ok()
-                    .filter(|_| !tried || tokio::time::Instant::now() < deadline),
+                    .filter(|_| tried.is_none() || tokio::time::Instant::now() < deadline),
                 None => Some(takes.await),
             };
             if takes != Some(true) {
@@ -3254,17 +3249,26 @@ async fn http_forward_route_inner(
             }
         }
         admission_us += proxy_stage_us(&mut stage_start);
-        let refusal = match open_exchange(
-            &state,
-            route,
-            &prepared,
-            grant,
-            prepared.opening(is_http_proxy, &body),
-            &validated,
-            &bearer_token,
-        )
-        .await
-        {
+        let owner = match &route {
+            Ok(Some((_, route))) => Some(route.owner_token().clone()),
+            _ => None,
+        };
+        let opened = match route {
+            Ok(route) => {
+                open_exchange(
+                    &state,
+                    route,
+                    &prepared,
+                    grant,
+                    prepared.opening(is_http_proxy, &body),
+                    &validated,
+                    &bearer_token,
+                )
+                .await
+            }
+            Err(error) => Err(OpenRefusal::Peer(error)),
+        };
+        let refusal = match opened {
             Ok(opened) => {
                 if let Some(wait) = &mut wait {
                     wait.end(WaitOutcome::Admitted);
@@ -3273,14 +3277,26 @@ async fn http_forward_route_inner(
             }
             Err(refusal) => refusal,
         };
-        let (Some(wait), Some(spare)) = (&mut wait, spare) else {
+        let Some(spare) = spare else {
             return refusal.into_response();
         };
+        let refused = Refused {
+            scope: prepared.scope,
+            owner,
+            refusal,
+        };
+        let held = Held {
+            relay: permit,
+            slot: &mut scope_permit,
+        };
         match retry
-            .again(&state, &mut target, &mut scope_permit, wait, refusal)
+            .again(&state, &mut target, held, &mut wait, refused)
             .await
         {
-            Ok(next) => (authorized, known_route) = (next.authorized, Some(next.route)),
+            Ok(next) => {
+                permit = next.permit;
+                (authorized, known_route) = (next.authorized, Some(next.route));
+            }
             Err(response) => return response,
         }
         parts = spare;

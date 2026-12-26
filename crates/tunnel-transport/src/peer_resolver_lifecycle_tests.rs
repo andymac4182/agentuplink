@@ -767,6 +767,7 @@ async fn dial_finished_after_shutdown_is_closed_joined_and_not_pooled() -> TestR
         begin_with: 0,
         lane: 0,
         place: None,
+        peer_closes: false,
         turn,
     } = timeout(BOUND, checkout).await???
     else {
