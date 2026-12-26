@@ -46,7 +46,7 @@ use uuid::Uuid;
 const INCARNATION: &str = "m7-maintenance-queue";
 const OPERATION_DEADLINE: StdDuration = StdDuration::from_secs(8);
 const SCENARIO_DEADLINE: StdDuration = StdDuration::from_secs(60);
-const MAX_PROXY_CONNECTIONS: usize = 16;
+const MAX_PROXY_CONNECTIONS: usize = 2 * (1 + tunnel_catalog::LANE_CONNECTIONS);
 const MAX_PENDING_CHUNKS: usize = 4_096;
 /// The catalog's documented per-command authority deadline.
 const AUTHORITY_DEADLINE: StdDuration = StdDuration::from_secs(2);

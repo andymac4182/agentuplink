@@ -5,7 +5,7 @@
 //! Each case forces one specific failure: an unknown ACL user (`auth` while
 //! establishing the connection), an ACL user without `INFO` (`noperm` at the
 //! primary-identity check), and a lane connection that a forwarder accepts
-//! but never answers (`timeout` on lane 3 of 6, after the primary connection
+//! but never answers (`timeout` on lane 3, after the primary connection
 //! and two lanes succeeded, once the ten-second connect budget of M6-C73
 //! expires).  None of these writes a catalog key.
 
@@ -24,7 +24,8 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 use tunnel_catalog::{
-    CatalogConnectionFailure, CatalogConnectionLane, CatalogConnectionStage, RedisCatalog,
+    CatalogConnectionFailure, CatalogConnectionLane, CatalogConnectionStage, LANE_CONNECTIONS,
+    RedisCatalog,
 };
 use uuid::Uuid;
 
@@ -165,7 +166,7 @@ async fn m6c72_silent_lane_reports_its_lane_and_a_timeout() {
     let url = redis_url();
     let (upstream, database) = upstream(&url);
     let nonce = Uuid::new_v4().simple().to_string();
-    // Connection 1 is the primary; connections 2..=7 are lanes 1..=6.
+    // Connection 1 is the primary, and lane 1 is connection 2.
     let (address, accepted) = forwarder(upstream, 4).await;
     let started = std::time::Instant::now();
     let error = RedisCatalog::connect_for_recovery_staged(
@@ -178,7 +179,10 @@ async fn m6c72_silent_lane_reports_its_lane_and_a_timeout() {
     let elapsed = started.elapsed();
     assert_eq!(
         error.lane(),
-        Some(CatalogConnectionLane { index: 3, total: 6 })
+        Some(CatalogConnectionLane {
+            index: 3,
+            total: u8::try_from(LANE_CONNECTIONS).unwrap()
+        })
     );
     assert_eq!(error.failure(), CatalogConnectionFailure::Timeout);
     assert_eq!(
