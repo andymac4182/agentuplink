@@ -1589,8 +1589,9 @@ export class Manager {
       throw new MachinesError('not_found', 'There is nothing here.');
     }
     const about = { tenant, machine: id, provider: name };
-    const atOnce = this.#asking.get(id) ?? 0;
-    this.#asking.set(id, atOnce + 1);
+    const asker = `${tenant} ${id}`;
+    const atOnce = this.#asking.get(asker) ?? 0;
+    this.#asking.set(asker, atOnce + 1);
     try {
       if (!provider.mayAsk(request.method ?? '', path.replace(/\?.*$/su, ''))) {
         throw new AiRefused('unknown', 'Cloud machines cannot ask this.');
@@ -1626,7 +1627,7 @@ export class Manager {
         provider, path, request, response,
         key: this.#options.vault.open(tenant, aiKey(name), sealedKey),
         agent: this.#agents.get(tenant, provider),
-        watch: (cut) => this.#watches.add(`${id} ${run} ${name}`, sealedKey, () => right().catch((error: unknown) => {
+        watch: (cut) => this.#watches.add(`${tenant} ${id} ${run} ${name}`, sealedKey, () => right().catch((error: unknown) => {
           if (error instanceof AiRefused) {
             return null;
           }
@@ -1648,11 +1649,11 @@ export class Manager {
       const { status, body } = provider.error(refused.kind, refused.message);
       await answerInFull(request, response, status, body);
     } finally {
-      const left = (this.#asking.get(id) ?? 1) - 1;
+      const left = (this.#asking.get(asker) ?? 1) - 1;
       if (left === 0) {
-        this.#asking.delete(id);
+        this.#asking.delete(asker);
       } else {
-        this.#asking.set(id, left);
+        this.#asking.set(asker, left);
       }
     }
   }

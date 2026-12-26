@@ -990,7 +990,7 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     assert.equal((await w.manager.customer(admin) as { provider: unknown }).provider, null);
     const key = 'good-secret-0123456789';
     const shown = JSON.stringify(await w.manager.changeProvider(admin, { driver: 'fake', key }));
-    await w.manager.changeSettings(admin, { image: { kind: 'oci', ref: 'x' }, repositories: ['github.com/example/app'] });
+    await w.manager.changeSettings(admin, { image: { kind: 'oci', ref: 'x' }, repositories: ['github.com/example/app'], sizes: SETTINGS.sizes });
     await w.running(w.person('zoe', 'new'));
     assert.ok(shown.includes('"6789"') && !shown.includes(key));
     const kept = JSON.stringify(await w.store.customer('new'));

@@ -93,6 +93,11 @@ const github = await PretendGitHub.start(execFileSync("docker", [
 ], { encoding: "utf8" }).trim());
 github.add("example/app", "feature");
 github.installed.add("example/app");
+const SETUP = "sh setup.sh";
+github.files = {
+  "t3.json": JSON.stringify({ scripts: [{ name: "Setup", command: SETUP, runOnWorktreeCreate: true }] }),
+  "setup.sh": "id -un > set-up-by.txt\n",
+};
 const ai = await PretendAnthropic.start();
 const AI_KEY = `sk-ant-pretend-${crypto.randomUUID()}`;
 ai.keys.add(AI_KEY);
@@ -146,7 +151,6 @@ try {
   await ann.ok("PUT", "/v1/machine-provider", { driver: "docker" });
   await ann.ok("PUT", "/v1/machine-settings", {
     image: { kind: "oci", ref: image },
-    sizes: { standard: { cpus: 2, memoryGb: 4 } },
     repositories: ["github.com/example/*"],
   });
   await ann.ok("PUT", "/v1/machine-github", { clientId: github.clientId, privateKey: github.privateKey });
@@ -176,12 +180,26 @@ try {
     return output;
   };
 
+  let size;
+  await step("its provider says how large it can be, and a person chooses", async () => {
+    const { inputs } = await ann.ok("POST", "/v1/machine-size", { values: {} });
+    assert.deepEqual(inputs.map(({ id: name, kind }) => [name, kind]), [["cpus", "number"], ["memoryGb", "number"]]);
+    const tooLarge = await ann.ok("POST", "/v1/machine-size", { values: { cpus: 10_000, memoryGb: 4 } });
+    assert.deepEqual(tooLarge.changed, ["cpus"]);
+    ({ size } = await ann.ok("POST", "/v1/machine-size", { values: { cpus: 2, memoryGb: 4 } }));
+    const refused = await ann.ask("POST", "/v1/machines", { requestId: "none", size: { cpus: 10_000 } });
+    assert.equal(refused.status, 409, refused.body);
+    return `${size.cpus} CPUs and ${size.memoryGb} GB`;
+  });
+
   let id;
   await step("the manager starts a machine", async () => {
     ({ id } = await ann.ok("POST", "/v1/machines", {
-      requestId: "one", size: "standard", repository: "github.com/example/app", branch: "feature",
+      requestId: "one", size: { cpus: 2, memoryGb: 4 }, repository: "github.com/example/app", branch: "feature",
     }));
     await act(id, "running");
+    const limits = execFileSync("docker", ["inspect", "-f", "{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}", await own()], { encoding: "utf8" });
+    assert.equal(limits.trim(), `${2e9} ${4 * 1024 ** 3}`);
     // Claude Code is no Node program, so the check's names go here for it.
     execFileSync("docker", ["exec", "-u", "0", await own(), "sh", "-c", `echo '127.0.0.1 ${new URL(stack.relayUrl).hostname}' >> /etc/hosts`]);
     for (const [file, content] of Object.entries(files)) {
@@ -209,6 +227,23 @@ try {
     const settings = Object.entries(t3Settings(stack.relayUrl)).map(([name, value]) => `${name}=${value}`);
     assert.match(await inside("env", ...settings, "t3", "connect", "status"), /Publish agent activity: enabled/);
     return JSON.stringify(said).slice(0, 300);
+  });
+
+  await step("what its repository wants to run first waits for the person's yes", async () => {
+    const setup = async (state) => await until(`the setup is ${state}`, 60, async () => {
+      await manager.tick();
+      const { machines: [machine] } = await ann.ok("GET", "/v1/machines");
+      return machine.setup?.state === state && machine;
+    });
+    const asked = await setup("asks");
+    assert.equal(asked.setup.command, SETUP);
+    assert.notEqual(asked.checkout, "ready");
+    const other = await ann.ask("POST", `/v1/machines/${id}/setup`, { command: "sh other.sh", run: true });
+    assert.equal(other.status, 409, other.body);
+    await ann.ok("POST", `/v1/machines/${id}/setup`, { command: SETUP, run: true });
+    await setup("done");
+    assert.equal((await inside("cat", "/workspace/app/set-up-by.txt")).trim(), "setup");
+    await inside("rm", "/workspace/app/set-up-by.txt");
   });
 
   await step("it has its repository, as a project in T3 Code, and pushes to it", async () => {
