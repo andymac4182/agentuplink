@@ -24,8 +24,8 @@ use tunnel_catalog::{
 use uuid::Uuid;
 
 use super::{
-    HttpState, OwnerScope, ScopedAdmission, ScopedAdmissionPermit, exit_wait::WaitOutcome,
-    gated_catalog::GatedCatalog,
+    HttpState, HttpStateFields, OwnerScope, ScopedAdmission, ScopedAdmissionPermit,
+    exit_wait::WaitOutcome, gated_catalog::GatedCatalog,
 };
 use crate::{
     HttpForwardServeConfig,
@@ -105,7 +105,7 @@ impl Stage {
         .exports()
         .expect("the proxy profile");
         let diagnostics = handle.http_forward_diagnostics().clone();
-        let state = HttpState {
+        let state = HttpState::from(HttpStateFields {
             handle: handle.clone(),
             catalog: Some(shared),
             oidc: Some(oidc),
@@ -116,9 +116,9 @@ impl Stage {
             consumer_upgrade_barrier: None,
             peer_admission_barrier: None,
             control_attach_barrier: None,
-            http_forward: Some(exports),
+            http_forward: Some(Arc::new(exports)),
             device_key_proof: None,
-        };
+        });
         let router = axum::Router::new()
             .fallback(super::forward::http_proxy_route)
             .with_state(state.clone());
@@ -590,10 +590,10 @@ async fn a_relay_that_left_its_group_during_the_wait_passes_no_call_on() {
     let mut stage = Stage::start(4, Duration::from_secs(5)).await;
     stage.held.clear();
     let peer = super::device_proof::tests::unready_peer(Arc::clone(&stage.catalog));
-    let state = HttpState {
+    let state = HttpState::from(HttpStateFields {
         peer: Some(peer),
-        ..stage.state.clone()
-    };
+        ..(*stage.state).clone()
+    });
     let oidc = state.oidc.clone().expect("the verifier");
     let all = Arc::clone(&stage.admission)
         .try_acquire_many_owned(8)

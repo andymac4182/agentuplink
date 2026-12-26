@@ -260,6 +260,6 @@ async fn idle_sockets_are_expired_and_a_changed_dns_answer_cannot_reuse_one() {
         scope: HttpPoolScope::for_test(1),
         candidate: 0,
     };
-    assert!(proxy.idle.take(key, &approved).await.is_none());
+    assert!(proxy.idle.take(key, &approved).is_none());
     assert_eq!(other.requests.load(Ordering::Relaxed), 0);
 }

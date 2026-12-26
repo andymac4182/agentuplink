@@ -156,19 +156,18 @@ impl StreamBodyZstd {
 
 /// Shared bounded device diagnostics.
 ///
-/// A published snapshot: a writer replaces the bounded ring whole, and every
-/// clone samples the latest ring.  The session actor serving these handlers
-/// is the only writer there is, but nothing here depends on that: see
-/// `DeviceHttpDiagnostics::record`.
+/// Every clone writes to and samples the same ring.  The session actor
+/// serving these handlers is the only writer there is, but nothing here
+/// depends on that.
 #[derive(Clone, Debug)]
 pub struct DeviceHttpDiagnostics {
-    records: tokio::sync::watch::Sender<Arc<VecDeque<DeviceHttpExchangeRecord>>>,
+    records: tokio::sync::watch::Sender<VecDeque<Arc<DeviceHttpExchangeRecord>>>,
 }
 
 impl Default for DeviceHttpDiagnostics {
     fn default() -> Self {
         Self {
-            records: tokio::sync::watch::Sender::new(Arc::default()),
+            records: tokio::sync::watch::Sender::new(VecDeque::new()),
         }
     }
 }
@@ -176,37 +175,28 @@ impl Default for DeviceHttpDiagnostics {
 impl DeviceHttpDiagnostics {
     /// Append one record, dropping the oldest past the bound.
     ///
-    /// The next ring is built from the ring this call read, off to the side,
-    /// and is installed only if that ring is still the published one -- one
-    /// pointer comparison and one pointer store.  If another writer got in
-    /// between, nothing is overwritten: the ring is rebuilt from what that
-    /// writer published.  So no record is lost however many handles write,
-    /// and no writer ever waits for another; with the one writer there is
-    /// today, the first attempt always lands.
+    /// The ring changes in place, by a pointer in and at most one out, and a
+    /// reader copies pointers alone while it looks: neither holds the other
+    /// up for a record's length. Rebuilding the ring for every call cost each
+    /// call a clone of all the records before it.
     pub(crate) fn record(&self, record: DeviceHttpExchangeRecord) {
-        loop {
-            let seen = Arc::clone(&self.records.borrow());
-            let mut next = VecDeque::with_capacity(seen.len().min(MAX_DEVICE_HTTP_RECORDS) + 1);
-            let keep = seen.len().min(MAX_DEVICE_HTTP_RECORDS.saturating_sub(1));
-            next.extend(seen.iter().skip(seen.len() - keep).cloned());
-            next.push_back(record.clone());
-            let next = Arc::new(next);
-            let installed = self.records.send_if_modified(|published| {
-                let current = Arc::ptr_eq(published, &seen);
-                if current {
-                    *published = Arc::clone(&next);
-                }
-                current
-            });
-            if installed {
-                return;
+        let record = Arc::new(record);
+        let mut dropped = None;
+        // Nobody waits for a change: readers take snapshots.
+        self.records.send_if_modified(|ring| {
+            if ring.len() >= MAX_DEVICE_HTTP_RECORDS {
+                dropped = ring.pop_front();
             }
-        }
+            ring.push_back(record);
+            false
+        });
+        drop(dropped);
     }
 
     #[must_use]
     pub fn snapshot(&self) -> Vec<DeviceHttpExchangeRecord> {
-        self.records.borrow().iter().cloned().collect()
+        let ring = self.records.borrow().clone();
+        ring.iter().map(|record| (**record).clone()).collect()
     }
 }
 
@@ -566,6 +556,8 @@ impl HttpHandlers {
 #[derive(Debug)]
 pub(crate) enum DeviceRead {
     Data(Vec<u8>),
+    /// The last DATA, with the FIN that was already received behind it.
+    Last(Vec<u8>),
     Fin,
     Reset(u16),
     Closed,
@@ -581,6 +573,8 @@ pub(crate) enum HttpActorRequest {
     Write {
         stream_id: u64,
         data: Vec<u8>,
+        /// FIN follows these bytes.
+        fin: bool,
         reply: oneshot::Sender<bool>,
     },
     Finish {
@@ -649,8 +643,12 @@ pub(crate) struct DeviceWriter<S> {
     pub(crate) stream_id: u64,
 }
 
-impl<S: ActorSink> CarrierWriter for DeviceWriter<S> {
-    fn data(&mut self, data: Bytes) -> impl Future<Output = Result<(), CarrierClosed>> + Send {
+impl<S: ActorSink> DeviceWriter<S> {
+    fn write(
+        &self,
+        data: Bytes,
+        fin: bool,
+    ) -> impl Future<Output = Result<(), CarrierClosed>> + Send + use<S> {
         let sink = self.sink.clone();
         let stream_id = self.stream_id;
         async move {
@@ -659,6 +657,7 @@ impl<S: ActorSink> CarrierWriter for DeviceWriter<S> {
                 .send(HttpActorRequest::Write {
                     stream_id,
                     data: tunnel_http_bridge::carrier::into_payload(data),
+                    fin,
                     reply,
                 })
                 .await
@@ -670,6 +669,23 @@ impl<S: ActorSink> CarrierWriter for DeviceWriter<S> {
                 _ => Err(CarrierClosed),
             }
         }
+    }
+}
+
+impl<S: ActorSink> CarrierWriter for DeviceWriter<S> {
+    /// A small response is ready as a whole. Its head, body and END then
+    /// take one turn of the actor and one frame. The handoff's credit bounds
+    /// the total below the first window.
+    fn ready_data_limit(&self) -> usize {
+        tunnel_http_bridge::HANDOFF_CAPACITY
+    }
+
+    fn data(&mut self, data: Bytes) -> impl Future<Output = Result<(), CarrierClosed>> + Send {
+        self.write(data, false)
+    }
+
+    fn last(&mut self, data: Bytes) -> impl Future<Output = Result<(), CarrierClosed>> + Send {
+        self.write(data, true)
     }
 
     fn finish(&mut self) -> impl Future<Output = Result<(), CarrierClosed>> + Send {
@@ -719,12 +735,17 @@ pub(crate) struct DeviceReader<S> {
     pub(crate) stream_id: u64,
     pub(crate) signal: ResetSignal,
     pub(crate) pending: Option<oneshot::Receiver<DeviceRead>>,
+    /// The FIN came with the DATA returned before.
+    pub(crate) fin: bool,
 }
 
 impl<S: ActorSink> CarrierReader for DeviceReader<S> {
     #[allow(clippy::manual_async_fn)]
     fn next(&mut self) -> impl Future<Output = CarrierEvent> + Send {
         async move {
+            if std::mem::take(&mut self.fin) {
+                return CarrierEvent::Fin;
+            }
             loop {
                 if self.pending.is_none() {
                     let (reply, receiver) = oneshot::channel();
@@ -750,6 +771,10 @@ impl<S: ActorSink> CarrierReader for DeviceReader<S> {
                 match read {
                     DeviceRead::Data(data) if data.is_empty() => {}
                     DeviceRead::Data(data) => return CarrierEvent::Data(Bytes::from(data)),
+                    DeviceRead::Last(data) => {
+                        self.fin = true;
+                        return CarrierEvent::Data(Bytes::from(data));
+                    }
                     DeviceRead::Fin => return CarrierEvent::Fin,
                     DeviceRead::Reset(reason) => {
                         return CarrierEvent::Reset(tunnel_http_bridge::detail_from_reason(reason));
@@ -891,6 +916,7 @@ mod stranded_reply_tests {
             stream_id: 1,
             signal,
             pending: None,
+            fin: false,
         };
         let event = tokio::time::timeout(BOUND, reader.next())
             .await

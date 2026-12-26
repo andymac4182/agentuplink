@@ -116,7 +116,8 @@ impl HttpProxyConfig {
             allow_workload_authorization(&mut profile.request)?;
         }
         let invalid = |_| "http proxy limits are invalid";
-        let mut bridge = BridgeConfig::default();
+        // The handler below only passes bytes on.
+        let mut bridge = BridgeConfig::default().with_handler_in_place(true);
         let mut answer_within = RESPONSE_HEAD_TIMEOUT;
         if self.options.pass_through {
             // How long an answer may take is the origin's to say.
@@ -391,7 +392,7 @@ async fn connect(
 ) -> Result<idle::Connection, HttpHandlerError> {
     let approved = destination::approve(&proxy.config, candidate, deadline).await?;
     if let Some(key) = key
-        && let Some(connection) = proxy.idle.take(key, &approved).await
+        && let Some(connection) = proxy.idle.take(key, &approved)
     {
         return Ok(connection);
     }
