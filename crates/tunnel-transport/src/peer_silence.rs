@@ -22,7 +22,13 @@
 //!
 //! [`PeerTransportError::Silent`]: crate::PeerTransportError::Silent
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use tokio::{
     sync::watch,
@@ -162,12 +168,12 @@ fn asked(sent: &quinn::FrameStats) -> u64 {
     .sum()
 }
 
-/// Publish on `silent` whether the connection is, and return once its peer is
-/// gone.  Never returns without `limits`.
+/// Publish in `last_look` whether the connection is silent, and return once its
+/// peer is gone.  Never returns without `limits`.
 pub(crate) async fn until_gone(
     connection: Option<&quinn::Connection>,
     limits: Option<PeerSilence>,
-    silent: &watch::Sender<bool>,
+    last_look: &LastLook,
 ) {
     let (Some(connection), Some(limits)) = (connection, limits) else {
         return std::future::pending().await;
@@ -184,21 +190,61 @@ pub(crate) async fn until_gone(
             stats.path.rtt,
             &limits,
         );
-        silent.send_if_modified(|silent| {
-            let now = heard != Heard::Answering;
-            std::mem::replace(silent, now) != now
-        });
+        last_look.publish(heard, stats.udp_rx.datagrams);
         if heard == Heard::Gone {
             return;
         }
     }
 }
 
-/// Resolve once the connection is silent.
-pub(crate) async fn silence(mut silent: watch::Receiver<bool>) {
-    if silent.wait_for(|silent| *silent).await.is_err() {
-        // The connection is being dropped, which its streams report.
-        std::future::pending().await
+/// What the last look at a connection found.  It can be [`STEP`] old, and the
+/// peer may have been heard again since.
+#[derive(Clone, Debug)]
+pub(crate) struct LastLook {
+    silent: watch::Sender<bool>,
+    /// The packets that had arrived by then.
+    received: Arc<AtomicU64>,
+}
+
+impl Default for LastLook {
+    fn default() -> Self {
+        Self {
+            silent: watch::Sender::new(false),
+            received: Arc::default(),
+        }
+    }
+}
+
+impl LastLook {
+    fn publish(&self, heard: Heard, received: u64) {
+        // First, because whoever reads `silent` compares with this.
+        self.received.store(received, Ordering::Release);
+        self.silent.send_if_modified(|silent| {
+            let now = heard != Heard::Answering;
+            std::mem::replace(silent, now) != now
+        });
+    }
+
+    /// Whether the peer is silent, when `received` packets have arrived now.
+    pub(crate) fn is_silent(&self, received: u64) -> bool {
+        *self.silent.borrow() && received == self.received.load(Ordering::Acquire)
+    }
+
+    /// Resolve once the peer is silent.  `received` counts the packets that
+    /// have arrived when it is called.
+    pub(crate) async fn silence(&self, received: impl Fn() -> u64) {
+        let mut silent = self.silent.subscribe();
+        loop {
+            if silent.wait_for(|silent| *silent).await.is_err() {
+                // The connection is being dropped, which its streams report.
+                return std::future::pending().await;
+            }
+            if self.is_silent(received()) {
+                return;
+            }
+            // It was heard again.  The next look says so.
+            let _ = silent.changed().await;
+        }
     }
 }
 
@@ -216,6 +262,40 @@ mod tests {
             heard = unanswered.look(received, asked, rtt, &PeerSilence::default());
         }
         heard
+    }
+
+    /// A look can be a quarter of a second old.  What it found is no reason to
+    /// fail a request that the peer has begun to answer again.
+    #[tokio::test(start_paused = true)]
+    async fn silence_that_has_just_ended_fails_nothing() {
+        const WHILE: Duration = Duration::from_secs(60);
+        let last = LastLook::default();
+        last.publish(Heard::Silent, 7);
+        assert!(last.is_silent(7));
+        let began = tokio::time::Instant::now();
+        last.silence(|| 7).await;
+        assert_eq!(
+            began.elapsed(),
+            Duration::ZERO,
+            "a silent peer costs no wait"
+        );
+
+        // One packet more has arrived, and the next look finds it.
+        assert!(!last.is_silent(8));
+        let next_look = async {
+            tokio::time::sleep(STEP).await;
+            last.publish(Heard::Answering, 8);
+        };
+        let waited = tokio::time::timeout(WHILE, last.silence(|| 8));
+        assert!(tokio::join!(waited, next_look).0.is_err());
+
+        // It falls silent again later, and a request that waits hears it.
+        let later = async {
+            tokio::time::sleep(STEP).await;
+            last.publish(Heard::Silent, 8);
+        };
+        let waited = tokio::time::timeout(WHILE, last.silence(|| 8));
+        assert!(tokio::join!(waited, later).0.is_ok());
     }
 
     /// When a peer that never answers is given up, if QUIC asks for the first
