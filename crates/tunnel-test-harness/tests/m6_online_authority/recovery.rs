@@ -382,10 +382,10 @@ fn operator_config_text(original: &str, serving: &str, operator: &str) -> GateRe
 
 impl OperatorChannel {
     async fn create(fixture: &Fixture, owned_upstream: SocketAddr) -> GateResult<Self> {
-        // The serving proxy retains its original 32-slot bound: 3 relays and
-        // one publisher use 28 slots. CLI commands open seven more lanes on
-        // this separately bounded, verified TLS fixture channel to the same
-        // previously checked owned Redis endpoint.
+        // Three relays and one publisher share the serving proxy. CLI commands
+        // open a catalog's connections on this separately bounded, verified
+        // TLS fixture channel to the same previously checked owned Redis
+        // endpoint.
         let identity = fixture
             .pki
             .issue_server("recovery-operator-redis")

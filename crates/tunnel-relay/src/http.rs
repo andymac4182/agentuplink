@@ -1,5 +1,7 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    future::Future,
+    pin::Pin,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU8, AtomicU64, Ordering},
@@ -532,9 +534,9 @@ use crate::{
         TaskClosureScope, TaskClosureStage,
     },
     peer_runtime::{
-        InboundPeerRequest, OWNER_NOT_READY_RETRY_AFTER_MS, PeerExchangeRecv, PeerExchangeSend,
-        PeerIngressHandler, PeerOpenDiagnostic, PeerOpenDiagnosticStage, PeerRuntime,
-        PeerRuntimeError, STREAM_LIMIT_RETRY_AFTER_MS, device_authentication_context,
+        InboundPeerRequest, OWNER_NOT_READY_RETRY_AFTER_MS, OwnerReadAt, PeerExchangeRecv,
+        PeerExchangeSend, PeerIngressHandler, PeerOpenDiagnostic, PeerOpenDiagnosticStage,
+        PeerRuntime, PeerRuntimeError, STREAM_LIMIT_RETRY_AFTER_MS, device_authentication_context,
         forwarded_consumer_bearer,
     },
     peer_transport_diagnostics::{PeerTransportDiagnosticOutcome, PeerTransportDiagnosticRole},
@@ -1493,7 +1495,7 @@ async fn echo(
             PeerFaultRole::Ingress,
             PeerFaultContext::unrouted(grant.tenant_id, device_id, Some(service_id)),
         );
-        match consumer_route(&state, &peer, scope).await {
+        match consumer_route(&state, &peer, scope, None).await {
             Ok(route @ OwnerRoute::Remote { .. }) => {
                 let request_id = Uuid::new_v4().to_string();
                 fault.set_context(PeerFaultContext::for_owner(
@@ -1843,7 +1845,7 @@ async fn echo_stream(
     );
     if let Some(peer) = state.peer.clone() {
         let scope = OwnerScope::new(grant.tenant_id, device_id);
-        match consumer_route(&state, &peer, scope).await {
+        match consumer_route(&state, &peer, scope, None).await {
             Ok(route @ OwnerRoute::Remote { .. }) => {
                 let request_id = Uuid::new_v4().to_string();
                 fault.set_context(PeerFaultContext::for_owner(
@@ -3305,6 +3307,29 @@ fn parse_uuid(value: &str) -> Result<Uuid, ()> {
     Uuid::parse_str(value).map_err(|_| ())
 }
 
+/// What an upgraded device socket needs. The task of the upgrade keeps room for
+/// it as long as the socket is open, so it is one pointer there.
+struct DeviceSocketSetup {
+    admission: DeviceSocketAdmission,
+    proven: Option<Extension<OnKeyProven>>,
+    state: HttpState,
+}
+
+/// Run a device socket: first its setup, and once that has ended and its
+/// memory is free, the task it answered. `held` is dropped after that task.
+fn run_device_socket<P: Send>(
+    setup: impl Future<Output = Option<(DeviceSocketTask, P)>> + Send,
+) -> impl Future<Output = ()> + Send {
+    let setup = Box::pin(setup);
+    async move {
+        let Some((task, held)) = setup.await else {
+            return;
+        };
+        task.await;
+        drop(held);
+    }
+}
+
 async fn control(
     State(state): State<HttpState>,
     identity: Option<Extension<TlsIdentity>>,
@@ -3331,28 +3356,33 @@ async fn control(
             Ok(admission) => admission,
             Err(response) => return *response,
         };
+    let max_control_bytes = state.limits.max_control_bytes;
+    let setup = Box::new(DeviceSocketSetup {
+        admission,
+        proven,
+        state,
+    });
     upgrade
         .protocols([accepted_subprotocol])
         .read_buffer_size(DEVICE_CONTROL_READ_BYTES)
-        .max_message_size(state.limits.max_control_bytes)
-        .max_frame_size(state.limits.max_control_bytes)
+        .max_message_size(max_control_bytes)
+        .max_frame_size(max_control_bytes)
         .write_buffer_size(0)
         .max_write_buffer_size(MAX_CONTROL_BYTES * 2)
-        .on_upgrade(move |mut socket| async move {
-            let authentication =
-                Box::pin(admission.authenticate(&mut socket, DeviceProofRole::Control, None));
-            let Some((identity, _permit)) = authentication.await else {
-                return;
-            };
-            if let Some(Extension(proven)) = proven {
-                proven.notify();
-            }
-            handle_control_ingress(
-                masque::DeviceSocket::WebSocket(Box::new(socket)),
-                identity,
-                state,
-            )
-            .await;
+        .on_upgrade(move |socket| {
+            run_device_socket(async move {
+                let mut socket = Box::new(socket);
+                let (identity, permit) = setup
+                    .admission
+                    .authenticate(&mut socket, DeviceProofRole::Control, None)
+                    .await?;
+                if let Some(Extension(proven)) = setup.proven {
+                    proven.notify();
+                }
+                let socket = masque::DeviceSocket::WebSocket(socket);
+                let task = handle_control_ingress(socket, identity, setup.state).await?;
+                Some((task, permit))
+            })
         })
         .into_response()
 }
@@ -3421,6 +3451,11 @@ async fn data(
             Ok(admission) => admission,
             Err(response) => return *response,
         };
+    let setup = Box::new(DeviceSocketSetup {
+        admission,
+        proven,
+        state,
+    });
     upgrade
         .protocols([accepted_subprotocol])
         .read_buffer_size(DEVICE_DATA_READ_BYTES)
@@ -3428,24 +3463,22 @@ async fn data(
         .max_frame_size(tunnel_protocol::MAX_FRAME_LEN)
         .write_buffer_size(0)
         .max_write_buffer_size(tunnel_protocol::MAX_FRAME_LEN * 2)
-        .on_upgrade(move |mut socket| async move {
-            // The ticket the upgrade carried is part of a key proof's signed
-            // bytes, so a proof cannot be moved to another ticket.
-            let authentication =
-                Box::pin(admission.authenticate(&mut socket, DeviceProofRole::Data, Some(&ticket)));
-            let Some((identity, _permit)) = authentication.await else {
-                return;
-            };
-            if let Some(Extension(proven)) = proven {
-                proven.notify();
-            }
-            handle_data_ingress(
-                masque::DeviceSocket::WebSocket(Box::new(socket)),
-                identity,
-                ticket,
-                state,
-            )
-            .await;
+        .on_upgrade(move |socket| {
+            run_device_socket(async move {
+                let mut socket = Box::new(socket);
+                // The ticket the upgrade carried is part of a key proof's signed
+                // bytes, so a proof cannot be moved to another ticket.
+                let (identity, permit) = setup
+                    .admission
+                    .authenticate(&mut socket, DeviceProofRole::Data, Some(&ticket))
+                    .await?;
+                if let Some(Extension(proven)) = setup.proven {
+                    proven.notify();
+                }
+                let socket = masque::DeviceSocket::WebSocket(socket);
+                let task = handle_data_ingress(socket, identity, ticket, setup.state).await?;
+                Some((task, permit))
+            })
         })
         .into_response()
 }
@@ -3823,67 +3856,75 @@ async fn cluster_readiness_gate(
     }
 }
 
-/// The steps before a socket serves, and the ways to serve it, are futures of
-/// their own here and in what this calls. Otherwise each of tens of thousands
-/// of idle sockets keeps room for the largest of them.
+/// What is left to do for a device socket once it is set up. The caller runs
+/// it after the setup has ended, so none of tens of thousands of idle sockets
+/// keeps room for the steps that led to it.
+type DeviceSocketTask = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Take a value out of its box and free the box now. An argument of an async
+/// function is otherwise kept twice for as long as the function runs.
+#[allow(clippy::boxed_local)] // Freeing the box is the point.
+fn unbox<T>(value: Box<T>) -> T {
+    *value
+}
+
 async fn handle_control_ingress(
     mut socket: masque::DeviceSocket,
     identity: TlsIdentity,
     state: HttpState,
-) {
+) -> Option<DeviceSocketTask> {
     match Box::pin(remote_device_route(&state, &identity, true)).await {
         Ok(Some((peer, route))) => {
-            // The forwarded attach is answered on its own request stream, and
-            // a duplicate exact-scope owner is answered `409 CONFLICT`.  That
-            // is the same refusal the owner-local path closes with
-            // `OWNER_BUSY`, so the device must see the same typed, bounded,
-            // non-retryable close whichever relay it reached.  Dropping the
-            // status here left a remote duplicate claim reporting an untyped
-            // transport failure while a local one reported the exact terminal
-            // diagnostic, for the same condition.
-            let device = identity.role_id().to_owned();
-            let tolerant = peer.tolerates_unreachable();
-            let mut answered = false;
-            let forwarded = Box::pin(handle_remote_device_control(
-                &mut socket,
-                identity,
-                peer,
-                route,
-                &mut answered,
-            ))
-            .await;
-            if let Err(error) = forwarded {
-                // M6-C38/M6-C43: every owner refusal no retry can fix reaches
-                // the device typed, exactly as the owner-local path closes it.
-                // M7-C237: so does the claim of a relay that is gone.  It holds
-                // for up to 30 s, and a device that is told so asks again
-                // within five; an untyped close it takes for an outage, and
-                // waits up to a minute.
-                let lost_owner = tolerant && !answered && is_unreachable_owner(&error);
-                if let Some((close, refusal)) = remote_control_refusal_close(&error)
-                    .or_else(|| lost_owner.then(|| (owner_busy_close(), "owner_unreachable")))
-                {
-                    log_device_refusal("control_forwarded", refusal, &device);
-                    let _ = send_device_socket(&mut socket, close).await;
+            return Some(Box::pin(async move {
+                // The forwarded attach is answered on its own request stream, and
+                // a duplicate exact-scope owner is answered `409 CONFLICT`.  That
+                // is the same refusal the owner-local path closes with
+                // `OWNER_BUSY`, so the device must see the same typed, bounded,
+                // non-retryable close whichever relay it reached.  Dropping the
+                // status here left a remote duplicate claim reporting an untyped
+                // transport failure while a local one reported the exact terminal
+                // diagnostic, for the same condition.
+                let device = identity.role_id().to_owned();
+                let tolerant = peer.tolerates_unreachable();
+                let mut answered = false;
+                let forwarded = Box::pin(handle_remote_device_control(
+                    &mut socket,
+                    identity,
+                    peer,
+                    route,
+                    &mut answered,
+                ))
+                .await;
+                if let Err(error) = forwarded {
+                    // M6-C38/M6-C43: every owner refusal no retry can fix reaches
+                    // the device typed, exactly as the owner-local path closes it.
+                    // M7-C237: so does the claim of a relay that is gone.  It holds
+                    // for up to 30 s, and a device that is told so asks again
+                    // within five; an untyped close it takes for an outage, and
+                    // waits up to a minute.
+                    let lost_owner = tolerant && !answered && is_unreachable_owner(&error);
+                    if let Some((close, refusal)) = remote_control_refusal_close(&error)
+                        .or_else(|| lost_owner.then(|| (owner_busy_close(), "owner_unreachable")))
+                    {
+                        log_device_refusal("control_forwarded", refusal, &device);
+                        let _ = send_device_socket(&mut socket, close).await;
+                    }
+                    tracing::debug!(?error, "remote device control forwarding stopped");
                 }
-                tracing::debug!(?error, "remote device control forwarding stopped");
-            }
+            }));
         }
         Ok(None) => {
             if !cluster_is_ready(&state) {
                 let _ = send_device_socket(&mut socket, Message::Close(None)).await;
-                return;
+                return None;
             }
-            let control_attach_barrier = state.control_attach_barrier.clone();
-            let operation_timeout = state.limits.operation_timeout;
-            Box::pin(handle_control(
+            return Some(Box::pin(handle_control(Box::new(ControlSocket {
                 socket,
                 identity,
-                state.handle,
-                control_attach_barrier,
-                operation_timeout,
-            ))
-            .await;
+                control_attach_barrier: state.control_attach_barrier,
+                operation_timeout: state.limits.operation_timeout,
+                handle: state.handle,
+            }))));
         }
         Err(DeviceRouteError::UnknownCredential) => {
             // M6-C43: the owner-local path's identity refusal, on the cluster
@@ -3897,6 +3938,7 @@ async fn handle_control_ingress(
             let _ = send_device_socket(&mut socket, Message::Close(None)).await;
         }
     }
+    None
 }
 
 async fn handle_data_ingress(
@@ -3904,28 +3946,36 @@ async fn handle_data_ingress(
     identity: TlsIdentity,
     ticket: String,
     state: HttpState,
-) {
+) -> Option<DeviceSocketTask> {
     match Box::pin(reachable_data_route(&state, &identity)).await {
         Ok(Some((peer, route))) => {
             let forwarded = Box::pin(handle_remote_device_data(
                 socket, identity, ticket, peer, route,
             ));
-            if let Err(error) = forwarded.await {
-                tracing::debug!(?error, "remote device data forwarding stopped");
-            }
+            return Some(Box::pin(async move {
+                if let Err(error) = forwarded.await {
+                    tracing::debug!(?error, "remote device data forwarding stopped");
+                }
+            }));
         }
         Ok(None) => {
             if !cluster_is_ready(&state) {
                 let _ = send_device_socket(&mut socket, Message::Close(None)).await;
-                return;
+                return None;
             }
-            Box::pin(handle_data(socket, identity, ticket, state.handle)).await;
+            return Some(Box::pin(handle_data(Box::new(DataSocket {
+                socket,
+                identity,
+                ticket,
+                handle: state.handle,
+            }))));
         }
         Err(error) => {
             tracing::debug!(?error, "device data owner lookup failed");
             let _ = send_device_socket(&mut socket, Message::Close(None)).await;
         }
     }
+    None
 }
 
 /// Where a consumer's request goes, now that it may be sent.  It waits for
@@ -3934,8 +3984,9 @@ async fn consumer_route(
     state: &HttpState,
     peer: &PeerRuntime,
     scope: OwnerScope,
+    known: Option<OwnerReadAt>,
 ) -> Result<OwnerRoute, PeerRuntimeError> {
-    peer.locate(scope, |owner| state.handle.holds_session(owner))
+    peer.locate(scope, known, |owner| state.handle.holds_session(owner))
         .await
 }
 
@@ -4305,10 +4356,34 @@ async fn handle_peer_ingress_inner(
     let now = Utc::now();
     // Every refusal before the stream is split is answered on this request's
     // own stream (task row M7-C110); see `reject_owner_changed`.
-    let owner = match catalog
-        .current_owner(destination.tenant_id, destination.device_id, now)
-        .await
-    {
+    // A permitted consumer's read brings the ownership with it.  Any other
+    // request reads ownership by itself.  The answers are judged in the order
+    // below either way: a request for another owner is refused as that
+    // whatever its credential is.
+    let owner_access = authenticate_forwarded_consumer(&oidc, &catalog, &envelope).await;
+    // A catalog that failed that read is not read again for the owner: the
+    // two waits would add up, and the ingress would give up on this refusal.
+    // It never evaluated the credential: retryable, as for the public
+    // boundary (2aefebca).  Only a rejected credential is a 401.
+    if let Some(Err(tunnel_catalog::OidcError::Catalog(_))) = &owner_access {
+        let _ = request.reject_owner_not_ready().await;
+        return Err(PeerRuntimeError::Membership(
+            OWNER_AUTHORIZATION_UNAVAILABLE.to_owned(),
+        ));
+    }
+    let owner = match &owner_access {
+        Some(Ok((_, Some(tunnel_catalog::ServiceRead::Device(read))))) => read.owner.clone(),
+        _ => None,
+    };
+    let owner = match owner {
+        Some(read) => Ok(read.0),
+        None => {
+            catalog
+                .current_owner(destination.tenant_id, destination.device_id, now)
+                .await
+        }
+    };
+    let owner = match owner {
         Ok(Some(owner)) => owner,
         Ok(None) => {
             // The owner the request named no longer holds the device.  The
@@ -4356,37 +4431,15 @@ async fn handle_peer_ingress_inner(
             "peer envelope rejected".to_owned(),
         ));
     };
-    let owner_access = match &envelope.request {
-        InternalRequest::ConsumerStreams(stream) => {
-            let authorization = format!("Bearer {}", stream.bearer.token());
-            match oidc
-                .authenticate_for_scope(
-                    &*catalog,
-                    &authorization,
-                    Some(destination.tenant_id),
-                    &stream.required_scope,
-                )
-                .await
-            {
-                Ok(access) => Some(access),
-                Err(error) => {
-                    // A catalog the owner could not read never evaluated the
-                    // credential: retryable, as for the public boundary
-                    // (2aefebca).  Only a rejected credential is a 401.
-                    if matches!(error, tunnel_catalog::OidcError::Catalog(_)) {
-                        let _ = request.reject_owner_not_ready().await;
-                        return Err(PeerRuntimeError::Membership(
-                            OWNER_AUTHORIZATION_UNAVAILABLE.to_owned(),
-                        ));
-                    }
-                    let _ = request.reject_refused(StatusCode::UNAUTHORIZED).await;
-                    return Err(PeerRuntimeError::Membership(
-                        "consumer authentication failed".to_owned(),
-                    ));
-                }
-            }
+    let (owner_access, service_read) = match owner_access {
+        None => (None, None),
+        Some(Ok((access, read))) => (Some(access), read),
+        Some(Err(_)) => {
+            let _ = request.reject_refused(StatusCode::UNAUTHORIZED).await;
+            return Err(PeerRuntimeError::Membership(
+                "consumer authentication failed".to_owned(),
+            ));
         }
-        _ => None,
     };
     if envelope
         .validate(now, &verified_peer, &destination, owner_access.as_ref())
@@ -4445,6 +4498,7 @@ async fn handle_peer_ingress_inner(
                 access.expires_at,
                 crate::HTTP_FORWARD_SERVICE_TYPE,
                 crate::HTTP_FORWARD_OPERATION,
+                service_read,
             )
             .await
             {
@@ -4493,6 +4547,7 @@ async fn handle_peer_ingress_inner(
                 destination.device_id,
                 destination.service_id,
                 access.expires_at,
+                service_read,
             )
             .await
             {
@@ -4578,12 +4633,61 @@ async fn resolve_peer_device(
     Ok(device)
 }
 
+/// Authenticate the consumer a forwarded request names, reading the device,
+/// service and grant it addresses in the same authority operation where the
+/// catalog can.  `None` for a request that carries no consumer.
+///
+/// The read is this owner's own and is made for this request; nothing the
+/// forwarding relay read is used.
+async fn authenticate_forwarded_consumer(
+    oidc: &OidcVerifier,
+    catalog: &SharedCatalog,
+    envelope: &RequestEnvelope,
+) -> Option<
+    Result<
+        (
+            tunnel_catalog::ValidatedAccessToken,
+            Option<tunnel_catalog::ServiceRead>,
+        ),
+        tunnel_catalog::OidcError,
+    >,
+> {
+    let InternalRequest::ConsumerStreams(stream) = &envelope.request else {
+        return None;
+    };
+    let destination = &envelope.destination;
+    let authorization = format!("Bearer {}", stream.bearer.token());
+    let tenant = Some(destination.tenant_id);
+    // A filesystem session reads its own service and grant revision.
+    let reads_service = stream.required_scope == crate::HTTP_FORWARD_OPERATION
+        || stream.required_scope == crate::ECHO_OPERATION;
+    Some(if reads_service {
+        oidc.authenticate_for_service(
+            &**catalog,
+            &authorization,
+            tenant,
+            tunnel_catalog::ServiceQuery::Device {
+                device_id: destination.device_id,
+                service_id: destination.service_id,
+                operation: &stream.required_scope,
+                owner: true,
+            },
+        )
+        .await
+    } else {
+        oidc.authenticate_for_scope(&**catalog, &authorization, tenant, &stream.required_scope)
+            .await
+            .map(|access| (access, None))
+    })
+}
+
 async fn owner_stream_grant(
     catalog: &SharedCatalog,
     consumer: &tunnel_catalog::AuthenticatedConsumer,
     device_id: Uuid,
     service_id: Uuid,
     expires_at: chrono::DateTime<Utc>,
+    read: Option<tunnel_catalog::ServiceRead>,
 ) -> Result<tunnel_catalog::GrantSnapshot, PeerRuntimeError> {
     owner_stream_grant_of_type(
         catalog,
@@ -4593,11 +4697,13 @@ async fn owner_stream_grant(
         expires_at,
         crate::ECHO_SERVICE_TYPE,
         crate::ECHO_OPERATION,
+        read,
     )
     .await
     .map(|(grant, _)| grant)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn owner_stream_grant_of_type(
     catalog: &SharedCatalog,
     consumer: &tunnel_catalog::AuthenticatedConsumer,
@@ -4606,11 +4712,29 @@ async fn owner_stream_grant_of_type(
     expires_at: chrono::DateTime<Utc>,
     service_type: &str,
     operation: &str,
+    read: Option<tunnel_catalog::ServiceRead>,
 ) -> Result<(tunnel_catalog::GrantSnapshot, serde_json::Value), PeerRuntimeError> {
-    let Some(device) = catalog
-        .visible_device(consumer, device_id, Utc::now())
-        .await
-        .map_err(|_| PeerRuntimeError::Membership(OWNER_DEVICE_CATALOG_UNAVAILABLE.to_owned()))?
+    // The device and the grant are one consistent authority read: the one
+    // made with the consumer's identity, or one of its own.
+    let (device, grant) = match read {
+        Some(tunnel_catalog::ServiceRead::Device(read))
+            if read.device_id == device_id && read.service_id == service_id =>
+        {
+            (read.device, read.grant)
+        }
+        Some(_) => {
+            return Err(PeerRuntimeError::Membership(
+                OWNER_AUTHORIZATION_UNAVAILABLE.to_owned(),
+            ));
+        }
+        None => catalog
+            .visible_device_and_grant(consumer, device_id, service_id, Utc::now())
+            .await
+            .map_err(|_| {
+                PeerRuntimeError::Membership(OWNER_DEVICE_CATALOG_UNAVAILABLE.to_owned())
+            })?,
+    };
+    let Some(device) = device
         .filter(|device| device.tenant_id == consumer.tenant_id && device.device_id == device_id)
     else {
         return Err(PeerRuntimeError::Membership(
@@ -4634,12 +4758,11 @@ async fn owner_stream_grant_of_type(
         .map_or(serde_json::Value::Null, |candidate| {
             candidate.capabilities.clone()
         });
-    let grant = catalog
-        .authorize(consumer, device_id, service_id, Utc::now(), Utc::now())
-        .await
-        .map_err(|_| PeerRuntimeError::Membership(OWNER_AUTHORIZATION_UNAVAILABLE.to_owned()))?
+    // The read above can be a round trip older than this check, so the
+    // deadline is judged again here with the scope and the operation.
+    let grant = grant
         .ok_or_else(|| PeerRuntimeError::Membership("service is not authorized".to_owned()))?;
-    if !grant.permissions.allows(operation) {
+    if !grant.permits(consumer, device_id, service_id, operation, Utc::now()) {
         return Err(PeerRuntimeError::Membership(
             "service is not authorized".to_owned(),
         ));
@@ -4682,7 +4805,7 @@ async fn handle_peer_device_control(
     //
     // As for a device of this relay, one that gives up while it waits is not
     // admitted: the ingress resets the request then.
-    let mut early = None;
+    let mut early = VecDeque::new();
     let registration = tokio::select! {
         biased;
         registration = Box::pin(handle.register_forwarded_control(device, spki, hello)) => registration,
@@ -4719,7 +4842,7 @@ async fn handle_peer_device_control(
             // timeout. Keep one absolute deadline until a peer frame arrives.
             let deadline = last_peer_inbound + peer_idle_timeout;
             let next = async {
-                match early.take() {
+                match early.pop_front() {
                     Some(record) => Ok(Some(record)),
                     None => recv.recv_message_until(deadline).await,
                 }
@@ -4800,14 +4923,17 @@ async fn handle_peer_device_control(
 
 /// As [`device_leaves`], for a device whose socket ends at another relay. The
 /// ingress is silent until it is answered, so its silence ends nothing here.
-async fn peer_device_leaves(
+pub(crate) async fn peer_device_leaves(
     recv: &mut crate::peer_runtime::InboundPeerRecv,
-    early: &mut Option<tunnel_cluster::peer_frame::PeerRecord>,
+    early: &mut VecDeque<tunnel_cluster::peer_frame::PeerRecord>,
 ) {
     let far = tokio::time::Instant::now() + Duration::from_secs(3_600);
-    if let Ok(Some(record)) = recv.recv_message_until(far).await {
-        *early = Some(record);
-        std::future::pending::<()>().await;
+    while let Ok(Some(record)) = recv.recv_message_until(far).await {
+        if early.len() == MOST_EARLY {
+            tracing::debug!(phase = "too_many_early_messages", route = "forwarded");
+            return;
+        }
+        early.push_back(record);
     }
 }
 
@@ -4906,6 +5032,7 @@ async fn handle_peer_device_data(
     };
     let carrier = registration.carrier.clone();
     let mut cleanup = handle.data_cleanup_guard(carrier.clone(), registration.place.take());
+    let ended = registration.ended.clone();
     let result: Result<(), PeerRuntimeError> = async {
         if let Err(error) = send.respond(StatusCode::OK).await {
             handle.record_peer_transport_diagnostic(
@@ -4916,20 +5043,18 @@ async fn handle_peer_device_data(
             );
             return Err(error);
         }
-        forwarded_data::pump_owner(
-            &handle,
-            device_id,
-            &carrier,
-            &mut registration.rx,
-            &mut send,
-            &mut recv,
-        )
-        .await
+        forwarded_data::pump_owner(&handle, device_id, &mut registration, &mut send, &mut recv)
+            .await
     }
     .await;
     if let Err(error) = &result {
         // Recorded before the forwarded data carrier is disconnected.
         handle.record_peer_fault(fault, error);
+    }
+    // A reset takes back what the other relay has not read yet. Finishing the
+    // stream would have it all delivered to an exit whose session is over.
+    let reset = result.is_err() || ended.is_cancelled();
+    if reset {
         send.cancel();
         recv.cancel();
     }
@@ -4941,6 +5066,7 @@ async fn handle_peer_device_data(
         cleanup.disarm();
     }
     match result {
+        Ok(()) if reset => Ok(()),
         Ok(()) => match send.finish().await {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -5435,13 +5561,23 @@ async fn handle_peer_consumer_stream(
     result
 }
 
-async fn handle_control(
-    mut socket: masque::DeviceSocket,
+/// What [`handle_control`] starts with.
+struct ControlSocket {
+    socket: masque::DeviceSocket,
     identity: TlsIdentity,
     handle: RelayHandle,
     control_attach_barrier: Option<Arc<ControlAttachBarrier>>,
     operation_timeout: Duration,
-) {
+}
+
+async fn handle_control(start: Box<ControlSocket>) {
+    let ControlSocket {
+        mut socket,
+        identity,
+        handle,
+        control_attach_barrier,
+        operation_timeout,
+    } = unbox(start);
     let first = match timeout(Duration::from_secs(10), socket.next()).await {
         Ok(Some(Ok(Message::Text(text)))) => text,
         _ => return,
@@ -5453,12 +5589,12 @@ async fn handle_control(
     // Fixture-only seam strictly between the device's HELLO and the
     // registration that produces its WELCOME.  Absent on every ordinary path.
     if let Some(barrier) = control_attach_barrier.as_ref() {
-        barrier.wait_before_control_attach(operation_timeout).await;
+        Box::pin(barrier.wait_before_control_attach(operation_timeout)).await;
     }
     let device = identity.role_id().to_owned();
     // A device that gives up while it waits must not be admitted: it would
     // find its own abandoned session in its way when it comes back (M6-C893).
-    let mut early = None;
+    let mut early = VecDeque::new();
     let registration = tokio::select! {
         biased;
         registration = Box::pin(handle.register_control(identity, hello)) => registration,
@@ -5485,7 +5621,8 @@ async fn handle_control(
     let max_roster_entries = registration.max_roster_entries;
     let mut cleanup = handle.control_cleanup_guard(key.clone(), registration.place);
     if !send_device_socket(&mut socket, Message::Text(registration.welcome.into())).await {
-        finish_control_task(&handle, key, TaskClosureCause::WriteFailed, &mut cleanup).await;
+        let failed = TaskClosureCause::WriteFailed;
+        Box::pin(finish_control_task(&handle, key, failed, &mut cleanup)).await;
         return;
     }
     let mut rx = registration.rx;
@@ -5581,7 +5718,13 @@ async fn handle_control(
     // The actor may still hold a sender until it processes the disconnect.
     rx.close();
     while rx.try_recv().is_ok() {}
-    finish_control_task(&handle, key, closure_cause, &mut cleanup).await;
+    Box::pin(finish_control_task(
+        &handle,
+        key,
+        closure_cause,
+        &mut cleanup,
+    ))
+    .await;
 }
 
 /// Task row M6-C68: the idle deadline of one device control socket.
@@ -5672,20 +5815,37 @@ async fn finish_control_task(
     }
 }
 
-async fn handle_data(
-    mut socket: masque::DeviceSocket,
+/// What [`handle_data`] starts with.
+struct DataSocket {
+    socket: masque::DeviceSocket,
     identity: TlsIdentity,
     ticket: String,
     handle: RelayHandle,
-) {
+}
+
+async fn handle_data(start: Box<DataSocket>) {
+    let DataSocket {
+        socket,
+        identity,
+        ticket,
+        handle,
+    } = unbox(start);
     let path = match &socket {
         masque::DeviceSocket::WebSocket(_) => DataPath::WebSocket,
         masque::DeviceSocket::Masque(_) => DataPath::Masque,
     };
-    let mut registration = match Box::pin(handle.attach_data(identity, ticket, path)).await {
-        Ok(value) => value,
-        Err(_) => return,
+    let Ok(registration) = Box::pin(handle.attach_data(identity, ticket, path)).await else {
+        return;
     };
+    Box::pin(serve_data(socket, registration, handle)).await;
+}
+
+/// Carry one attached data socket until either side ends it.
+async fn serve_data(
+    mut socket: masque::DeviceSocket,
+    mut registration: DataRegistration,
+    handle: RelayHandle,
+) {
     let carrier = registration.carrier.clone();
     let mut cleanup = handle.data_cleanup_guard(carrier.clone(), registration.place.take());
     let mut warm = registration
@@ -5706,6 +5866,8 @@ async fn handle_data(
         }
     };
     let rx = &mut registration.rx;
+    let ended = &registration.ended;
+    let draining = &registration.draining;
     // EC-061: see `handle_control`.  Every break below sets this first.
     // Deliberately uninitialised: every exit from the loop below assigns a
     // cause before it breaks, and leaving this without a default makes the
@@ -5718,7 +5880,19 @@ async fn handle_data(
     let mut write_abandoned = false;
     loop {
         tokio::select! {
-            inbound = socket.next() => {
+            // The session is gone. What is still queued was admitted under
+            // an ownership or a credential that may be gone with it.
+            () = ended.cancelled() => {
+                let close = send_device_socket(&mut socket, Message::Close(None));
+                write_abandoned = !warm::within_limit(close).await;
+                closure_cause = TaskClosureCause::ServerClose;
+                break;
+            }
+            inbound = socket.next(), if !draining.is_cancelled() => {
+                // Both can be ready at once.
+                if draining.is_cancelled() {
+                    continue;
+                }
                 match inbound {
                     Some(Ok(Message::Binary(bytes))) if bytes.len() <= tunnel_protocol::frame::MAX_FRAME_LEN => {
                         let inbound = warm
@@ -5734,7 +5908,10 @@ async fn handle_data(
                                 write_abandoned = sent.is_err();
                                 sent
                             }
-                            None => socket.send_data(pong, &carrier, &handle).await,
+                            None => {
+                                let write = socket.send_data(pong, &carrier, &handle);
+                                unless_ended(ended, &mut write_abandoned, write).await
+                            }
                         };
                         if let Err(cause) = sent {
                             closure_cause = cause;
@@ -5751,14 +5928,24 @@ async fn handle_data(
                 }
             }
             outbound = rx.recv() => {
+                // Both can be ready at once. Nothing that was queued counts
+                // any more, a barrier least of all: it would vouch for frames
+                // that were never written.
+                if ended.is_cancelled() {
+                    let close = send_device_socket(&mut socket, Message::Close(None));
+                    write_abandoned = !warm::within_limit(close).await;
+                    closure_cause = TaskClosureCause::ServerClose;
+                    break;
+                }
                 match outbound {
                     Some(crate::actor::DataOutbound::Binary(bytes)) => {
                         let (bytes, mut charge) = bytes.into_parts();
-                        let sent = socket.send_data(
+                        let write = socket.send_data(
                             Message::Binary(bytes.into()),
                             &carrier,
                             &handle,
-                        ).await;
+                        );
+                        let sent = unless_ended(ended, &mut write_abandoned, write).await;
                         charge.release();
                         if let Err(cause) = sent {
                             closure_cause = cause;
@@ -5773,7 +5960,11 @@ async fn handle_data(
                         if warm.as_ref().is_some_and(warm::WarmSocket::limits_writes) {
                             write_abandoned = !warm::within_limit(close).await;
                         } else {
-                            let _ = close.await;
+                            tokio::select! {
+                                biased;
+                                _ = close => {}
+                                () = ended.cancelled() => write_abandoned = true,
+                            }
                         }
                         closure_cause = TaskClosureCause::ServerClose;
                         break;
@@ -5788,7 +5979,10 @@ async fn handle_data(
                         write_abandoned = sent.is_err();
                         sent
                     }
-                    None => socket.send_data(ping, &carrier, &handle).await,
+                    None => {
+                        let write = socket.send_data(ping, &carrier, &handle);
+                        unless_ended(ended, &mut write_abandoned, write).await
+                    }
                 };
                 if let Err(cause) = sent {
                     closure_cause = cause;
@@ -5818,7 +6012,30 @@ async fn handle_data(
         // No Close and no flush: either could wait on the same full buffer.
         drop(socket);
     }
-    finish_data_task(&handle, &mut registration, closure_cause, &mut cleanup).await;
+    Box::pin(finish_data_task(
+        &handle,
+        &mut registration,
+        closure_cause,
+        &mut cleanup,
+    ))
+    .await;
+}
+
+/// Wait for a write to an exit, but no longer than its session lasts. A write
+/// given up may have stopped half way, so nothing may follow it.
+async fn unless_ended(
+    ended: &tokio_util::sync::CancellationToken,
+    write_abandoned: &mut bool,
+    write: impl Future<Output = Result<(), TaskClosureCause>>,
+) -> Result<(), TaskClosureCause> {
+    tokio::select! {
+        biased;
+        sent = write => sent,
+        () = ended.cancelled() => {
+            *write_abandoned = true;
+            Err(TaskClosureCause::ServerClose)
+        }
+    }
 }
 
 /// EC-061: the single exit of the owner-local data carrier task.
@@ -5969,9 +6186,15 @@ async fn send_socket(socket: &mut WebSocket, message: Message) -> bool {
     send_socket_outcome(socket, message).await.is_sent()
 }
 
-/// Wait until the device closes its socket. The first message it sends before
-/// it is admitted is kept in `early`, and nothing after that is read.
-async fn device_leaves(socket: &mut masque::DeviceSocket, early: &mut Option<Message>) {
+/// How many messages of a device that is not admitted yet are kept. None is
+/// due before its welcome, and no released exit sends one, so a device that
+/// sends more is taken to have left. Pings don't count.
+pub(crate) const MOST_EARLY: usize = 4;
+
+/// Wait until the device closes its socket, or sends more than [`MOST_EARLY`]
+/// messages. What it sends before it is admitted is kept in `early`. The
+/// socket is read all the time, so that its close is always seen.
+async fn device_leaves(socket: &mut masque::DeviceSocket, early: &mut VecDeque<Message>) {
     loop {
         match socket.next().await {
             None | Some(Err(_) | Ok(Message::Close(_))) => return,
@@ -5982,19 +6205,22 @@ async fn device_leaves(socket: &mut masque::DeviceSocket, early: &mut Option<Mes
             }
             Some(Ok(Message::Pong(_))) => {}
             Some(Ok(message)) => {
-                *early = Some(message);
-                return std::future::pending().await;
+                if early.len() == MOST_EARLY {
+                    tracing::debug!(phase = "too_many_early_messages", route = "local");
+                    return;
+                }
+                early.push_back(message);
             }
         }
     }
 }
 
-/// The message kept by [`device_leaves`], then those of the socket.
+/// The messages kept by [`device_leaves`], then those of the socket.
 async fn next_after(
-    early: &mut Option<Message>,
+    early: &mut VecDeque<Message>,
     socket: &mut masque::DeviceSocket,
 ) -> Option<Result<Message, ()>> {
-    match early.take() {
+    match early.pop_front() {
         Some(message) => Some(Ok(message)),
         None => socket.next().await,
     }

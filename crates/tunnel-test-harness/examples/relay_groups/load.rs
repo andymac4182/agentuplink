@@ -32,6 +32,9 @@ use super::{
 #[derive(Clone)]
 pub struct Sample {
     pub group: usize,
+    /// The relay that was asked, and the exit it was asked for.
+    pub relay: usize,
+    pub exit: usize,
     pub offered_at: u64,
     pub at: u64,
     pub micros: u64,
@@ -189,6 +192,8 @@ impl Caller {
             let Some(place) = caller.waiting.begin() else {
                 let _ = caller.samples.send(Sample {
                     group: caller.group,
+                    relay,
+                    exit: usize::MAX,
                     offered_at,
                     at: offered_at,
                     micros: 0,
@@ -224,7 +229,8 @@ impl Caller {
             None => self.connect(relay).await,
         };
         let chosen = (seed ^ number.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 20;
-        let exit = &self.exits[usize::try_from(chosen).unwrap_or(0) % self.exits.len()];
+        let which = usize::try_from(chosen).unwrap_or(0) % self.exits.len();
+        let exit = &self.exits[which];
         let path = format!("/{seed:x}/{number}");
         let (status, refusal) = match &mut connection {
             None => (0, "not connected".to_owned()),
@@ -236,6 +242,8 @@ impl Caller {
         };
         let _ = self.samples.send(Sample {
             group: self.group,
+            relay,
+            exit: which,
             offered_at,
             at: self.now(),
             micros: u64::try_from(began.elapsed().as_micros()).unwrap_or(0),

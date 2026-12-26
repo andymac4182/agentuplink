@@ -6,10 +6,12 @@
 //! the bytes go out as plain BODY.
 
 use std::cell::RefCell;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use http::{HeaderMap, header};
+use tokio::sync::SetOnce;
 use tunnel_http_forward::{
     CodecError, HttpErrorCode, MAX_ZSTD_RAW_LEN, MIN_ZSTD_RAW_LEN, RECORD_HEADER_LEN, RecordHeader,
     RecordKind, ZSTD_FRAME_PREFIX_LEN, ZstdFragment, encode_record, zstd_frame_prefix,
@@ -43,6 +45,48 @@ const EXPAND_YIELD_BYTES: usize = 65_536;
 /// the service allows. Only code in the relay's own process can attach one.
 #[derive(Clone, Copy, Debug)]
 pub struct PlainBodies;
+
+/// What a call whose body could be compressed may send while the far end has
+/// yet to say whether it takes BODY_ZSTD records: its head, and plain body
+/// records. More than this waits. The relays let no more go before that
+/// answer either, so a larger allowance would only choose plain records for
+/// bytes that then leave after it.
+const SENT_BEFORE_ANSWER: usize = 16_384;
+/// What a frame may add to its record on the way there, the record's own
+/// header included.
+const FRAME_OVERHEAD: usize = 32;
+
+/// Request extension: the far end still has to say whether this stream uses
+/// BODY_ZSTD records. The head and a small body go out without waiting for
+/// that. The caller must tell the answer before it passes on the first
+/// response bytes: an untold one counts as no.
+/// [`BridgeConfig::with_body_zstd`](crate::BridgeConfig::with_body_zstd) must
+/// be on as well.
+#[derive(Clone, Debug, Default)]
+pub struct BodyZstdAnswer(Arc<SetOnce<bool>>);
+
+impl BodyZstdAnswer {
+    /// Only the first answer counts.
+    pub fn tell(&self, agreed: bool) {
+        let _ = self.0.set(agreed);
+    }
+
+    /// `None` until it is told.
+    #[must_use]
+    pub fn get(&self) -> Option<bool> {
+        self.0.get().copied()
+    }
+
+    #[must_use]
+    pub fn agreed(&self) -> bool {
+        self.get() == Some(true)
+    }
+
+    /// Wait for the answer, however long it takes.
+    async fn wait(&self) -> bool {
+        *self.0.wait().await
+    }
+}
 
 // ----- totals ----------------------------------------------------------------
 
@@ -414,6 +458,8 @@ enum AttemptEvent {
     Hit,
     /// The first piece of a chunk did not pay.
     Miss { small_body: bool },
+    /// The far end does not take compressed records.
+    Refused,
 }
 
 impl Attempt {
@@ -424,6 +470,7 @@ impl Attempt {
     /// The only place the attempt state changes. Other pairs change nothing.
     fn on_event(self, event: AttemptEvent) -> Self {
         match (self, event) {
+            (_, AttemptEvent::Refused) => Self::GivenUp,
             (Self::Try { .. }, AttemptEvent::Hit) => Self::START,
             (Self::Try { .. }, AttemptEvent::Miss { small_body: true }) => Self::GivenUp,
             (Self::Try { penalty }, AttemptEvent::Miss { small_body: false }) => Self::Skip {
@@ -449,6 +496,10 @@ pub(crate) struct Encoder {
     small_body: bool,
     /// Original bytes compressed since the last yield.
     since_yield: usize,
+    /// Set until the far end has said whether it takes compressed records.
+    unanswered: Option<BodyZstdAnswer>,
+    /// What this body may still send plain before that.
+    plain_left: usize,
 }
 
 impl Encoder {
@@ -486,7 +537,19 @@ impl Encoder {
             },
             small_body: declared.is_some_and(|length| length <= SMALL_BODY_BYTES),
             since_yield: 0,
+            unanswered: None,
+            plain_left: SENT_BEFORE_ANSWER,
         })
+    }
+
+    /// Compress only once `answer` says that the far end agrees. The head
+    /// record goes first, and the end record last.
+    pub(crate) fn after(self, answer: Option<BodyZstdAnswer>, head: usize) -> Self {
+        Self {
+            unanswered: answer,
+            plain_left: SENT_BEFORE_ANSWER.saturating_sub(head + 2 * FRAME_OVERHEAD),
+            ..self
+        }
     }
 
     /// Encode one source chunk of at most one BODY payload as records in a
@@ -497,6 +560,26 @@ impl Encoder {
         exchange: &Exchange,
         chunk: &[u8],
     ) -> Result<Option<Bytes>, PumpError> {
+        if let Some(answer) = &self.unanswered {
+            let left = self.plain_left.checked_sub(chunk.len() + FRAME_OVERHEAD);
+            let agreed = match (answer.get(), left) {
+                (Some(agreed), _) => agreed,
+                (None, Some(left)) => {
+                    self.plain_left = left;
+                    self.plain_first = self.plain_first.saturating_sub(chunk.len() as u64);
+                    return Ok(None);
+                }
+                (None, None) => tokio::select! {
+                    biased;
+                    () = exchange.stopped() => return Err(PumpError::Stopped),
+                    agreed = answer.wait() => agreed,
+                },
+            };
+            self.unanswered = None;
+            if !agreed {
+                self.attempt = self.attempt.on_event(AttemptEvent::Refused);
+            }
+        }
         // The chunk that holds the end of the plain part goes out as a plain
         // record and compressed ones.
         let plain = usize::try_from(self.plain_first).map_or(chunk.len(), |at| at.min(chunk.len()));

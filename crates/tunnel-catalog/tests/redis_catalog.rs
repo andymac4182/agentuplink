@@ -2098,7 +2098,7 @@ async fn redis_pinned_service_lookup_preserves_indices_grant_and_tenant() {
         ..records.grants[0].clone()
     });
     catalog.seed_fixture(&records).await.unwrap();
-    let lookup = async |requested, device_id, service_id, started| {
+    let lookup_for = async |operation, requested, device_id, service_id, started| {
         catalog
             .resolve_consumer_for_service(
                 &id.issuer,
@@ -2107,11 +2107,15 @@ async fn redis_pinned_service_lookup_preserves_indices_grant_and_tenant() {
                 ServiceQuery::Device {
                     device_id,
                     service_id,
-                    operation: "echo:invoke",
+                    operation,
+                    owner: true,
                 },
                 started,
             )
             .await
+    };
+    let lookup = async |requested, device_id, service_id, started| {
+        lookup_for("echo:invoke", requested, device_id, service_id, started).await
     };
     let read = async |device_id, service_id, started| {
         let (who, Some(ServiceRead::Device(exact))) = lookup(None, device_id, service_id, started)
@@ -2148,8 +2152,38 @@ async fn redis_pinned_service_lookup_preserves_indices_grant_and_tenant() {
     );
     assert_eq!(grant.read_started_at, started);
     assert!(grant.valid_until <= started + Duration::seconds(5));
+    // The owner comes with a live grant, as its own read would report it.
+    assert_eq!(pin.owner, Some(tunnel_catalog::OwnerRead(None)));
+    let claim = catalog
+        .claim_owner(&tunnel_catalog::OwnerClaimRequest {
+            deployment_incarnation: "fixture-incarnation".to_owned(),
+            tenant_id: tenant,
+            device_id: device,
+            node_id: "relay-a".to_owned(),
+            boot_id: "boot-a".to_owned(),
+            session_id: "session-a".to_owned(),
+            lease_expires_at: Utc::now() + Duration::seconds(30),
+        })
+        .await
+        .unwrap();
+    let owned = read(device, service, Utc::now()).await;
+    let separate = catalog.current_owner(tenant, device, Utc::now()).await;
+    assert_eq!(separate.unwrap().as_ref(), Some(&claim));
+    assert_eq!(owned.owner, Some(tunnel_catalog::OwnerRead(Some(claim))));
+    // A live grant for another operation does not show who owns the device.
+    let (_, Some(ServiceRead::Device(other))) =
+        lookup_for("fs:read", None, device, service, Utc::now())
+            .await
+            .unwrap()
+            .unwrap()
+    else {
+        panic!("missing pinned snapshot")
+    };
+    assert!(other.grant.is_some());
+    assert_eq!(other.owner, None, "presence needs the operation");
     let stale = read(device, service, Utc::now() - Duration::seconds(6)).await;
     assert!(stale.device.is_some() && stale.grant.is_none());
+    assert_eq!(stale.owner, None, "presence is not read without a grant");
     let foreign = read(Uuid::new_v4(), service, Utc::now()).await;
     assert!(foreign.device.is_none() && foreign.grant.is_none());
 
@@ -2204,6 +2238,7 @@ async fn redis_pinned_service_lookup_preserves_indices_grant_and_tenant() {
         .unwrap();
     let revoked = read(device, service, Utc::now()).await;
     assert!(revoked.device.is_some() && revoked.grant.is_none());
+    assert_eq!(revoked.owner, None);
     catalog.cleanup_fixture_namespace().await.unwrap();
 }
 
@@ -2240,6 +2275,7 @@ async fn redis_pinned_service_observes_current_memberships_and_device_revocation
                     device_id,
                     service_id,
                     operation: "echo:invoke",
+                    owner: true,
                 },
                 Utc::now(),
             )
