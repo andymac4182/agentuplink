@@ -26,7 +26,7 @@ use tunnel_http_forward::Profile;
 use tunnel_protocol::HttpWindow;
 use tunnel_public::{
     Adapter, Operator, RelayAccess, Service, ServiceConfig, State, Store, StoreTls, Whereabouts,
-    adapter::BoxFuture, process_name,
+    adapter::BoxFuture, process_name, returning::Returning,
 };
 use uuid::Uuid;
 
@@ -35,6 +35,7 @@ use crate::{
     HTTP_OPEN_SMALL_256_PENDING_PER_OWNER, HTTP_OPEN_SMALL_256_STREAMS, HttpForwardExport,
     HttpForwardExports, HttpOpenProfile, PeerRuntime, Relay, RelayLimits, RelayOptions,
     RunningRelay, ServeConfig,
+    actor::Comings,
     config::PublicEdge,
     health::ReadinessChecks,
     http,
@@ -125,6 +126,18 @@ impl Whereabouts for Owners {
             let route = self.0.resolve(scope, Utc::now()).await.ok()?;
             (!route.is_local()).then(|| process_name(route.node_id(), route.boot_id()))
         })
+    }
+}
+
+struct Returns(Arc<Returning>);
+
+impl Comings for Returns {
+    fn came(&self, tenant_id: Uuid, device_id: Uuid) {
+        self.0.came(tenant_id, device_id);
+    }
+
+    fn left(&self, tenant_id: Uuid, device_id: Uuid) {
+        self.0.left(tenant_id, device_id);
     }
 }
 
@@ -257,8 +270,15 @@ pub async fn start_with_store(
         None,
         Some(key_proof(public, &state)?),
     )?;
+    let returning = public.http_forward.returning();
+    if let Some(returning) = &returning {
+        // Before a device can connect: the public listener is not there yet.
+        let watch = Arc::new(Returns(returning.clone()));
+        running.handle.watch_devices(watch);
+    }
     let relay = RelayAccess {
         catalog,
+        returning,
         consumer,
         proxy,
         devices,

@@ -115,6 +115,11 @@ async fn call<T: DeserializeOwned>(
     proof: String,
 ) -> Result<T, CallError> {
     let send = async {
+        // An app's way back to an environment begins with this.  Its status
+        // is asked for all of them at once, and says what is so now.
+        if path == MINT_PATH {
+            app.edge.wait_for_return(address.device_id).await;
+        }
         let mut request = Request::post(path)
             .header(header::HOST, app.public_host(&address.name))
             .header(header::CONTENT_TYPE, "application/json")

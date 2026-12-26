@@ -189,7 +189,7 @@ export class Stack extends Server {
    * `relay` is more of the relay's configuration, above its tables, `tables` more tables, and
    * `tenant` more tables of the tenant.
    */
-  constructor({ directory, binaries, redis, provider, cloudfront = false, relay = process.env.T3_CONNECT_TEST_RELAY_SETTINGS ?? "", tables = "", tenant = "" }) {
+  constructor({ directory, binaries, redis, provider, cloudfront = false, relay = process.env.T3_CONNECT_TEST_RELAY_SETTINGS ?? "", tables = process.env.T3_CONNECT_TEST_RELAY_TABLES ?? "", tenant = "" }) {
     super();
     Object.assign(this, { directory, binaries, redis, provider, cloudfront, relay, tables, tenant });
     this.namespace = `t3-connect-check-${crypto.randomUUID()}`;

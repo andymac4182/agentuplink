@@ -6139,6 +6139,24 @@ pub(crate) enum HttpGroupAvailability {
     Ready,
 }
 
+/// Is told which devices come to this relay and which leave it.  The actor
+/// calls it, so it must not wait for anything.
+pub(crate) trait Comings: Send + Sync {
+    /// The device can be called here.  Also said again of one that is here.
+    fn came(&self, tenant_id: Uuid, device_id: Uuid);
+    fn left(&self, tenant_id: Uuid, device_id: Uuid);
+}
+
+/// What is told to a relay only once it runs.  One allocation of the handle's,
+/// because every idle device socket keeps a copy of the handle.
+#[derive(Default)]
+struct ToldLater {
+    /// Where the consumer routes count the calls of each exit, so that the
+    /// calls which other relays forward are counted with them.
+    exit_counts: std::sync::OnceLock<Arc<crate::http::ScopedAdmission>>,
+    comings: std::sync::OnceLock<Arc<dyn Comings>>,
+}
+
 /// A cloneable, bounded command handle used by HTTP and WebSocket tasks.
 #[derive(Clone)]
 pub struct RelayHandle {
@@ -6153,9 +6171,8 @@ pub struct RelayHandle {
     peer_fault_diagnostics: PeerFaultDiagnostics,
     http_forward_diagnostics: HttpForwardDiagnostics,
     http_hop_aggregates: crate::http::forward::HopAggregates,
-    /// Where the consumer routes count the calls of each exit, so that the
-    /// calls which other relays forward are counted with them.
-    exit_counts: Arc<std::sync::OnceLock<Arc<crate::http::ScopedAdmission>>>,
+    /// Shared with the actor.
+    told_later: Arc<ToldLater>,
     actor_completion: ActorCompletion,
     maintenance_completion: ActorCompletion,
     /// See [`RelayActor::fault`].
@@ -6546,7 +6563,7 @@ impl RelayHandle {
             peer_fault_diagnostics: PeerFaultDiagnostics::default(),
             http_forward_diagnostics: HttpForwardDiagnostics::default(),
             http_hop_aggregates: crate::http::forward::HopAggregates::default(),
-            exit_counts: Arc::default(),
+            told_later: Arc::default(),
             actor_completion: actor_completion.clone(),
             maintenance_completion: maintenance_completion.clone(),
             background_failure: background_failure.clone(),
@@ -6570,6 +6587,7 @@ impl RelayHandle {
         let actor = RelayActor {
             #[cfg(test)]
             dispatch_race_delay: None,
+            told_later: handle.told_later.clone(),
             options,
             catalog,
             command_tx: tx.clone(),
@@ -7340,8 +7358,15 @@ impl RelayHandle {
         &self.http_forward_diagnostics
     }
 
+    /// Tell `watch` of every device that can be called from now on, and of
+    /// every one that leaves.  The first one that asks is told.
+    #[cfg(feature = "public")]
+    pub(crate) fn watch_devices(&self, watch: Arc<dyn Comings>) {
+        let _ = self.told_later.comings.set(watch);
+    }
+
     pub(crate) fn exit_counts(&self) -> &std::sync::OnceLock<Arc<crate::http::ScopedAdmission>> {
-        &self.exit_counts
+        &self.told_later.exit_counts
     }
 
     /// The per-peer aggregate bounds shared by this relay's HTTP peer hops.
@@ -7951,6 +7976,7 @@ mod actor_lifecycle_state_tests {
 }
 
 struct RelayActor {
+    told_later: Arc<ToldLater>,
     options: RelayOptions,
     catalog: SharedCatalog,
     command_tx: mpsc::Sender<Command>,
@@ -8833,6 +8859,9 @@ impl RelayActor {
         session.wake_http_admission();
         if !session.closed {
             self.remove_active_session_for_user(&session.identity);
+        }
+        if let Some(watch) = self.told_later.comings.get() {
+            watch.left(scope.tenant_id, scope.device_id);
         }
         Some(session)
     }
@@ -10351,6 +10380,9 @@ impl RelayActor {
             epoch = session.key.epoch,
             phase = "data_attached",
         );
+        if let Some(watch) = self.told_later.comings.get() {
+            watch.came(session.identity.tenant_id, ticket.device_id);
+        }
         Ok(DataRegistration {
             carrier,
             rx,
@@ -27728,6 +27760,7 @@ mod stream_identity_tests {
         let actor = RelayActor {
             #[cfg(test)]
             dispatch_race_delay: None,
+            told_later: Arc::default(),
             options,
             catalog: Arc::new(MemoryCatalog::new()) as SharedCatalog,
             command_tx,

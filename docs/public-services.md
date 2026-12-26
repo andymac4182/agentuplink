@@ -426,6 +426,7 @@ optional, and these are the defaults:
 open_timeout_seconds = 7   # 1 to 60
 idle_timeout_seconds = 4   # 1 to 300
 idle_connections = 8       # 0 to 16
+device_return_seconds = 0  # 0 to 10
 ```
 
 | Setting | What it does | When to change it |
@@ -433,6 +434,7 @@ idle_connections = 8       # 0 to 16
 | `open_timeout_seconds` | How long a device has to connect to its service. After it, the answer is 504 `device_timeout`. | Raise it for devices far from the relay. A device gives up on its service after five seconds, so below six a service that does not answer shows as 504 and not 502. |
 | `idle_timeout_seconds` | How long a connection to a service stays open for the next request. | Keep it below the time after which the service closes an idle connection: five seconds for Node. Above it, more requests meet a closed connection, and a POST that does gets 502. |
 | `idle_connections` | How many idle connections each relay keeps for one device. With 0, every request opens one. | Lower it for a service that takes few connections. |
+| `device_return_seconds` | How long an app that opens a WebSocket waits for a device that is on its way back. With 0 it is refused at once. | Set it to 5 for T3 Code, whose app otherwise waits longer each time it is refused. See [Apps that are faster than their device](#apps-that-are-faster-than-their-device). |
 
 The first request on a connection goes along with what opens the connection and
 takes two trips to the device: one for its check of the request, one for the
@@ -451,6 +453,35 @@ These limits are fixed:
 | A TLS handshake, 10 seconds, a request's headers, 30 seconds, and 4,096 connections | They protect the listener that all tenants share |
 | The numbers under [Shares](#shares) | They add up to what a relay and a device admit |
 | A webhook's times and sizes | A waiting webhook is claimed for 30 seconds, which must outlast its delivery |
+
+### Apps that are faster than their device
+
+After a restart of the relay, or a break in the network, a device is back within
+about three seconds. Its app asks sooner, hears `device_offline`, and waits
+before it asks again. With `device_return_seconds = 5` the relay keeps the app's
+request until the device is there.
+
+- **What waits:** the opening of a WebSocket, and with T3 Connect an app's
+  request for a credential, which comes before it. A page, a webhook and an
+  environment's status are answered at once, as without the setting.
+- **For which device:** one that left this relay in the last 5 seconds, or, in
+  the relay's own first 5 seconds, any that has not been here yet. For a device
+  that is off the answer is as fast as ever.
+- **How long:** until 5 seconds after the device left or the relay started,
+  whenever the request came. After that it goes on as it would have.
+- **How many:** 16 for a device, 512 for a tenant and 1,024 for the relay. One
+  more is refused as without the setting. A request that waits holds its
+  connection and none of the places under [Shares](#shares).
+
+A relay that stops lets them go at once. In a cluster each relay knows only the
+devices that it lost itself, and looks once a second whether one is at another
+relay. An app cannot wait at a relay that is not running yet. After a
+restart T3 Code's first request usually finds nobody, so there the setting gains
+little until something in front of the relay keeps requests until it listens.
+
+`tunnel_relay_public_edge_total{outcome="device_waited_for"}` counts the
+requests whose device came. An older relay refuses a file with this setting, so
+take the line out before you go back to one.
 
 ### As a service of the HTTP proxy
 

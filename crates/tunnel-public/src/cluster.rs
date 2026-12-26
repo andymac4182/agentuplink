@@ -51,6 +51,11 @@ pub struct Cluster {
 }
 
 impl Cluster {
+    /// Whether another relay has the device.
+    pub(crate) async fn has_elsewhere(&self, tenant: Uuid, device: Uuid) -> bool {
+        self.whereabouts.elsewhere(tenant, device).await.is_some()
+    }
+
     pub fn new(store: Store, name: String, whereabouts: Arc<dyn Whereabouts>) -> Self {
         Self {
             store,

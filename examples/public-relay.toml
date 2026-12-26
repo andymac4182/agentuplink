@@ -47,3 +47,4 @@ state_dir = "/var/lib/tunnel/public"
 # open_timeout_seconds = 7
 # idle_timeout_seconds = 4
 # idle_connections = 8
+# device_return_seconds = 0

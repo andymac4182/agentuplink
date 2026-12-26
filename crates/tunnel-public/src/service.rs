@@ -46,6 +46,7 @@ use crate::{
     keys::State,
     machines::Machines,
     registry::{Found, Registry},
+    returning::Returning,
     share::{DeviceSocket, Held, PROOF_TIME, Shares},
     store::{Store, StoreError},
     tenant::{ClientAddress, Tenant, TraceId},
@@ -106,6 +107,11 @@ pub struct RelayAccess {
     pub devices: Router,
     /// For a relay of a cluster: its own name, and where devices are.
     pub cluster: Option<(String, Arc<dyn Whereabouts>)>,
+    /// From [`HttpForward::returning`].  The relay tells it which devices come
+    /// and leave.
+    ///
+    /// [`HttpForward::returning`]: crate::HttpForward::returning
+    pub returning: Option<Arc<Returning>>,
     /// How many of the relay's devices may join here.
     pub max_devices: usize,
     /// How many streams [`Self::consumer`] admits.
@@ -173,6 +179,7 @@ impl Service {
             proxy,
             devices,
             cluster,
+            returning,
             max_devices,
             max_streams,
         } = relay;
@@ -182,6 +189,7 @@ impl Service {
             .map_err(|error| failed("listener", error))?;
         let cluster = cluster
             .map(|(name, whereabouts)| Arc::new(Cluster::new(store.clone(), name, whereabouts)));
+        let stop = CancellationToken::new();
         let shared = Arc::new(Shared {
             relay: Arc::new(Relay {
                 catalog,
@@ -190,6 +198,8 @@ impl Service {
                 edge_key,
                 open_timeout: config.http_forward.open_timeout(),
                 cluster: cluster.clone(),
+                returning,
+                stopping: stop.clone(),
             }),
             shares: Shares::new(max_devices, max_streams),
             machines,
@@ -197,7 +207,6 @@ impl Service {
             state,
         });
 
-        let stop = CancellationToken::new();
         // However the start ends early, nothing it began goes on.
         let guard = stop.clone().drop_guard();
         let tasks = TaskTracker::new();
@@ -960,6 +969,10 @@ impl Front {
             Some(ticket) if tenant.store.made_by(device, &ticket).await => Some(ticket),
             _ => None,
         };
+        // It has no place yet that others need.
+        if request.headers().contains_key(header::UPGRADE) {
+            tenant.edge.wait_for_return(device).await;
+        }
         let held = self
             .service
             .shares

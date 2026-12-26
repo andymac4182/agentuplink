@@ -219,7 +219,9 @@ service waited for them; many of them mean a device whose places are all taken.
 `place_taken_back` counts places that went to an app with a
 [ticket](sealed-crowds.md) for the same reason. More than a few mean a crowd.
 `sent_again` is no failure: the service had closed the connection without an
-answer, and the relay repeated a request that is safe to repeat. A rise in
+answer, and the relay repeated a request that is safe to repeat. Nor is
+`device_waited_for`: an app came before its device was back and was kept until
+then (`device_return_seconds`). A rise in
 `service_unreachable` with devices connected points at the service behind them.
 
 `tunnel_relay_late_resets_total` counts RESETs the relay acknowledged for a
