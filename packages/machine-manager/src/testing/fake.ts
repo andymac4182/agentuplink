@@ -61,7 +61,9 @@ export class FakeProvider {
     this.#made += 1;
     const id = `fake-${this.#made}`;
     const held: Held = {
-      machine: { id, operationId: request.operationId, state: 'running', createdAt: new Date(this.now()) },
+      machine: {
+        id, operationId: request.operationId, state: 'running', createdAt: new Date(this.now()), size: request.size,
+      },
       owner: request.owner,
       request,
       endsAt: request.runUntil.getTime(),

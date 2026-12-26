@@ -140,6 +140,9 @@ body, with `Authorization: Bearer <the shared secret>`, `x-agentuplink-tenant`,
 | `DELETE /v1/machines/{id}` | Refuses with `unsaved_work` unless nothing would be lost, and says what in `work` |
 | `GET`, `PUT /v1/machine-settings` | Admins: sizes, image, repositories, limits, idle time |
 | `PUT`, `DELETE /v1/machine-provider` | Admins: the customer's own account at a provider |
+| `GET /v1/unknown-machines` | Admins: machines at the provider that the list does not have, with age and size |
+| `POST /v1/unknown-machines/{id}/keep` | Admins: it stays, and is no longer counted in `unknownMachines` of the settings |
+| `DELETE /v1/unknown-machines/{id}?confirm=unsaved_work` | Admins: it goes, with whatever is on it |
 
 `GET /v1/environments` has a `cloudMachineId` for each environment that runs on a cloud
 machine. T3 Code's apps connect to every environment of an account by themselves, so an app
@@ -184,9 +187,17 @@ A refusal has an `error` for the app to put into words: `limit_reached`,
 - **What ran is never taken for a failed start.** If the manager was gone when a machine
   started, it finds the machine later and keeps it, paused if its time ran out, as one that
   nobody could look at.
-- **Each minute the list is compared** with what the provider has. A machine with our
-  label that nobody knows is paused, and deleted after a day. A listing that fails
-  changes nothing.
+- **Each minute the list is compared** with what the provider has. A listing that
+  fails changes nothing.
+- **A machine that the list does not have is never deleted by itself.** The list may be the
+  one at fault: an empty Redis, an older copy, or the wrong address. A machine with our
+  label is paused and keeps its disk, and an admin sees its age and size and says whether
+  it goes. Nor does an older copy's word count that a machine holds nothing unsaved: after
+  two minutes with no manager, or when Redis goes back in time, what pauses found is
+  forgotten.
+- **A key that shows none of the machines is refused**, because it is most likely from
+  another account. `otherAccount: true` with it gives those machines up here. They stay at
+  the provider.
 - **One process works at a time.** Another one answers apps all the same, and takes
   over the work within 15 seconds.
 - **`tunnel-relay public remove` refuses** a tenant that still has machines, because

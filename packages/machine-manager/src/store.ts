@@ -11,6 +11,7 @@
 import { type RedisClientType, createClient } from '@redis/client';
 
 import type { CustomerSettings } from './customer.ts';
+import type { Size } from './driver.ts';
 import { type MachineRecord, type Stored, isActive } from './machine.ts';
 
 export interface Provider {
@@ -60,9 +61,16 @@ export interface Changes {
   reset: boolean;
 }
 
-export interface Orphan {
+/** A machine at the provider with our label, and no record of it here. */
+export interface Unknown {
+  /** The provider's own name for it. */
   id: string;
+  operationId: string;
   seenAt: number;
+  createdAt: number;
+  size?: Size;
+  /** An admin has seen it and wants to keep it. */
+  kept?: boolean;
 }
 
 export interface Store {
@@ -84,9 +92,13 @@ export interface Store {
   /** Called after every change to a machine, whichever process made it. */
   onChange(listener: (tenant: string, user: string) => void): void;
 
-  orphans(tenant: string): Promise<Orphan[]>;
-  noteOrphan(tenant: string, id: string, now: number): Promise<void>;
-  forgetOrphan(tenant: string, id: string): Promise<void>;
+  unknown(tenant: string): Promise<Unknown[]>;
+  saveUnknown(tenant: string, machine: Unknown): Promise<void>;
+  forgetUnknown(tenant: string, id: string): Promise<void>;
+
+  /** When a manager last wrote that it is at work. */
+  lastBeat(): Promise<number | null>;
+  beat(now: number): Promise<void>;
 }
 
 /*
@@ -350,16 +362,25 @@ export class RedisStore implements Store {
     return Number(await this.#redis.get(this.#key(tenant, 'booked', month)) ?? 0);
   }
 
-  async orphans(tenant: string): Promise<Orphan[]> {
-    const found = await this.#redis.hGetAll(this.#key(tenant, 'orphans'));
-    return Object.entries(found).map(([id, seenAt]) => ({ id, seenAt: Number(seenAt) }));
+  async unknown(tenant: string): Promise<Unknown[]> {
+    const found = await this.#redis.hGetAll(this.#key(tenant, 'unknown'));
+    return Object.values(found).map((it) => JSON.parse(it) as Unknown);
   }
 
-  async noteOrphan(tenant: string, id: string, now: number): Promise<void> {
-    await this.#redis.hSetNX(this.#key(tenant, 'orphans'), id, String(now));
+  async saveUnknown(tenant: string, machine: Unknown): Promise<void> {
+    await this.#redis.hSet(this.#key(tenant, 'unknown'), machine.id, JSON.stringify(machine));
   }
 
-  async forgetOrphan(tenant: string, id: string): Promise<void> {
-    await this.#redis.hDel(this.#key(tenant, 'orphans'), id);
+  async forgetUnknown(tenant: string, id: string): Promise<void> {
+    await this.#redis.hDel(this.#key(tenant, 'unknown'), id);
+  }
+
+  async lastBeat(): Promise<number | null> {
+    const found = await this.#redis.get(`machines:${this.#namespace}:beat`);
+    return found === null ? null : Number(found);
+  }
+
+  async beat(now: number): Promise<void> {
+    await this.#redis.set(`machines:${this.#namespace}:beat`, String(now));
   }
 }

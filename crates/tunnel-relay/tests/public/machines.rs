@@ -207,6 +207,12 @@ async fn an_apps_requests_go_to_the_manager_with_who_asks() {
         ("POST", format!("{one}/resume")),
         ("POST", format!("{one}/extend")),
         ("DELETE", format!("{one}?confirm=busy,unsaved_work")),
+        ("GET", "/v1/unknown-machines".to_owned()),
+        ("POST", format!("/v1/unknown-machines/{MACHINE}/keep")),
+        (
+            "DELETE",
+            format!("/v1/unknown-machines/{MACHINE}?confirm=unsaved_work"),
+        ),
         ("GET", "/v1/machine-settings".to_owned()),
         ("PUT", "/v1/machine-settings".to_owned()),
         ("PUT", "/v1/machine-provider".to_owned()),
@@ -396,7 +402,8 @@ async fn an_operator_leaves_no_machine_behind() {
     let list = json!({"machines": [{"state": "paused"}, {"state": "deleted"}], "cursor": 1});
     manager.answers(StatusCode::OK, list);
     let refused = operator.remove("home").await.expect_err("one is left");
-    assert!(refused.contains("1 cloud machine"), "{refused}");
+    // One in the list, and one that only the provider knows.
+    assert!(refused.contains("2 cloud machine"), "{refused}");
     // Nothing was begun.
     operator.resume("home").await.expect("resume");
     operator.suspend("home").await.expect("suspend");

@@ -101,6 +101,15 @@ function routes(manager: Manager): [method: string, path: RegExp, handler: Handl
       status: 202, body: await manager.remove(caller, id, changeOf(url)),
     })],
 
+    ['GET', /^\/v1\/unknown-machines$/u, async ({ caller }) => ok(await manager.unknown(caller))],
+    ['POST', /^\/v1\/unknown-machines\/([0-9a-f]{20})\/keep$/u, async ({ caller }, id) => ok(
+      await manager.keepUnknown(caller, id),
+    )],
+    ['DELETE', /^\/v1\/unknown-machines\/([0-9a-f]{20})$/u, async ({ caller, url }, id) => {
+      await manager.removeUnknown(caller, id, changeOf(url));
+      return { status: 204 };
+    }],
+
     ['GET', /^\/v1\/machine-settings$/u, async ({ caller }) => ok(await manager.customer(caller))],
     ['PUT', /^\/v1\/machine-settings$/u, async ({ caller, request }) => ok(
       await manager.changeSettings(caller, await bodyOf(request)),
