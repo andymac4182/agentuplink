@@ -129,7 +129,14 @@ so 4,096 slots held at most 2,048 exits. [Relay capacity](relay-capacity.md)
 has measurements with 20,000 exits over all transports.
 
 An association uses no UDP port of its own. HTTP/3 connections share
-the listener's one UDP socket. The [open-file warning](operator.md)
+the listener's one UDP socket. A thread of its own reads that socket,
+so that a busy relay does not leave packets in it until the kernel drops
+them. When 10,200 HTTP/3 exits moved to another address in the same second,
+two thirds lost their session before this, and none after it (one run each
+on one Linux machine, with changes that are not on main yet). The thread
+reads at most 32 MiB before the relay's other tasks have had a turn, then it
+waits, and the kernel drops what does not fit. That does not limit the queue
+of one slow connection. The [open-file warning](operator.md)
 includes room for upgraded WebSockets as well. With the defaults the
 warning threshold is 2,216 descriptors, or 2,217 with MASQUE enabled.
 

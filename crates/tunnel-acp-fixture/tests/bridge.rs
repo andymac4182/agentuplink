@@ -988,6 +988,75 @@ async fn the_export_classifies_its_terminals_through_the_terminal_rule() {
     export.shutdown();
 }
 
+/// ACP has a client answer every permission request that is outstanding when it
+/// sends `session/cancel`. By then the bridge has told the agent `cancelled`
+/// itself, so that answer finds nothing: it must not cost the client its
+/// connection, and it must not change what the agent was told. An answer to a
+/// request that never was is refused as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_after_session_cancel_is_taken_once_and_changes_nothing() {
+    let workspace = workspace();
+    let export = acp_export(workspace.path());
+    let profile = Arc::new(export.profile_policies().expect("profile"));
+    let connection = initialize(&export, &profile).await;
+    let stream = send(&export, &profile, get_connection(&connection)).await;
+    let session = open_session(&export, &profile, &connection, workspace.path(), stream).await;
+    let stream = send(&export, &profile, get_session(&connection, &session.id)).await;
+    let held = HeldStream::hold(stream);
+    let say = async |message: Value| {
+        let request = post()
+            .header(headers::ACP_CONNECTION_ID, &connection)
+            .header(headers::ACP_SESSION_ID, &session.id)
+            .body(json_body(&message))
+            .expect("request");
+        send(&export, &profile, request).await.status()
+    };
+    let prompted = say(json!({
+        "jsonrpc": "2.0",
+        "id": "prompt-1",
+        "method": "session/prompt",
+        "params": {"sessionId": session.id, "prompt": [{"type": "text", "text": "permission"}]},
+    }));
+    assert_eq!(prompted.await, StatusCode::ACCEPTED);
+    let asked = within(async {
+        loop {
+            let asked = held.seen().into_iter().find_map(|payload| {
+                let message: Value = serde_json::from_slice(&payload).ok()?;
+                (message["method"] == "session/request_permission").then(|| message["id"].clone())
+            });
+            if let Some(asked) = asked {
+                return asked;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    let cancelled = say(json!({
+        "jsonrpc": "2.0",
+        "method": "session/cancel",
+        "params": {"sessionId": session.id},
+    }));
+    assert_eq!(cancelled.await, StatusCode::ACCEPTED);
+    let answer = |id: Value| {
+        let outcome = json!({"outcome": "selected", "optionId": tunnel_acp_fixture::PERMIT_OPTION});
+        say(json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": outcome}}))
+    };
+    assert_eq!(answer(json!("never-asked")).await, StatusCode::NOT_FOUND);
+    assert_eq!(answer(asked.clone()).await, StatusCode::ACCEPTED);
+    assert_eq!(answer(asked).await, StatusCode::NOT_FOUND);
+
+    let stop = within(held.wait_for_pointer("/result/stopReason")).await;
+    assert_eq!(stop, "cancelled");
+    let marker = workspace
+        .path()
+        .join(tunnel_acp_fixture::PERMISSION_OUTCOME_FILE);
+    let at_agent = std::fs::read_to_string(marker).expect("what the agent was told");
+    assert_eq!(at_agent.trim(), "cancelled:");
+    assert_eq!(export.diagnostics().permissions_answered, 0);
+    export.shutdown();
+}
+
 // ------------------------------------------------------------- deadlines
 
 /// The subscription deadline is **observed and elapsed**, at a shortened
