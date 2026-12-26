@@ -235,6 +235,13 @@ pub(crate) const STREAM_ROTATION_OBSERVATIONS: usize = 4;
 pub(super) const MAX_WRITE_CHARGE: usize =
     tunnel_protocol::MAX_PAYLOAD_LEN + tunnel_protocol::MAX_FRAME_LEN;
 
+/// A piece of an upload waits at its own call while this much is queued for
+/// the exit's data socket, so that a frame of another call has little ahead
+/// of it: at 300 Mbit/s this is 7 ms (M6-C931). The exit does the same.
+pub(super) const BULK_QUEUE_BYTES: usize = 256 * 1024;
+/// A larger piece than this is part of an upload.
+const SMALL_WRITE_BYTES: usize = 4 * 1024;
+
 /// The most HTTP/2 streams one caller connection may open at once.
 const MAX_CALLER_STREAMS: u32 = 1_024;
 
@@ -519,6 +526,24 @@ pub(super) fn request_handoff_capacity(budget: &QueueBudget) -> usize {
     payload.min(tunnel_http_bridge::HANDOFF_CAPACITY)
 }
 
+/// Whether a write waits at its call: for room in the queue, or, if it is a
+/// piece of an upload, for what is ahead of it. The second is a courtesy to
+/// other calls and must not get a write refused, so it takes no more than
+/// half of what may wait.
+pub(super) fn waits(budget: &QueueBudget, len: usize) -> bool {
+    let waiting = budget.usage.waiting_http_bytes.load(Ordering::Acquire);
+    temporarily_full(budget, len, 0)
+        || (is_behind_bulk(budget, len) && waiting + len <= most_waiting(budget) / 2)
+}
+
+fn is_behind_bulk(budget: &QueueBudget, len: usize) -> bool {
+    len > SMALL_WRITE_BYTES && budget.writer_is_busy()
+}
+
+fn most_waiting(budget: &QueueBudget) -> usize {
+    budget.data_limit().min(4 * 1024 * 1024)
+}
+
 pub(super) fn temporarily_full(budget: &QueueBudget, len: usize, charged: usize) -> bool {
     debug_assert!(len <= tunnel_protocol::MAX_PAYLOAD_LEN);
     let needed = len * 2 + tunnel_protocol::HEADER_LEN;
@@ -572,7 +597,7 @@ impl HttpWrite {
         // charge. Cap that subset of the existing handoffs across the
         // device too, including on smaller configured sessions.
         let bytes = body.len();
-        let limit = budget.data_limit().min(4 * 1024 * 1024);
+        let limit = most_waiting(&budget);
         if budget
             .usage
             .waiting_http_bytes
@@ -627,7 +652,8 @@ impl WaitingWrite {
             let room = budget.usage.room.notified();
             tokio::pin!(room);
             room.as_mut().enable();
-            if !temporarily_full(budget, self.body.len(), 0) {
+            let len = self.body.len();
+            if !temporarily_full(budget, len, 0) && !is_behind_bulk(budget, len) {
                 return !self.closed.is_cancelled();
             }
             tokio::select! {

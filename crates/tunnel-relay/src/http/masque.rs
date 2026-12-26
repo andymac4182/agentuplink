@@ -14,15 +14,23 @@ use std::{
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_util::{Sink, SinkExt, Stream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio_util::sync::CancellationToken;
 use tunnel_masque::WindowProfile;
 
+#[cfg(test)]
+mod batch_tests;
 mod duplex;
+
+use crate::actor::{DataOutbound, QueuedBytes};
 
 use super::{
     DeviceAuthentication, DeviceSocketAdmission, HttpState, MAX_CONTROL_BYTES, RelayHandle,
     TaskClosureCause, cluster_is_ready, handle_control_ingress, handle_data_ingress,
 };
+
+/// When a batch of queued frames is written: what one TLS record holds.
+pub(super) const WRITE_BATCH_BYTES: usize = 16 * 1024;
 
 /// A device carrier after its authentication profile has been selected.
 ///
@@ -67,6 +75,32 @@ impl DeviceSocket {
         }
     }
 
+    /// Send a queued frame, and with it what is queued behind it, up to about
+    /// one TLS record: many small frames then cost one write instead of one
+    /// each. It takes only what is there already, so a lone frame never
+    /// waits. The item that ended the batch, a barrier or the close, comes
+    /// back for the caller to handle, because it must follow the write.
+    ///
+    /// MASQUE keeps one frame for each flush, as [`duplex`] needs it.
+    pub(super) async fn send_queued(
+        &mut self,
+        first: QueuedBytes,
+        queue: &mut mpsc::Receiver<DataOutbound>,
+        ended: &CancellationToken,
+        carrier: &crate::actor::CarrierKey,
+        handle: &RelayHandle,
+    ) -> Result<Option<DataOutbound>, TaskClosureCause> {
+        match self {
+            Self::WebSocket(socket) => write_batch(&mut **socket, first, queue, ended).await,
+            Self::Masque(_) => {
+                let (bytes, _charge) = first.into_parts();
+                self.send_data(Message::Binary(bytes.into()), carrier, handle)
+                    .await?;
+                Ok(None)
+            }
+        }
+    }
+
     /// Send one message and read while the write waits. `receive` gets every
     /// binary message that arrives in the meantime.
     pub(super) async fn send_with_reads<F: Future<Output = ()>>(
@@ -82,6 +116,50 @@ impl DeviceSocket {
             Self::Masque(socket) => duplex::send_with_reads(socket, message, receive).await,
         }
     }
+}
+
+/// See [`DeviceSocket::send_queued`].
+async fn write_batch<S: Sink<Message> + Unpin>(
+    socket: &mut S,
+    first: QueuedBytes,
+    queue: &mut mpsc::Receiver<DataOutbound>,
+    ended: &CancellationToken,
+) -> Result<Option<DataOutbound>, TaskClosureCause> {
+    let failed = |_| TaskClosureCause::WriteFailed;
+    let (bytes, _charge) = first.into_parts();
+    let mut size = bytes.len();
+    // Each frame counts as queued until all of them are written.
+    let mut charges = Vec::new();
+    let mut after = None;
+    socket
+        .feed(Message::Binary(bytes.into()))
+        .await
+        .map_err(failed)?;
+    while size < WRITE_BATCH_BYTES && !ended.is_cancelled() {
+        match queue.try_recv() {
+            Ok(DataOutbound::Binary(next)) => {
+                let (bytes, charge) = next.into_parts();
+                size += bytes.len();
+                charges.push(charge);
+                socket
+                    .feed(Message::Binary(bytes.into()))
+                    .await
+                    .map_err(failed)?;
+            }
+            Ok(item) => {
+                after = Some(item);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    if ended.is_cancelled() {
+        // What was fed and not written yet must not go out. The caller gives
+        // this write up and drops the socket with its buffer.
+        return std::future::pending().await;
+    }
+    socket.flush().await.map_err(failed)?;
+    Ok(after)
 }
 
 /// A WebSocket with the message type that [`duplex`] uses.

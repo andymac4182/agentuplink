@@ -3202,6 +3202,8 @@ fn signal_writer_barrier(
 pub(crate) struct QueueCharge {
     budget: QueueBudget,
     bytes: usize,
+    /// It is a frame for the exit's data socket.
+    for_writer: bool,
     released: bool,
 }
 
@@ -3210,13 +3212,24 @@ impl QueueCharge {
         Self {
             budget,
             bytes,
+            for_writer: false,
             released: false,
         }
+    }
+
+    fn for_writer(budget: QueueBudget, bytes: usize) -> Self {
+        budget.usage.writer_bytes.fetch_add(bytes, Ordering::AcqRel);
+        let mut charge = Self::new(budget, bytes);
+        charge.for_writer = true;
+        charge
     }
 
     pub(crate) fn release(&mut self) {
         if !self.released {
             self.released = true;
+            if self.for_writer {
+                self.budget.written(self.bytes);
+            }
             self.budget.release(self.bytes);
         }
     }
@@ -3263,11 +3276,18 @@ pub(crate) struct QueuedBytes {
 }
 
 impl QueuedBytes {
+    /// A queued frame that is charged to `budget`, as `queue_data` does it.
+    #[cfg(test)]
+    pub(crate) fn for_test(bytes: Vec<u8>, budget: &QueueBudget) -> Self {
+        assert!(budget.reserve_data(bytes.len()));
+        Self::new(bytes, budget.clone())
+    }
+
     fn new(bytes: Vec<u8>, budget: QueueBudget) -> Self {
         let length = bytes.len();
         Self {
             bytes,
-            charge: QueueCharge::new(budget, length),
+            charge: QueueCharge::for_writer(budget, length),
         }
     }
 
@@ -3528,6 +3548,8 @@ pub(crate) struct QueueBudget {
 struct QueueUsage {
     bytes: AtomicUsize,
     waiting_http_bytes: AtomicUsize,
+    /// The frames in `bytes` that wait for the exit's data socket.
+    writer_bytes: AtomicUsize,
     room: Notify,
 }
 
@@ -3535,6 +3557,11 @@ impl QueueBudget {
     #[cfg(test)]
     pub(crate) fn current(&self) -> usize {
         self.usage.bytes.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(limit: usize) -> Self {
+        Self::new(limit)
     }
 
     fn new(limit: usize) -> Self {
@@ -3601,6 +3628,19 @@ impl QueueBudget {
                     .data_limit()
                     .saturating_sub(http_stream::MAX_WRITE_CHARGE)
         {
+            self.usage.room.notify_waiters();
+        }
+    }
+
+    /// Enough of a transfer waits for the data socket already.
+    fn writer_is_busy(&self) -> bool {
+        self.usage.writer_bytes.load(Ordering::Acquire) >= http_stream::BULK_QUEUE_BYTES
+    }
+
+    fn written(&self, bytes: usize) {
+        let before = self.usage.writer_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        let limit = http_stream::BULK_QUEUE_BYTES;
+        if before >= limit && before - bytes < limit {
             self.usage.room.notify_waiters();
         }
     }
@@ -12227,7 +12267,7 @@ impl RelayActor {
             && raw
             && stream.pending_records.is_empty()
             && data_tx.is_none_or(|tx| !tx.is_closed())
-            && http_stream::temporarily_full(&queue_budget, body.len(), 0)
+            && http_stream::waits(&queue_budget, body.len())
             && let StreamWriteReply::Http(reply) = response
         {
             let _ = reply.send(HttpWrite::wait(
