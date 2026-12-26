@@ -590,10 +590,10 @@ async fn a_relay_that_left_its_group_during_the_wait_passes_no_call_on() {
     let mut stage = Stage::start(4, Duration::from_secs(5)).await;
     stage.held.clear();
     let peer = super::device_proof::tests::unready_peer(Arc::clone(&stage.catalog));
-    let state = HttpState {
+    let state = HttpState::from(HttpStateFields {
         peer: Some(peer),
-        ..stage.state.clone()
-    };
+        ..(*stage.state).clone()
+    });
     let oidc = state.oidc.clone().expect("the verifier");
     let all = Arc::clone(&stage.admission)
         .try_acquire_many_owned(8)

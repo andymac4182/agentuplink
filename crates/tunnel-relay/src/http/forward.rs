@@ -3168,7 +3168,7 @@ async fn forward_call(
 
 /// A call whose caller is known and which has one of the relay's places.
 struct KnownCall {
-    exports: HttpForwardExports,
+    exports: Arc<HttpForwardExports>,
     target: PublicForwardTarget,
     addressed: Option<Addressed>,
     claims: tunnel_catalog::ValidatedClaims,
