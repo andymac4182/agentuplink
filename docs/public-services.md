@@ -40,6 +40,7 @@ command starts it again later without asking.
 | `--access members` | Everyone who may sign in to the tenant can open it. |
 | `--access service` | Anyone can. The service has to sign people in itself. |
 | `--webhooks /hooks` | Anyone can `POST` below this path. Requests wait while the machine is away. |
+| `--sealed on` | An experiment, off by default: also take [connections that the relay cannot read](end-to-end-encryption.md#the-machines-end). `only` refuses all others. |
 
 `tunnel-exit-node leave https://home.example.com --name app` ends the address and
 frees its name. The key and the token are in `~/.agent-uplink`, or in
@@ -573,6 +574,8 @@ tunnel-exit-node connector --version  # {"protocol":1,"version":"..."}
 | `RELAY_CONNECTOR_STATE_DIR` | A private directory for the device's key |
 | `RELAY_CONNECTOR_PROXY` | Optional, `http://host:port` |
 | `NODE_EXTRA_CA_CERTS` | Optional PEM, trusted beside the public CAs |
+| `RELAY_CONNECTOR_SEALED` | Optional: `off` (the default), `on` or `only`. Take [connections that the relay cannot read](end-to-end-encryption.md#the-machines-end), an experiment |
+| `RELAY_CONNECTOR_SEALED_ORIGIN` | The loopback address those lead to, such as `127.0.0.1:3000`. Needed unless that is off |
 
 Standard output has one JSON object on each line and nothing else. Standard
 error is text for people and has no meaning. A reader ignores events and
@@ -585,6 +588,8 @@ members it does not know, so version 1 can grow.
 | `disconnected` | `code`: `relay_unavailable`, `session_failed` or `session_ended`; `retryInMs` | The session ended; the connector retries by itself |
 | `origin` | `origin` | The relay moved the service to another loopback address |
 | `rejected` | `code`: `token_unknown`, `device_revoked`, or `key_replaced` when another machine joined with this token later | Only a new token helps. The connector keeps retrying slowly |
+| `sealed` | `key`, `only` | The machine takes connections that the relay cannot read. `key` is the fingerprint of its key |
+| `app_approved` | `id`, `name` | An app used an invite. The name is what the app calls itself |
 | `heartbeat` | `connected` | Every 15 seconds. Three missing ones mean that it hangs |
 
 The connector ends on `SIGTERM`, or when its standard input closes if it was
@@ -767,7 +772,8 @@ counts against several shares, and one over any of them gets 503:
 | One client, an IPv4 address or an IPv6 /64 | 96 |
 | One client at one device | 32 |
 
-Clients have three quarters of the streams. What is left over is for the relay's own requests, held webhooks among them. A client also gets 256 connections. A socket that
+Clients have three quarters of the streams. What is left over is for the relay's own requests, held webhooks among them. A client also gets 256 connections. A WebSocket gives its stream back once
+its service has ended it, whether or not the client takes notice. A socket that
 says it is a connector and has not proved a key counts against its network's
 share when a connector has enrolled from there, and against one small share for
 all other networks when none has. Once the key is proved, the socket counts
