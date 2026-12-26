@@ -16,10 +16,10 @@ use std::{
 };
 
 use crate::private::{private_head, private_path};
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, Bytes};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use hyper::body::{Body, Frame, SizeHint};
-use zstd::stream::raw::{CParameter, DParameter, Decoder, Encoder, Operation};
+use zstd::stream::raw::{CParameter, DParameter, Decoder, Encoder, InBuffer, Operation, OutBuffer};
 
 /// What a body is packed with, and how long it is without that, if known.
 /// The names begin as all do that no service and no app may set itself.
@@ -28,9 +28,11 @@ const LENGTH: HeaderName = HeaderName::from_static("x-agent-uplink-length");
 const ZSTD: HeaderValue = HeaderValue::from_static("zstd");
 
 /// The fastest level with 256 KiB to look back on: a third of the size for
-/// text, and little memory for each body.
+/// text.  Each body takes 1 MiB of memory for that, and 700 KiB at the other
+/// end, so a shorter one says less ([`window_log`]).
 const LEVEL: i32 = 1;
 const WINDOW_LOG: u32 = 18;
+const SMALLEST_WINDOW_LOG: u32 = 10;
 /// The most a body may make the other end remember.
 const MAX_WINDOW_LOG: u32 = 20;
 /// Shorter ones gain nothing.
@@ -38,9 +40,18 @@ const SHORTEST: u64 = 512;
 /// The most that comes out at once, however much a body grows.
 const PIECE: usize = 64 * 1024;
 
-fn encoder() -> io::Result<Encoder<'static>> {
+/// To look back on all of a body, whose length may be known.  One that turns
+/// out longer than it said is packed a little worse, and no less right.
+fn window_log(length: Option<u64>) -> u32 {
+    let whole = length.and_then(u64::checked_next_power_of_two);
+    whole.map_or(WINDOW_LOG, |whole| {
+        whole.ilog2().clamp(SMALLEST_WINDOW_LOG, WINDOW_LOG)
+    })
+}
+
+fn encoder(length: Option<u64>) -> io::Result<Encoder<'static>> {
     let mut encoder = Encoder::new(LEVEL)?;
-    encoder.set_parameter(CParameter::WindowLog(WINDOW_LOG))?;
+    encoder.set_parameter(CParameter::WindowLog(window_log(length)))?;
     Ok(encoder)
 }
 
@@ -150,50 +161,48 @@ pub(crate) struct Pack<B> {
     encoder: Option<Encoder<'static>>,
     /// What came last, after the end of the frame.
     trailers: Option<Frame<Bytes>>,
+    /// What went wrong right behind bytes that were still good.
+    failure: Option<Failure>,
 }
 
-impl<B> Pack<B> {
+impl<B: Body> Pack<B> {
     pub(crate) fn new(body: B) -> io::Result<Self> {
         Ok(Self {
+            encoder: Some(encoder(body.size_hint().exact())?),
             body: Box::pin(body),
-            encoder: Some(encoder()?),
             trailers: None,
+            failure: None,
         })
     }
 }
 
 /// Everything that `step` has to write, until it says that nothing is left.
 fn drain(
-    out: &mut BytesMut,
-    mut step: impl FnMut(&mut zstd::stream::raw::OutBuffer<'_, [u8]>) -> io::Result<usize>,
+    out: &mut Vec<u8>,
+    mut step: impl FnMut(&mut OutBuffer<'_, Vec<u8>>) -> io::Result<usize>,
 ) -> io::Result<()> {
-    let mut piece = [0; 8192];
     loop {
-        let mut buffer = zstd::stream::raw::OutBuffer::around(&mut piece[..]);
-        let left = step(&mut buffer)?;
-        out.extend_from_slice(buffer.as_slice());
-        if left == 0 {
+        out.reserve(64);
+        let written = out.len();
+        if step(&mut OutBuffer::around_pos(out, written))? == 0 {
             return Ok(());
         }
     }
 }
 
-fn pack(encoder: &mut Encoder<'static>, mut data: impl Buf) -> io::Result<Bytes> {
-    let mut out = BytesMut::with_capacity(data.remaining() / 3 + 64);
+fn pack(encoder: &mut Encoder<'static>, mut data: impl Buf, out: &mut Vec<u8>) -> io::Result<()> {
+    out.reserve(data.remaining() / 3);
     while data.has_remaining() {
         let some = data.chunk();
-        let mut input = zstd::stream::raw::InBuffer::around(some);
-        while input.pos() < some.len() {
-            drain(&mut out, |buffer| {
-                encoder.run(&mut input, buffer)?;
-                Ok(usize::from(buffer.pos() == 8192))
-            })?;
-        }
+        let mut input = InBuffer::around(some);
+        drain(out, |buffer| {
+            encoder.run(&mut input, buffer)?;
+            Ok(some.len() - input.pos())
+        })?;
         let read = some.len();
         data.advance(read);
     }
-    drain(&mut out, |buffer| encoder.flush(buffer))?;
-    Ok(out.freeze())
+    Ok(())
 }
 
 impl<B> Body for Pack<B>
@@ -204,49 +213,66 @@ where
     type Data = Bytes;
     type Error = Failure;
 
+    /// All that is there now, as one piece, and never a wait for more.
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Failure>>> {
         let this = &mut *self;
         let Some(encoder) = &mut this.encoder else {
-            return Poll::Ready(this.trailers.take().map(Ok));
+            let failed = this.failure.take().map(Err);
+            return Poll::Ready(failed.or_else(|| this.trailers.take().map(Ok)));
         };
-        match ready!(this.body.as_mut().poll_frame(cx)) {
-            Some(Ok(frame)) => match frame.into_data() {
-                Ok(data) => Poll::Ready(Some(
-                    pack(encoder, data).map(Frame::data).map_err(Into::into),
-                )),
-                Err(frame) => {
-                    this.trailers = frame.into_trailers().ok().map(Frame::trailers);
-                    Poll::Ready(Some(this.finish()))
-                }
-            },
-            Some(Err(error)) => {
-                // The frame stays open, so nobody takes it for whole.
-                this.encoder = None;
-                Poll::Ready(Some(Err(error.into())))
+        let (mut out, mut taken) = (Vec::new(), 0);
+        let whole = loop {
+            if this.body.is_end_stream() {
+                break true;
             }
-            None => Poll::Ready(Some(this.finish())),
+            match this.body.as_mut().poll_frame(cx) {
+                Poll::Pending if taken == 0 => return Poll::Pending,
+                Poll::Pending => break false,
+                Poll::Ready(None) => break true,
+                Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                    Ok(data) => {
+                        taken += data.remaining().max(1);
+                        pack(encoder, data, &mut out)?;
+                        if taken >= PIECE && !this.body.is_end_stream() {
+                            break false;
+                        }
+                    }
+                    Err(frame) => {
+                        this.trailers = frame.into_trailers().ok().map(Frame::trailers);
+                        break true;
+                    }
+                },
+                Poll::Ready(Some(Err(error))) if taken == 0 => {
+                    // The frame stays open, so nobody takes it for whole.
+                    this.encoder = None;
+                    return Poll::Ready(Some(Err(error.into())));
+                }
+                Poll::Ready(Some(Err(error))) => {
+                    this.failure = Some(error.into());
+                    break false;
+                }
+            }
+        };
+        if whole {
+            drain(&mut out, |buffer| encoder.finish(buffer, true))?;
+        } else {
+            drain(&mut out, |buffer| encoder.flush(buffer))?;
         }
+        if whole || this.failure.is_some() {
+            this.encoder = None;
+        }
+        Poll::Ready(Some(Ok(Frame::data(out.into()))))
     }
 
     fn is_end_stream(&self) -> bool {
-        self.encoder.is_none() && self.trailers.is_none()
+        self.encoder.is_none() && self.trailers.is_none() && self.failure.is_none()
     }
 
     fn size_hint(&self) -> SizeHint {
         SizeHint::default()
-    }
-}
-
-impl<B> Pack<B> {
-    fn finish(&mut self) -> Result<Frame<Bytes>, Failure> {
-        let mut out = BytesMut::new();
-        if let Some(mut encoder) = self.encoder.take() {
-            drain(&mut out, |buffer| encoder.finish(buffer, true))?;
-        }
-        Ok(Frame::data(out.freeze()))
     }
 }
 
@@ -261,7 +287,8 @@ pub(crate) struct Unpack<B: Body> {
     whole: bool,
     /// More can come out without more going in.
     full: bool,
-    piece: Box<[u8]>,
+    /// For what comes out next, a little more than came out last.
+    room: usize,
 }
 
 impl<B: Body> Unpack<B> {
@@ -272,7 +299,7 @@ impl<B: Body> Unpack<B> {
             waiting: None,
             whole: false,
             full: false,
-            piece: vec![0; PIECE].into(),
+            room: PIECE,
         })
     }
 
@@ -290,17 +317,24 @@ impl<B: Body> Unpack<B> {
                     "more than one frame",
                 ));
             }
-            let mut input = zstd::stream::raw::InBuffer::around(some);
-            let mut output = zstd::stream::raw::OutBuffer::around(&mut self.piece[..]);
+            // Most text grows less than eightfold.
+            let room = self.room.min(some.len().saturating_mul(8));
+            let room = if self.full { PIECE } else { room.max(1024) };
+            let mut piece = Vec::with_capacity(room);
+            let mut input = InBuffer::around(some);
+            let mut output = OutBuffer::around(&mut piece);
             let left = self.decoder.run(&mut input, &mut output)?;
             let (read, written) = (input.pos(), output.pos());
             self.whole = left == 0;
-            self.full = !self.whole && written == PIECE;
+            self.full = !self.whole && written == piece.capacity();
             if let Some(waiting) = &mut self.waiting {
                 waiting.advance(read);
             }
             if written > 0 {
-                return Ok(Some(Bytes::copy_from_slice(&self.piece[..written])));
+                self.room = (written + written / 8).min(PIECE);
+                // Whoever keeps a few bytes does not keep the room for many.
+                piece.shrink_to_fit();
+                return Ok(Some(piece.into()));
             }
         }
     }
@@ -347,6 +381,7 @@ fn cut() -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::{FutureExt, StreamExt};
     use http_body_util::{BodyExt, Full, StreamBody};
 
     use super::*;
@@ -399,16 +434,88 @@ mod tests {
 
     #[tokio::test]
     async fn each_piece_can_be_read_before_the_next_one_comes() {
-        let words = ["one", " word", " after", " another"];
-        let some = words.iter().map(|word| Bytes::from_static(word.as_bytes()));
-        let small = packed(some.collect()).await;
-        assert_eq!(small.len(), words.len() + 1);
+        let (send, mut come) = tokio::sync::mpsc::unbounded_channel();
+        let body = futures_util::stream::poll_fn(move |cx| come.poll_recv(cx));
+        let mut body = Pack::new(StreamBody::new(body.map(Ok::<_, io::Error>))).unwrap();
         let mut decoder = Unpack::new(pieces(Vec::new())).unwrap();
-        for (piece, word) in small.into_iter().zip(words) {
-            decoder.waiting = Some(piece);
+        for word in ["one", " word", " after", " another"] {
+            assert!(body.frame().now_or_never().is_none(), "nothing to say yet");
+            // What is there together goes out together.
+            let (some, rest) = word.split_at(2);
+            for part in [some, rest] {
+                let part = Bytes::copy_from_slice(part.as_bytes());
+                send.send(Frame::data(part)).unwrap();
+            }
+            let piece = body.frame().now_or_never().unwrap().unwrap().unwrap();
+            decoder.waiting = piece.into_data().ok();
             assert_eq!(decoder.step().unwrap().unwrap(), word);
             assert_eq!(decoder.step().unwrap(), None);
         }
+    }
+
+    /// An error behind good bytes is still one, and the frame stays open.
+    #[tokio::test]
+    async fn what_came_before_an_error_goes_out_and_the_error_after_it() {
+        let all = [
+            Ok(Frame::data(Bytes::from_static(b"good"))),
+            Err(io::Error::other("cut")),
+        ];
+        let body = StreamBody::new(futures_util::stream::iter(all));
+        let mut body = Pack::new(body).unwrap();
+        let good = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert!(!body.is_end_stream());
+        assert!(body.frame().await.unwrap().is_err());
+        assert!(body.is_end_stream() && body.frame().await.is_none());
+        let mut decoder = Unpack::new(pieces(vec![good])).unwrap();
+        let said = decoder.frame().await.unwrap().unwrap();
+        assert_eq!(said.into_data().unwrap(), "good");
+        assert!(decoder.frame().await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn trailers_come_after_the_whole_body() {
+        let mut last = HeaderMap::new();
+        last.insert("x-sum", HeaderValue::from_static("5"));
+        let all = [
+            Ok::<_, io::Error>(Frame::data(Bytes::from_static(b"text"))),
+            Ok(Frame::trailers(last.clone())),
+        ];
+        let body = StreamBody::new(futures_util::stream::iter(all));
+        let packed = Pack::new(body).unwrap();
+        let all = Unpack::new(packed).unwrap().collect().await.unwrap();
+        assert_eq!(all.trailers(), Some(&last));
+        assert_eq!(all.to_bytes(), "text");
+    }
+
+    #[tokio::test]
+    async fn a_short_body_asks_for_little_memory_and_is_as_small() {
+        for (length, log) in [
+            (0, 10),
+            (1024, 10),
+            (1025, 11),
+            (1 << 18, 18),
+            (1 << 40, 18),
+        ] {
+            assert_eq!(window_log(Some(length)), log, "{length}");
+        }
+        assert_eq!(window_log(Some(u64::MAX)), WINDOW_LOG);
+        assert_eq!(window_log(None), WINDOW_LOG);
+        let text = Bytes::from("some text, and more of it. ".repeat(500));
+        let known = Pack::new(Full::new(text.clone())).unwrap();
+        let known = known.collect().await.unwrap().to_bytes();
+        let unknown = packed(vec![text.clone()]).await.concat();
+        assert_eq!(known.len(), unknown.len());
+        assert_eq!(unpacked(vec![known]).await.unwrap(), text);
+    }
+
+    /// Whoever says less than comes gets all of it over there all the same.
+    #[tokio::test]
+    async fn a_body_longer_than_it_said_is_whole() {
+        let text = "the length of this was wrong. ".repeat(20_000);
+        let mut small = Pack::new(pieces(vec![Bytes::from(text.clone())])).unwrap();
+        small.encoder = Some(encoder(Some(100)).unwrap());
+        let small = small.collect().await.unwrap().to_bytes();
+        assert_eq!(unpacked(vec![small]).await.unwrap(), text);
     }
 
     #[tokio::test]
