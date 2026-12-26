@@ -30,7 +30,7 @@ use http_body_util::{BodyExt, Limited};
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use tunnel_catalog::PublicAddress;
-use tunnel_public::{edge::REQUEST_ID, tunnels::TunnelError};
+use tunnel_public::{edge::mark_request, tunnels::TunnelError};
 use uuid::Uuid;
 
 use crate::{app::App, records::Environment};
@@ -115,14 +115,17 @@ async fn call<T: DeserializeOwned>(
     proof: String,
 ) -> Result<T, CallError> {
     let send = async {
-        let request = Request::post(path)
+        let mut request = Request::post(path)
             .header(header::HOST, app.public_host(&address.name))
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, "application/json")
             .header("x-forwarded-proto", "https")
-            .header(REQUEST_ID, address.device_id.simple().to_string())
             .body(Body::from(json!({ "proof": proof }).to_string()))
             .map_err(|_| CallError::from(TunnelError::Down))?;
+        mark_request(
+            request.headers_mut(),
+            &address.device_id.simple().to_string(),
+        );
         let response = app.edge.send(address.device_id, request).await?;
         let status = response.status().as_u16();
         let failed = |failure, status| CallError::Failed { failure, status };

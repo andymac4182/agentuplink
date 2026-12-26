@@ -155,6 +155,7 @@ async fn a_linked_host_is_reached_through_its_tunnel() {
     let direct = deployment.send(&name, Request::get("/seen"), "").await;
     assert_eq!(direct.status.as_u16(), 503);
     assert_eq!(direct.headers["agent-uplink-error"], "device_offline");
+    assert_eq!(direct.headers["x-t3-relay-error"], "device_offline");
 
     let connector = connector(&home, &linked);
     connector.ready().await;
@@ -171,6 +172,7 @@ async fn a_linked_host_is_reached_through_its_tunnel() {
         .header("x-forwarded-for", "127.0.0.1")
         .header("cf-connecting-ip", "127.0.0.1")
         .header("x-agent-uplink-request", "mine")
+        .header("x-t3-relay-request", "mine")
         .header("cookie", "session=1");
     let seen = deployment.send(&name, request, "hello").await.ok();
     assert_eq!(seen["uri"], "/seen?a=1");
@@ -185,6 +187,7 @@ async fn a_linked_host_is_reached_through_its_tunnel() {
     assert!(seen["headers"]["cf-connecting-ip"].is_null());
     let id = &seen["headers"]["x-agent-uplink-request"];
     assert!(id.is_string() && id != "mine", "{id}");
+    assert_eq!(&seen["headers"]["x-t3-relay-request"], id);
 
     // More than any buffer on the way.
     let large = "x".repeat(8 * 1024 * 1024);

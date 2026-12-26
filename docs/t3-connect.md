@@ -78,7 +78,16 @@ t3 connect link        # or with --headless, or t3 connect --for you@example.com
 t3 serve
 ```
 
-They must be set for every later start as well. The background service reads
+Without `T3CODE_RELAY_CONNECTOR_PATH`, T3 Code looks for `t3-relay-connector` on
+its `PATH`, and older builds for `tunnel-exit-node`. The program works under
+either name, so a link will do for `t3 serve`. `t3 connect link` still offers to
+download cloudflared unless the variable is set:
+
+```sh
+ln -s /usr/local/bin/tunnel-exit-node /usr/local/bin/t3-relay-connector
+```
+
+The variables must be set for every later start as well. The background service reads
 them from `~/.t3/service.env`, one `KEY=VALUE` a line and without `export`.
 `t3 service install` does not copy `T3CODE_RELAY_CONNECTOR_PATH` there; add it by
 hand. A server with a certificate of a private CA also needs
@@ -186,7 +195,7 @@ clients:
 | `t3-code-cli` | `http://127.0.0.1:<port>/callback`, or the device flow | nothing |
 | `t3-web` | `<origin>/connect/callback` for each of `web_origins`, and loopback | `t3-web` |
 | `t3-desktop` | `http://127.0.0.1:<port>/callback` | `t3-web` |
-| `t3-mobile` | `dev.agentuplink.t3code:/oauth/callback` | `t3-mobile` |
+| `t3-mobile` | `com.t3tools.t3code.connect:/oauth/callback`, `dev.agentuplink.t3code:/oauth/callback` | `t3-mobile` |
 
 An app starts from `https://<tenant>/.well-known/openid-configuration`. Its
 `t3_connect` member says that this is such a server, and what it is called.
@@ -236,8 +245,14 @@ under a name of that form, also while the host is shut down. Its access is
 `service`, because T3 Code signs people in itself. The provider kind is
 `t3_relay`.
 
-When the relay answers in the host's place it says so in `agent-uplink-error`,
-which our T3 Code reads. T3 Code treats a request from loopback without
+T3 Code has neutral names for what any server's tunnel needs, and its builds from
+before 26 December 2026 read ours. The relay therefore uses both: it marks a
+request with `x-t3-relay-request` and `x-agent-uplink-request`, and answers the
+phone's sign-in at `com.t3tools.t3code.connect:/oauth/callback` and
+`dev.agentuplink.t3code:/oauth/callback`.
+
+When the relay answers in the host's place it says so in `x-t3-relay-error` and
+`agent-uplink-error`. T3 Code treats a request from loopback without
 forwarding headers as local, and the edge always sets them.
 
 ### Redis and keys

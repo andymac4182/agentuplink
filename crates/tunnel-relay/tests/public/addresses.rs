@@ -146,6 +146,7 @@ async fn an_address_is_its_owners_until_it_is_shared() {
     let program = home.at("laptop", Request::get("/seen")).await;
     assert_eq!(program.status, StatusCode::UNAUTHORIZED);
     assert_eq!(program.headers["agent-uplink-error"], "sign_in_required");
+    assert_eq!(program.headers["x-t3-relay-error"], "sign_in_required");
     let ann = home.open("laptop", "/seen?q=1", "ann").await;
     assert_eq!(ann.status, StatusCode::SEE_OTHER, "{}", ann.text());
     assert_eq!(

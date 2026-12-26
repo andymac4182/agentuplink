@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::{
     config::split_label,
     digest::{base64url, sha256},
-    edge::ERROR,
+    edge::mark_error,
     grants::random_id,
     identity::AccessError,
     pages::message,
@@ -250,9 +250,7 @@ fn refused(status: StatusCode, code: &'static str, text: &'static str) -> Respon
         format!("{text}\n"),
     )
         .into_response();
-    response
-        .headers_mut()
-        .insert(ERROR, HeaderValue::from_static(code));
+    mark_error(response.headers_mut(), code);
     response
 }
 

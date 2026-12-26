@@ -354,9 +354,11 @@ checks the grant in the catalog again, and allows only the byte-stream
 profile.
 
 The edge sets `x-forwarded-for`, `x-forwarded-proto`, `x-forwarded-host` and
-`x-agent-uplink-request`, an opaque ID, and removes any the client sent.
+`x-agent-uplink-request`, an opaque ID, and removes any the client sent. The ID
+is in `x-t3-relay-request` too, the name T3 Code reads for any server's tunnel.
 
-When the edge itself answers, the response has `agent-uplink-error`:
+When the edge itself answers, the response has `agent-uplink-error`, and the
+same in `x-t3-relay-error` for T3 Code:
 
 | Status | `agent-uplink-error` | Meaning |
 | --- | --- | --- |

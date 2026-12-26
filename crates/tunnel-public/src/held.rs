@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::{
     digest::{base64url, sha256},
-    edge::{REQUEST_ID, is_relays_own, strip_hop_by_hop},
+    edge::{is_relays_own, mark_request, strip_hop_by_hop},
     identity::AccessError,
     store::{HeldRequest, HoldOutcome, StoreError},
     tenant::Tenant,
@@ -304,9 +304,9 @@ async fn deliver(
         .header(DELIVERY_ID, &held.delivery_id)
         .header(RECEIVED_AT, held.received_at.to_rfc3339())
         .header("x-forwarded-proto", "https")
-        .header(REQUEST_ID, &held.delivery_id)
         .body(Body::from(body))
         .map_err(|_| TunnelError::Down)?;
+    mark_request(request.headers_mut(), &held.delivery_id);
     request.headers_mut().extend(sealed.unwrap_or_default());
     let until = Instant::now() + DELIVERY_TIMEOUT;
     let response = tokio::time::timeout_at(until, tenant.edge.send(address.device_id, request))

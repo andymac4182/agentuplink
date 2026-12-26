@@ -37,14 +37,35 @@ use crate::{
 };
 
 /// On every request that came through a public address, so that a service
-/// never takes one for a local request.
-pub const REQUEST_ID: HeaderName = HeaderName::from_static("x-agent-uplink-request");
+/// never takes one for a local request.  The second name is T3 Code's own for
+/// any server's tunnel; its releases until then read the first.
+const REQUEST_ID: [&str; 2] = ["x-agent-uplink-request", "x-t3-relay-request"];
 
-/// On an answer the relay gives in a service's place, and only there.
-pub const ERROR: HeaderName = HeaderName::from_static("agent-uplink-error");
+/// On an answer the relay gives in a service's place, and only there.  Named
+/// twice for the same reason.
+const ERROR: [&str; 2] = ["agent-uplink-error", "x-t3-relay-error"];
+
+/// Say that a request came through a public address.  Without a usable `id` it
+/// still says so.
+pub fn mark_request(headers: &mut HeaderMap, id: &str) {
+    let id = HeaderValue::from_str(id).unwrap_or(HeaderValue::from_static("unknown"));
+    for name in REQUEST_ID {
+        headers.insert(HeaderName::from_static(name), id.clone());
+    }
+}
+
+/// Say that the relay answers in a service's place, and why.
+pub fn mark_error(headers: &mut HeaderMap, code: &'static str) {
+    for name in ERROR {
+        headers.insert(
+            HeaderName::from_static(name),
+            HeaderValue::from_static(code),
+        );
+    }
+}
 
 /// What the edge did other than pass on the service's answer, by fixed names.
-/// The first four are also the values of [`ERROR`].
+/// The first four are also what [`mark_error`] says.
 const OUTCOMES: [&str; 5] = [
     "device_offline",
     "service_unreachable",
@@ -168,9 +189,7 @@ impl Edge {
             headers.insert("x-forwarded-host", host.clone());
             headers.insert(header::HOST, host);
         }
-        if let Ok(id) = HeaderValue::try_from(trace_id) {
-            headers.insert(REQUEST_ID, id);
-        }
+        mark_request(headers, trace_id);
         let downstream = match upgrade {
             Some(protocol) => {
                 headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
@@ -201,7 +220,9 @@ impl Edge {
             return response;
         }
         strip_hop_by_hop(response.headers_mut());
-        response.headers_mut().remove(ERROR);
+        for name in ERROR {
+            response.headers_mut().remove(name);
+        }
         held.until_sent(response)
     }
 }
@@ -225,7 +246,7 @@ pub fn unavailable(error: TunnelError) -> Response {
     )
         .into_response();
     let headers = response.headers_mut();
-    headers.insert(ERROR, HeaderValue::from_static(OUTCOMES[code]));
+    mark_error(headers, OUTCOMES[code]);
     if error == TunnelError::Busy {
         headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
     }
@@ -297,6 +318,8 @@ const CLIENT_ADDRESS_HEADERS: [&str; 5] = [
 #[must_use]
 pub fn is_relays_own(name: &str) -> bool {
     name.starts_with("x-agent-uplink-")
+        || REQUEST_ID.contains(&name)
+        || ERROR.contains(&name)
         || name.starts_with("x-forwarded-")
         || CLIENT_ADDRESS_HEADERS.contains(&name)
 }
@@ -529,6 +552,8 @@ mod tests {
         for (name, value) in [
             ("x-forwarded-for", "100.64.0.1"),
             ("x-agent-uplink-request", "x"),
+            ("x-t3-relay-request", "x"),
+            ("x-t3-relay-error", "busy"),
             ("forwarded", "for=127.0.0.1"),
             ("connection", "keep-alive, x-secret"),
             ("x-secret", "1"),

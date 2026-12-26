@@ -12,7 +12,12 @@ use crate::contract::wire::{MOBILE_CLIENT_ID, WEB_CLIENT_ID};
 pub(crate) const CLI_CLIENT_ID: &str = "t3-code-cli";
 const DESKTOP_CLIENT_ID: &str = "t3-desktop";
 const WEB_CALLBACK: &str = "/connect/callback";
-const MOBILE_REDIRECT: &str = "dev.agentuplink.t3code:/oauth/callback";
+/// The app's return address for any server, and the one of its builds until
+/// then.
+const MOBILE_REDIRECTS: [&str; 2] = [
+    "com.t3tools.t3code.connect:/oauth/callback",
+    "dev.agentuplink.t3code:/oauth/callback",
+];
 
 pub(crate) fn clients(web_origins: &[String]) -> Vec<Client> {
     let on_this_computer = || AnswerAt::Loopback {
@@ -53,7 +58,9 @@ pub(crate) fn clients(web_origins: &[String]) -> Vec<Client> {
         client(
             MOBILE_CLIENT_ID,
             Some("the T3 Code app on this device"),
-            vec![AnswerAt::Exactly(MOBILE_REDIRECT.to_owned())],
+            MOBILE_REDIRECTS
+                .map(|uri| AnswerAt::Exactly(uri.to_owned()))
+                .into(),
             false,
         ),
         client(WEB_CLIENT_ID, None, web, false),
@@ -115,7 +122,10 @@ mod tests {
             client.is_some_and(|client| client.answers.iter().any(|at| at.allows(uri)))
         };
         assert!(may(CLI_CLIENT_ID, "http://127.0.0.1:34338/callback"));
-        assert!(may(MOBILE_CLIENT_ID, MOBILE_REDIRECT));
+        for uri in MOBILE_REDIRECTS {
+            assert!(may(MOBILE_CLIENT_ID, uri), "{uri}");
+            assert!(!may(WEB_CLIENT_ID, uri), "{uri}");
+        }
         assert!(may(
             WEB_CLIENT_ID,
             "https://app.example.test/connect/callback"
@@ -135,11 +145,15 @@ mod tests {
             (MOBILE_CLIENT_ID, "http://127.0.0.1:80/oauth/callback"),
             (MOBILE_CLIENT_ID, "dev.agentuplink.t3code:/oauth/callback#x"),
             (
+                MOBILE_CLIENT_ID,
+                "com.t3tools.t3code.connect:/oauth/callback?x=1",
+            ),
+            (MOBILE_CLIENT_ID, "com.t3tools.t3code:/oauth/callback"),
+            (
                 WEB_CLIENT_ID,
                 "https://app.example.test.evil.test/connect/callback",
             ),
             (WEB_CLIENT_ID, "https://evil.test/connect/callback"),
-            (WEB_CLIENT_ID, MOBILE_REDIRECT),
             (
                 WEB_CLIENT_ID,
                 "http://localhost.evil.test:80/connect/callback",
