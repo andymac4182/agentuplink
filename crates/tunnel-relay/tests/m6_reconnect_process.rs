@@ -2012,6 +2012,112 @@ async fn m6c68_a_relay_evicts_a_device_whose_path_vanished_and_admits_its_reconn
     );
 }
 
+/// Wait until the relay refused this client `count` times because the device
+/// was connected already.
+async fn wait_for_refusals(client: &mut Client, count: usize) {
+    let deadline = Instant::now() + STEP_DEADLINE;
+    loop {
+        let refusals = client.states("backoff").into_iter();
+        let busy = refusals.filter(|(_, event)| event["result"]["code"] == "OWNER_BUSY");
+        if busy.count() >= count {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{}", client.context());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Task row LOSS-02: with `device_follow_network`, a refused connection makes
+/// the relay ask the session it already has.  Two processes hold one
+/// credential here, the only way to have two connections at once.  A session
+/// that answers keeps its place however often it is asked, one whose path has
+/// gone gives it up long before the idle timeout, and the two never take
+/// turns: once the second has the place, the first cannot take it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TEST_REDIS_URL and TUNNEL_EXIT_NODE_BIN; run by scripts/m6-reconnect-verify.sh"]
+async fn loss02_a_device_that_answers_keeps_its_place_and_a_lost_one_gives_it_up() {
+    let deployment = Deployment::provision("follow").await;
+    let relay_toml = fs::read_to_string(&deployment.relay_config).expect("read relay config");
+    fs::write(
+        &deployment.relay_config,
+        format!("device_follow_network = true\n{relay_toml}"),
+    )
+    .expect("relay follows");
+    // The second process reaches the relay directly, the first through the
+    // proxy that is cut below.
+    let device_dir = deployment.client_config.parent().expect("device directory");
+    let second_dir = device_dir.with_file_name("device-second");
+    copy_tree(device_dir, &second_dir);
+    let second_profile = second_dir.join(deployment.client_config.file_name().expect("name"));
+    let proxy = CutPathProxy::start(deployment.device_listener).await;
+    deployment.route_client_through(proxy.address);
+    let _relay = deployment.serve("serve");
+    let mut first = deployment.connect();
+    first.wait_for("session of the first", "ready", 1);
+
+    // Beside a live session the second is refused each time, for longer than
+    // that session has to answer.
+    let mut second = deployment.connect_with(&second_profile);
+    wait_for_refusals(&mut second, 4).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(second.states("ready").is_empty(), "{}", second.context());
+    assert!(first.states("lost").is_empty(), "{}", first.context());
+    deployment.echo("echo beside the second", &mut first).await;
+
+    let held = proxy.cut().await;
+    let cut = Instant::now();
+    assert!(held >= 2, "control and data relay halves held, got {held}");
+    let ready = second.wait_for("the second takes the place", "ready", 1);
+    let taken_after = ready[0].0.duration_since(cut);
+    assert!(
+        taken_after < DEVICE_CONTROL_IDLE_TIMEOUT / 2,
+        "{taken_after:?}"
+    );
+
+    // The first notices the silence, comes back and is refused, and each
+    // refusal asks the second.
+    first.wait_for("the first notices", "lost", 1);
+    wait_for_refusals(&mut first, 4).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(first.states("ready").len(), 1, "{}", first.context());
+    assert!(second.states("lost").is_empty(), "{}", second.context());
+    deployment
+        .echo("echo through the second", &mut second)
+        .await;
+    println!(
+        "loss02-follow ok nonce={} taken_after_ms={}",
+        deployment.nonce,
+        taken_after.as_millis()
+    );
+}
+
+/// Task row LOSS-05: a device that loses its path seconds after it connected
+/// notices, as one that loses it later does.  Its deadline starts at the
+/// relay's first Ping, which came only after ten seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TEST_REDIS_URL and TUNNEL_EXIT_NODE_BIN; run by scripts/m6-reconnect-verify.sh"]
+async fn loss05_a_path_lost_soon_after_connecting_is_noticed() {
+    let deployment = Deployment::provision("early-cut").await;
+    let proxy = CutPathProxy::start(deployment.device_listener).await;
+    deployment.route_client_through(proxy.address);
+    let _relay = deployment.serve("serve");
+    let mut client = deployment.connect();
+    client.wait_for("session 1", "ready", 1);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    proxy.cut().await;
+    let cut = Instant::now();
+    // Two and a half keepalive intervals of silence, and scheduling slack.
+    let bound = DEVICE_CONTROL_PING_INTERVAL * 5 / 2 + Duration::from_secs(5);
+    let lost = client.wait_for_within("the cut is noticed", "lost", 1, bound);
+    let noticed_after = lost[0].0.duration_since(cut);
+    client.wait_for_within("session 2", "ready", 2, CUT_PATH_RECONNECT_BOUND);
+    println!(
+        "loss05-early-cut ok nonce={} noticed_after_ms={}",
+        deployment.nonce,
+        noticed_after.as_millis()
+    );
+}
+
 /// Task row M6-C105: a TCP proxy that can **hold** the relay-to-device
 /// direction of the data socket while everything else keeps flowing -- the
 /// deterministic form of what a stalled or lossy device produced live

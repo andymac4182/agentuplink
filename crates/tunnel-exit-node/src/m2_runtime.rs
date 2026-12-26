@@ -476,18 +476,20 @@ pub(super) async fn connect_m2(
         &options.cancellation,
     )
     .await?;
-    let data_ready = super::receive_data_ready(&mut control, &options.cancellation).await?;
+    let (data_ready, pinged) =
+        super::receive_data_ready(&mut control, &options.cancellation).await?;
     validate_data_ready_m2(&data_ready, &session, &welcome)?;
     let rotation_config =
         negotiated_rotation_config(&options.config, &welcome, negotiated_small_256)?;
     let control_local_addr = super::socket_local_addr(&control);
     let active_local_addr = super::socket_local_addr(&data);
-    let control_path = options
+    let path = options
         .config
         .connection
         .follow_network
         .then(|| super::tcp_path(&control))
         .flatten();
+    let control_socket = super::ControlSocket { path, pinged };
     let (control_sink, control_stream) = super::split_device_socket(control);
     let (data_sink, data_stream) = super::split_device_socket(data);
     let ready_info = SessionInfo {
@@ -523,7 +525,7 @@ pub(super) async fn connect_m2(
             rotation_config,
             control_sink,
             control_stream,
-            control_path,
+            control_socket,
             data_sink,
             data_stream,
             actor_cancel,
@@ -2628,7 +2630,7 @@ async fn run_m2_session(
     rotation_config: RotationConfig,
     control_sink: ClientSink,
     mut control_stream: ClientStream,
-    control_path: Option<super::TcpPath>,
+    control_socket: super::ControlSocket,
     data_sink: ClientSink,
     data_stream: ClientStream,
     cancellation: CancellationToken,
@@ -2639,6 +2641,7 @@ async fn run_m2_session(
     test_writer_gate: Option<super::WriterTestGate>,
     http_handlers: HttpHandlers,
 ) -> Result<(), ClientError> {
+    let follow_network = config.connection.follow_network;
     // WELCOME is the only negotiation point for this session.  Keep the
     // accepted mode on the actor rather than consulting the mutable-looking
     // configuration again when later streams arrive or carriers rotate.
@@ -2890,11 +2893,22 @@ async fn run_m2_session(
         M2_DEADLINE_POLL,
     );
     deadline_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut control_watch = Watched::new(&mut control_stream);
+    let mut control_watch = Watched::new(&mut control_stream, control_socket.pinged);
     let network_lost = async move {
-        match control_path {
-            Some((remote, local)) => tunnel_protocol::network::lost(remote, local).await,
-            None => std::future::pending().await,
+        if !follow_network {
+            std::future::pending::<()>().await;
+        }
+        let moved = async {
+            match control_socket.path {
+                Some((remote, local)) => tunnel_protocol::network::lost(remote, local).await,
+                None => std::future::pending().await,
+            }
+        };
+        // The relay lets go of a device that is silent for this long.
+        let slept = tunnel_protocol::network::slept(tunnel_protocol::DEVICE_CONTROL_IDLE_TIMEOUT);
+        tokio::select! {
+            () = moved => crate::NETWORK_CHANGED,
+            () = slept => crate::HOST_SLEPT,
         }
     };
     tokio::pin!(network_lost);
@@ -3010,9 +3024,10 @@ async fn run_m2_session(
                     Received::Silent => break Err(actor.control_silent_error()),
                 }
             }
-            // TCP cannot move. Reconnect now rather than after the silence.
-            () = &mut network_lost => {
-                break Err(actor.control_lost_error(crate::NETWORK_CHANGED.to_owned()));
+            // TCP cannot move, and no connection outlives a long sleep.
+            // Reconnect now rather than after the silence.
+            why = &mut network_lost => {
+                break Err(actor.control_lost_error(why.to_owned()));
             }
             // Critical control reads and the deadline tick stay ahead of
             // this optional continuation of the current HTTP refresh batch.
@@ -3208,7 +3223,7 @@ async fn carrier_reader_loop(
     cancellation: CancellationToken,
     mut warm: Option<WarmReading>,
 ) {
-    let mut stream = Watched::new(stream);
+    let mut stream = Watched::new(stream, false);
     let mut peer_closed = false;
     let mut silent = false;
     loop {
@@ -23148,7 +23163,7 @@ mod tests {
             RotationConfig::default(),
             control_sink,
             control_stream,
-            None,
+            crate::ControlSocket::default(),
             data_sink,
             data_stream,
             cancellation.clone(),
@@ -23336,7 +23351,7 @@ mod tests {
             RotationConfig::default(),
             control_sink,
             control_stream,
-            None,
+            crate::ControlSocket::default(),
             data_sink,
             data_stream,
             cancellation.clone(),
@@ -23465,7 +23480,7 @@ mod tests {
             rotation_config,
             control_sink,
             control_stream,
-            None,
+            crate::ControlSocket::default(),
             data_sink,
             data_stream,
             cancellation.clone(),
@@ -23578,7 +23593,7 @@ mod tests {
             rotation_config,
             control_sink,
             control_stream,
-            None,
+            crate::ControlSocket::default(),
             data_sink,
             data_stream,
             cancellation.clone(),
@@ -23905,7 +23920,7 @@ mod tests {
             rotation_config,
             control_sink,
             control_stream,
-            None,
+            crate::ControlSocket::default(),
             data_sink,
             data_stream,
             cancellation.clone(),
@@ -24161,7 +24176,7 @@ mod tests {
             RotationConfig::default(),
             control_sink,
             control_stream,
-            None,
+            crate::ControlSocket::default(),
             data_sink,
             data_stream,
             cancellation.clone(),

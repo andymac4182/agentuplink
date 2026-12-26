@@ -1173,7 +1173,7 @@ pub async fn connect(options: ConnectOptions) -> Result<ConnectionHandle, Client
 
     // Data attachment is authenticated by mTLS and the one-use ticket. No
     // application bytes are sent on the data socket before DATA_READY.
-    let data_ready = receive_data_ready(&mut control, &options.cancellation).await?;
+    let (data_ready, _) = receive_data_ready(&mut control, &options.cancellation).await?;
     validate_data_ready(&data_ready, &session, &welcome)?;
 
     let (control_sink, control_stream) = split_device_socket(control);
@@ -1556,6 +1556,15 @@ async fn open_socket_noting_refusal(
 /// The far and near addresses of a connection.
 type TcpPath = (std::net::SocketAddr, std::net::IpAddr);
 
+/// What the session needs to know of the control socket that it takes over.
+#[derive(Clone, Copy, Debug, Default)]
+struct ControlSocket {
+    /// With `follow_network`, and none for HTTP/3.
+    path: Option<TcpPath>,
+    /// The relay's first Ping has come, so silence means that it is gone.
+    pinged: bool,
+}
+
 /// The path of a socket that runs on TCP. HTTP/3 has none here: it moves with
 /// the host by itself.
 fn tcp_path(socket: &ClientWebSocket) -> Option<TcpPath> {
@@ -1719,12 +1728,14 @@ fn classify_initial_control_close(frame: &CloseFrame) -> Option<ClientError> {
         ))
 }
 
+/// Also says whether the relay's first Ping has come already.
 async fn receive_data_ready(
     socket: &mut ClientWebSocket,
     cancellation: &CancellationToken,
-) -> Result<DataReady, ClientError> {
+) -> Result<(DataReady, bool), ClientError> {
     let deadline = tokio::time::sleep(HANDSHAKE_TIMEOUT);
     tokio::pin!(deadline);
+    let mut pinged = false;
     loop {
         let next = tokio::select! {
             _ = &mut deadline => return Err(ClientError::HandshakeTimeout),
@@ -1736,7 +1747,7 @@ async fn receive_data_ready(
                 let message = decode_control(text.as_bytes())
                     .map_err(|error| ClientError::Protocol(error.to_string()))?;
                 match message {
-                    ControlMessage::DataReady(ready) => return Ok(ready),
+                    ControlMessage::DataReady(ready) => return Ok((ready, pinged)),
                     ControlMessage::Ping(ping) => {
                         let pong = ControlMessage::Pong(Pong::new(
                             message_id(),
@@ -1756,6 +1767,7 @@ async fn receive_data_ready(
                 }
             }
             Some(Ok(Message::Ping(payload))) => {
+                pinged = true;
                 socket.send(Message::Pong(payload)).await.map_err(|error| {
                     ClientError::Transport {
                         scope: "control pong",
@@ -3263,6 +3275,10 @@ pub const DEVICE_SOCKET_SILENT_SCOPE: &str = "device socket receive deadline";
 /// because this host lost the address it connected from
 /// (`[connection] follow_network`). Retryable.
 pub const NETWORK_CHANGED: &str = "this host changed network";
+
+/// The same for a session that this host slept through
+/// (`[connection] follow_network`). Retryable.
+pub const HOST_SLEPT: &str = "this host slept";
 
 /// `Transport` scope of a `STREAM_FORGET` whose terminal proof was still
 /// waiting for the relay's final data-channel ACK when its bounded

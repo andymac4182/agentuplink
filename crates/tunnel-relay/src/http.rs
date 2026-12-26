@@ -5519,14 +5519,23 @@ async fn handle_control(
 /// Every client already answers a Ping on a data socket; the Pong carries
 /// nothing and is dropped.
 fn data_keepalive_ticker() -> tokio::time::Interval {
-    control_ping_ticker()
+    ping_ticker(DEVICE_CONTROL_PING_INTERVAL)
 }
 
-/// The relay's Ping schedule on one device control socket: the first Ping one
-/// interval after admission, and a late tick is delayed rather than burst.
+/// The first Ping comes this soon after admission. It arms the device's own
+/// deadline, and until then a device whose path has gone waits for good (task
+/// row LOSS-05).
+const FIRST_PING: Duration = Duration::from_secs(1);
+
+/// The relay's Ping schedule on one device control socket: the first Ping
+/// soon after admission, and a late tick is delayed rather than burst.
 fn control_ping_ticker() -> tokio::time::Interval {
+    ping_ticker(FIRST_PING)
+}
+
+fn ping_ticker(first: Duration) -> tokio::time::Interval {
     let mut pings = tokio::time::interval_at(
-        tokio::time::Instant::now() + DEVICE_CONTROL_PING_INTERVAL,
+        tokio::time::Instant::now() + first,
         DEVICE_CONTROL_PING_INTERVAL,
     );
     pings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -6671,7 +6680,8 @@ mod tests {
         let mut liveness = ControlLiveness::new(admitted);
         let mut pings = control_ping_ticker();
         let mut socket = futures_util::stream::pending::<Result<Message, ()>>();
-        for interval in 1..=2 {
+        // The first arms the device's own deadline, so it comes early.
+        for interval in 0..=2 {
             assert!(matches!(
                 next_forwarded_control_event(
                     &mut socket,
@@ -6684,7 +6694,7 @@ mod tests {
             ));
             assert_eq!(
                 tokio::time::Instant::now(),
-                admitted + super::DEVICE_CONTROL_PING_INTERVAL * interval,
+                admitted + super::FIRST_PING + super::DEVICE_CONTROL_PING_INTERVAL * interval,
             );
         }
         assert!(matches!(

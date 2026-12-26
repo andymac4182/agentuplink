@@ -124,7 +124,7 @@ async fn strand_register_resolved(
             data_connection_id: "stranded-claim-data".into(),
             response,
             owner_cleanup: handle.deposit_claim_for_test(guard).await,
-            result: Box::new(Err(RegisterControlFailure::OwnerBusy)),
+            result: Box::new(Err(RegisterControlFailure::OwnerBusy(Uuid::new_v4()))),
         })
         .await
         .expect("park the command");
@@ -262,7 +262,7 @@ async fn drop_queued_register_resolved_in_actor_field_order(
             data_connection_id: "queued-claim-data".into(),
             response,
             owner_cleanup: handle.deposit_claim_for_test(guard).await,
-            result: Box::new(Err(RegisterControlFailure::OwnerBusy)),
+            result: Box::new(Err(RegisterControlFailure::OwnerBusy(Uuid::new_v4()))),
         })
         .await
         .expect("queue the command");

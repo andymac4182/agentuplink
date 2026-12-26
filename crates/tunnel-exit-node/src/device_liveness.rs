@@ -8,7 +8,8 @@
 //! forgot the flow, the network changed.  A device that only reads would
 //! otherwise stay "ready" on it for as long as it has nothing to write.
 //!
-//! The deadline is **armed by the socket's first Ping**.  A relay from
+//! The deadline is **armed by the socket's first Ping**, which may come before
+//! the session starts to read here.  A relay from
 //! before the data-socket keepalive sends none there, and an idle data
 //! socket on it is silent by design; it is never timed out, which is what
 //! this client did on every socket before.
@@ -52,10 +53,12 @@ impl<S, E> Watched<S>
 where
     S: Stream<Item = Result<Message, E>> + Unpin,
 {
-    pub(crate) fn new(stream: S) -> Self {
+    /// `pinged` says that the socket has had its first Ping already.
+    pub(crate) fn new(stream: S, pinged: bool) -> Self {
+        let until = Instant::now() + DEVICE_SOCKET_RECEIVE_TIMEOUT;
         Self {
             stream,
-            deadline: None,
+            deadline: pinged.then(|| Box::pin(tokio::time::sleep_until(until))),
         }
     }
 
@@ -112,7 +115,7 @@ mod tests {
         let frames: Frames = Box::pin(futures_util::stream::poll_fn(move |context| {
             receiver.poll_recv(context)
         }));
-        (Sender(sender), Watched::new(frames))
+        (Sender(sender), Watched::new(frames, false))
     }
 
     fn ping() -> Result<Message, ()> {

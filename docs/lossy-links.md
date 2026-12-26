@@ -97,6 +97,38 @@ Its address was changed after 15. Three runs of each.
 
 No write ended with an unknown outcome.
 
+### Many machines at once
+
+One relay held 20,000 exits: 15,200 over HTTP/3, 2,600 over WebSocket, 700 over
+HTTP/2 and 1,500 of T3 Connect. All but 1,300 got another address in the same
+second. Relay, Redis and exits shared 4 cores, so this is harder than a relay
+with its own computer. One run each, on `573c90b3` plus these changes, before the
+fixes of M6-C885 to M6-C891.
+
+| | Setting off | `follow_network` at both ends |
+| --- | ---: | ---: |
+| Lost their session, of the 15,200 over HTTP/3 | all | 28 |
+| Sessions lost by the 1,300 that stayed | 2,668 | 4 |
+| Attempts that were refused or failed | 104,434 | 14,480 |
+| Half were back after | 117 s | 24 s |
+| 99% were back after | 166 s | 53 s |
+| Gave up for good | 171 | none |
+
+- **The setting makes the crowd smaller.** HTTP/3 exits do not reconnect, and the
+  relay lets go of the others' old sessions sooner, so it refuses them less
+  often. Without it the relay fell so far behind that exits that had not moved
+  lost theirs too, some more than once.
+- **An exit that is refused for more than a minute gives up,** because it takes
+  its own old session for a second process with its key. That is what the 171
+  did.
+- **The relay now reads HTTP/3 packets on a thread of its own.** Before, its
+  reader waited for its turn among all other tasks and the socket overflowed: of
+  10,200 HTTP/3 exits that moved in one second, two thirds lost their session,
+  and it took 117 seconds until all 15,000 were back. With the thread none did,
+  and it took 58.
+- **Some sessions still end** when that many come at once, because the relay's
+  checks with Redis take too long. They come back like the others.
+
 ## What we did not build
 
 - **Repair data sent ahead of loss** (forward error correction, as in

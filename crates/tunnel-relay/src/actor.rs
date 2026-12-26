@@ -3837,7 +3837,8 @@ type RegisterResolvedResult = Result<
 >;
 
 enum RegisterControlFailure {
-    OwnerBusy,
+    /// The device's tenant, to find the session that stands.
+    OwnerBusy(Uuid),
     Relay(RelayError),
     RelayAfterOwnerClaim(RelayError),
 }
@@ -8224,7 +8225,7 @@ impl RelayActor {
                     }
                     Err(CatalogError::OwnerBusy) => {
                         owner_cleanup.disarm();
-                        return Err(RegisterControlFailure::OwnerBusy);
+                        return Err(RegisterControlFailure::OwnerBusy(device_identity.tenant_id));
                     }
                     // M6-C40: a definite refusal, so nothing was claimed and
                     // there is nothing to release.
@@ -8334,7 +8335,7 @@ impl RelayActor {
         }
         let scope = DeviceScope::new(device.tenant_id, device.device_id);
         if self.sessions.contains_key(&scope) || !self.registering.insert(scope.clone()) {
-            self.refuse_live_device(device.device_id, &spki);
+            self.refuse_live_device(&scope, &spki);
             let _ = response.send(Err(RelayError::OwnerBusy));
             return;
         }
@@ -8393,7 +8394,7 @@ impl RelayActor {
                     }
                     Err(CatalogError::OwnerBusy) => {
                         owner_cleanup.disarm();
-                        return Err(RegisterControlFailure::OwnerBusy);
+                        return Err(RegisterControlFailure::OwnerBusy(device.tenant_id));
                     }
                     // M6-C40: a definite refusal, so nothing was claimed and
                     // there is nothing to release.
@@ -8516,11 +8517,11 @@ impl RelayActor {
         }
         let (device_identity, claim, catalog_ticket) = match result {
             Ok(value) => value,
-            Err(RegisterControlFailure::OwnerBusy) => {
+            Err(RegisterControlFailure::OwnerBusy(tenant_id)) => {
                 if let Some(cleanup) = owner_cleanup.as_mut() {
                     cleanup.disarm();
                 }
-                self.refuse_live_device(device_id, &spki);
+                self.refuse_live_device(&DeviceScope::new(tenant_id, device_id), &spki);
                 let _ = response.send(Err(RelayError::OwnerBusy));
                 return;
             }
@@ -8542,7 +8543,7 @@ impl RelayActor {
         let scope = DeviceScope::new(device_identity.tenant_id, device_id);
         self.registering.remove(&scope);
         if self.sessions.contains_key(&scope) {
-            self.record_control_registration_conflict();
+            self.refuse_live_device(&scope, &spki);
             let token = claim.token;
             if let Some(cleanup) = owner_cleanup.as_mut() {
                 cleanup.disarm();
@@ -23279,17 +23280,17 @@ impl RelayActor {
 
     /// Another connection for a device whose session still stands. Ask that
     /// session whether anyone is still there.
-    fn refuse_live_device(&mut self, device_id: Uuid, spki: &str) {
+    fn refuse_live_device(&mut self, scope: &DeviceScope, spki: &str) {
         self.record_control_registration_conflict();
         if !self.options.device_follow_network {
             return;
         }
-        // The refused connection proved this key. Match it too, because two
-        // tenants may use one device ID.
-        for session in self.sessions.values() {
-            if session.key.device_id == device_id && session.identity.spki_fingerprint == spki {
-                session.silence_check.ask();
-            }
+        // One lookup, because a whole fleet can come back at once. Match the
+        // key too: the refused connection proved this one.
+        if let Some(session) = self.sessions.get(scope)
+            && session.identity.spki_fingerprint == spki
+        {
+            session.silence_check.ask();
         }
     }
 

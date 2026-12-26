@@ -288,18 +288,29 @@ follow_network = true
   relay uses it ([RFC 9000, section 9](https://www.rfc-editor.org/rfc/rfc9000#section-9)).
   Calls in flight continue. In three trials all 22,235 calls succeeded.
 * **WebSocket and HTTP/2 reconnect at once.** TCP cannot move. When the exit's
-  address is gone and it has another route, it ends the session and connects
-  again. The relay asks the old session for a sign of life and lets it go after
+  address is gone and it is on some network again, it ends the session and
+  connects again. The relay asks the old session for a sign of life and lets it go after
   three seconds. Calls were back after 5 to 6 seconds. Calls in flight get their
   usual explicit outcome.
+* **A sleep of more than 30 seconds ends every session,** because the relay has
+  let go by then. The exit reconnects as soon as it runs again. Without the
+  setting a Mac can wait another 25 seconds, since its clock for such waits
+  stands still while it sleeps.
+* **Moving again within a minute** counts as one more failure, so the exit
+  waits longer each time, as after any session that did not last.
+* **From IPv6 to a network without it,** or the other way round, HTTP/3
+  cannot keep its connection either. After three seconds the exit looks the
+  relay's name up again and connects anew.
 * **A second machine gains nothing.** A device that still answers keeps its
   place, and only a connection that proved the same device key makes the relay
-  ask.
+  ask. The two cannot take turns either: whoever has the place answers. Only a
+  copy of the key on a link so bad that no answer comes through for three seconds
+  could take it.
 * **A load balancer** that spreads UDP by address may send a moved connection to
   another relay. That exit then reconnects as before. The same happens if only
   one end has the setting.
 * **Not tested yet:** a real laptop between Wi-Fi and a phone, macOS, Windows, and
-  a cluster of relays.
+  a cluster of relays. [The check for a Mac](network-change-check.md) is ready.
 
 ### When auto can switch
 

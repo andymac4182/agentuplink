@@ -125,7 +125,13 @@ async fn open_quic(
 /// the new address first. A new socket sends at once.
 async fn follow(endpoint: Endpoint, remote: SocketAddr, mut from: IpAddr) {
     loop {
-        from = network::changed(remote, from).await;
+        let Some(now) = network::changed(remote, from).await else {
+            // Not reachable from here at this address. End the session, so
+            // that the next one looks the relay's name up again.
+            endpoint.close(0_u32.into(), b"network changed");
+            return;
+        };
+        from = now;
         let Ok(local) = endpoint.local_addr() else {
             return;
         };

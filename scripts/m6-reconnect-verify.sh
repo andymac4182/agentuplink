@@ -64,10 +64,10 @@ echo "m6-reconnect-verify: reconnect gates" >&2
 cargo test -p tunnel-relay --test m6_reconnect_process --locked -- --ignored --nocapture --test-threads=1 \
   > "$scratch/reconnect.log" 2>&1 || { cat "$scratch/reconnect.log" >&2; exit 1; }
 cat "$scratch/reconnect.log"
-for needle in "test result: ok. 10 passed" "m6c23-reconnect ok label=restart nonce=" "owner_busy_after_kill=0" "m6c40-node-fence ok label=fence nonce=" "recovered_after_graceful_stop_ms=" "recovered_after_kill_ms=" \
+for needle in "test result: ok. 12 passed" "m6c23-reconnect ok label=restart nonce=" "owner_busy_after_kill=0" "m6c40-node-fence ok label=fence nonce=" "recovered_after_graceful_stop_ms=" "recovered_after_kill_ms=" \
   "m6c23-reconnect ok label=late-relay nonce=" "m6c23-reconnect ok label=not-yet-valid nonce=" \
   "m6c23-reconnect ok label=expired nonce=" "relay_tls_refusal_logged=true" "m6c23-reconnect ok label=identity nonce=" "relay_refusal_logged=true" "m6c38-protocol ok nonce=" "m6c23-reconnect ok label=issuer nonce=" \
-  "m6c68-liveness ok label=cut-path nonce=" "m6c105-held-ack ok label=held-ack nonce=" \
+  "m6c68-liveness ok label=cut-path nonce=" "m6c105-held-ack ok label=held-ack nonce=" "loss02-follow ok nonce=" "loss05-early-cut ok nonce=" \
   "client=$TUNNEL_EXIT_NODE_BIN"; do
   if ! grep -q -- "$needle" "$scratch/reconnect.log"; then
     echo "m6-reconnect-verify: FAILED: output lacks '$needle'" >&2
