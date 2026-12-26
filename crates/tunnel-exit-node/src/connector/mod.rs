@@ -46,10 +46,12 @@ const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// Between attempts with a token the relay rejected.
 const REJECTED_DELAY: Duration = Duration::from_secs(60);
 /// The most between attempts while the relay says that this device is still
-/// connected, and for how long after its own session that is believed.  A relay
-/// that was lost keeps its claim for up to 30 seconds more, and whoever waits
-/// twice as long each time is told of its end that much later.
-const BUSY_MAX: Duration = Duration::from_secs(5);
+/// connected, and for how long after a session of this process that is
+/// believed.  A relay that was lost keeps its claim for up to 30 seconds more,
+/// and whoever waits twice as long each time is told of its end up to half a
+/// minute late.  Shorter than this makes thousands of devices that lost one
+/// relay ask the others more often than it brings them back sooner.
+const BUSY_MAX: Duration = Duration::from_secs(10);
 const BUSY_FOR: Duration = Duration::from_secs(60);
 /// A session this old resets the backoff.
 const STABLE_SESSION: Duration = Duration::from_secs(30);
@@ -192,13 +194,13 @@ async fn serve(
     };
 
     let mut backoff = BACKOFF_BASE;
-    // Also at the start: the session may have been an earlier process's.
-    let mut had_one = Instant::now();
+    // When this process last had a session.
+    let mut had_one: Option<Instant> = None;
     while !stop.is_cancelled() {
         let started = Instant::now();
         let ended = connector.one_session(shared, stop).await;
         if shared.connected.send_replace(false) {
-            had_one = Instant::now();
+            had_one = Some(Instant::now());
         }
         if stop.is_cancelled() {
             break;
@@ -212,7 +214,7 @@ async fn serve(
                 jittered(REJECTED_DELAY)
             }
             Ended::Disconnected(code, detail, busy) => {
-                let delay = jittered(wait(backoff, busy, had_one.elapsed()));
+                let delay = jittered(wait(backoff, busy, had_one.map(|it| it.elapsed())));
                 backoff = (backoff * 2).min(BACKOFF_MAX);
                 shared.observer.note(&detail);
                 shared.observer.event(&Event::Disconnected {
@@ -230,9 +232,9 @@ async fn serve(
     Ok(())
 }
 
-/// How long to wait at most, `since` this device had a session.
-fn wait(backoff: Duration, busy: bool, since: Duration) -> Duration {
-    if busy && since < BUSY_FOR {
+/// How long to wait at most, `since` this process had a session, if it did.
+fn wait(backoff: Duration, busy: bool, since: Option<Duration>) -> Duration {
+    if busy && since.is_some_and(|since| since < BUSY_FOR) {
         backoff.min(BUSY_MAX)
     } else {
         backoff
@@ -417,14 +419,31 @@ mod tests {
         .expect("public CAs");
     }
 
+    /// The attempts in each of the first two minutes after `since`, when all
+    /// waits are the shortest or the longest that the jitter gives.
+    fn attempts(busy: bool, had_one: bool, shortest: bool) -> [usize; 2] {
+        let (mut at, mut backoff) = (Duration::ZERO, BACKOFF_BASE);
+        let mut minutes = [0; 2];
+        while let Some(minute) = minutes.get_mut(at.as_secs() as usize / 60) {
+            *minute += 1;
+            let most = wait(backoff, busy, had_one.then_some(at));
+            at += if shortest { most / 2 } else { most };
+            backoff = (backoff * 2).min(BACKOFF_MAX);
+        }
+        minutes
+    }
+
     #[test]
     fn a_lost_relays_claim_is_asked_about_often_and_not_for_ever() {
-        let second = Duration::from_secs(1);
-        assert_eq!(wait(2 * second, true, 10 * second), 2 * second);
-        assert_eq!(wait(16 * second, true, 40 * second), BUSY_MAX);
-        // Another program holds this device, or something else is wrong.
-        assert_eq!(wait(16 * second, true, 61 * second), 16 * second);
-        assert_eq!(wait(16 * second, false, 10 * second), 16 * second);
+        // As ever: a start while another process or relay has the device, and
+        // whatever else is wrong.
+        for (busy, had_one) in [(true, false), (false, true), (false, false)] {
+            assert_eq!(attempts(busy, had_one, false), [6, 2]);
+            assert_eq!(attempts(busy, had_one, true), [8, 4]);
+        }
+        // After a session of its own, and for a minute only.
+        assert_eq!(attempts(true, true, false), [9, 2]);
+        assert_eq!(attempts(true, true, true), [15, 4]);
         assert!(matches!(
             refused(ClientError::OwnerBusy),
             Ended::Disconnected(Disconnect::SessionFailed, _, true)

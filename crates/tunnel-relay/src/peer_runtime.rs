@@ -58,7 +58,7 @@ use uuid::Uuid;
 
 use self::peer_readiness::{
     MAX_CONCURRENT_PEER_PROBES, PEER_PROBE_TIMEOUT, PeerListenerState, PeerProbeState,
-    PeerReadiness, PeerReadinessError, PeerRouteTarget,
+    PeerReadiness, PeerReadinessError, PeerRouteTarget, RouteRefusal,
 };
 use crate::owner_task::OwnerTask;
 use crate::relay_beacon::{PeerBeaconObservation, RelayLiveness};
@@ -871,75 +871,100 @@ pub struct PeerRuntime {
     /// an unreachable required route is never excused.
     liveness: Option<Arc<RelayLiveness>>,
     /// Cluster-level record budgets are shared by all request streams on one
-    /// direct destination.  The transport applies an independent connection
+    /// direct destination, or on one of several links to it.  The transport applies an independent connection
     /// budget to the encoded HTTP/3 body.
     budgets: Arc<DestinationBudgets>,
-    /// What all records from peers may hold together, when each peer may open
-    /// more than one connection.
-    received: Option<TotalBytes>,
+    /// What all records from and to peers may hold together, when there may be
+    /// more than one connection to each peer.
+    records: Option<TotalBytes>,
 }
 
-/// The value of [`PeerRuntime::received`].  A record is held from its first
+/// The value of [`PeerRuntime::records`].  A record is held from its first
 /// byte until it is passed on, so this is what a thousand slow receivers of
-/// four full records each take up.
-const MAX_RECEIVED_BYTES: usize = 256 * 1024 * 1024;
+/// four full records each take up.  It does not bound what QUIC and HTTP/3
+/// hold below the records, which every connection has its own bounds for.
+const MAX_RECORD_BYTES: usize = 256 * 1024 * 1024;
 
 /// Commands queued for the destination-budget task.  The queue is bounded;
 /// an open waits its turn while it is full, as it waits for the answer.
 const DESTINATION_BUDGET_COMMANDS: usize = 64;
 
+/// Whose requests share a record budget.
+#[derive(Clone, Eq, Hash, PartialEq)]
+enum BudgetOf {
+    /// The one link to this destination, and the one that replaces it.
+    Destination(PeerDestination),
+    /// One of several links ([`PeerConnectionHandle::incarnation`]).  The
+    /// successor of one that is draining has its own, as it has its own
+    /// streams.
+    ///
+    /// [`PeerConnectionHandle::incarnation`]: tunnel_transport::PeerConnectionHandle::incarnation
+    Link(u64),
+}
+
 struct BudgetCheckout {
-    destination: PeerDestination,
+    of: BudgetOf,
     reply: oneshot::Sender<ConnectionBudget>,
 }
 
-/// The bounded table of per-destination record budgets.  One task owns the
+/// The bounded table of record budgets.  One task owns the
 /// table, so each checkout (evict when full, then find or create) is applied
 /// whole; clones of the runtime share the task.
 struct DestinationBudgets {
     owner: OwnerTask<BudgetCheckout>,
     /// As many as the transport keeps connections for.
     most: usize,
+    /// What all of them may hold together.
+    total: Option<TotalBytes>,
 }
 
 impl DestinationBudgets {
-    const fn new(most: usize) -> Self {
+    const fn new(most: usize, total: Option<TotalBytes>) -> Self {
         Self {
             owner: OwnerTask::new(),
             most,
+            total,
         }
     }
 
-    async fn run(mut checkouts: mpsc::Receiver<BudgetCheckout>, most: usize) {
-        let mut budgets: HashMap<PeerDestination, ConnectionBudget> = HashMap::new();
-        while let Some(BudgetCheckout { destination, reply }) = checkouts.recv().await {
-            if budgets.len() >= most
-                && !budgets.contains_key(&destination)
-                && let Some(evicted) = budgets.keys().next().cloned()
-            {
-                budgets.remove(&evicted);
+    async fn run(
+        mut checkouts: mpsc::Receiver<BudgetCheckout>,
+        most: usize,
+        total: Option<TotalBytes>,
+    ) {
+        let mut budgets: HashMap<BudgetOf, ConnectionBudget> = HashMap::new();
+        while let Some(BudgetCheckout { of, reply }) = checkouts.recv().await {
+            if budgets.len() >= most && !budgets.contains_key(&of) {
+                // A link that ended has no streams left.
+                let unused = budgets.iter().find(|(_, it)| it.active_streams() == 0);
+                let evicted = unused.or_else(|| budgets.iter().next());
+                if let Some(evicted) = evicted.map(|(of, _)| of.clone()) {
+                    budgets.remove(&evicted);
+                }
             }
-            let budget = budgets.entry(destination).or_default().clone();
-            let _ = reply.send(budget);
+            let budget = budgets.entry(of).or_insert_with(|| budget(total.as_ref()));
+            let _ = reply.send(budget.clone());
         }
     }
 
-    /// The shared budget of one destination.  A table whose task is gone
+    /// The budget that the requests of `of` share.  A table whose task is gone
     /// (the runtime is shutting down) refuses the open.
-    async fn checkout(
-        &self,
-        destination: PeerDestination,
-    ) -> Result<ConnectionBudget, PeerRuntimeError> {
-        let most = self.most;
+    async fn checkout(&self, of: BudgetOf) -> Result<ConnectionBudget, PeerRuntimeError> {
+        let (most, total) = (self.most, self.total.clone());
         self.owner
             .request(
                 DESTINATION_BUDGET_COMMANDS,
-                move |checkouts| Self::run(checkouts, most),
-                |reply| BudgetCheckout { destination, reply },
+                move |checkouts| Self::run(checkouts, most, total),
+                |reply| BudgetCheckout { of, reply },
             )
             .await
             .ok_or(PeerRuntimeError::Closed)
     }
+}
+
+/// A new record budget, within `total` if there is one.
+fn budget(total: Option<&TotalBytes>) -> ConnectionBudget {
+    total.map_or_else(ConnectionBudget::new, ConnectionBudget::within)
 }
 
 fn frame_consumer_unary_body(body: &[u8]) -> Result<Vec<u8>, PeerRuntimeError> {
@@ -1244,10 +1269,11 @@ impl PeerRuntime {
         readiness: Option<Arc<PeerReadiness>>,
     ) -> Self {
         let limits = client.limits();
-        let budgets = Arc::new(DestinationBudgets::new(limits.max_destinations));
-        let received = limits.spread.then(|| TotalBytes::new(MAX_RECEIVED_BYTES));
+        let records = limits.spread.then(|| TotalBytes::new(MAX_RECORD_BYTES));
+        let budgets = DestinationBudgets::new(limits.max_destinations, records.clone());
+        let budgets = Arc::new(budgets);
         Self {
-            received,
+            records,
             client,
             router,
             bindings,
@@ -1538,6 +1564,7 @@ impl PeerRuntime {
             .await
             .map_err(peer_readiness_error)?;
 
+        let tolerant = readiness.tolerates_unreachable();
         let mut probes = stream::iter(targets.into_iter().map(|target| async move {
             let expires_at = TokioInstant::now() + PEER_PROBE_TIMEOUT;
             let mut opening = false;
@@ -1552,18 +1579,29 @@ impl PeerRuntime {
             // An answered probe reads nothing here: its result must not wait
             // for the authority.  The boot identifier of an answering peer's
             // beacon is read once per pass, after every result is recorded.
+            //
+            // Neither does one that waited for a stream of a link that is
+            // open, where unreachable peers are tolerated: the wait was for
+            // this relay's own room, and a missing beacon must not make a
+            // peer that is there an absent one.
+            let full = opening
+                && tolerant
+                && matches!(
+                    &result,
+                    Err(PeerRuntimeError::Transport(PeerTransportError::Timeout))
+                );
             let presence = match (&result, &self.liveness) {
-                (Err(error), Some(liveness)) if probe_failure_may_be_absence(error) => {
+                (Err(error), Some(liveness)) if !full && probe_failure_may_be_absence(error) => {
                     Some(liveness.observe_peer_presence(target.node_id()).await)
                 }
                 _ => None,
             };
-            (target, result, opening, presence)
+            (target, result, full, presence)
         }))
         .buffer_unordered(MAX_CONCURRENT_PEER_PROBES);
         let mut first_error = None;
         let mut answered = Vec::new();
-        while let Some((target, result, opening, presence)) = probes.next().await {
+        while let Some((target, result, full, presence)) = probes.next().await {
             let beacon = presence.as_ref().map(|presence| presence.state);
             match result {
                 Ok(observed_spki) => {
@@ -1593,13 +1631,10 @@ impl PeerRuntime {
                     // A deadline that ends while the probe still waits for a
                     // stream says that this link is full, not that the peer
                     // is gone.  A link whose peer is gone ends by itself.
-                    let probe_state = if matches!(
-                        &error,
-                        PeerRuntimeError::Transport(PeerTransportError::Capacity)
-                    ) || opening
-                        && matches!(
+                    let probe_state = if full
+                        || matches!(
                             &error,
-                            PeerRuntimeError::Transport(PeerTransportError::Timeout)
+                            PeerRuntimeError::Transport(PeerTransportError::Capacity)
                         ) {
                         PeerProbeState::CapacityExhausted
                     } else {
@@ -2055,14 +2090,22 @@ impl PeerRuntime {
         // merely unreachable one unless unreachable peers are tolerated
         // (M7-C225); a returned peer is routable again as soon as one
         // refresh pass has probed it.
-        if self
+        match self
             .readiness
             .as_ref()
-            .is_some_and(|readiness| readiness.route_refused(&readiness_target))
+            .and_then(|readiness| readiness.route_refusal(&readiness_target))
         {
-            return Err(PeerRuntimeError::PeerAbsent {
-                retry_after_ms: ABSENT_PEER_RETRY_AFTER_MS,
-            });
+            Some(RouteRefusal::Gone) => {
+                return Err(PeerRuntimeError::PeerAbsent {
+                    retry_after_ms: ABSENT_PEER_RETRY_AFTER_MS,
+                });
+            }
+            Some(RouteRefusal::Full) => {
+                return Err(PeerRuntimeError::Capacity {
+                    retry_after_ms: MAX_STREAM_LIMIT_RETRY_AFTER_MS,
+                });
+            }
+            None => {}
         }
         if let Some(diagnostic) = diagnostic {
             diagnostic.set_runtime_stage(PeerOpenDiagnosticStage::PoolConnect);
@@ -2080,7 +2123,7 @@ impl PeerRuntime {
                 // the peer, and still marks the route.
                 if let Some(readiness) = &self.readiness
                     && !matches!(error, PeerTransportError::PinsUnavailable)
-                    && !(readiness.tolerates_unreachable() && says_nothing_of_peer(&error, false))
+                    && !(self.tells_full(readiness) && says_nothing_of_peer(&error, false))
                 {
                     readiness.mark_route_unreachable(&readiness_target).await;
                 }
@@ -2191,7 +2234,7 @@ impl PeerRuntime {
                     PeerRuntimeError::Transport(error) if says_nothing_of_peer(error, true)
                 );
                 if let Some(readiness) = &self.readiness
-                    && !(full && readiness.tolerates_unreachable())
+                    && !(full && self.tells_full(readiness))
                 {
                     readiness.mark_route_unreachable(&readiness_target).await;
                 }
@@ -2203,7 +2246,11 @@ impl PeerRuntime {
         }
         let budget = self
             .budgets
-            .checkout(connection.destination().clone())
+            .checkout(if self.records.is_some() {
+                BudgetOf::Link(connection.incarnation())
+            } else {
+                BudgetOf::Destination(connection.destination().clone())
+            })
             .await?;
         // A stream that raced the peer's GOAWAY may still be refused after it
         // was opened; the hook withdraws this route's readiness on that typed
@@ -2224,6 +2271,13 @@ impl PeerRuntime {
             diagnostic.set_runtime_stage(PeerOpenDiagnosticStage::Complete);
         }
         Ok(exchange)
+    }
+
+    /// Whether a request that found no room on this side leaves the route as
+    /// it is: where unreachable peers are tolerated, and where there are
+    /// several links, of which all can be full while the peer is well.
+    fn tells_full(&self, readiness: &PeerReadiness) -> bool {
+        readiness.tolerates_unreachable() || self.records.is_some()
     }
 
     /// The owner router this runtime resolves and caches routes through.
@@ -2314,10 +2368,7 @@ impl PeerRuntime {
         }
         let expected_path = request.uri().path();
         let (mut send, mut recv) = stream.split();
-        let connection_budget = match &self.received {
-            Some(total) => ConnectionBudget::within(total),
-            None => ConnectionBudget::new(),
-        };
+        let connection_budget = budget(self.records.as_ref());
         let stream_budget = connection_budget
             .open_stream()
             .map_err(PeerFrameError::from)?;

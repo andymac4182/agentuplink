@@ -225,6 +225,17 @@ impl Server {
         client_leaf: &Leaf,
         limits: &PeerTransportLimits,
     ) -> Self {
+        let any = SocketAddr::from(([127, 0, 0, 1], 0));
+        Self::start_at(any, pki, server_leaf, &[client_leaf], limits)
+    }
+
+    fn start_at(
+        address: SocketAddr,
+        pki: &FixturePki,
+        server_leaf: &Leaf,
+        client_leaves: &[&Leaf],
+        limits: &PeerTransportLimits,
+    ) -> Self {
         let mut server_config = load_peer_server_config_from_pem(
             pki.chain(server_leaf).as_bytes(),
             server_leaf.private_key_pem.as_bytes(),
@@ -234,9 +245,16 @@ impl Server {
         limits
             .apply_to_server_config(&mut server_config)
             .expect("liveness server transport config");
-        let endpoint =
-            quinn::Endpoint::server(server_config, SocketAddr::from(([127, 0, 0, 1], 0)))
-                .expect("liveness server endpoint");
+        // One that just stopped may hold its address a moment longer.
+        let endpoint = (0..100)
+            .find_map(|_| {
+                let bound = quinn::Endpoint::server(server_config.clone(), address);
+                if bound.is_err() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                bound.ok()
+            })
+            .expect("liveness server endpoint");
         let address = endpoint.local_addr().expect("liveness server address");
         let admitted = Arc::new(Notify::new());
         let (release, release_receiver) = watch::channel(false);
@@ -294,9 +312,11 @@ impl Server {
                 Ok(())
             }
         };
-        let client_pin = spki_sha256_from_der(&client_leaf.der).expect("liveness client pin");
+        let client_pins = client_leaves
+            .iter()
+            .map(|leaf| spki_sha256_from_der(&leaf.der).expect("liveness client pin"));
         let pins = SharedPeerPins::new(
-            ApprovedPeerPins::new([client_pin]).expect("liveness client pin set"),
+            ApprovedPeerPins::new(client_pins).expect("liveness client pin set"),
         )
         .expect("liveness client pins");
         let server = PeerServer::new_with_pin_provider(
@@ -341,6 +361,16 @@ fn client(
     server_leaf: &Leaf,
     limits: &PeerTransportLimits,
 ) -> PeerClient {
+    let pin = spki_sha256_from_der(&server_leaf.der).expect("liveness server pin");
+    client_of(pki, client_leaf, &[pin], limits)
+}
+
+fn client_of(
+    pki: &FixturePki,
+    client_leaf: &Leaf,
+    server_pins: &[tunnel_transport::SpkiSha256],
+    limits: &PeerTransportLimits,
+) -> PeerClient {
     let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))
         .expect("liveness client endpoint");
     let mut client_config = load_peer_client_config_from_pem(
@@ -353,10 +383,7 @@ fn client(
         .apply_to_client_config(&mut client_config)
         .expect("liveness client transport config");
     endpoint.set_default_client_config(client_config);
-    let pins = ApprovedPeerPins::new([
-        spki_sha256_from_der(&server_leaf.der).expect("liveness server pin")
-    ])
-    .expect("liveness server pin set");
+    let pins = ApprovedPeerPins::new(server_pins.iter().copied()).expect("liveness server pin set");
     PeerClient::new(endpoint, pins, limits.clone()).expect("liveness peer client")
 }
 
@@ -822,7 +849,7 @@ fn silence_limits() -> PeerTransportLimits {
 }
 
 /// M7-C237: a request toward a peer that has just vanished fails after about
-/// a second, everything else on the connection after about four, and a new
+/// a second, everything else on the connection after four to nine, and a new
 /// connection is not waited for longer than three.  The liveness timeout is
 /// the production 15 s throughout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -866,7 +893,7 @@ async fn a_vanished_peer_costs_a_new_request_about_a_second() -> TestResult {
     let closed = cut_at.elapsed();
     assert!(matches!(error, PeerTransportError::Silent), "{error}");
     assert!(
-        closed >= Duration::from_secs(4) && closed < Duration::from_millis(6_500),
+        closed >= Duration::from_secs(4) && closed < Duration::from_millis(9_500),
         "{closed:?}"
     );
     drop((admitted, open, stream, connection));
@@ -903,7 +930,7 @@ async fn a_peer_that_is_quiet_or_held_up_keeps_its_connection() -> TestResult {
         .await
         .map_err(|_| "the quiet handler did not admit the request")?;
     // Longer than the silence that ends a connection, with a keep-alive in it.
-    let waited = timeout(Duration::from_secs(7), quiet.recv_response()).await;
+    let waited = timeout(Duration::from_secs(13), quiet.recv_response()).await;
     assert!(waited.is_err(), "the quiet request ended: {waited:?}");
     drop(quiet);
 
@@ -922,6 +949,71 @@ async fn a_peer_that_is_quiet_or_held_up_keeps_its_connection() -> TestResult {
     assert!(stats.is_some_and(|stats| !stats.closed));
     assert_eq!(server.connections(), 1);
     let _ = client.shutdown().await;
+    Ok(())
+}
+
+/// M7-C237: a link that was cut off for less than four seconds is kept with what
+/// is on it, whenever the cut began between two looks and though nothing new is
+/// asked meanwhile.  One that was cut off for longer is given up, and the next
+/// request finds another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_that_was_cut_off_for_less_than_four_seconds_is_kept() -> TestResult {
+    let pki = FixturePki::new();
+    let client_leaf = pki.issue_peer("cut-client");
+    let server_leaf = pki.issue_peer("cut-server");
+    let limits = silence_limits();
+    let cases = [2_000, 3_500, 3_900, 10_500].into_iter().flat_map(|cut| {
+        [0, 80, 160].map(|phase| (Duration::from_millis(cut), Duration::from_millis(phase)))
+    });
+    let checks = cases.map(|(cut, phase)| {
+        let (pki, client_leaf, server_leaf, limits) = (&pki, &client_leaf, &server_leaf, &limits);
+        async move {
+            let server = Server::start(pki, server_leaf, client_leaf, limits);
+            let path = Path::start(server.address).await?;
+            let client = client(pki, client_leaf, server_leaf, limits);
+            let to = PeerDestination::new(path.address, SERVER_NAME);
+            let connection = client.connect(to.clone()).await?;
+            // The handshake is over on both sides, so this is a link in use.
+            echo("before the cut", connection.clone()).await?;
+            let mut open = connection.open(request(ECHO_PATH)).await?;
+            sleep(phase).await;
+            path.cut();
+            // What starts the silence.  Nothing else is asked until the mend.
+            let asked = connection.open(request(ECHO_PATH)).await?;
+            sleep(cut).await;
+            path.mend();
+            // It is asked again within about as long as the cut.  Until then
+            // the link is silent, and new requests on it fail.
+            let mended = Instant::now();
+            let answered = loop {
+                if let Ok(mut again) = connection.open(request(ECHO_PATH)).await
+                    && again.finish().await.is_ok()
+                    && again.recv_response().await.is_ok()
+                {
+                    break true;
+                }
+                if cut > Duration::from_secs(4) || mended.elapsed() > cut + Duration::from_secs(2) {
+                    break false;
+                }
+                sleep(Duration::from_millis(50)).await;
+            };
+            let silent_for = mended.elapsed();
+            let kept =
+                answered && open.finish().await.is_ok() && open.recv_response().await.is_ok();
+            eprintln!("cut for {cut:?} at {phase:?}: kept {kept}, silent {silent_for:?} more");
+            let expected = cut < Duration::from_secs(4);
+            if kept != expected {
+                return Err(format!("cut for {cut:?} at {phase:?}: kept is {kept}").into());
+            }
+            drop((asked, open, connection));
+            echo("after the cut", client.connect(to).await?).await?;
+            let _ = client.shutdown().await;
+            TestResult::Ok(())
+        }
+    });
+    for check in futures_util::future::join_all(checks).await {
+        check?;
+    }
     Ok(())
 }
 
@@ -1058,5 +1150,213 @@ async fn a_relay_that_takes_more_than_its_part_is_refused() -> TestResult {
     }
     drop(held);
     let _ = greedy.shutdown().await;
+    Ok(())
+}
+
+/// Limits for a few links of a few streams.
+fn small_links(links: usize) -> PeerTransportLimits {
+    PeerTransportLimits {
+        max_streams_per_connection: 8,
+        ..silence_limits()
+    }
+    .spreading_over(links)
+}
+
+/// M7-C223: the relays that ask for more and more links leave room for the
+/// first one of every other relay, and what is refused is told at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_listener_still_takes_the_first_link_of_another_relay() -> TestResult {
+    // Three are kept back, for the first links of the other three.
+    const LINKS: usize = 24;
+    let pki = FixturePki::new();
+    let server_leaf = pki.issue_peer("full-server");
+    let leaves: Vec<_> = (0..4)
+        .map(|n| pki.issue_peer(&format!("full-client-{n}")))
+        .collect();
+    let limits = small_links(LINKS);
+    let any = SocketAddr::from(([127, 0, 0, 1], 0));
+    let server = Server::start_at(
+        any,
+        &pki,
+        &server_leaf,
+        &leaves.iter().collect::<Vec<_>>(),
+        &limits,
+    );
+    let to = PeerDestination::new(server.address, SERVER_NAME);
+    let clients: Vec<_> = leaves
+        .iter()
+        .map(|leaf| client(&pki, leaf, &server_leaf, &limits))
+        .collect();
+    // The first two take all that they are given.
+    let mut held = Vec::new();
+    for client in &clients[..2] {
+        let mut links = std::collections::HashSet::new();
+        let refused = loop {
+            match hold(client, &to, QUIET_PATH).await {
+                Ok((link, stream)) => {
+                    links.insert(link);
+                    held.push(stream);
+                }
+                Err(error) => break error,
+            }
+        };
+        let refused = refused.downcast_ref::<PeerTransportError>();
+        assert!(
+            matches!(refused, Some(PeerTransportError::Capacity)),
+            "{refused:?}"
+        );
+        assert!(!links.is_empty());
+    }
+    let taken = server.connections();
+    assert!((LINKS - LINKS / 8..LINKS).contains(&taken), "{taken}");
+    // The others still get one each, with room for a probe and for requests.
+    for client in &clients[2..] {
+        echo("a probe", client.connect(to.clone()).await?).await?;
+        for _ in 0..7 {
+            held.push(hold(client, &to, QUIET_PATH).await?.1);
+        }
+        let asked = Instant::now();
+        assert!(hold(client, &to, QUIET_PATH).await.is_err());
+        assert!(asked.elapsed() < Duration::from_secs(1));
+    }
+    for client in &clients {
+        echo("its probe", client.connect(to.clone()).await?).await?;
+    }
+    drop(held);
+    for client in &clients {
+        let _ = client.shutdown().await;
+    }
+    Ok(())
+}
+
+/// One relay of a small cluster: it listens, and it has links to the others.
+struct Node {
+    server: Server,
+    client: PeerClient,
+}
+
+/// M7-C223: four relays with several links between any two are restarted one
+/// after another.  Everything that was open between the others stays open, and
+/// the one that comes back gets all its links again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn four_relays_with_many_links_restart_one_after_another() -> TestResult {
+    const NODES: usize = 4;
+    // Three links to each other relay, nine of the fourteen it may open.
+    const EACH: usize = 20;
+    let pki = FixturePki::new();
+    let leaves: Vec<_> = (0..NODES)
+        .map(|n| pki.issue_peer(&format!("rolling-{n}")))
+        .collect();
+    let all: Vec<_> = leaves.iter().collect();
+    let pins: Vec<_> = leaves
+        .iter()
+        .map(|leaf| spki_sha256_from_der(&leaf.der).expect("pin"))
+        .collect();
+    let limits = small_links(16);
+    let start = |n: usize, address| Node {
+        server: Server::start_at(address, &pki, &leaves[n], &all, &limits),
+        client: client_of(&pki, &leaves[n], &pins, &limits),
+    };
+    let any = SocketAddr::from(([127, 0, 0, 1], 0));
+    let mut nodes: Vec<_> = (0..NODES).map(|n| start(n, any)).collect();
+    let addresses: Vec<_> = nodes.iter().map(|it| it.server.address).collect();
+    let to = |n: usize| PeerDestination::new(addresses[n], SERVER_NAME);
+
+    let mut open = std::collections::HashMap::new();
+    for (from, node) in nodes.iter().enumerate() {
+        for other in (0..NODES).filter(|it| *it != from) {
+            open.insert(
+                (from, other),
+                hold_many(&node.client, &to(other), EACH).await?,
+            );
+        }
+    }
+    for restarted in 0..NODES {
+        // Everything on it ends with it, on both sides.
+        let ended = &mut nodes[restarted];
+        ended.server.cancel.cancel();
+        let _ = timeout(SETUP_TIMEOUT, &mut ended.server.task).await;
+        let _ = ended.client.shutdown().await;
+        open.retain(|(from, other), _| *from != restarted && *other != restarted);
+        nodes[restarted] = start(restarted, addresses[restarted]);
+
+        let began = Instant::now();
+        for other in (0..NODES).filter(|it| *it != restarted) {
+            for (from, dest) in [(restarted, other), (other, restarted)] {
+                let client = &nodes[from].client;
+                let again = hold_many(client, &to(dest), EACH).await;
+                let again = again.map_err(|error| format!("{from} to {dest}: {error}"))?;
+                open.insert((from, dest), again);
+                echo("a probe", client.connect(to(dest)).await?).await?;
+            }
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            began.elapsed()
+        );
+        for ((from, dest), streams) in &mut open {
+            for stream in streams {
+                let ended = timeout(Duration::from_micros(50), stream.recv_response()).await;
+                assert!(ended.is_err(), "{from} to {dest}: {ended:?}");
+            }
+        }
+        for node in &nodes {
+            // Nobody has more links than before.
+            wait_until("nine links", SETUP_TIMEOUT, || {
+                node.server.connections() == 9
+            })
+            .await?;
+        }
+    }
+    drop(open);
+    for node in &nodes {
+        let _ = node.client.shutdown().await;
+    }
+    Ok(())
+}
+
+async fn hold_many(
+    client: &PeerClient,
+    to: &PeerDestination,
+    count: usize,
+) -> TestResult<Vec<tunnel_transport::PeerClientStream>> {
+    let mut streams = Vec::new();
+    while streams.len() < count {
+        // A link that ended with the peer is seen as ended a moment later.
+        match hold(client, to, QUIET_PATH).await {
+            Ok((_, stream)) => streams.push(stream),
+            Err(_) if streams.is_empty() => sleep(Duration::from_millis(20)).await,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(streams)
+}
+
+/// What it costs to find the link with room when there are as many as there
+/// can be, and all but the last are full.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a measurement"]
+async fn finding_room_on_the_last_of_512_links() -> TestResult {
+    const ASKED: u32 = 2_000;
+    let pki = FixturePki::new();
+    let client_leaf = pki.issue_peer("room-client");
+    let server_leaf = pki.issue_peer("room-server");
+    let limits = small_links(512);
+    let server = Server::start(&pki, &server_leaf, &client_leaf, &limits);
+    let client = client(&pki, &client_leaf, &server_leaf, &limits);
+    let to = PeerDestination::new(server.address, SERVER_NAME);
+    let mut held = Vec::new();
+    for links in [1, 32, 128, 448] {
+        let more = links * 7 - 2 - held.len();
+        held.extend(hold_many(&client, &to, more).await?);
+        let began = Instant::now();
+        for _ in 0..ASKED {
+            drop(client.connect_for_request(to.clone()).await?);
+        }
+        eprintln!("{links} links: {:?} for each", began.elapsed() / ASKED);
+    }
+    drop(held);
+    let _ = client.shutdown().await;
     Ok(())
 }

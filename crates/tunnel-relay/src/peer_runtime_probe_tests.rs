@@ -4,6 +4,8 @@ use super::*;
 mod absence_tests;
 #[path = "peer_runtime_clean_eof_tests.rs"]
 mod clean_eof_tests;
+#[path = "peer_runtime_links_tests.rs"]
+mod links_tests;
 
 use std::{
     net::SocketAddr,
@@ -33,7 +35,10 @@ use tunnel_transport::{
 use crate::{
     peer_runtime::{
         PeerBindingFuture, PeerRuntime, PeerRuntimeError,
-        peer_readiness::{PeerListenerState, PeerProbeState, PeerReadiness, PeerRouteTarget},
+        peer_readiness::{
+            ABSENT_PEER_CONFIRMATIONS, PeerListenerState, PeerProbeState, PeerReadiness,
+            PeerRouteTarget,
+        },
     },
     routing::{OwnerRouter, RelayIdentity},
 };
@@ -319,14 +324,34 @@ pub(crate) async fn peer_route_parts(
     idle_timeout: Duration,
 ) -> PeerRouteParts {
     let streams = max_streams_per_connection;
-    peer_route_parts_with(streams, streams, stream_timeout, idle_timeout).await
+    let asking = Asking::for_streams(streams);
+    peer_route_parts_with(streams, asking, stream_timeout, idle_timeout).await
 }
 
-/// `client_streams` is what the asking side has permits for, whatever the
-/// other one offers.
+/// The relay that asks.
+#[derive(Clone, Copy)]
+struct Asking {
+    /// `cluster.peer_links`, for the one that answers too.
+    links: Option<usize>,
+    /// What it has permits for, whatever the other one offers.
+    streams: usize,
+    /// `cluster.tolerated_unreachable_peers`.
+    tolerates: usize,
+}
+
+impl Asking {
+    const fn for_streams(streams: usize) -> Self {
+        Self {
+            links: None,
+            streams,
+            tolerates: 0,
+        }
+    }
+}
+
 async fn peer_route_parts_with(
     max_streams_per_connection: usize,
-    client_streams: usize,
+    asking: Asking,
     stream_timeout: Duration,
     idle_timeout: Duration,
 ) -> PeerRouteParts {
@@ -349,6 +374,10 @@ async fn peer_route_parts_with(
         drain_timeout: Duration::from_secs(1),
         ..PeerTransportLimits::default()
     };
+    let limits = match asking.links {
+        Some(links) => limits.spreading_over(links),
+        None => limits,
+    };
 
     let mut server_config = load_peer_server_config_from_pem(
         destination_chain.as_bytes(),
@@ -356,7 +385,7 @@ async fn peer_route_parts_with(
         pki.ca_pem.as_bytes(),
     )
     .expect("probe server TLS");
-    if client_streams != max_streams_per_connection {
+    if asking.streams != max_streams_per_connection {
         limits
             .apply_to_server_config(&mut server_config)
             .expect("offered streams");
@@ -387,20 +416,20 @@ async fn peer_route_parts_with(
     .expect("server runtime client TLS");
     server_client_endpoint.set_default_client_config(server_client_config);
 
-    let client_readiness = readiness(PeerRouteTarget::for_test(
+    let client_route = PeerRouteTarget::for_test(
         DESTINATION_NODE,
         destination_address.to_string(),
         "localhost",
         vec![destination_pin.clone()],
-    ))
-    .await;
+    );
+    let client_readiness = readiness(client_route, asking.tolerates).await;
     let server_route = PeerRouteTarget::for_test(
         SOURCE_NODE,
         source_address.to_string(),
         "localhost",
         vec![source_pin.clone()],
     );
-    let server_readiness = readiness(server_route.clone()).await;
+    let server_readiness = readiness(server_route.clone(), 0).await;
     let client_provider = ReadyProvider::default();
     let server_provider = ReadyProvider::default();
     let client_bindings: Arc<dyn PeerBindingProvider> = Arc::new(client_provider.clone());
@@ -414,7 +443,7 @@ async fn peer_route_parts_with(
         ])
         .expect("client pins"),
         PeerTransportLimits {
-            max_streams_per_connection: client_streams,
+            max_streams_per_connection: asking.streams,
             ..limits.clone()
         },
     )
@@ -508,7 +537,7 @@ impl H3Fixture {
             stream_timeout,
             idle_timeout,
             None,
-            max_streams_per_connection,
+            Asking::for_streams(max_streams_per_connection),
         )
         .await
     }
@@ -520,7 +549,7 @@ impl H3Fixture {
             Duration::from_secs(2),
             Duration::from_secs(2),
             Some(handler),
-            4,
+            Asking::for_streams(4),
         )
         .await
     }
@@ -531,7 +560,7 @@ impl H3Fixture {
         stream_timeout: Duration,
         idle_timeout: Duration,
         handler_override: Option<Arc<dyn PeerRequestHandler>>,
-        client_streams: usize,
+        asking: Asking,
     ) -> Self {
         let PeerRouteParts {
             server_endpoint,
@@ -547,7 +576,7 @@ impl H3Fixture {
             target,
         } = peer_route_parts_with(
             max_streams_per_connection,
-            client_streams,
+            asking,
             stream_timeout,
             idle_timeout,
         )
@@ -712,8 +741,9 @@ fn owner_router(node_id: &str, boot_id: &str) -> Arc<OwnerRouter<dyn Catalog>> {
     Arc::new(OwnerRouter::new(catalog, identity).expect("owner router"))
 }
 
-async fn readiness(target: PeerRouteTarget) -> Arc<PeerReadiness> {
-    let readiness = Arc::new(PeerReadiness::new(1).expect("readiness"));
+async fn readiness(target: PeerRouteTarget, tolerates: usize) -> Arc<PeerReadiness> {
+    let readiness = PeerReadiness::new(1).expect("readiness");
+    let readiness = Arc::new(readiness.tolerating(tolerates));
     readiness.set_listener_state(PeerListenerState::Bound);
     readiness.set_available_capacity(1).await;
     readiness
@@ -1049,43 +1079,75 @@ async fn real_h3_full_stream_checkout_is_typed_capacity() {
 }
 
 /// **M7-C225.** A probe that finds no stream before its deadline met a full
-/// link, not a peer that is gone: the route is out of capacity, so requests
-/// are not refused as if nobody were there.
+/// link, not a peer that is gone.  Where unreachable peers are tolerated, the
+/// relay stays ready, requests for that peer alone are refused as for want of
+/// room, and no missing beacon makes the peer an absent one.  Where they are
+/// not, everything is as before.
 #[tokio::test]
 async fn real_h3_probe_that_gets_no_stream_does_not_make_the_peer_unreachable() {
-    // This side has permits for four streams, and the peer offers one.
     let second = Duration::from_secs(1);
-    let fixture =
-        H3Fixture::new_with_optional_handler(ProbeMode::Runtime, 1, second, 20 * second, None, 4)
-            .await;
-    let connection = fixture
-        .client_runtime
-        .client
-        .connect(fixture.destination())
-        .await
-        .expect("connection");
-    let held = connection
-        .open(H3Fixture::customer_request())
-        .await
-        .expect("the only stream");
-    let pass = fixture
-        .client_runtime
-        .refresh_required_routes(vec![fixture.target.clone()])
+    // At the same time, because every pass waits for a probe's whole deadline.
+    let check = async |tolerates| {
+        // This side has permits for four streams, and the peer offers one.
+        let asking = Asking {
+            tolerates,
+            ..Asking::for_streams(4)
+        };
+        let fixture = H3Fixture::new_with_optional_handler(
+            ProbeMode::Runtime,
+            1,
+            second,
+            20 * second,
+            None,
+            asking,
+        )
         .await;
-    assert!(
-        matches!(
-            pass,
-            Err(PeerRuntimeError::Transport(PeerTransportError::Timeout))
-        ),
-        "{pass:?}"
-    );
-    let state = |fixture: &H3Fixture| {
+        // Nobody has ever written a beacon there.
+        let beacons = crate::relay_beacon::tests::SwitchableBeacons::new();
+        let runtime = PeerRuntime::clone(&fixture.client_runtime).with_relay_liveness(
+            crate::relay_beacon::tests::liveness_for(&beacons, SOURCE_NODE),
+        );
+        let connection = runtime.client.connect(fixture.destination()).await;
+        let held = connection
+            .expect("connection")
+            .open(H3Fixture::customer_request())
+            .await
+            .expect("the only stream");
+        for _ in 0..ABSENT_PEER_CONFIRMATIONS {
+            let pass = runtime
+                .refresh_required_routes(vec![fixture.target.clone()])
+                .await;
+            assert!(
+                matches!(
+                    pass,
+                    Err(PeerRuntimeError::Transport(PeerTransportError::Timeout))
+                ),
+                "{pass:?}"
+            );
+        }
         let route = fixture.client_readiness.route_readiness(DESTINATION_NODE);
-        route.expect("route").state
+        let state = route.expect("route").state;
+        let refusal = fixture.client_readiness.route_refusal(&fixture.target);
+        if tolerates == 0 {
+            assert_eq!(state, PeerProbeState::Absent);
+        } else {
+            assert_eq!(state, PeerProbeState::CapacityExhausted);
+            assert_eq!(refusal, Some(RouteRefusal::Full));
+            assert!(fixture.client_readiness.is_ready());
+        }
+        fixture.release_customer.notify_waiters();
+        drop(held);
+        runtime
+            .refresh_required_routes(vec![fixture.target.clone()])
+            .await
+            .expect("a stream is free");
+        assert_eq!(
+            fixture.client_readiness.route_refusal(&fixture.target),
+            None
+        );
+        fixture.shutdown().await;
     };
-    assert_eq!(state(&fixture), PeerProbeState::CapacityExhausted);
-    drop(held);
-    fixture.shutdown().await;
+    tokio::join!(check(0), check(1));
 }
 
 /// A response-path timeout is still a timeout.  The permit-specific capacity

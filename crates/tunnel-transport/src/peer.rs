@@ -319,6 +319,14 @@ impl PeerTransportLimits {
         self
     }
 
+    /// With several links to a peer, how many connections are kept back: on
+    /// the side that opens them for first links and for those that replace a
+    /// draining one, and on the side that accepts them for the first link of
+    /// every other peer.
+    const fn kept_back(&self) -> usize {
+        self.max_connections / 8
+    }
+
     /// Return these limits with a peer given up once it is silent.
     #[must_use]
     pub fn noticing_silence(mut self, silence: PeerSilence) -> Self {
@@ -2065,6 +2073,8 @@ where
 }
 
 struct ClientConnection {
+    /// See [`PeerConnectionHandle::incarnation`].
+    incarnation: u64,
     destination: PeerDestination,
     identity: TlsIdentity,
     pin_provider: SharedPeerPins,
@@ -2816,6 +2826,13 @@ impl PeerConnectionHandle {
         &self.inner.destination
     }
 
+    /// A number that no other connection of this process has, also not a later
+    /// one to the same destination.
+    #[must_use]
+    pub fn incarnation(&self) -> u64 {
+        self.inner.incarnation
+    }
+
     /// Return the verified peer identity obtained from the TLS connection.
     #[must_use]
     pub fn peer_identity(&self) -> &TlsIdentity {
@@ -3239,6 +3256,10 @@ impl PeerPool {
         // Those with room first, because new requests would go to them.
         superseded.sort_by_key(|(link, _)| self.used(link));
         for (link, connection) in superseded {
+            // Every link that is given up needs a permit for its successor.
+            if self.permits_taken() >= self.limits.max_connections {
+                return;
+            }
             if matches!(self.dials.get(&link), Some(DialSlot::Dialing { .. })) {
                 continue;
             }
@@ -3277,19 +3298,39 @@ impl PeerPool {
         let same = |other: &PeerDestination| {
             other.address == destination.address && other.server_name == destination.server_name
         };
-        let mut links: Vec<_> = self.dials.keys().filter(|it| same(it)).collect();
-        links.sort_unstable_by_key(|it| it.link);
-        if let Some(with_room) = links.iter().find(|it| self.used(it) < room) {
-            return Some(with_room.link);
+        let links = || self.dials.keys().filter(|it| same(it));
+        // Only what would be the answer is looked at closely.
+        let with_room = links().fold(None, |first, it| {
+            let sooner = first.is_none_or(|first| it.link < first);
+            if sooner && self.used(it) < room {
+                Some(it.link)
+            } else {
+                first
+            }
+        });
+        if with_room.is_some() {
+            return with_room;
         }
-        // The last eighth is for first links and for replaced ones.
-        let most = self.limits.max_connections - self.limits.max_connections / 8;
-        let free = links
+        let mut numbers: Vec<_> = links().map(|it| it.link).collect();
+        numbers.sort_unstable();
+        let free = numbers
             .iter()
             .enumerate()
-            .find_map(|(n, it)| (it.link != n).then_some(n))
-            .unwrap_or(links.len());
-        (free == 0 || self.dials.len() < most).then_some(free)
+            .find_map(|(n, link)| (*link != n).then_some(n))
+            .unwrap_or(numbers.len());
+        // The last eighth is for first links and for replaced ones.
+        let most = self.limits.max_connections - self.limits.kept_back();
+        let further = self.dials.len() < most && self.permits_taken() < self.limits.max_connections;
+        (free == 0 || further).then_some(free)
+    }
+
+    /// The connections there are, are being dialed, or are draining.
+    fn permits_taken(&self) -> usize {
+        let draining = self.draining.iter();
+        self.dials.len()
+            + draining
+                .filter(|it| it.connection.strong_count() > 0)
+                .count()
     }
 
     /// The requests that a link carries or is about to.  One counts twice
@@ -3395,6 +3436,9 @@ impl PeerPool {
                 ConnectionHandleLease::checkout(&connection.uses, &connection.handles)
                     .map(|lease| (connection.clone(), lease))
             });
+        // The successor needs a permit of its own.
+        let has_successor =
+            !self.limits.spread || self.permits_taken() < self.limits.max_connections;
         let previous = match usable {
             Some((connection, lease)) => {
                 // Same local identity: reuse.  A superseded local identity:
@@ -3402,6 +3446,7 @@ impl PeerPool {
                 // the bounded drain set is full, in which case the predecessor
                 // (still approved during the overlap) keeps serving.
                 if connection.local_generation >= local_generation
+                    || !has_successor
                     || !self.begin_rotation_drain(&connection)
                 {
                     let _ = reply.send(Ok(Checkout::Reuse(PeerConnectionHandle {
@@ -3445,7 +3490,7 @@ impl PeerPool {
         }
         // With several links, the eighth that is kept for replacements.
         let most = if self.limits.spread {
-            MAX_ROTATION_DRAINING_CONNECTIONS.max(self.limits.max_connections / 8)
+            self.limits.kept_back()
         } else {
             MAX_ROTATION_DRAINING_CONNECTIONS
         };
@@ -3811,7 +3856,16 @@ impl PeerClient {
             .map_err(|error| PeerTransportError::Quic(error.to_string()))?;
         let connection = with_checkout_deadline(&self.cancel, deadline, connecting)
             .await?
-            .map_err(|error| PeerTransportError::Quic(error.to_string()))?;
+            .map_err(|error| match error {
+                // The peer has no room for one more link from this relay.
+                quinn::ConnectionError::ConnectionClosed(close)
+                    if self.limits.spread
+                        && close.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED =>
+                {
+                    PeerTransportError::Capacity
+                }
+                error => PeerTransportError::Quic(error.to_string()),
+            })?;
         configure_quic_connection(&connection, &self.limits)?;
         let identity = verified_peer_identity(&connection).map_err(map_probe_error)?;
         if let Err(error) = self.pin_provider.snapshot().verify(&identity) {
@@ -4046,7 +4100,9 @@ impl PeerClient {
             pin_watcher,
         ));
 
+        static INCARNATIONS: AtomicU64 = AtomicU64::new(1);
         let pooled = Arc::new(ClientConnection {
+            incarnation: INCARNATIONS.fetch_add(1, Ordering::Relaxed),
             destination,
             identity,
             pin_provider: self.pin_provider.clone(),
@@ -5158,6 +5214,10 @@ where
     H: PeerRequestHandler,
 {
     let permits = Arc::new(Semaphore::new(limits.max_connections));
+    // With several links to a peer, those from each address: one client opens
+    // all of its own from one.  An entry has a clone for each connection.
+    let mut from_address: std::collections::HashMap<SocketAddr, Arc<()>> =
+        std::collections::HashMap::new();
     let mut tasks = JoinSet::new();
     let child_cancel = cancel.child_token();
     let planned = PlannedDrainSignal::new();
@@ -5195,6 +5255,19 @@ where
                     Ok(permit) => permit,
                     Err(_) => continue,
                 };
+                let link = if limits.spread {
+                    from_address.retain(|_, links| Arc::strong_count(links) > 1);
+                    let further = from_address.contains_key(&incoming.remote_address());
+                    if further && permits.available_permits() < limits.kept_back() {
+                        // Refused before the handshake, so nothing was sent
+                        // that could have been acted on.
+                        incoming.refuse();
+                        continue;
+                    }
+                    Some(from_address.entry(incoming.remote_address()).or_default().clone())
+                } else {
+                    None
+                };
                 let pin_provider = pin_provider.clone();
                 let limits = limits.clone();
                 let policy = policy.clone();
@@ -5231,6 +5304,7 @@ where
                 let planned = planned.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
+                    let _link = link;
                     let diagnostics_slot = diagnostics_slot;
                     let handshake_cancel = connection_cancel.clone();
                     let handshake_planned = planned.clone();
