@@ -268,19 +268,20 @@ impl State {
     /// again nobody after them has one, and one freed place ends it so.
     fn grant(&mut self) -> Vec<(oneshot::Sender<Held>, Vec<Share>)> {
         let mut granted = Vec::new();
-        let mut at = 0;
+        let mut blocked = Vec::new();
         while self.is_free(&Share::Streams)
-            && let Some(waiter) = self.line.get(at)
+            && let Some(waiter) = self.line.pop_front()
         {
-            // Most stay where they are.
-            if let Some(shares) = self.fitting(&waiter.wanted)
-                && let Some(waiter) = self.line.remove(at)
-            {
+            if let Some(shares) = self.fitting(&waiter.wanted) {
                 self.add(&shares);
                 granted.push((waiter.grant, shares));
             } else {
-                at += 1;
+                blocked.push(waiter);
             }
+        }
+        // They keep their places at the front, and nobody behind them moved.
+        for waiter in blocked.into_iter().rev() {
+            self.line.push_front(waiter);
         }
         granted
     }
@@ -762,6 +763,74 @@ mod tests {
         assert!(waits(&shares, ip("198.51.100.7"), last, "bob", tunnel).is_some());
     }
 
+    type Soon<'a> = std::pin::Pin<Box<dyn Future<Output = Option<Held>> + 'a>>;
+
+    /// `hosts` hosts with every stream of their own taken and one more call
+    /// each in the line, all other streams taken too, and behind them `hosts`
+    /// calls of others that only wait for any stream.
+    fn blocked_before_fitting(
+        shares: &Shares,
+        hosts: u8,
+    ) -> (Vec<Held>, Vec<Soon<'_>>, Vec<Soon<'_>>) {
+        let tenant = Uuid::from_u128(1);
+        let of = |net: u8, host: u8| {
+            let account: &'static str = format!("{net}-{host}").leak();
+            (IpAddr::from([10, net, host, 1]), account)
+        };
+        let tunnel = |net: u8, host: u8| Uuid::from_u128(u128::from(net) << 8 | u128::from(host));
+        let (mut blocked, mut others) = (Vec::new(), Vec::new());
+        for host in 0..hosts {
+            let (client, account) = of(0, host);
+            while let Some(place) = shares.stream(client, tenant, account, tunnel(0, host)) {
+                blocked.push(place);
+            }
+        }
+        for host in 0..=255 {
+            let (client, account) = of(1, host);
+            while let Some(place) = shares.stream(client, tenant, account, tunnel(1, host)) {
+                others.push(place);
+            }
+        }
+        // The first held are the blocked hosts' own.
+        blocked.append(&mut others);
+        let wait = |net| {
+            (0..hosts)
+                .map(|host| -> Soon<'_> {
+                    let (client, account) = of(net, host);
+                    Box::pin(
+                        waits(shares, client, tenant, account, tunnel(net, host)).expect("room"),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let ahead = wait(0);
+        (blocked, ahead, wait(2))
+    }
+
+    #[tokio::test]
+    async fn blocked_calls_ahead_let_one_that_fits_go_and_keep_their_places() {
+        let shares = Shares::new(100, DEFAULT_STREAMS);
+        let (mut held, mut blocked, mut fit) = blocked_before_fitting(&shares, 3);
+        let order = |shares: &Shares| -> Vec<u64> {
+            let state = shares.counts.0.borrow();
+            state.line.iter().map(|waiter| waiter.number).collect()
+        };
+        let before = order(&shares);
+        assert_eq!(before.len(), 6);
+
+        // One place that belongs to none of those ahead.
+        drop(held.pop());
+        let first = fit.remove(0).await.expect("the first that fits");
+        assert_eq!(order(&shares), [&before[..3], &before[4..]].concat());
+        assert!(futures_util::FutureExt::now_or_never(&mut fit[0]).is_none());
+
+        // One of the first host's own: its call goes, before those behind.
+        drop(held.remove(0));
+        let own = blocked.remove(0).await.expect("its own place");
+        assert_eq!(order(&shares), [&before[1..3], &before[4..]].concat());
+        drop((first, own));
+    }
+
     /// Everyone waits for this one step.  Run it with `--release --ignored
     /// --nocapture` for the numbers of M6-C896.
     #[tokio::test]
@@ -819,6 +888,23 @@ mod tests {
                 handed.iter().max().unwrap()
             );
         }
+        let shares = Shares::new(20_000, 8_192);
+        let (mut held, blocked, fit) = blocked_before_fitting(&shares, 128);
+        let steps: Vec<_> = (0..128)
+            .map(|_| {
+                let place = held.pop();
+                let started = std::time::Instant::now();
+                drop(place);
+                started.elapsed()
+            })
+            .collect();
+        println!(
+            "{} blocked before {} that fit: each hand on max {:?}, all {:?}",
+            blocked.len(),
+            fit.len(),
+            steps.iter().max().unwrap(),
+            steps.iter().sum::<Duration>()
+        );
     }
 
     #[test]
