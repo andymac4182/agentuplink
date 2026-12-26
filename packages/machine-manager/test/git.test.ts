@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { type TestContext, describe, it } from 'node:test';
 
 import type { MachineAccess } from '../src/manager.ts';
-import { MachinesError, type MachinesErrorCode } from '../src/index.ts';
+import { DriverError, MachinesError, type MachinesErrorCode } from '../src/index.ts';
 import { PretendGitHub } from '../src/testing/index.ts';
 import { MINUTE, REDIS_URL, World } from './support.ts';
 
@@ -72,6 +72,77 @@ async function begin(t: TestContext, { withApp = true, write = true } = {}) {
 }
 
 describe('a machine and its repository', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is not set', concurrency: 4 }, () => {
+  it('is seen to have stopped by itself when it is next asked, and not only by the sweep', async (t) => {
+    const { w, machine, ann } = await begin(t);
+    const { id } = await w.running(ann);
+    machine.checkout = 'fetching';
+    await w.after(5000);
+    const held = [...w.provider.held.values()][0] ?? assert.fail();
+    held.machine = { ...held.machine, state: 'paused' };
+    await w.after(60_000);
+    const stopped = await w.one(ann, id);
+    assert.deepEqual([stopped.state, stopped.reason], ['paused', 'time_ran_out']);
+    // Nobody saw what was on it, so nobody may call it saved.
+    assert.equal(stopped.unsaved, null);
+    await w.manager.resume(ann, id);
+    await w.after(1000);
+    assert.equal((await w.one(ann, id)).state, 'running');
+  });
+
+  it('is not taken for stopped when the provider only refuses a program', async (t) => {
+    const { w, machine, ann } = await begin(t);
+    const { id } = await w.running(ann);
+    machine.checkout = 'fetching';
+    for (let at = 0; at < 5; at += 1) {
+      w.provider.fail('run', 'conflict');
+      await w.after(5000);
+    }
+    assert.equal((await w.one(ann, id)).state, 'running');
+  });
+
+  it('is not taken for stopped when its person paused and started it while it was asked', async (t) => {
+    const { w, machine, ann } = await begin(t);
+    const { id } = await w.running(ann);
+    machine.checkout = 'fetching';
+    await w.after(5000);
+    const held = [...w.provider.held.values()][0] ?? assert.fail();
+    const answers = w.provider.answers ?? assert.fail();
+    const isAsked = Promise.withResolvers<void>();
+    const goesOn = Promise.withResolvers<void>();
+    w.provider.answers = async () => {
+      w.provider.answers = answers;
+      isAsked.resolve();
+      await goesOn.promise;
+      throw new DriverError('conflict', 'it does not run');
+    };
+    const asks = w.after(60_000);
+    await isAsked.promise;
+    // Another manager does what its person wants meanwhile.
+    w.open();
+    const before = (await w.store.machine('acme', id))?.record.runningSince;
+    await w.manager.pause(ann, id, { confirmed: ['unsaved', 'busy', 'unknown'] });
+    for (let at = 0; at < 5; at += 1) {
+      await w.after(1000);
+    }
+    assert.equal((await w.one(ann, id)).state, 'paused');
+    await w.manager.resume(ann, id);
+    await w.after(1000);
+    assert.equal((await w.one(ann, id)).state, 'running');
+    assert.notEqual((await w.store.machine('acme', id))?.record.runningSince, before);
+    // The first one hears of the old pause from the provider only now.
+    const now = held.machine;
+    w.provider.meanwhile = (call) => {
+      if (call === 'get') {
+        w.provider.meanwhile = () => {};
+        held.machine = { ...now, state: 'paused' };
+        setImmediate(() => { held.machine = now; });
+      }
+    };
+    goesOn.resolve();
+    await asks;
+    assert.equal((await w.one(ann, id)).state, 'running');
+  });
+
   it('gets a token for its own repository, and another before that ends', async (t) => {
     const { w, github, machine, ann } = await begin(t);
     machine.checkout = 'waiting';
@@ -120,7 +191,7 @@ describe('a machine and its repository', { skip: REDIS_URL === undefined && 'TES
     // Shown while the machine is still being asked.
     machine.swaps = true;
     let late = '';
-    const { answers } = w.provider;
+    const answers = w.provider.answers ?? assert.fail();
     w.provider.answers = async (command, on) => {
       const ticket = command[3] === undefined ? undefined : (JSON.parse(command[3]) as Ticket).ticket;
       if (ticket !== undefined) {

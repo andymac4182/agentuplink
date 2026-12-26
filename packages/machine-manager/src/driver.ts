@@ -102,7 +102,10 @@ export interface MachineDriver {
   pause?(id: string): Promise<Machine>;
   resume?(id: string, until: Date): Promise<Machine>;
   renew?(id: string, until: Date): Promise<Machine>;
-  /** Runs a program on a running machine, as whoever its agents run as unless `as` says who. */
+  /**
+   * Runs a program on a running machine, as whoever its agents run as unless
+   * `as` says who.  It answers `conflict` for one that does not run.
+   */
   run?(id: string, command: readonly string[], seconds: number, as?: string): Promise<Ran>;
 }
 
