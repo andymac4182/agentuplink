@@ -134,6 +134,15 @@ only the terminator can reach, and set `client_ip_header` to the header it puts
 the client's address in. The terminator must pass WebSockets through and keep
 the `Host` header. For CloudFront, see [Behind CloudFront](#behind-cloudfront).
 
+Two more settings are for several servers that share a domain, with something in
+front that sends each tenant's names to the one that has it. See
+[Shards](shards.md):
+
+| Setting | What it does |
+| --- | --- |
+| `relay_name` | The host name that connectors open their sessions at, instead of `relay.example.com`. It leads to this server alone. |
+| `nested_addresses` | With `true`, an address is `<name>.<tenant>.example.com` instead of `<name>--<tenant>.example.com`, so one wildcard covers all of a tenant's. The other form goes on working. It needs DNS and a certificate for `*.<tenant>.example.com`, for each tenant. Apps show the new form once a machine is linked again. |
+
 ### A tenant
 
 A tenant is a group of people with their own address, sign-in, keys and devices.
@@ -151,7 +160,7 @@ And this is one with an identity provider, and what else can be set:
 ```toml
 label = "home"                  # https://home.example.com; never changes
 name = "Our machines"           # what people see when they sign in
-# max_tunnels_per_user = 16      # addresses an account may have
+# max_tunnels_per_user = 16      # addresses an account may have, up to 1000000
 # session_days = 90
 
 [provider]
@@ -323,14 +332,17 @@ What CloudFront changes. T3 Code is the example, because it was tried:
 | `check --config … --tenant FILE` | Reads a tenant's file and the files it names. Changes nothing. |
 | `add`, `update` `--config … --tenant FILE` | Adds a tenant, or replaces its settings. `update` also makes the relay read the secret files again. |
 | `suspend`, `resume` `--config … --label NAME` | Stops and starts serving a tenant. Its devices keep their addresses. |
-| `remove --config … --label NAME` | Deletes a suspended tenant with every account, address and session. |
-| `list --config …` | Shows every tenant with its state and address. |
+| `remove --config … --label NAME` | Deletes a suspended tenant with every account, address and session. Refuses while it has [cloud machines](cloud-machines.md). |
+| `export --config … --label NAME --out FILE` | Writes a suspended tenant with its keys and records to a file, for [another server](shards.md#move-a-customer). This one no longer serves it. |
+| `import --config … --in FILE` | Takes it in, suspended. Run it at every relay of a cluster. |
+| `take-back --config … --label NAME` | Serves an exported tenant here again, when it was not resumed elsewhere. |
+| `list --config …` | Shows every tenant: its label, state, address, ID and number of addresses. |
 | `addresses --config … --label NAME` | Shows the addresses in a tenant, their owners and who may open them. |
 | `remove-address --config … --label NAME --name ADDRESS` | Ends an address and revokes its device. |
 | `invite --config … --label NAME --person NAME [--email ADDRESS]` | Prints a link that adds one passkey for a person, new or known. A newer link replaces it. |
 | `people --config … --label NAME` | Shows who was invited, and their passkeys. |
 | `remove-passkey --config … --label NAME --person NAME --passkey ID` | Removes a lost passkey and ends its person's sign-ins. |
-| `remove-person --config … --label NAME --person NAME` | Puts a person out and ends their addresses. Can be repeated if it was interrupted. |
+| `remove-person --config … --label NAME --person NAME` | Puts a person out, ends their addresses and pauses their [cloud machines](cloud-machines.md). Can be repeated if it was interrupted. |
 | `device-tokens --config … --label NAME (--device NAME \| --devices FILE)` | Prints a one-time token for one device, or for each line of a file, as CSV. For a tenant with [`[managed_devices]`](t3-connect.md#managed-phones). |
 | `devices --config … --label NAME` | Shows each device, whether it is enrolled, and its token's state. Never a token. |
 | `remove-device --config … --label NAME --device NAME` | Keeps a lost or retired device out from its next request. |
@@ -400,6 +412,7 @@ same in `x-t3-relay-error` for T3 Code:
 | 403 | `other_origin` | Another site sent the request with a person's cookie |
 | 504 | `device_timeout` | The device did not answer in time |
 | 503 | `busy` | A share is used up; `retry-after` is set |
+| 408 | `client_stalled` | The request came too slowly while others waited for [its place](#when-no-place-is-left); `retry-after` is set |
 
 An unknown name and an offline device are deliberately the same answer.
 
@@ -475,6 +488,11 @@ After a change of the settings, a device uses byte streams until it reconnects.
 **A cluster with relays of two versions.** A request goes through the proxy only
 if the relay that the device is connected to has said in Redis that it knows it.
 So you can update relays one by one: devices at an older one have byte streams.
+The relay asks again right before it opens the request at the other one. If the
+device has just gone to an older relay, the caller gets 503 and nothing is sent
+there. A further try of a request that waits for the device begins only before its
+wait ends. This limit is for further tries: the first one can begin a moment after
+it, if its answer from Redis came just in time.
 
 **Going back to an older relay.** Without the table and `http_body_zstd` there is
 nothing to undo. Take both out first, also `enabled = false`: an older relay does
@@ -780,6 +798,21 @@ all other networks when none has. Once the key is proved, the socket counts
 against neither, nor against its address, so a site may have any number of
 machines behind one address.
 
+#### When no place is left
+
+A client can hold a place without using it: it starts an upload and stops, or asks for a file and doesn't read it.
+That is fine while there are others. When a request finds none, such a place goes to it at once:
+
+- It has to be the client's turn, to send more or to read more. Whoever waits for the service is left alone, as with a
+  chat, an event stream, a WebSocket or a long question.
+- First those go whose client did nothing for three seconds, or less than 8 KiB a second. So on a full device a client
+  with a link below 64 kbit/s can lose its place in the middle of a big transfer.
+- After them, one of a site that has four places at the device or more, and more than the one that asks. A site is an
+  IPv4 address or an IPv6 /48. A site with eight places or more gets nobody else's.
+
+Whoever loses a place gets 408 `client_stalled`, or an answer that breaks off. Many sites that each have few places
+and keep moving can still fill a device.
+
 Connectors are devices of the relay and count against its `max_devices`. On a
 relay with other devices they can have three quarters of it.
 
@@ -802,7 +835,7 @@ own ML-DSA-65 authority, one for each session.
 - A person cannot add a second passkey alone, or get back in without one: an
   operator invites them again.
 - A WebSocket or other stream closes after 24 hours.
-- The numbers under [Shares](#shares), and at most 64 addresses for an account.
+- The numbers under [Shares](#shares).
 - Clients reach the edge over HTTP/1.1.
 - Each relay of a cluster counts its own clients and streams, so a cluster of
   two allows twice as many. Every relay needs `[public]` with the same `domain`

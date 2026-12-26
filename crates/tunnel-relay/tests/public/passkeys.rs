@@ -61,7 +61,7 @@ impl UserValidationMethod for Finger {
 
 /// A browser and the one passkey it can use.  Unlike a real one it signs
 /// whatever it is told to, for any site.
-struct Phone {
+pub struct Phone {
     passkey: Option<Passkey>,
     counts: bool,
     cookie: String,
@@ -231,7 +231,7 @@ impl Phone {
     }
 
     /// With a passkey for a person who was invited just now.
-    async fn invited(tenant: &Tenant<'_>, label: &str, person: &str) -> Self {
+    pub async fn invited(tenant: &Tenant<'_>, label: &str, person: &str) -> Self {
         let mut phone = Self::new();
         let page = phone
             .open(tenant, &invite(tenant.deployment, label, person).await)
@@ -249,12 +249,12 @@ impl Phone {
         submit(tenant, cookie, "/oauth/passkey", &form).await
     }
 
-    async fn tries(&mut self, tenant: &Tenant<'_>) -> Answer {
+    pub async fn tries(&mut self, tenant: &Tenant<'_>) -> Answer {
         let (attempt, page) = Attempt::begin_here(tenant, WEB).await;
         self.answer(tenant, &attempt.cookie, &page).await
     }
 
-    async fn signs_in(
+    pub async fn signs_in(
         &mut self,
         tenant: &Tenant<'_>,
         client: (&'static str, &'static str),
@@ -265,7 +265,7 @@ impl Phone {
         attempt.redeem_at(tenant, &code).await.ok()
     }
 
-    async fn session(&mut self, tenant: &Tenant<'_>) -> String {
+    pub async fn session(&mut self, tenant: &Tenant<'_>) -> String {
         text(&self.signs_in(tenant, WEB).await, "access_token")
     }
 }
@@ -295,7 +295,8 @@ async fn invite(deployment: &Deployment, label: &str, person: &str) -> String {
     invited.expect("an invitation")
 }
 
-fn file(label: &str) -> String {
+/// A tenant's file with passkeys alone.
+pub fn file(label: &str) -> String {
     format!(
         "label = \"{label}\"\nname = \"The {label} server\"\n\
          [adapter]\nkind = \"t3-connect\"\nweb_origins = [\"https://app.example.test\"]\n[passkeys]\n"
@@ -310,7 +311,7 @@ async fn with_passkeys(labels: &[&str]) -> Deployment {
     deployment
 }
 
-fn is_consent(answer: &Answer) -> bool {
+pub fn is_consent(answer: &Answer) -> bool {
     answer.status == StatusCode::OK && answer.text().contains("action=\"/oauth/consent\"")
 }
 

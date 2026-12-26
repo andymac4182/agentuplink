@@ -1216,6 +1216,58 @@ async fn peer_server_planned_drain_joins_cleanly_when_peer_resets_admitted_strea
     Ok(())
 }
 
+/// Task row MPATH-03: a peer that takes nothing holds a large send only until
+/// its deadline, whichever way the body is passed, and a cancelled send lets
+/// go of an owned body once its stream is gone.
+#[tokio::test]
+async fn a_large_body_to_a_peer_that_reads_nothing_ends_at_its_deadline() -> TestResult {
+    const PATIENCE: Duration = Duration::from_millis(400);
+    let pki = FixturePki::new();
+    let client_leaf = pki.issue_peer("slow-peer-client");
+    let server_leaf = pki.issue_peer("slow-peer-server");
+    let server = PlannedPeerServerFixture::start(&pki, &server_leaf, &client_leaf);
+    let mut client_endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("slow-peer client endpoint");
+    let client_config = load_peer_client_config_from_pem(
+        pki.chain(&client_leaf).as_bytes(),
+        client_leaf.private_key_pem.as_bytes(),
+        pki.ca_pem.as_bytes(),
+    )
+    .expect("slow-peer client TLS config");
+    client_endpoint.set_default_client_config(client_config);
+    let pins = ApprovedPeerPins::new([
+        spki_sha256_from_der(&server_leaf.der).expect("slow-peer server pin")
+    ])
+    .expect("slow-peer client pins");
+    let client = PeerClient::new(client_endpoint, pins, limits()).expect("slow-peer client");
+
+    let body = Bytes::from(vec![7_u8; 4 * 1024 * 1024]);
+    for owned in [false, true] {
+        let connection = client.connect(server.destination.clone()).await?;
+        let (mut send, recv) = connection.open(request()).await?.split();
+        timeout(CASE_TIMEOUT, server.admitted.notified()).await?;
+        let started = Instant::now();
+        let sent = if owned {
+            let body = tunnel_transport::PeerSendBody::Owned(body.clone());
+            send.send_body_until(body, started + PATIENCE).await
+        } else {
+            send.send_chunked_until(&body, started + PATIENCE).await
+        };
+        assert!(
+            matches!(sent, Err(PeerTransportError::Timeout)),
+            "owned={owned}: {sent:?}"
+        );
+        assert!(started.elapsed() >= PATIENCE, "owned={owned}");
+        assert!(started.elapsed() < CASE_TIMEOUT, "owned={owned}");
+        drop((send, recv, connection));
+        assert!(body.is_unique(), "owned={owned}: nothing keeps the body");
+    }
+    server.release.send_replace(true);
+    server.cancel.cancel();
+    client.shutdown().await?;
+    Ok(())
+}
+
 /// A raw authenticated HTTP/3 owner that refuses its first request without
 /// processing it.  This is the wire shape an ingress observes when it opens a
 /// stream after the owner closed planned admission but before the ingress
@@ -1372,17 +1424,117 @@ async fn refused_request_outcome(
     Ok(response)
 }
 
-/// An owner that refuses a raced stream with `H3_REQUEST_REJECTED` did not
-/// process it (RFC 9114 §8.1), so the pooled client must report the typed
-/// pre-dispatch `GoAway` that the relay maps to `PEER_UNAVAILABLE` /
-/// `not_dispatched`, not a generic HTTP/3 error with `unknown` certainty.
+/// An owner that refuses a stream with `H3_REQUEST_REJECTED` did not process it
+/// (RFC 9114 §8.1), so the pooled client must report a typed pre-dispatch
+/// outcome that the relay maps to `PEER_UNAVAILABLE` / `not_dispatched`, not a
+/// generic HTTP/3 error with `unknown` certainty.  Without a GOAWAY the owner
+/// only had no place for it, and the connection stays in use.
 #[tokio::test]
-async fn peer_client_types_request_rejected_reset_as_goaway_not_dispatched() -> TestResult {
+async fn peer_client_types_request_rejected_reset_as_not_dispatched() -> TestResult {
     match refused_request_outcome("reject-reset", h3::error::Code::H3_REQUEST_REJECTED).await? {
-        Err(PeerTransportError::GoAway) => Ok(()),
-        Err(error) => Err(format!("H3_REQUEST_REJECTED was not typed as GoAway: {error}").into()),
+        Err(PeerTransportError::Capacity) => Ok(()),
+        Err(error) => Err(format!("H3_REQUEST_REJECTED was not typed as Capacity: {error}").into()),
         Ok(_) => Err("refused request unexpectedly received a response".into()),
     }
+}
+
+/// When an owner that refuses a request also says that it closes.
+#[derive(Clone, Copy, Debug)]
+enum GoAwayFrame {
+    Lost,
+    Late,
+    First,
+}
+
+/// The caller of a refused request learns so at once, however little time it
+/// has left, whether or not a GOAWAY comes too.  One that comes later ends the
+/// connection for new requests by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_is_told_without_waiting_for_a_goaway() -> TestResult {
+    for goaway in [GoAwayFrame::Lost, GoAwayFrame::Late, GoAwayFrame::First] {
+        let pki = FixturePki::new();
+        let client_leaf = pki.issue_peer("told-client");
+        let server_leaf = pki.issue_peer("told-server");
+        let endpoint = quinn::Endpoint::server(
+            load_peer_server_config_from_pem(
+                pki.chain(&server_leaf).as_bytes(),
+                server_leaf.private_key_pem.as_bytes(),
+                pki.ca_pem.as_bytes(),
+            )?,
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+        )?;
+        let destination = PeerDestination::new(endpoint.local_addr()?, SERVER_NAME);
+        let (refused, mut refusals) = tokio::sync::watch::channel(0);
+        let (close, mut closing) = tokio::sync::oneshot::channel::<()>();
+        let owner = tokio::spawn(async move {
+            let connection = endpoint.accept().await.ok_or("no connection")?.await?;
+            let quic = h3_quinn::Connection::new(connection);
+            let mut http = h3::server::builder().build::<_, Bytes>(quic).await?;
+            let mut told = false;
+            loop {
+                tokio::select! {
+                    _ = &mut closing, if !told => {
+                        told = true;
+                        http.shutdown(0).await?;
+                    }
+                    request = http.accept() => {
+                        let Some(request) = request? else { return TestResult::Ok(()) };
+                        if matches!(goaway, GoAwayFrame::First) && !told {
+                            told = true;
+                            http.shutdown(0).await?;
+                        }
+                        request.reject(h3::error::Code::H3_REQUEST_REJECTED);
+                        refused.send_modify(|refused| *refused += 1);
+                    }
+                }
+            }
+        });
+
+        let mut client_endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+        client_endpoint.set_default_client_config(load_peer_client_config_from_pem(
+            pki.chain(&client_leaf).as_bytes(),
+            client_leaf.private_key_pem.as_bytes(),
+            pki.ca_pem.as_bytes(),
+        )?);
+        let pins = ApprovedPeerPins::new([spki_sha256_from_der(&server_leaf.der)?])?;
+        let client = PeerClient::new(client_endpoint, pins, limits())?;
+        let connection = client.connect(destination).await?;
+        // The refusal can be there before the request is known to be sent.
+        let opened = connection.open(request()).await;
+        timeout(CASE_TIMEOUT, refusals.wait_for(|refused| *refused == 1)).await??;
+        // Time for the refusal to get here.  It is only to be told now.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let answer = async { opened?.recv_response().await };
+        let answer = timeout(Duration::from_millis(30), answer)
+            .await
+            .map_err(|_| format!("{goaway:?}: a known refusal became a timeout"))?;
+        match (goaway, answer) {
+            (GoAwayFrame::First, Err(PeerTransportError::GoAway))
+            | (GoAwayFrame::Lost | GoAwayFrame::Late, Err(PeerTransportError::Capacity)) => {}
+            (_, answer) => return Err(format!("{goaway:?}: {answer:?}").into()),
+        }
+        if matches!(goaway, GoAwayFrame::Lost) {
+            // The connection is as good as before.
+            let again = async { connection.open(request()).await?.recv_response().await };
+            let answer = timeout(CASE_TIMEOUT, again).await?;
+            assert!(
+                matches!(answer, Err(PeerTransportError::Capacity)),
+                "{answer:?}"
+            );
+        } else {
+            let _ = close.send(());
+            let ended = async {
+                while connection.open(request()).await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            timeout(CASE_TIMEOUT, ended).await?;
+        }
+        drop(connection);
+        client.shutdown().await?;
+        owner.abort();
+    }
+    Ok(())
 }
 
 /// A `H3_REQUEST_CANCELLED` reset may follow dispatch, so it must keep the

@@ -275,13 +275,15 @@ impl<'a> Chunks<'a> {
             Entry::Vacant(_) => return Err(ReadableError::ClosedStream),
         };
 
-        let mut recv =
-            match get_or_insert_recv(streams.stream_receive_window)(entry.get_mut()).stopped {
-                true => return Err(ReadableError::ClosedStream),
-                false => entry.remove().unwrap().into_inner(), // this can't fail due to the previous get_or_insert_with
-            };
+        let recv = get_or_insert_recv(streams.stream_receive_window)(entry.get_mut());
+        if recv.stopped {
+            return Err(ReadableError::ClosedStream);
+        }
 
+        // Keep the stream in the map until the read mode is accepted. An
+        // invalid ordered read must leave unread data and stream credit intact.
         recv.assembler.ensure_ordering(ordered)?;
+        let recv = entry.remove().unwrap().into_inner();
         Ok(Self {
             id,
             ordered,
@@ -468,6 +470,77 @@ mod tests {
     use crate::{Dir, Side};
 
     use super::*;
+
+    #[test]
+    fn invalid_ordered_read_preserves_unordered_receiver_and_stream_credit() {
+        let mut streams = StreamsState::new(
+            Side::Client,
+            1u32.into(),
+            0u32.into(),
+            8,
+            8u32.into(),
+            8u32.into(),
+        );
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        let mut pending = Retransmits::default();
+        let _ = streams
+            .received(
+                frame::Stream {
+                    id,
+                    offset: 3,
+                    fin: true,
+                    data: Bytes::from_static(b"def"),
+                },
+                3,
+            )
+            .unwrap();
+        let mut read = Chunks::new(id, false, &mut streams, &mut pending).unwrap();
+        let first = read.next(1).unwrap().unwrap();
+        assert_eq!(first.offset, 3);
+        assert_eq!(first.bytes.as_ref(), b"d");
+        let _ = read.finalize();
+        assert_eq!(
+            Chunks::new(id, true, &mut streams, &mut pending).err(),
+            Some(ReadableError::IllegalOrderedRead)
+        );
+        let mut read = Chunks::new(id, false, &mut streams, &mut pending).unwrap();
+        let rest = read.next(8).unwrap().unwrap();
+        assert_eq!(rest.offset, 4);
+        assert_eq!(rest.bytes.as_ref(), b"ef");
+        assert_eq!(read.next(8), Err(ReadError::Blocked));
+        let _ = read.finalize();
+
+        let _ = streams
+            .received(
+                frame::Stream {
+                    id,
+                    offset: 0,
+                    fin: false,
+                    data: Bytes::from_static(b"abc"),
+                },
+                3,
+            )
+            .unwrap();
+        let mut read = Chunks::new(id, false, &mut streams, &mut pending).unwrap();
+        let gap = read.next(8).unwrap().unwrap();
+        assert_eq!(gap.offset, 0);
+        assert_eq!(gap.bytes.as_ref(), b"abc");
+        assert!(read.next(8).unwrap().is_none());
+        let _ = read.finalize();
+        assert!(!streams.recv.contains_key(&id));
+        assert!(pending.max_stream_id[Dir::Uni as usize]);
+        let _ = streams
+            .received(
+                frame::Stream {
+                    id: StreamId::new(Side::Server, Dir::Uni, 1),
+                    offset: 0,
+                    fin: true,
+                    data: Bytes::from_static(b"next"),
+                },
+                4,
+            )
+            .unwrap();
+    }
 
     #[test]
     fn reordered_frames_while_stopped() {

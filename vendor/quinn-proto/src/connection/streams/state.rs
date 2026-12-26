@@ -2106,6 +2106,67 @@ mod tests {
         }
     }
 
+    /// Asking a stream by writing nothing leaves no trace, whatever credit
+    /// there is, and tells of a STOP_SENDING.
+    #[test]
+    fn empty_write_only_asks() {
+        for credit in [0u32, 42] {
+            let mut server = make(Side::Server);
+            server.set_params(&TransportParameters {
+                initial_max_streams_uni: 1u32.into(),
+                initial_max_data: 42u32.into(),
+                initial_max_stream_data_uni: 42u32.into(),
+                ..TransportParameters::default()
+            });
+            let (mut pending, state) = (Retransmits::default(), ConnState::Established);
+            let id = Streams {
+                state: &mut server,
+                conn_state: &state,
+            }
+            .open(Dir::Uni)
+            .unwrap();
+            let mut stream = SendStream {
+                id,
+                state: &mut server,
+                pending: &mut pending,
+                conn_state: &state,
+            };
+            stream.state.data_sent = stream.state.max_data - u64::from(credit);
+            let traces = |stream: &SendStream<'_>| {
+                (
+                    stream.state.connection_blocked.len(),
+                    stream.state.pending.iter().count(),
+                    stream.pending.data_blocked,
+                    stream.pending.stream_data_blocked.len(),
+                )
+            };
+
+            // Before anything was written, and with the state a write makes.
+            assert_eq!(stream.write(&[]), Ok(0));
+            assert_eq!(traces(&stream), (0, 0, false, 0));
+            if credit > 0 {
+                assert_eq!(stream.write(&[1]), Ok(1));
+                assert_eq!(traces(&stream), (0, 1, false, 0));
+            } else {
+                assert_eq!(stream.write(&[1]), Err(WriteError::Blocked));
+                assert_eq!(traces(&stream), (1, 0, true, 0));
+            }
+            let before = traces(&stream);
+            assert_eq!(stream.write(&[]), Ok(0));
+            assert_eq!(traces(&stream), before);
+
+            let error_code = 0u32.into();
+            stream.state.received_stop_sending(id, error_code);
+            let before = traces(&stream);
+            assert_eq!(stream.write(&[]), Err(WriteError::Stopped(error_code)));
+            assert_eq!(traces(&stream), before);
+            stream.reset(error_code).unwrap();
+            let before = traces(&stream);
+            assert_eq!(stream.write(&[]), Err(WriteError::ClosedStream));
+            assert_eq!(traces(&stream), before);
+        }
+    }
+
     #[test]
     fn send_stopped() {
         let mut server = make(Side::Server);

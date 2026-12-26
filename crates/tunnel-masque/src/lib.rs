@@ -13,12 +13,15 @@ mod server;
 mod socket;
 mod target;
 mod tcp;
+mod tls;
 mod udp;
+pub use udp::grow_udp_buffers;
 
 pub use client::{connect, connect_with_profile};
 pub use server::{Handler, Incoming, Place, Server};
 pub use socket::Socket;
 pub use tcp::{connect_h2, connect_h2_with_profile, serve_h2};
+pub use udp::RestartSecret;
 
 use bytes::Bytes;
 use std::{sync::Arc, time::Duration};
@@ -208,6 +211,9 @@ impl From<WindowProfile> for QuicProfile {
     }
 }
 
+const KEEP_ALIVE: Duration =
+    Duration::from_millis(tunnel_protocol::DEVICE_CONTROL_PING_INTERVAL.as_secs() * 1_100);
+
 fn quic_config(quic: QuicProfile) -> Arc<quinn::TransportConfig> {
     let profile = quic.windows;
     let mut config = quinn::TransportConfig::default();
@@ -229,7 +235,10 @@ fn quic_config(quic: QuicProfile) -> Arc<quinn::TransportConfig> {
         .max_idle_timeout(Some(quinn::IdleTimeout::from(quinn::VarInt::from_u32(
             60_000,
         ))))
-        .keep_alive_interval(Some(Duration::from_secs(15)));
+        // The relay pings every device socket more often than this, so it is
+        // for one that has gone quiet.  A relay that has restarted answers
+        // that it does not know the connection.
+        .keep_alive_interval(Some(KEEP_ALIVE));
     Arc::new(config)
 }
 
