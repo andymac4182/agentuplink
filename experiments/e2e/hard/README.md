@@ -11,6 +11,10 @@ review of the encryption.
 - `heal.mjs`: how long a silence at each stage lasts for the app.
 - `crowd.mjs [STRANGERS]`: strangers who come back without end, and an app 170 ms away that links and comes back
   meanwhile, with its pass and without.
+- `direct.mjs`: the ways to one machine, at its own address and through a server between, with
+  `tunnel-exit-node direct` and the Mac app's own code: at home, away, a wrong machine at the address, a changed
+  key, moves in the middle of work, and a network that changes all the time. Linux, as root.
+- `direct-speed.mjs`: plain http, encrypted and direct, and encrypted by a server 80 ms away.
 - `sizes.mjs`: what crosses the network for a chat, with encryption off, on, and with other ways to compress.
 - `speed.mjs`: time to the first byte and for 5 MB each way, plain and sealed, on a pretended road.
 
