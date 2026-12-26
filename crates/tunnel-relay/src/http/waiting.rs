@@ -385,7 +385,7 @@ impl ScopedAdmission {
     ) -> Result<OwnedSemaphorePermit, WaitRefusal> {
         let share = permit_by(&self.after_wait, deadline).await?;
         let permit = permit_by(relay, deadline).await?;
-        selection.permit.after_wait = Some(share);
+        selection.permit.relay.after_wait = Some(share);
         Ok(permit)
     }
 }
@@ -813,6 +813,47 @@ mod tests {
                 }));
             }
         }
+    }
+
+    /// The relay's own places are shared by what each caller holds of them now.
+    #[tokio::test(start_paused = true)]
+    async fn only_held_places_of_the_relay_count_for_a_caller_of_a_tenant() {
+        let limits = crate::config::RelayLimits {
+            max_pending_operations: 64,
+            max_pending_operations_per_owner: 16,
+            share_exit_between_callers: Some(true),
+            ..Default::default()
+        };
+        let relay = Arc::new(Semaphore::new(limits.max_pending_operations));
+        let registry = ScopedAdmission::for_limits(&limits, Arc::clone(&relay));
+        let take = async |tenant: u128, device: u128, principal: u128| {
+            let permit = Arc::clone(&relay).try_acquire_owned().ok()?;
+            let exit = OwnerScope::new(id(tenant), id(device));
+            Some((permit, registry.try_acquire(exit, id(principal)).await?))
+        };
+        // Calls whose client has left keep their slots and nothing else.
+        let mut left = Vec::new();
+        for call in 0..200 {
+            let (_permit, mut slot) = take(TENANT, 100 + call, 1).await.expect("a place");
+            drop(slot.take_share());
+            left.push(slot);
+        }
+        // Alone, a caller gets three quarters of the relay's places.
+        let mut held = Vec::new();
+        for device in 1..=64 {
+            held.extend(take(TENANT, device, 1).await);
+        }
+        assert_eq!(held.len(), 48);
+        // The same id in another tenant is another caller.
+        held.push(take(2, 1, 1).await.expect("a place"));
+        // Callers without a call take the rest, the last place too.
+        for other in 2..=16 {
+            held.push(take(TENANT, 1_000 + other, other).await.expect("a place"));
+        }
+        assert_eq!(relay.available_permits(), 0);
+        assert!(take(TENANT, 2_000, 99).await.is_none());
+        held.truncate(10);
+        assert!(take(TENANT, 1, 1).await.is_some());
     }
 
     /// One caller holds its share and fills its part of the queue. Another one

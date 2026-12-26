@@ -855,28 +855,36 @@ impl ScopedAdmission {
 struct ExitPlaces {
     free: Arc<Semaphore>,
     /// Empty when exits are not shared.
-    callers: OpenCalls,
+    callers: OpenCalls<Uuid>,
 }
 
 /// How many calls each caller has open. Each permit holds a clone of its
 /// caller's entry, so the count of clones is the caller's calls, whatever way
 /// one ends.
-#[derive(Default)]
-struct OpenCalls {
-    callers: HashMap<Uuid, Arc<()>>,
+struct OpenCalls<Caller> {
+    callers: HashMap<Caller, Arc<()>>,
     /// Entries after which those without calls are dropped.
     crowded: usize,
 }
 
-impl OpenCalls {
-    fn held(&self, caller: Uuid) -> usize {
+impl<Caller> Default for OpenCalls<Caller> {
+    fn default() -> Self {
+        Self {
+            callers: HashMap::new(),
+            crowded: 0,
+        }
+    }
+}
+
+impl<Caller: Eq + std::hash::Hash> OpenCalls<Caller> {
+    fn held(&self, caller: Caller) -> usize {
         self.callers
             .get(&caller)
             .map_or(0, |calls| Arc::strong_count(calls) - 1)
     }
 
     /// Count one more call of `caller`.
-    fn count(&mut self, caller: Uuid) -> Arc<()> {
+    fn count(&mut self, caller: Caller) -> Arc<()> {
         // Twice as many entries as the last walk left means that a walk costs
         // each new caller a few steps, however many there are.
         if self.callers.len() > self.crowded {
@@ -922,7 +930,8 @@ async fn run_scoped_admission(
     let mut turns = exit_node_group::Turns::default();
     let mut waiters = waiting::Waiters::default();
     let mut scopes: HashMap<OwnerScope, ExitPlaces> = HashMap::new();
-    // The calls of each caller on all exits of this relay, when they share.
+    // The calls of each caller, by tenant, on all exits of this relay, when
+    // they share.
     let mut callers = OpenCalls::default();
     // Set while a call may be waiting for a relay-wide permit to come free.
     let short = std::cell::Cell::new(false);
@@ -970,7 +979,9 @@ async fn run_scoped_admission(
         };
         short.set(false);
         // A place for a call of `caller` to this service, or for a session.
-        let mut place = |scope, service: Option<Uuid>, caller| {
+        // `own` is the relay-wide permit that a new call has taken already and
+        // one that waits has not.
+        let mut place = |scope: OwnerScope, service: Option<Uuid>, caller, own: usize| {
             let exit = scopes
                 .entry(scope)
                 .or_insert_with(|| ExitPlaces::new(permits));
@@ -992,7 +1003,10 @@ async fn run_scoped_admission(
             // above then closes those exits to everyone (LOSS-08).
             if open < permits
                 && shared
-                && !crate::config::caller_may_take(callers.held(caller), relay.available_permits())
+                && !crate::config::caller_may_take(
+                    callers.held((scope.tenant_id, caller)),
+                    relay.available_permits().saturating_add(own),
+                )
             {
                 short.set(true);
                 return Err(NoPlace::Caller);
@@ -1004,8 +1018,11 @@ async fn run_scoped_admission(
             Ok(ScopedAdmissionPermit {
                 signal: Arc::clone(&signal),
                 permit: Some(permit),
-                caller: shared.then(|| [exit.callers.count(caller), callers.count(caller)]),
-                after_wait: None,
+                caller: shared.then(|| exit.callers.count(caller)),
+                relay: RelayShare {
+                    _caller: shared.then(|| callers.count((scope.tenant_id, caller))),
+                    after_wait: None,
+                },
                 watch: loads.zip(service).and_then(|(loads, service)| {
                     loads.begin(exit_load::Behind {
                         exit: scope,
@@ -1020,7 +1037,7 @@ async fn run_scoped_admission(
         // Serve waiting calls first. A slot that none of them needs is then
         // free for the request below.
         waiters.serve(&mut turns, |call, caller| {
-            place(call.exit, Some(call.service), caller)
+            place(call.exit, Some(call.service), caller, 0)
         });
         match request {
             None | Some(ScopedAdmissionRequest::Watch { .. }) => continue,
@@ -1029,7 +1046,7 @@ async fn run_scoped_admission(
             Some(ScopedAdmissionRequest::Group(turn)) => {
                 turns.reserve(turn, local_first, |call, caller| {
                     (!waiters.waits_for(call.exit))
-                        .then(|| place(call.exit, Some(call.service), caller).ok())
+                        .then(|| place(call.exit, Some(call.service), caller, 1).ok())
                         .flatten()
                 });
             }
@@ -1041,7 +1058,7 @@ async fn run_scoped_admission(
                 reply,
             }) => {
                 let permit = (!waiters.waits_for(scope))
-                    .then(|| place(scope, service, caller).ok())
+                    .then(|| place(scope, service, caller, 1).ok())
                     .flatten();
                 // A caller that left drops the permit with the reply, which
                 // releases it and marks its entry for reclaim.
@@ -1066,9 +1083,18 @@ async fn run_scoped_admission(
             }
         }
         waiters.serve(&mut turns, |call, caller| {
-            place(call.exit, Some(call.service), caller)
+            place(call.exit, Some(call.service), caller, 0)
         });
     }
+}
+
+/// What a call has beside its relay-wide permit, and gives back with it.
+#[derive(Default)]
+pub(crate) struct RelayShare {
+    /// Counts the call for its caller on the relay.
+    _caller: Option<Arc<()>>,
+    /// Held for as long as a call that waited runs.
+    after_wait: Option<OwnedSemaphorePermit>,
 }
 
 /// One reserved per-scope admission permit.  It is released exactly once, on
@@ -1078,10 +1104,9 @@ async fn run_scoped_admission(
 pub(crate) struct ScopedAdmissionPermit {
     signal: Arc<waiting::Signal>,
     permit: Option<OwnedSemaphorePermit>,
-    /// Counts this call for its caller, on its exit and on the relay.
-    caller: Option<[Arc<()>; 2]>,
-    /// Held for as long as a call that waited runs.
-    after_wait: Option<OwnedSemaphorePermit>,
+    /// Counts this call for its caller on its exit.
+    caller: Option<Arc<()>>,
+    relay: RelayShare,
     /// Counts the call for the choice in a group, with `local-first`.
     watch: Option<Arc<exit_load::CallWatch>>,
     /// Counts what is no such call, for as long as it runs.
@@ -1091,8 +1116,8 @@ pub(crate) struct ScopedAdmissionPermit {
 impl ScopedAdmissionPermit {
     /// The relay-wide share, which a call gives back before the exit's slot
     /// when its caller has left.
-    pub(super) fn take_share(&mut self) -> Option<OwnedSemaphorePermit> {
-        self.after_wait.take()
+    pub(super) fn take_share(&mut self) -> RelayShare {
+        std::mem::take(&mut self.relay)
     }
 }
 
