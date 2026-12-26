@@ -6,12 +6,9 @@
 
 const assert = require('node:assert')
 const { test } = require('node:test')
-const { startHost, connect, until } = require('./support/host')
+const { startHost, connect, until, within } = require('./support/host')
 
 const UPGRADE = 'Host: test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n'
-
-const within = (promise, ms, what) =>
-  Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(`${what} did not happen within ${ms} ms`)), ms))])
 
 test('a response still streaming when the relay is shut down is cut', async () => {
   const host = await startHost()

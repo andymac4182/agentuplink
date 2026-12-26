@@ -247,6 +247,15 @@ jobs:
           fi
           # shellcheck disable=SC2086
           cargo +1.100.1 test --workspace --all-targets --locked --no-fail-fast $exclude
+      - name: Check serial gate dispatch and impaired HTTP/3 streams
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sh scripts/test_m7_harness_dispatch.sh
+          cargo +1.100.1 test --locked -p tunnel-transport --test e1_peer_liveness mesh_bursts -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/mesh-bursts.log"
+          for mode in delayed impaired; do
+            grep -Fx "test ${mode}_mesh_bursts_preserve_each_stream ... ok" "$RUNNER_TEMP/mesh-bursts.log"
+          done
       - name: Validate example configurations
         run: |
           set -euo pipefail
