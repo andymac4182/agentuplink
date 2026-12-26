@@ -155,7 +155,8 @@ linked.
 
 Nobody got past the block or changed a security setting. It was not tried without
 the mark, as `gh release download` leaves a file. What helps everyone invited is a
-release that is signed and notarized, which is T3C-57 in [tasks.md](tasks.md).
+release that is signed and notarized ([release-signing.md](release-signing.md),
+T3C-57).
 
 ## The web app on AWS
 

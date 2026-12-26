@@ -140,7 +140,7 @@ To build the tools from a checkout (Rust 1.100.1, pinned by `rust-toolchain.toml
 cargo build --release --locked -p tunnel-relay -p tunnel-authority -p tunnel-exit-node -p tunnel-deadman
 ```
 
-The archives are development builds: the macOS executables are not code-signed or notarised and the Windows ones are not Authenticode-signed (the archive's own `README.txt` says so).
+The archives are development builds. The macOS executables are signed and notarised only once [release signing](release-signing.md) is on, and the Windows ones are not Authenticode-signed; the archive's own `README.txt` says which holds for it.
 
 | # | Prerequisite | What it is | Produced with | Detail |
 |---|---|---|---|---|
