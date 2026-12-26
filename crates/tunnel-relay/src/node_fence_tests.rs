@@ -149,6 +149,35 @@ impl Process {
             .await
     }
 
+    /// The device with its first data socket too.  Only such a session is
+    /// told why it ends: one still without it gets the close alone.
+    async fn register_with_data(
+        &self,
+        catalog: &MemoryCatalog,
+        device_id: Uuid,
+    ) -> (ControlRegistration, crate::actor::DataRegistration) {
+        let control = self
+            .register(catalog, device_id)
+            .await
+            .expect("the device registers with the earlier boot");
+        let ControlMessage::Welcome(welcome) =
+            serde_json::from_str(&control.welcome).expect("a welcome")
+        else {
+            panic!("the first message is the welcome");
+        };
+        let identity = catalog
+            .resolve_device(DEVICE_SPKI, Utc::now())
+            .await
+            .expect("device lookup")
+            .expect("synthetic device identity");
+        let data = self
+            .relay
+            .attach_forwarded_data(identity, DEVICE_SPKI.to_owned(), welcome.attachment_ticket)
+            .await
+            .expect("the first data socket attaches");
+        (control, data)
+    }
+
     async fn live_sessions(&self) -> usize {
         self.relay
             .snapshot()
@@ -445,10 +474,7 @@ async fn m6c40_a_restarted_node_takes_its_device_at_once_and_the_earlier_process
     let (catalog, tenant_id, device_id) = seeded_catalog().await;
     let shared: SharedCatalog = Arc::new(catalog.clone());
     let earlier = Process::start(&catalog, EARLIER_BOOT, OWNER_LEASE).await;
-    let mut earlier_control = earlier
-        .register(&catalog, device_id)
-        .await
-        .expect("the device registers with the earlier boot");
+    let (mut earlier_control, _data) = earlier.register_with_data(&catalog, device_id).await;
     assert_eq!(
         owner_boot(&catalog, tenant_id, device_id).await.as_deref(),
         Some(EARLIER_BOOT)
@@ -559,12 +585,10 @@ async fn m6c40_a_restarted_node_takes_its_device_at_once_and_the_earlier_process
 async fn m6c40_a_refused_renewal_fences_the_relay_and_ends_the_session() {
     let (catalog, _tenant_id, device_id) = seeded_catalog().await;
     let shared: SharedCatalog = Arc::new(catalog.clone());
-    let lease = Duration::from_secs(3);
+    // A data socket needs more of the lease left than its safety margin.
+    let lease = 2 * crate::actor::OWNER_LEASE_SAFETY_MARGIN;
     let earlier = Process::start(&catalog, EARLIER_BOOT, lease).await;
-    let mut control = earlier
-        .register(&catalog, device_id)
-        .await
-        .expect("the device registers with the earlier boot");
+    let (mut control, _data) = earlier.register_with_data(&catalog, device_id).await;
     shared
         .establish_node_fence(&boot(LATER_BOOT), NODE_FENCE_TTL)
         .await
