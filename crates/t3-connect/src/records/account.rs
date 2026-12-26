@@ -28,6 +28,9 @@ pub struct Environment {
     /// The name of its address, when this server carries the traffic.  The
     /// address itself is the relay's record.
     pub endpoint_key: Option<String>,
+    /// The cloud machine that it runs on, by the machine manager's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 impl Environment {
@@ -83,6 +86,7 @@ pub struct LinkChange<'a> {
     /// The name of the environment's address, when this server carries the
     /// traffic.
     pub endpoint_key: Option<&'a str>,
+    pub machine: Option<String>,
     pub credential: Credential,
     pub now: DateTime<Utc>,
 }
@@ -233,6 +237,7 @@ impl Records {
                 linked_at: existing.map_or(change.now, |existing| existing.linked_at),
                 updated_at: change.now,
                 endpoint_key: change.endpoint_key.map(str::to_owned),
+                machine: change.machine.clone(),
             };
             account.environments.insert(
                 change.identity.environment_id.to_owned(),

@@ -146,6 +146,18 @@ export class Server {
     return this.#signedIn(answer);
   }
 
+  /** Open the address that a machine shows, as its person, and say yes. */
+  async approve(address, authenticator = this.authenticator) {
+    const browser = this.browser();
+    const page = await browser.visit(address);
+    const first = await browser.submit(page, {
+      user_code: page.body.match(/value="([A-Z]{4}-[A-Z]{4})"/)[1],
+    });
+    const question = await this.asPerson(browser, first, authenticator);
+    const answer = await browser.submit(question, { answer: "yes" });
+    assert.match(answer.body, /The machine is signed in/);
+  }
+
   #signedIn({ body }) {
     const { access_token: session, refresh_token: refresh } = JSON.parse(body);
     if (!session) throw new Error("the server gave no access token");
@@ -167,10 +179,13 @@ export class Stack extends Server {
   #issuer;
   proxied = Boolean(process.env.T3_CONNECT_TEST_HTTP_PROXY);
 
-  /** `relay` is more of the relay's configuration, above its tables. */
-  constructor({ directory, binaries, redis, provider, cloudfront = false, relay = "" }) {
+  /**
+   * `relay` is more of the relay's configuration, above its tables, `tables` more tables, and
+   * `tenant` more tables of the tenant.
+   */
+  constructor({ directory, binaries, redis, provider, cloudfront = false, relay = "", tables = "", tenant = "" }) {
     super();
-    Object.assign(this, { directory, binaries, redis, provider, cloudfront, relay });
+    Object.assign(this, { directory, binaries, redis, provider, cloudfront, relay, tables, tenant });
     this.namespace = `t3-connect-check-${crypto.randomUUID()}`;
   }
 
@@ -267,7 +282,7 @@ public_port = ${this.port}
 tls_cert_chain = "${this.directory}/server.pem"
 tls_private_key = "${this.directory}/server-key.pem"
 state_dir = "${this.directory}/state"
-${this.#cloudfrontTable()}`;
+${this.#cloudfrontTable()}${this.tables}`;
   }
 
   /** Send this tenant's machines through the HTTP proxy, or as byte streams, from now on. */
@@ -284,7 +299,7 @@ ${this.#cloudfrontTable()}`;
       ? "[http_proxy]\npass_through = true\nwebsockets = true\n"
       : "";
     const adapter = `${proxy}[adapter]\nkind = "t3-connect"\n`;
-    if (!issuer) return `${tenant}[passkeys]\n${adapter}`;
+    if (!issuer) return `${tenant}[passkeys]\n${adapter}${this.tenant}`;
     return `${tenant}${adapter}[provider]
 issuer = "${issuer}"
 client_id = "agentuplink"
@@ -292,6 +307,7 @@ client_secret_file = "client"
 ca_file = "ca.pem"
 [access]
 emails = ["${EMAIL}"]
+${this.tenant}
 `;
   }
 
