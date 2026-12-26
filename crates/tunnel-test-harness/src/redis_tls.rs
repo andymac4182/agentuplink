@@ -24,10 +24,10 @@ use tokio::{
 };
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
-use tunnel_catalog::{RedisCatalog, RedisTlsOptions};
+use tunnel_catalog::{LANE_CONNECTIONS, RedisCatalog, RedisTlsOptions};
 use uuid::Uuid;
 
-const FORWARD_CONNECTION_LIMIT: usize = 8;
+const FORWARD_CONNECTION_LIMIT: usize = 2 * (1 + LANE_CONNECTIONS);
 const FORWARD_DEADLINE: Duration = Duration::from_secs(5);
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
 

@@ -14,6 +14,7 @@ order each time.
 
 import argparse
 import json
+from itertools import zip_longest
 import os
 import pathlib
 import random
@@ -38,6 +39,7 @@ def netns(tag, node):
 class Network:
     def __init__(self, tag, nodes, link, rate, buffer_ms, seed, work):
         self.tag, self.nodes, self.process, self.log = tag, nodes, None, None
+        self.mtu = int(os.environ.get("MESH_MTU", "1500"))
         for node in range(nodes):
             run("ip", "netns", "add", netns(tag, node))
             run("ip", "-n", netns(tag, node), "link", "set", "lo", "up")
@@ -53,6 +55,9 @@ class Network:
                  str(rate), str(int(buffer_ms * 1_000)), str(seed), f"ml{tag}"],
                 stdout=self.log.open("w"))
             while "ready" not in self.log.read_text():
+                if self.process.poll() is not None:
+                    self.close()
+                    raise RuntimeError("mesh-link exited before it was ready")
                 time.sleep(0.01)
             names = [f"ml{tag}{node}" for node in range(nodes)]
             for node, name in enumerate(names):
@@ -60,7 +65,7 @@ class Network:
         for node, name in enumerate(names):
             space = netns(tag, node)
             run("ip", "-n", space, "addr", "add", f"10.77.0.{node + 1}/24", "dev", name)
-            run("ip", "-n", space, "link", "set", name, "up", "mtu", os.environ.get("MESH_MTU", "1500"))
+            run("ip", "-n", space, "link", "set", name, "up", "mtu", str(self.mtu))
             if link != "veth":
                 run("ip", "-n", space, "link", "set", name, "txqueuelen", "20000")
 
@@ -74,13 +79,35 @@ class Network:
 
     def close(self):
         counters = []
-        if self.process:
-            self.process.terminate()
-            self.process.wait()
-            counters = [json.loads(line) for line in self.log.read_text().splitlines()[1:]]
-        for node in range(self.nodes):
-            run("ip", "netns", "del", netns(self.tag, node), check=False)
+        try:
+            if self.process:
+                self.process.terminate()
+                try:
+                    if self.process.wait(timeout=5) == 0:
+                        counters = [json.loads(line) for line in self.log.read_text().splitlines()[1:]]
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait()
+        finally:
+            for node in range(self.nodes):
+                run("ip", "netns", "del", netns(self.tag, node), check=False)
         return counters
+
+
+def link_error(link, nodes, mtu, counters):
+    if link == "veth":
+        return None  # No userspace packet simulator on a direct cable.
+    if len(counters) != nodes:
+        return "missing packet simulator counters"
+    for node, row in enumerate(counters):
+        if row.get("node") != node or not 0 < row.get("max_packet_bytes", 0) <= mtu:
+            return "missing or oversized IP packets in simulator"
+        # Configured loss and tail drops are expected. A broken simulator
+        # must not pass as an impaired network.
+        for field in ("invalid_packets", "queue_drops", "write_errors"):
+            if row.get(field) != 0:
+                return f"packet simulator error on node {node}: {field}"
+    return None
 
 
 def parse_variant(text):
@@ -100,6 +127,68 @@ def parse_variant(text):
     kernel["net.ipv4.tcp_rmem"] = f"4096 131072 {buffers or 6_291_456}"
     kernel["net.ipv4.tcp_wmem"] = f"4096 16384 {buffers or 4_194_304}"
     return {"name": name, "mode": mode, "kernel": kernel, "options": options, "text": rest}
+
+
+def trial_error(row, mode, phase, peers):
+    """Return a diagnostic while keeping the measurements on an invalid row."""
+    parts = phase.split("+")
+    if row["mode"] != mode or row["phase"] != phase or len(row["loads"]) != len(parts):
+        return "unexpected mode, phase or load count"
+    options = [dict(field.split("=", 1) for field in part.split(",")[1:] if "=" in field)
+               for part in parts]
+    duration = max(int(params.get("dur", 5)) for params in options)
+    for spec, params, load in zip(parts, options, row["loads"]):
+        name = spec.split(",", 1)[0]
+        if load["load"] != name or load["errors"] != 0:
+            return f"{name}: unexpected load or failed operations"
+        if name == "drop":
+            continue
+        if load["elapsed_ns"] <= 0:
+            return f"{name}: empty measurement window"
+        if name in ("call", "bulk", "echo") and load["elapsed_ns"] != duration * 1_000_000_000:
+            return f"{name}: unexpected measurement window"
+        if name == "bulk":
+            if load["bytes"] <= 0:
+                return "bulk: no progress"
+            continue
+        # A successful warmup request can complete inside the window while
+        # all timed calls are still pending. Require both samples and progress.
+        done = load["done"]
+        if done <= 0 or load["latency_samples"] <= 0:
+            return f"{name}: no completions or no latency samples"
+        if name == "transfer":
+            if done != peers * int(params.get("n", 3)):
+                return "transfer: missing or extra completions"
+            size = int(params.get("bytes", 10_000_000))
+        elif name == "call":
+            size = int(params.get("in", 256)) + int(params.get("out", 1024))
+        elif name == "echo":
+            size = 2 * int(params.get("size", 512))
+        elif name == "setup":
+            if done != peers * int(params.get("n", 20)):
+                return "setup: missing or extra completions"
+            size = 1280
+        else:
+            return f"unknown load {name}"
+        if load["bytes"] != done * size:
+            return f"{name}: inconsistent payload count"
+    return None
+
+
+def client_rows(output, mode, phases, peers):
+    for phase, line in zip_longest(phases, output.splitlines()):
+        try:
+            row = json.loads(line) if line is not None else {}
+            if not isinstance(row, dict):
+                raise ValueError("expected an object")
+            error = trial_error(row, mode, phase, peers) if phase and line else "extra or missing row"
+            if error:
+                row["failed"] = error
+        except (KeyError, TypeError, ValueError) as exc:
+            row = {"failed": f"invalid benchmark output: {exc}", "raw": line}
+        if phase is not None:
+            row.setdefault("phase", phase)
+        yield row
 
 
 def measure(network, variant, phases, certs, pin, blackout):
@@ -136,11 +225,20 @@ def measure(network, variant, phases, certs, pin, blackout):
             time.sleep(length)
             network.blackout()
         results = []
-        for client in clients:
-            output, errors = client.communicate(timeout=300)
-            if client.returncode:
-                raise RuntimeError(f"{variant['name']}: {errors.strip()}")
-            results += [json.loads(line) for line in output.splitlines()]
+        for node, client in enumerate(clients):
+            timed_out = False
+            try:
+                output, errors = client.communicate(timeout=300)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                client.kill()
+                output, errors = client.communicate()
+                errors = f"timeout after 300 seconds. {errors}"
+            for row in client_rows(output, variant["mode"], phases, network.nodes - 1):
+                if timed_out or client.returncode:
+                    row["failed"] = f"client exited {client.returncode}: {errors.strip()}"
+                row["client_node"] = node
+                results.append(row)
         return results
     finally:
         for server in servers:
@@ -164,6 +262,12 @@ def main():
     parser.add_argument("--work", default="/tmp/mesh-bench")
     parser.add_argument("--out", required=True, help="results, one JSON object a line")
     options = parser.parse_args()
+    if options.rounds < 1:
+        parser.error("--rounds must be positive")
+    if not 2 <= options.nodes <= 16:
+        parser.error("--nodes must be between 2 and 16")
+    if "veth" in options.link and (options.nodes != 2 or options.blackout):
+        parser.error("veth connects two nodes and cannot simulate a blackout")
     if os.geteuid() != 0:
         sys.exit("needs root for network namespaces")
     work = pathlib.Path(options.work)
@@ -171,10 +275,13 @@ def main():
     certs = work / "certs"
     if not certs.exists():
         run(str(BENCH), "gen", str(certs), "16")
-    if not (work / "mesh-link").exists():
+    # Rebuild once per invocation so a reused work directory cannot silently
+    # retain a simulator that discards jumbo packets.
+    if any(link != "veth" for link in options.link):
         run("cc", "-O2", "-o", str(work / "mesh-link"), str(LINK_SOURCE), "-lpthread")
     commit = run("git", "-C", str(ROOT), "rev-parse", "--short=8", "HEAD").strip()
     variants = [parse_variant(text) for text in options.variant]
+    failures = 0
     order = random.Random(1)
     blackout = tuple(float(part) for part in options.blackout.split(":")) if options.blackout else None
     with open(options.out, "a", encoding="utf-8") as out:
@@ -194,12 +301,18 @@ def main():
                         results = [{"failed": str(error)}]
                     finally:
                         counters = network.close()
+                    issue = link_error(link, options.nodes, network.mtu, counters)
                     for result in results:
+                        if issue:
+                            result.setdefault("failed", issue)
+                        failures += int("failed" in result)
                         result.update(variant=variant["name"], settings=variant["text"], link=link,
                                       round=turn, commit=commit, network=counters,
-                                      rate_mbit=options.rate)
+                                      rate_mbit=options.rate, mtu=network.mtu)
                         out.write(json.dumps(result) + "\n")
                     out.flush()
+    if failures:
+        sys.exit(f"{failures} invalid benchmark rows. See {options.out}")
 
 
 if __name__ == "__main__":
