@@ -237,7 +237,7 @@ pub(super) const MAX_WRITE_CHARGE: usize =
 
 /// A piece of an upload waits at its own call while this much is queued for
 /// the exit's data socket, so that a frame of another call has little ahead
-/// of it: at 300 Mbit/s this is 7 ms (M6-C931). The exit does the same.
+/// of it: at 300 Mbit/s this is 7 ms (M6-C948). The exit does the same.
 pub(super) const BULK_QUEUE_BYTES: usize = 256 * 1024;
 /// A larger piece than this is part of an upload.
 const SMALL_WRITE_BYTES: usize = 4 * 1024;

@@ -13,13 +13,14 @@ mod server;
 mod socket;
 mod target;
 mod tcp;
+mod tls;
 mod udp;
 pub use udp::grow_udp_buffers;
 
 pub use client::{connect, connect_with_profile};
 pub use server::{Handler, Incoming, Place, Server};
 pub use socket::Socket;
-pub use tcp::{connect_h2, connect_h2_with_profile, serve_h2};
+pub use tcp::{H2Profile, connect_h2, connect_h2_with_profile, serve_h2};
 pub use udp::RestartSecret;
 
 use bytes::Bytes;
@@ -169,6 +170,11 @@ pub enum Error {
     Closed,
     #[error("device carrier unavailable before admission")]
     Unavailable,
+    /// The network ended the TLS handshake, or it took too long. Nothing of a
+    /// request was sent. Not [`Self::Unavailable`], because the relay may well
+    /// speak this transport.
+    #[error("device transport broke off before the request")]
+    BrokenOff,
     #[error("device transport failed")]
     Transport,
     #[error("device admission refused (HTTP {status})")]

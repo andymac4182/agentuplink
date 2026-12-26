@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{OidcVerifier, validate_redis_namespace};
 use tunnel_core::{ConfigError as CoreConfigError, RotationConfig};
 use tunnel_protocol::{HttpWindow, congestion::MasqueCongestion};
+use tunnel_tcp_start::{Mode, TcpStart};
 use tunnel_transport::PeerCarrier;
 
 use crate::redis_connection::RedisTlsMaterialPaths;
@@ -66,6 +67,19 @@ pub const HTTP_OPEN_SMALL_256_PENDING_OPERATIONS: usize = 512;
 /// above still leaves the other busy exit room.
 pub const HTTP_OPEN_SMALL_256_PENDING_PER_OWNER: usize = 256;
 
+/// How a relay picks an exit of a group.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExitGroups {
+    /// Every member in turn, wherever it is connected.
+    #[default]
+    Even,
+    /// The least busy member of this relay. A member of another relay takes
+    /// the call only when it is clearly less busy, and one that fails or
+    /// stays silent comes last.
+    LocalFirst,
+}
+
 /// The explicit relay configuration profile for one-RTT owner-local HTTP
 /// openings. Kept as a small enum so unknown spellings fail at the TOML
 /// boundary instead of silently selecting the standard profile.
@@ -118,6 +132,8 @@ pub struct RelayLimits {
     /// see [`caller_may_take`]. `None` follows the profile: on for `small-256`,
     /// off for 64 places, which stay as they were.
     pub share_exit_between_callers: Option<bool>,
+    /// Which exit of a group a call goes to.
+    pub exit_groups: ExitGroups,
     pub max_devices: usize,
     pub max_devices_per_user: usize,
     pub max_queue_messages: usize,
@@ -179,6 +195,7 @@ impl Default for RelayLimits {
             max_exit_wait: None,
             new_call_reserve: None,
             share_exit_between_callers: None,
+            exit_groups: ExitGroups::Even,
             max_devices: 1_024,
             max_devices_per_user: 16,
             max_queue_messages: 128,
@@ -1112,6 +1129,12 @@ pub struct ServeConfig {
     /// (default) or the opt-in `"bbr"`.
     #[serde(default)]
     pub device_masque_congestion: MasqueCongestion,
+    /// How accepted TCP device sockets start: `"system"` (default) or the
+    /// opt-in `"until-loss"`, which keeps a socket of a long link on Reno
+    /// until its first confirmed loss. Linux only
+    /// (docs/long-distance-links.md).
+    #[serde(default)]
+    pub device_tcp_slow_start: Mode,
     /// Opt in to CloudFront viewer mTLS passthrough on the device listener.
     /// The origin connection uses a second, pinned client identity.
     #[serde(default)]
@@ -1211,6 +1234,11 @@ pub struct ServeConfig {
     /// calls of many people.
     #[serde(default)]
     pub share_exit_between_callers: Option<bool>,
+    /// Which exit of a group a call goes to: `"even"`, all in turn wherever
+    /// they are, or `"local-first"`, one of this relay unless it is
+    /// overloaded beside another. Default `"even"`.
+    #[serde(default)]
+    pub exit_groups: ExitGroups,
     /// Bounded control/data queue slots per device session.
     #[serde(default = "default_max_queue_messages")]
     pub max_queue_messages: usize,
@@ -1770,6 +1798,7 @@ impl ServeConfig {
         limits.share_exit_between_callers = self
             .share_exit_between_callers
             .or(limits.share_exit_between_callers);
+        limits.exit_groups = self.exit_groups;
         limits.max_queue_messages = bounded(
             limits.max_queue_messages,
             defaults.max_queue_messages,
@@ -1893,6 +1922,13 @@ impl ServeConfig {
         if !self.device_masque && self.device_masque_congestion != MasqueCongestion::Cubic {
             return Err(ConfigError::Invalid(
                 "device_masque_congestion requires device_masque = true",
+            ));
+        }
+        if self.device_tcp_slow_start != Mode::System
+            && (self.embedded.is_some() || !self.has_own_listeners())
+        {
+            return Err(ConfigError::Invalid(
+                "device_tcp_slow_start requires the relay's own device listener",
             ));
         }
         let own_listeners = self.has_own_listeners();
@@ -2252,6 +2288,7 @@ impl ServeConfig {
             },
             device: tunnel_transport::AcceptedSocketOptions {
                 capacity,
+                tcp_start: TcpStart::new(self.device_tcp_slow_start),
                 ..tunnel_transport::AcceptedSocketOptions::default()
             },
             http_forward: self
@@ -3062,6 +3099,47 @@ consumer_tls_private_key = "consumer-key.pem"
         ] {
             assert!(cluster(refused).is_err(), "{refused}");
         }
+    }
+
+    #[test]
+    fn device_tcp_slow_start_is_opt_in_and_needs_the_own_listener() {
+        for text in [
+            valid_toml().to_owned(),
+            format!("device_tcp_slow_start = \"system\"\n{}", valid_toml()),
+        ] {
+            let config = ServeConfig::parse(&text).unwrap();
+            assert_eq!(config.device_tcp_slow_start, Mode::System);
+            let options = config.listener_options().unwrap();
+            assert!(!options.device.tcp_start.is_configured());
+        }
+        let on = format!("device_tcp_slow_start = \"until-loss\"\n{}", valid_toml());
+        let options = ServeConfig::parse(&on).unwrap().listener_options().unwrap();
+        assert!(options.device.tcp_start.is_configured());
+        assert!(!options.consumer.tcp_start.is_configured());
+        assert!(ServeConfig::parse(&on.replace("until-loss", "reno")).is_err());
+        let embedded = embedded_toml("relay_hostnames = [\"relay.example.test\"]");
+        let error = ServeConfig::parse(&format!(
+            "device_tcp_slow_start = \"until-loss\"\n{embedded}"
+        ))
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("device_tcp_slow_start"),
+            "{error}"
+        );
+    }
+
+    /// A relay with `[public]` alone has no device listener.
+    #[cfg(feature = "public")]
+    #[test]
+    fn device_tcp_slow_start_is_refused_with_public_alone() {
+        let public = include_str!("../../../examples/public-relay.toml");
+        ServeConfig::parse(public).expect("the example");
+        let on = format!("device_tcp_slow_start = \"until-loss\"\n{public}");
+        let error = ServeConfig::parse(&on).unwrap_err();
+        assert!(
+            error.to_string().contains("device_tcp_slow_start"),
+            "{error}"
+        );
     }
 
     fn origin_profile(pins: &str) -> String {
@@ -4011,6 +4089,21 @@ profiles = ["http-proxy-v1"]
         };
         config.apply_limits(&mut limits);
         assert_eq!(limits.permits_after_wait(), 88);
+    }
+
+    #[test]
+    fn exit_groups_take_turns_unless_the_owner_of_the_relay_says_otherwise() {
+        let read = |line: &str| ServeConfig::parse(&format!("{line}\n{}", valid_toml()));
+        for (line, expected) in [
+            ("", ExitGroups::Even),
+            ("exit_groups = \"even\"", ExitGroups::Even),
+            ("exit_groups = \"local-first\"", ExitGroups::LocalFirst),
+        ] {
+            let mut limits = RelayLimits::default();
+            read(line).unwrap().apply_limits(&mut limits);
+            assert_eq!(limits.exit_groups, expected, "{line}");
+        }
+        assert!(read("exit_groups = \"nearest\"").is_err());
     }
 
     #[test]

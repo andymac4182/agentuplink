@@ -25,6 +25,7 @@ pub mod fs_export;
 pub mod http_forward;
 mod http_proxy;
 mod m2_runtime;
+mod reach;
 pub mod renewal;
 mod rotation_hooks;
 /// The supervisor loop -- reconnect, backoff, credential pinning and export
@@ -58,7 +59,7 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_tungstenite::{
-    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
+    MaybeTlsStream, WebSocketStream,
     tungstenite::{
         Message,
         client::IntoClientRequest,
@@ -74,6 +75,7 @@ use tunnel_protocol::{
     CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_CODE, CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_REASON,
     ControlMessage, DataReady, Pong, ServiceAdvertisement, Welcome, decode_control, encode_control,
 };
+use tunnel_tcp_start::StartStream;
 use url::Url;
 use uuid::Uuid;
 
@@ -82,6 +84,7 @@ pub use config::{
     CuaBackendSettings, CuaExportSettings, DEFAULT_SUPERVISOR_SOCKET_NAME, DeviceAuth,
     DeviceKeyPolicy, ExportConfig as LocalExport, ExportKind as LocalExportKind, LimitsConfig,
     ReconnectConfig, RuntimeConfig as ConnectConfig, RuntimeConfigError, SupervisorConfig,
+    TcpStartState,
 };
 pub use credentials::{CsrOutput, ImportedCredential};
 pub use device_liveness::DEVICE_SOCKET_RECEIVE_TIMEOUT;
@@ -235,7 +238,7 @@ pub(crate) type WriterTestGate = std::sync::Arc<test_hooks::ControlWriterGate>;
 pub(crate) type WriterTestGate = ();
 
 #[cfg(not(feature = "masque"))]
-type ClientWebSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+type ClientWebSocket = WebSocketStream<MaybeTlsStream<StartStream>>;
 
 /// One logical device carrier.  The protocol/session actor deliberately sees
 /// the existing tungstenite `Message` shape for both transports; the MASQUE
@@ -243,7 +246,7 @@ type ClientWebSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 /// rotation and frame handling remain shared.
 #[cfg(feature = "masque")]
 enum ClientWebSocket {
-    WebSocket(Box<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>>),
+    WebSocket(Box<WebSocketStream<MaybeTlsStream<StartStream>>>),
     Masque(tunnel_masque::Socket),
 }
 
@@ -261,8 +264,8 @@ impl fmt::Debug for ClientWebSocket {
 }
 
 #[cfg(feature = "masque")]
-impl From<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>> for ClientWebSocket {
-    fn from(socket: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>) -> Self {
+impl From<WebSocketStream<MaybeTlsStream<StartStream>>> for ClientWebSocket {
+    fn from(socket: WebSocketStream<MaybeTlsStream<StartStream>>) -> Self {
         Self::WebSocket(Box::new(socket))
     }
 }
@@ -430,7 +433,7 @@ fn limit_unsent(socket: &ClientWebSocket) {
             _ => return,
         };
         // A hint: a socket that declines it works as it did before.
-        let _ = socket2::SockRef::from(tcp).set_tcp_notsent_lowat(UNSENT_BYTES);
+        let _ = socket2::SockRef::from(tcp.get_ref()).set_tcp_notsent_lowat(UNSENT_BYTES);
     }
     #[cfg(not(any(target_os = "android", target_os = "linux")))]
     let _ = socket;
@@ -608,6 +611,9 @@ pub struct ConnectionStatus {
     pub control_queue: ControlQueueCounts,
     /// Compression of HTTP bodies inside the tunnel.
     pub http_body_zstd: HttpBodyZstdCounts,
+    /// What `connection.tcp_slow_start = "until-loss"` did to this exit's
+    /// TCP sockets to the relay. Absent with `"system"`.
+    pub tcp_start: Option<TcpStartCounts>,
     /// Current retained-recovery attempt number, or the last completed
     /// attempt carried with a verified successor reset.  This is bounded by
     /// the protocol's maximum recovery attempts and never contains payloads.
@@ -759,6 +765,80 @@ pub struct HttpBodyZstdCounts {
     pub local_failures: u64,
     pub bad_headers: u64,
     pub not_negotiated_records: u64,
+}
+
+/// What `connection.tcp_slow_start = "until-loss"` did to the TCP sockets of
+/// this exit (docs/long-distance-links.md). Counts only, over every session of
+/// the exit. They are the relay's `tunnel_relay_tcp_start` metrics.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct TcpStartCounts {
+    /// Sockets on Reno now.
+    pub active: u64,
+    /// New sockets that went to Reno.
+    pub reno: u64,
+    /// New sockets that were left alone, by reason: the link is under 50 ms,
+    /// the socket did not use CUBIC, slow start had already ended, the kernel
+    /// had no round-trip time, the system cannot do it, its state could not
+    /// be read, or Reno was refused.
+    pub short_rtt: u64,
+    pub not_cubic: u64,
+    pub finite_ssthresh: u64,
+    pub no_rtt: u64,
+    pub unsupported: u64,
+    pub lookup_failed: u64,
+    pub set_failed: u64,
+    /// Returns to CUBIC, by reason: a confirmed loss, a loss still not
+    /// repaired after 5 s, three failed lookups, or 15 s without one that
+    /// worked.
+    pub handover_loss: u64,
+    pub handover_loss_slow: u64,
+    pub handover_sample_failed: u64,
+    pub handover_stale: u64,
+    /// Losses that the kernel took back.
+    pub undos: u64,
+    /// Every failed lookup, and every failed change of the algorithm.
+    pub lookups_failed: u64,
+    pub sets_failed: u64,
+}
+
+impl From<tunnel_tcp_start::Snapshot> for TcpStartCounts {
+    fn from(snapshot: tunnel_tcp_start::Snapshot) -> Self {
+        let [
+            reno,
+            short_rtt,
+            not_cubic,
+            finite_ssthresh,
+            no_rtt,
+            unsupported,
+            lookup_failed,
+            set_failed,
+        ] = snapshot.results.map(|(_, count)| count);
+        let [
+            handover_loss,
+            handover_loss_slow,
+            handover_sample_failed,
+            handover_stale,
+        ] = snapshot.handovers.map(|(_, count)| count);
+        Self {
+            active: snapshot.active,
+            reno,
+            short_rtt,
+            not_cubic,
+            finite_ssthresh,
+            no_rtt,
+            unsupported,
+            lookup_failed,
+            set_failed,
+            handover_loss,
+            handover_loss_slow,
+            handover_sample_failed,
+            handover_stale,
+            undos: snapshot.undos,
+            lookups_failed: snapshot.lookups_failed,
+            sets_failed: snapshot.sets_failed,
+        }
+    }
 }
 
 impl HttpBodyZstdCounts {
@@ -933,6 +1013,7 @@ impl Default for ConnectionStatus {
             candidate_warm: CandidateWarmCounts::default(),
             control_queue: ControlQueueCounts::default(),
             http_body_zstd: HttpBodyZstdCounts::default(),
+            tcp_start: None,
             recovery_attempt: None,
             recovery_attempt_started_at_ms: None,
             recovery_attempt_deadline_ms: None,
@@ -1139,7 +1220,7 @@ async fn open_socket(
         base_subprotocol,
         max_message_size,
         cancellation,
-        &mut None,
+        &mut reach::Dial::default(),
     )
     .await
 }
@@ -1153,7 +1234,7 @@ async fn try_open_masque_socket(
     ticket: Option<&str>,
     base_subprotocol: &'static str,
     max_message_size: usize,
-    refusal: &mut Option<m2_runtime::UpgradeRefusal>,
+    dial: &mut reach::Dial,
 ) -> Result<Option<ClientWebSocket>, ClientError> {
     use ConnectionTransport::{Auto, Masque, MasqueH2};
     let role = match (base_subprotocol, ticket) {
@@ -1186,7 +1267,10 @@ async fn try_open_masque_socket(
                 role,
                 ticket,
                 max_message_size,
-                transport.masque_windows,
+                tunnel_masque::H2Profile {
+                    windows: transport.masque_windows,
+                    tcp_start: transport.tcp_start.clone(),
+                },
             )
             .await
         } else {
@@ -1216,11 +1300,21 @@ async fn try_open_masque_socket(
                     retry_after_ms,
                 } = &error
                 {
-                    *refusal = Some(m2_runtime::UpgradeRefusal {
-                        status: *status,
-                        retry_after_ms: retry_after_ms
-                            .map(|hint| hint.min(MAX_HONOURED_RETRY_AFTER_MS)),
-                    });
+                    dial.not_opened = Some(
+                        m2_runtime::UpgradeRefusal {
+                            status: *status,
+                            retry_after_ms: retry_after_ms
+                                .map(|hint| hint.min(MAX_HONOURED_RETRY_AFTER_MS)),
+                        }
+                        .into(),
+                    );
+                } else if matches!(
+                    error,
+                    tunnel_masque::Error::Unavailable | tunnel_masque::Error::BrokenOff
+                ) {
+                    // Every answer of this kind is given before the request
+                    // that carries a ticket.
+                    dial.not_opened = Some(m2_runtime::NotOpened::Unreached);
                 }
                 return Err(map_masque_error(error));
             }
@@ -1267,9 +1361,10 @@ fn map_masque_error(error: tunnel_masque::Error) -> ClientError {
 }
 
 /// [`open_socket`], also recording a `429` or `503` answer to the upgrade
-/// request itself (task row E1-34).  `refusal` is set only for that answer:
-/// the relay refused before the upgrade, so nothing attached and a ticket
-/// sent with the request was not spent.  The returned error is unchanged.
+/// request itself (task row E1-34), or a relay that was not reached at all
+/// (M7-C260).  `dial.not_opened` is set only for those two: nothing attached
+/// and a ticket for the request was not spent.  The returned error is
+/// unchanged.
 async fn open_socket_noting_refusal(
     url: &Url,
     transport: impl Into<device_transport::DeviceTransport>,
@@ -1277,7 +1372,7 @@ async fn open_socket_noting_refusal(
     base_subprotocol: &'static str,
     max_message_size: usize,
     cancellation: &CancellationToken,
-    refusal: &mut Option<m2_runtime::UpgradeRefusal>,
+    dial: &mut reach::Dial,
 ) -> Result<ClientWebSocket, ClientError> {
     let transport = transport.into();
     let auto_deadline = (transport.transport() == config::ConnectionTransport::Auto)
@@ -1296,7 +1391,7 @@ async fn open_socket_noting_refusal(
                 ticket,
                 base_subprotocol,
                 max_message_size,
-                refusal,
+                dial,
             );
             let socket = tokio::select! {
                 biased;
@@ -1337,7 +1432,6 @@ async fn open_socket_noting_refusal(
     request
         .headers_mut()
         .insert("sec-websocket-protocol", subprotocol_header);
-    let connector = Connector::Rustls(transport.tls());
     let mut config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
     config.read_buffer_size = 4 * 1024;
     // Only `feed` leaves anything in it; `send` always writes at once.
@@ -1346,39 +1440,25 @@ async fn open_socket_noting_refusal(
     config.max_message_size = Some(max_message_size);
     config.max_frame_size = Some(max_message_size + 16);
     config.accept_unmasked_frames = false;
-    let proxy_transport = transport.clone();
     let handshake_deadline =
         auto_deadline.unwrap_or_else(|| tokio::time::Instant::now() + HANDSHAKE_TIMEOUT);
-    let handshake = tokio::time::timeout_at(handshake_deadline, async move {
-        match proxy_transport.dial_through_proxy(url).await {
-            // `true` is `disable_nagle`: TCP_NODELAY on the control and data
-            // sockets, which carry small frames that wait for replies (task
-            // row M6-C124; `open_socket_sets_tcp_nodelay` is the gate).
-            Ok(None) => {
-                Ok(
-                    connect_async_tls_with_config(request, Some(config), true, Some(connector))
-                        .await,
-                )
-            }
-            // Through a proxy the tunnel is already up, with TCP_NODELAY
-            // set; TLS and the upgrade run inside it.
-            Ok(Some(stream)) => Ok(tokio_tungstenite::client_async_tls_with_config(
-                request,
-                stream,
-                Some(config),
-                Some(connector),
-            )
-            .await),
-            Err(error) => Err(error),
-        }
+    let handshake = tokio::time::timeout_at(handshake_deadline, async {
+        // The request, and a ticket in it, goes out only once this is done.
+        let stream = match reach::reach(url, &transport, dial).await? {
+            Ok(stream) => stream,
+            Err(error) => return Ok::<_, ClientError>(Err(error)),
+        };
+        Ok(tokio_tungstenite::client_async_with_config(request, stream, Some(config)).await)
     });
-    tokio::pin!(handshake);
     let outcome = tokio::select! {
         _ = cancellation.cancelled() => return Err(ClientError::Cancelled),
-        result = &mut handshake => result.map_err(|_| ClientError::HandshakeTimeout)??,
+        result = handshake => result.map_err(|_| ClientError::HandshakeTimeout)??,
     };
     if let Err(error) = &outcome {
-        *refusal = upgrade_refusal(error);
+        // `reach` has said so already when the relay was not reached.
+        dial.not_opened = dial
+            .not_opened
+            .or_else(|| upgrade_refusal(error).map(Into::into));
     }
     let (socket, response) = outcome.map_err(|error| match tls_refusal(&error) {
         // M6-C194 (a): a relay listener at its connection limit
@@ -2892,24 +2972,31 @@ mod barrier_detail_tests {
     }
 }
 
-/// `TCP_NODELAY` on the TCP socket under a device WebSocket, `None` when it
-/// cannot be read (task row M6-C124).
+/// The TCP socket under a device WebSocket.
 #[cfg(test)]
-fn socket_nodelay(socket: &ClientWebSocket) -> Option<bool> {
+fn socket_tcp(socket: &ClientWebSocket) -> Option<&StartStream> {
     #[cfg(feature = "masque")]
     let ClientWebSocket::WebSocket(socket) = socket else {
         return None;
     };
-    let tcp = match socket.get_ref() {
-        MaybeTlsStream::Plain(stream) => stream,
-        MaybeTlsStream::Rustls(stream) => stream.get_ref().0,
-        _ => return None,
-    };
-    tcp.nodelay().ok()
+    Some(socket.get_ref().get_ref())
+}
+
+/// A device WebSocket without TLS to a test server on `address`.
+#[cfg(test)]
+async fn plain_test_socket(
+    address: SocketAddr,
+) -> Result<ClientWebSocket, tokio_tungstenite::tungstenite::Error> {
+    let stream = tokio::net::TcpStream::connect(address).await?;
+    let stream = MaybeTlsStream::Plain(tunnel_tcp_start::TcpStart::default().wrap(stream));
+    let (socket, _) = tokio_tungstenite::client_async(format!("ws://{address}/"), stream).await?;
+    #[cfg(feature = "masque")]
+    let socket = socket.into();
+    Ok(socket)
 }
 
 #[cfg(all(test, target_os = "linux"))]
-fn device_stream(socket: &ClientWebSocket) -> &MaybeTlsStream<tokio::net::TcpStream> {
+fn device_stream(socket: &ClientWebSocket) -> &MaybeTlsStream<StartStream> {
     #[cfg(feature = "masque")]
     let ClientWebSocket::WebSocket(socket) = socket else {
         panic!("a WebSocket");
@@ -3091,18 +3178,18 @@ mod tests {
         .await
         .expect("open_socket");
         assert_eq!(
-            socket_nodelay(&socket),
+            socket_tcp(&socket).and_then(|tcp| tcp.get_ref().nodelay().ok()),
             Some(true),
             "device WebSockets must be opened with TCP_NODELAY set"
         );
         #[cfg(target_os = "linux")]
         {
-            // And with a limit on what waits unsent in the kernel (M6-C931).
+            // And with a limit on what waits unsent in the kernel (M6-C948).
             limit_unsent(&socket);
             let MaybeTlsStream::Plain(tcp) = device_stream(&socket) else {
                 panic!("a plain test socket");
             };
-            let unsent = socket2::SockRef::from(tcp).tcp_notsent_lowat();
+            let unsent = socket2::SockRef::from(tcp.get_ref()).tcp_notsent_lowat();
             assert_eq!(unsent.expect("read the limit"), 128 * 1024);
         }
         drop(socket);

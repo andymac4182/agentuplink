@@ -320,7 +320,7 @@ impl FreezeFixture {
         session.next_stream_id = STREAM_ID + 1;
         session.streams.insert(
             STREAM_ID,
-            fixture_stream(
+            Box::new(fixture_stream(
                 STREAM_ID,
                 OPEN_MESSAGE_ID,
                 OPERATION_ID,
@@ -329,7 +329,7 @@ impl FreezeFixture {
                 &grant,
                 consumer_expires_at,
                 open_pending,
-            ),
+            )),
         );
         Self {
             actor,
@@ -380,7 +380,7 @@ impl FreezeFixture {
             .get_mut(&self.key.scope())
             .expect("fixture session");
         session.next_stream_id = session.next_stream_id.max(stream_id + 1);
-        session.streams.insert(stream_id, stream);
+        session.streams.insert(stream_id, Box::new(stream));
     }
 
     fn stream(&self) -> &M2Stream {
@@ -3554,7 +3554,7 @@ async fn http_budget_wait_is_bounded_and_cancelled_with_the_stream() {
 }
 
 /// A piece of an upload waits at its call while enough of it is queued for
-/// the exit; a small write of any call goes on (M6-C931).
+/// the exit; a small write of any call goes on (M6-C948).
 #[tokio::test]
 async fn an_upload_leaves_the_way_to_the_exit_free_for_small_writes() {
     use super::http_stream::BULK_QUEUE_BYTES;

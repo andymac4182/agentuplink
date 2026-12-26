@@ -4964,8 +4964,8 @@ struct RotationRuntime {
     /// The size of the phase message that the control queue refused last, so
     /// that it is built again only when it fits. Every inbound frame asks.
     refused_control_bytes: Option<usize>,
-    /// Boxed, like `recovery`: no quiet session has either, and the two were
-    /// half of what this state takes for each exit.
+    /// Boxed, like `recovery`: every session has this struct, and nearly
+    /// all of them have neither.
     pending_ticket: Option<Box<PendingCatalogTicket>>,
     journal: ControlJournal,
     /// The carrier has closed and writes are frozen. No recovery roster
@@ -5201,7 +5201,8 @@ struct DeviceSession {
     unary_tombstones: IssuedMap<u64, UnaryTombstone>,
     /// M7-C160: this session's own budget of `connector rejected` lines.
     connector_rejected_log: connector_rejected::RejectedLogWindow,
-    streams: IssuedMap<u64, M2Stream>,
+    /// Boxed, because a session that has had one call keeps its table.
+    streams: IssuedMap<u64, Box<M2Stream>>,
     /// The streams in `streams` whose `terminal` is set: the only ones that
     /// can be ready for their FORGET, which every frame looks for.
     ended: BTreeSet<u64>,
@@ -5943,6 +5944,9 @@ pub struct RelayHandle {
     peer_fault_diagnostics: PeerFaultDiagnostics,
     http_forward_diagnostics: HttpForwardDiagnostics,
     http_hop_aggregates: crate::http::forward::HopAggregates,
+    /// Where the consumer routes count the calls of each exit, so that the
+    /// calls which other relays forward are counted with them.
+    exit_counts: Arc<std::sync::OnceLock<Arc<crate::http::ScopedAdmission>>>,
     actor_completion: ActorCompletion,
     maintenance_completion: ActorCompletion,
     /// See [`RelayActor::fault`].
@@ -6210,6 +6214,29 @@ impl RelayHandle {
         .await
     }
 
+    /// Keep the actor from taking commands and fill its mailbox, so that the
+    /// next one waits for room. Dropping the returned sender stops the relay
+    /// as planned. Blocks a thread meanwhile.
+    pub(crate) async fn stop_behind_a_full_mailbox_for_test(&self) -> std::sync::mpsc::Sender<()> {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (entered, blocked) = oneshot::channel();
+        self.tx
+            .send(Command::TestMutate(Box::new(move |actor| {
+                let _ = entered.send(());
+                let _ = held.recv();
+                actor.options.shutdown.cancel();
+            })))
+            .await
+            .expect("actor accepts the test mutation");
+        blocked.await.expect("the actor is held");
+        while self
+            .tx
+            .try_send(Command::TestMutate(Box::new(|_| {})))
+            .is_ok()
+        {}
+        release
+    }
+
     async fn mutate_for_test<T: Send + 'static>(
         &self,
         mutate: impl FnOnce(&mut RelayActor) -> T + Send + 'static,
@@ -6310,6 +6337,7 @@ impl RelayHandle {
             peer_fault_diagnostics: PeerFaultDiagnostics::default(),
             http_forward_diagnostics: HttpForwardDiagnostics::default(),
             http_hop_aggregates: crate::http::forward::HopAggregates::default(),
+            exit_counts: Arc::default(),
             actor_completion: actor_completion.clone(),
             maintenance_completion: maintenance_completion.clone(),
             background_failure: background_failure.clone(),
@@ -6663,32 +6691,41 @@ impl RelayHandle {
         self.admitted(receiver, place).await
     }
 
-    pub(crate) async fn inbound_control(
+    /// Queue one command once the mailbox has a place for it.
+    ///
+    /// `mpsc::Sender::send` keeps room for the largest [`Command`] several
+    /// times over, and a socket task keeps room for its largest wait as long
+    /// as it lives. This keeps only what `command` holds.
+    #[allow(clippy::manual_async_fn)] // An async fn would keep `command` twice.
+    fn queue<'a>(
+        &'a self,
+        command: impl FnOnce() -> Command + Send + 'a,
+    ) -> impl Future<Output = Result<(), RelayError>> + Send + 'a {
+        async move {
+            let place = self.tx.reserve().await.map_err(|_| RelayError::Shutdown)?;
+            place.send(command());
+            Ok(())
+        }
+    }
+
+    pub(crate) fn inbound_control(
         &self,
         key: SessionKey,
         message: ControlMessage,
-    ) -> Result<(), RelayError> {
-        self.tx
-            .send(Command::InboundControl {
-                key,
-                message: Box::new(message),
-            })
-            .await
-            .map_err(|_| RelayError::Shutdown)
+    ) -> impl Future<Output = Result<(), RelayError>> + Send + '_ {
+        self.queue(move || Command::InboundControl {
+            key,
+            message: Box::new(message),
+        })
     }
 
-    pub(crate) async fn inbound_data(
+    pub(crate) fn inbound_data(
         &self,
         carrier: impl Into<Arc<CarrierKey>>,
         bytes: impl AsRef<[u8]>,
-    ) -> Result<(), RelayError> {
-        self.tx
-            .send(Command::InboundData {
-                carrier: carrier.into(),
-                prepared: prepare_carrier_data(bytes),
-            })
-            .await
-            .map_err(|_| RelayError::Shutdown)
+    ) -> impl Future<Output = Result<(), RelayError>> + Send + '_ {
+        let (carrier, prepared) = (carrier.into(), prepare_carrier_data(bytes));
+        self.queue(move || Command::InboundData { carrier, prepared })
     }
 
     pub(crate) async fn disconnect_control(&self, key: SessionKey) -> bool {
@@ -7085,6 +7122,10 @@ impl RelayHandle {
     /// relay.
     pub(crate) fn http_forward_diagnostics(&self) -> &HttpForwardDiagnostics {
         &self.http_forward_diagnostics
+    }
+
+    pub(crate) fn exit_counts(&self) -> &std::sync::OnceLock<Arc<crate::http::ScopedAdmission>> {
+        &self.exit_counts
     }
 
     /// The per-peer aggregate bounds shared by this relay's HTTP peer hops.
@@ -7701,7 +7742,9 @@ struct RelayActor {
     /// stop. It ends `draining` too.
     fault: CancellationToken,
     terminal_cleanup_notify: Arc<Notify>,
-    sessions: IssuedMap<DeviceScope, DeviceSession>,
+    /// Boxed: a session takes about 3 KiB, and the table keeps up to twice as
+    /// many places as it has entries and copies them all when it grows.
+    sessions: IssuedMap<DeviceScope, Box<DeviceSession>>,
     /// Exact active-session counts keyed by tenant and device owner user.
     /// This is actor-owned admission state; it avoids scanning `sessions` for
     /// every registration while preserving the existing per-user limit.
@@ -8541,7 +8584,7 @@ impl RelayActor {
         }
     }
 
-    fn insert_session(&mut self, scope: DeviceScope, session: DeviceSession) {
+    fn insert_session(&mut self, scope: DeviceScope, session: Box<DeviceSession>) {
         let new_user_scope = UserSessionScope::from_identity(&session.identity);
         let new_session_is_active = !session.closed;
         if let Some(previous) = self.sessions.insert(scope, session) {
@@ -8563,7 +8606,7 @@ impl RelayActor {
         }
     }
 
-    fn remove_session(&mut self, scope: &DeviceScope) -> Option<DeviceSession> {
+    fn remove_session(&mut self, scope: &DeviceScope) -> Option<Box<DeviceSession>> {
         let mut session = self.sessions.remove(scope)?;
         session.wake_http_admission();
         if !session.closed {
@@ -9481,7 +9524,7 @@ impl RelayActor {
         let round_trip = Arc::new(crate::round_trip::RoundTrip::new());
         self.insert_session(
             scope,
-            DeviceSession {
+            Box::new(DeviceSession {
                 identity: device_identity,
                 owner: claim.token,
                 key: key.clone(),
@@ -9551,7 +9594,7 @@ impl RelayActor {
                 warm: warm::SessionWarm::new(
                     advertises_warm_candidate && matches!(profile, RuntimeProfile::M2),
                 ),
-            },
+            }),
         );
         // The session now owns this exact token.  Its close path performs the
         // only subsequent release, so the registration guard must not enqueue
@@ -10808,7 +10851,7 @@ impl RelayActor {
         };
         session.streams.insert(
             stream_id,
-            M2Stream {
+            Box::new(M2Stream {
                 open_message_id,
                 operation_id: operation_id.clone(),
                 request_id,
@@ -10845,7 +10888,7 @@ impl RelayActor {
                 authorization_failure_code: None,
                 http: http_state,
                 open_refusal: Arc::clone(&open_refusal),
-            },
+            }),
         );
         let registration = ConsumerStreamRegistration {
             key: registration_key.clone(),
@@ -24027,6 +24070,7 @@ impl RelayActor {
     fn session_for(&self, key: &SessionKey) -> Option<&DeviceSession> {
         self.sessions
             .get(&key.scope())
+            .map(Box::as_ref)
             .filter(|session| session.key == *key)
     }
 
@@ -24053,6 +24097,7 @@ impl RelayActor {
     fn session_mut(&mut self, key: &SessionKey) -> Option<&mut DeviceSession> {
         self.sessions
             .get_mut(&key.scope())
+            .map(Box::as_mut)
             .filter(|session| session.key == *key)
     }
 
@@ -25040,6 +25085,8 @@ pub struct RunningRelay {
     /// A single relay's Redis authority state (M6-C67) and the clock-offset
     /// state (M7-C175), for the private metrics listener.
     readiness: crate::health::ReadinessChecks,
+    /// The device listener's `device_tcp_slow_start` counters, for the same.
+    device_tcp_start: tunnel_tcp_start::TcpStart,
     /// The consumer listener's address.  Unspecified (`0.0.0.0:0`) for an
     /// embedded relay, which opens no public listener.
     pub consumer_addr: std::net::SocketAddr,
@@ -25364,6 +25411,7 @@ impl RunningRelay {
             self.handle.clone(),
             self.peer_runtime.clone(),
             self.readiness.clone(),
+            self.device_tcp_start.clone(),
         )
     }
 
@@ -26097,6 +26145,7 @@ impl Relay {
             device_key_proof,
         )?;
         let stop_accepting = CancellationToken::new();
+        let device_tcp_start = listener_options.device.tcp_start.clone();
         let (consumer_task, device_task, embedded) = match listeners {
             PublicListeners::Sockets {
                 consumer_listener,
@@ -26236,6 +26285,7 @@ impl Relay {
             peer_planned_cancel,
             peer_stop,
             readiness,
+            device_tcp_start,
             consumer_addr,
             device_addr,
             embedded,
@@ -26381,7 +26431,7 @@ mod stream_identity_tests {
             });
             session.streams.insert(
                 stream_id,
-                M2Stream {
+                Box::new(M2Stream {
                     open_message_id: "ack-feedback-open".to_owned(),
                     operation_id: "ack-feedback-op".to_owned(),
                     request_id: None,
@@ -26419,7 +26469,7 @@ mod stream_identity_tests {
                     authorization_failure_code: None,
                     http: None,
                     open_refusal: Default::default(),
-                },
+                }),
             );
         }
 
@@ -26539,7 +26589,7 @@ mod stream_identity_tests {
             });
             session.streams.insert(
                 stream_id,
-                M2Stream {
+                Box::new(M2Stream {
                     open_message_id: "credit-retry-open".to_owned(),
                     operation_id: "credit-retry-op".to_owned(),
                     request_id: None,
@@ -26579,7 +26629,7 @@ mod stream_identity_tests {
                     authorization_failure_code: None,
                     http: None,
                     open_refusal: Default::default(),
-                },
+                }),
             );
         }
 
@@ -27202,7 +27252,7 @@ mod stream_identity_tests {
         let (terminal_tx, terminal_cleanup_rx) = mpsc::channel(super::TERMINAL_CLEANUP_BATCH);
         let dispatcher = TerminalCleanupDispatcher::new(terminal_tx);
         let mut sessions = IssuedMap::default();
-        sessions.insert(key.scope(), session);
+        sessions.insert(key.scope(), Box::new(session));
         let mut active_sessions_by_user = HashMap::new();
         for session in sessions.values().filter(|session| !session.closed) {
             let count = active_sessions_by_user
@@ -29414,7 +29464,9 @@ mod stream_identity_tests {
                 control_rx,
             )
         };
-        actor.sessions.insert(successor_key.scope(), successor);
+        actor
+            .sessions
+            .insert(successor_key.scope(), Box::new(successor));
         drop(successor_rx);
         actor.disconnect_control(stale_key.clone()).await;
         assert!(
@@ -31482,7 +31534,7 @@ mod stream_identity_tests {
         let recovery_attempt = test_attempt("recovery-hold", 1);
         let mut recovering =
             test_rotation_runtime(now_ms, recovery_attempt, now_ms.saturating_add(20_000));
-        recovering.recovery = Some(test_recovery_runtime(now_ms, stream_id));
+        recovering.recovery = Some(Box::new(test_recovery_runtime(now_ms, stream_id)));
         actor
             .sessions
             .get_mut(&key.scope())
@@ -32963,7 +33015,7 @@ mod stream_identity_tests {
                 session_attempt(&key, "owner", "m4-47", 1),
                 now.saturating_add(20_000),
             );
-            rotation.recovery = Some(test_recovery_runtime(now, stream_id));
+            rotation.recovery = Some(Box::new(test_recovery_runtime(now, stream_id)));
             rotation.candidate = Some(DataCarrier {
                 disconnecting: Default::default(),
                 context: candidate.context(),
@@ -33131,7 +33183,7 @@ mod stream_identity_tests {
                 session_attempt(&key, "owner", "m4-48", 1),
                 now_ms.saturating_add(20_000),
             );
-            rotation.recovery = Some(test_recovery_runtime(now_ms, stream_id));
+            rotation.recovery = Some(Box::new(test_recovery_runtime(now_ms, stream_id)));
             rotation.candidate = Some(DataCarrier {
                 disconnecting: Default::default(),
                 context: candidate.context(),
@@ -33424,7 +33476,10 @@ mod stream_identity_tests {
             session_attempt(&key, "owner", "forged-forget", 1),
             now_ms.saturating_add(20_000),
         );
-        recovery.recovery = Some(test_recovery_runtime(now_ms, registration.stream_id));
+        recovery.recovery = Some(Box::new(test_recovery_runtime(
+            now_ms,
+            registration.stream_id,
+        )));
         actor
             .sessions
             .get_mut(&key.scope())
@@ -33817,7 +33872,7 @@ mod stream_identity_tests {
             let queue_budget = QueueBudget::new(actor.options.limits.max_queue_bytes);
             let session =
                 test_device_session(identity.clone(), key.clone(), control_tx, queue_budget);
-            actor.sessions.insert(key.scope(), session);
+            actor.sessions.insert(key.scope(), Box::new(session));
             control_receivers.push(control_rx);
         }
         assert_eq!(actor.sessions.len(), SESSIONS);
@@ -34076,8 +34131,8 @@ mod stream_identity_tests {
         session.rotation = Some(rotation);
     }
 
-    pub(super) fn test_recovery_runtime(now: u64, stream_id: u64) -> Box<RecoveryRuntime> {
-        Box::new(RecoveryRuntime {
+    pub(super) fn test_recovery_runtime(now: u64, stream_id: u64) -> RecoveryRuntime {
+        RecoveryRuntime {
             episode_id: "recovery-episode".to_owned(),
             attempt_no: 1,
             episode_deadline_ms: now.saturating_add(20_000),
@@ -34098,7 +34153,7 @@ mod stream_identity_tests {
             deferred_frames: VecDeque::new(),
             deferred_bytes: 0,
             unclassified_frames: VecDeque::new(),
-        })
+        }
     }
 
     fn attach_ready_recovery_candidate(actor: &mut RelayActor, key: &SessionKey) -> (u64, String) {

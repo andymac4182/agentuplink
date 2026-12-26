@@ -500,6 +500,8 @@ pub(crate) mod tests {
     #[derive(Debug, Clone, Copy)]
     pub(crate) enum End {
         Error,
+        /// Only the Unix test of a reader that panics uses it.
+        #[cfg(unix)]
         Panic,
     }
 
@@ -530,6 +532,7 @@ pub(crate) mod tests {
         ) -> Poll<io::Result<usize>> {
             match self.how.get() {
                 Some(End::Error) => Poll::Ready(Err(io::Error::other("the socket is gone"))),
+                #[cfg(unix)]
                 Some(End::Panic) => panic!("the reader dies"),
                 None => self.socket.poll_recv(context, bufs, meta),
             }

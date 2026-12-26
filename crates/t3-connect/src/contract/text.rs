@@ -33,7 +33,13 @@ impl<'de> Deserialize<'de> for Text {
         if trimmed.is_empty() {
             return Err(serde::de::Error::custom("expected non-blank text"));
         }
-        Ok(Self(trimmed.to_owned()))
+        // Published states already contain trimmed text. Reuse each owned
+        // field, keeping a compact copy only when normalization changed it.
+        if trimmed.len() == value.len() {
+            Ok(Self(value))
+        } else {
+            Ok(Self(trimmed.to_owned()))
+        }
     }
 }
 
@@ -54,5 +60,24 @@ impl fmt::Display for Text {
 impl From<Text> for String {
     fn from(value: Text) -> Self {
         value.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::de::value::{Error, StringDeserializer};
+
+    #[test]
+    fn decoding_reuses_trimmed_text_and_preserves_unicode_whitespace_rules() {
+        let source = String::from("ready");
+        let address = source.as_ptr();
+        let text = Text::deserialize(StringDeserializer::<Error>::new(source)).unwrap();
+        assert_eq!(text.as_str().as_ptr(), address);
+        assert_eq!(text.as_str(), "ready");
+
+        let padded: Text = serde_json::from_str(r#""\u2002 prêt \t""#).unwrap();
+        assert_eq!(padded.as_str(), "prêt");
+        assert!(serde_json::from_str::<Text>(r#"" \t\u2002""#).is_err());
     }
 }
