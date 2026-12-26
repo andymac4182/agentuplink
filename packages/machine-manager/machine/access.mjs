@@ -8,6 +8,8 @@
  *   give [TICKET]  from the manager: swaps the ticket for tokens, says how far it is
  *   forget         from the manager, before a pause: ends git's token at GitHub too
  *   get            from git, which takes this for a credential helper
+ *   park           from the manager, before the repository's own setup runs (setup.mjs)
+ *   settle         from the manager, after it
  *   ai             from Claude Code, as its `apiKeyHelper`
  *
  * A ticket works once and for a minute, so one that shows up in a provider's log
@@ -17,7 +19,10 @@
  */
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync,
+  readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
+} from 'node:fs';
 import { createConnection, createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -29,6 +34,10 @@ const FETCHED = join(STATE, 'fetched');
 const WORKSPACE = '/workspace';
 const T3_CODE = 'http://127.0.0.1:3773/.well-known/t3/environment';
 const ANSWER_WITHIN_MS = 15_000;
+/** Where the user `setup` says how far it is. */
+const SETUP = '/tmp/agentuplink-setup';
+const SETTLED = join(STATE, 'setup.json');
+const MOST_TAKEN = 64 * 1024 * 1024;
 /** Goes before whatever a repository says, which could send the token elsewhere. */
 const CLAUDE_CODE = '/etc/claude-code/managed-settings.json';
 
@@ -184,7 +193,112 @@ class Holder {
     return this.access === undefined || Date.now() >= this.access.expiresAt ? {} : { token: this.access.token };
   }
 
-  async answer({ give, forget, get, ai }) {
+  get folder() {
+    return join(WORKSPACE, this.url.split('/').at(-1));
+  }
+
+  /**
+   * Where the repository is while anything of it runs unwatched, which gets a
+   * copy.  If that one could touch files of ours, it could make a folder that git
+   * trusts as ours, with settings that run a program when T3 Code looks at it.
+   */
+  get kept() {
+    return join(WORKSPACE, `.${this.url.split('/').at(-1)}.kept`);
+  }
+
+  /** What the repository wants to run on a new machine, and how far that is. */
+  setUp() {
+    const isParked = existsSync(this.kept);
+    let command;
+    try {
+      const { scripts } = JSON.parse(readFileSync(join(isParked ? this.kept : this.folder, 't3.json'), 'utf8'));
+      command = scripts.find((it) => it.runOnWorktreeCreate === true)?.command;
+    } catch {
+      // It has none, or none that T3 Code would take.
+    }
+    const about = typeof command === 'string' ? { command: command.slice(0, 5000) } : {};
+    if (!isParked) {
+      return existsSync(SETTLED)
+        ? { ...about, phase: 'settled', exitCode: JSON.parse(readFileSync(SETTLED, 'utf8')).exitCode } : about;
+    }
+    const said = theirs(join(SETUP, 'status'));
+    let exitCode;
+    try {
+      ({ exitCode } = JSON.parse(said));
+    } catch {
+      // It has not begun, or this is its own doing.
+    }
+    if (Number.isInteger(exitCode)) {
+      return { ...about, phase: 'ended', exitCode };
+    }
+    if (hasPrograms('setup')) {
+      return { ...about, phase: 'running' };
+    }
+    return said === undefined ? { ...about, phase: 'parked' } : { ...about, phase: 'ended', exitCode: null };
+  }
+
+  /** Puts a copy for the user `setup` in the place of the repository. */
+  async park() {
+    const { folder, kept } = this;
+    if (this.setUp().phase === 'running') {
+      return { phase: 'running' };
+    }
+    rmSync(SETTLED, { force: true });
+    if (!existsSync(kept)) {
+      renameSync(folder, kept);
+    }
+    chmodSync(kept, 0o700);
+    // An earlier try got this far.
+    this.putAside(folder);
+    mkdirSync(folder);
+    chmodSync(folder, 0o2775);
+    mkdirSync(SETUP, { recursive: true });
+    chmodSync(SETUP, 0o1777);
+    rmSync(join(SETUP, 'status'), { force: true });
+    rmSync(join(SETUP, 'log'), { force: true });
+    await run('tar', ['-C', kept, '-cf', join(SETUP, 'copy.tar'), '--', ...readdirSync(kept).map((it) => `./${it}`)]);
+    return { phase: 'parked' };
+  }
+
+  /** Works whatever is in it, as a folder of ours in a folder of ours. */
+  putAside(folder) {
+    if (existsSync(folder)) {
+      const aside = join(WORKSPACE, `.left-${Date.now()}`);
+      renameSync(folder, aside);
+      try {
+        rmSync(aside, { recursive: true, force: true });
+      } catch (error) {
+        console.error(`something of the setup stays: ${error.code}`);
+      }
+    }
+  }
+
+  /** What it made becomes part of the repository's folder.  Only once nothing of it runs any more. */
+  settle() {
+    const said = this.setUp();
+    if (said.phase === 'settled' || said.phase === undefined || hasPrograms('setup')) {
+      return said;
+    }
+    const { folder, kept } = this;
+    const { exitCode = null } = said;
+    if (existsSync(folder)) {
+      takeOver(folder, kept, true);
+    }
+    this.putAside(folder);
+    rmSync(join(SETUP, 'copy.tar'), { force: true });
+    writeFileSync(SETTLED, JSON.stringify({ exitCode }));
+    chmodSync(kept, 0o755);
+    renameSync(kept, folder);
+    return { ...said, phase: 'settled', exitCode };
+  }
+
+  async answer({ give, forget, get, ai, park, settle }) {
+    if (park !== undefined) {
+      return { setup: await this.park() };
+    }
+    if (settle !== undefined) {
+      return { setup: this.settle() };
+    }
     if (ai !== undefined) {
       return this.aiToken();
     }
@@ -195,7 +309,7 @@ class Holder {
       return { ended: await this.forget() };
     }
     const hasAccess = give === null ? this.holdsAll() : await this.give(give).catch(() => false);
-    return { checkout: this.checkout, hasAccess };
+    return { checkout: this.checkout, hasAccess, ...(this.checkout === 'ready' ? { setup: this.setUp() } : {}) };
   }
 
   async fetchOnce() {
@@ -239,6 +353,65 @@ class Holder {
       }
     }
   }
+}
+
+/**
+ * Moves what is only in `from` to `to`, and what is in both and differs as text.
+ * It follows no link, and leaves the history alone.
+ */
+function takeOver(from, to, isTop = false) {
+  for (const entry of readdirSync(from, { withFileTypes: true })) {
+    const [there, here] = [join(from, entry.name), join(to, entry.name)];
+    const ours = lstatSync(here, { throwIfNoEntry: false });
+    if (isTop && entry.name === '.git') {
+      continue;
+    }
+    try {
+      if (ours === undefined) {
+        renameSync(there, here);
+      } else if (ours.isDirectory() && entry.isDirectory()) {
+        takeOver(there, here);
+      } else if (ours.isFile() && entry.isFile()) {
+        // Nobody writes one so large, and ours is still there.
+        const made = lstatSync(there).size > MOST_TAKEN ? undefined : readFileSync(there);
+        if (made !== undefined && !made.equals(readFileSync(here))) {
+          writeFileSync(here, made);
+        }
+      }
+    } catch (error) {
+      // One file that cannot be had must not keep the repository from coming back.
+      console.error(`the setup made something that cannot be used: ${error.code}`);
+    }
+  }
+}
+
+/** A small file that someone else wrote, who could have put anything there. */
+function theirs(path) {
+  let file;
+  try {
+    file = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    return error.code === 'ENOENT' ? undefined : '';
+  }
+  const start = Buffer.alloc(1000);
+  try {
+    return fstatSync(file).isFile() ? start.toString('utf8', 0, readSync(file, start)) : '';
+  } finally {
+    closeSync(file);
+  }
+}
+
+/** Whether a program of this user of the image runs. */
+function hasPrograms(user) {
+  const uid = readFileSync('/etc/passwd', 'utf8').split('\n').map((it) => it.split(':')).find(([name]) => name === user)?.[2];
+  return uid !== undefined && readdirSync('/proc').filter((it) => /^\d+$/u.test(it)).some((it) => {
+    try {
+      // One that has ended and that nobody has looked at yet does nothing more.
+      return String(statSync(`/proc/${it}`).uid) === uid && !/^State:\tZ/mu.test(readFileSync(`/proc/${it}/status`, 'utf8'));
+    } catch {
+      return false;
+    }
+  });
 }
 
 async function run(command, options) {
@@ -295,6 +468,10 @@ switch (what) {
     break;
   case 'give':
     process.stdout.write(JSON.stringify(await ask({ give: ticket ?? null })));
+    break;
+  case 'park':
+  case 'settle':
+    process.stdout.write(JSON.stringify(await ask({ [what]: true })));
     break;
   case 'forget':
     process.stdout.write(JSON.stringify(await ask({ forget: true })));

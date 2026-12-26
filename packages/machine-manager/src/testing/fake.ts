@@ -1,8 +1,8 @@
 /** A provider that exists only in memory, and fails when it is told to. */
 
 import {
-  type CreateRequest, type DriverDescription, DriverError, type DriverErrorCode, type Machine, type MachineDriver,
-  type MachinePage, type Ran, checkCreate,
+  type CreateRequest, type DriverDescription, DriverError, type DriverErrorCode, type Image, type Machine,
+  type MachineDriver, type MachinePage, type Ran, type Size, type Wish, checkCreate,
 } from '../driver.ts';
 
 export interface Held {
@@ -34,10 +34,12 @@ export class FakeProvider {
   running = Infinity;
   pageSize = 2;
   description: Partial<DriverDescription> = {};
+  /** What it cannot give. */
+  cannot: (image: Image, size: Size) => Wish[] = () => [];
   /** What a program on a machine answers. */
-  answer: (command: readonly string[], id: string) => Ran = () => ({ exitCode: 127, output: '' });
+  answer: (command: readonly string[], id: string, as?: string) => Ran = () => ({ exitCode: 127, output: '' });
   /** The same for programs that take their time. */
-  answers?: (command: readonly string[], id: string) => Promise<Ran>;
+  answers?: (command: readonly string[], id: string, as?: string) => Promise<Ran>;
   /** Starts that it said no to, or gave no answer to. */
   readonly refused: CreateRequest[] = [];
   /** What else happens there between any two calls. */
@@ -112,14 +114,22 @@ export class FakeDriver implements MachineDriver {
       idleStop: 'none',
       outboundUdp: 'unknown',
       machineIdentity: false,
+      runsAsOthers: true,
       limits: {},
       price: { currency: 'USD', perHour: ({ cpus }) => cpus * 0.1, checkedOn: '2026-12-26' },
       ...this.#provider.description,
     };
   }
 
+  async cannot(image: Image, size: Size): Promise<Wish[]> {
+    return this.#provider.cannot(image, size);
+  }
+
   async create(request: CreateRequest): Promise<Machine> {
     checkCreate(request);
+    if (this.#provider.cannot(request.image, request.size).length > 0) {
+      throw new DriverError('unsupported', 'this provider cannot give that');
+    }
     this.#provider.refused.push(request);
     const made = await this.#call('create', () => {
       const known = [...this.#provider.held.values()].find((it) => it.request.operationId === request.operationId);
@@ -186,14 +196,14 @@ export class FakeDriver implements MachineDriver {
     }, id);
   }
 
-  async run(id: string, command: readonly string[]): Promise<Ran> {
+  async run(id: string, command: readonly string[], _seconds: number, as?: string): Promise<Ran> {
     const said = await this.#call('run', () => {
       if (this.#held(id).machine.state !== 'running') {
         throw new DriverError('conflict', 'it does not run');
       }
-      return this.#provider.answers === undefined ? this.#provider.answer(command, id) : null;
+      return this.#provider.answers === undefined ? this.#provider.answer(command, id, as) : null;
     }, id);
-    return said ?? await this.#provider.answers?.(command, id) ?? { exitCode: 127, output: '' };
+    return said ?? await this.#provider.answers?.(command, id, as) ?? { exitCode: 127, output: '' };
   }
 
   #checkRoom(): void {

@@ -206,6 +206,7 @@ async fn an_apps_requests_go_to_the_manager_with_who_asks() {
         ("POST", format!("{one}/pause?version=3&confirm=busy")),
         ("POST", format!("{one}/resume")),
         ("POST", format!("{one}/extend")),
+        ("POST", format!("{one}/setup")),
         ("DELETE", format!("{one}?confirm=busy,unsaved_work")),
         ("GET", "/v1/unknown-machines".to_owned()),
         ("POST", format!("/v1/unknown-machines/{MACHINE}/keep")),

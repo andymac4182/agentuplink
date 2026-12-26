@@ -87,7 +87,7 @@ T3 Code and the connector. Its build folder needs a Linux build of T3 Code from
 server, and the `tunnel-exit-node` of this repository:
 
 ```sh
-cp packages/machine-manager/machine/{Dockerfile,start.mjs,access.mjs} target/debug/tunnel-exit-node "$BUILD"
+cp packages/machine-manager/machine/{Dockerfile,start.mjs,access.mjs,setup.mjs} target/debug/tunnel-exit-node "$BUILD"
 docker build -t agentuplink-t3-machine "$BUILD"      # which also has t3/, unpacked
 TUNNEL_CATALOG_REDIS_URL=redis://127.0.0.1:6379 \
   node scripts/t3-connect/machine.mjs agentuplink-t3-machine ../t3code
@@ -171,6 +171,42 @@ the App at GitHub. Whoever leaves the team has their machines paused, which ends
 The manager has only been tested with a pretend GitHub, which checks signatures, tokens and
 real `git` requests as GitHub's documents describe them.
 
+## What a repository runs first
+
+A repository can say in its `t3.json` what a new copy of it needs, as T3 Code has it for
+worktrees: the first of `scripts` with `runOnWorktreeCreate`. On a cloud machine **it runs only
+after the machine's person has read that command and said yes**. Nobody can say it for them,
+an admin neither.
+
+The list has it as `setup`, with the `command` and a `state`: `asks`, `approved`, `running`,
+`done`, `failed` with an `exitCode` (`null` when it was cut off), `skipped` or `unsupported`.
+`POST /v1/machines/{id}/setup` answers with the same `command`, `run` and perhaps `remember`.
+What runs is that text, whatever the file says by then. With `remember` the same command of the
+same repository runs on that person's next machines without a question, for 90 days after they
+last said so, until they answer one with `"run": false` or leave the team. That is a yes to the
+command and not to what it leads to: `npm ci` runs whatever the repository names that day.
+
+**It cannot read a token, or the person's sign-ins.** It runs as another user of the image,
+`setup`, with an environment of its own:
+
+- The agents' home folder, the programs that hold the tokens, and what the machine was started
+  with are closed to it. It has the network, as any program there.
+- It gets a copy of the repository in the repository's place, and not the repository. If it
+  could change files that belong to the agents' user, it could make a folder that git trusts,
+  with settings that start a program when T3 Code looks at it.
+- When it is over, or after half an hour, every program of that user is ended. Only then does
+  the machine take over what it made: new files, and new content of files that were there. The
+  history, git's settings and whatever it deleted stay as they were.
+- What it printed is on the machine, in `/tmp/agentuplink-setup/log`.
+
+After that its files are part of the repository's folder like any other. An agent that runs the
+repository's tests runs its code as the agents' user, who can ask for the tokens.
+
+While it runs the machine counts as busy. A machine that loses its power meanwhile puts the
+repository back when it runs again, and the setup is `failed`. A command that cannot be shown as
+it is, because it is over 2,000 characters or has characters that hide or turn text, is
+`unsupported`, and so is every one at a provider that cannot run a program as another user.
+
 ## Its AI provider
 
 Each customer adds **an API key of their own**, and the agents on its machines work with it.
@@ -246,6 +282,7 @@ body, with `Authorization: Bearer <the shared secret>`, `x-agentuplink-tenant`,
 | `GET /v1/machines` | The person's machines, and a `cursor` |
 | `GET /v1/machines/changes?after=` | Waits up to 25 seconds for the next change after a cursor. `reset` means: read the list again |
 | `POST /v1/machines/{id}/pause`, `/resume`, `/extend` | |
+| `POST /v1/machines/{id}/setup` | The person's answer to [what the repository wants to run](#what-a-repository-runs-first) |
 | `DELETE /v1/machines/{id}` | Refuses with `unsaved_work` unless nothing would be lost, and says what in `work`. A paused machine always needs the confirmation |
 | `GET`, `PUT /v1/machine-settings` | Admins: sizes, image, repositories, limits, idle time |
 | `PUT`, `DELETE /v1/machine-provider` | Admins: the customer's own account at a provider |
@@ -405,7 +442,7 @@ own records it needs Redis persistence.
 
 ## Adding a provider
 
-A driver has five calls: `describe`, `create`, `get`, `list` and `delete`. It adds
+A driver has six calls: `describe`, `cannot`, `create`, `get`, `list` and `delete`. It adds
 `pause`, `resume`, `renew` and `run` where the provider can. [`driver.ts`](../packages/machine-manager/src/driver.ts)
 says what each has to promise. Then it passes the shared tests:
 
@@ -413,9 +450,15 @@ says what each has to promise. Then it passes the shared tests:
 import { driverContract } from '@agentuplink/machine-manager/testing';
 ```
 
-They ask for the same machine twice, lose an answer, start a second manager, delete
+`cannot` says which part of a size the provider cannot give, and `create` refuses the same.
+An admin hears so when they save the settings or the provider, as `unsupported` with the size
+and the part, and not when someone waits for a machine that then has less. `diskGb` can be left
+out for as much as the provider gives. Docker needs that on most computers: many of its ways to
+store files take a size and then do not hold to it, as we saw a container with 100 MB write 300.
+
+The tests ask for the same machine twice, lose an answer, start a second manager, delete
 twice, pause with work on the disk, tell one run from the next, let a machine's time run out with no manager, run a
-program, and check each error. They fail if anything is left at the provider.
+program, run one as another user, and check each error. They fail if anything is left at the provider.
 
 ## How many machines
 

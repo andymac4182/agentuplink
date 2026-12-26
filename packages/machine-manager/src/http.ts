@@ -99,6 +99,7 @@ function routes(manager: Manager): [method: string, path: RegExp, handler: Handl
     ['POST', machine('/resume'), async ({ caller, url }, id) => ({
       status: 202, body: await manager.resume(caller, id, changeOf(url)),
     })],
+    ['POST', machine('/setup'), async ({ caller, request }, id) => ok(await manager.answerSetup(caller, id, await bodyOf(request)))],
     ['POST', machine('/extend'), async ({ caller, url }, id) => ok(await manager.extend(caller, id, changeOf(url)))],
     ['DELETE', machine(), async ({ caller, url }, id) => ({
       status: 202, body: await manager.remove(caller, id, changeOf(url)),

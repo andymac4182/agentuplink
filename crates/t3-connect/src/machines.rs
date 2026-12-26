@@ -78,6 +78,7 @@ pub(crate) fn router() -> Router<Arc<App>> {
         .route("/v1/machines/{machine}/pause", post(one))
         .route("/v1/machines/{machine}/resume", post(one))
         .route("/v1/machines/{machine}/extend", post(one))
+        .route("/v1/machines/{machine}/setup", post(one))
         .route("/v1/unknown-machines", get(pass_on))
         .route("/v1/unknown-machines/{machine}", delete(one))
         .route("/v1/unknown-machines/{machine}/keep", post(one))

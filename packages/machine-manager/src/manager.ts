@@ -14,11 +14,12 @@ import {
   type CustomerSettings, type Limits, allows, fields, settingsOf, startOf, text,
 } from './customer.ts';
 import {
-  type DriverDescription, DriverError, type Machine, type MachineDriver, type Size, listAll,
+  type DriverDescription, DriverError, type Machine, type MachineDriver, type Size, type Wish, listAll,
 } from './driver.ts';
 import { type Verdict, mayGo } from './disposal.ts';
 import { MachinesError } from './errors.ts';
 import { type AccessBoot, MACHINE_ACCESS, type GitSaid, gitSaid } from './git.ts';
+import { MACHINE_SETUP, SETUP_FOR, type Setup, type SetupSaid, isPlain, yesTo } from './setup.ts';
 import { type AppAbout, GitHubApp, GitHubError, type Reach, fingerprintOf, isPrivateKey } from './github.ts';
 import {
   type Event, type MachineRecord, type MachineView, type Reason, type Say, type Stored, microsFor, next, usedSince, view,
@@ -60,6 +61,7 @@ const ATTEMPTS = 8;
 const TOKEN_USED_FOR = 40 * MINUTE;
 const TICKET_FOR = MINUTE;
 const GIT_SECONDS = 30;
+const SETUP_TRIES = 4;
 const DUE_AT_ONCE = 200;
 /** A running machine is looked at no more often than this. */
 const SOONEST = 30 * SECOND;
@@ -174,6 +176,9 @@ async function within<T>(milliseconds: number, work: Promise<T>): Promise<T> {
   const timer = setTimeout(() => late.reject(new Error('it took too long')), milliseconds);
   return Promise.race([work, late.promise]).finally(() => clearTimeout(timer));
 }
+
+/** What of the settings a provider has to be able to give. */
+const wishes = (settings?: CustomerSettings): string => JSON.stringify([settings?.image, settings?.sizes]);
 
 const monthOf = (now: number): string => new Date(now).toISOString().slice(0, 7);
 
@@ -413,6 +418,50 @@ export class Manager {
    * Someone uses the machine, so it is not idle.  A pause for that reason is
    * called off, or the machine resumes right after it.
    */
+  /**
+   * What the machine's own person says to what its repository wants to run.  An
+   * admin cannot say it for them: it runs beside their sign-ins.
+   */
+  async answerSetup(caller: Caller, id: string, body: unknown): Promise<MachineView> {
+    const given = fields(body, 'the answer', ['command', 'run', 'remember']);
+    const command = text(given['command'], 'command', 5000);
+    const { run, remember = false } = given;
+    if (typeof run !== 'boolean' || typeof remember !== 'boolean') {
+      throw new MachinesError('invalid', 'run and remember must be true or false');
+    }
+    const { settings } = await this.#store.customer(caller.tenant);
+    let repository = '';
+    const answer = await this.#ask(caller, id, {}, ({ record }, now) => {
+      const { setup, git = { tries: 0 } } = record;
+      if (record.user !== caller.user) {
+        throw new MachinesError('forbidden', 'Only the person of this machine can say that.');
+      }
+      if (setup === undefined || setup.command !== command) {
+        throw new MachinesError('changed', 'The repository wants to run something else now. Look again.');
+      }
+      if (setup.state === 'unsupported') {
+        throw new MachinesError('unsupported', 'This provider cannot run it apart from the machine’s sign-ins.');
+      }
+      if (record.state === 'deleting' || record.state === 'deleted' || record.state === 'failed') {
+        throw new MachinesError('changed', 'This machine is gone.');
+      }
+      ({ repository } = record);
+      const isUnderWay = setup.state === 'approved' || setup.state === 'running';
+      if (isUnderWay || (!run && setup.state !== 'asks')) {
+        return null;
+      }
+      const next = { ...record, setup: { state: run ? 'approved' : 'skipped', command } as const, git: { ...git, nextAt: now, plan: (git.plan ?? 0) + 1 } };
+      return { record: record.state === 'running' ? this.#scheduled(this.#used(next, now), settings) : next };
+    });
+    const what = yesTo(repository, command);
+    if (!run) {
+      await this.#store.takeBackYes(caller.tenant, caller.user, what);
+    } else if (remember) {
+      await this.#store.sayYes(caller.tenant, caller.user, what, this.#now());
+    }
+    return answer;
+  }
+
   async extend(caller: Caller, id: string, asked: Asked = {}): Promise<MachineView> {
     const { settings } = await this.#store.customer(caller.tenant);
     let isTooLate = false;
@@ -558,6 +607,7 @@ export class Manager {
 
   /** Someone was taken off: nothing of theirs goes on running. */
   async personLeft(tenant: string, user: string): Promise<void> {
+    await this.#store.takeBackYes(tenant, user);
     const account = await this.#account(tenant);
     const { machines } = await this.#store.machines(tenant, user);
     for (const { record } of machines) {
@@ -615,7 +665,16 @@ export class Manager {
   async changeSettings(caller: Caller, body: unknown): Promise<unknown> {
     this.#adminOnly(caller);
     const settings = settingsOf(body);
-    await this.#store.changeCustomer(caller.tenant, (customer) => ({ ...customer, settings }));
+    const account = await this.#account(caller.tenant);
+    if (account !== null) {
+      await this.#canGive(account.driver, settings);
+    }
+    await this.#store.changeCustomer(caller.tenant, (customer) => {
+      if (customer.provider?.driver !== account?.provider.driver) {
+        throw new MachinesError('changed', 'Someone else has just changed the provider. Look again.');
+      }
+      return { ...customer, settings };
+    });
     return this.customer(caller);
   }
 
@@ -636,10 +695,11 @@ export class Manager {
     if (customer.provider !== undefined && customer.provider.driver !== name) {
       await this.#noMachines(caller.tenant);
     }
+    const driver = factory.open(key);
     let there: Machine[];
     try {
       // Free, and changes nothing.
-      there = await listAll(factory.open(key), this.#owner(caller.tenant));
+      there = await listAll(driver, this.#owner(caller.tenant));
     } catch (error) {
       const { code } = driverError(error);
       throw FINAL.has(code)
@@ -656,6 +716,9 @@ export class Manager {
         });
       }
     }
+    if (customer.settings !== undefined) {
+      await this.#canGive(driver, customer.settings);
+    }
     const provider: Provider = {
       driver: name,
       checkedAt: this.#now(),
@@ -667,6 +730,9 @@ export class Manager {
     await this.#store.changeCustomer(caller.tenant, (found) => {
       if (found.provider?.sealedKey !== customer.provider?.sealedKey || found.provider?.driver !== customer.provider?.driver) {
         throw new MachinesError('changed', 'Someone else has just changed the provider. Look again.');
+      }
+      if (wishes(found.settings) !== wishes(customer.settings)) {
+        throw new MachinesError('changed', 'Someone else has just changed the sizes. Look again.');
       }
       return { ...found, provider };
     });
@@ -1021,7 +1087,7 @@ export class Manager {
       await driver.renew(current.providerId ?? '', new Date(until));
     }
     await this.#save(current, this.#scheduled({
-      ...current, busy, endsAt: until, renewedAt: now, booking: { month, micros, from }, tries: 0,
+      ...current, busy: this.#hasAgent(current, now), endsAt: until, renewedAt: now, booking: { month, micros, from }, tries: 0,
     }, settings, canPause), { month, micros: more });
   }
 
@@ -1221,6 +1287,7 @@ export class Manager {
       ticket = this.#options.accessTicket?.(record, ticket, ticketUntil);
     }
     const said = await this.#askGit(record, driver, 'give', ...(ticket === undefined ? [] : [ticket]));
+    const setup = await this.#setUp(record, driver, said.setup);
     await this.#change(record.tenant, record.id, ({ record: found }, at) => {
       if (found.state !== 'running' || found.git === undefined || (found.git.plan ?? 0) !== plan) {
         return null;
@@ -1241,11 +1308,14 @@ export class Manager {
       const times = [
         ...(!needsToken && said.checkout !== undefined ? [] : [again]),
         ...(isFetching ? [at + (at - (found.runningSince ?? at) < 2 * MINUTE ? 3 * SECOND : 30 * SECOND)] : []),
+        ...this.#setupTimes(setup, at),
       ];
       return {
-        isNews: said.checkout !== undefined && said.checkout !== found.checkout,
+        isNews: (said.checkout !== undefined && said.checkout !== found.checkout)
+          || setup?.state !== found.setup?.state,
         record: this.#scheduled({
-          ...found,
+          ...(setup?.state === 'running' ? this.#used(found, at) : found),
+          ...(setup === undefined ? {} : { setup }),
           ...(said.checkout === undefined ? {} : { checkout: said.checkout }),
           git: {
             ...rest, tries, plan: plan + 1,
@@ -1256,16 +1326,95 @@ export class Manager {
     });
   }
 
+  /**
+   * One step of what the repository wants to run.  Each can be done again, so a
+   * manager that dies in between leaves the next one to go on from what the
+   * machine says.
+   */
+  async #setUp(record: MachineRecord, driver: MachineDriver, said: SetupSaid): Promise<Setup | undefined> {
+    const { setup } = record;
+    if (setup === undefined || setup.state === 'asks') {
+      const { command } = said;
+      if (command === undefined || command === setup?.command) {
+        return setup;
+      }
+      if (driver.describe().runsAsOthers !== true || !isPlain(command)) {
+        return { state: 'unsupported', command: isPlain(command) ? command : '' };
+      }
+      const isKnown = await this.#store.saidYes(record.tenant, record.user, yesTo(record.repository, command));
+      return { state: isKnown ? 'approved' : 'asks', command };
+    }
+    if ((setup.state !== 'approved' && setup.state !== 'running') || record.checkout !== 'ready' || record.providerId === undefined) {
+      return setup;
+    }
+    const { providerId } = record;
+    const folder = `/workspace/${record.repository.split('/').at(-1) ?? ''}`;
+    const { tries = 0, ...rest } = setup;
+    const again: Setup = { ...setup, tries: tries + 1 };
+    const asSetup = async (...what: string[]) => (
+      driver.run?.(providerId, [...MACHINE_SETUP, ...what], GIT_SECONDS, 'setup')
+    );
+    try {
+      if (setup.state === 'approved' && tries < SETUP_TRIES) {
+        const { setup: parked } = await this.#askGit(record, driver, 'park');
+        if (parked.phase === 'parked') {
+          await asSetup('start', folder, Buffer.from(setup.command).toString('base64'));
+        }
+        if (parked.phase === 'parked' || parked.phase === 'running') {
+          return { ...rest, state: 'running', startedAt: this.#now() };
+        }
+        return again;
+      }
+      const isOver = said.phase === 'ended' || this.#now() - (setup.startedAt ?? 0) >= SETUP_FOR
+        // It never began: the image has no such user, or an answer was lost.
+        || said.phase === 'parked';
+      if (setup.state === 'running' && !isOver && said.phase !== 'settled') {
+        return setup;
+      }
+      if (said.phase === 'parked' && tries < SETUP_TRIES) {
+        await asSetup('start', folder, Buffer.from(setup.command).toString('base64'));
+        return again;
+      }
+      let ended = said;
+      if (said.phase !== 'settled') {
+        // Its answer is lost with it.
+        await asSetup('end').catch(() => {});
+        await asSetup('tidy', folder).catch(() => {});
+        ({ setup: ended } = await this.#askGit(record, driver, 'settle'));
+      }
+      if (ended.phase !== 'settled') {
+        // The machine answers, and could not even begin.
+        const isHopeless = setup.state === 'approved' && ended.phase === undefined && ended.command !== undefined;
+        return isHopeless ? { state: 'failed', command: setup.command, exitCode: null } : again;
+      }
+      const { exitCode = null } = ended;
+      this.#log('setup_ended', { tenant: record.tenant, machine: record.id, exit: exitCode ?? -1 });
+      return { command: setup.command, state: exitCode === 0 ? 'done' : 'failed', exitCode };
+    } catch (error) {
+      this.#log('setup_not_asked', { tenant: record.tenant, machine: record.id, code: driverError(error).code });
+      return again;
+    }
+  }
+
+  #setupTimes(setup: Setup | undefined, now: number): number[] {
+    if (setup?.state !== 'approved' && setup?.state !== 'running') {
+      return [];
+    }
+    const { tries = 0, startedAt = now } = setup;
+    return [now + (tries > 0 ? Math.min(LONGEST_RETRY, 2 * SECOND * 2 ** Math.min(tries, 10))
+      : now - startedAt < MINUTE ? 3 * SECOND : 15 * SECOND)];
+  }
+
   async #askGit(record: MachineRecord, driver: MachineDriver, ...what: string[]): Promise<GitSaid> {
     if (driver.run === undefined || record.providerId === undefined) {
-      return {};
+      return { setup: {} };
     }
     try {
       const { exitCode, output } = await driver.run(record.providerId, [...MACHINE_ACCESS, ...what], GIT_SECONDS);
-      return exitCode === 0 ? gitSaid(output) : {};
+      return exitCode === 0 ? gitSaid(output) : { setup: {} };
     } catch (error) {
       this.#log('git_not_asked', { tenant: record.tenant, machine: record.id, code: driverError(error).code });
-      return {};
+      return { setup: {} };
     }
   }
 
@@ -1900,8 +2049,14 @@ export class Manager {
     };
   }
 
+  /** One that said it is at work, and has not fallen silent since. */
+  #hasAgent({ busy, activeAt }: MachineRecord, now: number): boolean {
+    return busy && now - activeAt < BUSY_FOR;
+  }
+
   #isBusy(record: MachineRecord, now: number): boolean {
-    return record.busy && now - record.activeAt < BUSY_FOR;
+    return this.#hasAgent(record, now)
+      || (record.setup?.state === 'running' && now - (record.setup.startedAt ?? 0) < SETUP_FOR);
   }
 
   #checkBusy(record: MachineRecord, now: number, asked: Asked): void {
@@ -2001,6 +2156,25 @@ export class Manager {
         });
       case 'changed':
         return new MachinesError('changed', 'Someone just changed this machine.');
+    }
+  }
+
+  /** Says now what no machine would get, and not when someone waits for one. */
+  async #canGive(driver: MachineDriver, { image, sizes }: CustomerSettings): Promise<void> {
+    const missing: Record<string, Wish[]> = {};
+    for (const [name, size] of Object.entries(sizes)) {
+      const cannot = await driver.cannot(image, size).catch(() => {
+        throw new MachinesError('provider_unavailable', 'The provider did not answer. Nothing was saved.');
+      });
+      if (cannot.length > 0) {
+        missing[name] = cannot;
+      }
+    }
+    if (Object.keys(missing).length > 0) {
+      const what = Object.entries(missing).map(([name, wishes]) => `${wishes.join(' and ')} of ${name}`).join(', ');
+      throw new MachinesError('unsupported', `This provider cannot give ${what}. Change it, or leave out what is optional.`, {
+        sizes: missing,
+      });
     }
   }
 

@@ -47,7 +47,8 @@ if (DOCKER_TESTS) {
     return {
       open: () => new DockerDriver({ socketPath: through }),
       image: { kind: 'oci', ref: IMAGE },
-      size: { cpus: 1, memoryGb: 1, diskGb: 1, arch: 'x64' },
+      size: { cpus: 1, memoryGb: 1, diskGb: null, arch: 'x64' },
+      otherUser: 'nobody',
       patience: 10,
       work: {
         leave: async (id) => {

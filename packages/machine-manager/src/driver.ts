@@ -11,7 +11,8 @@ export type MachineState =
 export interface Size {
   cpus: number;
   memoryGb: number;
-  diskGb: number;
+  /** `null`: as much as the provider gives. */
+  diskGb: number | null;
   arch: 'x64' | 'arm64';
 }
 
@@ -73,12 +74,22 @@ export interface DriverDescription {
   idleStop: 'none' | 'can_turn_off' | 'always';
   outboundUdp: 'yes' | 'no' | 'unknown';
   machineIdentity: boolean;
+  /** `run` can be another user of the image, who is given nothing of `boot`. */
+  runsAsOthers: boolean;
   limits: { running?: number; createsPerMinute?: number };
   price: { currency: 'USD'; perHour(size: Size): number; checkedOn: string };
 }
 
+/** A part of a request, for {@link MachineDriver.cannot}. */
+export type Wish = 'image' | 'cpus' | 'memoryGb' | 'diskGb' | 'arch';
+
 export interface MachineDriver {
   describe(): DriverDescription;
+  /**
+   * What of this it cannot give.  `create` refuses the same with `unsupported`,
+   * so that nobody gets less than they asked for without a word.
+   */
+  cannot(image: Image, size: Size): Promise<Wish[]>;
   create(request: CreateRequest): Promise<Machine>;
   /** Never wakes a machine.  Fails with `not_found` when there is none. */
   get(id: string): Promise<Machine>;
@@ -93,8 +104,8 @@ export interface MachineDriver {
   pause?(id: string): Promise<Machine>;
   resume?(id: string, until: Date): Promise<Machine>;
   renew?(id: string, until: Date): Promise<Machine>;
-  /** Runs a program on a running machine, as whoever its agents run as. */
-  run?(id: string, command: readonly string[], seconds: number): Promise<Ran>;
+  /** Runs a program on a running machine, as whoever its agents run as unless `as` says who. */
+  run?(id: string, command: readonly string[], seconds: number, as?: string): Promise<Ran>;
 }
 
 export interface Ran {

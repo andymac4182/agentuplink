@@ -2,6 +2,7 @@
 
 import type { Size } from './driver.ts';
 import type { Checkout } from './git.ts';
+import type { Setup, SetupState } from './setup.ts';
 
 export type State =
   | 'creating' | 'running' | 'pausing' | 'paused' | 'resuming' | 'deleting' | 'deleted' | 'failed';
@@ -95,6 +96,8 @@ export interface MachineRecord {
   /** How far the machine is with its repository.  Absent: it never said. */
   checkout?: Checkout;
   git?: GitAccess;
+  /** What its repository wants to run on it first. */
+  setup?: Setup;
   /** Its customer's own address, which it joins at. */
   origin: string;
   /** What T3 Code calls itself on it.  Absent until it has joined. */
@@ -171,6 +174,8 @@ export interface MachineView {
   branch?: string;
   /** `ready` once the repository is on the machine. */
   checkout?: Checkout;
+  /** What the repository wants to run before anyone works on it.  It waits while `asks`. */
+  setup?: { state: SetupState; command: string; exitCode?: number | null };
   /** For an admin: when it last got access to the repository. */
   gitAccessAt?: string;
   worktrees: { used: number; free: number };
@@ -214,6 +219,10 @@ export function view({ record, version }: Stored, now: number, forAdmin = false)
     repository: record.repository,
     ...(record.branch === undefined ? {} : { branch: record.branch }),
     ...(record.checkout === undefined ? {} : { checkout: record.checkout }),
+    ...(record.setup === undefined ? {} : { setup: {
+      state: record.setup.state, command: record.setup.command,
+      ...(record.setup.exitCode === undefined ? {} : { exitCode: record.setup.exitCode }),
+    } }),
     ...(forAdmin && record.git?.gotAt !== undefined ? { gitAccessAt: iso(record.git.gotAt) } : {}),
     worktrees: { used: 1, free: record.worktrees - 1 },
     ...(record.startedFrom === undefined ? {} : { startedFrom: record.startedFrom }),

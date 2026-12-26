@@ -19,6 +19,8 @@ export interface DriverSetup {
   open(): MachineDriver;
   image: Image;
   size: Size;
+  /** Of the image, beside whoever its agents run as. */
+  otherUser?: string;
   /** Seconds within which the provider does what it says. */
   patience: number;
   /** Leave work on a machine, and look for it. */
@@ -81,6 +83,23 @@ export function driverContract(name: string, prepare: () => Promise<DriverSetup>
       assert.ok(can.images.includes(setup.image.kind));
       assert.ok(can.price.perHour(setup.size) >= 0);
       assert.equal(can.pause !== null, driver.pause !== undefined && driver.resume !== undefined);
+    });
+
+    it('refuses what it cannot give, and says so before', async () => {
+      const { image, size } = setup;
+      assert.deepEqual(await driver.cannot(image, size), []);
+      for (const [wish, more] of [
+        ['cpus', { cpus: 256 }], ['memoryGb', { memoryGb: 2048 }], ['diskGb', { diskGb: 7 }],
+        ['arch', { arch: size.arch === 'x64' ? 'arm64' : 'x64' }],
+      ] as const) {
+        const cannot = await driver.cannot(image, { ...size, ...more });
+        assert.ok(cannot.length === 0 || (cannot.length === 1 && cannot[0] === wish), `${wish}: ${cannot.join()}`);
+        if (cannot.length > 0) {
+          const wanted = request({ size: { ...size, ...more } });
+          await assert.rejects(driver.create(wanted), fails('unsupported'), wish);
+          assert.ok(!(await listAll(driver, owner)).some((it) => it.operationId === wanted.operationId));
+        }
+      }
     });
 
     it('makes one machine for the same request', async () => {
@@ -153,6 +172,24 @@ export function driverContract(name: string, prepare: () => Promise<DriverSetup>
         await until(id, 'paused');
         assert.notEqual((await driver.get(id)).generation, paused.generation, 'nobody could tell that it ran');
       }
+    });
+
+    it('runs one as another user, who hears nothing of what the machine was given', async (t) => {
+      const { otherUser } = setup;
+      if (!driver.describe().runsAsOthers || otherUser === undefined) {
+        t.skip('this provider or image has no other user');
+        return;
+      }
+      const { id } = await driver.create(request());
+      await until(id, 'running');
+      const look = 'id -un; env; cat /proc/self/environ /proc/$PPID/environ /proc/1/environ 2>/dev/null | tr "\\0" "\\n"';
+      const said = await driver.run?.(id, ['sh', '-c', look], 20, otherUser);
+      assert.equal(said?.output.split('\n')[0], otherUser);
+      assert.ok(!said.output.includes(`boot-${run}`));
+      await assert.rejects(async () => {
+        const { exitCode } = await driver.run?.(id, ['true'], 20, 'nobody-has-this-name') ?? { exitCode: 0 };
+        assert.equal(exitCode, 0);
+      });
     });
 
     it('runs a program on a machine', async (t) => {

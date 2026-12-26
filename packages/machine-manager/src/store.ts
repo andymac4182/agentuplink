@@ -63,6 +63,7 @@ export interface SaveLimits {
 }
 
 /** Seconds after the last request of the month. */
+const YES_KEPT = 90 * 24 * 60 * 60;
 const AI_TOKENS_KEPT = 100 * 24 * 60 * 60;
 /** The relay waits longer than this for an answer. */
 const CHANGE_WITHIN_MS = 5000;
@@ -126,6 +127,11 @@ export interface Store {
   due(tenant: string, now: number, most: number): Promise<string[]>;
   /** How many are kept, whatever their state. */
   count(tenant: string): Promise<number>;
+  /** Whether a person said that a command may run on each of their machines, without being asked again. */
+  saidYes(tenant: string, user: string, what: string): Promise<boolean>;
+  sayYes(tenant: string, user: string, what: string, now: number): Promise<void>;
+  /** Without `what`, all that the person ever said yes to. */
+  takeBackYes(tenant: string, user: string, what?: string): Promise<void>;
   forget(tenant: string, stored: Stored): Promise<boolean>;
   bookedMicros(tenant: string, month: string): Promise<number>;
   /** What agents took from AI providers that month, weighed: all of the customer's, and one machine's. */
@@ -433,6 +439,21 @@ export class RedisStore implements Store {
   async addAiTokens(tenant: string, month: string, id: string, tokens: number): Promise<void> {
     const key = this.#key(tenant, 'ai-tokens', month);
     await this.#redis.multi().hIncrBy(key, 'all', tokens).hIncrBy(key, id, tokens).expire(key, AI_TOKENS_KEPT).exec();
+  }
+
+  async saidYes(tenant: string, user: string, what: string): Promise<boolean> {
+    const said = await this.#redis.hGet(this.#key(tenant, 'setup-yes', user), what);
+    return said !== null && said !== undefined;
+  }
+
+  async sayYes(tenant: string, user: string, what: string, now: number): Promise<void> {
+    const key = this.#key(tenant, 'setup-yes', user);
+    await this.#redis.multi().hSet(key, what, String(now)).expire(key, YES_KEPT).exec();
+  }
+
+  async takeBackYes(tenant: string, user: string, what?: string): Promise<void> {
+    const key = this.#key(tenant, 'setup-yes', user);
+    await (what === undefined ? this.#redis.del(key) : this.#redis.hDel(key, what));
   }
 
   async unknown(tenant: string): Promise<Unknown[]> {

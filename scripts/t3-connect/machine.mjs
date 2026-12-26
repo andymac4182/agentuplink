@@ -146,7 +146,7 @@ try {
   await ann.ok("PUT", "/v1/machine-provider", { driver: "docker" });
   await ann.ok("PUT", "/v1/machine-settings", {
     image: { kind: "oci", ref: image },
-    sizes: { standard: { cpus: 2, memoryGb: 4, diskGb: 20 } },
+    sizes: { standard: { cpus: 2, memoryGb: 4 } },
     repositories: ["github.com/example/*"],
   });
   await ann.ok("PUT", "/v1/machine-github", { clientId: github.clientId, privateKey: github.privateKey });

@@ -100,7 +100,7 @@ it('several people have 30 machines each, and lose none to a crash', { skip, tim
   await ask('admin', 'PUT', '/v1/machine-provider', { driver: 'docker' });
   await ask('admin', 'PUT', '/v1/machine-settings', {
     image: { kind: 'oci', ref: IMAGE },
-    sizes: { small: { cpus: 1, memoryGb: 1, diskGb: 1 } },
+    sizes: { small: { cpus: 1, memoryGb: 1 } },
     repositories: ['github.com/example/app'],
   });
 

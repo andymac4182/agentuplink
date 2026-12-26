@@ -25,7 +25,7 @@ export interface CustomerSettings {
 }
 
 export const DEFAULTS: Omit<CustomerSettings, 'image'> = {
-  sizes: { standard: { cpus: 4, memoryGb: 8, diskGb: 20, arch: 'x64' } },
+  sizes: { standard: { cpus: 4, memoryGb: 8, diskGb: null, arch: 'x64' } },
   repositories: [],
   worktreesPerMachine: 1,
   limits: {
@@ -95,7 +95,7 @@ function sizeOf(value: unknown, name: string): Size {
   return {
     cpus: whole(given['cpus'], `cpus of size ${name}`, 1, 256),
     memoryGb: whole(given['memoryGb'], `memoryGb of size ${name}`, 1, 2048),
-    diskGb: whole(given['diskGb'], `diskGb of size ${name}`, 1, 16_384),
+    diskGb: (given['diskGb'] ?? null) === null ? null : whole(given['diskGb'], `diskGb of size ${name}`, 1, 16_384),
     arch,
   };
 }

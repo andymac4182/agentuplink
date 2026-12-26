@@ -1001,6 +1001,30 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     await assert.rejects(w.manager.removeProvider(admin), refused('machines_exist', { machines: 1 }));
   });
 
+  it('says which size a provider cannot give, before anyone waits for a machine', async (t) => {
+    const w = await world(t);
+    const admin = w.admin();
+    const sizes = { small: { cpus: 1, memoryGb: 1 }, big: { cpus: 8, memoryGb: 16, diskGb: 100 } };
+    const unable = (error: unknown): boolean => {
+      assert.ok(error instanceof MachinesError);
+      assert.deepEqual([error.code, error.details], ['unsupported', { sizes: { big: ['diskGb'] } }]);
+      return true;
+    };
+    await w.manager.changeSettings(admin, { ...SETTINGS, sizes });
+    // The provider turns out to be less, as when its owner moves it to another computer.
+    w.provider.cannot = (_, { diskGb }) => (diskGb === null ? [] : ['diskGb']);
+    await assert.rejects(w.manager.changeSettings(admin, { ...SETTINGS, sizes, idleMinutes: 77 }), unable);
+    await assert.rejects(w.manager.changeProvider(admin, { driver: 'fake', key: 'good' }), unable);
+    assert.equal((await w.store.customer('acme')).settings?.idleMinutes, 30);
+    const { id } = await w.start(w.person('ann'), { size: 'big' });
+    await w.after(1000);
+    const failed = await w.one(w.person('ann'), id);
+    assert.deepEqual([failed.state, failed.reason], ['failed', 'provider_refused']);
+    assert.equal(w.provider.held.size, 0);
+    const { big: _, ...rest } = sizes;
+    await w.manager.changeSettings(admin, { ...SETTINGS, sizes: rest });
+  });
+
   it('loses nothing that one admin writes while another one does', async (t) => {
     const w = await world(t);
     const admin = w.admin();

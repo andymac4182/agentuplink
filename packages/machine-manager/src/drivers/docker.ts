@@ -11,8 +11,8 @@
 import { request as httpRequest } from 'node:http';
 
 import {
-  type CreateRequest, type DriverDescription, DriverError, MAX_OUTPUT_BYTES, type Machine, type MachineDriver,
-  type MachinePage, type MachineState, type Ran, type Size, checkCreate,
+  type CreateRequest, type DriverDescription, DriverError, type Image, MAX_OUTPUT_BYTES, type Machine,
+  type MachineDriver, type MachinePage, type MachineState, type Ran, type Size, type Wish, checkCreate,
 } from '../driver.ts';
 
 const API = '/v1.44';
@@ -108,6 +108,14 @@ function stateOf(status: string): MachineState {
   }
 }
 
+interface Info {
+  Architecture: string;
+  NCPU: number;
+  MemTotal: number;
+  Driver: string;
+  DriverStatus?: [string, string][] | null;
+}
+
 function messageOf(body: string): string {
   try {
     const { message } = JSON.parse(body) as { message?: unknown };
@@ -159,15 +167,35 @@ export class DockerDriver implements MachineDriver {
       idleStop: 'none',
       outboundUdp: 'yes',
       machineIdentity: false,
+      runsAsOthers: true,
       limits: {},
       price: { currency: 'USD', perHour: () => 0, checkedOn: '2026-12-26' },
     };
   }
 
+  async cannot(image: Image, size: Size): Promise<Wish[]> {
+    const reply = await this.#call('GET', '/info');
+    if (reply.status !== 200) {
+      throw this.#failure(reply);
+    }
+    const { Architecture, NCPU, MemTotal, Driver, DriverStatus } = JSON.parse(reply.body) as Info;
+    // Some of the other ways to store files take a size and then do not hold to it.
+    const isDiskHeld = ['btrfs', 'zfs', 'devicemapper'].includes(Driver)
+      || (Driver === 'overlay2' && (DriverStatus ?? []).some(([name, value]) => name === 'Backing Filesystem' && value === 'xfs'));
+    return [
+      ...(image.kind === 'oci' ? [] : ['image' as const]),
+      ...(size.cpus <= NCPU ? [] : ['cpus' as const]),
+      ...(size.memoryGb * 1024 ** 3 <= MemTotal ? [] : ['memoryGb' as const]),
+      ...(size.diskGb === null || isDiskHeld ? [] : ['diskGb' as const]),
+      ...((size.arch === 'arm64') === /^(?:aarch64|arm64)/u.test(Architecture) ? [] : ['arch' as const]),
+    ];
+  }
+
   async create(request: CreateRequest): Promise<Machine> {
     checkCreate(request);
-    if (request.image.kind !== 'oci') {
-      throw new DriverError('unsupported', 'Docker takes only oci images');
+    const cannot = await this.cannot(request.image, request.size);
+    if (cannot.length > 0) {
+      throw new DriverError('unsupported', `This Docker cannot give ${cannot.join(' and ')}`);
     }
     const command = await this.#commandOf(request.image.ref);
     const memory = Math.round(request.size.memoryGb * 1024 ** 3);
@@ -186,6 +214,7 @@ export class DockerDriver implements MachineDriver {
         MemorySwap: memory,
         PidsLimit: 4096,
         SecurityOpt: ['no-new-privileges:true'],
+        ...(request.size.diskGb === null ? {} : { StorageOpt: { size: `${request.size.diskGb}G` } }),
         ...(this.#network === undefined ? {} : { NetworkMode: this.#network }),
       },
     });
@@ -273,10 +302,12 @@ export class DockerDriver implements MachineDriver {
     return { ...this.#machine(found), endsAt: until };
   }
 
-  async run(id: string, command: readonly string[], seconds: number): Promise<Ran> {
+  async run(id: string, command: readonly string[], seconds: number, as?: string): Promise<Ran> {
     const found = await this.#inspect(id);
     const made = await this.#call('POST', `/containers/${found.Id}/exec`, {
       AttachStdout: true, Cmd: ['timeout', '-s', 'KILL', String(seconds), ...command],
+      // Every program that Docker starts has the container's environment.
+      ...(as === undefined ? {} : { User: as, Env: ['AGENTUPLINK_BOOT='] }),
     });
     if (made.status !== 201) {
       throw this.#failure(made);
