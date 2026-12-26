@@ -1,0 +1,9 @@
+[package]
+name = "hard-machine"
+version = "0.0.0"
+edition = "2024"
+[workspace]
+[dependencies]
+tunnel-sealed = { path = "../../../../../main/crates/tunnel-sealed" }
+tunnel-connector = { path = "../../../../../main/crates/tunnel-connector" }
+tokio = { version = "1", features = ["full"] }
