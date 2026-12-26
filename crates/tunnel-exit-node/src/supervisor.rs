@@ -3867,6 +3867,12 @@ mod tests {
         };
         assert_eq!([true, true, true].map(&mut attempts), [1, 1, 1]);
         assert_eq!([false, false, true].map(&mut attempts), [2, 3, 1]);
+        // The loop tells the two by the message of the error.
+        for scope in [crate::RELAY_STOPPING_SCOPE, crate::RELAY_LET_GO_SCOPE] {
+            let detail = "control socket closed".to_owned();
+            let error = SupervisorError::from_client(ClientError::Transport { scope, detail });
+            assert!(error.message.contains(scope), "{}", error.message);
+        }
         // One that was let go comes back at once, if it comes back at all.
         let delay = std::time::Duration::from_secs(1);
         let let_go = ReconnectDecision::Retry { attempt: 1, delay }.at_once(u64::MAX);

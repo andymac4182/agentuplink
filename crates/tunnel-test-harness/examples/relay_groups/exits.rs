@@ -576,7 +576,7 @@ impl Exit {
                         let mut readiness = handle.readiness();
                         let end = tokio::select! {
                             () = stop.cancelled() => String::new(),
-                            end = readiness.wait_for(|state| !state.is_ready()) => {
+                            end = readiness.wait_for(is_closed) => {
                                 end.map_or(String::new(), |end| format!("{:?}", *end))
                             }
                         };
@@ -637,4 +637,8 @@ impl Exit {
             }
         }
     }
+}
+
+fn is_closed(state: &tunnel_exit_node::Readiness) -> bool {
+    matches!(state, tunnel_exit_node::Readiness::Closed { .. })
 }
