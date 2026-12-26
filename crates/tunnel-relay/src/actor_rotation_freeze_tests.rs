@@ -147,6 +147,7 @@ fn fixture_stream(
         late_response_records: 0,
         send_bytes: 0,
         receive_bytes: 0,
+        opened_at: Instant::now(),
         authorized_until: Some(Instant::now() + StdDuration::from_secs(60)),
         consumer_expires_at,
         challenge_id: None,

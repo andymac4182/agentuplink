@@ -4566,6 +4566,7 @@ struct M2Stream {
     late_response_records: u64,
     send_bytes: usize,
     receive_bytes: usize,
+    opened_at: Instant,
     authorized_until: Option<Instant>,
     consumer_expires_at: chrono::DateTime<Utc>,
     challenge_id: Option<String>,
@@ -10865,6 +10866,7 @@ impl RelayActor {
                 late_response_records: 0,
                 send_bytes: 0,
                 receive_bytes: 0,
+                opened_at: Instant::now(),
                 authorized_until: None,
                 consumer_expires_at,
                 challenge_id: None,
@@ -22637,7 +22639,8 @@ impl RelayActor {
         }
     }
 
-    /// While Redis is silent, end what goes on without its word (M6-C906).
+    /// While Redis is silent, or gives this session's check no answer, end
+    /// what goes on without its word (M6-C906).
     ///
     /// The exit asks for a new permission long before the last one ends, and
     /// the relay refuses it when Redis does not answer. That leaves a device
@@ -22645,7 +22648,9 @@ impl RelayActor {
     /// answers, since the session's own check or the change number then ends
     /// a revoked device; without an answer, nothing else would.
     fn end_streams_without_permission(&mut self, key: &SessionKey, now: Instant, held: bool) {
-        if !self.device_watch.is_silent(now) {
+        // A session can be held while the change number still answers, if only
+        // the connection of its check hangs.
+        if !held && !self.device_watch.is_silent(now) {
             return;
         }
         let Some(session) = self.session_for(key) else {
@@ -22658,7 +22663,12 @@ impl RelayActor {
                 !stream.terminal
                     && stream
                         .authorized_until
-                        .map_or(held, |end| now >= end + PERMISSION_GRACE)
+                        // One that never had any, in a session that a rotation
+                        // keeps from being held, gets as long as one lasts.
+                        .map_or(
+                            held || now >= stream.opened_at + AUTHORIZATION_LIFETIME,
+                            |end| now >= end + PERMISSION_GRACE,
+                        )
             })
             .map(|(stream_id, stream)| (*stream_id, stream.operation_id.clone()))
             .collect();
@@ -26552,6 +26562,7 @@ mod stream_identity_tests {
                     late_response_records: 0,
                     send_bytes: 0,
                     receive_bytes: 0,
+                    opened_at: std::time::Instant::now(),
                     authorized_until: None,
                     consumer_expires_at: now + Duration::minutes(1),
                     challenge_id: None,
@@ -26710,6 +26721,7 @@ mod stream_identity_tests {
                     late_response_records: 0,
                     send_bytes: 0,
                     receive_bytes: 0,
+                    opened_at: std::time::Instant::now(),
                     authorized_until: Some(
                         std::time::Instant::now() + std::time::Duration::from_secs(60),
                     ),

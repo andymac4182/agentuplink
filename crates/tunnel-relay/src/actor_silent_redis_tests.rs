@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use super::*;
 use crate::actor::{
-    AUTHORITY_UNAVAILABLE, Command, MaintenanceAuthorityCategory, MaintenanceAuthorityFailure,
-    MaintenanceAuthorityOperation,
+    AUTHORITY_UNAVAILABLE, AUTHORIZATION_LIFETIME, Command, MaintenanceAuthorityCategory,
+    MaintenanceAuthorityFailure, MaintenanceAuthorityOperation,
 };
 use tunnel_catalog::{DeviceChangeMark, DeviceChanges};
 
@@ -187,6 +187,46 @@ async fn a_stream_without_any_permission_ends_with_the_hold() {
     fixture.actor.tick().await;
     assert!(fixture.ended(1));
     assert!(fixture.held_until().is_some());
+}
+
+/// Only the connection of the device's own check hangs: the change number is
+/// answered all along, so nothing else notices the silence.
+#[tokio::test]
+async fn a_held_session_ends_its_streams_while_the_number_still_answers() {
+    let mut fixture = HttpFixture::new(2).await;
+    fixture.redis_answered(SECOND * 2);
+    fixture.check_is_unanswered().await;
+    assert!(fixture.held_until().is_some());
+    fixture.permit(1, Some(ago(SECOND)));
+    fixture.permit(2, Some(Instant::now() + SECOND));
+    fixture.redis_answered(SECOND / 10);
+    fixture.actor.tick().await;
+    assert_eq!([1, 2].map(|stream| fixture.ended(stream)), [true, false]);
+    assert!(fixture.held_until().is_some());
+}
+
+/// A rotation keeps the session from being held, and a device that sends on
+/// without asking for a permission has none that could run out.
+#[tokio::test]
+async fn a_stream_without_any_permission_ends_in_a_rotation_too() {
+    let mut fixture = HttpFixture::new(2).await;
+    fixture.redis_answered(SECOND * 2);
+    let mut rotation = fixture.idle_rotation();
+    rotation.attempt = Some(fixture.next_attempt());
+    let session = fixture.actor.session_mut(&fixture.key).unwrap();
+    session.rotation = Some(rotation);
+    for (stream, opened) in [
+        (1, AUTHORIZATION_LIFETIME + SECOND / 10),
+        (2, AUTHORIZATION_LIFETIME - SECOND),
+    ] {
+        fixture.permit(stream, None);
+        let session = fixture.actor.session_mut(&fixture.key).unwrap();
+        session.streams.get_mut(&stream).unwrap().opened_at = ago(opened);
+    }
+    fixture.check_is_unanswered().await;
+    assert!(fixture.held_until().is_none());
+    fixture.actor.tick().await;
+    assert_eq!([1, 2].map(|stream| fixture.ended(stream)), [true, false]);
 }
 
 /// Without a number nothing would end the streams, so the session ends.
