@@ -98,15 +98,27 @@ const PAYLOAD: &[u8] = b"configured-spki-replacement-request-body";
 #[tokio::test]
 #[ignore = "requires TEST_REDIS_URL; run explicitly as the configured dynamic SPKI replacement gate"]
 async fn m7_configured_relay_replaces_peer_spki_without_restart() {
-    run_spki_replacement_gate()
+    run_spki_replacement_gate(false)
         .await
         .expect("configured dynamic SPKI replacement gate");
 }
 
+/// M7-C243: the same where relay A tolerates a lost peer, as it does unless
+/// told otherwise.  It stays ready throughout, and the retired key gets it
+/// nothing more than in the strict run.
 #[cfg(unix)]
-async fn run_spki_replacement_gate() -> Result<()> {
+#[tokio::test]
+#[ignore = "requires TEST_REDIS_URL; run explicitly as the configured dynamic SPKI replacement gate"]
+async fn m7_configured_relay_serves_on_while_a_peer_spki_is_replaced() {
+    run_spki_replacement_gate(true)
+        .await
+        .expect("configured dynamic SPKI replacement gate, serving on");
+}
+
+#[cfg(unix)]
+async fn run_spki_replacement_gate(serves_on: bool) -> Result<()> {
     let deadline = Instant::now() + TEST_DEADLINE;
-    let mut fixture = create_fixture().await?;
+    let mut fixture = create_fixture(serves_on).await?;
     let result = fixture.exercise(deadline).await;
     let cleanup = fixture.cleanup().await;
     match (result, cleanup) {
@@ -321,6 +333,7 @@ struct SpkiReplacementEvidence {
     old_cert_during_overlap: PeerProbeOutcome,
     overlap_readiness_samples: usize,
     overlap_readiness_unready_samples: usize,
+    serves_on: bool,
     a_unready_after_b_old_stopped: bool,
     stale_record_publish_refused: bool,
     old_cert_after_overlap: PeerProbeOutcome,
@@ -398,7 +411,7 @@ impl SpkiReplacementEvidence {
         if self.overlap_readiness_samples == 0 || self.overlap_readiness_unready_samples != 0 {
             bail!("relay A readiness did not stay ready through the overlap");
         }
-        if !self.a_unready_after_b_old_stopped {
+        if self.a_unready_after_b_old_stopped == self.serves_on {
             bail!("relay A readiness did not reflect the retired relay B route");
         }
         if !self.stale_record_publish_refused {
@@ -410,7 +423,7 @@ impl SpkiReplacementEvidence {
         if !self.new_cert_after_overlap.accepted() {
             bail!("relay A rejected the replacement certificate after the overlap ended");
         }
-        if !self.a_unready_after_pin_retired {
+        if self.a_unready_after_pin_retired == self.serves_on {
             bail!("relay A readiness did not reflect the retired peer pin");
         }
         if !self.retired_owner_released {
@@ -428,7 +441,13 @@ impl SpkiReplacementEvidence {
             || !matches!(
                 self.retired_route.code.as_str(),
                 "PEER_UNTRUSTED" | "CLUSTER_UNREADY"
-            )
+            ) && !(self.serves_on
+                // Not stopped by readiness, the request gets as far as the
+                // owner lookup: the retired relay is gone or gave B up.
+                && matches!(
+                    self.retired_route.code.as_str(),
+                    "PEER_UNAVAILABLE" | "DEVICE_OFFLINE"
+                ))
         {
             bail!(
                 "the retired peer route did not return a typed pre-dispatch failure: status={} code={} execution={}",
@@ -607,6 +626,8 @@ impl PartialFixture {
 }
 
 struct SpkiReplacementFixture {
+    /// Whether a relay stays ready without its peer.
+    serves_on: bool,
     _files: FixtureFiles,
     catalog: Option<RedisCatalog>,
     redis_proxies: Vec<RedisTlsProxy>,
@@ -647,14 +668,14 @@ struct SpkiReplacementFixture {
     diagnostics: Vec<(String, String)>,
 }
 
-async fn create_fixture() -> Result<SpkiReplacementFixture> {
+async fn create_fixture(serves_on: bool) -> Result<SpkiReplacementFixture> {
     let files = FixtureFiles::new()?;
     let mut partial = PartialFixture {
         catalog: None,
         redis_proxies: Vec::new(),
         checkpoint: None,
     };
-    let result = create_fixture_inner(files, &mut partial).await;
+    let result = create_fixture_inner(files, &mut partial, serves_on).await;
     if result.is_err() {
         let _ = partial.cleanup().await;
     }
@@ -664,6 +685,7 @@ async fn create_fixture() -> Result<SpkiReplacementFixture> {
 async fn create_fixture_inner(
     files: FixtureFiles,
     partial: &mut PartialFixture,
+    serves_on: bool,
 ) -> Result<SpkiReplacementFixture> {
     let relay_binary = relay_binary_path()?;
     let upstream_url = env::var("TEST_REDIS_URL").map_err(|_| HarnessError::MissingRedisUrl {
@@ -931,7 +953,12 @@ async fn create_fixture_inner(
             checkpoint_endpoint: &checkpoint_endpoint,
             node_id,
         };
-        with_fast_refresh(&config.render(), &allowed_peer_ports)
+        let config = if serves_on {
+            config.render()
+        } else {
+            config.render_strict()
+        };
+        with_fast_refresh(&config, &allowed_peer_ports)
     };
     let a_config = files.write(
         "relay-a.toml",
@@ -991,6 +1018,7 @@ async fn create_fixture_inner(
     )?;
     let client_token = oidc.issue(&consumer.name)?;
     Ok(SpkiReplacementFixture {
+        serves_on,
         _files: files,
         catalog: partial.catalog.take(),
         redis_proxies: std::mem::take(&mut partial.redis_proxies),
@@ -1693,17 +1721,17 @@ impl SpkiReplacementFixture {
         // A's readiness reflects the pin transition itself: the route to the
         // still-running relay B is withdrawn because its certificate is no
         // longer approved, not because the process died.
-        self.wait_for_a_readiness(false, "pin retired", deadline)
+        self.wait_for_a_readiness(self.serves_on, "pin retired", deadline)
             .await?;
-        let a_unready_after_pin_retired = true;
+        let a_unready_after_pin_retired = !self.serves_on;
         // The retired relay must surrender the device it owns rather than keep
         // serving behind a key the signed record no longer approves.
         let retired_owner_released = self.wait_for_owner_released(deadline).await?;
         let retired_relay_closed_device_session = self.stop_closed_device("overlap").await?;
         self.stop_slot("relay-b-old").await?;
-        self.wait_for_a_readiness(false, "relay-b-old stopped", deadline)
+        self.wait_for_a_readiness(self.serves_on, "relay-b-old stopped", deadline)
             .await?;
-        let a_unready_after_b_old_stopped = true;
+        let a_unready_after_b_old_stopped = !self.serves_on;
 
         // Phase 4: an impostor presenting the retired certificate at B's
         // endpoint.  A dials it for its readiness probe, fails the pin check
@@ -1893,6 +1921,7 @@ impl SpkiReplacementFixture {
             old_cert_during_overlap,
             overlap_readiness_samples,
             overlap_readiness_unready_samples,
+            serves_on: self.serves_on,
             a_unready_after_b_old_stopped,
             stale_record_publish_refused,
             old_cert_after_overlap,
@@ -2636,9 +2665,10 @@ fn replacement_canary_response(status: u16, body: &[u8]) -> Result<bool> {
         && let Ok(wire) = &wire
         && wire.execution == "not_dispatched"
         // M6-C147: `DEVICE_OFFLINE` while the device has no live owner yet.
+        // M7-C243: `PEER_UNAVAILABLE` from a relay that serves on without B.
         && matches!(
             wire.code.as_str(),
-            "CLUSTER_UNREADY" | "PEER_UNTRUSTED" | "DEVICE_OFFLINE"
+            "CLUSTER_UNREADY" | "PEER_UNTRUSTED" | "DEVICE_OFFLINE" | "PEER_UNAVAILABLE"
         )
     {
         return Ok(false);

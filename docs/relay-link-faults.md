@@ -30,6 +30,8 @@ A relay used to refuse everything as soon as one running relay did not answer. T
 | --- | --- |
 | A relay is cut off from both others, but not from Redis, for 25 s | it stops within 2 s, the others serve on, its exits stay its own |
 | Two relays are cut off from each other for 20 s | each serves its own exits and refuses calls for the other's |
+| Two relays, both alive, cannot reach each other: both ways, one way, or in turns every few seconds. Copies of two machines ask both relays at once, and five machines are revoked in the middle | each copied machine keeps the relay that owned it, its copy at the other never gets in, and no revoked machine is served again |
+| The same, and one of the two also loses Redis, or freezes, for 38 s | the copy at the other relay gets in when the lease has ended, and the first one is not served again when its relay comes back |
 | A relay is cut off from Redis, but not from the others, for 45 s | it can authorize nothing and serves nothing from the start, and says so after 6 s; its exits are at the others after 25 to 28 s, and no other call failed |
 | A relay and two of its machines freeze for 40 to 45 s, copies of the machines connect elsewhere, then all wake up | the woken relay served none of these machines' calls, and the copies kept them |
 | The same, with Redis cut off when it wakes | the same |
@@ -37,7 +39,7 @@ A relay used to refuse everything as soon as one running relay did not answer. T
 | Six machines are revoked while a relay is cut off from the others, or from Redis | no call was served for any of them after the revocation |
 | A relay comes back with a new key, or at a new address with a new key, during the cut, after its machines moved | it serves only what it owns then, and the others stay ready throughout |
 
-In none of the 25 runs, about 185,000 served calls, did an exit serve a call that came through a relay that was not its owner. No call was served twice, and none that was served was reported as not sent. Three things see to that, and none of them asks whether a peer answers:
+In none of the 33 runs, about 241,000 served calls, did an exit serve a call that came through a relay that was not its owner. No call was served twice, and none that was served was reported as not sent. Three things see to that, and none of them asks whether a peer answers:
 
 - Redis holds one owner for each exit. Every write compares the whole owner token, so a relay that lost an exit cannot renew it.
 - Every call is authorized in Redis, which also names the owner, before it is sent to an exit. A relay without Redis sends none.
@@ -55,8 +57,8 @@ So the rule protected nothing that these do not. It did keep callers away from a
 The log names the bad link, once when it stops and once when it works again:
 
 ```text
-WARN the link to a relay peer does not work node_id=relay-b peer_endpoint=10.0.1.7:9443 error=peer stopped answering
-INFO the link to a relay peer works again node_id=relay-b peer_endpoint=10.0.1.7:9443
+WARN the link to a relay peer does not work node_id=relay-b error=peer stopped answering
+INFO the link to a relay peer works again node_id=relay-b
 ```
 
 ## Loss on near links
