@@ -13,7 +13,8 @@ ms, BBR made four downloads together 42 to 59 times as fast between relays and 8
 to 14 times from an exit. **It stays off by default, because it takes nearly
 all of a shared link:** over HTTP/3 it left [other connections beside
 it](#bbr-beside-other-traffic) about 1%, also on a link that loses nothing itself.
-How to turn it on:
+What a sender could do that
+leaves others their share is in [sending fairly](sending-fairly-with-loss.md). How to turn BBR on:
 [relays](relay-mesh-http.md#choose-one) and
 [exits](device-transports.md#choose-the-http3-congestion-controller).
 
