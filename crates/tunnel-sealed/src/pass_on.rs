@@ -5,7 +5,10 @@ use http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, header,
 };
 use http_body_util::{BodyExt, Empty, combinators::BoxBody};
-use hyper::{body::Incoming, ext::Protocol};
+use hyper::{
+    body::{Body as _, Incoming},
+    ext::Protocol,
+};
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::{TokioExecutor, TokioIo, TokioTimer},
@@ -17,9 +20,13 @@ use tokio_util::{
 };
 use tunnel_connector::LoopbackOrigin;
 
-use crate::link::Io;
+use crate::{
+    link::Io,
+    packed::{self, Pack, Unpack},
+};
 
-pub(crate) type Body = BoxBody<Bytes, hyper::Error>;
+pub(crate) type Body = BoxBody<Bytes, Failure>;
+type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 /// Less than services commonly keep one, and beside the service a close is
 /// seen at once.
@@ -67,6 +74,8 @@ pub(crate) struct Service {
     origin: LoopbackOrigin,
     /// The machine's public name.
     host: HeaderValue,
+    /// The app can unpack bodies.
+    packs: bool,
     /// The WebSockets of this connection, which end with it.
     bridges: TaskTracker,
     ended: CancellationToken,
@@ -74,6 +83,10 @@ pub(crate) struct Service {
 
 pub(crate) fn nothing() -> Body {
     Empty::new().map_err(|never| match never {}).boxed()
+}
+
+fn boxed(body: Incoming) -> Body {
+    body.map_err(Into::into).boxed()
 }
 
 fn plain(status: StatusCode) -> Response<Body> {
@@ -124,7 +137,7 @@ async fn carry(here: impl Io, there: impl Io) {
 }
 
 impl Service {
-    pub(crate) fn new(origin: LoopbackOrigin, host: HeaderValue) -> Self {
+    pub(crate) fn new(origin: LoopbackOrigin, host: HeaderValue, packs: bool) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
         connector.set_connect_timeout(Some(std::time::Duration::from_secs(5)));
@@ -136,6 +149,7 @@ impl Service {
             client,
             origin,
             host,
+            packs,
             bridges: TaskTracker::new(),
             ended: CancellationToken::new(),
         }
@@ -208,19 +222,45 @@ impl Service {
             return plain(StatusCode::BAD_REQUEST);
         };
         let asked = request.uri().clone();
+        let Ok(packed) = packed::unmark(request.headers_mut()) else {
+            return plain(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        };
         self.mark(&asked, request.headers_mut());
         if websocket {
             return self.websocket(uri, request).await;
         }
         *request.uri_mut() = uri;
         *request.version_mut() = http::Version::HTTP_11;
-        match self.client.request(request.map(BodyExt::boxed)).await {
-            Ok(mut answer) => {
-                clean(answer.headers_mut());
-                answer.map(BodyExt::boxed)
-            }
-            Err(_) => plain(StatusCode::BAD_GATEWAY),
+        let method = request.method().clone();
+        let (head, body) = request.into_parts();
+        let body = if packed {
+            let Ok(body) = Unpack::new(body) else {
+                return plain(StatusCode::SERVICE_UNAVAILABLE);
+            };
+            body.boxed()
+        } else {
+            boxed(body)
+        };
+        let Ok(mut answer) = self.client.request(Request::from_parts(head, body)).await else {
+            return plain(StatusCode::BAD_GATEWAY);
+        };
+        clean(answer.headers_mut());
+        // Only this end says that.
+        if packed::unmark(answer.headers_mut()).unwrap_or(true) {
+            return plain(StatusCode::BAD_GATEWAY);
         }
+        let (mut head, body) = answer.into_parts();
+        let packs = self.packs
+            && !body.is_end_stream()
+            && packed::packs_answer(&method, asked.path(), head.status, &head.headers);
+        if !packs {
+            return Response::from_parts(head, boxed(body));
+        }
+        let Ok(body) = Pack::new(body) else {
+            return plain(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        packed::mark(&mut head.headers);
+        Response::from_parts(head, body.boxed())
     }
 
     /// RFC 8441 from the app, RFC 6455 to the service, and the same frames
@@ -249,7 +289,7 @@ impl Service {
         };
         if answer.status() != StatusCode::SWITCHING_PROTOCOLS {
             clean(answer.headers_mut());
-            return answer.map(BodyExt::boxed);
+            return answer.map(boxed);
         }
         let there = hyper::upgrade::on(&mut answer);
         let here = hyper::upgrade::on(&mut request);

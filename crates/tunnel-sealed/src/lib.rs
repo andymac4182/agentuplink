@@ -19,6 +19,7 @@ pub mod app;
 mod invite;
 pub mod link;
 mod machine;
+mod packed;
 mod pass_on;
 mod room;
 mod store;
@@ -88,14 +89,30 @@ struct Hello {
     /// What people call the app's device.  Only read with an invite.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+    /// The app can unpack bodies ([`packed`]).
+    #[serde(default)]
+    zstd: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(tag = "answer", rename_all = "snake_case")]
 enum Answer {
-    Welcome,
-    Refused { why: Refusal },
+    Welcome {
+        /// The machine can unpack bodies ([`packed`]).
+        #[serde(default)]
+        zstd: bool,
+    },
+    Refused {
+        why: Refusal,
+    },
 }
+
+/// An app may send how its TLS begins with its request for the WebSocket, as
+/// base64url, which saves a round trip.  A machine that read it says so in the
+/// same header, and otherwise the app sends it again as its first message.
+/// Anyone can read it there, as anywhere else.
+const FIRST: &str = "x-sealed-hello";
+const FIRST_READ: &str = "read";
 
 /// Why a machine lets an app no further.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]

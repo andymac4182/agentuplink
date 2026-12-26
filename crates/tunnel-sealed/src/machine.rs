@@ -9,12 +9,16 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rcgen::PublicKeyData;
 use rustls::pki_types::PrivatePkcs8KeyDer;
-use tokio::{io::AsyncWriteExt, time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    time::timeout,
+};
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
+use tokio_tungstenite::tungstenite::handshake;
 use tunnel_connector::LoopbackOrigin;
 
 use crate::{
-    ALPN, Answer, Approved, EXPORTER, Fingerprint, Hello, Refusal, Store,
+    ALPN, Answer, Approved, EXPORTER, FIRST, FIRST_READ, Fingerprint, Hello, Refusal, Store,
     link::{self, Io},
     pass_on::Service,
     provider, read_frame,
@@ -35,6 +39,12 @@ const ASK_IF_THERE: Duration = Duration::from_secs(60);
 const STREAM_WINDOW: u32 = 8 << 20;
 const CONNECTION_WINDOW: u32 = 16 << 20;
 const STREAMS: u32 = 256;
+
+/// How an app's TLS begins, from the header of its request.
+fn read_first(header: &HeaderValue) -> Option<Vec<u8>> {
+    let first = URL_SAFE_NO_PAD.decode(header).ok()?;
+    (first.first() == Some(&0x16)).then_some(first)
+}
 
 /// How a connection ended.
 #[derive(Debug)]
@@ -131,13 +141,30 @@ impl Machine {
     /// [`crate::PATH`].
     pub async fn serve_websocket(&self, io: impl Io + 'static, hostname: &str) -> Ended {
         let guest = self.room.enter();
-        let accepting = tokio_tungstenite::accept_async_with_config(io, Some(link::limits()));
+        let mut first = Vec::new();
+        let accepting = tokio_tungstenite::accept_hdr_async_with_config(
+            io,
+            |request: &handshake::server::Request, mut answer: handshake::server::Response| {
+                if let Some(read) = request.headers().get(FIRST).and_then(read_first) {
+                    first = read;
+                    let said = HeaderValue::from_static(FIRST_READ);
+                    answer.headers_mut().insert(FIRST, said);
+                }
+                Ok(answer)
+            },
+            Some(link::limits()),
+        );
         let accepted = tokio::select! {
             () = guest.has_to_leave() => return Ended::Crowded,
             accepted = timeout(STEP, accepting) => accepted,
         };
         match accepted {
-            Ok(Ok(socket)) => self.serve(link::stream(socket), hostname, &guest).await,
+            Ok(Ok(socket)) => {
+                let (read, write) = tokio::io::split(link::stream(socket));
+                let read = io::Cursor::new(first).chain(read);
+                let io = tokio::io::join(read, write);
+                self.serve(io, hostname, &guest).await
+            }
             Ok(Err(error)) => Ended::Failed(io::Error::other(error)),
             Err(_) => Ended::Failed(io::ErrorKind::TimedOut.into()),
         }
@@ -154,7 +181,7 @@ impl Machine {
             () = guest.has_to_leave() => return Ended::Crowded,
             let_in = self.let_in(io) => let_in,
         };
-        let (tls, app) = match let_in {
+        let (tls, app, unpacks) = match let_in {
             Ok(found) => found,
             Err(ended) => return ended,
         };
@@ -162,7 +189,7 @@ impl Machine {
         let Ok(host) = HeaderValue::try_from(hostname) else {
             return Ended::Failed(io::ErrorKind::InvalidInput.into());
         };
-        let service = Service::new(self.origin, host);
+        let service = Service::new(self.origin, host, unpacks);
         let _guard = service.guard();
         let mut http = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
         http.timer(TokioTimer::new())
@@ -207,7 +234,10 @@ impl Machine {
     }
 
     /// TLS, and an app that proves a key this machine approved.
-    async fn let_in<S: Io + 'static>(&self, io: S) -> Result<(TlsStream<S>, Fingerprint), Ended> {
+    async fn let_in<S: Io + 'static>(
+        &self,
+        io: S,
+    ) -> Result<(TlsStream<S>, Fingerprint, bool), Ended> {
         let in_time = |_| Ended::Failed(io::ErrorKind::TimedOut.into());
         let mut tls = timeout(STEP, self.tls.accept(io))
             .await
@@ -222,9 +252,10 @@ impl Machine {
             .1
             .export_keying_material([0; 32], EXPORTER, None)
             .map_err(|error| Ended::Failed(io::Error::other(error)))?;
+        let unpacks = hello.zstd;
         let app = self.check(&exported, hello).await;
         let answer = match app {
-            Ok(_) => Answer::Welcome,
+            Ok(_) => Answer::Welcome { zstd: true },
             Err(why) => Answer::Refused { why },
         };
         timeout(STEP, write_frame(&mut tls, &answer))
@@ -232,7 +263,7 @@ impl Machine {
             .map_err(in_time)?
             .map_err(Ended::Failed)?;
         match app {
-            Ok(app) => Ok((tls, app)),
+            Ok(app) => Ok((tls, app, unpacks)),
             Err(why) => {
                 // An end that leaves while the app still writes can take the
                 // answer with it.

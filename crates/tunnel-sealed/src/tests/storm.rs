@@ -338,8 +338,7 @@ async fn trial(machine: Arc<Machine>, key: Arc<AppKey>, foreign: Seen, seed: u64
             let request = Request::post(format!("https://{HOST}{path}"))
                 .body(super::body(&body))
                 .unwrap();
-            app.http.ready().await.ok()?;
-            let answer = app.http.send_request(request).await.ok()?;
+            let answer = app.send(request).await.ok()?;
             if answer.status() != StatusCode::OK {
                 return None;
             }

@@ -32,6 +32,7 @@ use crate::{
 };
 
 mod crowd;
+mod smaller;
 mod storm;
 
 const HOST: &str = "app--home.example.test";
@@ -226,16 +227,28 @@ fn body(text: &str) -> Body {
         .boxed()
 }
 
+/// Text that hardly gets smaller.
+fn noise(length: usize) -> String {
+    let next = |last: &u32| {
+        let next = last ^ (last << 13);
+        let next = next ^ (next >> 17);
+        Some(next ^ (next << 5))
+    };
+    std::iter::successors(Some(1), next)
+        .map(|n| char::from(b'!' + (n >> 25) as u8 % 90))
+        .take(length)
+        .collect()
+}
+
 /// What the service got, as text.
-async fn ask(app: &mut Connection, text: &str) -> Result<String, hyper::Error> {
+async fn ask(app: &mut Connection, text: &str) -> io::Result<String> {
     let request = Request::post(format!("https://{HOST}/threads?token={SECRET}"))
         .header("x-forwarded-for", "10.0.0.1")
         .header("x-agent-uplink-request", "claimed")
         .header("authorization", "Bearer mine")
         .body(body(text))
         .unwrap();
-    app.http.ready().await?;
-    let answer = app.http.send_request(request).await?;
+    let answer = app.send(request).await?;
     assert_eq!(answer.status(), StatusCode::OK);
     let bytes = answer.into_body().collect().await?.to_bytes();
     Ok(String::from_utf8_lossy(&bytes).into_owned())
@@ -588,7 +601,7 @@ async fn an_answer_cut_short_is_an_error() {
     let mut http = open(app, home.machine.fingerprint(), &key, None)
         .await
         .unwrap();
-    assert!(ask(&mut http, &"x".repeat(1 << 20)).await.is_err());
+    assert!(ask(&mut http, &noise(1 << 20)).await.is_err());
     // The app comes back by itself, with no invite.
     let (app, machine) = duplex(1 << 16);
     home.serve(machine);

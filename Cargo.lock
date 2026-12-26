@@ -4686,6 +4686,7 @@ dependencies = [
  "tunnel-connector",
  "uuid",
  "zeroize",
+ "zstd",
 ]
 
 [[package]]

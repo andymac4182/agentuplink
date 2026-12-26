@@ -14,9 +14,9 @@ use aws_lc_rs::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
-use http::Request;
-use http_body_util::combinators::BoxBody;
-use hyper::client::conn::http2::SendRequest;
+use http::{Request, Response};
+use http_body_util::{BodyExt, combinators::BoxBody};
+use hyper::{body::Body as _, client::conn::http2::SendRequest};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::{
     DigitallySignedStruct, SignatureScheme,
@@ -29,8 +29,10 @@ use tokio_rustls::{TlsConnector, client::TlsStream};
 use zeroize::Zeroizing;
 
 use crate::{
-    ALPN, Answer, EXPORTER, Fingerprint, Hello, Invite, MAX_FRAME, Refusal, link::Io, provider,
-    to_sign, write_frame,
+    ALPN, Answer, EXPORTER, Fingerprint, Hello, Invite, MAX_FRAME, Refusal,
+    link::Io,
+    packed::{self, Pack, Unpack},
+    provider, to_sign, write_frame,
 };
 
 pub type Body = BoxBody<Bytes, io::Error>;
@@ -94,6 +96,7 @@ impl AppKey {
             signature: URL_SAFE_NO_PAD.encode(signature),
             invite: invite.map(|(invite, _)| invite.secret()),
             name: invite.map(|(_, name)| name.to_owned()),
+            zstd: true,
         })
     }
 }
@@ -151,14 +154,53 @@ impl ServerCertVerifier for Known {
 #[derive(Clone, Debug)]
 pub struct Connection {
     pub http: SendRequest<Body>,
-    refused: Arc<OnceLock<Refusal>>,
+    answered: Arc<OnceLock<Answer>>,
 }
 
 impl Connection {
     /// Why the machine let the app no further, once a request failed for it.
     #[must_use]
     pub fn refusal(&self) -> Option<Refusal> {
-        self.refused.get().copied()
+        match self.answered.get()? {
+            Answer::Refused { why } => Some(*why),
+            Answer::Welcome { .. } => None,
+        }
+    }
+
+    /// Send a request once there is room for it.  Its body is packed if the
+    /// machine has said that it can unpack it and that is worth it, and the
+    /// answer is as the service gave it.
+    ///
+    /// # Errors
+    /// A connection that ended, or an answer packed in another way.
+    pub async fn send(
+        &mut self,
+        request: Request<Body>,
+    ) -> io::Result<Response<BoxBody<Bytes, io::Error>>> {
+        let unpacks = matches!(self.answered.get(), Some(Answer::Welcome { zstd: true }));
+        let (mut head, mut body) = request.into_parts();
+        if unpacks
+            && head.method != http::Method::CONNECT
+            && !body.is_end_stream()
+            && packed::packs_request(head.uri.path(), &head.headers)
+        {
+            // Said now, because it would be gone after.
+            if let Some(length) = body.size_hint().exact() {
+                head.headers
+                    .insert(http::header::CONTENT_LENGTH, length.into());
+            }
+            packed::mark(&mut head.headers);
+            body = Pack::new(body)?.map_err(io::Error::other).boxed();
+        }
+        self.http.ready().await.map_err(io::Error::other)?;
+        let answer = self.http.send_request(Request::from_parts(head, body));
+        let (mut head, body) = answer.await.map_err(io::Error::other)?.into_parts();
+        let body = if packed::unmark(&mut head.headers)? {
+            Unpack::new(body)?.map_err(io::Error::other).boxed()
+        } else {
+            body.map_err(io::Error::other).boxed()
+        };
+        Ok(Response::from_parts(head, body))
     }
 }
 
@@ -215,22 +257,21 @@ pub(crate) async fn connect_with<S: Io + 'static>(
         .export_keying_material([0; 32], EXPORTER, None)
         .map_err(io::Error::other)?;
     write_frame(&mut tls, &hello(&exported)?).await?;
-    let refused = Arc::new(OnceLock::new());
+    let answered = Arc::new(OnceLock::new());
     let (http, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
         .timer(TokioTimer::new())
         .initial_stream_window_size(8 << 20)
         .initial_connection_window_size(16 << 20)
-        .handshake(TokioIo::new(Welcomed::new(tls, refused.clone())))
+        .handshake(TokioIo::new(Welcomed::new(tls, answered.clone())))
         .await
         .map_err(io::Error::other)?;
     tokio::spawn(connection);
-    Ok(Connection { http, refused })
+    Ok(Connection { http, answered })
 }
 
 /// A request without a body.
 #[must_use]
 pub fn empty() -> Body {
-    use http_body_util::BodyExt;
     http_body_util::Empty::new()
         .map_err(|never| match never {})
         .boxed()
@@ -252,15 +293,15 @@ struct Welcomed<S> {
     tls: TlsStream<S>,
     /// What has come of the answer, until it is whole.
     answer: Option<Vec<u8>>,
-    refused: Arc<OnceLock<Refusal>>,
+    answered: Arc<OnceLock<Answer>>,
 }
 
 impl<S> Welcomed<S> {
-    const fn new(tls: TlsStream<S>, refused: Arc<OnceLock<Refusal>>) -> Self {
+    const fn new(tls: TlsStream<S>, answered: Arc<OnceLock<Answer>>) -> Self {
         Self {
             tls,
             answer: Some(Vec::new()),
-            refused,
+            answered,
         }
     }
 }
@@ -279,14 +320,12 @@ impl<S: Io> Welcomed<S> {
                 None => 2,
             };
             if answer.len() == wanted && wanted > 2 {
-                let said = serde_json::from_slice(&answer[2..])?;
+                let said: Answer = serde_json::from_slice(&answer[2..])?;
                 self.answer = None;
+                let _ = self.answered.set(said);
                 return Poll::Ready(match said {
-                    Answer::Welcome => Ok(()),
-                    Answer::Refused { why } => {
-                        let _ = self.refused.set(why);
-                        Err(io::ErrorKind::PermissionDenied.into())
-                    }
+                    Answer::Welcome { .. } => Ok(()),
+                    Answer::Refused { .. } => Err(io::ErrorKind::PermissionDenied.into()),
                 });
             }
             let mut rest = vec![0; wanted - answer.len()];

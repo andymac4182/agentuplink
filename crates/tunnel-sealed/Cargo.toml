@@ -27,6 +27,7 @@ tokio-util = { version = "0.7.20", features = ["io", "rt"] }
 tunnel-connector = { path = "../tunnel-connector" }
 uuid = { version = "1.29.3", features = ["v4"] }
 zeroize = "1.9.2"
+zstd.workspace = true
 
 [dev-dependencies]
 tempfile = "3.27.0"
