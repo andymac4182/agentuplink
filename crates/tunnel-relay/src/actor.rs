@@ -74,7 +74,10 @@ use crate::{
     },
     wire::{self, WireError},
 };
+use admission_turns::AdmissionTurns;
 
+#[path = "actor_admission_turns.rs"]
+mod admission_turns;
 #[path = "actor_candidate_failure.rs"]
 mod candidate_failure;
 pub use candidate_failure::CandidateFailureReports;
@@ -429,27 +432,19 @@ const CONNECTION_HISTORY_EXHAUSTED: &str = "CONNECTION_HISTORY_EXHAUSTED";
 /// lease first, while the cursor advances only when a recheck is dispatched.
 const MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT: usize = 64;
 
-/// Upper bound on devices whose admission is asking Redis at once.  The
-/// others wait, first come first served, so when more join than Redis can
-/// take each waits longer, and no command runs into its deadline behind
-/// theirs (M6-C893).  Every call of an admission waits for at most two disk
-/// syncs, so 64 of them are more than 1,000 admissions a second with a disk
-/// that takes 10 ms.
-const MAX_ADMISSIONS_IN_FLIGHT: usize = 64;
-
 /// Nothing has been claimed for such a device, so it finds no owner in its way
 /// when it comes back.
 const DEVICE_LEFT: RelayError = RelayError::Overloaded("the device left while it waited");
 
 /// A device's turn to be admitted, or an error if it leaves before that.
 async fn admission_turn<T>(
-    turns: Arc<tokio::sync::Semaphore>,
+    turns: Arc<AdmissionTurns>,
     response: &mut oneshot::Sender<T>,
-) -> Result<tokio::sync::OwnedSemaphorePermit, RelayError> {
+) -> Result<admission_turns::Turn, RelayError> {
     tokio::select! {
         biased;
         () = response.closed() => Err(DEVICE_LEFT),
-        turn = turns.acquire_owned() => turn.map_err(|_| RelayError::Shutdown),
+        turn = turns.take() => Ok(turn),
     }
 }
 
@@ -6022,7 +6017,7 @@ impl RelayHandle {
             idle_rechecks: Arc::new(tokio::sync::Semaphore::new(
                 idle_identity::RECHECKS_IN_FLIGHT,
             )),
-            admission_turns: Arc::new(tokio::sync::Semaphore::new(MAX_ADMISSIONS_IN_FLIGHT)),
+            admission_turns: Arc::default(),
             maintenance_cursor: None,
             rotation_deadline_events: VecDeque::new(),
             owner_unregister_events: VecDeque::new(),
@@ -7393,8 +7388,8 @@ struct RelayActor {
     maintenance_in_flight: usize,
     /// [`idle_identity::RECHECKS_IN_FLIGHT`] turns.
     idle_rechecks: Arc<tokio::sync::Semaphore>,
-    /// [`MAX_ADMISSIONS_IN_FLIGHT`] turns.
-    admission_turns: Arc<tokio::sync::Semaphore>,
+    /// The line of devices that wait to ask Redis.
+    admission_turns: Arc<AdmissionTurns>,
     /// Bounded relay-local latches for rotation deadlines that caused a
     /// fail-closed session removal.  These survive owner/session cleanup so a
     /// diagnostic reader cannot confuse an absent session with an unobserved
@@ -26611,7 +26606,7 @@ mod stream_identity_tests {
             idle_rechecks: Arc::new(tokio::sync::Semaphore::new(
                 super::idle_identity::RECHECKS_IN_FLIGHT,
             )),
-            admission_turns: Arc::new(tokio::sync::Semaphore::new(super::MAX_ADMISSIONS_IN_FLIGHT)),
+            admission_turns: Arc::default(),
             maintenance_cursor: None,
             rotation_deadline_events: VecDeque::new(),
             owner_unregister_events: VecDeque::new(),

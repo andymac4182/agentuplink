@@ -1416,7 +1416,7 @@ async fn a_release_waiting_on_the_authority_does_not_hold_relay_shutdown() {
 
 #[tokio::test]
 async fn joining_devices_take_turns_and_one_that_leaves_gives_its_turn_up() {
-    let turns = Arc::new(tokio::sync::Semaphore::new(1));
+    let turns = Arc::new(super::AdmissionTurns::of(1));
     let (mut first, _first_waits) = oneshot::channel::<()>();
     let held = super::admission_turn(Arc::clone(&turns), &mut first)
         .await
