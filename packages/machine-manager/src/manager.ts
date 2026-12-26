@@ -1351,6 +1351,9 @@ export class Manager {
       ticket = this.#options.accessTicket?.(record, ticket, ticketUntil);
     }
     const said = await this.#askGit(record, driver, 'give', ...(ticket === undefined ? [] : [ticket]));
+    if (said.isAsleep === true && await this.#hasStopped(record, driver)) {
+      return;
+    }
     const setup = await this.#setUp(record, driver, said.setup);
     await this.#change(record.tenant, record.id, ({ record: found }, at) => {
       if (found.state !== 'running' || found.git === undefined || (found.git.plan ?? 0) !== plan) {
@@ -1469,7 +1472,7 @@ export class Manager {
       : now - startedAt < MINUTE ? 3 * SECOND : 15 * SECOND)];
   }
 
-  async #askGit(record: MachineRecord, driver: MachineDriver, ...what: string[]): Promise<GitSaid> {
+  async #askGit(record: MachineRecord, driver: MachineDriver, ...what: string[]): Promise<GitSaid & { isAsleep?: true }> {
     if (driver.run === undefined || record.providerId === undefined) {
       return { setup: {} };
     }
@@ -1477,8 +1480,9 @@ export class Manager {
       const { exitCode, output } = await driver.run(record.providerId, [...MACHINE_ACCESS, ...what], GIT_SECONDS);
       return exitCode === 0 ? gitSaid(output) : { setup: {} };
     } catch (error) {
-      this.#log('git_not_asked', { tenant: record.tenant, machine: record.id, code: driverError(error).code });
-      return { setup: {} };
+      const { code } = driverError(error);
+      this.#log('git_not_asked', { tenant: record.tenant, machine: record.id, code });
+      return { setup: {}, ...(code === 'conflict' ? { isAsleep: true } : {}) };
     }
   }
 
@@ -2067,6 +2071,17 @@ export class Manager {
     if (machine.state === 'running') {
       await driver.pause?.(machine.id);
     }
+  }
+
+  /** Whether it is over with this run, which the next sweep would find out within a minute. */
+  async #hasStopped({ tenant, id, providerId, runningSince }: MachineRecord, driver: MachineDriver): Promise<boolean> {
+    const before = await this.#store.machine(tenant, id);
+    const there = await driver.get(providerId ?? '').catch(() => undefined);
+    if (there?.state !== 'paused' || before?.record.state !== 'running' || before.record.runningSince !== runningSince) {
+      return false;
+    }
+    await this.#stoppedByItself(before.record);
+    return true;
   }
 
   async #stoppedByItself(record: MachineRecord): Promise<void> {

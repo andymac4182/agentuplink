@@ -312,9 +312,11 @@ interface Watched {
 export class Watches {
   readonly #of = new Map<string, { all: Set<Watched>; timer: NodeJS.Timeout; knownAt: number; lookingSince?: number | undefined }>();
   readonly #everyMs: number;
+  readonly #now: () => number;
 
-  constructor(everyMs = LOOK_AGAIN_MS) {
+  constructor(everyMs = LOOK_AGAIN_MS, now = () => performance.now()) {
     this.#everyMs = everyMs;
+    this.#now = now;
   }
 
   /**
@@ -324,7 +326,7 @@ export class Watches {
    */
   add(id: string, right: string, look: () => Promise<string | null>, cut: () => void): () => void {
     const watched = { right, cut };
-    const now = performance.now();
+    const now = this.#now();
     const found = this.#of.get(id);
     const it = found ?? {
       all: new Set<Watched>(), knownAt: now, timer: setInterval(() => this.#look(id, look), this.#everyMs),
@@ -351,7 +353,7 @@ export class Watches {
     if (it === undefined) {
       return;
     }
-    const began = performance.now();
+    const began = this.#now();
     if (began + this.#everyMs > it.knownAt + UNKNOWN_FOR_LOOKS * this.#everyMs) {
       this.#end(id);
       it.all.forEach(({ cut }) => cut());

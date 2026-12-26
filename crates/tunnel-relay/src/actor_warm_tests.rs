@@ -524,3 +524,30 @@ async fn both_directions_of_real_frames_are_counted() {
     let received = 2 * header + UNARY_REPLY.len() as u64;
     assert_eq!(totals(&fixture).1, before.1 + received);
 }
+
+/// An offer that the exit sent just before it froze names the generation that
+/// is ending. Its owner takes none until the move is over.
+#[tokio::test]
+async fn an_offer_that_arrives_during_a_move_is_not_kept() {
+    let mut fixture = FreezeFixture::new("offer-while-moving", false);
+    let now = std::time::Instant::now();
+    for moving in [false, true] {
+        if moving {
+            fixture.quiesce();
+        }
+        let key = fixture.key.clone();
+        let session = fixture.actor.session_mut(&key).expect("a session");
+        session.http_openings = crate::actor::Reservations::negotiated(true).with_renewal(true);
+        let (generation, stream_id) = (session.generation, session.next_stream_id - 1);
+        let offer = tunnel_protocol::HttpOpenOffer {
+            message_id: "own".to_owned(),
+            session_id: key.session_id.clone(),
+            epoch: key.epoch,
+            generation,
+            stream_id,
+        };
+        session.take_renewed_offer(&offer, true, now);
+        let kept = session.http_openings.offer(stream_id + 1, generation, now);
+        assert_eq!(kept.is_none(), moving);
+    }
+}
