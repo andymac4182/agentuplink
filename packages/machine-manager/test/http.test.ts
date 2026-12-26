@@ -58,7 +58,8 @@ describe('the calls', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is not 
     assert.equal((await ask('POST', `/v1/machines/${id}/extend`)).status, 200);
     const refused = await ask('DELETE', `/v1/machines/${id}`);
     assert.deepEqual([refused.status, refused.body['error'], refused.body['unsaved']], [409, 'unsaved_work', null]);
-    assert.equal((await ask('POST', `/internal/machines/${id}/report`, { busy: false, unsaved: 0 })).status, 204);
+    assert.equal((await ask('POST', `/internal/machines/${id}/report`, { busy: false })).status, 204);
+    world.provider.answer = () => ({ exitCode: 0, output: '{"unsaved":0}' });
     assert.equal((await ask('DELETE', `/v1/machines/${id}`)).status, 202);
     await world.manager.tick();
     assert.equal(world.provider.held.size, 0);

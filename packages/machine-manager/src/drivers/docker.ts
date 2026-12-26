@@ -11,8 +11,8 @@
 import { request as httpRequest } from 'node:http';
 
 import {
-  type CreateRequest, type DriverDescription, DriverError, type Machine, type MachineDriver, type MachinePage,
-  type MachineState, checkCreate,
+  type CreateRequest, type DriverDescription, DriverError, MAX_OUTPUT_BYTES, type Machine, type MachineDriver,
+  type MachinePage, type MachineState, type Ran, checkCreate,
 } from '../driver.ts';
 
 const API = '/v1.44';
@@ -64,6 +64,18 @@ interface Listed {
 interface Reply {
   status: number;
   body: string;
+  raw: Buffer;
+}
+
+/** Docker sends a program's output in pieces, each after eight bytes that end with its length. */
+function unframed(raw: Buffer): string {
+  const parts: Buffer[] = [];
+  for (let at = 0; at + 8 <= raw.length;) {
+    const end = at + 8 + raw.readUInt32BE(at + 4);
+    parts.push(raw.subarray(at + 8, end));
+    at = end;
+  }
+  return Buffer.concat(parts).toString('utf8');
 }
 
 function stateOf(status: string): MachineState {
@@ -246,6 +258,27 @@ export class DockerDriver implements MachineDriver {
     return { ...this.#machine(found), endsAt: until };
   }
 
+  async run(id: string, command: readonly string[], seconds: number): Promise<Ran> {
+    const found = await this.#inspect(id);
+    const made = await this.#call('POST', `/containers/${found.Id}/exec`, {
+      AttachStdout: true, Cmd: ['timeout', '-s', 'KILL', String(seconds), ...command],
+    });
+    if (made.status !== 201) {
+      throw this.#failure(made);
+    }
+    const { Id } = JSON.parse(made.body) as { Id: string };
+    const ran = await this.#call('POST', `/exec/${Id}/start`, { Detach: false, Tty: false }, (seconds + 5) * 1000);
+    if (ran.status !== 200) {
+      throw this.#failure(ran);
+    }
+    const ended = await this.#call('GET', `/exec/${Id}/json`);
+    if (ended.status !== 200) {
+      throw this.#failure(ended);
+    }
+    const { ExitCode } = JSON.parse(ended.body) as { ExitCode: number | null };
+    return { exitCode: ExitCode ?? -1, output: unframed(ran.raw) };
+  }
+
   async #start(id: string, until: Date): Promise<Machine> {
     await this.#setEnd(id, until);
     const reply = await this.#call('POST', `/containers/${id}/start`);
@@ -315,7 +348,7 @@ export class DockerDriver implements MachineDriver {
     return new DriverError(reply.status === 400 ? 'rejected' : 'unavailable', message);
   }
 
-  #call(method: string, path: string, body?: object | Buffer): Promise<Reply> {
+  #call(method: string, path: string, body?: object | Buffer, longestMs?: number): Promise<Reply> {
     const payload = body === undefined ? undefined : Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
     return new Promise((resolve, reject) => {
       let sent = false;
@@ -329,7 +362,7 @@ export class DockerDriver implements MachineDriver {
           socketPath: this.#socketPath,
           method,
           path: API + path,
-          timeout: this.#timeoutMs,
+          timeout: longestMs ?? this.#timeoutMs,
           headers: payload === undefined ? {} : {
             'content-type': Buffer.isBuffer(body) ? 'application/x-tar' : 'application/json',
             'content-length': payload.length,
@@ -337,12 +370,20 @@ export class DockerDriver implements MachineDriver {
         },
         (response) => {
           const parts: Buffer[] = [];
-          response.on('data', (part: Buffer) => parts.push(part));
+          let size = 0;
+          response.on('data', (part: Buffer) => {
+            size += part.length;
+            if (longestMs !== undefined && size > MAX_OUTPUT_BYTES) {
+              request.destroy(new Error('the program printed too much'));
+              return;
+            }
+            parts.push(part);
+          });
           response.on('error', () => fail('the answer was cut off'));
-          response.on('end', () => resolve({
-            status: response.statusCode ?? 0,
-            body: Buffer.concat(parts).toString('utf8'),
-          }));
+          response.on('end', () => {
+            const raw = Buffer.concat(parts);
+            resolve({ status: response.statusCode ?? 0, body: raw.toString('utf8'), raw });
+          });
         },
       );
       request.on('socket', (socket) => {

@@ -20,6 +20,7 @@ import {
   type Event, type MachineRecord, type MachineView, type Reason, type Stored, microsFor, next, view,
 } from './machine.ts';
 import type { Vault } from './secrets.ts';
+import { type Findings, LOOK, findingsOf } from './unsaved.ts';
 import { NO_LIMITS, type Provider, type Save, type SaveLimits, type Store } from './store.ts';
 
 const SECOND = 1000;
@@ -35,6 +36,9 @@ const GIVE_UP_AFTER = 30 * MINUTE;
 const ORPHAN_KEPT = DAY;
 /** How long an app can still learn that a machine is gone. */
 const RECORD_KEPT = DAY;
+/** For the look for unsaved work: before a pause, and while a person waits. */
+const LOOK_SECONDS = 60;
+const LOOK_SECONDS_ASKED = 20;
 const LONGEST_RETRY = 5 * MINUTE;
 const ATTEMPTS = 8;
 const DUE_AT_ONCE = 200;
@@ -280,15 +284,22 @@ export class Manager {
   }
 
   async remove(caller: Caller, id: string, asked: Asked = {}): Promise<MachineView> {
+    const stored = await this.#store.machine(caller.tenant, id);
+    // What was true at the last pause says nothing about a machine that runs.
+    const found = stored?.record.state === 'running' && this.#mayTouch(caller, stored.record)
+      && !this.#isBusy(stored.record, this.#now()) && !asked.confirmed?.includes('unsaved_work')
+      ? await this.#look(stored.record, (await this.#account(caller.tenant))?.driver, LOOK_SECONDS_ASKED)
+      : {};
     return this.#ask(caller, id, asked, ({ record }, now) => {
       if (record.state === 'deleting' || record.state === 'deleted') {
         return null;
       }
       this.#checkBusy(record, now, asked);
       const mayHoldWork = record.runningSince !== undefined || record.pausedAt !== undefined;
-      if (mayHoldWork && record.unsaved !== 0 && !asked.confirmed?.includes('unsaved_work')) {
+      const { unsaved, work } = record.state === 'paused' ? record : record.state === 'running' ? found : {} as Findings;
+      if (mayHoldWork && unsaved !== 0 && !asked.confirmed?.includes('unsaved_work')) {
         throw new MachinesError('unsaved_work', 'This machine may hold work that is nowhere else.', {
-          unsaved: record.unsaved ?? null,
+          unsaved: unsaved ?? null, work: work ?? [],
         });
       }
       return { record: this.#to(record, 'delete', { reason: 'asked', dueAt: now }) };
@@ -299,10 +310,9 @@ export class Manager {
 
   /** What the machine says about itself. */
   async report(tenant: string, id: string, body: unknown): Promise<void> {
-    const given = fields(body, 'the report', ['busy', 'unsaved']);
-    const { busy, unsaved } = given;
-    if (typeof busy !== 'boolean' || (unsaved !== undefined && (!Number.isSafeInteger(unsaved) || Number(unsaved) < 0))) {
-      throw new MachinesError('invalid', 'busy must be true or false, and unsaved a number');
+    const { busy } = fields(body, 'the report', ['busy']);
+    if (typeof busy !== 'boolean') {
+      throw new MachinesError('invalid', 'busy must be true or false');
     }
     const { settings } = await this.#store.customer(tenant);
     await this.#change(tenant, id, ({ record }, now) => ({
@@ -310,7 +320,6 @@ export class Manager {
         ...record,
         busy,
         ...(busy ? { activeAt: now } : {}),
-        ...(unsaved === undefined ? {} : { unsaved: Number(unsaved) }),
       }, settings),
     }));
   }
@@ -555,7 +564,7 @@ export class Manager {
     // The month may be another one than when it was asked for.
     const booking = record.booking ?? { month: monthOf(now), micros: 0 };
     const micros = microsFor(record, until - now);
-    const started = this.#to(without(record, 'detail', 'pausedAt') as MachineRecord, event, {
+    const started = this.#to(without(record, 'detail', 'pausedAt', 'unsaved', 'work') as MachineRecord, event, {
       providerId: made.id,
       endsAt: until,
       runningSince: now,
@@ -622,6 +631,8 @@ export class Manager {
   }
 
   async #doPause(record: MachineRecord, { driver }: Account, settings?: CustomerSettings): Promise<void> {
+    // An agent that still works would change the answer.
+    const found = this.#isBusy(record, this.#now()) ? {} : await this.#look(record, driver, LOOK_SECONDS);
     const paused = await driver.pause?.(record.providerId ?? '');
     if (paused?.state !== 'paused') {
       throw new DriverError('unavailable', 'the machine has not paused yet');
@@ -629,7 +640,7 @@ export class Manager {
     const now = this.#now();
     const { record: closed, booked } = this.#closed(record, now);
     const done = this.#to(without(closed, 'detail', 'thenResume') as MachineRecord, 'paused', {
-      pausedAt: now, busy: false, tries: 0, dueAt: now + this.#keepFor(settings),
+      ...found, pausedAt: now, busy: false, tries: 0, dueAt: now + this.#keepFor(settings),
     });
     const saved = await this.#saveAt(record, done, booked);
     if (record.thenResume === true && saved !== null) {
@@ -637,6 +648,20 @@ export class Manager {
         const change = this.#resuming(found, at);
         return found.state === 'paused' ? change : null;
       });
+    }
+  }
+
+  /** What would be lost with the machine.  Empty when nobody can tell, and it is then kept. */
+  async #look(record: MachineRecord, driver: MachineDriver | undefined, seconds: number): Promise<Findings> {
+    if (driver?.run === undefined || record.providerId === undefined) {
+      return {};
+    }
+    try {
+      const { exitCode, output } = await driver.run(record.providerId, LOOK, seconds);
+      return exitCode === 0 ? findingsOf(output) : {};
+    } catch (error) {
+      this.#log('look_failed', { tenant: record.tenant, machine: record.id, code: driverError(error).code });
+      return {};
     }
   }
 
@@ -963,6 +988,10 @@ export class Manager {
     return 0;
   }
 
+  #mayTouch(caller: Caller, record: MachineRecord): boolean {
+    return record.user === caller.user || caller.admin;
+  }
+
   /** What a person asks for, on a machine they may touch. */
   async #ask(
     caller: Caller, id: string, asked: Asked,
@@ -976,7 +1005,7 @@ export class Manager {
         });
       }
       return change(found, now);
-    }, settings?.limits, (found) => found.user === caller.user || caller.admin);
+    }, settings?.limits, (found) => this.#mayTouch(caller, found));
     return view(stored, this.#now(), stored.record.user !== caller.user);
   }
 
