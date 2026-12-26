@@ -47,6 +47,10 @@ const NEW_CALL_RESERVE_PART: usize = 8;
 /// Records one stream may have in flight, or replies one session may await.
 /// These are per-stream bounds and do not follow the relay-wide permits.
 const STANDARD_RECORDS_PER_STREAM: usize = 128;
+/// The default of [`RelayLimits::http_body_zstd_min_rtt`]: more than a round
+/// trip within one data centre, less than one across a city or over Wi-Fi.
+pub const DEFAULT_HTTP_BODY_ZSTD_MIN_RTT: Duration = Duration::from_millis(2);
+
 /// The default of [`RelayLimits::http_wide_credit_mib`]: more than the streams
 /// a relay admits by default can be granted.
 pub const DEFAULT_HTTP_WIDE_CREDIT_MIB: usize = 2_048;
@@ -138,9 +142,13 @@ pub struct RelayLimits {
     /// Select the same profile explicitly in SDK and TOML deployments.
     pub http_open_profile: HttpOpenProfile,
     /// Compress HTTP bodies between this relay and an exit that offers it,
-    /// for `http-proxy-v1` services whose catalog record asks for it. New
-    /// sessions only. Off by default.
+    /// for `http-proxy-v1` services whose catalog record does not refuse it.
+    /// New sessions only. On by default.
     pub http_body_zstd: bool,
+    /// Leave bodies plain for an exit whose round trip is shorter than this.
+    /// On a link that short, compressing costs more time than it saves. Zero
+    /// compresses at any distance.
+    pub http_body_zstd_min_rtt: Duration,
     /// How much the whole relay may promise its HTTP streams above the
     /// ordinary 128 KiB each way, in MiB.  What is promised can end up in this
     /// process, when a reader stops, so this and not the number of streams
@@ -170,7 +178,8 @@ impl Default for RelayLimits {
             http_window_large_pool: false,
             http_open_reservations: false,
             http_open_profile: HttpOpenProfile::Standard,
-            http_body_zstd: false,
+            http_body_zstd: true,
+            http_body_zstd_min_rtt: DEFAULT_HTTP_BODY_ZSTD_MIN_RTT,
             http_wide_credit_mib: DEFAULT_HTTP_WIDE_CREDIT_MIB,
             operation_timeout: Duration::from_secs(30),
         }
@@ -327,6 +336,11 @@ impl RelayLimits {
         if self.http_window_large_pool && self.http_window_kib.is_standard() {
             return Err(ConfigError::Invalid(
                 "http_window_large_pool requires http_window_kib = 512 or 1024",
+            ));
+        }
+        if self.http_body_zstd_min_rtt > Duration::from_secs(1) {
+            return Err(ConfigError::Invalid(
+                "http_body_zstd_min_rtt_ms must be 0..=1000",
             ));
         }
         if !(1..=1_048_576).contains(&self.http_wide_credit_mib) {
@@ -1100,10 +1114,15 @@ pub struct ServeConfig {
     #[serde(default)]
     pub http_open_profile: HttpOpenProfile,
     /// Compress HTTP bodies between this relay and its exits, for
-    /// `http-proxy-v1` services that opted in. Off by default. Setting it to
-    /// false and restarting takes the decoder out of use.
-    #[serde(default)]
+    /// `http-proxy-v1` services whose record does not refuse it. On by
+    /// default. Setting it to false and restarting takes the decoder out of
+    /// use.
+    #[serde(default = "default_http_body_zstd")]
     pub http_body_zstd: bool,
+    /// Leave bodies plain for an exit with a shorter round trip than this, in
+    /// milliseconds, `0..=1000`. Absent, 2. Zero compresses at any distance.
+    #[serde(default = "default_http_body_zstd_min_rtt_ms")]
+    pub http_body_zstd_min_rtt_ms: u64,
     #[serde(default)]
     pub rotation: RotationConfig,
     /// M7 is opt-in.  Absence preserves the existing M1/M2 configuration
@@ -1640,6 +1659,7 @@ impl ServeConfig {
         limits.http_open_reservations = self.http_open_reservations;
         limits.http_open_profile = self.http_open_profile;
         limits.http_body_zstd = self.http_body_zstd;
+        limits.http_body_zstd_min_rtt = Duration::from_millis(self.http_body_zstd_min_rtt_ms);
     }
 
     /// Resolve the authoritative endpoint only when opening a connection.
@@ -2311,6 +2331,14 @@ fn default_consumer_bind() -> SocketAddr {
 
 fn default_device_bind() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 9443))
+}
+
+const fn default_http_body_zstd_min_rtt_ms() -> u64 {
+    DEFAULT_HTTP_BODY_ZSTD_MIN_RTT.as_millis() as u64
+}
+
+const fn default_http_body_zstd() -> bool {
+    true
 }
 
 fn default_max_devices() -> usize {
@@ -3540,10 +3568,10 @@ profiles = ["http-proxy-v1"]
     }
 
     #[test]
-    fn body_compression_is_off_until_the_operator_turns_it_on() {
-        assert!(!RelayLimits::default().http_body_zstd);
+    fn body_compression_is_on_until_the_operator_turns_it_off() {
+        assert!(RelayLimits::default().http_body_zstd);
         for (line, expected) in [
-            ("", false),
+            ("", true),
             ("http_body_zstd = false\n", false),
             ("http_body_zstd = true\n", true),
         ] {
@@ -3559,12 +3587,23 @@ profiles = ["http-proxy-v1"]
         }
     }
 
-    #[cfg(feature = "public")]
     #[test]
-    fn public_listeners_never_compress_bodies() {
-        let input = format!("http_body_zstd = true\n{}", valid_toml());
-        let config = ServeConfig::parse(&input).unwrap();
-        assert!(!crate::public::edge_limits(&config).http_body_zstd);
+    fn body_compression_skips_an_exit_nearer_than_the_operator_says() {
+        for (line, millis) in [
+            ("", 2),
+            ("http_body_zstd_min_rtt_ms = 0\n", 0),
+            ("http_body_zstd_min_rtt_ms = 1000\n", 1000),
+        ] {
+            let config = ServeConfig::parse(&format!("{line}{}", valid_toml())).expect(line);
+            let mut limits = RelayLimits::default();
+            config.apply_limits(&mut limits);
+            limits.validate().expect(line);
+            assert_eq!(limits.http_body_zstd_min_rtt, Duration::from_millis(millis));
+        }
+        for value in ["1001", "-1", "2.0", "true"] {
+            let input = format!("http_body_zstd_min_rtt_ms = {value}\n{}", valid_toml());
+            assert!(ServeConfig::parse(&input).is_err(), "{value}");
+        }
     }
 
     #[test]

@@ -783,6 +783,55 @@ async fn m6c31_day2_additions_are_atomic_refuse_duplicates_and_keep_the_authorit
         .expect("read service")
         .expect("the service exists");
     assert_eq!(read, service);
+    // Two writers that read the same record: the second changes nothing.
+    let mut quiet = service.capabilities.clone();
+    quiet["http_body_zstd"] = false.into();
+    let version = catalog
+        .replace_service_capabilities(&read, &quiet)
+        .await
+        .expect("change the service");
+    assert_eq!(version, 2);
+    match catalog
+        .replace_service_capabilities(&read, &service.capabilities)
+        .await
+    {
+        Err(CatalogError::Conflict(message)) => assert!(message.contains("changed"), "{message}"),
+        other => panic!("expected a refusal of the stale change, got {other:?}"),
+    }
+    let changed = catalog
+        .read_service(ids.tenant, second_device, second_service)
+        .await
+        .expect("read service")
+        .expect("the service exists");
+    let expected = ServiceSpec {
+        capabilities: quiet,
+        version: 2,
+        ..service.clone()
+    };
+    assert_eq!(changed, expected);
+    let mut grouped = changed.capabilities.clone();
+    grouped["exit_node_group_id"] = Uuid::new_v4().to_string().into();
+    for (spec, capabilities) in [
+        (changed.clone(), grouped),
+        (changed.clone(), serde_json::json!([])),
+    ] {
+        assert!(matches!(
+            catalog
+                .replace_service_capabilities(&spec, &capabilities)
+                .await,
+            Err(CatalogError::InvalidInput(_))
+        ));
+    }
+    let unknown = ServiceSpec {
+        service_id: Uuid::new_v4(),
+        ..changed.clone()
+    };
+    assert!(matches!(
+        catalog
+            .replace_service_capabilities(&unknown, &unknown.capabilities)
+            .await,
+        Err(CatalogError::NotFound)
+    ));
     assert!(
         catalog
             .read_service(ids.tenant, second_device, Uuid::new_v4())
@@ -843,7 +892,8 @@ async fn m6c31_day2_additions_are_atomic_refuse_duplicates_and_keep_the_authorit
     );
 
     // The authority records are untouched; the generation advanced once per
-    // accepted addition (user, device, service) and once for the grant.
+    // accepted addition (user, device, service), once for the changed service
+    // and once for the grant.
     assert_eq!(
         get(&namespace, "meta:active_incarnation").await,
         incarnation
@@ -855,7 +905,7 @@ async fn m6c31_day2_additions_are_atomic_refuse_duplicates_and_keep_the_authorit
     );
     assert_eq!(
         generation(get(&namespace, "meta:catalog_generation").await),
-        provisioned_generation + 5
+        provisioned_generation + 6
     );
     let epoch = get(
         &namespace,
