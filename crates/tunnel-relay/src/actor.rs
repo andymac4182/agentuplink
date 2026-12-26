@@ -303,7 +303,21 @@ const CLEANUP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// budget only when released concurrently (task row M6-C187).
 const OWNER_RELEASE_CONCURRENCY: usize = 8;
 const RUNNING_RELAY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
-const TERMINAL_CLEANUP_QUEUE_CAPACITY: usize = 64;
+/// How many ended sockets the actor looks at before its other work.
+const TERMINAL_CLEANUP_BATCH: usize = 64;
+
+/// Room for one event of every guard there can be: a device's control socket,
+/// its data socket and those of a rotation, and a stream of every admitted
+/// call.  A whole network of devices can go in one moment, and an event that
+/// found no room would end the relay for all others.  Only what is queued
+/// takes memory.
+fn terminal_cleanup_capacity(limits: &crate::config::RelayLimits) -> usize {
+    limits
+        .max_devices
+        .saturating_mul(4)
+        .saturating_add(limits.max_pending_operations.saturating_mul(2))
+        .clamp(TERMINAL_CLEANUP_BATCH, tokio::sync::Semaphore::MAX_PERMITS)
+}
 const MAX_ROTATION_DEADLINE_EVENTS: usize = 8;
 const MAX_SESSION_TERMINAL_EVENTS: usize = 16;
 /// Bound on retained owner-unregister tombstones.  Each entry is four small
@@ -5772,7 +5786,7 @@ impl RelayHandle {
         let capacity = options.limits.max_queue_messages.max(32);
         let (tx, rx) = mpsc::channel(capacity);
         let (terminal_cleanup_tx, terminal_cleanup_rx) =
-            mpsc::channel(TERMINAL_CLEANUP_QUEUE_CAPACITY);
+            mpsc::channel(terminal_cleanup_capacity(&options.limits));
         let terminal_cleanup = TerminalCleanupDispatcher::new(terminal_cleanup_tx);
         // The owner cleanup worker has its own refusal flag: a refused owner
         // release is left to lease expiry and never raises the terminal
@@ -7482,7 +7496,7 @@ impl RelayActor {
     }
 
     async fn drain_terminal_cleanup(&mut self) {
-        for _ in 0..TERMINAL_CLEANUP_QUEUE_CAPACITY {
+        for _ in 0..TERMINAL_CLEANUP_BATCH {
             if self.terminal_cleanup_overflowed.load(Ordering::Acquire) {
                 self.stop(StopCause::CleanupOverflow);
                 return;
@@ -7526,6 +7540,8 @@ impl RelayActor {
                 hello,
                 response,
             } => {
+        // The notification was for all of them.
+        self.terminal_cleanup_notify.notify_one();
                 if self.refuse_registration_when_node_fenced() {
                     let _ = response.send(Err(RelayError::Catalog(
                         crate::node_fence::NODE_FENCED_REFUSAL.to_owned(),
@@ -26260,8 +26276,7 @@ mod stream_identity_tests {
             max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
         };
         let (command_tx, command_rx) = mpsc::channel(4);
-        let (terminal_tx, terminal_cleanup_rx) =
-            mpsc::channel(super::TERMINAL_CLEANUP_QUEUE_CAPACITY);
+        let (terminal_tx, terminal_cleanup_rx) = mpsc::channel(super::TERMINAL_CLEANUP_BATCH);
         let dispatcher = TerminalCleanupDispatcher::new(terminal_tx);
         let mut sessions = HashMap::new();
         sessions.insert(key.scope(), session);
@@ -26743,7 +26758,7 @@ mod stream_identity_tests {
         // dispatcher has not cancelled the edge yet (the ingress relay
         // enforces the same deadline and may reset first).  The guard must
         // still resolve the typed first cause instead of a generic close.
-        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(super::TERMINAL_CLEANUP_QUEUE_CAPACITY);
+        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(super::TERMINAL_CLEANUP_BATCH);
         let dispatcher = TerminalCleanupDispatcher::new(cleanup_tx);
         let admission = super::PeerAdmissionCancellation::from_token_with_deadline(
             tokio_util::sync::CancellationToken::new(),
@@ -26842,7 +26857,7 @@ mod stream_identity_tests {
 
     #[test]
     fn dropped_guard_without_trust_expiry_evidence_keeps_unclassified_close() {
-        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(super::TERMINAL_CLEANUP_QUEUE_CAPACITY);
+        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(super::TERMINAL_CLEANUP_BATCH);
         let dispatcher = TerminalCleanupDispatcher::new(cleanup_tx);
         let key = SessionKey {
             tenant_id: Uuid::from_u128(1),
@@ -36612,9 +36627,9 @@ mod cleanup_tests {
         AbortOnDropJoinHandle, CLEANUP_QUEUE_CAPACITY, CarrierKey, ChannelOccupancy,
         CleanupDispatcher, CleanupWorker, ControlOutbound, DataOutbound, Ordering,
         OwnerCleanupItem, QueueBudget, RESERVED_CONTROL_BYTES, RESERVED_CONTROL_SLOTS,
-        RecoverySide, RotationAttemptIdentity, SessionKey, TERMINAL_CLEANUP_QUEUE_CAPACITY,
-        TerminalCleanup, TerminalCleanupDispatcher, control_occupancy, data_occupancy,
-        queue_control, queue_data, send_registration,
+        RecoverySide, RotationAttemptIdentity, SessionKey, TERMINAL_CLEANUP_BATCH, TerminalCleanup,
+        TerminalCleanupDispatcher, control_occupancy, data_occupancy, queue_control, queue_data,
+        send_registration,
     };
     use crate::wire;
 
@@ -36653,7 +36668,7 @@ mod cleanup_tests {
 
     #[tokio::test]
     async fn dropped_terminal_cleanup_guard_enqueues_exact_identity() {
-        let (tx, mut rx) = mpsc::channel(TERMINAL_CLEANUP_QUEUE_CAPACITY);
+        let (tx, mut rx) = mpsc::channel(TERMINAL_CLEANUP_BATCH);
         let dispatcher = TerminalCleanupDispatcher::new(tx);
         let key = session_key("dropped", 7);
         {
@@ -36668,9 +36683,9 @@ mod cleanup_tests {
 
     #[test]
     fn terminal_cleanup_queue_saturation_sets_fail_closed_signal() {
-        let (tx, _rx) = mpsc::channel(TERMINAL_CLEANUP_QUEUE_CAPACITY);
+        let (tx, _rx) = mpsc::channel(TERMINAL_CLEANUP_BATCH);
         let dispatcher = TerminalCleanupDispatcher::new(tx);
-        for index in 0..TERMINAL_CLEANUP_QUEUE_CAPACITY {
+        for index in 0..TERMINAL_CLEANUP_BATCH {
             dispatcher
                 .tx
                 .try_send(TerminalCleanup::Control(session_key(
@@ -36709,12 +36724,29 @@ mod cleanup_tests {
             "a stale dropped carrier cleanup must retain its generation fence"
         );
 
-        let (tx, mut rx) = mpsc::channel(TERMINAL_CLEANUP_QUEUE_CAPACITY);
+        let (tx, mut rx) = mpsc::channel(TERMINAL_CLEANUP_BATCH);
         let dispatcher = TerminalCleanupDispatcher::new(tx);
         drop(dispatcher.guard(TerminalCleanup::Data(stale.clone())));
         assert_eq!(
             rx.try_recv().expect("stale cleanup command"),
             TerminalCleanup::Data(stale)
+    #[test]
+    fn the_cleanup_queue_holds_every_socket_there_can_be() {
+        use super::terminal_cleanup_capacity;
+        let limits = crate::RelayLimits {
+            max_devices: 20_000,
+            max_pending_operations: 4_096,
+            ..crate::RelayLimits::default()
+        };
+        assert_eq!(terminal_cleanup_capacity(&limits), 88_192);
+        let least = crate::RelayLimits {
+            max_devices: 1,
+            max_pending_operations: 1,
+            ..limits
+        };
+        assert_eq!(terminal_cleanup_capacity(&least), TERMINAL_CLEANUP_BATCH);
+    }
+
         );
     }
 
