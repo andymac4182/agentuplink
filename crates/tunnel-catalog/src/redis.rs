@@ -3380,19 +3380,25 @@ impl Catalog for RedisCatalog {
         }
         self.renewals
             .renew(
+                renewals::Holder {
+                    keys: [
+                        self.active_incarnation_key(),
+                        self.redis_run_id_key(),
+                        self.node_fence_key(incarnation, &token.node_id),
+                    ],
+                    args: [
+                        incarnation.to_owned(),
+                        bound_run_id().to_owned(),
+                        token.node_id.clone(),
+                        token.boot_id.clone(),
+                    ],
+                },
                 [
                     self.owner_key(incarnation, token.tenant_id, token.device_id),
                     self.device_key(token.tenant_id, token.device_id),
-                    self.active_incarnation_key(),
-                    self.redis_run_id_key(),
-                    self.node_fence_key(incarnation, &token.node_id),
                 ],
                 [
-                    incarnation.to_owned(),
-                    bound_run_id().to_owned(),
                     token.epoch.to_string(),
-                    token.node_id.clone(),
-                    token.boot_id.clone(),
                     token.session_id.clone(),
                     datetime_micros(lease_expires_at)?.to_string(),
                 ],
@@ -4863,12 +4869,12 @@ return {'ok', matches[1], user}
 "#;
 
 const SCRIPT_AUTHORIZE: &str = r#"
-local function h(key, field)
-  return redis.call('HGET', key, field) or ''
+for i = 2, 5 do
+  if redis.call('HGET', KEYS[i], 'active') ~= '1' then return {'none'} end
 end
-if h(KEYS[2], 'active') ~= '1' or h(KEYS[3], 'active') ~= '1'
-   or h(KEYS[4], 'active') ~= '1' or h(KEYS[5], 'active') ~= '1'
-   or h(KEYS[1], 'active') ~= '1' then return {'none'} end
+local grant = redis.call('HMGET', KEYS[1],
+  'active', 'expires_at_us', 'revision', 'permissions', 'constraints')
+if grant[1] ~= '1' then return {'none'} end
 local at = tonumber(ARGV[1])
 local start = tonumber(ARGV[2])
 local clock = redis.call('TIME')
@@ -4876,7 +4882,7 @@ local now = tonumber(clock[1]) * 1000000 + tonumber(clock[2])
 if not at or at - now > tonumber(ARGV[3])
    or now - at > tonumber(ARGV[4]) then return {'clock_skew'} end
 local effective_at = math.max(at, now)
-local expiry_string = h(KEYS[1], 'expires_at_us')
+local expiry_string = grant[2] or ''
 local expiry
 if expiry_string ~= '' then
   expiry = tonumber(expiry_string)
@@ -4890,7 +4896,7 @@ if expiry then
   valid = math.min(valid, expiry - translation)
 end
 if valid <= at then return {'none'} end
-return {'ok', h(KEYS[1], 'revision'), h(KEYS[1], 'permissions'), h(KEYS[1], 'constraints'), string.format('%.0f', valid)}
+return {'ok', grant[3] or '', grant[4] or '', grant[5] or '', string.format('%.0f', valid)}
 "#;
 
 const SCRIPT_LIST_DEVICES: &str = r#"
@@ -5197,35 +5203,6 @@ redis.call('HSET', KEYS[3], 'last_seen_at_us', string.format('%.0f', now))
 return {'ok', epoch, ARGV[6]}
 "#;
 
-const SCRIPT_RENEW_OWNER: &str = r#"
-local function h(key, field)
-  return redis.call('HGET', key, field) or ''
-end
-if redis.call('GET', KEYS[3]) ~= ARGV[1] then return {'incarnation'} end
-if redis.call('GET', KEYS[4]) ~= ARGV[2] then return {'authority'} end
--- Task row M6-C40: a fenced boot cannot extend a lease.
-local fence = redis.call('GET', KEYS[5])
-if fence and fence ~= ARGV[5] then return {'fenced'} end
-if h(KEYS[2], 'active') ~= '1' then return {'stale'} end
-local clock = redis.call('TIME')
-local now = tonumber(clock[1]) * 1000000 + tonumber(clock[2])
-local lease = tonumber(ARGV[7])
-local current_expiry = tonumber(h(KEYS[1], 'lease_expires_at_us'))
-if not lease or not current_expiry or lease <= now or current_expiry <= now then return {'stale'} end
-if h(KEYS[1], 'owner_epoch') ~= ARGV[3]
-   or h(KEYS[1], 'deployment_incarnation') ~= ARGV[1]
-   or h(KEYS[1], 'node_id') ~= ARGV[4]
-   or h(KEYS[1], 'boot_id') ~= ARGV[5]
-   or h(KEYS[1], 'session_id') ~= ARGV[6] then return {'stale'} end
-redis.call('HSET', KEYS[1], 'lease_expires_at_us', ARGV[7])
-redis.call('PEXPIREAT', KEYS[1], math.floor(tonumber(ARGV[7]) / 1000))
--- Task row M6-C63: every successful renewal of a live owner advances the
--- device's last-seen time, so it is refreshed at the renewal rate while the
--- device is connected and never by a stale or fenced owner.
-redis.call('HSET', KEYS[2], 'last_seen_at_us', string.format('%.0f', now))
-return {'ok'}
-"#;
-
 const SCRIPT_RELEASE_OWNER: &str = r#"
 local function h(key, field)
   return redis.call('HGET', key, field) or ''
@@ -5355,17 +5332,16 @@ return {'ok'}
 "#;
 
 const SCRIPT_CURRENT_OWNER: &str = r#"
-local function h(key, field)
-  return redis.call('HGET', key, field) or ''
-end
 if redis.call('GET', KEYS[3]) ~= ARGV[1] then return {'incarnation'} end
 if redis.call('GET', KEYS[4]) ~= ARGV[2] then return {'authority'} end
-if h(KEYS[2], 'active') ~= '1' then return {'none'} end
+if redis.call('HGET', KEYS[2], 'active') ~= '1' then return {'none'} end
 local clock = redis.call('TIME')
 local now = tonumber(clock[1]) * 1000000 + tonumber(clock[2])
-local expiry = tonumber(h(KEYS[1], 'lease_expires_at_us'))
+local owner = redis.call('HMGET', KEYS[1],
+  'node_id', 'boot_id', 'session_id', 'owner_epoch', 'lease_expires_at_us')
+local expiry = tonumber(owner[5] or '')
 if not expiry or expiry <= now then return {'none'} end
-return {'ok', h(KEYS[1], 'node_id'), h(KEYS[1], 'boot_id'), h(KEYS[1], 'session_id'), h(KEYS[1], 'owner_epoch'), h(KEYS[1], 'lease_expires_at_us')}
+return {'ok', owner[1] or '', owner[2] or '', owner[3] or '', owner[4] or '', owner[5]}
 "#;
 
 const SCRIPT_ISSUE_ATTACHMENT_TICKET: &str = r#"
