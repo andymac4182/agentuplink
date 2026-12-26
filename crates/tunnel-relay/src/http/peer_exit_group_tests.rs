@@ -598,8 +598,9 @@ async fn a_call_whose_way_failed_goes_to_another_exit_once() {
     off.ingress.relays.shutdown().await;
 }
 
-/// Two exits are at the relay that is gone, and nothing says so yet. The call
-/// finds out twice, and does not go on to the exit here, which has a place.
+/// Two exits are at the relay that is gone, and this one does not watch that
+/// relay, so nothing says so. The call finds out twice, and does not go on to
+/// the exit here, which has a place.
 #[tokio::test]
 async fn a_call_moves_no_second_time() {
     let mut group = Watched::moving("peer-group-moves-once", 1).await;
@@ -619,10 +620,15 @@ async fn a_call_moves_no_second_time() {
             break;
         }
     }
+    let watched = [group.other.clone().named("a-third-relay")];
+    let known = group.readiness.replace_required_routes(watched).await;
+    known.expect("the routes");
     group.ingress.relays.fixture.stop_server().await;
-    let (status, body) = group.call().await.await.expect("an answer");
+    let call = group.call().await;
+    let reached = group.here.open_within(Duration::from_secs(5)).await;
+    assert!(reached.is_none(), "a second move");
+    let (status, body) = call.await.expect("an answer");
     assert_eq!((status, &body["code"]), (503, &"PEER_UNAVAILABLE".into()));
-    assert!(group.here.open_within(QUIET).await.is_none(), "it stopped");
     // Both had their turn: the next call begins with the exit here.
     let call = group.call().await;
     group.here.answer_open().await;
