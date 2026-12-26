@@ -120,7 +120,8 @@ pub(crate) struct Exchange {
     upload: Turn,
     answer: Turn,
     leave: CancellationToken,
-    why: OnceLock<Why>,
+    /// How it ended, once: `None` when by itself.
+    over: OnceLock<Option<Why>>,
     /// Of a WebSocket that somebody else carries.
     carried: OnceLock<CancellationToken>,
     /// Here, so that it can end while the client reads nothing: its connection
@@ -145,7 +146,7 @@ impl Exchange {
             upload: Turn::default(),
             answer: Turn::default(),
             leave: CancellationToken::new(),
-            why: OnceLock::new(),
+            over: OnceLock::new(),
             carried: OnceLock::new(),
             sent: watch::Sender::new(None),
         }
@@ -167,13 +168,21 @@ impl Exchange {
         waiting.reduce(|one, other| one || other)
     }
 
+    /// It has given its place back.  Whoever chose it a moment ago to make
+    /// room has the place as well, and nobody was cut off for that.
+    pub(crate) fn finish(&self) {
+        let _ = self.over.set(None);
+    }
+
     /// End it, for somebody else to have its place.
     pub(crate) fn end(&self, why: Why) {
+        if self.over.set(Some(why)).is_err() {
+            return;
+        }
         match why {
             Why::Stalled => edge::count_stalled(),
             Why::TakenBack => edge::count_taken_back(),
         }
-        let _ = self.why.set(why);
         self.leave.cancel();
         if let Some(carried) = self.carried.get() {
             carried.cancel();
@@ -195,8 +204,8 @@ impl Exchange {
 
     /// What its client hears, if it had to leave before there was an answer.
     pub(crate) fn told(&self) -> Option<Response> {
-        self.why.get().map(|why| {
-            if *why == Why::TakenBack {
+        self.over.get().copied().flatten().map(|why| {
+            if why == Why::TakenBack {
                 return edge::unavailable(TunnelError::Busy);
             }
             let mut response = (
@@ -303,8 +312,12 @@ impl HttpBody for Sent {
         context: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         self.exchange.answer.is_services(self.exchange.now());
-        // Only to be woken: what is left of it is gone then.
-        let _ = self.leave.as_mut().poll(context);
+        // Not the answer then, which may still be there for a moment: whoever
+        // takes it away wakes nobody who waits for more of it.
+        if self.leave.as_mut().poll(context).is_ready() {
+            self.ended = true;
+            return Poll::Ready(Some(Err(ENDED.into())));
+        }
         let mut ended = true;
         let mut frame = Poll::Ready(Some(Err(ENDED.into())));
         self.exchange.sent.send_if_modified(|sent| {
@@ -320,7 +333,10 @@ impl HttpBody for Sent {
         self.ended = ended;
         if let Poll::Ready(Some(Ok(frame))) = &frame {
             self.exchange.answer.moved(size(frame));
-            self.exchange.answer.is_clients(self.exchange.now());
+            // Nothing is asked of the client after the last one.
+            if !ended {
+                self.exchange.answer.is_clients(self.exchange.now());
+            }
         }
         frame
     }
@@ -346,6 +362,78 @@ mod tests {
     use super::*;
 
     const SECOND: u64 = 1_000_000;
+
+    #[derive(Default)]
+    struct Woken(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// An exchange with a place, and its answer.
+    fn answered(body: Body) -> (Arc<Exchange>, Sent) {
+        let shares = crate::share::Shares::new(100, 100);
+        let client = std::net::IpAddr::from([192, 0, 2, 1]);
+        let id = uuid::Uuid::from_u128(1);
+        let mut held = shares.stream(client, id, "ann", id).expect("a place");
+        let exchange = held.exchange(&mut http::Request::new(Body::empty()));
+        (exchange.clone(), Sent::new(exchange, body, held))
+    }
+
+    fn poll(sent: &mut Sent, woken: &Arc<Woken>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let waker = woken.clone().into();
+        Pin::new(sent).poll_frame(&mut Context::from_waker(&waker))
+    }
+
+    /// Its connection asks for more just when the exchange has to leave and
+    /// the answer is not taken away yet.  Nobody would wake it later.
+    #[test]
+    fn a_reader_does_not_wait_for_an_answer_that_is_going() {
+        let silent = futures_util::stream::pending::<Result<Bytes, BoxError>>();
+        let (exchange, mut sent) = answered(Body::from_stream(silent));
+        let woken = Arc::default();
+        assert!(poll(&mut sent, &woken).is_pending());
+        // The first half of `end`.
+        exchange.leave.cancel();
+        assert_eq!(woken.0.load(Ordering::Relaxed), 1);
+        assert!(matches!(poll(&mut sent, &woken), Poll::Ready(Some(Err(_)))));
+        assert!(sent.is_end_stream());
+    }
+
+    /// Somebody chose it to make room, and it was over before they said so.
+    #[test]
+    fn what_ended_by_itself_was_not_cut_off() {
+        let (exchange, sent) = answered(Body::from("all of it"));
+        drop(sent);
+        exchange.end(Why::Stalled);
+        assert!(exchange.told().is_none());
+        assert!(!exchange.leave.is_cancelled());
+
+        let (exchange, sent) = answered(Body::from("all of it"));
+        exchange.end(Why::Stalled);
+        drop(sent);
+        assert!(exchange.told().is_some());
+    }
+
+    #[test]
+    fn nobody_waits_for_a_client_that_has_it_all() {
+        let (exchange, mut sent) = answered(Body::from("all of it"));
+        assert!(matches!(
+            poll(&mut sent, &Arc::default()),
+            Poll::Ready(Some(Ok(_)))
+        ));
+        assert!(sent.is_end_stream());
+        assert_eq!(exchange.waits_for_client(), None);
+        let more = futures_util::stream::iter([Ok::<_, BoxError>("a"), Ok("b")]);
+        let (exchange, mut sent) = answered(Body::from_stream(more));
+        assert!(matches!(
+            poll(&mut sent, &Arc::default()),
+            Poll::Ready(Some(Ok(_)))
+        ));
+        assert_eq!(exchange.waits_for_client(), Some(false));
+    }
 
     /// A piece of `bytes` that took the client `took`, again and again.
     fn moves(turn: &Turn, now: &mut u64, pieces: u64, bytes: usize, took: u64) {

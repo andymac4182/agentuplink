@@ -1062,3 +1062,58 @@ async fn redis_exit_group_rebuild_rejects_missing_http_source_edges_and_repairs_
         cleanup(&catalog).await;
     }
 }
+
+/// A group of 32 is read in one go, each member with its own grant and owner.
+/// One more is listed only, and the relay refuses that group.
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn redis_exit_group_of_32_is_read_together_and_33_are_only_listed() {
+    let mut records = fixture();
+    let tenant = records.tenants[0].tenant_id;
+    let service = records.services[0].service_id;
+    let group = Uuid::new_v4();
+    // More options than a group needs, as WebSockets are.
+    let mut capabilities = group_capabilities(group);
+    capabilities["proxy_options"] = serde_json::json!({"websockets": true});
+    records.services[0].capabilities = capabilities.clone();
+    while records.devices.len() < 33 {
+        sibling(&mut records);
+    }
+    for service in &mut records.services {
+        service.capabilities = capabilities.clone();
+    }
+    let (catalog, _) = seeded(records.clone(), "whole").await;
+    let who = principal(&records, tenant);
+    let read = async || combined_group_read(&catalog, &records, &who, service, group, &[]).await;
+
+    let listed = read().await;
+    assert_eq!(listed.visible.len(), 33);
+    assert!(listed.authorized.is_none());
+
+    let [removed, denied, online] = [0, 1, 2].map(|n| records.devices[n].device_id);
+    catalog
+        .revoke_grant(tenant, who.principal_id, removed, service, Utc::now())
+        .await
+        .expect("take one member away");
+    let grant = records.grants.iter().find(|it| it.device_id == denied);
+    catalog
+        .upsert_grant(&GrantSpec {
+            permissions: PermissionSet {
+                operations: BTreeSet::from(["other".into()]),
+            },
+            ..grant.expect("its grant").clone()
+        })
+        .await
+        .expect("allow one member something else");
+    claim_owner(&catalog, tenant, online, "a").await;
+    let whole = read().await;
+    assert_eq!(whole.visible.len(), 32);
+    let authorized = whole.authorized.expect("read together");
+    assert_eq!(authorized.len(), 31);
+    assert!(!authorized.contains_key(&removed) && !authorized.contains_key(&denied));
+    for (device, (grant, owner)) in &authorized {
+        assert!(grant.permits(&who, *device, service, "echo:invoke", Utc::now()));
+        assert_eq!(owner.is_some(), *device == online);
+    }
+    cleanup(&catalog).await;
+}

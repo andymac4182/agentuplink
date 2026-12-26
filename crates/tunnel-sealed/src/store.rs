@@ -188,7 +188,9 @@ impl Store {
 
     /// For an app that is approved.  `false` when it was there.
     pub(crate) fn know_pass(&self, app: Fingerprint, pass: &PassKey) -> Result<bool> {
-        if self.pass_at(app).exists() {
+        // One that is damaged is written again.
+        let kept = read_private(&self.pass_at(app));
+        if kept.is_ok_and(|kept| kept == pass.encode()) {
             return Ok(false);
         }
         self.keep_pass(app, pass).map(|()| true)
@@ -197,6 +199,11 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn forget_passes(&self) {
         std::fs::remove_dir_all(self.passes()).unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn damage_pass(&self, id: Fingerprint) {
+        self.write(&self.pass_at(id), b"cut sh", true).unwrap();
     }
 
     fn unannounced_at(&self, app: Fingerprint) -> PathBuf {

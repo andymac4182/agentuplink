@@ -26,6 +26,9 @@ use crate::redis_connection::RedisTlsMaterialPaths;
 /// half of a relay's concurrent ingress.  A deployment with many tenants per
 /// relay can lower it deliberately.
 pub const DEFAULT_MAX_PENDING_OPERATIONS_PER_OWNER: usize = 64;
+/// A second of calls at a thousand a second, which is how long Redis can stand
+/// still before a call is refused.
+pub const DEFAULT_MAX_WAITING_CALLS: usize = 1_024;
 /// Hard ceiling for the per-owner consumer admission bound.  It matches the
 /// relay-global ceiling so the configuration cannot advertise a per-owner
 /// allowance the process bound could never grant.
@@ -53,6 +56,10 @@ const STANDARD_RECORDS_PER_STREAM: usize = 128;
 /// trip within one data centre, less than one across a city or over Wi-Fi.
 pub const DEFAULT_HTTP_BODY_ZSTD_MIN_RTT: Duration = Duration::from_millis(2);
 
+/// The default of [`RelayLimits::http_body_zstd_max_busy_percent`]: near
+/// enough to full that calls would soon wait for a processor.
+pub const DEFAULT_HTTP_BODY_ZSTD_MAX_BUSY_PERCENT: u8 = 85;
+
 /// The default of [`RelayLimits::http_wide_credit_mib`]: more than the streams
 /// a relay admits by default can be granted.
 pub const DEFAULT_HTTP_WIDE_CREDIT_MIB: usize = 2_048;
@@ -66,6 +73,19 @@ pub const HTTP_OPEN_SMALL_256_PENDING_OPERATIONS: usize = 512;
 /// One owner may consume one exit's full stream allowance; the process bound
 /// above still leaves the other busy exit room.
 pub const HTTP_OPEN_SMALL_256_PENDING_PER_OWNER: usize = 256;
+
+/// How a relay picks an exit of a group.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExitGroups {
+    /// Every member in turn, wherever it is connected.
+    #[default]
+    Even,
+    /// The least busy member of this relay. A member of another relay takes
+    /// the call only when it is clearly less busy, and one that fails or
+    /// stays silent comes last.
+    LocalFirst,
+}
 
 /// The explicit relay configuration profile for one-RTT owner-local HTTP
 /// openings. Kept as a small enum so unknown spellings fail at the TOML
@@ -103,6 +123,9 @@ pub struct RelayLimits {
     /// never be consumed by one tenant/device.  Deployments serving many
     /// concurrent tenants should lower it.
     pub max_pending_operations_per_owner: usize,
+    /// Calls that may wait up to 2 seconds for one of the relay's own
+    /// `max_pending_operations` places, `0..=8192`. Zero refuses at once.
+    pub max_waiting_calls: usize,
     /// Proxy calls that may wait for one full exit, `0..=4096`. A tenant gets
     /// twice this and the relay four times this. `None` follows the profile:
     /// 32, or 1,024 for `small-256`. Zero refuses at once.
@@ -115,6 +138,12 @@ pub struct RelayLimits {
     /// other tenants. Below `max_pending_operations`. `None` keeps one eighth
     /// of it. Zero turns this off.
     pub new_call_reserve: Option<usize>,
+    /// Keep places on an exit free for callers that have few calls open there,
+    /// see [`caller_may_take`]. `None` follows the profile: on for `small-256`,
+    /// off for 64 places, which stay as they were.
+    pub share_exit_between_callers: Option<bool>,
+    /// Which exit of a group a call goes to.
+    pub exit_groups: ExitGroups,
     pub max_devices: usize,
     pub max_devices_per_user: usize,
     pub max_queue_messages: usize,
@@ -126,6 +155,10 @@ pub struct RelayLimits {
     pub http_window_large_pool: bool,
     /// Negotiate short-lived opening offers for eligible local proxy requests.
     pub http_open_reservations: bool,
+    /// Ask an exit in use to send a new offer each second, so that a call
+    /// after a short pause needs no challenge of its own either. At most
+    /// 1,024 exits at a time. Off by default.
+    pub http_open_renew: bool,
     /// Select the same profile explicitly in SDK and TOML deployments.
     pub http_open_profile: HttpOpenProfile,
     /// Compress HTTP bodies between this relay and an exit that offers it,
@@ -136,6 +169,10 @@ pub struct RelayLimits {
     /// On a link that short, compressing costs more time than it saves. Zero
     /// compresses at any distance.
     pub http_body_zstd_min_rtt: Duration,
+    /// Leave the bodies of new calls plain from this much load of the
+    /// runtime's threads, until it has fallen to about half of it. 100 never
+    /// stops.
+    pub http_body_zstd_max_busy_percent: u8,
     /// How much the whole relay may promise its HTTP streams above the
     /// ordinary 128 KiB each way, in MiB.  What is promised can end up in this
     /// process, when a reader stops, so this and not the number of streams
@@ -143,6 +180,25 @@ pub struct RelayLimits {
     /// window for as long as it lasts.
     pub http_wide_credit_mib: usize,
     pub operation_timeout: Duration,
+}
+
+/// How many places of an exit one caller may hold for each that is free.
+const HELD_FOR_EACH_FREE_PLACE: usize = 3;
+
+/// Whether a caller with `held` calls open on an exit may open another while
+/// `free` of its places are free.
+///
+/// Alone a caller gets three quarters of the places: 192 of 256. The more
+/// callers are busy, the less each may hold. Only callers with a few calls each
+/// can take the last places. It ends no call.
+pub(crate) const fn caller_may_take(held: usize, free: usize) -> bool {
+    held < free.saturating_mul(HELD_FOR_EACH_FREE_PLACE)
+}
+
+/// The same for the calls that wait for a full exit. A caller with few calls
+/// open seldom waits, so one alone gets 15 of 16 places: 960 of 1,024.
+pub(crate) const fn caller_may_wait(waiting: usize, free: usize) -> bool {
+    waiting < free.saturating_mul(15)
 }
 
 impl Default for RelayLimits {
@@ -153,9 +209,12 @@ impl Default for RelayLimits {
             max_streams_per_device: 64,
             max_pending_operations: 128,
             max_pending_operations_per_owner: DEFAULT_MAX_PENDING_OPERATIONS_PER_OWNER,
+            max_waiting_calls: DEFAULT_MAX_WAITING_CALLS,
             max_waiting_per_exit: None,
             max_exit_wait: None,
             new_call_reserve: None,
+            share_exit_between_callers: None,
+            exit_groups: ExitGroups::Even,
             max_devices: 1_024,
             max_devices_per_user: 16,
             max_queue_messages: 128,
@@ -163,9 +222,11 @@ impl Default for RelayLimits {
             http_window_kib: HttpWindow::default(),
             http_window_large_pool: false,
             http_open_reservations: false,
+            http_open_renew: false,
             http_open_profile: HttpOpenProfile::Standard,
             http_body_zstd: true,
             http_body_zstd_min_rtt: DEFAULT_HTTP_BODY_ZSTD_MIN_RTT,
+            http_body_zstd_max_busy_percent: DEFAULT_HTTP_BODY_ZSTD_MAX_BUSY_PERCENT,
             http_wide_credit_mib: DEFAULT_HTTP_WIDE_CREDIT_MIB,
             operation_timeout: Duration::from_secs(30),
         }
@@ -204,6 +265,13 @@ impl RelayLimits {
         self.max_pending_operations.saturating_sub(reserve)
     }
 
+    /// Whether one caller must leave places on an exit to others.
+    #[must_use]
+    pub fn shares_exits(&self) -> bool {
+        self.share_exit_between_callers
+            .unwrap_or(self.http_open_profile == HttpOpenProfile::Small256)
+    }
+
     /// The most records one stream may have in flight. More relay-wide
     /// permits must not let one stream or session hold more memory.
     pub(crate) fn records_per_stream(&self, large_session: bool) -> usize {
@@ -220,6 +288,11 @@ impl RelayLimits {
         }
         if self.max_control_bytes == 0 || self.max_control_bytes > 32 * 1024 {
             return Err(ConfigError::Invalid("max_control_bytes must be 1..=32768"));
+        }
+        if self.http_open_renew && !self.http_open_reservations {
+            return Err(ConfigError::Invalid(
+                "http_open_renew = true requires http_open_reservations = true",
+            ));
         }
         match self.http_open_profile {
             HttpOpenProfile::Standard => {
@@ -276,6 +349,11 @@ impl RelayLimits {
                 }
             }
         }
+        if self.max_waiting_calls > MAX_PENDING_OPERATIONS_CEILING {
+            return Err(ConfigError::Invalid(
+                "max_waiting_calls must be 0..=8192; 0 refuses at once",
+            ));
+        }
         if self
             .max_waiting_per_exit
             .is_some_and(|places| places > MAX_WAITING_PER_EXIT_CEILING)
@@ -329,6 +407,11 @@ impl RelayLimits {
         if self.http_body_zstd_min_rtt > Duration::from_secs(1) {
             return Err(ConfigError::Invalid(
                 "http_body_zstd_min_rtt_ms must be 0..=1000",
+            ));
+        }
+        if !(1..=100).contains(&self.http_body_zstd_max_busy_percent) {
+            return Err(ConfigError::Invalid(
+                "http_body_zstd_max_busy_percent must be 1..=100",
             ));
         }
         if !(1..=1_048_576).contains(&self.http_wide_credit_mib) {
@@ -538,46 +621,27 @@ impl PrivateEndpointPolicyConfig {
 #[serde(deny_unknown_fields)]
 pub struct ClusterConfig {
     pub deployment_id: String,
-    #[serde(alias = "peer_udp_bind", alias = "private_peer_bind")]
     pub peer_bind: SocketAddr,
-    #[serde(alias = "peer_cert_chain", alias = "peer_certificate")]
+    #[serde(alias = "peer_certificate")]
     pub peer_tls_cert_chain: PathBuf,
-    #[serde(alias = "peer_private_key", alias = "peer_key")]
+    #[serde(alias = "peer_key")]
     pub peer_tls_private_key: PathBuf,
-    #[serde(alias = "peer_client_ca", alias = "peer_ca")]
+    #[serde(alias = "peer_ca")]
     pub peer_tls_client_ca: PathBuf,
 
     /// At least one operator-installed public-key or trust-bundle path is
     /// required.  Both may be supplied during a signer rotation overlap.
-    #[serde(
-        default,
-        alias = "membership_signer_public_key",
-        alias = "membership_public_key_path"
-    )]
+    #[serde(default)]
     pub membership_signer_public_key_path: Option<PathBuf>,
     /// Identifier paired with the raw/hex public key at
     /// `membership_signer_public_key_path`.  A trust document containing
     /// named keys does not need this field.
-    #[serde(
-        default,
-        alias = "membership_signer_public_key_id",
-        alias = "membership_publisher_key_id"
-    )]
+    #[serde(default)]
     pub membership_signer_key_id: Option<String>,
-    #[serde(
-        default,
-        alias = "membership_signer_trust_bundle",
-        alias = "membership_signer_trust_bundle_path",
-        alias = "membership_trust_bundle_path"
-    )]
+    #[serde(default)]
     pub membership_signer_trust_path: Option<PathBuf>,
 
-    #[serde(alias = "checkpoint_authority_url")]
     pub checkpoint_authority_endpoint: String,
-    #[serde(
-        alias = "checkpoint_authority_trust_bundle",
-        alias = "checkpoint_authority_trust_bundle_path"
-    )]
     pub checkpoint_authority_trust_path: PathBuf,
 
     /// Optional HTTPS client identity, separate from membership signing trust.
@@ -589,47 +653,30 @@ pub struct ClusterConfig {
 
     /// Required local high-water fence file.  The relay opens this path in
     /// persisted cluster mode and never silently creates an empty state.
-    #[serde(
-        alias = "membership_state_path",
-        alias = "membership_version_state_file"
-    )]
     pub membership_version_state_path: PathBuf,
 
-    #[serde(
-        default,
-        alias = "private_endpoint_policy",
-        alias = "signed_endpoint_policy"
-    )]
+    #[serde(default)]
     pub endpoint_policy: PrivateEndpointPolicyConfig,
 
     /// When present, the cluster section repeats the top-level node identity
     /// and is checked against it.  Omitting it uses the existing `node_id`
     /// field, avoiding a breaking change to M1/M2 configuration.
-    #[serde(default, alias = "node_identity")]
+    #[serde(default)]
     pub node_id: Option<String>,
 
     /// Bounds from the M7 membership and peer contracts.  They are exposed as
     /// seconds so the TOML representation stays simple and deterministic.
     #[serde(default = "default_membership_record_lifetime_seconds")]
     pub membership_record_lifetime_seconds: u64,
-    #[serde(
-        default = "default_membership_refresh_seconds",
-        alias = "membership_refresh_interval_seconds"
-    )]
+    #[serde(default = "default_membership_refresh_seconds")]
     pub membership_refresh_seconds: u64,
-    #[serde(
-        default = "default_membership_reconcile_seconds",
-        alias = "membership_revalidation_seconds"
-    )]
+    #[serde(default = "default_membership_reconcile_seconds")]
     pub membership_reconcile_seconds: u64,
     #[serde(default = "default_peer_idle_timeout_seconds")]
     pub peer_idle_timeout_seconds: u64,
     #[serde(default = "default_peer_drain_timeout_seconds")]
     pub peer_drain_timeout_seconds: u64,
-    #[serde(
-        default = "default_checkpoint_timeout_seconds",
-        alias = "checkpoint_request_timeout_seconds"
-    )]
+    #[serde(default = "default_checkpoint_timeout_seconds")]
     pub checkpoint_timeout_seconds: u64,
     #[serde(default = "default_cluster_clock_skew_seconds")]
     pub max_clock_skew_seconds: u64,
@@ -1167,6 +1214,11 @@ pub struct ServeConfig {
     /// M1/M2 configuration files stay valid.
     #[serde(default = "default_max_pending_operations_per_owner")]
     pub max_pending_operations_per_owner: usize,
+    /// Calls that may wait up to 2 seconds for one of the relay's own
+    /// `max_pending_operations` places, `0..=8192`. Absent, 1,024. Zero
+    /// refuses them at once.
+    #[serde(default = "default_max_waiting_calls")]
+    pub max_waiting_calls: usize,
     /// HTTP proxy calls that may wait for one full exit, `0..=4096`. A tenant
     /// gets twice this and the relay four times this. Absent, 32, or 1,024
     /// for `small-256`. Zero turns the wait off.
@@ -1181,6 +1233,17 @@ pub struct ServeConfig {
     /// turns this off.
     #[serde(default)]
     pub new_call_reserve: Option<usize>,
+    /// Keep places on an exit free for callers with few calls open there. One
+    /// caller alone then gets three quarters of them. Absent, on for
+    /// `small-256` and off otherwise. Turn it off where one account makes the
+    /// calls of many people.
+    #[serde(default)]
+    pub share_exit_between_callers: Option<bool>,
+    /// Which exit of a group a call goes to: `"even"`, all in turn wherever
+    /// they are, or `"local-first"`, one of this relay unless it is
+    /// overloaded beside another. Default `"even"`.
+    #[serde(default)]
+    pub exit_groups: ExitGroups,
     /// Bounded control/data queue slots per device session.
     #[serde(default = "default_max_queue_messages")]
     pub max_queue_messages: usize,
@@ -1199,6 +1262,9 @@ pub struct ServeConfig {
     /// Opt in on new sessions only. Old exits retain their ordinary challenge.
     #[serde(default)]
     pub http_open_reservations: bool,
+    /// Keep an offer fresh for the exits in use. Requires the line above.
+    #[serde(default)]
+    pub http_open_renew: bool,
     /// `standard` preserves the existing 64-stream session shape. `small-256`
     /// is an explicit owner-local profile and requires the matching 256/512
     /// stream and admission limits below.
@@ -1214,6 +1280,10 @@ pub struct ServeConfig {
     /// milliseconds, `0..=1000`. Absent, 2. Zero compresses at any distance.
     #[serde(default = "default_http_body_zstd_min_rtt_ms")]
     pub http_body_zstd_min_rtt_ms: u64,
+    /// Leave the bodies of new calls plain while this relay's threads are at
+    /// least this busy, in percent, `1..=100`. Absent, 85. 100 never stops.
+    #[serde(default = "default_http_body_zstd_max_busy_percent")]
+    pub http_body_zstd_max_busy_percent: u8,
     #[serde(default)]
     pub rotation: RotationConfig,
     /// M7 is opt-in.  Absence preserves the existing M1/M2 configuration
@@ -1728,6 +1798,11 @@ impl ServeConfig {
             defaults.max_pending_operations_per_owner,
             self.max_pending_operations_per_owner,
         );
+        limits.max_waiting_calls = bounded(
+            limits.max_waiting_calls,
+            defaults.max_waiting_calls,
+            self.max_waiting_calls,
+        );
         // An embedder's own stricter value stays, as for the caps above.
         limits.max_waiting_per_exit =
             stricter(limits.max_waiting_per_exit, self.max_waiting_per_exit);
@@ -1737,6 +1812,10 @@ impl ServeConfig {
         );
         // Here the larger value is the stricter one.
         limits.new_call_reserve = limits.new_call_reserve.max(self.new_call_reserve);
+        limits.share_exit_between_callers = self
+            .share_exit_between_callers
+            .or(limits.share_exit_between_callers);
+        limits.exit_groups = self.exit_groups;
         limits.max_queue_messages = bounded(
             limits.max_queue_messages,
             defaults.max_queue_messages,
@@ -1747,9 +1826,11 @@ impl ServeConfig {
         limits.http_window_large_pool = self.http_window_large_pool;
         limits.http_wide_credit_mib = self.http_wide_credit_mib;
         limits.http_open_reservations = self.http_open_reservations;
+        limits.http_open_renew = self.http_open_renew;
         limits.http_open_profile = self.http_open_profile;
         limits.http_body_zstd = self.http_body_zstd;
         limits.http_body_zstd_min_rtt = Duration::from_millis(self.http_body_zstd_min_rtt_ms);
+        limits.http_body_zstd_max_busy_percent = self.http_body_zstd_max_busy_percent;
     }
 
     /// Resolve the authoritative endpoint only when opening a connection.
@@ -2248,8 +2329,8 @@ impl ServeConfig {
 
     /// Start both listener roles after the caller has constructed the durable
     /// catalog and OIDC verifier.  This helper is intentionally separate from
-    /// `check-config`; no command silently starts networking while checking a
-    /// file.
+    /// `check-serve-config`; no command silently starts networking while
+    /// checking a file.
     pub async fn start(
         &self,
         options: RelayOptions,
@@ -2469,6 +2550,10 @@ const fn default_http_body_zstd_min_rtt_ms() -> u64 {
     DEFAULT_HTTP_BODY_ZSTD_MIN_RTT.as_millis() as u64
 }
 
+const fn default_http_body_zstd_max_busy_percent() -> u8 {
+    DEFAULT_HTTP_BODY_ZSTD_MAX_BUSY_PERCENT
+}
+
 const fn default_http_body_zstd() -> bool {
     true
 }
@@ -2487,6 +2572,10 @@ fn default_max_streams_per_device() -> usize {
 
 fn default_max_pending_operations() -> usize {
     RelayLimits::default().max_pending_operations
+}
+
+fn default_max_waiting_calls() -> usize {
+    DEFAULT_MAX_WAITING_CALLS
 }
 
 fn default_max_pending_operations_per_owner() -> usize {
@@ -3855,6 +3944,28 @@ profiles = ["http-proxy-v1"]
     }
 
     #[test]
+    fn body_compression_stops_at_the_load_the_operator_says() {
+        for (line, percent) in [
+            ("", 85),
+            ("http_body_zstd_max_busy_percent = 1\n", 1),
+            ("http_body_zstd_max_busy_percent = 100\n", 100),
+        ] {
+            let config = ServeConfig::parse(&format!("{line}{}", valid_toml())).expect(line);
+            let mut limits = RelayLimits::default();
+            config.apply_limits(&mut limits);
+            limits.validate().expect(line);
+            assert_eq!(limits.http_body_zstd_max_busy_percent, percent);
+        }
+        for value in ["0", "101", "256", "-1", "85.0", "true"] {
+            let input = format!(
+                "http_body_zstd_max_busy_percent = {value}\n{}",
+                valid_toml()
+            );
+            assert!(ServeConfig::parse(&input).is_err(), "{value}");
+        }
+    }
+
+    #[test]
     fn large_http_pool_is_explicit_and_requires_an_extended_window() {
         let base = format!(
             "http_window_large_pool = true\nhttp_window_kib = 1024\nmax_queue_bytes = 67108864\n{}",
@@ -4027,6 +4138,21 @@ profiles = ["http-proxy-v1"]
         };
         config.apply_limits(&mut limits);
         assert_eq!(limits.permits_after_wait(), 88);
+    }
+
+    #[test]
+    fn exit_groups_take_turns_unless_the_owner_of_the_relay_says_otherwise() {
+        let read = |line: &str| ServeConfig::parse(&format!("{line}\n{}", valid_toml()));
+        for (line, expected) in [
+            ("", ExitGroups::Even),
+            ("exit_groups = \"even\"", ExitGroups::Even),
+            ("exit_groups = \"local-first\"", ExitGroups::LocalFirst),
+        ] {
+            let mut limits = RelayLimits::default();
+            read(line).unwrap().apply_limits(&mut limits);
+            assert_eq!(limits.exit_groups, expected, "{line}");
+        }
+        assert!(read("exit_groups = \"nearest\"").is_err());
     }
 
     #[test]
@@ -4685,5 +4811,48 @@ profiles = ["http-proxy-v1"]
             cluster.checkpoint_authority_client_private_key.as_deref(),
             Some(Path::new("client.key"))
         );
+    }
+
+    /// Second spellings of `[cluster]` settings, which nothing shipped or
+    /// documented used, are refused by name instead of read or ignored.
+    #[test]
+    fn a_removed_cluster_setting_name_is_refused_by_name() {
+        let input = include_str!("../../../examples/m7-cluster-relay.toml");
+        ServeConfig::parse(input).expect("the example is valid");
+        for name in [
+            "peer_udp_bind",
+            "private_peer_bind",
+            "peer_cert_chain",
+            "peer_private_key",
+            "peer_client_ca",
+            "membership_signer_public_key",
+            "membership_public_key_path",
+            "membership_signer_public_key_id",
+            "membership_publisher_key_id",
+            "membership_signer_trust_bundle",
+            "membership_signer_trust_bundle_path",
+            "membership_trust_bundle_path",
+            "checkpoint_authority_url",
+            "checkpoint_authority_trust_bundle",
+            "checkpoint_authority_trust_bundle_path",
+            "membership_state_path",
+            "membership_version_state_file",
+            "private_endpoint_policy",
+            "signed_endpoint_policy",
+            "node_identity",
+            "membership_refresh_interval_seconds",
+            "membership_revalidation_seconds",
+            "checkpoint_request_timeout_seconds",
+        ] {
+            let error = ServeConfig::parse(
+                &input.replace("\n[cluster]\n", &format!("\n[cluster]\n{name} = \"x\"\n")),
+            )
+            .expect_err(name)
+            .to_string();
+            assert!(
+                error.contains(&format!("unknown field `{name}`")),
+                "{name}: {error}"
+            );
+        }
     }
 }

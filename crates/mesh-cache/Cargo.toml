@@ -1,0 +1,27 @@
+[package]
+name = "mesh-cache"
+description = "Bounded cache tables, byte admission, miss sharing and a byte store interface"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+
+[features]
+default = ["store"]
+tables = ["dep:arc-swap"]
+store = ["tables", "dep:bytes", "dep:tokio"]
+pending = ["dep:crossbeam-queue"]
+turn = ["dep:tokio", "tokio/sync"]
+
+[dependencies]
+arc-swap = { version = "1.9", optional = true }
+bytes = { version = "1", optional = true }
+crossbeam-queue = { version = "0.3", optional = true }
+tokio = { version = "1.47", default-features = false, features = ["time"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "time", "test-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"

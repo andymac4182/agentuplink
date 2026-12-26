@@ -1134,6 +1134,24 @@ pub struct StreamReclaimed {
     pub stream_ids: Vec<u64>,
 }
 
+/// HTTP_OPEN_OFFER is what `http_open_generation` on an OPENED is, on its own.
+///
+/// Its message ID can be named in `http_open_reservation` by an OPEN with a
+/// higher stream ID. It grants no access and answers nothing.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpOpenOffer {
+    pub message_id: String,
+    pub session_id: String,
+    #[serde(with = "decimal_u64")]
+    pub epoch: u64,
+    #[serde(with = "decimal_u64")]
+    pub generation: u64,
+    /// The highest stream ID that the exit has had an OPEN for.
+    #[serde(with = "decimal_u64")]
+    pub stream_id: u64,
+}
+
 /// The final C2R HTTP acknowledgement duplicated on the owner's
 /// authenticated `STREAM_FORGET`.
 ///
@@ -1199,6 +1217,7 @@ pub enum ControlMessage {
     StreamForget(StreamForget),
     HttpStreamForget(HttpStreamForget),
     StreamReclaimed(StreamReclaimed),
+    HttpOpenOffer(HttpOpenOffer),
     Resume(Resume),
     Resumed(Resumed),
     RecoveryBegin(RecoveryBegin),
@@ -1248,6 +1267,7 @@ impl ControlMessage {
             Self::StreamForget(message) => &message.message_id,
             Self::HttpStreamForget(message) => &message.forget.message_id,
             Self::StreamReclaimed(message) => &message.message_id,
+            Self::HttpOpenOffer(message) => &message.message_id,
             Self::PrincipalSessionsEnd(message) => &message.message_id,
             Self::Resume(message) => &message.message_id,
             Self::Resumed(message) => &message.message_id,
@@ -1306,6 +1326,7 @@ impl ControlMessage {
             | Self::RotateCandidateFailed(_)
             | Self::RotateWarm(_)
             | Self::StreamReclaimed(_)
+            | Self::HttpOpenOffer(_)
             | Self::OwnerFence(_) => return None,
         };
         (!value.is_empty()).then_some(value)
@@ -1348,6 +1369,7 @@ impl ControlMessage {
             Self::StreamForget(_) => "STREAM_FORGET",
             Self::HttpStreamForget(_) => "HTTP_STREAM_FORGET",
             Self::StreamReclaimed(_) => "STREAM_RECLAIMED",
+            Self::HttpOpenOffer(_) => "HTTP_OPEN_OFFER",
             Self::Resume(_) => "RESUME",
             Self::Resumed(_) => "RESUMED",
             Self::RecoveryBegin(_) => "RECOVERY_BEGIN",
@@ -1525,6 +1547,7 @@ impl ControlMessage {
             Self::StreamForget(message) => validate_stream_forget(message)?,
             Self::HttpStreamForget(message) => validate_http_stream_forget(message)?,
             Self::StreamReclaimed(message) => validate_stream_reclaimed(message)?,
+            Self::HttpOpenOffer(message) => validate_http_open_offer(message)?,
             Self::Resume(message) => validate_resume_with_limit(message, maximum)?,
             Self::Resumed(message) => validate_resumed_with_limit(message, maximum)?,
             Self::RecoveryBegin(message) => validate_recovery_begin_with_limit(message, maximum)?,
@@ -1796,6 +1819,13 @@ fn validate_metadata(metadata: &BTreeMap<String, String>) -> Result<(), ControlE
         }
     }
     Ok(())
+}
+
+fn validate_http_open_offer(message: &HttpOpenOffer) -> Result<(), ControlError> {
+    validate_id("session_id", &message.session_id)?;
+    validate_nonzero_counter("epoch", message.epoch)?;
+    validate_nonzero_counter("generation", message.generation)?;
+    validate_nonzero_counter("stream_id", message.stream_id)
 }
 
 fn validate_stream_reclaimed(message: &StreamReclaimed) -> Result<(), ControlError> {
@@ -2800,6 +2830,59 @@ mod stream_reclaimed_tests {
             decode_control(&encoded).expect("boundary decodes"),
             original
         );
+    }
+}
+
+#[cfg(test)]
+mod http_open_offer_tests {
+    use super::*;
+
+    fn offer() -> HttpOpenOffer {
+        HttpOpenOffer {
+            message_id: "offer-1".to_owned(),
+            session_id: "session-1".to_owned(),
+            epoch: 7,
+            generation: 3,
+            stream_id: 41,
+        }
+    }
+
+    #[test]
+    fn an_offer_round_trips_and_answers_nothing() {
+        let original = ControlMessage::HttpOpenOffer(offer());
+        let encoded = encode_control(&original).expect("encode");
+        assert_eq!(
+            String::from_utf8(encoded.clone()).expect("UTF-8"),
+            r#"{"type":"HTTP_OPEN_OFFER","message_id":"offer-1","session_id":"session-1","epoch":"7","generation":"3","stream_id":"41"}"#
+        );
+        assert_eq!(decode_control(&encoded).expect("decode"), original);
+        assert_eq!(original.kind_name(), "HTTP_OPEN_OFFER");
+        assert_eq!(original.reply_to(), None);
+    }
+
+    #[test]
+    fn an_offer_needs_every_counter_and_nothing_else() {
+        for break_it in [
+            (|offer| offer.epoch = 0) as fn(&mut HttpOpenOffer),
+            |offer| offer.generation = 0,
+            |offer| offer.stream_id = 0,
+            |offer| offer.session_id.clear(),
+            |offer| offer.message_id.clear(),
+        ] {
+            let mut broken = offer();
+            break_it(&mut broken);
+            let broken = ControlMessage::HttpOpenOffer(broken);
+            assert!(encode_control(&broken).is_err());
+            let raw = serde_json::to_vec(&broken).expect("unchecked wire fixture");
+            assert!(decode_control(&raw).is_err());
+        }
+        for text in [
+            r#"{"type":"HTTP_OPEN_OFFER","message_id":"o","session_id":"s","epoch":"1","generation":"1","stream_id":1}"#,
+            r#"{"type":"HTTP_OPEN_OFFER","message_id":"o","session_id":"s","epoch":"1","generation":"1"}"#,
+            r#"{"type":"HTTP_OPEN_OFFER","message_id":"o","session_id":"s","epoch":"1","generation":"1","stream_id":"1","more":true}"#,
+        ] {
+            assert!(decode_control(text.as_bytes()).is_err(), "{text}");
+        }
     }
 }
 

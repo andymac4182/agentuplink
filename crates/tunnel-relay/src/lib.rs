@@ -13,6 +13,7 @@ mod actor;
 mod authority_readiness;
 mod body_zstd;
 pub mod build_identity;
+mod busy;
 pub mod catalog_changes;
 pub mod certificate_expiry;
 mod clock_offset;
@@ -48,6 +49,18 @@ mod runtime;
 pub mod session_threads;
 pub mod startup;
 mod wire;
+
+/// Whether these calls come from the public addresses of this relay or of
+/// another one, where one catalog user stands for all clients of a tenant.
+#[cfg(feature = "public")]
+fn is_public_edge(consumer: &tunnel_catalog::AuthenticatedConsumer) -> bool {
+    consumer.principal_id == tunnel_public::edge_user(consumer.tenant_id)
+}
+
+#[cfg(not(feature = "public"))]
+const fn is_public_edge(_: &tunnel_catalog::AuthenticatedConsumer) -> bool {
+    false
+}
 
 pub use actor::{
     EmbeddedIngress, EmbeddedOptions, EmbeddedRequest, EmbeddedServeError, ListenerSocketOptions,

@@ -2,15 +2,26 @@
 //!
 //! The clock is the test's own, so seconds of silence take none.
 
-use std::time::Duration;
+use std::{
+    collections::VecDeque,
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, Wake, Waker, ready},
+    time::Duration,
+};
 
 use redis_transport::{
     Error, Kind, Reply, ReplyLimits, Request, Script, Sent, Shared, SharedConfig, Stage, Value,
     Violation, share_verified,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex},
-    task::{JoinHandle, yield_now},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex},
+    sync::mpsc::{UnboundedSender, unbounded_channel},
+    task::{JoinHandle, coop, yield_now},
     time::{Instant, sleep},
 };
 
@@ -306,6 +317,156 @@ async fn a_connection_that_closes_while_idle_is_not_used_again() {
     redis.say("+unasked\r\n").await;
     settle().await;
     assert!(shared.is_lost());
+}
+
+/// A server that answers more often than it was asked cannot be believed.  An
+/// answer that is here before a command leaves is not taken for its answer.
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_was_here_before_goes_to_no_command() {
+    let (shared, mut redis) = connect();
+    assert_eq!(
+        {
+            let asked = ask(&shared, "GET a");
+            redis.expect(&["GET a"]).await;
+            redis.say(":1\r\n").await;
+            number_of(asked).await
+        },
+        1
+    );
+    // The next command and an answer too many come in the same step.
+    let asked = ask(&shared, "SET b");
+    redis.say(":1\r\n").await;
+    let error = error_of(asked).await;
+    assert_eq!((error.sent(), error.kind()), (Sent::No, &Kind::Closed));
+    assert!(shared.is_lost());
+    let mut rest = Vec::new();
+    redis.0.read_to_end(&mut rest).await.unwrap();
+    assert!(rest.is_empty(), "{rest:?}");
+}
+
+/// The same between two batches: two answers to one command, each in a read
+/// of its own, while the next command waits for the first to be answered.
+/// With `spent`, the first one takes the last step that Tokio allows a task
+/// in its turn, and from then on a stream says that nothing is there.
+struct TwoForOne {
+    written: UnboundedSender<Vec<u8>>,
+    asked: bool,
+    answers: VecDeque<&'static [u8]>,
+    spent: bool,
+}
+
+impl AsyncRead for TwoForOne {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let step = ready!(coop::poll_proceed(context));
+        if !self.asked {
+            return Poll::Pending;
+        }
+        let Some(answer) = self.answers.pop_front() else {
+            return Poll::Pending;
+        };
+        step.made_progress();
+        buffer.put_slice(&answer[..answer.len().min(buffer.remaining())]);
+        if std::mem::take(&mut self.spent) {
+            while let Poll::Ready(step) = coop::poll_proceed(context) {
+                step.made_progress();
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for TwoForOne {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.asked = true;
+        self.written.send(bytes.to_vec()).unwrap();
+        Poll::Ready(Ok(bytes.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_too_many_is_not_the_next_ones() {
+    for spent in [false, true] {
+        let (written, mut commands) = unbounded_channel();
+        let stream = TwoForOne {
+            written,
+            asked: false,
+            answers: VecDeque::from([b":1\r\n".as_slice(), b":2\r\n"]),
+            spent,
+        };
+        let config = SharedConfig {
+            batches: 1,
+            far_batches: 1,
+            batch_commands: 1,
+            ..SharedConfig::default()
+        };
+        let shared = share_verified(stream, config);
+        let first = ask(&shared, "PING");
+        let second = ask(&shared, "GET b");
+        assert_eq!(number_of(first).await, 1, "{spent}");
+        let error = error_of(second).await;
+        assert_eq!(error.sent(), Sent::No, "{spent}: {error}");
+        assert_eq!(commands.recv().await.unwrap(), b"*1\r\n$4\r\nPING\r\n");
+        assert_eq!(commands.recv().await, None, "{spent}");
+    }
+}
+
+/// A caller that leaves takes the way to wake it along at once, wherever it
+/// waited, and not only when Redis answers.
+#[tokio::test(start_paused = true)]
+async fn a_caller_that_leaves_is_not_remembered() {
+    struct Count(AtomicBool);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let config = SharedConfig {
+        batches: 1,
+        far_batches: 1,
+        batch_commands: 1,
+        queue_commands: 1,
+        ..SharedConfig::default()
+    };
+    let (shared, mut redis) = connect_with(config);
+    let count = Arc::new(Count(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&count));
+    let deadline = Instant::now() + SECOND;
+    // One on its way, one that waits here, one that waits to get in.
+    let mut callers = Vec::new();
+    for key in ["a", "b", "c"] {
+        let mut caller = Box::pin(shared.run(Request::new("GET").arg(key), deadline));
+        assert!(
+            caller
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        settle().await;
+        callers.push(caller);
+    }
+    redis.expect(&["GET a"]).await;
+    for (left, caller) in callers.into_iter().enumerate() {
+        let before = Arc::strong_count(&count);
+        drop(caller);
+        assert!(Arc::strong_count(&count) < before, "caller {left}");
+    }
+    assert_eq!(Arc::strong_count(&count), 2);
 }
 
 /// Cut the answers after each byte: every caller hears the truth about its

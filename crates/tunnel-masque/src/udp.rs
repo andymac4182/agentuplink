@@ -183,12 +183,7 @@ pub(crate) fn client_socket(addr: SocketAddr) -> io::Result<std::net::UdpSocket>
 }
 
 pub(crate) fn client(addr: SocketAddr) -> io::Result<quinn::Endpoint> {
-    endpoint(
-        client_socket(addr)?,
-        None,
-        None,
-        Arc::new(quinn::TokioRuntime),
-    )
+    endpoint(client_socket(addr)?, None, None, crate::quic_runtime())
 }
 
 pub(crate) fn server(
@@ -216,6 +211,8 @@ pub(crate) fn server(
 /// leaves a relay that is quiet and says it is ready.
 #[derive(Debug)]
 struct OwnThread {
+    /// For everything but the reader.
+    connections: Arc<dyn quinn::Runtime>,
     reads: AtomicBool,
     /// Room for the reader alone.
     reader: mpsc::Sender<Task>,
@@ -240,6 +237,7 @@ impl OwnThread {
                 });
             })?;
         Ok(Self {
+            connections: crate::quic_runtime(),
             reads: AtomicBool::new(false),
             reader,
             ahead: Arc::default(),
@@ -249,7 +247,7 @@ impl OwnThread {
 
 impl quinn::Runtime for OwnThread {
     fn new_timer(&self, at: Instant) -> Pin<Box<dyn quinn::AsyncTimer>> {
-        quinn::TokioRuntime.new_timer(at)
+        self.connections.new_timer(at)
     }
 
     /// An endpoint spawns its reader first, and then a task for each
@@ -264,7 +262,7 @@ impl quinn::Runtime for OwnThread {
                 .map(mpsc::error::TrySendError::into_inner)
         };
         if let Some(task) = task {
-            quinn::TokioRuntime.spawn(task);
+            self.connections.spawn(task);
         }
     }
 
@@ -273,7 +271,7 @@ impl quinn::Runtime for OwnThread {
         socket: std::net::UdpSocket,
     ) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
         Ok(Arc::new(Paced {
-            socket: quinn::TokioRuntime.wrap_udp_socket(socket)?,
+            socket: self.connections.wrap_udp_socket(socket)?,
             connections: tokio::runtime::Handle::current(),
             ahead: self.ahead.clone(),
         }))
@@ -379,7 +377,7 @@ pub(crate) mod tests {
 
     const LONG: Duration = Duration::from_secs(10);
 
-    fn configs() -> (quinn::ServerConfig, quinn::ClientConfig) {
+    pub(crate) fn configs() -> (quinn::ServerConfig, quinn::ClientConfig) {
         let key = rcgen::KeyPair::generate().unwrap();
         let certificate = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
             .unwrap()
@@ -500,6 +498,8 @@ pub(crate) mod tests {
     #[derive(Debug, Clone, Copy)]
     pub(crate) enum End {
         Error,
+        /// Only the Unix test of a reader that panics uses it.
+        #[cfg(unix)]
         Panic,
     }
 
@@ -530,6 +530,7 @@ pub(crate) mod tests {
         ) -> Poll<io::Result<usize>> {
             match self.how.get() {
                 Some(End::Error) => Poll::Ready(Err(io::Error::other("the socket is gone"))),
+                #[cfg(unix)]
                 Some(End::Panic) => panic!("the reader dies"),
                 None => self.socket.poll_recv(context, bufs, meta),
             }
@@ -558,6 +559,73 @@ pub(crate) mod tests {
         )
         .unwrap();
         (listener, socket, client)
+    }
+
+    /// A socket on a link that can be cut. What is sent then is lost.
+    #[derive(Debug)]
+    struct Cut {
+        socket: Arc<dyn quinn::AsyncUdpSocket>,
+        cut: AtomicBool,
+    }
+
+    impl quinn::AsyncUdpSocket for Cut {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+            self.socket.clone().create_io_poller()
+        }
+
+        fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> io::Result<()> {
+            if self.cut.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            self.socket.try_send(transmit)
+        }
+
+        fn poll_recv(
+            &self,
+            context: &mut Context<'_>,
+            bufs: &mut [io::IoSliceMut<'_>],
+            meta: &mut [quinn::udp::RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            self.socket.poll_recv(context, bufs, meta)
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            self.socket.local_addr()
+        }
+    }
+
+    /// Nobody has acknowledged a full window of data when it closes, and more
+    /// data waits. The peer must hear of the close, not wait for its timeout.
+    #[tokio::test]
+    async fn a_close_is_told_while_the_window_is_full() {
+        let (server, client) = configs();
+        let bind = || std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let listener = endpoint(bind(), Some(server), None, Arc::new(quinn::TokioRuntime)).unwrap();
+        let socket = Arc::new(Cut {
+            socket: quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, bind()).unwrap(),
+            cut: AtomicBool::new(false),
+        });
+        let mut dialler = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            socket.clone(),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+        dialler.set_default_client_config(client);
+        let (served, dialled) = connect(&listener, &dialler).await;
+        socket.cut.store(true, Ordering::Release);
+        let mut stream = dialled.open_uni().await.unwrap();
+        stream.write_all(&[0; 256 * 1024]).await.unwrap();
+        sleep(Duration::from_millis(20)).await;
+        socket.cut.store(false, Ordering::Release);
+        dialled.close(7_u32.into(), b"done");
+        let why = timeout(LONG, served.closed()).await.expect("told");
+        assert!(
+            matches!(&why, quinn::ConnectionError::ApplicationClosed(close)
+                if close.error_code == 7_u32.into()),
+            "{why:?}"
+        );
     }
 
     /// Has 64 KiB more at every turn, as under a flood.

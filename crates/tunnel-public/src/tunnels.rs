@@ -38,9 +38,12 @@ use tunnel_catalog::{
 use tunnel_connector::{
     CONNECT_PATH, ConnectorConfiguration, DeviceRequest, HTTP_PROXY, HttpProxyService,
     LoopbackOrigin, ORIGIN_PATH, PROFILE_ID, STREAM_PATH, TARGET_HEADER, Target, TunnelIo,
-    bridge_config, certificate_pem, profile, write_channel,
+    WriteBody, bridge_config, certificate_pem, profile, write_channel,
 };
-use tunnel_http_bridge::{Addressed, BridgeConfig, FromDevice, PlainBodies, Relays};
+use tunnel_http_bridge::{
+    Addressed, BridgeConfig, Execution, FromDevice, GatewayError, HttpErrorCode, PlainBodies,
+    Relays,
+};
 use tunnel_http_forward::{Profile, proxy};
 use uuid::Uuid;
 
@@ -211,7 +214,8 @@ fn derived(text: &str) -> Uuid {
 }
 
 /// The catalog's user for a tenant's edge.
-fn edge_user(tenant: Uuid) -> Uuid {
+#[must_use]
+pub fn edge_user(tenant: Uuid) -> Uuid {
     derived(&format!("public-edge:{tenant}"))
 }
 
@@ -559,16 +563,30 @@ impl Tunnels {
     /// Open one byte stream to the service on a device.
     pub async fn open(&self, tunnel_id: Uuid) -> Result<TunnelIo, TunnelError> {
         let (sender, body) = write_channel();
+        let answer = self.answer_to_open(tunnel_id, body).await?;
+        Ok(TunnelIo::new(answer, sender))
+    }
+
+    /// As [`Self::open`], for a caller that has something to write already.
+    ///
+    /// What is written goes along instead of waiting for the device's answer.
+    /// The device passes none of it on before it has checked the request and
+    /// reached its service.  A [`TunnelError`] comes out of the first read or write that sees it.
+    pub(crate) fn open_ahead(self: &Arc<Self>, tunnel_id: Uuid) -> TunnelIo {
+        let (sender, body) = write_channel();
+        let tunnels = Arc::clone(self);
+        let answer = async move { Ok(tunnels.answer_to_open(tunnel_id, body).await?) };
+        TunnelIo::opening(answer, sender)
+    }
+
+    async fn answer_to_open(&self, tunnel_id: Uuid, body: WriteBody) -> Result<Body, TunnelError> {
         let request = Request::post(STREAM_PATH);
         let response = self.call(tunnel_id, request, Body::new(body)).await?;
-        if response.status() == StatusCode::OK {
-            return Ok(TunnelIo::new(response.into_body(), sender));
+        let status = response.status();
+        if status == StatusCode::OK {
+            return Ok(response.into_body());
         }
-        Err(refusal(
-            tunnel_id,
-            response.status(),
-            code_of(response).await,
-        ))
+        Err(refusal(tunnel_id, status, code_of(response).await))
     }
 
     /// Tell a connected device where its service listens now.  One that is not
@@ -645,11 +663,12 @@ impl Tunnels {
         mut request: Request<Body>,
         ended: CancellationToken,
         held: Option<Arc<dyn Any + Send + Sync>>,
-    ) -> Result<Response, TunnelError> {
+    ) -> Result<Response, Unanswered> {
+        let unanswered = |error| Unanswered { error, lost: None };
         request.extensions_mut().insert(Addressed {
             device_id: target.device_id.to_string(),
             service_id: target.service_id.to_string(),
-            bearer: self.token().ok_or(TunnelError::Down)?,
+            bearer: self.token().ok_or(unanswered(TunnelError::Down))?,
             ended: ended.clone(),
             held,
             relays: self.relay.cluster.clone().map(|it| it as Arc<dyn Relays>),
@@ -659,7 +678,7 @@ impl Tunnels {
         }
         let answer = tokio::select! {
             biased;
-            () = ended.cancelled() => return Err(TunnelError::Down),
+            () = ended.cancelled() => return Err(unanswered(TunnelError::Down)),
             answer = self.relay.proxy.clone().oneshot(request) => answer,
         };
         let response = match answer {
@@ -671,25 +690,40 @@ impl Tunnels {
         }
         let device_id = target.device_id;
         let status = response.status();
-        let code = code_of(response).await.unwrap_or_default();
-        match code.as_str() {
+        // The answer to a HEAD request has no body to read this in.
+        let gateway = response.extensions().get::<GatewayError>().copied();
+        let (code, execution) = match gateway {
+            Some(GatewayError { code, execution }) => {
+                (code.as_str().to_owned(), execution.as_str().to_owned())
+            }
+            None => said_in(response).await.unwrap_or_default(),
+        };
+        let error = match code.as_str() {
             // The request itself cannot cross: a head or a body over the
             // limit, most likely.
             _ if code.starts_with("HTTP_") && status.is_client_error() => {
-                Ok((status, "the request was refused\n").into_response())
+                return Ok((status, "the request was refused\n").into_response());
             }
-            "HTTP_DEADLINE_EXCEEDED" => Err(TunnelError::Timeout),
+            "HTTP_DEADLINE_EXCEEDED" => TunnelError::Timeout,
             // The device was there when the request went out.
             _ if code.starts_with("HTTP_") && status == StatusCode::BAD_GATEWAY => {
-                Err(TunnelError::OriginUnreachable)
+                TunnelError::OriginUnreachable
             }
             _ => {
                 // It may have joined through another relay in the meantime.
                 self.taken
                     .send_if_modified(|known| known.remove(&device_id).is_some());
-                Err(refused(device_id, status, &code))
+                refused(device_id, status, &code)
             }
-        }
+        };
+        let lost = (code == HttpErrorCode::StreamInterrupted.as_str()).then_some(
+            if execution == Execution::NotDispatched.as_str() {
+                Lost::Untouched
+            } else {
+                Lost::Perhaps
+            },
+        );
+        Err(Unanswered { error, lost })
     }
 
     /// Send a request with only a path to a device.
@@ -742,12 +776,35 @@ impl Tunnels {
     }
 }
 
+/// A request that the relay's HTTP proxy brought no answer for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Unanswered {
+    pub error: TunnelError,
+    /// Set when the device's connection ended with the request on its way.
+    pub lost: Option<Lost>,
+}
+
+/// How far a request came whose connection to the device ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Lost {
+    /// The service has not seen it.
+    Untouched,
+    /// The service may have acted on it.
+    Perhaps,
+}
+
 /// `http-forward/1`'s code for a request its receiver does not take.
 const INVALID_HEAD: &str = "HTTP_INVALID_HEAD";
 
 /// The code in a refusal of the relay's own.  The connector answers with a
 /// bare status, which has none.
 async fn code_of(response: http::Response<Body>) -> Option<String> {
+    said_in(response).await.map(|(code, _)| code)
+}
+
+/// The same, with what the refusal says of whether the request was carried
+/// out.
+async fn said_in(response: http::Response<Body>) -> Option<(String, String)> {
     let body = Limited::new(response.into_body(), 4096)
         .collect()
         .await
@@ -756,13 +813,15 @@ async fn code_of(response: http::Response<Body>) -> Option<String> {
     if body.is_empty() {
         return None;
     }
-    let code = serde_json::from_slice::<serde_json::Value>(&body)
-        .ok()
-        .and_then(|body| {
-            let code = body.get("code").or_else(|| body.pointer("/error/code"))?;
-            code.as_str().map(str::to_owned)
-        });
-    Some(code.unwrap_or_default())
+    let body = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
+    let said = |name| {
+        let value = body.get(name).or_else(|| body.get("error")?.get(name));
+        value
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    Some((said("code"), said("execution")))
 }
 
 fn refusal(tunnel_id: Uuid, status: StatusCode, code: Option<String>) -> TunnelError {

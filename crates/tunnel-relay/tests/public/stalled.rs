@@ -96,7 +96,12 @@ impl Scene {
     /// Whether the machine takes sealed connections too.  Its files are those
     /// of `machine` in the deployment's directory.
     pub(crate) async fn with(sealed: bool) -> Self {
-        let deployment = Deployment::direct("").await;
+        // macOS has no loopback address but 127.0.0.1. There the clients come
+        // as from CloudFront, which names the address of each.
+        let deployment = match TcpListener::bind("127.0.1.1:0").await {
+            Ok(_) => Deployment::direct("").await,
+            Err(_) => Deployment::behind_cloudfront().await,
+        };
         addresses::add_home(&deployment).await;
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("address").port();
@@ -133,15 +138,22 @@ impl Scene {
         let socket = TcpSocket::new_v4().expect("socket");
         // Little room, so that what is not read holds up the relay.
         socket.set_recv_buffer_size(1 << 14).expect("buffer");
-        socket.bind((from, 0).into()).expect("an address");
-        let tcp = socket.connect(self.deployment.origin()).await;
         let name = format!("app--home.{DOMAIN}");
-        let tls = self.deployment.client_tls(&[b"http/1.1"]);
+        let mut headers = format!("\r\nHost: {name}\r\n");
+        let tls = if let Some(edge) = &self.deployment.edge {
+            let from = std::net::Ipv4Addr::from(from);
+            headers += &format!("X-Forwarded-For: {from}\r\n");
+            edge.cloudfront.clone()
+        } else {
+            socket.bind((from, 0).into()).expect("an address");
+            self.deployment.client_tls(&[b"http/1.1"])
+        };
+        let tcp = socket.connect(self.deployment.origin()).await;
         let mut client = tokio_rustls::TlsConnector::from(tls)
             .connect(name.clone().try_into().expect("name"), tcp.expect("dial"))
             .await
             .expect("TLS");
-        let request = request.replacen("\r\n", &format!("\r\nHost: {name}\r\n"), 1);
+        let request = request.replacen("\r\n", &headers, 1);
         client.write_all(request.as_bytes()).await.expect("send");
         client
     }

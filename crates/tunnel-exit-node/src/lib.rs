@@ -25,6 +25,7 @@ pub mod fs_export;
 pub mod http_forward;
 mod http_proxy;
 mod m2_runtime;
+mod reach;
 pub mod renewal;
 mod rotation_hooks;
 /// The supervisor loop -- reconnect, backoff, credential pinning and export
@@ -58,11 +59,10 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_tungstenite::{
-    Connector, MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
+    MaybeTlsStream, WebSocketStream,
     tungstenite::{
-        self, Message,
+        Message,
         client::IntoClientRequest,
-        error::UrlError,
         http::HeaderValue,
         protocol::frame::{CloseFrame, coding::CloseCode},
     },
@@ -143,6 +143,8 @@ pub const TRANSPORT_FAILURE_POLICY: &str = "when the session ends, close control
 
 const PROTOCOL_MAJOR: u16 = 1;
 const PROTOCOL_MINOR: u16 = 0;
+/// When a batch of queued frames is written: what one TLS record holds.
+const WRITE_BATCH_BYTES: usize = 16 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -401,6 +403,7 @@ type SupervisorJoin = JoinHandle<Result<(), ClientError>>;
 // During the handshake the caller answers Ping directly. Once the
 // two halves separate, heartbeats are the carrier's responsibility.
 fn split_device_socket(socket: ClientWebSocket) -> (ClientSink, ClientStream) {
+    limit_unsent(&socket);
     #[cfg(feature = "masque")]
     let socket = {
         let mut socket = socket;
@@ -410,6 +413,30 @@ fn split_device_socket(socket: ClientWebSocket) -> (ClientSink, ClientStream) {
         socket
     };
     socket.split()
+}
+
+/// Leave what cannot be sent yet in this process and not in the kernel, where
+/// it can be megabytes that every small frame waits behind. What is on its
+/// way is not limited, so a transfer keeps its speed. Only Linux has a safe
+/// call for it.
+fn limit_unsent(socket: &ClientWebSocket) {
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        const UNSENT_BYTES: u32 = 128 * 1024;
+        #[cfg(feature = "masque")]
+        let ClientWebSocket::WebSocket(socket) = socket else {
+            return;
+        };
+        let tcp = match socket.get_ref() {
+            MaybeTlsStream::Plain(stream) => stream,
+            MaybeTlsStream::Rustls(stream) => stream.get_ref().0,
+            _ => return,
+        };
+        // A hint: a socket that declines it works as it did before.
+        let _ = socket2::SockRef::from(tcp.get_ref()).set_tcp_notsent_lowat(UNSENT_BYTES);
+    }
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    let _ = socket;
 }
 
 fn socket_local_addr(socket: &ClientWebSocket) -> Option<SocketAddr> {
@@ -1193,7 +1220,7 @@ async fn open_socket(
         base_subprotocol,
         max_message_size,
         cancellation,
-        &mut None,
+        &mut reach::Dial::default(),
     )
     .await
 }
@@ -1207,7 +1234,7 @@ async fn try_open_masque_socket(
     ticket: Option<&str>,
     base_subprotocol: &'static str,
     max_message_size: usize,
-    refusal: &mut Option<m2_runtime::UpgradeRefusal>,
+    dial: &mut reach::Dial,
 ) -> Result<Option<ClientWebSocket>, ClientError> {
     use ConnectionTransport::{Auto, Masque, MasqueH2};
     let role = match (base_subprotocol, ticket) {
@@ -1273,11 +1300,21 @@ async fn try_open_masque_socket(
                     retry_after_ms,
                 } = &error
                 {
-                    *refusal = Some(m2_runtime::UpgradeRefusal {
-                        status: *status,
-                        retry_after_ms: retry_after_ms
-                            .map(|hint| hint.min(MAX_HONOURED_RETRY_AFTER_MS)),
-                    });
+                    dial.not_opened = Some(
+                        m2_runtime::UpgradeRefusal {
+                            status: *status,
+                            retry_after_ms: retry_after_ms
+                                .map(|hint| hint.min(MAX_HONOURED_RETRY_AFTER_MS)),
+                        }
+                        .into(),
+                    );
+                } else if matches!(
+                    error,
+                    tunnel_masque::Error::Unavailable | tunnel_masque::Error::BrokenOff
+                ) {
+                    // Every answer of this kind is given before the request
+                    // that carries a ticket.
+                    dial.not_opened = Some(m2_runtime::NotOpened::Unreached);
                 }
                 return Err(map_masque_error(error));
             }
@@ -1323,27 +1360,11 @@ fn map_masque_error(error: tunnel_masque::Error) -> ClientError {
     }
 }
 
-/// A direct TCP connection to the relay, with the error `tungstenite` gives
-/// for a failed dial. TCP_NODELAY is set because the control and data sockets
-/// carry small frames that wait for replies (task row M6-C124;
-/// `open_socket_sets_tcp_nodelay` is the gate).
-async fn dial_relay(url: &Url) -> Result<tokio::net::TcpStream, tungstenite::Error> {
-    let host = url
-        .host_str()
-        .ok_or(UrlError::NoHostName)?
-        .trim_matches(['[', ']']);
-    let port = url
-        .port_or_known_default()
-        .ok_or(UrlError::UnsupportedUrlScheme)?;
-    let stream = tokio::net::TcpStream::connect((host, port)).await?;
-    stream.set_nodelay(true)?;
-    Ok(stream)
-}
-
 /// [`open_socket`], also recording a `429` or `503` answer to the upgrade
-/// request itself (task row E1-34).  `refusal` is set only for that answer:
-/// the relay refused before the upgrade, so nothing attached and a ticket
-/// sent with the request was not spent.  The returned error is unchanged.
+/// request itself (task row E1-34), or a relay that was not reached at all
+/// (M7-C260).  `dial.not_opened` is set only for those two: nothing attached
+/// and a ticket for the request was not spent.  The returned error is
+/// unchanged.
 async fn open_socket_noting_refusal(
     url: &Url,
     transport: impl Into<device_transport::DeviceTransport>,
@@ -1351,7 +1372,7 @@ async fn open_socket_noting_refusal(
     base_subprotocol: &'static str,
     max_message_size: usize,
     cancellation: &CancellationToken,
-    refusal: &mut Option<m2_runtime::UpgradeRefusal>,
+    dial: &mut reach::Dial,
 ) -> Result<ClientWebSocket, ClientError> {
     let transport = transport.into();
     let auto_deadline = (transport.transport() == config::ConnectionTransport::Auto)
@@ -1370,7 +1391,7 @@ async fn open_socket_noting_refusal(
                 ticket,
                 base_subprotocol,
                 max_message_size,
-                refusal,
+                dial,
             );
             let socket = tokio::select! {
                 biased;
@@ -1411,39 +1432,33 @@ async fn open_socket_noting_refusal(
     request
         .headers_mut()
         .insert("sec-websocket-protocol", subprotocol_header);
-    let connector = Connector::Rustls(transport.tls());
     let mut config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
     config.read_buffer_size = 4 * 1024;
-    config.write_buffer_size = 0;
+    // Only `feed` leaves anything in it; `send` always writes at once.
+    config.write_buffer_size = WRITE_BATCH_BYTES;
     config.max_write_buffer_size = max_message_size.saturating_mul(2).max(64 * 1024);
     config.max_message_size = Some(max_message_size);
     config.max_frame_size = Some(max_message_size + 16);
     config.accept_unmasked_frames = false;
-    let dialer = transport.clone();
     let handshake_deadline =
         auto_deadline.unwrap_or_else(|| tokio::time::Instant::now() + HANDSHAKE_TIMEOUT);
-    let handshake = tokio::time::timeout_at(handshake_deadline, async move {
-        // Through a proxy the tunnel is already up, with TCP_NODELAY set;
-        // TLS and the upgrade run inside it.
-        let stream = match dialer.dial_through_proxy(url).await? {
-            Some(stream) => Ok(stream),
-            None => dial_relay(url).await,
+    let handshake = tokio::time::timeout_at(handshake_deadline, async {
+        // The request, and a ticket in it, goes out only once this is done.
+        let stream = match reach::reach(url, &transport, dial).await? {
+            Ok(stream) => stream,
+            Err(error) => return Ok::<_, ClientError>(Err(error)),
         };
-        Ok::<_, ClientError>(match stream {
-            Ok(stream) => {
-                let stream = dialer.tcp_start.wrap(stream);
-                client_async_tls_with_config(request, stream, Some(config), Some(connector)).await
-            }
-            Err(error) => Err(error),
-        })
+        Ok(tokio_tungstenite::client_async_with_config(request, stream, Some(config)).await)
     });
-    tokio::pin!(handshake);
     let outcome = tokio::select! {
         _ = cancellation.cancelled() => return Err(ClientError::Cancelled),
-        result = &mut handshake => result.map_err(|_| ClientError::HandshakeTimeout)??,
+        result = handshake => result.map_err(|_| ClientError::HandshakeTimeout)??,
     };
     if let Err(error) = &outcome {
-        *refusal = upgrade_refusal(error);
+        // `reach` has said so already when the relay was not reached.
+        dial.not_opened = dial
+            .not_opened
+            .or_else(|| upgrade_refusal(error).map(Into::into));
     }
     let (socket, response) = outcome.map_err(|error| match tls_refusal(&error) {
         // M6-C194 (a): a relay listener at its connection limit
@@ -1787,6 +1802,9 @@ struct QueuedMessage {
     bytes: usize,
     budget: Arc<QueueBudget>,
     deadline: Option<DualDeadline>,
+    /// Leave the message out when it is late, instead of ending the session.
+    /// Only for one that nobody waits for.
+    droppable: bool,
 }
 
 impl Drop for QueuedMessage {
@@ -1826,6 +1844,25 @@ impl OutboundQueue {
         message: Message,
         deadline: Option<DualDeadline>,
     ) -> Result<(), ClientError> {
+        self.try_queue(message, deadline, false)
+    }
+
+    /// Enqueue a message that nobody waits for. The writer leaves it out if it
+    /// can't write it before `deadline`.
+    fn try_send_unless_late(
+        &self,
+        message: Message,
+        deadline: DualDeadline,
+    ) -> Result<(), ClientError> {
+        self.try_queue(message, Some(deadline), true)
+    }
+
+    fn try_queue(
+        &self,
+        message: Message,
+        deadline: Option<DualDeadline>,
+        droppable: bool,
+    ) -> Result<(), ClientError> {
         let bytes = message_size(&message);
         self.budget.reserve(bytes)?;
         let item = QueuedMessage {
@@ -1833,6 +1870,7 @@ impl OutboundQueue {
             bytes,
             budget: self.budget.clone(),
             deadline,
+            droppable,
         };
         self.sender.try_send(item).map_err(|error| match error {
             mpsc::error::TrySendError::Full(_) => ClientError::QueueLimit,
@@ -1888,12 +1926,14 @@ impl OutboundQueue {
             bytes: first_bytes,
             budget: self.budget.clone(),
             deadline: first_deadline,
+            droppable: false,
         });
         second_permit.send(QueuedMessage {
             message: second,
             bytes: second_bytes,
             budget: self.budget.clone(),
             deadline: second_deadline,
+            droppable: false,
         });
         Ok(())
     }
@@ -1941,6 +1981,9 @@ async fn writer_loop(
                     }
                 }
                 if item.deadline.is_some_and(DualDeadline::expired) {
+                    if item.droppable {
+                        continue;
+                    }
                     let _ = failure.send(WriterFailure).await;
                     return Err(ClientError::AuthorizationExpired);
                 }
@@ -2969,13 +3012,24 @@ fn socket_tcp(socket: &ClientWebSocket) -> Option<&StartStream> {
 
 /// A device WebSocket without TLS to a test server on `address`.
 #[cfg(test)]
-async fn plain_test_socket(address: SocketAddr) -> Result<ClientWebSocket, tungstenite::Error> {
+async fn plain_test_socket(
+    address: SocketAddr,
+) -> Result<ClientWebSocket, tokio_tungstenite::tungstenite::Error> {
     let stream = tokio::net::TcpStream::connect(address).await?;
     let stream = MaybeTlsStream::Plain(tunnel_tcp_start::TcpStart::default().wrap(stream));
     let (socket, _) = tokio_tungstenite::client_async(format!("ws://{address}/"), stream).await?;
     #[cfg(feature = "masque")]
     let socket = socket.into();
     Ok(socket)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn device_stream(socket: &ClientWebSocket) -> &MaybeTlsStream<StartStream> {
+    #[cfg(feature = "masque")]
+    let ClientWebSocket::WebSocket(socket) = socket else {
+        panic!("a WebSocket");
+    };
+    socket.get_ref()
 }
 
 #[cfg(test)]
@@ -3156,6 +3210,16 @@ mod tests {
             Some(true),
             "device WebSockets must be opened with TCP_NODELAY set"
         );
+        #[cfg(target_os = "linux")]
+        {
+            // And with a limit on what waits unsent in the kernel (M6-C948).
+            limit_unsent(&socket);
+            let MaybeTlsStream::Plain(tcp) = device_stream(&socket) else {
+                panic!("a plain test socket");
+            };
+            let unsent = socket2::SockRef::from(tcp.get_ref()).tcp_notsent_lowat();
+            assert_eq!(unsent.expect("read the limit"), 128 * 1024);
+        }
         drop(socket);
         server.await.expect("server task");
     }
