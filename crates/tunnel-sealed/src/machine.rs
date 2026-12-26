@@ -27,7 +27,10 @@ use crate::{
     to_sign, write_frame,
 };
 
-/// For each of the WebSocket, TLS and the hello, from someone unknown.
+/// For the request that a connection begins with.  A relay has all of it
+/// before it opens one.
+pub(crate) const ASK: Duration = Duration::from_secs(5);
+/// For each of TLS and the hello, from someone unknown.
 const STEP: Duration = Duration::from_secs(15);
 /// For an app to read why it was refused.
 const LEAVE: Duration = Duration::from_secs(5);
@@ -168,7 +171,7 @@ impl Machine {
         );
         let accepted = tokio::select! {
             () = guest.has_to_leave() => return Ended::Crowded,
-            accepted = timeout(STEP, accepting) => accepted,
+            accepted = timeout(ASK, accepting) => accepted,
         };
         match accepted {
             Ok(Ok(socket)) => {
