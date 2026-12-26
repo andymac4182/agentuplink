@@ -11,6 +11,7 @@ publish.workspace = true
 atomic-waker = "1.1.2"
 bytes = "1.10"
 crossbeam-queue = "0.3"
+mesh-redis = { path = "../mesh-redis", features = ["io"] }
 tokio = { version = "1.53.3", features = ["rt", "sync", "io-util", "time", "macros"] }
 
 [dev-dependencies]

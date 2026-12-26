@@ -130,6 +130,8 @@ async fn proxy_to(mut to: impl FnMut() -> u16 + Send + 'static) -> String {
                 }
                 assert!(head.starts_with(b"CONNECT "));
                 let mut relay = TcpStream::connect(("127.0.0.1", to)).await?;
+                client.set_nodelay(true)?;
+                relay.set_nodelay(true)?;
                 client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await?;
                 tokio::io::copy_bidirectional(&mut client, &mut relay).await
             });
@@ -520,6 +522,7 @@ web_origins = ["https://app.example.test"]
             _ => &self.client_tls,
         };
         let tcp = TcpStream::connect(address).await.expect("dial");
+        tcp.set_nodelay(true).expect("nodelay");
         tokio_rustls::TlsConnector::from(tls.clone())
             .connect(name.to_owned().try_into().expect("name"), tcp)
             .await

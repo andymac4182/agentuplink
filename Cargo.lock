@@ -2065,11 +2065,39 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "mesh-cache"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "crossbeam-queue",
+ "tokio",
+]
+
+[[package]]
+name = "mesh-cache-distributed"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "mesh-cache",
+ "redis-twin",
+ "tokio",
+]
+
+[[package]]
 name = "mesh-http"
 version = "0.1.0"
 dependencies = [
  "bytes",
  "http",
+ "mesh-cache",
+]
+
+[[package]]
+name = "mesh-redis"
+version = "0.1.0"
+dependencies = [
+ "tokio",
 ]
 
 [[package]]
@@ -2832,6 +2860,7 @@ dependencies = [
  "atomic-waker",
  "bytes",
  "crossbeam-queue",
+ "mesh-redis",
  "tokio",
 ]
 
@@ -4234,6 +4263,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "mesh-cache",
  "rcgen",
  "rustls",
  "thiserror 2.0.21",
@@ -4288,6 +4318,7 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
  "bytes",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -4425,6 +4456,7 @@ dependencies = [
  "tunnel-mcp-export",
  "tunnel-protocol",
  "tunnel-sealed",
+ "tunnel-tcp-start",
  "tunnel-transport",
  "url",
  "uuid",
@@ -4522,6 +4554,7 @@ dependencies = [
  "tunnel-identity",
  "tunnel-protocol",
  "tunnel-rush",
+ "tunnel-tcp-start",
 ]
 
 [[package]]
@@ -4603,6 +4636,7 @@ dependencies = [
  "bytes",
  "chrono",
  "futures-util",
+ "h2",
  "http",
  "http-body-util",
  "hyper",
@@ -4695,6 +4729,7 @@ dependencies = [
  "tunnel-protocol",
  "tunnel-public",
  "tunnel-sealed",
+ "tunnel-tcp-start",
  "tunnel-transport",
  "url",
  "uuid",
@@ -4708,6 +4743,7 @@ dependencies = [
 name = "tunnel-rush"
 version = "0.1.0"
 dependencies = [
+ "mesh-cache",
  "tokio",
 ]
 
@@ -4736,6 +4772,17 @@ dependencies = [
  "uuid",
  "zeroize",
  "zstd",
+]
+
+[[package]]
+name = "tunnel-tcp-start"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "serde",
+ "tokio",
+ "toml",
+ "tracing",
 ]
 
 [[package]]
@@ -4829,6 +4876,7 @@ dependencies = [
  "tracing",
  "tunnel-identity",
  "tunnel-rush",
+ "tunnel-tcp-start",
 ]
 
 [[package]]

@@ -22,7 +22,7 @@ use tokio::time::{Instant, sleep, timeout_at};
 
 use super::super::exit_node_group::select_device;
 use super::*;
-use crate::peer_runtime::PeerExchange;
+use crate::peer_runtime::{ForwardHints, PeerExchange};
 use crate::routing::{MAX_MOVE_WAIT, OwnerRoutingError, Whereabouts};
 use tunnel_catalog::OwnerToken;
 
@@ -77,7 +77,7 @@ pub(super) struct UnansweredHop {
     pub(super) exchange: PeerExchange,
     pub(super) answer_by: tokio::time::Instant,
     pub(super) fault: PeerFaultObserver,
-    pub(super) asked_body_zstd: bool,
+    pub(super) asked_body_zstd: AskBodyZstd,
 }
 
 /// Why the owner did not take a call.
@@ -203,7 +203,16 @@ pub(super) async fn open_exchange(
         state.handle.record_peer_fault(&fault, &error);
         return Err(OpenRefusal::Peer(error));
     };
-    let ask_body_zstd = prepared.export.body_zstd && state.limits.http_body_zstd;
+    // This relay packs what the caller sends and unpacks the answer.
+    let ask_body_zstd = AskBodyZstd::new(
+        prepared.export.body_zstd && state.limits.http_body_zstd,
+        state
+            .handle
+            .http_forward_diagnostics()
+            .body_zstd()
+            .busy()
+            .is_busy(),
+    );
     let answer_by = tokio::time::Instant::now() + state.limits.operation_timeout;
     let open = open_remote_http_exchange(
         &peer,
@@ -212,7 +221,10 @@ pub(super) async fn open_exchange(
         bearer_token,
         request_id.clone(),
         fault.diagnostic(),
-        ask_body_zstd,
+        ForwardHints {
+            body_zstd: ask_body_zstd.asks(),
+            opening,
+        },
     );
     let exchange = match tokio::time::timeout_at(answer_by, open).await {
         Ok(Ok(exchange)) => exchange,
@@ -220,7 +232,7 @@ pub(super) async fn open_exchange(
         Err(_) => return Err(Unanswered::Late.refusal(&state.handle, &fault)),
     };
     let body_zstd = BodyZstdAnswer::default();
-    if !ask_body_zstd {
+    if !ask_body_zstd.asks() {
         body_zstd.tell(false);
     }
     if start == RequestStart::AtOnce {
@@ -263,7 +275,7 @@ pub(super) async fn open_exchange(
 /// Take what an admitting owner says about BODY_ZSTD records.
 pub(super) fn tell_body_zstd(
     handle: &RelayHandle,
-    asked: bool,
+    asked: AskBodyZstd,
     response: &http::Response<()>,
     request_id: &str,
     answer: &BodyZstdAnswer,
@@ -273,7 +285,7 @@ pub(super) fn tell_body_zstd(
         .http_forward_diagnostics()
         .body_zstd()
         .hop(HopOutcome::at_ingress(asked, said), request_id);
-    answer.tell(asked && said == PeerBodyZstd::V1);
+    answer.tell(asked.asks() && said == PeerBodyZstd::V1);
 }
 
 /// The call as it was checked again for its next try.
