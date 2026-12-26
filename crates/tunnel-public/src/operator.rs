@@ -487,19 +487,20 @@ impl Operator {
     pub async fn addresses(&self, label: &str) -> Result<String, String> {
         let id = self.tenant(label).await?.id;
         let failed = |error| format!("relay catalog: {error}");
-        let mut lines = Vec::new();
-        for device in self.catalog.public_addresses(id).await.map_err(failed)? {
-            let address = self.catalog.public_address(id, device).await;
-            if let Some(address) = address.map_err(failed)? {
-                lines.push(format!(
+        let addresses = self.catalog.public_address_records(id).await;
+        let mut lines: Vec<_> = addresses
+            .map_err(failed)?
+            .iter()
+            .map(|address| {
+                format!(
                     "{}\t{}\t{}\t{}",
                     address.name,
                     self.config.origin(&address_label(&address.name, label)),
                     address.access.as_str(),
                     address.account.escape_debug(),
-                ));
-            }
-        }
+                )
+            })
+            .collect();
         lines.sort();
         if lines.is_empty() {
             return Ok(format!("{label} has no addresses."));
