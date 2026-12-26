@@ -184,6 +184,8 @@ async fn run_proxy(
     while connections.join_next().await.is_some() {}
 }
 
+const NOSCRIPT: &[u8] = b"-NOSCRIPT No matching script.\r\n";
+
 async fn proxy_connection(mut client: TcpStream, upstream: String, control: ProxyControl) {
     let Ok(Ok(mut server)) = timeout(PROXY_IO_DEADLINE, TcpStream::connect(upstream)).await else {
         return;
@@ -194,6 +196,13 @@ async fn proxy_connection(mut client: TcpStream, upstream: String, control: Prox
             Ok(Err(_)) | Err(_) => return,
         };
         let command = command_name(&request);
+        // The selected script comes by its source, whatever Redis has cached.
+        if command.as_deref() == Some("EVALSHA") && control.armed.load(Ordering::Acquire) {
+            match timeout(PROXY_IO_DEADLINE, client.write_all(NOSCRIPT)).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(_)) | Err(_) => return,
+            }
+        }
         match timeout(PROXY_IO_DEADLINE, server.write_all(&request)).await {
             Ok(Ok(())) => {}
             Ok(Err(_)) | Err(_) => return,
