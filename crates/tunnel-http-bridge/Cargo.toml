@@ -26,5 +26,11 @@ zstd = { workspace = true }
 http-body-util = "0.1.5"
 tokio = { version = "1.54.2", features = ["io-util", "macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 
+[features]
+# Minutes in place of hours and days, for `accept.mjs limits` alone
+# (docs/t3-connect-acceptance.md).
+# A build without debug assertions refuses it.
+short-limits = []
+
 [lints]
 workspace = true

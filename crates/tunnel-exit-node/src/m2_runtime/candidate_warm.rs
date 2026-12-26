@@ -75,13 +75,14 @@ pub(super) struct WarmTotals {
     pub(super) hold: WriteHold,
 }
 
-/// Lets a test start a filler write that never ends, whatever the socket
-/// would still take.
+/// Lets a test start a filler write that does not end until it says so,
+/// whatever the socket would still take.
 #[cfg(test)]
 #[derive(Debug, Default)]
 pub(super) struct WriteHold {
     pub(super) wanted: std::sync::atomic::AtomicBool,
     pub(super) started: tokio::sync::Notify,
+    pub(super) release: tokio::sync::Notify,
 }
 
 #[cfg(test)]
@@ -89,7 +90,7 @@ impl WriteHold {
     async fn pass(&self) {
         if self.wanted.load(Ordering::Relaxed) {
             self.started.notify_one();
-            std::future::pending::<()>().await;
+            self.release.notified().await;
         }
     }
 }

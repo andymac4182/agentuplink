@@ -48,7 +48,7 @@ impl Warm {
     }
 
     async fn install(&mut self) -> Owner {
-        let (client, server) = small_socket_pair().await;
+        let (client, server) = socket_pair().await;
         self.actor
             .handle_carrier_event(CarrierEvent::CandidateOpened {
                 attempt: self.attempt.clone(),
@@ -153,47 +153,34 @@ impl Warm {
             .expect("the loss is handled");
     }
 
-    /// Wait until filler is stuck in the middle of a round.
-    async fn stuck(&self, round_end: u64) {
-        let mut last = self.counts().bytes_sent;
-        loop {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            let now = self.counts().bytes_sent;
-            assert!(now < round_end, "the whole round fitted in the buffers");
-            if now == last {
-                return;
-            }
-            last = now;
-        }
+    /// Finish a round, and let the first write of the next one never end. A
+    /// full socket cannot promise that: how much it takes, and when it takes
+    /// more, differs between systems. Returns the bytes sent before it.
+    async fn hold_a_write(&self, owner: &mut Owner) -> u64 {
+        let round = owner.whole_round().await;
+        let hold = &self.actor.warm_totals.hold;
+        hold.wanted.store(true, Ordering::Relaxed);
+        // Without a round trip the ramp has nothing to fill, and ends here.
+        tokio::time::sleep(RTT).await;
+        owner.ack(round.ack_due).await;
+        timeout(WITHIN, hold.started.notified())
+            .await
+            .expect("the next round begins");
+        let counts = self.counts();
+        assert_eq!(counts.bytes_sent, round.ack_due);
+        assert_eq!(counts.ramps_finished, 0, "the held write is filler");
+        round.ack_due
     }
 
-    /// The bytes sent, and when that number was first seen.
-    fn progress_since(&self, last: (u64, Instant)) -> (u64, Instant) {
-        let now = self.counts().bytes_sent;
-        if now == last.0 {
-            last
-        } else {
-            (now, Instant::now())
-        }
-    }
-
-    /// The writer gives up on one message at the limit, and the actor reports
-    /// the lost candidate once. The limit counts from the last one written.
-    async fn lost_at_the_write_limit(&mut self, mut last: (u64, Instant)) {
-        let event = timeout(WITHIN, async {
-            loop {
-                tokio::select! {
-                    biased;
-                    event = self.events.recv() => return event,
-                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
-                }
-                last = self.progress_since(last);
-            }
-        })
-        .await
-        .expect("the write limit passes")
-        .expect("the queue is open");
-        let waited = self.progress_since(last).1.elapsed();
+    /// The writer gives up on the held message at the limit, and the actor
+    /// reports the lost candidate once.
+    async fn lost_at_the_write_limit(&mut self) {
+        let held = Instant::now();
+        let event = timeout(WITHIN, self.events.recv())
+            .await
+            .expect("the write limit passes")
+            .expect("the queue is open");
+        let waited = held.elapsed();
         let limit = tunnel_protocol::WARM_WRITE_LIMIT;
         assert!(waited < limit + AT_ONCE, "reported after {waited:?}");
         assert!(matches!(
@@ -268,20 +255,6 @@ impl Owner {
             .expect("the ACK is written");
     }
 
-    /// Answer rounds until one of 384 KiB has begun, far more than the small
-    /// buffers hold. Returns that round's end.
-    async fn up_to_a_large_round(&mut self) -> u64 {
-        loop {
-            let round = self.whole_round().await;
-            tokio::time::sleep(RTT).await;
-            self.ack(round.ack_due).await;
-            // 12 KiB * (1 + 2 + 4 + 8 + 16) are done, so 32 follows.
-            if round.ack_due == 31 * 12 * 1024 {
-                return 63 * 12 * 1024;
-            }
-        }
-    }
-
     /// Everything until the socket ends: messages read, and whether a
     /// WebSocket Close was among them.
     async fn drain(&mut self) -> (usize, bool) {
@@ -300,18 +273,15 @@ impl Owner {
     }
 }
 
-/// A loopback WebSocket whose kernel buffers are small, so that a peer that
-/// stops reading blocks the writer soon.
-async fn small_socket_pair() -> (ClientWebSocket, WebSocketStream<TcpStream>) {
+/// A loopback WebSocket.
+async fn socket_pair() -> (ClientWebSocket, WebSocketStream<TcpStream>) {
     let server = tokio::net::TcpSocket::new_v4().expect("socket");
-    server.set_recv_buffer_size(16 * 1024).expect("buffer");
     server
         .bind("127.0.0.1:0".parse().expect("address"))
         .expect("bind");
     let listener = server.listen(1).expect("listen");
     let address = listener.local_addr().expect("address");
     let client = tokio::net::TcpSocket::new_v4().expect("socket");
-    client.set_send_buffer_size(16 * 1024).expect("buffer");
     let client = async {
         let stream = client.connect(address).await.expect("connect");
         tokio_tungstenite::client_async(
@@ -529,8 +499,7 @@ async fn invalid_filler_and_early_frames_are_refused() {
 #[tokio::test]
 async fn a_barrier_overtakes_a_round() {
     let (mut warm, mut owner) = Warm::filling().await;
-    let round_end = owner.up_to_a_large_round().await;
-    let _ = owner.filler().await;
+    let before = warm.hold_a_write(&mut owner).await;
     warm.actor
         .candidate
         .as_ref()
@@ -538,23 +507,18 @@ async fn a_barrier_overtakes_a_round() {
         .tx
         .try_send(CarrierCommand::Barrier)
         .expect("the queue has room");
-    loop {
-        tokio::select! {
-            biased;
-            event = warm.events.recv() => {
-                assert!(matches!(
-                    event,
-                    Some(ActorEvent::Data(CarrierEvent::BarrierComplete { .. }))
-                ));
-                break;
-            }
-            // Read slowly, so that the round is still going on.
-            () = tokio::time::sleep(Duration::from_millis(5)) => {
-                let _ = owner.filler().await;
-            }
-        }
-    }
-    assert!(warm.counts().bytes_sent < round_end, "the round went first");
+    // Only the message being written goes out. The next one would be held.
+    warm.actor.warm_totals.hold.release.notify_one();
+    let event = timeout(WITHIN, warm.events.recv())
+        .await
+        .expect("the barrier does not wait for the round");
+    assert!(matches!(
+        event,
+        Some(ActorEvent::Data(CarrierEvent::BarrierComplete { .. }))
+    ));
+    let sent = warm.counts().bytes_sent;
+    // The second round is twice the first.
+    assert!(sent > before && sent < 3 * before, "{sent} after {before}");
     warm.stop().await;
 }
 
@@ -563,8 +527,7 @@ async fn a_barrier_overtakes_a_round() {
 #[tokio::test]
 async fn an_abort_drops_a_half_written_filler_at_once() {
     let (mut warm, mut owner) = Warm::filling().await;
-    let round_end = owner.up_to_a_large_round().await;
-    warm.stuck(round_end).await;
+    warm.hold_a_write(&mut owner).await;
     let abort = warm.abort();
     let started = Instant::now();
     warm.actor
@@ -588,8 +551,7 @@ async fn an_abort_drops_a_half_written_filler_at_once() {
 #[tokio::test]
 async fn shutdown_drops_a_half_written_filler_at_once() {
     let (warm, mut owner) = Warm::filling().await;
-    let round_end = owner.up_to_a_large_round().await;
-    warm.stuck(round_end).await;
+    warm.hold_a_write(&mut owner).await;
     let started = Instant::now();
     warm.stop().await;
     let elapsed = started.elapsed();
@@ -618,36 +580,24 @@ async fn an_unacknowledged_whole_round_still_closes_gracefully() {
 #[tokio::test]
 async fn a_stuck_filler_write_loses_the_candidate_at_its_limit() {
     let (mut warm, mut owner) = Warm::filling().await;
-    let round_end = owner.up_to_a_large_round().await;
-    let last = (warm.counts().bytes_sent, Instant::now());
-    warm.lost_at_the_write_limit(last).await;
-    assert!(warm.counts().bytes_sent < round_end);
+    let before = warm.hold_a_write(&mut owner).await;
+    warm.lost_at_the_write_limit().await;
+    assert_eq!(warm.counts().bytes_sent, before);
     warm.stop().await;
 }
 
 /// The same when QUIESCE arrives while the write is stuck. The owner may not
 /// see the close for a long time, so the report must still go out.
-///
-/// QUIESCE stops filler after the current message, so that message must be
-/// the one that never ends. A full socket cannot promise that: Windows takes
-/// more data even after a pause of a second.
 #[tokio::test]
 async fn a_stuck_filler_write_is_reported_after_quiesce_too() {
     let (mut warm, mut owner) = Warm::filling().await;
-    let round = owner.whole_round().await;
-    let totals = Arc::clone(&warm.actor.warm_totals);
-    totals.hold.wanted.store(true, Ordering::Relaxed);
-    owner.ack(round.ack_due).await;
-    timeout(WITHIN, totals.hold.started.notified())
-        .await
-        .expect("the next round begins");
-    let last = (warm.counts().bytes_sent, Instant::now());
+    let before = warm.hold_a_write(&mut owner).await;
     let quiesce = warm.quiesce();
     warm.actor.handle_control(quiesce).await.expect("QUIESCE");
     assert_eq!(warm.actor.rotation.phase(), RotationPhase::Quiescing);
     assert_eq!(warm.order(), WarmOrder::Stop);
-    warm.lost_at_the_write_limit(last).await;
-    assert_eq!(warm.counts().bytes_sent, last.0);
+    warm.lost_at_the_write_limit().await;
+    assert_eq!(warm.counts().bytes_sent, before);
     warm.stop().await;
 }
 
@@ -696,8 +646,7 @@ async fn losing_the_old_socket_while_preparing_is_reported_and_recovers() {
 #[tokio::test]
 async fn recovery_in_the_middle_of_a_round_does_not_wait_for_the_owner() {
     let (mut warm, mut owner) = Warm::filling().await;
-    let round_end = owner.up_to_a_large_round().await;
-    warm.stuck(round_end).await;
+    warm.hold_a_write(&mut owner).await;
     warm.active = None;
     // The fixture's old socket has no tasks. Only a carrier with a task to
     // join gives evidence that it closed.

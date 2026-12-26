@@ -19,7 +19,11 @@ use crate::{
     store::{Change, Record, Store, StoreError},
 };
 
-pub const ACCESS_SECONDS: i64 = 60 * 60;
+pub const ACCESS_SECONDS: i64 = if cfg!(feature = "short-limits") {
+    120
+} else {
+    60 * 60
+};
 const IDLE_SECONDS: i64 = 30 * 24 * 60 * 60;
 const DAY_SECONDS: i64 = 24 * 60 * 60;
 /// How long the previous refresh token still works once the app has used the

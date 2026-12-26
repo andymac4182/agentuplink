@@ -30,5 +30,11 @@ socket2 = "0.6.7"
 [dev-dependencies]
 rcgen.workspace = true
 
+[features]
+# Minutes in place of hours and days, for `accept.mjs limits` alone
+# (docs/t3-connect-acceptance.md).
+# A build without debug assertions refuses it.
+short-limits = ["tunnel-http-bridge/short-limits"]
+
 [lints]
 workspace = true

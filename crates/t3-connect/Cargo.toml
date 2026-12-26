@@ -31,5 +31,11 @@ uuid = { version = "1.29.3", features = ["serde", "v4"] }
 toml.workspace = true
 tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "time"] }
 
+[features]
+# Minutes in place of hours and days, for `accept.mjs limits` alone
+# (docs/t3-connect-acceptance.md).
+# A build without debug assertions refuses it.
+short-limits = ["tunnel-public/short-limits"]
+
 [lints]
 workspace = true

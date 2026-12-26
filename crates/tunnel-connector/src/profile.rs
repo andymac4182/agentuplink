@@ -26,7 +26,11 @@ pub const MAX_ORIGIN_BYTES: usize = 256;
 
 /// The longest one stream lives.  `http-forward/1` has no unlimited value; a
 /// WebSocket that reaches this is closed and its client reconnects.
-pub const STREAM_DEADLINE: Duration = Duration::from_secs(24 * 60 * 60);
+pub const STREAM_DEADLINE: Duration = Duration::from_secs(if cfg!(feature = "short-limits") {
+    90
+} else {
+    24 * 60 * 60
+});
 
 /// How long a stream may wait for a peer that stopped reading, such as a
 /// suspended browser tab, before it is closed.

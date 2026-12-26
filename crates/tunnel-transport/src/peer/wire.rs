@@ -22,20 +22,43 @@ use super::{
 };
 
 /// The reset for a request that found every stream place taken.
-pub(super) const BUSY: h2::Reason = h2::Reason::ENHANCE_YOUR_CALM;
+///
+/// It is a code of the relays' own ("busy"), because the caller may send the
+/// request again when it sees this. HTTP/2 itself uses `ENHANCE_YOUR_CALM` for
+/// connection errors as well, which end requests that are already running.
+const BUSY: u32 = u32::from_be_bytes(*b"busy");
+
+pub(super) fn busy() -> h2::Reason {
+    h2::Reason::from(BUSY)
+}
+
+/// What a reason says of a request that the peer did not process. Neither code
+/// is ever HTTP/2's own for a whole connection.
+fn refusal(reason: h2::Reason) -> Option<PeerTransportError> {
+    if reason == h2::Reason::REFUSED_STREAM {
+        Some(PeerTransportError::GoAway)
+    } else if u32::from(reason) == BUSY {
+        Some(PeerTransportError::Capacity)
+    } else {
+        None
+    }
+}
 
 /// Whether a stream error says the peer did not process the request: it was
 /// closing and refused it, or the connection was already going away.
 pub(super) fn classify_h2_error(error: &h2::Error) -> PeerTransportError {
-    let refused = error.is_reset() && error.reason() == Some(h2::Reason::REFUSED_STREAM);
+    let refused = error
+        .reason()
+        .filter(|_| error.is_reset() && error.is_remote())
+        .and_then(refusal);
+    // HTTP/2 gives this error only to requests above the last one that the
+    // peer's GOAWAY says it has seen, and to those not yet sent.
     let closing =
         error.is_go_away() && error.is_remote() && error.reason() == Some(h2::Reason::NO_ERROR);
-    if refused || closing {
-        PeerTransportError::GoAway
-    } else if error.is_reset() && error.is_remote() && error.reason() == Some(BUSY) {
-        PeerTransportError::Capacity
-    } else {
-        PeerTransportError::H3(error.to_string())
+    match refused {
+        Some(refused) => refused,
+        None if closing => PeerTransportError::GoAway,
+        None => PeerTransportError::H3(error.to_string()),
     }
 }
 
@@ -64,9 +87,9 @@ async fn send_h2(
                 // The stream left its sending states: a reset says why.
                 return Err(
                     match std::future::poll_fn(|context| stream.poll_reset(context)).await {
-                        Ok(h2::Reason::REFUSED_STREAM) => PeerTransportError::GoAway,
-                        Ok(BUSY) => PeerTransportError::Capacity,
-                        Ok(reason) => PeerTransportError::H3(format!("stream reset: {reason}")),
+                        Ok(reason) => refusal(reason).unwrap_or_else(|| {
+                            PeerTransportError::H3(format!("stream reset: {reason}"))
+                        }),
                         Err(error) => classify_h2_error(&error),
                     },
                 );
@@ -326,6 +349,96 @@ impl ServerRx {
         match self {
             Self::H3(stream) => stream.stop_sending(h3::error::Code::H3_REQUEST_REJECTED),
             Self::H2(body) => *body = None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    /// One HTTP/2 frame, on the connection (0) or the first request (1).
+    fn frame(kind: u8, stream: u8, payload: &[u8]) -> Vec<u8> {
+        let length = u8::try_from(payload.len()).expect("short");
+        [&[0, 0, length, kind, 0, 0, 0, 0, stream], payload].concat()
+    }
+
+    fn reset(reason: u32) -> Vec<u8> {
+        frame(3, 1, &reason.to_be_bytes())
+    }
+
+    fn goaway(last: u32, reason: u32) -> Vec<u8> {
+        frame(7, 0, &[last.to_be_bytes(), reason.to_be_bytes()].concat())
+    }
+
+    /// What the two halves of a request report whose body is under way when
+    /// the peer sends `answer` and closes.
+    async fn cut_short(answer: Vec<u8>) -> [PeerTransportError; 2] {
+        let (near, far) = tokio::io::duplex(1 << 20);
+        let (sender, connection) = h2::client::handshake(near).await.expect("handshake");
+        tokio::spawn(connection);
+        let (mut read, mut write) = tokio::io::split(far);
+        write.write_all(&frame(4, 0, &[])).await.expect("settings");
+        let mut sender = sender.ready().await.expect("ready");
+        let request = http::Request::post("https://relay.test/").body(());
+        let (response, mut send) = sender
+            .send_request(request.expect("request"), false)
+            .expect("sent");
+        // More than the window lets through, so the body cannot end.
+        let sending =
+            tokio::spawn(async move { send_h2(&mut send, Bytes::from(vec![0; 1 << 18])).await });
+        let mut seen = vec![0; 1 << 16];
+        let mut length = 0;
+        while length < 60_000 {
+            length += read.read(&mut seen).await.expect("the body");
+        }
+        write.write_all(&answer).await.expect("answer");
+        let closing = tokio::spawn(async move {
+            // Its error goes out before the end is seen.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            write.shutdown().await.expect("closed");
+            while matches!(read.read(&mut seen).await, Ok(1..)) {}
+        });
+        let sent = sending.await.expect("task").expect_err("cut short");
+        let received = classify_h2_error(&response.await.expect_err("cut short"));
+        closing.await.expect("task");
+        [sent, received]
+    }
+
+    #[tokio::test]
+    async fn only_a_refusal_of_the_request_itself_says_that_it_did_not_run() {
+        use PeerTransportError::{Capacity, GoAway, H3};
+        let calm = u32::from(h2::Reason::ENHANCE_YOUR_CALM);
+        let refused = u32::from(h2::Reason::REFUSED_STREAM);
+        for error in cut_short(reset(BUSY)).await {
+            assert!(matches!(error, Capacity), "{error}");
+        }
+        for error in cut_short(reset(refused)).await {
+            assert!(matches!(error, GoAway), "{error}");
+        }
+        // The peer's GOAWAY says that it never saw the request.
+        let unseen = cut_short(goaway(0, 0)).await;
+        assert!(matches!(unseen[1], GoAway), "{}", unseen[1]);
+
+        // Headers that never end: this side gives up the whole connection,
+        // with the same reason that a peer may give for one request.
+        let mut endless = frame(1, 1, &[0x88]);
+        for _ in 0..2_000 {
+            endless.extend(frame(9, 1, &[0x88]));
+        }
+        let unclear = [
+            ("a reset that is no refusal", reset(calm)),
+            ("seen, then an error", goaway(1, calm)),
+            ("seen, then busy", goaway(1, BUSY)),
+            ("seen, then refused", goaway(1, refused)),
+            ("seen, then closed", goaway(1, 0)),
+            ("this side's own error", endless),
+        ];
+        for (case, answer) in unclear {
+            for error in cut_short(answer).await {
+                assert!(matches!(error, H3(_)), "{case}: {error}");
+            }
         }
     }
 }

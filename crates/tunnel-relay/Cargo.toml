@@ -70,6 +70,10 @@ t3-connect = ["public", "dep:t3-connect"]
 # (`src/relay_beacon.rs`).  Enabled only by `tunnel-test-harness`; never by a
 # shipped build, which builds `-p tunnel-relay` (or the addon) on its own.
 test-hooks = []
+# Minutes in place of hours and days, for `accept.mjs limits` alone
+# (docs/t3-connect-acceptance.md).
+# A build without debug assertions refuses it.
+short-limits = ["t3-connect", "t3-connect/short-limits"]
 
 # File identity (volume serial number and file index) for the private state
 # files, read from a handle without unsafe code; already in Cargo.lock through
