@@ -43,7 +43,8 @@ pub mod websocket;
 pub use addressed::{Addressed, PASSED_ERROR};
 pub use body::{BodyError, BodySender, ChannelBody};
 pub use body_zstd::{
-    BodyZstdRefusal, BodyZstdTotals, PlainBodies, body_zstd_totals, count_refused_record,
+    BodyZstdAnswer, BodyZstdRefusal, BodyZstdTotals, PlainBodies, body_zstd_totals,
+    count_refused_record,
 };
 pub use carrier::{
     CarrierClosed, CarrierEvent, CarrierReader, CarrierWriter, HANDOFF_CAPACITY, InboundEnd,

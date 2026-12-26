@@ -399,8 +399,10 @@ impl<H: PeerIngressHandler> PeerIngressHandler for SilentAtFirst<H> {
         }
         let kept = Arc::clone(&self.kept);
         Box::pin(async move {
+            // The head came without an answer.
+            let (_unanswered, mut recv) = request.split();
+            assert!(recv.recv_message().await?.is_some());
             kept.fetch_add(1, Ordering::AcqRel);
-            let _unanswered = request;
             std::future::pending().await
         })
     }
@@ -830,6 +832,37 @@ async fn mpath02_unanswered_uploads_leave_an_admitted_one_its_room() {
         assert!(!upload.is_finished(), "its owner never answered");
         upload.abort();
     }
+    bench.shutdown().await;
+}
+
+/// Task row MPATH-05: a call that asks for compressed bodies does not wait for
+/// the owner's answer either.
+#[tokio::test]
+async fn mpath05_a_call_that_asks_for_compressed_bodies_starts_at_once() {
+    let kept = Arc::new(AtomicUsize::new(0));
+    let mut bench = Bench::start_with_silent(ALL_ON, 1, Arc::clone(&kept)).await;
+    let (_, _, address) = *bench
+        .addresses
+        .iter()
+        .find(|(route, service, _)| (*route, *service) == (Route::Forwarded, Service::Opted))
+        .unwrap();
+    let token = bench.token.clone();
+    let silent =
+        tokio::spawn(
+            async move { Bench::post(address, &token, Service::Opted, body(7, 100)).await },
+        );
+    timeout(BUDGET, async {
+        while kept.load(Ordering::Acquire) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the owner reads the request before it answers");
+    assert!(!silent.is_finished(), "its owner never answered");
+    silent.abort();
+    // Once the owner agrees, large bodies are compressed as before.
+    exchange(&mut bench, Route::Forwarded, Service::Opted, true).await;
+    assert_eq!(bench.hops(), [IngressSelected, OwnerSelected]);
     bench.shutdown().await;
 }
 

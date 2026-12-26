@@ -67,6 +67,7 @@ use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::{
     Message, client::IntoClientRequest, http::HeaderValue, protocol::frame::coding::CloseCode,
 };
+use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{Catalog, RedisCatalog};
 use tunnel_protocol::device_proof::{
     CONTROL_KEY_PROOF_SUBPROTOCOL, DEVICE_PROOF_REJECTED_CLOSE_REASON, DeviceProof,
@@ -1294,15 +1295,39 @@ impl Deployment {
     /// Stop host `index` the way a deploy does: SIGINT/SIGTERM path, relay
     /// shutdown in order, exit 0.
     async fn stop_host(&mut self, index: usize) -> Gate {
+        self.stop_host_beside(index, false).await
+    }
+
+    /// [`Self::stop_host`], with `calls` to the device through the others
+    /// meanwhile. The first device must be there for those.
+    async fn stop_host_beside(&mut self, index: usize, calls: bool) -> Gate {
         let mut process = self.hosts[index].process.take().ok_or("host not running")?;
         if let Err(error) = process.request_stop().await {
             self.keep(format!("host-{index}-stop-failed"), &process);
             return fail(error.to_string());
         }
-        let status = match wait_for_exit(&mut process, Duration::from_secs(30)).await {
+        let exited = CancellationToken::new();
+        let (status, survivors) = tokio::join!(
+            async {
+                let status = wait_for_exit(&mut process, Duration::from_secs(30)).await;
+                exited.cancel();
+                status
+            },
+            async {
+                if calls {
+                    self.survivors_keep_serving(index, &exited).await
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        // The process is kept and ended before any failure is passed on.
+        let status = match status {
             Ok(status) => status,
             Err(error) => {
                 self.keep(format!("host-{index}-did-not-exit"), &process);
+                let _ = process.shutdown(Duration::from_millis(100)).await;
+                survivors?;
                 return fail(format!("host {index} did not exit: {error}"));
             }
         };
@@ -1310,10 +1335,74 @@ impl Deployment {
         let stderr = String::from_utf8_lossy(&process.stderr()).into_owned();
         self.keep(format!("host-{index}-stopped"), &process);
         let _ = process.shutdown(Duration::from_millis(100)).await;
+        survivors?;
         require(
             status.success() && stdout.contains("\"event\":\"stopped\""),
             format!("host {index} did not stop in order: {status} {stdout}{stderr}"),
         )
+    }
+
+    /// Call the device through the other hosts while host `index` stops in
+    /// order, until each has served it again without that host (task row
+    /// MPATH-07).
+    ///
+    /// Calls may be refused while the device moves, but no host may go on
+    /// answering that its cluster is unready because the stopped one is away.
+    /// Each did, for five to ten seconds, when a call was on its way to the
+    /// stopping relay at the wrong moment.  And every call ends, those that
+    /// were open when the host stopped too: served whole, or refused.
+    async fn survivors_keep_serving(&self, index: usize, exited: &CancellationToken) -> Gate {
+        const PATIENCE: Duration = Duration::from_secs(1);
+        let ask = |instance: usize| async move {
+            let label = format!("host {instance}, while host {index} stopped");
+            let body = format!("beside-{index}-{}", Uuid::new_v4().simple());
+            let served = format!("{CANARY}{body}");
+            let deadline = Instant::now() + STEP;
+            let mut unready_since: Option<Instant> = None;
+            loop {
+                let after_exit = exited.is_cancelled();
+                let call = self.echo(0, instance, body.as_bytes());
+                let (status, answer) = timeout(Duration::from_secs(10), call)
+                    .await
+                    .map_err(|_| format!("{label}: a call never ended"))?
+                    .map_err(|error| format!("{label}: a call ended without an answer: {error}"))?;
+                // Whatever this call says, it comes too late.
+                require(
+                    unready_since.is_none_or(|since| since.elapsed() <= PATIENCE),
+                    format!("{label}: unready for {PATIENCE:?}"),
+                )?;
+                require(
+                    Instant::now() < deadline,
+                    format!("{label}: the device was not served again: {status}"),
+                )?;
+                if status == 200 {
+                    require(
+                        answer == served.as_bytes(),
+                        format!("{label}: an echo returned other bytes"),
+                    )?;
+                    if after_exit {
+                        return Ok(());
+                    }
+                    unready_since = None;
+                } else {
+                    let refusal: Value = serde_json::from_slice(&answer).unwrap_or_default();
+                    let code = refusal["code"].as_str().unwrap_or_default().to_owned();
+                    // Without a code it is Envoy that found no ready host.
+                    if !code.is_empty() && code != "CLUSTER_UNREADY" {
+                        // A ready relay said this about the device or its owner.
+                        unready_since = None;
+                    } else {
+                        unready_since.get_or_insert_with(Instant::now);
+                    }
+                }
+                sleep(Duration::from_millis(2)).await;
+            }
+        };
+        let others = (0..self.hosts.len())
+            .filter(|other| *other != index && self.hosts[*other].process.is_some());
+        futures_util::future::try_join_all(others.map(ask))
+            .await
+            .map(drop)
     }
 
     /// Kill host `index` with no chance to release anything.
@@ -2561,7 +2650,7 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
                 "control: host {index} is not live and unmarked before its stop: {before_stop:?}"
             ),
         )?;
-        deployment.stop_host(index).await?;
+        deployment.stop_host_beside(index, true).await?;
         // E1-33, through the production path: the host's `relay.shutdown()`
         // is the addon's ordered stop, which runs `ClusterRelay::shutdown`.
         // It leaves the departure marker of the boot that was live, and no
