@@ -1990,7 +1990,11 @@ enum RequestSender {
         /// carry one.
         dispatched: OnceLock<ClientSender>,
     },
-    Http2(h2::client::SendRequest<Bytes>),
+    Http2 {
+        sender: h2::client::SendRequest<Bytes>,
+        /// The largest body chunk to hand to a caller.
+        largest: usize,
+    },
 }
 
 impl RequestSender {
@@ -2014,11 +2018,14 @@ impl RequestSender {
                 let (send, recv) = stream.split();
                 Ok((ClientTx::H3(send), ClientRx::H3(recv)))
             }
-            Self::Http2(sender) => {
+            Self::Http2 { sender, largest } => {
                 let classify = |error| wire::classify_h2_error(&error);
                 let mut sender = sender.clone().ready().await.map_err(classify)?;
                 let (response, send) = sender.send_request(request, false).map_err(classify)?;
-                Ok((ClientTx::H2(send), ClientRx::H2(H2Response::Head(response))))
+                Ok((
+                    ClientTx::H2(send),
+                    ClientRx::H2(H2Response::Head(response, *largest)),
+                ))
             }
         }
     }
@@ -2312,7 +2319,11 @@ impl ClientConnection {
         &self,
         result: Result<T, PeerTransportError>,
     ) -> Result<T, PeerTransportError> {
-        if matches!(result, Err(PeerTransportError::GoAway)) {
+        // Over TCP one refused stream says nothing about the connection. A
+        // peer that closes says so with a GOAWAY, which ends the driver.
+        if matches!(result, Err(PeerTransportError::GoAway))
+            && !matches!(self.connection, PeerLink::Tcp(_))
+        {
             self.on_event(ClientConnectionEvent::RemoteGoAway);
         }
         match result {
@@ -3402,6 +3413,9 @@ impl PeerClient {
                 Some(tcp::TcpDialer::new(carrier, source, tls)?)
             }
         };
+        // Clones share one pool, which finds a connection by its destination
+        // alone. This client's connections are of another kind.
+        self.state = PeerPoolShared::new();
         Ok(self)
     }
 
@@ -3691,7 +3705,10 @@ impl PeerClient {
         Ok(Dialed {
             link: PeerLink::Tcp(link),
             identity,
-            sender: RequestSender::Http2(sender),
+            sender: RequestSender::Http2 {
+                sender,
+                largest: self.limits.max_chunk_bytes,
+            },
             driver_task,
         })
     }
@@ -5154,6 +5171,7 @@ where
                     }
                 };
                 let planned = planned.clone();
+                let handshake_deadline = Instant::now() + limits.handshake_timeout;
                 tasks.spawn(async move {
                     let _permit = permit;
                     let diagnostics_slot = diagnostics_slot;
@@ -5167,7 +5185,7 @@ where
                         _ = handshake_planned.draining(), if mode == PeerShutdownMode::PlannedDrain => {
                             return Ok(())
                         }
-                        result = timeout(limits.handshake_timeout, incoming.establish(&limits)) => {
+                        result = timeout_at(handshake_deadline, incoming.establish(&limits)) => {
                             result.map_err(|_| PeerTransportError::Timeout)??
                         }
                     };
@@ -5197,6 +5215,7 @@ where
                                 connection_cancel,
                                 mode,
                                 planned,
+                                handshake_deadline,
                             )
                             .await
                         }
