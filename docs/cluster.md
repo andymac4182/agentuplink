@@ -500,7 +500,8 @@ sent for one of the same reasons, or may have lost its answer: the owner
 read below then tells which lease it left. Both current
 sockets must be live. No stream, opening request, recovery, rotation
 under way, pending writer or owner fence may require service during the
-check. A scheduled rotation that falls due meanwhile starts after it.
+check. A scheduled rotation that falls due meanwhile, or was put off
+before, starts after it.
 The current credential and the safe part of the confirmed owner
 lease must cover the entire check. The actor blocks echo, stream and
 HTTP admission, group selection, attachment and rotation for this
@@ -535,6 +536,14 @@ when the last answer about the [device change
 number](#the-device-change-number-m6-c900) was asked for more than 1.25 s
 ago; a catalog without that number holds no session with streams. A unary
 echo needs no permission for its answer, so a session with one is not held.
+
+A session whose data connection is just being replaced can't be held. It goes
+on, and each tick asks for its device again while its lease lasts, under the
+same rule for streams: without a change number, one with streams ends. No
+scheduled rotation starts while Redis is silent. If Redis gives no answer
+about the ticket of one that had started, only that attempt ends, which the
+connector has not heard of, and the data connection in use stays. At 20,000
+exits 67 rotations start each second, so a gap always meets some.
 
 Only an identity read gets this extra check. It never repeats a renewal
 or replays an application request. A lost renewal reply uses the
