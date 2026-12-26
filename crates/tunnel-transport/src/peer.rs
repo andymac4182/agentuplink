@@ -1380,6 +1380,37 @@ where
     send_server_chunk_until(stream, budget, Instant::now() + idle_timeout, chunk).await
 }
 
+/// The half of an H3 request that can reset its send direction.
+trait ResetSend {
+    fn reset_send(&mut self);
+}
+
+impl<S: h3::quic::SendStream<Bytes>> ResetSend for h3::client::RequestStream<S, Bytes> {
+    fn reset_send(&mut self) {
+        self.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+    }
+}
+
+impl<S: h3::quic::SendStream<Bytes>> ResetSend for h3::server::RequestStream<S, Bytes> {
+    fn reset_send(&mut self) {
+        self.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+    }
+}
+
+/// Resets the stream when a write is dropped before it ends, as when the
+/// task that sends is aborted. Quinn finishes a dropped stream. After half a
+/// DATA frame the peer reads that as `H3_FRAME_ERROR` and closes the whole
+/// connection, with every other call on it.
+struct UnfinishedWrite<'a, T: ResetSend>(Option<&'a mut T>);
+
+impl<T: ResetSend> Drop for UnfinishedWrite<'_, T> {
+    fn drop(&mut self) {
+        if let Some(stream) = self.0.take() {
+            stream.reset_send();
+        }
+    }
+}
+
 /// Write one bounded body chunk against an already-created absolute deadline.
 ///
 /// The deadline belongs to the caller's operation.  It is never recomputed
@@ -1402,7 +1433,15 @@ where
         });
     }
     let charge = budget.reserve(chunk.len())?;
-    let result = match timeout_at(deadline, stream.send_data(chunk)).await {
+    let mut write = UnfinishedWrite(Some(stream));
+    let sent = match write.0.as_mut() {
+        Some(stream) => timeout_at(deadline, stream.send_data(chunk)).await,
+        None => unreachable!("the write was just armed"),
+    };
+    let Some(stream) = write.0.take() else {
+        unreachable!("only a dropped write disarms itself");
+    };
+    let result = match sent {
         Ok(result) => result.map_err(|error| PeerTransportError::H3(error.to_string())),
         Err(_) => {
             stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
@@ -1779,7 +1818,15 @@ where
         });
     }
     let charge = budget.reserve(chunk.len())?;
-    let result = match timeout_at(deadline, stream.send_data(chunk)).await {
+    let mut write = UnfinishedWrite(Some(stream));
+    let sent = match write.0.as_mut() {
+        Some(stream) => timeout_at(deadline, stream.send_data(chunk)).await,
+        None => unreachable!("the write was just armed"),
+    };
+    let Some(stream) = write.0.take() else {
+        unreachable!("only a dropped write disarms itself");
+    };
+    let result = match sent {
         Ok(result) => result.map_err(classify_client_stream_error),
         Err(_) => {
             stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);

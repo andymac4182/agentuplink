@@ -11,3 +11,10 @@ data. Retain the stream directly and poll a cancellation-safe borrowed
 `read_chunk` instead. Forward a stop synchronously and only once.
 Keep the upstream 0-RTT indicator. Recheck idle cancellation, repeated
 cancel and independent-stream progress before dropping this patch.
+
+A bidirectional send half dropped with a pending frame now resets its own
+direction with H3_REQUEST_CANCELLED. Quinn's normal finish on drop would
+send FIN after a partial HEADERS or DATA frame, forcing a connection error
+for sibling requests. A completed write still finishes normally. A reset
+discards the unsent buffer and disarms the drop path. The adapter adds no
+new state and leaves unidirectional control streams alone.

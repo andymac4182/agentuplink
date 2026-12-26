@@ -4,7 +4,7 @@
 //! its own OPEN marker, so a service that did not ask for it is unaffected.
 
 /// The peer can accept and send BODY_ZSTD records.
-pub const HTTP_BODY_ZSTD_FEATURE: &str = "http-body-zstd-v1";
+pub const HTTP_BODY_ZSTD_FEATURE: &str = "http-body-zstd-v2";
 /// OPEN metadata: BODY_ZSTD is allowed on this HTTP stream.
 pub const HTTP_BODY_ZSTD_KEY: &str = "http_body_zstd";
 /// The only value of [`HTTP_BODY_ZSTD_KEY`].
@@ -17,7 +17,7 @@ mod tests {
 
     #[test]
     fn names_are_pinned_and_valid_on_the_wire() {
-        assert_eq!(HTTP_BODY_ZSTD_FEATURE, "http-body-zstd-v1");
+        assert_eq!(HTTP_BODY_ZSTD_FEATURE, "http-body-zstd-v2");
         assert_eq!(
             (HTTP_BODY_ZSTD_KEY, HTTP_BODY_ZSTD_V1),
             ("http_body_zstd", "v1")

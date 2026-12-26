@@ -18,6 +18,7 @@
 
 pub mod adapter;
 mod cached;
+pub mod cluster;
 pub mod config;
 pub mod connect;
 pub mod digest;
@@ -50,13 +51,14 @@ mod unread;
 mod visit;
 
 pub use adapter::{Adapter, Opened};
+pub use cluster::Whereabouts;
 pub use config::{ConfigError, Connect, HttpForward, ServiceConfig};
 pub use keys::{KeysError, State};
 pub use operator::Operator;
 pub use service::{RelayAccess, Service, StartError};
 pub use settings::{
-    AccessSettings, ClientAuth, ManagedDeviceSettings, PasskeySettings, ProviderSettings,
-    TenantSettings,
+    AccessSettings, ClientAuth, HttpProxySettings, ManagedDeviceSettings, PasskeySettings,
+    ProviderSettings, TenantSettings,
 };
 pub use store::{Store, StoreError, StoreTls};
 pub use tenant::Tenant;

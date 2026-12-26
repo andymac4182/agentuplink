@@ -429,6 +429,30 @@ const CONNECTION_HISTORY_EXHAUSTED: &str = "CONNECTION_HISTORY_EXHAUSTED";
 /// lease first, while the cursor advances only when a recheck is dispatched.
 const MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT: usize = 64;
 
+/// Upper bound on devices whose admission is asking Redis at once.  The
+/// others wait, first come first served, so when more join than Redis can
+/// take each waits longer, and no command runs into its deadline behind
+/// theirs (M6-C893).  Every call of an admission waits for at most two disk
+/// syncs, so 64 of them are more than 1,000 admissions a second with a disk
+/// that takes 10 ms.
+const MAX_ADMISSIONS_IN_FLIGHT: usize = 64;
+
+/// Nothing has been claimed for such a device, so it finds no owner in its way
+/// when it comes back.
+const DEVICE_LEFT: RelayError = RelayError::Overloaded("the device left while it waited");
+
+/// A device's turn to be admitted, or an error if it leaves before that.
+async fn admission_turn<T>(
+    turns: Arc<tokio::sync::Semaphore>,
+    response: &mut oneshot::Sender<T>,
+) -> Result<tokio::sync::OwnedSemaphorePermit, RelayError> {
+    tokio::select! {
+        biased;
+        () = response.closed() => Err(DEVICE_LEFT),
+        turn = turns.acquire_owned() => turn.map_err(|_| RelayError::Shutdown),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MaintenanceAuthorityOperation {
     RenewOwner,
@@ -2755,8 +2779,9 @@ impl TerminalCleanupDispatcher {
 /// nonblocking actor enqueue.
 pub(crate) struct TerminalCleanupGuard {
     dispatcher: TerminalCleanupDispatcher,
-    /// Kept until the guard is dropped, so that what is live or queued never
-    /// exceeds the queue.
+    /// Kept until the guard is disarmed or dropped, so that what is live or
+    /// queued never exceeds the queue.  A handler that has still to finish its
+    /// answer after that has no event to send and holds no place.
     place: Option<CleanupPlace>,
     cleanup: Option<TerminalCleanup>,
     /// Membership admission edge of a forwarded echo stream.  When the
@@ -2770,6 +2795,7 @@ pub(crate) struct TerminalCleanupGuard {
 impl TerminalCleanupGuard {
     pub(crate) fn disarm(&mut self) {
         self.cleanup = None;
+        self.place = None;
     }
 }
 
@@ -3194,8 +3220,55 @@ pub(crate) struct ControlRegistration {
     /// socket. HELLO starts at 128; only the two-sided small-256 profile uses
     /// 256 for subsequent control decode.
     pub(crate) max_roster_entries: usize,
+    pub(crate) round_trip: Arc<crate::round_trip::RoundTrip>,
     /// For the guard of this socket.
     pub(crate) place: Option<CleanupPlace>,
+}
+
+/// What a socket gets when it is admitted, and the actor's cleanup of it.
+trait Admitted: Sized {
+    fn place(&mut self) -> &mut Option<CleanupPlace>;
+    fn cleanup(&self) -> TerminalCleanup;
+}
+
+impl Admitted for ControlRegistration {
+    fn place(&mut self) -> &mut Option<CleanupPlace> {
+        &mut self.place
+    }
+
+    fn cleanup(&self) -> TerminalCleanup {
+        TerminalCleanup::Control(self.key.clone())
+    }
+}
+
+impl Admitted for DataRegistration {
+    fn place(&mut self) -> &mut Option<CleanupPlace> {
+        &mut self.place
+    }
+
+    fn cleanup(&self) -> TerminalCleanup {
+        TerminalCleanup::Data(self.carrier.clone())
+    }
+}
+
+/// A socket's task that waits to be admitted.  The actor ends an admission
+/// that it cannot deliver.  One that it has delivered and nobody took, because
+/// the task ended just then, is ended here: its device would find it in its
+/// way (M6-C893).
+struct Waiting<'a, R: Admitted> {
+    handle: &'a RelayHandle,
+    receiver: oneshot::Receiver<Result<R, RelayError>>,
+    place: Option<CleanupPlace>,
+}
+
+impl<R: Admitted> Drop for Waiting<'_, R> {
+    fn drop(&mut self) {
+        self.receiver.close();
+        if let Ok(Ok(admitted)) = self.receiver.try_recv() {
+            let dispatcher = &self.handle.terminal_cleanup;
+            drop(dispatcher.guard(admitted.cleanup(), self.place.take(), None));
+        }
+    }
 }
 
 pub(crate) struct DataRegistration {
@@ -4989,6 +5062,8 @@ struct DeviceSession {
     last_activated_recovery_reason: Option<&'static str>,
     queued_bytes: usize,
     queue_budget: QueueBudget,
+    /// Ends the checks of a held idle session with the session itself.
+    identity_recheck: Option<tokio_util::sync::DropGuard>,
     last_lease_renewal: Instant,
     /// Whether a maintenance round is in flight and whether the last lease
     /// renewal has an unknown outcome (see [`UnknownOwnerWrite`]).  Changed
@@ -5017,6 +5092,8 @@ struct DeviceSession {
     /// Both peers selected BODY_ZSTD records. Each HTTP stream still needs
     /// its own OPEN marker.
     http_body_zstd: bool,
+    /// Shared with the control socket's task, which measures it.
+    round_trip: Arc<crate::round_trip::RoundTrip>,
     /// Survives data rotation, discarded with this exact control session.
     http_reclaim: ReclaimWindow,
     /// Only allocated when a negotiated busy proxy reaches its slot cap.
@@ -5211,7 +5288,9 @@ enum Command {
     },
     MaintenanceResult {
         key: SessionKey,
-        renewed: Option<Result<bool, MaintenanceAuthorityFailure>>,
+        /// What a renewal came to, and when it was asked for: that is when
+        /// the lease that it left starts.
+        renewed: Option<(Instant, Result<bool, MaintenanceAuthorityFailure>)>,
         identity: Result<Option<DeviceIdentity>, MaintenanceAuthorityFailure>,
     },
     IdentityRechecked {
@@ -5936,6 +6015,10 @@ impl RelayHandle {
             control_registration_conflicts: 0,
             maintenance_backlog: MaintenanceBacklog::default(),
             maintenance_in_flight: 0,
+            idle_rechecks: Arc::new(tokio::sync::Semaphore::new(
+                idle_identity::RECHECKS_IN_FLIGHT,
+            )),
+            admission_turns: Arc::new(tokio::sync::Semaphore::new(MAX_ADMISSIONS_IN_FLIGHT)),
             maintenance_cursor: None,
             rotation_deadline_events: VecDeque::new(),
             owner_unregister_events: VecDeque::new(),
@@ -6072,6 +6155,23 @@ impl RelayHandle {
 
     /// Wait for one command's reply, bounded by the actor's own completion
     /// (task row M6-C162; see [`ActorCompletion::reply`]).
+    /// The answer to an admission that has a place in the cleanup queue.
+    async fn admitted<R: Admitted>(
+        &self,
+        receiver: oneshot::Receiver<Result<R, RelayError>>,
+        place: CleanupPlace,
+    ) -> Result<R, RelayError> {
+        let mut waiting = Waiting {
+            handle: self,
+            receiver,
+            place: Some(place),
+        };
+        let reply = self.actor_completion.reply(&mut waiting.receiver).await;
+        let mut admitted = reply.ok_or(RelayError::Shutdown)??;
+        *admitted.place() = waiting.place.take();
+        Ok(admitted)
+    }
+
     async fn reply<T>(&self, mut receiver: oneshot::Receiver<T>) -> Option<T> {
         self.actor_completion.reply(&mut receiver).await
     }
@@ -6155,9 +6255,7 @@ impl RelayHandle {
             })
             .await
             .map_err(|_| RelayError::Shutdown)?;
-        let mut registration = self.reply(receiver).await.ok_or(RelayError::Shutdown)??;
-        registration.place = Some(place);
-        Ok(registration)
+        self.admitted(receiver, place).await
     }
 
     /// Register a device control stream that arrived through an authenticated
@@ -6181,9 +6279,7 @@ impl RelayHandle {
             })
             .await
             .map_err(|_| RelayError::Shutdown)?;
-        let mut registration = self.reply(receiver).await.ok_or(RelayError::Shutdown)??;
-        registration.place = Some(place);
-        Ok(registration)
+        self.admitted(receiver, place).await
     }
 
     pub(crate) async fn attach_data(
@@ -6203,9 +6299,7 @@ impl RelayHandle {
             })
             .await
             .map_err(|_| RelayError::Shutdown)?;
-        let mut registration = self.reply(receiver).await.ok_or(RelayError::Shutdown)??;
-        registration.place = Some(place);
-        Ok(registration)
+        self.admitted(receiver, place).await
     }
 
     /// Attach a data carrier whose device TLS session terminated at another
@@ -6228,9 +6322,7 @@ impl RelayHandle {
             })
             .await
             .map_err(|_| RelayError::Shutdown)?;
-        let mut registration = self.reply(receiver).await.ok_or(RelayError::Shutdown)??;
-        registration.place = Some(place);
-        Ok(registration)
+        self.admitted(receiver, place).await
     }
 
     /// Queue one command once the mailbox has a place for it.
@@ -7305,6 +7397,10 @@ struct RelayActor {
     /// includes a round whose session was closed or replaced before its stale
     /// result arrives, so the hard cap cannot be exceeded during churn.
     maintenance_in_flight: usize,
+    /// [`idle_identity::RECHECKS_IN_FLIGHT`] turns.
+    idle_rechecks: Arc<tokio::sync::Semaphore>,
+    /// [`MAX_ADMISSIONS_IN_FLIGHT`] turns.
+    admission_turns: Arc<tokio::sync::Semaphore>,
     /// Bounded relay-local latches for rotation deadlines that caused a
     /// fail-closed session removal.  These survive owner/session cleanup so a
     /// diagnostic reader cannot confuse an absent session with an unobserved
@@ -7441,8 +7537,9 @@ impl RelayActor {
 
     async fn run(mut self) {
         // How many other events go before the next batch of cleanups.  After a
-        // full batch it is as many: ended sockets come first, and still cannot
-        // keep a command waiting for more than one batch.
+        // full batch it is as many: ended sockets come first, and still at most
+        // one batch goes before a command, and one more for every 64 commands
+        // that were there before it.
         let mut others = 0_usize;
         loop {
             others = others.saturating_sub(1);
@@ -8117,7 +8214,7 @@ impl RelayActor {
         &mut self,
         identity: TlsIdentity,
         hello: ControlMessage,
-        response: oneshot::Sender<Result<ControlRegistration, RelayError>>,
+        mut response: oneshot::Sender<Result<ControlRegistration, RelayError>>,
     ) {
         if !matches!(identity.role(), CertificateRole::Device { .. }) {
             let _ = response.send(Err(RelayError::Unauthorized));
@@ -8197,8 +8294,10 @@ impl RelayActor {
                 .cloned()
                 .map(OwnerClaimCleanup::new),
         );
+        let turns = Arc::clone(&self.admission_turns);
         self.spawn_background(async move {
             let result = async {
+                let _turn = admission_turn(turns, &mut response).await?;
                 let at = Utc::now();
                 let device_identity = catalog
                     .resolve_device(&spki, at)
@@ -8226,6 +8325,9 @@ impl RelayActor {
                     session_id,
                     lease_expires_at,
                 };
+                if response.is_closed() {
+                    return Err(DEVICE_LEFT.into());
+                }
                 owner_cleanup.arm_request(owner_request.clone());
                 let claim = match catalog.claim_owner(&owner_request).await {
                     Ok(claim) => {
@@ -8316,7 +8418,7 @@ impl RelayActor {
         device: DeviceIdentity,
         spki: String,
         hello: Hello,
-        response: oneshot::Sender<Result<ControlRegistration, RelayError>>,
+        mut response: oneshot::Sender<Result<ControlRegistration, RelayError>>,
     ) {
         if device.spki_fingerprint != spki
             || !device.device_active
@@ -8379,8 +8481,10 @@ impl RelayActor {
                 .cloned()
                 .map(OwnerClaimCleanup::new),
         );
+        let turns = Arc::clone(&self.admission_turns);
         self.spawn_background(async move {
             let result = async {
+                let _turn = admission_turn(turns, &mut response).await?;
                 let at = Utc::now();
                 let session_id = wire::random_token();
                 let lease_expires_at = at
@@ -8395,6 +8499,9 @@ impl RelayActor {
                     session_id,
                     lease_expires_at,
                 };
+                if response.is_closed() {
+                    return Err(DEVICE_LEFT.into());
+                }
                 owner_cleanup.arm_request(owner_request.clone());
                 let claim = match catalog.claim_owner(&owner_request).await {
                     Ok(claim) => {
@@ -8963,6 +9070,7 @@ impl RelayActor {
         let last_rotation = rotation.as_ref().map_or_else(Instant::now, |rotation| {
             self.initial_last_rotation(&key, rotation.state.config().rotation_interval_ms)
         });
+        let round_trip = Arc::new(crate::round_trip::RoundTrip::new());
         self.insert_session(
             scope,
             Box::new(DeviceSession {
@@ -8998,6 +9106,7 @@ impl RelayActor {
                 last_activated_recovery_reason: None,
                 queued_bytes: 0,
                 queue_budget: queue_budget.clone(),
+                identity_recheck: None,
                 last_lease_renewal: Instant::now(),
                 lease_maintenance: crate::actor::LeaseMaintenance::Idle,
                 closed: false,
@@ -9012,6 +9121,7 @@ impl RelayActor {
                 http_retirement: None,
                 http_response_growth,
                 http_body_zstd: http_body_zstd.selected(),
+                round_trip: round_trip.clone(),
                 http_reclaim,
                 http_openings: Reservations::negotiated_profile(
                     http_open_reservations,
@@ -9052,6 +9162,7 @@ impl RelayActor {
             welcome,
             rx,
             max_roster_entries,
+            round_trip,
             place: None,
         };
         self.send_control_registration(response, registration).await;
@@ -10131,6 +10242,9 @@ impl RelayActor {
             } => Some(crate::body_zstd::StreamOutcome::decide(
                 *allow_body_zstd,
                 session.http_body_zstd,
+                session
+                    .round_trip
+                    .is_below(self.options.limits.http_body_zstd_min_rtt),
             )),
             StreamAdmissionReply::Echo(_) | StreamAdmissionReply::Fs { .. } => None,
         };
@@ -21713,11 +21827,12 @@ impl RelayActor {
                 }
                 let renewed = if renew {
                     let owner = owner.expect("ordinary maintenance has an owner token");
+                    let started = Instant::now();
                     let lease_expires_at = Utc::now()
                         + ChronoDuration::from_std(owner_lease)
                             .unwrap_or_else(|_| ChronoDuration::seconds(30));
-                    let started = Instant::now();
-                    Some(
+                    Some((
+                        started,
                         catalog
                             .renew_owner(&owner, lease_expires_at)
                             .await
@@ -21741,7 +21856,7 @@ impl RelayActor {
                                     started.elapsed(),
                                 )
                             }),
-                    )
+                    ))
                 } else {
                     None
                 };
@@ -21913,16 +22028,37 @@ impl RelayActor {
     async fn finish_maintenance(
         &mut self,
         key: SessionKey,
-        renewed: Option<Result<bool, MaintenanceAuthorityFailure>>,
+        renewed: Option<(Instant, Result<bool, MaintenanceAuthorityFailure>)>,
         identity: Result<Option<DeviceIdentity>, MaintenanceAuthorityFailure>,
     ) {
-        if renewed.is_none()
-            && let Err(error) = &identity
-            && self.start_idle_identity_recheck(&key, *error)
-        {
-            return;
-        }
         self.maintenance_round_returned();
+        // A renewal that timed out before it was sent changed nothing, and the
+        // lease of the last one stands (M6-C894).  One whose reply was lost
+        // has its own state, and a refusal ends the session below.
+        let renewal_not_sent = matches!(
+            &renewed,
+            Some((_, Err(error))) if error.category == MaintenanceAuthorityCategory::Timeout
+        );
+        if let Err(error) = &identity
+            && (renewal_not_sent || matches!(renewed, None | Some((_, Ok(true)))))
+        {
+            if let Some((asked, Ok(true))) = renewed
+                && let Some(session) = self.session_mut(&key)
+            {
+                session.last_lease_renewal = asked;
+            }
+            if self.start_idle_identity_recheck(&key, *error) {
+                if renewal_not_sent {
+                    self.actor_load.record_maintenance_renew_error();
+                }
+                self.pump_maintenance();
+                return;
+            }
+        }
+        let lease = self
+            .options
+            .owner_lease
+            .saturating_sub(OWNER_LEASE_SAFETY_MARGIN);
         let mut close_reason = None;
         let mut authority_failure = None;
         let mut identity_lookup_timeout = None;
@@ -21933,7 +22069,7 @@ impl RelayActor {
             // The round is settled here; only a renewal whose reply was lost
             // leaves the unknown-outcome state behind.
             let lost_reply = match &renewed {
-                Some(Err(error))
+                Some((_, Err(error)))
                     if error.category == MaintenanceAuthorityCategory::OutcomeUnknown =>
                 {
                     unknown_owner_write =
@@ -21948,9 +22084,9 @@ impl RelayActor {
             let _ = session
                 .lease_maintenance
                 .on_event(LeaseEvent::RoundFinished { lost_reply });
-            if let Some(renewed) = renewed {
+            if let Some((asked, renewed)) = renewed {
                 match renewed {
-                    Ok(true) => session.last_lease_renewal = Instant::now(),
+                    Ok(true) => session.last_lease_renewal = asked,
                     Ok(false) if node_fenced => {
                         close_reason = Some(crate::node_fence::NODE_FENCED);
                     }
@@ -21979,8 +22115,12 @@ impl RelayActor {
                     Err(error) => {
                         renew_error = error.operation == MaintenanceAuthorityOperation::RenewOwner
                             && error.category != MaintenanceAuthorityCategory::OutcomeUnknown;
-                        authority_failure = Some(error);
-                        close_reason = Some(AUTHORITY_UNAVAILABLE);
+                        // The next tick tries again while there is a lease to
+                        // renew.  The identity below was read in this round.
+                        if !renewal_not_sent || session.last_lease_renewal.elapsed() >= lease {
+                            authority_failure = Some(error);
+                            close_reason = Some(AUTHORITY_UNAVAILABLE);
+                        }
                     }
                 }
             }
@@ -26421,6 +26561,7 @@ mod stream_identity_tests {
             last_activated_recovery_reason: None,
             queued_bytes: 0,
             queue_budget: queue_budget.clone(),
+            identity_recheck: None,
             last_lease_renewal: std::time::Instant::now(),
             lease_maintenance: crate::actor::LeaseMaintenance::Idle,
             closed: false,
@@ -26434,6 +26575,7 @@ mod stream_identity_tests {
             http_openings: Default::default(),
             http_response_growth: false,
             http_body_zstd: false,
+            round_trip: Arc::new(crate::round_trip::RoundTrip::new()),
             http_reclaim: Default::default(),
             http_retirement: None,
             max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
@@ -26474,6 +26616,10 @@ mod stream_identity_tests {
             control_registration_conflicts: 0,
             maintenance_backlog: MaintenanceBacklog::default(),
             maintenance_in_flight: 0,
+            idle_rechecks: Arc::new(tokio::sync::Semaphore::new(
+                super::idle_identity::RECHECKS_IN_FLIGHT,
+            )),
+            admission_turns: Arc::new(tokio::sync::Semaphore::new(super::MAX_ADMISSIONS_IN_FLIGHT)),
             maintenance_cursor: None,
             rotation_deadline_events: VecDeque::new(),
             owner_unregister_events: VecDeque::new(),
@@ -26521,6 +26667,7 @@ mod stream_identity_tests {
                 welcome: String::new(),
                 rx: control_rx,
                 max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
+                round_trip: Arc::new(crate::round_trip::RoundTrip::new()),
                 place: None,
             },
         )
@@ -28350,6 +28497,62 @@ mod stream_identity_tests {
         handle.shutdown().await.expect("shutdown relay actor");
     }
 
+    /// The actor has delivered the admission, and the device's task ends
+    /// before it looks at it (M6-C893).
+    #[tokio::test]
+    async fn an_admission_that_nobody_took_is_not_in_the_way_of_the_next() {
+        let (fixture, device_id, _, _, spki, _) = shared_device_fixture();
+        let catalog = MemoryCatalog::new();
+        catalog.seed_fixture(&fixture).await.expect("seed");
+        let identity = catalog
+            .resolve_device(&spki, Utc::now())
+            .await
+            .expect("resolve")
+            .expect("identity");
+        let key = ApprovedJwk::from_ed25519_der("test", &[0_u8; 32]).expect("key");
+        let audience = ["audience".to_owned()];
+        let oidc = OidcConfig::new("https://issuer.example", audience, vec![key]).expect("config");
+        let oidc = Arc::new(OidcVerifier::new(oidc).expect("verifier"));
+        let handle = RelayHandle::spawn(super::RelayOptions::new(oidc), Arc::new(catalog));
+        let join = |name| {
+            handle.register_forwarded_control(
+                identity.clone(),
+                spki.clone(),
+                hello(device_id, name),
+            )
+        };
+        let sessions = async |count| {
+            let reached = async {
+                while handle.snapshot().await.expect("snapshot").sessions.len() != count {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), reached)
+                .await
+                .expect("so many sessions");
+        };
+
+        let mut leaves = Box::pin(join("leaves"));
+        assert!(futures_util::poll!(leaves.as_mut()).is_pending());
+        sessions(1).await;
+        drop(leaves);
+        sessions(0).await;
+        let next = async {
+            loop {
+                match join("next").await {
+                    // Its lease is given back after its session has ended.
+                    Err(RelayError::OwnerBusy) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                    other => break other,
+                }
+            }
+        };
+        let next = tokio::time::timeout(std::time::Duration::from_secs(5), next).await;
+        next.expect("not in its way").expect("admitted");
+        handle.shutdown().await.expect("shutdown");
+    }
+
     #[tokio::test]
     async fn control_registration_conflict_counter_classifies_owner_busy_only() {
         let (fixture, device_id, tenant_a, _tenant_b, spki_a, _spki_b) = shared_device_fixture();
@@ -28562,6 +28765,7 @@ mod stream_identity_tests {
                     last_activated_recovery_reason: None,
                     queued_bytes: 0,
                     queue_budget: queue_budget.clone(),
+                    identity_recheck: None,
                     last_lease_renewal: std::time::Instant::now(),
                     lease_maintenance: crate::actor::LeaseMaintenance::Idle,
                     closed: false,
@@ -28575,6 +28779,7 @@ mod stream_identity_tests {
                     http_openings: Default::default(),
                     http_response_growth: false,
                     http_body_zstd: false,
+                    round_trip: Arc::new(crate::round_trip::RoundTrip::new()),
                     http_reclaim: Default::default(),
                     http_retirement: None,
                     max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
@@ -32738,7 +32943,11 @@ mod stream_identity_tests {
     ) -> String {
         let (mut actor, registration) = admitted_control_actor(identity, key.clone());
         actor
-            .finish_maintenance(key, renewed, identity_result)
+            .finish_maintenance(
+                key,
+                renewed.map(|renewed| (std::time::Instant::now(), renewed)),
+                identity_result,
+            )
             .await;
         assert!(
             actor.sessions.is_empty(),
@@ -32780,7 +32989,7 @@ mod stream_identity_tests {
             (
                 Some(Err(MaintenanceAuthorityFailure {
                     operation: MaintenanceAuthorityOperation::RenewOwner,
-                    category: MaintenanceAuthorityCategory::Timeout,
+                    category: MaintenanceAuthorityCategory::RedisIo,
                     elapsed_ms: 2_000,
                     unknown_cause: None,
                 })),
@@ -32919,6 +33128,7 @@ mod stream_identity_tests {
             last_activated_recovery_reason: None,
             queued_bytes: 0,
             queue_budget,
+            identity_recheck: None,
             last_lease_renewal: std::time::Instant::now(),
             lease_maintenance: crate::actor::LeaseMaintenance::Idle,
             closed: false,
@@ -32932,6 +33142,7 @@ mod stream_identity_tests {
             http_openings: Default::default(),
             http_response_growth: false,
             http_body_zstd: false,
+            round_trip: Arc::new(crate::round_trip::RoundTrip::new()),
             http_reclaim: Default::default(),
             http_retirement: None,
             max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
