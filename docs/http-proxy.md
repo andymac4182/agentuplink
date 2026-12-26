@@ -549,7 +549,8 @@ The exit consumes this value internally. It never sends it as an HTTP
 header. Each request still goes through normal authentication, grants,
 ownership and stream admission.
 
-Each export holds at most 64 idle sockets, including pending returns.
+Each export holds at most 64 idle sockets. When it has 64, the one that
+waited longest makes room for the next.
 An idle socket expires after two seconds. Its reuse lifetime ends at
 60 seconds or 8,192 completed requests. An in-flight request keeps its
 socket until the exchange ends. Missing or malformed scope, workload

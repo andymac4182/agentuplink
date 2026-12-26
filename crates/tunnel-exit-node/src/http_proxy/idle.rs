@@ -130,6 +130,7 @@ impl Connection {
 struct Idle {
     key: Key,
     connection: Connection,
+    since: Instant,
     expires: Instant,
 }
 
@@ -188,21 +189,27 @@ impl Pool {
         if !connection.viable(now) || !connection.sender.is_ready() {
             return;
         }
-        let mut entry = Some(Idle {
+        let entry = Idle {
             key,
+            since: now,
             expires: (now + IDLE_FOR).min(connection.created + MAX_AGE),
             connection,
-        });
+        };
         let mut sweep = false;
         let mut dropped = Vec::new();
         self.parked.send_if_modified(|parked| {
             if parked.idle.len() >= MAX_IDLE {
                 dropped.extend(parked.idle.extract_if(.., |entry| !entry.kept(now)));
             }
-            if parked.idle.len() < MAX_IDLE {
-                parked.idle.extend(entry.take());
-                sweep = !std::mem::replace(&mut parked.swept, true);
+            if parked.idle.len() >= MAX_IDLE
+                && let Some(oldest) =
+                    (0..parked.idle.len()).min_by_key(|&index| parked.idle[index].since)
+            {
+                // Callers who left must not keep out those who come back.
+                dropped.push(parked.idle.swap_remove(oldest));
             }
+            parked.idle.push(entry);
+            sweep = !std::mem::replace(&mut parked.swept, true);
             false
         });
         if sweep {

@@ -190,12 +190,15 @@ async fn early_response_retires_incomplete_upload_and_a_new_request_dials() {
 async fn bound_is_shared_across_callers_and_the_age_limit_survives_refreshes() {
     let server = Fixture::start().await;
     let export = server.export(false);
-    // The first 64 distinct callers fill the idle budget.
+    // The first 64 distinct callers fill the idle budget. The connection that
+    // waited longest makes room for the next one.
     for id in 1..=65 {
         assert_eq!(socket(&export, get("/", Some(id))).await, id);
     }
-    assert_eq!(socket(&export, get("/", Some(65))).await, 66);
-    assert_eq!(socket(&export, get("/", Some(1))).await, 1);
+    for id in [65, 2, 64] {
+        assert_eq!(socket(&export, get("/", Some(id))).await, id);
+    }
+    assert_eq!(socket(&export, get("/", Some(1))).await, 66);
     // Keep the first connection under its idle timeout, but pass 60s
     // in total. Pause only for virtual jumps, never during socket I/O.
     for _ in 0..61 {
@@ -204,7 +207,7 @@ async fn bound_is_shared_across_callers_and_the_age_limit_survives_refreshes() {
         tokio::time::resume();
         socket(&export, get("/", Some(1))).await;
     }
-    assert_ne!(socket(&export, get("/", Some(1))).await, 1);
+    assert_ne!(socket(&export, get("/", Some(1))).await, 66);
 }
 
 #[tokio::test]
