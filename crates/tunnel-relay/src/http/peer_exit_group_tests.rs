@@ -145,6 +145,92 @@ async fn an_owner_says_how_busy_its_exit_is_only_when_both_relays_count() {
     }
 }
 
+/// As [`grouped`], with two exits at the other relay. The ingress chooses from
+/// a list that it keeps for a second.
+async fn listed(label: &str) -> (ProxyIngress, Uuid, Exit, String) {
+    let limits = crate::RelayLimits {
+        exit_group_list: crate::config::MAX_EXIT_GROUP_LIST,
+        ..crate::RelayLimits::default()
+    };
+    let mut ingress = ProxyIngress::build(label, Duration::from_secs(5), 1, limits).await;
+    let [group, second] = [Uuid::new_v4(), Uuid::new_v4()];
+    let other = ingress.second_exit(second, group).await;
+    ingress.gate.read_groups_together();
+    ingress.slots.clear();
+    let selector = format!("x-exit-node-group-id: {group}");
+    (ingress, group, other, selector)
+}
+
+/// One call that the second exit takes, and what it cost.
+async fn to_the_second(ingress: &ProxyIngress, selector: &str, other: &mut Exit) -> (usize, usize) {
+    let before = (ingress.gate.common_reads(), reads(ingress));
+    let call = answer(ingress.send(selector, 0).await);
+    other.answer_open().await;
+    let reply = call.await.expect("an answer");
+    assert_refused(&reply, 503, "DEVICE_REJECTED", "");
+    assert_eq!(reads(ingress), before.1, "nothing is read twice");
+    let (groups, exits) = ingress.gate.common_reads();
+    (groups - before.0.0, exits - before.0.1)
+}
+
+#[tokio::test]
+async fn with_a_kept_list_a_call_reads_the_exit_it_goes_to_and_no_other() {
+    let (ingress, _, mut other, selector) = listed("peer-group-list").await;
+    let started = Instant::now();
+    assert_eq!(to_the_second(&ingress, &selector, &mut other).await, (1, 0));
+    let next = to_the_second(&ingress, &selector, &mut other).await;
+    // A slow computer may have used up the first half second.
+    if started.elapsed() < Duration::from_millis(500) {
+        assert_eq!(next, (0, 1));
+    }
+    // The list is too old after a second.
+    tokio::time::sleep(crate::config::MAX_EXIT_GROUP_LIST).await;
+    assert_eq!(to_the_second(&ingress, &selector, &mut other).await, (1, 0));
+    ingress.relays.shutdown().await;
+}
+
+/// The list still names it. Whichever exit the turn begins with, one of the two
+/// calls after the change would have gone there.
+#[tokio::test]
+async fn an_exit_withdrawn_from_its_group_gets_no_call_from_a_kept_list() {
+    let (mut ingress, group, mut other, selector) = listed("peer-group-list-left").await;
+    ingress.join(group).await;
+    let call = answer(ingress.send(&selector, 0).await);
+    let refusal = tunnel_protocol::open_refusal::EXPORT_NOT_ALLOWLISTED;
+    tokio::select! {
+        _ = other.answer_open() => {}
+        _ = ingress.relays.refuse_open(refusal, false) => {}
+    }
+    call.await.expect("an answer");
+    ingress.join(Uuid::new_v4()).await;
+    let first = to_the_second(&ingress, &selector, &mut other).await;
+    let next = to_the_second(&ingress, &selector, &mut other).await;
+    assert_eq!(first.0 + next.0, 1, "the group is read again once");
+    ingress.relays.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_grant_withdrawn_while_a_list_is_kept_holds_for_the_next_call() {
+    let (ingress, _, mut other, selector) = listed("peer-group-list-grant").await;
+    to_the_second(&ingress, &selector, &mut other).await;
+    let catalog = &ingress.relays.fixture.catalog;
+    catalog
+        .revoke_grant(
+            tenant_id(),
+            user_id(),
+            other.key.device_id,
+            proxy_service_id(),
+            Utc::now(),
+        )
+        .await
+        .expect("revoke");
+    let (status, body) = answer(ingress.send(&selector, 0).await)
+        .await
+        .expect("an answer");
+    assert_eq!(status, 404, "{body}");
+    assert!(other.open_within(QUIET).await.is_none(), "nothing was sent");
+}
+
 /// The common read may bring exits of other groups, from an index that is not
 /// ready, and exits that can't take this call's workload. One of those that
 /// cannot be read stops no call, but one that could have taken it does.
@@ -211,5 +297,49 @@ async fn identifying_the_caller_and_choosing_an_exit_share_one_deadline() {
     let reply = reply.expect("an answer");
     assert_refused(&reply, 503, "AUTHORIZATION_UNAVAILABLE", "");
     assert!(ingress.refusals().await.is_empty(), "nothing was sent");
+    ingress.relays.shutdown().await;
+}
+
+/// The caller is withdrawn, and its token is still signed and in time. Many of
+/// its calls at once pick an exit from the kept list and are then refused. None
+/// of them holds a place meanwhile, not even the only one of each exit.
+#[tokio::test]
+async fn a_withdrawn_caller_holds_no_place_while_its_calls_are_refused() {
+    let (ingress, _, mut other, selector) = listed("peer-group-list-caller").await;
+    assert_eq!(to_the_second(&ingress, &selector, &mut other).await, (1, 0));
+    ingress
+        .seed(CatalogFixture {
+            memberships: vec![tunnel_catalog::MembershipRecord {
+                tenant_id: tenant_id(),
+                user_id: user_id(),
+                role: tunnel_catalog::MembershipRole::Member,
+                active: false,
+            }],
+            ..CatalogFixture::default()
+        })
+        .await;
+    ingress.gate.delay(Duration::from_millis(300));
+    let mut calls = Vec::new();
+    // Below the permits of the whole relay, which any call may take.
+    for _ in 0..PERMITS - 1 {
+        calls.push(answer(ingress.send(&selector, 0).await));
+    }
+    let mut looks = 0;
+    while !calls.iter().any(JoinHandle::is_finished) {
+        let place = hold_slots(&ingress.scoped, other.key.device_id, 1).await;
+        looks += 1;
+        drop(place);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(
+        looks > 10,
+        "{looks} looks while the calls were being refused"
+    );
+    for call in calls {
+        let (status, body) = call.await.expect("an answer");
+        assert!(matches!(status, 401 | 403 | 404), "{status} {body}");
+    }
+    assert!(other.open_within(QUIET).await.is_none(), "nothing was sent");
+    assert_eq!(ingress.scoped.tracked_scopes().await, 0);
     ingress.relays.shutdown().await;
 }

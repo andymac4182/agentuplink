@@ -72,6 +72,7 @@ impl ProxyIngress {
     ) -> Self {
         let http_body_zstd = owner_limits.http_body_zstd;
         let exit_groups = owner_limits.exit_groups;
+        let exit_group_list = owner_limits.exit_group_list;
         let operation_timeout = owner_limits.operation_timeout;
         let relays = TwoRelays::start_with(label, owner_limits).await;
         relays
@@ -105,6 +106,7 @@ impl ProxyIngress {
             max_exit_wait: Some(wait),
             http_body_zstd,
             exit_groups,
+            exit_group_list,
             operation_timeout,
             ..crate::config::RelayLimits::default()
         };
