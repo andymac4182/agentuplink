@@ -1439,6 +1439,13 @@ The consumer listener also resumes TLS 1.3 sessions (stateless tickets, no
 early data) unless `consumer_tls_client_ca` is set, so these reconnects are
 cheaper for clients that resume.
 
+A connection without work is closed too while the listener is full, once it had
+none for `listener_turnover_max_age_seconds` (M6-C945). Work is a request that is
+being answered, an answer that waits for its own source, such as a quiet event
+stream, or an answer of which the client takes at least 16 KiB in that time. So a
+transfer that its client has paused can end early while the listener is full.
+Raise `listener_max_connections` if that listener is often full.
+
 **Open-file limit (M6-C155).** The two public TCP listeners can hold
 `2 x (listener_max_connections + listener_refusal_margin)` sockets
 (160 with the defaults). The startup check also reserves
