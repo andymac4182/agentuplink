@@ -266,6 +266,14 @@ impl ServiceConfig {
         Ok(())
     }
 
+    /// The connections that the listeners hold at once, besides those of
+    /// connectors that have proved their key.
+    #[must_use]
+    pub fn max_connections(&self) -> usize {
+        let to_connect = self.connect.is_some_and(|connect| connect.bind.is_some());
+        crate::service::MAX_CONNECTIONS * (1 + usize::from(to_connect))
+    }
+
     /// The streams a relay with room for `max_devices` admits here.
     #[must_use]
     pub fn max_streams(&self, max_devices: usize) -> usize {

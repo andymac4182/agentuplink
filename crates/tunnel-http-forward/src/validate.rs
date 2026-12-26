@@ -44,6 +44,29 @@ pub const FORBIDDEN_HEADERS: &[&str] = &[
 /// Forbidden name prefixes.
 pub const FORBIDDEN_HEADER_PREFIXES: &[&str] = &["x-forwarded-", "x-agent-tunnel-"];
 
+/// What never crosses even a service that passes requests through as they
+/// come: the framing of one connection, and the names that the relay and the
+/// device use between themselves.
+const FRAMING_HEADERS: &[&str] = &[
+    "host",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "content-length",
+    "proxy-authorization",
+    "proxy-authenticate",
+];
+const INTERNAL_HEADER_PREFIXES: &[&str] = &["tunnel-", "x-agent-tunnel-"];
+/// A WebSocket needs [`RequestPolicy::allow_websockets`] in any case.
+const WEBSOCKET_PREFIX: &str = "sec-websocket-";
+
+/// The limits of a service that passes requests through.  The whole head
+/// still has to fit in one record.
+const PASSED_HEADER_FIELDS: usize = 128;
+const PASSED_HEADER_BYTES: usize = 16 * 1024;
+const PASSED_PATH_LEN: usize = 8 * 1024;
+const PASSED_QUERY_LEN: usize = 8 * 1024;
+
 /// Hop-by-hop features this profile does not support.  They are forbidden
 /// like the list above but map to `HTTP_UNSUPPORTED_FEATURE`.
 pub const UNSUPPORTED_HEADERS: &[&str] =
@@ -110,6 +133,8 @@ pub struct HeaderPolicy {
     /// The one forbidden name a profile may let through, for services whose
     /// operator opted in: `cookie` or `set-cookie`.
     cookie: Option<&'static str>,
+    /// Everything but [`FRAMING_HEADERS`] and what is like them.
+    all: bool,
 }
 
 impl HeaderPolicy {
@@ -119,7 +144,23 @@ impl HeaderPolicy {
             rules: Vec::new(),
             prefixes: Vec::new(),
             cookie: None,
+            all: false,
         }
+    }
+
+    /// Let every end-to-end header through, in any number, as it was sent.
+    ///
+    /// This is reserved for the HTTP proxy profile, and only for a service
+    /// whose operator asked for it on both sides.
+    pub(crate) fn pass_through(&mut self) {
+        self.all = true;
+    }
+
+    /// Whether headers pass as they were sent, content codings and bytes
+    /// outside ASCII included.
+    #[must_use]
+    pub const fn passes_through(&self) -> bool {
+        self.all
     }
 
     /// Let this direction's cookie field through.
@@ -136,6 +177,19 @@ impl HeaderPolicy {
     }
 
     fn forbids(&self, name: &str) -> Option<HeaderRule> {
+        if self.all {
+            return if UNSUPPORTED_HEADERS.contains(&name) {
+                Some(HeaderRule::Unsupported)
+            } else if FRAMING_HEADERS.contains(&name)
+                || INTERNAL_HEADER_PREFIXES
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+            {
+                Some(HeaderRule::Forbidden)
+            } else {
+                None
+            };
+        }
         header_forbidden(name).filter(|_| self.cookie != Some(name))
     }
 
@@ -206,7 +260,14 @@ impl HeaderPolicy {
         Ok(())
     }
 
+    fn has_rule(&self, name: &str) -> bool {
+        self.rules.iter().any(|rule| rule.name == name)
+    }
+
     fn occurrence(&self, name: &str) -> Option<Occurrence> {
+        if self.all && !name.starts_with(WEBSOCKET_PREFIX) {
+            return Some(Occurrence::Repeatable);
+        }
         self.rules
             .iter()
             .find(|rule| rule.name == name)
@@ -224,6 +285,7 @@ impl HeaderPolicy {
 pub struct QueryPolicy {
     rules: Vec<NameRule>,
     allow_any_noncredential: bool,
+    all: bool,
 }
 
 impl QueryPolicy {
@@ -232,7 +294,14 @@ impl QueryPolicy {
         Self {
             rules: Vec::new(),
             allow_any_noncredential: false,
+            all: false,
         }
+    }
+
+    /// Let any query through as it was sent.  Reserved for the HTTP proxy
+    /// profile.
+    pub(crate) fn pass_through(&mut self) {
+        self.all = true;
     }
 
     /// Allow literal query keys other than the fixed credential-bearing set.
@@ -402,8 +471,19 @@ impl RequestPolicy {
         }
     }
 
+    /// Let requests through as they were sent.  What a path or a query means
+    /// is the origin's to say, as behind any reverse proxy.
+    ///
+    /// This is reserved for the HTTP proxy profile.
+    pub(crate) fn pass_through(&mut self) {
+        self.query.pass_through();
+        self.headers.pass_through();
+    }
+
     pub(crate) fn validate_request_path(&self, path: &str) -> Result<(), PathRule> {
-        if self.origin_form {
+        if self.origin_form && self.headers.passes_through() {
+            validate_passed_path(path)
+        } else if self.origin_form {
             validate_origin_form_path(path)
         } else {
             validate_path(path)
@@ -538,6 +618,28 @@ pub fn validate_path(path: &str) -> Result<(), PathRule> {
     Ok(())
 }
 
+/// Validate a path that passes as it was sent: only what could end the path,
+/// or the line it is written in, is refused.
+fn validate_passed_path(path: &str) -> Result<(), PathRule> {
+    let bytes = path.as_bytes();
+    match bytes.first() {
+        None => return Err(PathRule::Empty),
+        Some(b'/') => {}
+        Some(_) => return Err(PathRule::MissingLeadingSlash),
+    }
+    if bytes.len() > PASSED_PATH_LEN {
+        return Err(PathRule::TooLong);
+    }
+    for byte in bytes {
+        match byte {
+            b'?' | b'#' => return Err(PathRule::QueryOrFragmentDelimiter),
+            0x21..=0x7e => {}
+            _ => return Err(PathRule::DisallowedCharacter),
+        }
+    }
+    Ok(())
+}
+
 /// Validate an origin-form path for the HTTP proxy profile.
 ///
 /// The raw path is retained on the wire.  Percent escapes are inspected once
@@ -623,7 +725,8 @@ pub(crate) fn validate_origin_form_path(path: &str) -> Result<(), PathRule> {
 
 /// Validate a query against its policy, decoding percent escapes exactly once
 /// for the policy decision.  Returns the decoded pairs; forwarding must use
-/// the original query bytes, never these values.
+/// the original query bytes, never these values.  A query that passes as it was
+/// sent has none.
 ///
 /// # Errors
 /// Returns the first violated [`QueryRule`].
@@ -633,6 +736,19 @@ pub fn validate_query(
 ) -> Result<Vec<(String, String)>, QueryRule> {
     if query.is_empty() {
         return Ok(Vec::new());
+    }
+    if policy.all {
+        // Nothing is decided by it here, so nothing is decoded.
+        return if query.len() > PASSED_QUERY_LEN {
+            Err(QueryRule::TooLong)
+        } else if query
+            .bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && b != b'#')
+        {
+            Ok(Vec::new())
+        } else {
+            Err(QueryRule::DisallowedCharacter)
+        };
     }
     if policy.rules.is_empty() && !policy.allow_any_noncredential {
         return Err(QueryRule::NotPermitted);
@@ -776,14 +892,19 @@ fn header_forbidden(name: &str) -> Option<HeaderRule> {
     None
 }
 
-fn validate_header_value(value: &str) -> Result<(), HeaderRule> {
-    if value.len() > MAX_HEADER_VALUE_LEN {
+fn validate_header_value(value: &str, passes: bool) -> Result<(), HeaderRule> {
+    let most = if passes {
+        PASSED_HEADER_BYTES
+    } else {
+        MAX_HEADER_VALUE_LEN
+    };
+    if value.len() > most {
         return Err(HeaderRule::ValueTooLong);
     }
-    if !value
-        .bytes()
-        .all(|byte| byte == b'\t' || (0x20..=0x7e).contains(&byte))
-    {
+    // A byte outside ASCII is the character of the same number.
+    if !value.chars().all(|c| {
+        matches!(c, '\t' | '\u{20}'..='\u{7e}') || (passes && matches!(c, '\u{80}'..='\u{ff}'))
+    }) {
         return Err(HeaderRule::ValueCharacter);
     }
     let bytes = value.as_bytes();
@@ -799,18 +920,24 @@ fn validate_header_value(value: &str) -> Result<(), HeaderRule> {
 /// # Errors
 /// Returns the first violated [`HeaderRule`].
 pub fn validate_headers(headers: &[HeaderField], policy: &HeaderPolicy) -> Result<(), HeaderRule> {
-    if headers.len() > MAX_HEADER_FIELDS {
+    let passes = policy.passes_through();
+    let (most_fields, most_bytes) = if passes {
+        (PASSED_HEADER_FIELDS, PASSED_HEADER_BYTES)
+    } else {
+        (MAX_HEADER_FIELDS, MAX_HEADER_TOTAL_BYTES)
+    };
+    if headers.len() > most_fields {
         return Err(HeaderRule::TooManyFields);
     }
     let mut total = 0usize;
     for (index, field) in headers.iter().enumerate() {
         validate_header_name(&field.name)?;
-        validate_header_value(&field.value)?;
+        validate_header_value(&field.value, passes)?;
         total = total
             .checked_add(field.name.len())
             .and_then(|sum| sum.checked_add(field.value.len()))
             .ok_or(HeaderRule::TotalBytes)?;
-        if total > MAX_HEADER_TOTAL_BYTES {
+        if total > most_bytes {
             return Err(HeaderRule::TotalBytes);
         }
         if let Some(rule) = policy.forbids(&field.name) {
@@ -819,7 +946,9 @@ pub fn validate_headers(headers: &[HeaderField], policy: &HeaderPolicy) -> Resul
         let Some(occurrence) = policy.occurrence(&field.name) else {
             return Err(HeaderRule::NotAllowed);
         };
+        // Without a rule of its own it is a header like any other.
         if field.name == crate::proxy::WORKLOAD_AUTHORIZATION
+            && policy.has_rule(&field.name)
             && !crate::proxy::valid_workload_authorization(&field.value)
         {
             return Err(HeaderRule::ValueCharacter);
@@ -847,6 +976,7 @@ mod tests {
         HeaderPolicy {
             prefixes: Vec::new(),
             cookie: None,
+            all: false,
             rules: names
                 .iter()
                 .map(|name| NameRule {

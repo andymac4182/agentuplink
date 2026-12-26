@@ -25,7 +25,7 @@ use serde_json::json;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpSocket, TcpStream},
-    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, watch},
     time::Instant,
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
@@ -53,7 +53,7 @@ use crate::{
 
 /// Connections of clients, and of connectors that have not proved their key.
 /// The sockets of connectors that have are bounded by their own share.
-const MAX_CONNECTIONS: usize = 4096;
+pub(crate) const MAX_CONNECTIONS: usize = 4096;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Requests still running when the relay stops get this long.
@@ -93,6 +93,9 @@ pub struct RelayAccess {
     /// Consumer routes that verify tokens with [`crate::edge_verifier`] and
     /// serve [`crate::edge_profile`].  Never reachable from outside.
     pub consumer: Router,
+    /// The routes of a relay's dedicated HTTP proxy, with the same verifier
+    /// and [`crate::proxy_profile`].  Never reachable from outside.
+    pub proxy: Router,
     /// Device sockets that take key proofs under
     /// [`State::device_ca_pem`] for [`ServiceConfig::relay_host`].
     pub devices: Router,
@@ -152,6 +155,7 @@ impl Service {
         let RelayAccess {
             catalog,
             consumer,
+            proxy,
             devices,
             max_devices,
             max_streams,
@@ -164,6 +168,7 @@ impl Service {
             relay: Arc::new(Relay {
                 catalog,
                 consumer,
+                proxy,
                 edge_key,
                 open_timeout: config.http_forward.open_timeout(),
             }),
@@ -415,7 +420,7 @@ async fn accept(
         }
         let places = Arc::new(Places {
             listener: watch::Sender::new(Some((permit, held))),
-            unproven: watch::Sender::new(None),
+            proven: Notify::new(),
             connector: OnceLock::new(),
         });
         let front = front.clone();
@@ -550,8 +555,8 @@ struct Places {
     /// back once a connector has proved its key: a relay holds two sockets
     /// for each of its devices, and those are counted by `connector`.
     listener: watch::Sender<Option<(OwnedSemaphorePermit, Option<Held>)>>,
-    /// A place among the sockets that have not proved a key.
-    unproven: watch::Sender<Option<Held>>,
+    /// Tells that the key of this socket was proved.
+    proven: Notify,
     /// A connector's place, once this is a connector's socket.
     connector: OnceLock<Held>,
 }
@@ -559,11 +564,17 @@ struct Places {
 impl Places {
     /// The relay's routes have verified this connector's proof.
     fn proven(&self) {
-        self.unproven.send_replace(None);
+        self.proven.notify_one();
         if self.connector.get().is_some() {
             self.listener.send_replace(None);
         }
     }
+}
+
+/// Keep a connector's place among the sockets without a proof until it has one.
+async fn until_proven(places: Arc<Places>, unproven: Held) {
+    let _ = tokio::time::timeout(PROOF_TIME, places.proven.notified()).await;
+    drop(unproven);
 }
 
 /// A stream that takes its guard along.  A connection that is upgraded goes
@@ -878,14 +889,9 @@ impl Front {
             // The socket is not the relay's before this answer is sent, so
             // no proof can have been seen yet.
             let _ = places.connector.set(place);
-            places.unproven.send_replace(Some(unproven));
-            let proving = Arc::downgrade(places);
-            tokio::spawn(async move {
-                tokio::time::sleep(PROOF_TIME).await;
-                if let Some(places) = proving.upgrade() {
-                    places.unproven.send_replace(None);
-                }
-            });
+            // One that closes without a proof keeps its place all the same,
+            // or a stranger could have a new one as fast as it closes them.
+            tokio::spawn(until_proven(places.clone(), unproven));
         }
         response
     }
@@ -955,6 +961,33 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_proof_gives_an_unproven_place_back_early() {
+        let shares = Shares::new(10, crate::share::DEFAULT_STREAMS);
+        let stranger = "203.0.113.7".parse().unwrap();
+        let open = || {
+            let places = Arc::new(Places {
+                listener: watch::Sender::new(None),
+                proven: Notify::new(),
+                connector: OnceLock::new(),
+            });
+            let socket = shares.device_socket(stranger)?;
+            let _ = places.connector.set(socket.place);
+            tokio::spawn(until_proven(places.clone(), socket.unproven));
+            Some(places)
+        };
+        let mut sockets: Vec<_> = std::iter::from_fn(open).collect();
+        assert_eq!(sockets.len(), 8);
+        sockets.pop().unwrap().proven();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(open().is_some(), "a proof makes room");
+        drop(sockets);
+        tokio::time::sleep(PROOF_TIME / 2).await;
+        assert!(open().is_none(), "closing without one does not");
+        tokio::time::sleep(PROOF_TIME).await;
+        assert!(open().is_some());
+    }
 
     #[tokio::test]
     async fn an_upgraded_connection_keeps_its_places() {

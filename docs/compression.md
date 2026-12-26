@@ -7,7 +7,7 @@ This lists every kind of traffic between an app, the relays and an exit, and say
 | HTTP proxy bodies, relay to exit | Yes, by default | JSON shrinks to a third. See [the results](http-load.md#compare-compressed-bodies-off-and-on) |
 | The same, over MASQUE | Yes, by default | The records are inside the stream. They do not depend on what carries it |
 | The same, forwarded between relays | Yes, once | The first relay compresses a request and the exit compresses a reply. The relay in between passes the records on as they are. Nothing is packed twice |
-| Images, video, archives | No | They are small already. The relay does not try |
+| Images, video, archives, bodies with a `content-encoding` | No | They are small already. The relay does not try |
 | Bodies for an exit less than 2 ms away | No | Compressing costs more time than it saves |
 | Pieces under 512 bytes, such as chat tokens | No | There is nothing to gain |
 | Headers, cookies, tokens | Never | They are secrets, and they are short |
@@ -16,7 +16,7 @@ This lists every kind of traffic between an app, the relays and an exit, and say
 | Files (`9P2000.L`) | No | See [below](#files) |
 | Public addresses and T3 Connect (`byte-stream-v1`) | No | Each stream holds whole HTTP/1.1 connections, with cookies and sign-in tokens beside the text |
 | HTTP CONNECT | No | The bytes can be anything, and are mostly encrypted or compressed already |
-| App to relay, HTTP proxy | No | The proxy refuses a reply with a `content-encoding`, and the relay does not compress for the app: that would cost every relay processor time for each call. A coding made by the service itself, passed on unread, is the better way |
+| App to relay, HTTP proxy | By the service | A service with `pass_through` can answer with a `content-encoding`, which reaches the app unread. Without `pass_through` such a reply is refused. The relay does not compress for the app: that would cost it processor time for each call |
 
 ## Why each piece stands alone
 
@@ -50,7 +50,7 @@ What is left is a body that holds both a secret and an outsider's text within th
 T3 Code compresses most of its traffic itself: its WebSocket with `permessage-deflate`, which its web, desktop and iOS apps ask for, and its own HTTP replies from 512 bytes up. Two kinds are left: uploads, and the preview of a web server that runs on the machine. Development servers often send plain JavaScript.
 
 - **On byte streams**, as today, the tunnel leaves all of it alone, because the cookies and tokens are in the same stream.
-- **As a service of the HTTP proxy**, the rules above apply to it as to any other service. Uploads and previews are compressed body by body, without the headers. Replies that already have a coding are left alone. It needs no setting of its own.
+- **As a service of the HTTP proxy** ([`[http_proxy]`](public-services.md#as-a-service-of-the-http-proxy)), uploads and previews are compressed body by body, without the headers. Replies that already have a coding are left alone. `http_body_zstd = false` in the tenant's file turns it off.
 
 ## Agents and computer control
 

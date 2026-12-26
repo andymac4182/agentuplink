@@ -55,6 +55,7 @@ use uuid::Uuid;
 
 use super::{finish_consumer_task, finish_control_task, finish_data_task, wire};
 use crate::{
+    RelayError,
     actor::{DataRegistration, RelayHandle, SessionKey},
     config::RelayOptions,
     peer_fault_diagnostics::{
@@ -168,11 +169,16 @@ struct Stage {
     catalog: Arc<MemoryCatalog>,
     key: SessionKey,
     _control_rx: tokio::sync::mpsc::Receiver<crate::actor::ControlOutbound>,
+    control_place: Option<crate::actor::CleanupPlace>,
     data: DataRegistration,
 }
 
 impl Stage {
     async fn start(label: &str) -> Self {
+        Self::start_with(label, |_| {}).await
+    }
+
+    async fn start_with(label: &str, limit: impl FnOnce(&mut crate::RelayLimits)) -> Self {
         let catalog = Arc::new(MemoryCatalog::new());
         catalog
             .seed_fixture(&catalog_fixture())
@@ -181,6 +187,7 @@ impl Stage {
         let mut options = RelayOptions::new(oidc_verifier());
         options.node_id = format!("{label}-node");
         options.boot_id = format!("{label}-boot");
+        limit(&mut options.limits);
         let handle = RelayHandle::spawn(options, catalog.clone());
 
         let device = catalog
@@ -221,8 +228,41 @@ impl Stage {
             catalog,
             key,
             _control_rx: registration.rx,
+            control_place: registration.place,
             data: data_registration,
         }
+    }
+
+    /// A stream that another relay forwards.
+    async fn open_forwarded(
+        &mut self,
+        request: &str,
+    ) -> Result<crate::actor::ConsumerStreamRegistration, RelayError> {
+        let consumer = AuthenticatedConsumer {
+            tenant_id: tenant_id(),
+            principal_id: user_id(),
+        };
+        let now = Utc::now();
+        let grant = self
+            .catalog
+            .authorize(&consumer, device_id(), service_id(), now, now)
+            .await
+            .expect("authorize consumer")
+            .expect("grant snapshot");
+        let expires = now + ChronoDuration::minutes(1);
+        let stream = self
+            .handle
+            .open_forwarded_echo_stream(
+                consumer,
+                device_id(),
+                service_id(),
+                grant,
+                expires,
+                request.to_owned(),
+            )
+            .await;
+        while self._control_rx.try_recv().is_ok() {}
+        stream
     }
 
     async fn snapshot(&self) -> RelaySnapshot {
@@ -316,7 +356,7 @@ fn assert_sequenced_before(
 async fn control_task_closure_is_recorded_before_the_session_unregister() {
     let stage = Stage::start("control-closure").await;
     let key = stage.key.clone();
-    let mut cleanup = stage.handle.control_cleanup_guard(key.clone());
+    let mut cleanup = stage.handle.control_cleanup_guard(key.clone(), None);
 
     // The production exit of `handle_control`: record, then hand the close to
     // the actor.  `disconnect_control` closes the session, which the ordering
@@ -360,7 +400,9 @@ async fn control_task_closure_is_recorded_before_the_session_unregister() {
 async fn data_task_closure_is_recorded_before_the_data_carrier_unregister() {
     let mut stage = Stage::start("data-closure").await;
     let key = stage.key.clone();
-    let mut cleanup = stage.handle.data_cleanup_guard(stage.data.carrier.clone());
+    let mut cleanup = stage
+        .handle
+        .data_cleanup_guard(stage.data.carrier.clone(), stage.data.place.take());
 
     // The production exit of `handle_data`.  `disconnect_data` drops the
     // active carrier, stamped as `OwnerUnregisterKind::DataCarrier`.
@@ -420,7 +462,7 @@ async fn consumer_task_closure_is_recorded_before_the_consumer_stream_unregister
     let mut cleanup =
         stage
             .handle
-            .echo_cleanup_guard(key.clone(), stream_id, operation_id.clone(), None);
+            .echo_cleanup_guard(key.clone(), stream_id, operation_id.clone(), None, None);
 
     // The production exit of `handle_consumer_stream`.  The close releases
     // this stream's owner-side registration, stamped as
@@ -458,13 +500,120 @@ async fn consumer_task_closure_is_recorded_before_the_consumer_stream_unregister
     stage.shutdown().await;
 }
 
+/// Another relay goes, and with it the streams it forwarded, in the moment in
+/// which the device's own sockets end and those of earlier rotations are still
+/// being closed.  Every place in the queue for them is used, and before the
+/// actor runs once.  It hears of each, and the relay goes on.
+#[tokio::test]
+async fn forwarded_streams_and_sockets_that_end_together_do_not_end_the_relay() {
+    let (mut stage, guards) = every_place_is_taken("ended-together").await;
+    let key = stage.key.clone();
+    let places = guards.len();
+    // The bound: one more is refused before the actor is asked.
+    let refused = stage.open_forwarded("one-too-many").await;
+    assert!(matches!(refused, Err(RelayError::StreamLimit)));
+    drop(guards);
+
+    let ended = async {
+        while !stage.snapshot().await.sessions.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    };
+    timeout(BUDGET, ended).await.expect("the session ends");
+    let snapshot = stage.snapshot().await;
+    unregister_for(&snapshot, &key, OwnerUnregisterKind::Session);
+    // The actor answers between two batches, so the last may still be queued.
+    let every_place = async {
+        let mut back = Vec::new();
+        while back.len() < places {
+            match stage.handle.cleanup_place(RelayError::StreamLimit) {
+                Ok(place) => back.push(place),
+                Err(_) => tokio::task::yield_now().await,
+            }
+        }
+    };
+    timeout(BUDGET, every_place)
+        .await
+        .expect("every place is free again");
+    stage.shutdown().await;
+}
+
+/// The relay stops in that moment.  What has ended does not hold it up.
+#[tokio::test]
+async fn a_relay_stops_while_every_cleanup_place_is_used() {
+    let (stage, guards) = every_place_is_taken("ended-at-shutdown").await;
+    let mut guards = guards.into_iter();
+    // Some fire before it stops, some while and some after.
+    guards.by_ref().take(40).for_each(drop);
+    let stopping = tokio::spawn({
+        let handle = stage.handle.clone();
+        async move { handle.shutdown().await }
+    });
+    tokio::task::yield_now().await;
+    guards.by_ref().take(40).for_each(drop);
+    let stopped = timeout(BUDGET, stopping).await.expect("the relay stops");
+    stopped.expect("its task").expect("in order");
+    guards.for_each(drop);
+    // Who asks now hears that it has stopped, not that it is full.
+    let place = stage.handle.cleanup_place(RelayError::StreamLimit);
+    assert!(matches!(place, Err(RelayError::Shutdown)));
+}
+
+/// One device with all the streams it may have, forwarded by another relay,
+/// and sockets of earlier rotations in every place that is left.
+async fn every_place_is_taken(label: &str) -> (Stage, Vec<crate::actor::TerminalCleanupGuard>) {
+    const STREAMS: usize = 32;
+    let mut stage = Stage::start_with(label, |limits| {
+        limits.max_devices = 1;
+        limits.max_streams_per_device = STREAMS;
+        limits.max_pending_operations = STREAMS;
+        limits.max_pending_operations_per_owner = STREAMS;
+    })
+    .await;
+    let key = stage.key.clone();
+    let mut guards = Vec::new();
+    for index in 0..STREAMS {
+        let mut stream = stage
+            .open_forwarded(&format!("forwarded-{index}"))
+            .await
+            .unwrap_or_else(|error| panic!("forwarded stream {index}: {error:?}"));
+        stream.claim_admission();
+        guards.push(stage.handle.echo_cleanup_guard(
+            key.clone(),
+            stream.stream_id,
+            stream.operation_id.clone(),
+            stream.place.take(),
+            None,
+        ));
+    }
+    let data = stage.data.carrier.clone();
+    guards.push(
+        stage
+            .handle
+            .data_cleanup_guard(data.clone(), stage.data.place.take()),
+    );
+    guards.push(
+        stage
+            .handle
+            .control_cleanup_guard(key, stage.control_place.take()),
+    );
+    while let Ok(place) = stage.handle.cleanup_place(RelayError::StreamLimit) {
+        let mut earlier = data.clone();
+        earlier.connection_id = format!("candidate-{}", guards.len());
+        guards.push(stage.handle.data_cleanup_guard(earlier, Some(place)));
+    }
+    // Two for each stream, four sockets, and the calls to be answered.
+    assert_eq!(guards.len(), 3 * STREAMS + 4);
+    (stage, guards)
+}
+
 #[tokio::test]
 async fn the_ordering_predicate_can_fail() {
     // Permanent negative control.  If this ever passes with the record taken
     // after the unregister, the three assertions above prove nothing.
     let stage = Stage::start("closure-negative").await;
     let key = stage.key.clone();
-    let mut cleanup = stage.handle.control_cleanup_guard(key.clone());
+    let mut cleanup = stage.handle.control_cleanup_guard(key.clone(), None);
 
     finish_control_task(
         &stage.handle,

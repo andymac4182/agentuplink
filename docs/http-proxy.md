@@ -124,6 +124,7 @@ timeout_seconds = 900
 
 | Setting | What it does | Default |
 | --- | --- | --- |
+| `pass_through` | passes requests and answers [as they are](#passing-requests-as-they-are); needs an `https` or loopback origin | the rules above |
 | `websockets` | carries WebSockets of HTTP/1.1 callers, and the `Origin` header | refused |
 | `cookies` | passes `Cookie` to the origin and `Set-Cookie` back; needs an `https` or loopback origin | dropped |
 | `request_headers`, `response_headers` | passes these headers too, at most 24 each | the lists above |
@@ -149,6 +150,30 @@ ignores it in the catalog, and an older exit refuses to start with it.
   still have to fit in 8 KiB, 32 fields and 4 KiB for each value. A request
   with a header that is not allowed is refused; such a header in a response is
   left out.
+
+### Passing requests as they are
+
+`pass_through = true` is for a service that signs its callers in itself, such as
+one at a [public address](public-services.md). It lets through:
+
+- every end-to-end header in any number up to 128, `Authorization`, cookies and
+  repeated ones included. All of them together may have 16 KiB;
+- any path and query as sent, up to 8 KiB each;
+- bodies with any content coding, unread, up to 1 TiB or your
+  `request_body_bytes` and `response_body_bytes`;
+- answers that take a day to begin or to end, or your `timeout_seconds`.
+
+What belongs to one connection never crosses: `Connection` and the headers it
+names, `Transfer-Encoding`, `Upgrade`, `Proxy-Authorization`. WebSockets still need
+`websockets`. The relay takes its own token out of `Authorization`, so a caller of
+the dedicated proxy cannot send another there; the relay also removes
+`X-Forwarded-*` and other claims of a caller about its address. A service at a
+public address gets the client's `Authorization` and the relay's `X-Forwarded-*`.
+
+If the origin does not accept, or closes without an answer, the exit answers 502
+with `agent-uplink-error: service_unreachable`. A GET, HEAD, OPTIONS or TRACE without a
+body is sent once more if the origin closed a connection that it had answered on
+before, and not a byte came for this request.
 
 ## Safe curl request
 

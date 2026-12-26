@@ -16,6 +16,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
+import * as http from "node:http";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -24,17 +25,19 @@ import { parseArgs, promisify } from "node:util";
 
 import { Deployed } from "./deployed.mjs";
 import { delay, T3Host, until } from "./host.mjs";
-import { Stack } from "./stack.mjs";
+import { listen, Stack } from "./stack.mjs";
 
 const run = promisify(execFile);
 /** What breaks on these people's own machines, and what on the relay's host. */
-const HERE = ["use", "machine"];
+const HERE = ["use", "work", "machine"];
 const THERE = ["cloudfront", "relay", "redis", "remove", "reboot"];
+/** What needs a tenant's file, which a deployed relay's operator has. */
+const ITS_OWN = ["path"];
 /** By itself: it takes as long as `--hours` says, and people sign in for one. */
 const LONG = ["day"];
 const usage = `usage: accept.mjs T3CODE_CHECKOUT [--deployed FILE [--on-host COMMAND] [--ca FILE]] [--hours N] [PART ...]
-parts: ${[...HERE, ...THERE, ...LONG].join(", ")}
-With --deployed only ${HERE.join(" and ")} run by themselves, and ${THERE.join(", ")} need --on-host.
+parts: ${[...HERE, ...ITS_OWN, ...THERE, ...LONG].join(", ")}
+With --deployed only ${HERE.join(", ")} run by themselves, ${THERE.join(", ")} need --on-host, and ${ITS_OWN} cannot run.
 "day" goes alone, for 25 hours or --hours.`;
 const string = { type: "string" };
 const options = { deployed: string, "on-host": string, ca: string, hours: { ...string, default: "25" } };
@@ -42,16 +45,17 @@ const { values: given, positionals } = parseArgs({ options, allowPositionals: tr
 const [checkout, ...named] = positionals;
 const wrong =
   !checkout ||
-  named.some((part) => ![...HERE, ...THERE, ...LONG].includes(part)) ||
+  named.some((part) => ![...HERE, ...ITS_OWN, ...THERE, ...LONG].includes(part)) ||
   !(Number(given.hours) > 0) ||
   (named.includes("day") && named.length > 1) ||
+  (given.deployed && named.some((part) => ITS_OWN.includes(part))) ||
   (!given.deployed && (given["on-host"] || given.ca)) ||
   (given.deployed && !given["on-host"] && named.some((part) => THERE.includes(part)));
 if (wrong) {
   console.error(usage);
   process.exit(2);
 }
-const parts = named.length > 0 ? named : given.deployed ? HERE : [...HERE, ...THERE];
+const parts = named.length > 0 ? named : given.deployed ? HERE : [...HERE, ...ITS_OWN, ...THERE];
 const t3code = path.resolve(checkout);
 const root = path.resolve(import.meta.dirname, "../..");
 const binaries = process.env.T3_CONNECT_CHECK_BINARIES ?? path.join(root, "target/debug");
@@ -59,6 +63,8 @@ const directory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "t3-con
 /** Within this many seconds an app works again, without anyone's help. */
 const BACK = 60;
 const MIB = 1 << 20;
+/** To a method that T3 Code does not know, it says 404, and the HTTP proxy, which knows seven, 400. */
+const PATHS = new Map([[400, true], [404, false]]);
 /** What a failure quotes may hold sign-ins, codes and invitations. */
 const clean = (text) =>
   String(text)
@@ -211,6 +217,13 @@ class App {
 
   async upload(url, size) {
     return await this.#answer(this.#say({ upload: size, url }), "the upload", 120);
+  }
+
+  /** A page of a web server on the machine, as T3 Code's preview gets it. */
+  async preview(port, page) {
+    const answer = await this.#answer(this.#say({ preview: port, path: page }), "the preview", 120);
+    assert.ok("ok" in answer, answer.failed);
+    return answer.ok;
   }
 
   async history(thread, cursor) {
@@ -375,6 +388,56 @@ class Person extends T3Host {
     return `closed ${closed} times and open again each time, up to line ${line}; this computer slept ${slept} times`;
   }
 
+  /** Whether requests to this machine go through the HTTP proxy. */
+  async proxied() {
+    const { status } = await this.stack.browser().send(`${this.endpoint}api/auth/session`, "PROPFIND", {});
+    return PATHS.get(status);
+  }
+
+  async project(workspaceRoot, title) {
+    const projectId = crypto.randomUUID();
+    const create = { type: "project.create", commandId: crypto.randomUUID(), projectId, title, workspaceRoot };
+    await this.app.call("projects.mutate", create);
+    return projectId;
+  }
+
+  /** Files are changed on the machine, read back, and shown as a diff. */
+  async edit() {
+    const cwd = path.join(this.directory, "edited");
+    fs.mkdirSync(cwd);
+    await this.project(cwd, "Edited");
+    await this.app.call("vcs.init", { cwd });
+    const text = Array.from({ length: 2_000 }, (_, at) => `line ${at} of what the app wrote`).join("\n");
+    const files = { "src.txt": text, "empty.txt": "", "naïve file %2F.txt": "ünï\n" };
+    for (const [relativePath, contents] of Object.entries(files)) {
+      await this.app.call("projects.writeFile", { cwd, relativePath, contents });
+      assert.equal(fs.readFileSync(path.join(cwd, relativePath), "utf8"), contents);
+      const read = await this.app.call("projects.readFile", { cwd, relativePath });
+      assert.equal(read.contents, contents);
+    }
+    const diff = JSON.stringify(await this.app.call("review.getDiffPreview", { cwd }));
+    assert.match(diff, /line 1999 of what the app wrote/);
+    return `${Object.keys(files).length} files`;
+  }
+
+  /** A web server on the machine shows in the app. */
+  async preview() {
+    const large = crypto.randomBytes(8 * MIB);
+    const server = http.createServer((request, response) => response.end(request.url === "/large" ? large : "a page"));
+    const port = await listen(server);
+    try {
+      const digest = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
+      assert.deepEqual(await this.app.preview(port, "/"), { status: 200, bytes: 6, digest: digest("a page") });
+      const many = await Promise.all(Array.from({ length: 6 }, () => this.app.preview(port, "/large")));
+      for (const answer of many) assert.deepEqual(answer, { status: 200, bytes: large.length, digest: digest(large) });
+    } finally {
+      server.close();
+      server.closeAllConnections();
+    }
+    await assert.rejects(this.app.preview(port, "/"), /did not open/);
+    return "a page, and 8 MiB six times at once";
+  }
+
   /** A long conversation, as T3 Code brings in those of Claude Code. */
   async converse(count, bytes) {
     const project = path.join(this.directory, "project");
@@ -391,9 +454,7 @@ class Person extends T3Host {
       return JSON.stringify({ type, sessionId, cwd: project, uuid: crypto.randomUUID(), timestamp, message: { role: type, content } });
     });
     fs.writeFileSync(path.join(folder, `${sessionId}.jsonl`), `${lines.join("\n")}\n`);
-    const projectId = crypto.randomUUID();
-    const create = { type: "project.create", commandId: crypto.randomUUID(), projectId, title: "Long", workspaceRoot: project };
-    await this.app.call("projects.mutate", create);
+    const projectId = await this.project(project, "Long");
     const { importedCount } = await this.app.call("agentSessions.import", { projectId });
     assert.equal(importedCount, 1);
     return `import:claudeAgent:${sessionId}`;
@@ -488,6 +549,7 @@ try {
         await person.connects();
         await person.app.open();
         await person.count(wanted("day") ? 2 : 0.2);
+        if (!given.deployed) assert.equal(await person.proxied(), stack.proxied, "it went the other way");
       }),
     );
   });
@@ -545,6 +607,40 @@ try {
       await two.stop();
       two.environmentId = null;
       return await one.staysOpen(Number(given.hours));
+    });
+  }
+
+  if (wanted("work")) {
+    await step("files on a machine are changed from the app, and their diff shows", () => one.edit());
+    await step("the app shows a web server on the machine", () => one.preview());
+  }
+
+  if (wanted("path")) {
+    await step("a linked machine moves between the HTTP proxy and byte streams, and back", async () => {
+      const { proxied } = stack;
+      const { environmentId, endpoint } = one;
+      const settled = (on) => until(`it goes ${on ? "through the proxy" : "as byte streams"}`, 30, async () => (await one.proxied()) === on);
+      const told = [];
+      await settled(proxied);
+      // Off is at once.  So is on for a machine that has taken the service
+      // already; any other takes it when it connects again.
+      told.push(`off: ${await one.survives(() => stack.throughProxy(false))}`);
+      await settled(false);
+      await one.app.open();
+      one.watch();
+      await stack.throughProxy(true);
+      await delay(3_000);
+      assert.equal(one.app.closed, null, "turning it on cut the app off");
+      assert.equal(await one.proxied(), proxied);
+      told.push(`on: ${await one.survives(async () => process.kill(await one.connector(), "SIGKILL"))}`);
+      await settled(true);
+      assert.equal(await two.proxied(), proxied);
+      await Promise.all(both.map((person) => person.connects()));
+      if (!proxied) told.push(`off: ${await one.survives(() => stack.throughProxy(false))}`);
+      await settled(proxied);
+      const [listed] = await one.client("list");
+      assert.deepEqual([listed.environmentId, listed.endpoint.httpBaseUrl], [environmentId, endpoint]);
+      return told.join("; ");
     });
   }
 

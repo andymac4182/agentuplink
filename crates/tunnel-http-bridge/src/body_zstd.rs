@@ -531,7 +531,7 @@ impl Encoder {
 
 /// Whether the head names a format that zstd would not shrink.
 fn already_compressed(headers: &HeaderMap) -> bool {
-    // The bridge refuses such heads already. This is a safeguard.
+    // Only a service with `pass_through` gets this far with a coding.
     let encoded = headers
         .get_all(header::CONTENT_ENCODING)
         .iter()

@@ -1625,7 +1625,7 @@ async fn admit_local_consumer_stream(
     grant: tunnel_catalog::GrantSnapshot,
     consumer_expires_at: chrono::DateTime<Utc>,
 ) -> Result<(ConsumerStreamRegistration, TerminalCleanupGuard), Response> {
-    let registration = handle
+    let mut registration = handle
         .open_echo_stream(consumer, device_id, service_id, grant, consumer_expires_at)
         .await
         .map_err(|error| local_consumer_admission_response("stream", error))?;
@@ -1633,6 +1633,7 @@ async fn admit_local_consumer_stream(
         registration.key.clone(),
         registration.stream_id,
         registration.operation_id.clone(),
+        registration.place.take(),
         None,
     );
     Ok((registration, cleanup))
@@ -4555,7 +4556,7 @@ async fn handle_peer_device_control(
     let welcome = registration.welcome;
     let max_roster_entries = registration.max_roster_entries;
     let mut outbound = registration.rx;
-    let mut cleanup = handle.control_cleanup_guard(key.clone());
+    let mut cleanup = handle.control_cleanup_guard(key.clone(), registration.place);
     let peer_idle_timeout = recv.idle_timeout();
     let mut last_peer_inbound = tokio::time::Instant::now();
     let mut pings = peer_control_ping_ticker(peer_idle_timeout);
@@ -4743,7 +4744,7 @@ async fn handle_peer_device_data(
     };
     let carrier = registration.carrier.clone();
     let outbound = &mut registration.rx;
-    let mut cleanup = handle.data_cleanup_guard(carrier.clone());
+    let mut cleanup = handle.data_cleanup_guard(carrier.clone(), registration.place.take());
     let peer_idle_timeout = recv.idle_timeout();
     let mut last_peer_inbound = tokio::time::Instant::now();
     let result: Result<(), PeerRuntimeError> = async {
@@ -4904,7 +4905,7 @@ async fn handle_peer_consumer_stream(
         }
     };
     tokio::pin!(admission_cancelled);
-    let registration = match handle
+    let mut registration = match handle
         .open_forwarded_echo_stream(
             consumer,
             device_id,
@@ -4978,6 +4979,7 @@ async fn handle_peer_consumer_stream(
         key.clone(),
         stream_id,
         operation_id.clone(),
+        registration.place.take(),
         admission_context.clone(),
     );
     let mut assembler = ConsumerRecordAssembler::new(STREAM_RECORD_LIMIT);
@@ -5394,7 +5396,7 @@ async fn handle_control(
     };
     let key = registration.key.clone();
     let max_roster_entries = registration.max_roster_entries;
-    let mut cleanup = handle.control_cleanup_guard(key.clone());
+    let mut cleanup = handle.control_cleanup_guard(key.clone(), registration.place);
     if !send_device_socket(&mut socket, Message::Text(registration.welcome.into())).await {
         finish_control_task(&handle, key, TaskClosureCause::WriteFailed, &mut cleanup).await;
         return;
@@ -5598,7 +5600,7 @@ async fn handle_data(
         Err(_) => return,
     };
     let carrier = registration.carrier.clone();
-    let mut cleanup = handle.data_cleanup_guard(carrier.clone());
+    let mut cleanup = handle.data_cleanup_guard(carrier.clone(), registration.place.take());
     let mut warm = registration
         .warm
         .take()

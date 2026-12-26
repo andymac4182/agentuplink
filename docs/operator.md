@@ -1433,14 +1433,18 @@ cheaper for clients that resume.
 (160 with the defaults). The startup check also reserves
 `2 x max_devices + 8` for upgraded sockets, including scheduled replacements.
 At the default 1,024 devices this adds 2,056, for a total of **2,216**.
-Enabling MASQUE adds one shared QUIC socket. Its HTTP/2 connections use
-the device TCP pool. The default warning threshold becomes **2,217**.
+Enabling MASQUE adds one shared QUIC socket. Each of its HTTP/2 connections
+keeps a place in the device TCP pool, or one of its device's, until it is
+closed. The default warning threshold becomes **2,217**. `[public]` adds 4,096
+connections for its listener and as many for `[public.connect] bind`; its
+devices are among `max_devices`. A relay for public addresses alone counts only
+these and its devices, **6,152** with the defaults.
 [MASQUE listener capacity](device-transports.md#size-a-direct-masque-listener)
 also constrains the number of concurrent sessions. Allow
 extra capacity for Redis, private peers, metrics and open files. At startup the relay prints `tunnel-relay
 warning: open-file soft limit N is below the M descriptors ...` when the soft
 `RLIMIT_NOFILE` is lower. Raise it before raising `listener_max_connections`:
-`ulimit -n 4096` in the shell that starts the relay, or `LimitNOFILE=` in the
+`ulimit -n 8192` in the shell that starts the relay, or `LimitNOFILE=` in the
 systemd unit. If descriptors still run out, `accept` fails with `EMFILE` or
 `ENFILE`. The relay no longer exits when that happens (before M6-C155 it
 did). It logs `accept failed; backing off and continuing to serve` at `warn`

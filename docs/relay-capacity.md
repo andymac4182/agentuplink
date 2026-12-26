@@ -140,26 +140,27 @@ connection of an exit has to prove its key.
 
 | Limit | Was | It protects | Now |
 | --- | --- | --- | --- |
-| MASQUE associations | A place among `listener_max_connections` (4,096 at most) for life: 2,040 exits | The listener, from connections that never finish | The place goes back when the CONNECT is accepted. `max_devices` bounds the rest. |
+| MASQUE associations | A place among `listener_max_connections` (4,096 at most) for life: 2,040 exits | The listener, from connections that never finish | The place goes back when the CONNECT is accepted, and the connection keeps one of `max_devices` until it is closed. |
 | T3 Connect sockets | 4,096 connections for all public addresses: 2,040 machines, fewer with visitors | The same, on the public listener | A connector's socket leaves the count once its key is proved |
 | Machines behind one address | 256 connections for one address: 128 machines | One address from taking the listener | The same: clients still get 256 |
-| Sockets that prove their key | 32 for a relay, each for up to 10 s; 16 and 8 of them by network, always for 10 s | CPU and memory, from strangers | 32, or two for each rotation slot. A share comes back as soon as the key is proved. |
+| Sockets that prove their key | 32 for a relay, each for up to 10 s; 16 and 8 of them by network, always for 10 s | CPU and memory, from strangers | 32, or two for each rotation slot. A share comes back as soon as the key is proved, and after 10 s otherwise. |
 | Rotations that prepare at once | 8 for a relay | The sockets kept for replacements | One for each 128 of `max_devices`, 8 to 256. 20,000 exits need 67 a second. |
 | Streams of public addresses | 512, 384 of them for clients | The relay's own routes | `[public] max_streams`; one for each of `max_devices` unless set. One client still gets 96. |
-| Ended sockets waiting for the relay's actor | 64. One more made the relay end **every** session: 1,000 HTTP/2 exits that dropped at once did. | Memory | Room for each socket there can be |
+| Ended sockets waiting for the relay's actor | 64. One more made the relay end **every** session: 1,000 HTTP/2 exits that dropped at once did. | Memory | A place in the queue for each socket and stream, taken before it is admitted. `max_devices` × (2 × `max_streams_per_device` + 4) + `max_pending_operations` places; past that a new one is refused, so nothing waits elsewhere. Only an ended one takes memory, 104 bytes: 8 MB when 20,000 exits with four sockets each end together, 275 MB if they also had 128 streams each. Other work goes after 64 of them. |
 | Calls at once | 128 unless set, 8,192 at most | Memory and Redis | Unchanged. Set it. |
 | Wide windows | One grant for each stream, without a sum | Nothing | `http_wide_credit_mib` |
 | Connections the system holds for the relay | 1,024 | The system | 4,096, and no more than `somaxconn` |
 
 An exit could also stop for good in a crowd. When the relay answered after the
 exit had given up, the next attempt met the exit's own lease and took it for a
-second process with its key. It now tries again until that lease has run out.
+second process with its key. It now tries again until that lease has run out. An attempt
+that never reached the relay does not count, so a real second process still stops.
 
 These hold and were left alone:
 
 | Limit | Number | Why it is enough |
 | --- | --- | --- |
-| Open files | Two for each exit over WebSocket, HTTP/2 or T3; none for HTTP/3, which shares one UDP socket | `LimitNOFILE` |
+| Open files | Two for each exit over WebSocket, HTTP/2 or T3; none for HTTP/3, which shares one UDP socket. 4,096 more for visitors of public addresses. The relay warns at its start if it may open fewer. | `LimitNOFILE` |
 | Ports | None on the relay. Behind one proxy, 64,000 connections for each address of the relay. | A load balancer has several addresses |
 | Owner leases in Redis | 30 s, renewed every 10 s: 2,000 a second | Spread over the interval. Redis used 0.36 of a core. |
 | Data connections | Replaced every 300 s: 67 a second | Spread by a phase for each session |

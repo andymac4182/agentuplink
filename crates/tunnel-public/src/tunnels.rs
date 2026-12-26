@@ -8,28 +8,40 @@
 //! The edge calls the relay's own consumer routes in this process, with a
 //! token only this process and its peers can make and only those routes take.
 
-use std::{collections::BTreeSet, fmt, sync::Arc, time::Duration};
+use std::{
+    any::Any,
+    collections::{BTreeSet, HashMap},
+    fmt,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use axum::{Router, body::Body};
+use axum::{
+    Router,
+    body::Body,
+    response::{IntoResponse, Response},
+};
 use bytes::Bytes;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use http::{Request, StatusCode, header};
 use http_body_util::{BodyExt, Full, Limited};
 use serde_json::json;
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use tunnel_catalog::{
-    ApprovedJwk, Catalog, CatalogError, CredentialRecord, DeviceKeyReplacement, FixtureDevice,
-    GrantSpec, MembershipRecord, MembershipRole, OidcConfig, OidcVerifier, PermissionSet,
-    PrincipalIdentity, PublicAddress, RedisCatalog, ServiceSpec, TenantRecord, UserRecord,
+    ApprovedJwk, AuthenticatedConsumer, Catalog, CatalogError, CredentialRecord,
+    DeviceKeyReplacement, FixtureDevice, GrantSpec, MembershipRecord, MembershipRole, OidcConfig,
+    OidcVerifier, PermissionSet, PrincipalIdentity, PublicAddress, RedisCatalog, ServiceSpec,
+    TenantRecord, UserRecord,
 };
 use tunnel_connector::{
-    CONNECT_PATH, ConnectorConfiguration, DeviceRequest, LoopbackOrigin, ORIGIN_PATH, PROFILE_ID,
-    STREAM_PATH, TARGET_HEADER, Target, TunnelIo, bridge_config, certificate_pem, profile,
-    write_channel,
+    CONNECT_PATH, ConnectorConfiguration, DeviceRequest, HTTP_PROXY, HttpProxyService,
+    LoopbackOrigin, ORIGIN_PATH, PROFILE_ID, STREAM_PATH, TARGET_HEADER, Target, TunnelIo,
+    bridge_config, certificate_pem, profile, write_channel,
 };
-use tunnel_http_bridge::BridgeConfig;
-use tunnel_http_forward::Profile;
+use tunnel_http_bridge::{Addressed, BridgeConfig, FromDevice};
+use tunnel_http_forward::{Profile, proxy};
 use uuid::Uuid;
 
 use crate::{
@@ -47,6 +59,16 @@ const OPERATION: &str = "http:invoke";
 const SERVICE_TYPE: &str = "http-forward";
 /// The capability by which a service of the relay names its profile.
 const PROFILE_CAPABILITY: &str = "http_forward_profile";
+/// The capability that holds the settings of an `http-proxy-v1` service.
+const PROXY_OPTIONS_CAPABILITY: &str = "proxy_options";
+/// A record without it allows compressed bodies.
+const BODY_ZSTD_CAPABILITY: &str = "http_body_zstd";
+/// In the constraints of the grant for a device's byte streams: the
+/// `http-proxy-v1` service that the device took when it last joined.  Whoever
+/// writes that grant without it, an older relay for one, ends its use.
+const PROXY_SERVICE_CONSTRAINT: &str = "http_proxy_service";
+/// How long another relay may go on with what a device took before.
+const PROXY_SERVICE_KNOWN: Duration = Duration::from_secs(5);
 
 /// The relay's device sockets, and the one a connector opens first.
 pub const DEVICE_SOCKETS: &str = "/v1/tunnel/";
@@ -95,6 +117,14 @@ pub enum ConnectError {
     TooOld,
 }
 
+/// A device's `http-proxy-v1` service.
+#[derive(Clone, Copy, Debug)]
+pub struct HttpProxyTarget {
+    pub device_id: Uuid,
+    pub service_id: Uuid,
+    pub websockets: bool,
+}
+
 /// Why a connector could not join.
 #[derive(Debug)]
 pub enum EnrollError {
@@ -133,11 +163,23 @@ pub fn edge_profile() -> Result<(&'static str, Profile, BridgeConfig), String> {
     Ok((PROFILE_ID, policies, config))
 }
 
+/// The profile of the relay's HTTP proxy, which each service widens with its
+/// own settings.
+///
+/// # Errors
+/// Never for the profile as it is written.
+pub fn proxy_profile() -> Result<(&'static str, Profile, BridgeConfig), String> {
+    let policies = proxy::policies(proxy::DEFAULT_REQUEST_BYTES, proxy::DEFAULT_RESPONSE_BYTES)?;
+    Ok((proxy::PROFILE_ID, policies, BridgeConfig::default()))
+}
+
 /// What every tenant's edge shares of the relay.
 pub struct Relay {
     pub catalog: Arc<RedisCatalog>,
     /// Consumer routes that take [`edge_verifier`]'s tokens.
     pub consumer: Router,
+    /// The routes of a dedicated HTTP proxy, which take them too.
+    pub proxy: Router,
     pub edge_key: SigningKey,
     /// Until the connector has dialed the service.
     pub open_timeout: Duration,
@@ -148,14 +190,25 @@ pub struct Tunnels {
     relay: Arc<Relay>,
     tenant: Uuid,
     token: watch::Sender<Option<(Arc<str>, DateTime<Utc>)>>,
+    /// The settings of the devices' services, if they are HTTP proxies.
+    http_proxy: Option<proxy::Options>,
+    /// Whether the bodies of the proxy services may be compressed.
+    body_zstd: bool,
+    /// Which service each device took, as last read.
+    taken: watch::Sender<HashMap<Uuid, (Option<Uuid>, Instant)>>,
+}
+
+/// The first half of a digest as an identifier.
+fn derived(text: &str) -> Uuid {
+    let digest = sha256(text.as_bytes());
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_custom_bytes(id).into_uuid()
 }
 
 /// The catalog's user for a tenant's edge.
 fn edge_user(tenant: Uuid) -> Uuid {
-    let digest = sha256(format!("public-edge:{tenant}").as_bytes());
-    let mut id = [0; 16];
-    id.copy_from_slice(&digest[..16]);
-    uuid::Builder::from_custom_bytes(id).into_uuid()
+    derived(&format!("public-edge:{tenant}"))
 }
 
 /// Make a tenant known to the relay's catalog.
@@ -205,12 +258,77 @@ pub async fn revoke(
 }
 
 impl Tunnels {
-    pub fn new(relay: Arc<Relay>, tenant: Uuid) -> Self {
+    pub fn new(
+        relay: Arc<Relay>,
+        tenant: Uuid,
+        http_proxy: Option<proxy::Options>,
+        body_zstd: bool,
+    ) -> Self {
         Self {
             relay,
             tenant,
             token: watch::Sender::new(None),
+            http_proxy,
+            body_zstd,
+            taken: watch::Sender::default(),
         }
+    }
+
+    /// The service a device has to take to be an HTTP proxy with the tenant's
+    /// settings.  Its record is never changed: other settings make another.
+    fn proxy_service(&self, device_id: Uuid) -> Option<HttpProxyService> {
+        let options = self.http_proxy.clone()?;
+        let mut settings = serde_json::to_string(&options).ok()?;
+        if !self.body_zstd {
+            settings.push_str(":plain");
+        }
+        Some(HttpProxyService {
+            service_id: derived(&format!("public-proxy:{device_id}:{settings}")),
+            options,
+        })
+    }
+
+    /// The service that `device_id` took, if it is the one that the tenant's
+    /// settings ask for.
+    async fn taken_service(&self, device_id: Uuid) -> Option<Uuid> {
+        let wanted = self.proxy_service(device_id)?.service_id;
+        let known = self.taken.borrow().get(&device_id).copied();
+        let taken = match known {
+            Some((taken, read)) if read.elapsed() < PROXY_SERVICE_KNOWN => taken,
+            _ => {
+                let edge = AuthenticatedConsumer {
+                    tenant_id: self.tenant,
+                    principal_id: edge_user(self.tenant),
+                };
+                let now = Utc::now();
+                let grant = self
+                    .relay
+                    .catalog
+                    .authorize(&edge, device_id, device_id, now, now)
+                    .await
+                    // The byte stream meets the same trouble, and says so.
+                    .ok()?;
+                let taken = grant
+                    .and_then(|grant| {
+                        grant
+                            .constraints
+                            .get(PROXY_SERVICE_CONSTRAINT)?
+                            .as_str()
+                            .map(str::to_owned)
+                    })
+                    .and_then(|id| id.parse().ok());
+                self.took(device_id, taken);
+                taken
+            }
+        };
+        taken.filter(|taken| *taken == wanted)
+    }
+
+    fn took(&self, device_id: Uuid, taken: Option<Uuid>) {
+        self.taken.send_modify(|known| {
+            known.retain(|_, (_, read)| read.elapsed() < PROXY_SERVICE_KNOWN);
+            known.insert(device_id, (taken, Instant::now()));
+        });
     }
 
     /// The relay's catalog.  Callers name this tenant's records only.
@@ -231,7 +349,7 @@ impl Tunnels {
         state: &State,
         keys: &Keys,
         address: &PublicAddress,
-        request: &DeviceRequest,
+        (request, http_proxy): (&DeviceRequest, u32),
         (hostname, control_url): (String, String),
     ) -> Result<ConnectorConfiguration, EnrollError> {
         let now = Utc::now();
@@ -278,42 +396,35 @@ impl Tunnels {
                     .await?;
             }
         }
-        let service =
-            self.relay
-                .catalog
-                .read_service(self.tenant, address.device_id, address.device_id);
-        if service.await?.is_none() {
-            let mut capabilities = serde_json::Map::new();
-            capabilities.insert(PROFILE_CAPABILITY.into(), PROFILE_ID.into());
-            self.relay
-                .catalog
-                .add_service(&ServiceSpec {
-                    tenant_id: self.tenant,
-                    device_id: address.device_id,
-                    service_id: address.device_id,
-                    service_type: SERVICE_TYPE.to_owned(),
-                    display_name: "Public service".to_owned(),
-                    capabilities: capabilities.into(),
-                    version: 1,
-                    active: true,
-                })
-                .await?;
-        }
-        self.relay
-            .catalog
-            .upsert_grant(&GrantSpec {
-                tenant_id: self.tenant,
-                principal_id: edge_user(self.tenant),
-                device_id: address.device_id,
-                service_id: address.device_id,
-                permissions: PermissionSet {
-                    operations: BTreeSet::from([OPERATION.to_owned()]),
-                },
-                constraints: json!({}),
-                expires_at: None,
-                active: true,
-            })
+        let http_proxy = self
+            .proxy_service(address.device_id)
+            .filter(|_| http_proxy >= HTTP_PROXY);
+        let mut constraints = json!({});
+        if let Some(service) = &http_proxy {
+            let mut capabilities = json!({ PROFILE_CAPABILITY: proxy::PROFILE_ID });
+            capabilities[PROXY_OPTIONS_CAPABILITY] = serde_json::to_value(&service.options)?;
+            if !self.body_zstd {
+                capabilities[BODY_ZSTD_CAPABILITY] = json!(false);
+            }
+            self.serve(
+                address.device_id,
+                service.service_id,
+                capabilities,
+                json!({}),
+            )
             .await?;
+            constraints[PROXY_SERVICE_CONSTRAINT] = json!(service.service_id);
+        }
+        // Last, because this is what sends requests to the other one.
+        self.serve(
+            address.device_id,
+            address.device_id,
+            json!({ PROFILE_CAPABILITY: PROFILE_ID }),
+            constraints,
+        )
+        .await?;
+        let taken = http_proxy.as_ref().map(|service| service.service_id);
+        self.took(address.device_id, taken);
         Ok(ConnectorConfiguration {
             device_id: address.device_id,
             service_id: address.device_id,
@@ -321,7 +432,49 @@ impl Tunnels {
             control_url,
             hostname,
             origin: LoopbackOrigin::new(&address.origin_host, address.origin_port)?,
+            http_proxy,
         })
+    }
+
+    /// Make a service of a device known, and let the edge call it.
+    async fn serve(
+        &self,
+        device_id: Uuid,
+        service_id: Uuid,
+        capabilities: serde_json::Value,
+        constraints: serde_json::Value,
+    ) -> Result<(), CatalogError> {
+        let catalog = &self.relay.catalog;
+        let known = catalog.read_service(self.tenant, device_id, service_id);
+        if known.await?.is_none() {
+            catalog
+                .add_service(&ServiceSpec {
+                    tenant_id: self.tenant,
+                    device_id,
+                    service_id,
+                    service_type: SERVICE_TYPE.to_owned(),
+                    display_name: "Public service".to_owned(),
+                    capabilities,
+                    version: 1,
+                    active: true,
+                })
+                .await?;
+        }
+        catalog
+            .upsert_grant(&GrantSpec {
+                tenant_id: self.tenant,
+                principal_id: edge_user(self.tenant),
+                device_id,
+                service_id,
+                permissions: PermissionSet {
+                    operations: BTreeSet::from([OPERATION.to_owned()]),
+                },
+                constraints,
+                expires_at: None,
+                active: true,
+            })
+            .await?;
+        Ok(())
     }
 
     /// The catalog's user for an account, added when it is new.  The catalog
@@ -429,6 +582,69 @@ impl Tunnels {
         })
     }
 
+    /// Whether requests to a device go through the relay's HTTP proxy, and to
+    /// which service.  `None` means a byte stream for each connection.
+    pub async fn http_proxy(&self, tunnel_id: Uuid) -> Option<HttpProxyTarget> {
+        let service_id = self.taken_service(tunnel_id).await?;
+        Some(HttpProxyTarget {
+            device_id: tunnel_id,
+            service_id,
+            websockets: self.http_proxy.as_ref()?.websockets,
+        })
+    }
+
+    /// Send a request through the relay's HTTP proxy, as any consumer with
+    /// the edge's token could, but for the headers that name the service.
+    /// A WebSocket that it opens ends with `ended`, and drops `held` then.
+    pub async fn proxy(
+        &self,
+        target: HttpProxyTarget,
+        mut request: Request<Body>,
+        ended: CancellationToken,
+        held: Option<Arc<dyn Any + Send + Sync>>,
+    ) -> Result<Response, TunnelError> {
+        request.extensions_mut().insert(Addressed {
+            device_id: target.device_id.to_string(),
+            service_id: target.service_id.to_string(),
+            bearer: self.token().ok_or(TunnelError::Down)?,
+            ended: ended.clone(),
+            held,
+        });
+        let answer = tokio::select! {
+            biased;
+            () = ended.cancelled() => return Err(TunnelError::Down),
+            answer = self.relay.proxy.clone().oneshot(request) => answer,
+        };
+        let response = match answer {
+            Ok(response) => response,
+            Err(never) => match never {},
+        };
+        if response.extensions().get::<FromDevice>().is_some() {
+            return Ok(response);
+        }
+        let device_id = target.device_id;
+        let status = response.status();
+        let code = code_of(response).await.unwrap_or_default();
+        match code.as_str() {
+            // The request itself cannot cross: a head or a body over the
+            // limit, most likely.
+            _ if code.starts_with("HTTP_") && status.is_client_error() => {
+                Ok((status, "the request was refused\n").into_response())
+            }
+            "HTTP_DEADLINE_EXCEEDED" => Err(TunnelError::Timeout),
+            // The device was there when the request went out.
+            _ if code.starts_with("HTTP_") && status == StatusCode::BAD_GATEWAY => {
+                Err(TunnelError::OriginUnreachable)
+            }
+            _ => {
+                // It may have joined through another relay in the meantime.
+                self.taken
+                    .send_if_modified(|known| known.remove(&device_id).is_some());
+                Err(refused(device_id, status, &code))
+            }
+        }
+    }
+
     /// Send a request with only a path to a device.
     async fn call(
         &self,
@@ -506,12 +722,15 @@ fn refusal(tunnel_id: Uuid, status: StatusCode, code: Option<String>) -> TunnelE
     if status == StatusCode::BAD_GATEWAY && code.is_none() {
         return TunnelError::OriginUnreachable;
     }
-    let code = code.unwrap_or_default();
-    if matches!(code.as_str(), "ADMISSION_LIMIT" | "STREAM_LIMIT") {
+    refused(tunnel_id, status, &code.unwrap_or_default())
+}
+
+fn refused(tunnel_id: Uuid, status: StatusCode, code: &str) -> TunnelError {
+    if matches!(code, "ADMISSION_LIMIT" | "STREAM_LIMIT") {
         return TunnelError::Busy;
     }
     // A tunnel no connector has used yet is not in the catalog.
-    if !matches!(code.as_str(), "DEVICE_OFFLINE" | "DEVICE_NOT_FOUND") {
+    if !matches!(code, "DEVICE_OFFLINE" | "DEVICE_NOT_FOUND") {
         tracing::warn!("public: tunnel {tunnel_id}: relay refused {status} {code}");
     }
     TunnelError::Down

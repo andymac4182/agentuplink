@@ -68,6 +68,12 @@ pub const MAX_EXTRA_HEADERS: usize = 24;
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct Options {
+    /// Pass requests and answers as they are: every end-to-end header with
+    /// any content coding, cookies, any path and query, and bodies of any
+    /// size unless a limit below says otherwise.  For an origin that decides
+    /// itself whom it serves.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "core::ops::Not::not"))]
+    pub pass_through: bool,
     /// Carry WebSockets.
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "core::ops::Not::not"))]
     pub websockets: bool,
@@ -113,6 +119,12 @@ const RESERVED_RESPONSE_HEADERS: &[&str] = &["content-encoding"];
 const RESERVED_PREFIXES: &[&str] = &["sec-websocket-", "tunnel-", "agent-uplink-"];
 
 impl Options {
+    /// Whether cookies cross.
+    #[must_use]
+    pub const fn carries_cookies(&self) -> bool {
+        self.cookies || self.pass_through
+    }
+
     /// Whether these are the defaults.
     #[must_use]
     pub fn is_default(&self) -> bool {
@@ -143,6 +155,12 @@ impl Options {
     /// An option [`Self::validate`] refuses.
     pub fn widen(&self, profile: &mut Profile) -> Result<(), &'static str> {
         let (request, response) = (&mut profile.request, &mut profile.response);
+        if self.pass_through {
+            request.pass_through();
+            response.headers.pass_through();
+            request.set_body_limit(crate::MAX_BODY_LIMIT);
+            response.set_body_limit(crate::MAX_BODY_LIMIT);
+        }
         if let Some(limit) = self.request_body_bytes {
             if !(1..=MAX_BODY_BYTES).contains(&limit) {
                 return Err("request_body_bytes must be 1..=1073741824");
@@ -594,6 +612,79 @@ mod tests {
         }
         assert_eq!(profile.request.body_limit(), 5);
         assert_eq!(profile.response.body_limit(), MAX_BODY_BYTES);
+    }
+
+    #[test]
+    fn a_service_that_passes_requests_through_gets_them_as_they_were_sent() {
+        let profile = widened(&Options {
+            pass_through: true,
+            ..Options::default()
+        });
+        let send = |path: &str, query: &str, headers: &[(&str, &str)]| {
+            request(
+                &profile,
+                Method::Get,
+                path,
+                query,
+                headers,
+                HttpVersion::Http11,
+            )
+        };
+        for path in [
+            "/a%2Fb//c",
+            "/@vite/client",
+            "/x:y;z=1,(2)",
+            "/../a",
+            "/%zz",
+        ] {
+            assert_eq!(send(path, "", &[]).unwrap().path, path);
+        }
+        for path in ["", "a", "/a b", "/a#b", "/a?b", "/\u{e9}"] {
+            assert!(send(path, "", &[]).is_err(), "{path:?}");
+        }
+        let query = "token=t&a+b;c=%zz&&=";
+        assert_eq!(send("/", query, &[]).unwrap().query, query);
+        assert!(send("/", "a#b", &[]).is_err());
+        let headers = [
+            ("authorization", "DPoP a.b.c"),
+            ("authorization", "Digest a=\"b\", c=d"),
+            ("content-encoding", "gzip"),
+            ("cookie", "a=b"),
+            ("x-forwarded-for", "192.0.2.1"),
+            ("x-authorization", "anything at all"),
+            ("x-name", "caf\u{e9}"),
+        ];
+        let head = send("/", "", &headers).unwrap();
+        assert_eq!(head.headers.len(), headers.len());
+        // What belongs to a connection or to the tunnel never crosses, and
+        // nobody opens a WebSocket where none are allowed.
+        for name in [
+            "host",
+            "connection",
+            "content-length",
+            "transfer-encoding",
+            "upgrade",
+            "proxy-authorization",
+            "tunnel-principal-binding",
+            "x-agent-tunnel-tenant",
+            "sec-websocket-key",
+        ] {
+            assert!(send("/", "", &[(name, "a")]).is_err(), "{name}");
+            assert!(response(&profile, &[(name, "a")]).is_err(), "{name}");
+        }
+        assert!(send("/", "", &[("x-name", "\u{100}")]).is_err());
+        let long = "a".repeat(10 * 1024);
+        assert!(send("/", "", &[("cookie", &long)]).is_ok());
+        let answer = [("set-cookie", "a"), ("set-cookie", "b"), ("vary", "origin")];
+        assert!(response(&profile, &answer).is_ok());
+        assert_eq!(profile.request.body_limit(), crate::MAX_BODY_LIMIT);
+        assert_eq!(profile.response.body_limit(), crate::MAX_BODY_LIMIT);
+        let limited = widened(&Options {
+            pass_through: true,
+            request_body_bytes: Some(5),
+            ..Options::default()
+        });
+        assert_eq!(limited.request.body_limit(), 5);
     }
 
     #[test]

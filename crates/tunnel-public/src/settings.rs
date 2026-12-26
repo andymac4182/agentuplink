@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use tunnel_http_forward::proxy;
 use url::Url;
 
 use crate::{config::is_tenant_label, passkeys, tunnels::MAX_TUNNELS_PER_USER};
@@ -60,6 +61,15 @@ pub struct TenantSettings {
     /// Serves another program's contract at the tenant's address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter: Option<AdapterSettings>,
+    /// Serve devices as `http-proxy-v1` services with these settings.  A
+    /// device takes them when it joins; one that cannot, and one that joined
+    /// before, gets a byte stream for each connection as without the table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_proxy: Option<proxy::Options>,
+    /// Whether the bodies of those services may be compressed between the
+    /// relay and the device.  They are unless this is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_body_zstd: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -284,6 +294,16 @@ impl TenantSettings {
                 return Err("[managed_devices] does nothing without an [adapter], whose apps prove which device they are on".into());
             }
         }
+        if self.http_body_zstd.is_some() && self.http_proxy.is_none() {
+            return Err("http_body_zstd does nothing without [http_proxy]: a byte stream is never compressed".into());
+        }
+        if let Some(options) = &self.http_proxy {
+            let checked = options.validate();
+            checked.map_err(|error| format!("http_proxy: {error}"))?;
+            if !options.pass_through {
+                return Err("http_proxy.pass_through must be true: a service at a public address signs its clients in itself and reads their headers".into());
+            }
+        }
         self.access.normalize()?;
         if self.provider.is_none() && self.passkeys.is_none() {
             return Err("a tenant needs [passkeys] or a [provider] to sign people in".into());
@@ -460,6 +480,43 @@ email_domains = ["@corp.example"]
             serde_json::from_value::<TenantSettings>(json).unwrap(),
             settings
         );
+    }
+
+    #[test]
+    fn a_tenants_devices_are_proxy_services_that_pass_requests_through() {
+        let read = |table: &str| {
+            TenantSettings::parse(&format!(
+                "label = \"home\"\nname = \"Home\"\n[passkeys]\n{table}"
+            ))
+        };
+        let settings = read("[http_proxy]\npass_through = true\nwebsockets = true\n").unwrap();
+        let options = settings.http_proxy.clone().unwrap();
+        assert!(options.pass_through && options.websockets);
+        let json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(
+            serde_json::from_value::<TenantSettings>(json).unwrap(),
+            settings
+        );
+        // An older relay can read what a tenant without the table is.
+        let without = serde_json::to_value(read("").unwrap()).unwrap();
+        assert!(without.get("http_proxy").is_none());
+        assert!(without.get("http_body_zstd").is_none());
+        let plain = |line: &str| {
+            TenantSettings::parse(&format!(
+                "label = \"home\"\nname = \"Home\"\nhttp_body_zstd = false\n[passkeys]\n{line}"
+            ))
+        };
+        let refused = plain("[http_proxy]\npass_through = true\n").unwrap();
+        assert_eq!(refused.http_body_zstd, Some(false));
+        assert!(plain("").is_err(), "a byte stream is never compressed");
+        for wrong in [
+            "[http_proxy]\n",
+            "[http_proxy]\nwebsockets = true\n",
+            "[http_proxy]\npass_through = true\ntimeout_seconds = 0\n",
+            "[http_proxy]\npass_through = true\nupstream = \"http://127.0.0.1\"\n",
+        ] {
+            assert!(read(wrong).is_err(), "{wrong}");
+        }
     }
 
     #[test]
