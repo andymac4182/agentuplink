@@ -345,6 +345,11 @@ once. Other routes, such as MCP, always refuse at once.
 1 to 8,192, and at least 512 with `small-256`. Its default stays 128. Raise it
 when several busy exits share one relay. A waiting call does not count.
 
+No one device can take the last of these permits, even with the relay to itself:
+its next call gets `429` once it has more than eight open for each permit that
+would still be free. That is about eight ninths of them, so 7 of 8 and 57 of 64.
+With the default of 128 a device still reaches its own limit of 64.
+
 Once a call gets its slot it needs one of those permits again. Without a limit, a
 long backlog for two exits would take each permit that comes free, and calls to
 an idle exit would get `429`. So calls that waited leave `new_call_reserve`
