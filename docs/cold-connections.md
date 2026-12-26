@@ -65,6 +65,10 @@ start when the round trip rises by about 16 ms at this distance, even when no
 packet is lost. In the slow trials it ended after about 0.5 MB. In normal ones
 it ended after 53 MB or more. Real long links can vary by that much.
 
+The opt-in [`until-loss` setting](long-distance-links.md#keep-a-cold-connection-ramping-up)
+avoids that test on TCP device connections. It [prevented the worst of these
+starts](long-distance-links.md#what-the-trials-showed), but not every slow one.
+
 ## What callers should do
 
 - Raise the load gradually, and retry on `429` after `Retry-After`.
