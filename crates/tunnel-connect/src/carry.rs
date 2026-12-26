@@ -26,8 +26,12 @@ const LOOK: Duration = Duration::from_secs(15);
 const LINGER: Duration = Duration::from_secs(10);
 
 /// For the writing half to learn that a stream was cancelled.  Both halves are
-/// told at once, and each by a task of its own.
-const TOLD_WITHIN: Duration = Duration::from_millis(20);
+/// told at once, and that one through a task of its own.  A client that ends its
+/// upload and cancels the stream within this time is taken for one that broke
+/// it off, so it is short.
+const TOLD_WITHIN: Duration = Duration::from_millis(5);
+/// How often the tasks that are due run first, on a relay that is busy.
+const TURNS: u8 = 3;
 
 /// How long either end may take nothing of what is there for it.  It may only
 /// be slow, or a laptop that sleeps; but nobody else gets its place meanwhile.
@@ -132,17 +136,46 @@ fn broken(error: &io::Error, otherwise: &'static str) -> &'static str {
     }
 }
 
-/// A client whose stream of HTTP/2 is an error when it was cancelled, and not
-/// the end: what came of it may be half a file.
-struct Whole<C> {
+/// A client over plain HTTP/2, whose stream is an error when it was cancelled,
+/// and not the end: what came of it may be half a file.  hyper reads both as the
+/// end.  In every other form a stream that breaks off is an error already.
+pub(crate) struct Whole<C> {
     client: C,
     end: End,
+}
+
+impl<C> Whole<C> {
+    pub(crate) const fn new(client: C) -> Self {
+        Self {
+            client,
+            end: End::NotYet,
+        }
+    }
+}
+
+/// Whether the client cancelled its stream.  When its connection is lost, the
+/// reading half says so by itself.
+fn is_cancelled(error: &io::Error) -> bool {
+    let mut cause = error
+        .get_ref()
+        .map(|error| error as &(dyn std::error::Error + 'static));
+    while let Some(error) = cause {
+        if let Some(error) = error.downcast_ref::<h2::Error>() {
+            // The two that hyper reads as the end.
+            return matches!(
+                error.reason(),
+                Some(h2::Reason::CANCEL | h2::Reason::NO_ERROR)
+            );
+        }
+        cause = error.source();
+    }
+    false
 }
 
 enum End {
     NotYet,
     /// Until the writing half has been told.
-    Seen(Pin<Box<Sleep>>),
+    Seen(Pin<Box<Sleep>>, u8),
     Meant,
 }
 
@@ -160,12 +193,19 @@ impl<C: AsyncRead + AsyncWrite + Unpin> AsyncRead for Whole<C> {
                     if buf.filled().len() > before || buf.remaining() == 0 {
                         return Poll::Ready(Ok(()));
                     }
-                    self.end = End::Seen(Box::pin(tokio::time::sleep(TOLD_WITHIN)));
+                    self.end = End::Seen(Box::pin(tokio::time::sleep(TOLD_WITHIN)), TURNS);
                 }
-                End::Seen(told) => {
+                End::Seen(told, turns) => {
                     ready!(told.as_mut().poll(cx));
+                    if *turns > 0 {
+                        *turns -= 1;
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
                     self.end = End::Meant;
-                    if let Poll::Ready(Err(left)) = Pin::new(&mut self.client).poll_flush(cx) {
+                    if let Poll::Ready(Err(left)) = Pin::new(&mut self.client).poll_flush(cx)
+                        && is_cancelled(&left)
+                    {
                         return Poll::Ready(Err(left));
                     }
                 }
@@ -203,10 +243,6 @@ pub async fn carry(
 ) -> Carried {
     let (sent, received) = (Way::begin(), Way::begin());
     let client = std::pin::pin!(client);
-    let client = Whole {
-        client,
-        end: End::NotYet,
-    };
     let (mut from_client, mut to_client) = tokio::io::split(client);
     let (mut from_device, mut to_device) = tokio::io::split(device);
     let both = async {
@@ -253,46 +289,118 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use hyper_util::rt::{TokioExecutor, TokioIo};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
 
-    /// One that ends its stream has sent all.  One that cancels it has not, and
-    /// the target must not be told that it has.
-    #[tokio::test]
-    async fn a_cancelled_stream_of_http2_is_not_the_end_of_an_upload() {
-        for cancelled in [false, true] {
-            let (near, far) = tokio::io::duplex(64 * 1024);
-            let (mut device, mut target) = tokio::io::duplex(1024);
-            let (upgrades, mut opened) = tokio::sync::mpsc::unbounded_channel();
-            let service = hyper::service::service_fn(move |request: hyper::Request<_>| {
-                let _ = upgrades.send(hyper::upgrade::on(request));
-                let body = http_body_util::Empty::<Bytes>::new();
-                std::future::ready(Ok::<_, std::convert::Infallible>(hyper::Response::new(
-                    body,
-                )))
-            });
-            let server = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
-            tokio::spawn(server.serve_connection(TokioIo::new(near), service));
-            let (mut requests, connection) = h2::client::handshake(far).await.unwrap();
-            tokio::spawn(connection);
-            let request = hyper::Request::connect("files.test:22").body(()).unwrap();
-            let (answer, mut stream) = requests.send_request(request, false).unwrap();
-            assert!(answer.await.unwrap().status().is_success());
-            let client = TokioIo::new(opened.recv().await.unwrap().await.unwrap());
-            let carried = tokio::spawn(async move {
-                carry(client, &mut device, std::future::pending()).await.why
-            });
-            stream.send_data("half".into(), false).unwrap();
-            let mut got = [0; 4];
-            target.read_exact(&mut got).await.unwrap();
-            if cancelled {
-                stream.send_reset(h2::Reason::CANCEL);
-                let carried = tokio::time::timeout(Duration::from_secs(10), carried);
-                assert_eq!(carried.await.unwrap().unwrap(), "the client left");
-            } else {
-                stream.send_data(Bytes::new(), true).unwrap();
-                assert_eq!(target.read(&mut got).await.unwrap(), 0);
-                drop(target);
-                assert_eq!(carried.await.unwrap(), BOTH_CLOSED);
+    /// A device that notes whether its target was told of an end.
+    struct Told(tokio::io::DuplexStream, Arc<AtomicBool>);
+
+    impl AsyncRead for Told {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for Told {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.1.store(true, Ordering::SeqCst);
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    enum Leaves {
+        ByCancelling,
+        ByClosing,
+    }
+
+    /// Whether the target of an upload over HTTP/2 is told that it is whole.
+    /// The client `ends` its stream or not, and leaves at once.
+    async fn is_told_of_the_end(ends: bool, leaves: Leaves) -> bool {
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let (device, mut target) = tokio::io::duplex(1024);
+        let (upgrades, mut opened) = tokio::sync::mpsc::unbounded_channel();
+        let service = hyper::service::service_fn(move |request: hyper::Request<_>| {
+            let _ = upgrades.send(hyper::upgrade::on(request));
+            let body = http_body_util::Empty::<Bytes>::new();
+            std::future::ready(Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                body,
+            )))
+        });
+        let server = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+        tokio::spawn(server.serve_connection(TokioIo::new(near), service));
+        let (mut requests, mut connection) = h2::client::handshake(far).await.unwrap();
+        let (close, mut closing) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = &mut connection => {}
+                _ = &mut closing => {
+                    // What was said before goes out first.
+                    let sent = &mut std::task::Context::from_waker(std::task::Waker::noop());
+                    let _ = Pin::new(&mut connection).poll(sent);
+                }
             }
+        });
+        let request = hyper::Request::connect("files.test:22").body(()).unwrap();
+        let (answer, mut stream) = requests.send_request(request, false).unwrap();
+        assert!(answer.await.unwrap().status().is_success());
+        let client = TokioIo::new(opened.recv().await.unwrap().await.unwrap());
+        let told = Arc::new(AtomicBool::new(false));
+        let mut device = Told(device, told.clone());
+        let carried = tokio::spawn(async move {
+            let client = Whole::new(client);
+            carry(client, &mut device, std::future::pending()).await.why
+        });
+        stream.send_data("half".into(), false).unwrap();
+        let mut got = [0; 4];
+        target.read_exact(&mut got).await.unwrap();
+        if ends {
+            stream.send_data(Bytes::new(), true).unwrap();
+        }
+        match leaves {
+            Leaves::ByCancelling => stream.send_reset(h2::Reason::CANCEL),
+            Leaves::ByClosing => close.send(()).unwrap(),
+        }
+        // An end for it, in either case.
+        let end = tokio::time::timeout(Duration::from_secs(10), target.read(&mut got));
+        assert_eq!(end.await.unwrap().unwrap(), 0);
+        carried.abort();
+        told.load(Ordering::SeqCst)
+    }
+
+    /// One that cancels its stream has not sent all, and the target must not be
+    /// told that it has.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_stream_of_http2_is_not_the_end_of_an_upload() {
+        for _ in 0..5 {
+            assert!(!is_told_of_the_end(false, Leaves::ByCancelling).await);
+        }
+    }
+
+    /// One that has ended its upload has sent all, however soon its connection
+    /// is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_upload_that_ended_is_whole_though_its_client_leaves() {
+        for _ in 0..20 {
+            assert!(is_told_of_the_end(true, Leaves::ByClosing).await);
+            assert!(!is_told_of_the_end(false, Leaves::ByClosing).await);
         }
     }
 

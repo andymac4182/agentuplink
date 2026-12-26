@@ -24,6 +24,7 @@ use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tunnel_connector::{CapsuleIo, Protocol};
 
+use carry::Whole;
 pub use carry::{Carried, carry};
 pub use request::{Asked, Form, asked, is_connect, name_device};
 
@@ -299,6 +300,7 @@ where
         let client = TokioIo::new(client);
         serve(match (form, protocol) {
             (Form::Capsules, Protocol::Tcp) => Client::new(CapsuleIo::new(client)),
+            (Form::Classic, _) if version == Version::HTTP_2 => Client::new(Whole::new(client)),
             // UDP is in capsules already, which the device reads itself.
             _ => Client::new(client),
         })
