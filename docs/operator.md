@@ -1879,6 +1879,31 @@ both refuse such a file and change nothing.
    Preserve signing keys, public trust and durable version fences.
 3. Start it again with the same configuration.
 
+**Take newer settings out before you go back.** An older relay, exit node or
+authority refuses to start on a setting that it does not know, and an older
+relay does not serve a customer whose stored settings hold one: its log says
+that they cannot be read. Without a setting the older version does what it did
+before that setting existed.
+
+1. While the newer relay still runs, take the settings below out of each file.
+   For a customer's file use the newer program's `tunnel-relay public update`.
+2. Check each file with the **older** programs: `tunnel-relay check-serve-config
+   --config PATH` and `tunnel-exit-node config check --config PATH`. They open
+   nothing, so they can run beside the newer ones.
+3. Install the older bundle and start it.
+
+<!-- settings-since: written by scripts/settings-since.py --write -->
+New since 69a34bf1:
+
+| File of the | Take out | What it does |
+| --- | --- | --- |
+| relay | `http_body_zstd_max_busy_percent` | Leave the bodies of new calls plain while this relay's threads are at least this busy, in percent, `1..=100`. |
+| relay | `max_waiting_calls` | Calls that may wait up to 2 seconds for one of the relay's own `max_pending_operations` places, `0..=8192`. |
+<!-- settings-since: end -->
+
+For any other version run `python3 scripts/settings-since.py COMMIT` in a
+checkout with its history.
+
 **Drain HTTP/3 links before switching bundles.** On a link with 127
 paused 64 KiB uploads, an older sending relay can use the last of its
 8 MiB body allowance on the next upload. A simultaneous response can then
