@@ -186,6 +186,8 @@ impl Operator {
         };
         let entry = self.entry(label).await?;
         suspended(&entry)?;
+        // They belong to this server's machine manager and would stay behind.
+        self.has_no_machines(label, entry.id).await?;
         if let Ok(rest) = (entry.updated_at + AT_REST - Utc::now()).to_std() {
             tokio::time::sleep(rest).await;
         }
@@ -591,8 +593,8 @@ impl Operator {
         }
     }
 
-    /// Nobody could see them after the tenant is gone, and they would go on
-    /// costing money.
+    /// Nobody could see them after the tenant is gone from here, and they would
+    /// go on costing money.
     async fn has_no_machines(&self, label: &str, tenant: Uuid) -> Result<(), String> {
         #[derive(Deserialize)]
         struct List {
@@ -618,7 +620,7 @@ impl Operator {
         }
         if left > 0 {
             return Err(format!(
-                "{label} still has {left} cloud machine(s). Resume it, let an admin of it delete them, and then suspend and remove it."
+                "{label} still has {left} cloud machine(s). Resume it, let an admin of it delete them, suspend it again and repeat this."
             ));
         }
         Ok(())

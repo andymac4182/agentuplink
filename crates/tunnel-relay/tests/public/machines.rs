@@ -463,8 +463,11 @@ async fn an_operator_leaves_no_machine_behind() {
     operator.remove("home").await.expect_err("it cannot tell");
     let list = json!({"machines": [{"state": "paused"}, {"state": "deleted"}], "cursor": 1});
     manager.answers(StatusCode::OK, list);
-    let refused = operator.remove("home").await.expect_err("one is left");
     // One in the list, and one that only the provider knows.
+    let refused = operator.remove("home").await.expect_err("one is left");
+    assert!(refused.contains("2 cloud machine"), "{refused}");
+    // They cannot go along to another server.
+    let refused = operator.export("home").await.expect_err("one is left");
     assert!(refused.contains("2 cloud machine"), "{refused}");
     // Nothing was begun.
     operator.resume("home").await.expect("resume");

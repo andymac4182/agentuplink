@@ -139,6 +139,8 @@ to the new shard's `secrets_dir` too, and register nothing new at the provider.
 - **Never on both.** `export` marks the customer as gone before it writes anything. The
   old shard then refuses `resume`, and closes every machine's session. What `import`
   adds stays suspended until `resume`.
+- **Cloud machines stay behind.** They belong to the old shard's machine manager, so
+  `export` refuses while the customer has any. Their work moves only by hand.
 - **The way back**, until the new shard has resumed: `public take-back` at the old
   shard, and `public suspend` and `remove` at the new one. Afterwards, a way back is a
   move in the other direction, and what happened in between moves with it.
