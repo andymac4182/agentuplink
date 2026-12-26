@@ -341,3 +341,64 @@ async fn check_carrier_credit(
         () = scenario => {}
     }
 }
+
+/// A device's data carrier over HTTP/3 or HTTP/2, both ends, and the task
+/// that serves the far one.
+pub(crate) async fn data_pair(
+    mode: ConnectionTransport,
+) -> (
+    crate::ClientWebSocket,
+    crate::ClientWebSocket,
+    tokio_util::task::AbortOnDropHandle<()>,
+) {
+    let (tls, mut transport) = credentials();
+    transport.transport = mode;
+    let (accepted, mut far) = tokio::sync::mpsc::channel(1);
+    let handler: tunnel_masque::Handler = Arc::new(move |incoming| {
+        let accepted = accepted.clone();
+        Box::pin(async move {
+            let socket = incoming.accept(MAX_FRAME_LEN).await.unwrap();
+            let _ = accepted.send(socket).await;
+            std::future::pending::<()>().await;
+        })
+    });
+    let (addr, driver) = if mode == ConnectionTransport::MasqueH2 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let local = listener.local_addr().unwrap();
+        let mut options = (*tls).clone();
+        options.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(options));
+        let driver = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let io = acceptor.accept(socket).await.unwrap();
+            let certificates = io.get_ref().1.peer_certificates().unwrap();
+            let identity = tunnel_identity::parse_leaf_identity(certificates).unwrap();
+            let _ = tunnel_masque::serve_h2(io, identity, local, handler, Box::new(())).await;
+        });
+        (local, driver)
+    } else {
+        let listener = Server::bind((Ipv4Addr::LOCALHOST, 0).into(), tls, 4).unwrap();
+        let local = listener.local_addr();
+        let driver = tokio::spawn(async move {
+            let _ = listener
+                .serve(handler, CancellationToken::new(), CancellationToken::new())
+                .await;
+        });
+        (local, driver)
+    };
+    let driver = tokio_util::task::AbortOnDropHandle::new(driver);
+    let control = Url::parse(&format!("wss://{addr}/v1/tunnel/control")).unwrap();
+    let near = open_socket_noting_refusal(
+        &crate::data_url_for(&control),
+        transport,
+        Some("synthetic"),
+        DATA_SUBPROTOCOL,
+        MAX_FRAME_LEN,
+        &CancellationToken::new(),
+        &mut crate::reach::Dial::default(),
+    )
+    .await
+    .unwrap();
+    let far = far.recv().await.expect("an accepted carrier");
+    (near, crate::ClientWebSocket::Masque(far), driver)
+}
