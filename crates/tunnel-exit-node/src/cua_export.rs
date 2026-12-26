@@ -56,6 +56,7 @@ use http::{Request, Response};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
+use tunnel_http_bridge::body::collect_limited;
 use tunnel_http_bridge::{ChannelBody, Profile};
 
 use tunnel_cua::capability::{
@@ -922,21 +923,6 @@ fn full(bytes: Bytes) -> HttpBody {
     http_body_util::Full::new(bytes)
         .map_err(|never| match never {})
         .boxed()
-}
-
-async fn collect_limited(body: ChannelBody, limit: u64) -> Result<Bytes, ()> {
-    let mut body = std::pin::pin!(body);
-    let mut out = Vec::new();
-    while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|_| ())?;
-        if let Ok(data) = frame.into_data() {
-            if (out.len() as u64).saturating_add(data.len() as u64) > limit {
-                return Err(());
-            }
-            out.extend_from_slice(&data);
-        }
-    }
-    Ok(Bytes::from(out))
 }
 
 #[cfg(test)]

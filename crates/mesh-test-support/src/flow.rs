@@ -12,10 +12,13 @@ pub async fn check_initial_credit(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // The sender's local send window is larger. Only the receiver's advertised
     // connection limit can block the very first byte on the third stream.
-    let half = vec![0x5a; window / 2];
-    for _ in 0..2 {
+    assert!(window >= 2);
+    let first_len = window.div_ceil(2);
+    let second_len = window - first_len;
+    let half = vec![0x5a; first_len];
+    for len in [first_len, second_len] {
         let mut stream = sender.open_uni().await?;
-        stream.write_all(&half).await?;
+        stream.write_all(&half[..len]).await?;
         stream.finish()?;
     }
     let mut tail = sender.open_uni().await?;
@@ -34,8 +37,45 @@ pub async fn check_initial_credit(
     }
     tail.finish()?;
     let mut second = receiver.accept_uni().await?;
-    assert_eq!(second.read_to_end(half.len()).await?, half);
+    assert_eq!(second.read_to_end(second_len).await?, half[..second_len]);
     let mut third = receiver.accept_uni().await?;
     assert_eq!(third.read_to_end(1).await?, b"!");
+    Ok(())
+}
+
+/// Leave data unread, then fill the remaining control allowance before
+/// reading anything. An extra byte must stall on each full data stream
+/// while the next stream can still write its entire share.
+pub async fn check_unread_streams(
+    sender: &quinn::Connection,
+    receiver: &quinn::Connection,
+    count: usize,
+    stream_bytes: usize,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut stalled = Vec::new();
+    let body = vec![0x5a; stream_bytes];
+    for _ in 0..count {
+        let (mut tx, rx) = sender.open_bi().await?;
+        tx.write_all(&body).await?;
+        if count > 1 {
+            let mut extra = std::pin::pin!(tx.write_all(b"!"));
+            let result = std::future::poll_fn(|cx| Poll::Ready(extra.as_mut().poll(cx))).await;
+            assert!(
+                result.is_pending(),
+                "one stream consumed sibling credit: {result:?}"
+            );
+        }
+        stalled.push((tx, rx));
+    }
+    // Three unidirectional streams model HTTP/3 control and QPACK.
+    for _ in 0..3 {
+        let mut tx = sender.open_uni().await?;
+        tx.write_all(&[0x33; 1024]).await?;
+        tx.finish()?;
+    }
+    for _ in 0..3 {
+        let mut rx = receiver.accept_uni().await?;
+        assert_eq!(rx.read_to_end(1024).await?, [0x33; 1024]);
+    }
     Ok(())
 }
