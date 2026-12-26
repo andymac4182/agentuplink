@@ -296,11 +296,20 @@ async fn paused_bulk(
         }
         let target = if step < 2 { 512 * 1024 } else { body.len() };
         for (stream, received) in &mut held {
+            let (start, mut reads) = (*received, 0);
             while *received < target {
                 let chunk = stream.recv_chunk().await?.ok_or("short bulk response")?;
                 let end = *received + chunk.len();
                 assert_eq!(chunk.as_bytes(), &body[*received..end]);
                 *received = end;
+                reads += 1;
+                // Much has arrived during the pause. A read for every packet
+                // would bring less than 12 KiB here.
+                assert!(
+                    start == 0 || reads != 8 || end - start >= 64 * 1024,
+                    "8 reads of waiting data brought {} bytes",
+                    end - start
+                );
             }
         }
         // Allow five injected round trips for advertised credit to fill.
