@@ -67,6 +67,19 @@ pub const HTTP_OPEN_SMALL_256_PENDING_OPERATIONS: usize = 512;
 /// above still leaves the other busy exit room.
 pub const HTTP_OPEN_SMALL_256_PENDING_PER_OWNER: usize = 256;
 
+/// How a relay picks an exit of a group.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExitGroups {
+    /// Every member in turn, wherever it is connected.
+    #[default]
+    Even,
+    /// The least busy member of this relay. A member of another relay takes
+    /// the call only when it is clearly less busy, and one that fails or
+    /// stays silent comes last.
+    LocalFirst,
+}
+
 /// The explicit relay configuration profile for one-RTT owner-local HTTP
 /// openings. Kept as a small enum so unknown spellings fail at the TOML
 /// boundary instead of silently selecting the standard profile.
@@ -119,6 +132,8 @@ pub struct RelayLimits {
     /// see [`caller_may_take`]. `None` follows the profile: on for `small-256`,
     /// off for 64 places, which stay as they were.
     pub share_exit_between_callers: Option<bool>,
+    /// Which exit of a group a call goes to.
+    pub exit_groups: ExitGroups,
     pub max_devices: usize,
     pub max_devices_per_user: usize,
     pub max_queue_messages: usize,
@@ -180,6 +195,7 @@ impl Default for RelayLimits {
             max_exit_wait: None,
             new_call_reserve: None,
             share_exit_between_callers: None,
+            exit_groups: ExitGroups::Even,
             max_devices: 1_024,
             max_devices_per_user: 16,
             max_queue_messages: 128,
@@ -1218,6 +1234,11 @@ pub struct ServeConfig {
     /// calls of many people.
     #[serde(default)]
     pub share_exit_between_callers: Option<bool>,
+    /// Which exit of a group a call goes to: `"even"`, all in turn wherever
+    /// they are, or `"local-first"`, one of this relay unless it is
+    /// overloaded beside another. Default `"even"`.
+    #[serde(default)]
+    pub exit_groups: ExitGroups,
     /// Bounded control/data queue slots per device session.
     #[serde(default = "default_max_queue_messages")]
     pub max_queue_messages: usize,
@@ -1777,6 +1798,7 @@ impl ServeConfig {
         limits.share_exit_between_callers = self
             .share_exit_between_callers
             .or(limits.share_exit_between_callers);
+        limits.exit_groups = self.exit_groups;
         limits.max_queue_messages = bounded(
             limits.max_queue_messages,
             defaults.max_queue_messages,
@@ -4067,6 +4089,21 @@ profiles = ["http-proxy-v1"]
         };
         config.apply_limits(&mut limits);
         assert_eq!(limits.permits_after_wait(), 88);
+    }
+
+    #[test]
+    fn exit_groups_take_turns_unless_the_owner_of_the_relay_says_otherwise() {
+        let read = |line: &str| ServeConfig::parse(&format!("{line}\n{}", valid_toml()));
+        for (line, expected) in [
+            ("", ExitGroups::Even),
+            ("exit_groups = \"even\"", ExitGroups::Even),
+            ("exit_groups = \"local-first\"", ExitGroups::LocalFirst),
+        ] {
+            let mut limits = RelayLimits::default();
+            read(line).unwrap().apply_limits(&mut limits);
+            assert_eq!(limits.exit_groups, expected, "{line}");
+        }
+        assert!(read("exit_groups = \"nearest\"").is_err());
     }
 
     #[test]
