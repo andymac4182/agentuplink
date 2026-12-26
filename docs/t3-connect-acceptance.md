@@ -234,7 +234,7 @@ processor are new there, so every line is run again on it.
 ## Run the check
 
 It needs what [`verify.mjs --cloudfront`](t3-connect.md#how-it-is-tested) needs,
-and `redis-server` in place of a running Redis. It takes about six minutes.
+and `redis-server` in place of a running Redis. It takes about seven minutes.
 
 ```sh
 cargo build --locked -p tunnel-relay -p tunnel-exit-node
@@ -253,13 +253,15 @@ a terminal that counts, and renews its sign-in every 55 minutes. Whatever closes
 stands still is written down with its time and opened again. It fails at the end if
 anything took longer than 60 seconds, or stood still without the app being told.
 
-The other parts are `use`, `machine`, `cloudfront`, `relay`, `redis`, `remove` and
-`reboot`, and run in that order. Every run joins two people and links their
+The other parts are `use`, `work`, `path`, `machine`, `cloudfront`, `relay`, `redis`,
+`remove` and `reboot`, and run in that order. Every run joins two people and links their
 machines first, which is lines 1, 2, 5, 7, 9 and 10.
 
 | Part | Lines | What it breaks |
 | --- | --- | --- |
 | `use` | 13, 14 | Nothing |
+| `work` | Part of 8: changed files, a diff, and a web server of the machine in the preview. No screen, and no turn with an agent | Nothing |
+| `path` | None: a linked machine moves [between byte streams and the HTTP proxy](t3-on-http-proxy.md) | Its own tenant's file, so not at a deployed relay |
 | `machine` | 18, 19, 20, 21 | Its own two machines |
 | `cloudfront` | 17 | Every connection between CloudFront and the relay |
 | `relay`, `redis`, `reboot` | 16, 23, 24 | What they say, for every tenant |
@@ -272,7 +274,7 @@ The same check goes to a deployed relay by its real address, and runs its two
 people and their two machines on your computer, a Mac or Linux, in a temporary
 directory. It needs a checkout of T3 Code with its dependencies, the Node that
 pins, `python3`, and the `tunnel-exit-node` of the relay's release. By itself it
-runs only `use` and `machine`, which nobody else at the relay notices.
+runs only `use`, `work` and `machine`, which nobody else at the relay notices.
 
 **It has a tenant of its own, `check`, which exists only for the run.** It refuses
 to run against any other, and stops when one of its people has a machine already.

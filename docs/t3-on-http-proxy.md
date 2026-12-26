@@ -162,5 +162,7 @@ pairing, two people, 50 MiB up, a conversation of 12 MB, a terminal, changed
 files and their diff, a web server of the machine in the preview, and every
 break in [the list](t3-connect-acceptance.md#when-things-break). A linked machine
 moved from each path to the other and back within 2 seconds each time, and the
-terminal went on. Not tried on it: an app's own screen, a turn with an agent, a
+terminal went on. That branch's contract lacks the operation for managed phones
+that the relay has, so the two steps of `verify.mjs` that compare contracts were
+left out. Not tried: an app's own screen, a turn with an agent, a
 real distance, and a deployed relay.
