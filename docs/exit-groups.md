@@ -151,7 +151,9 @@ In two of these runs with `even`, 24 and 165 calls were refused with
 `ADMISSION_LIMIT`. That is the limit of the relay that the calls enter, 128 at
 once, and not of an exit. It fills when something holds every call up. When
 Redis was stopped for 0.4 s, at 400 calls a second, 85 to 170 were refused
-with `even`, and 92 to 139 with earlier forms of `local-first`.
+with `even`, and 92 to 139 with `local-first`. With `max_pending_operations`
+at 512 or at 1,024, in one run each, none was refused, and those calls waited
+up to 0.9 s instead.
 
 With the relays further apart, no added work, the median for a group:
 
