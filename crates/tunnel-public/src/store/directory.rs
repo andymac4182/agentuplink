@@ -28,6 +28,15 @@ pub struct TenantEntry {
     /// connections do not ask again, so relays end them.
     #[serde(default)]
     pub put_out: u64,
+    /// The generation of the keys it came with from another server.  They are
+    /// in the state directory ([`crate::State::keep_key`]); those of other
+    /// generations are this server's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_key: Option<u32>,
+    /// When it was last written down for another server, which may serve it
+    /// since then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -100,7 +109,7 @@ impl Store {
         .await
     }
 
-    async fn scan(
+    pub(super) async fn scan(
         &self,
         pattern: &str,
         mut each: impl AsyncFnMut(Vec<String>) -> Result<(), StoreError>,

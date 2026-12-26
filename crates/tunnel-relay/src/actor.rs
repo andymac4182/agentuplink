@@ -74,7 +74,10 @@ use crate::{
     },
     wire::{self, WireError},
 };
+use admission_turns::AdmissionTurns;
 
+#[path = "actor_admission_turns.rs"]
+mod admission_turns;
 #[path = "actor_candidate_failure.rs"]
 mod candidate_failure;
 pub use candidate_failure::CandidateFailureReports;
@@ -445,14 +448,6 @@ const CONNECTION_HISTORY_EXHAUSTED: &str = "CONNECTION_HISTORY_EXHAUSTED";
 /// lease first, while the cursor advances only when a recheck is dispatched.
 const MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT: usize = 64;
 
-/// Upper bound on devices whose admission is asking Redis at once.  The
-/// others wait, first come first served, so when more join than Redis can
-/// take each waits longer, and no command runs into its deadline behind
-/// theirs (M6-C893).  Every call of an admission waits for at most two disk
-/// syncs, so 64 of them are more than 1,000 admissions a second with a disk
-/// that takes 10 ms.
-const MAX_ADMISSIONS_IN_FLIGHT: usize = 64;
-
 /// Nothing has been claimed for such a device, so it finds no owner in its way
 /// when it comes back.
 const DEVICE_LEFT: RelayError = RelayError::Overloaded("the device left while it waited");
@@ -460,15 +455,15 @@ const DEVICE_LEFT: RelayError = RelayError::Overloaded("the device left while it
 /// A device's turn to be admitted, or an error if it leaves or the relay stops
 /// before that. A relay that stops claims no owner for those still in line.
 async fn admission_turn<T>(
-    turns: Arc<tokio::sync::Semaphore>,
+    turns: Arc<AdmissionTurns>,
     response: &mut oneshot::Sender<T>,
     shutdown: &CancellationToken,
-) -> Result<tokio::sync::OwnedSemaphorePermit, RelayError> {
+) -> Result<admission_turns::Turn, RelayError> {
     tokio::select! {
         biased;
         () = shutdown.cancelled() => Err(RelayError::Shutdown),
         () = response.closed() => Err(DEVICE_LEFT),
-        turn = turns.acquire_owned() => turn.map_err(|_| RelayError::Shutdown),
+        turn = turns.take() => Ok(turn),
     }
 }
 
@@ -1333,9 +1328,12 @@ impl Drop for AbortUnlessExited<'_> {
 }
 
 impl SupervisedTask {
-    fn spawn(future: impl Future<Output = ()> + Send + 'static) -> Self {
+    fn spawn(
+        runtime: &tokio::runtime::Handle,
+        future: impl Future<Output = ()> + Send + 'static,
+    ) -> Self {
         let exited = CancellationToken::new();
-        let task = tokio::spawn(SignalledOnExit {
+        let task = runtime.spawn(SignalledOnExit {
             future: Box::pin(future),
             _exit: ExitSignal(exited.clone()),
         });
@@ -2602,7 +2600,9 @@ impl CleanupWorker {
     #[cfg(test)]
     fn spawn(catalog: SharedCatalog) -> Self {
         let (backlog, drain) = OwnerBacklog::new(CLEANUP_QUEUE_CAPACITY);
-        let mut worker = Self::spawn_with_backlog(catalog, backlog, Arc::new(Notify::new()));
+        let runtime = tokio::runtime::Handle::current();
+        let mut worker =
+            Self::spawn_with_backlog(&runtime, catalog, backlog, Arc::new(Notify::new()));
         if let Some(dispatcher) = worker.dispatcher.as_mut() {
             dispatcher.test_backlog_drain = Some(Arc::new(drain));
         }
@@ -2613,6 +2613,7 @@ impl CleanupWorker {
     /// kept, so the actor refills the queue as soon as it has room rather
     /// than once per tick (task row M6-C186).
     fn spawn_with_backlog(
+        runtime: &tokio::runtime::Handle,
         catalog: SharedCatalog,
         backlog: OwnerBacklog,
         backlog_notify: Arc<Notify>,
@@ -2624,7 +2625,7 @@ impl CleanupWorker {
         let worker_backlog = backlog.clone();
         let worker_notify = backlog_notify.clone();
         let retry_cap = backlog.bound.cap.load(Ordering::Acquire);
-        let task = tokio::spawn(async move {
+        let task = runtime.spawn(async move {
             let mut retry = OwnerReleaseRetry::new(retry_cap);
             loop {
                 let item = if retry.is_empty() {
@@ -6179,7 +6180,12 @@ impl RelayHandle {
         let (owner_backlog, owner_backlog_drain) =
             OwnerBacklog::new(options.limits.max_devices.max(CLEANUP_QUEUE_CAPACITY));
         let owner_backlog_notify = Arc::new(Notify::new());
+        let runtime = options
+            .session_runtime
+            .clone()
+            .unwrap_or_else(tokio::runtime::Handle::current);
         let cleanup = CleanupWorker::spawn_with_backlog(
+            &runtime,
             catalog.clone(),
             owner_backlog.clone(),
             owner_backlog_notify.clone(),
@@ -6262,7 +6268,7 @@ impl RelayHandle {
             idle_rechecks: Arc::new(tokio::sync::Semaphore::new(
                 idle_identity::RECHECKS_IN_FLIGHT,
             )),
-            admission_turns: Arc::new(tokio::sync::Semaphore::new(MAX_ADMISSIONS_IN_FLIGHT)),
+            admission_turns: Arc::default(),
             maintenance_cursor: None,
             pause_watch: Default::default(),
             device_watch: Default::default(),
@@ -6310,7 +6316,7 @@ impl RelayHandle {
             stranded_claims,
             completion: actor_completion_on_drop,
         };
-        handle.actor_task = Some(SupervisedTask::spawn(async move {
+        handle.actor_task = Some(SupervisedTask::spawn(&runtime, async move {
             // Bound so that, whenever this task is dropped, the actor goes
             // first (bequeathing its cleanup state), then the release that
             // inherits it, then the completion record: locals drop in
@@ -6339,7 +6345,7 @@ impl RelayHandle {
         let ticker_tx = handle.tx.clone();
         let ticker_tick_pending = maintenance_tick_pending;
         let maintenance_shared_cancel = maintenance_cancel.clone();
-        handle.maintenance_task = Some(SupervisedTask::spawn(async move {
+        handle.maintenance_task = Some(SupervisedTask::spawn(&runtime, async move {
             let completion = maintenance_completion_on_drop;
             let failed = AssertUnwindSafe(async move {
                 let mut interval = tokio::time::interval(MAINTENANCE_TICK);
@@ -7660,8 +7666,8 @@ struct RelayActor {
     maintenance_in_flight: usize,
     /// [`idle_identity::RECHECKS_IN_FLIGHT`] turns.
     idle_rechecks: Arc<tokio::sync::Semaphore>,
-    /// [`MAX_ADMISSIONS_IN_FLIGHT`] turns.
-    admission_turns: Arc<tokio::sync::Semaphore>,
+    /// The line of devices that wait to ask Redis.
+    admission_turns: Arc<AdmissionTurns>,
     /// Bounded relay-local latches for rotation deadlines that caused a
     /// fail-closed session removal.  These survive owner/session cleanup so a
     /// diagnostic reader cannot confuse an absent session with an unobserved
@@ -25464,6 +25470,8 @@ pub struct ListenerSocketOptions {
     pub device_masque: bool,
     /// The relay's HTTP/3 MASQUE sender. The exit chooses its own.
     pub device_masque_congestion: tunnel_protocol::congestion::MasqueCongestion,
+    /// Lets devices over HTTP/3 hear at once that this relay has restarted.
+    pub device_masque_restart: Option<tunnel_masque::RestartSecret>,
     /// Require a pinned CloudFront TLS peer and authenticate the viewer
     /// certificate on every device WebSocket request.
     pub cloudfront: Option<crate::CloudFrontOptions>,
@@ -25792,7 +25800,7 @@ impl Relay {
         // listener task. The boot-fence startup path owns failure cleanup.
         let masque_server = match &listeners {
             PublicListeners::Sockets { device_tls, .. } if listener_options.device_masque => Some(
-                tunnel_masque::Server::bind_with_profile(
+                tunnel_masque::Server::bind_after_restart(
                     device_addr,
                     device_tls.clone(),
                     listener_options.device.capacity.max_connections,
@@ -25804,6 +25812,7 @@ impl Relay {
                         },
                         congestion: listener_options.device_masque_congestion,
                     },
+                    listener_options.device_masque_restart.as_ref(),
                 )
                 .map_err(|error| {
                     cancel.cancel();
@@ -27100,7 +27109,7 @@ mod stream_identity_tests {
             idle_rechecks: Arc::new(tokio::sync::Semaphore::new(
                 super::idle_identity::RECHECKS_IN_FLIGHT,
             )),
-            admission_turns: Arc::new(tokio::sync::Semaphore::new(super::MAX_ADMISSIONS_IN_FLIGHT)),
+            admission_turns: Arc::default(),
             maintenance_cursor: None,
             pause_watch: Default::default(),
             device_watch: Default::default(),
