@@ -33,7 +33,8 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower::ServiceExt;
 use tunnel_catalog::{AddressAccess, RedisCatalog};
 use tunnel_connector::{TICKET_HEADER, Ticket};
-use tunnel_identity::{OnKeyProven, rush::HANDSHAKES};
+use tunnel_identity::OnKeyProven;
+use tunnel_rush::HANDSHAKES;
 use zeroize::Zeroizing;
 
 use crate::{

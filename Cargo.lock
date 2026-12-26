@@ -4098,8 +4098,6 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 [[package]]
 name = "tungstenite"
 version = "0.29.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c01152af293afb9c7c2a57e4b559c5620b421f6d133261c60dd2d0cdb38e6b8"
 dependencies = [
  "bytes",
  "data-encoding",
@@ -4498,7 +4496,6 @@ dependencies = [
  "rustls-webpki",
  "sha2",
  "thiserror 2.0.21",
- "tokio",
  "x509-parser",
 ]
 
@@ -4524,6 +4521,7 @@ dependencies = [
  "tokio-util",
  "tunnel-identity",
  "tunnel-protocol",
+ "tunnel-rush",
 ]
 
 [[package]]
@@ -4631,6 +4629,7 @@ dependencies = [
  "tunnel-http-bridge",
  "tunnel-http-forward",
  "tunnel-identity",
+ "tunnel-rush",
  "url",
  "uuid",
  "webauthn-rs",
@@ -4703,6 +4702,13 @@ dependencies = [
  "winapi-util",
  "x509-parser",
  "zeroize",
+]
+
+[[package]]
+name = "tunnel-rush"
+version = "0.1.0"
+dependencies = [
+ "tokio",
 ]
 
 [[package]]
@@ -4822,6 +4828,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tunnel-identity",
+ "tunnel-rush",
 ]
 
 [[package]]
