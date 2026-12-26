@@ -18,8 +18,8 @@ use tokio::{
 };
 use tunnel_catalog::{
     ApprovedJwk, Catalog, CatalogFixture, FixtureDevice, GrantSpec, MembershipRecord,
-    MembershipRole, MemoryCatalog, OidcConfig, OidcVerifier, PermissionSet, PrincipalIdentity,
-    ServiceSpec, TenantRecord, UserRecord,
+    MembershipRole, MemoryCatalog, OidcConfig, OidcKeyPublisher, OidcVerifier, PermissionSet,
+    PrincipalIdentity, ServiceSpec, TenantRecord, UserRecord,
 };
 use uuid::Uuid;
 
@@ -50,6 +50,7 @@ struct Claims<'a> {
 
 /// One relay whose exit has a few request slots, all held by the test.
 pub(super) struct Stage {
+    pub(super) state: HttpState,
     pub(super) handle: RelayHandle,
     pub(super) limits: RelayLimits,
     pub(super) signer: Signer,
@@ -120,7 +121,7 @@ impl Stage {
         });
         let router = axum::Router::new()
             .fallback(super::forward::http_proxy_route)
-            .with_state(state);
+            .with_state(state.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
         tokio::spawn(async move {
@@ -139,6 +140,7 @@ impl Stage {
             );
         }
         Self {
+            state,
             handle,
             limits,
             signer,
@@ -239,37 +241,52 @@ impl Stage {
     }
 }
 
-/// Signs tokens that one verifier accepts.
-pub(super) struct Signer(KeyPair);
+/// Signs tokens that one verifier accepts until its key is withdrawn.
+pub(super) struct Signer {
+    key: EncodingKey,
+    keys: OidcKeyPublisher,
+}
 
 impl Signer {
     fn new() -> (Arc<OidcVerifier>, Self) {
-        let key = KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("signing key");
-        let approved =
-            ApprovedJwk::from_ed25519_der(KID, key.public_key_raw()).expect("approved key");
+        let (key, approved) = rsa_key(KID);
         let config =
             OidcConfig::new(ISSUER, [AUDIENCE.to_owned()], vec![approved]).expect("config");
-        let verifier = OidcVerifier::new(config).expect("verifier");
-        (Arc::new(verifier), Self(key))
+        let (verifier, keys) =
+            OidcVerifier::new_refreshable(config, Duration::from_secs(600)).expect("verifier");
+        (Arc::new(verifier), Self { key, keys })
     }
 
     fn bearer(&self, subject: &str) -> String {
-        let mut header = Header::new(Algorithm::EdDSA);
+        self.bearer_for(subject, 300)
+    }
+
+    fn bearer_for(&self, subject: &str, seconds: i64) -> String {
+        let mut header = Header::new(Algorithm::RS256);
         header.kid = Some(KID.to_owned());
-        let token = encode(
-            &header,
-            &Claims {
-                iss: ISSUER,
-                sub: subject,
-                aud: AUDIENCE,
-                exp: Utc::now().timestamp() + 300,
-                scope: crate::HTTP_FORWARD_OPERATION,
-            },
-            &EncodingKey::from_ed_der(self.0.serialized_der()),
-        )
-        .expect("synthetic token");
+        let claims = Claims {
+            iss: ISSUER,
+            sub: subject,
+            aud: AUDIENCE,
+            exp: Utc::now().timestamp() + seconds,
+            scope: crate::HTTP_FORWARD_OPERATION,
+        };
+        let token = encode(&header, &claims, &self.key).expect("synthetic token");
         format!("Bearer {token}")
     }
+
+    fn withdraw_key(&self) {
+        let (_, other) = rsa_key("exit-wait-next");
+        self.keys.replace(vec![other]).expect("another key");
+    }
+}
+
+fn rsa_key(kid: &str) -> (EncodingKey, ApprovedJwk) {
+    let key = KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, rcgen::RsaKeySize::_2048)
+        .expect("signing key");
+    let private = EncodingKey::from_rsa_pem(key.serialize_pem().as_bytes()).expect("RSA key");
+    let approved = ApprovedJwk::from_rsa_pem(kid, key.public_key_pem().as_bytes());
+    (private, approved.expect("approved key"))
 }
 
 pub(super) fn identity() -> (Arc<OidcVerifier>, String) {
@@ -453,6 +470,144 @@ async fn a_grant_withdrawn_during_the_wait_stops_the_call() {
     stage
         .assert_nothing_is_held(&[(WaitOutcome::AccessWithdrawn, 1)])
         .await;
+}
+
+/// A call that waited runs only on a token that still counts then.
+#[tokio::test]
+async fn a_key_withdrawn_while_a_call_waits_for_an_exit_stops_the_call() {
+    let mut stage = Stage::start(4, Duration::from_secs(5)).await;
+    let call = stage.waiting(1).await.remove(0);
+    stage.signer.withdraw_key();
+    stage.held.clear();
+    let (status, body) = call.await.expect("an answer");
+    assert_eq!(status, 401, "{body}");
+    stage
+        .assert_nothing_is_held(&[(WaitOutcome::AccessWithdrawn, 1)])
+        .await;
+}
+
+#[tokio::test]
+async fn a_token_is_checked_again_after_the_wait_for_a_full_relay() {
+    #[derive(Clone, Copy, Debug)]
+    enum Meanwhile {
+        Nothing,
+        KeyWithdrawn,
+        TokenExpired,
+    }
+    for meanwhile in [
+        Meanwhile::Nothing,
+        Meanwhile::KeyWithdrawn,
+        Meanwhile::TokenExpired,
+    ] {
+        let mut stage = Stage::start(4, Duration::from_secs(5)).await;
+        stage.held.clear();
+        let all = Arc::clone(&stage.admission)
+            .try_acquire_many_owned(8)
+            .expect("every permit");
+        let mut authorization = stage.authorization.clone();
+        if matches!(meanwhile, Meanwhile::TokenExpired) {
+            // Tokens end on a whole second, so start with one.
+            let into = Utc::now().timestamp_subsec_millis().min(999);
+            tokio::time::sleep(Duration::from_millis(u64::from(1_010 - into))).await;
+            authorization = stage.signer.bearer_for(SUBJECT, 1);
+        }
+        let ends = Instant::now() + Duration::from_secs(1);
+        let socket = stage.connect_as(&authorization, stage.device, stage.service);
+        let call = tokio::spawn(read(socket.await));
+        timeout(BUDGET, async {
+            while stage.diagnostics.call_waits().totals().current != 1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the call waits");
+        match meanwhile {
+            Meanwhile::Nothing => {}
+            Meanwhile::KeyWithdrawn => stage.signer.withdraw_key(),
+            Meanwhile::TokenExpired => tokio::time::sleep_until(ends).await,
+        }
+        drop(all);
+        let (status, body) = call.await.expect("an answer");
+        // No exit is connected, which only a call that may run finds out.
+        let expected = match meanwhile {
+            Meanwhile::Nothing => 503,
+            Meanwhile::KeyWithdrawn | Meanwhile::TokenExpired => 401,
+        };
+        assert_eq!(status, expected, "{meanwhile:?}: {body}");
+        assert_eq!(body["execution"], "not_dispatched", "{meanwhile:?}: {body}");
+        stage.assert_nothing_is_held(&[]).await;
+    }
+}
+
+/// The newest call of the caller with the most gives way to another caller,
+/// and is told the same as a call that finds the line full.
+#[tokio::test]
+async fn a_call_that_gives_way_is_refused_like_one_at_a_full_line() {
+    let mut stage = Stage::with_limits(RelayLimits {
+        max_pending_operations: 8,
+        max_pending_operations_per_owner: 8,
+        max_waiting_calls: 3,
+        ..RelayLimits::default()
+    })
+    .await;
+    stage.held.clear();
+    let all = Arc::clone(&stage.admission)
+        .try_acquire_many_owned(8)
+        .expect("every permit");
+    let waits = |stage: &Stage| stage.diagnostics.call_waits().totals();
+    let mut calls = Vec::new();
+    for waiting in 1..=3 {
+        calls.push(stage.call().await);
+        while waits(&stage).current != waiting {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+    let at_a_full_line = stage.call().await.await.expect("an answer");
+    let other = stage.signer.bearer("another-caller");
+    let other = stage.connect_as(&other, stage.device, stage.service).await;
+    let gave_way = calls.pop().expect("the newest call");
+    let gave_way = gave_way.await.expect("an answer");
+    assert_refused(&gave_way, 429, "ADMISSION_LIMIT", "");
+    assert_eq!(gave_way.1["retryable"], true);
+    assert!(gave_way.1["retry_after_ms"].as_u64() > Some(0));
+    assert_eq!(gave_way, at_a_full_line);
+    assert_eq!(waits(&stage).current, 3);
+    drop(all);
+    for call in calls {
+        let reply = call.await.expect("an answer");
+        assert_refused(&reply, 503, "DEVICE_OFFLINE", "");
+    }
+    // It had its turn, and only then is found to be unknown.
+    let (status, body) = read(other).await;
+    assert_eq!(status, 401, "{body}");
+    stage.assert_nothing_is_held(&[]).await;
+}
+
+/// Each route asks before the wait whether the relay is in its group. A relay
+/// that left the group during the wait must not pass the call on.
+#[tokio::test]
+async fn a_relay_that_left_its_group_during_the_wait_passes_no_call_on() {
+    let mut stage = Stage::start(4, Duration::from_secs(5)).await;
+    stage.held.clear();
+    let peer = super::device_proof::tests::unready_peer(Arc::clone(&stage.catalog));
+    let state = HttpState {
+        peer: Some(peer),
+        ..stage.state.clone()
+    };
+    let oidc = state.oidc.clone().expect("the verifier");
+    let all = Arc::clone(&stage.admission)
+        .try_acquire_many_owned(8)
+        .expect("every permit");
+    let freed = async {
+        while stage.diagnostics.call_waits().totals().current != 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        drop(all);
+    };
+    let (entered, ()) = tokio::join!(state.enter(&oidc, &stage.authorization), freed);
+    assert!(matches!(entered, Err(super::NotEntered::Unready)));
+    drop(entered);
+    stage.assert_nothing_is_held(&[]).await;
 }
 
 /// The settings of a service are read again after the wait, as its grant is.

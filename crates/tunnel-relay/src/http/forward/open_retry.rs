@@ -22,7 +22,7 @@ use tokio::time::{Instant, sleep, timeout_at};
 
 use super::super::exit_node_group::select_device;
 use super::*;
-use crate::peer_runtime::PeerExchange;
+use crate::peer_runtime::{ForwardHints, PeerExchange};
 use crate::routing::{MAX_MOVE_WAIT, OwnerRoutingError, Whereabouts};
 use tunnel_catalog::OwnerToken;
 
@@ -222,7 +222,10 @@ pub(super) async fn open_exchange(
         bearer_token,
         request_id.clone(),
         fault.diagnostic(),
-        ask_body_zstd.asks(),
+        ForwardHints {
+            body_zstd: ask_body_zstd.asks(),
+            opening,
+        },
     );
     let exchange = match tokio::time::timeout_at(answer_by, open).await {
         Ok(Ok(exchange)) => exchange,

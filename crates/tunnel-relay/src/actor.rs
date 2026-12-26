@@ -4702,7 +4702,30 @@ impl M2Stream {
 pub(crate) struct StreamOpenRefusalState {
     open: std::sync::OnceLock<&'static str>,
     terminal: std::sync::OnceLock<StreamTerminalCause>,
-    refused: tokio::sync::Notify,
+    /// Request bytes went ahead of an OPENED that has yet to come, so a
+    /// refusal can still arrive after the reset of those bytes.  True while
+    /// an [`UndecidedOpen`] lives.
+    undecided: AtomicBool,
+    /// When every wait for a word about a RESET ends, whoever waits.
+    grace: std::sync::OnceLock<tokio::time::Instant>,
+    decided: tokio::sync::Notify,
+}
+
+/// Held by a stream whose request left ahead of its OPENED.  Dropped at the
+/// OPENED, and with the stream.
+pub(crate) struct UndecidedOpen(StreamOpenRefusal);
+
+impl UndecidedOpen {
+    pub(crate) fn new(refusal: &StreamOpenRefusal) -> Self {
+        refusal.undecided.store(true, Ordering::Release);
+        Self(Arc::clone(refusal))
+    }
+}
+
+impl Drop for UndecidedOpen {
+    fn drop(&mut self) {
+        self.0.decide();
+    }
 }
 
 impl StreamOpenRefusalState {
@@ -4715,20 +4738,52 @@ impl StreamOpenRefusalState {
 
     pub(crate) fn set(&self, code: &'static str) -> Result<(), &'static str> {
         self.open.set(code)?;
-        self.refused.notify_waiters();
+        self.decide();
         Ok(())
     }
 
-    /// Wait a bounded time for a refusal still in flight on the control
-    /// socket. The exit resets held early DATA on the other socket, and
-    /// that reset can arrive first.
-    pub(crate) async fn wait(&self, grace: Duration) -> Option<&'static str> {
-        let refused = self.refused.notified();
-        tokio::pin!(refused);
-        // Register before the check, so a refusal between them is not lost.
-        refused.as_mut().enable();
-        if self.open.get().is_none() {
-            let _ = tokio::time::timeout(grace, refused).await;
+    fn decide(&self) {
+        self.undecided.store(false, Ordering::Release);
+        self.decided.notify_waiters();
+    }
+
+    /// The one deadline of every wait for a word about this stream's RESET.
+    /// The first to ask starts it.
+    pub(crate) fn grace_ends(&self) -> tokio::time::Instant {
+        *self
+            .grace
+            .get_or_init(|| tokio::time::Instant::now() + crate::http::forward::RESULT_STATUS_GRACE)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_undecided(&self) -> bool {
+        self.undecided.load(Ordering::Acquire)
+    }
+
+    /// Resolves once this OPEN has been refused.
+    pub(crate) async fn refused(&self) {
+        loop {
+            let decided = self.decided.notified();
+            tokio::pin!(decided);
+            decided.as_mut().enable();
+            if self.open.get().is_some() {
+                return;
+            }
+            decided.await;
+        }
+    }
+
+    /// Wait for a refusal still in flight on the control socket. The exit
+    /// resets held early DATA on the other socket, and that reset can arrive
+    /// first. There is nothing to wait for unless request bytes went ahead
+    /// of an OPENED that has yet to come.
+    pub(crate) async fn wait(&self) -> Option<&'static str> {
+        let decided = self.decided.notified();
+        tokio::pin!(decided);
+        // Register before the check, so a decision between them is not lost.
+        decided.as_mut().enable();
+        if self.undecided.load(Ordering::Acquire) {
+            let _ = tokio::time::timeout_at(self.grace_ends(), decided).await;
         }
         self.open.get().copied()
     }
@@ -6936,7 +6991,7 @@ impl RelayHandle {
     ) -> Result<HttpStreamRegistration, RelayError> {
         let (mut request_id, opening) = match route {
             HttpRoute::Local(kind) => (None, kind),
-            HttpRoute::Forwarded(id) => (Some(id), HttpOpening::Ordinary),
+            HttpRoute::Forwarded(id, kind) => (Some(id), kind),
         };
         let mut expected = None;
         let mut wait_deadline = None;
@@ -10784,12 +10839,11 @@ impl RelayActor {
                 tunnel_protocol::HTTP_BODY_ZSTD_V1.to_owned(),
             );
         }
-        // Only an eligible owner-local proxy request can consume a slot.
+        // Only a request whose shape is known, here or from the ingress relay
+        // that forwarded it, can consume a slot.
         // The permit never authorizes bytes. The catalog must still answer
         // the exact context below before the writer is allowed to run.
-        let reserved = if let StreamAdmissionReply::Http { opening, .. } = &response
-            && request_id.is_none()
-        {
+        let reserved = if let StreamAdmissionReply::Http { opening, .. } = &response {
             session.reserve_http_open(&mut open, *opening, &digest, grant.revision)
         } else {
             None
@@ -10899,6 +10953,7 @@ impl RelayActor {
                 operation,
             );
             state.reserved_open = reserved.as_ref().map(|(_, _, shape)| *shape);
+            state.undecided = reserved.as_ref().map(|_| UndecidedOpen::new(&open_refusal));
             state.wide_credit = wide_credit;
             (Some(state), Some(watchers))
         } else {
@@ -18825,6 +18880,9 @@ impl RelayActor {
                         && stream.open_message_id == opened.reply_to
                     {
                         let newly_admitted = stream.admission.apply(AdmissionEvent::Admitted);
+                        if let Some(http) = &mut stream.http {
+                            http.undecided = None;
+                        }
                         if newly_admitted && stream.reserved_http() && !detached {
                             self.retry_pending_echo_records(&key, opened.stream_id);
                         }
@@ -21329,7 +21387,13 @@ impl RelayActor {
                     .discarding_data();
             let charged_input = !held.data_omitted()
                 && !dropping_data
-                && reserve_m2_inbound_bytes(&queue_budget, stream, frame.kind, input_bytes);
+                && (reserve_m2_inbound_bytes(&queue_budget, stream, frame.kind, input_bytes)
+                    // The ACK that an answer carries can free the room that
+                    // the answer needs.
+                    || (frame.kind == FrameKind::Data
+                        && stream.http.is_some()
+                        && release_acknowledged(&queue_budget, stream, frame.ack)
+                        && reserve_m2_bytes(&queue_budget, stream, input_bytes)));
             if !charged_input && (frame.kind != FrameKind::Data || held.omit_data().is_err()) {
                 invalid = true;
                 break 'data;
@@ -24767,6 +24831,29 @@ fn release_m2_bytes(budget: &QueueBudget, stream: &mut M2Stream, bytes: usize) {
     let released = bytes.min(stream.budget_bytes);
     stream.budget_bytes = stream.budget_bytes.saturating_sub(released);
     budget.release(released);
+}
+
+/// Let go of the retained request bytes that `ack` covers, as an ACK frame of
+/// its own before this frame would have. Says whether that freed any. An ACK
+/// beyond what was sent changes nothing here; the frame it came in is refused.
+fn release_acknowledged(budget: &QueueBudget, stream: &mut M2Stream, ack: u64) -> bool {
+    let retained = |stream: &M2Stream| {
+        stream
+            .sequence
+            .direction(Direction::RelayToConnector)
+            .replay_bytes()
+    };
+    let before = retained(stream);
+    if stream
+        .sequence
+        .apply_ack(Direction::RelayToConnector, ack)
+        .is_err()
+    {
+        return false;
+    }
+    let freed = before.saturating_sub(retained(stream));
+    release_m2_bytes(budget, stream, freed);
+    freed > 0
 }
 
 /// Send a registration result and return the admitted value when its caller
