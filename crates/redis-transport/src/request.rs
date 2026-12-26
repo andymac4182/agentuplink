@@ -268,6 +268,10 @@ pub struct Request {
     /// Where the last command begins, and its arguments so far.
     head: usize,
     arguments: usize,
+    /// Where its commands may run by their names, and whether that takes a
+    /// look at their arguments too.
+    place: Place,
+    look: bool,
 }
 
 /// Where a command may run.
@@ -293,9 +297,11 @@ impl Request {
             caller: Some(Caller::take()),
             head: 0,
             arguments: 0,
+            place: Place::Shared,
+            look: false,
         };
-        request.begin();
-        request.arg(name)
+        request.begin(name);
+        request
     }
 
     /// One more command after this one.  Nobody else's comes in between, but
@@ -303,8 +309,8 @@ impl Request {
     #[must_use]
     pub fn and(mut self, name: &str) -> Self {
         self.finish();
-        self.begin();
-        self.arg(name)
+        self.begin(name);
+        self
     }
 
     /// The same command with one more argument.
@@ -338,7 +344,11 @@ impl Request {
         self.caller.as_mut()?.parcel_mut()
     }
 
-    fn begin(&mut self) {
+    fn begin(&mut self, name: &str) {
+        match place_by_name(name.as_bytes()) {
+            Some(place) => self.place = self.place.max(place),
+            None => self.look = true,
+        }
         self.arguments = 0;
         let mut head = 0;
         if let Some(parcel) = self.parcel() {
@@ -348,6 +358,7 @@ impl Request {
             parcel.commands = if head == 0 { 1 } else { parcel.commands + 1 };
         }
         self.head = head;
+        self.push(name.as_bytes());
     }
 
     fn push(&mut self, argument: &[u8]) {
@@ -419,6 +430,9 @@ impl Request {
     /// tests compare the names here with what a Redis says of itself.
     #[must_use]
     pub fn place(&self) -> Place {
+        if !self.look {
+            return self.place;
+        }
         let parcel = self
             .caller
             .as_ref()
@@ -481,6 +495,19 @@ impl<'a> Iterator for Arguments<'a> {
         };
         self.0 = &self.0[digits(argument.len()) + argument.len() + 5..];
         Some(argument)
+    }
+}
+
+/// Where a command may run whatever its arguments are.  `None` if they matter.
+#[inline]
+fn place_by_name(name: &[u8]) -> Option<Place> {
+    // The most common ones need no more than this.
+    let first = name.first().map_or(b'_', u8::to_ascii_lowercase);
+    match (first, name.len()) {
+        (b'e', 5..) | (b'f' | b'g' | b'i' | b'l' | b't' | b'z', _) => Some(Place::Shared),
+        (b'h' | b'm', ..=4) | (b's', ..=3) => Some(Place::Shared),
+        (b'c' | b's' | b'x', 5..) => None,
+        _ => Some(place_of(std::iter::once(name))),
     }
 }
 
@@ -665,6 +692,15 @@ mod tests {
         let request = |words: &[&str]| Request::new(words[0]).args(&words[1..]);
         for (words, expected) in [
             (&["get", "k"][..], Place::Shared),
+            (&["EXEC"], Place::Leased),
+            (&["mulTI"], Place::Leased),
+            (&["monitor"], Place::Refused),
+            (&["discard"], Place::Leased),
+            (&["Quit"], Place::Refused),
+            (&["reset"], Place::Refused),
+            (&["ssubscribe", "x"], Place::Refused),
+            (&["sync"], Place::Refused),
+            (&["set", "k", "v"], Place::Shared),
             (&["EVALSHA", "h", "0"], Place::Shared),
             (
                 &["xRead", "COUNT", "1", "STREAMS", "block", "0"],
@@ -694,6 +730,8 @@ mod tests {
             (&[""], Place::Shared),
         ] {
             assert_eq!(request(words).place(), expected, "{words:?}");
+            let slow = place_of(words.iter().map(|word| word.as_bytes()));
+            assert_eq!(slow, expected, "{words:?}");
             // Hidden between harmless ones it is still seen.
             let between = request(&["GET", "k"]).and(words[0]).args(&words[1..]);
             assert_eq!(between.place(), expected, "{words:?} last");

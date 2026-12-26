@@ -1447,11 +1447,13 @@ async fn a_refusal_is_told_without_waiting_for_a_goaway() -> TestResult {
         let pins = ApprovedPeerPins::new([spki_sha256_from_der(&server_leaf.der)?])?;
         let client = PeerClient::new(client_endpoint, pins, limits())?;
         let connection = client.connect(destination).await?;
-        let mut stream = connection.open(request()).await?;
+        // The refusal can be there before the request is known to be sent.
+        let opened = connection.open(request()).await;
         timeout(CASE_TIMEOUT, refusals.wait_for(|refused| *refused == 1)).await??;
         // Time for the refusal to get here.  It is only to be told now.
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let answer = timeout(Duration::from_millis(30), stream.recv_response())
+        let answer = async { opened?.recv_response().await };
+        let answer = timeout(Duration::from_millis(30), answer)
             .await
             .map_err(|_| format!("{goaway:?}: a known refusal became a timeout"))?;
         match (goaway, answer) {
@@ -1459,11 +1461,10 @@ async fn a_refusal_is_told_without_waiting_for_a_goaway() -> TestResult {
             | (GoAwayFrame::Lost | GoAwayFrame::Late, Err(PeerTransportError::Capacity)) => {}
             (_, answer) => return Err(format!("{goaway:?}: {answer:?}").into()),
         }
-        drop(stream);
         if matches!(goaway, GoAwayFrame::Lost) {
             // The connection is as good as before.
-            let mut again = connection.open(request()).await?;
-            let answer = timeout(CASE_TIMEOUT, again.recv_response()).await?;
+            let again = async { connection.open(request()).await?.recv_response().await };
+            let answer = timeout(CASE_TIMEOUT, again).await?;
             assert!(
                 matches!(answer, Err(PeerTransportError::Capacity)),
                 "{answer:?}"

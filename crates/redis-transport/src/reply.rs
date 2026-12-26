@@ -113,6 +113,11 @@ impl Scanner {
         self.values = self.limits.values;
     }
 
+    /// The most bytes an answer may have.
+    pub(crate) fn limit(&self) -> usize {
+        self.limits.bytes
+    }
+
     /// What the answer that has begun still lacks: the rest of its text, and
     /// for each value to come in the inner list as much as those before it
     /// had on average.  A guess, and never more than the limit.
