@@ -221,7 +221,7 @@ impl Catalog for LostReplyCatalog {
         let claim = self.inner.claim_owner(request).await?;
         let lost =
             self.lose_claim_replies
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
                     left.checked_sub(1)
                 });
         if lost.is_ok() {
