@@ -433,7 +433,7 @@ fn limit_unsent(socket: &ClientWebSocket) {
             _ => return,
         };
         // A hint: a socket that declines it works as it did before.
-        let _ = socket2::SockRef::from(tcp).set_tcp_notsent_lowat(UNSENT_BYTES);
+        let _ = socket2::SockRef::from(tcp.get_ref()).set_tcp_notsent_lowat(UNSENT_BYTES);
     }
     #[cfg(not(any(target_os = "android", target_os = "linux")))]
     let _ = socket;
