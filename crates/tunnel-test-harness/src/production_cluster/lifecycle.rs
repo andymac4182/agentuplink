@@ -833,9 +833,6 @@ pub(super) fn classify_protocol_cause(message: &str) -> &'static str {
         _ if message.starts_with("STREAM_FORGET sequence mismatch: ") => "stream_forget_sequence",
         "binary message on control socket" => "control_message_kind",
         "text message on data socket" => "data_message_kind",
-        "M2 control message received while using the explicit M1 profile" => {
-            "unexpected_m2_control"
-        }
         "OPEN context does not match the authenticated session" => "open_context",
         "authorization confirmation context mismatch" => "authorization_context",
         "authorization invalidation context mismatch" => "authorization_invalidation_context",
