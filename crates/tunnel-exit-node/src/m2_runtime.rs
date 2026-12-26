@@ -63,6 +63,7 @@ pub(crate) use candidate_redial::max_dials as max_candidate_dials;
 mod candidate_warm;
 mod forget_barriers;
 mod http_body_zstd;
+mod live_streams;
 #[path = "m2_http.rs"]
 mod m2_http;
 mod terminal_ack;
@@ -75,6 +76,7 @@ use candidate_warm::{
 };
 use forget_barriers::{BarrierEvent, ForgetBarriers};
 use http_body_zstd::{SessionBodyZstd, accepted_http_body_zstd};
+use live_streams::{LiveStreams, StreamTotals};
 use m2_http::{DeviceHttpState, FS_STREAM_OPERATION, HTTP_FORWARD_OPERATION};
 use stream_state::{InputEvent, InputState, OutputEvent, OutputState};
 
@@ -1682,12 +1684,7 @@ enum OpenJournalState {
 #[derive(Debug)]
 struct OpenJournalEntry {
     canonical: Vec<u8>,
-    stream_id: u64,
     operation_id: String,
-    /// Receive order is independent of the BTreeMap message-ID order.  It
-    /// reserves the first request for a stream for the whole session,
-    /// including rejected and compacted entries.
-    receive_ordinal: u64,
     /// The fixed request charge admitted by `observe`, retained so that
     /// reclamation releases exactly what the entry reserved.
     request_bytes: usize,
@@ -1718,7 +1715,11 @@ enum OpenJournalError {
 #[derive(Debug)]
 struct OpenJournal {
     entries: BTreeMap<String, OpenJournalEntry>,
-    next_receive_ordinal: u64,
+    /// The message IDs of each stream's entries, in the order they arrived.
+    /// The first reserves its stream for the whole session, also once it is
+    /// rejected or compacted. Every OPEN, STREAM_FORGET and status asks by
+    /// stream, and the journal can hold thousands of entries.
+    by_stream: BTreeMap<u64, Vec<String>>,
     active_entries: usize,
     tombstones: usize,
     used_bytes: usize,
@@ -1739,7 +1740,7 @@ impl OpenJournal {
     ) -> Self {
         Self {
             entries: BTreeMap::new(),
-            next_receive_ordinal: 0,
+            by_stream: BTreeMap::new(),
             active_entries: 0,
             tombstones: 0,
             used_bytes: 0,
@@ -1788,23 +1789,20 @@ impl OpenJournal {
         if charge > self.max_bytes.saturating_sub(self.used_bytes) {
             return Err(OpenJournalError::Capacity);
         }
-        let receive_ordinal = self.next_receive_ordinal;
-        self.next_receive_ordinal = self
-            .next_receive_ordinal
-            .checked_add(1)
-            .ok_or(OpenJournalError::Capacity)?;
         self.entries.insert(
             message_id.to_owned(),
             OpenJournalEntry {
                 canonical: canonical.to_vec(),
-                stream_id,
                 operation_id: operation_id.to_owned(),
-                receive_ordinal,
                 request_bytes: charge,
                 response_bytes: 0,
                 state: OpenJournalState::Pending,
             },
         );
+        self.by_stream
+            .entry(stream_id)
+            .or_default()
+            .push(message_id.to_owned());
         self.active_entries += 1;
         self.used_bytes += charge;
         Ok(OpenJournalObservation::New)
@@ -1892,12 +1890,17 @@ impl OpenJournal {
     ///
     /// Returns the number of released entries.
     fn release_matching(&mut self, stream_id: u64, operation_id: &str) -> usize {
-        let matching = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| entry.stream_id == stream_id && entry.operation_id == operation_id)
-            .map(|(message_id, _)| message_id.clone())
-            .collect::<Vec<_>>();
+        let Some(retained) = self.by_stream.remove(&stream_id) else {
+            return 0;
+        };
+        let (matching, others): (Vec<_>, Vec<_>) = retained.into_iter().partition(|message_id| {
+            self.entries
+                .get(message_id)
+                .is_some_and(|entry| entry.operation_id == operation_id)
+        });
+        if !others.is_empty() {
+            self.by_stream.insert(stream_id, others);
+        }
         let mut released = 0;
         for message_id in matching {
             let Some(entry) = self.entries.remove(&message_id) else {
@@ -1924,24 +1927,21 @@ impl OpenJournal {
     /// The distinct stream IDs of the retained entries, lowest first, at
     /// most `limit` of them.
     fn stream_ids(&self, limit: usize) -> Vec<u64> {
-        let ids: std::collections::BTreeSet<u64> =
-            self.entries.values().map(|entry| entry.stream_id).collect();
-        ids.into_iter().take(limit).collect()
+        self.by_stream.keys().copied().take(limit).collect()
     }
 
     fn stream_message_is_reserved_by_other(&self, stream_id: u64, message_id: &str) -> bool {
-        self.entries
-            .iter()
-            .filter(|(_, entry)| entry.stream_id == stream_id)
-            .min_by_key(|(_, entry)| entry.receive_ordinal)
-            .is_some_and(|(first_message_id, _)| first_message_id != message_id)
+        self.by_stream
+            .get(&stream_id)
+            .and_then(|retained| retained.first())
+            .is_some_and(|first_message_id| first_message_id != message_id)
     }
 
     fn retained_operation_matches(&self, stream_id: u64, operation_id: &str) -> Option<bool> {
         let mut found = false;
-        for entry in self.entries.values() {
-            if entry.stream_id == stream_id && !matches!(&entry.state, OpenJournalState::Tombstone)
-            {
+        let retained = self.by_stream.get(&stream_id)?;
+        for entry in retained.iter().filter_map(|id| self.entries.get(id)) {
+            if !matches!(&entry.state, OpenJournalState::Tombstone) {
                 found = true;
                 if entry.operation_id == operation_id {
                     return Some(true);
@@ -2499,7 +2499,7 @@ struct M2Actor {
     last_recovery_attempt_started_at_ms: Option<u64>,
     last_recovery_attempt_deadline_ms: Option<u64>,
     closed_for_recovery: BTreeMap<String, ClosureEvidence>,
-    streams: BTreeMap<u64, M2Stream>,
+    streams: LiveStreams,
     open_journal: OpenJournal,
     // Parsed deferred OPEN trees are charged in a separate pool from the
     // canonical wire journal and released by their owned reservation token.
@@ -2824,7 +2824,7 @@ async fn run_m2_session(
         last_recovery_attempt_started_at_ms: None,
         last_recovery_attempt_deadline_ms: None,
         closed_for_recovery: BTreeMap::new(),
-        streams: BTreeMap::new(),
+        streams: LiveStreams::default(),
         open_journal,
         pending_open_budget,
         pending_open: None,
@@ -3554,25 +3554,7 @@ impl M2Actor {
                 })
                 .sum::<usize>(),
         );
-        for stream in self.streams.values() {
-            total = total
-                .saturating_add(stream.pending_bytes)
-                .saturating_add(stream.record_buffer.len())
-                .saturating_add(
-                    stream
-                        .http
-                        .as_ref()
-                        .map_or(0, DeviceHttpState::retained_bytes),
-                );
-            for direction in [Direction::ConnectorToRelay, Direction::RelayToConnector] {
-                let state = stream.sequence.direction(direction);
-                total = total
-                    .saturating_add(state.replay_bytes())
-                    .saturating_add(state.reorder_bytes())
-                    .saturating_add(state.ready_bytes());
-            }
-        }
-        total
+        total.saturating_add(self.streams.totals().retained_bytes)
     }
 
     fn ensure_bulk_retained_capacity(&self, additional: usize) -> Result<(), ClientError> {
@@ -3742,19 +3724,16 @@ impl M2Actor {
 
     fn connection_status(&self) -> ConnectionStatus {
         let rotation_status = self.rotation.status();
-        let mut emitted = 0_u64;
-        let mut received = 0_u64;
-        let mut replay_frames = 0_usize;
-        let mut replay_bytes = 0_usize;
-        for stream in self.streams.values() {
-            for direction in [Direction::ConnectorToRelay, Direction::RelayToConnector] {
-                let state = stream.sequence.direction(direction);
-                emitted = emitted.saturating_add(state.last_emitted());
-                received = received.saturating_add(state.recv_contiguous());
-                replay_frames = replay_frames.saturating_add(state.replay_len());
-                replay_bytes = replay_bytes.saturating_add(state.replay_bytes());
-            }
-        }
+        let StreamTotals {
+            emitted,
+            received,
+            replay_frames,
+            replay_bytes,
+            unconfirmed,
+            refreshing,
+            buffered_inputs,
+            ..
+        } = self.streams.totals();
         let candidate = self
             .candidate
             .as_ref()
@@ -3890,21 +3869,9 @@ impl M2Actor {
             emitted_sequences: emitted,
             received_sequences: received,
             stream_auth: crate::StreamAuthCounters {
-                unconfirmed_streams: self
-                    .streams
-                    .values()
-                    .filter(|stream| !stream.auth.confirmed())
-                    .count(),
-                refreshes_in_flight: self
-                    .streams
-                    .values()
-                    .filter(|stream| stream.auth.refresh_in_flight())
-                    .count(),
-                buffered_inputs: self
-                    .streams
-                    .values()
-                    .map(|stream| stream.pending.len())
-                    .sum(),
+                unconfirmed_streams: unconfirmed,
+                refreshes_in_flight: refreshing,
+                buffered_inputs,
                 expired_streams: self.auth_expired_streams,
             },
             drain_fences: rotation_status
@@ -8807,7 +8774,7 @@ impl M2Actor {
     /// again; both are monotonic and idempotent on the wire.
     fn snapshot_receive_controls(&self) -> BTreeMap<u64, PendingCarrierControl> {
         let mut snapshot = BTreeMap::new();
-        for (&stream_id, stream) in &self.streams {
+        for (&stream_id, stream) in self.streams.iter() {
             if self
                 .pending_forgets
                 .get(&stream_id)
@@ -12429,7 +12396,7 @@ mod tests {
             last_recovery_attempt_started_at_ms: None,
             last_recovery_attempt_deadline_ms: None,
             closed_for_recovery: BTreeMap::new(),
-            streams: BTreeMap::new(),
+            streams: LiveStreams::default(),
             open_journal,
             pending_open_budget,
             pending_open: None,
@@ -13356,7 +13323,7 @@ mod tests {
             first_pending_deadline,
             "a deferred refresh must retain its original absolute deadline"
         );
-        for (&stream_id, stream) in &actor.streams {
+        for (&stream_id, stream) in actor.streams.iter() {
             assert!(
                 stream.auth.refresh_in_flight() && queued_refresh_ids.contains(&stream_id),
                 "stream {stream_id} was not marked in-flight only after its challenge queued"
@@ -15687,6 +15654,44 @@ mod tests {
         let mut expected = None;
         let invalid = (M2_MAX_RECORD_BYTES as u32 + 1).to_be_bytes();
         assert!(parse_echo_records(&mut buffer, &mut expected, "", &invalid).is_err());
+    }
+
+    /// `totals` recounts everything in a debug build and compares, so each
+    /// question here is a check of its own.
+    #[test]
+    fn the_running_totals_follow_every_change_of_every_stream() {
+        let mut streams = LiveStreams::default();
+        let mut expected = 0;
+        for id in 1..=20 {
+            let mut stream = test_stream();
+            stream.pending_bytes = 100;
+            assert!(streams.insert(id, stream).is_none());
+            expected += 100;
+            assert_eq!(streams.totals().retained_bytes, expected);
+        }
+        for round in 0..3 {
+            for id in (1..=20).rev() {
+                // Changed after it was handed out, and asked between changes.
+                let stream = streams.get_mut(&id).unwrap();
+                stream.pending_bytes += 7;
+                assert_eq!(streams.totals().retained_bytes, expected + 7);
+                streams.get_mut(&id).unwrap().record_buffer.push(round);
+                expected += 8;
+                assert_eq!(streams.totals().retained_bytes, expected);
+            }
+        }
+        assert!(streams.get_mut(&99).is_none());
+        // A replaced one, a settled one and a loose one leave with their share.
+        assert!(streams.insert(9, test_stream()).is_some());
+        expected -= 124;
+        assert_eq!(streams.totals().retained_bytes, expected);
+        assert!(streams.remove(&20).is_some());
+        assert!(streams.get_mut(&3).is_some());
+        assert!(streams.remove(&3).is_some());
+        assert!(streams.remove(&3).is_none());
+        expected -= 248;
+        assert_eq!(streams.totals().retained_bytes, expected);
+        assert_eq!(streams.len(), 18);
     }
 
     fn test_stream() -> M2Stream {
