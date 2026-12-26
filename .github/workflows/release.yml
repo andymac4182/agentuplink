@@ -145,6 +145,92 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # Developer ID signing and Apple's notarization of both macOS archives
+  # (docs/release-signing.md, docs/tasks.md T3C-57). It is on when the
+  # repository variable MACOS_SIGNING_TEAM_ID is set; a release is then either
+  # signed or not published, never quietly unsigned. Off, macOS archives ship
+  # unsigned and say so.
+  #
+  # A job of its own, which compiles nothing, so no dependency's build script
+  # shares a machine with the key. The secrets are the `release-signing`
+  # environment's, which only main may use, and a pull request never gets here.
+  sign:
+    needs: build
+    if: github.event_name == 'workflow_run' && vars.MACOS_SIGNING_TEAM_ID != ''
+    environment:
+      name: release-signing
+      deployment: false
+    runs-on: macos-15
+    timeout-minutes: 45
+    outputs:
+      team: ${{ steps.sign.outputs.team }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+            Cargo.toml
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-*-apple-darwin
+          merge-multiple: true
+          path: dist
+      - name: Sign and notarize
+        id: sign
+        env:
+          TEAM: ${{ vars.MACOS_SIGNING_TEAM_ID }}
+          CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          for name in CERTIFICATE CERTIFICATE_PASSWORD NOTARY_KEY NOTARY_KEY_ID NOTARY_ISSUER_ID; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::MACOS_SIGNING_TEAM_ID is set, but the release-signing environment has no secret for $name (docs/release-signing.md)"
+              exit 1
+            fi
+          done
+          keys="$(mktemp -d)"
+          trap 'security delete-keychain "$keys/signing.keychain-db" || true; rm -rf "$keys"' EXIT
+          umask 077
+          printf '%s' "$CERTIFICATE" | base64 --decode > "$keys/certificate.p12"
+          printf '%s\n' "$NOTARY_KEY" > "$keys/notary.p8"
+          password="$(openssl rand -hex 24)"
+          keychain="$keys/signing.keychain-db"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$keys/certificate.p12" -k "$keychain" -f pkcs12 -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          # codesign finds the rest of the certificate's chain by this list.
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          unset CERTIFICATE CERTIFICATE_PASSWORD NOTARY_KEY
+          python3 scripts/sign_macos_release.py --team "$TEAM" --keychain "$keychain" \
+            --notary-key "$keys/notary.p8" --notary-key-id "$NOTARY_KEY_ID" --notary-issuer "$NOTARY_ISSUER_ID" \
+            --output signed dist/*.tar.gz
+          echo "team=$TEAM" >> "$GITHUB_OUTPUT"
+      # The signed archives take the unsigned ones' names, so what is
+      # verified, attested and published below cannot be the unsigned ones.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-aarch64-apple-darwin
+          path: signed/aarch64-apple-darwin/*
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-x86_64-apple-darwin
+          path: signed/x86_64-apple-darwin/*
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
   # The gate checks, run against the UNPACKED archive on a fresh hosted
   # runner of the target's own OS and architecture -- not the runner that
   # built it, and never from `target/` (docs/tasks.md M6-C13, applied by
@@ -159,7 +245,12 @@ jobs:
   # client-only device half; the additional arm Linux target (E1-77) is a
   # full archive and gets every check the x86_64 Linux archive gets.
   verify:
-    needs: build
+    needs: [build, sign]
+    # A skipped job skips every job after it unless they say otherwise, and
+    # `sign` is skipped while signing is off. A failed one still stops here.
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      (needs.sign.result == 'success' || needs.sign.result == 'skipped')
     strategy:
       fail-fast: false
       matrix:
@@ -198,12 +289,14 @@ jobs:
           name: release-${{ matrix.target }}
           path: dist
       - name: Verify the unpacked archive natively, with planted-defect controls
+        env:
+          MACOS_TEAM: ${{ needs.sign.outputs.team }}
         run: |
           set -euo pipefail
           archive=$(find dist -maxdepth 1 -name "agentuplink-*-${{ matrix.target }}.*" ! -name '*.sha256')
           test "$(printf '%s\n' "$archive" | wc -l)" -eq 1
           python3 scripts/verify_release_archive.py --archive "$archive" --target "${{ matrix.target }}" \
-            --sha "$SOURCE_SHA" --run "$SOURCE_RUN" --self-test
+            --sha "$SOURCE_SHA" --run "$SOURCE_RUN" --macos-team "$MACOS_TEAM" --self-test
 
   # GitHub build-provenance attestation for every archive and checksum file,
   # after every target has verified (demo-readiness defect D8).  It binds each
@@ -214,11 +307,10 @@ jobs:
   # only.  A `workflow_run` job executes on main's tip at the time the release
   # runs, which may be later than the commit it built (`sourceSha` in
   # release.json); release.json is the source identity.  It is not code
-  # signing: macOS Gatekeeper and Windows SmartScreen still treat the binaries
-  # as unsigned.
+  # signing, which is the `sign` job's for macOS and is not done for Windows.
   attest:
     needs: verify
-    if: github.event_name == 'workflow_run'
+    if: ${{ !cancelled() && github.event_name == 'workflow_run' && needs.verify.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -258,8 +350,8 @@ jobs:
           test "$count" -ge 2
 
   publish:
-    needs: attest
-    if: github.event_name == 'workflow_run'
+    needs: [sign, attest]
+    if: ${{ !cancelled() && github.event_name == 'workflow_run' && needs.attest.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -281,4 +373,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: python3 scripts/publish_release.py --sha "$SOURCE_SHA" --run "$SOURCE_RUN" --directory dist
+          MACOS_TEAM: ${{ needs.sign.outputs.team }}
+        run: python3 scripts/publish_release.py --sha "$SOURCE_SHA" --run "$SOURCE_RUN" --directory dist --macos-team "$MACOS_TEAM"

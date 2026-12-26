@@ -110,8 +110,9 @@ reconnect.
 1. Give joined devices the large windows, on either path.
 2. Release the relay and the device program with this, turned off. Every relay
    of a cluster needs it before any tenant uses it.
-3. Turn it on for the tenant `check` and run
-   [the acceptance list](t3-connect-acceptance.md) with it.
+3. Turn it on for the tenant `check` of a deployed relay and run
+   [the acceptance list](t3-connect-acceptance.md) with it. On one machine
+   [it passed](#checks).
 4. Turn it on for T3 Code's tenants. Devices follow as they reconnect.
 5. Make it the default for new tenants, and move `/origin` to a service of its
    own.
@@ -144,11 +145,24 @@ T3_CONNECT_TEST_HTTP_PROXY=1 cargo test --locked -p tunnel-relay --test public -
 ```
 
 `http_proxy.rs` has what is new: what a service receives and answers, and
-devices that move to the proxy and back. T3 Code itself has not run against it
-yet; that is step 3. The same variable turns the table on for the two scripts
-that run T3 Code:
+devices that move to the proxy and back. The same variable turns the table on
+for the two scripts that run T3 Code:
 
 ```sh
 T3_CONNECT_TEST_HTTP_PROXY=1 node scripts/t3-connect/verify.mjs ../t3code --cloudfront
 T3_CONNECT_TEST_HTTP_PROXY=1 node scripts/t3-connect/accept.mjs ../t3code
 ```
+
+`accept.mjs` asks which way each machine's requests go, so that a run cannot pass
+on the other path. Its part `path` moves a linked machine to the other path and
+back while an app is open with a terminal that counts.
+
+**T3 Code itself ran against it** on 26 December 2026, on one Linux machine, from
+the fork's branch `custom-t3-connect` at `00558c9d` with nothing changed in it.
+Both scripts passed on the proxy and on byte streams: signing in, linking,
+pairing, two people, 50 MiB up, a conversation of 12 MB, a terminal, changed
+files and their diff, a web server of the machine in the preview, and every
+break in [the list](t3-connect-acceptance.md#when-things-break). A linked machine
+moved from each path to the other and back within 2 seconds each time, and the
+terminal went on. Not tried on it: an app's own screen, a turn with an agent, a
+real distance, and a deployed relay.

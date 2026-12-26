@@ -138,6 +138,26 @@ connector for macOS and T3 Code `459857a9`; the relay is in us-east-1. 14 of its
 
 Lines 3, 4, 6, 8, 15, 22 and 25 are open there, as is line 14.
 
+## The released files on a Mac
+
+On 26 December 2026 the connector of `v0.1.0-main.51887027534.fd4de2bdaca8` for
+Apple silicon was tried on macOS 27.0 as someone gets it who downloads it with a
+browser. **macOS did not let it run**, so line 6 stays open and no machine was
+linked.
+
+| What | Result |
+| --- | --- |
+| The checksum | matches |
+| The mark of a browser's download, set by hand on the archive | `tar` in a terminal passed it on to the programs in it |
+| Signature | ad hoc, from the linker; no Apple developer |
+| `spctl --assess --type execute` | `rejected` |
+| `tunnel-exit-node --version` | killed at once, exit 137. The log says that a prompt was shown, of the kind `NotDeveloperID` |
+
+Nobody got past the block or changed a security setting. It was not tried without
+the mark, as `gh release download` leaves a file. What helps everyone invited is a
+release that is signed and notarized ([release-signing.md](release-signing.md),
+T3C-57).
+
 ## The web app on AWS
 
 On 26 December 2026 T3 Code's web app, from the fork at `c7ce4ce1`, was driven
@@ -178,7 +198,7 @@ processor are new there, so every line is run again on it.
 ## Run the check
 
 It needs what [`verify.mjs --cloudfront`](t3-connect.md#how-it-is-tested) needs,
-and `redis-server` in place of a running Redis. It takes about six minutes.
+and `redis-server` in place of a running Redis. It takes about seven minutes.
 
 ```sh
 cargo build --locked -p tunnel-relay -p tunnel-exit-node
@@ -186,17 +206,31 @@ node scripts/t3-connect/accept.mjs ../t3code                # everything
 node scripts/t3-connect/accept.mjs ../t3code redis reboot   # joining, and these parts
 ```
 
-The parts are `use`, `machine`, `cloudfront`, `relay`, `redis`, `remove` and
-`reboot`, and run in that order. Every run joins two people and links their
+One part, `day`, goes alone and takes 25 hours, or as long as `--hours` says:
+
+```sh
+node scripts/t3-connect/accept.mjs ../t3code day > day.log
+```
+
+It is line 15 without a screen: T3 Code's client library holds one connection with
+a terminal that counts, and renews its sign-in every 55 minutes. Whatever closes or
+stands still is written down with its time and opened again. It fails at the end if
+anything took longer than 60 seconds, or stood still without the app being told.
+
+The other parts are `use`, `work`, `path`, `machine`, `cloudfront`, `relay`, `redis`,
+`remove` and `reboot`, and run in that order. Every run joins two people and links their
 machines first, which is lines 1, 2, 5, 7, 9 and 10.
 
 | Part | Lines | What it breaks |
 | --- | --- | --- |
 | `use` | 13, 14 | Nothing |
+| `work` | Part of 8: changed files, a diff, and a web server of the machine in the preview. No screen, and no turn with an agent | Nothing |
+| `path` | None: a linked machine moves [between byte streams and the HTTP proxy](t3-on-http-proxy.md) | Its own tenant's file, so not at a deployed relay |
 | `machine` | 18, 19, 20, 21 | Its own two machines |
 | `cloudfront` | 17 | Every connection between CloudFront and the relay |
 | `relay`, `redis`, `reboot` | 16, 23, 24 | What they say, for every tenant |
 | `remove` | 11, 12 | Its own second person |
+| `day` | 15, without an app's screen | Nothing |
 
 ## Run it against a deployed relay
 
@@ -204,7 +238,7 @@ The same check goes to a deployed relay by its real address, and runs its two
 people and their two machines on your computer, a Mac or Linux, in a temporary
 directory. It needs a checkout of T3 Code with its dependencies, the Node that
 pins, `python3`, and the `tunnel-exit-node` of the relay's release. By itself it
-runs only `use` and `machine`, which nobody else at the relay notices.
+runs only `use`, `work` and `machine`, which nobody else at the relay notices.
 
 **It has a tenant of its own, `check`, which exists only for the run.** It refuses
 to run against any other, and stops when one of its people has a machine already.

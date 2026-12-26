@@ -38,6 +38,10 @@ prints, not left to a reader to infer:
   portability  every binary's dynamic dependencies are system libraries a
                clean machine of that OS has (ELF DT_NEEDED, Mach-O `otool -L`,
                PE import table)
+  signature    (macOS) what README.txt says of the programs' signatures is so.
+               With `--macos-team`, every program is signed with that team's
+               Developer ID, with the hardened runtime and Apple's timestamp,
+               and Apple says that it notarized it (T3C-57)
 
 `--self-test` re-runs the checks against deliberately damaged copies of the
 unpacked archive and requires each to fail with its own witness, so a green
@@ -64,7 +68,7 @@ from pathlib import Path, PurePosixPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from package_release import (  # noqa: E402
-    binaries_for, device_only, device_side_example, named_examples, unresolved_links,
+    MACOS_UNSIGNED, macos_signed, binaries_for, device_only, device_side_example, named_examples, unresolved_links,
 )
 
 TOP_LEVEL = {"LICENSE", "README.txt", "bin", "docs", "examples", "notices", "release.json"}
@@ -525,8 +529,49 @@ def check_portability(root: Path, target: str, reader=read_dependencies) -> Resu
                                        f"dependencies, all provided by a clean {target_os} system")
 
 
+def signature_problem(details: str, team: str) -> str | None:
+    """What `codesign -dvv` says that a Developer ID release may not say."""
+    lines = details.splitlines()
+    if f"TeamIdentifier={team}" not in lines:
+        return f"it is not signed by team {team}"
+    if not any(line.startswith("Authority=Developer ID Application: ") for line in lines):
+        return "its certificate is not a Developer ID Application"
+    if not any(re.search(r"\bflags=0x[0-9a-f]+\([^)]*\bruntime\b", line) for line in lines):
+        return "it lacks the hardened runtime"
+    if not any(line.startswith("Timestamp=") for line in lines):
+        return "it lacks Apple's timestamp"
+    return None
+
+
+def codesign(*args) -> subprocess.CompletedProcess:
+    return subprocess.run(["/usr/bin/codesign", *map(str, args)], capture_output=True, text=True,
+                          timeout=120, check=False)
+
+
+def check_signature(root: Path, target: str, team: str | None, tool=codesign) -> Result:
+    """`team` signed this release, or None for one that says it is unsigned."""
+    readme = (root / "README.txt").read_text(encoding="utf-8")
+    if (macos_signed(team) if team else MACOS_UNSIGNED) not in readme:
+        return fail("signature", "signature-claim",
+                    f"README.txt does not say that the programs are {'signed by ' + team if team else 'unsigned'}")
+    if team is None:
+        return Result("signature", True, "none, and README.txt says so")
+    for name in binaries_for(target):
+        binary = root / "bin" / name
+        checked = tool("--verify", "--strict", binary)
+        problem = (checked.stderr.strip() if checked.returncode
+                   else signature_problem(tool("-dvv", binary).stderr, team))
+        if problem:
+            return fail("signature", "not-developer-id", f"bin/{name}: {problem}")
+        checked = tool("--verify", "--strict", "-R=notarized", "--check-notarization", binary)
+        if checked.returncode:
+            return fail("signature", "not-notarized", f"bin/{name}: {checked.stderr.strip()}")
+    return Result("signature", True, f"{len(binaries_for(target))} programs signed by team {team} "
+                                     "and notarized by Apple")
+
+
 def run_checks(root: Path, archive: Path, checksum: Path, target: str, sha: str | None,
-               run: str | None) -> list[Result]:
+               run: str | None, team: str | None = None) -> list[Result]:
     with tempfile.TemporaryDirectory(prefix="verify-cwd-") as workdir:
         work = Path(workdir)
         results = [check_checksums(archive, checksum), check_layout(root, archive, target, sha, run)]
@@ -538,6 +583,8 @@ def run_checks(root: Path, archive: Path, checksum: Path, target: str, sha: str 
         if results[2].ok:
             results.append(check_cli(root, target, work))
         results.append(check_portability(root, target))
+        if target_os_arch(target)[0] == "macos":
+            results.append(check_signature(root, target, team))
         return results
 
 
@@ -558,7 +605,7 @@ def _decoy(path: Path, exit_code: int) -> None:
 
 
 def controls(root: Path, archive: Path, checksum: Path, target: str,
-             witnesses: set[str] | None = None) -> list[tuple[str, str, bool | None, str]]:
+             witnesses: set[str] | None = None, team: str | None = None) -> list[tuple[str, str, bool | None, str]]:
     """(control, witness wanted, passed or None if skipped, detail) per planted defect.
 
     `witnesses` runs only the controls wanting those witnesses; the unit
@@ -692,6 +739,14 @@ def controls(root: Path, archive: Path, checksum: Path, target: str,
             return found + [planted] if binary.name == exe(target, "tunnel-exit-node") else found
         return check_portability(root, target, reader=reader)
     expect("a planted import the clean OS lacks", "non-system-dependency", planted_import)
+
+    def signature_replaced(tmp):
+        if team is None:
+            return None
+        copy = _copy(root, tmp)
+        codesign("--sign", "-", "--force", copy / "bin" / "tunnel-deadman")
+        return check_signature(copy, target, team)
+    expect("a program signed again by nobody (T3C-57)", "not-developer-id", signature_replaced)
     return out
 
 
@@ -703,6 +758,8 @@ def main() -> int:
     parser.add_argument("--checksum", type=Path, help="default: <archive>.sha256")
     parser.add_argument("--sha", help="the source commit release.json must name")
     parser.add_argument("--run", help="the CI run release.json must name")
+    parser.add_argument("--macos-team", default="",
+                        help="the Apple team that must have signed the programs; empty for an unsigned release")
     parser.add_argument("--self-test", action="store_true", help="also run the planted-defect controls")
     args = parser.parse_args()
     archive = args.archive.resolve()
@@ -716,7 +773,8 @@ def main() -> int:
         except (ValueError, OSError, tarfile.TarError, zipfile.BadZipFile) as error:
             print(f"FAILED  unpack: {error}  [witness=unsafe-archive]")
             return 1
-        results = run_checks(root, archive, checksum, args.target, args.sha, args.run)
+        results = run_checks(root, archive, checksum, args.target, args.sha, args.run,
+                             args.macos_team or None)
         for result in results:
             print(result.render())
         failed = [r.name for r in results if not r.ok]
@@ -724,7 +782,8 @@ def main() -> int:
         control_failures = 0
         if args.self_test and not failed:
             print("self-test: each planted defect must fail with its own witness")
-            for label, witness, passed, detail in controls(root, archive, checksum, args.target):
+            for label, witness, passed, detail in controls(root, archive, checksum, args.target,
+                                                               team=args.macos_team or None):
                 control_failures += passed is False
                 status = "SKIPPED" if passed is None else "ok    " if passed else "FAILED"
                 print(f"  {status}  {label} -> want {witness}: {detail}")

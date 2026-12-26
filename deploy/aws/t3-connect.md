@@ -308,6 +308,13 @@ Locally, on Linux:
   what the recovery needs, a restart of Redis and the relay together, after which
   a linked machine answered within 3 seconds, and `restore`. The demo's own check
   and `t3-connect-check.sh` passed after each step.
+- **The update after that**, from the published release from `634a94ff` to a build of
+  `398ad790`, with a machine linked before it, on the older release's exit node.
+  Untouched, it was online 7 seconds after the install began; the passkey signed in
+  and an app paired. `enable` changed nothing, and keys, tenant files and
+  `relay.toml` stayed as they were. After Redis and the relay restarted together it
+  was back within 17 seconds, and within 14 after `restore`. Both checks passed after
+  each step. Repeat it with the published files.
 - **Stand-ins** took the place of `aws`, `certbot`, `systemctl`, the release's
   download and [CloudFront](../../docs/public-services.md#behind-cloudfront), which
   follows AWS's documentation.

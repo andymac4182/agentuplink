@@ -143,9 +143,20 @@ export class Server {
       code: back.searchParams.get("code"),
       code_verifier: verifier,
     });
-    const { access_token: session } = JSON.parse(answer.body);
+    return this.#signedIn(answer);
+  }
+
+  #signedIn({ body }) {
+    const { access_token: session, refresh_token: refresh } = JSON.parse(body);
+    if (!session) throw new Error("the server gave no access token");
     const { sub: account } = JSON.parse(Buffer.from(session.split(".")[1], "base64url"));
-    return { session, account };
+    return { session, account, refresh };
+  }
+
+  /** What an app does before its access token ends.  Each refresh token is good once. */
+  async renew(client, refresh) {
+    const fields = { grant_type: "refresh_token", client_id: client, refresh_token: refresh };
+    return this.#signedIn(await this.browser().post(`${this.relayUrl}/oauth/token`, fields));
   }
 }
 
@@ -153,6 +164,8 @@ export class Stack extends Server {
   domain = DOMAIN;
   #servers = [];
   #secret = crypto.randomUUID();
+  #issuer;
+  proxied = Boolean(process.env.T3_CONNECT_TEST_HTTP_PROXY);
 
   /** `relay` is more of the relay's configuration, above its tables. */
   constructor({ directory, binaries, redis, provider, cloudfront = false, relay = "" }) {
@@ -177,7 +190,8 @@ export class Stack extends Server {
     fs.copyFileSync(this.ca, path.join(this.directory, "state/secrets/ca.pem"));
     await this.serve();
     // While the relay serves, as an operator would.
-    const added = await this.operate("add", "--tenant", this.#write("home.toml", this.#tenant(issuer)));
+    this.#issuer = issuer;
+    const added = await this.operate("add", "--tenant", this.#write("home.toml", this.#tenant()));
     if (added.includes("Warning")) throw new Error(added);
     this.settings = settingsIn(added);
     for (let attempt = 0; ; attempt += 1) {
@@ -256,10 +270,17 @@ state_dir = "${this.directory}/state"
 ${this.#cloudfrontTable()}`;
   }
 
-  #tenant(issuer) {
+  /** Send this tenant's machines through the HTTP proxy, or as byte streams, from now on. */
+  async throughProxy(on) {
+    this.proxied = on;
+    await this.operate("update", "--tenant", this.#write("home.toml", this.#tenant()));
+  }
+
+  #tenant() {
+    const issuer = this.#issuer;
     const tenant = `label = "${TENANT}"\nname = "The check's server"\n`;
     // Devices as services of the HTTP proxy, and not as byte streams.
-    const proxy = process.env.T3_CONNECT_TEST_HTTP_PROXY
+    const proxy = this.proxied
       ? "[http_proxy]\npass_through = true\nwebsockets = true\n"
       : "";
     const adapter = `${proxy}[adapter]\nkind = "t3-connect"\n`;
