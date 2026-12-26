@@ -166,7 +166,14 @@ impl BatchedConnection {
 
     async fn ask(&mut self, work: impl FnOnce() -> Work) -> RedisResult<Vec<Value>> {
         self.ticket = Arc::default();
-        let place = self.commands.reserve().await.map_err(|_| closed())?;
+        let Ok(place) = self.commands.reserve().await else {
+            // Given up for silence, or broken.
+            let silent = self
+                .silent
+                .borrow()
+                .is_some_and(|since| since.elapsed() + HANDOVER >= REDIS_OPERATION_TIMEOUT);
+            return Err(if silent { redis_timeout() } else { closed() });
+        };
         let (reply, answer) = oneshot::channel();
         place.send(Waiting {
             work: work(),
@@ -236,7 +243,12 @@ async fn run(
             () = sleep_until(since.unwrap_or_else(Instant::now) + REDIS_OPERATION_TIMEOUT),
                 if since.is_some() =>
             {
-                drop(waiting);
+                // These never left, and what kept them is Redis's silence and
+                // not a broken connection, so that is what they hear.
+                waiting.close();
+                while let Some(one) = left_over.take().or_else(|| waiting.try_recv().ok()) {
+                    let _ = one.reply.send(Err(redis_timeout()));
+                }
                 hung.send_replace(true);
                 while sent.join_next().await.is_some() {}
                 return;
@@ -753,6 +765,31 @@ mod tests {
         }
         assert!(connection.is_lost());
         assert!(started.elapsed() <= REDIS_OPERATION_TIMEOUT + Duration::from_millis(20));
+    }
+
+    /// Redis is silent while more commands wait than it takes at once, and
+    /// more than the queue holds: those that never left hear of a timeout too,
+    /// and not of a broken connection, which would end the sessions they are
+    /// for.
+    #[tokio::test(start_paused = true)]
+    async fn commands_that_wait_out_a_silence_hear_of_a_timeout() {
+        let (connection, _redis) = connect(Duration::from_millis(10)).await;
+        let mut callers = Vec::new();
+        for index in 0..2_000 {
+            let connection = connection.clone();
+            let word = if index == 0 { "hang" } else { "a" };
+            callers.push(tokio::spawn(async move {
+                echo_before(&connection, word, REDIS_OPERATION_TIMEOUT * 2).await
+            }));
+        }
+        let mut unsent = 0;
+        for caller in callers {
+            let (answer, sent) = caller.await.unwrap();
+            assert!(answer.unwrap().unwrap_err().is_timeout(), "sent: {sent}");
+            unsent += usize::from(!sent);
+        }
+        assert!(unsent > 0);
+        assert!(connection.is_lost());
     }
 
     /// Silence is noticed when no caller is left to report it, and what comes
