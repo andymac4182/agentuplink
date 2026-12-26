@@ -41,7 +41,7 @@ use uuid::Uuid;
 const INCARNATION: &str = "m7-ec014-lost-reply";
 const MAX_RESP_FRAME: usize = 8 * 1024 * 1024;
 const MAX_RESP_ITEMS: usize = 16_384;
-const MAX_PROXY_CONNECTIONS: usize = 8;
+const MAX_PROXY_CONNECTIONS: usize = 2 * (1 + tunnel_catalog::LANE_CONNECTIONS);
 const PROXY_IO_DEADLINE: StdDuration = StdDuration::from_secs(5);
 
 #[derive(Clone)]
@@ -1176,6 +1176,9 @@ async fn a_batch_of_claims_with_lost_replies_is_unknown_to_every_caller() {
     const DEVICES: usize = 100;
     // In the middle of the second batch, while the others wait.
     const RUN: usize = 8;
+    // A device's claims go over one of a few connections, by its identifier.
+    // These all share one, however many there are, up to sixteen.
+    const ALIKE: u128 = 720_720;
     let url = std::env::var("TUNNEL_CATALOG_REDIS_URL").expect("lost batch Redis URL");
     let namespace = format!("test-lost-batch-{}", Uuid::new_v4().simple());
     let catalog = RedisCatalog::connect_for_recovery(&url, &namespace, INCARNATION)
@@ -1185,7 +1188,8 @@ async fn a_batch_of_claims_with_lost_replies_is_unknown_to_every_caller() {
     let (mut fixture, tenant_id, _, first, _) = fixture_values();
     for _ in 1..DEVICES {
         let mut device = fixture.devices[0].clone();
-        device.device_id = Uuid::new_v4();
+        let id = Uuid::new_v4().as_u128();
+        device.device_id = Uuid::from_u128(id - id % ALIKE + first.as_u128() % ALIKE);
         fixture.devices.push(device);
     }
     catalog.seed_fixture(&fixture).await.unwrap();

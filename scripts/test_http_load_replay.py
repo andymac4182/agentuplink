@@ -25,33 +25,31 @@ class ReplayComparison(unittest.TestCase):
                 self.assertEqual(label, f"pair-{i + 1:02d}-{build}")
                 self.assertEqual(sorted(profiles.split(",")), ["download", "upload"])
             self.assertEqual(a[2], b[2])
-            self.assertEqual({a[1], b[1]}, {"sha256", "blake3"})
+            self.assertEqual({a[1], b[1]}, {"sha256", "xxh3"})
             order[a[1], a[2]] += 1
         self.assertEqual(sorted(order.values()), [2, 2, 2, 2])
 
-    def test_experiment_reuses_pinned_crates_and_only_changes_the_replay_hash(self):
-        manifest = Path("crates/tunnel-protocol/Cargo.toml")
-        sequence = manifest.parent / "src/sequence.rs"
+    def test_experiment_only_puts_the_earlier_replay_hash_back(self):
+        sequence = Path("crates/tunnel-protocol/src/sequence.rs")
         with tempfile.TemporaryDirectory() as tmp:
             copy = Path(tmp)
-            for path in (manifest, sequence, Path("Cargo.lock")):
-                (copy / path).parent.mkdir(exist_ok=True, parents=True)
-                shutil.copy2(replay.ROOT / path, copy / path)
-            subprocess.run(["git", "apply", "--no-index", replay.HERE / "http-load-replay.patch"],
-                           cwd=copy, check=True)
-            production = tomllib.loads((replay.ROOT / manifest).read_text())
-            experiment = tomllib.loads((copy / manifest).read_text())
-            self.assertNotIn("blake3", production["dependencies"])
-            version = experiment["dependencies"].pop("blake3")
-            self.assertEqual(experiment, production)
-            locked = tomllib.loads((copy / "Cargo.lock").read_text())
-            packages = locked["package"]
-            self.assertIn(("blake3", version), [(p["name"], p["version"]) for p in packages])
-            protocol = next(p for p in packages if p["name"] == "tunnel-protocol")
-            protocol["dependencies"].remove("blake3")
-            self.assertEqual(locked, tomllib.loads((replay.ROOT / "Cargo.lock").read_text()))
-            self.assertEqual((copy / sequence).read_text().count("blake3::hash(&frame.payload)"), 1)
-            self.assertIn("Sha256::digest(&frame.payload)", (replay.ROOT / sequence).read_text())
+            (copy / sequence).parent.mkdir(parents=True)
+            shutil.copy2(replay.ROOT / sequence, copy / sequence)
+            patch = replay.HERE / "http-load-replay.patch"
+            files = [line for line in patch.read_text().splitlines() if line.startswith("+++ ")]
+            self.assertEqual(files, [f"+++ b/{sequence}"])
+            subprocess.run(["git", "apply", "--no-index", patch], cwd=copy, check=True)
+            production = (replay.ROOT / sequence).read_text().splitlines()
+            experiment = (copy / sequence).read_text().splitlines()
+            removed = [line.strip() for line in production if line not in experiment]
+            self.assertEqual(removed, [
+                "let payload_hash = xxh3_128_with_seed(&frame.payload, *FINGERPRINT_SEED);",
+            ])
+            added = "\n".join(line for line in experiment if line not in production)
+            self.assertEqual(added.count("Digest>::digest(&frame.payload)"), 1)
+            self.assertNotIn("sha2::", "\n".join(production))
+            manifest = tomllib.loads((replay.ROOT / "crates/tunnel-protocol/Cargo.toml").read_text())
+            self.assertIn("sha2", manifest["dependencies"])
 
 
 if __name__ == "__main__":
