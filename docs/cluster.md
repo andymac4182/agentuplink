@@ -486,16 +486,22 @@ still loads its data (`LOADING`); any other failure ends the session
 (M6-C905). The round's lease renewal may have succeeded, may not have been
 sent for one of the same reasons, or may have lost its answer: the owner
 read below then tells which lease it left. Both current
-sockets must be live. No stream, opening request, recovery, scheduled
-rotation, pending writer or owner fence may require service during the
-check. The current credential and the safe part of the confirmed owner
+sockets must be live. No stream, opening request, recovery, rotation
+under way, pending writer or owner fence may require service during the
+check. A scheduled rotation that falls due meanwhile starts after it.
+The current credential and the safe part of the confirmed owner
 lease must cover the entire check. The actor blocks echo, stream and
 HTTP admission, group selection, attachment and rotation for this
 session. A request already addressed to it can fail before dispatch.
 
-The same maintenance slot reads the device again and then the owner,
-in order, under one two-second absolute deadline. The actor checks the
-full session key and deadline again on receipt. A timely answer must
+The maintenance slot is free again by then. One script reads the device
+and its owner for up to 64 held sessions, all over one connection. While
+Redis is silent one such group asks for all of them, those whose hold ends
+first, each time for two seconds at most. Its first answer lets the others
+follow, eight groups at a time, so that a relay's 20,000 are confirmed well
+before their leases end, also with a Redis some milliseconds away. The
+actor checks the full session key and the deadline of the hold again on
+receipt, each session by itself. A timely answer must
 confirm the original credential, its validity duration, active device
 and identity, owner user, device version, epoch and exact owner token.
 Redis projects both credential timestamps onto the reader’s clock on

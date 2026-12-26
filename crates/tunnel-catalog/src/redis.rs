@@ -8,10 +8,10 @@ use crate::{
     AttachmentTicket, AttachmentTicketConsumeRequest, AttachmentTicketIssueRequest,
     AuthenticatedConsumer, Catalog, CatalogError, CatalogFixture, ConsumedAttachmentTicket,
     CredentialRecord, DeviceChallengeSnapshot, DeviceIdentity, DeviceKeyReplacement,
-    DeviceListFilter, DeviceSummary, FixtureDevice, GrantSnapshot, GrantSpec,
-    MAX_SIGNED_MEMBERSHIP_RECORDS, MembershipRecord, OwnerClaim, OwnerClaimRequest, OwnerToken,
-    PrincipalIdentity, ServiceRecord, ServiceSpec, SignedMembershipRecord, TenantRecord,
-    UserRecord,
+    DeviceListFilter, DeviceQuery, DeviceStanding, DeviceSummary, FixtureDevice, GrantSnapshot,
+    GrantSpec, MAX_SIGNED_MEMBERSHIP_RECORDS, MembershipRecord, OwnerClaim, OwnerClaimRequest,
+    OwnerToken, PrincipalIdentity, ServiceRecord, ServiceSpec, SignedMembershipRecord,
+    TenantRecord, UserRecord,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -40,6 +40,7 @@ mod recovery_scanner;
 mod recovery_schema;
 mod renewals;
 mod service_owners;
+mod standings;
 mod witness;
 pub use addresses::{AddressAccess, AddressAddition, MAX_ADDRESS_NAME, PublicAddress};
 use lane::{AuthorityLane, LaneGroup, RebindScope};
@@ -3437,6 +3438,14 @@ impl Catalog for RedisCatalog {
         parse_owner_reply(&reply, incarnation, tenant_id, device_id)
     }
 
+    async fn device_standings(
+        &self,
+        devices: &[DeviceQuery],
+        at: DateTime<Utc>,
+    ) -> Result<Vec<Result<DeviceStanding, CatalogError>>, CatalogError> {
+        self.read_device_standings(devices, at).await
+    }
+
     async fn issue_attachment_ticket(
         &self,
         request: &AttachmentTicketIssueRequest,
@@ -5988,6 +5997,10 @@ mod tests {
                 super::SCRIPT_RESOLVE_CONSUMER,
             ),
             (&*super::RESOLVE_DEVICE_SCRIPT, super::SCRIPT_RESOLVE_DEVICE),
+            (
+                &*super::standings::SCRIPT,
+                super::standings::SOURCE.as_str(),
+            ),
             (&*super::AUTHORIZE_SCRIPT, super::SCRIPT_AUTHORIZE),
             (
                 &*super::DEVICE_CHALLENGE_SCRIPT,

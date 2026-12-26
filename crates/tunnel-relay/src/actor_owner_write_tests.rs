@@ -816,10 +816,8 @@ async fn identity_recheck_command(actor: &mut RelayActor, key: &SessionKey) -> s
         .expect("command channel remains open");
     assert!(matches!(
         &command,
-        super::Command::IdentityRechecked {
-            key: command_key,
-            ..
-        } if command_key == key
+        super::Command::HeldDevicesRead { group, .. }
+            if matches!(&group[..], [held] if held.key == *key)
     ));
     command
 }
@@ -1215,7 +1213,7 @@ async fn after_a_lost_renewal_both_the_device_and_the_owner_must_be_confirmed() 
             .await
             .unwrap()
             .unwrap();
-        assert!(matches!(checked, Command::IdentityRechecked { .. }));
+        assert!(matches!(checked, Command::HeldDevicesRead { .. }));
         fixture.actor.handle(checked).await;
         if revoked {
             assert!(fixture.actor.sessions.is_empty());
@@ -1745,48 +1743,66 @@ async fn a_claim_whose_answer_was_lost_costs_one_admission_and_one_release() {
     let _ = handle.shutdown().await;
 }
 
-/// The checks of a held device share a few turns with those of all others,
-/// and end when its session does (M6-C894).
+/// While Redis is silent one read asks for all held devices, however many. Its
+/// first answer lets the others follow in groups, and each device has its own.
 #[tokio::test]
-async fn checks_of_held_devices_share_turns_and_end_with_the_session() {
-    let mut fixture = owned_session_fixture("held-checks").await;
-    let key = fixture.key.clone();
-    let catalog = Arc::clone(&fixture.catalog);
-    catalog.lookups_hang.store(true, Ordering::Release);
-
-    // Every turn but one is taken by other devices.
-    let turns = Arc::clone(&fixture.actor.idle_rechecks);
-    let others = u32::try_from(super::idle_identity::RECHECKS_IN_FLIGHT - 1).unwrap();
-    let _others = turns.acquire_many(others).await.unwrap();
-    let timed_out = authority_failure(
-        MaintenanceAuthorityOperation::ResolveDevice,
-        MaintenanceAuthorityCategory::Timeout,
-    );
-    eligible_identity_round(&mut fixture);
-    let actor = &mut fixture.actor;
-    actor
-        .finish_maintenance(key.clone(), None, Err(timed_out))
-        .await;
-    assert_eq!(actor.maintenance_in_flight, 0, "its slot is free again");
-    let waits = async |count| {
-        while catalog.lookups_waiting.load(Ordering::Acquire) != count {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+async fn held_devices_are_asked_for_by_one_read_and_confirmed_in_groups() {
+    const HELD: usize = 200;
+    let mut fixture = owned_session_fixture("held-many").await;
+    let known = fixture.key.clone();
+    fixture.catalog.lookups_hang.store(true, Ordering::Release);
+    let mut keys = vec![known.clone()];
+    let mut sockets = Vec::new();
+    for index in 1..HELD {
+        // The catalog knows none of these.
+        let key = super::fleet_maintenance_tests::key(index);
+        let mut identity = super::fleet_maintenance_tests::identity(&key, index);
+        identity.spki_fingerprint = format!("{index:064x}");
+        let (mut donor, registration) = admitted_control_actor(identity, key.clone());
+        let mut session = donor.sessions.remove(&key.scope()).unwrap();
+        let (data_tx, data_rx) = mpsc::channel(1);
+        session.attach_data_for_test(data_tx);
+        sockets.push((data_rx, registration, donor));
+        fixture.actor.sessions.insert(key.scope(), session);
+        keys.push(key);
+    }
+    for key in &keys {
+        fixture.key = key.clone();
+        eligible_identity_round(&mut fixture);
+        let silent = timed_out(MaintenanceAuthorityOperation::ResolveDevice);
+        let actor = &mut fixture.actor;
+        actor
+            .finish_maintenance(key.clone(), None, Err(silent))
+            .await;
+    }
+    let held = |actor: &RelayActor| {
+        let held = |session: &&super::DeviceSession| {
+            let lease = &session.lease_maintenance;
+            lease.identity_recheck_deadline().is_some()
+        };
+        actor.sessions.values().filter(held).count()
     };
-    tokio::time::timeout(Duration::from_secs(5), waits(1))
-        .await
-        .expect("the last turn is its own");
-    assert_eq!(turns.available_permits(), 0);
+    let waited = held(&fixture.actor);
+    assert!(waited > 150, "{waited}");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(fixture.catalog.lookups_waiting.load(Ordering::Acquire), 1);
 
-    actor.close_session(&key, "TEST").await;
-    tokio::time::timeout(Duration::from_secs(1), waits(0))
-        .await
-        .expect("the check ends with the session");
-    assert_eq!(turns.available_permits(), 1);
-    let calls = catalog.lookup_calls.load(Ordering::Acquire);
-    tokio::time::sleep(2 * Duration::from_millis(250)).await;
-    assert_eq!(catalog.lookup_calls.load(Ordering::Acquire), calls);
-    assert_eq!(actor.maintenance_in_flight, 0);
+    fixture.catalog.lookups_hang.store(false, Ordering::Release);
+    let mut reads = 0;
+    while held(&fixture.actor) > 0 {
+        let command = tokio::time::timeout(Duration::from_secs(5), fixture.actor.rx.recv());
+        let command = command.await.expect("an answer").unwrap();
+        reads += usize::from(matches!(command, Command::HeldDevicesRead { .. }));
+        fixture.actor.handle(command).await;
+    }
+    assert!(
+        reads <= 2 + waited / tunnel_catalog::MAX_DEVICE_STANDINGS,
+        "{reads}"
+    );
+    assert_eq!(fixture.actor.sessions.len(), 1 + HELD - keys.len());
+    let left = &fixture.actor.sessions[&known.scope()];
+    assert!(!left.lease_maintenance.blocks_admission());
+    assert_eq!(last_reason(&fixture), Some("AUTHORIZATION_REVOKED"));
 }
 
 // ---- M6-C900: one read for the whole relay in place of one for each device.
@@ -2017,24 +2033,6 @@ async fn a_second_change_while_all_devices_are_read_is_not_lost() {
     }
     assert!(fixture.actor.sessions.is_empty());
     assert_eq!(last_reason(&fixture), Some("AUTHORIZATION_REVOKED"));
-}
-
-/// A check that got no turn in its time asks nothing (M6-C894).
-#[tokio::test]
-async fn a_check_without_a_turn_never_reaches_redis() {
-    let fixture = owned_session_fixture("no-turn").await;
-    let turns = tokio::sync::Semaphore::new(super::idle_identity::RECHECKS_IN_FLIGHT);
-    let _all = turns.acquire_many(16).await.unwrap();
-    let catalog: tunnel_catalog::SharedCatalog = fixture.catalog.clone();
-    let calls = fixture.catalog.lookup_calls.load(Ordering::Acquire);
-    let soon = Instant::now() + Duration::from_millis(50);
-    let read = super::idle_identity::read_until(&catalog, &fixture.key, "spki", soon, &turns).await;
-    assert!(matches!(
-        read,
-        Err(super::idle_identity::Refusal::Unavailable(failure))
-            if failure.category == MaintenanceAuthorityCategory::Timeout
-    ));
-    assert_eq!(fixture.catalog.lookup_calls.load(Ordering::Acquire), calls);
 }
 
 /// The lease that a renewal left started when it was asked for, however long

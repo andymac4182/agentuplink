@@ -4342,7 +4342,20 @@ impl DeviceSession {
     /// preparing rotation, unflushed frame, open handshake, armed deadline
     /// or uncertain owner always takes the full ordered path below.
     fn only_authority_due(&self, now: Instant) -> bool {
-        self.only_authority_or_streams_due(now)
+        self.only_authority_or_rotation_due() && !self.rotation_is_due(now)
+    }
+
+    fn rotation_is_due(&self, now: Instant) -> bool {
+        self.rotation.as_ref().is_some_and(|rotation| {
+            now.saturating_duration_since(self.last_rotation)
+                >= Duration::from_millis(rotation.state.config().rotation_interval_ms)
+        })
+    }
+
+    /// As [`Self::only_authority_due`], and a rotation that has not begun may
+    /// be due too: it can wait.
+    fn only_authority_or_rotation_due(&self) -> bool {
+        self.only_authority_streams_or_rotation_due()
             && self.streams.is_empty()
             && self.unary_tombstones.is_empty()
             && self.owed_acks.is_empty()
@@ -4354,10 +4367,10 @@ impl DeviceSession {
             && !self.terminal_fin_failure_deadline.is_armed()
     }
 
-    /// As [`Self::only_authority_due`], but the session may have streams, and
-    /// what is owed for them. A unary echo is none: it takes its answer
-    /// without a permission.
-    fn only_authority_or_streams_due(&self, now: Instant) -> bool {
+    /// As [`Self::only_authority_or_rotation_due`], but the session may have
+    /// streams, and what is owed for them. A unary echo is none: it takes its
+    /// answer without a permission.
+    fn only_authority_streams_or_rotation_due(&self) -> bool {
         !self.closed
             && !self.http_freeze_published
             && self.owner_fencing.is_settled()
@@ -4373,8 +4386,6 @@ impl DeviceSession {
                     && rotation.barrier_rx.is_none()
                     && rotation.recovery.is_none()
                     && rotation.candidate.is_none()
-                    && now.saturating_duration_since(self.last_rotation)
-                        < Duration::from_millis(rotation.state.config().rotation_interval_ms)
             })
     }
 
@@ -5150,8 +5161,6 @@ struct DeviceSession {
     last_activated_recovery_reason: Option<&'static str>,
     queued_bytes: usize,
     queue_budget: QueueBudget,
-    /// Ends the checks of a held idle session with the session itself.
-    identity_recheck: Option<tokio_util::sync::DropGuard>,
     /// Whether this session's device needs to be read again (M6-C900).
     settled: device_changes::Settled,
     last_lease_renewal: Instant,
@@ -5397,10 +5406,9 @@ enum Command {
         asked: Instant,
         answer: Box<device_changes::Answer>,
     },
-    IdentityRechecked {
-        key: SessionKey,
-        deadline: Instant,
-        read: Box<idle_identity::ReadResult>,
+    HeldDevicesRead {
+        group: Vec<idle_identity::HeldDevice>,
+        read: Box<idle_identity::GroupRead>,
     },
     /// The authoritative owner read issued for a session whose renewal has
     /// an unknown outcome.
@@ -5544,7 +5552,6 @@ impl Command {
             | Self::CatalogTicketResolved { key, .. }
             | Self::ChallengeAuthorized { key, .. }
             | Self::MaintenanceResult { key, .. }
-            | Self::IdentityRechecked { key, .. }
             | Self::OwnerWriteReconciled { key, .. }
             | Self::WriteEchoStream { key, .. }
             | Self::CloseEchoStream { key, .. }
@@ -5561,7 +5568,9 @@ impl Command {
             | Self::DisconnectData(carrier) => {
                 HttpMaintenanceScope::Session(carrier.session.scope())
             }
+            // The read of held devices maintains each of them itself.
             Self::Snapshot { .. }
+            | Self::HeldDevicesRead { .. }
             | Self::DeviceChanges { .. }
             | Self::MetricsSnapshot { .. }
             | Self::RecordConsumerResponseTimeout { .. }
@@ -6151,9 +6160,7 @@ impl RelayHandle {
             control_registration_conflicts: 0,
             maintenance_backlog: MaintenanceBacklog::default(),
             maintenance_in_flight: 0,
-            idle_rechecks: Arc::new(tokio::sync::Semaphore::new(
-                idle_identity::RECHECKS_IN_FLIGHT,
-            )),
+            held_checks: Default::default(),
             renewal_repeat_turns: Arc::new(tokio::sync::Semaphore::new(
                 renewal_repeat::REPEATS_IN_FLIGHT,
             )),
@@ -7545,8 +7552,7 @@ struct RelayActor {
     /// includes a round whose session was closed or replaced before its stale
     /// result arrives, so the hard cap cannot be exceeded during churn.
     maintenance_in_flight: usize,
-    /// [`idle_identity::RECHECKS_IN_FLIGHT`] turns.
-    idle_rechecks: Arc<tokio::sync::Semaphore>,
+    held_checks: idle_identity::HeldChecks,
     /// [`renewal_repeat::REPEATS_IN_FLIGHT`] turns.
     renewal_repeat_turns: Arc<tokio::sync::Semaphore>,
     /// [`MAX_ADMISSIONS_IN_FLIGHT`] turns.
@@ -8077,13 +8083,8 @@ impl RelayActor {
             Command::DeviceChanges { asked, answer } => {
                 self.finish_device_changes(asked, *answer);
             }
-            Command::IdentityRechecked {
-                key,
-                deadline,
-                read,
-            } => {
-                self.finish_idle_identity_recheck(key, deadline, *read)
-                    .await;
+            Command::HeldDevicesRead { group, read } => {
+                self.finish_held_devices_read(group, *read).await;
             }
             Command::OwnerWriteReconciled { key, read } => {
                 self.finish_owner_write_reconciliation(key, read).await;
@@ -9284,7 +9285,6 @@ impl RelayActor {
                 last_activated_recovery_reason: None,
                 queued_bytes: 0,
                 queue_budget: queue_budget.clone(),
-                identity_recheck: None,
                 settled: Default::default(),
                 last_lease_renewal: Instant::now(),
                 lease_maintenance: crate::actor::LeaseMaintenance::Idle,
@@ -26898,7 +26898,6 @@ mod stream_identity_tests {
             last_activated_recovery_reason: None,
             queued_bytes: 0,
             queue_budget: queue_budget.clone(),
-            identity_recheck: None,
             settled: Default::default(),
             last_lease_renewal: std::time::Instant::now(),
             lease_maintenance: crate::actor::LeaseMaintenance::Idle,
@@ -26954,9 +26953,7 @@ mod stream_identity_tests {
             control_registration_conflicts: 0,
             maintenance_backlog: MaintenanceBacklog::default(),
             maintenance_in_flight: 0,
-            idle_rechecks: Arc::new(tokio::sync::Semaphore::new(
-                super::idle_identity::RECHECKS_IN_FLIGHT,
-            )),
+            held_checks: Default::default(),
             renewal_repeat_turns: Arc::new(tokio::sync::Semaphore::new(
                 super::renewal_repeat::REPEATS_IN_FLIGHT,
             )),
@@ -29107,7 +29104,6 @@ mod stream_identity_tests {
                     last_activated_recovery_reason: None,
                     queued_bytes: 0,
                     queue_budget: queue_budget.clone(),
-                    identity_recheck: None,
                     settled: Default::default(),
                     last_lease_renewal: std::time::Instant::now(),
                     lease_maintenance: crate::actor::LeaseMaintenance::Idle,
@@ -33466,7 +33462,6 @@ mod stream_identity_tests {
             last_activated_recovery_reason: None,
             queued_bytes: 0,
             queue_budget,
-            identity_recheck: None,
             settled: Default::default(),
             last_lease_renewal: std::time::Instant::now(),
             lease_maintenance: crate::actor::LeaseMaintenance::Idle,

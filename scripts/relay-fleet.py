@@ -21,6 +21,7 @@ Each step prints one line of JSON. docs/relay-capacity.md says what they mean.
 """
 
 import argparse
+import asyncio
 import contextlib
 import datetime
 import json
@@ -63,6 +64,10 @@ def arguments():
     parser.add_argument("--restart-seconds", type=int, default=600)
     parser.add_argument("--faults", default="", help="after the calls, one after another, like "
                         "redis-pause:2,redis-flap:60,redis-restart,redis-full:3,redis-cut,relay-pause:5,revoke:20,revoke-many:500")
+    parser.add_argument("--fault-calls", type=int, default=0,
+                        help="calls per second to --few exits of each kind while a fault lasts")
+    parser.add_argument("--redis-ms", type=float, default=0,
+                        help="put Redis this many milliseconds away, there and back, for the relay alone")
     parser.add_argument("--revoke-with", type=Path, help="another release's tunnel-relay to revoke with")
     parser.add_argument("--settings", default="", help="lines for the top of the relay's configuration")
     parser.add_argument("--relay", type=Path, default=ROOT / "target/release/tunnel-relay")
@@ -85,6 +90,31 @@ def usage(pid):
         "files": len(os.listdir(f"/proc/{pid}/fd")),
         "threads": int(status["Threads"]),
     }
+
+
+async def far_away(port, target, seconds):
+    """Pass bytes on between the relay and Redis, each after half of `seconds`."""
+    loop = asyncio.get_running_loop()
+
+    async def one_way(reader, writer):
+        # Written in order: loop.call_later keeps the order of equal delays.
+        with contextlib.suppress(OSError):
+            while data := await reader.read(1 << 16):
+                loop.call_later(seconds / 2, writer.write, data)
+        loop.call_later(seconds / 2, writer.close)
+
+    async def accept(reader, writer):
+        try:
+            far_reader, far_writer = await asyncio.open_connection("127.0.0.1", target)
+        except OSError:
+            writer.transport.abort()
+            return
+        for one in (writer, far_writer):
+            one.get_extra_info("socket").setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        await asyncio.gather(one_way(reader, far_writer), one_way(far_reader, writer))
+
+    async with await asyncio.start_server(accept, "127.0.0.1", port) as server:
+        await server.serve_forever()
 
 
 class Fleet:
@@ -134,6 +164,15 @@ class Fleet:
         self.run("prepare", "--step", "catalog", *counts)
         self.report("prepared", seconds=round(time.monotonic() - started, 1))
         self.origin = self.spawn("origin", self.program("origin"))
+        if self.options.redis_ms:
+            with socket.create_server(("127.0.0.1", 0)) as free:
+                port = free.getsockname()[1]
+            near = self.plan["redis_port"]
+            config = self.directory / "relay.toml"
+            text = config.read_text()
+            assert text.count(f"localhost:{near}/") == 1
+            config.write_text(text.replace(f"localhost:{near}/", f"localhost:{port}/"))
+            self.spawn("far-redis", [sys.executable, __file__, "--far-away", port, near, self.options.redis_ms / 1000])
         self.start_relay()
 
     def redis_command(self, *words):
@@ -327,6 +366,15 @@ class Fleet:
         amount = float(amount or 1)
         before, counted, started = self.snapshot(), self.counts(), time.monotonic()
         more = {}
+        calls = None
+        if self.options.fault_calls:
+            counts = [word for kind in KINDS for word in
+                      (f"--{kind}", min(getattr(self.options, kind), self.options.few))]
+            calls = subprocess.Popen([str(it) for it in self.program(
+                "call", *counts, "--rate", self.options.fault_calls, "--up", 64, "--down", 64,
+                "--seconds", round(amount) + 8, "--callers", self.options.callers)],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            time.sleep(2)
         if name in ("redis-pause", "relay-pause"):
             child = self.redis if name == "redis-pause" else self.relay
             child.send_signal(signal.SIGSTOP)
@@ -373,6 +421,9 @@ class Fleet:
                 break
             time.sleep(0.25)
         after = self.counts()
+        if calls:
+            result = json.loads(calls.communicate()[0])
+            more["calls"] = {name: result[name] for name in ("asked", "answered", "failures")}
         self.report("fault", what=what, lost=after["losses"] - counted["losses"], lowest=lowest, target=target,
                     ready=after["ready"], seconds=round(time.monotonic() - started, 1), **more,
                     **self.compare(before, self.snapshot()))
@@ -512,4 +563,6 @@ def main():
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    if sys.argv[1:2] == ["--far-away"]:
+        asyncio.run(far_away(int(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4])))
     main()

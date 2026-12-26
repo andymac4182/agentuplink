@@ -63,6 +63,29 @@ impl HttpFixture {
             .await;
     }
 
+    /// Of a session that rotates every ten seconds, with no attempt under way.
+    fn idle_rotation(&self) -> crate::actor::RotationRuntime {
+        use crate::actor::RotationAttemptIdentity;
+        use tunnel_protocol::rotation::RotationConfig;
+        let attempt = RotationAttemptIdentity::new(
+            self.key.session_id.clone(),
+            self.key.epoch,
+            "owner",
+            "attempt",
+            GENERATION,
+            GENERATION + 1,
+            self.carrier.connection_id.clone(),
+            "next",
+        );
+        let config = RotationConfig::new(10_000, 2_000, 5_000).expect("a policy");
+        let mut rotation = super::super::stream_identity_tests::test_rotation_runtime_with_config(
+            0, attempt, 100, config,
+        );
+        rotation.attempt = None;
+        rotation.attempt_deadline_ms = None;
+        rotation
+    }
+
     fn held_until(&self) -> Option<Instant> {
         self.actor
             .session_for(&self.key)
@@ -75,7 +98,7 @@ impl HttpFixture {
                 .await
                 .expect("the hold reports")
                 .unwrap();
-            if matches!(command, Command::IdentityRechecked { .. }) {
+            if matches!(command, Command::HeldDevicesRead { .. }) {
                 return command;
             }
         }
@@ -251,6 +274,32 @@ async fn a_session_ends_with_its_lease_whatever_is_under_way() {
             if ends {
                 assert_eq!(fixture.last_reason(), Some(AUTHORITY_UNAVAILABLE));
             }
+        }
+    }
+}
+
+/// The data connection is due for its rotation in the middle of a hold. That
+/// waits until Redis has answered, and ends nothing.
+#[tokio::test]
+async fn a_rotation_that_falls_due_waits_for_the_end_of_the_hold() {
+    for streams in [0, 1] {
+        let mut fixture = HttpFixture::new(streams).await;
+        fixture.redis_answered(SECOND * 2);
+        for stream in 1..=streams as u64 {
+            fixture.permit(stream, Some(Instant::now() + SECOND * 60));
+        }
+        let rotation = fixture.idle_rotation();
+        let session = fixture.actor.session_mut(&fixture.key).unwrap();
+        let rotation = session.rotation.insert(rotation);
+        let interval = StdDuration::from_millis(rotation.state.config().rotation_interval_ms);
+        session.last_rotation = ago(interval);
+        fixture.check_is_unanswered().await;
+        let held = fixture.held_until().expect("held");
+        for _ in 0..3 {
+            fixture.actor.tick().await;
+            assert_eq!(fixture.held_until(), Some(held), "{streams} streams");
+            let session = fixture.actor.session_for(&fixture.key).unwrap();
+            assert!(session.rotation.as_ref().unwrap().attempt.is_none());
         }
     }
 }

@@ -356,6 +356,25 @@ pub struct RelayBeacon {
     pub boot_id: String,
 }
 
+/// Most devices in one [`crate::Catalog::device_standings`].
+pub const MAX_DEVICE_STANDINGS: usize = 64;
+
+/// A device that a relay has a session for.
+#[derive(Clone, Debug)]
+pub struct DeviceQuery {
+    pub tenant_id: Uuid,
+    pub device_id: Uuid,
+    pub spki_fingerprint: String,
+}
+
+/// What [`crate::Catalog::resolve_device`] and
+/// [`crate::Catalog::current_owner`] say of one device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceStanding {
+    pub identity: Option<DeviceIdentity>,
+    pub owner: Option<OwnerClaim>,
+}
+
 /// How far a reader of [`crate::Catalog::device_changes`] has come.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceChangeMark {

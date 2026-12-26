@@ -1,9 +1,13 @@
 //! An idle device whose lookup got no answer (too late, no connection, or a
-//! Redis that still reads its data) is checked again, with all admission
-//! stopped, until Redis answers or its confirmed lease is about to end. It has
-//! given its maintenance slot back by then, so that renewals of busy devices
-//! have all of them; the checks of all held devices share a few turns of their
-//! own. There is no write or lease extension here.
+//! Redis that still reads its data) is held, with all admission stopped, until
+//! Redis answers or its confirmed lease is about to end. It has given its
+//! maintenance slot back by then, so that renewals of busy devices have all of
+//! them. There is no write or lease extension here.
+//!
+//! While Redis is silent, one group of held devices asks for all of them.
+//! With the first answer the others follow, a group in each read, so that a
+//! relay's worth of devices is confirmed in a fraction of a second: their
+//! leases go on running (`Catalog::device_standings`).
 //!
 //! An idle session has no stream and gets none, so that it stays connected
 //! gives a revoked device nothing. Ending it made it join again, which costs
@@ -12,32 +16,53 @@
 //! A session with streams is held as well (M6-C906). Its streams go on as far
 //! as the permissions that Redis gave, and then the relay ends them itself
 //! (`end_streams_without_permission`). That needs a catalog with a device
-//! change number, by which the relay notices the silence.
+//! change number, by which the relay notices the silence. A rotation that
+//! falls due meanwhile waits: it starts after the hold.
 
 use std::{
-    sync::Arc,
+    collections::BTreeMap,
     time::{Duration, Instant},
 };
 
 use chrono::{DateTime, Utc};
-use tokio::sync::Semaphore;
-use tunnel_catalog::{DeviceIdentity, OwnerClaim, SharedCatalog};
-
-use super::{
-    AUTHORITY_UNAVAILABLE, Command, DeviceSession, LeaseEvent, LeaseMaintenance,
-    MaintenanceAuthorityCategory, MaintenanceAuthorityFailure, MaintenanceAuthorityOperation,
-    OWNER_LEASE_SAFETY_MARGIN, OWNER_LEASE_SAFETY_MARGIN_WALL, RelayActor, SessionKey,
-    send_background_command,
+use tunnel_catalog::{
+    CatalogError, DeviceIdentity, DeviceQuery, DeviceStanding, MAX_DEVICE_STANDINGS, OwnerClaim,
+    SharedCatalog,
 };
 
-/// The limit of one check.
+use super::{
+    AUTHORITY_UNAVAILABLE, Command, DeviceScope, DeviceSession, HttpMaintenanceScope, LeaseEvent,
+    LeaseMaintenance, MaintenanceAuthorityCategory, MaintenanceAuthorityFailure,
+    MaintenanceAuthorityOperation, OWNER_LEASE_SAFETY_MARGIN, OWNER_LEASE_SAFETY_MARGIN_WALL,
+    RelayActor, SessionKey, send_background_command,
+};
+
+/// The limit of one read.
 const RECHECK_LIMIT: Duration = Duration::from_secs(2);
-/// Between two checks of a device: at first, and at most. It doubles, and a
-/// quarter of it is up to chance.
-const RECHECK_PAUSE: Duration = Duration::from_millis(250);
-const LONGEST_PAUSE: Duration = Duration::from_secs(2);
-/// Checks under way at once, of all held devices.
-pub(super) const RECHECKS_IN_FLIGHT: usize = 16;
+/// Between two reads of a group without an answer: at first, and at most. It
+/// doubles, and a quarter of it is up to chance.
+const RECHECK_PAUSE: Duration = Duration::from_millis(100);
+const LONGEST_PAUSE: Duration = Duration::from_millis(500);
+/// Groups under way at once when Redis answers.
+const GROUPS_IN_FLIGHT: usize = 8;
+
+/// The held devices, and who asks for them.
+#[derive(Debug, Default)]
+pub(super) struct HeldChecks {
+    /// Those that no group has taken, the first to end first.
+    waiting: BTreeMap<(Instant, DeviceScope), SessionKey>,
+    in_flight: usize,
+    /// Redis answered the last group. Until it does, one group is enough.
+    answering: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct HeldDevice {
+    pub(super) key: SessionKey,
+    /// When its hold ends without an answer, which also names the hold.
+    pub(super) deadline: Instant,
+    query: DeviceQuery,
+}
 
 pub(super) struct Confirmation {
     identity: DeviceIdentity,
@@ -51,97 +76,61 @@ pub(super) enum Refusal {
 }
 
 pub(super) type ReadResult = Result<Confirmation, Refusal>;
+/// One result for each device of a group, or the error of all.
+pub(super) type GroupRead =
+    Result<Vec<Result<DeviceStanding, CatalogError>>, MaintenanceAuthorityFailure>;
 
-/// Check until Redis answers. Only silence is worth another check.
-pub(super) async fn read_until(
-    catalog: &SharedCatalog,
-    key: &SessionKey,
-    spki: &str,
-    deadline: Instant,
-    turns: &Semaphore,
-) -> ReadResult {
+/// Read the group until Redis answers, or the last of its holds is about to
+/// end. Only silence is worth another read.
+async fn read_group(catalog: &SharedCatalog, group: &[HeldDevice]) -> GroupRead {
+    let queries: Vec<_> = group.iter().map(|device| device.query.clone()).collect();
+    let last = group.iter().map(|device| device.deadline).max();
+    let last = last.unwrap_or_else(Instant::now);
     let mut pause = RECHECK_PAUSE;
     loop {
-        let turn = tokio::time::timeout_at(deadline.into(), turns.acquire());
-        let Ok(Ok(turn)) = turn.await else {
-            return Err(Refusal::Unavailable(timed_out(
+        let started = Instant::now();
+        let limit = last.min(started + RECHECK_LIMIT);
+        let read = catalog.device_standings(&queries, Utc::now());
+        let failure = match tokio::time::timeout_at(limit.into(), read).await {
+            Ok(Ok(standings)) => return Ok(standings),
+            Ok(Err(error)) => MaintenanceAuthorityFailure::from_catalog(
                 MaintenanceAuthorityOperation::ResolveDevice,
-                Duration::ZERO,
-            )));
+                &error,
+                started.elapsed(),
+            ),
+            Err(_) => timed_out(started.elapsed()),
         };
-        let limit = deadline.min(Instant::now() + RECHECK_LIMIT);
-        let result = read(catalog, key, spki, limit).await;
-        drop(turn);
-        let silence = matches!(
-            &result,
-            Err(Refusal::Unavailable(failure)) if failure.category.is_silence()
-        );
         let chance = f64::from(uuid::Uuid::new_v4().as_bytes()[0]) / 1_024.0;
         let next = pause.mul_f64(0.75 + chance);
-        if !silence || Instant::now() + next >= deadline {
-            return result;
+        if !failure.category.is_silence() || Instant::now() + next >= last {
+            return Err(failure);
         }
         tokio::time::sleep(next).await;
         pause = (pause * 2).min(LONGEST_PAUSE);
     }
 }
 
-/// Read in order under a single absolute deadline. This keeps the
-/// concurrency bound at one authority operation per maintenance slot.
-async fn read(
-    catalog: &SharedCatalog,
-    key: &SessionKey,
-    spki: &str,
-    deadline: Instant,
-) -> ReadResult {
-    let identity = lookup(
-        MaintenanceAuthorityOperation::ResolveDevice,
-        deadline,
-        catalog.resolve_device(spki, Utc::now()),
-    )
-    .await?
-    .ok_or(Refusal::Revoked)?;
-    let owner = lookup(
-        MaintenanceAuthorityOperation::CurrentOwner,
-        deadline,
-        catalog.current_owner(key.tenant_id, key.device_id, Utc::now()),
-    )
-    .await?
-    .ok_or(Refusal::Fenced)?;
-    Ok(Confirmation { identity, owner })
-}
-
-fn timed_out(
-    operation: MaintenanceAuthorityOperation,
-    elapsed: Duration,
-) -> MaintenanceAuthorityFailure {
+fn timed_out(elapsed: Duration) -> MaintenanceAuthorityFailure {
     MaintenanceAuthorityFailure {
-        operation,
+        operation: MaintenanceAuthorityOperation::ResolveDevice,
         category: MaintenanceAuthorityCategory::Timeout,
         elapsed_ms: elapsed.as_millis().min(u128::from(u64::MAX)) as u64,
         unknown_cause: None,
     }
 }
 
-async fn lookup<T>(
-    operation: MaintenanceAuthorityOperation,
-    deadline: Instant,
-    request: impl Future<Output = Result<T, tunnel_catalog::CatalogError>>,
-) -> Result<T, Refusal> {
-    let started = Instant::now();
-    if started >= deadline {
-        return Err(Refusal::Unavailable(timed_out(operation, Duration::ZERO)));
-    }
-    match tokio::time::timeout_at(deadline.into(), request).await {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(error)) => Err(Refusal::Unavailable(
-            MaintenanceAuthorityFailure::from_catalog(operation, &error, started.elapsed()),
-        )),
-        Err(_) => Err(Refusal::Unavailable(timed_out(
-            operation,
-            started.elapsed(),
-        ))),
-    }
+fn confirmation(standing: Result<DeviceStanding, CatalogError>) -> ReadResult {
+    let standing = standing.map_err(|error| {
+        Refusal::Unavailable(MaintenanceAuthorityFailure::from_catalog(
+            MaintenanceAuthorityOperation::ResolveDevice,
+            &error,
+            Duration::ZERO,
+        ))
+    })?;
+    Ok(Confirmation {
+        identity: standing.identity.ok_or(Refusal::Revoked)?,
+        owner: standing.owner.ok_or(Refusal::Fenced)?,
+    })
 }
 
 impl RelayActor {
@@ -153,9 +142,9 @@ impl RelayActor {
     ) -> bool {
         !self.options.shutdown.is_cancelled()
             && !self.node_fence.is_fenced()
-            && (session.only_authority_due(through)
+            && (session.only_authority_or_rotation_due()
                 || self.device_watch.notices_silence()
-                    && session.only_authority_or_streams_due(through))
+                    && session.only_authority_streams_or_rotation_due())
             && !self.owner_forgets.contains_key(&session.key)
             && !self.http_maintenance.is_writer_held_session(&session.key)
             && !session.control_tx.is_closed()
@@ -173,7 +162,7 @@ impl RelayActor {
     }
 
     /// The last moment to which an idle session may be held without an answer:
-    /// before its lease, its credential or its data connection is due.
+    /// before its lease or its credential ends.
     fn idle_hold_deadline(&self, session: &DeviceSession) -> Instant {
         let lease = self
             .options
@@ -187,20 +176,16 @@ impl RelayActor {
         if let Some(expires) = now.checked_add(credential) {
             deadline = deadline.min(expires);
         }
-        if let Some(rotation) = &session.rotation {
-            let interval = Duration::from_millis(rotation.state.config().rotation_interval_ms);
-            deadline = deadline.min(session.last_rotation + interval);
-        }
-        // Strictly before each of them.
+        // Strictly before both.
         deadline
             .checked_sub(Duration::from_millis(1))
             .unwrap_or(now)
             .max(now)
     }
 
-    /// Called for an ordinary round, which has returned its slot already. The
-    /// checks end with the session. If the round's renewal was sent and lost
-    /// its answer, they tell the lease that it left.
+    /// Called for an ordinary round, which has returned its slot already. If
+    /// the round's renewal was sent and lost its answer, the read tells the
+    /// lease that it left.
     pub(super) fn start_idle_identity_recheck(
         &mut self,
         key: &SessionKey,
@@ -226,8 +211,6 @@ impl RelayActor {
         {
             return false;
         }
-        let spki = session.identity.spki_fingerprint.clone();
-        let ends = self.options.shutdown.child_token();
         let session = self.session_mut(key).expect("checked session");
         if session
             .lease_maintenance
@@ -236,32 +219,98 @@ impl RelayActor {
         {
             return false;
         }
-        session.identity_recheck = Some(ends.clone().drop_guard());
         self.actor_load.record_maintenance_identity_lookup_error(
             failure.category == MaintenanceAuthorityCategory::Timeout,
         );
-        let key = key.clone();
-        let catalog = self.catalog.clone();
-        let command_tx = self.command_tx.clone();
-        let turns = Arc::clone(&self.idle_rechecks);
-        self.spawn_background(async move {
-            let checks = read_until(&catalog, &key, &spki, deadline, &turns);
-            let Some(read) = ends.run_until_cancelled(checks).await else {
-                return;
-            };
-            let read = Box::new(read);
-            send_background_command(
-                &ends,
-                &command_tx,
-                Command::IdentityRechecked {
+        let place = (deadline, key.scope());
+        self.held_checks.waiting.insert(place, key.clone());
+        self.pump_held_checks();
+        true
+    }
+
+    /// One group while Redis is silent, and more when it answers.
+    fn pump_held_checks(&mut self) {
+        while self.held_checks.in_flight
+            < if self.held_checks.answering {
+                GROUPS_IN_FLIGHT
+            } else {
+                1
+            }
+        {
+            let group = self.next_held_group();
+            if group.is_empty() {
+                break;
+            }
+            self.held_checks.in_flight += 1;
+            let catalog = self.catalog.clone();
+            let command_tx = self.command_tx.clone();
+            let ends = self.options.shutdown.clone();
+            self.spawn_background(async move {
+                let read = read_group(&catalog, &group);
+                let Some(read) = ends.run_until_cancelled(read).await else {
+                    return;
+                };
+                let command = Command::HeldDevicesRead {
+                    group,
+                    read: Box::new(read),
+                };
+                send_background_command(&ends, &command_tx, command).await;
+            });
+        }
+        if self.held_checks.in_flight == 0 {
+            self.held_checks.answering = false;
+        }
+    }
+
+    /// The next devices to end that are still held.
+    fn next_held_group(&mut self) -> Vec<HeldDevice> {
+        let mut group = Vec::new();
+        while group.len() < MAX_DEVICE_STANDINGS
+            && let Some(((deadline, _), key)) = self.held_checks.waiting.pop_first()
+        {
+            if let Some(session) = self.session_for(&key)
+                && session.lease_maintenance.identity_recheck_deadline() == Some(deadline)
+            {
+                let query = DeviceQuery {
+                    tenant_id: key.tenant_id,
+                    device_id: key.device_id,
+                    spki_fingerprint: session.identity.spki_fingerprint.clone(),
+                };
+                group.push(HeldDevice {
                     key,
                     deadline,
-                    read,
-                },
-            )
-            .await;
-        });
-        true
+                    query,
+                });
+            }
+        }
+        group
+    }
+
+    pub(super) async fn finish_held_devices_read(
+        &mut self,
+        group: Vec<HeldDevice>,
+        read: GroupRead,
+    ) {
+        let checks = &mut self.held_checks;
+        checks.in_flight = checks.in_flight.saturating_sub(1);
+        checks.answering = !matches!(&read, Err(failure) if failure.category.is_silence());
+        // The others do not wait until these are dealt with.
+        self.pump_held_checks();
+        let mut standings = read.map(Vec::into_iter);
+        for HeldDevice { key, deadline, .. } in group {
+            let read = match &mut standings {
+                Ok(rows) => rows.next().map_or_else(
+                    || Err(Refusal::Unavailable(timed_out(Duration::ZERO))),
+                    confirmation,
+                ),
+                Err(failure) => Err(Refusal::Unavailable(*failure)),
+            };
+            let scope = key.scope();
+            self.finish_idle_identity_recheck(key, deadline, read).await;
+            self.after_command_http_maintenance(HttpMaintenanceScope::Session(scope))
+                .await;
+        }
+        self.pump_maintenance();
     }
 
     pub(super) async fn finish_idle_identity_recheck(
@@ -301,7 +350,6 @@ impl RelayActor {
                             .is_ok()
                     {
                         session.last_lease_renewal = session.last_lease_renewal.min(anchor);
-                        session.identity_recheck = None;
                         None
                     } else {
                         Some(AUTHORITY_UNAVAILABLE)
@@ -312,7 +360,6 @@ impl RelayActor {
                 self.close_idle_identity_recheck(&key, reason).await;
             }
         }
-        self.pump_maintenance();
     }
 
     pub(super) async fn close_idle_identity_recheck(
