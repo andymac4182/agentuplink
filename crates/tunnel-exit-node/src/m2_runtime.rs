@@ -548,7 +548,7 @@ fn m2_hello(config: &RuntimeConfig) -> ControlMessage {
     // bounded opening anchors.  Absence in WELCOME keeps the old challenge
     // round trip exactly unchanged.
     features.push(tunnel_protocol::http_open::FEATURE.to_owned());
-    if config.limits.http_open_renew {
+    if offer_renewal::supported(&config.limits) {
         features.push(tunnel_protocol::http_open::RENEW_FEATURE.to_owned());
     }
     // The 256-stream profile is never inferred from a larger local queue. It
@@ -2647,7 +2647,7 @@ async fn run_m2_session(
         &welcome.supported_features,
         tunnel_protocol::http_open::FEATURE,
     );
-    let http_open_renew = config.limits.http_open_renew
+    let http_open_renew = offer_renewal::supported(&config.limits)
         && http_open_enabled
         && tunnel_protocol::http_open::advertised_once(
             &welcome.supported_features,
@@ -3985,6 +3985,20 @@ impl M2Actor {
         }
         self.control_queue
             .try_send_with_deadline(self.encode_control_message_for_session(&message)?, deadline)
+    }
+
+    /// [`Self::send_control`] for a message that nobody waits for: the writer
+    /// leaves it out if it comes to it after `deadline`.
+    fn send_unless_late(
+        &self,
+        message: &ControlMessage,
+        deadline: DualDeadline,
+    ) -> Result<(), ClientError> {
+        if self.pending_open.is_some() || !self.pending_critical_controls.is_empty() {
+            return Err(ClientError::QueueLimit);
+        }
+        self.control_queue
+            .try_send_unless_late(self.encode_control_message_for_session(message)?, deadline)
     }
 
     /// A full writer leaves the batch in place behind critical traffic.

@@ -4,12 +4,23 @@
 //! Such an offer is exactly the one that an OPENED carries. It grants nothing
 //! and expires on the same two clocks.
 
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
-use tunnel_protocol::http_open::{RENEW_EVERY, RENEW_FOR};
+use tunnel_protocol::http_open::{MAX_LIFETIME, RENEW_EVERY, RENEW_FOR};
 use tunnel_protocol::rotation::RotationPhase;
 
 use super::{ClientError, ControlMessage, DualDeadline, M2Actor, message_id};
+
+/// How long an offer may wait for the writer. Its owner can't see that wait,
+/// and goes by the offer for up to 1.6 seconds of its two, trip included. A
+/// later one is left out: this process stood still, and nobody asked for it.
+const WRITE_WITHIN: Duration = Duration::from_millis(200);
+
+/// An owner counts on the full lifetime. An exit that gives a permission less
+/// time than that makes no offers of its own.
+pub(super) fn supported(limits: &crate::config::LimitsConfig) -> bool {
+    limits.http_open_renew && u128::from(limits.grant_timeout_ms) >= MAX_LIFETIME.as_millis()
+}
 
 /// Whether this session sends offers of its own.
 #[derive(Clone, Copy, Debug, Default)]
@@ -115,7 +126,8 @@ impl M2Actor {
             generation,
             stream_id,
         });
-        match self.send_control(offer, Some(expires)) {
+        let written_by = expires.shorten(WRITE_WITHIN).unwrap_or(expires);
+        match self.send_unless_late(&offer, written_by) {
             Ok(()) => self.keep_http_open_anchor(id, stream_id, generation, expires, true),
             Err(ClientError::QueueLimit) => {}
             Err(error) => return Err(error),

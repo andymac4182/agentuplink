@@ -274,7 +274,7 @@ impl Reservations {
             .is_some_and(|last| now.saturating_duration_since(last) < http_open::RENEW_FOR)
     }
 
-    fn offer(&self, id: u64, current: u64, now: Instant) -> Option<(&str, Instant)> {
+    pub(super) fn offer(&self, id: u64, current: u64, now: Instant) -> Option<(&str, Instant)> {
         let Offers::Offered {
             stream_id,
             generation,

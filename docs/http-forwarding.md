@@ -474,8 +474,9 @@ as before. The relay uses such an offer for up to 1.2 seconds, or 500 ms
 when the last measured trip to that exit took over 400 ms.
 
 A machine that sleeps through its 30 seconds sends nothing when it wakes.
-The exit holds no wake lock and sets one timer a second in that time,
-where it otherwise sets none. Set `http_open_renew = false` under the
+An offer that was already waiting for the socket is left out, and the
+session goes on. The exit holds no wake lock and sets one timer a second
+in that time, where it otherwise sets none. Set `http_open_renew = false` under the
 exit's `[limits]` on a machine that should not do even that.
 
 The matched `small-256` profile also allows a POST with one declared

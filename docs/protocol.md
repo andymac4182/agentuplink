@@ -358,7 +358,11 @@ Everything above about an offer holds for this one: its two seconds on
 the exit's clocks, the 512 offers kept, one use for each stream ID and
 the fresh catalog read. The exit sends none while its writes are frozen,
 during a handover or recovery, or when its control queue is full, and it
-never makes up for one that it left out. The relay drops an offer that
+never makes up for one that it left out. It also leaves out an offer that
+waited more than 200 ms for the socket, as after a pause of the computer,
+because its owner can't see that wait. An exit that gives a permission
+less than two seconds (`grant_timeout_ms`) doesn't advertise the feature.
+The relay drops an offer that
 names an old generation or a stream from before the last freeze, or that
 it did not ask for. It closes a session that sends one without the
 feature, or names a stream ID that was never allocated. The exit never

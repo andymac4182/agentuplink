@@ -1694,6 +1694,9 @@ struct QueuedMessage {
     bytes: usize,
     budget: Arc<QueueBudget>,
     deadline: Option<DualDeadline>,
+    /// Leave the message out when it is late, instead of ending the session.
+    /// Only for one that nobody waits for.
+    droppable: bool,
 }
 
 impl Drop for QueuedMessage {
@@ -1733,6 +1736,25 @@ impl OutboundQueue {
         message: Message,
         deadline: Option<DualDeadline>,
     ) -> Result<(), ClientError> {
+        self.try_queue(message, deadline, false)
+    }
+
+    /// Enqueue a message that nobody waits for. The writer leaves it out if it
+    /// can't write it before `deadline`.
+    fn try_send_unless_late(
+        &self,
+        message: Message,
+        deadline: DualDeadline,
+    ) -> Result<(), ClientError> {
+        self.try_queue(message, Some(deadline), true)
+    }
+
+    fn try_queue(
+        &self,
+        message: Message,
+        deadline: Option<DualDeadline>,
+        droppable: bool,
+    ) -> Result<(), ClientError> {
         let bytes = message_size(&message);
         self.budget.reserve(bytes)?;
         let item = QueuedMessage {
@@ -1740,6 +1762,7 @@ impl OutboundQueue {
             bytes,
             budget: self.budget.clone(),
             deadline,
+            droppable,
         };
         self.sender.try_send(item).map_err(|error| match error {
             mpsc::error::TrySendError::Full(_) => ClientError::QueueLimit,
@@ -1795,12 +1818,14 @@ impl OutboundQueue {
             bytes: first_bytes,
             budget: self.budget.clone(),
             deadline: first_deadline,
+            droppable: false,
         });
         second_permit.send(QueuedMessage {
             message: second,
             bytes: second_bytes,
             budget: self.budget.clone(),
             deadline: second_deadline,
+            droppable: false,
         });
         Ok(())
     }
@@ -1848,6 +1873,9 @@ async fn writer_loop(
                     }
                 }
                 if item.deadline.is_some_and(DualDeadline::expired) {
+                    if item.droppable {
+                        continue;
+                    }
                     let _ = failure.send(WriterFailure).await;
                     return Err(ClientError::AuthorizationExpired);
                 }

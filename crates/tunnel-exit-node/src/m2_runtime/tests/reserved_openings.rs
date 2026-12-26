@@ -983,3 +983,61 @@ async fn a_session_that_is_moving_or_busy_offers_nothing() {
         assert!(actor.openings.renewal.next().is_some(), "it looks again");
     }
 }
+
+/// A closed lid or a paused virtual machine: the offer waits past its time.
+/// Nobody asked for it, so the session goes on without it.
+#[tokio::test]
+async fn a_late_offer_of_its_own_is_left_out_and_the_session_goes_on() {
+    let (mut actor, _key, _carrier, control) =
+        test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+    register_http_test_export(&mut actor);
+    actor.http_open_enabled = true;
+    actor.openings.renewal = offer_renewal::Renewal::negotiated(true);
+    actor.openings.last_opened_stream = 7;
+    actor
+        .openings
+        .renewal
+        .asked(Instant::now(), SystemTime::now());
+    come_due(&mut actor);
+    actor.renew_http_open_offer().expect("a due offer");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    actor
+        .control_queue
+        .try_send(Message::Text("after".into()))
+        .expect("the writer has room");
+    let (client, mut peer) = super::test_websocket_pair().await.expect("a socket");
+    let (sink, _stream) = client.split();
+    let (failure, mut failed) = mpsc::channel(1);
+    let stop = CancellationToken::new();
+    let writer = tokio::spawn(crate::writer_loop(
+        sink,
+        control,
+        failure,
+        stop.clone(),
+        None,
+    ));
+    let first = tokio::time::timeout(Duration::from_secs(5), peer.next())
+        .await
+        .expect("the writer goes on")
+        .expect("the socket is open")
+        .expect("a message");
+    assert_eq!(
+        first,
+        Message::Text("after".into()),
+        "without the late offer"
+    );
+    assert!(failed.try_recv().is_err());
+    stop.cancel();
+    writer.await.expect("joined").expect("no failure");
+}
+
+/// Its owner uses an offer for longer than such an exit keeps it.
+#[test]
+fn an_exit_with_a_short_permission_time_offers_nothing_of_its_own() {
+    let mut limits = crate::config::LimitsConfig::default();
+    assert!(offer_renewal::supported(&limits));
+    limits.grant_timeout_ms = 2_000;
+    assert!(offer_renewal::supported(&limits));
+    limits.grant_timeout_ms = 1_999;
+    assert!(!offer_renewal::supported(&limits));
+}
