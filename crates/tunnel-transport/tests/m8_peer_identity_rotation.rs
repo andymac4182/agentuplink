@@ -554,12 +554,17 @@ fn a_startup_certificate_without_a_role_still_serves_but_cannot_be_rotated() {
 /// M7-C223: with several links to a peer, all of them move to the successor
 /// a few at a time and long before the predecessor is retired, also those
 /// that are full and so are not asked for any more.  Requests go on.
-async fn many_links_move_to_the_successor(links: usize) -> TestResult {
+///
+/// With no link `spare` every place is taken when the key changes.  The first
+/// link, which the probe goes over, is replaced at once all the same, and
+/// there is still a place for the first link of another relay.
+async fn many_links_move_to_the_successor(links: usize, spare: usize) -> TestResult {
     const ROOM: usize = 120;
     const DRAIN: Duration = Duration::from_secs(1);
     let pki = Pki::new("many links rotation CA");
     let leaf = pki.peer("relay-owner");
     let (first, second) = (pki.peer("relay-ingress"), pki.peer("relay-ingress"));
+    let third = pki.peer("relay-other");
     let limits = PeerTransportLimits {
         drain_timeout: DRAIN,
         // Nothing here ends by itself.
@@ -571,18 +576,20 @@ async fn many_links_move_to_the_successor(links: usize) -> TestResult {
     let server = Server::start_with(
         &pki,
         &RotatingPeerIdentity::new(pki.staged(&leaf)),
-        &[first.spki, second.spki],
+        &[first.spki, second.spki, third.spki],
         release,
         limits.clone(),
     );
     let local = RotatingPeerIdentity::new(pki.staged(&first));
-    let pool = client_with(&pki, &local, &[leaf.spki], true, limits);
+    let pool = client_with(&pki, &local, &[leaf.spki], true, limits.clone());
+    let other = RotatingPeerIdentity::new(pki.staged(&third));
+    let other = client_with(&pki, &other, &[leaf.spki], true, limits);
     let to = &server.destination;
 
-    // All but one link full of what stays open, as device sockets do.
+    // The links full of what stays open, as device sockets do.
     let usable = links - links / 8;
     let mut held = tokio::task::JoinSet::new();
-    while held.len() < (usable - 1) * ROOM {
+    while held.len() < (usable - spare) * ROOM {
         let connection = pool.connect_for_request(to.clone()).await?;
         let mut stream = connection.open(get("/hold")).await?;
         stream.finish().await?;
@@ -592,7 +599,9 @@ async fn many_links_move_to_the_successor(links: usize) -> TestResult {
         let connection = pool.connect_for_request(to.clone()).await?;
         body_of(connection.open(get("/who")).await?).await
     };
-    assert_eq!(who().await?, first.spki.to_hex());
+    if spare > 0 {
+        assert_eq!(who().await?, first.spki.to_hex());
+    }
 
     local.install(pki.staged(&second))?;
     let began = std::time::Instant::now();
@@ -600,6 +609,12 @@ async fn many_links_move_to_the_successor(links: usize) -> TestResult {
     while !held.is_empty() {
         assert!(began.elapsed() < DRAIN * 20, "{} still open", held.len());
         assert_eq!(who().await?, second.spki.to_hex());
+        if asked == 0 {
+            // It goes away again, so it takes no place for long.
+            let place = body_of(other.open(to.clone(), get("/who")).await?).await?;
+            assert_eq!(place, third.spki.to_hex());
+            other.shutdown().await?;
+        }
         // The readiness probe goes on too.
         assert_eq!(
             body_of(pool.open(to.clone(), get("/who")).await?).await?,
@@ -618,18 +633,23 @@ async fn many_links_move_to_the_successor(links: usize) -> TestResult {
         "{links} links, {ended} streams: moved in {took:?}, {most_draining} at a time, \
          {asked} requests answered"
     );
-    assert!(most_draining <= links / 8, "{most_draining}");
+    assert!(most_draining <= links / 16, "{most_draining}");
     server.stop().await;
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full_links_move_to_the_successor_a_few_at_a_time() -> TestResult {
-    many_links_move_to_the_successor(32).await
+    many_links_move_to_the_successor(32, 1).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn links_without_a_free_place_move_to_the_successor() -> TestResult {
+    many_links_move_to_the_successor(16, 0).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "10,000 streams, for a machine that has nothing else to do"]
 async fn ninety_six_full_links_move_to_the_successor() -> TestResult {
-    many_links_move_to_the_successor(96).await
+    many_links_move_to_the_successor(96, 1).await
 }

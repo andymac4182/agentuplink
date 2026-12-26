@@ -905,7 +905,8 @@ enum BudgetOf {
 
 struct BudgetCheckout {
     of: BudgetOf,
-    reply: oneshot::Sender<ConnectionBudget>,
+    /// `None` when the table has no room.
+    reply: oneshot::Sender<Option<ConnectionBudget>>,
 }
 
 /// The bounded table of record budgets.  One task owns the
@@ -913,7 +914,9 @@ struct BudgetCheckout {
 /// whole; clones of the runtime share the task.
 struct DestinationBudgets {
     owner: OwnerTask<BudgetCheckout>,
-    /// As many as the transport keeps connections for.
+    /// As many as the transport keeps connections for.  Links that drain and
+    /// records that outlive their link need entries too, so there may be twice
+    /// as many while all are in use.
     most: usize,
     /// What all of them may hold together.
     total: Option<TotalBytes>,
@@ -936,15 +939,17 @@ impl DestinationBudgets {
         let mut budgets: HashMap<BudgetOf, ConnectionBudget> = HashMap::new();
         while let Some(BudgetCheckout { of, reply }) = checkouts.recv().await {
             if budgets.len() >= most && !budgets.contains_key(&of) {
-                // A link that ended has no streams left.
-                let unused = budgets.iter().find(|(_, it)| it.active_streams() == 0);
-                let evicted = unused.or_else(|| budgets.iter().next());
-                if let Some(evicted) = evicted.map(|(of, _)| of.clone()) {
-                    budgets.remove(&evicted);
+                // One in use must stay, or its link would get a second one.
+                let unused = budgets.iter().find(|(_, it)| !it.is_shared());
+                if let Some(unused) = unused.map(|(of, _)| of.clone()) {
+                    budgets.remove(&unused);
+                } else if budgets.len() >= most * 2 {
+                    let _ = reply.send(None);
+                    continue;
                 }
             }
             let budget = budgets.entry(of).or_insert_with(|| budget(total.as_ref()));
-            let _ = reply.send(budget.clone());
+            let _ = reply.send(Some(budget.clone()));
         }
     }
 
@@ -959,7 +964,8 @@ impl DestinationBudgets {
                 |reply| BudgetCheckout { of, reply },
             )
             .await
-            .ok_or(PeerRuntimeError::Closed)
+            .ok_or(PeerRuntimeError::Closed)?
+            .ok_or(PeerRuntimeError::Transport(PeerTransportError::Capacity))
     }
 }
 
@@ -2203,6 +2209,8 @@ impl PeerRuntime {
                     retry_after_ms: ABSENT_PEER_RETRY_AFTER_MS,
                 });
             }
+            // It tells of the first link only, and the pool knows them all.
+            Some(RouteRefusal::Full) if self.client.spreads() => {}
             Some(RouteRefusal::Full) => {
                 return Err(PeerRuntimeError::Capacity {
                     retry_after_ms: MAX_STREAM_LIMIT_RETRY_AFTER_MS,
@@ -2213,6 +2221,7 @@ impl PeerRuntime {
         if let Some(diagnostic) = diagnostic {
             diagnostic.set_runtime_stage(PeerOpenDiagnosticStage::PoolConnect);
         }
+        let link = destination.clone();
         let connection = match self.client.connect_for_request(destination).await {
             Ok(connection) => connection,
             Err(error) => {
@@ -2227,6 +2236,7 @@ impl PeerRuntime {
                 if let Some(readiness) = &self.readiness
                     && !matches!(error, PeerTransportError::PinsUnavailable)
                     && !(self.tells_full(readiness) && says_nothing_of_peer(&error, false))
+                    && !self.client.first_link_answers(&link).await
                 {
                     readiness.mark_route_unreachable(&readiness_target).await;
                 }
@@ -2338,6 +2348,7 @@ impl PeerRuntime {
                 );
                 if let Some(readiness) = &self.readiness
                     && !(full && self.tells_full(readiness))
+                    && !self.client.first_link_answers(&link).await
                 {
                     readiness.mark_route_unreachable(&readiness_target).await;
                 }
@@ -2363,6 +2374,7 @@ impl PeerRuntime {
                 .readiness
                 .as_ref()
                 .map(|readiness| (Arc::clone(readiness), readiness_target.clone())),
+            link: (self.client.clone(), link),
             owner_route: (
                 Arc::clone(&self.router),
                 OwnerScope::new(owner.token.tenant_id, owner.token.device_id),
@@ -2578,6 +2590,8 @@ impl PeerRuntime {
 /// target already validated for this request.
 struct RouteUnreachableHook {
     readiness: Option<(Arc<PeerReadiness>, PeerRouteTarget)>,
+    /// The peer, and who knows whether its first link answers.
+    link: (PeerClient, PeerDestination),
     /// The owner route cache this exchange was resolved through and the
     /// scope it cached (task row M7-C110).
     owner_route: (Arc<OwnerRouter<dyn Catalog>>, OwnerScope),
@@ -2592,6 +2606,7 @@ impl RouteUnreachableHook {
                     PeerTransportError::GoAway | PeerTransportError::Silent
                 )
             )
+            && !self.link.0.first_link_answers(&self.link.1).await
         {
             readiness.mark_route_unreachable(target).await;
         }

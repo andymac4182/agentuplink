@@ -327,6 +327,13 @@ impl PeerTransportLimits {
         self.max_connections / 8
     }
 
+    /// Of the connections kept back, those that may replace draining ones at
+    /// a time.  The accepting side can't tell such a one from any further
+    /// link, so it lets each peer have these and keeps the others.
+    const fn for_successors(&self) -> usize {
+        self.kept_back() / 2
+    }
+
     /// Return these limits with a peer given up once it is silent.
     #[must_use]
     pub fn noticing_silence(mut self, silence: PeerSilence) -> Self {
@@ -2354,6 +2361,9 @@ impl ClientConnection {
 
     /// `waiting`, or `None` once the peer is silent.
     async fn unless_silent<T>(&self, waiting: impl Future<Output = T>) -> Option<T> {
+        if self.limits.silence.is_none() {
+            return Some(waiting.await);
+        }
         tokio::select! {
             biased;
             result = waiting => Some(result),
@@ -3232,17 +3242,19 @@ impl PeerPool {
         if with_room.is_some() {
             return with_room;
         }
-        let mut numbers: Vec<_> = links().map(|it| it.link).collect();
-        numbers.sort_unstable();
-        let free = numbers
-            .iter()
-            .enumerate()
-            .find_map(|(n, link)| (*link != n).then_some(n))
-            .unwrap_or(numbers.len());
         // The last eighth is for first links and for replaced ones.
         let most = self.limits.max_connections - self.limits.kept_back();
         let further = self.dials.len() < most && self.permits_taken() < self.limits.max_connections;
-        (free == 0 || further).then_some(free)
+        if !further {
+            return links().all(|it| it.link > 0).then_some(0);
+        }
+        let mut taken = vec![false; links().count() + 1];
+        for link in links() {
+            if let Some(taken) = taken.get_mut(link.link) {
+                *taken = true;
+            }
+        }
+        taken.iter().position(|taken| !taken)
     }
 
     /// The connections there are, are being dialed, or are draining.
@@ -3409,9 +3421,8 @@ impl PeerPool {
             self.publish_draining();
             return true;
         }
-        // With several links, the eighth that is kept for replacements.
         let most = if self.limits.spread {
-            self.limits.kept_back()
+            self.limits.for_successors()
         } else {
             MAX_ROTATION_DRAINING_CONNECTIONS
         };
@@ -3652,6 +3663,29 @@ impl PeerClient {
         destination: PeerDestination,
     ) -> Result<PeerConnectionHandle, PeerTransportError> {
         self.connect_to(destination, self.limits.spread).await
+    }
+
+    /// Whether requests to one peer are spread over several connections.
+    #[must_use]
+    pub const fn spreads(&self) -> bool {
+        self.limits.spread
+    }
+
+    /// Whether several links may lead to this peer and the first of them
+    /// answers.  Trouble on another link then says nothing of the peer.
+    pub async fn first_link_answers(&self, destination: &PeerDestination) -> bool {
+        if !self.limits.spread {
+            return false;
+        }
+        let destination = destination.clone();
+        self.ask_pool(|reply| PoolCommand::Get { destination, reply })
+            .await
+            .flatten()
+            .is_some_and(|first| {
+                first.connection.close_reason().is_none()
+                    && !first.cancel.is_cancelled()
+                    && !*first.silent.borrow()
+            })
     }
 
     async fn connect_to(
@@ -5089,7 +5123,9 @@ where
                 let link = if limits.spread {
                     from_address.retain(|_, links| Arc::strong_count(links) > 1);
                     let further = from_address.contains_key(&incoming.remote_address());
-                    if further && permits.available_permits() < limits.kept_back() {
+                    let others = limits.kept_back() - limits.for_successors();
+                    // This one has its permit already.
+                    if further && permits.available_permits() < others {
                         // Refused before the handshake, so nothing was sent
                         // that could have been acted on.
                         incoming.refuse();

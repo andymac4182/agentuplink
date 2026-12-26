@@ -23,8 +23,17 @@ const CHUNK: usize = 60_000;
 const CAP: usize = 3 * CHUNK + CHUNK / 2;
 
 async fn fixture(streams: usize, handler: Option<Arc<dyn PeerRequestHandler>>) -> H3Fixture {
+    tolerating(0, streams, handler).await
+}
+
+async fn tolerating(
+    tolerates: usize,
+    streams: usize,
+    handler: Option<Arc<dyn PeerRequestHandler>>,
+) -> H3Fixture {
     let asking = Asking {
         links: Some(LINKS),
+        tolerates,
         ..Asking::for_streams(streams)
     };
     let mode = ProbeMode::Runtime;
@@ -101,6 +110,57 @@ async fn a_request_that_finds_every_link_full_leaves_the_route_reachable() {
     fixture.shutdown().await;
 }
 
+/// Where unreachable peers are tolerated, a full first link refuses nothing
+/// while another has room, and trouble on another link says nothing of the
+/// peer while the first one answers.
+#[tokio::test]
+async fn one_link_does_not_speak_for_the_others() {
+    let fixture = tolerating(1, 4, None).await;
+    let destination = binding(DESTINATION_NODE, DESTINATION_BOOT, &fixture.target);
+    let bindings = Arc::new(move |_: &str, _: &str, _: DateTime<Utc>| {
+        std::future::ready(Ok(destination.clone()))
+    });
+    let total = TotalBytes::new(100 * CAP);
+    let runtime = &within(&fixture.client_runtime, bindings, &total);
+    let readiness = &fixture.client_readiness;
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        let first = runtime.client.connect(fixture.destination()).await;
+        let first = first.expect("link");
+        let stream = first.open(H3Fixture::customer_request());
+        held.push(stream.await.expect("a stream of the first link"));
+    }
+    let full = PeerProbeState::CapacityExhausted;
+    readiness
+        .record_probe(&fixture.target, full)
+        .await
+        .expect("probe");
+    let second = open(runtime, &fixture.target).await;
+    let second = second.expect("the second link has room");
+
+    let state = || {
+        readiness
+            .route_readiness(DESTINATION_NODE)
+            .expect("route")
+            .state
+    };
+    let silent = PeerRuntimeError::Transport(PeerTransportError::Silent);
+    let reachable = PeerProbeState::Reachable;
+    readiness
+        .record_probe(&fixture.target, reachable)
+        .await
+        .expect("probe");
+    let hook = second.route_hook.clone().expect("a hook");
+    hook.observe(&silent).await;
+    assert_eq!(state(), PeerProbeState::Reachable);
+    let first = runtime.client.connect(fixture.destination()).await;
+    first.expect("link").shutdown().await.expect("closed");
+    hook.observe(&silent).await;
+    assert_eq!(state(), PeerProbeState::Unreachable);
+    drop((held, second));
+    fixture.shutdown().await;
+}
+
 /// A link that drains keeps its streams, and its successor starts with none.
 #[tokio::test]
 async fn the_successor_of_a_draining_link_has_a_record_budget_of_its_own() {
@@ -137,6 +197,35 @@ async fn the_successor_of_a_draining_link_has_a_record_budget_of_its_own() {
     let _third = link(3).await;
     assert_eq!(link(2).await.active_streams(), MAX_CONCURRENT_STREAMS);
     assert_eq!(total.held(), 0);
+}
+
+/// A table of two never gives a link that is in use a second budget, also when
+/// only a record is left of it, and refuses more than twice its size.
+#[tokio::test]
+async fn a_link_in_use_never_gets_a_second_record_budget() {
+    let total = TotalBytes::new(CAP);
+    let budgets = DestinationBudgets::new(2, Some(total.clone()));
+    let link = async |it| budgets.checkout(BudgetOf::Link(it)).await;
+    let mut kept = Vec::new();
+    for it in 1..=4 {
+        let stream = link(it).await.expect("budget").open_stream();
+        let record = stream
+            .expect("stream")
+            .reserve(PeerRecordKind::ConsumerChunk, 100);
+        kept.push(record.expect("room"));
+    }
+    for it in 1..=4 {
+        let budget = link(it).await.expect("budget");
+        assert!(budget.reserved_bytes() >= 100, "link {it}");
+    }
+    let refused = link(5).await.map(drop);
+    assert!(matches!(
+        refused,
+        Err(PeerRuntimeError::Transport(PeerTransportError::Capacity))
+    ));
+    kept.pop();
+    assert_eq!(link(5).await.expect("budget").reserved_bytes(), 0);
+    assert!(link(1).await.expect("budget").reserved_bytes() >= 100);
 }
 
 /// What a side that holds on to its records got: how many, and what ended it.
