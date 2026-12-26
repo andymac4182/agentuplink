@@ -117,7 +117,9 @@ with its own computer. One run each, on `96003e7e` joined with
 - **The setting makes the crowd smaller.** HTTP/3 exits do not reconnect, and the
   relay lets go of the others' old sessions sooner, so it refuses them less
   often. Without it the relay fell so far behind that exits that had not moved
-  lost theirs too, some more than once.
+  lost theirs too, some more than once: its threads waited for each other for
+  about 40 seconds, and a lease lasts 30. With main at `40a0f288` in its place,
+  and the setting off, none of them did in two runs.
 - **Some give up without the setting.** An exit takes a refusal for a second
   process with its key once its own last session or attempt is more than a minute
   old. After about seven failures it waits up to a minute between attempts, so the
