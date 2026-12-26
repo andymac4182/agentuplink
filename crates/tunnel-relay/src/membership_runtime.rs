@@ -1883,6 +1883,9 @@ impl MembershipRuntime {
                 .restore_version_state(version_state.clone())
                 .map_err(MembershipRuntimeError::Membership)?;
         }
+        if let Some(store) = version_store.as_ref() {
+            verifier.restore_record_digests(store.load_record_digests());
+        }
         // The state the owning task starts from, published before that task
         // exists: nothing can change it until the first command starts the
         // task, so the two never disagree.
@@ -2904,6 +2907,9 @@ impl Shared {
         // state meanwhile. Existing bindings remain usable until this durable
         // candidate is swapped.
         self.persist_if_changed(notes, version_state).await?;
+        if let Some(store) = self.version_store.as_ref() {
+            store.save_record_digests(candidate_verifier.record_digests());
+        }
         Ok(PassConclusion::Ready(Box::new(ReadyInstall {
             verifier: candidate_verifier,
             checkpoint: verified_checkpoint,
