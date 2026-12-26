@@ -1439,7 +1439,7 @@ async fn send_server_chunks_until<S>(
 where
     S: h3::quic::SendStream<Bytes>,
 {
-    for chunk in bytes.chunks(budget.max_chunk_bytes()) {
+    for chunk in bytes.chunks(budget.outbound_chunk_bytes()) {
         send_server_chunk_until(stream, budget, deadline, chunk).await?;
     }
     Ok(())
@@ -1815,7 +1815,7 @@ async fn send_client_chunks_until<S>(
 where
     S: h3::quic::SendStream<Bytes>,
 {
-    for chunk in bytes.chunks(budget.max_chunk_bytes()) {
+    for chunk in bytes.chunks(budget.outbound_chunk_bytes()) {
         send_client_chunk_until(stream, budget, deadline, chunk).await?;
     }
     Ok(())

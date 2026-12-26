@@ -198,7 +198,9 @@ async fn stalled(
     }
     let writers = select_all(pairs.iter_mut().map(|pair| {
         Box::pin(async move {
-            const FULL: &[u8] = &[17; 16 * 1024];
+            // At capacity 127 maximum-size pending sends leave just 64 KiB
+            // for the sibling's upload and response together.
+            const FULL: &[u8] = &[17; 64 * 1024];
             for _ in 0..(8 * 1024 * 1024 / FULL.len()) {
                 pair.write(case, FULL).await?;
             }

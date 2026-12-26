@@ -81,6 +81,21 @@ impl BodyBudget {
         self.max_chunk
     }
 
+    /// Leave space for an incoming frame when a full-duplex transfer is
+    /// sharing the last chunk of connection credit. This is only a sizing
+    /// hint. Each direction still reserves every byte atomically.
+    pub fn outbound_chunk_bytes(&self) -> usize {
+        let remaining = self.max_connection.saturating_sub(self.connection_bytes());
+        if self.max_chunk > 1
+            && self.max_connection / 2 >= self.max_chunk
+            && remaining < self.max_chunk.saturating_mul(2)
+        {
+            self.max_chunk / 2
+        } else {
+            self.max_chunk
+        }
+    }
+
     pub fn stream_bytes(&self) -> usize {
         self.stream.load(Ordering::Acquire)
     }
@@ -314,6 +329,22 @@ mod tests {
         drop(first);
         assert_eq!(budget.stream_bytes(), 0);
         assert_eq!(budget.connection_bytes(), 0);
+    }
+
+    #[test]
+    fn duplex_sizing_preserves_the_last_reply_and_exact_quota() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let a = BodyBudget::new(counter.clone(), 8, 16, 8);
+        let b = BodyBudget::new(counter, 8, 16, 8);
+        assert_eq!(b.outbound_chunk_bytes(), 8);
+        let held = a.reserve(8).unwrap();
+        let sending = b.reserve(b.outbound_chunk_bytes()).unwrap();
+        let reply = b.receive(Bytes::from_static(b"echo")).unwrap();
+        assert_eq!(b.connection_bytes(), 16);
+        assert!(b.reserve(1).is_err());
+        drop((reply, sending, held));
+        assert_eq!(b.connection_bytes(), 0);
+        assert_eq!(b.outbound_chunk_bytes(), 8);
     }
 
     #[test]
