@@ -16,6 +16,7 @@ pub(super) struct Recv {
     state: RecvState,
     pub(super) assembler: Assembler,
     sent_max_stream_data: u64,
+    pub(super) extra_credit: u64,
     pub(super) end: u64,
     pub(super) stopped: bool,
 }
@@ -26,6 +27,7 @@ impl Recv {
             state: RecvState::default(),
             assembler: Assembler::new(),
             sent_max_stream_data: initial_max_data,
+            extra_credit: 0,
             end: 0,
             stopped: false,
         })
@@ -36,6 +38,7 @@ impl Recv {
         self.state = RecvState::default();
         self.assembler.reinit();
         self.sent_max_stream_data = initial_max_data;
+        self.extra_credit = 0;
         self.end = 0;
         self.stopped = false;
     }
@@ -110,7 +113,14 @@ impl Recv {
     /// `false` the new window should only be transmitted if a previous transmission
     /// had failed.
     pub(super) fn max_stream_data(&mut self, stream_receive_window: u64) -> (u64, ShouldTransmit) {
-        let max_stream_data = self.assembler.bytes_read() + stream_receive_window;
+        let update = if self.extra_credit != 0 {
+            super::credit_quantum(stream_receive_window)
+        } else {
+            stream_receive_window / 8
+        };
+        let stream_receive_window = stream_receive_window + self.extra_credit;
+        let max_stream_data =
+            (self.assembler.bytes_read() + stream_receive_window).min(VarInt::MAX.into_inner());
 
         // Only announce a window update if it's significant enough
         // to make it worthwhile sending a MAX_STREAM_DATA frame.
@@ -120,7 +130,7 @@ impl Recv {
         // smaller than `stream_receive_window` in order to make sure the stream
         // does not get stuck.
         let diff = max_stream_data - self.sent_max_stream_data;
-        let transmit = self.can_send_flow_control() && diff >= (stream_receive_window / 8);
+        let transmit = self.can_send_flow_control() && diff >= update;
         (max_stream_data, ShouldTransmit(transmit))
     }
 
@@ -362,7 +372,16 @@ impl<'a> Chunks<'a> {
 
         // If the stream hasn't finished, we may need to issue stream-level flow control credit
         if let ChunksState::Readable(mut rs) = state {
-            let (_, max_stream_data) = rs.max_stream_data(self.streams.stream_receive_window);
+            let initial = self.streams.stream_receive_window;
+            // A constant extension makes later MAX_STREAM_DATA offsets
+            // unambiguous, even if an update is lost or coalesced.
+            if self.read != 0
+                && self.id.dir() == crate::Dir::Bi
+                && rs.assembler.bytes_read() >= super::credit_quantum(initial)
+            {
+                rs.extra_credit = self.streams.shared_extension;
+            }
+            let (_, max_stream_data) = rs.max_stream_data(initial);
             should_transmit |= max_stream_data.0;
             if max_stream_data.0 {
                 self.pending.max_stream_data.insert(self.id);

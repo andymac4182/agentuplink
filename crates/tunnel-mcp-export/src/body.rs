@@ -34,12 +34,7 @@ impl std::fmt::Display for StreamFailure {
 
 impl std::error::Error for StreamFailure {}
 
-/// Why a request body could not be collected.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CollectError {
-    TooLarge,
-    Interrupted,
-}
+pub use tunnel_http_bridge::body::CollectError;
 
 /// Collect a complete request body of at most `limit` bytes.
 ///
@@ -53,18 +48,7 @@ where
     if body.size_hint().lower() > limit {
         return Err(CollectError::TooLarge);
     }
-    let mut body = std::pin::pin!(body);
-    let mut out = Vec::new();
-    while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|_| CollectError::Interrupted)?;
-        if let Ok(data) = frame.into_data() {
-            if (out.len() as u64).saturating_add(data.len() as u64) > limit {
-                return Err(CollectError::TooLarge);
-            }
-            out.extend_from_slice(&data);
-        }
-    }
-    Ok(Bytes::from(out))
+    tunnel_http_bridge::body::collect_limited(body, limit).await
 }
 
 fn full(bytes: Bytes) -> ExportBody {

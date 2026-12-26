@@ -5,7 +5,7 @@
 
 const assert = require('node:assert')
 const { test } = require('node:test')
-const { startHost, connect, until } = require('./support/host')
+const { startHost, connect, until, within } = require('./support/host')
 
 /** Block the event loop, so what the relay does meanwhile is all queued. */
 function block(ms) {
@@ -79,7 +79,7 @@ for (const order of ['abort, then pumpBody', 'pumpBody, then abort']) {
           setTimeout(() => request.abort(), 120)
         }
       })
-      const outcome = await Promise.race([last, new Promise((resolve) => setTimeout(() => resolve('no last call'), 3000))])
+      const outcome = await within(last, 3000, 'the final body callback')
       assert.strictEqual(outcome, 'error')
     } finally {
       await host.close()

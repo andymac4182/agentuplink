@@ -104,6 +104,8 @@ ADDRESS`, with the machine's address, and scan or type what it prints.
 
 ## 5. Leave an app open for a day (line 15, 2 minutes now and 2 tomorrow)
 
+**On hold: skip this step for now.** The owner wants no day-long tests at the moment.
+
 Leave the Mac app open with a conversation and a terminal, `serve` running and the Mac
 awake (`caffeinate -s`, on power). After 25 hours, before touching anything else, send a
 message and type in the terminal.

@@ -5,7 +5,7 @@ or Cargo patches.** Enabling the [MASQUE client](device-transports.md)
 or embedding a relay requires [three root overrides](#distribution). To build a smaller endpoint, start with
 `tunnel-protocol` and choose the supporting libraries below.
 
-The workspace has 38 members. Six libraries separate device signing, identity,
+The workspace has 40 members. Six libraries separate device signing, identity,
 authority values, device-side computer-use dispatch, CONNECT-UDP and direct
 service calling
 from the runtimes and fixtures. HTTP profiles and filesystem records now
