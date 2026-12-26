@@ -29,9 +29,9 @@ use super::*;
 use crate::{config::RelayLimits, http::device_router_with_key_proof};
 use futures_util::{SinkExt as _, StreamExt as _};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpSocket, TcpStream};
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async,
+    MaybeTlsStream, WebSocketStream, client_async,
     tungstenite::{Message as WsMessage, client::IntoClientRequest, http::HeaderValue},
 };
 use tunnel_protocol::{
@@ -170,6 +170,8 @@ struct SplitIngress {
     fixture: H3PeerFixture,
     ingress: RelayHandle,
     data: DeviceSocket,
+    /// The owner's session.
+    key: crate::actor::SessionKey,
     /// When the ingress accepted the data socket's proof; the forwarding
     /// handler starts its keepalive schedule just after.
     attached: tokio::time::Instant,
@@ -231,7 +233,15 @@ impl SplitIngress {
             Some(device.config.clone()),
         )
         .expect("the default limits can read a key proof");
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        // Small kernel buffers, so that a device that reads nothing blocks
+        // the ingress after a few frames.
+        const SMALL: u32 = 16 * 1024;
+        let listener = TcpSocket::new_v4().expect("socket");
+        listener.set_send_buffer_size(SMALL).expect("send buffer");
+        listener
+            .bind("127.0.0.1:0".parse().expect("address"))
+            .expect("bind");
+        let listener = listener.listen(16).expect("listen");
         let address = listener.local_addr().expect("address");
         tokio::spawn(async move {
             axum::serve(listener, router.into_make_service())
@@ -250,7 +260,11 @@ impl SplitIngress {
             "authorization",
             HeaderValue::from_str(&format!("Bearer {}", control.ticket)).expect("ticket"),
         );
-        let (mut data, _response) = timeout(BUDGET, connect_async(request))
+        let stream = TcpSocket::new_v4().expect("socket");
+        stream.set_recv_buffer_size(SMALL).expect("receive buffer");
+        let stream = stream.connect(address).await.expect("connect");
+        let stream = MaybeTlsStream::Plain(stream);
+        let (mut data, _response) = timeout(BUDGET, client_async(request, stream))
             .await
             .expect("upgrade answered")
             .expect("data upgrade at the ingress");
@@ -280,6 +294,12 @@ impl SplitIngress {
             fixture,
             ingress,
             data,
+            key: crate::actor::SessionKey {
+                tenant_id: tenant_id(),
+                device_id: device_id(),
+                session_id: control.session_id,
+                epoch: control.epoch,
+            },
             attached,
             _control_rx: control.rx,
         }
@@ -432,7 +452,7 @@ async fn mpath10_both_relays_read_a_carrier_that_they_cannot_write_to() {
     let mut queued = 0;
     while timeout(
         Duration::from_millis(500),
-        owner.queue_data_for_test(key.clone(), vec![7; 60 * 1024]),
+        owner.queue_message_for_test(key.clone(), vec![7; 60 * 1024]),
     )
     .await
     .is_ok()
@@ -649,4 +669,347 @@ async fn a_keepalive_in_place_of_the_data_ticket_is_an_unexpected_record() {
         "a refused first record must leave the session as it was"
     );
     fixture.shutdown().await;
+}
+
+/// A forwarded data stream whose ingress reads nothing: when the exit is
+/// revoked, the owner sends no frame that was still queued for it.
+#[tokio::test]
+async fn a_revoked_exit_behind_another_relay_gets_no_queued_frame() {
+    const FRAMES: usize = 60;
+    const FRAME: usize = 60 * 1024;
+    let fixture = H3PeerFixture::new().await;
+    let mut control = register_control(&fixture, DEVICE_SPKI, device_id(), "ended-forwarded").await;
+    let mut stream = open_raw(&fixture, InternalRoute::DeviceData).await;
+    let owner = current_target_owner(&fixture).await;
+    admit_device_data(
+        &mut stream,
+        &owner.token,
+        &control.ticket,
+        "ended-forwarded-request",
+        "ended-forwarded-stream",
+    )
+    .await;
+    wait_snapshot(&fixture.handle, |snapshot| {
+        find_session(snapshot, device_id()).is_some_and(|session| session.sockets == 2)
+    })
+    .await;
+    let key = crate::actor::SessionKey {
+        tenant_id: tenant_id(),
+        device_id: device_id(),
+        session_id: control.session_id.clone(),
+        epoch: control.epoch,
+    };
+    let mut waiting = fixture
+        .handle
+        .queue_data_for_test(key.clone(), vec![vec![7; FRAME]; FRAMES])
+        .await;
+    loop {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let now = fixture
+            .handle
+            .queue_data_for_test(key.clone(), Vec::new())
+            .await;
+        if now == waiting {
+            break;
+        }
+        waiting = now;
+    }
+    assert!(waiting > FRAMES / 4, "the test needs a queue: {waiting}");
+    // Another call of the same link, not answered yet.
+    let mut bystander = open_raw(&fixture, InternalRoute::DeviceData).await;
+    fixture
+        .catalog
+        .revoke_device(tenant_id(), device_id(), Utc::now())
+        .await
+        .expect("revoke the device");
+    timeout(BUDGET, async { while control.rx.recv().await.is_some() {} })
+        .await
+        .expect("the owner ends the session of a revoked exit");
+
+    // The ingress still reads nothing, so the owner's write is blocked. It
+    // is broken off, and its stream reset, not finished.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut received = 0;
+    let last = loop {
+        match timeout(Duration::from_secs(2), stream.recv_chunk()).await {
+            Ok(Ok(Some(chunk))) => received += chunk.as_bytes().len(),
+            last => break last,
+        }
+    };
+    assert!(matches!(last, Ok(Err(_))), "the stream is reset: {last:?}");
+    assert!(
+        received / FRAME <= FRAMES - waiting,
+        "{waiting} of {FRAMES} frames were queued at the revocation, and {} arrived",
+        received / FRAME
+    );
+
+    // The link and its other call are untouched: that call gets its answer.
+    let envelope = device_envelope(
+        InternalRoute::DeviceData,
+        "ended-bystander-request",
+        "ended-bystander-stream",
+        &owner.token,
+    );
+    for record in [
+        envelope.encode().expect("encode the envelope"),
+        b"Bearer spent-ticket".to_vec(),
+    ] {
+        bystander
+            .send_chunk(encode_peer_record(
+                PeerRecordKind::CompleteControlText,
+                &record,
+            ))
+            .await
+            .expect("the link still carries the other call");
+    }
+    let answer = timeout(Duration::from_secs(3), bystander.recv_response())
+        .await
+        .expect("an answer in time")
+        .expect("the link still answers the other call");
+    assert!(!answer.status().is_success());
+    fixture.shutdown().await;
+}
+
+/// A device that reads nothing, on a real ingress, while the owner still has
+/// frames queued for it. Returns how many the owner had not handed over.
+async fn block_the_device(split: &SplitIngress, frames: usize) -> usize {
+    let key = split.key.clone();
+    wait_snapshot(&split.fixture.handle, |snapshot| {
+        find_session(snapshot, device_id()).is_some_and(|session| session.attached_sockets == 2)
+    })
+    .await;
+    let mut waiting = split
+        .fixture
+        .handle
+        .queue_data_for_test(key.clone(), vec![vec![7; 60 * 1024]; frames])
+        .await;
+    loop {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let now = split
+            .fixture
+            .handle
+            .queue_data_for_test(key.clone(), Vec::new())
+            .await;
+        if now == waiting {
+            return waiting;
+        }
+        waiting = now;
+    }
+}
+
+async fn revoke_and_wait(split: &mut SplitIngress) {
+    split
+        .fixture
+        .catalog
+        .revoke_device(tenant_id(), device_id(), Utc::now())
+        .await
+        .expect("revoke the device");
+    timeout(BUDGET, async {
+        while split._control_rx.recv().await.is_some() {}
+    })
+    .await
+    .expect("the owner ends the session of a revoked exit");
+}
+
+/// Read to the end of the socket. The end itself must arrive.
+async fn read_to_the_end(data: &mut DeviceSocket) -> (usize, Option<WsMessage>) {
+    let mut frames = 0;
+    let mut last = None;
+    loop {
+        match timeout(BUDGET, data.next()).await.expect("the end arrives") {
+            Some(Ok(WsMessage::Binary(_))) => frames += 1,
+            Some(Ok(message)) => last = Some(message),
+            Some(Err(_)) | None => return (frames, last),
+        }
+    }
+}
+
+/// The whole way: owner, the link between relays, a real ingress and a
+/// blocked WebSocket. What the owner had queued at the revocation stays with
+/// it, its room in the queue is given back, and the device is told.
+#[tokio::test]
+async fn a_revoked_exit_that_is_blocked_at_the_ingress_gets_a_close_and_no_queued_frame() {
+    const FRAMES: usize = 60;
+    let mut split = SplitIngress::start("ended-ingress").await;
+    let budget = split
+        .fixture
+        .handle
+        .queue_budget_for_test(split.key.clone())
+        .await;
+    let waiting = block_the_device(&split, FRAMES).await;
+    assert!(waiting > FRAMES / 10, "the test needs a queue: {waiting}");
+    assert!(budget.current() > 0);
+    revoke_and_wait(&mut split).await;
+    timeout(BUDGET, async {
+        while budget.current() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("no frame keeps its room in the queue");
+
+    let (received, last) = read_to_the_end(&mut split.data).await;
+    assert!(
+        received <= FRAMES - waiting,
+        "{waiting} of {FRAMES} frames were queued at the revocation, and {received} arrived"
+    );
+    assert!(matches!(last, Some(WsMessage::Close(_))), "{last:?}");
+    split.shutdown().await;
+}
+
+/// The same device never reads again. The ingress gives its write up after
+/// the idle time of the link, as the owner does, and drops the socket in the
+/// middle of the frame: there is no Close behind it.
+#[tokio::test]
+async fn an_ingress_does_not_wait_for_ever_for_a_device_that_takes_nothing() {
+    const PEER_IDLE: Duration = Duration::from_secs(3);
+    let limits = PeerTransportLimits::default()
+        .with_timeouts(PEER_IDLE, Duration::from_secs(30))
+        .expect("peer limits");
+    let mut split = SplitIngress::start_with("ended-ingress-stuck", limits).await;
+    let waiting = block_the_device(&split, 60).await;
+    assert!(waiting > 11, "the test needs a queue: {waiting}");
+    revoke_and_wait(&mut split).await;
+    tokio::time::sleep(PEER_IDLE + Duration::from_secs(1)).await;
+    let (_, last) = read_to_the_end(&mut split.data).await;
+    assert!(last.is_none(), "{last:?}");
+    split.shutdown().await;
+}
+
+/// Stop the owner with frames queued for a blocked exit behind an ingress.
+async fn stop_the_owner(split: &mut SplitIngress) -> JoinHandle<Result<(), crate::RelayError>> {
+    let handle = split.fixture.handle.clone();
+    let stopping = tokio::spawn(async move { handle.shutdown().await });
+    timeout(BUDGET, async {
+        while split._control_rx.recv().await.is_some() {}
+    })
+    .await
+    .expect("the owner ends its sessions");
+    stopping
+}
+
+/// The owner is stopping and takes nothing in any more. An ACK that comes
+/// then must not cost the exit what is still queued for it.
+#[tokio::test]
+async fn a_late_ack_does_not_cut_a_planned_stop_short() {
+    const FRAMES: usize = 60;
+    let mut split = SplitIngress::start("stopping-ingress").await;
+    let waiting = block_the_device(&split, FRAMES).await;
+    assert!(waiting > FRAMES / 10, "the test needs a queue: {waiting}");
+    let written = split
+        .fixture
+        .handle
+        .queue_barrier_for_test(split.key.clone())
+        .await;
+    let stopping = stop_the_owner(&mut split).await;
+    for _ in 0..3 {
+        split
+            .data
+            .send(WsMessage::Binary(vec![1; 64].into()))
+            .await
+            .expect("the exit still writes");
+    }
+    // Long enough for the owner to have read them.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (received, last) = read_to_the_end(&mut split.data).await;
+    assert_eq!(received, FRAMES, "{waiting} were queued at the stop");
+    assert!(matches!(last, Some(WsMessage::Close(_))), "{last:?}");
+    written.await.expect("the barrier behind the frames is met");
+    stopping
+        .await
+        .expect("the stop is joined")
+        .expect("the owner stops in good order");
+    // The owner has stopped already.
+    split.ingress.shutdown().await.expect("ingress shutdown");
+}
+
+/// What the other relay says during a planned stop counts for nothing: an end
+/// or a wrong record from it must not cost the exit what is still queued.
+#[tokio::test]
+async fn a_planned_stop_sends_everything_whatever_the_ingress_says_meanwhile() {
+    const FRAMES: usize = 60;
+    const FRAME: usize = 60 * 1024;
+    for (kind, name) in [
+        (PeerRecordKind::Close, "stopping-close"),
+        (PeerRecordKind::CompleteControlText, "stopping-text"),
+    ] {
+        let fixture = H3PeerFixture::new().await;
+        let mut control = register_control(&fixture, DEVICE_SPKI, device_id(), name).await;
+        let mut stream = open_raw(&fixture, InternalRoute::DeviceData).await;
+        let owner = current_target_owner(&fixture).await;
+        admit_device_data(&mut stream, &owner.token, &control.ticket, name, name).await;
+        wait_snapshot(&fixture.handle, |snapshot| {
+            find_session(snapshot, device_id()).is_some_and(|session| session.sockets == 2)
+        })
+        .await;
+        let key = crate::actor::SessionKey {
+            tenant_id: tenant_id(),
+            device_id: device_id(),
+            session_id: control.session_id.clone(),
+            epoch: control.epoch,
+        };
+        let handle = &fixture.handle;
+        handle
+            .queue_data_for_test(key.clone(), vec![vec![7; FRAME]; FRAMES])
+            .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let waiting = handle.queue_data_for_test(key.clone(), Vec::new()).await;
+        assert!(waiting > FRAMES / 4, "the test needs a queue: {waiting}");
+        let written = handle.queue_barrier_for_test(key).await;
+        let stopping = {
+            let handle = handle.clone();
+            tokio::spawn(async move { handle.shutdown().await })
+        };
+        timeout(BUDGET, async { while control.rx.recv().await.is_some() {} })
+            .await
+            .expect("the owner ends its sessions");
+        stream
+            .send_chunk(encode_peer_record(kind, b""))
+            .await
+            .expect("the ingress still writes");
+        // Long enough for the owner to have read it.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut received = 0;
+        while let Ok(Ok(Some(chunk))) = timeout(BUDGET, stream.recv_chunk()).await {
+            received += chunk.as_bytes().len();
+        }
+        assert_eq!(received / FRAME, FRAMES, "{kind:?}: {waiting} were queued");
+        written.await.expect("the barrier behind the frames is met");
+        stopping
+            .await
+            .expect("the stop is joined")
+            .expect("the owner stops in good order");
+    }
+}
+
+/// And an exit that never reads is broken off when the stop's time is over.
+#[tokio::test]
+async fn a_planned_stop_breaks_off_an_exit_behind_an_ingress_that_reads_nothing() {
+    let mut split = SplitIngress::start("stopping-stuck").await;
+    let waiting = block_the_device(&split, 60).await;
+    assert!(waiting > 6, "the test needs a queue: {waiting}");
+    let budget = split
+        .fixture
+        .handle
+        .queue_budget_for_test(split.key.clone())
+        .await;
+    let written = split
+        .fixture
+        .handle
+        .queue_barrier_for_test(split.key.clone())
+        .await;
+    let stopping = stop_the_owner(&mut split).await;
+    let met = timeout(Duration::from_secs(8), written)
+        .await
+        .expect("the owner's side ends in time");
+    assert!(met.is_err(), "nobody is told that the frames were written");
+    assert_eq!(budget.current(), 0, "no frame keeps its room");
+    stopping
+        .await
+        .expect("the stop is joined")
+        .expect("the owner stops in good order");
+    let (received, _) = read_to_the_end(&mut split.data).await;
+    assert!(received <= 60 - waiting, "{received}");
+    // The owner has stopped already.
+    split.ingress.shutdown().await.expect("ingress shutdown");
 }
