@@ -13,6 +13,7 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use http::{Method, Request, StatusCode, header};
 use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::mpsc,
 };
@@ -468,13 +469,13 @@ async fn proxy_streams(deployment: &Deployment) -> (u64, u64) {
 }
 
 /// An upload and a coded answer arrive as they were sent, compressed on the
-/// way as the tenant's file says, or else its adapter.  A byte stream never is.
+/// way unless the tenant's file refuses it.  A byte stream never is.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
-async fn bodies_of_the_proxy_are_compressed_if_the_tenant_or_its_adapter_says() {
+async fn bodies_of_the_proxy_are_compressed_unless_the_tenant_refuses() {
     let upload = "{\"name\":\"a file\",\"lines\":[\"one\",\"two\"]}\n".repeat(4096);
     for (first_line, table, compresses) in [
-        ("", HTTP_PROXY, false),
+        ("", HTTP_PROXY, true),
         ("http_body_zstd = false\n", HTTP_PROXY, false),
         ("http_body_zstd = true\n", HTTP_PROXY, true),
         ("", "", false),
@@ -532,6 +533,40 @@ async fn bodies_of_the_proxy_are_compressed_if_the_tenant_or_its_adapter_says() 
     }
 }
 
+/// The services that this deployment's edge may call, by their records.
+async fn active_services(deployment: &Deployment) -> Vec<String> {
+    let script = "local found = {}
+for _, key in ipairs(redis.call('KEYS', ARGV[1])) do
+  if redis.call('HGET', key, 'active') == '1' then
+    local constraints = redis.call('HGET', key, 'constraints')
+    found[#found + 1] = redis.call('HGET', key, 'service_id') .. ' ' .. constraints
+  end
+end
+return table.concat(found, '\\n')";
+    let pattern = format!(
+        "tunnel-catalog:{}:grant:*",
+        deployment.config.redis_namespace
+    );
+    let parts = ["EVAL", script, "0", &pattern];
+    let mut command = format!("*{}\r\n", parts.len());
+    for part in parts {
+        command.push_str(&format!("${}\r\n{part}\r\n", part.len()));
+    }
+    let address = deployment.redis.trim_start_matches("redis://");
+    let stream = TcpStream::connect(address.trim_end_matches('/'));
+    let mut stream = tokio::io::BufReader::new(stream.await.expect("Redis"));
+    stream.write_all(command.as_bytes()).await.expect("write");
+    let mut head = String::new();
+    stream.read_line(&mut head).await.expect("read");
+    let len = head.trim().strip_prefix('$').expect(&head).parse::<usize>();
+    let mut found = vec![0; len.expect("a length")];
+    stream.read_exact(&mut found).await.expect("read");
+    let found = String::from_utf8(found).expect("text");
+    let mut found: Vec<_> = found.lines().map(str::to_owned).collect();
+    found.sort();
+    found
+}
+
 /// The switch acts on the next request of a device that stays connected, and
 /// however often it is used, the catalog holds the same two services.
 #[tokio::test(flavor = "multi_thread")]
@@ -545,8 +580,8 @@ async fn compression_goes_on_and_off_without_the_device() {
     let running = deployment.connect_host(&token);
     running.ready().await;
     let mut chat = open(&deployment).await;
-    let services = deployment.count_keys("service:*").await;
-    assert_eq!(services, 2, "the byte streams and the proxy");
+    let services = active_services(&deployment).await;
+    assert_eq!(services.len(), 2, "{services:?}");
 
     let name = format!("app--home.{DOMAIN}");
     let body = "the same line again and again\n".repeat(4096);
@@ -568,7 +603,7 @@ async fn compression_goes_on_and_off_without_the_device() {
     let again = deployment.connect_host(&token);
     again.ready().await;
     assert!(is_proxied(&deployment).await);
-    assert_eq!(deployment.count_keys("service:*").await, services);
+    assert_eq!(active_services(&deployment).await, services);
     again.stop().await;
     host.stop();
     deployment.stop().await;

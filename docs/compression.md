@@ -11,6 +11,7 @@ This lists every kind of traffic between an app, the relays and an exit, and say
 | Bodies for an exit less than 2 ms away | No | Compressing costs more time than it saves |
 | Pieces under 512 bytes, such as chat tokens | No | There is nothing to gain |
 | Headers, cookies, tokens | Never | They are secrets, and they are short |
+| Sign-in, token and key calls, answers that set a cookie or say `no-store` | Never | See [below](#why-each-piece-stands-alone) |
 | WebSocket messages through the proxy | By the app itself | The proxy passes `permessage-deflate` on, so an app and a service that agree on it compress from end to end. Compressing again in the tunnel gains nothing |
 | MCP, ACP and computer control | No | See [below](#agents-and-computer-control) |
 | Files (`9P2000.L`) | No | See [below](#files) |
@@ -22,35 +23,48 @@ This lists every kind of traffic between an app, the relays and an exit, and say
 
 The length of compressed data depends on everything that was packed together. If one block holds a secret and text that an outsider chooses, a guess that matches the secret makes the block shorter. The outsider needs only the size, not the content. Packing *more* into one block does not hide this. It puts more secrets within reach of the same guess.
 
-So the tunnel does three things:
+So the tunnel does four things:
 
 - It never compresses headers, where cookies and tokens are.
+- It never compresses a body that is likely to hold a password, a session or a token. Those are all bodies of a call whose path is about signing in, tokens or keys, such as `/login`, `/oauth/token` or `/api/auth/session`, and every answer with `Set-Cookie` or `Cache-Control: no-store`. The relay decides it for what the caller sends, and the exit for the answer. An exit without this rule gets no compressed bodies.
 - It packs each piece of at most 16 KiB by itself. No piece remembers another one, another body or another call.
 - It lets you turn compression off for a service whose own bodies mix the two.
 
-### Padding does not fix it
+### How hard a guess is
 
-Rounding sizes up hides small differences, but whoever can repeat the call can average it away. We put one 32-character token and an outsider's echoed text into an 8 KB page of JSON, and guessed the token's next character from the compressed size alone. This is how many of 200 characters the guesses found:
+The outsider has to see the size of each call on the network, which means being on the path between the relay and the exit. They also have to place text of their choice in the same 16 KiB as the secret, again and again, with the rest of the body almost unchanged. We gave an attacker all of that: a page of 8 KB of JSON with a 32-character key and their echoed text. For each next character they compared the size of a right guess with that of the same letters in another order. This is how many of the characters they got right, when they knew all the ones before it. A blind guess is right 6% of the time.
 
-| Sizes rounded up to | Extra bytes | 1 page per guess | 16 pages | 64 pages | 256 pages |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| not rounded | none | 91 | 171 | 171 | 171 |
-| 64 bytes | 1.0% | 1 | 33 | 83 | 145 |
-| 256 bytes | 4.0% | 0 | 14 | 52 | 104 |
-| 1,024 bytes | 24.3% | 0 | 5 | 19 | 51 |
+| Calls watched for the whole key | Exact sizes | Sizes rounded up to 256 bytes |
+| ---: | ---: | ---: |
+| 4,096 | 85% | 8% |
+| 16,384 | 88% | 10% |
+| 65,536 | 88% | 20% |
+| 262,144 | 87% | 45% |
 
-So the tunnel does not pad. Padding would make the attack slower and every call larger. Turning compression off for such a service stops it.
+They read the whole key without a mistake once in 72 tries, at 65,536 calls. Someone who goes back and tries again after a mistake can do better, so take this as a warning and not as a safe distance.
+
+Padding makes it slower and does not end it. It also costs bytes on every call: 4% for steps of 256 bytes. So the tunnel does not pad. Turning compression off for a service that mixes the two is what ends it.
 
 ### What is left
 
-What is left is a body that holds both a secret and an outsider's text within the same 16 KiB. The tunnel cannot see that. The same service has the same problem if it compresses its replies itself, as most web servers do.
+What is left is a body that holds both a secret and an outsider's text within the same 16 KiB, on a path that says nothing about it. The tunnel cannot see that. The same service has the same problem if it compresses its replies itself, as most web servers do.
 
 ## T3 Code
 
 T3 Code compresses most of its traffic itself: its WebSocket with `permessage-deflate`, which its web, desktop and iOS apps ask for, and its own HTTP replies from 512 bytes up. Two kinds are left: uploads, and the preview of a web server that runs on the machine. Development servers often send plain JavaScript.
 
+How realistic a guess is for each kind of body:
+
+| Body | A secret beside an outsider's text? | Can they repeat it? | In the tunnel |
+| --- | --- | --- | --- |
+| Uploads of files | Only if the file holds both | No. The user sends each file once | Compressed |
+| Previews of a page on the machine | Rarely. The page would have to show a secret and echo text from its address | Only if another website can make the user's browser load it again and again | Compressed |
+| Preview of a port in the desktop app | Yes, cookies too, because it carries whole connections in one WebSocket | As above | Left alone. T3 Code compresses its WebSockets itself |
+| Chats, tool output, transcripts | Yes. An agent can read a key and a web page in one task | Hard. Each guess needs another answer from the agent | Left alone, for the same reason |
+| Sign-in, tokens, keys, pairing | Yes | Yes | Never compressed |
+
 - **On byte streams**, as today, the tunnel leaves all of it alone, because the cookies and tokens are in the same stream.
-- **As a service of the HTTP proxy** ([`[http_proxy]`](public-services.md#as-a-service-of-the-http-proxy)), uploads and previews are compressed body by body, without the headers, and replies that already have a coding are left alone. So is what signs someone in. `http_body_zstd = false` in the tenant's file turns it off.
+- **As a service of the HTTP proxy** ([`[http_proxy]`](public-services.md#as-a-service-of-the-http-proxy)), uploads and previews are compressed body by body, without the headers. Replies that already have a coding are left alone. So is every call to T3 Code's sign-in, token and key paths. `http_body_zstd = false` in the tenant's file turns it off for the next call.
 
 ## Agents and computer control
 

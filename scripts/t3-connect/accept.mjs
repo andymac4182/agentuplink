@@ -32,7 +32,7 @@ const run = promisify(execFile);
 const HERE = ["use", "work", "machine"];
 const THERE = ["cloudfront", "relay", "redis", "remove", "reboot"];
 /** What needs a tenant's file, which a deployed relay's operator has. */
-const ITS_OWN = ["path", "load", "hammer", "older"];
+const ITS_OWN = ["path", "tokens", "load", "hammer", "older"];
 /** By itself: it takes as long as `--hours` says, and people sign in for one. */
 const LONG = ["day"];
 const usage = `usage: accept.mjs T3CODE_CHECKOUT [--deployed FILE [--on-host COMMAND] [--ca FILE]] [--hours N] [PART ...]
@@ -797,6 +797,67 @@ try {
       const { status } = await one.sends(50 * MIB);
       assert.equal(status, 204);
       return `${back}; ${arrived} arrived before, one was cut off, and the next one arrived`;
+    });
+  }
+
+  if (wanted("tokens")) {
+    await step("what signs an app in crosses the tunnel as it is, and other bodies are compressed", async () => {
+      const { relay } = stack;
+      // Compress for a machine on this computer too.
+      await stack.restartWith("http_body_zstd_min_rtt_ms = 0");
+      await until("the machine is back", BACK, async () => (await one.app.open(), true));
+      const browser = stack.browser();
+      const counted = async (act) => {
+        const name = "tunnel_relay_http_body_zstd";
+        const read = async () => {
+          const all = await stack.metrics();
+          const raw = (direction) => all[`${name}_raw_bytes_total{direction="${direction}"}`];
+          return { up: raw("compress"), down: raw("expand"), left: all[`${name}_untried_total{reason="private"}`] };
+        };
+        const before = await read();
+        const answer = await act();
+        const after = await read();
+        return { answer, ...Object.fromEntries(Object.entries(after).map(([key, value]) => [key, value - before[key]])) };
+      };
+      // As T3 Code's apps pair, but without asking for an answer that T3 Code compresses.
+      const code = new URL(await one.pairing()).hash.slice("#token=".length);
+      const kind = "urn:ietf:params:oauth";
+      const signed = await counted(() =>
+        browser.post(`${one.endpoint}oauth/token`, {
+          grant_type: `${kind}:grant-type:token-exchange`,
+          subject_token: code,
+          subject_token_type: "urn:t3:params:oauth:token-type:environment-bootstrap",
+          requested_token_type: `${kind}:token-type:access_token`,
+        }),
+      );
+      const { status, headers, body } = signed.answer;
+      assert.equal(status, 200, body.slice(0, 200));
+      const { access_token: token } = JSON.parse(body);
+      assert.ok(token && !headers["content-encoding"]);
+      const authorization = `Bearer ${token}`;
+      const ticket = await counted(() => browser.send(`${one.endpoint}api/auth/websocket-ticket`, "POST", { authorization }));
+      assert.equal(ticket.answer.status, 200);
+      for (const { up, down } of [signed, ticket]) assert.deepEqual({ up, down }, { up: 0, down: 0 });
+      const folder = path.join(one.directory, "titled");
+      fs.mkdirSync(folder);
+      // Not too regular either: what shrinks to less than a 32nd is sent plain.
+      const words = (count) => Array.from({ length: count }, () => `one of many words ${crypto.randomUUID()}`).join(" ");
+      await one.project(folder, words(40));
+      const text = JSON.stringify({ text: words(100) });
+      const other = await counted(async () => {
+        await browser.send(`${one.endpoint}api/projects/mutate`, "POST", { "content-type": "application/json" }, text);
+        return await browser.send(`${one.endpoint}api/projects`, "GET", { authorization });
+      });
+      assert.equal(other.answer.status, 200);
+      const bytes = other.answer.body.length;
+      if (stack.proxied && !stack.plain) {
+        assert.equal(signed.left, 1, "the relay did not see that it was a sign-in");
+        assert.equal(other.up, text.length);
+        assert.ok(other.down > 512, `${bytes} bytes of an ordinary answer, and ${other.down} compressed`);
+      } else assert.deepEqual([other.up, other.down], [0, 0]);
+      await stack.restartWith(relay);
+      await until("the machine is back", BACK, async () => (await one.app.open(), true));
+      return `a token answer of ${body.length} bytes, none compressed; beside it ${other.up} bytes up and ${other.down} of ${bytes} down were`;
     });
   }
 

@@ -18,6 +18,7 @@ use zstd::zstd_safe::zstd_sys::ZSTD_ErrorCode;
 use zstd::zstd_safe::{CCtx, CParameter, DCtx, ErrorCode, ResetDirective};
 
 use crate::exchange::Exchange;
+use crate::private::private_head;
 use crate::pump::PumpError;
 
 /// Level 1 with a search table of 16 KiB instead of 128. It fits the first
@@ -37,6 +38,11 @@ const MISS_SKIP_MAX: u8 = 64;
 /// Original bytes worked on before other tasks get a turn.
 const COMPRESS_YIELD_BYTES: usize = 32_768;
 const EXPAND_YIELD_BYTES: usize = 65_536;
+
+/// Request extension: whoever sends this call wants its bodies plain, whatever
+/// the service allows. Only code in the relay's own process can attach one.
+#[derive(Clone, Copy, Debug)]
+pub struct PlainBodies;
 
 // ----- totals ----------------------------------------------------------------
 
@@ -63,6 +69,7 @@ pub struct BodyZstdTotals {
     pub untried_short_bodies: u64,
     pub untried_compressed_types: u64,
     pub untried_short_chunks: u64,
+    pub untried_private_bodies: u64,
     /// Received records that ended their call, by [`BodyZstdRefusal`].
     pub corrupt_failures: u64,
     pub local_failures: u64,
@@ -107,7 +114,7 @@ static COMPRESSED: Direction = Direction::new();
 static EXPANDED: Direction = Direction::new();
 // One count for each variant, at the variant's own index.
 static MISSES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-static UNTRIED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static UNTRIED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static CORRUPT: AtomicU64 = AtomicU64::new(0);
 static LOCAL: AtomicU64 = AtomicU64::new(0);
 static BAD_HEADERS: AtomicU64 = AtomicU64::new(0);
@@ -135,6 +142,8 @@ enum Untried {
     CompressedType,
     /// The source gave fewer bytes at once than the smallest record.
     ShortChunk,
+    /// The body may hold a password, a session or a token.
+    Private,
 }
 
 /// The counts so far. Each is read separately, so they can be a record apart.
@@ -155,6 +164,7 @@ pub fn body_zstd_totals() -> BodyZstdTotals {
         untried_short_bodies: read(&UNTRIED[Untried::ShortBody as usize]),
         untried_compressed_types: read(&UNTRIED[Untried::CompressedType as usize]),
         untried_short_chunks: read(&UNTRIED[Untried::ShortChunk as usize]),
+        untried_private_bodies: read(&UNTRIED[Untried::Private as usize]),
         corrupt_failures: read(&CORRUPT),
         local_failures: read(&LOCAL),
         header_failures: read(&BAD_HEADERS),
@@ -440,9 +450,11 @@ pub(crate) struct Encoder {
 }
 
 impl Encoder {
-    /// Decide once, from the head, whether to try this body at all.
+    /// Decide once, from the head, whether to try this body at all. `private`
+    /// is whether the call's path says that it must not be.
     pub(crate) fn for_body(
         enabled: bool,
+        private: bool,
         headers: &HeaderMap,
         declared: Option<u64>,
     ) -> Option<Self> {
@@ -450,7 +462,9 @@ impl Encoder {
         if !enabled || declared == Some(0) {
             return None;
         }
-        let untried = if declared.is_some_and(|length| length < MIN_ZSTD_RAW_LEN as u64) {
+        let untried = if private || private_head(headers) {
+            Some(Untried::Private)
+        } else if declared.is_some_and(|length| length < MIN_ZSTD_RAW_LEN as u64) {
             Some(Untried::ShortBody)
         } else if already_compressed(headers) {
             Some(Untried::CompressedType)

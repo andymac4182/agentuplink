@@ -181,6 +181,7 @@ export class Stack extends Server {
     certificates(this.directory);
     this.bind = await freePort();
     this.port = this.cloudfront ? await httpsPort() : this.bind;
+    this.metricsPort = await freePort();
     this.relayUrl = new URL(`https://${TENANT}.${DOMAIN}:${this.port}`).origin;
     if (this.cloudfront) await this.#distribute();
     this.config = this.#write("relay.toml", await this.#relay());
@@ -262,6 +263,7 @@ origin_client_spki_sha256 = ["${crypto.createHash("sha256").update(key).digest("
 redis_tls_root_ca_path = "${this.ca}"
 redis_namespace = "${this.namespace}"
 deployment_incarnation = "check-1"
+metrics_bind = "127.0.0.1:${this.metricsPort}"
 ${this.relay}
 [public]
 domain = "${DOMAIN}"
@@ -271,6 +273,21 @@ tls_cert_chain = "${this.directory}/server.pem"
 tls_private_key = "${this.directory}/server-key.pem"
 state_dir = "${this.directory}/state"
 ${this.#cloudfrontTable()}`;
+  }
+
+  /** Give the relay other settings above its tables, and start it again. */
+  async restartWith(relay) {
+    this.relay = relay;
+    await this.stopServer();
+    this.#write("relay.toml", await this.#relay());
+    await this.serve();
+  }
+
+  /** What the relay has counted since it started, by the names of its series. */
+  async metrics() {
+    const answer = await fetch(`http://127.0.0.1:${this.metricsPort}/metrics`);
+    const lines = (await answer.text()).split("\n").filter((line) => line && !line.startsWith("#"));
+    return Object.fromEntries(lines.map((line) => [line.slice(0, line.lastIndexOf(" ")), Number(line.slice(line.lastIndexOf(" ")))]));
   }
 
   /** Send this tenant's machines through the HTTP proxy, or as byte streams, from now on. */

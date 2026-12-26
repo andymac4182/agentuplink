@@ -68,8 +68,7 @@ pub struct TenantSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_proxy: Option<HttpProxySettings>,
     /// Whether the bodies of those services may be compressed between the
-    /// relay and the device.  Without it the adapter says, and a tenant
-    /// without one has them plain.
+    /// relay and the device.  They are unless this is false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_body_zstd: Option<bool>,
 }

@@ -76,13 +76,6 @@ pub trait Opened: Send + Sync {
         None
     }
 
-    /// Whether the bodies of those services are compressed in the tunnel, for
-    /// a tenant whose file does not say.  Not for services that may answer
-    /// with a secret beside text that an outsider chose.
-    fn http_body_zstd(&self) -> bool {
-        false
-    }
-
     /// What the tenant's front page says.
     fn welcome(&self) -> String;
 

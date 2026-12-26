@@ -34,7 +34,7 @@ an alert. An HTTP proxy has no settings for that, so it stays an adapter.
 | Connections to the service | Kept by the relay for 4 s, across the tunnel | Kept by the device for 2 s, beside the service | As before |
 | A service that closed a kept connection | The relay learns of it a trip later, and repeats a safe request | The request fails | The device sees it at once, and repeats a safe request |
 | Resuming after a drop | The session's, the same for both | The same | The same |
-| Compression in the tunnel | Not possible without looking inside the stream | zstd for bodies, for a service that has it switched on | The same, on for T3 Connect. `http_body_zstd = false` in the tenant's file turns it off. Bodies that have a coding already, and what signs someone in, are left alone |
+| Compression in the tunnel | Not possible without looking inside the stream | zstd for bodies, for a service that has it switched on | The same, on by default. `http_body_zstd = false` in the tenant's file turns it off. Sign-in and token bodies, and bodies that have a coding already are left alone |
 | Limits by request, errors by code | No: the relay sees bytes | Yes | Yes |
 
 A terminal comes back the same way on both: a lost data socket is replaced

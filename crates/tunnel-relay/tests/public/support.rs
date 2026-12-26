@@ -316,25 +316,6 @@ state_dir = "{directory}/state"
         (Arc::new(catalog), store)
     }
 
-    /// How many keys of this deployment's catalog match.
-    pub async fn count_keys(&self, pattern: &str) -> usize {
-        let address = self.redis.trim_start_matches("redis://");
-        let mut redis = TcpStream::connect(address.trim_end_matches('/'))
-            .await
-            .expect("Redis");
-        let script = "return #redis.call('KEYS',ARGV[1])";
-        let namespace = &self.config.redis_namespace;
-        let ask = format!("EVAL \"{script}\" 0 *{namespace}*{pattern}\r\nQUIT\r\n");
-        redis.write_all(ask.as_bytes()).await.expect("asked");
-        let mut answer = String::new();
-        redis.read_to_string(&mut answer).await.expect("an answer");
-        let count = answer.lines().next().and_then(|it| it.strip_prefix(':'));
-        count
-            .unwrap_or_else(|| panic!("{answer}"))
-            .parse()
-            .expect("a count")
-    }
-
     pub fn relay(&self) -> &RunningRelay {
         &self.running.as_ref().expect("it runs").1
     }

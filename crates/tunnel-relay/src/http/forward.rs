@@ -51,10 +51,10 @@ use tokio_util::sync::CancellationToken;
 use tunnel_http_bridge::{
     Addressed, BridgeConfig, CarrierClosed, CarrierEvent, CarrierReader, CarrierWriter,
     ExchangeReport, Execution, FrameSender, GatewayError, HANDOFF_CAPACITY, InboundEnd, Origin,
-    OutboundEnd, Outcome, PauseController, PauseSignal, Profile, QueueStats, ResetDetail,
-    ResetNotifier, ResetSignal, SignaledReset, begin_paused, channel, detail_from_reason,
-    detail_from_status, gateway_status, pump_inbound, pump_outbound, rejection_response,
-    reset_reason_for, reset_signal_pair,
+    OutboundEnd, Outcome, PauseController, PauseSignal, PlainBodies, Profile, QueueStats,
+    ResetDetail, ResetNotifier, ResetSignal, SignaledReset, begin_paused, channel,
+    detail_from_reason, detail_from_status, gateway_status, pump_inbound, pump_outbound,
+    rejection_response, reset_reason_for, reset_signal_pair,
 };
 use tunnel_http_forward::HttpErrorCode;
 use tunnel_protocol::{ResultDetail, reset_reason};
@@ -2475,8 +2475,6 @@ struct ForwardTarget<'a> {
     websocket: WebsocketAsk,
     /// This process named the service itself: see [`Addressed`].
     addressed: bool,
-    /// And did not allow compressed bodies.
-    plain: bool,
 }
 
 /// How a call asks for a WebSocket.
@@ -2512,7 +2510,6 @@ async fn authorize_forward(
         workload,
         websocket,
         addressed: _,
-        plain,
     } = target;
     let not_found = || {
         error_response(
@@ -2561,14 +2558,13 @@ async fn authorize_forward(
     // Gate 5: the authorized service's catalog record selects the profile.
     // A service naming no profile this relay serves is not an HTTP export
     // here; nothing is normalized, routed or opened for it.
-    let Some(mut export) = exports.select(&capabilities) else {
+    let Some(export) = exports.select(&capabilities) else {
         state
             .handle
             .http_forward_diagnostics()
             .record_ingress_rejection();
         return Err(not_found());
     };
-    export.body_zstd &= !plain;
     // Checked with the grant, so a service that stops allowing WebSockets
     // while a call waits for a full exit does not get one.
     if websocket == WebsocketAsk::Malformed
@@ -2750,7 +2746,7 @@ fn prepare_forward(
     let AuthorizedForward {
         service_id,
         grant,
-        export,
+        mut export,
     } = authorized;
     let &ForwardTarget {
         exports,
@@ -2891,6 +2887,8 @@ fn prepare_forward(
         limits
     };
     let exchange_deadline = tokio::time::Instant::now() + config.discard_bound();
+    // Whoever sends the call can want plain bodies too, not only the service.
+    export.body_zstd &= parts.extensions.get::<PlainBodies>().is_none();
     let prepared = PreparedForward {
         parts,
         scope: OwnerScope::new(grant.tenant_id, device_id),
@@ -3139,7 +3137,6 @@ async fn http_forward_route_inner(
         workload,
         websocket,
         addressed: addressed.is_some(),
-        plain: addressed.as_ref().is_some_and(|it| !it.body_zstd),
     };
     let mut authorized = match authorize_forward(&state, &target, pinned).await {
         Ok(value) => value,

@@ -460,13 +460,12 @@ websockets = true
 # request_body_bytes = 104857600
 ```
 
-Bodies of a tenant with T3 Connect are
-[compressed](http-proxy.md#compress-bodies-inside-the-tunnel) in the tunnel, and
-those of any other tenant are not. `http_body_zstd = true` or `false` at the top of
-the tenant's file, beside `label`, changes that for the next request on. Do not turn
-it on if the service answers with a secret beside text that an outsider can choose.
-Headers, WebSockets, bodies that have a coding already, and what signs someone in
-are always left alone.
+Bodies then cross the tunnel [compressed](http-proxy.md#compress-bodies-inside-the-tunnel).
+Headers, sign-in and token answers, answers that set a cookie, WebSockets and
+bodies that have a coding already are always left alone. If the service answers
+with a secret beside text that an outsider can choose, put
+`http_body_zstd = false` at the top of the tenant's file, beside `label`. The next
+call follows it. Upgrade every relay first: an older one refuses the file.
 
 A device takes the settings when it connects. One that is connected already, or
 whose program is older, goes on with byte streams, and nobody has to join again.

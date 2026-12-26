@@ -40,7 +40,7 @@ use tunnel_connector::{
     LoopbackOrigin, ORIGIN_PATH, PROFILE_ID, STREAM_PATH, TARGET_HEADER, Target, TunnelIo,
     bridge_config, certificate_pem, profile, write_channel,
 };
-use tunnel_http_bridge::{Addressed, BridgeConfig, FromDevice};
+use tunnel_http_bridge::{Addressed, BridgeConfig, FromDevice, PlainBodies};
 use tunnel_http_forward::{Profile, proxy};
 use uuid::Uuid;
 
@@ -193,8 +193,9 @@ pub struct Tunnels {
     token: watch::Sender<Option<(Arc<str>, DateTime<Utc>)>>,
     /// The settings of the devices' services, if they are HTTP proxies.
     http_proxy: Option<proxy::Options>,
-    /// Whether the edge lets their bodies be compressed.  Each request says
-    /// so, and no record does, so a change needs nothing from the devices.
+    /// Whether the bodies of the proxy services may be compressed.  Asked for
+    /// with each call, so a change needs no new service and no device to
+    /// connect again.
     body_zstd: bool,
     /// Which service each device took, as last read.
     taken: watch::Sender<HashMap<Uuid, (Option<Uuid>, Instant)>>,
@@ -608,10 +609,12 @@ impl Tunnels {
             device_id: target.device_id.to_string(),
             service_id: target.service_id.to_string(),
             bearer: self.token().ok_or(TunnelError::Down)?,
-            body_zstd: self.body_zstd,
             ended: ended.clone(),
             held,
         });
+        if !self.body_zstd {
+            request.extensions_mut().insert(PlainBodies);
+        }
         let answer = tokio::select! {
             biased;
             () = ended.cancelled() => return Err(TunnelError::Down),
