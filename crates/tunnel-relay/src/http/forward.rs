@@ -2920,9 +2920,8 @@ fn prepare_forward(
             value.set_sensitive(true);
         }
     }
-    if state.limits.http_body_zstd_to_callers
-        && let Some(reads) = CallerReadsZstd::asked(&parts.headers)
-    {
+    if state.limits.http_body_zstd_to_callers {
+        let reads = CallerReadsZstd::of(&parts.headers);
         parts.extensions.insert(reads);
     }
     strip_default_client_headers(&mut parts.headers, &export.profile.request.headers);

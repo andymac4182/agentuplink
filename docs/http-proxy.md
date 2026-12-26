@@ -531,7 +531,7 @@ What to expect:
 - **Which answers:** a `200` that the tunnel may compress and that has no `Content-Encoding` of its own. So everything above that stays plain in the tunnel stays plain here too. So do `HEAD`, `206`, `304` and every other status, event streams, `Cache-Control: no-transform`, and answers with a digest or a signature of their bytes.
 - **What changes in the head:** `Content-Encoding: zstd` and `Vary: accept-encoding` are added, `Content-Length` and `Accept-Ranges` go, and a strong `ETag` becomes a weak one. An origin that compares `If-Match` or `If-Range` with that tag finds no match, and answers in full.
 - **Who else sees the size:** in the tunnel, the size of a compressed answer shows between relay and exit. With this setting it also shows between caller and relay, for example on the caller's own network. Do not use it on a relay with services that [should have compression off](compression.md#which-services-should-turn-it-off).
-- **A cache in front of the relay** has to keep one copy for each `Accept-Encoding`. One that follows `Vary` does.
+- **A cache in front of the relay** has to keep one copy for each `Accept-Encoding`. One that follows `Vary` does: the plain copy of an answer that could have gone out compressed says `Vary: accept-encoding` as well.
 - `q=0` refuses it, and `*` alone does not ask for it. Request bodies do not change.
 
 [Metrics and how to switch it off](operator.md#compressed-http-bodies) · [What else is compressed, and why not](compression.md)

@@ -10,25 +10,29 @@
 //! a body that may hold a secret is as plain for the caller as in the tunnel.
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderValue, StatusCode, header};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use tunnel_http_forward::{MIN_ZSTD_RAW_LEN, Method};
 
 use crate::body_zstd::already_compressed;
 use crate::private::{PrivateHead, is_event_stream, private_head};
 
-/// Request extension: whoever sends this call reads zstd, and the relay may
-/// answer it so. [`BridgeConfig::with_body_zstd`](crate::BridgeConfig::with_body_zstd)
+/// Request extension: whether whoever sends this call reads zstd. A relay sets
+/// it if it may answer so at all. [`BridgeConfig::with_body_zstd`](crate::BridgeConfig::with_body_zstd)
 /// must be on as well.
-#[derive(Clone, Copy, Debug)]
-pub struct CallerReadsZstd;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CallerReadsZstd {
+    Yes,
+    /// The answer stays plain, but says that another caller may get another.
+    No,
+}
 
 impl CallerReadsZstd {
     /// Whether a call's own `Accept-Encoding` names zstd and does not refuse it.
     /// `*` alone does not count: few who send it can read zstd.
     /// Nor does one that names it twice and refuses it once.
     #[must_use]
-    pub fn asked(headers: &HeaderMap) -> Option<Self> {
-        let mut found = None;
+    pub fn of(headers: &HeaderMap) -> Self {
+        let mut found = Self::No;
         for coding in headers
             .get_all(header::ACCEPT_ENCODING)
             .iter()
@@ -43,9 +47,9 @@ impl CallerReadsZstd {
                 continue;
             }
             if parts.any(refuses) {
-                return None;
+                return Self::No;
             }
-            found = Some(Self);
+            found = Self::Yes;
         }
         found
     }
@@ -89,11 +93,24 @@ fn may_pack(method: Method, status: u16, headers: &HeaderMap, declared: Option<u
 }
 
 fn no_transform(headers: &HeaderMap) -> bool {
-    headers.get_all(header::CACHE_CONTROL).iter().any(|value| {
+    lists(headers, header::CACHE_CONTROL, |it| {
+        it.eq_ignore_ascii_case(b"no-transform")
+    })
+}
+
+fn varies_by_coding(headers: &HeaderMap) -> bool {
+    lists(headers, header::VARY, |it| {
+        it == b"*" || it.eq_ignore_ascii_case(b"accept-encoding")
+    })
+}
+
+/// Whether a member of a comma-separated field is `wanted`.
+fn lists(headers: &HeaderMap, name: HeaderName, wanted: impl Fn(&[u8]) -> bool) -> bool {
+    headers.get_all(name).iter().any(|value| {
         value
             .as_bytes()
             .split(|byte| *byte == b',')
-            .any(|directive| directive.trim_ascii().eq_ignore_ascii_case(b"no-transform"))
+            .any(|member| wanted(member.trim_ascii()))
     })
 }
 
@@ -105,8 +122,10 @@ pub(crate) struct Packed {
 
 impl Packed {
     /// Decide from the head, and change the head to say so. The body's length
-    /// is no longer known.
+    /// is no longer known. A plain copy of an answer that could have gone out
+    /// packed has the same `Vary`, or a cache would give it to everyone.
     pub(crate) fn begin(
+        reads: CallerReadsZstd,
         method: Method,
         status: u16,
         headers: &mut HeaderMap,
@@ -115,8 +134,13 @@ impl Packed {
         if !may_pack(method, status, headers, declared) {
             return None;
         }
+        if !varies_by_coding(headers) {
+            headers.append(header::VARY, HeaderValue::from_static("accept-encoding"));
+        }
+        if reads == CallerReadsZstd::No {
+            return None;
+        }
         headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("zstd"));
-        headers.append(header::VARY, HeaderValue::from_static("accept-encoding"));
         headers.remove(header::CONTENT_LENGTH);
         headers.remove(header::ACCEPT_RANGES);
         // The tag stands for the content and no longer for these bytes.

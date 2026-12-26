@@ -352,9 +352,11 @@ where
     let private = private_path(&ingress.head.path) || no_store(&parts.headers);
     let answer = parts.extensions.get::<BodyZstdAnswer>().cloned();
     // The exit leaves every answer on such a path plain.
-    let pack = body_zstd
-        && !private_path(&ingress.head.path)
-        && parts.extensions.get::<CallerReadsZstd>().is_some();
+    let pack = parts
+        .extensions
+        .get::<CallerReadsZstd>()
+        .copied()
+        .filter(|_| body_zstd && !private_path(&ingress.head.path));
     let encoder = Encoder::for_body(body_zstd, private, &parts.headers, declared)
         .map(|encoder| encoder.after(answer.clone(), ingress.record.len()));
     let (head, mut head_rx) = HeadSlot::new();
@@ -448,7 +450,7 @@ async fn run<B>(
     method: Method,
     profile: Arc<Profile>,
     config: BridgeConfig,
-    (answer, pack): (Option<BodyZstdAnswer>, bool),
+    (answer, pack): (Option<BodyZstdAnswer>, Option<CallerReadsZstd>),
     from_device: FrameReceiver,
     settled: DropGuard,
 ) -> ExchangeReport
@@ -518,7 +520,7 @@ fn build_response(
     method: Method,
     queue: usize,
     consumer: &CancellationToken,
-    pack: bool,
+    pack: Option<CallerReadsZstd>,
 ) -> Result<(Response<ChannelBody>, BodySender, Option<Packed>), HttpErrorCode> {
     let status = StatusCode::from_u16(head.status).map_err(|_| HttpErrorCode::InvalidHead)?;
     let mut headers = HeaderMap::new();
@@ -533,9 +535,9 @@ fn build_response(
         // Generated from the checked typed length, never copied framing.
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
     }
-    let packed = pack
-        .then(|| Packed::begin(method, head.status, &mut headers, head.body_length))
-        .flatten();
+    let packed = pack.and_then(|reads| {
+        Packed::begin(reads, method, head.status, &mut headers, head.body_length)
+    });
     let length = head.body_length.filter(|_| packed.is_none());
     let (sender, body) = ChannelBody::channel(queue, length, Some(consumer.clone()));
     let mut response = Response::new(body);
@@ -549,7 +551,7 @@ async fn response_pump(
     owner: &Owner,
     mut from_device: FrameReceiver,
     mut reader: ResponseReader,
-    (mut answer, mut pack): (Option<BodyZstdAnswer>, bool),
+    (mut answer, mut pack): (Option<BodyZstdAnswer>, Option<CallerReadsZstd>),
     method: Method,
     queue: usize,
     discard_until: Instant,
@@ -606,7 +608,7 @@ async fn response_pump(
             Some(Frame::Data(bytes)) => {
                 if let Some(answer) = answer.take() {
                     reader = reader.with_body_zstd(answer.agreed());
-                    pack &= answer.agreed();
+                    pack = pack.filter(|_| answer.agreed());
                 }
                 let mut input: &[u8] = &bytes;
                 loop {

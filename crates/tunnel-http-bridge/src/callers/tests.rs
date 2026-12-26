@@ -12,6 +12,8 @@ use crate::status::Outcome;
 use crate::stream::{Frame, channel};
 use crate::{BodyError, BridgeConfig, ChannelBody, forward, serve};
 
+const YES: CallerReadsZstd = CallerReadsZstd::Yes;
+
 /// Every frame of a packed body, expanded by the library as a caller does.
 fn expand(mut body: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -85,12 +87,12 @@ fn only_a_caller_that_names_zstd_reads_it() {
         ("identity;q=0", false),
         ("", false),
     ] {
-        let found = CallerReadsZstd::asked(&headers(&[("accept-encoding", value)]));
-        assert_eq!(found.is_some(), reads, "{value:?}");
+        let found = CallerReadsZstd::of(&headers(&[("accept-encoding", value)]));
+        assert_eq!(found == CallerReadsZstd::Yes, reads, "{value:?}");
     }
-    assert!(CallerReadsZstd::asked(&HeaderMap::new()).is_none());
+    assert_eq!(CallerReadsZstd::of(&HeaderMap::new()), CallerReadsZstd::No);
     let two = headers(&[("accept-encoding", "gzip"), ("accept-encoding", "zstd")]);
-    assert!(CallerReadsZstd::asked(&two).is_some());
+    assert_eq!(CallerReadsZstd::of(&two), CallerReadsZstd::Yes);
 }
 
 #[test]
@@ -99,7 +101,7 @@ fn an_answer_that_may_not_change_is_left_alone() {
     let begin = |method, status, fields: &[(&'static str, &str)], declared| {
         let mut head = headers(fields);
         let before = head.clone();
-        let packed = Packed::begin(method, status, &mut head, declared).is_some();
+        let packed = Packed::begin(YES, method, status, &mut head, declared).is_some();
         assert!(packed || head == before, "{fields:?}");
         packed
     };
@@ -150,7 +152,7 @@ fn the_head_says_what_changed() {
         ("etag", "\"abc\""),
         ("vary", "origin"),
     ]);
-    Packed::begin(Method::Get, 200, &mut head, Some(100_000)).unwrap();
+    Packed::begin(YES, Method::Get, 200, &mut head, Some(100_000)).unwrap();
     let expected = headers(&[
         ("content-encoding", "zstd"),
         ("etag", "W/\"abc\""),
@@ -159,7 +161,7 @@ fn the_head_says_what_changed() {
     ]);
     assert_eq!(head, expected);
     let mut head = headers(&[("etag", "W/\"abc\"")]);
-    Packed::begin(Method::Get, 200, &mut head, None).unwrap();
+    Packed::begin(YES, Method::Get, 200, &mut head, None).unwrap();
     assert_eq!(head[header::ETAG], "W/\"abc\"");
 }
 
@@ -171,6 +173,32 @@ fn stored_frames_of_every_kind_of_length_expand() {
         assert_eq!(frame.len(), len + 12);
         assert_eq!(expand(&frame), raw, "{len}");
     }
+}
+
+/// A cache keeps the plain copy beside the packed one, and not for everyone.
+#[test]
+fn a_plain_copy_of_an_answer_that_could_be_packed_varies_too() {
+    let begin = |reads, method, vary: &[(&'static str, &str)]| {
+        let mut head = headers(vary);
+        head.insert(header::ETAG, HeaderValue::from_static("\"abc\""));
+        let packed = Packed::begin(reads, method, 200, &mut head, Some(5_000)).is_some();
+        let vary: Vec<_> = head.get_all(header::VARY).iter().cloned().collect();
+        (packed, vary, head)
+    };
+    let (packed, vary, head) = begin(CallerReadsZstd::No, Method::Get, &[]);
+    assert!(!packed);
+    assert_eq!(vary, ["accept-encoding"]);
+    // Nothing else changes.
+    assert_eq!(head[header::ETAG], "\"abc\"");
+    assert_eq!(head.len(), 2);
+    // Not said twice.
+    for said in ["Accept-Encoding", "origin, accept-encoding", "*"] {
+        for reads in [YES, CallerReadsZstd::No] {
+            assert_eq!(begin(reads, Method::Get, &[("vary", said)]).1, [said]);
+        }
+    }
+    // One that is never packed does not vary.
+    assert!(begin(CallerReadsZstd::No, Method::Head, &[]).1.is_empty());
 }
 
 struct Got {
@@ -195,9 +223,8 @@ async fn call(asks: bool, allowed: bool, path: &str, answer: Response<Full<Bytes
         },
     ));
     let mut request = Request::get(path).body(Full::new(Bytes::new())).unwrap();
-    if asks {
-        request.extensions_mut().insert(CallerReadsZstd);
-    }
+    let reads = if asks { YES } else { CallerReadsZstd::No };
+    request.extensions_mut().insert(reads);
     let (response, handle) = forward(request, profile, config, to_device, from_device).await;
     let (parts, body) = response.into_parts();
     let body = body.collect().await.map(|body| body.to_bytes().to_vec());
@@ -233,6 +260,7 @@ async fn a_caller_gets_the_same_bytes_packed_or_not() {
             plain.head[header::CONTENT_LENGTH],
             body.len().to_string().as_str()
         );
+        assert_eq!(plain.head[header::VARY], "accept-encoding");
         assert!(plain.body.unwrap() == body);
 
         let packed = call(true, true, "/list", answer(body.clone())).await;
@@ -253,6 +281,7 @@ async fn what_the_tunnel_leaves_plain_reaches_the_caller_plain() {
     ] {
         let got = call(true, allowed, path, answer(body.clone())).await;
         assert!(!got.head.contains_key(header::CONTENT_ENCODING), "{path}");
+        assert!(!got.head.contains_key(header::VARY), "{path}");
         assert!(got.body.unwrap() == body);
     }
     let short = body[..5_000].to_vec();
@@ -291,7 +320,7 @@ async fn fed(records: Vec<Bytes>, fin: bool) -> (HeaderMap, Vec<Bytes>, Option<B
         drop(device_out);
     }
     let mut request = Request::get("/list").body(Full::new(Bytes::new())).unwrap();
-    request.extensions_mut().insert(CallerReadsZstd);
+    request.extensions_mut().insert(YES);
     let config = BridgeConfig::default().with_body_zstd(true);
     let (response, _handle) = forward(request, profile, config, to_device, from_device).await;
     let (parts, mut body) = response.into_parts();
