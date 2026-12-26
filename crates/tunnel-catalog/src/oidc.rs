@@ -567,9 +567,30 @@ impl OidcVerifier {
         tenant_id: Option<Uuid>,
         query: crate::ServiceQuery<'_>,
     ) -> Result<(ValidatedAccessToken, Option<crate::ServiceRead>), OidcError> {
-        let scope = non_empty(query.operation().to_owned(), "OIDC scope")?;
-        self.authenticate_access(catalog, authorization, tenant_id, Some(&scope), Some(query))
-            .await
+        let token = self.check_token(authorization, query.operation())?;
+        Self::resolve_for_service(catalog, token, tenant_id, query).await
+    }
+
+    /// The first half of [`Self::authenticate_for_service`]: everything about
+    /// the token that needs no catalog. It says nothing yet about whether the
+    /// deployment knows the consumer.
+    pub fn check_token(
+        &self,
+        authorization: &str,
+        required_scope: &str,
+    ) -> Result<CheckedToken, OidcError> {
+        let scope = non_empty(required_scope.to_owned(), "OIDC scope")?;
+        self.check_access(authorization, Some(&scope))
+    }
+
+    /// The second half: resolve the consumer afresh, together with `query`.
+    pub async fn resolve_for_service(
+        catalog: &dyn Catalog,
+        token: CheckedToken,
+        tenant_id: Option<Uuid>,
+        query: crate::ServiceQuery<'_>,
+    ) -> Result<(ValidatedAccessToken, Option<crate::ServiceRead>), OidcError> {
+        Self::resolve_access(catalog, token, tenant_id, Some(query)).await
     }
 
     async fn authenticate_access(
@@ -580,6 +601,15 @@ impl OidcVerifier {
         required_scope: Option<&str>,
         query: Option<crate::ServiceQuery<'_>>,
     ) -> Result<(ValidatedAccessToken, Option<crate::ServiceRead>), OidcError> {
+        let token = self.check_access(authorization, required_scope)?;
+        Self::resolve_access(catalog, token, tenant_id, query).await
+    }
+
+    fn check_access(
+        &self,
+        authorization: &str,
+        required_scope: Option<&str>,
+    ) -> Result<CheckedToken, OidcError> {
         let token = bearer_token(authorization)?;
         if token.len() > self.config.max_token_bytes {
             return Err(OidcError::InvalidToken);
@@ -590,6 +620,15 @@ impl OidcVerifier {
         // path. Defer that refusal until identity and expiry are checked.
         let scoped = self.require_configured_scopes(&claims).is_ok()
             && required_scope.is_none_or(|scope| claims.scopes.contains(scope));
+        Ok(CheckedToken { claims, scoped })
+    }
+
+    async fn resolve_access(
+        catalog: &dyn Catalog,
+        CheckedToken { claims, scoped }: CheckedToken,
+        tenant_id: Option<Uuid>,
+        query: Option<crate::ServiceQuery<'_>>,
+    ) -> Result<(ValidatedAccessToken, Option<crate::ServiceRead>), OidcError> {
         let resolved = if let Some(query) = query.filter(|_| scoped) {
             catalog
                 .resolve_consumer_for_service(
@@ -613,6 +652,23 @@ impl OidcVerifier {
             claims.bind_consumer(consumer, scoped, Utc::now())?,
             candidates,
         ))
+    }
+}
+
+/// A signed, unexpired token whose consumer has not been looked up. It
+/// authorizes nothing.
+#[derive(Clone, Debug)]
+pub struct CheckedToken {
+    claims: ValidatedClaims,
+    scoped: bool,
+}
+
+impl CheckedToken {
+    /// Issuer and subject, for a token that holds every required scope.
+    #[must_use]
+    pub fn identity(&self) -> Option<(&str, &str)> {
+        self.scoped
+            .then_some((&*self.claims.issuer, &*self.claims.subject))
     }
 }
 

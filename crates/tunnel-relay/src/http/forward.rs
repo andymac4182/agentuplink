@@ -62,7 +62,7 @@ use tunnel_protocol::{ResultDetail, reset_reason};
 use tunnel_http_forward::proxy;
 
 use super::exit_load::CallWatch;
-use super::exit_node_group::{Choice, Selection};
+use super::exit_node_group::{Choice, GroupRead, Named, Selection, identify};
 use super::exit_wait::{ExitWait, Target, WaitOutcome};
 use super::waiting::WaitRefusal;
 use super::*;
@@ -3095,8 +3095,8 @@ async fn forward_call(
         }
         (None, PublicForwardTarget::HttpProxy) => None,
     };
-    let mut group_budget = None;
-    let read_start = crate::routing::AuthorityReadStart::here();
+    let mut group_read = None;
+    let mut read_start = crate::routing::AuthorityReadStart::here();
     let authentication = match (&proxy, pinned_target) {
         (_, Some((device_id, service_id))) => {
             let query = tunnel_catalog::ServiceQuery::Device {
@@ -3115,20 +3115,24 @@ async fn forward_call(
                     service_id,
                     ..
                 },
-                _,
+                workload,
             )),
             None,
         ) => {
             let budget =
                 super::exit_node_group::SelectionBudget::new(state.limits.operation_timeout);
-            group_budget = Some(budget);
-            let query = tunnel_catalog::ServiceQuery::Group(super::exit_node_group::group_query(
-                *service_id,
-                *group,
-            ));
-            let verify = oidc.authenticate_for_service(&**catalog, &authorization, None, query);
-            match budget.run(verify).await {
-                Ok(auth) => auth,
+            let named = Named {
+                group: *group,
+                service: *service_id,
+                workload: *workload,
+            };
+            let identify = identify(&state, oidc, &**catalog, &authorization, named);
+            match budget.run(identify).await {
+                Ok(admitted) => admitted.map(|it| {
+                    read_start = it.since;
+                    group_read = Some((budget, it.read));
+                    (it.caller, None)
+                }),
                 Err(response) => return response,
             }
         }
@@ -3163,21 +3167,13 @@ async fn forward_call(
             return response;
         }
     };
-    let (mut pinned, candidates) =
-        match (proxy.as_ref().map(|(t, _)| t.selector), group_budget, read) {
-            (_, _, None) => (None, None),
-            (
-                Some(HttpProxySelector::Group(_)),
-                Some(budget),
-                Some(tunnel_catalog::ServiceRead::Group(snapshot)),
-            ) => (None, Some((budget, snapshot, read_start))),
-            (_, None, Some(tunnel_catalog::ServiceRead::Device(snapshot)))
-                if pinned_target.is_some() =>
-            {
-                (Some(snapshot), None)
-            }
-            _ => return failure_outcome("AUTHORIZATION_UNAVAILABLE", "not_dispatched"),
-        };
+    let mut pinned = match read {
+        None => None,
+        Some(tunnel_catalog::ServiceRead::Device(snapshot)) if pinned_target.is_some() => {
+            Some(snapshot)
+        }
+        Some(_) => return failure_outcome("AUTHORIZATION_UNAVAILABLE", "not_dispatched"),
+    };
     let identity_us = proxy_stage_us(&mut stage_start);
     let bearer_token = match &addressed {
         Some(addressed) => addressed.bearer.to_string(),
@@ -3204,16 +3200,25 @@ async fn forward_call(
             let (device_id, group) = match target.selector {
                 HttpProxySelector::ExitNode(id) => (id, None),
                 HttpProxySelector::Group(group_id) => {
-                    let choice = super::exit_node_group::select_device(
-                        &state,
-                        &validated.consumer,
-                        group_id,
-                        target.service_id,
-                        workload,
-                        None,
-                        candidates,
-                    )
-                    .await;
+                    let choice = match group_read.take() {
+                        Some((_, GroupRead::Exit(selection))) => Ok(Choice::Selected(selection)),
+                        read => {
+                            let read = read.and_then(|(budget, read)| match read {
+                                GroupRead::All(Some(read)) => Some((budget, read, read_start)),
+                                _ => None,
+                            });
+                            super::exit_node_group::select_device(
+                                &state,
+                                &validated.consumer,
+                                group_id,
+                                target.service_id,
+                                workload,
+                                None,
+                                read,
+                            )
+                            .await
+                        }
+                    };
                     let mut selection = match choice {
                         Ok(Choice::Selected(selection)) => selection,
                         // The exact service and grant are read after this wait.

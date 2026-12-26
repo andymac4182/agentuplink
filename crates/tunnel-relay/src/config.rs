@@ -41,6 +41,8 @@ pub const DEFAULT_EXIT_WAIT: Duration = Duration::from_secs(1);
 /// As [`DEFAULT_EXIT_WAIT`] for the `small-256` profile.
 pub const HTTP_OPEN_SMALL_256_EXIT_WAIT: Duration = Duration::from_secs(2);
 pub const MAX_EXIT_WAIT: Duration = Duration::from_secs(5);
+/// The longest a relay may choose from what it read of an exit group.
+pub const MAX_EXIT_GROUP_LIST: Duration = Duration::from_secs(1);
 /// One part in this many of the relay-wide permits is kept for calls that did
 /// not wait, unless configured.
 const NEW_CALL_RESERVE_PART: usize = 8;
@@ -128,6 +130,10 @@ pub struct RelayLimits {
     pub new_call_reserve: Option<usize>,
     /// Which exit of a group a call goes to.
     pub exit_groups: ExitGroups,
+    /// How long a relay may choose from what it last read of a group, at most
+    /// one second. The chosen exit is always checked afresh. Zero reads the
+    /// whole group for each call.
+    pub exit_group_list: Duration,
     pub max_devices: usize,
     pub max_devices_per_user: usize,
     pub max_queue_messages: usize,
@@ -170,6 +176,7 @@ impl Default for RelayLimits {
             max_exit_wait: None,
             new_call_reserve: None,
             exit_groups: ExitGroups::Even,
+            exit_group_list: Duration::ZERO,
             max_devices: 1_024,
             max_devices_per_user: 16,
             max_queue_messages: 128,
@@ -301,6 +308,11 @@ impl RelayLimits {
         if self.max_exit_wait.is_some_and(|wait| wait > MAX_EXIT_WAIT) {
             return Err(ConfigError::Invalid(
                 "exit_wait_ms must be 0..=5000; 0 refuses at once",
+            ));
+        }
+        if self.exit_group_list > MAX_EXIT_GROUP_LIST {
+            return Err(ConfigError::Invalid(
+                "exit_group_list_ms must be 0..=1000; 0 reads the group for each call",
             ));
         }
         if self
@@ -1090,6 +1102,12 @@ pub struct ServeConfig {
     /// overloaded beside another. Default `"even"`.
     #[serde(default)]
     pub exit_groups: ExitGroups,
+    /// How long in milliseconds, `0..=1000`, the relay may choose from what
+    /// it last read of a group. The chosen exit is always checked afresh; an
+    /// exit that joins gets its first call that much later. Default 0: read
+    /// the whole group for each call.
+    #[serde(default)]
+    pub exit_group_list_ms: u64,
     /// Bounded control/data queue slots per device session.
     #[serde(default = "default_max_queue_messages")]
     pub max_queue_messages: usize,
@@ -1647,6 +1665,7 @@ impl ServeConfig {
         // Here the larger value is the stricter one.
         limits.new_call_reserve = limits.new_call_reserve.max(self.new_call_reserve);
         limits.exit_groups = self.exit_groups;
+        limits.exit_group_list = Duration::from_millis(self.exit_group_list_ms);
         limits.max_queue_messages = bounded(
             limits.max_queue_messages,
             defaults.max_queue_messages,
@@ -3794,6 +3813,23 @@ profiles = ["http-proxy-v1"]
             assert_eq!(limits.exit_groups, expected, "{line}");
         }
         assert!(read("exit_groups = \"nearest\"").is_err());
+    }
+
+    #[test]
+    fn a_group_is_read_for_each_call_unless_a_list_is_kept_for_up_to_a_second() {
+        let read = |line: &str| ServeConfig::parse(&format!("{line}\n{}", valid_toml()));
+        for (line, expected) in [
+            ("", 0),
+            ("exit_group_list_ms = 0", 0),
+            ("exit_group_list_ms = 1000", 1_000),
+        ] {
+            let mut limits = RelayLimits::default();
+            read(line).unwrap().apply_limits(&mut limits);
+            limits.validate().expect("in range");
+            assert_eq!(limits.exit_group_list, Duration::from_millis(expected));
+        }
+        let error = read("exit_group_list_ms = 1001").expect_err("too long");
+        assert!(error.to_string().contains("exit_group_list_ms"), "{error}");
     }
 
     #[test]

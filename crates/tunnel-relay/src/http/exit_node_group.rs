@@ -5,14 +5,18 @@
 //! is ever repeated against another member. A call that waited for its slot may
 //! move once, after a refusal that proves nothing was sent.
 
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
 use axum::{http::StatusCode, response::Response};
 use chrono::Utc;
 use tokio::sync::oneshot;
 use tunnel_catalog::{
-    AuthenticatedConsumer, DeviceService, DeviceSummary, OwnerRead, ServiceCandidates,
-    ServiceOwnerQuery,
+    AuthenticatedConsumer, Catalog, DeviceService, DeviceSummary, OidcError, OidcVerifier,
+    OwnerRead, ServiceCandidates, ServiceOwnerQuery, ServiceQuery, ServiceRead,
+    ValidatedAccessToken,
 };
 use uuid::Uuid;
 
@@ -22,7 +26,9 @@ use super::{
     exit_load::{self, Loads, Member},
     failure_outcome,
     forward::{forwards_workload, proxy_group_capability_matches},
-    is_no_live_owner, peer_failure_response,
+    is_no_live_owner,
+    kept_group::{Ask, GroupList, Key},
+    peer_failure_response,
 };
 use crate::actor::HttpGroupAvailability;
 use crate::{peer_runtime::peer_readiness::PeerRouteTarget, routing::AuthorityReadStart};
@@ -35,10 +41,25 @@ const MAX_CURSORS: usize = 1024;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct Scope {
     pub(super) tenant: Uuid,
-    principal: Uuid,
+    pub(super) principal: Uuid,
     pub(super) group: Uuid,
     pub(super) service: Uuid,
     pub(super) workload: bool,
+}
+
+impl Scope {
+    /// The group's exits among `visible`, sorted. `None` for a group with
+    /// more than the relay takes.
+    pub(super) fn members(self, visible: &[DeviceSummary]) -> Option<Vec<Uuid>> {
+        let mut members: Vec<_> = visible
+            .iter()
+            .filter(|device| is_member(device, self))
+            .map(|device| device.device_id)
+            .collect();
+        members.sort_unstable();
+        members.dedup();
+        (members.len() <= MAX_MEMBERS).then_some(members)
+    }
 }
 
 /// A selected exit always comes with the single owner permit for this call.
@@ -186,6 +207,20 @@ impl Turns {
 }
 
 impl ScopedAdmission {
+    async fn kept_group(&self, key: Key) -> Option<Arc<GroupList>> {
+        let (reply, answer) = oneshot::channel();
+        self.lists(Ask::Get(key, reply)).await;
+        answer.await.ok().flatten()
+    }
+
+    async fn lists(&self, ask: Ask) {
+        // It fails only while the relay stops. The group is then read whole.
+        let _ = self
+            .requests()
+            .send(ScopedAdmissionRequest::Lists(ask))
+            .await;
+    }
+
     async fn reserve_member(
         &self,
         scope: Scope,
@@ -337,7 +372,7 @@ async fn availability(
 }
 
 /// Grants and owners read together with the member list.
-type AuthorizedMembers = std::collections::BTreeMap<
+pub(super) type AuthorizedMembers = std::collections::BTreeMap<
     Uuid,
     (
         tunnel_catalog::GrantSnapshot,
@@ -461,17 +496,9 @@ async fn select(
         (listed, AuthorityReadStart::here())
     };
     let checked = candidates.authorized.as_ref();
-    let mut members: Vec<_> = candidates
-        .visible
-        .iter()
-        .filter(|device| is_member(device, scope))
-        .map(|device| device.device_id)
-        .collect();
-    members.sort_unstable();
-    members.dedup();
-    if members.len() > MAX_MEMBERS {
+    let Some(mut members) = scope.members(&candidates.visible) else {
         return Err(failure_outcome("RESOURCE_EXHAUSTED", "not_dispatched"));
-    }
+    };
     members.retain(|&device| Some(device) != without);
 
     let inspect = |device| {
@@ -505,6 +532,149 @@ async fn select(
         selection.read = take_read(&mut candidates, scope, selection.device);
     }
     Ok(choice)
+}
+
+/// The group that a call names.
+#[derive(Clone, Copy)]
+pub(super) struct Named {
+    pub(super) group: Uuid,
+    pub(super) service: Uuid,
+    pub(super) workload: bool,
+}
+
+/// What a group call's caller may use, read afresh for this call.
+pub(super) enum GroupRead {
+    /// The exit that was chosen from a kept list, with its place.
+    Exit(Selection),
+    /// The whole group. The choice comes next.
+    All(Option<ServiceCandidates>),
+}
+
+pub(super) struct Admitted {
+    pub(super) caller: ValidatedAccessToken,
+    pub(super) read: GroupRead,
+    pub(super) since: AuthorityReadStart,
+}
+
+/// Identify the caller of a group call together with what the call needs from
+/// the catalog. With a kept list that is one exit, otherwise the whole group.
+/// Either way the caller, its grant and the exit it gets are read here and
+/// now: a kept list decides which exit to ask about, and nothing else.
+pub(super) async fn identify(
+    state: &HttpState,
+    oidc: &OidcVerifier,
+    catalog: &dyn Catalog,
+    authorization: &str,
+    named: Named,
+) -> Result<Admitted, OidcError> {
+    let token = oidc.check_token(authorization, crate::HTTP_FORWARD_OPERATION)?;
+    let Named {
+        group,
+        service,
+        workload,
+    } = named;
+    let admission = &state.scoped_admission;
+    let key = token
+        .identity()
+        .filter(|_| admission.keeps_groups)
+        .map(|who| Key::new(who, group, service, workload));
+    if let Some(key) = key
+        && let Some(list) = admission.kept_group(key).await
+        && let Some(mut selection) = from_list(state, &list).await
+    {
+        let since = AuthorityReadStart::here();
+        let query = ServiceQuery::Device {
+            device_id: selection.device,
+            service_id: service,
+            operation: crate::HTTP_FORWARD_OPERATION,
+            owner: true,
+        };
+        let answer = OidcVerifier::resolve_for_service(catalog, token.clone(), None, query);
+        let (caller, read) = answer.await?;
+        if let Some(ServiceRead::Device(read)) = read
+            && still_holds(&list, &caller.consumer, &read)
+        {
+            selection.read = Some(read);
+            return Ok(Admitted {
+                caller,
+                read: GroupRead::Exit(selection),
+                since,
+            });
+        }
+        // Its place goes back before the group is read.
+        drop(selection);
+        admission.lists(Ask::Forget(key, list)).await;
+    }
+    let (since, began) = (AuthorityReadStart::here(), tokio::time::Instant::now());
+    let query = ServiceQuery::Group(group_query(service, group));
+    let (caller, read) = OidcVerifier::resolve_for_service(catalog, token, None, query).await?;
+    let read = match read {
+        Some(ServiceRead::Group(read)) => Some(read),
+        Some(ServiceRead::Device(_)) | None => None,
+    };
+    if let (Some(key), Some(read)) = (key, &read) {
+        let scope = Scope {
+            tenant: caller.consumer.tenant_id,
+            principal: caller.consumer.principal_id,
+            group,
+            service,
+            workload,
+        };
+        if let Some(list) = GroupList::new(&caller.consumer, scope, read, since, began) {
+            admission.lists(Ask::Put(key, Arc::new(list))).await;
+        }
+    }
+    Ok(Admitted {
+        caller,
+        read: GroupRead::All(read),
+        since,
+    })
+}
+
+/// Choose from a kept list. `None` when it offers no exit with a free place;
+/// what the call is then told comes from a fresh read.
+async fn from_list(state: &HttpState, list: &GroupList) -> Option<Selection> {
+    let checked = Some((&list.authorized, list.since));
+    let inspect = |device| inspect_member(state, &list.consumer, list.scope, device, checked);
+    let mut found = Candidates::inspect_read(&list.members, inspect)
+        .await
+        .ok()??;
+    let places = std::mem::take(&mut found.places);
+    match state
+        .scoped_admission
+        .reserve_member(list.scope, found.tiers(), places)
+        .await
+    {
+        Ok(Choice::Selected(selection)) => Some(selection),
+        Ok(Choice::Full { .. }) | Err(_) => None,
+    }
+}
+
+/// Whether the fresh read of the chosen exit agrees with the list: the same
+/// caller, still allowed, an exit still in the group, on the same connection.
+fn still_holds(list: &GroupList, consumer: &AuthenticatedConsumer, read: &DeviceService) -> bool {
+    let (scope, device) = (list.scope, read.device_id);
+    let owner = |claim: &Option<tunnel_catalog::OwnerClaim>| {
+        claim.as_ref().map(|claim| claim.token.clone())
+    };
+    *consumer == list.consumer
+        && read
+            .device
+            .as_ref()
+            .is_some_and(|it| it.device_id == device && is_member(it, scope))
+        && read.grant.as_ref().is_some_and(|grant| {
+            grant.permits(
+                consumer,
+                device,
+                scope.service,
+                crate::HTTP_FORWARD_OPERATION,
+                Utc::now(),
+            )
+        })
+        && read.owner.as_ref().is_some_and(|OwnerRead(now)| {
+            let before = list.authorized.get(&device).and_then(|(_, it)| owner(it));
+            before.is_some() && before == owner(now)
+        })
 }
 
 /// What the common read holds of the chosen member, in the form of a read of

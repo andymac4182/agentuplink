@@ -16,9 +16,9 @@ use tokio::sync::watch;
 use tunnel_catalog::{
     AttachmentTicket, AttachmentTicketConsumeRequest, AttachmentTicketIssueRequest,
     AuthenticatedConsumer, Catalog, CatalogError, CatalogFixture, ConsumedAttachmentTicket,
-    DeviceIdentity, DeviceListFilter, DeviceSummary, GrantSnapshot, GrantSpec, MemoryCatalog,
-    NodeFenceState, OwnerClaim, OwnerClaimRequest, OwnerToken, RelayBeacon, ServiceCandidates,
-    ServiceQuery, ServiceRead, SignedMembershipRecord,
+    DeviceIdentity, DeviceListFilter, DeviceService, DeviceSummary, GrantSnapshot, GrantSpec,
+    MemoryCatalog, NodeFenceState, OwnerClaim, OwnerClaimRequest, OwnerRead, OwnerToken,
+    RelayBeacon, ServiceCandidates, ServiceQuery, ServiceRead, SignedMembershipRecord,
 };
 use uuid::Uuid;
 
@@ -36,6 +36,9 @@ pub(super) struct GatedCatalog {
     grant_reads: AtomicUsize,
     /// Read the exits of a group together, as Redis does.
     reads_groups: AtomicBool,
+    /// Reads of a caller with a whole group, and with one exit.
+    group_reads: AtomicUsize,
+    exit_reads: AtomicUsize,
     /// Every read of a consumer fails.
     fails_consumers: bool,
     claims: AtomicUsize,
@@ -53,6 +56,8 @@ impl GatedCatalog {
             owner_reads: AtomicUsize::new(0),
             grant_reads: AtomicUsize::new(0),
             reads_groups: AtomicBool::new(false),
+            group_reads: AtomicUsize::new(0),
+            exit_reads: AtomicUsize::new(0),
             fails_consumers: false,
             claims: AtomicUsize::new(0),
         }
@@ -72,6 +77,12 @@ impl GatedCatalog {
 
     pub(super) fn grant_reads(&self) -> usize {
         self.grant_reads.load(Ordering::Acquire)
+    }
+
+    /// How often a caller was read with a whole group, and with one exit.
+    pub(super) fn common_reads(&self) -> (usize, usize) {
+        let read = |count: &AtomicUsize| count.load(Ordering::Acquire);
+        (read(&self.group_reads), read(&self.exit_reads))
     }
 
     /// From now on, one read answers for a caller and a whole group.
@@ -194,12 +205,38 @@ impl Catalog for GatedCatalog {
         let Some(consumer) = self.resolve_consumer(issuer, subject, tenant).await? else {
             return Ok(None);
         };
-        let ServiceQuery::Group(query) = query else {
-            return Ok(Some((consumer, None)));
-        };
         if !self.reads_groups.load(Ordering::Acquire) {
             return Ok(Some((consumer, None)));
         }
+        let query = match query {
+            ServiceQuery::Group(query) => query,
+            ServiceQuery::Device {
+                device_id,
+                service_id,
+                operation,
+                ..
+            } => {
+                self.exit_reads.fetch_add(1, Ordering::AcqRel);
+                let filter = DeviceListFilter::default();
+                let listed = self
+                    .inner
+                    .list_devices_filtered(&consumer, &filter, started)
+                    .await?;
+                let read = self
+                    .inner
+                    .authorized_owner(&consumer, device_id, service_id, operation, started)
+                    .await?;
+                let read = DeviceService {
+                    device_id,
+                    service_id,
+                    device: listed.into_iter().find(|it| it.device_id == device_id),
+                    owner: read.as_ref().map(|(_, owner)| OwnerRead(owner.clone())),
+                    grant: read.map(|(grant, _)| grant),
+                };
+                return Ok(Some((consumer, Some(ServiceRead::Device(Box::new(read))))));
+            }
+        };
+        self.group_reads.fetch_add(1, Ordering::AcqRel);
         let (service, group) = (query.service_id, query.group_id.expect("a group"));
         let inner = &self.inner;
         let visible = inner
