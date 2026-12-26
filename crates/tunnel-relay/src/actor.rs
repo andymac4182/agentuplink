@@ -5416,7 +5416,8 @@ enum Command {
         message: Box<ControlMessage>,
     },
     InboundData {
-        carrier: CarrierKey,
+        /// One for each socket, shared by all its frames.
+        carrier: Arc<CarrierKey>,
         prepared: Result<HeldFrame, &'static str>,
     },
     PollWriterBarrier(CarrierKey),
@@ -5671,8 +5672,10 @@ impl Command {
             Self::WatchPrincipalSessions { .. } | Self::PrincipalWatchChecked { .. } => {
                 HttpMaintenanceScope::None
             }
-            Self::InboundData { carrier, .. }
-            | Self::PollWriterBarrier(carrier)
+            Self::InboundData { carrier, .. } => {
+                HttpMaintenanceScope::Session(carrier.session.scope())
+            }
+            Self::PollWriterBarrier(carrier)
             | Self::WarmReady(carrier)
             | Self::DisconnectData(carrier) => {
                 HttpMaintenanceScope::Session(carrier.session.scope())
@@ -6671,12 +6674,12 @@ impl RelayHandle {
 
     pub(crate) async fn inbound_data(
         &self,
-        carrier: CarrierKey,
+        carrier: impl Into<Arc<CarrierKey>>,
         bytes: impl AsRef<[u8]>,
     ) -> Result<(), RelayError> {
         self.tx
             .send(Command::InboundData {
-                carrier,
+                carrier: carrier.into(),
                 prepared: prepare_carrier_data(bytes),
             })
             .await
@@ -8225,7 +8228,7 @@ impl RelayActor {
             }
             Command::InboundControl { key, message } => self.inbound_control(key, *message).await,
             Command::InboundData { carrier, prepared } => {
-                self.inbound_prepared_data(carrier, prepared).await
+                self.inbound_prepared_data(&carrier, prepared).await
             }
             Command::PollWriterBarrier(carrier) => {
                 self.writer_barrier_wake_at(&carrier, monotonic_millis())
@@ -12900,6 +12903,10 @@ impl RelayActor {
     /// scoped command retry. Session replacement and close remove parked
     /// entries, so an absent current session has nothing to retry.
     pub(super) fn retry_writer_held_http_for_scope(&mut self, scope: &DeviceScope) {
+        // After every command, and most find nothing parked.
+        if self.http_maintenance.writer_held.is_empty() {
+            return;
+        }
         let Some(key) = self.sessions.get(scope).map(|session| session.key.clone()) else {
             return;
         };
@@ -18440,7 +18447,7 @@ impl RelayActor {
             {
                 release_m2_bytes(&session.queue_budget, stream, charged);
             }
-            self.inbound_m2_held_frame(carrier, frame, false).await;
+            self.inbound_m2_held_frame(&carrier, frame, false).await;
         }
         // Use the same charged FIFO as a planned rotation. Only pop an
         // authorized head, transfer its charge once and keep FIN behind it.
@@ -18492,7 +18499,7 @@ impl RelayActor {
                     .is_some_and(|candidate| candidate.context == carrier.context())
             });
             if still_candidate {
-                self.inbound_m2_held_frame(carrier, frame, true).await;
+                self.inbound_m2_held_frame(&carrier, frame, true).await;
             }
         }
     }
@@ -20539,13 +20546,13 @@ impl RelayActor {
 
     #[cfg(test)]
     async fn inbound_data(&mut self, carrier: CarrierKey, bytes: impl AsRef<[u8]>) {
-        self.inbound_prepared_data(carrier, prepare_carrier_data(bytes))
+        self.inbound_prepared_data(&carrier, prepare_carrier_data(bytes))
             .await;
     }
 
     async fn inbound_prepared_data(
         &mut self,
-        carrier: CarrierKey,
+        carrier: &CarrierKey,
         prepared: Result<HeldFrame, &'static str>,
     ) {
         let Some(session) = self.session_for(&carrier.session) else {
@@ -21020,7 +21027,7 @@ impl RelayActor {
         frame: Frame,
         carrier_is_candidate: bool,
     ) {
-        self.inbound_m2_held_frame(carrier, frame.into(), carrier_is_candidate)
+        self.inbound_m2_held_frame(&carrier, frame.into(), carrier_is_candidate)
             .await;
     }
 
@@ -21030,12 +21037,12 @@ impl RelayActor {
     /// channels and never wait for a consumer or socket writer.
     async fn inbound_m2_held_frame(
         &mut self,
-        carrier: CarrierKey,
+        carrier: &CarrierKey,
         mut held: HeldFrame,
         carrier_is_candidate: bool,
     ) {
         let frame = held.frame();
-        let key = carrier.session.clone();
+        let key = &carrier.session;
         let received_stream_id = frame.stream_id;
         let retry_stream = (!carrier_is_candidate && frame.kind == FrameKind::WindowUpdate)
             .then_some(frame.stream_id);
@@ -21061,7 +21068,7 @@ impl RelayActor {
         let mut stream_terminal_receipt_observed = false;
         let mut overloaded_operation = None;
         'data: {
-            let Some(session) = self.session_mut(&key) else {
+            let Some(session) = self.session_mut(key) else {
                 return;
             };
             let writer_frozen = Self::rotation_frozen(session);
@@ -21170,10 +21177,12 @@ impl RelayActor {
                 if unclassified {
                     recovery
                         .unclassified_frames
-                        .push_back((carrier, held, charged));
+                        .push_back((carrier.clone(), held, charged));
                 } else {
                     recovery.deferred_bytes = recovery.deferred_bytes.saturating_add(charged);
-                    recovery.deferred_frames.push_back((carrier, held, charged));
+                    recovery
+                        .deferred_frames
+                        .push_back((carrier.clone(), held, charged));
                 }
                 return;
             }
@@ -21603,7 +21612,7 @@ impl RelayActor {
             }
         }
         if status_grace_started {
-            self.refresh_http_status_wake(&key, tokio::time::Instant::now());
+            self.refresh_http_status_wake(key, tokio::time::Instant::now());
         }
         // Capture the first terminal transition before any later sequence or
         // reverse-channel error can close the session.  This latch is tied to
@@ -21611,11 +21620,11 @@ impl RelayActor {
         // after STREAM_FORGET removes the live stream.
         if stream_terminal_transitioned
             && let Some(operation_id) = self
-                .session_for(&key)
+                .session_for(key)
                 .and_then(|session| session.streams.get(&received_stream_id))
                 .map(|stream| stream.operation_id.clone())
             && let Some(event) = self.stream_terminal_event(
-                &key,
+                key,
                 received_stream_id,
                 &operation_id,
                 "STREAM_CLOSED",
@@ -21631,15 +21640,11 @@ impl RelayActor {
         // stream on the following ACK.
         if stream_terminal_receipt_observed
             && let Some(operation_id) = self
-                .session_for(&key)
+                .session_for(key)
                 .and_then(|session| session.streams.get(&received_stream_id))
                 .map(|stream| stream.operation_id.clone())
-            && let Some(event) = self.stream_terminal_receipt_event(
-                &key,
-                &carrier,
-                received_stream_id,
-                &operation_id,
-            )
+            && let Some(event) =
+                self.stream_terminal_receipt_event(key, &carrier, received_stream_id, &operation_id)
         {
             self.retain_stream_terminal_receipt_event(event);
         }
@@ -21655,18 +21660,18 @@ impl RelayActor {
                 frame_sequence,
                 stage = "m2_receive_beyond_frozen_fence",
             );
-            self.protocol_failure(&key, "FENCE_VIOLATION").await;
+            self.protocol_failure(key, "FENCE_VIOLATION").await;
             return;
         }
         if deferred_rejected {
-            self.protocol_failure(&key, "RECOVERY_QUEUE_LIMIT").await;
+            self.protocol_failure(key, "RECOVERY_QUEUE_LIMIT").await;
             return;
         }
         if invalid {
-            self.protocol_failure(&key, "INVALID_SEQUENCE").await;
+            self.protocol_failure(key, "INVALID_SEQUENCE").await;
             return;
         }
-        if replayed_inbound && let Some(session) = self.session_mut(&key) {
+        if replayed_inbound && let Some(session) = self.session_mut(key) {
             if let Some(rotation) = session.rotation.as_mut() {
                 rotation.replayed_frames = rotation.replayed_frames.saturating_add(1);
             }
@@ -21683,7 +21688,7 @@ impl RelayActor {
         if let Some((data_tx, budget, bytes)) = queue
             && let Some((generation, sequence)) = ack_owed_as
             && let Err(refusal) = self.queue_ack_or_owe(
-                &key,
+                key,
                 &data_tx,
                 &budget,
                 bytes,
@@ -21692,21 +21697,21 @@ impl RelayActor {
                 sequence,
             )
         {
-            self.protocol_failure(&key, refusal).await;
+            self.protocol_failure(key, refusal).await;
             return;
         }
         if let Some((data_tx, budget, bytes)) = window_queue {
             match queue_flow_control(&data_tx, &budget, bytes) {
                 Ok(()) => {}
                 Err(QueueRefusal::Closed)
-                    if !self.disconnect_pending(&key, received_stream_id, &data_tx) =>
+                    if !self.disconnect_pending(key, received_stream_id, &data_tx) =>
                 {
-                    self.protocol_failure(&key, QueueRefusal::Closed.flow_control_close_reason())
+                    self.protocol_failure(key, QueueRefusal::Closed.flow_control_close_reason())
                         .await;
                     return;
                 }
                 Err(QueueRefusal::Budget | QueueRefusal::Full | QueueRefusal::Closed) => {
-                    if let Some(session) = self.session_mut(&key)
+                    if let Some(session) = self.session_mut(key)
                         && let Some(stream) = session.streams.get_mut(&received_stream_id)
                     {
                         stream.credit_reissue_pending = true;
@@ -21718,9 +21723,9 @@ impl RelayActor {
             match queue_flow_control(&data_tx, &budget, bytes) {
                 Ok(()) => {}
                 Err(QueueRefusal::Closed)
-                    if !self.disconnect_pending(&key, received_stream_id, &data_tx) =>
+                    if !self.disconnect_pending(key, received_stream_id, &data_tx) =>
                 {
-                    self.protocol_failure(&key, QueueRefusal::Closed.flow_control_close_reason())
+                    self.protocol_failure(key, QueueRefusal::Closed.flow_control_close_reason())
                         .await;
                     return;
                 }
@@ -21732,7 +21737,7 @@ impl RelayActor {
                 }
             }
             if let Some(sequence) = reset_sequence.take()
-                && let Some(session) = self.session_mut(&key)
+                && let Some(session) = self.session_mut(key)
                 && let Some(stream) = session.streams.get_mut(&received_stream_id)
             {
                 stream.sequence = sequence;
@@ -21740,44 +21745,44 @@ impl RelayActor {
         }
         if let Some(operation) = overloaded_operation {
             self.close_echo_stream_with_cause(
-                &key,
+                key,
                 received_stream_id,
                 &operation,
                 Some(StreamTerminalCause::QueueExhausted),
             );
         } else if let Some(terminal) = peer_terminal {
-            let _ = self.queue_peer_terminal_reply(&key, received_stream_id, terminal);
+            let _ = self.queue_peer_terminal_reply(key, received_stream_id, terminal);
         }
         // An HTTP chunk may be parked for replay capacity rather than credit;
         // the connector's ACK is what releases that capacity.
         if let Some(stream_id) = retry_http_stream
-            && self.session_for(&key).is_some_and(|session| {
+            && self.session_for(key).is_some_and(|session| {
                 session
                     .streams
                     .get(&stream_id)
                     .is_some_and(|stream| stream.http.is_some())
             })
         {
-            self.retry_pending_echo_records(&key, stream_id);
-            self.flush_pending_terminal(&key, stream_id);
+            self.retry_pending_echo_records(key, stream_id);
+            self.flush_pending_terminal(key, stream_id);
         }
         if let Some(stream_id) = retry_stream {
-            self.retry_pending_echo_records(&key, stream_id);
+            self.retry_pending_echo_records(key, stream_id);
             // A WINDOW_UPDATE after activation may unblock a deferred terminal
             // that was held behind credit-bound records.
-            self.flush_pending_terminal(&key, stream_id);
+            self.flush_pending_terminal(key, stream_id);
         }
         // A peer FIN/RESET may have accounted for the final receive cursor.
         // Publish FORGET before rotation progress can enqueue QUIESCE.
-        let _ = self.flush_owner_stream_forgets(&key);
+        let _ = self.flush_owner_stream_forgets(key);
         if carrier_is_candidate
-            && self.session_for(&key).is_some_and(|session| {
+            && self.session_for(key).is_some_and(|session| {
                 session
                     .rotation
                     .as_ref()
                     .is_some_and(|rotation| rotation.recovery.is_some())
             })
-            && let Err(error) = self.send_recovery_ready(&key)
+            && let Err(error) = self.send_recovery_ready(key)
         {
             tracing::warn!(
                 device_id = %key.device_id,
@@ -21786,16 +21791,16 @@ impl RelayActor {
                 stage = "recovery_ready_after_frame",
                 error = %error,
             );
-            self.close_session(&key, "RECOVERY_READY_FAILED").await;
+            self.close_session(key, "RECOVERY_READY_FAILED").await;
             return;
         }
-        if let Err(error) = self.progress_rotation_drain(&key) {
+        if let Err(error) = self.progress_rotation_drain(key) {
             tracing::warn!(
                 device_id = %key.device_id,
                 session_id = %key.session_id,
                 epoch = key.epoch,
                 phase = ?self
-                    .session_for(&key)
+                    .session_for(key)
                     .and_then(|session| session.rotation.as_ref())
                     .map(|rotation| rotation.state.phase()),
                 stage = "drain_progress_after_data",

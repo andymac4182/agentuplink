@@ -5822,8 +5822,9 @@ async fn serve_data(
     mut registration: DataRegistration,
     handle: RelayHandle,
 ) {
-    let carrier = registration.carrier.clone();
-    let mut cleanup = handle.data_cleanup_guard(carrier.clone(), registration.place.take());
+    let carrier = Arc::new(registration.carrier.clone());
+    let mut cleanup =
+        handle.data_cleanup_guard(registration.carrier.clone(), registration.place.take());
     let mut warm = registration
         .warm
         .take()
@@ -5834,7 +5835,7 @@ async fn serve_data(
         async move {
             match inbound {
                 warm::Inbound::Frame => {
-                    let _ = handle.inbound_data(carrier.clone(), bytes).await;
+                    let _ = handle.inbound_data(Arc::clone(carrier), bytes).await;
                 }
                 warm::Inbound::Filler => {}
                 warm::Inbound::BothDone => handle.warm_ready(carrier),
