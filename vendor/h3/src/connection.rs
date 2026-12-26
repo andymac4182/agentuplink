@@ -520,6 +520,15 @@ where
         // check if a connection error occurred on a stream
         let _ = self.poll_connection_error(cx)?;
 
+        if self.send_grease_stream_flag && self.got_peer_settings {
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-6.2.3
+            //# They MAY also be
+            //# sent on connections where no data is currently being transferred.
+            // It goes on by itself: it may never get a stream, and a frame that
+            // has been read below must not be lost for it.
+            let _ = self.poll_grease_stream(cx);
+        }
+
         let recv = {
             // TODO
             self.poll_accept_recv(cx)?;
@@ -642,13 +651,6 @@ where
                 )));
             }
         };
-
-        if self.send_grease_stream_flag {
-            //= https://www.rfc-editor.org/rfc/rfc9114#section-6.2.3
-            //# They MAY also be
-            //# sent on connections where no data is currently being transferred.
-            ready!(self.poll_grease_stream(cx));
-        }
 
         Poll::Ready(Ok(res))
     }

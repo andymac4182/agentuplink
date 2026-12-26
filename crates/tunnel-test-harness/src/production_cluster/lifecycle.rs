@@ -57,6 +57,9 @@ const SIBLING_CANARY_INTERVAL: Duration = Duration::from_secs(2);
 const SIBLING_CANARY_TIMEOUT: Duration = Duration::from_secs(3);
 const STALL_POLL: Duration = Duration::from_millis(50);
 const CLEANUP_STABLE_SAMPLES: u8 = 2;
+/// How long bytes under way may take to be acknowledged at the end. A stream
+/// that is stuck holds them for longer.
+const SESSION_SETTLE_BOUND: Duration = Duration::from_secs(2);
 const DIAGNOSTIC_TIMEOUT: Duration = Duration::from_secs(2);
 // Limit only the stalled consumer proxy's target-side kernel receive buffer
 // so the paused response path reaches the relay writer within the M2 overlap
@@ -830,9 +833,6 @@ pub(super) fn classify_protocol_cause(message: &str) -> &'static str {
         _ if message.starts_with("STREAM_FORGET sequence mismatch: ") => "stream_forget_sequence",
         "binary message on control socket" => "control_message_kind",
         "text message on data socket" => "data_message_kind",
-        "M2 control message received while using the explicit M1 profile" => {
-            "unexpected_m2_control"
-        }
         "OPEN context does not match the authenticated session" => "open_context",
         "authorization confirmation context mismatch" => "authorization_context",
         "authorization invalidation context mismatch" => "authorization_invalidation_context",
@@ -1448,8 +1448,19 @@ async fn run_phase(
         ));
     }
 
-    let final_snapshot = snapshot_until(owner_relay, deadline, "owner final").await?;
-    let final_session = lifecycle_session(&final_snapshot, device.id)?;
+    // The answer to the last canary can arrive before the connector's
+    // acknowledgement of it, so what is under way gets a moment to end. What
+    // stays queued after that belongs to the stalled stream.
+    let settled = deadline.min(Instant::now() + SESSION_SETTLE_BOUND);
+    let final_session = loop {
+        let snapshot = snapshot_until(owner_relay, settled, "owner final").await?;
+        let session = lifecycle_session(&snapshot, device.id)?.clone();
+        let under_way = session.queue_bytes + session.replay_frames + session.replay_bytes;
+        if under_way == 0 || Instant::now() >= settled {
+            break session;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     let stalled_final_clean = final_session
         .streams
         .iter()

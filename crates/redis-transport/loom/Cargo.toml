@@ -1,0 +1,16 @@
+# Not part of the workspace: it builds `../src/words.rs` a second time, with
+# Loom's atomics, and tries every order of steps that the language allows.
+# The crate itself is the same with and without it.
+[package]
+name = "redis-transport-loom"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dev-dependencies]
+loom = "0.7"
+
+[profile.test]
+opt-level = 3

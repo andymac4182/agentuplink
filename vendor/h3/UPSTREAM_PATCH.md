@@ -5,12 +5,28 @@ has archive SHA-256 `1f4e2c6a913fc1792a3f22d0e4b6f48378956aec17a6dc5a59b52c2e713
 The unmodified `.cargo_vcs_info.json` records upstream commit
 `e67c8802a56c3763a42ffdd888d30506580b4a24`. The upstream license files are retained.
 
+QPACK borrows literal fields and uses a packed Huffman table to compute
+the length before writing directly into the output. Only tests retain the
+original encoder for byte comparisons. Decoding borrows contiguous input
+and joins fragmented compressed strings only when needed. A table derived
+from the encoder handles short symbols, falling back to the original bit
+decoder for longer ones and padding. The test build exposes the same
+state trait as the optional backend to run both feature configurations.
+
 The client exposes `wait_for_remote_goaway` for the private peer driver.
-It waits for a validated GOAWAY without opening a new stream. The error
+It waits for a validated GOAWAY without opening a new stream.
+`wait_for_peer_settings` waits for the peer's SETTINGS. A control frame that
+has been read is no longer lost while the optional GREASE stream waits for
+room: that stream goes on by itself (`poll_control`).
+`RequestResolver::transport_stream` lends the transport's stream. The error
 adapter identifies a clean remote QUIC application close (code zero).
 The server's optional rejection guards reset abandoned requests, including
 futures dropped before the first poll. `c246-unresolved-request.patch`
 contains those guards. Upstream 0.0.9 now creates `RequestEnd` at accept
 time, so the previous change to `server/connection.rs` is no longer needed.
+
+Server accept passes the connection state directly to the frame decoder.
+Only externally supplied frame streams need their state reassigned. Both
+paths share the same connection-wide budget for ignored frames.
 
 Re-run the M7 GOAWAY and request-cancellation tests whenever this changes.

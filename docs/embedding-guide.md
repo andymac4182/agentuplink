@@ -211,7 +211,7 @@ deployment_incarnation = "prod-1"                # required. Same on every insta
 # Do not set boot_id: cluster mode refuses it and generates a fresh one per process.
 
 # --- Optional limits (defaults shown) -----------------------------------------
-# max_devices_per_user = 16                      # 1..=64
+# max_devices_per_user = 16                      # 1..=1000000
 # max_pending_operations_per_owner = 64          # 1..=128; in-flight consumer operations per (tenant, device)
 # max_pending_operations = 128                   # 1..=8192; in-flight consumer operations on the whole relay
 # max_waiting_per_exit = 32                      # 0..=4096; HTTP proxy calls that wait for one full exit
@@ -232,7 +232,7 @@ path_prefix = "/tunnel"                          # use a non-empty prefix in a h
 
 [cluster]                                        # required with [embedded]
 deployment_id = "example-prod"                   # required. Same on every instance and in the authority inventory.
-peer_bind = "10.42.0.11:8443"                    # required. UDP address of this instance's private peer listener.
+peer_bind = "10.42.0.11:8443"                    # required. Address of this instance's private peer listener: UDP, or TCP with another peer_transport.
                                                  # Keep the port below the ephemeral range (section 4.1).
 peer_tls_cert_chain = "/etc/agentuplink/relay-a-peer.pem"    # required
 peer_tls_private_key = "/etc/agentuplink/relay-a-peer.key"   # required
@@ -251,6 +251,11 @@ allowed_ports = [8443]                           # default [8443]; must contain 
 # allowed_hosts = []                             # default empty: only private IP literals are accepted
 # allowed_server_names = []                      # lower-case names peers' certificates may carry
 # require_private_ip = true                      # default; must stay true when allowed_hosts is empty
+
+# What the instances use between them (relay-mesh-http.md). Every instance must accept what the others use.
+# peer_transport = "http3"                       # or http2, http1, http2-plain, http1-plain, or a list, the preferred one first
+# peer_accept = ["http3"]                        # absent = what peer_transport names
+# peer_congestion = "cubic"                      # or bbr, for long links that lose packets
 
 # Optional [cluster] timings; each defaults to its maximum.
 # membership_record_lifetime_seconds = 60        # 1..=60
@@ -521,10 +526,10 @@ drop_request_headers = ["x-forwarded-for", "x-forwarded-proto", "x-forwarded-por
 
 Every embedded relay is a cluster member, including when you run one instance. [cluster.md](cluster.md) is the contract; this section is what an integrator must arrange.
 
-### 4.1 The UDP peer listener
+### 4.1 The peer listener
 
 - Each instance binds `[cluster].peer_bind`, a **UDP** socket, and speaks HTTP/3 over QUIC (TLS 1.3, mutual certificate authentication) to the other instances on it. It also opens a second UDP socket on the same IP address with an ephemeral port for its outbound peer connections.
-- **Every instance must reach every other instance's `peer_endpoint` over UDP**, in both directions. There is no TCP or HTTP/2 fallback: a blocked peer path makes instances unready.
+- **Every instance must reach every other instance's `peer_endpoint` over UDP**, in both directions. A blocked peer path makes instances unready, unless `cluster.peer_transport` lists another transport that works. For example, `peer_transport = ["http3", "http2"]` on every instance uses HTTP/2 over TCP where UDP does not pass, and `peer_transport = "http2"` needs no UDP at all. `http1`, `http2-plain` and `http1-plain` are the others ([relay-mesh-http.md](relay-mesh-http.md)). What this section says of the UDP port then applies to the TCP port of the same number too.
 - Firewall: allow UDP to the peer port from the other instances' addresses, and replies to their ephemeral source ports (a stateful rule on the peer port is enough). Do not expose the peer port to the internet or route it through the public load balancer.
 - **Choose a peer port below the operating system's ephemeral range** (Linux 32768 to 60999 by default, macOS and Windows 49152 to 65535). The port is bound without address reuse, and UDP has no `TIME_WAIT`, so it is free the moment the previous process is gone; but while the relay is down the system may hand a port inside that range to any outgoing UDP socket on the host, and the restart then fails with `the cluster peer listener could not bind its UDP socket ([cluster].peer_bind): Address already in use`. The repository's local gate takes its peer ports from that range and once lost a restart this way (task row E1-49, still open: the cause is derived, the occurrence was not reproduced).
 - The default accepted peer port is `8443` (`endpoint_policy.allowed_ports`). By default a peer endpoint must be a **private IP literal**; to use DNS names list them in `endpoint_policy.allowed_hosts`.
@@ -1188,7 +1193,7 @@ Embedded relay behaviour:
 - **No test runs a relay and a client built before and after the `rotate-candidate-failed-v1` feature against each other (E1-63, item 3).** Compatibility across that boundary rests on the negotiation tests with the feature absent on each side, and on one observation: a client built before the feature rotated normally against a relay built after it on the project's Fly deployment. Accepted: the npm packages' first version already has the feature on both sides.
 - **`abort()` during a connect attempt could end as an ordered stop (E1-65).** Seen once in hosted CI: `wait()` resolved and a `stopped` event was delivered where `CANCELLED` is promised. A fix is in and the failure has not recurred in hosted CI since; the cause was derived from the code and never reproduced, so it is closed on non-recurrence, not on proof. `abort()` during a live session's drain through the addon has no test. Treat a resolved `wait()` after `abort()` as an ended client all the same.
 - **Allow idle-timeout margin for deployment jitter.** The embedded gate saw `TRANSPORT_ERROR` before rotation at 106 seconds under heavy load and a similar disconnect at 86 seconds on macOS (E1-29). In the latter run Envoy reported `stream_idle_timeout` on both sockets. The client reconnected automatically. Three unchanged reruns passed. The cause of the silence remains open. Exercise your actual proxy with idle and active devices, including suspend and resume.
-- **Reserve the peer port.** One restarted host failed with `Address already in use` on its peer port about 30 seconds after the port was freed (E1-49). See [the UDP peer listener](#41-the-udp-peer-listener) for the ephemeral port range.
+- **Reserve the peer port.** One restarted host failed with `Address already in use` on its peer port about 30 seconds after the port was freed (E1-49). See [the peer listener](#41-the-peer-listener) for the ephemeral port range.
 - **Other open E1 rows concern this repository's test harness, not the addons:** E1-34 and E1-44 (intermittent failures of an ACP cluster scenario; the E1-34 cause is addressed and awaiting verification) and E1-59 (other gates' socket-count assumptions under candidate redials).
 
 Catalog administration follows a separate path.

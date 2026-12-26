@@ -247,12 +247,16 @@ impl H3PeerFixture {
         let source_leaf = pki.issue_peer(SOURCE_NODE);
         let destination_leaf = pki.issue_peer(DESTINATION_NODE);
         let destination_chain = pki.chain(&destination_leaf);
-        let server_config = load_peer_server_config_from_pem(
+        // As the relay sets up its own peers (startup.rs).
+        let mut server_config = load_peer_server_config_from_pem(
             destination_chain.as_bytes(),
             destination_leaf.private_key_pem.as_bytes(),
             pki.ca_pem.as_bytes(),
         )
         .expect("peer server TLS config");
+        limits
+            .apply_to_server_config(&mut server_config)
+            .expect("peer server limits");
         let server_endpoint =
             quinn::Endpoint::server(server_config.clone(), SocketAddr::from(([127, 0, 0, 1], 0)))
                 .expect("peer server endpoint");
@@ -261,12 +265,15 @@ impl H3PeerFixture {
             .expect("peer client endpoint");
         let source_addr = client_endpoint.local_addr().expect("client address");
         let source_chain = pki.chain(&source_leaf);
-        let client_config = load_peer_client_config_from_pem(
+        let mut client_config = load_peer_client_config_from_pem(
             source_chain.as_bytes(),
             source_leaf.private_key_pem.as_bytes(),
             pki.ca_pem.as_bytes(),
         )
         .expect("peer client TLS config");
+        limits
+            .apply_to_client_config(&mut client_config)
+            .expect("peer client limits");
         client_endpoint.set_default_client_config(client_config);
 
         let (source_binding, destination_binding) = membership_bindings(
@@ -522,6 +529,35 @@ impl PeerRequestHandler for HoldingOwnerHandler {
                 returned_errors.fetch_add(1, Ordering::AcqRel);
             }
             result
+        })
+    }
+}
+
+/// An owner that reads nothing for a second, as after a break in the network,
+/// and then sends each record back.
+struct LateOwnerHandler {
+    runtime: Arc<PeerRuntime>,
+}
+
+impl PeerRequestHandler for LateOwnerHandler {
+    fn handle(
+        &self,
+        identity: TlsIdentity,
+        request: Request<()>,
+        stream: PeerServerStream,
+    ) -> PeerHandlerFuture {
+        let runtime = Arc::clone(&self.runtime);
+        Box::pin(async move {
+            let failed = |error: crate::PeerRuntimeError| PeerTransportError::H3(error.to_string());
+            let inbound = runtime.accept_inbound(identity, request, stream).await;
+            let (mut send, mut recv) = inbound.map_err(failed)?.split();
+            send.respond(StatusCode::OK).await.map_err(failed)?;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            while let Some(record) = recv.recv_message().await.map_err(failed)? {
+                let sent = send.send_message(record.kind(), record.body()).await;
+                sent.map_err(failed)?;
+            }
+            send.finish().await.map_err(failed)
         })
     }
 }
@@ -2251,6 +2287,74 @@ async fn peer_consumer_outstanding_write_outlives_the_receive_idle_timeout() {
 
     stream.cancel();
     drop(stream);
+    fixture.shutdown().await;
+}
+
+/// A hop whose peer stopped reading is given up after its grace. That ends
+/// its own exchange and no other on the connection between the relays.
+#[tokio::test]
+async fn a_hop_given_up_during_a_write_leaves_the_peer_connection_open() {
+    let fixture = H3PeerFixture::new_with_limits(
+        PeerTransportLimits::default(),
+        |runtime, _handle, _catalog, _oidc, _device, _errors| LateOwnerHandler { runtime },
+    )
+    .await;
+    fixture
+        .catalog
+        .claim_owner(&OwnerClaimRequest {
+            deployment_incarnation: DEPLOYMENT_INCARNATION.to_owned(),
+            tenant_id: tenant_id(),
+            device_id: device_id(),
+            node_id: DESTINATION_NODE.to_owned(),
+            boot_id: DESTINATION_BOOT.to_owned(),
+            session_id: "given-up-hop-owner".to_owned(),
+            lease_expires_at: Utc::now() + ChronoDuration::minutes(5),
+        })
+        .await
+        .expect("claim the staged remote owner");
+    let route = fixture
+        .runtime
+        .resolve(OwnerScope::new(tenant_id(), device_id()), Utc::now())
+        .await
+        .expect("resolve the staged remote owner route");
+    let open = async |name: &str| {
+        let envelope = consumer_envelope(name, name, route.owner_token(), &fixture.consumer_token);
+        let exchange = fixture.runtime.open(&route, envelope).await;
+        let (send, mut recv) = exchange.expect("open a staged exchange").split();
+        recv.accept_response().await.expect("response head");
+        (send, recv)
+    };
+    let (mut other_send, mut other_recv) = open("someone-else").await;
+    let (send, recv) = open("given-up").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let (mut writer, _reader, hop) = super::super::forward::spawn_peer_hop(
+        send,
+        recv,
+        deadline,
+        super::super::forward::unshared_aggregate(),
+    );
+    // Less than one hop window, and more than the peer's first credit.
+    let write = async {
+        for _ in 0..3 {
+            let data = Bytes::from(vec![7; 48 * 1024]);
+            tunnel_http_bridge::CarrierWriter::data(&mut writer, data)
+                .await
+                .ok();
+        }
+    };
+    let _ = timeout(Duration::from_millis(500), write).await;
+    hop.finish(Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    other_send
+        .send_message(PeerRecordKind::ConsumerChunk, b"still here")
+        .await
+        .expect("another exchange can still send");
+    let record = other_recv.recv_message_until(deadline).await;
+    let record = record.expect("another exchange can still receive");
+    assert_eq!(record.expect("a record").body(), b"still here");
+    other_send.cancel();
+    drop((other_send, other_recv));
     fixture.shutdown().await;
 }
 
