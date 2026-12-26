@@ -316,6 +316,8 @@ mod tests {
             // when the device was last seen, which no relay checks.
             ("SCRIPT", Nothing),
             ("SCRIPT_RELEASE_OWNER", Nothing),
+            // Its relay learns of it when it renews the owner, not from here.
+            ("SCRIPT_END_SESSION_BODY", Nothing),
             ("SCRIPT_ESTABLISH_NODE_FENCE", Nothing),
             ("SCRIPT_REFRESH_NODE_FENCE", Nothing),
             ("SCRIPT_CLEAR_NODE_FENCE", Nothing),

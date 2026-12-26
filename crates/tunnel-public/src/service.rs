@@ -32,13 +32,14 @@ use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower::ServiceExt;
 use tunnel_catalog::{AddressAccess, RedisCatalog};
+use tunnel_connector::{TICKET_HEADER, Ticket};
 use tunnel_identity::OnKeyProven;
 use zeroize::Zeroizing;
 
 use crate::{
     adapter::Adapter,
     cluster::{Cluster, Whereabouts},
-    config::{ServiceConfig, split_label},
+    config::{Place, ServiceConfig},
     connect,
     edge::unavailable,
     health, held,
@@ -791,23 +792,24 @@ impl Front {
         if host == self.relay_host {
             return self.connector(client, request, places).await;
         }
-        let Some(label) = self.service.config.label_of(&host) else {
-            return StatusCode::MISDIRECTED_REQUEST.into_response();
-        };
-        if let Some((name, tenant)) = split_label(label) {
-            if self.service.config.connect.is_some() {
-                let (parts, body) = request.into_parts();
-                let asked = connect::asked(&parts);
-                request = Request::from_parts(parts, body);
-                if asked.is_some() {
-                    return self.connect(client, &host, request).await;
+        let label = match self.service.config.place(&host) {
+            None => return StatusCode::MISDIRECTED_REQUEST.into_response(),
+            Some(Place::Tenant(label)) => label,
+            Some(Place::Address { name, tenant }) => {
+                if self.service.config.connect.is_some() {
+                    let (parts, body) = request.into_parts();
+                    let asked = connect::asked(&parts);
+                    request = Request::from_parts(parts, body);
+                    if asked.is_some() {
+                        return self.connect(client, &host, request).await;
+                    }
                 }
+                return match self.registry.by_label(tenant) {
+                    Found::Open(open) => self.address(&open.tenant, name, client, request).await,
+                    Found::Closed | Found::Unknown => unavailable(TunnelError::Down),
+                };
             }
-            return match self.registry.by_label(tenant) {
-                Found::Open(open) => self.address(&open.tenant, name, client, request).await,
-                Found::Closed | Found::Unknown => unavailable(TunnelError::Down),
-            };
-        }
+        };
         match self.registry.find(label).await {
             Found::Open(open) => {
                 request.extensions_mut().insert(client);
@@ -868,9 +870,12 @@ impl Front {
         let found = self
             .service
             .config
-            .label_of(host)
-            .and_then(split_label)
-            .and_then(|(name, tenant)| match self.registry.by_label(tenant) {
+            .place(host)
+            .and_then(|place| match place {
+                Place::Address { name, tenant } => Some((name, self.registry.by_label(tenant))),
+                Place::Tenant(_) => None,
+            })
+            .and_then(|(name, found)| match found {
                 Found::Open(open) => Some((name.to_owned(), open.tenant.clone())),
                 Found::Closed | Found::Unknown => None,
             });
@@ -943,10 +948,16 @@ impl Front {
             request = Request::from_parts(parts, body);
         }
         let device = address.device_id;
+        // Between the app and this relay, and nobody else's to see.
+        let ticket = request.headers_mut().remove(TICKET_HEADER);
+        let known = match ticket.and_then(|ticket| Ticket::read(ticket.as_bytes())) {
+            Some(ticket) if tenant.store.made_by(device, &ticket).await => Some(ticket),
+            _ => None,
+        };
         let held = self
             .service
             .shares
-            .stream_soon(client.0, tenant.id, &address.account, device)
+            .stream_soon(client.0, tenant.id, &address.account, device, known)
             .await;
         let Some(held) = held else {
             return unavailable(TunnelError::Busy);
