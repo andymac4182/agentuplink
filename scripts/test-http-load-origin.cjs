@@ -464,3 +464,46 @@ test('CLI EOF performs bounded cleanup and prints one aggregate line', async (t)
   assert.equal(stopped.stdout.split('\n').filter(Boolean).length, 2);
   assert.equal(stopped.stderr, '');
 });
+
+test('compared bodies repeat exactly, differ per call and shrink about threefold', () => {
+  const zlib = require('node:zlib');
+  const {bodySource, EVENTS} = require('./http-load-origin.cjs');
+  // As the tunnel does it: level 1, 16 KiB at a time, 8 bytes per record.
+  const ratio = (kind, size) => {
+    const source = bodySource(kind, size, true);
+    let sent = 0;
+    for (let index = 0; index < 20; ++index) {
+      const body = source(0, index);
+      assert.equal(body.length, size);
+      for (let at = 0; at < size; at += 16384) {
+        sent += 8 + zlib.zstdCompressSync(body.subarray(at, at + 16384),
+          {params:{[zlib.constants.ZSTD_c_compressionLevel]:1}}).length;
+      }
+    }
+    return 20 * size / sent;
+  };
+  for (const size of [65536, 1048576]) assert.ok(Math.abs(ratio('json', size) - 3.05) < 0.15);
+  assert.ok(ratio('random', 65536) < 1);
+  const requests = bodySource('json', 65536, false), replies = bodySource('json', 65536, true);
+  const seen = new Set();
+  for (let index = 0; index < 1000; ++index) {
+    seen.add(requests(0, index).toString('latin1', 0, 64)).add(replies(0, index).toString('latin1', 0, 64));
+  }
+  assert.equal(seen.size, 2000);
+  assert.doesNotThrow(() => JSON.parse(requests(0, 5).toString().split('\n')[0]));
+  const events = bodySource('events', EVENTS.bytes * EVENTS.count, true)(0, 3).toString();
+  assert.ok(events.match(/data: \{[^\n]*\}\n\n/g).every(event => event.length === EVENTS.bytes));
+  assert.equal(events.match(/\n\n/g).length, EVENTS.count);
+});
+
+test('CLI takes one body kind, and events need timings', async t => {
+  const port = await freePort();
+  const running = await startCli(t, port, 'a', 0, 8000, 0, ['--events', '--path-timing']);
+  const response = await request(port, {path:'/load/0/7?upload=0&download=8000'});
+  assert.equal(response.headers['content-type'], 'text/event-stream');
+  assert.equal(response.headers['content-length'], undefined);
+  assert.equal(response.body.length, 'a:0:7\n'.length + 8000);
+  assert.equal((await stopCli(running)).code, 0);
+  await assert.rejects(startCli(t, port, 'a', 0, 8000, 0, ['--events']));
+  await assert.rejects(startCli(t, port, 'a', 65536, 65536, 0, ['--json', '--random']));
+});

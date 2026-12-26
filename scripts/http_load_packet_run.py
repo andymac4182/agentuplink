@@ -42,11 +42,13 @@ def measure(mode, args, observed, digests, *, tcp=False):
     time.sleep(.6)  # Include late packets from connection shutdown.
     after = counters(mode)
     diff = {k: after[k] - v for k, v in before.items()}
-    require(diff["packets"] > 0 and diff["bytes"] > 0 and min(diff.values()) >= 0,
+    traffic = [diff["lo_tx_packets"]] if mode == "direct" else [diff["packets"], diff["bytes"]]
+    require(min(traffic) > 0 and min(diff.values()) >= 0,
             "Missing packet traffic or invalid counters")
     tcp_defaults = tcp_settings()
     check_tcp_defaults(mode, tcp_defaults)
-    delay = dict(kind="linux-netem", mode=mode, placement="ingress-veth", oneWayMs=100,
+    delay = dict(kind="linux-netem", mode=mode, placement="ingress-veth",
+                 oneWayMs=0 if mode == "direct" else 100,
                  configuredRandomLossPercent=.1 if mode == "loss" else 0,
                  limitPackets=16384, calibration=observed, counters=diff, clockChecks=jumps,
                  tcpDefaults=tcp_defaults, sourceSha256=digests, os=platform.system(),

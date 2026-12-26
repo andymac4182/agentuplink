@@ -12,6 +12,9 @@ const { setTimeout: delay } = require('node:timers/promises');
 const profiles = new Map([
   ['small', [0, 256]], ['medium', [65536, 65536]],
   ['upload', [1048576, 256]], ['download', [0, 4194304]],
+  // Local bodies that differ from call to call, to compare compression.
+  ['json', [65536, 65536, 'json']], ['json-1m', [1048576, 1048576, 'json']],
+  ['random', [65536, 65536, 'random']], ['events', [0, 8000, 'events']],
 ]);
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const liveRate = 8;
@@ -103,7 +106,10 @@ function validate(c) {
   if (generatorWorkers > 1 && !(local && c.connection === 'h2' && c.seconds > 0)) {
     throw Error('parallel mode is local timed HTTP/2 only');
   }
-  const [uploadBytes, downloadBytes] = profiles.get(c.profile);
+  const [uploadBytes, downloadBytes, body] = profiles.get(c.profile);
+  if (body && !local || body === 'events' && (c.pathTiming !== true || generatorWorkers !== 1)) {
+    throw Error('local bodies');
+  }
   if (local) {
     if (!limit(c.port, 1024, 65535) || !limit(c.metricsPort, 1024, 65535) ||
         typeof c.ca !== 'string' || !c.ca.startsWith('-----BEGIN CERTIFICATE-----')) throw Error('local setup');
@@ -473,9 +479,14 @@ function requester(c, sizes) {
   const local = c.target === 'local';
   const pathTimingEnabled = local && c.pathTiming === true;
   const allowed = c.selector === 'group' ? ['a', 'b'] : [c.selector];
-  const payload = local ? require('./http-load-origin.cjs').localPayload : Buffer.alloc;
-  const upload = payload(uploadBytes, 0x78);
-  const expected = payload(downloadBytes, 0x7a);
+  const {bodySource, BODY_TYPES, EVENTS} = require('./http-load-origin.cjs');
+  const kind = profiles.get(c.profile)[2] ?? 'fixed';
+  const source = (size, reply) => {
+    if (local) return bodySource(kind, size, reply);
+    const fixed = Buffer.alloc(size, reply ? 0x7a : 0x78);
+    return () => fixed;
+  };
+  const uploads = source(uploadBytes, false), replies = source(downloadBytes, true);
   const diagnostics = {};
   const agent = c.connection === 'reuse' && new https.Agent({
     keepAlive:true, maxSockets:c.concurrency, maxFreeSockets:c.concurrency, maxTotalSockets:c.concurrency,
@@ -493,7 +504,7 @@ function requester(c, sizes) {
     authorization: 'Bearer ' + c.bearer,
     [c.selector === 'group' ? 'x-exit-node-group-id' : 'x-exit-node-id']: c.id,
     'x-service-id':c.service, accept:'application/octet-stream',
-    ...(uploadBytes ? {'content-length':uploadBytes, 'content-type':'application/octet-stream'} : {}),
+    ...(uploadBytes ? {'content-length':uploadBytes, 'content-type':BODY_TYPES[kind]} : {}),
   };
   // No redirect, fallback or automatic replay. Validate incrementally so a
   // 4 MiB download does not cost 4 MiB of buffering per concurrent request.
@@ -501,6 +512,8 @@ function requester(c, sizes) {
     const path = '/load/' + phase + '/' + index + '?upload=' + uploadBytes + '&download=' + downloadBytes;
     const suffix = ':' + phase + ':' + index + '\n';
     const prefix = Buffer.alloc(suffix.length + 1);
+    const upload = uploads(phase, index), expected = replies(phase, index);
+    const eventLags = [];
     let read = 0, ttfb, last, gap = 0, handshake, connected = false, done = false;
     let originTiming, headersNs;
     const started = performance.now();
@@ -522,7 +535,7 @@ function requester(c, sizes) {
       clearTimeout(timer);
       if (error && req && !req.destroyed) req.destroy();
       const result = {error, exit, elapsed:performance.now() - started, ttfb, gap, handshake,
-        reused:reusedH2 || req?.reusedSocket, connected, execution};
+        reused:reusedH2 || req?.reusedSocket, connected, execution, eventLags};
       if (measuredTiming) result.pathTiming = measuredTiming;
       resolve(result);
     }
@@ -577,6 +590,12 @@ function requester(c, sizes) {
           return finish('INVALID_BODY');
         }
         read += chunk.length;
+        if (kind !== 'events') return;
+        const arrivedNs = process.hrtime.bigint();
+        while (read - prefix.length >= (eventLags.length + 1) * EVENTS.bytes) {
+          const dueNs = originTiming.readyNs + BigInt(eventLags.length * EVENTS.intervalMs) * 1_000_000n;
+          eventLags.push(Number(arrivedNs - dueNs) / 1e6);
+        }
       });
       res.on('end', () => {
         if (res.complete === false || res.rstCode) return finish('INCOMPLETE');
@@ -697,6 +716,7 @@ async function runSingleStep(c, resources) {
   const latency = createHistogram(), first = createHistogram(), tls = createHistogram();
   const transfer = createHistogram(), readGap = createHistogram();
   const window = createHistogram();
+  const eventLag = c.profile === 'events' ? createHistogram() : null;
   const pathTimingAggregate = c.pathTiming ? newPathTimingAggregate(c.requests || maxLocalCalls) : null;
   const rollWindow = () => {
     if (intervals.length) intervals.at(-1).p95Ms = stats(window).p95;
@@ -820,6 +840,7 @@ async function runSingleStep(c, resources) {
           record(latency, result.elapsed); record(byExit[result.exit], result.elapsed);
           record(first, result.ttfb); record(window, result.elapsed);
           record(transfer, result.elapsed - result.ttfb); record(readGap, result.gap);
+          if (eventLag) for (const lag of result.eventLags) record(eventLag, lag);
         }
       }
     }
@@ -865,6 +886,7 @@ async function runSingleStep(c, resources) {
       latencyMs:stats(latency), ttfbMs:stats(first), tlsConnectMs:stats(tls), connections, reused, exits,
       exitRps, warmupExits, unknownPosts,
       bodyMs:stats(transfer), maxBodyGapMs:stats(readGap),
+      ...(eventLag ? {events:eventLag.count, eventMs:stats(eventLag)} : {}),
       exitLatencyMs:Object.fromEntries(Object.entries(byExit).map(([key,h]) => [key,stats(h)])),
       eventLoopP99Ms:eventLoop.count ? round(eventLoop.percentile(99) / 1e6) : null,
       generatorCpuMs:round((spent.user + spent.system) / 1000),

@@ -25,6 +25,7 @@ packets = module("http-load-packets")
 load = module("http-load")
 import http_load_packet_tcp as tcp  # noqa: E402
 import http_load_packet_probe as probe  # noqa: E402
+import http_load_zstd as zstd  # noqa: E402
 from http_load_packet_plan import SMALL, SMOKE_LINKS, SOURCES, SUITES, TRANSPORTS, plan  # noqa: E402
 
 
@@ -61,7 +62,8 @@ class PacketPlans(unittest.TestCase):
             counts["tcp"] = 12
         counts["tcp-limits"] = 24
         counts.update(dict.fromkeys(SMOKE_LINKS, 3))
-        counts.update({"wide-rotate": 4, "h3": 24, "h3-rotate": 1, "far": 12, "far-bulk": 24, "far-cold": 6, "far-rotate": 2})
+        counts.update({"wide-rotate": 4, "h3": 24, "h3-rotate": 1, "far": 12, "far-bulk": 24, "far-cold": 6, "far-rotate": 2,
+                       "zstd": 100, "zstd-smoke": 20})
         self.assertEqual(set(SUITES), set(counts))
         for suite, expected in counts.items():
             tags = set()
@@ -161,6 +163,133 @@ class PacketPlans(unittest.TestCase):
         self.assertEqual(len(output.getvalue().splitlines()), 36)
 
 
+class ZstdPlan(unittest.TestCase):
+    def test_pairs_differ_only_in_compression_and_alternate_the_first_arm(self):
+        groups = plan("zstd")
+        self.assertEqual(sorted(mode for mode, _ in groups), ["direct"] * 5 + ["far"] * 5)
+        self.assertNotEqual([mode for mode, _ in groups], ["direct", "far"] * 5)
+        firsts, orders = {}, set()
+        for mode, trials in groups:
+            orders.add(tuple(args[args.index("--profiles") + 1] for _, args in trials[::2]))
+            for (first, a), (second, b) in zip(trials[::2], trials[1::2], strict=True):
+                self.assertEqual(first.rpartition("-")[0], second.rpartition("-")[0])
+                at = a.index("--body-zstd") + 1
+                self.assertEqual({a[at], b[at]}, {"off", "on"})
+                self.assertEqual(a[:at] + a[at + 1:], b[:at] + b[at + 1:])
+                self.assertEqual(a[1], "websocket")
+                firsts.setdefault((mode, a[a.index("--profiles") + 1]), []).append(a[at])
+        self.assertEqual({key[1] for key in firsts}, set(zstd.LIMITS))
+        self.assertEqual(len(firsts), 10)
+        for arms in firsts.values():
+            self.assertIn(arms.count("on"), (2, 3))
+        self.assertGreater(len(orders), 1)
+
+    def test_direct_link_has_only_loopback_and_no_queue(self):
+        with patch.object(probe.sys, "platform", "linux"), \
+                patch.object(probe.os, "geteuid", return_value=65534, create=True), \
+                patch.object(Path, "read_text", return_value="CapEff: 0\nNoNewPrivs: 1"), \
+                patch.object(probe, "query") as query:
+            query.side_effect = [[{"ifname": "lo"}], [], []]
+            probe.check_namespace("direct")
+            query.side_effect = [[{"ifname": name} for name in probe.LINKS]]
+            with self.assertRaisesRegex(RuntimeError, "interface"):
+                probe.check_namespace("direct")
+        link = {"ifname": "lo", "stats64": {"tx": dict(packets=5, dropped=0, errors=0)}}
+        with patch.object(probe, "query", return_value=[link]) as query, \
+                patch.object(Path, "read_text", return_value=""):
+            stats = probe.counters("direct")
+        self.assertEqual((stats["drops"], stats["lo_tx_packets"]), (0, 5))
+        self.assertEqual(query.call_count, 1)
+
+
+class ZstdResults(unittest.TestCase):
+    @staticmethod
+    def rows(ratio=1.0, **change):
+        """Five pairs of every case. "On" is within every limit unless changed."""
+        result = []
+        for case, links in zstd.LIMITS.items():
+            for mode in links:
+                for pair in range(1, 6):
+                    for arm in ("off", "on"):
+                        on = arm == "on"
+                        wire = 400 if on and case.startswith("json") else 1000
+                        row = dict(profile=case, mode=mode, pair=pair, arm=arm, proven=True, complete=True,
+                                   failed=0, refused=0, verified=10, verifiedRps=100, p50Ms=10, p99Ms=20,
+                                   relayCpuUsPerVerified=5, exitCpuUsPerVerified=6, wireToExitBytes=wire,
+                                   wireToRelayBytes=wire, eventP50Ms=1, eventP99Ms=2)
+                        if on:
+                            row.update(change)
+                        result.append(row)
+        return result
+
+    def test_verdict_needs_four_of_five_pairs(self):
+        self.assertEqual(zstd.verdict([.4, .4, .4, .4, .6], "max", .5), "pass")
+        self.assertEqual(zstd.verdict([.4, .4, .4, .6, .6], "max", .5), "unclear")
+        self.assertEqual(zstd.verdict([.4, .6, .6, .6, .6], "max", .5), "fail")
+        self.assertEqual(zstd.verdict([1, 1, 1, 1, .9], "min", .95), "pass")
+        for ratios in ([.4], [.4, .4, .4, .4, None]):
+            self.assertEqual(zstd.verdict(ratios, "max", .5), "not decided")
+
+    def test_comparison_applies_the_fixed_limits_to_each_pair(self):
+        self.assertIn("Overall: **pass**", zstd.comparison(self.rows()))
+        self.assertIn("| 40.0 |", zstd.comparison(self.rows()))
+        self.assertIn("Overall: **fail**", zstd.comparison(self.rows(verifiedRps=70)))
+        self.assertIn("Overall: **fail**", zstd.comparison(self.rows(failed=1)))
+        self.assertIn("Overall: **not decided**", zstd.comparison(self.rows(complete=False)))
+        view = zstd.comparison(self.rows(proven=False, verifiedRps=70))
+        self.assertIn("ignore this case", view)
+        self.assertIn("Overall: **not decided**", view)
+        self.assertIn("Overall: **not decided**", zstd.comparison(self.rows()[:2]))
+        noisy = self.rows()
+        for row in noisy:
+            if row["pair"] < 3 and row["arm"] == "on":
+                row["p99Ms"] = 100
+        self.assertIn("Overall: **unclear**", zstd.comparison(noisy))
+
+    def test_more_bytes_either_way_fail_the_cases_that_cannot_shrink(self):
+        # The marker that opting in adds to OPEN goes toward the exit.
+        for metric in ("wireToExit", "wireToRelay"):
+            rows = self.rows()
+            for row in rows:
+                if row["arm"] == "on" and not row["profile"].startswith("json"):
+                    row[metric + "Bytes"] = 1030
+            view = zstd.comparison(rows)
+            self.assertIn("Overall: **fail**", view)
+            for case in ("small", "random", "events"):
+                for link in zstd.LINKS.values():
+                    section = view.split(f"## {zstd.CASES[case]} · {link}\n")[1].split("\n## ")[0]
+                    line = next(l for l in section.splitlines() if l.startswith(f"| {zstd.NAMES[metric]} |"))
+                    self.assertTrue(line.endswith("| 1.030 | ≤ 1.02 | 0/5 | fail |"), line)
+
+    def test_columns_are_the_same_when_a_measurement_is_missing(self):
+        args = ["--body-zstd", "on"]
+        full = dict(ok=2, uploadBytes=65536, downloadBytes=65536, failures=[], latencyMs={"p50": 3},
+                    errors={"STREAM_LIMIT": 1, "TIMEOUT": 4}, wireBytes=dict(toExit=9, toRelay=8),
+                    metrics={"bodyZstdRecords": {"compress": 8, "expand": 8}})
+        row = zstd.columns("zstd-far-json-1m-4-on", args, full)
+        self.assertEqual((row["arm"], row["pair"], row["refused"], row["uploadBodyBytes"], row["wireToExitBytes"],
+                          row["zstdRecords_expand"], row["proven"]), ("on", 4, 1, 131072, 9, 8, True))
+        empty = zstd.columns("zstd-far-json-4-on", args, dict(
+            full, failures=["BODY_ZSTD_MISMATCH"], metrics=None, wireBytes=None))
+        self.assertEqual(list(row), list(empty))
+        self.assertEqual((empty["wireToExitBytes"], empty["proven"]), ("", False))
+
+    def test_wire_bytes_count_every_device_connection(self):
+        def flows(a, b):
+            return {(31001, "toExit"): {"bytes_sent": a}, (31001, "toRelay"): {"bytes_sent": 2 * a},
+                    (31002, "toExit"): {"bytes_sent": b}, (31002, "toRelay"): {}}
+
+        self.assertEqual(tcp.wire_bytes(flows(100, 5), flows(600, 9)), dict(toExit=504, toRelay=1000))
+        # With small bodies the control connection can be the busier one.
+        self.assertEqual(tcp.wire_bytes(flows(100, 5), flows(101, 905)), dict(toExit=901, toRelay=2))
+        self.assertEqual(tcp.snapshot(TcpObservations.rows(1).replace(b" mss:", b" bytes_sent:77 mss:"))
+                         [31001, "toExit"]["bytes_sent"], 77)
+        changed = {key: value for key, value in flows(600, 9).items() if key[0] == 31001}
+        for before, after in ((flows(1, 1), changed), (flows(5, 5), flows(1, 9)), ({}, {})):
+            with self.assertRaises(RuntimeError):
+                tcp.wire_bytes(before, after)
+
+
 class PacketIsolation(unittest.TestCase):
     def test_network_flags_and_fixed_setup(self):
         for suite in SUITES:
@@ -179,7 +308,7 @@ class PacketIsolation(unittest.TestCase):
                 sysctls = [cmd[i+1] for i, key in enumerate(cmd[:-1]) if key == "--sysctl"]
                 tcp_sysctls = dict(item.split("=", 1) for item in sysctls
                                    if item.startswith("net.ipv4.tcp_"))
-                self.assertEqual(tcp_sysctls, TCP_LIMITS.get("wide" if mode == "far" else mode, {}))
+                self.assertEqual(tcp_sysctls, TCP_LIMITS.get("wide" if mode in ("far", "direct") else mode, {}))
         self.assertLess(packets.SETUP.index("exec setpriv"), packets.SETUP.index("tar xf -"))
         subprocess.run(["sh", "-n"], input=packets.SETUP, text=True, check=True)
 
@@ -553,6 +682,24 @@ class PacketResults(unittest.TestCase):
             self.assertIn("TCP profile unavailable", log.getvalue())
         result, = csv.DictReader(io.StringIO(table.getvalue()))
         self.assertEqual((result["status"], result["verified"], result["tcpSamples"]), ("pass", "18", ""))
+
+    def test_compression_trial_must_match_its_arm_link_and_delay(self):
+        mode, trials = next(group for group in plan("zstd-smoke") if group[0] == "direct")
+        tag, args = next(t for t in trials if t[0] == "zstd-direct-json-1-on")
+        report = deepcopy(self.report)
+        row = deepcopy(self.row)
+        row.update(profile="json", concurrency=32, generatorWorkers=4, uploadBytes=65536, downloadBytes=65536,
+                   wireBytes=dict(toExit=500, toRelay=600))
+        report.update(bodyZstd="on", generatorWorkers=4, steps=[row],
+                      plan=[dict(profile="json", concurrency=32, seconds=3, warmup=16, rate=10000)])
+        report["packetDelay"].update(mode=mode, oneWayMs=0, tcpDefaults=TCP_DEFAULTS_BY_MODE["wide"])
+        result = packets.summary(tag, args, mode, report, {})
+        self.assertEqual((result["arm"], result["wireToExitBytes"], result["uploadBodyBytes"]),
+                         ("on", 500, 18 * 65536))
+        for change in (dict(bodyZstd="off"), dict(bodyZstd=None),
+                       dict(packetDelay=dict(report["packetDelay"], oneWayMs=100))):
+            with self.assertRaises(RuntimeError):
+                packets.summary(tag, args, mode, dict(report, **change), {})
 
     def test_status_and_incomplete_rates(self):
         raw, table = io.StringIO(), io.StringIO()

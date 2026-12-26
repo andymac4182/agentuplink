@@ -1,4 +1,5 @@
 """Matched direct HTTP trials, grouped by the network namespace they share."""
+from hashlib import sha256
 
 SMOKE_LINKS = {"smoke": "delay", "smoke-wide": "wide", "smoke-access": "access", "smoke-loss": "loss"}
 # Keep the initial auto-tuning values fixed while varying only the two
@@ -17,9 +18,11 @@ TCP_LIMITS = {
 TCP_LIMIT_MODES = tuple(TCP_LIMITS)
 # The relay is far from both the caller and the exit. Delay each leg.
 TCP_LIMITS["far"] = TCP_LIMITS["wide"]
+# No added delay, with the same ceilings, for the compression comparison.
+TCP_LIMITS["direct"] = TCP_LIMITS["wide"]
 SUITES = (*SMOKE_LINKS, "post", "concurrency", "tcp", "tcp-limits", "wide", "edge", "rotate",
           "wide-rotate", "access", "loss", "h3", "h3-rotate", "far", "far-bulk", "far-cold",
-          "far-rotate")
+          "far-rotate", "zstd", "zstd-smoke")
 SOURCES = (
     "scripts/http-load.py", "scripts/http-load.cjs", "scripts/http-load-metrics.cjs",
     "scripts/http-load-report.cjs", "scripts/http-load-origin.cjs", "scripts/http-load-demo.cjs",
@@ -35,6 +38,10 @@ TARGET = ["--min-exit-rps", "1000"]
 RAMP = ["--ramp-seconds", "10"]
 EARLY = ["--min-early-percent", "99"]
 Trial = tuple[str, list[str]]
+# Compression off and on (M6-C867). Calls in flight, warm-up, generators.
+ZSTD_SEED = 867
+ZSTD_CASES = {"small": (64, 32, 4), "json": (32, 16, 4), "json-1m": (8, 8, 4),
+              "random": (32, 16, 4), "events": (16, 16, 1)}
 
 
 def order(offset, transports=TRANSPORTS):
@@ -52,6 +59,31 @@ def series(label, transports, args):
     return [(f"{label}-{mode}", [*(["--tunnel-transport", "masque", "--masque-congestion", "bbr"]
                                    if mode == "masque-bbr" else ["--tunnel-transport", mode]), *args])
             for mode in transports]
+
+
+def shuffled(items, *key):
+    # A hash, not random.Random: the host and the container each compute the
+    # plan, with different Python versions, and must agree.
+    return [item for _, item in sorted(enumerate(items), key=lambda pair: sha256(
+        repr((ZSTD_SEED, *key, *pair)).encode()).digest())]
+
+
+def zstd_groups(pairs, direct_seconds, far_seconds):
+    groups = []
+    for i in range(pairs):
+        for mode in shuffled(("direct", "far"), "link", i):
+            trials = []
+            for case in shuffled(ZSTD_CASES, "case", i, mode):
+                width, warmup, generators = ZSTD_CASES[case]
+                seconds = far_seconds if mode == "far" else direct_seconds
+                args = SMALL + calls(case, width, seconds, warmup, 10000, generators)
+                # Off goes first in two or three of five pairs.
+                first = shuffled(("off", "on") * 3, "first", mode, case)[i]
+                for arm in (first, "on" if first == "off" else "off"):
+                    trials.append((f"zstd-{mode}-{case}-{i+1}-{arm}",
+                                   ["--tunnel-transport", "websocket", "--body-zstd", arm, *args]))
+            groups.append((mode, trials))
+    return groups
 
 
 def access_trials():
@@ -79,6 +111,8 @@ def access_trials():
 def plan(suite: str) -> list[tuple[str, list[Trial]]]:
     if suite in SMOKE_LINKS:
         return [(SMOKE_LINKS[suite], series(suite, TRANSPORTS, SMALL + calls("small", 8, 3, 4, 100, 1)))]
+    if suite in ("zstd", "zstd-smoke"):
+        return zstd_groups(5, 10, 30) if suite == "zstd" else zstd_groups(1, 3, 5)
     if suite in ("tcp", "tcp-limits"):
         # Each mode uses a fresh namespace. Rotate the ceilings and change
         # the first carrier for every mode from one round to the next.
