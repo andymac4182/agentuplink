@@ -458,6 +458,8 @@ struct RouteTable {
     routes: BTreeMap<PeerRouteKey, RequiredRoute>,
     available_capacity: Option<usize>,
     required_capacity: usize,
+    /// See [`PeerReadiness::tolerating`].
+    tolerated_unreachable: usize,
     probe_ttl: Duration,
     revision: PeerReadinessRevision,
     /// See [`PeerReadinessSnapshot::route_installs`].
@@ -845,6 +847,17 @@ impl RouteTable {
             })
     }
 
+    /// Whether a fresh probe proves this route and its capacity.
+    fn proves(&self, route: &RequiredRoute) -> bool {
+        route.state == PeerProbeState::Reachable
+            && route
+                .last_probe
+                .is_some_and(|last_probe| last_probe.elapsed() <= self.probe_ttl)
+            && route
+                .available_capacity
+                .is_some_and(|available| available >= self.required_capacity)
+    }
+
     /// Whether every route and capacity prerequisite holds right now.  Probe
     /// freshness is measured here, at read time, against the stored
     /// monotonic instants, so a stale probe withdraws readiness without any
@@ -854,18 +867,27 @@ impl RouteTable {
     /// a probe or per-route capacity, under the same freshness rule: a stale
     /// absence observation withdraws readiness just as a stale probe does.
     /// This relay's own capacity floor below is required either way.
+    ///
+    /// Up to `tolerated_unreachable` other routes may fail the gate, as long
+    /// as this relay proves at least as many as fail: one that is cut off
+    /// from most of the cluster stays unready.  A route not probed yet is
+    /// never tolerated, so a relay that starts has tried every peer first.
     fn routes_ready(&self) -> bool {
+        let (mut proven, mut failed) = (0_usize, 0_usize);
+        for route in self.routes.values() {
+            if route.excused(self.probe_ttl) {
+                continue;
+            }
+            if self.proves(route) {
+                proven += 1;
+            } else if route.state == PeerProbeState::Pending {
+                return false;
+            } else {
+                failed += 1;
+            }
+        }
         self.routes_known
-            && self.routes.values().all(|route| {
-                route.excused(self.probe_ttl)
-                    || (route.state == PeerProbeState::Reachable
-                        && route
-                            .last_probe
-                            .is_some_and(|last_probe| last_probe.elapsed() <= self.probe_ttl)
-                        && route
-                            .available_capacity
-                            .is_some_and(|available| available >= self.required_capacity))
-            })
+            && (failed == 0 || (failed <= self.tolerated_unreachable && failed <= proven))
             && self
                 .available_capacity
                 .is_some_and(|available| available >= self.required_capacity)
@@ -982,6 +1004,22 @@ impl PeerReadiness {
         Self::new_with_probe_ttl(required_capacity, DEFAULT_PEER_PROBE_TTL)
     }
 
+    /// Stay ready while up to `unreachable` peers do not answer their
+    /// probes (task row M7-C225).  With 0, the default, one peer that does
+    /// not answer makes this relay refuse all public work until the peer is
+    /// back or excused.  Otherwise only requests for that peer's devices are
+    /// refused, and at once ([`Self::route_refused`]).
+    ///
+    /// Call this before the first change to the routes: from then on the
+    /// owning task has its own copy of the table.
+    #[must_use]
+    pub fn tolerating(self, unreachable: usize) -> Self {
+        self.shared.table.send_modify(|table| {
+            Arc::make_mut(table).tolerated_unreachable = unreachable;
+        });
+        self
+    }
+
     /// Construct readiness with an explicit monotonic probe freshness bound.
     pub fn new_with_probe_ttl(
         required_capacity: usize,
@@ -998,6 +1036,7 @@ impl PeerReadiness {
             routes: BTreeMap::new(),
             available_capacity: None,
             required_capacity,
+            tolerated_unreachable: 0,
             probe_ttl,
             revision: 0,
             route_installs: 0,
@@ -1509,6 +1548,29 @@ impl PeerReadiness {
             .get(&target.key())
             .filter(|required| required.target.matches_route_observation(target))
             .is_some_and(|required| required.excused(table.probe_ttl))
+    }
+
+    /// Whether a request for the route's relay is refused without a dial:
+    /// the route is excused, or this relay tolerates unreachable peers and
+    /// the last probe or request found this one unreachable.  A tolerated
+    /// peer would otherwise hold each request for the handshake deadline,
+    /// and with them the places other requests need.  The next refresh pass
+    /// that reaches the peer ends the refusal.
+    #[must_use]
+    pub fn route_refused(&self, target: &PeerRouteTarget) -> bool {
+        let table = self.current_table();
+        table
+            .routes
+            .get(&target.key())
+            .filter(|required| required.target.matches_route_observation(target))
+            .is_some_and(|required| {
+                required.excused(table.probe_ttl)
+                    || (table.tolerated_unreachable > 0
+                        && matches!(
+                            required.state,
+                            PeerProbeState::Unreachable | PeerProbeState::Absent
+                        ))
+            })
     }
 
     /// Check whether an authenticated peer certificate belongs to one of the
@@ -2545,7 +2607,16 @@ mod tests {
     async fn ready_with_two_routes(
         probe_ttl: Duration,
     ) -> (PeerReadiness, PeerRouteTarget, PeerRouteTarget) {
-        let readiness = PeerReadiness::new_with_probe_ttl(1, probe_ttl).expect("capacity floor");
+        ready_with_two_routes_tolerating(probe_ttl, 0).await
+    }
+
+    async fn ready_with_two_routes_tolerating(
+        probe_ttl: Duration,
+        tolerated: usize,
+    ) -> (PeerReadiness, PeerRouteTarget, PeerRouteTarget) {
+        let readiness = PeerReadiness::new_with_probe_ttl(1, probe_ttl)
+            .expect("capacity floor")
+            .tolerating(tolerated);
         readiness.set_listener_state(PeerListenerState::Bound);
         readiness.set_available_capacity(1).await;
         let alive = target("peer-a", "a");
@@ -2563,6 +2634,53 @@ mod tests {
         assert!(readiness.is_ready(), "control: ready with both reachable");
         assert_eq!(readiness.snapshot().excused_routes, 0);
         (readiness, alive, dead)
+    }
+
+    /// **M7-C225.** With a tolerance, one unreachable peer leaves the relay
+    /// ready and is itself refused at once; without one, neither holds.
+    #[tokio::test]
+    async fn a_tolerated_unreachable_peer_costs_only_its_own_devices() {
+        for tolerated in [0, 1] {
+            let (readiness, alive, dead) =
+                ready_with_two_routes_tolerating(DEFAULT_PEER_PROBE_TTL, tolerated).await;
+            readiness.mark_route_unreachable(&dead).await;
+            assert_eq!(readiness.is_ready(), tolerated == 1);
+            assert_eq!(readiness.route_refused(&dead), tolerated == 1);
+            assert!(!readiness.route_refused(&alive));
+
+            // Reached again: nothing is refused.
+            let revision = readiness.current_revision();
+            readiness
+                .record_probe_at(revision, &dead, PeerProbeState::Reachable)
+                .await
+                .expect("probe");
+            assert!(readiness.is_ready() && !readiness.route_refused(&dead));
+
+            // A relay that reaches fewer peers than it misses is the one cut
+            // off, whatever it tolerates.
+            for route in [&alive, &dead] {
+                readiness.mark_route_unreachable(route).await;
+            }
+            assert!(!readiness.is_ready());
+        }
+    }
+
+    /// **M7-C225.** A peer that has not been tried yet is not tolerated.
+    #[tokio::test]
+    async fn a_relay_that_starts_tries_every_peer_before_it_is_ready() {
+        let (readiness, alive, dead) =
+            ready_with_two_routes_tolerating(DEFAULT_PEER_PROBE_TTL, 1).await;
+        let newcomer = target("peer-ccc", "c");
+        let revision = readiness
+            .replace_required_routes_with_revision([alive, dead, newcomer.clone()])
+            .await
+            .expect("route set");
+        assert!(!readiness.is_ready(), "the newcomer is untried");
+        readiness
+            .record_probe_at(revision, &newcomer, PeerProbeState::Unreachable)
+            .await
+            .expect("probe");
+        assert!(readiness.is_ready(), "tried, and one of three is missing");
     }
 
     fn state_of(readiness: &PeerReadiness, node_id: &str) -> PeerProbeState {
