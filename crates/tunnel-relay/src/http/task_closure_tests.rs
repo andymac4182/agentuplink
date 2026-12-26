@@ -657,6 +657,8 @@ async fn the_ordering_predicate_can_fail() {
 enum End {
     Revoked,
     PlannedStop,
+    /// The same, and the exit never reads again.
+    PlannedStopStuck,
     /// The relay stops by itself: a background task panicked, or if `false`
     /// its list of cleanups overflowed.
     Fault {
@@ -719,6 +721,7 @@ async fn frames_after(end: End, frames: usize) -> (usize, usize, bool) {
         }
         waiting = now;
     }
+    let budget = handle.queue_budget_for_test(key.clone()).await;
     let written = handle.queue_barrier_for_test(key.clone()).await;
     let forced = !matches!(end, End::PlannedStop);
     let stopping = match end {
@@ -734,7 +737,7 @@ async fn frames_after(end: End, frames: usize) -> (usize, usize, bool) {
             handle.fail_for_test(panic).await;
             None
         }
-        End::PlannedStop => {
+        End::PlannedStop | End::PlannedStopStuck => {
             let handle = handle.clone();
             Some(tokio::spawn(async move { handle.shutdown().await }))
         }
@@ -744,7 +747,18 @@ async fn frames_after(end: End, frames: usize) -> (usize, usize, bool) {
     })
     .await
     .expect("the relay ends the session");
-    let ended = timeout(Duration::from_secs(2), &mut served).await.is_ok();
+    let patience = match end {
+        End::PlannedStopStuck => Duration::from_secs(8),
+        _ => Duration::from_secs(2),
+    };
+    let ended = match timeout(patience, &mut served).await {
+        Ok(joined) => {
+            joined.expect("the socket task ends in good order");
+            assert_eq!(budget.current(), 0, "no frame keeps its room");
+            true
+        }
+        Err(_) => false,
+    };
 
     let mut received = 0;
     let _ = timeout(BUDGET, async {
@@ -755,7 +769,11 @@ async fn frames_after(end: End, frames: usize) -> (usize, usize, bool) {
     .await;
     server.abort();
     match stopping {
-        Some(stopping) => drop(stopping.await),
+        Some(stopping) => stopping
+            .await
+            .expect("the stop is joined")
+            .expect("the relay stops in good order"),
+        // After a fault the stop reports it.
         None => drop(handle.shutdown().await),
     }
     // Nobody is told that frames were written that never were.
@@ -782,6 +800,17 @@ async fn a_planned_stop_still_sends_what_was_queued() {
     let (received, waiting, _) = frames_after(End::PlannedStop, FRAMES).await;
     assert!(waiting > FRAMES / 2, "the test needs a queue: {waiting}");
     assert_eq!(received, FRAMES, "{waiting} were queued at the stop");
+}
+
+/// But not for ever: a stop has a time limit, and an exit that reads nothing
+/// is broken off at it.
+#[tokio::test]
+async fn a_planned_stop_does_not_wait_for_an_exit_that_reads_nothing() {
+    const FRAMES: usize = 40;
+    let (received, waiting, ended) = frames_after(End::PlannedStopStuck, FRAMES).await;
+    assert!(waiting > FRAMES / 2, "the test needs a queue: {waiting}");
+    assert!(ended, "the socket task outlived the stop");
+    assert!(received <= FRAMES - waiting, "{received} of {FRAMES}");
 }
 
 /// Only a stop that was asked for may still write. A relay that is at fault

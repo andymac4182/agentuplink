@@ -3958,7 +3958,7 @@ async fn handle_remote_device_data(
     // long, so a device that takes nothing is not worth waiting for either.
     let write_limit = peer_idle_timeout;
     let mut taken = true;
-    loop {
+    let result: Result<(), PeerRuntimeError> = async { loop {
         // One absolute deadline until an owner record arrives: a tick or a
         // device frame must not restart the owner's idle bound.
         let peer_deadline = last_peer_inbound + peer_idle_timeout;
@@ -3987,17 +3987,7 @@ async fn handle_remote_device_data(
                 }
             }
             remote = recv.recv_message_until(peer_deadline) => {
-                let record = match remote {
-                    Ok(Some(record)) => record,
-                    Ok(None) => break,
-                    Err(error) => {
-                        // A reset is also how the owner ends a session that
-                        // is revoked. The device gets a close, not a cut.
-                        let close = send_device_socket(&mut socket, Message::Close(None));
-                        let _ = warm::within_limit(close).await;
-                        Err(error)?
-                    }
-                };
+                let Some(record) = remote? else { break; };
                 last_peer_inbound = tokio::time::Instant::now();
                 match record.kind() {
                     PeerRecordKind::CompleteDeviceData => {
@@ -4013,14 +4003,19 @@ async fn handle_remote_device_data(
             }
         }
     }
+    Ok(())
+    }
+    .await;
     send.cancel();
     recv.cancel();
-    // Not behind a message that was given up, perhaps half way.
+    // A reset is also how the owner ends a session that is revoked, and this
+    // relay may notice it in a write first. Either way the device gets a
+    // close and not a cut, unless a message was given up, perhaps half way.
     if taken {
         let close = send_device_socket(&mut socket, Message::Close(None));
         let _ = warm::within_limit(close).await;
     }
-    Ok(())
+    result
 }
 
 /// Build the owner-side callback installed on the private HTTP/3 listener.
@@ -4846,7 +4841,10 @@ async fn handle_peer_device_data(
                         );
                         break;
                     }
-                    handle.inbound_data(carrier.clone(), record.body()).await.map_err(|_| PeerRuntimeError::Closed)?;
+                    // A relay that stops takes nothing in any more, and still
+                    // has to send what is queued. The end of the queue or of
+                    // the session ends this loop, not a late ACK.
+                    let _ = handle.inbound_data(carrier.clone(), record.body()).await;
                 }
                 item = outbound.recv() => {
                     // Both can be ready at once. Nothing that was queued

@@ -4919,7 +4919,8 @@ struct RecoveryRuntime {
 /// They check this before each write, so an exit that is revoked, or whose
 /// owner lease is lost, gets no more than the frame already being written.
 /// Dropping the session ends it too, whatever dropped it. A stop of the relay
-/// that was asked for is the one end that lets the queue out.
+/// that was asked for is the one end that lets the queue out, for the time
+/// that the stop may take.
 #[derive(Debug, Default)]
 struct SessionEnd(CancellationToken);
 
@@ -4930,12 +4931,6 @@ impl SessionEnd {
 
     fn now(&self) {
         self.0.cancel();
-    }
-
-    /// The relay is stopping as planned: the sockets still write what was
-    /// queued, the last frames of finished calls among it, and end after it.
-    fn after_the_queue(&mut self) {
-        self.0 = CancellationToken::new();
     }
 }
 
@@ -6015,6 +6010,7 @@ impl RelayHandle {
             rx,
             terminal_cleanup_rx,
             terminal_cleanup_overflowed: terminal_cleanup.overflowed.clone(),
+            draining: Vec::new(),
             terminal_cleanup_notify: terminal_cleanup.notify.clone(),
             sessions: HashMap::new(),
             active_sessions_by_user: HashMap::new(),
@@ -7341,6 +7337,9 @@ struct RelayActor {
     rx: mpsc::Receiver<Command>,
     terminal_cleanup_rx: mpsc::Receiver<TerminalCleanup>,
     terminal_cleanup_overflowed: Arc<AtomicBool>,
+    /// Sessions that a planned stop has closed and whose sockets still write
+    /// what was queued. Dropping an entry ends that.
+    draining: Vec<SessionEnd>,
     terminal_cleanup_notify: Arc<Notify>,
     sessions: HashMap<DeviceScope, DeviceSession>,
     /// Exact active-session counts keyed by tenant and device owner user.
@@ -22558,7 +22557,7 @@ impl RelayActor {
         // Before anything else, the release of the owner above all: no data
         // socket of this session writes another queued frame.
         if self.stops_as_planned() {
-            session.end.after_the_queue();
+            self.draining.push(std::mem::take(&mut session.end));
         } else {
             session.end.now();
         }
@@ -22854,6 +22853,15 @@ impl RelayActor {
         self.owner_backlog.lift_cap();
         for key in keys {
             self.close_session(&key, "SHUTDOWN").await;
+        }
+        // The sockets of these sessions end by themselves behind their
+        // queues. One that is stuck by then is broken off like any other.
+        let draining = std::mem::take(&mut self.draining);
+        if !draining.is_empty() {
+            tokio::spawn(async move {
+                tokio::time::sleep_until(deadline).await;
+                drop(draining);
+            });
         }
         self.release_held_opens_at_shutdown();
         self.tickets.clear();
@@ -26560,6 +26568,7 @@ mod stream_identity_tests {
             rx: command_rx,
             terminal_cleanup_rx,
             terminal_cleanup_overflowed: dispatcher.overflowed.clone(),
+            draining: Vec::new(),
             terminal_cleanup_notify: dispatcher.notify.clone(),
             sessions,
             active_sessions_by_user,

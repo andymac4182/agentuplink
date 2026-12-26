@@ -827,3 +827,82 @@ async fn an_ingress_does_not_wait_for_ever_for_a_device_that_takes_nothing() {
     assert!(last.is_none(), "{last:?}");
     split.shutdown().await;
 }
+
+/// Stop the owner with frames queued for a blocked exit behind an ingress.
+async fn stop_the_owner(split: &mut SplitIngress) -> JoinHandle<Result<(), crate::RelayError>> {
+    let handle = split.fixture.handle.clone();
+    let stopping = tokio::spawn(async move { handle.shutdown().await });
+    timeout(BUDGET, async {
+        while split._control_rx.recv().await.is_some() {}
+    })
+    .await
+    .expect("the owner ends its sessions");
+    stopping
+}
+
+/// The owner is stopping and takes nothing in any more. An ACK that comes
+/// then must not cost the exit what is still queued for it.
+#[tokio::test]
+async fn a_late_ack_does_not_cut_a_planned_stop_short() {
+    const FRAMES: usize = 60;
+    let mut split = SplitIngress::start("stopping-ingress").await;
+    let waiting = block_the_device(&split, FRAMES).await;
+    assert!(waiting > FRAMES / 10, "the test needs a queue: {waiting}");
+    let written = split
+        .fixture
+        .handle
+        .queue_barrier_for_test(split.key.clone())
+        .await;
+    let stopping = stop_the_owner(&mut split).await;
+    for _ in 0..3 {
+        split
+            .data
+            .send(WsMessage::Binary(vec![1; 64].into()))
+            .await
+            .expect("the exit still writes");
+    }
+    // Long enough for the owner to have read them.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (received, last) = read_to_the_end(&mut split.data).await;
+    assert_eq!(received, FRAMES, "{waiting} were queued at the stop");
+    assert!(matches!(last, Some(WsMessage::Close(_))), "{last:?}");
+    written.await.expect("the barrier behind the frames is met");
+    stopping
+        .await
+        .expect("the stop is joined")
+        .expect("the owner stops in good order");
+    // The owner has stopped already.
+    split.ingress.shutdown().await.expect("ingress shutdown");
+}
+
+/// And an exit that never reads is broken off when the stop's time is over.
+#[tokio::test]
+async fn a_planned_stop_breaks_off_an_exit_behind_an_ingress_that_reads_nothing() {
+    let mut split = SplitIngress::start("stopping-stuck").await;
+    let waiting = block_the_device(&split, 60).await;
+    assert!(waiting > 6, "the test needs a queue: {waiting}");
+    let budget = split
+        .fixture
+        .handle
+        .queue_budget_for_test(split.key.clone())
+        .await;
+    let written = split
+        .fixture
+        .handle
+        .queue_barrier_for_test(split.key.clone())
+        .await;
+    let stopping = stop_the_owner(&mut split).await;
+    let met = timeout(Duration::from_secs(8), written)
+        .await
+        .expect("the owner's side ends in time");
+    assert!(met.is_err(), "nobody is told that the frames were written");
+    assert_eq!(budget.current(), 0, "no frame keeps its room");
+    stopping
+        .await
+        .expect("the stop is joined")
+        .expect("the owner stops in good order");
+    let (received, _) = read_to_the_end(&mut split.data).await;
+    assert!(received <= 60 - waiting, "{received}");
+    // The owner has stopped already.
+    split.ingress.shutdown().await.expect("ingress shutdown");
+}
