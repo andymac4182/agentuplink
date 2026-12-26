@@ -391,7 +391,7 @@ async fn connect(
 ) -> Result<idle::Connection, HttpHandlerError> {
     let approved = destination::approve(&proxy.config, candidate, deadline).await?;
     if let Some(key) = key
-        && let Some(connection) = proxy.idle.take(key, &approved).await
+        && let Some(connection) = proxy.idle.take(key, &approved)
     {
         return Ok(connection);
     }
