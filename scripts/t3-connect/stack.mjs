@@ -51,6 +51,8 @@ async function httpsPort() {
 
 function join(one, other) {
   one.pipe(other).pipe(one);
+  // A small message would otherwise wait 40 ms for the one before it.
+  for (const socket of [one, other]) socket.setNoDelay(true);
   one.on("error", () => other.destroy());
   other.on("error", () => one.destroy());
 }
@@ -154,10 +156,13 @@ export class Stack extends Server {
   #servers = [];
   #secret = crypto.randomUUID();
 
-  /** `relay` is more of the relay's configuration, above its tables. */
-  constructor({ directory, binaries, redis, provider, cloudfront = false, relay = "" }) {
+  /**
+   * `relay` is more of the relay's configuration, above its tables, and
+   * `line` leads from CloudFront to the relay's port by another one.
+   */
+  constructor({ directory, binaries, redis, provider, cloudfront = false, relay = "", line = (port) => port }) {
     super();
-    Object.assign(this, { directory, binaries, redis, provider, cloudfront, relay });
+    Object.assign(this, { directory, binaries, redis, provider, cloudfront, relay, line });
     this.namespace = `t3-connect-check-${crypto.randomUUID()}`;
   }
 
@@ -207,7 +212,7 @@ export class Stack extends Server {
   async #distribute() {
     const read = (name) => fs.readFileSync(path.join(this.directory, name));
     const server = distribution(this.#tls, {
-      ...{ host: "127.0.0.1", port: this.bind, servername: `t3-origin.${DOMAIN}` },
+      ...{ host: "127.0.0.1", port: await this.line(this.bind), servername: `t3-origin.${DOMAIN}` },
       ...{ ca: read("ca.pem"), cert: read("origin.pem"), key: read("origin-key.pem") },
     });
     this.#servers.push(server);

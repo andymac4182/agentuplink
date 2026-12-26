@@ -58,6 +58,8 @@ export function distribution(tls, origin) {
     response.on("close", () => upstream.destroy());
     request.pipe(upstream);
   });
+  // Node leaves it off here, unlike in its other servers.
+  server.on("connection", (socket) => socket.setNoDelay(true));
   server.on("upgrade", (request, socket, head) => {
     const { refused, headers } = translate(request);
     const answer = (status, text, fields, separator) => {
@@ -71,6 +73,7 @@ export function distribution(tls, origin) {
     if (refused) return socket.end(`HTTP/1.1 ${refused} \r\n\r\n`);
     Object.assign(headers, { connection: "Upgrade", upgrade: request.headers.upgrade });
     const upstream = ask(request, headers, { agent: false });
+    upstream.setNoDelay(true);
     upstream.on("error", () => socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n"));
     upstream.on("upgrade", (response, relay, first) => {
       answer(101, "Switching Protocols", response.rawHeaders, "");
