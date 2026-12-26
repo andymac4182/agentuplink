@@ -490,12 +490,20 @@ fn convert_write_error_to_stream_error(error: quinn::WriteError) -> StreamErrorI
     }
 }
 
+/// A frame from this size up is given to quinn as it is. A smaller one is
+/// copied: it could be a piece of a buffer many times its size, which quinn
+/// would keep until the peer has acknowledged it.
+const SHARE: usize = 16 * 1024;
+
 /// Quinn-backed send stream
 ///
 /// Implements a [`quic::SendStream`] backed by a [`quinn::SendStream`].
 pub struct SendStream<B: Buf> {
     stream: quinn::SendStream,
     writing: Option<WriteBuf<B>>,
+    /// The frame's header and payload, or both in the second, as far as quinn
+    /// has not taken them yet.
+    chunks: [Bytes; 2],
 }
 
 impl<B> SendStream<B>
@@ -506,6 +514,7 @@ where
         Self {
             stream,
             writing: None,
+            chunks: [Bytes::new(), Bytes::new()],
         }
     }
 }
@@ -528,11 +537,17 @@ where
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     fn poll_ready(&mut self, cx: &mut task::Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
         if let Some(ref mut data) = self.writing {
-            while data.has_remaining() {
-                let stream = Pin::new(&mut self.stream);
-                let written = ready!(stream.poll_write(cx, data.chunk()))
-                    .map_err(convert_write_error_to_stream_error)?;
-                data.advance(written);
+            // Quinn takes its connection's lock for each write and wakes the
+            // connection after it, so give it the whole frame at once.
+            if data.has_remaining() {
+                if data.remaining() >= SHARE {
+                    self.chunks[0] = data.copy_to_bytes(data.chunk().len());
+                }
+                self.chunks[1] = data.copy_to_bytes(data.remaining());
+            }
+            while self.chunks.iter().any(|chunk| !chunk.is_empty()) {
+                let mut write = std::pin::pin!(self.stream.write_chunks(&mut self.chunks));
+                ready!(write.as_mut().poll(cx)).map_err(convert_write_error_to_stream_error)?;
             }
         }
         // all data is written
@@ -555,6 +570,7 @@ where
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     fn reset(&mut self, reset_code: u64) {
         self.writing = None;
+        self.chunks = [Bytes::new(), Bytes::new()];
         let _ = self
             .stream
             .reset(VarInt::from_u64(reset_code).unwrap_or(VarInt::MAX));

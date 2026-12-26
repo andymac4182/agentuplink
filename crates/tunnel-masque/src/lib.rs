@@ -8,6 +8,8 @@
 
 mod client;
 mod codec;
+#[cfg(test)]
+mod h3_frames_tests;
 mod handshake;
 mod quic_io;
 mod server;
