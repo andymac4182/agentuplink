@@ -599,3 +599,98 @@ end
     assert_eq!(bed.ask().await.devices, Some(vec![]));
     bed.end().await;
 }
+
+/// The read of many devices says of each what the two reads of one say.
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn many_devices_are_read_as_each_alone() {
+    use tunnel_catalog::{DeviceQuery, MAX_DEVICE_STANDINGS, OwnerClaimRequest};
+    let bed = Bed::new().await;
+    for index in 0..3 {
+        let claim = OwnerClaimRequest {
+            deployment_incarnation: INCARNATION.into(),
+            tenant_id: bed.tenant,
+            device_id: bed.device(index),
+            node_id: "node".into(),
+            boot_id: "boot".into(),
+            session_id: format!("session-{index}"),
+            lease_expires_at: Utc::now() + Duration::seconds(30),
+        };
+        bed.catalog.claim_owner(&claim).await.expect("claim");
+    }
+    // 0 is well, 1 is revoked, 2 has lost its credential, 3 has no owner.
+    let revoked = bed
+        .catalog
+        .revoke_device(bed.tenant, bed.device(1), Utc::now());
+    revoked.await.expect("revoke the device");
+    let lost = &bed.credentials[2];
+    let lost =
+        bed.catalog
+            .revoke_credential(bed.tenant, bed.device(2), lost.credential_id, Utc::now());
+    lost.await.expect("revoke the credential");
+    let query = |index: usize| DeviceQuery {
+        tenant_id: bed.tenant,
+        device_id: bed.device(index),
+        spki_fingerprint: bed.credentials[index].spki_fingerprint.clone(),
+    };
+    let mut queries: Vec<_> = (0..4).map(query).collect();
+    // One that Redis has never heard of, and one that is asked for twice.
+    queries.push(DeviceQuery {
+        tenant_id: bed.tenant,
+        device_id: Uuid::new_v4(),
+        spki_fingerprint: "ab".repeat(32),
+    });
+    queries.push(query(0));
+    let at = Utc::now();
+    let standings = bed
+        .catalog
+        .device_standings(&queries, at)
+        .await
+        .expect("read");
+    assert_eq!(standings.len(), queries.len());
+    let mut seen = Vec::new();
+    for (query, standing) in queries.iter().zip(standings) {
+        let standing = standing.expect("a standing");
+        let alone = bed.catalog.resolve_device(&query.spki_fingerprint, at);
+        let alone = alone.await.expect("resolve");
+        let same = |device: &tunnel_catalog::DeviceIdentity| {
+            // Redis moves both ends of the validity by the time that passed.
+            let mut device = device.clone();
+            device.expires_at -= device.credential_not_before - at;
+            device.credential_not_before = at;
+            device
+        };
+        assert_eq!(
+            standing.identity.as_ref().map(same),
+            alone.as_ref().map(same)
+        );
+        let owner = bed
+            .catalog
+            .current_owner(query.tenant_id, query.device_id, at);
+        assert_eq!(standing.owner, owner.await.expect("owner"));
+        seen.push((standing.identity.is_some(), standing.owner.is_some()));
+    }
+    assert_eq!(seen[0], (true, true));
+    assert_eq!(seen[1], (false, false));
+    assert!(!seen[2].0);
+    assert_eq!(seen[3], (true, false));
+    assert_eq!(seen[4], (false, false));
+    assert_eq!(seen[5], seen[0]);
+
+    let many = vec![query(0); MAX_DEVICE_STANDINGS];
+    let standings = bed.catalog.device_standings(&many, at).await.expect("read");
+    assert!(
+        standings
+            .iter()
+            .all(|one| one.as_ref().unwrap().owner.is_some())
+    );
+    let many = vec![query(0); MAX_DEVICE_STANDINGS + 1];
+    assert!(bed.catalog.device_standings(&many, at).await.is_err());
+    assert!(
+        bed.catalog
+            .device_standings(&[], at)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
