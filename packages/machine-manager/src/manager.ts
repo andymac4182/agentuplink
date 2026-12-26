@@ -787,7 +787,8 @@ export class Manager {
           await this.#create(record, account, settings);
           break;
         case 'running':
-          await (now >= (record.git?.nextAt ?? Infinity)
+          // Its time comes first: looks that take long would keep it from being renewed.
+          await (now >= (record.git?.nextAt ?? Infinity) && now < (record.endsAt ?? Infinity) - this.#window / 2
             ? this.#visit(record, account.driver)
             : this.#keep(record, account, settings));
           break;

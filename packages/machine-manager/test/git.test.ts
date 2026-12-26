@@ -225,6 +225,22 @@ describe('a machine and its repository', { skip: REDIS_URL === undefined && 'TES
     assert.ok(machine.token !== undefined);
   });
 
+  it('renews the time of a machine in use whose looks take longer than they are apart', async (t) => {
+    const { w, machine, ann } = await begin(t);
+    const whole = w.provider.answers ?? assert.fail();
+    machine.checkout = 'waiting';
+    w.provider.answers = async (command, id) => {
+      w.now += 40_000;
+      return whole(command, id);
+    };
+    const { id } = await w.running(ann);
+    for (let gone = 0; gone < 120; gone += 1) {
+      await w.manager.report('acme', id, { busy: true });
+      await w.after(30_000);
+      assert.equal(w.provider.countRunning(), 1, `after ${gone} looks`);
+    }
+  });
+
   it('does not lose a machine when GitHub or the image does not answer', async (t) => {
     const { w, github, machine, ann } = await begin(t);
     github.isDown = true;
