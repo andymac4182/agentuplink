@@ -17,6 +17,7 @@ use tunnel_protocol::{ControlMessage, Hello};
 use uuid::Uuid;
 
 use super::{
+    ControlSocket,
     gated_catalog::{DEVICES, GatedCatalog},
     handle_control, masque, wire,
 };
@@ -118,7 +119,14 @@ impl Stage {
             any(move |upgrade: WebSocketUpgrade| async move {
                 upgrade.on_upgrade(move |socket| async move {
                     let socket = masque::DeviceSocket::WebSocket(Box::new(socket));
-                    handle_control(socket, identity, relay, None, BUDGET).await;
+                    handle_control(Box::new(ControlSocket {
+                        socket,
+                        identity,
+                        handle: relay,
+                        control_attach_barrier: None,
+                        operation_timeout: BUDGET,
+                    }))
+                    .await;
                     ended_tx.send_modify(|ended| *ended += 1);
                 })
             }),

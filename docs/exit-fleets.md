@@ -132,14 +132,14 @@ pending output, barrier or retention deadline keeps the tick active. Use
 the session state and lease checks for health. Counting identical status
 notifications does not measure liveness.
 
-The relay starts each control WebSocket with a 4 KiB read buffer. It
-retains the 128 KiB initial data reader and the configured frame and
-message limits. A larger control message still fits within those limits.
-The smaller initial allocation saves 124 KiB of buffer capacity per exit,
-about 2.37 GiB at 20,000 exits. Actual resident memory depends on the
-allocator, operating system and traffic.
+The relay keeps no read buffer for a WebSocket on which nothing moves
+([patch](../vendor/tungstenite/UPSTREAM_PATCH.md)). A read takes up to 4 KiB
+on a control socket and 16 KiB on a data socket, within the configured frame
+and message limits. [Relay capacity](relay-capacity.md#memory-for-an-exit) has
+what an idle exit takes now.
 
-In four alternating pairs of direct Mac runs with 512 connected exits
+Earlier versions gave each control socket 4 KiB and each data socket 128 KiB
+at the start. In four alternating pairs of direct Mac runs of those with 512 connected exits
 and eight concurrent requests to one member, the smaller control reader
 reduced median sampled relay memory from 105 to 47 MiB at idle and from
 112 to 90 MiB at the peak of the ramp. All 195,784 replies matched their

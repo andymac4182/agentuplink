@@ -6330,6 +6330,7 @@ impl RelayHandle {
     /// `mpsc::Sender::send` keeps room for the largest [`Command`] several
     /// times over, and a socket task keeps room for its largest wait as long
     /// as it lives. This keeps only what `command` holds.
+    #[allow(clippy::manual_async_fn)] // An async fn would keep `command` twice.
     fn queue<'a>(
         &'a self,
         command: impl FnOnce() -> Command + Send + 'a,

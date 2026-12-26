@@ -3708,16 +3708,14 @@ async fn cluster_readiness_gate(
     }
 }
 
-/// The steps before a socket serves, and the ways to serve it, are futures of
-/// their own here and in what this calls. Otherwise each of tens of thousands
-/// of idle sockets keeps room for the largest of them.
 /// What is left to do for a device socket once it is set up. The caller runs
-/// it after the setup has ended, so an idle socket keeps no room for the steps
-/// that led to it.
+/// it after the setup has ended, so none of tens of thousands of idle sockets
+/// keeps room for the steps that led to it.
 type DeviceSocketTask = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Take a value out of its box and free the box now. An argument of an async
 /// function is otherwise kept twice for as long as the function runs.
+#[allow(clippy::boxed_local)] // Freeing the box is the point.
 fn unbox<T>(value: Box<T>) -> T {
     *value
 }

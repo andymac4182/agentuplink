@@ -59,7 +59,8 @@ allows 20,000 open files for a process, and the others need two each.
 | Redis commands a second, idle | 4,900 | 24,300 | 48,400 | 97,100 |
 | Time to connect the new ones at 150 a second (s) | 7 | 28 | 61 | 94 |
 
-No exit lost its session in any step. Redis counts each command inside a script,
+No exit lost its session in any step. The relay takes about half of this memory since the changes under
+[Memory for an exit](#memory-for-an-exit). Redis counts each command inside a script,
 so these are about five for each round trip.
 
 ### 1,000 calls a second for the whole relay
@@ -110,31 +111,64 @@ others kept their sessions.
 
 ### Memory for an exit
 
-The relay's whole memory with 1,000 idle exits of one kind, for each exit:
+What one more idle exit adds to the relay's memory, from two counts of each
+kind (1,000 and 4,000 over WebSocket and T3 Connect, 500 and 2,000 over the
+others), on December 26, 2026:
 
 | Transport | Before (KiB) | After (KiB) |
 | --- | ---: | ---: |
-| WebSocket | 255 | 123 |
-| T3 Connect | not possible | 129 |
-| HTTP/2 | 226 | 197 |
-| HTTP/3 | 263 | 228 |
+| WebSocket | 93 | 59 |
+| T3 Connect | 99 | 39 |
+| HTTP/2 | 170 | 150 |
+| HTTP/3 | 201 | 89 |
 
-"Before" is main at `2a3905c7`, with 4,096 listener connections. It cannot hold
-1,000 T3 Connect machines behind one address.
+"Before" is main at `4a0c50c4`. The second mix above, 20,000 exits, took
+1,569 MiB idle where main at `caf26bc4` took 3,105, one after the other on the
+same machine. Its first 10,000 calls, each to an exit that had had none, took
+12 ms at the median and 39 ms at p99, against 13 and 71. After 64 KiB each way
+to every one of 2,000 WebSocket exits the relay went back to 174 MiB; before it
+stayed at 372.
 
-The WebSocket library filled a buffer of 128 KiB with zeros before each read
-and kept it for each data connection. It is 16 KiB now. Replies of 4 MiB
-came at the same speed with 8, 16, 32 and 128 KiB. Steps that only run while a
-connection is set up no longer keep room in every connection.
+Where the memory went, for each exit (KiB of heap):
+
+| What | WebSocket | T3 Connect | HTTP/2 | HTTP/3 | Now |
+| --- | ---: | ---: | ---: | ---: | --- |
+| WebSocket read buffers | 20 | 48 | | | None while no frame is on its way ([patch](../vendor/tungstenite/UPSTREAM_PATCH.md)) |
+| TLS handshake: buffer and state | | | | 38 | Dropped after the handshake |
+| Certificate chain of the exit, one for each connection | 22 | | 22 | 22 | Dropped for HTTP/3. rustls has no way to drop it over TCP |
+| QUIC send buffer | | | | 26 | Freed when nothing is in flight ([patch](../vendor/quinn-proto/UPSTREAM_PATCH.md)) |
+| Buffers of the h2 library | | | 56 | | As before |
+| State of the socket tasks | 17 | 17 | 43 | 28 | 6 over WebSocket: the setup ends before the socket goes idle |
+| Places in the table of sessions | 10 | 10 | 10 | 10 | 3 |
+| TLS read buffers | 8 | 8 | 8 | | As before |
+| Queue between quinn and a connection | | | | 13 | As before |
+
+The kernel's own memory comes on top: 3.7 KiB for each TCP socket, so 7.4 for
+an exit, and nothing over HTTP/3. The program at the other end, the exit, takes
+13 to 15 MiB whatever it does; its own share of that is under 0.4.
 
 [OpenTunnel](https://github.com/anomalyco/opentunnel/blob/066cbdf/docs/server.md#capacity)
-found the same two causes and reports 29 KB for an idle connection. It has one
-connection for each client where a session here has two, each with a
-certificate of the exit, a journal and credit for every stream, so 29 KB is not
-the aim. Two of its other steps were here already: small writes that do not
-wait, and an exit that waits longer after each failure until a session is ready. A longer queue of waiting
-connections is new here. Resuming a TLS session is off on purpose, since every
-connection of an exit has to prove its key.
+reports 29 KB for an idle connection. It has one connection for each client
+where a session here has two, each with a certificate of the exit, a journal
+and credit for every stream. Resuming a TLS session is off on purpose, since
+every connection of an exit has to prove its key.
+
+#### What could still go
+
+* **30 KiB over WebSocket and HTTP/2**: the certificate chain and the read
+  buffer that rustls keeps for each connection. Both need a patched rustls, or
+  a change upstream.
+* **56 KiB over HTTP/2**: a patched h2. Few exits use HTTP/2, which is there for
+  networks without UDP.
+* **The idle data connection**: an exit could close it and open it for the next
+  call. That would save about 26 KiB over WebSocket, 40 over HTTP/3 and half
+  of the sockets. The first call after a quiet time would wait for the message to the
+  exit, a new connection with its key proof and the ready message. Counted, not
+  measured, that is about four and a half round trips, 360 ms at 80 ms, where
+  today it waits for one. When
+  all exits are woken together, each costs the relay a handshake and Redis a
+  ticket, like a restart. It is not built, because calls to an idle exit are
+  the normal case here.
 
 ## What stopped a relay before
 
@@ -188,7 +222,7 @@ These are worked out from the measurements above, except where they say measured
 | | 20,000 exits | Demo server |
 | --- | --- | --- |
 | Server | `c7g.xlarge` (4 cores, 8 GB) at least, `c7g.2xlarge` (8 cores, 16 GB) with room to spare | `t4g.micro` (2 cores in bursts, 1 GB), with Redis on it |
-| Memory | 3.6 GB idle and 4.3 GB after calls (measured), and 110 MB for Redis (measured) | About 2,500 exits in 500 MB |
+| Memory | 1.6 GB idle and after small calls (measured), and 119 MB for Redis (measured) | About 5,000 exits in 500 MB, if most use WebSocket or T3 Connect |
 | Open files | 40,000 when no exit uses HTTP/3 | 4,096 in its unit: about 1,900 exits |
 | Processor, idle | 0.8 cores and 0.4 for Redis (measured) | 0.2 cores are its steady share: about 3,000 idle exits |
 | Calls | 1,000 small ones a second take about 1 core more (measured) | About 100 a second for long, more in a burst |
@@ -200,7 +234,7 @@ each exit costs the relay about 3 ms of processor time to come back, so
 1,000 take a few seconds and 20,000 take a minute of one core, plus Redis.
 
 The transports weigh about the same. HTTP/3 needs no open files and somewhat
-more memory. WebSocket and T3 Connect need the least memory.
+more memory. T3 Connect needs the least, WebSocket little more.
 
 ## Run it again
 
