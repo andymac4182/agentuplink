@@ -55,15 +55,18 @@ jobs:
             while [ $SECONDS -lt $until ]; do
               runs=$((runs+1))
               (cd crates/tunnel-sealed && "../../$1.exe" "${@:3}") > run.txt 2>&1 || fail=$((fail+1))
-              grep -hE "FAILED|left:|right:|WHY|finished in" run.txt || true
+              grep -hE "FAILED|left:|right:|WHY|SLOWEST|finished in" run.txt || true
             done
             echo "RESULT $1 ${*:3}: $fail of $runs runs failed"
             return "$fail"
           }
-          some after 150 its_own_invite; a=$?
-          some before 120 its_own_invite || true
-          echo "With load:"
-          for n in 1 2 3; do (while :; do :; done) & done
-          some after 180 its_own_invite; b=$?
-          some before 120 its_own_invite || true
-          exit $((a+b))
+          if [ $((${{ matrix.part }} % 2)) = 0 ]; then
+            for n in 1 2 3; do (while :; do :; done) & done
+          fi
+          export FEW
+          bad=0
+          for turn in 1 2 3; do
+            FEW=200; echo "200 at once"; some after 130 its_own_invite --nocapture; bad=$((bad+$?))
+            FEW=16; echo "16 at once"; some after 130 its_own_invite --nocapture; bad=$((bad+$?))
+          done
+          exit $((bad > 0))

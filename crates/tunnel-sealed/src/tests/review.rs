@@ -94,8 +94,12 @@ async fn an_approval_is_announced_after_a_restart() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_app_is_not_told_that_it_used_its_own_invite() {
     let mut rounds = tokio::task::JoinSet::new();
+    let few: usize = std::env::var("FEW").map_or(200, |few| few.parse().unwrap());
+    let few = Arc::new(tokio::sync::Semaphore::new(few));
     for round in 0..200 {
+        let few = few.clone();
         rounds.spawn(async move {
+            let _one = few.acquire_owned().await.unwrap();
             let home = Home::new().await;
             let (invite, key) = (home.invite(), AppKey::generate().unwrap());
             let come = |after, key| {
@@ -119,6 +123,7 @@ async fn an_app_is_not_told_that_it_used_its_own_invite() {
                              failed {failed:?}, tickets {tickets}, ended {ended:?}, {there:?}"
                         );
                     }
+                    SLOWEST.fetch_max(began.elapsed().as_millis() as u64, Ordering::Relaxed);
                     answer.map(drop).map_err(|_| http.refusal())
                 }
             };
@@ -131,10 +136,12 @@ async fn an_app_is_not_told_that_it_used_its_own_invite() {
             assert!(!home.store.is_approved(other.id()).unwrap());
         });
     }
-    while let Some(round) = rounds.join_next().await {
-        round.unwrap();
-    }
+    let mut rounds = rounds.join_all().await;
+    rounds.clear();
+    eprintln!("SLOWEST connection {} ms", SLOWEST.load(Ordering::Relaxed));
 }
+
+static SLOWEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// What each of a crowd does before it waits.
 #[derive(Clone, Copy, Debug)]
