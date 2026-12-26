@@ -51,10 +51,10 @@ use tokio_util::sync::CancellationToken;
 use tunnel_http_bridge::{
     Addressed, BridgeConfig, CarrierClosed, CarrierEvent, CarrierReader, CarrierWriter,
     ExchangeReport, Execution, FrameSender, GatewayError, HANDOFF_CAPACITY, InboundEnd, Origin,
-    OutboundEnd, Outcome, PauseController, PauseSignal, Profile, QueueStats, ResetDetail,
-    ResetNotifier, ResetSignal, SignaledReset, begin_paused, channel, detail_from_reason,
-    detail_from_status, gateway_status, pump_inbound, pump_outbound, rejection_response,
-    reset_reason_for, reset_signal_pair,
+    OutboundEnd, Outcome, PauseController, PauseSignal, PlainBodies, Profile, QueueStats,
+    ResetDetail, ResetNotifier, ResetSignal, SignaledReset, begin_paused, channel,
+    detail_from_reason, detail_from_status, gateway_status, pump_inbound, pump_outbound,
+    rejection_response, reset_reason_for, reset_signal_pair,
 };
 use tunnel_http_forward::HttpErrorCode;
 use tunnel_protocol::{ResultDetail, reset_reason};
@@ -2746,7 +2746,7 @@ fn prepare_forward(
     let AuthorizedForward {
         service_id,
         grant,
-        export,
+        mut export,
     } = authorized;
     let &ForwardTarget {
         exports,
@@ -2887,6 +2887,8 @@ fn prepare_forward(
         limits
     };
     let exchange_deadline = tokio::time::Instant::now() + config.discard_bound();
+    // Whoever sends the call can want plain bodies too, not only the service.
+    export.body_zstd &= parts.extensions.get::<PlainBodies>().is_none();
     let prepared = PreparedForward {
         parts,
         scope: OwnerScope::new(grant.tenant_id, device_id),

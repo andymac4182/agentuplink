@@ -268,7 +268,7 @@ impl Registry {
             service.relay.clone(),
             entry.id,
             settings.http_proxy.clone(),
-            settings.http_body_zstd == Some(true),
+            settings.http_body_zstd != Some(false),
         ));
         let tenant = Arc::new(Tenant {
             origin: service.config.origin(&settings.label),

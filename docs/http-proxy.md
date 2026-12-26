@@ -448,6 +448,8 @@ Bodies cross the tunnel compressed with zstd. The origin and the caller still se
 
 > **Turn it off for a service whose bodies mix secrets with text that an outsider can choose.** The length of a compressed piece depends on both. Someone who can see tunnel traffic sizes, choose the text and repeat the call can learn the secret. An example is a page that shows a visitor's search text beside a session token. The tunnel cannot detect this.
 
+Bodies that are likely to hold a password, a session or a token always stay plain: every call whose path is about signing in, tokens or keys, and every answer with `Set-Cookie` or `Cache-Control: no-store`. [The rule](compression.md#why-each-piece-stands-alone) goes by names, so it misses a token on a path that does not say so.
+
 Turn it off for one service, while the relay runs:
 
 ```sh
@@ -457,14 +459,15 @@ tunnel-relay set-body-zstd --config /etc/agent-tunnel/relay.toml \
 
 The next request follows it, with no restart. `--state on` turns it back on. A service that several devices share has a record for each of them, so run it once for each. For a new service, put `http_body_zstd = false` in its record.
 
-Only `http-proxy-v1` services compress bodies. MCP, ACP, computer control and files stay plain, whatever their record says. So do [public addresses](public-services.md), unless a tenant with [`[http_proxy]`](public-services.md#as-a-service-of-the-http-proxy) asks for it. In a cluster, a call stays plain if the relay it enters or the relay that owns the exit has it off. Restart a relay or an exit after changing its own setting; it applies to new sessions.
+Only `http-proxy-v1` services compress bodies. MCP, ACP, computer control and files stay plain, whatever their record says. So do [public addresses](public-services.md), except for a tenant with [`[http_proxy]`](public-services.md#as-a-service-of-the-http-proxy), whose file can turn it off. In a cluster, a call stays plain if the relay it enters or the relay that owns the exit has it off. Restart a relay or an exit after changing its own setting; it applies to new sessions.
 
 **When you upgrade a relay from a version where this was off by default:**
 
 - A service record without the setting now means **on**.
-- Earlier versions did not store `http_body_zstd = false`. They left the setting out, as if you had never written it. If you wrote `false` to protect a service, run `set-body-zstd --state off` for it. Do that before the last relay is upgraded: a call is compressed only if every relay on its way allows it.
-- To keep it off everywhere for now, put `http_body_zstd = false` in each relay's configuration as you upgrade it. A version without this feature refuses to start with that line.
-- Relays and exits from before this feature keep working. Their calls stay plain.
+- No earlier release had this setting, so none can have lost an `http_body_zstd = false`. Only builds of the main branch from December 26, 2026, did: they accepted `false` and did not store it, and the catalog does not show it. If you wrote `false` with such a build, run `set-body-zstd --state off` for that service again, with the new program, before you start a new relay. From this version on, `false` is stored and stays.
+- Relays and exits from before this version keep working beside new ones. Their calls stay plain. Even an exit that could compress gets plain bodies until you upgrade it, because it does not know which bodies hold a token.
+- **Upgrade all relays first. Then use the new settings.** An older relay refuses to start with `http_body_zstd` or `http_body_zstd_min_rtt_ms` in its configuration, and does not take a tenant's file with `http_body_zstd`.
+- **To go back to an older version, take those lines out first.** Records with `http_body_zstd = false` can stay: older relays read them as off.
 
 What to expect:
 

@@ -11,7 +11,11 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use http::{Method, Request, StatusCode, header};
-use tokio::{net::TcpListener, sync::mpsc};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::{
@@ -298,13 +302,13 @@ async fn proxy_streams(deployment: &Deployment) -> (u64, u64) {
 }
 
 /// An upload and a coded answer arrive as they were sent, compressed on the
-/// way only if the tenant's file says so.  A byte stream never is.
+/// way unless the tenant's file refuses it.  A byte stream never is.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
-async fn bodies_of_the_proxy_are_compressed_only_if_the_tenant_asks() {
+async fn bodies_of_the_proxy_are_compressed_unless_the_tenant_refuses() {
     let upload = "{\"name\":\"a file\",\"lines\":[\"one\",\"two\"]}\n".repeat(4096);
     for (first_line, table, compresses) in [
-        ("", HTTP_PROXY, false),
+        ("", HTTP_PROXY, true),
         ("http_body_zstd = false\n", HTTP_PROXY, false),
         ("http_body_zstd = true\n", HTTP_PROXY, true),
         ("", "", false),
@@ -353,4 +357,78 @@ async fn bodies_of_the_proxy_are_compressed_only_if_the_tenant_asks() {
         host.stop();
         deployment.stop().await;
     }
+}
+
+/// The services that this deployment's edge may call, by their records.
+async fn active_services(deployment: &Deployment) -> Vec<String> {
+    let script = "local found = {}
+for _, key in ipairs(redis.call('KEYS', ARGV[1])) do
+  if redis.call('HGET', key, 'active') == '1' then
+    local constraints = redis.call('HGET', key, 'constraints')
+    found[#found + 1] = redis.call('HGET', key, 'service_id') .. ' ' .. constraints
+  end
+end
+return table.concat(found, '\\n')";
+    let pattern = format!(
+        "tunnel-catalog:{}:grant:*",
+        deployment.config.redis_namespace
+    );
+    let parts = ["EVAL", script, "0", &pattern];
+    let mut command = format!("*{}\r\n", parts.len());
+    for part in parts {
+        command.push_str(&format!("${}\r\n{part}\r\n", part.len()));
+    }
+    let address = deployment.redis.trim_start_matches("redis://");
+    let stream = TcpStream::connect(address.trim_end_matches('/'));
+    let mut stream = tokio::io::BufReader::new(stream.await.expect("Redis"));
+    stream.write_all(command.as_bytes()).await.expect("write");
+    let mut head = String::new();
+    stream.read_line(&mut head).await.expect("read");
+    let len = head.trim().strip_prefix('$').expect(&head).parse::<usize>();
+    let mut found = vec![0; len.expect("a length")];
+    stream.read_exact(&mut found).await.expect("read");
+    let found = String::from_utf8(found).expect("text");
+    let mut found: Vec<_> = found.lines().map(str::to_owned).collect();
+    found.sort();
+    found
+}
+
+/// The next call follows the tenant's file.  The device stays connected and
+/// keeps its service, so nothing is left behind.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn compression_is_switched_on_and_off_between_two_calls() {
+    let deployment = Deployment::empty().await;
+    let file = deployment.settings("home", "").replace(HTTP_PROXY, "");
+    let (native, _) = file.split_once("[adapter]").expect("an adapter");
+    let with = |line: &str| format!("{line}{native}\n{HTTP_PROXY}");
+    deployment.add_file("home", &with("")).await;
+    let home = deployment.tenant("home");
+    let host = Host::start(&home.relay_url).await;
+    let asked = ("app", "service", None);
+    let (token, _) = addresses::join(&home, &host, asked, ("ann", "yes"))
+        .await
+        .expect("an address");
+    let running = deployment.connect_host(&token);
+    running.ready().await;
+    let services = active_services(&deployment).await;
+    assert_eq!(services.len(), 2, "{services:?}");
+    let name = format!("app--home.{DOMAIN}");
+    let mut before = proxy_streams(&deployment).await;
+    for round in 0..6 {
+        let on = round % 2 == 1;
+        let line = if on { "" } else { "http_body_zstd = false\n" };
+        deployment.update(&with(line)).await;
+        assert!(is_proxied(&deployment).await, "round {round}");
+        let answer = deployment.send(&name, Request::get("/seen"), "").await;
+        assert_eq!(answer.status, StatusCode::OK, "round {round}");
+        let now = proxy_streams(&deployment).await;
+        assert_eq!(now.0 > before.0, on, "round {round}: allowed");
+        assert_eq!(now.1 > before.1, !on, "round {round}: refused");
+        before = now;
+        assert_eq!(active_services(&deployment).await, services);
+    }
+    running.stop().await;
+    host.stop();
+    deployment.stop().await;
 }
