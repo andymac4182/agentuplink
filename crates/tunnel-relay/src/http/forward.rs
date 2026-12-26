@@ -3949,10 +3949,13 @@ impl Unanswered {
                     | PeerRuntimeError::RotationFreeze { .. }
                     | PeerRuntimeError::Capacity { .. }
                     | PeerRuntimeError::OwnerChanged { .. }
-                    // Once a request is open, only `H3_REQUEST_REJECTED`
-                    // gives this: a relay that stops, or has no room for the
-                    // stream, resets it so before any handler sees it.
-                    | PeerRuntimeError::Transport(PeerTransportError::GoAway)
+                    // Once a request is open, only `H3_REQUEST_REJECTED`, and
+                    // over HTTP/2 the relays' two refusals, give these: a
+                    // relay that stops, or has no room for the stream, resets
+                    // it so before any handler sees it.
+                    | PeerRuntimeError::Transport(
+                        PeerTransportError::GoAway | PeerTransportError::Capacity
+                    )
             ),
             Self::Late => false,
         }
