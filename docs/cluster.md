@@ -1,5 +1,7 @@
 # Relay clustering, identity, and owner routing
 
+See [shared mesh components](shared-mesh.md) for the transport limits and test fixtures.
+
 For many independent exits and small groups in one tenant, use the
 [fleet sizing and migration guide](exit-fleets.md). Size for surviving
 relays after failover. Group membership is a derived index in the durable

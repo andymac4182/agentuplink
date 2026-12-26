@@ -1117,9 +1117,7 @@ RETIRING_ADMISSION_CASES: list[Case] = [
             (
                 CLIENT / "src" / "m2_runtime.rs",
                 # One `Admission` state now carries both halves (56c5e6a6), so
-                # the unconditional freeze is one event; the `Active`-only
-                # freeze inside the branch below is left in place, which is
-                # exactly "closed in `Active`, not in every phase".
+                # the unconditional freeze is one event.
                 #
                 # **Wider than the mutation it replaces, and it cannot be made
                 # exact.**  The old one deleted `accepting = false` and kept
@@ -1132,8 +1130,8 @@ RETIRING_ADMISSION_CASES: list[Case] = [
                 # in `try_admit_open` -- would admit through a GOAWAY as well,
                 # which is wider in a different direction, so it was not taken.
                 "            self.apply_admission(AdmissionEvent::Freeze);\n"
-                "            if !self.recovery_requested",
-                "            if !self.recovery_requested",
+                "            self.report_active_loss()?;",
+                "            self.report_active_loss()?;",
             )
         ],
         frozenset(
@@ -1156,13 +1154,13 @@ RETIRING_ADMISSION_CASES: list[Case] = [
             (
                 CLIENT / "src" / "m2_runtime.rs",
                 "            self.apply_admission(AdmissionEvent::Freeze);\n"
-                "            if !self.recovery_requested",
+                "            self.report_active_loss()?;",
                 "            self.apply_admission(if self.rotation.phase() == RotationPhase::Active {\n"
                 "                AdmissionEvent::Freeze\n"
                 "            } else {\n"
                 "                AdmissionEvent::GoAway\n"
                 "            });\n"
-                "            if !self.recovery_requested",
+                "            self.report_active_loss()?;",
             )
         ],
         frozenset(

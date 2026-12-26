@@ -210,6 +210,21 @@ impl Grants {
 
     /// The sign-in behind an access token.
     pub async fn by_access_token(&self, token: &str) -> Result<Option<Grant>, StoreError> {
+        Ok(self.named_by_access_token(token).await?.map(|(_, it)| it))
+    }
+
+    /// A sign-in that is not over, by its id.
+    pub async fn by_id(&self, id: &str) -> Result<Option<Grant>, StoreError> {
+        let now = Utc::now().timestamp();
+        let grant = self.store.read::<Grant>(id).await?;
+        Ok(grant.filter(|grant| self.left(grant, now) > 0))
+    }
+
+    /// The sign-in behind an access token, and its id.
+    pub async fn named_by_access_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<(String, Grant)>, StoreError> {
         let now = Utc::now().timestamp();
         let Some(claims) = self.read_access_token(token, now) else {
             return Ok(None);
@@ -220,9 +235,10 @@ impl Grants {
         };
         let first_use = |grant: &Grant| !grant.arrived && claims.turn == Some(grant.turn);
         if !first_use(&grant) {
-            return Ok(Some(grant));
+            return Ok(Some((claims.sid, grant)));
         }
-        self.store
+        let used = self
+            .store
             .change(&claims.sid, |grant: &mut Grant| {
                 if !first_use(grant) {
                     return (Change::Keep, grant.clone());
@@ -230,7 +246,8 @@ impl Grants {
                 grant.arrived = true;
                 (Change::Write(self.left(grant, now)), grant.clone())
             })
-            .await
+            .await?;
+        Ok(used.map(|grant| (claims.sid, grant)))
     }
 
     /// Trade a refresh token for new tokens.  The one before works until the

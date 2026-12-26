@@ -46,6 +46,9 @@ frees its name. The key and the token are in `~/.agent-uplink`, or in
 `AGENT_UPLINK_HOME`. `NODE_EXTRA_CA_CERTS` names a private CA to trust and
 `RELAY_CONNECTOR_PROXY` an HTTP proxy.
 
+To reach something else on the machine as its owner, such as its screen, see
+[Connect to other services on a device](connect.md).
+
 ## Set up a relay
 
 You need:
@@ -147,7 +150,7 @@ And this is one with an identity provider, and what else can be set:
 ```toml
 label = "home"                  # https://home.example.com; never changes
 name = "Our machines"           # what people see when they sign in
-# max_tunnels_per_user = 16      # addresses an account may have, up to 1000000
+# max_tunnels_per_user = 16      # addresses an account may have
 # session_days = 90
 
 [provider]
@@ -299,7 +302,8 @@ whichever policy is set. `CloudFront-Viewer-Address` is there only if the policy
 names it, and AWS does not say what happens to one that a viewer sends.
 Connections are counted for each address until CloudFront has shown its key;
 after that requests are, by the viewer's address, up to 256 at once. The listener
-takes 4,096 connections in all.
+takes 4,096 connections of clients in all. A connector counts among them only
+until it has proved its key.
 
 What CloudFront changes. T3 Code is the example, because it was tried:
 
@@ -369,7 +373,8 @@ proxy](#as-a-service-of-the-http-proxy), requests are HTTP/1.1 over one tunnel
 stream for each connection, so
 WebSockets, streaming and large bodies pass through unchanged. The stream
 service dials one fixed loopback address on the device. The caller cannot
-choose it.
+choose it. Only [connecting through a device](connect.md) names a target, and
+that is off by default, for the owner alone, and closed by rules on the device.
 
 The edge calls the relay's own consumer routes with a short-lived credential
 that it signs itself. Its key is derived from the shared `state_dir`, so every
@@ -719,8 +724,11 @@ standard public keys, so the library can be replaced.
 
 ### Shares
 
-The public routes admit 512 streams, apart from what the relay's own routes
-admit, so neither can use up the other's. Anyone who knows the name of a
+The public routes admit `max_streams` streams, apart from what the relay's own
+routes admit, so neither can use up the other's. Unless `[public]` sets it
+(512 to 65,536), that is one for each device the relay has room for
+(`max_devices`), and 512 at least. The numbers below are for 512; a larger
+number raises only the first two. Anyone who knows the name of a
 `service` address can open a stream, because the service signs people in. So every open request
 counts against several shares, and one over any of them gets 503:
 
@@ -733,12 +741,12 @@ counts against several shares, and one over any of them gets 503:
 | One client, an IPv4 address or an IPv6 /64 | 96 |
 | One client at one device | 32 |
 
-What is left over is for the relay's own requests, held webhooks among them. A client also gets 256 connections. A socket that
+Clients have three quarters of the streams. What is left over is for the relay's own requests, held webhooks among them. A client also gets 256 connections. A socket that
 says it is a connector and has not proved a key counts against its network's
 share when a connector has enrolled from there, and against one small share for
-all other networks when none has. Once it has proved its key it counts as a
-connector and no longer as one of its network's connections, so any number of
-machines can share one address.
+all other networks when none has. Once the key is proved, the socket counts
+against neither, nor against its address, so a site may have any number of
+machines behind one address.
 
 Connectors are devices of the relay and count against its `max_devices`. On a
 relay with other devices they can have three quarters of it.
@@ -762,7 +770,7 @@ own ML-DSA-65 authority, one for each session.
 - A person cannot add a second passkey alone, or get back in without one: an
   operator invites them again.
 - A WebSocket or other stream closes after 24 hours.
-- The numbers under [Shares](#shares).
+- The numbers under [Shares](#shares), and at most 64 addresses for an account.
 - Clients reach the edge over HTTP/1.1.
 - Each relay of a cluster counts its own clients and streams, so a cluster of
   two allows twice as many. Every relay needs `[public]` with the same `domain`

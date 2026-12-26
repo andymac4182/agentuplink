@@ -14,6 +14,8 @@ mod cloudfront;
 mod cluster;
 #[path = "public/config.rs"]
 mod config;
+#[path = "public/connect.rs"]
+mod connect;
 #[path = "public/failures.rs"]
 mod failures;
 #[path = "public/forwarding.rs"]
@@ -26,8 +28,6 @@ mod links;
 mod load;
 #[path = "public/managed.rs"]
 mod managed;
-#[path = "public/many_machines.rs"]
-mod many_machines;
 #[path = "public/passkeys.rs"]
 mod passkeys;
 #[path = "public/provider.rs"]

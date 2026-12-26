@@ -33,11 +33,10 @@ Neither the group nor an incoming Host header changes the authorized origin.
 
 ## Plan the relay budget
 
-The fleet results below use WebSocket. A direct MASQUE session keeps
-two listener slots in steady state on the receiving relay. With one carrier, 20,000 exits would require
-40,000 slots, beyond one listener's 4,096 ceiling. Use separate relay
-capacity for that case and measure it independently. See
-[MASQUE capacity](device-transports.md#size-a-direct-masque-listener).
+The fleet results below use WebSocket. [Relay capacity](relay-capacity.md)
+has a fleet of 20,000 over WebSocket, MASQUE and T3 Connect together, on a
+small machine. MASQUE exits take no more listener slots than WebSocket exits
+do ([MASQUE capacity](device-transports.md#size-a-direct-masque-listener)).
 
 The standalone and cluster relay files accept these top-level settings.
 The existing configuration names use “device” for an exit. Put the lines
@@ -52,19 +51,19 @@ listener_max_connections = 256
 * `max_devices` limits simultaneous sessions on this relay, across all
   tenants. It defaults to 1,024. Allow headroom for reconnects and for
   sessions arriving from another relay during failover.
-* `max_devices_per_user` defaults to 16 and accepts 1 through 1,000,000. It applies
+* `max_devices_per_user` defaults to 16 and accepts 1 through 64. It applies
   to the owning user within the tenant. For example, 20,000 online exits
   with 16 per owner need at least 1,250 owners. Caller grant counts are
-  independent. Raise it when one person has a machine for every task, as with
-  [cloud machines](cloud-machines.md).
+  independent. Running 20,000 sessions under one device owner cannot work.
 * `listener_max_connections` controls handshakes and HTTP connections
   before upgrade. Size it for the connection ramp and ingress traffic.
   A successful upgrade transfers the WebSocket to the device pool.
 
 Each exit normally has two outbound WebSockets, one for control and one
 for data. A scheduled rotation can temporarily attach one replacement
-data socket to that session. The dedicated device listener reserves eight
-additional data slots across the relay. The relay starts the longest-due
+data socket to that session. The dedicated device listener reserves
+additional data slots for them across the relay: one for each 128 of
+`max_devices`, 8 at least and 256 at most (always 8 before M6-C880). The relay starts the longest-due
 rotations first and revisits deferred work at 25 ms intervals while slots
 can be reused. A replacement still has to prove identity, present a valid
 attachment ticket and drain the per-stream sequence fences. A transport
@@ -73,7 +72,7 @@ acknowledgement cannot prove that an origin completed an HTTP operation.
 | Budget on one relay | 20,000 exits | 25,000 exits |
 | --- | ---: | ---: |
 | Steady upgraded sockets | 40,000 | 50,000 |
-| Upgraded socket budget including eight replacement slots | 40,008 | 50,008 |
+| Upgraded socket budget including replacement slots | 40,157 | 50,196 |
 | Data replacements needed per second for a 300 s interval | 66.7 | 83.3 |
 | Approximate owner renewals per second with 30 s leases renewed at one third | 2,000 | 2,500 |
 | Maximum additional identity checks selected per 500 ms tick | 5,000 | 6,250 |

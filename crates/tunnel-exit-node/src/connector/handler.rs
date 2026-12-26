@@ -8,27 +8,29 @@ use http_body_util::{BodyExt, Empty, Limited};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tunnel_connector::{
-    BoxError, LoopbackOrigin, MAX_ORIGIN_BYTES, ORIGIN_PATH, STREAM_PATH, TunnelIo, reader_body,
+    BoxError, CONNECT_PATH, LoopbackOrigin, MAX_ORIGIN_BYTES, ORIGIN_PATH, STREAM_PATH, TunnelIo,
+    reader_body,
 };
 use tunnel_http_bridge::ChannelBody;
 
-use super::{Event, Shared};
+use super::{Event, Shared, connect};
 use crate::http_forward::{HttpBody, HttpHandlerError, HttpHandlerFuture};
 
 /// How long the connector waits for the service to accept.
-const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) fn handle(shared: Arc<Shared>, request: Request<ChannelBody>) -> HttpHandlerFuture {
     Box::pin(async move {
         match request.uri().path() {
             STREAM_PATH => open_stream(&shared, request).await,
+            CONNECT_PATH => connect::open(&shared, request).await,
             ORIGIN_PATH => replace_origin(&shared, request).await,
             _ => empty(StatusCode::NOT_FOUND),
         }
     })
 }
 
-fn empty(status: StatusCode) -> Result<Response<HttpBody>, HttpHandlerError> {
+pub(super) fn empty(status: StatusCode) -> Result<Response<HttpBody>, HttpHandlerError> {
     let body: HttpBody = Empty::<Bytes>::new()
         .map_err(|never| match never {})
         .boxed();
@@ -98,10 +100,10 @@ async fn replace_origin(
 
 /// The connector's body type must be `Sync`; a stream read by one task is not.
 /// A queue of one chunk between the two gives it a body that is.
-struct SyncBody;
+pub(super) struct SyncBody;
 
 impl SyncBody {
-    fn boxed(mut body: tunnel_connector::ReadBody) -> HttpBody {
+    pub(super) fn boxed(mut body: tunnel_connector::ReadBody) -> HttpBody {
         let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, BoxError>>(1);
         tokio::spawn(async move {
             loop {
@@ -127,7 +129,7 @@ impl SyncBody {
     }
 }
 
-struct QueueBody(tokio::sync::mpsc::Receiver<Result<Bytes, BoxError>>);
+pub(super) struct QueueBody(pub(super) tokio::sync::mpsc::Receiver<Result<Bytes, BoxError>>);
 
 impl hyper::body::Body for QueueBody {
     type Data = Bytes;

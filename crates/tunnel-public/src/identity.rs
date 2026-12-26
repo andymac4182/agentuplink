@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use tunnel_catalog::CatalogError;
 
 use crate::{
+    connect,
     digest::{base64url, sha256},
     grants::{Grant, Grants},
     passkeys,
@@ -218,7 +219,9 @@ impl Identity {
     /// # Errors
     /// Whoever is not let in, and what does not answer.
     pub async fn authenticate(&self, token: &str) -> Result<String, AccessError> {
-        self.authenticate_app(token, |_| true).await
+        // What only connects through devices stands for nothing else.
+        self.authenticate_app(token, |client| client != connect::CLIENT_ID)
+            .await
     }
 
     /// The account behind a token that an app holds.  `may` says which of the

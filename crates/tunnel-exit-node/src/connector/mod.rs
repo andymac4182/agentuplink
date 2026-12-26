@@ -5,8 +5,11 @@
 //! joins again whenever that ends.  Another program can run it and read
 //! [`Event`]s; nothing it prints for people has a meaning.
 
+mod allow;
 mod approval;
+mod connect;
 mod event;
+mod forward;
 mod handler;
 mod join;
 mod key;
@@ -18,14 +21,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 use tunnel_connector::{
     ConnectorConfiguration, ConnectorToken, LoopbackOrigin, bridge_config, certificate_pem, profile,
 };
 
+pub use allow::{Rule, Rules};
 pub use approval::{Asked, Request, ask, leave};
 pub use event::{Disconnect, Event, Observer, PROTOCOL, Rejection};
+pub use forward::{Connection, Datagrams, ForwardError, ForwardOptions, Forwarder, SignIn};
 
 use crate::{
     ConnectConfig, ConnectOptions, ConnectionConfig, CredentialConfig, DeviceAuth, LimitsConfig,
@@ -56,6 +61,9 @@ pub struct ConnectorOptions {
     pub extra_ca_file: Option<PathBuf>,
     /// An HTTP proxy, `http://host:port`, to reach the relay through.
     pub proxy: Option<String>,
+    /// What may be opened through this device ([`Rules`]).  It is read again
+    /// while the connector runs, and may come to be later.
+    pub allow_file: Option<PathBuf>,
 }
 
 /// What the session, the heartbeat and the streams see of each other.
@@ -63,6 +71,9 @@ struct Shared {
     observer: Arc<dyn Observer>,
     connected: watch::Sender<bool>,
     origin: watch::Sender<Option<LoopbackOrigin>>,
+    rules: watch::Sender<Rules>,
+    /// For connections that people open through this device.
+    places: Arc<Semaphore>,
 }
 
 /// The public CAs as one PEM bundle.
@@ -123,11 +134,20 @@ pub async fn run(
         observer,
         connected: watch::Sender::new(false),
         origin: watch::Sender::new(None),
+        rules: watch::Sender::new(Rules::default()),
+        places: Arc::new(Semaphore::new(connect::MOST)),
     });
+    let rules = async {
+        if let Some(path) = &options.allow_file {
+            allow::follow(path, &shared.rules, |text| shared.observer.note(text)).await;
+        }
+        std::future::pending::<()>().await;
+    };
     let serve = serve(&options, &shared, &stop);
     tokio::select! {
         served = serve => served,
         () = beat(&shared) => Ok(()),
+        () = rules => Ok(()),
     }
 }
 

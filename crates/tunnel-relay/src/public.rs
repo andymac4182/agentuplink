@@ -23,7 +23,7 @@ use tunnel_http_bridge::BridgeConfig;
 use tunnel_http_forward::Profile;
 use tunnel_protocol::HttpWindow;
 use tunnel_public::{
-    Adapter, KeyProved, Operator, RelayAccess, Service, ServiceConfig, State, Store, StoreTls,
+    Adapter, Operator, RelayAccess, Service, ServiceConfig, State, Store, StoreTls,
 };
 
 use crate::{
@@ -40,6 +40,8 @@ use crate::{
 
 /// The routes `serve` never mounts still have a bound.
 const UNUSED_CONNECTIONS: usize = 1;
+/// The most hosts a tenant's settings can give one account.
+const MAX_DEVICES_PER_USER: usize = 64;
 
 /// What a tenant's `[adapter]` may name.
 #[must_use]
@@ -143,9 +145,7 @@ pub async fn start_relay(
 /// streams, which has the largest windows, unless its file chose limits.
 fn use_wide_windows(limits: &mut RelayLimits) {
     let usual = RelayLimits::default();
-    // Each tenant's settings say how many an account may have, and a host
-    // cannot join past that.
-    limits.max_devices_per_user = limits.max_devices;
+    limits.max_devices_per_user = MAX_DEVICES_PER_USER;
     if limits.http_open_profile != HttpOpenProfile::Standard
         || limits.http_window_kib != usual.http_window_kib
         || limits.max_streams_per_device != usual.max_streams_per_device
@@ -207,7 +207,7 @@ pub async fn start_with_store(
     // The public listener decides itself which client may have how many streams.
     // These are its own routes' semaphores, so what it holds is nothing the
     // relay's own consumers wait for.
-    limits.max_pending_operations = HTTP_OPEN_SMALL_256_PENDING_OPERATIONS;
+    limits.max_pending_operations = public.max_streams(config.max_devices);
     limits.max_pending_operations_per_owner = HTTP_OPEN_SMALL_256_PENDING_PER_OWNER;
     // The byte streams, and the same HTTP proxy that a relay's own consumers
     // call when it serves nothing else.
@@ -234,15 +234,7 @@ pub async fn start_with_store(
         peer,
         None,
         Some(key_proof(public, &state)?),
-    )?
-    .layer(axum::middleware::map_request(
-        |mut request: axum::extract::Request| async move {
-            if let Some(KeyProved(proved)) = request.extensions_mut().remove() {
-                request.extensions_mut().insert(http::KeyProved(proved));
-            }
-            request
-        },
-    ));
+    )?;
     let relay = RelayAccess {
         catalog,
         consumer,
@@ -254,6 +246,7 @@ pub async fn start_with_store(
         } else {
             config.max_devices
         },
+        max_streams: public.max_streams(config.max_devices),
     };
     Ok(Service::start(public.clone(), state, store, relay, adapters()).await?)
 }

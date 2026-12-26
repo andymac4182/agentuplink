@@ -4,6 +4,8 @@ use std::{fmt, net::SocketAddr, ops::RangeInclusive, path::PathBuf, time::Durati
 
 use serde::Deserialize;
 
+use crate::share::DEFAULT_STREAMS;
+
 /// The name connectors open their sessions at, for every tenant: a device
 /// proves its key to a name the relay knows from its configuration.
 const RELAY_LABEL: &str = "relay";
@@ -14,6 +16,7 @@ const SEPARATOR: &str = "--";
 /// Leaves room for the longest name of an address in the same DNS label.
 const MAX_TENANT_LABEL: usize = 63 - SEPARATOR.len() - tunnel_catalog::MAX_ADDRESS_NAME;
 const HTTPS: u16 = 443;
+const MAX_STREAMS: usize = 65_536;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ConfigError(pub &'static str);
@@ -49,6 +52,13 @@ pub struct ServiceConfig {
     /// How requests reach the services behind public addresses.
     #[serde(default)]
     pub http_forward: HttpForward,
+    /// Lets owners connect through their devices.  Off without the table.
+    pub connect: Option<Connect>,
+    /// How many streams all public addresses may have open at once.  A
+    /// WebSocket is one for as long as it lasts.  Left out, one for each
+    /// device the relay has room for, and never fewer than 512.
+    #[serde(default)]
+    pub max_streams: Option<usize>,
     /// Holds the root secret and the device authority.
     pub state_dir: PathBuf,
     /// Holds the files that tenants name.  Defaults to `secrets` in
@@ -152,6 +162,18 @@ impl HttpForward {
     }
 }
 
+/// `[public.connect]`: HTTP CONNECT to a device (docs/connect.md).  With the
+/// table, a WebSocket and an upgrade at a device's own address can carry a
+/// connection, and the listener takes CONNECT if it ends TLS itself.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Connect {
+    /// A listener for CONNECT alone, over HTTP/1.1 and HTTP/2, with the
+    /// certificate of the public one.  For a relay behind something that does
+    /// not pass CONNECT on, such as CloudFront.
+    pub bind: Option<SocketAddr>,
+}
+
 fn default_bind() -> SocketAddr {
     SocketAddr::from(([0, 0, 0, 0], HTTPS))
 }
@@ -218,6 +240,17 @@ impl ServiceConfig {
             cloudfront.validate()?;
         }
         self.http_forward.validate()?;
+        if self.connect.is_some_and(|it| it.bind.is_some()) && self.tls_cert_chain.is_none() {
+            return Err(ConfigError(
+                "public.connect.bind needs public.tls_cert_chain: the device is named in TLS",
+            ));
+        }
+        if self
+            .max_streams
+            .is_some_and(|streams| !(DEFAULT_STREAMS..=MAX_STREAMS).contains(&streams))
+        {
+            return Err(ConfigError("public.max_streams must be 512..=65536"));
+        }
         if let Some(header) = &self.client_ip_header {
             if self.tls_cert_chain.is_some() {
                 return Err(ConfigError(
@@ -231,6 +264,13 @@ impl ServiceConfig {
             }
         }
         Ok(())
+    }
+
+    /// The streams a relay with room for `max_devices` admits here.
+    #[must_use]
+    pub fn max_streams(&self, max_devices: usize) -> usize {
+        self.max_streams
+            .unwrap_or_else(|| max_devices.clamp(DEFAULT_STREAMS, MAX_STREAMS))
     }
 
     /// The header whose last value is the client's address, if a proxy stands
@@ -365,7 +405,9 @@ mod tests {
 
     #[test]
     fn half_a_setting_is_refused() {
+        assert!(config("[connect]").validate().is_ok());
         for extra in [
+            "[connect]\nbind = \"0.0.0.0:8445\"",
             "tls_cert_chain = \"/c\"",
             "tls_cert_chain = \"/c\"\ntls_private_key = \"/k\"\nclient_ip_header = \"x-ip\"",
             "client_ip_header = \"X-Ip\"",

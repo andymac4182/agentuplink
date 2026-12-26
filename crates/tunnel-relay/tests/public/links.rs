@@ -266,12 +266,7 @@ async fn the_newest_key_is_the_devices() {
 }
 
 /// Link `host` as if it were another of the same person's machines.
-pub async fn link_as(
-    tenant: &Tenant<'_>,
-    session: &str,
-    host: &Host,
-    environment_id: &str,
-) -> Answer {
+async fn link_as(tenant: &Tenant<'_>, session: &str, host: &Host, environment_id: &str) -> Answer {
     let challenge = challenge(tenant, session, true).await;
     let mut claims = host.link_claims(&challenge);
     claims["iss"] = format!("t3-env:{environment_id}").into();

@@ -47,6 +47,9 @@ const NEW_CALL_RESERVE_PART: usize = 8;
 /// Records one stream may have in flight, or replies one session may await.
 /// These are per-stream bounds and do not follow the relay-wide permits.
 const STANDARD_RECORDS_PER_STREAM: usize = 128;
+/// The default of [`RelayLimits::http_wide_credit_mib`]: more than the streams
+/// a relay admits by default can be granted.
+pub const DEFAULT_HTTP_WIDE_CREDIT_MIB: usize = 2_048;
 /// The opt-in owner-local HTTP profile's stream ceiling.  The ordinary
 /// profile remains capped at 64 even when a relay process is configured to
 /// serve this profile.
@@ -123,6 +126,12 @@ pub struct RelayLimits {
     /// for `http-proxy-v1` services whose catalog record asks for it. New
     /// sessions only. Off by default.
     pub http_body_zstd: bool,
+    /// How much the whole relay may promise its HTTP streams above the
+    /// ordinary 128 KiB each way, in MiB.  What is promised can end up in this
+    /// process, when a reader stops, so this and not the number of streams
+    /// bounds it.  A stream that opens while it is used up gets the ordinary
+    /// window for as long as it lasts.
+    pub http_wide_credit_mib: usize,
     pub operation_timeout: Duration,
 }
 
@@ -146,6 +155,7 @@ impl Default for RelayLimits {
             http_open_reservations: false,
             http_open_profile: HttpOpenProfile::Standard,
             http_body_zstd: false,
+            http_wide_credit_mib: DEFAULT_HTTP_WIDE_CREDIT_MIB,
             operation_timeout: Duration::from_secs(30),
         }
     }
@@ -279,10 +289,8 @@ impl RelayLimits {
         if self.max_devices == 0 || self.max_devices > 1_000_000 {
             return Err(ConfigError::Invalid("max_devices must be 1..=1000000"));
         }
-        if self.max_devices_per_user == 0 || self.max_devices_per_user > 1_000_000 {
-            return Err(ConfigError::Invalid(
-                "max_devices_per_user must be 1..=1000000",
-            ));
+        if self.max_devices_per_user == 0 || self.max_devices_per_user > 64 {
+            return Err(ConfigError::Invalid("max_devices_per_user must be 1..=64"));
         }
         if self.max_queue_messages == 0 || self.max_queue_messages > 1_024 {
             return Err(ConfigError::Invalid("max_queue_messages must be 1..=1024"));
@@ -303,6 +311,11 @@ impl RelayLimits {
         if self.http_window_large_pool && self.http_window_kib.is_standard() {
             return Err(ConfigError::Invalid(
                 "http_window_large_pool requires http_window_kib = 512 or 1024",
+            ));
+        }
+        if !(1..=1_048_576).contains(&self.http_wide_credit_mib) {
+            return Err(ConfigError::Invalid(
+                "http_wide_credit_mib must be 1..=1048576",
             ));
         }
         if self.operation_timeout.is_zero() || self.operation_timeout > Duration::from_secs(300) {
@@ -1053,6 +1066,10 @@ pub struct ServeConfig {
     /// Opt in to the separately negotiated 32 MiB aggregate HTTP pool.
     #[serde(default)]
     pub http_window_large_pool: bool,
+    /// What the relay may promise all HTTP streams together above 128 KiB each
+    /// way, in MiB ([`RelayLimits::http_wide_credit_mib`]).
+    #[serde(default = "default_http_wide_credit_mib")]
+    pub http_wide_credit_mib: usize,
     /// Opt in on new sessions only. Old exits retain their ordinary challenge.
     #[serde(default)]
     pub http_open_reservations: bool,
@@ -1597,6 +1614,7 @@ impl ServeConfig {
         limits.max_queue_bytes = self.max_queue_bytes;
         limits.http_window_kib = self.http_window_kib;
         limits.http_window_large_pool = self.http_window_large_pool;
+        limits.http_wide_credit_mib = self.http_wide_credit_mib;
         limits.http_open_reservations = self.http_open_reservations;
         limits.http_open_profile = self.http_open_profile;
         limits.http_body_zstd = self.http_body_zstd;
@@ -1924,7 +1942,7 @@ impl ServeConfig {
     /// and metrics connections need additional descriptors.
     pub fn upgraded_device_descriptor_demand(&self) -> u64 {
         let steady = self.max_devices.saturating_mul(2) as u64;
-        let rotation = crate::actor::MAX_SCHEDULED_ROTATIONS_PREPARING as u64;
+        let rotation = crate::actor::scheduled_rotations_preparing(self.max_devices) as u64;
         steady.saturating_add(rotation)
     }
 
@@ -1958,7 +1976,7 @@ impl ServeConfig {
                 self.listener_max_connections,
                 self.listener_refusal_margin,
                 self.max_devices,
-                crate::actor::MAX_SCHEDULED_ROTATIONS_PREPARING,
+                crate::actor::scheduled_rotations_preparing(self.max_devices),
             )
         })
     }
@@ -2271,6 +2289,10 @@ fn default_max_pending_operations_per_owner() -> usize {
 
 fn default_max_queue_messages() -> usize {
     RelayLimits::default().max_queue_messages
+}
+
+fn default_http_wide_credit_mib() -> usize {
+    DEFAULT_HTTP_WIDE_CREDIT_MIB
 }
 
 fn default_listener_max_connections() -> usize {
@@ -3037,8 +3059,9 @@ consumer_tls_private_key = "consumer-key.pem"
 
         let fleet = ServeConfig::parse(&format!("max_devices = 25000\n{}", valid_toml()))
             .expect("fleet-sized device limit");
-        assert_eq!(fleet.upgraded_device_descriptor_demand(), 50_008);
-        assert_eq!(fleet.listener_descriptor_demand(), 50_168);
+        // Two sockets for each, and as many more as may rotate at once.
+        assert_eq!(fleet.upgraded_device_descriptor_demand(), 50_196);
+        assert_eq!(fleet.listener_descriptor_demand(), 50_356);
 
         let mut masque = config;
         masque.device_masque = true;

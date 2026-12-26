@@ -1,0 +1,219 @@
+# Relay capacity
+
+One relay holds 20,000 exits over all transports together: WebSocket, MASQUE
+over HTTP/2, MASQUE over HTTP/3 and T3 Connect. This page has the settings, the
+measurements, every limit on the way, and what a small server can hold.
+[Exit fleets](exit-fleets.md) has the larger WebSocket trial on EC2.
+
+## Settings for 20,000 exits
+
+```toml
+# relay.toml, top level
+max_devices = 21000
+max_devices_per_user = 64
+max_pending_operations = 4096
+listener_max_connections = 1024
+http_wide_credit_mib = 2048
+```
+
+```ini
+# systemd unit
+[Service]
+LimitNOFILE=131072
+```
+
+```sh
+sysctl -w net.core.somaxconn=4096
+sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608
+```
+
+* `max_devices` counts exits of every kind. Give T3 Connect a third more than
+  its machines: on a relay with other devices, connectors can have three
+  quarters of it.
+* `max_devices_per_user` is one owner's share. Machines of T3 Connect count
+  against their owner too.
+* `max_pending_operations` bounds the calls that run at once on the whole
+  relay. 1,000 calls a second that take a second each need 1,000. One exit
+  still gets no more than `max_pending_operations_per_owner`.
+* `listener_max_connections` is for connections that are being set up. It
+  sets how many exits can come back at once after a restart.
+* `http_wide_credit_mib` bounds the memory that the relay promises to HTTP
+  bodies beyond 128 KiB each way. A stream that finds it used up runs with the
+  ordinary window, so nothing fails; long links get slower.
+
+## Measurements
+
+On December 26, 2026 the relay, its Redis with TLS, all exits, the callers and
+the services behind the exits ran together on one cloud machine with 4 cores
+and 16 GB, over loopback. One in eight exits used WebSocket, one in eight HTTP/2, 11 in 20 HTTP/3
+and one in five T3 Connect. HTTP/3 has the largest part because this machine
+allows 20,000 open files for a process, and the others need two each.
+
+| | 1,000 | 5,000 | 10,000 | 20,000 |
+| --- | ---: | ---: | ---: | ---: |
+| Relay memory, idle (MiB) | 189 | 885 | 1,856 | 3,590 |
+| Relay processor, idle (cores) | 0.05 | 0.24 | 0.43 | 0.77 |
+| Relay open files | 921 | 4,521 | 9,021 | 18,021 |
+| Redis memory (MiB) | 82 | 88 | 96 | 110 |
+| Redis processor, idle (cores) | 0.02 | 0.09 | 0.18 | 0.36 |
+| Redis commands a second, idle | 4,900 | 24,300 | 48,400 | 97,100 |
+| Time to connect the new ones at 150 a second (s) | 7 | 28 | 61 | 94 |
+
+No exit lost its session in any step. Redis counts each command inside a script,
+so these are about five for each round trip.
+
+### 1,000 calls a second for the whole relay
+
+Each row is 20,000 calls in 20 seconds, to all transports. "Spread" sends them
+to every connected exit in turn, "busy" to 5 exits of each kind. Every call was
+answered. Times are in milliseconds.
+
+| Bytes each way | Exits connected | Calls | Answers in the slowest second | p50 | p99 |
+| --- | ---: | --- | ---: | ---: | ---: |
+| 256 | 1,000 | spread | 999 | 2.3 | 6.2 |
+| 256 | 10,000 | spread | 997 | 7.3 | 28 |
+| 256 | 20,000 (*) | spread | 961 | 18 | 191 |
+| 256 | 1,000 | busy | 999 | 2.9 | 6.4 |
+| 256 | 10,000 | busy | 996 | 3.3 | 12 |
+| 256 | 20,000 (*) | busy | 991 | 4.7 | 18 |
+| 4 KiB, 16 KiB back | 20,000 (*) | spread | 798 | 276 | 861 |
+| 64 KiB | 1,000 | spread | 995 | 4.5 | 15 |
+| 64 KiB | 1,000 | busy | 995 | 3.7 | 11 |
+| 64 KiB | 10,000 | busy | 935 | 70 | 211 |
+| 64 KiB | 20,000 | busy | 954 | 89 | 182 |
+| 64 KiB | 10,000 | spread | 637 | 4,209 | 7,964 |
+| 64 KiB | 20,000 | spread | 287 | 13,333 | 24,734 |
+
+So 1,000 small calls a second hold with 20,000 exits, and 1,000 of 64 KiB
+hold on a few busy ones. 64 KiB to all 20,000 in turn does not hold on this machine: it had no
+free processor or memory left, and the relay used 1.6 of the 4 cores. Whether the relay alone
+could is not known until the exits run elsewhere (M6-C884). The
+[EC2 trial](exit-fleets.md#20000-online-exits-on-ec2) has larger bodies over WebSocket.
+
+(*) A second mix with fewer HTTP/3 exits, which left the machine enough memory:
+4,400 WebSocket, 1,000 HTTP/2, 10,200 HTTP/3 and 4,400 T3 Connect. The relay took
+3,107 MiB idle and 3,389 MiB after these calls, and 1.55 cores. With the first
+mix the machine moved memory to disk, and small calls to all 20,000 fell to 719
+in the slowest second.
+
+### A relay that crashes
+
+The relay was killed with 20,000 exits connected and started again. It served
+after 0.6 s. Half the exits were back after 38 s, 90% after 71 s, 99% after
+82 s and all after 114 s. None gave up. All processors were busy the whole time, half
+of them with the exits' own side of the handshakes. An exit over HTTP/3
+notices a crash only after 25 s without an answer; one over WebSocket or HTTP/2
+at once.
+
+When 1,000 or 2,000 exits of one kind dropped at the same moment, the
+others kept their sessions.
+
+### Memory for an exit
+
+The relay's whole memory with 1,000 idle exits of one kind, for each exit:
+
+| Transport | Before (KiB) | After (KiB) |
+| --- | ---: | ---: |
+| WebSocket | 255 | 123 |
+| T3 Connect | not possible | 129 |
+| HTTP/2 | 226 | 197 |
+| HTTP/3 | 263 | 228 |
+
+"Before" is main at `2a3905c7`, with 4,096 listener connections. It cannot hold
+1,000 T3 Connect machines behind one address.
+
+The WebSocket library filled a buffer of 128 KiB with zeros before each read
+and kept it for each data connection. It is 16 KiB now. Replies of 4 MiB
+came at the same speed with 8, 16, 32 and 128 KiB. Steps that only run while a
+connection is set up no longer keep room in every connection.
+
+[OpenTunnel](https://github.com/anomalyco/opentunnel/blob/066cbdf/docs/server.md#capacity)
+found the same two causes and reports 29 KB for an idle connection. It has one
+connection for each client where a session here has two, each with a
+certificate of the exit, a journal and credit for every stream, so 29 KB is not
+the aim. Two of its other steps were here already: small writes that do not
+wait, and an exit that waits longer after each failure until a session is ready. A longer queue of waiting
+connections is new here. Resuming a TLS session is off on purpose, since every
+connection of an exit has to prove its key.
+
+## What stopped a relay before
+
+| Limit | Was | It protects | Now |
+| --- | --- | --- | --- |
+| MASQUE associations | A place among `listener_max_connections` (4,096 at most) for life: 2,040 exits | The listener, from connections that never finish | The place goes back when the CONNECT is accepted. `max_devices` bounds the rest. |
+| T3 Connect sockets | 4,096 connections for all public addresses: 2,040 machines, fewer with visitors | The same, on the public listener | A connector's socket leaves the count once its key is proved |
+| Machines behind one address | 256 connections for one address: 128 machines | One address from taking the listener | The same: clients still get 256 |
+| Sockets that prove their key | 32 for a relay, each for up to 10 s; 16 and 8 of them by network, always for 10 s | CPU and memory, from strangers | 32, or two for each rotation slot. A share comes back as soon as the key is proved. |
+| Rotations that prepare at once | 8 for a relay | The sockets kept for replacements | One for each 128 of `max_devices`, 8 to 256. 20,000 exits need 67 a second. |
+| Streams of public addresses | 512, 384 of them for clients | The relay's own routes | `[public] max_streams`; one for each of `max_devices` unless set. One client still gets 96. |
+| Ended sockets waiting for the relay's actor | 64. One more made the relay end **every** session: 1,000 HTTP/2 exits that dropped at once did. | Memory | Room for each socket there can be |
+| Calls at once | 128 unless set, 8,192 at most | Memory and Redis | Unchanged. Set it. |
+| Wide windows | One grant for each stream, without a sum | Nothing | `http_wide_credit_mib` |
+| Connections the system holds for the relay | 1,024 | The system | 4,096, and no more than `somaxconn` |
+
+An exit could also stop for good in a crowd. When the relay answered after the
+exit had given up, the next attempt met the exit's own lease and took it for a
+second process with its key. It now tries again until that lease has run out.
+
+These hold and were left alone:
+
+| Limit | Number | Why it is enough |
+| --- | --- | --- |
+| Open files | Two for each exit over WebSocket, HTTP/2 or T3; none for HTTP/3, which shares one UDP socket | `LimitNOFILE` |
+| Ports | None on the relay. Behind one proxy, 64,000 connections for each address of the relay. | A load balancer has several addresses |
+| Owner leases in Redis | 30 s, renewed every 10 s: 2,000 a second | Spread over the interval. Redis used 0.36 of a core. |
+| Data connections | Replaced every 300 s: 67 a second | Spread by a phase for each session |
+| Certificates | One for the relay's name and a wildcard for T3's addresses, whatever the number of machines. Device certificates are checked without a lookup. | |
+| Owner releases when a relay stops | 5 s, 8 at once | Leases that are not released run out in 30 s |
+
+### CloudFront
+
+[AWS's quotas](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/cloudfront-limits.html)
+as of December 2026: 250,000 requests a second and 150 Gbps for a
+distribution, both on request higher, and 10 minutes for a WebSocket on which
+nothing is sent, which cannot be raised. Exits send something every 10 s. AWS
+gives no number for open WebSockets. MASQUE does not go through CloudFront, so
+exits over HTTP/3 need the relay's own address.
+
+An EC2 security group keeps an entry for each connection, and the instance type
+sets how many. Watch `conntrack_allowance_available` in `ethtool -S`, or allow
+all traffic both ways for the device port, which
+[needs no entries](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/security-group-connection-tracking.html).
+
+## Server sizes
+
+These are worked out from the measurements above, except where they say measured.
+
+| | 20,000 exits | Demo server |
+| --- | --- | --- |
+| Server | `c7g.xlarge` (4 cores, 8 GB) at least, `c7g.2xlarge` (8 cores, 16 GB) with room to spare | `t4g.micro` (2 cores in bursts, 1 GB), with Redis on it |
+| Memory | 3.6 GB idle and 4.3 GB after calls (measured), and 110 MB for Redis (measured) | About 2,500 exits in 500 MB |
+| Open files | 40,000 when no exit uses HTTP/3 | 4,096 in its unit: about 1,900 exits |
+| Processor, idle | 0.8 cores and 0.4 for Redis (measured) | 0.2 cores are its steady share: about 3,000 idle exits |
+| Calls | 1,000 small ones a second take about 1 core more (measured) | About 100 a second for long, more in a burst |
+| Set | [Settings](#settings-for-20000-exits) | `max_devices = 1024`, the default |
+
+So the demo server suits up to 1,000 exits. More than that needs
+`LimitNOFILE` raised first, and a larger server before 2,000. After a restart
+each exit costs the relay about 3 ms of processor time to come back, so
+1,000 take a few seconds and 20,000 take a minute of one core, plus Redis.
+
+The transports weigh about the same. HTTP/3 needs no open files and somewhat
+more memory. WebSocket and T3 Connect need the least memory.
+
+## Run it again
+
+```sh
+cargo build --release --locked -p tunnel-relay
+cargo build --release --locked -p tunnel-test-harness --features fleet --example relay_fleet
+echo '127.0.0.1 home.fleet.test relay.fleet.test' | sudo tee -a /etc/hosts
+scripts/relay-fleet.py --ws 4400 --h2 1000 --h3 10200 --t3 4400 --rate 180 \
+  --per-process 2600 --calls 1000x256/256 --few 5 --restart kill \
+  --settings "$(cat fleet.toml)"
+```
+
+`fleet.toml` holds the first block of this page. Each step prints a line of
+JSON: `slowest_second` is the least number of answers in a whole second, and
+`back_seconds` says when each part of the exits was back. 20,000 exits need
+16 GB of memory and 20,000 open files for a process. `--drop` ends one
+process with all its exits at once and checks the others.

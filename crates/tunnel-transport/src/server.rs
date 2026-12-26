@@ -501,10 +501,16 @@ pub struct AcceptedSocketOptions {
 /// parsed from its verified device certificate.  The listener invokes it only
 /// for ALPN `h2` with a `CertificateRole::Device` identity; all other
 /// connections continue through the ordinary HTTP/1.1/HTTP/2 router path.
+///
+/// It also receives the connection's place in the listener.  A callback that
+/// admits the device to a bounded pool of its own drops the place then, as a
+/// WebSocket upgrade does, so that a fleet of connected devices leaves the
+/// listener free for handshakes.  Until then the place bounds the connection.
 pub type AuthenticatedH2 = std::sync::Arc<
     dyn Fn(
             tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
             crate::TlsIdentity,
+            tokio::sync::OwnedSemaphorePermit,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
         + Send
         + Sync,
@@ -905,9 +911,9 @@ async fn serve_with_listener_options_and_mode(
                     crate::fairness::ConnectionTurnover::new(policy, pressure.clone())
                 });
                 tasks.spawn(async move {
-                    let _permit = permit;
                     if let Err(error) = serve_connection(
                         (stream, remote_addr),
+                        permit,
                         acceptor,
                         AuthenticatedRoutes { router, route_mode },
                         connection_cancel,
@@ -945,9 +951,9 @@ async fn serve_with_listener_options_and_mode(
                             pressure.record_handoff();
                             let turnover =
                                 crate::fairness::ConnectionTurnover::new(policy, pressure);
-                            let _permit = permit;
                             if let Err(error) = serve_connection(
                                 (stream, remote_addr),
+                                permit,
                                 acceptor,
                                 AuthenticatedRoutes { router, route_mode },
                                 connection_cancel,
@@ -1405,8 +1411,32 @@ where
     }
 }
 
+/// Connections that wait to be accepted: after a restart every device returns
+/// at once. Tokio's own number is 1,024, and Linux takes no more than
+/// `net.core.somaxconn`.
+const LISTEN_BACKLOG: u32 = 4_096;
+
+/// Open a public listener.
+///
+/// # Errors
+/// The address cannot be used.
+pub fn listen(address: std::net::SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = if address.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.bind(address)?;
+    socket.listen(LISTEN_BACKLOG)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn serve_connection(
     socket: (TcpStream, std::net::SocketAddr),
+    // Held until the connection ends, unless a device callback takes it.
+    permit: tokio::sync::OwnedSemaphorePermit,
     acceptor: TlsAcceptor,
     routes: AuthenticatedRoutes,
     cancel: CancellationToken,
@@ -1438,7 +1468,8 @@ async fn serve_connection(
         )
         .await;
     }
-    let Some(tls_stream) = accept_tls(socket.0, acceptor, &cancel, timeouts, listener).await else {
+    let accepted = Box::pin(accept_tls(socket.0, acceptor, &cancel, timeouts, listener));
+    let Some(tls_stream) = accepted.await else {
         return Ok(());
     };
 
@@ -1485,7 +1516,7 @@ async fn serve_connection(
                     );
                     return Ok(());
                 };
-                let callback = async move { handler(tls_stream, identity).await };
+                let callback = async move { handler(tls_stream, identity, permit).await };
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {}

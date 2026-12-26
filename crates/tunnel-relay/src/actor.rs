@@ -303,7 +303,21 @@ const CLEANUP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// budget only when released concurrently (task row M6-C187).
 const OWNER_RELEASE_CONCURRENCY: usize = 8;
 const RUNNING_RELAY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
-const TERMINAL_CLEANUP_QUEUE_CAPACITY: usize = 64;
+/// How many ended sockets the actor looks at before its other work.
+const TERMINAL_CLEANUP_BATCH: usize = 64;
+
+/// Room for one event of every guard there can be: a device's control socket,
+/// its data socket and those of a rotation, and a stream of every admitted
+/// call.  A whole network of devices can go in one moment, and an event that
+/// found no room would end the relay for all others.  Only what is queued
+/// takes memory.
+fn terminal_cleanup_capacity(limits: &crate::config::RelayLimits) -> usize {
+    limits
+        .max_devices
+        .saturating_mul(4)
+        .saturating_add(limits.max_pending_operations.saturating_mul(2))
+        .clamp(TERMINAL_CLEANUP_BATCH, tokio::sync::Semaphore::MAX_PERMITS)
+}
 const MAX_ROTATION_DEADLINE_EVENTS: usize = 8;
 const MAX_SESSION_TERMINAL_EVENTS: usize = 16;
 /// Bound on retained owner-unregister tombstones.  Each entry is four small
@@ -1128,6 +1142,13 @@ mod completion_phase_tests {
         CompletionEvent::Aborted,
         CompletionEvent::Stopped,
     ];
+
+    #[test]
+    fn rotation_slots_follow_the_size_of_the_fleet() {
+        use super::scheduled_rotations_preparing as slots;
+        assert_eq!([0, 1_024, 1_025].map(slots), [8, 8, 9]);
+        assert_eq!([20_000, 32_768, 1_000_000].map(slots), [157, 256, 256]);
+    }
 
     #[test]
     fn running_takes_each_outcome_and_every_outcome_is_final() {
@@ -5028,6 +5049,26 @@ pub(crate) type CandidateAttachReadiness = Arc<dyn Fn() -> bool + Send + Sync>;
 /// ahead of it waits about `n / 8` such windows if every candidate fails.
 pub(crate) const MAX_SCHEDULED_ROTATIONS_PREPARING: usize = 8;
 
+/// The cap for a relay with room for `max_devices`: one slot for each 128 of
+/// them, [`MAX_SCHEDULED_ROTATIONS_PREPARING`] at least and 256 at most.
+///
+/// Every session replaces its data carrier once in five minutes, so 20,000 of
+/// them start 67 a second.  Eight slots leave each one 120 ms to dial and
+/// prove its identity, less than one round trip to a distant device; one slot
+/// for 128 leaves 2.3 s whatever the size of the fleet.  Sockets, pending
+/// proofs and descriptors that the candidates need are sized by the same
+/// number.
+pub(crate) const fn scheduled_rotations_preparing(max_devices: usize) -> usize {
+    let slots = max_devices.div_ceil(128);
+    if slots < MAX_SCHEDULED_ROTATIONS_PREPARING {
+        MAX_SCHEDULED_ROTATIONS_PREPARING
+    } else if slots > 256 {
+        256
+    } else {
+        slots
+    }
+}
+
 /// Decode on the authenticated carrier's reader. Hashing a large DATA
 /// payload here shares work across exits without queueing another task.
 /// The frame and fingerprint travel together, even through recovery.
@@ -5772,7 +5813,7 @@ impl RelayHandle {
         let capacity = options.limits.max_queue_messages.max(32);
         let (tx, rx) = mpsc::channel(capacity);
         let (terminal_cleanup_tx, terminal_cleanup_rx) =
-            mpsc::channel(TERMINAL_CLEANUP_QUEUE_CAPACITY);
+            mpsc::channel(terminal_cleanup_capacity(&options.limits));
         let terminal_cleanup = TerminalCleanupDispatcher::new(terminal_cleanup_tx);
         // The owner cleanup worker has its own refusal flag: a refused owner
         // release is left to lease expiry and never raises the terminal
@@ -5834,6 +5875,7 @@ impl RelayHandle {
             #[cfg(test)]
             owner_backlog: owner_backlog.clone(),
         };
+        let wide_credit = http_stream::WideCredit::new(options.limits.http_wide_credit_mib);
         let actor = RelayActor {
             #[cfg(test)]
             dispatch_race_delay: None,
@@ -5868,6 +5910,7 @@ impl RelayHandle {
             peer_consumer_diagnostics: handle.peer_consumer_diagnostics.clone(),
             peer_fault_diagnostics: handle.peer_fault_diagnostics.clone(),
             http_forward_diagnostics: handle.http_forward_diagnostics.clone(),
+            wide_credit,
             http_maintenance: HttpMaintenance::default(),
             cleanup: Some(cleanup),
             owner_backlog,
@@ -7191,6 +7234,8 @@ struct RelayActor {
     peer_consumer_diagnostics: PeerConsumerDiagnostics,
     peer_fault_diagnostics: PeerFaultDiagnostics,
     http_forward_diagnostics: HttpForwardDiagnostics,
+    /// What may still be promised to HTTP streams above the ordinary window.
+    wide_credit: http_stream::WideCredit,
     http_maintenance: HttpMaintenance,
     /// The owner cleanup worker and its dispatcher, as one value: present
     /// until `close_all` takes the worker to shut it down, absent after.
@@ -7482,7 +7527,7 @@ impl RelayActor {
     }
 
     async fn drain_terminal_cleanup(&mut self) {
-        for _ in 0..TERMINAL_CLEANUP_QUEUE_CAPACITY {
+        for _ in 0..TERMINAL_CLEANUP_BATCH {
             if self.terminal_cleanup_overflowed.load(Ordering::Acquire) {
                 self.stop(StopCause::CleanupOverflow);
                 return;
@@ -7495,6 +7540,8 @@ impl RelayActor {
                 return;
             }
         }
+        // The notification was for all of them.
+        self.terminal_cleanup_notify.notify_one();
     }
 
     async fn handle_terminal_cleanup(&mut self, cleanup: TerminalCleanup) {
@@ -9947,8 +9994,18 @@ impl RelayActor {
             fs_capabilities: fs_capabilities.as_deref(),
             http_pool_scope: http_pool_scope.as_deref(),
         });
+        let mut wide_credit = None;
         if operation == HTTP_FORWARD_STREAM_OPERATION {
-            let (request, reply) = windows.for_open();
+            let (mut request, mut reply) = windows.for_open();
+            if windows.is_extended() {
+                let promised = http_stream::WideCredit::above_standard(request)
+                    + http_stream::WideCredit::above_standard(reply);
+                wide_credit = self.wide_credit.take(promised);
+                if wide_credit.is_none() {
+                    request = request.min(tunnel_protocol::HttpWindow::Standard.bytes());
+                    reply = reply.min(tunnel_protocol::HttpWindow::Standard.bytes());
+                }
+            }
             // OPEN states the exit's credits. The owner sends requests and
             // receives responses, the opposite of the exit.
             open.initial_send_window = reply as u64;
@@ -10087,6 +10144,7 @@ impl RelayActor {
                 operation,
             );
             state.reserved_open = reserved.as_ref().map(|(_, _, shape)| *shape);
+            state.wide_credit = wide_credit;
             (Some(state), Some(watchers))
         } else {
             (None, None)
@@ -12624,6 +12682,11 @@ impl RelayActor {
         }
     }
 
+    /// How many scheduled rotations may be preparing at once.
+    fn rotation_slots(&self) -> usize {
+        scheduled_rotations_preparing(self.options.limits.max_devices)
+    }
+
     /// Start this tick's due scheduled rotations under the hard cap
     /// [`MAX_SCHEDULED_ROTATIONS_PREPARING`] (task row E1-34), and return the
     /// sessions whose start failed and must be closed.
@@ -12641,18 +12704,15 @@ impl RelayActor {
     ) -> Vec<(SessionKey, &'static str)> {
         let mut failed = Vec::new();
         if due.is_empty() {
-            self.scheduled_rotation_refill.begin_tick(
-                [],
-                Vec::new(),
-                MAX_SCHEDULED_ROTATIONS_PREPARING,
-            );
+            self.scheduled_rotation_refill
+                .begin_tick([], Vec::new(), self.rotation_slots());
             return failed;
         }
         let preparing_keys = self.rotations_preparing(tick_keys);
         self.scheduled_rotation_refill.begin_tick(
             preparing_keys,
             Vec::new(),
-            MAX_SCHEDULED_ROTATIONS_PREPARING,
+            self.rotation_slots(),
         );
         let mut due: Vec<_> = due
             .drain(..)
@@ -12667,7 +12727,7 @@ impl RelayActor {
             if self.session_for(&key).is_none() {
                 continue;
             }
-            if preparing >= MAX_SCHEDULED_ROTATIONS_PREPARING {
+            if preparing >= self.rotation_slots() {
                 self.note_scheduled_rotation_deferred(&key);
                 deferred.push(entry);
                 continue;
@@ -12685,7 +12745,7 @@ impl RelayActor {
             }
         }
         self.scheduled_rotation_refill
-            .replace_backlog(deferred, MAX_SCHEDULED_ROTATIONS_PREPARING);
+            .replace_backlog(deferred, self.rotation_slots());
         failed
     }
 
@@ -12720,7 +12780,7 @@ impl RelayActor {
         let mut failed = Vec::new();
         while let Some(entry) = self
             .scheduled_rotation_refill
-            .pop_if_slot(MAX_SCHEDULED_ROTATIONS_PREPARING)
+            .pop_if_slot(self.rotation_slots())
         {
             let Some(session) = self.session_for(&entry.key) else {
                 continue;
@@ -12761,8 +12821,7 @@ impl RelayActor {
         for (key, close_reason) in failed {
             self.close_session(&key, close_reason).await;
         }
-        self.scheduled_rotation_refill
-            .finish(MAX_SCHEDULED_ROTATIONS_PREPARING);
+        self.scheduled_rotation_refill.finish(self.rotation_slots());
     }
 
     /// Whether a rotation candidate dialled now would pass this relay's own
@@ -12811,7 +12870,7 @@ impl RelayActor {
         if matches!(started, RotationStart::Started(_) | RotationStart::Pending) {
             if reason == "policy_timer" {
                 self.scheduled_rotation_refill
-                    .record_scheduled_start(key, MAX_SCHEDULED_ROTATIONS_PREPARING);
+                    .record_scheduled_start(key, self.rotation_slots());
             } else {
                 // A connector-requested start is not part of the temporary
                 // scheduler snapshot. Invalidate the refill conservatively;
@@ -13626,7 +13685,7 @@ impl RelayActor {
         // A data loss can coalesce a Preparing rotation into retained
         // recovery. That transition releases the scheduled PREPARING slot.
         self.scheduled_rotation_refill
-            .remove_preparing(key, MAX_SCHEDULED_ROTATIONS_PREPARING);
+            .remove_preparing(key, self.rotation_slots());
         if let Some(canceled_attempt) = canceled_attempt {
             self.tickets.retain(|_, ticket| {
                 !(ticket.tenant_id == key.tenant_id
@@ -14613,7 +14672,7 @@ impl RelayActor {
             self.finish_warming(key, end);
         }
         self.scheduled_rotation_refill
-            .remove_preparing(key, MAX_SCHEDULED_ROTATIONS_PREPARING);
+            .remove_preparing(key, self.rotation_slots());
     }
 
     /// Apply an event that can end the timing of a freeze, and publish the
@@ -16268,7 +16327,7 @@ impl RelayActor {
             self.scheduled_rotation_refill.reconcile_preparing(
                 key,
                 still_preparing,
-                MAX_SCHEDULED_ROTATIONS_PREPARING,
+                self.rotation_slots(),
             );
             return false;
         }
@@ -16278,7 +16337,7 @@ impl RelayActor {
         self.scheduled_rotation_refill.reconcile_preparing(
             key,
             still_preparing,
-            MAX_SCHEDULED_ROTATIONS_PREPARING,
+            self.rotation_slots(),
         );
         if retired_unpublished {
             tracing::info!(
@@ -16509,7 +16568,7 @@ impl RelayActor {
         // message is emitted. Free the scheduler slot immediately, even if
         // the abort itself has to wait on the bounded control queue.
         self.scheduled_rotation_refill
-            .remove_preparing(key, MAX_SCHEDULED_ROTATIONS_PREPARING);
+            .remove_preparing(key, self.rotation_slots());
         let Some((attempt, remaining_ms, control_tx, budget, max_roster_entries)) =
             self.session_for(key).and_then(|session| {
                 let rotation = session.rotation.as_ref()?;
@@ -22261,7 +22320,7 @@ impl RelayActor {
             },
         );
         self.scheduled_rotation_refill
-            .remove_preparing(key, MAX_SCHEDULED_ROTATIONS_PREPARING);
+            .remove_preparing(key, self.rotation_slots());
         self.rotation_phase_allocator.release(&key.scope());
         // Capture the terminal path while the authenticated session and its
         // current rotation attempt are still available. This remains purely
@@ -25223,12 +25282,17 @@ impl Relay {
                     let h2 = masque_server.as_ref().map(|_| {
                         let handler = masque_handler.clone();
                         let serve: tunnel_transport::AuthenticatedH2 =
-                            Arc::new(move |io, identity| {
+                            Arc::new(move |io, identity, place| {
                                 let handler = handler.clone();
                                 Box::pin(async move {
-                                    let _ =
-                                        tunnel_masque::serve_h2(io, identity, device_addr, handler)
-                                            .await;
+                                    let _ = tunnel_masque::serve_h2(
+                                        io,
+                                        identity,
+                                        device_addr,
+                                        handler,
+                                        Box::new(place),
+                                    )
+                                    .await;
                                 })
                             });
                         serve
@@ -26260,8 +26324,7 @@ mod stream_identity_tests {
             max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
         };
         let (command_tx, command_rx) = mpsc::channel(4);
-        let (terminal_tx, terminal_cleanup_rx) =
-            mpsc::channel(super::TERMINAL_CLEANUP_QUEUE_CAPACITY);
+        let (terminal_tx, terminal_cleanup_rx) = mpsc::channel(super::TERMINAL_CLEANUP_BATCH);
         let dispatcher = TerminalCleanupDispatcher::new(terminal_tx);
         let mut sessions = HashMap::new();
         sessions.insert(key.scope(), session);
@@ -26308,6 +26371,7 @@ mod stream_identity_tests {
             peer_consumer_diagnostics: super::PeerConsumerDiagnostics::default(),
             peer_fault_diagnostics: super::PeerFaultDiagnostics::default(),
             http_forward_diagnostics: super::HttpForwardDiagnostics::default(),
+            wide_credit: super::http_stream::WideCredit::new(2_048),
             http_maintenance: super::HttpMaintenance::default(),
             cleanup: None,
             owner_backlog,
@@ -26743,7 +26807,7 @@ mod stream_identity_tests {
         // dispatcher has not cancelled the edge yet (the ingress relay
         // enforces the same deadline and may reset first).  The guard must
         // still resolve the typed first cause instead of a generic close.
-        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(super::TERMINAL_CLEANUP_QUEUE_CAPACITY);
+        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(super::TERMINAL_CLEANUP_BATCH);
         let dispatcher = TerminalCleanupDispatcher::new(cleanup_tx);
         let admission = super::PeerAdmissionCancellation::from_token_with_deadline(
             tokio_util::sync::CancellationToken::new(),
@@ -26842,7 +26906,7 @@ mod stream_identity_tests {
 
     #[test]
     fn dropped_guard_without_trust_expiry_evidence_keeps_unclassified_close() {
-        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(super::TERMINAL_CLEANUP_QUEUE_CAPACITY);
+        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(super::TERMINAL_CLEANUP_BATCH);
         let dispatcher = TerminalCleanupDispatcher::new(cleanup_tx);
         let key = SessionKey {
             tenant_id: Uuid::from_u128(1),
@@ -36612,9 +36676,9 @@ mod cleanup_tests {
         AbortOnDropJoinHandle, CLEANUP_QUEUE_CAPACITY, CarrierKey, ChannelOccupancy,
         CleanupDispatcher, CleanupWorker, ControlOutbound, DataOutbound, Ordering,
         OwnerCleanupItem, QueueBudget, RESERVED_CONTROL_BYTES, RESERVED_CONTROL_SLOTS,
-        RecoverySide, RotationAttemptIdentity, SessionKey, TERMINAL_CLEANUP_QUEUE_CAPACITY,
-        TerminalCleanup, TerminalCleanupDispatcher, control_occupancy, data_occupancy,
-        queue_control, queue_data, send_registration,
+        RecoverySide, RotationAttemptIdentity, SessionKey, TERMINAL_CLEANUP_BATCH, TerminalCleanup,
+        TerminalCleanupDispatcher, control_occupancy, data_occupancy, queue_control, queue_data,
+        send_registration,
     };
     use crate::wire;
 
@@ -36653,7 +36717,7 @@ mod cleanup_tests {
 
     #[tokio::test]
     async fn dropped_terminal_cleanup_guard_enqueues_exact_identity() {
-        let (tx, mut rx) = mpsc::channel(TERMINAL_CLEANUP_QUEUE_CAPACITY);
+        let (tx, mut rx) = mpsc::channel(TERMINAL_CLEANUP_BATCH);
         let dispatcher = TerminalCleanupDispatcher::new(tx);
         let key = session_key("dropped", 7);
         {
@@ -36667,10 +36731,27 @@ mod cleanup_tests {
     }
 
     #[test]
+    fn the_cleanup_queue_holds_every_socket_there_can_be() {
+        use super::terminal_cleanup_capacity;
+        let limits = crate::RelayLimits {
+            max_devices: 20_000,
+            max_pending_operations: 4_096,
+            ..crate::RelayLimits::default()
+        };
+        assert_eq!(terminal_cleanup_capacity(&limits), 88_192);
+        let least = crate::RelayLimits {
+            max_devices: 1,
+            max_pending_operations: 1,
+            ..limits
+        };
+        assert_eq!(terminal_cleanup_capacity(&least), TERMINAL_CLEANUP_BATCH);
+    }
+
+    #[test]
     fn terminal_cleanup_queue_saturation_sets_fail_closed_signal() {
-        let (tx, _rx) = mpsc::channel(TERMINAL_CLEANUP_QUEUE_CAPACITY);
+        let (tx, _rx) = mpsc::channel(TERMINAL_CLEANUP_BATCH);
         let dispatcher = TerminalCleanupDispatcher::new(tx);
-        for index in 0..TERMINAL_CLEANUP_QUEUE_CAPACITY {
+        for index in 0..TERMINAL_CLEANUP_BATCH {
             dispatcher
                 .tx
                 .try_send(TerminalCleanup::Control(session_key(
@@ -36709,7 +36790,7 @@ mod cleanup_tests {
             "a stale dropped carrier cleanup must retain its generation fence"
         );
 
-        let (tx, mut rx) = mpsc::channel(TERMINAL_CLEANUP_QUEUE_CAPACITY);
+        let (tx, mut rx) = mpsc::channel(TERMINAL_CLEANUP_BATCH);
         let dispatcher = TerminalCleanupDispatcher::new(tx);
         drop(dispatcher.guard(TerminalCleanup::Data(stale.clone())));
         assert_eq!(

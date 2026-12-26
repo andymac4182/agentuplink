@@ -1,0 +1,14 @@
+[package]
+name = "ninep-wire"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Allocation-bounded raw 9P2000.L wire primitives"
+license = "MIT"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -19,6 +19,7 @@
 pub mod adapter;
 mod cached;
 pub mod config;
+pub mod connect;
 pub mod digest;
 pub mod edge;
 pub mod grants;
@@ -49,7 +50,7 @@ mod unread;
 mod visit;
 
 pub use adapter::{Adapter, Opened};
-pub use config::{ConfigError, HttpForward, ServiceConfig};
+pub use config::{ConfigError, Connect, HttpForward, ServiceConfig};
 pub use keys::{KeysError, State};
 pub use operator::Operator;
 pub use service::{RelayAccess, Service, StartError};
@@ -57,7 +58,6 @@ pub use settings::{
     AccessSettings, ClientAuth, ManagedDeviceSettings, PasskeySettings, ProviderSettings,
     TenantSettings,
 };
-pub use share::KeyProved;
 pub use store::{Store, StoreError, StoreTls};
 pub use tenant::Tenant;
 pub use tunnels::{edge_profile, edge_verifier, proxy_profile};

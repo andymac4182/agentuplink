@@ -16,6 +16,13 @@ path = "src/entry.rs"
 
 [features]
 masque = ["tunnel-exit-node/masque"]
+# What `examples/relay_fleet` needs: every transport, and public addresses.
+fleet = ["masque", "tunnel-relay/public"]
+
+[[example]]
+name = "relay_fleet"
+path = "examples/relay_fleet/main.rs"
+required-features = ["fleet"]
 
 [dependencies]
 axum = "0.8.9"
@@ -91,6 +98,10 @@ uuid = { version = "1.29.3", features = ["v4", "serde"] }
 
 [dev-dependencies]
 tunnel-catalog = { path = "../tunnel-catalog", features = ["fleet-fixture"] }
+tunnel-connector = { path = "../tunnel-connector" }
+tunnel-identity = { path = "../tunnel-identity" }
+tunnel-public = { path = "../tunnel-public" }
+base64 = "0.23.1"
 # Only used by the single-thread replay digest comparison.
 blake3 = "1.8.9"
 
