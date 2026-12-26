@@ -289,8 +289,21 @@ impl Body for ChannelBody {
         }
     }
 
+    /// Also true once the last chunk was read and the pump has ended the body
+    /// cleanly, so an HTTP server ends its message with that chunk instead of
+    /// an empty one behind it. A body without any chunk says it only at its
+    /// end, because servers choose their framing headers by this.
     fn is_end_stream(&self) -> bool {
-        matches!(self.reading, Reading::Done)
+        match &self.reading {
+            Reading::Done => true,
+            // The end is recorded after every chunk was queued, so it is
+            // looked at first.
+            Reading::Streaming(rx) => {
+                self.delivered > 0
+                    && matches!(self.shared.terminal.get(), Some(Terminal::End))
+                    && rx.is_empty()
+            }
+        }
     }
 
     fn size_hint(&self) -> SizeHint {
@@ -321,6 +334,45 @@ impl Drop for ChannelBody {
 mod tests {
     use super::*;
     use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn the_last_chunk_of_an_ended_body_is_its_end() {
+        let chunk = Bytes::from_static(b"chunk");
+        let (sender, mut body) = ChannelBody::channel(2, None, None);
+        sender.send(chunk.clone()).await.unwrap();
+        sender.send(chunk.clone()).await.unwrap();
+        sender.finish();
+        assert!(!body.is_end_stream());
+        body.frame().await.unwrap().unwrap();
+        assert!(!body.is_end_stream());
+        body.frame().await.unwrap().unwrap();
+        assert!(body.is_end_stream());
+        assert!(body.frame().await.is_none());
+
+        // Neither a failure, nor a lost pump, nor a body that may go on is an
+        // end, even after the whole declared length.
+        for end in [
+            None,
+            Some(Terminal::Error(HttpErrorCode::StreamInterrupted)),
+        ] {
+            let (sender, mut body) = ChannelBody::channel(1, Some(5), None);
+            sender.send(chunk.clone()).await.unwrap();
+            body.frame().await.unwrap().unwrap();
+            assert!(!body.is_end_stream());
+            match end {
+                Some(Terminal::Error(code)) => sender.fail(code),
+                _ => drop(sender),
+            }
+            assert!(!body.is_end_stream());
+            body.frame().await.unwrap().unwrap_err();
+        }
+
+        // An empty body says so only at its end.
+        let mut body = ChannelBody::full(Bytes::new());
+        assert!(!body.is_end_stream());
+        assert!(body.frame().await.is_none());
+        assert!(body.is_end_stream());
+    }
 
     #[tokio::test]
     async fn collecting_requires_a_clean_end_and_enforces_the_cumulative_limit() {
