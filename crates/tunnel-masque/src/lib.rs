@@ -13,6 +13,7 @@ mod server;
 mod socket;
 mod target;
 mod tcp;
+mod tls;
 mod udp;
 pub use udp::grow_udp_buffers;
 

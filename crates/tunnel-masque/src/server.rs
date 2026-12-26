@@ -4,11 +4,11 @@
 use crate::{
     Error, HEADER_LIMIT, QuicProfile, RestartSecret, Role, SETUP, Socket, WindowProfile,
     WindowSettings, apply_quic_window, handshake, quic_config, socket::ServerStream,
-    target::offer_port, tcp, udp,
+    target::offer_port, tcp, tls::ServerTls, udp,
 };
 use bytes::Bytes;
 use http::Response;
-use quinn::{Endpoint, crypto::rustls::QuicServerConfig};
+use quinn::Endpoint;
 use std::{
     collections::HashMap,
     future::Future,
@@ -346,9 +346,7 @@ impl Server {
         }
         let mut tls = (*tls).clone();
         tls.alpn_protocols = vec![b"h3".to_vec()];
-        tls.max_early_data_size = 0;
-        tls.send_tls13_tickets = 0;
-        let config = QuicServerConfig::try_from(tls).map_err(|_| Error::Protocol)?;
+        let config = ServerTls::new(tls).ok_or(Error::Protocol)?;
         let mut server = quinn::ServerConfig::with_crypto(Arc::new(config));
         server
             .transport_config(quic_config(quic))
@@ -409,16 +407,22 @@ impl Server {
                         incoming.refuse();
                         continue;
                     };
-                    let handler=handler.clone();
-                    let local=self.local;
-                    let token=cancel.clone();
+                    let occupied=Occupied::new(place);
                     let second=self.room.expected.clone();
                     let came=(!expected).then(tokio::time::Instant::now);
+                    // On the heap and freed when it ends: the task lives as
+                    // long as the device stays.
+                    let setup=Box::pin(set_up(
+                        incoming,came,second,self.local,profile,occupied.clone(),
+                    ));
+                    let handler=handler.clone();
+                    let token=cancel.clone();
                     tasks.spawn(async move {
                         tokio::select!{
                             ()=token.cancelled()=>{},
-                            _=connection(incoming,came,second,local,handler,profile,place)=>{},
+                            _=connection(setup,handler)=>{},
                         }
+                        drop(occupied);
                     });
                 }
             }
@@ -444,97 +448,115 @@ async fn next(driver: &mut Driver) -> Result<(http::Request<()>, ServerStream), 
         .map_err(|_| Error::Protocol)
 }
 
-async fn connection(
+/// A connection whose device has asked for its association, or has been
+/// refused one.
+type Ready = (quinn::Connection, Driver, Option<Incoming>);
+
+async fn set_up(
     incoming: quinn::Incoming,
     // `None` for one that need not wait for its turn.
     came: Option<tokio::time::Instant>,
     second: Expected,
     local: SocketAddr,
-    handler: Handler,
     server_profile: WindowProfile,
-    place: Place,
-) -> Result<(), Error> {
+    occupied: Occupied,
+) -> Result<Ready, Error> {
     // A device takes two seconds of silence for a relay that is not there. One
     // that is told that there is no place asks again.
     if let Some(came) = came
         && !HANDSHAKES.may_start(came, Duration::from_secs(1)).await
     {
         incoming.refuse();
-        return Ok(());
+        return Err(Error::Closed);
     }
-    let occupied = Occupied::new(place);
-    let setup = async {
-        let quic = incoming.await.map_err(|_| Error::Transport)?;
-        let chain = quic
-            .peer_identity()
-            .ok_or(Error::Protocol)?
-            .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
-            .map_err(|_| Error::Protocol)?;
-        let identity = tunnel_identity::parse_leaf_identity(&chain).map_err(|_| Error::Protocol)?;
-        if !identity.role().is_device() {
-            return Err(Error::Protocol);
-        }
-        let mut driver = h3::server::builder()
-            .enable_extended_connect(true)
-            .enable_datagram(false)
-            .send_grease(false)
-            .max_field_section_size(HEADER_LIMIT)
-            .build::<_, Bytes>(h3_quinn::Connection::new(quic.clone()))
-            .await
-            .map_err(|_| Error::Transport)?;
-        let (get, mut offer) = next(&mut driver).await?;
-        let authority = handshake::offer_authority(&get)?;
-        if offer
-            .recv_data()
-            .await
-            .map_err(|_| Error::Protocol)?
-            .is_some()
-        {
-            return Err(Error::Protocol);
-        }
-        let port = offer_port();
-        respond(&mut offer, handshake::offer_response(port)).await?;
-        drop(offer);
-        let (request, mut stream) = next(&mut driver).await?;
-        let params = if request.extensions().get::<h3::ext::Protocol>()
-            == Some(&h3::ext::Protocol::CONNECT_UDP)
-        {
-            handshake::admit(&request, &authority, port)
-        } else {
-            Err(Error::Protocol)
-        };
-        let pending = match params {
-            Ok((role, ticket)) => {
-                if role == Role::Control {
-                    second.expect(quic.remote_address().ip());
-                }
-                Some(Incoming::new(
-                    role,
-                    ticket,
-                    identity,
-                    local,
-                    Pending::H3 {
-                        stream: Box::new(stream),
-                        connection: quic.clone(),
-                    },
-                    server_profile.is_large() && handshake::large_flow_requested(request.headers()),
-                    occupied.clone(),
-                ))
-            }
-            Err(error) => {
-                let status = match error {
-                    Error::Refused { status, .. } => status,
-                    _ => 400,
-                };
-                respond(&mut stream, refusal(status)?).await?;
-                None
-            }
-        };
-        Ok::<_, Error>((quic, driver, pending))
-    };
-    let (quic, mut driver, pending) = timeout(SETUP, Box::pin(setup))
+    timeout(
+        SETUP,
+        associate(incoming, second, local, server_profile, occupied),
+    )
+    .await
+    .map_err(|_| Error::Transport)?
+}
+
+async fn associate(
+    incoming: quinn::Incoming,
+    second: Expected,
+    local: SocketAddr,
+    server_profile: WindowProfile,
+    occupied: Occupied,
+) -> Result<Ready, Error> {
+    let quic = incoming.await.map_err(|_| Error::Transport)?;
+    let identity = quic
+        .peer_identity()
+        .and_then(|identity| identity.downcast::<TlsIdentity>().ok())
+        .map(|identity| *identity)
+        .ok_or(Error::Protocol)?;
+    if !identity.role().is_device() {
+        return Err(Error::Protocol);
+    }
+    let mut driver = h3::server::builder()
+        .enable_extended_connect(true)
+        .enable_datagram(false)
+        .send_grease(false)
+        .max_field_section_size(HEADER_LIMIT)
+        .build::<_, Bytes>(h3_quinn::Connection::new(quic.clone()))
         .await
-        .map_err(|_| Error::Transport)??;
+        .map_err(|_| Error::Transport)?;
+    let (get, mut offer) = next(&mut driver).await?;
+    let authority = handshake::offer_authority(&get)?;
+    if offer
+        .recv_data()
+        .await
+        .map_err(|_| Error::Protocol)?
+        .is_some()
+    {
+        return Err(Error::Protocol);
+    }
+    let port = offer_port();
+    respond(&mut offer, handshake::offer_response(port)).await?;
+    drop(offer);
+    let (request, mut stream) = next(&mut driver).await?;
+    let params = if request.extensions().get::<h3::ext::Protocol>()
+        == Some(&h3::ext::Protocol::CONNECT_UDP)
+    {
+        handshake::admit(&request, &authority, port)
+    } else {
+        Err(Error::Protocol)
+    };
+    let pending = match params {
+        Ok((role, ticket)) => {
+            if role == Role::Control {
+                second.expect(quic.remote_address().ip());
+            }
+            Some(Incoming::new(
+                role,
+                ticket,
+                identity,
+                local,
+                Pending::H3 {
+                    stream: Box::new(stream),
+                    connection: quic.clone(),
+                },
+                server_profile.is_large() && handshake::large_flow_requested(request.headers()),
+                occupied,
+            ))
+        }
+        Err(error) => {
+            let status = match error {
+                Error::Refused { status, .. } => status,
+                _ => 400,
+            };
+            respond(&mut stream, refusal(status)?).await?;
+            None
+        }
+    };
+    Ok((quic, driver, pending))
+}
+
+async fn connection(
+    setup: Pin<Box<impl Future<Output = Result<Ready, Error>>>>,
+    handler: Handler,
+) -> Result<(), Error> {
+    let (quic, mut driver, pending) = setup.await?;
     if let Some(request) = pending {
         tokio::select! {
             ()=handler(request)=>{},
