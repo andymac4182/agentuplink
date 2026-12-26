@@ -16,7 +16,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from http_load_packet_plan import SOURCES, SUITES, TCP_LIMIT_MODES, TCP_LIMITS, plan  # noqa: E402
+from http_load_packet_plan import CALLER_MODES, ONE_WAY_MS, SOURCES, SUITES, TCP_LIMIT_MODES, TCP_LIMITS, plan  # noqa: E402
 from http_load_packet_probe import CALLER_PORT, PORT, check_tcp_defaults, require  # noqa: E402
 import http_load_zstd  # noqa: E402
 
@@ -42,7 +42,7 @@ pair() {
     ip link add "$send" type veth peer name "$receive"
     ip link set "$send" mtu 65535 up
     ip link set "$receive" mtu 65535 up
-    tc qdisc add dev "$send" root handle 10: netem limit 16384 delay 100ms "$@"
+    tc qdisc add dev "$send" root handle 10: netem limit 16384 delay "$delay" "$@"
     tc qdisc add dev "$receive" clsact
     for proto in 6 17; do
         for side in $selectors; do
@@ -75,12 +75,14 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as link:
 ORDERED
 }
 ports=$1
+delay=100ms
 # Loopback sets the TCP segment size. Its default packs many segments into
 # one delayed packet, which also makes random loss cheaper for TCP.
 ip link set lo mtu "$5"
 case "$2" in
     delay|base|send|receive|wide|far) pair aubuf auin 'sport dport' ;;
     loss) pair aubuf auin 'sport dport' loss random 0.1% ;;
+    close) delay=1ms; pair aubuf auin 'sport dport' ;;
     direct) ;;
     access) pair aubuf auin dport rate 20mbit
             pair auback aubackin sport rate 100mbit ;;
@@ -125,7 +127,7 @@ def command(image, suite, batch, mtu=DEFAULT_MTU):
         "--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777,size=768m", "--pids-limit", "1024",
         *(arg for k, v in settings.items() for arg in ("--sysctl", f"{k}={v}")),
         "-i", "--entrypoint", "/bin/sh", image, "-ec", SETUP, "packet-test",
-        f"{PORT} {CALLER_PORT}" if mode == "far" else str(PORT), mode, suite, str(batch), str(mtu),
+        f"{PORT} {CALLER_PORT}" if mode in CALLER_MODES else str(PORT), mode, suite, str(batch), str(mtu),
     ]
 
 
@@ -264,7 +266,7 @@ def summary(name, args, mode, report, digests):
     require(report["status"] in ("pass", "fail") and report["target"] == "local"
             and report["connection"] == "h2" and report["selector"] == "a"
             and report["tunnelRttMs"] == 0 and report["testDevicePort"] == PORT
-            and report.get("testCallerPort") == (CALLER_PORT if mode == "far" else None)
+            and report.get("testCallerPort") == (CALLER_PORT if mode in CALLER_MODES else None)
             and report.get("masqueCongestion", "cubic") == congestion
             and "tunnelDelay" not in report and "fleet" not in report
             and "redisProbe" not in report and "redisProbe" not in row and "redisProbeFailure" not in row
@@ -283,7 +285,7 @@ def summary(name, args, mode, report, digests):
             and stage["rate"] == int(args[args.index("--rate") + 1])
             and stage["warmup"] == int(args[args.index("--warmup") + 1])
             and stage["concurrency"] == row["concurrency"] == int(args[args.index("--steps") + 1])
-            and delay["mode"] == mode and delay["oneWayMs"] == (0 if mode == "direct" else 100)
+            and delay["mode"] == mode and delay["oneWayMs"] == ONE_WAY_MS.get(mode, 100)
             and delay["sourceSha256"] == digests, "Packet report did not match its plan")
     require(all(exact_count(row[k]) is not None for k in ("attempted", "ok", "failed", "unknownPosts"))
             and row["attempted"] == row["ok"] + row["failed"] and row["elapsedMs"] > 0

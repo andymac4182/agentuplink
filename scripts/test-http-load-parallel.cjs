@@ -16,7 +16,7 @@ if (process.env.HTTP_LOAD_PARALLEL_FIXTURE === '1') {
     if (!gate) return {sampled:{ready:{min:1}, deviceSessions:{min:2}}};
     return {sampled:{ready:{min:gate === 'ready' ? 0 : 1},
       deviceSessions:{min:20000,max:20000},
-      deviceSockets:{min:40000,max:gate === 'socket-ok' ? 40008 : 40015},
+      deviceSockets:{min:40000,max:gate === 'socket-ok' ? 40157 : 40164},
       sessionsOwnerWriteUnknown:{max:0}}};
   }
 

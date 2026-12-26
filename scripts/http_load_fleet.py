@@ -116,10 +116,10 @@ TUNNEL_DELAY_SOCKETS = 6
 def budget(count, concurrency, *, tunnel_rtt_ms=0):
     """Mirror listener_descriptor_demand for this WebSocket-only relay.
 
-    Include both listener pools and refusal margins, eight replacements,
+    Include both listener pools and refusal margins, the replacements of rotations,
     and extra files for Redis, metrics, the fixture and the caller.
     """
-    descriptors = 2 * count + 8 + 2 * (listener_capacity(concurrency) + 16) + 1024
+    descriptors = 2 * count + max(8, replacement_slots(count)) + 2 * (listener_capacity(concurrency) + 16) + 1024
     ports = descriptors + (2 * count + 9) // 10
     memory = 1024 + 2 * count
     if tunnel_rtt_ms:
@@ -315,12 +315,18 @@ def established_tunnels(lines, port):
     return count
 
 
+def replacement_slots(connected):
+    """The data sockets that rotations may add: the relay's
+    `scheduled_rotations_preparing`, for a `max_devices` of `connected`."""
+    return min(connected, max(8, min(256, (connected + 127) // 128)))
+
+
 def check_tunnels(sample, read_count, connected, require):
     # Linux walks a changing table. A scan can miss or double-count a
     # handover. Preserve all attempts and require a count inside the
     # actual listener budget, even at the payload boundaries.
     lower = 2 * connected
-    upper = lower + min(connected, 8)
+    upper = lower + replacement_slots(connected)
     scans = sample["establishedSocketScans"] = []
     for _ in range(3):
         count = read_count()
@@ -338,7 +344,7 @@ MAINTENANCE_ERRORS = ("identityLookupErrors", "identityTimeouts", "renewErrors",
 def check_ingress_history(ramp, steps, connected, require):
     """One fresh local relay supplies the ramp and all measured stages."""
     previous = ramp.get("ingressHighWater")
-    limit = 2 * connected + min(connected, 8)
+    limit = 2 * connected + replacement_slots(connected)
     for step in steps:
         gauges = step["metrics"]["sampled"]
         if previous is None and "deviceIngressHighWater" not in gauges:
@@ -459,7 +465,7 @@ def observe_ramp(port, connected, data, require):
     # Enforce the same socket budget on every version. Older relays
     # counted slots, so persist even a failing observation for diagnosis.
     steady = 2 * connected
-    limit = steady + min(connected, 8)
+    limit = steady + replacement_slots(connected)
     message = "Device socket counts exceeded their bounds during the ramp."
     require(steady <= r["peakSockets"] <= limit, message)
     if "peakIngressPermits" in r:

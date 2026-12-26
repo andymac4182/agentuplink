@@ -47,9 +47,18 @@ use tunnel_protocol::{
 use tunnel_transport::{sign_key_proof, spki_sha256_from_der};
 use uuid::Uuid;
 
+const MAX_ROTATION_SOCKET_OVERLAP: usize = crate::actor::MAX_SCHEDULED_ROTATIONS_PREPARING;
+
+fn device_permit(
+    admission: &Arc<Semaphore>,
+    role: DeviceProofRole,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    try_device_socket_permit(admission, role, MAX_ROTATION_SOCKET_OVERLAP)
+}
+
 use super::{
-    DeviceKeyProofConfig, IssuedChallenge, MAX_PENDING_DEVICE_PROOFS, MAX_ROTATION_SOCKET_OVERLAP,
-    ProofRefusal, try_device_socket_permit,
+    DeviceKeyProofConfig, IssuedChallenge, MAX_PENDING_DEVICE_PROOFS, ProofRefusal,
+    try_device_socket_permit,
 };
 use crate::{
     actor::RelayHandle,
@@ -1751,29 +1760,28 @@ fn rotation_overlap_is_bounded_and_data_only() {
     let admission = Arc::new(Semaphore::new(
         2usize.saturating_add(MAX_ROTATION_SOCKET_OVERLAP),
     ));
-    let control = try_device_socket_permit(&admission, DeviceProofRole::Control)
-        .expect("the first steady socket");
-    let data = try_device_socket_permit(&admission, DeviceProofRole::Data)
-        .expect("the second steady socket");
+    let control =
+        device_permit(&admission, DeviceProofRole::Control).expect("the first steady socket");
+    let data = device_permit(&admission, DeviceProofRole::Data).expect("the second steady socket");
     assert_eq!(admission.available_permits(), MAX_ROTATION_SOCKET_OVERLAP);
 
-    assert!(try_device_socket_permit(&admission, DeviceProofRole::Control).is_none());
+    assert!(device_permit(&admission, DeviceProofRole::Control).is_none());
 
     for wave in 0..2 {
         let mut candidates = Vec::with_capacity(MAX_ROTATION_SOCKET_OVERLAP);
         for index in 0..MAX_ROTATION_SOCKET_OVERLAP {
             candidates.push(
-                try_device_socket_permit(&admission, DeviceProofRole::Data)
+                device_permit(&admission, DeviceProofRole::Data)
                     .unwrap_or_else(|| panic!("wave {wave} data permit {index} unavailable")),
             );
         }
         assert_eq!(admission.available_permits(), 0);
         assert!(
-            try_device_socket_permit(&admission, DeviceProofRole::Data).is_none(),
+            device_permit(&admission, DeviceProofRole::Data).is_none(),
             "the eight-preparation data bound must not be exceeded"
         );
         assert!(
-            try_device_socket_permit(&admission, DeviceProofRole::Control).is_none(),
+            device_permit(&admission, DeviceProofRole::Control).is_none(),
             "controls must stop while data consumes the reserved headroom"
         );
         drop(candidates);
@@ -1781,10 +1789,10 @@ fn rotation_overlap_is_bounded_and_data_only() {
     }
 
     drop(data);
-    let second_control = try_device_socket_permit(&admission, DeviceProofRole::Control)
+    let second_control = device_permit(&admission, DeviceProofRole::Control)
         .expect("a released steady data permit admits the second control");
     assert_eq!(admission.available_permits(), MAX_ROTATION_SOCKET_OVERLAP);
-    assert!(try_device_socket_permit(&admission, DeviceProofRole::Control).is_none());
+    assert!(device_permit(&admission, DeviceProofRole::Control).is_none());
     drop(second_control);
     drop(control);
 }
@@ -1798,26 +1806,26 @@ fn a_released_steady_socket_cannot_bypass_live_overlap() {
     let admission = Arc::new(Semaphore::new(
         2usize.saturating_add(MAX_ROTATION_SOCKET_OVERLAP),
     ));
-    let control = try_device_socket_permit(&admission, DeviceProofRole::Control)
-        .expect("the steady control socket");
-    let old_data = try_device_socket_permit(&admission, DeviceProofRole::Data)
-        .expect("the steady data socket");
-    let candidate = try_device_socket_permit(&admission, DeviceProofRole::Data)
-        .expect("the authorized overlap socket");
+    let control =
+        device_permit(&admission, DeviceProofRole::Control).expect("the steady control socket");
+    let old_data =
+        device_permit(&admission, DeviceProofRole::Data).expect("the steady data socket");
+    let candidate =
+        device_permit(&admission, DeviceProofRole::Data).expect("the authorized overlap socket");
 
     drop(old_data);
     assert_eq!(admission.available_permits(), MAX_ROTATION_SOCKET_OVERLAP);
     assert!(
-        try_device_socket_permit(&admission, DeviceProofRole::Control).is_none(),
+        device_permit(&admission, DeviceProofRole::Control).is_none(),
         "a live overlap socket must keep controls below the shared admission floor"
     );
 
     drop(candidate);
-    let replacement = try_device_socket_permit(&admission, DeviceProofRole::Control)
+    let replacement = device_permit(&admission, DeviceProofRole::Control)
         .expect("released overlap capacity admits a later control");
     // Each control retains exactly one permit after the atomic reservation.
     assert_eq!(admission.available_permits(), MAX_ROTATION_SOCKET_OVERLAP);
-    assert!(try_device_socket_permit(&admission, DeviceProofRole::Control).is_none());
+    assert!(device_permit(&admission, DeviceProofRole::Control).is_none());
     drop(replacement);
     drop(control);
     assert_eq!(

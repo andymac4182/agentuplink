@@ -511,8 +511,8 @@ test('sample refuses non-200, malformed and over-sized bodies', async () => {
 });
 
 test('socket reservations and local permits are separate optional gauges', async () => {
-  const slots = 'tunnel_relay_device_socket_slots 40015\n';
-  const permits = 'tunnel_relay_device_ingress_permits_in_use 40008\n';
+  const slots = 'tunnel_relay_device_socket_slots 40164\n';
+  const permits = 'tunnel_relay_device_ingress_permits_in_use 40157\n';
   let suffix = '';
   const fleet = SERIES.replace('device_sessions 2\n', 'device_sessions 20000\n')
     .replace('device_sockets 4\n', 'device_sockets 40000\n');
@@ -526,16 +526,16 @@ test('socket reservations and local permits are separate optional gauges', async
     next.at += 1000;
     Object.assign(next.metrics, {deviceSocketSlots:40000, deviceIngressPermits:40001});
     const {sampled} = summarize([first, next]);
-    assert.deepEqual(sampled.deviceSocketSlots, {min:40000, max:40015});
-    assert.deepEqual(sampled.deviceIngressPermits, {min:40001, max:40008});
+    assert.deepEqual(sampled.deviceSocketSlots, {min:40000, max:40164});
+    assert.deepEqual(sampled.deviceIngressPermits, {min:40001, max:40157});
     assert.deepEqual(sampled.deviceSockets, {min:40000, max:40000});
     const ramp = rampSummary([first, next]);
-    assert.equal(ramp.peakSocketSlots, 40015);
-    assert.equal(ramp.peakIngressPermits, 40008);
+    assert.equal(ramp.peakSocketSlots, 40164);
+    assert.equal(ramp.peakIngressPermits, 40157);
     assert.equal(ramp.peakSockets, 40000);
     assert.equal(ramp.ingressHighWater, undefined);
 
-    const high = 'tunnel_relay_device_ingress_permits_high_water 40008\n';
+    const high = 'tunnel_relay_device_ingress_permits_high_water 40157\n';
     suffix = slots + permits + high;
     const start = await sample(port);
     const end = structuredClone(start);
@@ -544,10 +544,10 @@ test('socket reservations and local permits are separate optional gauges', async
     end.metrics.deviceIngressPermits = 40001;
     end.at += 1000;
     const peak = summarize([start, end]).sampled;
-    assert.deepEqual(peak.deviceIngressHighWater, {min:40002, max:40008});
+    assert.deepEqual(peak.deviceIngressHighWater, {min:40002, max:40157});
     assert.equal(peak.deviceIngressPermits.max, 40001);
-    assert.equal(rampSummary([start, end]).ingressHighWater, 40008);
-    for (const bad of [high, slots + permits + high + high, slots + permits + high.replace('40008', '40007')]) {
+    assert.equal(rampSummary([start, end]).ingressHighWater, 40157);
+    for (const bad of [high, slots + permits + high + high, slots + permits + high.replace('40157', '40156')]) {
       suffix = bad;
       await assert.rejects(sample(port), /invalid relay metrics evidence/);
     }
@@ -565,7 +565,7 @@ test('socket reservations and local permits are separate optional gauges', async
     legacy.at = next.at + 1;
     assert.throws(() => summarize([next, legacy]), /invalid relay metrics evidence/);
     for (suffix of [slots, permits, slots + slots + permits, slots + permits + permits,
-      slots + permits.replace(' 40008', ' -1'), permits + slots.replace(' 40015', '{id="x"} 40015')]) {
+      slots + permits.replace(' 40157', ' -1'), permits + slots.replace(' 40164', '{id="x"} 40164')]) {
       await assert.rejects(sample(port), /invalid relay metrics evidence/);
     }
   } finally {
@@ -688,7 +688,7 @@ test('compression counters are read as differences with every label', async () =
       family('misses', 'reason', ['little_saving', 'over_ratio', 'compressor_failed', 'unexpected_frame'], 4 * n) +
       family('untried', 'reason', ['short_body', 'compressed_type', 'short_chunk'], 5 * n) +
       family('failures', 'reason', ['corrupt', 'local', 'header', 'not_negotiated'], 0) +
-      family('streams', 'outcome', ['selected', 'not_allowed', 'session_off'], 6 * n));
+      family('streams', 'outcome', ['selected', 'not_allowed', 'session_off', 'near_exit'], 6 * n));
   });
   try {
     const {port} = server.address();

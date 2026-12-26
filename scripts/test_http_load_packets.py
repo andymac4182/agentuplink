@@ -26,7 +26,7 @@ load = module("http-load")
 import http_load_packet_tcp as tcp  # noqa: E402
 import http_load_packet_probe as probe  # noqa: E402
 import http_load_zstd as zstd  # noqa: E402
-from http_load_packet_plan import SMALL, SMOKE_LINKS, SOURCES, SUITES, TRANSPORTS, plan  # noqa: E402
+from http_load_packet_plan import CALLER_MODES, SMALL, SMOKE_LINKS, SOURCES, SUITES, TRANSPORTS, plan  # noqa: E402
 
 
 TCP_TRANSPORTS = ("websocket", "masque-h2")
@@ -63,7 +63,7 @@ class PacketPlans(unittest.TestCase):
         counts["tcp-limits"] = 24
         counts.update(dict.fromkeys(SMOKE_LINKS, 3))
         counts.update({"wide-rotate": 4, "h3": 24, "h3-rotate": 1, "far": 12, "far-bulk": 24, "far-cold": 6, "far-rotate": 2,
-                       "zstd": 100, "zstd-smoke": 20})
+                       "zstd": 130, "zstd-smoke": 26})
         self.assertEqual(set(SUITES), set(counts))
         for suite, expected in counts.items():
             tags = set()
@@ -72,7 +72,7 @@ class PacketPlans(unittest.TestCase):
                     with self.subTest(tag=tag):
                         self.assertNotIn(tag, tags)
                         tags.add(tag)
-                        caller = ["--caller-port", "26319"] if mode == "far" else []
+                        caller = ["--caller-port", "26319"] if mode in CALLER_MODES else []
                         parsed = load.parse_command(["local", "--device-port", "26318", *caller,
                             "--connection", "h2", "--selector", "a", "--path-timing", *args])
                         stage, = load.plan(parsed)
@@ -166,22 +166,25 @@ class PacketPlans(unittest.TestCase):
 class ZstdPlan(unittest.TestCase):
     def test_pairs_differ_only_in_compression_and_alternate_the_first_arm(self):
         groups = plan("zstd")
-        self.assertEqual(sorted(mode for mode, _ in groups), ["direct"] * 5 + ["far"] * 5)
-        self.assertNotEqual([mode for mode, _ in groups], ["direct", "far"] * 5)
+        self.assertEqual(sorted(mode for mode, _ in groups), ["close"] * 5 + ["direct"] * 5 + ["far"] * 5)
+        self.assertNotEqual([mode for mode, _ in groups], ["direct", "close", "far"] * 5)
         firsts, orders = {}, set()
         for mode, trials in groups:
             orders.add(tuple(args[args.index("--profiles") + 1] for _, args in trials[::2]))
             for (first, a), (second, b) in zip(trials[::2], trials[1::2], strict=True):
                 self.assertEqual(first.rpartition("-")[0], second.rpartition("-")[0])
                 at = a.index("--body-zstd") + 1
-                self.assertEqual({a[at], b[at]}, {"off", "on"})
+                # Everywhere but on the close link, "on" is what comes without a setting.
+                self.assertEqual({a[at], b[at]}, {"off", "on" if mode == "close" else "default"})
+                self.assertEqual([tag.rpartition("-")[2] == "off" for tag in (first, second)],
+                                 [args[at] == "off" for args in (a, b)])
                 self.assertEqual(a[:at] + a[at + 1:], b[:at] + b[at + 1:])
                 self.assertEqual(a[1], "websocket")
-                firsts.setdefault((mode, a[a.index("--profiles") + 1]), []).append(a[at])
+                firsts.setdefault((mode, a[a.index("--profiles") + 1]), []).append(a[at] != "off")
         self.assertEqual({key[1] for key in firsts}, set(zstd.LIMITS))
-        self.assertEqual(len(firsts), 10)
+        self.assertEqual({(mode, case) for case, links in zstd.LIMITS.items() for mode in links}, set(firsts))
         for arms in firsts.values():
-            self.assertIn(arms.count("on"), (2, 3))
+            self.assertIn(arms.count(True), (2, 3))
         self.assertGreater(len(orders), 1)
 
     def test_direct_link_has_only_loopback_and_no_queue(self):
@@ -256,7 +259,7 @@ class ZstdResults(unittest.TestCase):
             view = zstd.comparison(rows)
             self.assertIn("Overall: **fail**", view)
             for case in ("small", "random", "events"):
-                for link in zstd.LINKS.values():
+                for link in (zstd.LINKS[mode] for mode in zstd.LIMITS[case]):
                     section = view.split(f"## {zstd.CASES[case]} · {link}\n")[1].split("\n## ")[0]
                     line = next(l for l in section.splitlines() if l.startswith(f"| {zstd.NAMES[metric]} |"))
                     self.assertTrue(line.endswith("| 1.030 | ≤ 1.02 | 0/5 | fail |"), line)
@@ -302,13 +305,13 @@ class PacketIsolation(unittest.TestCase):
                 self.assertFalse({"--privileged", "--volume", "-v", "--mount", "-p", "--publish"} & set(cmd))
                 self.assertEqual([cmd[i+1] for i, k in enumerate(cmd) if k == "--cap-add"],
                                  ["SETUID", "SETGID", "NET_ADMIN"])
-                ports = "26318 26319" if mode == "far" else "26318"
+                ports = "26318 26319" if mode in CALLER_MODES else "26318"
                 self.assertEqual(cmd[-5:], [ports, mode, suite, str(batch), "65536"])
                 self.assertEqual(packets.command("image", suite, batch, 1500), [*cmd[:-1], "1500"])
                 sysctls = [cmd[i+1] for i, key in enumerate(cmd[:-1]) if key == "--sysctl"]
                 tcp_sysctls = dict(item.split("=", 1) for item in sysctls
                                    if item.startswith("net.ipv4.tcp_"))
-                self.assertEqual(tcp_sysctls, TCP_LIMITS.get("wide" if mode in ("far", "direct") else mode, {}))
+                self.assertEqual(tcp_sysctls, TCP_LIMITS.get("wide" if mode in ("far", "close", "direct") else mode, {}))
         self.assertLess(packets.SETUP.index("exec setpriv"), packets.SETUP.index("tar xf -"))
         subprocess.run(["sh", "-n"], input=packets.SETUP, text=True, check=True)
 
@@ -372,12 +375,14 @@ class PacketIsolation(unittest.TestCase):
     def test_rejects_an_unexpected_queue_before_counting_packets(self):
         base = {"limit": 16384, "delay": {"delay": .1}}
         probe.check_queue(base, "delay", "")
+        probe.check_queue(dict(base, delay={"delay": .001}), "close", "")
         probe.check_queue(dict(base, **{"loss-random": {"loss": .001}}), "loss", "")
         for direction, rate in (("toRelay", 2_500_000), ("toExit", 12_500_000)):
             probe.check_queue(dict(base, rate={"rate": rate}), "access", direction)
         for mode, direction, row in (
             ("delay", "", {}),
             ("delay", "", dict(base, limit=1000)),
+            ("close", "", base),
             ("wide", "", dict(base, delay={"delay": .2})),
             ("delay", "", dict(base, delay={"delay": .1, "jitter": .01})),
             ("delay", "", dict(base, **{"loss-random": {"loss": .001}})),
@@ -690,13 +695,13 @@ class PacketResults(unittest.TestCase):
         row = deepcopy(self.row)
         row.update(profile="json", concurrency=32, generatorWorkers=4, uploadBytes=65536, downloadBytes=65536,
                    wireBytes=dict(toExit=500, toRelay=600))
-        report.update(bodyZstd="on", generatorWorkers=4, steps=[row],
+        report.update(bodyZstd="default", generatorWorkers=4, steps=[row],
                       plan=[dict(profile="json", concurrency=32, seconds=3, warmup=16, rate=10000)])
         report["packetDelay"].update(mode=mode, oneWayMs=0, tcpDefaults=TCP_DEFAULTS_BY_MODE["wide"])
         result = packets.summary(tag, args, mode, report, {})
         self.assertEqual((result["arm"], result["wireToExitBytes"], result["uploadBodyBytes"]),
                          ("on", 500, 18 * 65536))
-        for change in (dict(bodyZstd="off"), dict(bodyZstd=None),
+        for change in (dict(bodyZstd="off"), dict(bodyZstd="on"), dict(bodyZstd=None),
                        dict(packetDelay=dict(report["packetDelay"], oneWayMs=100))):
             with self.assertRaises(RuntimeError):
                 packets.summary(tag, args, mode, dict(report, **change), {})

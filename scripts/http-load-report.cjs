@@ -1123,6 +1123,11 @@ function fleetRtt(source, input, profile, recoveryTest) {
   return rtt
 }
 
+// The data sockets that rotations may add: the relay's
+// `scheduled_rotations_preparing`, for a `max_devices` of `connected`.
+const replacementSlots = connected =>
+  Math.min(connected, Math.max(8, Math.min(256, Math.ceil(connected / 128))))
+
 function safeFleet(report, selector, recoveryTest) {
   const source = report && typeof report === 'object' && !Array.isArray(report) ? report : {}
   const {fleet:input, steps, plan, requestedSteps:required, requireRotation:rotation} = source
@@ -1158,7 +1163,7 @@ function safeFleet(report, selector, recoveryTest) {
           step.originAborted?.[exit] !== 0 || step.originRejected?.[exit] !== 0)) return null
   }
   const idle = connected - 2
-  const maxSockets = 2 * connected + Math.min(8, connected)
+  const maxSockets = 2 * connected + replacementSlots(connected)
   let ramp = null
   if (input.ramp !== undefined) {
     const r = input.ramp

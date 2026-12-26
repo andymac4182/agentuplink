@@ -41,6 +41,11 @@ const pathTimingHistogramHighest = 60_000_000;
 const pathTimingMaxDurationNs = BigInt(pathTimingHistogramHighest) * 1000n;
 const limit = (n, min, max) => Number.isSafeInteger(n) && min <= n && n <= max;
 
+// The data sockets that rotations may add: the relay's
+// `scheduled_rotations_preparing`, for a `max_devices` of `connected`.
+const replacementSlots = connected =>
+  Math.min(connected, Math.max(8, Math.min(256, Math.ceil(connected / 128))));
+
 function sessionsFailureCode(plan, { sampled }) {
   if (sampled.ready.min !== 1) return 'EXIT_NOT_READY';
   if (plan.expectedSessions === undefined) {
@@ -51,7 +56,7 @@ function sessionsFailureCode(plan, { sampled }) {
       sampled.sessionsOwnerWriteUnknown.max !== 0) return 'EXIT_NOT_READY';
 
   const lower = 2 * expected - (plan.fleetRecovery === true ? 1 : 0);
-  const upper = 2 * expected + Math.min(expected, 8);
+  const upper = 2 * expected + replacementSlots(expected);
   const validRange = (range, max) => limit(range?.min, lower, max) &&
     limit(range?.max, Math.max(2 * expected, range.min), max);
   // Older relays expose only deviceSockets. A reserved replacement can

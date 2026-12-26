@@ -18,8 +18,12 @@ TCP_LIMITS = {
 TCP_LIMIT_MODES = tuple(TCP_LIMITS)
 # The relay is far from both the caller and the exit. Delay each leg.
 TCP_LIMITS["far"] = TCP_LIMITS["wide"]
-# No added delay, with the same ceilings, for the compression comparison.
+# For the compression comparison: no added delay, and an exit just far enough
+# that the relay compresses for it. Both have the same ceilings.
 TCP_LIMITS["direct"] = TCP_LIMITS["wide"]
+TCP_LIMITS["close"] = TCP_LIMITS["wide"]
+ONE_WAY_MS = {"direct": 0, "close": 1}  # Every other link has 100.
+CALLER_MODES = ("far", "close")
 SUITES = (*SMOKE_LINKS, "post", "concurrency", "tcp", "tcp-limits", "wide", "edge", "rotate",
           "wide-rotate", "access", "loss", "h3", "h3-rotate", "far", "far-bulk", "far-cold",
           "far-rotate", "zstd", "zstd-smoke")
@@ -39,6 +43,8 @@ RAMP = ["--ramp-seconds", "10"]
 EARLY = ["--min-early-percent", "99"]
 Trial = tuple[str, list[str]]
 # Compression off and on (M6-C867). Calls in flight, warm-up, generators.
+# "On" is what an operator who sets nothing gets. Only the close link forces it,
+# so that it always measures the cost.
 ZSTD_SEED = 867
 ZSTD_CASES = {"small": (64, 32, 4), "json": (32, 16, 4), "json-1m": (8, 8, 4),
               "random": (32, 16, 4), "events": (16, 16, 1)}
@@ -71,17 +77,19 @@ def shuffled(items, *key):
 def zstd_groups(pairs, direct_seconds, far_seconds):
     groups = []
     for i in range(pairs):
-        for mode in shuffled(("direct", "far"), "link", i):
+        for mode in shuffled(("direct", "close", "far"), "link", i):
             trials = []
-            for case in shuffled(ZSTD_CASES, "case", i, mode):
+            cases = ("json", "json-1m", "random") if mode == "close" else ZSTD_CASES
+            for case in shuffled(cases, "case", i, mode):
                 width, warmup, generators = ZSTD_CASES[case]
                 seconds = far_seconds if mode == "far" else direct_seconds
                 args = SMALL + calls(case, width, seconds, warmup, 10000, generators)
                 # Off goes first in two or three of five pairs.
                 first = shuffled(("off", "on") * 3, "first", mode, case)[i]
                 for arm in (first, "on" if first == "off" else "off"):
+                    setting = "default" if arm == "on" and mode != "close" else arm
                     trials.append((f"zstd-{mode}-{case}-{i+1}-{arm}",
-                                   ["--tunnel-transport", "websocket", "--body-zstd", arm, *args]))
+                                   ["--tunnel-transport", "websocket", "--body-zstd", setting, *args]))
             groups.append((mode, trials))
     return groups
 

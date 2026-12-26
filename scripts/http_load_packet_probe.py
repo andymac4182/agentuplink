@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 
-from http_load_packet_plan import TCP_LIMITS
+from http_load_packet_plan import CALLER_MODES, ONE_WAY_MS, TCP_LIMITS
 
 PORT = 26318
 CALLER_PORT = PORT + 1
@@ -72,9 +72,9 @@ def check_tcp_defaults(mode, settings):
 
 def check_queue(options, mode, direction):
     delay = options.get("delay", {})
-    require(options.get("limit") == 16384 and abs(delay.get("delay", 0) - .1) < 1e-6
+    require(options.get("limit") == 16384 and abs(delay.get("delay", 0) - ONE_WAY_MS.get(mode, 100) / 1000) < 1e-6
             and delay.get("jitter", 0) == 0,
-            "Expected a 16,384 packet queue with fixed 100 ms delay")
+            "Expected a 16,384 packet queue with the fixed delay of this link")
     loss = options.get("loss-random", {}).get("loss", 0)
     require(abs(loss - (.001 if mode == "loss" else 0)) < 1e-6, "Incorrect random loss setting")
     expected = {"toRelay": 2_500_000, "toExit": 12_500_000} if mode == "access" else {}
@@ -115,7 +115,7 @@ def counters(mode):
     return stats
 
 
-def echo_samples(port, protocol, *, allow_loss, delayed=True):
+def echo_samples(port, protocol, *, allow_loss, one_way_ms=100):
     tcp = protocol == socket.SOCK_STREAM
     samples = []
     with socket.socket(type=protocol) as listener, socket.socket(type=protocol) as client:
@@ -151,7 +151,8 @@ def echo_samples(port, protocol, *, allow_loss, delayed=True):
                 if len(samples) == 3:
                     break
     observed = median(samples) if samples else 0
-    ok = 195 <= observed <= 260 if delayed and port in (PORT, CALLER_PORT) else 0 < observed < 20
+    trip = 2 * one_way_ms if port in (PORT, CALLER_PORT) else 0
+    ok = .975 * trip <= observed <= 1.3 * trip + 5 if trip else 0 < observed < 20
     require(len(samples) == 3 and ok, "Check the delayed and undelayed echo round trips")
     return samples
 
@@ -197,10 +198,10 @@ def calibrate(mode):
         check_tcp_defaults(mode, tcp_settings())
     timings = {}
     for port, path in ((PORT - 1, "Control"), (PORT, "Delayed"),
-                       *(((CALLER_PORT, "Caller"),) if mode == "far" else ())):
+                       *(((CALLER_PORT, "Caller"),) if mode in CALLER_MODES else ())):
         for kind, protocol in (("udp", socket.SOCK_DGRAM), ("tcp", socket.SOCK_STREAM)):
             timings[kind + path + "Ms"] = echo_samples(
-                port, protocol, allow_loss=mode == "loss" and port == PORT, delayed=mode != "direct")
+                port, protocol, allow_loss=mode == "loss" and port == PORT, one_way_ms=ONE_WAY_MS.get(mode, 100))
     time.sleep(.65)
     if mode == "access":
         timings["toRelayMbitSec"] = measure_rate(True, 20, 1250)

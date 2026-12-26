@@ -6413,9 +6413,12 @@ async fn start_relay(
         http_window_kib: harness.http_window_kib,
         http_open_reservations: false,
         http_window_large_pool: false,
+        http_wide_credit_mib: tunnel_relay::DEFAULT_HTTP_WIDE_CREDIT_MIB,
         http_open_profile: Default::default(),
         // As an operator who sets nothing gets it.
         http_body_zstd: tunnel_relay::RelayLimits::default().http_body_zstd,
+        // Except that every exit here is near.
+        http_body_zstd_min_rtt_ms: 0,
         rotation: harness.rotation_config(),
         cluster: Some(cluster_config),
         recovery: None,

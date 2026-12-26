@@ -135,8 +135,9 @@ def cli():
     p.add_argument("--tunnel-rtt-ms", type=int, default=0, help="add 0 to 350 ms round-trip to local exit sockets")
     p.add_argument("--ramp-seconds", type=int,
                    help="raise a timed --rate step to full speed over this many seconds")
-    p.add_argument("--body-zstd", choices=["off", "on"],
-                   help="turn compressed HTTP bodies off or on at the local relay and service, and check which was used")
+    p.add_argument("--body-zstd", choices=["off", "on", "default"],
+                   help="compressed HTTP bodies at the local relay and service: off, on at any distance, or as "
+                        "configured by default, and check which was used")
     p.add_argument("--caller-port", type=int,
                    help="fixed caller port beside --device-port, for a delayed network test")
     p.add_argument("--device-port", type=int,
@@ -1354,6 +1355,9 @@ def check_http_initial_response_windows(args, step):
                 for key, ceiling in HTTP_INITIAL_WINDOW_BUCKETS), error)
 
 
+DEVICE_PING_SECONDS = 10
+
+
 def check_body_zstd(args, step):
     """Prove from the relay's own counters that the asked setting was in use."""
     if args.body_zstd is None:
@@ -1368,7 +1372,12 @@ def check_body_zstd(args, step):
         if args.body_zstd == "off":
             require(not selected and not any(used.values()), "Compression was in use.")
             return
-        require(selected >= step["ok"] > 0 and not used["Failures"], "Compression was not agreed.")
+        near = families["Streams"]["near_exit"]
+        require(selected + near >= step["ok"] > 0 and not used["Failures"], "Compression was not agreed.")
+        if args.body_zstd == "default" and near:
+            require(not selected and not any(used.values()), "Compression was in use for a near exit.")
+            return
+        require(not near, "Compression skipped a near exit.")
         kind = BODY_KINDS.get(step["profile"])
         # Small tail pieces go plain, so ask for half the bytes, not all.
         raw = families["RawBytes"]
@@ -1785,7 +1794,9 @@ def _configure_http_windows(layout, ceiling, large_pool=False, profile=None):
 
 def configure_body_zstd(layout, enabled):
     """Set the relay and both service records. The exits keep their default, which is on."""
-    _apply_http_window_config(layout.root / "relay/relay.toml", {"http_body_zstd": enabled},
+    # Here "on" has to measure what compression costs, also with a near exit.
+    _apply_http_window_config(layout.root / "relay/relay.toml",
+                              {"http_body_zstd": enabled, "http_body_zstd_min_rtt_ms": 0},
                               section=None, label="relay")
     marker = 'http_forward_profile = "http-proxy-v1"\n'
     for path in (layout.records, layout.add_service):
@@ -1892,7 +1903,7 @@ def local(args, stages, report):
             if args.http_open_reservations:
                 _apply_http_window_config(layout.root / "relay/relay.toml", {"http_open_reservations": True},
                                           section=None, label="relay")
-            if args.body_zstd is not None:
+            if args.body_zstd in ("off", "on"):
                 configure_body_zstd(layout, args.body_zstd == "on")
             if args.interrupt_kib is not None:
                 with delayed_recovery(layout, profile, args.interrupt_kib, args.tunnel_rtt_ms) as (cut, delay):
@@ -1978,6 +1989,9 @@ def local_profile(args, stages, report, profile, layout, *, udp_stats=None):
         stack.start()
         if stack.fleet is not None:
             stack.fleet.connect()
+        if args.body_zstd == "default":
+            # The relay's first Ping tells it how far the exit is.
+            time.sleep(DEVICE_PING_SECONDS + 1)
         all_profiles = profile == "all"
         for stage in stages:
             if all_profiles or stage["profile"] == profile:

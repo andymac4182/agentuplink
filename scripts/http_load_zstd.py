@@ -16,15 +16,18 @@ EVENTS = {**SAME_BYTES, "eventP50Ms": ("max", 1.10), "eventP99Ms": ("max", 1.25)
 LIMITS = {
     "small": {"direct": {**SAME_BYTES, **SAME_SPEED, **SAME_CPU},
               "far": {**SAME_BYTES, **SAME_SPEED}},
-    "json": {"direct": {**SAVES, **FAST_LINK_COST}, "far": {**SAVES, **SAME_SPEED}},
-    "json-1m": {"direct": {**SAVES, **FAST_LINK_COST}, "far": {**SAVES, **SAME_SPEED}},
-    "random": {"direct": {**SAME_BYTES, **SAME_SPEED, **SAME_CPU}, "far": {**SAME_BYTES, **SAME_SPEED}},
+    "json": {"direct": {**SAME_BYTES, **SAME_SPEED, **SAME_CPU}, "close": {**SAVES, **FAST_LINK_COST},
+             "far": {**SAVES, **SAME_SPEED}},
+    "json-1m": {"direct": {**SAME_BYTES, **SAME_SPEED, **SAME_CPU}, "close": {**SAVES, **FAST_LINK_COST},
+                "far": {**SAVES, **SAME_SPEED}},
+    "random": {"direct": {**SAME_BYTES, **SAME_SPEED, **SAME_CPU}, "close": {**SAME_BYTES, **SAME_SPEED, **SAME_CPU},
+               "far": {**SAME_BYTES, **SAME_SPEED}},
     "events": {"direct": {**EVENTS, **SAME_CPU}, "far": EVENTS},
 }
 # Of five pairs, at least four within the limit pass and at most one fails.
 PAIRS, PASS_AT, FAIL_AT = 5, 4, 1
 
-LINKS = {"direct": "No added delay", "far": "200 ms on both legs"}
+LINKS = {"direct": "No added delay", "close": "2 ms on both legs", "far": "200 ms on both legs"}
 CASES = {"small": "256 B reply", "json": "JSON, 64 KiB each way", "json-1m": "JSON, 1 MiB each way",
          "random": "Random, 64 KiB each way", "events": "50 events of 160 B, 20 ms apart"}
 NAMES = {"wireToExit": "Wire bytes to exit, per call", "wireToRelay": "Wire bytes to relay, per call",
@@ -40,7 +43,7 @@ COUNTERS = {"RawBytes": ("compress", "expand"), "WireBytes": ("compress", "expan
             "Misses": ("little_saving", "over_ratio", "compressor_failed", "unexpected_frame"),
             "Untried": ("short_body", "compressed_type", "short_chunk"),
             "Failures": ("corrupt", "local", "header", "not_negotiated"),
-            "Streams": ("selected", "not_allowed", "session_off")}
+            "Streams": ("selected", "not_allowed", "session_off", "near_exit")}
 
 
 def number(value):
@@ -49,7 +52,7 @@ def number(value):
 
 def columns(name, args, step):
     """The extra summary.csv columns of one trial. A blank value was not measured."""
-    arm = args[args.index("--body-zstd") + 1]
+    arm = "off" if args[args.index("--body-zstd") + 1] == "off" else "on"
     metrics = step.get("metrics") or {}
     wire = step.get("wireBytes") or {}
     events = step.get("eventMs") or {}
