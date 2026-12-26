@@ -429,8 +429,12 @@ impl Shares {
             account,
             tunnel,
         };
-        // Named before the step that everyone else has to wait for.
-        let (wanted, room) = (request.place(), request.room());
+        // Named before the steps that everyone else has to wait for.
+        let wanted = request.place();
+        if let Some(place) = self.take(&wanted) {
+            return Some(place);
+        }
+        let room = request.room();
         let (grant, granted) = oneshot::channel();
         let (mut place, mut line) = (None, None);
         // One step, so that no place comes back between the look and the line.
