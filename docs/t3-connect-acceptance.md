@@ -264,7 +264,7 @@ programs built with the feature `short-limits`, which a release build refuses:
 cargo build --locked -p tunnel-relay -p tunnel-exit-node \
   --features tunnel-relay/short-limits,tunnel-exit-node/short-limits
 node scripts/t3-connect/accept.mjs ../t3code limits
-T3_CONNECT_TEST_HTTP_PROXY=1 node scripts/t3-connect/accept.mjs ../t3code limits
+T3_CONNECT_TEST_BYTE_STREAMS=1 node scripts/t3-connect/accept.mjs ../t3code limits
 ```
 
 A connection then lasts 90 seconds in place of 24 hours, a sign-in's token 2 minutes

@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use tunnel_http_forward::proxy;
 use url::Url;
 
@@ -61,11 +61,51 @@ pub struct TenantSettings {
     /// Serves another program's contract at the tenant's address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter: Option<AdapterSettings>,
-    /// Serve devices as `http-proxy-v1` services with these settings.  A
-    /// device takes them when it joins; one that cannot, and one that joined
-    /// before, gets a byte stream for each connection as without the table.
+    /// Whether devices are `http-proxy-v1` services, and with which settings.
+    /// Without the table the adapter says.  A device takes them when it
+    /// joins; one that cannot, and one that joined before, gets a byte stream
+    /// for each connection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub http_proxy: Option<proxy::Options>,
+    pub http_proxy: Option<HttpProxySettings>,
+    /// Whether the bodies of those services may be compressed between the
+    /// relay and the device.  They are unless this is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_body_zstd: Option<bool>,
+}
+
+/// `[http_proxy]`.  With settings it is written as they are, which is all that
+/// a relay from before `enabled` reads.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HttpProxySettings {
+    /// `enabled = false`, whatever else the table says: a byte stream for each
+    /// connection.
+    Off,
+    On(proxy::Options),
+}
+
+impl Serialize for HttpProxySettings {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Off => serde_json::json!({ "enabled": false }).serialize(serializer),
+            Self::On(options) => options.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for HttpProxySettings {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut table = serde_json::Map::deserialize(deserializer)?;
+        let enabled = table
+            .remove("enabled")
+            .map_or(Ok(true), serde_json::from_value)
+            .map_err(|_| D::Error::custom("http_proxy.enabled must be true or false"))?;
+        let options = serde_json::from_value(table.into()).map_err(D::Error::custom)?;
+        Ok(if enabled {
+            Self::On(options)
+        } else {
+            Self::Off
+        })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -290,7 +330,16 @@ impl TenantSettings {
                 return Err("[managed_devices] does nothing without an [adapter], whose apps prove which device they are on".into());
             }
         }
-        if let Some(options) = &self.http_proxy {
+        let proxied = match &self.http_proxy {
+            Some(HttpProxySettings::On(_)) => true,
+            Some(HttpProxySettings::Off) => false,
+            // It is the adapter's to say.
+            None => self.adapter.is_some(),
+        };
+        if self.http_body_zstd == Some(true) && !proxied {
+            return Err("http_body_zstd does nothing without [http_proxy]: a byte stream is never compressed".into());
+        }
+        if let Some(HttpProxySettings::On(options)) = &self.http_proxy {
             let checked = options.validate();
             checked.map_err(|error| format!("http_proxy: {error}"))?;
             if !options.pass_through {
@@ -483,8 +532,15 @@ email_domains = ["@corp.example"]
             ))
         };
         let settings = read("[http_proxy]\npass_through = true\nwebsockets = true\n").unwrap();
-        let options = settings.http_proxy.clone().unwrap();
+        let Some(HttpProxySettings::On(options)) = &settings.http_proxy else {
+            panic!("they are services");
+        };
         assert!(options.pass_through && options.websockets);
+        // What a relay from before the switch reads.
+        assert_eq!(
+            serde_json::to_value(&settings).unwrap()["http_proxy"],
+            serde_json::to_value(options).unwrap()
+        );
         let json = serde_json::to_value(&settings).unwrap();
         assert_eq!(
             serde_json::from_value::<TenantSettings>(json).unwrap(),
@@ -493,7 +549,43 @@ email_domains = ["@corp.example"]
         // An older relay can read what a tenant without the table is.
         let without = serde_json::to_value(read("").unwrap()).unwrap();
         assert!(without.get("http_proxy").is_none());
+        // One line turns it off, whatever stands beside it.
+        for off in ["enabled = false", "enabled = false\nwebsockets = true"] {
+            let settings = read(&format!("[http_proxy]\n{off}\n")).unwrap();
+            assert_eq!(settings.http_proxy, Some(HttpProxySettings::Off));
+            let json = serde_json::to_value(&settings).unwrap();
+            assert_eq!(json["http_proxy"], serde_json::json!({ "enabled": false }));
+            assert_eq!(
+                serde_json::from_value::<TenantSettings>(json).unwrap(),
+                settings
+            );
+        }
+        let on = read("[http_proxy]\nenabled = true\npass_through = true\nwebsockets = true\n");
+        assert_eq!(on.unwrap(), settings);
+        assert!(without.get("http_body_zstd").is_none());
+        for on in [true, false] {
+            let with = |table: &str| {
+                TenantSettings::parse(&format!(
+                    "label = \"home\"\nname = \"Home\"\nhttp_body_zstd = {on}\n[passkeys]\n{table}"
+                ))
+            };
+            let settings = with("[http_proxy]\npass_through = true\n").unwrap();
+            assert_eq!(settings.http_body_zstd, Some(on));
+            assert!(with("[adapter]\nkind = \"any\"\n").is_ok());
+            for streams in [
+                "",
+                "[http_proxy]\nenabled = false\n[adapter]\nkind = \"any\"\n",
+            ] {
+                assert_eq!(
+                    with(streams).is_err(),
+                    on,
+                    "a byte stream is never compressed"
+                );
+            }
+        }
         for wrong in [
+            "[http_proxy]\nenabled = \"no\"\n",
+            "[http_proxy]\nenabled = false\nupstream = \"http://127.0.0.1\"\n",
             "[http_proxy]\n",
             "[http_proxy]\nwebsockets = true\n",
             "[http_proxy]\npass_through = true\ntimeout_seconds = 0\n",
