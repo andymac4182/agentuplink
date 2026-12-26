@@ -4357,7 +4357,10 @@ impl DeviceSession {
     /// preparing rotation, unflushed frame, open handshake, armed deadline
     /// or uncertain owner always takes the full ordered path below.
     fn only_authority_due(&self, now: Instant) -> bool {
-        self.only_authority_or_rotation_due() && !self.rotation_is_due(now)
+        self.only_authority_or_rotation_due()
+            && !self.rotation_is_due(now)
+            && self.rotation_deferred_since.is_none()
+            && self.rotation_unready_since.is_none()
     }
 
     fn rotation_is_due(&self, now: Instant) -> bool {
@@ -4391,8 +4394,6 @@ impl DeviceSession {
             && self.owner_fencing.is_settled()
             && !self.lease_maintenance.is_outcome_unknown()
             && self.pending.is_empty()
-            && self.rotation_deferred_since.is_none()
-            && self.rotation_unready_since.is_none()
             && self.freeze_timing.is_idle()
             && self.rotation.as_ref().is_none_or(|rotation| {
                 rotation.state.phase() == RotationPhase::Active
@@ -4401,6 +4402,19 @@ impl DeviceSession {
                     && rotation.barrier_rx.is_none()
                     && rotation.recovery.is_none()
                     && rotation.candidate.is_none()
+            })
+    }
+
+    /// Whether a data connection is just being replaced by the next one, and
+    /// nothing else is out of the ordinary. Such a session can't be held, and
+    /// a check of it without an answer is asked again.
+    fn rotation_is_under_way(&self) -> bool {
+        !self.closed
+            && self.owner_fencing.is_settled()
+            && self.pending.is_empty()
+            && self.rotation.as_ref().is_some_and(|rotation| {
+                rotation.recovery.is_none()
+                    && (rotation.attempt.is_some() || rotation.pending_ticket.is_some())
             })
     }
 
@@ -5433,7 +5447,7 @@ enum Command {
     CatalogTicketResolved {
         key: SessionKey,
         attempt: RotationAttemptIdentity,
-        result: Result<AttachmentTicket, String>,
+        result: Result<AttachmentTicket, CatalogError>,
     },
     ChallengeAuthorized {
         key: SessionKey,
@@ -13384,6 +13398,10 @@ impl RelayActor {
         self.scheduled_rotation_refill.take_wake();
         let now = Instant::now();
         let mut failed = Vec::new();
+        if self.device_watch.is_silent(now) {
+            // No ticket could be issued. They stay due.
+            self.scheduled_rotation_refill.stop_episode();
+        }
         while let Some(entry) = self
             .scheduled_rotation_refill
             .pop_if_slot(self.rotation_slots())
@@ -13401,6 +13419,10 @@ impl RelayActor {
             if session.key != entry.key
                 || !session.profile.supports_rotation()
                 || session.data_tx().is_none()
+                || session
+                    .lease_maintenance
+                    .identity_recheck_deadline()
+                    .is_some()
                 || rotation.state.phase() != RotationPhase::Active
                 || current_due_at != entry.due_at
                 || now < current_due_at
@@ -13714,8 +13736,7 @@ impl RelayActor {
                     binding_digest,
                     expires_at,
                 })
-                .await
-                .map_err(|error| error.to_string());
+                .await;
             send_background_command(
                 &cancel,
                 &command_tx,
@@ -13921,11 +13942,34 @@ impl RelayActor {
     /// across the Redis await.  The prepare message and local expected
     /// binding are published together, so no candidate can be admitted with a
     /// ticket whose authoritative record has not been created.
+    /// Redis gave no answer about the ticket of a scheduled rotation, which
+    /// the exit has not heard of (M6-C906). The data connection it would have
+    /// replaced still works, so only the attempt ends, and the next one starts
+    /// after an interval. A ticket that Redis did write is never published.
+    fn retire_rotation_without_ticket(&mut self, key: &SessionKey) -> bool {
+        let mut retired = false;
+        let _ = self.with_rotation_mut(key, |session, rotation| {
+            retired = Self::retire_unpublished_attempt(session, rotation, monotonic_millis());
+            Ok::<(), tunnel_protocol::rotation::RotationError>(())
+        });
+        if retired {
+            self.scheduled_rotation_refill
+                .reconcile_preparing(key, false, self.rotation_slots());
+            tracing::info!(
+                device_id = %key.device_id,
+                session_id = %key.session_id,
+                epoch = key.epoch,
+                phase = "rotation_without_ticket_retired",
+            );
+        }
+        retired
+    }
+
     async fn finish_catalog_ticket(
         &mut self,
         key: &SessionKey,
         attempt: &RotationAttemptIdentity,
-        result: Result<AttachmentTicket, String>,
+        result: Result<AttachmentTicket, CatalogError>,
     ) {
         let Some(pending) = self
             .session_for(key)
@@ -13982,6 +14026,14 @@ impl RelayActor {
         }
         let ticket = match result {
             Ok(ticket) => ticket,
+            Err(error)
+                if (error.is_no_answer()
+                    || matches!(error, CatalogError::WriteOutcomeUnknown(_)))
+                    && pending.reply_to.is_empty()
+                    && self.retire_rotation_without_ticket(key) =>
+            {
+                return;
+            }
             Err(_) => {
                 self.close_session(key, "ATTACHMENT_TICKET_UNAVAILABLE")
                     .await;
@@ -17491,8 +17543,7 @@ impl RelayActor {
                         binding_digest,
                         expires_at,
                     })
-                    .await
-                    .map_err(|error| error.to_string());
+                    .await;
                 send_background_command(
                     &cancel,
                     &command_tx,
@@ -21946,7 +21997,11 @@ impl RelayActor {
             // its own candidate, or while enough rotations are still
             // preparing.  The session stays due, so a later tick starts it;
             // nothing is skipped.
-            if !held && let Some(due_at) = self.scheduled_rotation_candidate(key, rotation_due_at) {
+            // The same goes while Redis is silent, which could give no ticket.
+            if !held
+                && !self.device_watch.is_silent(now)
+                && let Some(due_at) = self.scheduled_rotation_candidate(key, rotation_due_at)
+            {
                 due_rotations.push((due_at, key.clone()));
             }
             self.expire_pending_echoes(key);
@@ -22646,6 +22701,23 @@ impl RelayActor {
                     // authorized (task row M6-C31 review).  An owner fence
                     // with a still-authorized identity stays OWNER_FENCED.
                     close_reason = Some("AUTHORIZATION_REVOKED");
+                }
+                // Its rotation goes on, and the next tick asks again, as
+                // long as the lease lasts (M6-C906). Nothing new gets in
+                // without Redis, and the first answer ends a revoked one.
+                // As for a hold, streams need a relay that notices silence.
+                Some(Err(error))
+                    if error.operation == MaintenanceAuthorityOperation::ResolveDevice
+                        && error.category.is_silence()
+                        && close_reason.is_none()
+                        && session.rotation_is_under_way()
+                        && (session.streams.is_empty() || device_watch.notices_silence())
+                        && session.last_lease_renewal.elapsed() < lease
+                        && session.identity.expires_at > Utc::now() =>
+                {
+                    session.settled.unsettle();
+                    identity_lookup_timeout =
+                        Some(error.category == MaintenanceAuthorityCategory::Timeout);
                 }
                 Some(Err(error)) => {
                     if error.operation == MaintenanceAuthorityOperation::ResolveDevice {
@@ -34357,7 +34429,11 @@ mod stream_identity_tests {
             expires_at: Utc::now() + chrono::Duration::seconds(5),
         };
         actor
-            .finish_catalog_ticket(&key, &attempt, Err("late canceled error".to_owned()))
+            .finish_catalog_ticket(
+                &key,
+                &attempt,
+                Err(CatalogError::Conflict("late canceled error")),
+            )
             .await;
         actor
             .finish_catalog_ticket(&key, &attempt, Ok(stale_ticket))
@@ -34488,7 +34564,11 @@ mod stream_identity_tests {
             expires_at: Utc::now() + chrono::Duration::seconds(5),
         };
         actor
-            .finish_catalog_ticket(&key, &attempt, Err("late queued-prepare error".to_owned()))
+            .finish_catalog_ticket(
+                &key,
+                &attempt,
+                Err(CatalogError::Conflict("late queued-prepare error")),
+            )
             .await;
         actor
             .finish_catalog_ticket(&key, &attempt, Ok(stale_ticket))

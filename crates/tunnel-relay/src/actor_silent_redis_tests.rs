@@ -63,11 +63,8 @@ impl HttpFixture {
             .await;
     }
 
-    /// Of a session that rotates every ten seconds, with no attempt under way.
-    fn idle_rotation(&self) -> crate::actor::RotationRuntime {
-        use crate::actor::RotationAttemptIdentity;
-        use tunnel_protocol::rotation::RotationConfig;
-        let attempt = RotationAttemptIdentity::new(
+    fn next_attempt(&self) -> crate::actor::RotationAttemptIdentity {
+        crate::actor::RotationAttemptIdentity::new(
             self.key.session_id.clone(),
             self.key.epoch,
             "owner",
@@ -76,7 +73,13 @@ impl HttpFixture {
             GENERATION + 1,
             self.carrier.connection_id.clone(),
             "next",
-        );
+        )
+    }
+
+    /// Of a session that rotates every ten seconds, with no attempt under way.
+    fn idle_rotation(&self) -> crate::actor::RotationRuntime {
+        use tunnel_protocol::rotation::RotationConfig;
+        let attempt = self.next_attempt();
         let config = RotationConfig::new(10_000, 2_000, 5_000).expect("a policy");
         let mut rotation = super::super::stream_identity_tests::test_rotation_runtime_with_config(
             0, attempt, 100, config,
@@ -301,5 +304,66 @@ async fn a_rotation_that_falls_due_waits_for_the_end_of_the_hold() {
             let session = fixture.actor.session_for(&fixture.key).unwrap();
             assert!(session.rotation.as_ref().unwrap().attempt.is_none());
         }
+    }
+}
+
+/// A data connection is just being replaced when the check gets no answer.
+/// The session goes on and is asked again: until its lease ends, or, with
+/// streams, only where the relay notices silence. Between rotations it is
+/// held.
+#[tokio::test]
+async fn a_session_in_the_middle_of_a_rotation_is_asked_again() {
+    for (streams, number, left, stays) in [
+        (0, true, SECOND, true),
+        (0, false, SECOND, true),
+        (1, true, SECOND, true),
+        (1, false, SECOND, false),
+        (0, true, StdDuration::ZERO, false),
+    ] {
+        let case = format!("{streams} streams, number {number}, {left:?} left");
+        let mut fixture = HttpFixture::new(streams).await;
+        if number {
+            fixture.redis_answered(SECOND * 2);
+        }
+        let mut rotation = fixture.idle_rotation();
+        rotation.attempt = Some(fixture.next_attempt());
+        let margin = crate::actor::OWNER_LEASE_SAFETY_MARGIN;
+        let age = fixture.actor.options.owner_lease - margin - left;
+        let session = fixture.actor.session_mut(&fixture.key).unwrap();
+        session.last_lease_renewal = ago(age);
+        session.rotation = Some(rotation);
+        fixture.check_is_unanswered().await;
+        assert_eq!(fixture.actor.sessions.len(), usize::from(stays), "{case}");
+        if !stays {
+            assert_eq!(fixture.last_reason(), Some(AUTHORITY_UNAVAILABLE));
+            continue;
+        }
+        assert!(fixture.held_until().is_none(), "{case}");
+        let (now, wall) = (Instant::now(), Utc::now());
+        let session = fixture.actor.session_for(&fixture.key).unwrap();
+        assert!(!session.lease_maintenance.is_in_flight());
+        let watch = &fixture.actor.device_watch;
+        assert!(!watch.is_settled(&session.settled, now, wall));
+
+        let session = fixture.actor.session_mut(&fixture.key).unwrap();
+        session.rotation.as_mut().unwrap().attempt = None;
+        fixture.check_is_unanswered().await;
+        assert!(fixture.held_until().is_some(), "{case}");
+    }
+}
+
+/// A rotation that waits for its turn, or for a relay that takes it, has not
+/// begun: the session is held like any other.
+#[tokio::test]
+async fn a_rotation_that_was_put_off_lets_its_session_be_held() {
+    for unready in [false, true] {
+        let mut fixture = HttpFixture::new(0).await;
+        let rotation = fixture.idle_rotation();
+        let session = fixture.actor.session_mut(&fixture.key).unwrap();
+        session.rotation = Some(rotation);
+        session.rotation_deferred_since = Some(Instant::now());
+        session.rotation_unready_since = unready.then(Instant::now);
+        fixture.check_is_unanswered().await;
+        assert!(fixture.held_until().is_some());
     }
 }
