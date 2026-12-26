@@ -23,7 +23,7 @@ pub type Outcome<T = ()> = Result<T, String>;
 
 const USAGE: &str = "exit_groups [--relays 3] [--exits 3 (the nth at relay n mod relays)] \
 [--transport websocket|masque|masque-h2] [--peer-delay-us 0] [--redis-delay-us 0] (each one way) \
-[--relay-settings TOML] [--websockets 1] \
+[--relay-settings TOML] [--websockets 1] [--services 1] \
 [--binaries target/release] \
 [--old 0 --old-binaries target/release] (the first relays, without those settings) \
 [--directory NEW_DIRECTORY] --cases \"CASE;CASE\"
@@ -36,6 +36,8 @@ A case is name=value pairs with commas between them:
   up=0 down=256               bytes of the bodies
   seconds=5
   ms=5 or ms=5:5:50           what each exit's service works on a call
+  other=50                    the same for the exits' other service, which every
+                              second call is to, with --services 2
   places=0 or places=8:8:8    how many calls it works on at once, 0 for any
   fault=-:error:closes:silent how it fails
   patience=20                 seconds that a caller waits for an answer
@@ -58,6 +60,7 @@ pub struct Options {
     peer_delay: Duration,
     redis_delay: Duration,
     websockets: bool,
+    services: usize,
     group: Uuid,
     cases: Vec<BTreeMap<String, String>>,
 }
@@ -102,6 +105,7 @@ impl Options {
             peer_delay: Duration::from_micros(number(take("--peer-delay-us", "0"))? as u64),
             redis_delay: Duration::from_micros(number(take("--redis-delay-us", "0"))? as u64),
             websockets: take("--websockets", "0") != "0",
+            services: if take("--services", "1") == "2" { 2 } else { 1 },
             group: Uuid::new_v4(),
         };
         if given.is_empty() && options.relays > 0 && options.exits > 0 && !options.cases.is_empty()
@@ -265,10 +269,28 @@ pub async fn run() -> Outcome {
     for number in 0..options.exits {
         origins.push(Origin::start(number).await?);
     }
+    let mut others = Vec::new();
+    for number in 0..if options.services > 1 {
+        options.exits
+    } else {
+        0
+    } {
+        others.push(Origin::start(number).await?);
+    }
     let ports: Vec<_> = origins.iter().map(|it| it.port).collect();
+    let more: Vec<_> = others.iter().map(|it| it.port).collect();
     // The nth exit connects straight to relay n mod relays, and stays there.
     let devices: Vec<_> = group.relays.iter().map(|it| it.device.port()).collect();
-    let exits = exits::register(&shared, &group, &options, &ports, &devices, options.exits).await?;
+    let exits = exits::register(
+        &shared,
+        &group,
+        &options,
+        &ports,
+        &more,
+        &devices,
+        options.exits,
+    )
+    .await?;
     let stops: Vec<_> = exits.iter().map(|_| CancellationToken::new()).collect();
     for (exit, stop) in exits.iter().zip(&stops) {
         tokio::spawn(Arc::clone(exit).run(start, stop.clone()));
@@ -291,6 +313,7 @@ pub async fn run() -> Outcome {
             options: &options,
             case,
             origins: &origins,
+            others: &others,
             exits: &exits,
             stops: &stops,
             tls: tls.clone(),
@@ -350,6 +373,7 @@ struct Case<'a> {
     options: &'a Options,
     case: &'a BTreeMap<String, String>,
     origins: &'a [Arc<Origin>],
+    others: &'a [Arc<Origin>],
     exits: &'a [Arc<Exit>],
     stops: &'a [CancellationToken],
     tls: Arc<rustls::ClientConfig>,
@@ -426,6 +450,19 @@ impl Case<'_> {
             });
             origin.most.store(0, Relaxed);
         }
+        for (n, (origin, ms)) in self
+            .others
+            .iter()
+            .zip(self.each("other", "0", count))
+            .enumerate()
+        {
+            let ms: f64 = ms.parse().map_err(|_| bad("other"))?;
+            origin.behave(Manner {
+                micros: (ms * 1_000.0) as u64,
+                width: places[n].parse().map_err(|_| bad("places"))?,
+                fault: Fault::None,
+            });
+        }
         let ask = Ask {
             to: match self.get("to", "group") {
                 "group" => To::Group,
@@ -453,6 +490,7 @@ impl Case<'_> {
             relays: self.options.relays,
             group: self.options.group,
             service: group.service,
+            other: (!self.others.is_empty()).then_some(group.other),
             token: group.token.clone(),
             tls: self.tls.clone(),
             samples,
@@ -612,6 +650,12 @@ impl Case<'_> {
             "calls": calls.len(), "good": good.len(), "failed": failed,
             "per_second": round(good.len() as f64 / seconds as f64),
             "ms": spread(good.iter().map(|it| it.micros).collect()),
+            "ms_of_other": spread(
+                good.iter().filter(|it| it.other).map(|it| it.micros).collect(),
+            ),
+            "ms_of_first": spread(
+                good.iter().filter(|it| !it.other).map(|it| it.micros).collect(),
+            ),
             "crossed": round(crossed.len() as f64 / (crossed.len() + stayed.len()).max(1) as f64),
             "ms_stayed": spread(stayed), "ms_crossed": spread(crossed),
             "at_exits": at_exits,

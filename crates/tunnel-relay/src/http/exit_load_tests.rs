@@ -565,3 +565,57 @@ async fn only_calls_of_the_proxy_are_watched() {
     let call = admission.try_call(behind(HERE)).await.unwrap();
     assert!(call.watch.is_some() && call._session.is_none());
 }
+
+/// The service here works on one call at a time. Once that has shown, a call
+/// does not wait behind a single one while another exit has none.
+#[tokio::test(start_paused = true)]
+async fn one_call_is_enough_to_leave_an_exit_where_the_next_is_known_to_wait() {
+    let mut relay = Relay::new(64, &[HERE, THERE]);
+    let _ = relay.order();
+    relay.answered(THERE, 21 * MS, false).await;
+    relay.answered(HERE, 20 * MS, false).await;
+    let first = relay.to(HERE);
+    relay.told(THERE, 0);
+    assert_eq!(relay.mostly(), HERE, "it is not known that the next waits");
+    let second = relay.to(HERE);
+    advance(20 * MS).await;
+    first.answered(false);
+    advance(20 * MS).await;
+    second.answered(false);
+    assert_eq!(relay.first(), HERE, "an exit without a call comes first");
+    let _held = relay.to(HERE);
+    assert_eq!(relay.mostly(), THERE);
+    // Not for an exit that has one too, or takes longer than the wait.
+    relay.told(THERE, 1);
+    assert_eq!(relay.mostly(), HERE);
+    let mut relay = Relay::new(64, &[HERE, THERE]);
+    let _ = relay.order();
+    relay.answered(THERE, 45 * MS, false).await;
+    relay.answered(HERE, 20 * MS, false).await;
+    let two = relay.many(HERE, 2);
+    advance(20 * MS).await;
+    two[0].answered(false);
+    advance(20 * MS).await;
+    two[1].answered(false);
+    relay.told(THERE, 0);
+    let _held = relay.to(HERE);
+    assert_eq!(relay.mostly(), HERE);
+}
+
+/// One long call beside another says little, and two short ones correct it.
+#[tokio::test(start_paused = true)]
+async fn a_long_call_is_not_taken_for_a_queue_for_long() {
+    let mut relay = Relay::new(64, &[HERE, THERE]);
+    let _ = relay.order();
+    relay.answered(THERE, 20 * MS, false).await;
+    relay.answered(HERE, 20 * MS, false).await;
+    let two = relay.many(HERE, 2);
+    advance(90 * MS).await;
+    two.iter().for_each(|call| call.answered(false));
+    relay.told(THERE, 0);
+    let two = relay.many(HERE, 2);
+    advance(20 * MS).await;
+    two.iter().for_each(|call| call.answered(false));
+    let _held = relay.to(HERE);
+    assert_eq!(relay.mostly(), HERE);
+}

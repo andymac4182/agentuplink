@@ -48,6 +48,8 @@ pub struct Group {
     pub tenant: Uuid,
     pub caller: Uuid,
     pub service: Uuid,
+    /// What the exits also serve with `--services 2`.
+    pub other: Uuid,
     pub token: String,
     directory: PathBuf,
     redis: Child,
@@ -195,6 +197,7 @@ impl Group {
             tenant,
             caller,
             service,
+            other: Uuid::new_v4(),
             token,
             redis,
             redis_port,

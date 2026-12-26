@@ -25,7 +25,7 @@ use uuid::Uuid;
 use super::OwnerScope;
 
 /// Fewer unanswered calls than this are no reason to leave this relay, unless
-/// they fill half of what its exit may run.
+/// they fill half of what its exit may run or calls have been seen to wait.
 const DEEP: u32 = 3;
 /// How long news of an exit elsewhere counts, and the least silence with
 /// calls unanswered that makes an exit look dead. An owner's lease is always
@@ -99,10 +99,11 @@ pub(crate) struct ExitLoad {
     /// The quickest of them lately, which is what a call takes that waits for
     /// no other.
     quickest: AtomicU32,
-    /// What a call takes that began beside at most two others.
+    /// What a call takes that began beside no other, or that was as quick.
     alone: AtomicU32,
     /// How many calls the exit runs side by side before they wait for each
-    /// other, as far as their times have shown, in parts of a call.
+    /// other, as far as their times have shown, in parts of a call. 0 before
+    /// one that began beside another has shown anything.
     fits: AtomicU32,
     /// The share of calls that failed lately, of [`WHOLE`].
     failing: AtomicU32,
@@ -212,30 +213,31 @@ impl ExitLoad {
     }
 
     /// Learn from a call that began as the `depth`th how many fit side by
-    /// side. One that took no longer than usual shows that so many do. One
-    /// that did take longer may have waited, or be a long one: only several
-    /// of them bring the number down.
+    /// side. One that took no longer than a lone one shows that so many do.
+    /// One that did take longer may have waited, or be a long one: only
+    /// several of them bring the number down.
     fn learn(&self, depth: u32, took: u32) {
-        if depth <= DEEP {
-            let _ = self.alone.try_update(Relaxed, Relaxed, |old| {
-                Some(match old {
-                    0 => took,
-                    old => old - old / 10 + took / 10,
-                })
-            });
-        }
-        let usual = self.alone.load(Relaxed);
-        if usual == 0 {
+        let _ = self.alone.try_update(Relaxed, Relaxed, |old| {
+            // Without lone calls, the quick ones are the nearest to them.
+            match old {
+                0 => Some(took),
+                old if depth <= 1 || took < old => Some(old - old / 10 + took / 10),
+                _ => None,
+            }
+        });
+        if depth <= 1 {
             return;
         }
+        let usual = self.alone.load(Relaxed);
         let depth = depth.saturating_mul(PART);
         if took <= usual.saturating_add(usual / 2) {
             self.fits.fetch_max(depth, Relaxed);
             return;
         }
         let less = depth - PART;
-        let _ = self.fits.try_update(Relaxed, Relaxed, |fits| {
-            (fits > less).then(|| fits - (fits - less).div_ceil(4))
+        let _ = self.fits.try_update(Relaxed, Relaxed, |fits| match fits {
+            0 => Some(less),
+            fits => (fits > less).then(|| fits - (fits - less).div_ceil(4)),
         });
     }
 
@@ -641,19 +643,35 @@ impl Loads {
 }
 
 /// Whether a call should leave this relay's exit for the other one. This one
-/// must have no place left, or have at least two unanswered calls more than
-/// the other and be likely to let this call wait: it has more than have been
-/// seen to fit side by side, or they fill half of its places. And that wait
-/// must cost more than the other exit takes when nothing waits there. No wait
-/// is needed for one that lately answers in less than half the time. `more`
-/// lets the call find out whether a few more fit.
+/// must have no place left, or have more unanswered calls than the other and
+/// be likely to let this call wait: it has as many as have been seen to fit
+/// side by side, or they fill half of its places. And that wait must cost more
+/// than the other exit takes when nothing waits there. No wait is needed for
+/// one that lately answers in less than half the time. Fewer than `DEEP` calls
+/// here, or only one more than there, count only once calls here have been
+/// seen to wait. `more` lets the call find out whether a few more fit.
 fn overloaded(here: &View, there: &View, places: u32, more: bool) -> bool {
     if here.full || there.full {
         return !there.full;
     }
-    let deep = DEEP.min(places / 2).max(1);
-    if here.unanswered < deep || here.unanswered <= there.unanswered.saturating_add(1) {
+    if here.unanswered <= there.unanswered {
         return false;
+    }
+    let all = here.unanswered.saturating_mul(PART);
+    // Whether a wait behind this many, in parts, costs more than going.
+    let dearer = |fits: u32, waiting: u32| {
+        let here = here.quickest.saturating_mul(u64::from(waiting));
+        there.quickest.saturating_mul(u64::from(fits)) < here
+    };
+    let deep = DEEP.min(places / 2).max(1);
+    if here.unanswered < deep || here.unanswered == there.unanswered + 1 {
+        let (fits, half) = (here.fits, PART / 2);
+        return !more
+            && fits > 0
+            && here.first_byte.is_some()
+            && all.saturating_add(half) > fits
+            && (there.first_byte.is_none()
+                || dearer(fits, fits.saturating_add(all).saturating_sub(half)));
     }
     let (Some(_), Some(other)) = (here.first_byte, there.first_byte) else {
         return true;
@@ -661,13 +679,10 @@ fn overloaded(here: &View, there: &View, places: u32, more: bool) -> bool {
     if here.open >= places / 2 || other.saturating_mul(2) < here.quickest {
         return true;
     }
-    let (fits, all) = (here.fits.max(PART), here.unanswered.saturating_mul(PART));
+    let fits = here.fits.max(PART);
     let slack = if more { PART + fits / 8 } else { 0 };
     let waits = all.saturating_add(PART) > fits.saturating_add(slack);
-    let takes = here
-        .quickest
-        .saturating_mul(u64::from(fits.saturating_add(all)));
-    waits && there.quickest.saturating_mul(u64::from(fits)) < takes
+    waits && dearer(fits, fits.saturating_add(all))
 }
 
 /// The call finds out about an exit, see [`Loads::order`].

@@ -272,6 +272,7 @@ pub fn config(
     ca: &std::path::Path,
     transport: &str,
     origin: u16,
+    other: Option<(Uuid, u16)>,
     port: u16,
     proxy_options: tunnel_http_forward::proxy::Options,
 ) -> Outcome<ConnectConfig> {
@@ -292,21 +293,22 @@ pub fn config(
             },
             ..Default::default()
         },
-        exports: [(
-            service.to_string(),
-            LocalExport {
-                kind: LocalExportKind::HttpForward,
-                proxy: Some(HttpProxyConfig {
-                    upstream: format!("http://127.0.0.1:{origin}"),
-                    host_header: Some(format!("{device}.invalid")),
-                    options: proxy_options,
+        exports: std::iter::once((service, origin))
+            .chain(other)
+            .map(|(service, origin)| {
+                let export = LocalExport {
+                    kind: LocalExportKind::HttpForward,
+                    proxy: Some(HttpProxyConfig {
+                        upstream: format!("http://127.0.0.1:{origin}"),
+                        host_header: Some(format!("{device}.invalid")),
+                        options: proxy_options.clone(),
+                        ..Default::default()
+                    }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            },
-        )]
-        .into_iter()
-        .collect(),
+                };
+                (service.to_string(), export)
+            })
+            .collect(),
         ..Default::default()
     };
     config
@@ -322,6 +324,7 @@ pub async fn register(
     group: &Group,
     options: &Options,
     origins: &[u16],
+    others: &[u16],
     ports: &[u16],
     count: usize,
 ) -> Outcome<Vec<Arc<Exit>>> {
@@ -340,6 +343,7 @@ pub async fn register(
                         &directory,
                         &ca,
                         origins[n % origins.len()],
+                        others.get(n).map(|port| (group.other, *port)),
                         ports[n % ports.len()],
                     )
                 })
@@ -376,6 +380,22 @@ pub async fn register(
                 .add_fleet_fixture_page(&user, &identity, &membership, &rows)
                 .await
                 .map_err(|error| format!("registering exits: {error}"))?;
+            for (_, _, service, grant) in rows.iter().filter(|_| !others.is_empty()) {
+                let (service_id, group) = (group.other, &group);
+                let service = ServiceSpec {
+                    service_id,
+                    ..service.clone()
+                };
+                let grant = GrantSpec {
+                    service_id,
+                    ..grant.clone()
+                };
+                let failed = |error| format!("registering another service: {error}");
+                group.catalog.add_service(&service).await.map_err(failed)?;
+                tunnel_catalog::Catalog::upsert_grant(&*group.catalog, &grant)
+                    .await
+                    .map_err(failed)?;
+            }
             Ok::<_, String>(exits)
         }
     });
@@ -392,6 +412,7 @@ fn record(
     directory: &std::path::Path,
     ca: &std::path::Path,
     origin: u16,
+    other: Option<(Uuid, u16)>,
     port: u16,
 ) -> Outcome<(Row, Arc<Exit>)> {
     let device = Uuid::new_v4();
@@ -415,6 +436,7 @@ fn record(
         ca,
         &options.transport,
         origin,
+        other,
         port,
         options.proxy_options(),
     )?;
