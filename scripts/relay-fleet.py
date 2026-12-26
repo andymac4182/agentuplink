@@ -94,6 +94,13 @@ def usage(pid):
     }
 
 
+def listens(port):
+    with contextlib.suppress(OSError):
+        socket.create_connection(("127.0.0.1", port), 1).close()
+        return True
+    return False
+
+
 async def far_away(port, target, seconds):
     """Pass bytes on between the relay and Redis, each after half of `seconds`."""
     loop = asyncio.get_running_loop()
@@ -175,8 +182,13 @@ class Fleet:
             assert text.count(f"localhost:{near}/") == 1
             config.write_text(text.replace(f"localhost:{near}/", f"localhost:{port}/"))
             self.far_command = [sys.executable, __file__, "--far-away", port, near, self.options.redis_ms / 1000]
-            self.far = self.spawn("far-redis", self.far_command)
+            self.reach_redis()
         self.start_relay()
+
+    def reach_redis(self):
+        """Start what stands between the relay and Redis, and wait until it listens."""
+        self.far = self.spawn("far-redis", self.far_command)
+        self.until(lambda: listens(self.far_command[3]), 10, "way to Redis")
 
     def redis_command(self, *words):
         """One command on a connection of its own, without a client library."""
@@ -238,14 +250,7 @@ class Fleet:
         self.relay = self.spawn("relay", [self.options.relay, "serve", "--config", self.directory / "relay.toml"],
                                 env=environment, preexec_fn=lambda: os.sched_setaffinity(0, cores))
         port = json.loads((self.directory / "fleet.json").read_text())["public_port"]
-
-        def listening():
-            with contextlib.suppress(OSError):
-                socket.create_connection(("127.0.0.1", port), 1).close()
-                return True
-            return False
-
-        self.until(listening, 60, "relay")
+        self.until(lambda: listens(port), 60, "relay")
         return time.monotonic() - started
 
     def counts(self):
@@ -518,7 +523,7 @@ return 'done'
         time.sleep(0.5)
         more = self.revoke_many(200, "newest", lambda: (
             time.sleep(max(0, cut + seconds - time.monotonic())),
-            setattr(self, "far", self.spawn("far-redis", self.far_command))))
+            self.reach_redis()))
         return more
 
     def restart(self, held):
