@@ -274,8 +274,8 @@ async fn every_writer_names_the_devices_it_changed_and_no_other_moves_the_number
         session_id: "session".into(),
         lease_expires_at: now + Duration::seconds(20),
     };
-    let token = catalog.claim_owner(&claim).await.expect("claim").token;
     let before = bed.records().await;
+    let token = catalog.claim_owner(&claim).await.expect("claim").token;
     assert_eq!(bed.check(&before, "claim_owner").await.devices, nothing);
     let until = now + Duration::seconds(28);
     assert_eq!(

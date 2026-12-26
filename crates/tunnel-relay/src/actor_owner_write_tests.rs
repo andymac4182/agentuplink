@@ -1682,6 +1682,83 @@ async fn a_settled_device_is_renewed_without_a_read_of_its_own() {
     assert!(session.last_lease_renewal.elapsed() < Duration::from_secs(5));
 }
 
+/// A renewal of a device that needs no read: answered late, or never sent.
+#[tokio::test]
+async fn a_renewal_without_a_read_moves_the_lease_only_by_its_own_answer() {
+    let lease = OWNER_LEASE - super::OWNER_LEASE_SAFETY_MARGIN;
+    let not_sent = || {
+        Err(authority_failure(
+            MaintenanceAuthorityOperation::RenewOwner,
+            MaintenanceAuthorityCategory::Timeout,
+        ))
+    };
+    for (age, renewed, kept) in [
+        (OWNER_LEASE / 2, Ok(true), true),
+        (OWNER_LEASE / 2, not_sent(), true),
+        (lease, not_sent(), false),
+    ] {
+        let mut fixture = settled_fixture("settled-late").await;
+        let key = fixture.key.clone();
+        let read = fixture.catalog.lookup_calls.load(Ordering::Acquire);
+        let asked = Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
+        let before = Instant::now().checked_sub(age).unwrap();
+        let session = fixture.actor.sessions.get_mut(&key.scope()).unwrap();
+        session.last_lease_renewal = before;
+        session
+            .lease_maintenance
+            .on_event(super::LeaseEvent::RoundStarted)
+            .unwrap();
+        fixture.actor.maintenance_in_flight = 1;
+        let expected = if renewed.is_ok() { asked } else { before };
+        fixture
+            .actor
+            .finish_maintenance_round(key.clone(), Some((asked, renewed)), None)
+            .await;
+        assert_eq!(fixture.actor.maintenance_in_flight, 0);
+        assert_eq!(fixture.catalog.lookup_calls.load(Ordering::Acquire), read);
+        if kept {
+            let session = &fixture.actor.sessions[&key.scope()];
+            assert_eq!(session.last_lease_renewal, expected);
+            assert!(!session.lease_maintenance.is_in_flight());
+        } else {
+            assert!(fixture.actor.sessions.is_empty());
+            assert_eq!(last_reason(&fixture), Some(AUTHORITY_UNAVAILABLE));
+        }
+    }
+}
+
+/// The renewal went out without a read, and was written. Its answer comes
+/// after the news of the revocation, and does not hide it.
+#[tokio::test]
+async fn a_change_that_overtakes_a_renewal_without_a_read_ends_the_session() {
+    let mut fixture = settled_fixture("settled-renewing").await;
+    let key = fixture.key.clone();
+    let read = fixture.catalog.lookup_calls.load(Ordering::Acquire);
+    let session = fixture.actor.sessions.get_mut(&key.scope()).unwrap();
+    session.last_lease_renewal = Instant::now().checked_sub(OWNER_LEASE / 2).unwrap();
+    let is_result = |command: &Command| matches!(command, Command::MaintenanceResult { .. });
+    let renewal = handle_round(&mut fixture, is_result).await;
+    assert!(matches!(
+        renewal[..],
+        [Command::MaintenanceResult {
+            renewed: Some((_, Ok(true))),
+            identity: None,
+            ..
+        }]
+    ));
+    revoke(&fixture).await;
+    fixture.catalog.change_named.store(true, Ordering::Release);
+    fixture.catalog.change_number.store(6, Ordering::Release);
+    assert!(handle_round(&mut fixture, is_result).await.is_empty());
+    for command in renewal {
+        fixture.actor.handle(command).await;
+    }
+    assert_eq!(fixture.catalog.lookup_calls.load(Ordering::Acquire), read);
+    handle_round(&mut fixture, |_| false).await;
+    assert!(fixture.actor.sessions.is_empty());
+    assert_eq!(last_reason(&fixture), Some("AUTHORIZATION_REVOKED"));
+}
+
 #[tokio::test]
 async fn a_revoked_device_ends_in_the_round_that_hears_of_a_change() {
     // Whether the change names the device or not, as one by an older relay.
@@ -1691,10 +1768,6 @@ async fn a_revoked_device_ends_in_the_round_that_hears_of_a_change() {
         fixture.catalog.change_named.store(named, Ordering::Release);
         fixture.catalog.change_number.store(6, Ordering::Release);
         handle_round(&mut fixture, |_| false).await;
-        if !named {
-            // The next round reads all.
-            handle_round(&mut fixture, |_| false).await;
-        }
         assert!(fixture.actor.sessions.is_empty(), "named: {named}");
         assert_eq!(last_reason(&fixture), Some("AUTHORIZATION_REVOKED"));
     }
@@ -1756,7 +1829,6 @@ async fn a_second_change_while_all_devices_are_read_is_not_lost() {
     let mut fixture = settled_fixture("settled-twice").await;
     // Any device may have changed: this one is read, and is as it was.
     fixture.catalog.change_number.store(6, Ordering::Release);
-    handle_round(&mut fixture, |_| false).await;
     let is_result = |command: &Command| matches!(command, Command::MaintenanceResult { .. });
     let stale = handle_round(&mut fixture, is_result).await;
     assert_eq!(stale.len(), 1);

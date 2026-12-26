@@ -610,7 +610,7 @@ The generation less the count is the **change number**. The script that makes a 
 | --- | --- |
 | The same number, or every step has a name and none is connected here | Nothing |
 | Every step has a name (256 to an answer; it asks again at once for more) | Those devices, before lease renewals in their own time and after late ones |
-| A step without a name, more than 4,096 steps, a lower number, another Redis run, the count gone | Every device, a quarter each 500 ms, as before this change |
+| A step without a name, more than 4,096 steps, a lower number, another Redis run, the count gone | Every device, a quarter each 500 ms as before this change, the first at once: all within 2 s of the change |
 | None for 1.25 s, counted from when the question was asked | The same, until there is an answer again |
 
 A device counts as read only under the number that was known when its read began, so one that changes meanwhile is read again. Each is also read every 45 to 75 s, when its credential runs out, and when its renewal is refused. Leases, claims and the authorization of calls do not use the number.

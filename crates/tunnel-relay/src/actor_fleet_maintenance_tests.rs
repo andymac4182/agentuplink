@@ -650,6 +650,72 @@ async fn result_callbacks_refill_the_cap_without_waiting_for_a_tick() {
     assert_eq!(actor.maintenance_backlog.len(), 0);
 }
 
+/// A change that names no device, as one by an older release, starts the read
+/// of all devices with the answer, and the last is read three rounds later. No
+/// round reads more than its quarter for it (M6-C900).
+#[tokio::test]
+async fn a_change_without_a_name_is_read_in_quarters_that_start_with_the_answer() {
+    const DEVICES: usize = 300;
+    let mut actor = actor_with_sessions(DEVICES);
+    // Take each read that was queued or sent, as if it was answered at once.
+    let answer = async |actor: &mut RelayActor| {
+        let mut read = HashSet::new();
+        while actor.maintenance_in_flight > 0 {
+            let sent: Vec<_> = actor
+                .sessions
+                .values()
+                .filter(|session| session.lease_maintenance.is_in_flight())
+                .map(|session| (session.key.clone(), session.identity.clone()))
+                .collect();
+            for (key, identity) in sent {
+                read.insert(key.device_id);
+                actor
+                    .finish_maintenance(key, None, Ok(Some(identity)))
+                    .await;
+            }
+        }
+        assert_eq!(actor.maintenance_backlog.len(), 0);
+        read
+    };
+    let any = |number| {
+        let mark = tunnel_catalog::DeviceChangeMark {
+            redis_run: "run".into(),
+            number,
+        };
+        Ok(Some(tunnel_catalog::DeviceChanges {
+            mark,
+            devices: None,
+            more: false,
+        }))
+    };
+    let mut seen = HashSet::new();
+    for round in 0..4 {
+        actor.tick().await;
+        if round == 0 {
+            // The tick took a quarter before the answer, so that is all.
+            assert_eq!(answer(&mut actor).await.len(), DEVICES / 4);
+            actor.finish_device_changes(Instant::now(), any(1));
+            assert_eq!(answer(&mut actor).await.len(), 0);
+        }
+        answer(&mut actor).await;
+    }
+    actor.tick().await;
+    answer(&mut actor).await;
+    // All are settled: a round takes nothing, so the answer does.
+    actor.tick().await;
+    assert_eq!(answer(&mut actor).await.len(), 0);
+    actor.finish_device_changes(Instant::now(), any(2));
+    for round in 0..4 {
+        if round > 0 {
+            actor.tick().await;
+        }
+        let read = answer(&mut actor).await;
+        assert_eq!(read.len(), DEVICES / 4, "round {round}");
+        seen.extend(read);
+    }
+    assert_eq!(seen.len(), DEVICES);
+}
+
 /// As many idle devices as there are slots have a lookup that timed out, and
 /// a renewal is due: it goes at once (M6-C894).
 #[tokio::test]

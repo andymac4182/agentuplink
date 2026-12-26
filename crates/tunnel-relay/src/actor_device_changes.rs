@@ -7,7 +7,9 @@
 //! says that no known device changed. When it moves, the devices that the
 //! answer names are read at once, before anything else. If it does not name
 //! them all, every session is unsettled, and they take turns as they did before
-//! there was a number: a quarter of them in each round.
+//! there was a number: a quarter of them in each round, the first with the
+//! answer. So the last is read at most three rounds after the answer, and two
+//! seconds after the change, as before.
 //!
 //! Nothing here depends on a message that could be lost, and nothing is taken
 //! for true when the catalog does not answer. A session is unsettled, and read
@@ -29,7 +31,10 @@ use chrono::{DateTime, Utc};
 use tunnel_catalog::{CatalogError, DeviceChangeMark, DeviceChanges, DeviceIdentity};
 use uuid::Uuid;
 
-use super::{Command, DeviceScope, RelayActor, SessionKey, send_background_command};
+use super::{
+    Command, DeviceScope, MaintenanceEpochKey, RelayActor, SessionKey, maintenance_recheck_target,
+    send_background_command,
+};
 
 /// How long an answer holds, from when it was asked for: two rounds and a
 /// little more.
@@ -49,6 +54,8 @@ pub(super) struct DeviceWatch {
     asking: bool,
     /// Which sessions are settled: those of the present era.
     era: u64,
+    /// How many devices this round has taken for a read in their turn.
+    pub(super) taken: usize,
 }
 
 /// Where things stood when a session's device was asked for. The answer
@@ -78,18 +85,18 @@ impl DeviceWatch {
     }
 
     /// The only place that decides what an answer unsettles: the devices that
-    /// this returns, or all of them in a new era.
-    fn observe(&mut self, changes: DeviceChanges, asked: Instant) -> Vec<(Uuid, Uuid)> {
+    /// this returns, or with `None` all of them, in a new era.
+    fn observe(&mut self, changes: DeviceChanges, asked: Instant) -> Option<Vec<(Uuid, Uuid)>> {
         if !changes.more {
             self.answered = Some(asked);
         }
         self.last = Some(changes.mark);
-        changes.devices.unwrap_or_else(|| {
+        if changes.devices.is_none() {
             // Also with the first answer: a read under way may be from before
             // it.
             self.era += 1;
-            Vec::new()
-        })
+        }
+        changes.devices
     }
 
     fn read_under(&self, session: &Settled) -> ReadUnder {
@@ -158,7 +165,10 @@ impl RelayActor {
         };
         let more = changes.more;
         let now = Instant::now();
-        let devices = self.device_watch.observe(changes, asked);
+        let Some(devices) = self.device_watch.observe(changes, asked) else {
+            self.recheck_from_now();
+            return;
+        };
         let capacity = self.maintenance_backlog_capacity();
         for (tenant_id, device_id) in devices {
             let scope = DeviceScope {
@@ -184,6 +194,31 @@ impl RelayActor {
         }
         self.pump_maintenance();
     }
+
+    /// Any device may have changed: this round's quarter starts now and not
+    /// with the next round, less what the round has taken already.
+    fn recheck_from_now(&mut self) {
+        let rechecks: Vec<_> = self
+            .sessions
+            .values()
+            .filter(|session| {
+                let lease = &session.lease_maintenance;
+                !lease.is_in_flight()
+                    && !lease.is_outcome_unknown()
+                    && lease.identity_recheck_deadline().is_none()
+            })
+            .map(|session| MaintenanceEpochKey {
+                scope: session.key.scope(),
+                last_lease_renewal: session.last_lease_renewal,
+                owner_write_unknown: false,
+                settled: false,
+            })
+            .collect();
+        let quarter = maintenance_recheck_target(self.sessions.len(), rechecks.len());
+        let target = quarter.saturating_sub(self.device_watch.taken);
+        self.start_rechecks(rechecks, target, true);
+        self.pump_maintenance();
+    }
 }
 
 #[cfg(test)]
@@ -207,20 +242,20 @@ mod tests {
         (Uuid::from_u128(1), Uuid::from_u128(index))
     }
 
-    fn observe(watch: &mut DeviceWatch, changes: DeviceChanges) -> Vec<(Uuid, Uuid)> {
+    fn observe(watch: &mut DeviceWatch, changes: DeviceChanges) -> Option<Vec<(Uuid, Uuid)>> {
         watch.observe(changes, Instant::now())
     }
 
     #[test]
     fn an_answer_unsettles_the_devices_it_names_or_all() {
         let mut watch = DeviceWatch::default();
-        assert_eq!(observe(&mut watch, answer(5, None)), vec![]);
-        assert_eq!(observe(&mut watch, answer(5, Some(&[]))), vec![]);
+        assert_eq!(observe(&mut watch, answer(5, None)), None);
+        assert_eq!(observe(&mut watch, answer(5, Some(&[]))), Some(vec![]));
         assert_eq!(watch.era, 1, "a read from before the first answer");
         let named = observe(&mut watch, answer(7, Some(&[2, 1])));
-        assert_eq!(named, vec![device(2), device(1)]);
+        assert_eq!(named, Some(vec![device(2), device(1)]));
         assert_eq!(watch.era, 1);
-        assert_eq!(observe(&mut watch, answer(9, None)), vec![]);
+        assert_eq!(observe(&mut watch, answer(9, None)), None);
         assert_eq!(watch.era, 2);
         assert_eq!(watch.last.as_ref().unwrap().number, 9);
     }

@@ -21647,6 +21647,7 @@ impl RelayActor {
     /// result callbacks refill the 64 authority slots without another session
     /// scan.
     fn start_maintenance_epoch(&mut self, mut epoch: Vec<MaintenanceEpochKey>) {
+        self.device_watch.taken = 0;
         if epoch.is_empty() {
             self.pump_maintenance();
             return;
@@ -21685,8 +21686,22 @@ impl RelayActor {
             }
         }
 
+        let target = maintenance_recheck_target(eligible, rechecks.len());
+        self.start_rechecks(rechecks, target, had_backlog);
+        self.pump_maintenance();
+    }
+
+    /// Queue the next `target` of these devices for a read, in their turn.
+    fn start_rechecks(
+        &mut self,
+        mut rechecks: Vec<MaintenanceEpochKey>,
+        target: usize,
+        had_backlog: bool,
+    ) {
+        let backlog_capacity = self.maintenance_backlog_capacity();
         let available = backlog_capacity.saturating_sub(self.maintenance_backlog.len());
-        let target = maintenance_recheck_target(eligible, rechecks.len()).min(available);
+        let target = target.min(available);
+        self.device_watch.taken += target;
         if target > 0 {
             let cursor = self.maintenance_cursor.clone();
             if had_backlog {
@@ -21709,7 +21724,6 @@ impl RelayActor {
                 );
             }
         }
-        self.pump_maintenance();
     }
 
     fn retain_unqueued_maintenance_rechecks(&self, rechecks: &mut Vec<MaintenanceEpochKey>) {
@@ -22157,7 +22171,8 @@ impl RelayActor {
                         renew_error = error.operation == MaintenanceAuthorityOperation::RenewOwner
                             && error.category != MaintenanceAuthorityCategory::OutcomeUnknown;
                         // The next tick tries again while there is a lease to
-                        // renew.  The identity below was read in this round.
+                        // renew.  The identity below was read in this round,
+                        // or is as it was last read.
                         if !renewal_not_sent || session.last_lease_renewal.elapsed() >= lease {
                             authority_failure = Some(error);
                             close_reason = Some(AUTHORITY_UNAVAILABLE);
