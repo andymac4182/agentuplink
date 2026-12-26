@@ -134,8 +134,8 @@ import { driverContract } from '@agentuplink/machine-manager/testing';
 ```
 
 They ask for the same machine twice, lose an answer, start a second manager, delete
-twice, pause with work on the disk, let a machine's time run out with no manager, and
-run a program, check each error. They fail if anything is left at the provider.
+twice, pause with work on the disk, let a machine's time run out with no manager, run a
+program, and check each error. They fail if anything is left at the provider.
 
 ## How many machines
 
