@@ -176,6 +176,8 @@ export class Stack extends Server {
   domain = DOMAIN;
   #servers = [];
   #secret = crypto.randomUUID();
+  #issuer;
+  proxied = Boolean(process.env.T3_CONNECT_TEST_HTTP_PROXY);
 
   /**
    * `relay` is more of the relay's configuration, above its tables, `tables` more tables, and
@@ -203,7 +205,8 @@ export class Stack extends Server {
     fs.copyFileSync(this.ca, path.join(this.directory, "state/secrets/ca.pem"));
     await this.serve();
     // While the relay serves, as an operator would.
-    const added = await this.operate("add", "--tenant", this.#write("home.toml", this.#tenant(issuer)));
+    this.#issuer = issuer;
+    const added = await this.operate("add", "--tenant", this.#write("home.toml", this.#tenant()));
     if (added.includes("Warning")) throw new Error(added);
     this.settings = settingsIn(added);
     for (let attempt = 0; ; attempt += 1) {
@@ -282,9 +285,20 @@ state_dir = "${this.directory}/state"
 ${this.#cloudfrontTable()}${this.tables}`;
   }
 
-  #tenant(issuer) {
+  /** Send this tenant's machines through the HTTP proxy, or as byte streams, from now on. */
+  async throughProxy(on) {
+    this.proxied = on;
+    await this.operate("update", "--tenant", this.#write("home.toml", this.#tenant()));
+  }
+
+  #tenant() {
+    const issuer = this.#issuer;
     const tenant = `label = "${TENANT}"\nname = "The check's server"\n`;
-    const adapter = `[adapter]\nkind = "t3-connect"\n`;
+    // Devices as services of the HTTP proxy, and not as byte streams.
+    const proxy = this.proxied
+      ? "[http_proxy]\npass_through = true\nwebsockets = true\n"
+      : "";
+    const adapter = `${proxy}[adapter]\nkind = "t3-connect"\n`;
     if (!issuer) return `${tenant}[passkeys]\n${adapter}${this.tenant}`;
     return `${tenant}${adapter}[provider]
 issuer = "${issuer}"

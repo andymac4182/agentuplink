@@ -16,11 +16,12 @@ const load = (file: string) => import(pathToFileURL(file).href);
 const effect = (name: string) => load(require.resolve(`effect/${name}`));
 const source = (file: string) => load(path.join(runtime, "src", file));
 
-const [Effect, Layer, Option, Clock, FetchHttpClient, Digest, SecureRandom] = await Promise.all([
+const [Effect, Layer, Option, Clock, Redacted, FetchHttpClient, Digest, SecureRandom] = await Promise.all([
   effect("Effect"),
   effect("Layer"),
   effect("Option"),
   effect("Clock"),
+  effect("Redacted"),
   effect("http/FetchHttpClient"),
   effect("crypto/Digest"),
   effect("crypto/SecureRandom"),
@@ -36,6 +37,7 @@ const [
   pairing,
   endpoints,
   history,
+  media,
 ] = await Promise.all([
   source("relay/managedRelay.ts"),
   source("relay/dpopProof.ts"),
@@ -47,6 +49,7 @@ const [
   source("authorization/remote.ts"),
   source("environment/endpoint.ts"),
   source("state/threadHistoryHttp.ts"),
+  source("state/deviceHubAccess.ts"),
 ]);
 const contract = await load(path.join(t3code, "packages/contracts/src/relay.ts"));
 
@@ -154,6 +157,33 @@ type Line = {
   /** Read a thread back to its beginning, a page at a time from `cursor`. */
   history?: string;
   cursor?: string;
+  /** Ask a web server on the machine, at this port of its loopback, for `path`. */
+  preview?: number;
+  path?: string;
+};
+
+/**
+ * One HTTP request through T3 Code's preview tunnel, which carries what a
+ * browser says to a port of the machine as the bytes of a WebSocket.
+ */
+const visit = async (tunnel: string, port: number, path: string) => {
+  const url = new URL(tunnel);
+  url.searchParams.set("port", String(port));
+  const socket = new WebSocket(url);
+  socket.binaryType = "arraybuffer";
+  const received: Buffer[] = [];
+  await new Promise<void>((resolve, reject) => {
+    socket.addEventListener("error", () => reject(new Error("the tunnel did not open")));
+    socket.addEventListener("close", () => resolve());
+    socket.addEventListener("message", ({ data }) => received.push(Buffer.from(data)));
+    socket.addEventListener("open", () =>
+      socket.send(Buffer.from(`GET ${path} HTTP/1.1\r\nhost: localhost:${port}\r\nconnection: close\r\n\r\n`)),
+    );
+  });
+  const answer = Buffer.concat(received);
+  const body = answer.subarray(answer.indexOf("\r\n\r\n") + 4);
+  const digest = Buffer.from(await webcrypto.subtle.digest("SHA-256", body)).toString("hex");
+  return { status: Number(answer.toString("latin1", 9, 12)), bytes: body.length, digest };
 };
 
 /**
@@ -165,6 +195,7 @@ const stay = async (
   url: string,
   httpBaseUrl: string,
   page: (threadId: string, cursor: string) => Promise<any>,
+  ticket: () => Promise<string>,
 ) => {
   const say = (value: unknown) => fs.writeSync(1, `${JSON.stringify(value)}\n`);
   const socket = new WebSocket(url);
@@ -194,7 +225,7 @@ const stay = async (
   say({ open: true });
   const lines = readline.createInterface({ input: process.stdin });
   lines.on("line", (text: string) => {
-    const { id, tag, payload, stop, upload, url: target, history, cursor }: Line = JSON.parse(text);
+    const { id, tag, payload, stop, upload, url: target, history, cursor, ...rest }: Line = JSON.parse(text);
     if (stop !== undefined) send({ _tag: "Interrupt", requestId: String(stop) });
     else if (upload !== undefined) {
       const body = new Uint8Array(upload).map((_, index) => index * 31 + (index >> 12));
@@ -214,6 +245,12 @@ const stay = async (
           next = nextCursor;
         }
         say({ id, ok: null });
+      })().catch((error) => say({ id, failed: String(error.stack ?? error) }));
+    } else if (rest.preview !== undefined) {
+      (async () => {
+        const tunnel = new URL("/api/preview/tunnel", httpBaseUrl.replace(/^http/, "ws"));
+        tunnel.searchParams.set("wsTicket", await ticket());
+        say({ id, ok: await visit(tunnel.href, rest.preview!, rest.path ?? "/") });
       })().catch((error) => say({ id, failed: String(error.stack ?? error) }));
     } else send({ _tag: "Request", id: String(id), tag, payload: payload ?? {}, headers: [] });
   });
@@ -304,8 +341,14 @@ const commands: Record<string, () => unknown> = {
             deferTurns: false,
           }),
         );
+      const ticket = () =>
+        Effect.runPromiseWith(context)(
+          Effect.map(media.mintMediaTicket({ ...prepared, target }), (minted: any) =>
+            Redacted.value(minted.ticket),
+          ),
+        );
       const url = protocol.appendOrchestrationProtocol(prepared.socketUrl);
-      yield* Effect.promise(() => stay(url, prepared.httpBaseUrl, page));
+      yield* Effect.promise(() => stay(url, prepared.httpBaseUrl, page, ticket));
       return { ended: true };
     }),
   connect: () =>

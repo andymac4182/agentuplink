@@ -46,7 +46,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime},
 };
@@ -1078,12 +1078,22 @@ pub async fn connect_with_http_handlers(
     options: ConnectOptions,
     handlers: http_forward::HttpHandlers,
 ) -> Result<ConnectionHandle, ClientError> {
+    connect_and_note_hello(options, handlers, &AtomicBool::new(false)).await
+}
+
+/// [`connect_with_http_handlers`], setting `hello_sent` just before the HELLO
+/// goes out: from then on the relay may register this attempt, however it ends.
+pub(crate) async fn connect_and_note_hello(
+    options: ConnectOptions,
+    handlers: http_forward::HttpHandlers,
+    hello_sent: &AtomicBool,
+) -> Result<ConnectionHandle, ClientError> {
     if options.profile != TransportProfile::M2 {
         return Err(ClientError::Invalid(
             "http-forward exports require the M2 transport profile",
         ));
     }
-    m2_runtime::connect_m2(options, handlers).await
+    m2_runtime::connect_m2(options, handlers, hello_sent).await
 }
 
 /// Connect the control/data pair, perform HELLO/WELCOME and DATA_READY, then
@@ -1093,7 +1103,7 @@ pub async fn connect(options: ConnectOptions) -> Result<ConnectionHandle, Client
         let handlers = http_forward::HttpHandlers::new()
             .with_proxy_exports(&options.config)
             .map_err(|error| ClientError::Config(config::RuntimeConfigError::Invalid(error)))?;
-        return m2_runtime::connect_m2(options, handlers).await;
+        return m2_runtime::connect_m2(options, handlers, &AtomicBool::new(false)).await;
     }
     options.config.validate()?;
     if options.cancellation.is_cancelled() {

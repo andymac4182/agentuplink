@@ -295,7 +295,7 @@ pub async fn connect_h2_with_profile(
 }
 
 /// Serve one authenticated relay-side HTTP/2 connection.  `place` is dropped
-/// when the handler accepts the association or the connection ends.
+/// when the handler accepts the association, or else when the connection ends.
 pub async fn serve_h2<IO>(
     io: IO,
     identity: tunnel_identity::TlsIdentity,
@@ -306,6 +306,7 @@ pub async fn serve_h2<IO>(
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let occupied = crate::server::Occupied::new(place);
     if !identity.role().is_device() {
         return Err(Error::Protocol);
     }
@@ -383,7 +384,7 @@ where
             upgrade: upgrade_tx,
         },
         handshake::large_flow_requested(connect_request.headers()),
-        place,
+        occupied.clone(),
     );
 
     // The handler and h2 connection must be driven by the same task.  A

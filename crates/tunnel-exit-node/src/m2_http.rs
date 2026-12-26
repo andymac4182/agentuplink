@@ -218,7 +218,9 @@ pub(super) const HTTP_OPERATION_BACKSTOP_MARGIN: Duration = Duration::from_secs(
 ///   applies: the bridge's response-head bound is what remains of
 ///   `head_deadline`, the OPEN's `operation_timeout_ms` measured from its
 ///   receipt.  A handler that never answers, or answers too late, fails
-///   `HTTP_DEADLINE_EXCEEDED` exactly when it did before.
+///   `HTTP_DEADLINE_EXCEEDED` exactly when it did before.  An export whose
+///   own configuration bounds its answers, as `timeout_seconds` of an HTTP
+///   proxy does, keeps that bound instead.
 /// * **Once the head exists** only the export's absolute application
 ///   deadline (`BridgeConfig::deadline()`, default 300 s, at most 24 h) and
 ///   the transport progress budgets bound the exchange.  There is no idle
@@ -243,9 +245,12 @@ pub(super) fn http_exchange_bounds(
     if head_deadline.expired_at(now, wall_now) {
         return None;
     }
-    let config = config
-        .with_response_head_deadline(head_deadline.remaining(now))
-        .ok()?;
+    let config = match config.response_head_deadline() {
+        Some(_) => config,
+        None => config
+            .with_response_head_deadline(head_deadline.remaining(now))
+            .ok()?,
+    };
     let backstop = DualDeadline::new(
         now,
         wall_now,

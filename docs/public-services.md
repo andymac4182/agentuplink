@@ -104,6 +104,30 @@ refused either way. The relay has to be
 able to write a file for this. See [what an existing server
 needs](operator.md#an-existing-server).
 
+A machine far from the relay needs wide windows, or one upload or download
+moves only 128 KiB for each round trip between the two: about 0.4 MB/s from
+Australia to the US East coast. A relay that serves nothing else has them by
+itself, unless its file sets one of these keys. A relay with listeners of its
+own needs all of them at the top of its file:
+
+```toml
+http_open_profile = "small-256"
+http_open_reservations = true
+http_window_kib = 1024
+http_window_large_pool = true
+max_streams_per_device = 256
+max_pending_operations = 512
+max_pending_operations_per_owner = 256
+max_queue_messages = 512
+max_queue_bytes = 67108864
+```
+
+They let the relay hold up to 64 MiB for one device while someone reads
+slowly. Its other exit nodes keep the standard limits unless [their
+own files](http-forwarding.md#long-distance-http-profiles) ask for more. Connectors
+ask for the wide windows by themselves. One from before they did (T3C-58)
+keeps 128 KiB at any relay, so update both ends.
+
 Behind a TLS terminator, leave out both `tls_` settings, listen on an address
 only the terminator can reach, and set `client_ip_header` to the header it puts
 the client's address in. The terminator must pass WebSockets through and keep
@@ -344,7 +368,9 @@ the same site to a browser, so a request that another origin sent is refused,
 and so is a page of another site that shows the address in a frame.
 Who may enter is checked again at every request.
 
-Requests are HTTP/1.1 over one tunnel stream for each connection, so
+Unless a tenant's devices are [services of the HTTP
+proxy](#as-a-service-of-the-http-proxy), requests are HTTP/1.1 over one tunnel
+stream for each connection, so
 WebSockets, streaming and large bodies pass through unchanged. The stream
 service dials one fixed loopback address on the device. The caller cannot
 choose it. Only [connecting through a device](connect.md) names a target, and
@@ -355,8 +381,8 @@ that it signs itself. Its key is derived from the shared `state_dir`, so every
 relay of a cluster recognises it. No public or consumer listener accepts it.
 When a request arrives at a relay that does not own the device, that relay
 forwards it as it does any other. The owner then verifies the credential and
-checks the grant in the catalog again, and allows only the byte-stream
-profile.
+checks the grant in the catalog again, and allows only the byte-stream and
+HTTP proxy profiles.
 
 The edge sets `x-forwarded-for`, `x-forwarded-proto`, `x-forwarded-host` and
 `x-agent-uplink-request`, an opaque ID, and removes any the client sent. The ID
@@ -407,6 +433,29 @@ These limits are fixed:
 | A TLS handshake, 10 seconds, a request's headers, 30 seconds, and 4,096 connections | They protect the listener that all tenants share |
 | The numbers under [Shares](#shares) | They add up to what a relay and a device admit |
 | A webhook's times and sizes | A waiting webhook is claimed for 30 seconds, which must outlast its delivery |
+
+### As a service of the HTTP proxy
+
+The relay's [HTTP proxy](http-proxy.md) can carry the requests in place of byte
+streams. It is off until the tenant's file has a table with the [settings of a
+service](http-proxy.md#settings-of-a-service):
+
+```toml
+[http_proxy]
+pass_through = true   # required: the service reads its clients' own headers
+websockets = true
+# request_body_bytes = 104857600
+```
+
+A device takes the settings when it connects. One that is connected already, or
+whose program is older, goes on with byte streams, and nobody has to join again.
+After a change of the settings, a device uses byte streams until it reconnects.
+Without the table every device is back to them within seconds.
+
+Every relay of a cluster needs a version that knows the table. Take it out before
+you go back to an older relay, which would stop serving the tenant.
+`idle_timeout_seconds` and `idle_connections` are about byte streams only.
+[Why, what it costs and what comes next](t3-on-http-proxy.md).
 
 ### Is the relay well?
 
@@ -539,10 +588,11 @@ tenant of the catalog, an account there is a user that owns its devices, and
 the tenant's edge is one more user and the only consumer.
 
 `tunnel-public` does not depend on the relay's crate. The relay gives it
-two routers over the running actor, built from the same code as its own:
+routers over the running actor, built from the same code as its own:
 
-- consumer routes that take only a token the edge signs for one tenant, and
-  serve only the byte-stream profile. They are never on a socket;
+- consumer routes that take only a token the edge signs for one tenant: one
+  set serves only the byte-stream profile, the other is the dedicated HTTP
+  proxy. They are never on a socket;
 - device routes that take only key proofs under the public services' own
   device authority, for `relay.<domain>`.
 
