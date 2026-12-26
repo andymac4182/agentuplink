@@ -504,3 +504,143 @@ async fn a_group_with_only_lost_relays_answers_that_its_relay_is_gone() {
     );
     group.ingress.relays.shutdown().await;
 }
+
+impl Watched {
+    /// With `exit_group_move`, and the next call's turn at the other relay.
+    async fn moving(label: &str, tolerated: usize) -> Self {
+        let limits = crate::RelayLimits {
+            exit_group_move: true,
+            ..crate::RelayLimits::default()
+        };
+        let mut group = Self::start(label, limits, tolerated).await;
+        group.turn_there().await;
+        group
+    }
+
+    async fn turn_there(&mut self) {
+        while self.spread(1).await != (1, 0) {}
+    }
+
+    async fn call(&self) -> JoinHandle<Reply> {
+        answer(self.ingress.send(&self.selector, 0).await)
+    }
+
+    /// Every place and permit is back.
+    async fn settled(&self) {
+        until(|| async {
+            self.ingress.admission.available_permits() == PERMITS
+                && self.ingress.scoped.tracked_scopes().await == 0
+        })
+        .await;
+    }
+}
+
+/// The first call finds out that the other relay is gone, and still arrives,
+/// once. The switch is off by default, and a call that names its exit stays.
+#[tokio::test]
+async fn a_call_whose_way_failed_goes_to_another_exit_once() {
+    let mut group = Watched::moving("peer-group-moves", 1).await;
+    group.ingress.relays.fixture.stop_server().await;
+    let call = group.call().await;
+    group.here.answer_open().await;
+    assert_refused(&call.await.expect("an answer"), 503, "DEVICE_REJECTED", "");
+    assert!(group.here.open_within(QUIET).await.is_none(), "once");
+    assert_eq!(group.spread(3).await, (3, 0));
+    let named = format!("x-exit-node-id: {}", group.there.key.device_id);
+    let reply = answer(group.ingress.send(&named, 0).await).await;
+    assert_refused(&reply.expect("an answer"), 503, "PEER_UNAVAILABLE", "");
+    group.settled().await;
+    group.ingress.relays.shutdown().await;
+
+    let mut off = Watched::start("peer-group-stays", crate::RelayLimits::default(), 1).await;
+    off.turn_there().await;
+    off.ingress.relays.fixture.stop_server().await;
+    let (status, body) = off.call().await.await.expect("an answer");
+    assert_eq!((status, &body["code"]), (503, &"PEER_UNAVAILABLE".into()));
+    assert!(off.here.open_within(QUIET).await.is_none());
+    off.ingress.relays.shutdown().await;
+}
+
+/// The other relay takes the call and resets it before any answer. The request
+/// went with it, so nobody may send it again, whatever the reset says.
+#[tokio::test]
+async fn a_call_that_has_begun_to_go_out_stays_where_it_is() {
+    use h3::error::Code;
+    for (name, code) in [
+        ("peer-group-reset", Code::H3_INTERNAL_ERROR),
+        ("peer-group-rejected", Code::H3_REQUEST_REJECTED),
+    ] {
+        let mut group = Watched::moving(name, 1).await;
+        let fixture = &mut group.ingress.relays.fixture;
+        let taken = fixture.reset_the_next_request(code).await;
+        let (status, body) = group.call().await.await.expect("an answer");
+        assert_eq!((status, &body["code"]), (503, &"PEER_UNAVAILABLE".into()));
+        taken.await.expect("the request was taken");
+        assert!(group.here.open_within(QUIET).await.is_none(), "{code:?}");
+        group.settled().await;
+        group.ingress.relays.shutdown().await;
+    }
+}
+
+/// A call that waited for a place sends its request only once the owner has
+/// answered. The owner here takes the envelope and is gone.
+#[tokio::test]
+async fn a_call_whose_envelope_alone_went_may_still_move() {
+    let mut group = Watched::moving("peer-group-envelope", 1).await;
+    let code = h3::error::Code::H3_INTERNAL_ERROR;
+    let fixture = &mut group.ingress.relays.fixture;
+    let taken = fixture.reset_the_next_request(code).await;
+    let [near, far] = [&group.here, &group.there].map(|exit| exit.key.device_id);
+    let near = hold_slots(&group.ingress.scoped, near, 1).await;
+    let far = hold_slots(&group.ingress.scoped, far, 1).await;
+    let call = answer(group.ingress.send(&group.selector, 1).await);
+    drop(far);
+    until(|| async { group.ingress.scoped.waiting().await == 0 }).await;
+    drop(near);
+    group.here.answer_open().await;
+    assert_refused(&call.await.expect("an answer"), 503, "DEVICE_REJECTED", "");
+    taken.await.expect("the envelope was taken");
+    assert!(group.here.open_within(QUIET).await.is_none(), "once");
+    group.ingress.finish(WaitOutcome::Admitted).await;
+}
+
+/// While the call finds out, its caller loses the grant for the exit here, or
+/// that exit's only place is taken, or this relay is itself no longer ready.
+#[tokio::test]
+async fn a_call_moves_only_to_where_it_may_go_now() {
+    enum Meanwhile {
+        Revoked,
+        Full,
+        Unready,
+    }
+    use Meanwhile::{Full, Revoked, Unready};
+    for (name, meanwhile, tolerated, code) in [
+        ("peer-group-move-revoked", Revoked, 1, "PEER_UNAVAILABLE"),
+        ("peer-group-move-full", Full, 1, "PEER_UNAVAILABLE"),
+        ("peer-group-move-unready", Unready, 0, "CLUSTER_UNREADY"),
+    ] {
+        let mut group = Watched::moving(name, tolerated).await;
+        group.ingress.relays.fixture.stop_server().await;
+        let near = group.here.key.device_id;
+        let call = group.call().await;
+        let mut place = Vec::new();
+        match meanwhile {
+            Revoked => {
+                let catalog = &group.ingress.relays.fixture.catalog;
+                let service = proxy_service_id();
+                let revoked =
+                    catalog.revoke_grant(tenant_id(), user_id(), near, service, Utc::now());
+                revoked.await.expect("revoke");
+            }
+            Full => place = hold_slots(&group.ingress.scoped, near, 1).await,
+            Unready => {}
+        }
+        assert!(!call.is_finished(), "{name}: it still looks for the relay");
+        let (status, body) = call.await.expect("an answer");
+        assert_eq!((status, &body["code"]), (503, &code.into()), "{name}");
+        assert!(group.here.open_within(QUIET).await.is_none(), "{name}");
+        drop(place);
+        group.settled().await;
+        group.ingress.relays.shutdown().await;
+    }
+}

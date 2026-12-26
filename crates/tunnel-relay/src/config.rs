@@ -135,6 +135,9 @@ pub struct RelayLimits {
     /// one second. The chosen exit is always checked afresh. Zero reads the
     /// whole group for each call.
     pub exit_group_list: Duration,
+    /// Let a group's call go to another exit, once, when the way to its exit's
+    /// relay failed before anything of the request was sent.
+    pub exit_group_move: bool,
     pub max_devices: usize,
     pub max_devices_per_user: usize,
     pub max_queue_messages: usize,
@@ -178,6 +181,7 @@ impl Default for RelayLimits {
             new_call_reserve: None,
             exit_groups: ExitGroups::Even,
             exit_group_list: Duration::ZERO,
+            exit_group_move: false,
             max_devices: 1_024,
             max_devices_per_user: 16,
             max_queue_messages: 128,
@@ -1213,6 +1217,11 @@ pub struct ServeConfig {
     /// the whole group for each call.
     #[serde(default)]
     pub exit_group_list_ms: u64,
+    /// Whether a group's call may go to another exit, once, when the way to
+    /// its exit's relay failed before anything of the request was sent.
+    /// Default false.
+    #[serde(default)]
+    pub exit_group_move: bool,
     /// Bounded control/data queue slots per device session.
     #[serde(default = "default_max_queue_messages")]
     pub max_queue_messages: usize,
@@ -1771,6 +1780,7 @@ impl ServeConfig {
         limits.new_call_reserve = limits.new_call_reserve.max(self.new_call_reserve);
         limits.exit_groups = self.exit_groups;
         limits.exit_group_list = Duration::from_millis(self.exit_group_list_ms);
+        limits.exit_group_move = self.exit_group_move;
         limits.max_queue_messages = bounded(
             limits.max_queue_messages,
             defaults.max_queue_messages,
@@ -4027,6 +4037,11 @@ profiles = ["http-proxy-v1"]
             assert_eq!(limits.exit_groups, expected, "{line}");
         }
         assert!(read("exit_groups = \"nearest\"").is_err());
+        for (line, expected) in [("", false), ("exit_group_move = true", true)] {
+            let mut limits = RelayLimits::default();
+            read(line).unwrap().apply_limits(&mut limits);
+            assert_eq!(limits.exit_group_move, expected, "{line}");
+        }
     }
 
     #[test]

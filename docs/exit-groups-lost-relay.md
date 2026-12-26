@@ -110,8 +110,8 @@ The same run with it: 0 never sent, and 64 to 67 that may have arrived, all
 within 1.5 s of the kill (four runs, one of them 12 s longer and one with a kept
 list). One run lost one more call halfway through its answer.
 
-**2. Move once in cases A and B.** For the few calls that find out while they
-open:
+**2. Move once in cases A and B** (built, `exit_group_move`, off by default). For
+the few calls that find out while they open:
 
 - Only a call to a group. A call that names an exit stays with it.
 - Once. If no other exit has a place, the caller gets the first refusal. If the
@@ -133,7 +133,7 @@ for the "may have arrived" column: only calls from the first 250 to 500 ms
 should stay there, by my estimate 15 to 30 instead of about 60. It needs a
 look at the link before each call, which must cost next to nothing.
 
-3 only if a measurement confirms the
+3 comes only if a measurement confirms the
 estimate, since it touches the path of every call between relays.
 
 None of this helps while `tolerated_unreachable_peers` is 0, because then no
@@ -144,16 +144,22 @@ decides when a relay calls itself ready.
 Older relays need no change. All three are decisions of the entry relay, and
 an older owner gets the same envelope and request as today.
 
-## Tests before it may land
+## Tests
 
-A service that counts each call by its id, and must never see one twice:
+Those of the second step are in `peer_exit_group_tests.rs`, between two relays
+over a real link: a call whose way failed arrives once at the other exit; one
+whose envelope alone went does too; one that has begun to go out stays, also
+when the owner says "request rejected"; a call that names its exit stays; and a
+call moves only where it may go now, so not with a withdrawn grant, not to a full
+exit, and not from a relay that is itself not ready. No place or permit is left
+behind in any of them.
+
+Before it may be switched on, with a service that counts each call by its id
+and must never see one twice:
 
 - the owner is killed at each step from 1 to 5, a thousand calls each;
 - the owner's packets are held back, then let through after the call has
   moved: the late envelope must open nothing that reaches the service;
-- every refusal in the lists above, one by one: moved, or not;
-- the grant is withdrawn between the first and the second open: refused;
-- every other exit is full: the first refusal, and no place left behind;
 - a caller that hangs up while the call moves: no place left behind;
 - uploads and WebSockets: the body is whole at the second exit;
 - the run above, again: "never sent" at 0, and no more calls in "may have

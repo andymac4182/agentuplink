@@ -3466,7 +3466,7 @@ async fn forward_call(
             }
             Err(error) => Err(OpenRefusal::Peer(error)),
         };
-        let refusal = match opened {
+        let (refusal, unsent) = match opened {
             Ok(opened) => {
                 if let Some(wait) = &mut wait {
                     wait.end(WaitOutcome::Admitted);
@@ -3485,9 +3485,10 @@ async fn forward_call(
                     Err(unread) => *unread,
                 };
                 (body, permit, scope_permit) = (unread.body, unread.relay, unread.slot);
-                unread.refusal
+                (unread.refusal, false)
             }
-            Err(refusal) => refusal,
+            // The request follows only an open that succeeded.
+            Err(refusal) => (refusal, true),
         };
         let Some(spare) = spare else {
             return refusal.into_response();
@@ -3496,6 +3497,7 @@ async fn forward_call(
             scope,
             owner,
             refusal,
+            unsent,
         };
         let held = Held {
             relay: permit,

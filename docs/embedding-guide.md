@@ -219,6 +219,7 @@ deployment_incarnation = "prod-1"                # required. Same on every insta
 # new_call_reserve = 16                          # below max_pending_operations; permits kept for calls that did not wait. 0 turns it off.
 # exit_groups = "even"                           # or "local-first": prefer this relay's exits in a group (docs/exit-groups.md)
 # exit_group_list_ms = 0                       # 0..=1000; how long to choose from what was last read of a group. The chosen exit is always checked afresh.
+# exit_group_move = false                      # true: a group's call goes to another exit, once, when the way to its exit's relay failed before anything of it was sent
 # max_queue_bytes = 4194304                      # 262144..=67108864
 # listener_max_connections = 64                  # 1..=4096. Embedded: the HTTP-phase bound is twice this (section 5.4).
 
