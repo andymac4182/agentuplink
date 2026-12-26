@@ -217,11 +217,17 @@ and one place makes the call. All of this has to hold:
    whatever it does by now. Or it was running, and a look at it found nothing. Then it is
    looked at once more right before it is deleted. Anything but a plain zero keeps it, and so
    does anyone who used it, or an agent that worked, at any time since they said so.
-3. **The worker that asks the provider holds the claim.** It writes one in the machine's record
+3. **It stands still first.** An empty machine is paused before it is deleted, and nobody who
+   came to it by then is passed over. A delete that the provider carries out minutes later then
+   takes nothing with it that came meanwhile, and the next worker goes on with the delete, as
+   long as the `generation` is the same and for an hour. A provider that cannot pause, or gives
+   no `generation`, deletes the machine as it is.
+4. **The worker that asks the provider holds the claim.** It writes one in the machine's record
    (`claimedUntil`), and only if this is still the same delete and nobody else has one. A
    worker that comes back late finds another record or another's claim, and does nothing. A
-   claim lasts two minutes, longer than a provider takes to answer. Until then no other worker
-   decides anything about the machine. A look that began more than 100 seconds ago is not used.
+   claim lasts two minutes by the clock of Redis, so clocks of managers may differ. Until then
+   no other worker decides anything about the machine. A look that began more than 100 seconds
+   ago is not used.
 
 So a paused machine always needs a confirmation. What its pause found may be days old: when a
 branch has been deleted from its remote since, the machine has the only copy. The answer says
@@ -232,10 +238,15 @@ time a machine runs. A machine that has failed is kept, and one in between is wa
 What is kept in the end is paused, and its person sees why. What the provider has is read
 once for each decision, so that nothing that appears later goes with it.
 
-**One gap is left.** No provider can look at a machine and delete it in one step. What is
+**One gap is left.** No provider can look at a machine and pause it in one step. What is
 written after the look has passed it, and without T3 Code saying that anyone is at work, is
-not seen. That is as long as the look takes, and at most the 100 seconds above. A request that
-the network or a sleeping process holds back until its claim is over cannot be called back.
+not seen. That is as long as the look takes, and at most the 100 seconds above. Whoever wakes
+a machine at the provider itself, past the manager, right before it goes is not seen either.
+
+A request that is held back until its claim is over cannot be called back. A late delete finds
+a machine that stands still. Where the provider cannot pause, its person may have been told
+meanwhile that it is kept, and then sees that it is gone. A late pause stops a machine that its
+person has resumed since, and they resume it again. `test/clocks.test.ts` has each of these.
 
 ### When someone comes back
 
@@ -247,7 +258,7 @@ only with `resume`; `extend` answers `changed`, since an open app sends it by it
 [Every state of a cloud machine](cloud-machine-states.md) lists what comes of everything that
 can happen, in every state. `test/states.test.ts` holds the manager to each line of it, and
 `test/between.ts` does the same things between any two steps of a worker, with and
-without another worker taking over meanwhile.
+without another worker taking over meanwhile, and between any two steps of what a person asks for.
 
 `test/disposal.test.ts` puts starts, pauses, deletes, late answers, a manager that dies before
 or after any call, machines that others wake and use, sweeps and an older copy of Redis in

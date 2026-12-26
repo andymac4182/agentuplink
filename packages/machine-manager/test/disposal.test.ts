@@ -29,17 +29,20 @@ function randomFrom(seed: number): () => number {
 
 it('the rule itself', () => {
   const say = { by: 'ann', at: 1, wasTold: false };
-  assert.equal(mayGo(undefined, { state: 'paused' }, 0), 'keep');
-  assert.equal(mayGo(undefined, { state: 'running' }, 0), 'keep');
+  assert.equal(mayGo(undefined, { state: 'paused' }, { unsaved: 0 }), 'keep');
+  assert.equal(mayGo(undefined, { state: 'running' }, { unsaved: 0 }), 'keep');
   assert.equal(mayGo({ ...say, wasTold: true }, { state: 'running' }), 'delete');
   assert.equal(mayGo(say, { state: 'running' }), 'look');
-  assert.equal(mayGo(say, { state: 'running' }, 0), 'delete');
-  assert.equal(mayGo(say, { state: 'running' }, null), 'keep');
-  assert.equal(mayGo(say, { state: 'running' }, 1), 'keep');
+  assert.equal(mayGo(say, { state: 'running' }, { unsaved: 0 }), 'delete');
+  assert.equal(mayGo(say, { state: 'running' }, { unsaved: null }), 'keep');
+  assert.equal(mayGo(say, { state: 'running' }, { unsaved: 1 }), 'keep');
   // Whatever its pause found, its remote may have lost since.
   assert.equal(mayGo(say, { state: 'paused' }), 'keep');
-  assert.equal(mayGo(say, { state: 'paused' }, 0), 'keep');
-  assert.equal(mayGo(say, { state: 'failed' }, 0), 'keep');
+  assert.equal(mayGo(say, { state: 'paused' }, { unsaved: 0 }), 'keep');
+  assert.equal(mayGo(say, { state: 'failed' }, { unsaved: 0 }), 'keep');
+  assert.equal(mayGo(say, { state: 'running' }, { unsaved: 0, uses: 1 }), 'keep');
+  assert.equal(mayGo(say, { state: 'paused' }, { uses: 1, isFrozen: true }), 'delete');
+  assert.equal(mayGo(say, { state: 'running' }, { uses: 1, isFrozen: true }), 'keep');
   assert.equal(mayGo(say, { state: 'creating' }), 'wait');
 });
 

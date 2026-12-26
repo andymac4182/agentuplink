@@ -31,12 +31,14 @@ function between<T extends object>(real: T, at: (name: string) => Promise<void>)
   });
 }
 
-/** `false` when the worker has fewer steps than that. */
-async function happens(situation: string, name: string, step: number, isSlow: boolean): Promise<boolean> {
+/** `false` when the worker, or the call that a person made, has fewer steps than that. */
+async function happens(
+  situation: string, name: string, step: number, { isSlow = false, request }: { isSlow?: boolean; request?: string },
+): Promise<boolean> {
   const { reach, settings = {}, describe: description = {} } = SITUATIONS[situation] ?? assert.fail(situation);
   const event = events.get(name) ?? assert.fail(name);
   const w = await World.start();
-  const about = `${situation}: ${name}, ${isSlow ? 'and another worker, ' : ''}before step ${step}`;
+  const about = `${situation}: ${request === undefined ? '' : `${request}, during that `}${name}, ${isSlow ? 'and another worker, ' : ''}before step ${step}`;
   try {
     w.provider.description = description;
     w.open();
@@ -44,15 +46,19 @@ async function happens(situation: string, name: string, step: number, isSlow: bo
     const one = new One(w);
     await reach(one);
     const { state, dueAt = 0 } = await one.record();
-    if (state !== 'deleted') {
+    if (state !== 'deleted' && request === undefined) {
       w.now = Math.max(w.now + (state === 'running' ? 16 * MINUTE : 0), dueAt);
       await w.store.beat(w.now);
     }
 
+    // Of the calls that count here, the first.
+    const from = w.provider.calls.length;
     let steps = 0;
     let where = '';
     let answer: string | undefined;
     let workUnseen = false;
+    let isLooked = false;
+    let requested = '';
     const lost: string[] = [];
     const other = w.manager;
     const settle = async (): Promise<void> => {
@@ -69,8 +75,6 @@ async function happens(situation: string, name: string, step: number, isSlow: bo
       }
       where = call;
       w.manager = other;
-      const before = (await w.store.machine('acme', one.id))?.record;
-      const isAsked = before?.claimedUntil !== undefined && w.now < before.claimedUntil;
       const [count, had] = [w.provider.calls.length, one.unsaved ?? 1];
       try {
         await event(one);
@@ -79,10 +83,12 @@ async function happens(situation: string, name: string, step: number, isSlow: bo
         assert.ok(error instanceof MachinesError, String(error));
         answer = error.code;
       }
-      // No provider looks and deletes in one step, so what comes after the look and without a word is not seen,
-      // and nothing is once the provider is asked.
-      const isLooked = w.provider.calls.slice(0, count).includes('run');
-      workUnseen = (one.unsaved ?? 1) > had && (isAsked || (isLooked && name === 'others ran it and left work'));
+      // What others do at the provider after the look is not seen.
+      const calls = w.provider.calls.slice(from, count);
+      isLooked = calls.includes('run')
+        // Of one that stands still for its delete, whether it ran again.
+        || (calls.includes('get') && (await w.store.machine('acme', one.id))?.record.frozen !== undefined);
+      workUnseen = (one.unsaved ?? 1) > had && isLooked && name === 'others ran it and left work';
       if (isSlow) {
         await settle();
       }
@@ -94,8 +100,16 @@ async function happens(situation: string, name: string, step: number, isSlow: bo
       }
     };
     const worker = w.open(between(w.store, at), (driver) => between(driver, at));
-    await worker.tick();
-    await worker.sweep();
+    if (request === undefined) {
+      await worker.tick();
+      await worker.sweep();
+    } else {
+      w.manager = worker;
+      requested = await (events.get(request) ?? assert.fail(request))(one).then(() => 'ok', (error) => {
+        assert.ok(error instanceof MachinesError, String(error));
+        return error.code;
+      });
+    }
     if (steps < step) {
       return false;
     }
@@ -115,15 +129,17 @@ async function happens(situation: string, name: string, step: number, isSlow: bo
 
     // A machine that is really there is in the list as it is, and none is without a record.
     assert.equal(there, isUnknown ? 'paused' : last.state === 'running' || last.state === 'paused' ? last.state : undefined, `${say}, but ${there} at the provider`);
-    // A delete that reaches the provider minutes late cannot be taken back.
-    const isLate = isSlow && where === 'delete';
-    if (lost.includes('with work') && last.said?.wasTold !== true && !workUnseen && !isLate) {
+    if (lost.includes('with work') && last.said?.wasTold !== true && !workUnseen) {
       assert.fail(`${say}: work went without a word`);
     }
     if (last.state === 'paused' && last.unsaved === 0 && name === 'an agent has stopped') {
       assert.equal(one.unsaved, 0, `${say}: its person is told that it is empty`);
     }
-    const isThere = name !== 'it is gone at the provider' && !situation.startsWith('deleted') && !situation.startsWith('failed');
+    const comesBack = ['extend', 'resume', 'an agent works', 'an agent has stopped'].includes(name);
+    if (request === 'delete' && comesBack && answer === 'ok' && isLooked && requested === 'ok') {
+      assert.notEqual(last.state, 'deleted', `${say}: someone came back during the look, and it went`);
+    }
+    const isThere = request === undefined && name !== 'it is gone at the provider' && !situation.startsWith('deleted') && !situation.startsWith('failed');
     if (answer === 'ok' && isThere) {
       const wanted: Record<string, string[]> = {
         'pause': ['paused'],
@@ -132,7 +148,8 @@ async function happens(situation: string, name: string, step: number, isSlow: bo
         'extend': situation.startsWith('deleting') || (isSlow && where === 'pause') ? ['running', 'paused'] : ['running'],
         'delete': ['deleted', 'paused'],
         'delete, confirmed': ['deleted'],
-        'leave': situation.startsWith('deleting') ? ['deleted'] : ['paused', 'failed', 'deleted'],
+        // Kept if a worker stops for minutes right after it paused it to delete it.
+        'leave': situation.startsWith('deleting') ? (isSlow ? ['deleted', 'paused'] : ['deleted']) : ['paused', 'failed', 'deleted'],
       };
       assert.ok(wanted[name]?.includes(last.state) ?? true, say);
     }
@@ -155,7 +172,7 @@ export function betweenSteps(part: number, parts: number): void {
             const wrong: string[] = [];
             for (let step = 1; ; step += 1) {
               try {
-                if (!(await happens(situation, name, step, isSlow))) {
+                if (!(await happens(situation, name, step, { isSlow }))) {
                   break;
                 }
               } catch (error) {
@@ -166,6 +183,31 @@ export function betweenSteps(part: number, parts: number): void {
             assert.deepEqual(wrong, []);
           });
         }
+      }
+    }
+    after(() => console.log(`${cases} cases`));
+  });
+}
+
+/** The same between two steps of what a person asks for. */
+export function betweenStepsOf(request: string): void {
+  describe(`between two steps of: ${request}`, { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is not set', concurrency: 16 }, () => {
+    for (const situation of Object.keys(SITUATIONS)) {
+      for (const name of events.keys()) {
+        it(`${situation}: ${name}`, async () => {
+          const wrong: string[] = [];
+          for (let step = 1; ; step += 1) {
+            try {
+              if (!(await happens(situation, name, step, { request }))) {
+                break;
+              }
+            } catch (error) {
+              wrong.push(error instanceof Error ? error.message : String(error));
+            }
+            assert.ok(step < 100);
+          }
+          assert.deepEqual(wrong, []);
+        });
       }
     }
     after(() => console.log(`${cases} cases`));

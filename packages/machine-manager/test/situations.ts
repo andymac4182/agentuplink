@@ -185,8 +185,8 @@ export const EVENTS: Record<string, Record<string, (one: One) => Promise<unknown
   'What the machine says': {
     'an agent works': (one) => one.w.manager.report('acme', one.id, { busy: true }),
     'an agent has stopped': async (one) => {
-      // Work that nobody pushed.
-      one.unsaved = 1;
+      // Work that nobody pushed, unless it stands still already.
+      one.unsaved = one.held()?.machine.state === 'paused' ? one.unsaved : 1;
       await one.w.manager.report('acme', one.id, { busy: true });
       await one.w.manager.report('acme', one.id, { busy: false });
     },
@@ -218,14 +218,15 @@ export const EVENTS: Record<string, Record<string, (one: One) => Promise<unknown
   },
 };
 
-export const said = ({ state, thenResume, uses, unsaved, busy }: MachineRecord): string => {
+export const said = ({ state, thenResume, uses, usesAt, unsaved, busy }: MachineRecord): string => {
+  const used = (uses ?? 0) - (usesAt ?? 0);
   switch (state) {
     case 'pausing':
       return thenResume === true ? 'pausing, then resuming' : 'pausing';
     case 'paused':
       return unsaved === 0 ? 'paused, empty' : unsaved === undefined ? 'paused, unknown' : 'paused, with work';
     case 'deleting':
-      return (uses ?? 0) > 0 ? 'deleting, used' : 'deleting';
+      return used > 0 ? 'deleting, used' : 'deleting';
     case 'running':
       return busy ? 'running, busy' : 'running';
     default:
