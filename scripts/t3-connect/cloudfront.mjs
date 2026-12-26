@@ -58,6 +58,15 @@ export function distribution(tls, origin) {
     response.on("close", () => upstream.destroy());
     request.pipe(upstream);
   });
+  // Node's own leaves out WebSockets and HTTP/2.
+  const open = new Set();
+  server.on("secureConnection", (socket) => {
+    open.add(socket);
+    socket.once("close", () => open.delete(socket));
+  });
+  server.closeAllConnections = () => {
+    for (const socket of open) socket.destroy();
+  };
   server.on("upgrade", (request, socket, head) => {
     const { refused, headers } = translate(request);
     const answer = (status, text, fields, separator) => {
