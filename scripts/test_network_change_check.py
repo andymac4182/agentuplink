@@ -54,5 +54,19 @@ class Judge(unittest.TestCase):
         self.assertEqual(self.judge(kind="sleep", asleep=90)["reasons"], [])
 
 
+class Begun(unittest.TestCase):
+    def test_a_move_begins_when_the_old_address_goes(self):
+        seen = [(1, "a"), (2, "a"), (3, None), (4, None)]
+        self.assertIsNone(CHECK.begun("move", seen))
+        self.assertEqual(CHECK.begun("move", [*seen, (5, "b")]), 2)
+
+    def test_the_same_address_again_is_no_move(self):
+        self.assertIsNone(CHECK.begun("move", [(1, "a"), (2, None), (3, "a")]))
+
+    def test_a_sleep_is_a_long_time_without_a_look(self):
+        self.assertIsNone(CHECK.begun("sleep", [(1, "a"), (2, None), (12, "a")]))
+        self.assertEqual(CHECK.begun("sleep", [(1, "a"), (2, "a"), (80, None)]), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

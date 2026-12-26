@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Move this machine between networks and see how soon its exit node is back.
+"""Move this machine between networks and see how soon its exit nodes are back.
 
-Starts the exit node, calls a service through it ten times a second, takes each
-step and prints PASS or FAIL. docs/network-change-check.md has the preparation
-for a Mac and says what each mark means.
+Starts an exit node for each --exit directory, calls a service through each five
+times a second, takes each step once for all of them and prints PASS or FAIL.
+docs/network-change-check.md has the preparation and says what each mark means.
 
 A call from here also needs this machine's own network, so a step is timed from
 the moment the relay can be reached again, not from the change.
 """
 
 import argparse
+from collections import Counter
 import json
+import os
 from pathlib import Path
 import shlex
 import socket
@@ -19,7 +21,7 @@ import sys
 import threading
 import time
 
-EVERY = 0.1  # seconds between calls
+EVERY = 0.2  # seconds between calls through one exit
 STEADY = 15  # seconds without a failed call before a step, and at its end
 SLEPT = 30  # the relay lets go of a machine that is silent for this long
 
@@ -27,6 +29,8 @@ SLEPT = 30  # the relay lets go of a machine that is silent for this long
 LIMITS = {
     # The network it was on is gone.
     "move": 10,
+    # The same network goes and comes back.
+    "blip": 10,
     # No connection outlives a sleep of more than SLEPT.
     "sleep": 10,
     # The old network stays, so a TCP connection may stay on it or be cut off
@@ -39,6 +43,29 @@ def spans(marks, begin, end, gap):
     """When `marks`, a sorted list of times, has nothing for longer than `gap`."""
     inside = [begin, *(mark for mark in marks if begin < mark < end), end]
     return [(a, b) for a, b in zip(inside, inside[1:]) if b - a > gap]
+
+
+def here():
+    """The address this machine would send from, or None without a network."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        try:
+            sock.connect(("192.0.2.1", 9))  # for documentation; nothing is sent
+            return sock.getsockname()[0]
+        except OSError:
+            return None
+
+
+def begun(kind, seen):
+    """When the change that somebody was asked for began, or None before it is over.
+
+    seen: (time, address) twice a second. A machine that sleeps sees nothing.
+    """
+    if kind == "sleep":
+        return next((a for (a, _), (b, _) in zip(seen, seen[1:]) if b - a > SLEPT), None)
+    first, last = seen[0][1], seen[-1][1]
+    if last in (None, first):
+        return None
+    return max(at for at, address in seen if address == first)
 
 
 def judge(kind, began, ended, good, bad, network, sessions, asleep=0.0):
@@ -79,33 +106,65 @@ def judge(kind, began, ended, good, bad, network, sessions, asleep=0.0):
     }
 
 
-class Watch:
-    """The exit node, the calls through it and the way to the relay."""
+class Exit:
+    """One exit node and the calls through it."""
 
-    def __init__(self, options):
-        self.options = options
-        self.good, self.bad, self.network, self.ticks = [], [], [], []
-        self.done = threading.Event()
-        self.log = open(options.out / "exit-node.log", "wb")
-        self.exit = subprocess.Popen(
-            [options.exit_node, "connect", "--config", options.config], stdout=self.log, stderr=self.log)
-        for each in (self.calls, self.reach, self.tick):
-            threading.Thread(target=each, daemon=True).start()
+    def __init__(self, program, directory, logs, done):
+        self.name = directory.name
+        self.program, self.config, self.done = program, directory / "client.toml", done
+        self.curl = ["curl", "-qsf", "-K", str(directory / "curl.txt"), "-o", "/dev/null", "--max-time", "3",
+                     "-w", "%{http_code}"]
+        self.good, self.bad = [], []
+        self.why = []  # what curl and the relay said of each failed call
+        self.log = open(logs / f"{self.name}.log", "wb")
+        self.process = subprocess.Popen(
+            [program, "connect", "--config", self.config], stdout=self.log, stderr=self.log)
+        threading.Thread(target=self.calls, daemon=True).start()
 
     def calls(self):
-        room = threading.Semaphore(40)
+        # A relay keeps a call to a silent exit for longer than curl waits, and
+        # what one caller may have open there is limited.
+        room = threading.Semaphore(4)
 
         def one():
             sent = time.time()
             # A call that is cut off counts as failed after three seconds.
-            done = subprocess.run([*self.options.curl, "-qsf", "-o", "/dev/null", "--max-time", "3", self.options.url],
-                                  capture_output=True)
+            done = subprocess.run(self.curl, capture_output=True, text=True)
             (self.bad if done.returncode else self.good).append(sent)
+            if done.returncode:
+                self.why.append((sent, f"curl {done.returncode}, HTTP {done.stdout}"))
             room.release()
 
         while not self.done.wait(EVERY):
             if room.acquire(blocking=False):
                 threading.Thread(target=one, daemon=True).start()
+
+    def sessions(self):
+        if self.process.poll() is not None:
+            return None
+        asked = subprocess.run([self.program, "status", "--config", self.config, "--json"],
+                               capture_output=True, text=True)
+        try:
+            return json.loads(asked.stdout)["result"]["sessions"]
+        except (ValueError, KeyError):
+            return None
+
+    def steady(self):
+        since = time.time() - STEADY
+        return (len([at for at in self.good[-1000:] if at > since]) > STEADY / EVERY / 2
+                and not [at for at in self.bad[-1000:] if at > since])
+
+
+class Watch:
+    """All exit nodes, the way to the relay and this machine's own state."""
+
+    def __init__(self, options):
+        self.options = options
+        self.network, self.seen = [], []
+        self.done = threading.Event()
+        self.exits = [Exit(options.exit_node, directory, options.out, self.done) for directory in options.exit]
+        for each in (self.reach, self.look):
+            threading.Thread(target=each, daemon=True).start()
 
     def reach(self):
         host, port = self.options.relay.rsplit(":", 1)
@@ -116,82 +175,88 @@ class Watch:
             except OSError:
                 pass
 
-    def tick(self):
+    def look(self):
         while not self.done.wait(0.5):
-            self.ticks.append(time.time())
-
-    def sessions(self):
-        if self.exit.poll() is not None:
-            return None
-        asked = subprocess.run([self.options.exit_node, "status", "--config", self.options.config, "--json"],
-                               capture_output=True, text=True)
-        try:
-            return json.loads(asked.stdout)["result"]["sessions"]
-        except (ValueError, KeyError):
-            return None
+            self.seen.append((time.time(), here()))
 
     def steady(self, seconds):
         """Wait until calls worked without a failure for STEADY seconds."""
         deadline = time.time() + seconds
         while time.time() < deadline:
-            since = time.time() - STEADY
-            if len([at for at in self.good[-1000:] if at > since]) > STEADY / EVERY / 2 \
-                    and not [at for at in self.bad[-1000:] if at > since]:
-                return True
+            if all(each.steady() for each in self.exits):
+                return
             time.sleep(0.5)
-        return False
+        waiting = [each.name for each in self.exits if not each.steady()]
+        raise SystemExit(f"calls through {', '.join(waiting)} did not work; see {self.options.out}")
+
+    def ask(self, name, kind):
+        """Ask for a change and wait until this machine has seen it."""
+        since = time.time()
+        print(f"\a>>> Now: {name}. Nothing to press here afterwards.", flush=True)
+        while time.time() < since + 900:
+            time.sleep(0.5)
+            began = begun(kind, [one for one in self.seen[:] if one[0] > since - 1] or [(since, None)])
+            if began:
+                print("    Seen. Please leave the machine as it is until the next line.", flush=True)
+                return began
+        raise SystemExit(f"'{name}' did not happen within 15 minutes")
 
     def step(self, name, kind, command):
-        if not self.steady(120):
-            raise SystemExit(f"calls did not work before '{name}'; see {self.options.out}")
-        before, began = self.sessions(), time.time()
+        self.steady(120)
+        before, began = [each.sessions() for each in self.exits], time.time()
         if command:
             done = subprocess.run(command, shell=True, capture_output=True, text=True)
             # networksetup says "Failed to join" and still ends with 0.
             if done.returncode or "ailed" in done.stdout:
                 raise SystemExit(f"'{name}' did not run: {(done.stdout + done.stderr).strip()}")
         else:
-            print(f"\a>>> Now: {name}. Press Return once it is done.", flush=True)
-            sys.stdin.readline()
+            began = self.ask(name, kind)
         ended = time.time() + self.options.watch
         while time.time() < ended:
             time.sleep(0.5)
         time.sleep(3.5)  # for the calls that are still out
-        asleep = max((b - a for a, b in spans(self.ticks[:], began, ended, 2)), default=0.0)
-        result = judge(kind, began, ended, sorted(self.good), sorted(self.bad),
-                       self.network[:], (before, self.sessions()), asleep)
-        passed = not result["reasons"]
+        asleep = max((b - a for a, b in spans([at for at, _ in self.seen], began, ended, 2)), default=0.0)
+        print(name, flush=True)
+        return [self.report(name, kind, each, judge(
+            "join" if kind == "move" and each.name in self.options.patient else kind,
+            began, ended, sorted(each.good), sorted(each.bad), self.network[:],
+            (sessions, each.sessions()), asleep), began, asleep) for each, sessions in zip(self.exits, before)]
+
+    def report(self, name, kind, each, result, began, asleep):
+        # Without the setting a move has to fail, or this shows nothing.
+        off = each.name in self.options.control
+        late = any("after the network was back" in reason for reason in result["reasons"])
+        passed = (late or kind != "move") if off else not result["reasons"]
         with open(self.options.out / "steps.jsonl", "a") as out:
-            out.write(json.dumps({"step": name, "kind": kind, "passed": passed,
-                                  "asleep": round(asleep), **result}) + "\n")
-        print(f"{'PASS' if passed else 'FAIL'}  {name}: back {result['late']} s after the network, "
+            out.write(json.dumps({"step": name, "kind": kind, "exit": each.name, "passed": passed,
+                                  "asleep": round(asleep), **result, "failures": Counter(
+                                      why for at, why in each.why[:] if began < at)}) + "\n")
+        reasons = [] if off and passed else result["reasons"] or ["it was back as soon as with the setting on"] * (not passed)
+        print(f"  {'PASS' if passed else 'FAIL'}  {each.name}: back {result['late']} s after the network, "
               f"{result['failed']} calls failed, {result['new_sessions']} new sessions"
-              + "".join(f"\n      {reason}" for reason in result["reasons"]), flush=True)
+              + (", as it should without the setting" if off and passed and kind == "move" else "")
+              + "".join(f"\n        {reason}" for reason in reasons), flush=True)
         return passed
 
     def stop(self):
         self.done.set()
-        if self.exit.poll() is None:
-            self.exit.terminate()
-            self.exit.wait(60)
-
-
-def wifi(device, name):
-    return f"networksetup -setairportnetwork {shlex.quote(device)} {shlex.quote(name)}"
+        for each in self.exits:
+            if each.process.poll() is None:
+                each.process.terminate()
+        for each in self.exits:
+            each.process.wait(60)
 
 
 def plan(options):
-    """The steps of one round as (name, kind, command or None for by hand)."""
+    """The steps of one round as (name, kind, command, or None to ask for it)."""
     if options.step:
         return [(name, kind, command or None)
                 for kind, name, command in (one.split(":", 2) for one in options.step)]
     steps = []
-    if options.wifi and options.hotspot:
-        hand = options.by_hand
-        steps += [(f"join {options.hotspot}", "move", None if hand else wifi(options.device, options.hotspot)),
-                  (f"join {options.wifi}", "move", None if hand else wifi(options.device, options.wifi))]
+    if options.hotspot:
+        steps += [("switch the Wi-Fi to the phone", "move", None), ("switch back to the usual Wi-Fi", "move", None)]
     if options.sleep:
-        steps.append(("sleep for more than a minute, wake and unlock", "sleep", None))
+        steps.append(("close the lid, wait a minute, open it and unlock", "sleep", None))
     if options.vpn:
         name = shlex.quote(options.vpn)
         steps += [(f"start {options.vpn}", "join", f"scutil --nc start {name}"),
@@ -202,18 +267,18 @@ def plan(options):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--exit-node", required=True, help="the tunnel-exit-node to test")
-    parser.add_argument("--config", required=True, help="its configuration, with follow_network = true")
-    parser.add_argument("--url", required=True, help="an address that a service behind this exit answers with 2xx")
+    parser.add_argument("--exit", type=Path, action="append", required=True, metavar="DIRECTORY",
+                        help="client.toml of one exit, and curl.txt with the url and headers of a service behind it")
+    parser.add_argument("--control", action="append", default=[], metavar="NAME",
+                        help="an --exit directory without follow_network, which has to be late after a move")
+    parser.add_argument("--patient", action="append", default=[], metavar="NAME",
+                        help="an --exit directory that may take as long after a move as after a VPN")
     parser.add_argument("--relay", required=True, help="host:port of the relay, reachable over TCP")
-    parser.add_argument("--curl", default="curl", type=shlex.split, help="curl, with options such as -H @headers.txt")
-    parser.add_argument("--out", type=Path, required=True, help="an empty directory for the results")
-    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--out", type=Path, required=True, help="a new directory for the results")
+    parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--watch", type=int, default=75,
                         help="seconds to watch after each step; a session of less than a minute makes the next wait longer")
-    parser.add_argument("--device", default="en0", help="the Mac's Wi-Fi device")
-    parser.add_argument("--wifi", help="the network this Mac is on")
-    parser.add_argument("--hotspot", help="the phone's network, which this Mac has joined before")
-    parser.add_argument("--by-hand", action="store_true", help="ask for each change of Wi-Fi")
+    parser.add_argument("--hotspot", action="store_true", help="ask for a phone's network and back")
     parser.add_argument("--sleep", action="store_true", help="ask for a sleep")
     parser.add_argument("--vpn", help="a VPN from System Settings, for scutil --nc")
     parser.add_argument("--step", action="append", metavar="KIND:NAME:COMMAND",
@@ -221,14 +286,18 @@ def main():
     options = parser.parse_args()
     steps = plan(options)
     if not steps:
-        parser.error("nothing to do: give --wifi and --hotspot, --sleep, --vpn or --step")
+        parser.error("nothing to do: give --hotspot, --sleep, --vpn or --step")
     options.out.mkdir(parents=True, exist_ok=False)
+    # The machine may sleep only when it is asked to.
+    awake = subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())]) if sys.platform == "darwin" else None
     watch = Watch(options)
     try:
-        results = [watch.step(*step) for _ in range(options.rounds) for step in steps]
+        results = [one for _ in range(options.rounds) for step in steps for one in watch.step(*step)]
     finally:
         watch.stop()
-    print(f"{sum(results)} of {len(results)} steps passed. Everything is in {options.out}")
+        if awake:
+            awake.terminate()
+    print(f"{sum(results)} of {len(results)} results passed. Everything is in {options.out}")
     return 0 if all(results) else 1
 
 

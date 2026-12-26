@@ -56,6 +56,7 @@ def arguments():
                         help="end one process with all its exits at once, as when a network goes")
     parser.add_argument("--restart-seconds", type=int, default=600)
     parser.add_argument("--settings", default="", help="lines for the top of the relay's configuration")
+    parser.add_argument("--device-host", default="", help="another name of this computer at which exits reach the relay")
     parser.add_argument("--relay", type=Path, default=ROOT / "target/release/tunnel-relay")
     parser.add_argument("--program", type=Path, default=ROOT / "target/release/examples/relay_fleet")
     parser.add_argument("--out", type=Path, help="also write the lines here")
@@ -109,13 +110,14 @@ class Fleet:
                 out.write(line + "\n")
 
     def prepare(self):
-        self.run("prepare", "--step", "files", "--settings", self.options.settings + "\n")
+        self.run("prepare", "--step", "files", "--settings", self.options.settings + "\n",
+                 "--device-host", self.options.device_host)
         self.plan = json.loads((self.directory / "plan.json").read_text())
         self.redis = self.spawn("redis", ["redis-server", self.directory / "redis/redis.conf"])
         self.until(lambda: self.redis_command("PING") == "PONG", 10, "Redis")
         started = time.monotonic()
         counts = [word for kind in KINDS for word in (f"--{kind}", str(getattr(self.options, kind)))]
-        self.run("prepare", "--step", "catalog", *counts)
+        self.run("prepare", "--step", "catalog", "--device-host", self.options.device_host, *counts)
         self.report("prepared", seconds=round(time.monotonic() - started, 1))
         self.origin = self.spawn("origin", self.program("origin"))
         self.start_relay()

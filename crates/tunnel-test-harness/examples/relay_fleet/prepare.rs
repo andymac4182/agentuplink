@@ -125,12 +125,17 @@ fn files(arguments: &Arguments) -> Result<(), Failure> {
         ),
     )?;
     let settings: String = arguments.get("settings", String::new())?;
+    // With a name for devices the listener has to answer at any address.
+    let device_ip = match arguments.get("device-host", String::new())?.as_str() {
+        "" => "127.0.0.1",
+        _ => "0.0.0.0",
+    };
     write(
         "relay.toml",
         &format!(
             r#"{settings}
 consumer_bind = "127.0.0.1:{consumer}"
-device_bind = "127.0.0.1:{device}"
+device_bind = "{device_ip}:{device}"
 device_masque = true
 oidc_issuer = "{ISSUER}"
 oidc_audience = ["{AUDIENCE}"]
@@ -226,10 +231,15 @@ async fn catalog(arguments: &Arguments) -> Result<(), Failure> {
     .await?;
 
     let pki = Arc::new(FixturePki::new()?);
-    let server = pki.issue(CertificateProfile {
+    let mut profile = CertificateProfile {
         validity: Validity::one_day(),
         ..CertificateProfile::server_with_loopback_ip("localhost")
-    })?;
+    };
+    let device_host: String = arguments.get("device-host", String::new())?;
+    if !device_host.is_empty() {
+        profile.dns_names.push(device_host);
+    }
+    let server = pki.issue(profile)?;
     let write = |name: &str, text: &str| std::fs::write(directory.join(name), text);
     write("device-server-ca.pem", &pki.server_ca.certificate_pem)?;
     write("device-ca.pem", &pki.device_ca.certificate_pem)?;
