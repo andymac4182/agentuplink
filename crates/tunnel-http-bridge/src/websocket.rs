@@ -23,6 +23,12 @@ use crate::{BodySender, BridgeConfig, ConfigError, MAX_DEADLINE, ProgressBudgets
 /// How long a WebSocket may wait for an end that stopped reading, such as a
 /// suspended browser tab, before it is closed.
 const STALL_BUDGET: Duration = Duration::from_secs(10 * 60);
+/// The longest a WebSocket lives.
+const LONGEST: Duration = if cfg!(feature = "short-limits") {
+    Duration::from_secs(90)
+} else {
+    MAX_DEADLINE
+};
 const RECORD_BUDGET: Duration = Duration::from_secs(60);
 /// How long one direction may go on after the other has ended.
 const LINGER: Duration = Duration::from_secs(10);
@@ -39,7 +45,7 @@ pub fn bridge_config(config: BridgeConfig) -> Result<BridgeConfig, ConfigError> 
     let budgets = ProgressBudgets::default()
         .with_record(RECORD_BUDGET)?
         .with_credit_stall(STALL_BUDGET)?;
-    config.with_progress(budgets).with_deadline(MAX_DEADLINE)
+    config.with_progress(budgets).with_deadline(LONGEST)
 }
 
 /// Whether `connection` nominates `upgrade`.
@@ -184,7 +190,7 @@ mod tests {
     #[test]
     fn the_limits_are_valid() {
         let config = bridge_config(BridgeConfig::default()).expect("limits");
-        assert_eq!(config.deadline(), MAX_DEADLINE);
+        assert_eq!(config.deadline(), LONGEST);
     }
 
     #[tokio::test]

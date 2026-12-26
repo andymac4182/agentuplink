@@ -651,12 +651,39 @@ async fn a_planned_stop_finishes_what_was_admitted() -> TestResult {
             loop {
                 match exchange(&client, address, "/echo", b"late").await {
                     Err(PeerTransportError::GoAway) => break true,
+                    // Or it finds that nobody takes connections any more.
+                    Err(error) if error.to_string().contains("refused") => break true,
                     Err(_) | Ok(_) => sleep(Duration::from_millis(5)).await,
                 }
             }
         })
         .await?;
         assert!(late, "{carrier}");
+
+        // Its successor takes over the address while the first request is
+        // still held. New requests go there, and none waits for the old one.
+        let successor = if carrier == PeerCarrier::Http3 {
+            None
+        } else {
+            let any = "127.0.0.1:0".parse()?;
+            let next = timeout(PATIENCE, async {
+                loop {
+                    let approved = pins(&[&a]);
+                    match Server::start_on([any, address], &pki, &b, approved, limits.clone(), &TCP)
+                        .await
+                    {
+                        Ok(next) => break next,
+                        Err(_) => sleep(Duration::from_millis(5)).await,
+                    }
+                }
+            })
+            .await?;
+            for _ in 0..3 {
+                let call = exchange(&client, address, "/echo", b"new");
+                assert_eq!(timeout(PATIENCE, call).await??, b"new", "{carrier}");
+            }
+            Some(next)
+        };
 
         server.release.send_replace(true);
         stream.finish().await?;
@@ -670,6 +697,9 @@ async fn a_planned_stop_finishes_what_was_admitted() -> TestResult {
         drop(stream);
         let ended = timeout(PATIENCE, server.task).await??;
         assert!(ended.is_ok(), "{carrier}: {ended:?}");
+        if let Some(successor) = successor {
+            successor.stop().await?;
+        }
     }
     Ok(())
 }
@@ -868,6 +898,35 @@ async fn a_request_that_finds_no_place_leaves_the_connection_good() -> TestResul
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_that_follow_each_other_on_a_full_connection_all_succeed() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits {
+        max_streams_per_connection: 4,
+        ..PeerTransportLimits::default()
+    };
+    let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+    for carrier in PeerCarrier::ALL {
+        let (client, _) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
+        let address = server.address(carrier);
+        let mut callers = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let client = client.clone();
+            callers.spawn(async move {
+                for _ in 0..100 {
+                    exchange(&client, address, "/echo", b"x").await?;
+                }
+                Ok::<_, PeerTransportError>(())
+            });
+        }
+        while let Some(done) = timeout(PATIENCE, callers.join_next()).await? {
+            assert!(matches!(done, Ok(Ok(()))), "{carrier}: {done:?}");
+        }
+    }
+    server.stop().await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clients_of_different_carriers_do_not_share_connections() -> TestResult {
     let pki = Pki::new();
@@ -952,6 +1011,49 @@ async fn a_relay_that_is_starting_is_reached_as_soon_as_it_is_there() -> TestRes
     server.stop().await
 }
 
+/// A peer whose TCP side stops after the TLS handshake has proven its key but
+/// serves nobody. It must not win over a transport that works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transport_that_stops_after_its_handshake_is_not_chosen() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits::default();
+    let any = "127.0.0.1:0".parse()?;
+    for ends in [false, true] {
+        let server = Server::start_on([any, any], &pki, &b, pins(&[&a]), limits.clone(), &[]);
+        let server = server.await?;
+        let stalled = TcpListener::bind(server.udp).await?;
+        let mut tls = pki
+            .identity(&b)
+            .tcp_server_config(pki.ca.pem().as_bytes())?;
+        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+        let (count, stalls) = watch::channel(0);
+        tokio::spawn(async move {
+            let mut kept = Vec::new();
+            while let Ok((stream, _)) = stalled.accept().await {
+                if let Ok(stream) = tls.accept(stream).await {
+                    count.send_modify(|count| *count += 1);
+                    if !ends {
+                        kept.push(stream);
+                    }
+                }
+            }
+        });
+        let list = [PeerCarrier::Http2, PeerCarrier::Http3];
+        for call in 1..=2 {
+            let (client, _) = client_of_list(&pki, &a, pins(&[&b]), limits.clone(), &list)?;
+            let answer = exchange(&client, server.udp, "/echo", b"x");
+            assert_eq!(timeout(Duration::from_secs(3), answer).await??, b"x");
+            assert_eq!(in_use(&client).await, PeerCarrier::Http3);
+            assert!(*stalls.borrow() >= call, "HTTP/2 was never tried");
+            client.shutdown().await?;
+        }
+        server.stop().await?;
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn calls_move_between_transports_and_open_ones_stay_where_they_are() -> TestResult {
     let pki = Pki::new();
@@ -976,7 +1078,8 @@ async fn calls_move_between_transports_and_open_ones_stay_where_they_are() -> Te
     assert!(took < Duration::from_secs(2), "{took:?}");
     assert_eq!(in_use(&client).await, PeerCarrier::Http2);
 
-    // Trying it again holds nobody up.
+    // It comes back. What works is not left for it, so the open call stays.
+    let datagrams = Datagrams::on(wire.address, server.udp).await?;
     let until = Instant::now() + Duration::from_secs(1);
     while Instant::now() < until {
         let call = exchange(&client, wire.address, "/echo", b"small");
@@ -984,34 +1087,29 @@ async fn calls_move_between_transports_and_open_ones_stay_where_they_are() -> Te
         sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(in_use(&client).await, PeerCarrier::Http2);
+    echoes(&mut first, b"still over HTTP/2").await?;
 
-    // It comes back: new calls go there, and the open one is not cut.
-    let datagrams = Datagrams::on(wire.address, server.udp).await?;
-    timeout(PATIENCE, async {
-        while in_use(&client).await != PeerCarrier::Http3 {
-            assert_eq!(exchange(&client, wire.address, "/echo", b"x").await?, b"x");
-            sleep(Duration::from_millis(10)).await;
-        }
-        Ok::<_, PeerTransportError>(())
-    })
-    .await??;
+    // TCP goes away. Its call fails, once, and the next connection begins with
+    // the preferred transport again.
+    wire.cut.store(true, Ordering::Release);
+    let ended = timeout(PATIENCE, first.recv_chunk()).await?;
+    assert!(ended.is_err(), "{ended:?}");
+    let began = Instant::now();
     let mut second = client.open(destination, post("/echo")).await?;
     timeout(PATIENCE, second.recv_response()).await??;
+    let took = began.elapsed();
+    assert!(took < Duration::from_millis(900), "{took:?}");
+    assert_eq!(in_use(&client).await, PeerCarrier::Http3);
     echoes(&mut second, b"over HTTP/3").await?;
-    echoes(&mut first, b"still over HTTP/2").await?;
-    // Longer than a drain may take after a key change.
-    sleep(Duration::from_secs(1)).await;
-    echoes(&mut first, b"still over HTTP/2").await?;
 
-    // It goes away again. A call on it fails, once, and the next one is
-    // carried by what is left.
+    // Then that one goes away, and TCP is back.
+    wire.cut.store(false, Ordering::Release);
     datagrams.cut.store(true, Ordering::Release);
     let ended = timeout(PATIENCE, second.recv_chunk()).await?;
     assert!(ended.is_err(), "{ended:?}");
     let call = exchange(&client, wire.address, "/echo", b"next");
     assert_eq!(timeout(Duration::from_secs(2), call).await??, b"next");
     assert_eq!(in_use(&client).await, PeerCarrier::Http2);
-    echoes(&mut first, b"still over HTTP/2").await?;
     server.stop().await
 }
 
@@ -1038,7 +1136,8 @@ impl Member {
         accepts: &[PeerCarrier],
     ) -> TestResult<Self> {
         let limits = PeerTransportLimits {
-            preferred_carrier_retry: Duration::from_millis(100),
+            // The relays of this group change faster than real ones.
+            preferred_carrier_retry: Duration::from_millis(1),
             ..PeerTransportLimits::default()
         };
         let approved = || pins(&leaves.iter().collect::<Vec<_>>());

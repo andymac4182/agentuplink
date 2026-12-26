@@ -57,7 +57,7 @@ use super::{
     PeerServerStream, PeerShutdownMode, PeerTransportError, PeerTransportLimits,
     PlannedDrainSignal, PlannedDrainStep, SharedPeerPins, StreamLease, VerifyPinSnapshot,
     body_budget, drain_peer_tasks_without_recording_task_errors, join_handle_until,
-    join_handle_until_bounded, map_probe_error, request_outcome, spawn_pin_watcher,
+    join_handle_until_bounded, map_probe_error, request_outcome, spawn_pin_watcher, wait_for_place,
     wire::{H2Body, H2Reply, ServerRx, ServerTx},
 };
 use crate::{
@@ -1010,9 +1010,15 @@ async fn peer_vanished(
 type ClientDriver = Pin<Box<dyn Future<Output = Result<(), PeerTransportError>> + Send>>;
 
 /// Start HTTP/2 on an authenticated connection the relay dialled.
+///
+/// This side can write its first frames, and requests after them, before the
+/// peer has answered any. With `answered`, wait for that answer as well, which
+/// takes one more round trip: a peer that stops after the TLS handshake must
+/// not win over another carrier that works. The caller sets the deadline.
 pub(super) async fn start_client(
     io: Watched,
     limits: &PeerTransportLimits,
+    answered: bool,
     silent: watch::Sender<bool>,
 ) -> Result<(h2::client::SendRequest<Bytes>, TcpLink, ClientDriver), PeerTransportError> {
     let heard = io.heard.clone();
@@ -1029,8 +1035,25 @@ pub(super) async fn start_client(
         .handshake::<_, Bytes>(io)
         .await
         .map_err(connection_error)?;
+    let mut pings = connection.ping_pong();
+    if let (true, Some(pings)) = (answered, &mut pings) {
+        pings
+            .send_ping(h2::Ping::opaque())
+            .map_err(connection_error)?;
+        std::future::poll_fn(|context| {
+            if let Poll::Ready(pong) = pings.poll_pong(context) {
+                return Poll::Ready(pong.map(|_| ()).map_err(connection_error));
+            }
+            Pin::new(&mut connection).poll(context).map(|ended| {
+                Err(ended.map_or_else(connection_error, |()| {
+                    PeerTransportError::H3("the peer closed before it answered".to_owned())
+                }))
+            })
+        })
+        .await?;
+    }
     let vanished = peer_vanished(
-        connection.ping_pong(),
+        pings,
         heard,
         limits.effective_keep_alive_interval(),
         limits.effective_liveness_timeout(),
@@ -1183,32 +1206,44 @@ where
                 if let Some(diagnostics) = &diagnostics {
                     diagnostics.requests.record_accepted();
                 }
-                let Ok(permit) = stream_permits.clone().try_acquire_owned() else {
-                    if let Some(diagnostics) = &diagnostics {
-                        diagnostics.requests.record_refused();
+                let place = wait_for_place(stream_permits.clone(), stream_cancel.clone());
+                let serve = {
+                    let (identity, pin_provider) = (identity.clone(), pin_provider.clone());
+                    let (policy, handler) = (policy.clone(), handler.clone());
+                    let (diagnostics, planned) = (diagnostics.clone(), planned.clone());
+                    let (cancel, limits) = (stream_cancel.child_token(), limits.clone());
+                    let connection_bytes = connection_bytes.clone();
+                    async move {
+                        let Some(permit) = place.await else {
+                            if let Some(diagnostics) = &diagnostics {
+                                diagnostics.requests.record_refused();
+                            }
+                            reply.send_reset(super::wire::busy());
+                            return Ok(());
+                        };
+                        let (head, body) = request.into_parts();
+                        let stream = PeerServerStream::new(
+                            ServerTx::H2(H2Reply::Head(reply)),
+                            ServerRx::H2(Some(H2Body::new(body, limits.max_chunk_bytes))),
+                            body_budget(&limits, connection_bytes),
+                            Arc::new(StreamLease { _permit: permit }),
+                            limits.idle_timeout,
+                        );
+                        serve_stream(
+                            Request::from_parts(head, ()),
+                            stream,
+                            identity,
+                            pin_provider,
+                            policy,
+                            handler,
+                            diagnostics,
+                            cancel,
+                            planned,
+                        )
+                        .await
                     }
-                    reply.send_reset(super::wire::BUSY);
-                    continue;
                 };
-                let (head, body) = request.into_parts();
-                let stream = PeerServerStream::new(
-                    ServerTx::H2(H2Reply::Head(reply)),
-                    ServerRx::H2(Some(H2Body::new(body, limits.max_chunk_bytes))),
-                    body_budget(limits, connection_bytes.clone()),
-                    Arc::new(StreamLease { _permit: permit }),
-                    limits.idle_timeout,
-                );
-                streams.spawn(serve_stream(
-                    Request::from_parts(head, ()),
-                    stream,
-                    identity.clone(),
-                    pin_provider.clone(),
-                    policy.clone(),
-                    handler.clone(),
-                    diagnostics.clone(),
-                    stream_cancel.child_token(),
-                    planned.clone(),
-                ));
+                streams.spawn(serve);
             }
             Some(result) = streams.join_next() => match result {
                 Ok(Ok(())) => {}
