@@ -21940,12 +21940,32 @@ impl RelayActor {
         renewed: Option<Result<bool, MaintenanceAuthorityFailure>>,
         identity: Result<Option<DeviceIdentity>, MaintenanceAuthorityFailure>,
     ) {
-        if renewed.is_none()
-            && let Err(error) = &identity
-            && self.start_idle_identity_recheck(&key, *error)
+        // A renewal that timed out before it was sent changed nothing, and the
+        // lease of the last one stands (M6-C894).  One whose reply was lost
+        // has its own state, and a refusal ends the session below.
+        let renewal_not_sent = matches!(
+            &renewed,
+            Some(Err(error)) if error.category == MaintenanceAuthorityCategory::Timeout
+        );
+        if let Err(error) = &identity
+            && (renewal_not_sent || matches!(renewed, None | Some(Ok(true))))
         {
-            return;
+            if matches!(renewed, Some(Ok(true)))
+                && let Some(session) = self.session_mut(&key)
+            {
+                session.last_lease_renewal = Instant::now();
+            }
+            if self.start_idle_identity_recheck(&key, *error) {
+                if renewal_not_sent {
+                    self.actor_load.record_maintenance_renew_error();
+                }
+                return;
+            }
         }
+        let lease = self
+            .options
+            .owner_lease
+            .saturating_sub(OWNER_LEASE_SAFETY_MARGIN);
         self.maintenance_round_returned();
         let mut close_reason = None;
         let mut authority_failure = None;
@@ -22003,8 +22023,12 @@ impl RelayActor {
                     Err(error) => {
                         renew_error = error.operation == MaintenanceAuthorityOperation::RenewOwner
                             && error.category != MaintenanceAuthorityCategory::OutcomeUnknown;
-                        authority_failure = Some(error);
-                        close_reason = Some(AUTHORITY_UNAVAILABLE);
+                        // The next tick tries again while there is a lease to
+                        // renew.  The identity below was read in this round.
+                        if !renewal_not_sent || session.last_lease_renewal.elapsed() >= lease {
+                            authority_failure = Some(error);
+                            close_reason = Some(AUTHORITY_UNAVAILABLE);
+                        }
                     }
                 }
             }
@@ -32798,7 +32822,7 @@ mod stream_identity_tests {
             (
                 Some(Err(MaintenanceAuthorityFailure {
                     operation: MaintenanceAuthorityOperation::RenewOwner,
-                    category: MaintenanceAuthorityCategory::Timeout,
+                    category: MaintenanceAuthorityCategory::RedisIo,
                     elapsed_ms: 2_000,
                     unknown_cause: None,
                 })),

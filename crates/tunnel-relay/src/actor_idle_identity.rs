@@ -1,6 +1,11 @@
-//! A timed-out idle device lookup gets one fresh check, with all admission
-//! stopped. The same actor slot covers both reads and their callback. There
-//! is no write or lease extension here.
+//! An idle device whose lookup timed out is checked again, with all admission
+//! stopped, until Redis answers or its confirmed lease is about to end. The
+//! same actor slot covers all reads and their callback. There is no write or
+//! lease extension here.
+//!
+//! Such a session has no stream and gets none, so that it stays connected
+//! gives a revoked device nothing. Ending it made it join again, which costs
+//! a slow Redis more than the check (M6-C894).
 
 use std::time::{Duration, Instant};
 
@@ -14,7 +19,10 @@ use super::{
     send_background_command,
 };
 
+/// The limit of one check.
 const RECHECK_LIMIT: Duration = Duration::from_secs(2);
+/// Between two checks.
+const RECHECK_PAUSE: Duration = Duration::from_millis(250);
 
 pub(super) struct Confirmation {
     identity: DeviceIdentity,
@@ -28,6 +36,28 @@ pub(super) enum Refusal {
 }
 
 pub(super) type ReadResult = Result<Confirmation, Refusal>;
+
+/// Check until Redis answers. Only a timeout is worth another check.
+async fn read_until(
+    catalog: &SharedCatalog,
+    key: &SessionKey,
+    spki: &str,
+    deadline: Instant,
+) -> ReadResult {
+    loop {
+        let limit = deadline.min(Instant::now() + RECHECK_LIMIT);
+        let result = read(catalog, key, spki, limit).await;
+        let timed_out = matches!(
+            &result,
+            Err(Refusal::Unavailable(failure))
+                if failure.category == MaintenanceAuthorityCategory::Timeout
+        );
+        if !timed_out || Instant::now() + RECHECK_PAUSE >= deadline {
+            return result;
+        }
+        tokio::time::sleep(RECHECK_PAUSE).await;
+    }
+}
 
 /// Read in order under a single absolute deadline. This keeps the
 /// concurrency bound at one authority operation per maintenance slot.
@@ -100,8 +130,34 @@ impl RelayActor {
                     .saturating_sub(OWNER_LEASE_SAFETY_MARGIN)
     }
 
-    /// Called for an ordinary round with no renewal. Keep the occupied
-    /// slot until the one matching callback arrives, even if the original
+    /// The last moment to which an idle session may be held without an answer:
+    /// before its lease, its credential or its data connection is due.
+    fn idle_hold_deadline(&self, session: &DeviceSession) -> Instant {
+        let lease = self
+            .options
+            .owner_lease
+            .saturating_sub(OWNER_LEASE_SAFETY_MARGIN);
+        let now = Instant::now();
+        let mut deadline = session.last_lease_renewal + lease;
+        let credential = (session.identity.expires_at - Utc::now())
+            .to_std()
+            .unwrap_or_default();
+        if let Some(expires) = now.checked_add(credential) {
+            deadline = deadline.min(expires);
+        }
+        if let Some(rotation) = &session.rotation {
+            let interval = Duration::from_millis(rotation.state.config().rotation_interval_ms);
+            deadline = deadline.min(session.last_rotation + interval);
+        }
+        // Strictly before each of them.
+        deadline
+            .checked_sub(Duration::from_millis(1))
+            .unwrap_or(now)
+            .max(now)
+    }
+
+    /// Called for an ordinary round without an unknown renewal. Keep the
+    /// occupied slot until the one matching callback arrives, even if the original
     /// session is removed or replaced in the meantime.
     pub(super) fn start_idle_identity_recheck(
         &mut self,
@@ -113,12 +169,16 @@ impl RelayActor {
         {
             return false;
         }
-        let deadline = Instant::now() + RECHECK_LIMIT;
-        let expires =
-            Utc::now() + chrono::Duration::from_std(RECHECK_LIMIT).expect("short timeout");
         let Some(session) = self.session_for(key) else {
             return false;
         };
+        let deadline = self.idle_hold_deadline(session);
+        let Ok(hold) =
+            chrono::Duration::from_std(deadline.saturating_duration_since(Instant::now()))
+        else {
+            return false;
+        };
+        let expires = Utc::now() + hold;
         if !matches!(session.lease_maintenance, LeaseMaintenance::RoundInFlight)
             || !self.may_hold_idle_session(session, deadline, expires)
         {
@@ -141,7 +201,7 @@ impl RelayActor {
         let command_tx = self.command_tx.clone();
         let cancel = self.options.shutdown.clone();
         self.spawn_background(async move {
-            let read = Box::new(read(&catalog, &key, &spki, deadline).await);
+            let read = Box::new(read_until(&catalog, &key, &spki, deadline).await);
             send_background_command(
                 &cancel,
                 &command_tx,
