@@ -2878,8 +2878,8 @@ enum Checkout {
         local_generation: u64,
         /// The carrier to begin with: what worked last.
         begin_with: usize,
-        /// The pooled connection still works, but its peer has said that it
-        /// closes and takes no more requests.
+        /// A connection to this peer is still finishing its requests, and the
+        /// peer has said that it closes and takes no more.
         peer_closes: bool,
         turn: DialTurn,
     },
@@ -3186,7 +3186,6 @@ impl PeerPool {
                 ConnectionHandleLease::checkout(&connection.uses, &connection.handles)
                     .map(|lease| (connection.clone(), lease, peer_closes))
             });
-        let mut replaces_closing = false;
         let previous = match usable {
             Some((connection, lease, peer_closes)) => {
                 // Same local identity: reuse.  A superseded local identity, or
@@ -3216,19 +3215,27 @@ impl PeerPool {
                     return Served::Reused;
                 }
                 self.connections.remove(destination);
-                replaces_closing = peer_closes;
                 None
             }
             // An unusable pooled connection is replaced: the turn holder
             // shuts it down before it dials.
             None => self.connections.remove(destination),
         };
+        // This request may not be the first that looks for the successor of a
+        // relay that is closing.
+        let peer_closes = self
+            .draining
+            .iter()
+            .filter_map(|draining| draining.connection.upgrade())
+            .any(|draining| {
+                draining.destination == *destination && draining.peer_closes_over_tcp()
+            });
         let (outcome, turn_ended) = oneshot::channel();
         match reply.send(Ok(Checkout::Dial {
             previous,
             local_generation,
             begin_with: self.choices.begin_with(destination),
-            peer_closes: replaces_closing,
+            peer_closes,
             turn: DialTurn { outcome },
         })) {
             Ok(()) => Served::TurnGranted(turn_ended),

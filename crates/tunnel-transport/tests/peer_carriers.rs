@@ -793,12 +793,15 @@ async fn a_call_that_finds_only_a_closing_peer_is_told_that_it_never_ran() -> Te
             .await?;
         }
         sleep(Duration::from_millis(100)).await;
-        let late = exchange(&client, address, "/echo", b"late");
-        let late = timeout(PATIENCE, late).await?;
-        assert!(
-            matches!(late, Err(PeerTransportError::GoAway)),
-            "{carrier}: {late:?}"
-        );
+        // The second one hears the same as the first.
+        for _ in 0..2 {
+            let late = exchange(&client, address, "/echo", b"late");
+            let late = timeout(PATIENCE, late).await?;
+            assert!(
+                matches!(late, Err(PeerTransportError::GoAway)),
+                "{carrier}: {late:?}"
+            );
+        }
 
         server.release.send_replace(true);
         held.finish().await?;
