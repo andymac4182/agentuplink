@@ -1426,6 +1426,20 @@ impl PeerReadiness {
         })
     }
 
+    /// Whether a departure marker that names `marker_boot` would excuse this
+    /// route at once: that boot's beacon is the last one read beside an
+    /// answered probe.  Any other marker only counts toward the
+    /// confirmations, which belong to refresh passes.
+    #[must_use]
+    pub fn departure_excuses(&self, target: &PeerRouteTarget, marker_boot: &str) -> bool {
+        let table = self.current_table();
+        table
+            .routes
+            .get(&target.key())
+            .filter(|required| required.target.matches_route_observation(target))
+            .is_some_and(|required| required.beacon_boot.as_deref() == Some(marker_boot))
+    }
+
     /// Return the current route-set revision.
     #[must_use]
     pub fn current_revision(&self) -> PeerReadinessRevision {

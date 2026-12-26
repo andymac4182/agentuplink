@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-26T17:32:50+10:00
+Last updated: 2026-12-26T22:45:00+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1693,6 +1693,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 | PERF-02 | Share raw 9P fields without changing either filesystem profile. | implemented awaiting verification | Codex | [Scope](shared-mesh.md). Re-encode the shared fixtures in both codecs at every split and run both package suites. Keep the profile-specific UTF-8 and qid checks. Rerun filesystem acceptance before renewing its historical verification. | — |
 | PERF-03 | Keep large CONNECT-UDP datagrams working on macOS. | implemented awaiting verification | Codex | The default 9,216-byte send buffer returned EMSGSIZE at 65,507 bytes. The new socket regression and the existing full-size relay exchange passed on macOS. See [checks](shared-mesh.md). Confirm the complete public suite and hosted OS jobs. | — |
 | PERF-04 | Keep a peer stream moving alongside 127 paused readers without increasing aggregate credit. | implemented, verification in progress | Codex | [H3 flow control](shared-mesh.md). Fixed-slot credit sharing and duplex sizing pass the 127-reader release cases in both consumers. Recheck delayed and impaired paths, resource use and real inter-host throughput. Retain hosted M7 verification as an open gate. | — |
+| MPATH-07 | [x] A relay that stops in order does not make its peers refuse callers. | implemented awaiting verification | Claude | Found with 200 exits at 1,000 calls a second on three relay processes, one of them stopped in order: in most runs the two others answered `CLUSTER_UNREADY` for five to eight seconds, up to 9,652 of 13,128 calls. A relay process ended its membership, and with it every peer connection, before it released its owners and announced its stop; it now ends it last. And a request that still fails at a stopped relay looks for its departure marker at once instead of leaving that to the next refresh pass. Eight stops in a row then refused 145 to 198 of 9,100 calls, all while the exits moved. Tests: `mpath07_a_failed_request_excuses_a_peer_that_announced_its_stop`, which also holds a killed relay, an earlier boot's marker and a live beacon to the old rules, and the rolling restart of `e1_embedded_node`, which runs in hosted CI only. | — |
 
 ## Updating rules
 
@@ -5290,3 +5291,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-26T21:13:49+10:00 | T3C-56 | evidence | The run of 25 hours was stopped after 5 h 55 min because the owner wants short tests now. Five hourly closes, each working again in 2 to 3 seconds, and nothing else dropped. The 24 hours of a stream were not reached. |
 | 2026-12-26T21:32:00+10:00 | M6-C897 | new scope and first completion | The unit tests of the public edge pass on Linux. |
 | 2026-12-26T20:19:00+10:00 | M6-C895 | new scope and first completion | Found in the logs of 9,000 exits on a slowed Redis, where 43 of them ended this way. The tests of the exit node pass on Linux. |
+| 2026-12-26T22:45:00+10:00 | MPATH-07 | new scope and first completion | Found with a short test of planned stops under load. The relay's tests pass on Linux; the hosted run of `e1_embedded_node` is still to come. |

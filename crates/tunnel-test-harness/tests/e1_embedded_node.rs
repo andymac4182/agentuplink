@@ -67,6 +67,7 @@ use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::{
     Message, client::IntoClientRequest, http::HeaderValue, protocol::frame::coding::CloseCode,
 };
+use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{Catalog, RedisCatalog};
 use tunnel_protocol::device_proof::{
     CONTROL_KEY_PROOF_SUBPROTOCOL, DEVICE_PROOF_REJECTED_CLOSE_REASON, DeviceProof,
@@ -1299,7 +1300,17 @@ impl Deployment {
             self.keep(format!("host-{index}-stop-failed"), &process);
             return fail(error.to_string());
         }
-        let status = match wait_for_exit(&mut process, Duration::from_secs(30)).await {
+        let exited = CancellationToken::new();
+        let (status, survivors) = tokio::join!(
+            async {
+                let status = wait_for_exit(&mut process, Duration::from_secs(30)).await;
+                exited.cancel();
+                status
+            },
+            self.survivors_keep_serving(index, &exited),
+        );
+        survivors?;
+        let status = match status {
             Ok(status) => status,
             Err(error) => {
                 self.keep(format!("host-{index}-did-not-exit"), &process);
@@ -1314,6 +1325,48 @@ impl Deployment {
             status.success() && stdout.contains("\"event\":\"stopped\""),
             format!("host {index} did not stop in order: {status} {stdout}{stderr}"),
         )
+    }
+
+    /// Call the device through the other hosts while host `index` stops in
+    /// order, and for a second after it has gone (task row MPATH-07).  Calls
+    /// may fail while the device moves, but no host may go on refusing them
+    /// all because the stopped one is away.  Each did, for five to ten
+    /// seconds, when a call was on its way to the stopping relay at the wrong
+    /// moment.
+    async fn survivors_keep_serving(&self, index: usize, exited: &CancellationToken) -> Gate {
+        const PATIENCE: Duration = Duration::from_secs(1);
+        let ask = |instance: usize| async move {
+            let mut refused_since = None;
+            let mut gone_since = None;
+            loop {
+                let unready = match self.echo(0, instance, b"while a host stops").await {
+                    Ok((503, answer)) => {
+                        String::from_utf8_lossy(&answer).contains("CLUSTER_UNREADY")
+                    }
+                    _ => false,
+                };
+                let now = Instant::now();
+                if !unready {
+                    refused_since = None;
+                } else if now - *refused_since.get_or_insert(now) > PATIENCE {
+                    return fail(format!(
+                        "host {instance} refused every call for {PATIENCE:?} while host {index} stopped"
+                    ));
+                }
+                if exited.is_cancelled()
+                    && now - *gone_since.get_or_insert(now) > PATIENCE
+                    && !unready
+                {
+                    return Ok(());
+                }
+                sleep(Duration::from_millis(2)).await;
+            }
+        };
+        let others = (0..self.hosts.len())
+            .filter(|other| *other != index && self.hosts[*other].process.is_some());
+        futures_util::future::try_join_all(others.map(ask))
+            .await
+            .map(drop)
     }
 
     /// Kill host `index` with no chance to release anything.
