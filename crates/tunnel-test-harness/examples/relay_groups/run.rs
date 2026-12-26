@@ -20,7 +20,7 @@ use super::{
 pub type Outcome<T = ()> = Result<T, String>;
 
 const USAGE: &str = "relay_groups [--groups 1] [--relays 3] [--exits 100 (in each group)] \
-[--rps 0 (in all)] [--seconds 60 (at least 2)] [--transport websocket|masque|masque-h2] \
+[--rps 0 (in all)] [--answer-bytes 0 (at least)] [--seconds 60 (at least 2)] [--transport websocket|masque|masque-h2] \
 [--placement any|same|direct (with processes)] [--stop none|term|kill|redis|pause:MILLISECONDS] [--connect-rate 100] \
 [--processes 0 (that hold the exits; 0 is this one)] [--shares 1,1,1 (of the exits, for each relay)] \
 [--relay-settings TOML] [--cluster-settings TOML] [--ready-seconds 90] \
@@ -31,6 +31,7 @@ pub struct Options {
     pub relays: usize,
     pub exits: usize,
     pub rps: usize,
+    pub answer_bytes: usize,
     pub seconds: u64,
     pub transport: String,
     pub placement: Placement,
@@ -66,6 +67,7 @@ impl Options {
             shares: shares.collect::<Result<_, _>>()?,
             exits: number(take("--exits", "100"))?,
             rps: number(take("--rps", "0"))?,
+            answer_bytes: number(take("--answer-bytes", "0"))?,
             seconds: number(take("--seconds", "60"))? as u64,
             transport: take("--transport", "websocket"),
             placement: match take("--placement", "any").as_str() {
@@ -400,7 +402,7 @@ pub async fn run() -> Outcome {
     }
 
     let served = Arc::default();
-    let origin = load::origin(served).await?;
+    let origin = load::origin(served, options.answer_bytes).await?;
     let mut all_targets = Vec::new();
     let mut all_exits = Vec::new();
     for group in &groups {
@@ -520,6 +522,7 @@ pub async fn run() -> Outcome {
             exits: all_exits[index].clone(),
             service: group.service.to_string(),
             token: group.token.clone(),
+            answer_bytes: options.answer_bytes,
             tls: tls.clone(),
             interval: Duration::from_secs_f64(callers as f64 / options.rps as f64),
             start,

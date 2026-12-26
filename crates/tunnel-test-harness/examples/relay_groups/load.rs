@@ -43,8 +43,8 @@ pub struct Sample {
     pub refusal: String,
 }
 
-/// Answers every request with its own path.
-pub async fn origin(served: Arc<AtomicU64>) -> Outcome<u16> {
+/// Answers every request with its own path, filled up to `answer_bytes`.
+pub async fn origin(served: Arc<AtomicU64>, answer_bytes: usize) -> Outcome<u16> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|error| error.to_string())?;
@@ -75,9 +75,10 @@ pub async fn origin(served: Arc<AtomicU64>) -> Outcome<u16> {
                     let path = line.split(' ').nth(1).unwrap_or("/").to_owned();
                     head.drain(..end + 4);
                     served.fetch_add(1, Relaxed);
-                    let length = path.len();
+                    let length = path.len().max(answer_bytes);
                     let answer = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {length}\r\n\r\n{path}"
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {length}\r\n\r\n{path}{}",
+                        ".".repeat(length - path.len())
                     );
                     if stream.write_all(answer.as_bytes()).await.is_err() {
                         return;
@@ -129,6 +130,7 @@ pub struct Caller {
     pub exits: Vec<Arc<Exit>>,
     pub service: String,
     pub token: String,
+    pub answer_bytes: usize,
     pub tls: Arc<rustls::ClientConfig>,
     pub interval: Duration,
     pub start: Instant,
@@ -266,7 +268,9 @@ impl Caller {
         let status = answer.status().as_u16();
         let body = answer.into_body().collect().await.ok()?.to_bytes();
         if status == 200 {
-            let status = if body == path { 200 } else { 1 };
+            let whole = body.len() == path.len().max(self.answer_bytes)
+                && body.starts_with(path.as_bytes());
+            let status = if whole { 200 } else { 1 };
             return Some((status, String::new()));
         }
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
