@@ -588,6 +588,24 @@ impl Unread {
     }
 }
 
+/// Whether the peer ended the connection, however abruptly. A network that no
+/// longer reaches it shows as something else.
+fn is_a_close(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{HostUnreachable, NetworkUnreachable, TimedOut};
+    !matches!(
+        error.kind(),
+        TimedOut | HostUnreachable | NetworkUnreachable
+    )
+}
+
+/// Keeps what the socket below said.
+fn websocket_error(error: tokio_tungstenite::tungstenite::Error) -> std::io::Error {
+    match error {
+        tokio_tungstenite::tungstenite::Error::Io(error) => error,
+        error => std::io::Error::other(error),
+    }
+}
+
 /// The two directions of a WebSocket as one byte stream.
 struct WebSocketIo<S> {
     socket: WebSocketStream<S>,
@@ -618,7 +636,7 @@ impl<S: Io> AsyncRead for WebSocketIo<S> {
                     return Poll::Ready(Err(std::io::ErrorKind::InvalidData.into()));
                 }
                 Some(Ok(Message::Close(_))) | None => return Poll::Ready(Ok(())),
-                Some(Err(error)) => return Poll::Ready(Err(std::io::Error::other(error))),
+                Some(Err(error)) => return Poll::Ready(Err(websocket_error(error))),
             }
         }
     }
@@ -631,10 +649,10 @@ impl<S: Io> AsyncWrite for WebSocketIo<S> {
         bytes: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let mut socket = Pin::new(&mut self.socket);
-        ready!(socket.as_mut().poll_ready(context)).map_err(std::io::Error::other)?;
+        ready!(socket.as_mut().poll_ready(context)).map_err(websocket_error)?;
         let length = bytes.len().min(MESSAGE_BYTES);
         let message = Message::Binary(Bytes::copy_from_slice(&bytes[..length]));
-        socket.start_send(message).map_err(std::io::Error::other)?;
+        socket.start_send(message).map_err(websocket_error)?;
         Poll::Ready(Ok(length))
     }
 
@@ -644,7 +662,7 @@ impl<S: Io> AsyncWrite for WebSocketIo<S> {
     ) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.socket)
             .poll_flush(context)
-            .map_err(std::io::Error::other)
+            .map_err(websocket_error)
     }
 
     fn poll_shutdown(
@@ -653,7 +671,7 @@ impl<S: Io> AsyncWrite for WebSocketIo<S> {
     ) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.socket)
             .poll_close(context)
-            .map_err(std::io::Error::other)
+            .map_err(websocket_error)
     }
 }
 
@@ -1208,7 +1226,6 @@ where
             .checked_sub(FORCED_JOIN_GRACE)
             .unwrap_or(deadline)
             .max(Instant::now());
-        let mut left = None;
         while drain.state() == PeerConnectionDrain::Planned(PlannedDrainStep::GoAwaySent) {
             tokio::select! {
                 biased;
@@ -1224,12 +1241,12 @@ where
                 }
                 request = connection.accept() => match request {
                     Some(Ok((_, mut reply))) => reply.send_reset(h2::Reason::REFUSED_STREAM),
-                    // The peer may close as soon as it has its answers,
-                    // before this side has written its last frame or let go
-                    // of the requests. If one of them turns out to be
-                    // unfinished, the peer left too early.
-                    Some(Err(error)) if error.is_io() => {
-                        left = Some(connection_error(error));
+                    // The peer leaves, as it was asked to, maybe before this
+                    // side has written its last frame or let go of the
+                    // requests. How that reads depends on the carrier. Its
+                    // callers know what became of a request it had open.
+                    Some(Err(error)) if error.get_io().is_some_and(is_a_close) => {
+                        tracing::debug!(%error, "a relay peer left during a planned drain");
                         drain.on_event(DrainEvent::H3Complete);
                     }
                     Some(Err(error)) => {
@@ -1253,13 +1270,7 @@ where
                     drain.on_event(DrainEvent::Deadline { streams_outstanding: true });
                 }
                 result = streams.join_next() => match result {
-                    Some(Ok(Ok(()))) => {}
-                    Some(Ok(Err(error))) => {
-                        tracing::debug!(?error, "TCP peer stream closed");
-                        if let Some(left) = left.take() {
-                            failure.get_or_insert(left);
-                        }
-                    }
+                    Some(Ok(_)) => {}
                     Some(Err(error)) => {
                         failure.get_or_insert(PeerTransportError::Task(error));
                     }
