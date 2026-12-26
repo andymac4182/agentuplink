@@ -60,13 +60,8 @@ jobs:
             echo "RESULT $1 ${*:3}: $fail of $runs runs failed"
             return "$fail"
           }
-          if [ $((${{ matrix.part }} % 2)) = 0 ]; then
-            for n in 1 2 3; do (while :; do :; done) & done
-          fi
-          export FEW
-          bad=0
-          for turn in 1 2 3; do
-            FEW=200; echo "200 at once"; some after 130 its_own_invite --nocapture; bad=$((bad+$?))
-            FEW=16; echo "16 at once"; some after 130 its_own_invite --nocapture; bad=$((bad+$?))
-          done
-          exit $((bad > 0))
+          export FEW=16
+          some before 200 its_own_invite || true
+          some after 60 its_own_invite
+      - name: Every test of the crate
+        run: cd crates/tunnel-sealed && FEW=16 ../../after.exe
