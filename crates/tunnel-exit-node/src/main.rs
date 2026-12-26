@@ -1930,7 +1930,7 @@ mod tests {
     /// string the test chose itself.
     #[test]
     fn every_client_error_variant_maps_to_an_actionable_exit_code() {
-        let cases: [(ClientError, &str, u8); 16] = [
+        let cases: [(ClientError, &str, u8); 17] = [
             (
                 ClientError::Config(tunnel_exit_node::RuntimeConfigError::Invalid("synthetic")),
                 "INVALID_CONFIG",
@@ -2348,7 +2348,7 @@ mod tests {
     #[test]
     fn the_cli_and_the_library_publish_the_same_diagnostic_code() {
         let errors = every_client_error();
-        assert_eq!(errors.len(), 17, "one entry per ClientError variant");
+        assert_eq!(errors.len(), 18, "one entry per ClientError variant");
         for error in errors {
             let described = format!("{error:?}");
             assert_eq!(
