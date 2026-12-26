@@ -19,6 +19,10 @@ with only clients initiating bidirectional streams. Set byte windows and
 stream counts before connecting. Root Cargo patches must select this
 copy of Quinn for both ends to gain the progress guarantee.
 
+The peer adapter opts in only for a configured 256 KiB stream body,
+a connection body budget of at least 8 MiB and at most 128 request
+streams. Other configurations retain their original initial windows.
+
 Let W be the connection window, N the total number of stream slots and
 D the configured stream burst. A sender may predate this patch. Initially
 advertise S = min(D, max(1024, floor((W - floor(W/8)) / (N + 1)))) on

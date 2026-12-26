@@ -372,9 +372,13 @@ impl PeerTransportLimits {
             .keep_alive_interval(Some(keep_alive))
             .max_concurrent_bidi_streams(streams)
             .max_concurrent_uni_streams(uni_streams);
-        // A growing stream offer cannot spend credit priced for a fixed
-        // handshake count. Leave denser profiles on ordinary QUIC limits.
-        if self.max_streams_per_connection <= DEFAULT_PEER_STREAMS_PER_CONNECTION {
+        // Match peer_stream_window's framing profile. Explicit stream
+        // limits and small connection budgets must keep their full initial
+        // allowance even if the peer cannot negotiate shared credit.
+        if self.max_streams_per_connection <= DEFAULT_PEER_STREAMS_PER_CONNECTION
+            && self.max_stream_body_bytes == DEFAULT_PEER_STREAM_BODY_BYTES
+            && self.max_connection_body_bytes >= DEFAULT_PEER_CONNECTION_BODY_BYTES
+        {
             transport.share_stream_receive_window();
         }
         Ok(Arc::new(transport))

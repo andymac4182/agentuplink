@@ -76,8 +76,10 @@ An older client with 127 paused uploads can fill all 8 MiB by sending a
 64 KiB frame as the reply arrives. Keep one more slot free or limit
 pending writes to 32 KiB on those clients until both ends upgrade.
 
-Keep windows and slot counts stable for the connection lifetime. Profiles
-above 128 streams use ordinary QUIC credit. A link with a growing offer
+Keep windows and slot counts stable for the connection lifetime. Only a
+256 KiB stream body with at least 8 MiB per connection and at most
+128 request slots enables this policy. Other profiles use ordinary QUIC
+credit. A link with a growing offer
 requires separate budgeting even if it first advertises only 128.
 Reserve aggregate capacity before adding connections and account for
 draining links. Test the vendored library separately from the workspace.
