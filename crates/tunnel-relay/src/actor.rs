@@ -5848,6 +5848,7 @@ impl RelayHandle {
             #[cfg(test)]
             owner_backlog: owner_backlog.clone(),
         };
+        let wide_credit = http_stream::WideCredit::new(options.limits.http_wide_credit_mib);
         let actor = RelayActor {
             #[cfg(test)]
             dispatch_race_delay: None,
@@ -5882,6 +5883,7 @@ impl RelayHandle {
             peer_consumer_diagnostics: handle.peer_consumer_diagnostics.clone(),
             peer_fault_diagnostics: handle.peer_fault_diagnostics.clone(),
             http_forward_diagnostics: handle.http_forward_diagnostics.clone(),
+            wide_credit,
             http_maintenance: HttpMaintenance::default(),
             cleanup: Some(cleanup),
             owner_backlog,
@@ -7205,6 +7207,8 @@ struct RelayActor {
     peer_consumer_diagnostics: PeerConsumerDiagnostics,
     peer_fault_diagnostics: PeerFaultDiagnostics,
     http_forward_diagnostics: HttpForwardDiagnostics,
+    /// What may still be promised to HTTP streams above the ordinary window.
+    wide_credit: http_stream::WideCredit,
     http_maintenance: HttpMaintenance,
     /// The owner cleanup worker and its dispatcher, as one value: present
     /// until `close_all` takes the worker to shut it down, absent after.
@@ -9963,8 +9967,18 @@ impl RelayActor {
             fs_capabilities: fs_capabilities.as_deref(),
             http_pool_scope: http_pool_scope.as_deref(),
         });
+        let mut wide_credit = None;
         if operation == HTTP_FORWARD_STREAM_OPERATION {
-            let (request, reply) = windows.for_open();
+            let (mut request, mut reply) = windows.for_open();
+            if windows.is_extended() {
+                let promised = http_stream::WideCredit::above_standard(request)
+                    + http_stream::WideCredit::above_standard(reply);
+                wide_credit = self.wide_credit.take(promised);
+                if wide_credit.is_none() {
+                    request = request.min(tunnel_protocol::HttpWindow::Standard.bytes());
+                    reply = reply.min(tunnel_protocol::HttpWindow::Standard.bytes());
+                }
+            }
             // OPEN states the exit's credits. The owner sends requests and
             // receives responses, the opposite of the exit.
             open.initial_send_window = reply as u64;
@@ -10103,6 +10117,7 @@ impl RelayActor {
                 operation,
             );
             state.reserved_open = reserved.as_ref().map(|(_, _, shape)| *shape);
+            state.wide_credit = wide_credit;
             (Some(state), Some(watchers))
         } else {
             (None, None)
@@ -26323,6 +26338,7 @@ mod stream_identity_tests {
             peer_consumer_diagnostics: super::PeerConsumerDiagnostics::default(),
             peer_fault_diagnostics: super::PeerFaultDiagnostics::default(),
             http_forward_diagnostics: super::HttpForwardDiagnostics::default(),
+            wide_credit: super::http_stream::WideCredit::new(2_048),
             http_maintenance: super::HttpMaintenance::default(),
             cleanup: None,
             owner_backlog,
