@@ -630,7 +630,7 @@ impl Connection {
                         smoothed_rtt,
                         bytes_to_send,
                         self.path.current_mtu(),
-                        self.path.congestion.window(),
+                        pacing::window(self.path.congestion.as_ref(), smoothed_rtt),
                         now,
                     ) {
                         self.timers.set(Timer::Pacing, delay);

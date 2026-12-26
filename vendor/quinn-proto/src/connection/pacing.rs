@@ -1,6 +1,6 @@
 //! Pacing of packet transmissions.
 
-use crate::{Duration, Instant};
+use crate::{Duration, Instant, congestion::Controller};
 
 use tracing::warn;
 
@@ -110,6 +110,21 @@ impl Pacer {
         // divisions come before multiplications to prevent overflow
         // this is the time at which the pacing window becomes empty
         Some(self.prev + (unscaled_delay / 5) * 4)
+    }
+}
+
+/// The window for [`Pacer::delay`], which sends 5/4 of it in each RTT.
+///
+/// BBR chooses a rate, and its congestion window is about twice what that rate
+/// needs. Paced by the window it would send at 2.5 times the rate and overflow
+/// a short queue all the time.
+pub(super) fn window(controller: &dyn Controller, smoothed_rtt: Duration) -> u64 {
+    match controller.metrics().pacing_rate {
+        Some(bits) if bits > 0 => {
+            let bytes = bits as f64 / 8.0 * smoothed_rtt.as_secs_f64();
+            ((bytes / 1.25) as u64).max(1)
+        }
+        _ => controller.window(),
     }
 }
 

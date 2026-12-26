@@ -43,6 +43,8 @@ pub struct Bbr {
     init_cwnd: u64,
     min_cwnd: u64,
     prev_in_flight_count: u64,
+    /// Bytes on their way, as far as this controller is told.
+    outstanding: u64,
     exit_probe_rtt_at: Option<Instant>,
     probe_rtt_last_started_at: Option<Instant>,
     min_rtt: Duration,
@@ -84,6 +86,7 @@ impl Bbr {
             init_cwnd: initial_window,
             min_cwnd: calculate_min_window(current_mtu as u64),
             prev_in_flight_count: 0,
+            outstanding: 0,
             exit_probe_rtt_at: None,
             probe_rtt_last_started_at: None,
             min_rtt: Default::default(),
@@ -394,7 +397,8 @@ impl Bbr {
 impl Controller for Bbr {
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
         self.max_sent_packet_number = last_packet_number;
-        self.max_bandwidth.on_sent(now, bytes);
+        self.max_bandwidth.on_sent(now, bytes, self.outstanding == 0);
+        self.outstanding += bytes;
     }
 
     fn on_ack(
@@ -405,8 +409,15 @@ impl Controller for Bbr {
         app_limited: bool,
         rtt: &RttEstimator,
     ) {
-        self.max_bandwidth
-            .on_ack(now, sent, bytes, self.round_count, app_limited);
+        self.outstanding = self.outstanding.saturating_sub(bytes);
+        self.max_bandwidth.on_ack(
+            now,
+            sent,
+            bytes,
+            self.round_count,
+            rtt.min(),
+            app_limited,
+        );
         self.acked_bytes += bytes;
         if self.is_min_rtt_expired(now, app_limited) || self.min_rtt > rtt.min() {
             self.min_rtt = rtt.min();
@@ -462,6 +473,7 @@ impl Controller for Bbr {
         self.calculate_recovery_window(bytes_acked, self.loss_state.lost_bytes, in_flight);
 
         self.prev_in_flight_count = in_flight;
+        self.outstanding = in_flight;
         self.loss_state.reset();
     }
 
