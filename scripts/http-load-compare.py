@@ -49,9 +49,9 @@ def measure(report, profiles):
 
 def compare(root):
     builds = evidence.read_json(root / "builds.json")
-    check(set(builds) == {"sha256", "blake3"})
+    check(set(builds) == {"sha256", "xxh3"})
     check(all(set(pair) == set(experiment.BINARIES) for pair in builds.values()))
-    check(all(builds["sha256"][key] != builds["blake3"][key] for key in experiment.BINARIES))
+    check(all(builds["sha256"][key] != builds["xxh3"][key] for key in experiment.BINARIES))
     reference = previous = None
     pairs = {}
     for label, build, profiles in experiment.trials():
@@ -72,13 +72,13 @@ def compare(root):
 
     lines = [
         "## Paired HTTP replay fingerprint comparison", "",
-        "Changes show BLAKE3 relative to SHA-256, measured within each pair. "
+        "Changes show XXH3 relative to SHA-256, measured within each pair. "
         "Receiver CPU covers the relay for replies and both exits for uploads.", "",
         "| Payload | CPU ms/call change | CPU change | Group RPS change | Faster pairs | p95 change | Verified calls |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for profile in ("upload", "download"):
-        rows = [(pair["sha256"][profile], pair["blake3"][profile]) for pair in pairs.values()]
+        rows = [(pair["sha256"][profile], pair["xxh3"][profile]) for pair in pairs.values()]
         cpu_delta = median(b[0] - a[0] for a, b in rows)
         cpu, rps, p95 = [median((b[i] / a[i] - 1) * 100 for a, b in rows) for i in range(3)]
         faster = sum(b[1] > a[1] for a, b in rows)
