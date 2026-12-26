@@ -464,6 +464,9 @@ python3 -IB scripts/http-load-packets.py slow-start report target/slow-start-mai
 | `confirm` | 150 | WebSocket with the setting on |
 | `harm` | 560 | 20 pairs on each link below, and 20 over HTTP/2 MASQUE at 200 ms |
 
+[Results so far](long-distance-links.md#what-the-trials-showed): 46 pairs of `main`
+and one pair on six links of `harm`. Neither stage is complete, so there is no verdict.
+
 `main` takes about 75 minutes, `confirm` about 95, and each link of `harm`
 about 28. Use `--links 100m-deep,1g-deep` to run some links only, each time with a
 new `--out`. `--minutes 60` starts no trial after an hour. `--resume` with the
