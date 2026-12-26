@@ -327,10 +327,7 @@ impl HttpForwardExports {
         // No other profile can turn this on, whatever its record says: T3
         // Connect bodies, for one, carry whole requests with credentials.
         export.body_zstd = id == tunnel_http_forward::proxy::PROFILE_ID
-            && crate::provisioning::opted_in(
-                capabilities,
-                crate::provisioning::HTTP_BODY_ZSTD_CAPABILITY,
-            );
+            && crate::provisioning::allows_body_zstd(capabilities);
         export.interposer = self.interposer.clone();
         Some(export)
     }
@@ -5534,9 +5531,9 @@ mod tests {
     }
 
     #[test]
-    fn only_an_http_proxy_service_can_opt_into_body_compression() {
+    fn an_http_proxy_service_compresses_bodies_unless_its_record_refuses() {
         use tunnel_http_forward::proxy::{PROFILE_ID, policies};
-        // An embedder's own bridge setting must not count as an opt-in.
+        // An embedder's own bridge setting must not count for other profiles.
         let preset = || {
             HttpForwardExport::new(
                 Arc::new(policies(1024, 1024).unwrap()),
@@ -5549,6 +5546,7 @@ mod tests {
             "acp-http-v1",
             "computer-v1",
             "t3-connect-v1",
+            "byte-stream-v1",
             "custom",
         ];
         let mut exports = HttpForwardExports::new()
@@ -5564,9 +5562,10 @@ mod tests {
             }
             exports.select(&caps).unwrap().body_zstd
         };
-        assert!(selected(PROFILE_ID, Some(serde_json::json!(true))));
+        for on in [None, Some(serde_json::json!(true))] {
+            assert!(selected(PROFILE_ID, on.clone()), "{on:?}");
+        }
         for off in [
-            None,
             Some(serde_json::json!(false)),
             Some(serde_json::json!("true")),
             Some(serde_json::json!("v1")),
@@ -5577,7 +5576,9 @@ mod tests {
             assert!(!selected(PROFILE_ID, off.clone()), "{off:?}");
         }
         for id in others {
-            assert!(!selected(id, Some(serde_json::json!(true))), "{id}");
+            for value in [None, Some(serde_json::json!(true))] {
+                assert!(!selected(id, value), "{id}");
+            }
         }
     }
 

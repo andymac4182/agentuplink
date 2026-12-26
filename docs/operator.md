@@ -173,7 +173,7 @@ only; this guide does not assert a current hosted result.
 | Creating one tenant, user, device, credential record, service and grant in the Redis catalog | Supported, once per namespace, with `tunnel-relay provision-catalog` (section 2.3) | M6-C21 |
 | Service types `provision-catalog` can create | The synthetic echo (`echo`), an MCP server, an ACP agent or a fixed HTTP origin (`http-forward`, by `http_forward_profile`), and a filesystem export (`fs`), one per namespace (section 2.3); any other type is refused by the dry run | M6-C57 |
 | First activation of a deployment incarnation in a new Redis namespace | Supported with `tunnel-relay activate-first-incarnation` (section 2.3) | M6-C21 |
-| Adding users, devices, services and grants after the first provisioning, replacing a grant, replacing a device credential, and revoking a grant, device or credential | Supported while `serve` runs, with `add-user`, `add-device`, `add-credential`, `add-service`, `set-grant`, `revoke-grant`, `revoke-device` and `revoke-credential` (section 2.5); a second tenant, and changing or deactivating a user or service, are **not supported in this alpha** | M6-C31, M6-C56 |
+| Adding users, devices, services and grants after the first provisioning, replacing a grant, replacing a device credential, and revoking a grant, device or credential | Supported while `serve` runs, with `add-user`, `add-device`, `add-credential`, `add-service`, `set-grant`, `set-body-zstd`, `revoke-grant`, `revoke-device` and `revoke-credential` (section 2.5); a second tenant, changing or deactivating a user, and any other change to a service, are **not supported in this alpha** | M6-C31, M6-C56 |
 | Cluster membership publishing and the HTTPS checkpoint authority | Separate `tunnel-authority serve` with independent durable approval and mandatory mTLS; deployment and recovery acceptance remain open | M6-C22, M6-C234 |
 | Device certificate replacement | Supported for an existing active device with `add-credential`: a fresh key and certificate, an explicit future overlap of no more than 24 hours, a new expiry beyond the predecessor, operator validation/reconciliation, and a fresh `connect` epoch; an expired or revoked predecessor requires new-device re-enrolment | M6-C56 |
 | Windows | **Client-only**: `tunnel-exit-node` and `tunnel-deadman` build and pass the locked checks; the relay, `credentials create` and `credentials import` refuse there, and the M1 real-socket acceptance runs on Linux and macOS only (section 1) | M1-04 |
@@ -902,6 +902,7 @@ their own user and device on your relay:
 | `add-credential --records CREDENTIAL.toml` | Adds a fresh key/certificate to an existing active device, keeps `previous_credential` through an explicit overlap of no more than 24 hours, and requires the new certificate expiry to extend the predecessor |
 | `add-service --records SERVICE.toml` | Adds one service to an existing device, of the types in section 2.3 |
 | `set-grant --records GRANT.toml` | Adds the grant of one user on one service, or replaces it (the revision goes up) |
+| `set-body-zstd --tenant T --device D --service S --state on\|off` | Allows or refuses [compressed bodies](http-proxy.md#compress-bodies-inside-the-tunnel) for one `http-proxy-v1` service of a device |
 | `revoke-grant --tenant T --user U --device D --service S` | Revokes one grant |
 | `revoke-device --tenant T --device D` | Revokes a device, every credential and grant it has, and its owner lease |
 | `revoke-credential --tenant T --device D --credential C` | Revokes one credential of a device, for example a lost key |
@@ -1012,6 +1013,7 @@ tunnel-relay add-user --config /etc/agent-tunnel/relay.toml --records /etc/agent
 tunnel-relay add-device --config /etc/agent-tunnel/relay.toml --records /etc/agent-tunnel/device-2.toml
 tunnel-relay add-service --config /etc/agent-tunnel/relay.toml --records /etc/agent-tunnel/service-2.toml
 tunnel-relay set-grant --config /etc/agent-tunnel/relay.toml --records /etc/agent-tunnel/grant-2.toml
+tunnel-relay set-body-zstd --config /etc/agent-tunnel/relay.toml --tenant 11111111-1111-4111-8111-111111111111 --device 99999999-9999-4999-8999-999999999999 --service aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa --state off
 tunnel-relay revoke-grant --config /etc/agent-tunnel/relay.toml --tenant 11111111-1111-4111-8111-111111111111 --user 88888888-8888-4888-8888-888888888888 --device 99999999-9999-4999-8999-999999999999 --service aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
 tunnel-relay revoke-device --config /etc/agent-tunnel/relay.toml --tenant 11111111-1111-4111-8111-111111111111 --device 99999999-9999-4999-8999-999999999999
 tunnel-relay revoke-credential --config /etc/agent-tunnel/relay.toml --tenant 11111111-1111-4111-8111-111111111111 --device 99999999-9999-4999-8999-999999999999 --credential bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb
@@ -1023,7 +1025,8 @@ what `revoke-credential` needs, and no command lists credentials.
 `set-grant` prints `Added grant` or `Replaced grant` with the grant's
 `revision=`. Each revocation prints what it revoked. A refusal exits `1` and
 names the record, for example `add-user refused for user ...: catalog
-conflict: user already exists`, or `revoke-grant refused: no grant (...) in
+conflict: user already exists`, `set-body-zstd refused for service ...` for the
+echo service above, which has nothing to compress, or `revoke-grant refused: no grant (...) in
 this namespace`. `set-grant` refuses a revoked device ("the device is
 revoked"). A revoked device's identifier cannot be added again, because
 its lease fence must never go backwards, so give a replacement device a new
@@ -2157,7 +2160,7 @@ peer-fault series count only what the relay's diagnostics already record.
 
 ### Compressed HTTP bodies
 
-[HTTP proxy services can opt in](http-proxy.md#compress-bodies-inside-the-tunnel) to compressed bodies on the tunnel leg (M6-C867). Read there first which services must not. The relay's series, all prefixed `tunnel_relay_http_body_zstd_`:
+[HTTP proxy services](http-proxy.md#compress-bodies-inside-the-tunnel) send compressed bodies on the tunnel leg unless you turn it off (M6-C867). Read there first which services must not. The relay's series, all prefixed `tunnel_relay_http_body_zstd_`:
 
 | Series | Counts |
 | --- | --- |
@@ -2166,11 +2169,11 @@ peer-fault series count only what the relay's diagnostics already record.
 | `untried_total{reason}` | Sent plain without trying. `short_body`: the body declares under 512 bytes. `compressed_type`: an image, archive or other compressed format. `short_chunk`: the source gave under 512 bytes at once, as a stream of chat tokens does |
 | `failures_total{reason}` | Received records that ended their call. `corrupt`: bad content. `header`: a size or ratio limit was broken. `not_negotiated`: the stream had not agreed to compressed records. `local`: this process could not make a decompressor, usually for lack of memory |
 | `sessions_total{outcome}` | New exit sessions: `selected`, `relay_off`, `no_rotation`, `not_offered`, `offered_twice` |
-| `streams_total{outcome}` | HTTP streams this relay opened as owner: `selected`, `not_allowed`, `session_off` |
+| `streams_total{outcome}` | HTTP streams this relay opened as owner: `selected`, `not_allowed`, `session_off`, `near_exit` |
 | `hops_total{role,outcome}` | Streams forwarded between relays, at the `ingress` and at the `owner` |
 
 - Byte totals cover the whole process. There is no figure for one tenant or stream, because it would show how well that content compressed. A process that hosts a relay and an exit reports both together.
-- If nothing compresses, read `sessions_total` first (`relay_off` or `not_offered`), then `streams_total` (`not_allowed` means that the service did not opt in, or that the relay in front of the owner has its switch off).
+- If nothing compresses, read `sessions_total` first (`relay_off` or `not_offered`), then `streams_total` (`not_allowed` means that the service's record refuses it, that the service is not an `http-proxy-v1` one, or that the relay in front of the owner has its switch off; `near_exit` means that the exit is closer than `http_body_zstd_min_rtt_ms`).
 - If streams are `selected` and `records_total` still does not move, read `untried_total` and `misses_total`. They say whether the content was too small, already compressed or not worth it. A relay compresses requests, and only at the relay that the client called. Exits compress responses, so for those read the same counts in the exit's status.
 - A rising `corrupt`, `header` or `not_negotiated` count means a defective or hostile peer. Its calls fail with `HTTP_BAD_RECORD`. To find it, search the relay log for the phase `http_body_zstd_refused`. Each line has the tenant, device, reason, `role` and `direction`, with the session and stream at the relay that owns the exit, and the `request_id` of a forwarded call. `direction="response"` points at that device's exit; `request` points at the relay in front of the owner. Update or isolate that peer. There is no need to switch the feature off for everyone.
 - The relay writes at most 20 of these lines per reason in 10 seconds, and `suppressed` counts the rest. `AGENT_TUNNEL_HTTP_EXCHANGE_LOG=1` writes every one, and also adds `body_zstd` to each failed-exchange record.
