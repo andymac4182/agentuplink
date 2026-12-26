@@ -29,8 +29,12 @@ const HEAD: usize = 4;
 /// buffers have together.
 const KEPT: usize = 128;
 const KEPT_BYTES: usize = 256 * 1024;
+const FIRST_BUFFER: usize = 512;
 /// A buffer with more room than this is not kept.
 const KEPT_BUFFER: usize = 128 * 1024;
+/// A buffer with more room than this does not stay with a much smaller answer,
+/// which its caller may hold for long.
+const LOOSE_BUFFER: usize = 8 * 1024;
 
 /// What goes to the connection's task and comes back.
 pub(crate) struct Parcel {
@@ -104,7 +108,7 @@ impl Caller {
         let sent = Arc::new(AtomicBool::new(false));
         Self {
             parcel: Some(Box::new(Parcel {
-                bytes: Vec::with_capacity(512),
+                bytes: Vec::with_capacity(FIRST_BUFFER),
                 commands: 0,
                 deadline: Instant::now(),
                 outcome: Ok(()),
@@ -141,6 +145,37 @@ impl Caller {
 
     pub(crate) fn parcel_mut(&mut self) -> Option<&mut Parcel> {
         self.parcel.as_deref_mut()
+    }
+
+    /// Change a buffer that is much too large for the answer in it for a small
+    /// one: that of a kept caller, which costs nothing, or a new one.
+    fn fit(&mut self) {
+        let Some(parcel) = self.parcel_mut() else {
+            return;
+        };
+        let (length, room) = (parcel.bytes.len(), parcel.bytes.capacity());
+        if room <= LOOSE_BUFFER || length > room / 8 {
+            return;
+        }
+        let changed = KEPT_HERE.try_with(|kept| {
+            let mut kept = kept.borrow_mut();
+            let Kept { callers, bytes } = &mut *kept;
+            let Some(other) = callers.last_mut().and_then(Caller::parcel_mut) else {
+                return false;
+            };
+            let small = other.bytes.capacity();
+            if small < length || small > LOOSE_BUFFER || *bytes - small + room > KEPT_BYTES {
+                return false;
+            }
+            other.bytes.extend_from_slice(&parcel.bytes);
+            parcel.bytes.clear();
+            std::mem::swap(&mut other.bytes, &mut parcel.bytes);
+            *bytes = *bytes - small + room;
+            true
+        });
+        if changed != Ok(true) {
+            parcel.bytes.shrink_to(length.max(FIRST_BUFFER));
+        }
     }
 
     /// Keep the caller for the next command of this thread.
@@ -256,11 +291,25 @@ impl Request {
     fn push(&mut self, argument: &[u8]) {
         self.arguments += 1;
         if let Some(parcel) = self.parcel() {
+            // The head in one piece from its end to its start.
+            let mut head = [0; 24];
+            head[22] = b'\r';
+            head[23] = b'\n';
+            let mut at = 22;
+            let mut rest = argument.len();
+            loop {
+                at -= 1;
+                head[at] = b'0' + (rest % 10) as u8;
+                rest /= 10;
+                if rest == 0 {
+                    break;
+                }
+            }
+            at -= 1;
+            head[at] = b'$';
             let bytes = &mut parcel.bytes;
-            bytes.reserve(argument.len() + 5 + digits(argument.len()));
-            bytes.push(b'$');
-            push_number(bytes, argument.len());
-            bytes.extend_from_slice(b"\r\n");
+            bytes.reserve(argument.len() + 24 - at + 2);
+            bytes.extend_from_slice(&head[at..]);
             bytes.extend_from_slice(argument);
             bytes.extend_from_slice(b"\r\n");
         }
@@ -441,29 +490,14 @@ fn digits(number: usize) -> usize {
     number.checked_ilog10().unwrap_or(0) as usize + 1
 }
 
-fn push_number(bytes: &mut Vec<u8>, number: usize) {
-    if number < 10 {
-        bytes.push(b'0' + number as u8);
-        return;
-    }
-    let mut text = [0; 20];
-    let mut at = text.len();
-    let mut rest = number;
-    while rest > 0 {
-        at -= 1;
-        text[at] = b'0' + (rest % 10) as u8;
-        rest /= 10;
-    }
-    bytes.extend_from_slice(&text[at..]);
-}
-
 /// Redis's answer to a [`Request`], read where it lies.
 pub struct Reply {
     caller: Option<Caller>,
 }
 
 impl Reply {
-    pub(crate) fn new(caller: Caller) -> Self {
+    pub(crate) fn new(mut caller: Caller) -> Self {
+        caller.fit();
         Self {
             caller: Some(caller),
         }
@@ -625,6 +659,36 @@ mod tests {
             let room: usize = kept.callers.iter().map(Caller::room).sum();
             assert!(kept.bytes == room && room <= KEPT_BYTES, "{room}");
         });
+    }
+
+    #[test]
+    fn a_small_answer_keeps_no_large_buffer() {
+        let answer = |bytes: &[u8]| {
+            let mut caller = Caller::take();
+            let parcel = caller.parcel_mut().unwrap();
+            parcel.bytes.extend_from_slice(bytes);
+            parcel.commands = 1;
+            Reply::new(caller)
+        };
+        let room = |reply: &Reply| reply.caller.as_ref().unwrap().room();
+        let large = [b"$60000\r\n".as_slice(), &[b'v'; 60_000], b"\r\n"].concat();
+        for others in [0, 1, 5] {
+            // Its buffer is the next one to be used.
+            let spare: Vec<_> = (0..others).map(|_| answer(b"+OK\r\n")).collect();
+            let was_large = answer(&large);
+            assert!(room(&was_large) > 60_000);
+            drop(spare);
+            drop(was_large);
+            let held: Vec<_> = (0..8).map(|_| answer(b"+OK\r\n")).collect();
+            for reply in &held {
+                assert!(matches!(reply.value(), Value::Status(b"OK")));
+                assert!(room(reply) <= LOOSE_BUFFER, "{}", room(reply));
+            }
+            KEPT_HERE.with(|kept| {
+                let kept = kept.borrow();
+                assert_eq!(kept.bytes, kept.callers.iter().map(Caller::room).sum());
+            });
+        }
     }
 
     #[test]

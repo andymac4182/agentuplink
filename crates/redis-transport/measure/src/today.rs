@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crate::{Case, Client, WAIT, redis_command, weigh_redis};
+use crate::{Case, Client, WAIT, query};
 use batch::BatchedConnection;
 
 const REDIS_OPERATION_TIMEOUT: Duration = Duration::from_secs(2);
@@ -44,12 +44,9 @@ impl Client for Today {
         let mut connection = self.0.clone();
         let deadline = Instant::now() + WAIT;
         connection.send_before(deadline);
-        let command = redis_command(case);
-        let query = command.query_async::<redis::Value>(&mut connection);
-        let value = tokio::time::timeout_at(deadline, query)
+        tokio::time::timeout_at(deadline, query(case, &mut connection))
             .await
             .unwrap()
-            .unwrap();
-        weigh_redis(&value)
+            .unwrap()
     }
 }

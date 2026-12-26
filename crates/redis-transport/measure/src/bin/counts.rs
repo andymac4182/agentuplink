@@ -4,40 +4,15 @@
 //! `counts <client> <case> <callers> <rounds>` only runs, for a tool that
 //! counts processor instructions around it.
 
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering::Relaxed},
-    },
+use std::sync::{Arc, atomic::Ordering::Relaxed};
+
+use redis_transport_measure::{
+    Case, Client, Ours, Plain, Today,
+    canned::Canned,
+    live::{BYTES, CALLS, Counting},
+    multiplexed,
 };
-
-use redis_transport_measure::{Case, Client, Ours, Plain, Today, canned::Canned, multiplexed};
 use tokio::sync::Barrier;
-
-struct Counting;
-
-static CALLS: AtomicU64 = AtomicU64::new(0);
-static BYTES: AtomicU64 = AtomicU64::new(0);
-
-// SAFETY: every call goes to the system's allocator unchanged.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        CALLS.fetch_add(1, Relaxed);
-        BYTES.fetch_add(layout.size() as u64, Relaxed);
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(pointer, layout) }
-    }
-
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        CALLS.fetch_add(1, Relaxed);
-        BYTES.fetch_add(size.saturating_sub(layout.size()) as u64, Relaxed);
-        unsafe { System.realloc(pointer, layout, size) }
-    }
-}
 
 #[global_allocator]
 static COUNTING: Counting = Counting;
@@ -73,7 +48,7 @@ async fn count<C: Client>(client: C, case: &Arc<Case>, callers: usize, rounds: u
 }
 
 async fn run(client: &str, case: &Arc<Case>, callers: usize, rounds: usize) -> [f64; 2] {
-    let stream = Canned::new(case.command().len(), &case.wire);
+    let stream = Canned::new(case.command().len(), case.wire.as_slice());
     match client {
         "ours" => count(Ours::new(stream), case, callers, rounds).await,
         "today" => {
@@ -115,11 +90,12 @@ async fn main() {
             for client in ["ours", "today", "plain"] {
                 let [calls, bytes] = run(client, case, callers, 640 / callers).await;
                 row += &format!(" {calls:.2} ({bytes:.0}) |");
-                // An answer larger than what a thread keeps needs a buffer.
-                let budget = if case.wire.len() > 16 * 1024 {
-                    8.0
-                } else {
-                    0.0
+                // A thread keeps 256 KiB for its next commands.  Answers that
+                // are more than that together need new buffers.
+                let budget = match case.wire.len().max(case.command().len()) * callers {
+                    ..=65_536 => 0.0,
+                    ..=262_144 => 1.0,
+                    _ => 8.0,
                 };
                 if client == "ours" && calls > budget {
                     over.push(format!("{} {callers}: {calls:.2}", case.name));

@@ -134,6 +134,7 @@ async fn what_waits_goes_together_and_each_has_its_own_answer() {
 async fn a_batch_ends_at_its_limits_and_a_large_request_goes_alone() {
     let (shared, mut redis) = connect_with(SharedConfig {
         batches: 1,
+        far_batches: 1,
         batch_commands: 3,
         batch_bytes: 60,
         ..SharedConfig::default()
@@ -377,6 +378,7 @@ async fn a_full_queue_waits_in_line_and_is_bounded_in_bytes_too() {
     for bytes in [false, true] {
         let (shared, mut redis) = connect_with(SharedConfig {
             batches: 1,
+            far_batches: 1,
             batch_commands: 1,
             queue_commands: if bytes { 100 } else { 2 },
             queue_bytes: if bytes { 45 } else { 4096 },
@@ -642,5 +644,105 @@ async fn a_stalled_write_is_silence_too() {
         let error = error_of(asked).await;
         assert_eq!((error.sent(), error.timed_out()), (Sent::Unknown, true));
         assert!(start.elapsed() <= Duration::from_millis(2_010));
+    }
+}
+
+/// The connection ends while callers are on their way in.
+/// Each of them hears of it, and never that the command may have run when it
+/// did not leave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn callers_that_come_as_the_connection_ends_all_hear_of_it() {
+    for round in 0..400_u64 {
+        let (ours, theirs) = duplex(64);
+        let shared = share_verified(ours, SharedConfig::default());
+        let callers: Vec<_> = (0..16)
+            .map(|_| {
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    let deadline = Instant::now() + 20 * SECOND;
+                    loop {
+                        let request = Request::new("GET").arg("k");
+                        let error = shared.run(request, deadline).await.unwrap_err();
+                        assert!(!error.timed_out(), "{error:?}");
+                        if error.sent() == Sent::No {
+                            return;
+                        }
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..round % 50 {
+            tokio::task::yield_now().await;
+        }
+        drop(theirs);
+        for caller in callers {
+            tokio::time::timeout(5 * SECOND, caller)
+                .await
+                .expect("a caller waits for ever")
+                .unwrap();
+        }
+    }
+}
+
+/// How long 24 callers need for 200 commands each, when a batch travels for
+/// `travel` and Redis works on one at a time for `turn`.
+async fn time_with(far_batches: usize, travel: Duration, turn: Duration) -> Duration {
+    let (ours, theirs) = duplex(1 << 16);
+    let config = SharedConfig {
+        far_batches,
+        ..SharedConfig::default()
+    };
+    let shared = share_verified(ours, config);
+    let (mut read, mut write) = tokio::io::split(theirs);
+    let (sender, mut batches) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut buffer = [0; 4096];
+        while let Ok(count @ 1..) = read.read(&mut buffer).await {
+            let _ = sender.send((Instant::now() + travel, count));
+        }
+    });
+    tokio::spawn(async move {
+        while let Some((due, count)) = batches.recv().await {
+            tokio::time::sleep_until(due).await;
+            sleep(turn).await;
+            let answers = "+PONG\r\n".repeat(count / "*1\r\n$4\r\nPING\r\n".len());
+            let _ = write.write_all(answers.as_bytes()).await;
+        }
+    });
+    let start = Instant::now();
+    let callers: Vec<_> = (0..24)
+        .map(|caller| {
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                sleep(Duration::from_millis(caller % 7)).await;
+                for _ in 0..200 {
+                    let request = Request::new("PING");
+                    let reply = shared.run(request, Instant::now() + SECOND).await;
+                    drop(reply.unwrap());
+                }
+            })
+        })
+        .collect();
+    for caller in callers {
+        caller.await.unwrap();
+    }
+    start.elapsed()
+}
+
+/// A distant Redis gets more batches at once, so nobody waits for a batch
+/// that only travels.  One that is busy with each batch gets no more than
+/// before, as they would only queue there.
+#[tokio::test(start_paused = true)]
+async fn a_distant_redis_gets_more_batches_and_a_busy_one_does_not() {
+    let compare = async |travel, turn| {
+        let (travel, turn) = (Duration::from_millis(travel), Duration::from_millis(turn));
+        let two = time_with(2, travel, turn).await.as_secs_f64();
+        time_with(32, travel, turn).await.as_secs_f64() / two
+    };
+    let distant = compare(8, 0).await;
+    assert!(distant < 0.7, "{distant}");
+    for (travel, turn) in [(0, 4), (1, 4)] {
+        let busy = compare(travel, turn).await;
+        assert!((0.9..1.05).contains(&busy), "{travel} {turn}: {busy}");
     }
 }

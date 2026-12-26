@@ -10,9 +10,9 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-CASES = {0: "GET 256 B", 1: "script, 3 x 256 B", 2: "32 pairs of integers", 5: "MGET 128 x 256 B", 9: "SET 4 KiB"}
+CASES = {0: "GET 256 B", 1: "script, 3 x 256 B", 2: "32 pairs of integers", 5: "MGET 128 x 256 B", 9: "SET 4 KiB", 10: "64 x GET 256 B in one request"}
 CLIENTS = ["ours", "today", "plain"]
-CALLERS = [1, 8, 64]
+CALLERS = [1, 64]
 
 
 def instructions(program: Path, *arguments: object) -> int:

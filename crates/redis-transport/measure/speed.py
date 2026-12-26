@@ -31,6 +31,12 @@ def main() -> None:
     program = str(Path(sys.argv[1]).resolve())
     delays = [int(delay) for delay in (sys.argv[2] if len(sys.argv) > 2 else "0").split(",")]
     cases = sys.argv[3] if len(sys.argv) > 3 else "0,1"
+    callers = sys.argv[4:5] or ["1,8,32,128,512"]
+    # The last core for Redis alone, the others for the client.
+    cores = os.cpu_count() or 1
+    apart = shutil.which("taskset") if cores > 1 else None
+    redis = [apart, "-c", str(cores - 1)] if apart else []
+    client = [apart, "-c", f"0-{cores - 2}"] if apart else []
     started = []
     with tempfile.TemporaryDirectory() as folder:
         home = Path(folder)
@@ -38,19 +44,22 @@ def main() -> None:
         plain, secure = port(), port()
         files = ["--tls-cert-file", "server.pem", "--tls-key-file", "server.key", "--tls-ca-cert-file", "ca.pem", "--tls-auth-clients", "no"]
         server = ["--port", str(plain), "--tls-port", str(secure), *files, "--save", "", "--bind", "127.0.0.1"]
-        started.append(subprocess.Popen([shutil.which("redis-server"), *server], cwd=home, stdout=subprocess.DEVNULL))
+        # As it runs beside the relays: each turn with a write syncs the disk.
+        if "sync" in sys.argv:
+            server += ["--appendonly", "yes", "--appendfsync", "always"]
+        started.append(subprocess.Popen([*redis, shutil.which("redis-server"), *server], cwd=home, stdout=subprocess.DEVNULL))
         try:
             time.sleep(0.5)
             for delay in delays:
                 address = secure
                 if delay:
                     address = port()
-                    started.append(subprocess.Popen([program, "proxy", f"127.0.0.1:{address}", f"127.0.0.1:{secure}", str(delay)]))
+                    started.append(subprocess.Popen([*redis, program, "proxy", f"127.0.0.1:{address}", f"127.0.0.1:{secure}", str(delay)]))
                     time.sleep(0.2)
                 print(f"\nTLS, 4 connections, answers {delay} ms late\n")
-                print("| Case | Callers | Client | Commands/s | Median us | p99 us | Worst us | Processor us |")
-                print("|---|---:|---|---:|---:|---:|---:|---:|", flush=True)
-                subprocess.run([program, f"127.0.0.1:{address}", str(home / "ca.pem"), cases], check=True)
+                print("| Case | Callers | Client | Commands/s | Median us | p99 us | p99.9 us | Worst of a middle round us | Worst us | Processor us |")
+                print("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|", flush=True)
+                subprocess.run([*client, program, f"127.0.0.1:{address}", str(home / "ca.pem"), cases, *callers], check=True)
         finally:
             for process in started:
                 process.terminate()

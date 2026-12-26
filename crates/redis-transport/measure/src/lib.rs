@@ -9,6 +9,7 @@ use tokio::{
 };
 
 pub mod canned;
+pub mod live;
 
 mod today;
 
@@ -17,9 +18,12 @@ pub use today::Today;
 pub const WAIT: Duration = Duration::from_secs(2);
 
 /// One command and what its answer has.
+#[derive(Clone)]
 pub struct Case {
     pub name: &'static str,
     pub words: Vec<Vec<u8>>,
+    /// How often it goes in one request.
+    pub times: usize,
     /// All values and all their bytes, integers counting as one.
     pub values: usize,
     pub bytes: usize,
@@ -39,7 +43,7 @@ impl Case {
         for word in &self.words {
             bulk(&mut wire, word);
         }
-        wire
+        wire.repeat(self.times)
     }
 
     pub fn all() -> Vec<Self> {
@@ -61,6 +65,7 @@ impl Case {
                     .into_iter()
                     .chain((0..keys).map(key))
                     .collect(),
+                times: 1,
                 values: keys,
                 bytes: hits * body.len(),
                 wire,
@@ -78,9 +83,10 @@ impl Case {
             Self {
                 name: "GET 256 B",
                 words: vec![b"GET".to_vec(), key(0)],
+                times: 1,
                 values: 1,
                 bytes: 256,
-                wire: get,
+                wire: get.clone(),
             },
             Self {
                 name: "script, 3 x 256 B",
@@ -92,6 +98,7 @@ impl Case {
                     key(1),
                     key(2),
                 ],
+                times: 1,
                 values: 3,
                 bytes: 768,
                 wire: script,
@@ -99,6 +106,7 @@ impl Case {
             Self {
                 name: "32 pairs of integers",
                 words: vec![b"EVALSHA".to_vec(), vec![b'b'; 40], b"1".to_vec(), key(0)],
+                times: 1,
                 values: 64,
                 bytes: 64,
                 wire: [
@@ -115,6 +123,7 @@ impl Case {
             Self {
                 name: "GET 64 KiB",
                 words: vec![b"GET".to_vec(), b"measure:large".to_vec()],
+                times: 1,
                 values: 1,
                 bytes: 65_536,
                 wire: large,
@@ -122,9 +131,18 @@ impl Case {
             Self {
                 name: "SET 4 KiB",
                 words: vec![b"SET".to_vec(), b"measure:set".to_vec(), vec![b's'; 4096]],
+                times: 1,
                 values: 1,
                 bytes: 2,
                 wire: b"+OK\r\n".to_vec(),
+            },
+            Self {
+                name: "64 x GET 256 B in one request",
+                words: vec![b"GET".to_vec(), key(0)],
+                times: 64,
+                values: 64,
+                bytes: 64 * 256,
+                wire: get.repeat(64),
             },
         ]
     }
@@ -168,9 +186,12 @@ impl Client for Ours {
 
     async fn run(&mut self, case: &Case) -> (usize, usize) {
         let name = std::str::from_utf8(&case.words[0]).unwrap();
-        let request = Request::new(name).args(&case.words[1..]);
+        let mut request = Request::new(name).args(&case.words[1..]);
+        for _ in 1..case.times {
+            request = request.and(name).args(&case.words[1..]);
+        }
         let reply = self.0.run(request, Instant::now() + WAIT).await.unwrap();
-        weigh(reply.value())
+        reply.values().map(weigh).fold((0, 0), add)
     }
 }
 
@@ -183,6 +204,23 @@ fn weigh_redis(value: &redis::Value) -> (usize, usize) {
         redis::Value::Nil => (1, 0),
         other => panic!("{other:?}"),
     }
+}
+
+/// The case's answers through any of redis-rs's connections.
+pub(crate) async fn query(
+    case: &Case,
+    connection: &mut (impl redis::aio::ConnectionLike + Send),
+) -> redis::RedisResult<(usize, usize)> {
+    let command = redis_command(case);
+    if case.times == 1 {
+        return Ok(weigh_redis(&command.query_async(connection).await?));
+    }
+    let mut pipeline = redis::pipe();
+    for _ in 0..case.times {
+        pipeline.add_command(command.clone());
+    }
+    let values: Vec<redis::Value> = pipeline.query_async(connection).await?;
+    Ok(values.iter().map(weigh_redis).fold((0, 0), add))
 }
 
 fn redis_command(case: &Case) -> redis::Cmd {
@@ -200,8 +238,7 @@ impl Client for Plain {
     const NAME: &'static str = "redis-rs alone";
 
     async fn run(&mut self, case: &Case) -> (usize, usize) {
-        let command = redis_command(case);
-        weigh_redis(&command.query_async(&mut self.0.clone()).await.unwrap())
+        query(case, &mut self.0.clone()).await.unwrap()
     }
 }
 

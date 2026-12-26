@@ -23,7 +23,7 @@ pub struct Canned {
 }
 
 impl Canned {
-    pub fn new(command: usize, answer: &[u8]) -> Self {
+    pub fn new(command: usize, answer: impl Into<Arc<[u8]>>) -> Self {
         Self {
             command,
             answer: answer.into(),
