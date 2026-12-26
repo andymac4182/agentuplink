@@ -722,6 +722,56 @@ class Plans(unittest.TestCase):
                 self.assertEqual(limits["http_open_profile"], "small-256")
                 self.assertEqual(limits["max_streams"], 256)
 
+    def test_compression_switch_changes_only_the_relay_and_service_records(self):
+        marker = 'http_forward_profile = "http-proxy-v1"\n'
+        for enabled in (False, True):
+            with tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / "relay").mkdir()
+                relay = root / "relay/relay.toml"
+                relay.write_text("name = 'test'\n")
+                layout = SimpleNamespace(root=root, records=root / "records.toml", add_service=root / "add.toml")
+                for path in (layout.records, layout.add_service):
+                    path.write_text("[service]\n" + marker)
+                load.configure_body_zstd(layout, enabled)
+                self.assertEqual(tomllib.loads(relay.read_text()), {
+                    "name": "test", "http_body_zstd": enabled, "http_body_zstd_min_rtt_ms": 0})
+                for path in (layout.records, layout.add_service):
+                    self.assertIs(tomllib.loads(path.read_text())["service"]["http_body_zstd"], enabled)
+        for bad in (["aws", "--body-zstd", "on"], ["aws", "--profiles", "json"],
+                    ["local", "--profiles", "events"]):
+            with self.assertRaises(load.LoadError):
+                load.plan(parse(*bad))
+        self.assertTrue(load.plan(parse("local", "--profiles", "json,events", "--path-timing")))
+
+    def test_relay_counters_prove_which_arm_compressed(self):
+        def zstd(raw=0, records=0, misses=0, untried=0, selected=0, failures=0, near=0):
+            return dict(bodyZstdRawBytes=dict(compress=raw, expand=raw),
+                        bodyZstdRecords=dict(compress=records, expand=records),
+                        bodyZstdMisses=dict(little_saving=misses), bodyZstdUntried=dict(short_body=untried),
+                        bodyZstdFailures=dict(corrupt=failures), 
+                        bodyZstdStreams=dict(selected=selected, near_exit=near))
+
+        good = zstd(raw=2 * 65536, records=8, selected=2)
+        for arm, profile, metrics, proven in (
+            ("off", "json", zstd(), True), ("off", "json", good, False), ("off", "small", zstd(selected=1), False),
+            ("on", "json", good, True), ("on", "json", zstd(raw=65535, records=4, selected=2), False),
+            ("on", "json", dict(good, bodyZstdFailures=dict(corrupt=1)), False), ("on", "json", zstd(), False),
+            ("on", "small", zstd(untried=2, selected=2), True), ("on", "events", zstd(selected=2), True),
+            ("on", "random", zstd(misses=2, selected=2), True), ("on", "random", zstd(selected=2), False),
+            # A near exit goes without only where the relay decides.
+            ("on", "json", zstd(near=2), False), ("default", "json", zstd(near=2), True),
+            ("default", "json", good, True), ("default", "json", zstd(near=1), False),
+            ("default", "json", zstd(raw=65536, records=8, selected=1, near=1), False),
+            ("default", "json", zstd(), False),
+            ("on", "json", {}, False), ("off", "json", None, False), (None, "json", None, True),
+        ):
+            with self.subTest(arm=arm, profile=profile, metrics=metrics):
+                upload, download = load.ALL_PROFILES[profile][:2]
+                step = dict(result(), profile=profile, uploadBytes=upload, downloadBytes=download, metrics=metrics)
+                load.check_body_zstd(SimpleNamespace(body_zstd=arm), step)
+                self.assertEqual(step["failures"], [] if proven else ["BODY_ZSTD_MISMATCH"])
+
     def test_early_data_gate_needs_successful_eligible_requests(self):
         opts = ["--http-open-profile", "small-256"]
         args = parse("local", *opts, "--profiles", "small,download", "--min-early-percent", "50")

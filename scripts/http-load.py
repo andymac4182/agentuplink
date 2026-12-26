@@ -44,6 +44,17 @@ PROFILES = {
     "upload": (1048576, 256, 16, 4),
     "download": (0, 4194304, 8, 4),
 }
+# Local only. These bodies differ from call to call. "json" shrinks about
+# threefold with zstd, "random" not at all, and "events" arrives in pieces.
+BODY_PROFILES = {
+    "json": (65536, 65536, 128, 0),
+    "json-1m": (1048576, 1048576, 16, 0),
+    "random": (65536, 65536, 128, 0),
+    "events": (0, 8000, 32, 0),
+}
+BODY_KINDS = {"json": "json", "json-1m": "json", "random": "random", "events": "events"}
+ALL_PROFILES = {**PROFILES, **BODY_PROFILES}
+EVENTS_PER_CALL = 50
 LIVE_DOMAIN = "demo.agentuplink.dev"
 MIB = 1024 * 1024
 HTTP_WINDOW_KIB = (512, 1024)
@@ -80,7 +91,7 @@ def cli():
     p.set_defaults(observer=None, interrupt_kib=None, fleet=None)
     p.add_argument("target", choices=["local", "aws", "laptop"],
                    help="local stack, AWS group or AWS relay to the prepared Mac")
-    p.add_argument("--profiles", default=",".join(PROFILES), help="comma-separated small,medium,upload,download")
+    p.add_argument("--profiles", default=",".join(PROFILES), help="comma-separated small,medium,upload,download, or locally json,json-1m,random,events")
     p.add_argument("--steps", help="concurrency levels, e.g. 1,8,32")
     length = p.add_mutually_exclusive_group()
     length.add_argument("--requests", type=int, help="count per step, per profile")
@@ -126,6 +137,9 @@ def cli():
     p.add_argument("--tunnel-rtt-ms", type=int, default=0, help="add 0 to 350 ms round-trip to local exit sockets")
     p.add_argument("--ramp-seconds", type=int,
                    help="raise a timed --rate step to full speed over this many seconds")
+    p.add_argument("--body-zstd", choices=["off", "on", "default"],
+                   help="compressed HTTP bodies at the local relay and service: off, on at any distance, or as "
+                        "configured by default, and check which was used")
     p.add_argument("--caller-port", type=int,
                    help="fixed caller port beside --device-port, for a delayed network test")
     p.add_argument("--device-port", type=int,
@@ -287,11 +301,15 @@ def plan(args):
             (args.h2_window_kib == 0 or 64 <= args.h2_window_kib <= 8192),
             "Use --h2-window-kib with --connection h2. Set 64 to 8192 KiB or 0 for Node defaults.")
     profiles = args.profiles.split(",")
-    require(len(set(profiles)) == len(profiles) and all(x in PROFILES for x in profiles),
+    require(len(set(profiles)) == len(profiles) and all(x in ALL_PROFILES for x in profiles),
             "Choose each of small, medium, upload or download at most once.")
+    require(local or not set(profiles) & set(BODY_PROFILES) and args.body_zstd is None,
+            "The compression comparison is for the local stack.")
+    require("events" not in profiles or args.path_timing and args.generator_workers == 1,
+            "Use the events profile with --path-timing and one generator.")
     require(args.min_early_percent is None or
             (local and args.http_open_reservations and 1 <= args.min_early_percent <= 100
-             and all(PROFILES[profile][0] == 0 or (profile == "medium" and args.http_open_profile == "small-256")
+             and all(ALL_PROFILES[profile][0] == 0 or (profile == "medium" and args.http_open_profile == "small-256")
                      for profile in profiles)),
             "Use --min-early-percent 1 to 100 with local opening reservations for reads or small-256 medium POSTs.")
     default_steps = "1,8,32" if local else ("4" if args.seconds else "1,4")
@@ -358,7 +376,7 @@ def plan(args):
     total, volume = 0, 0
     fleet_all = args.fleet is not None and args.fleet.payload == "all"
     for profile in profiles:
-        upload, download, default, live = PROFILES[profile]
+        upload, download, default, live = ALL_PROFILES[profile]
         for concurrency in levels:
             count = args.requests if args.requests is not None else (default if local else live)
             if args.seconds is None:
@@ -763,13 +781,15 @@ def validated_response_counters(summary, *, final=False):
 
 
 class Origin:
-    def __init__(self, port, name, upload, download, delay, close, path_timing=False, *, all_profiles=False):
+    def __init__(self, port, name, upload, download, delay, close, path_timing=False, *, all_profiles=False,
+                 body=None):
         require(not all_profiles or upload is None and download is None,
                 "The all-profile origin must not have a fixed payload pair.")
         upload_arg, download_arg = (0, 0) if all_profiles else (upload, download)
         self.child = demo.Child("load origin", subprocess.Popen(
             ["node", str(HERE / "http-load-origin.cjs"), str(port), name, str(upload_arg), str(download_arg), str(delay),
              *(["--all"] if all_profiles else []),
+             *([f"--{body}"] if body else []),
              *(["--close"] if close else []), *(["--path-timing"] if path_timing else [])],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True))
         self.finished = False
@@ -885,7 +905,8 @@ class LoadStack(demo.LocalDemo):
         self.fleet = None
         self.observer = observer
         self.all_profiles = profile == "all"
-        self.sizes = None if self.all_profiles else PROFILES[profile][:2]
+        self.sizes = None if self.all_profiles else ALL_PROFILES[profile][:2]
+        self.body = BODY_KINDS.get(profile)
         self.delay = delay
         self.close = close
         self.path_timing = path_timing
@@ -923,7 +944,8 @@ class LoadStack(demo.LocalDemo):
                 self.status[name] = Origin(port, name, None, None, self.delay, self.close, self.path_timing,
                                            all_profiles=True)
             else:
-                self.status[name] = Origin(port, name, *self.sizes, self.delay, self.close, self.path_timing)
+                self.status[name] = Origin(port, name, *self.sizes, self.delay, self.close, self.path_timing,
+                                           **({"body": self.body} if self.body else {}))
 
     def snapshots(self):
         return {"a": session_snapshot(self.layout.client_binary, self.layout.client_a_config),
@@ -1108,7 +1130,7 @@ def failure_stops_load(step):
 def report_step(args, stage, step=None):
     """Print only bounded numbers and fixed vocabulary from a completed step."""
     targets = {"local": "local", "aws": "aws", "laptop": "laptop"}
-    profiles = set(PROFILES)
+    profiles = set(ALL_PROFILES)
     target = targets.get(args.target, "target")
     profile = stage.get("profile") if stage.get("profile") in profiles else "profile"
     workers = stage.get("concurrency") if type(stage.get("concurrency")) is int else "?"
@@ -1144,6 +1166,7 @@ def report_step(args, stage, step=None):
         "RECEIPT_SNAPSHOT_UNAVAILABLE", "RECEIPT_FINALIZATION_UNAVAILABLE",
         "RECEIPT_RECONCILIATION_FAILED", "POSTFLIGHT_FAILED", "CLEANUP_FAILED",
         "INTERRUPTION_MISMATCH", "RECOVERY_MISMATCH", "REDIS_COUNTERS_UNAVAILABLE", "REDIS_PROBE_UNAVAILABLE",
+        "BODY_ZSTD_MISMATCH",
     }
 
     def integer(value):
@@ -1201,9 +1224,9 @@ def report_step(args, stage, step=None):
         recorded = [f"{label} {peaks[key]} ms" for key, label in labels.items() if peaks[key]]
         if recorded:
             print("  Redis peaks including warm-up · " + " · ".join(recorded), flush=True)
-    if target == "local" and profile in PROFILES and "bodyMismatches" in step:
+    if target == "local" and profile in ALL_PROFILES and "bodyMismatches" in step:
         try:
-            check_body_mismatches(step, PROFILES[profile][1])
+            check_body_mismatches(step, ALL_PROFILES[profile][1])
         except LoadError:
             return
         data = step["bodyMismatches"]
@@ -1330,7 +1353,8 @@ def check_http_openings(args, step):
             and counters["early_data"] <= counters["reserved"]
             and (not step["uploadBytes"] or not counters["reserved"]
                  or (args.http_open_profile == "small-256" and (step["profile"], step["uploadBytes"])
-                     in (("medium", 65536), ("upload", 1048576)))), error)
+                     in (("medium", 65536), ("upload", 1048576), ("json", 65536), ("json-1m", 1048576),
+                         ("random", 65536)))), error)
     if args.min_early_percent is not None:
         # Counters include failed requests. Attribute those to early DATA
         # first so an ordinary-only successful run can never satisfy a gate.
@@ -1354,6 +1378,39 @@ def check_http_initial_response_windows(args, step):
     require(step["ok"] <= total <= step["attempted"], error)
     require(all(counters[key] == 0 or ceiling <= args.http_window_kib
                 for key, ceiling in HTTP_INITIAL_WINDOW_BUCKETS), error)
+
+
+DEVICE_PING_SECONDS = 10
+
+
+def check_body_zstd(args, step):
+    """Prove from the relay's own counters that the asked setting was in use."""
+    if args.body_zstd is None:
+        return
+    metrics = step.get("metrics") or {}
+    families = {name: metrics.get("bodyZstd" + name) for name in
+                ("RawBytes", "Records", "Misses", "Untried", "Failures", "Streams")}
+    try:
+        require(all(families.values()), "Missing compression counters.")
+        used = {name: sum(values.values()) for name, values in families.items() if name != "Streams"}
+        selected = families["Streams"]["selected"]
+        if args.body_zstd == "off":
+            require(not selected and not any(used.values()), "Compression was in use.")
+            return
+        near = families["Streams"]["near_exit"]
+        require(selected + near >= step["ok"] > 0 and not used["Failures"], "Compression was not agreed.")
+        if args.body_zstd == "default" and near:
+            require(not selected and not any(used.values()), "Compression was in use for a near exit.")
+            return
+        require(not near, "Compression skipped a near exit.")
+        kind = BODY_KINDS.get(step["profile"])
+        # Small tail pieces go plain, so ask for half the bytes, not all.
+        raw = families["RawBytes"]
+        require(kind != "json" or 2 * raw["compress"] >= step["ok"] * step["uploadBytes"]
+                and 2 * raw["expand"] >= step["ok"] * step["downloadBytes"], "Too little was compressed.")
+        require(kind != "random" or families["Misses"]["little_saving"] > 0, "Random bodies were not tried.")
+    except LoadError:
+        mark(step, "BODY_ZSTD_MISMATCH")
 
 
 def check_body_mismatches(step, download):
@@ -1380,7 +1437,7 @@ def check_body_mismatches(step, download):
 
 
 def check_result(args, stage, step):
-    sizes = PROFILES[stage["profile"]][:2]
+    sizes = ALL_PROFILES[stage["profile"]][:2]
     expected = {"l"} if args.target == "laptop" else ({args.selector} if args.selector in ("a", "b") else {"a", "b"})
     labels = {"a", "b", "l"}
     def counts(values):
@@ -1426,6 +1483,9 @@ def check_result(args, stage, step):
         check_path_timing(step["pathTiming"], step["ok"])
     check_http_initial_response_windows(args, step)
     check_http_openings(args, step)
+    check_body_zstd(args, step)
+    if stage["profile"] == "events":
+        require(step["events"] == EVENTS_PER_CALL * step["ok"], "Inconsistent event timings.")
     if args.target == "local":
         check_body_mismatches(step, sizes[1])
     else:
@@ -1520,7 +1580,7 @@ def record_process_usage(step, before, after, samples, observer):
 
 
 @contextmanager
-def measurement_boundaries(stack, enabled, probe=None):
+def measurement_boundaries(stack, enabled, probe=None, wire=None):
     """Bracket the measured calls, outside warm-up and final summary work.
 
     A private socketpair exchanges two single-byte barriers with the
@@ -1546,6 +1606,8 @@ def measurement_boundaries(stack, enabled, probe=None):
                 # Keep process snapshot overhead outside the start bracket.
                 if probe is not None and expected == b"E":
                     probe.end()
+                if wire is not None:
+                    wire()
                 snapshots.append(endpoint_snapshot(stack))
                 if probe is not None and expected == b"B":
                     probe.begin()
@@ -1755,6 +1817,44 @@ def _configure_http_windows(layout, ceiling, large_pool=False, profile=None):
             section="limits", label="exit")
 
 
+def configure_body_zstd(layout, enabled):
+    """Set the relay and both service records. The exits keep their default, which is on."""
+    # Here "on" has to measure what compression costs, also with a near exit.
+    _apply_http_window_config(layout.root / "relay/relay.toml",
+                              {"http_body_zstd": enabled, "http_body_zstd_min_rtt_ms": 0},
+                              section=None, label="relay")
+    marker = 'http_forward_profile = "http-proxy-v1"\n'
+    for path in (layout.records, layout.add_service):
+        source = path.read_text(encoding="utf-8")
+        # The example's own line is a comment.
+        require(source.count(marker) == 1 and not re.search(r"(?m)^\s*http_body_zstd", source),
+                "Unexpected local service record.")
+        demo.prepare._write(path, source.replace(marker, f"{marker}http_body_zstd = {json.dumps(enabled)}\n"))
+
+
+def wire_observer(args, samples):
+    """Read the kernel's byte counters inside the packet test, which has one fixed device port."""
+    if args.body_zstd is None or args.device_port is None or not sys.platform.startswith("linux"):
+        return None
+    from http_load_packet_tcp import read_sample
+
+    def observe():
+        try:
+            samples.append(read_sample()[2])
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            samples.append(None)  # Keep the calls. The byte columns stay blank.
+    return observe
+
+
+def record_wire_bytes(step, samples):
+    from http_load_packet_tcp import wire_bytes
+    try:
+        before, after = samples
+        step["wireBytes"] = wire_bytes(before, after) if before and after else None
+    except (ValueError, RuntimeError):
+        step["wireBytes"] = None
+
+
 def record_udp_delay(report, profile, stats, current):
     """Freeze a profile after postflight, before either QUIC peer shuts down."""
     from http_load_udp import UDP_DELAY_BYTES, UDP_DELAY_DATAGRAMS, UDP_MAX_DATAGRAM_BYTES
@@ -1828,6 +1928,8 @@ def local(args, stages, report):
             if args.http_open_reservations:
                 _apply_http_window_config(layout.root / "relay/relay.toml", {"http_open_reservations": True},
                                           section=None, label="relay")
+            if args.body_zstd in ("off", "on"):
+                configure_body_zstd(layout, args.body_zstd == "on")
             if args.interrupt_kib is not None:
                 with delayed_recovery(layout, profile, args.interrupt_kib, args.tunnel_rtt_ms) as (cut, delay):
                     local_profile(args, stages, report, profile, layout)
@@ -1918,6 +2020,10 @@ def local_profile(args, stages, report, profile, layout, *, udp_stats=None):
             report["tcpCongestionInUse"] = tcp_congestion_in_use(layout)
             require(report["tcpCongestionInUse"] == dict(relay=[args.tcp_congestion], exit=[args.tcp_congestion]),
                     "The device connections do not use the requested congestion controller.")
+        if args.body_zstd is not None:
+            # The relay's first Ping tells it how far the exit is. Every arm
+            # waits: TCP starts slowly again after a pause.
+            time.sleep(DEVICE_PING_SECONDS + 1)
         all_profiles = profile == "all"
         for stage in stages:
             if all_profiles or stage["profile"] == profile:
@@ -1938,6 +2044,8 @@ def local_profile(args, stages, report, profile, layout, *, udp_stats=None):
                 # the explicit diagnostic sends PINGs during measurement.
                 scripts_before = redis_sample(layout, start=True)[0] if args.path_timing else None
                 monitor = nullcontext()
+                wire = []
+                observe_wire = wire_observer(args, wire)
                 if report.get("redisProbe"):
                     from http_load_redis_probe import RedisProbe, failure_reason
                     monitor = RedisProbe(fixture_redis(layout))
@@ -1946,7 +2054,7 @@ def local_profile(args, stages, report, profile, layout, *, udp_stats=None):
                 with delayed_port(layout.consumer_port, args.caller_rtt_ms, args.generator_workers) as port:
                     with (monitor as probe,
                           sample_processes(stack, stage.get("seconds", 0) > 0) as samples,
-                          measurement_boundaries(stack, args.path_timing, probe) as (fd, boundaries)):
+                          measurement_boundaries(stack, args.path_timing, probe, observe_wire) as (fd, boundaries)):
                         if fd is None:
                             boundaries.append(endpoint_snapshot(stack))
                         step = measure(args, stage, dict(config, port=port), token,
@@ -1955,6 +2063,8 @@ def local_profile(args, stages, report, profile, layout, *, udp_stats=None):
                             boundaries.append(endpoint_snapshot(stack))
                 report["steps"].append(step)
                 current.append(step)
+                if observe_wire is not None:
+                    record_wire_bytes(step, wire)
                 if probe is not None:
                     try:
                         step["redisProbe"] = probe.summary(step["elapsedMs"], stage["seconds"], args.generator_workers)
@@ -2332,6 +2442,8 @@ def main(argv=None):
         report.update(httpWindowKiB=args.http_window_kib,
                       relayQueueKiB=HTTP_WINDOW_RELAY_QUEUE_KIB,
                       exitQueueKiB=HTTP_WINDOW_EXIT_QUEUE_KIB)
+    if args.body_zstd is not None:
+        report["bodyZstd"] = args.body_zstd
     if args.device_port is not None:
         report["testDevicePort"] = args.device_port
     if args.ramp_seconds is not None:

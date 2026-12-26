@@ -698,7 +698,7 @@ pub struct CandidateWarmCounts {
 }
 
 /// Compression of HTTP bodies inside the tunnel (docs/protocol.md,
-/// `http-body-zstd-v1`). Counts only.
+/// `http-body-zstd-v2`). Counts only.
 ///
 /// The first group belongs to this session. The rest are totals for the whole
 /// process, so that no stream's compression ratio can be read from them; a
@@ -742,10 +742,12 @@ pub struct HttpBodyZstdCounts {
     pub misses_compressor_failed: u64,
     pub misses_unexpected_frame: u64,
     /// Sent plain without trying: bodies that declare under 512 bytes or a
-    /// compressed format, and chunks under 512 bytes.
+    /// compressed format, chunks under 512 bytes, and bodies that may hold a
+    /// password, a session or a token.
     pub untried_short_bodies: u64,
     pub untried_compressed_types: u64,
     pub untried_short_chunks: u64,
+    pub untried_private_bodies: u64,
     /// Received records that ended their call: the content was not the
     /// promised frame, this process had no memory to expand it, the header
     /// broke a size or ratio limit, or the stream had not agreed to them.
