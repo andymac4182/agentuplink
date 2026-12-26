@@ -524,7 +524,7 @@ mod tests {
     #[test]
     fn a_fleet_that_lost_its_relay_comes_back_over_three_seconds() {
         let served = Some(Duration::from_secs(3_600));
-        let mut tries = vec![0_u32; 31];
+        let mut tries = [0_u32; 31];
         for _ in 0..20_000 {
             let pause = Waits::default().pause(served);
             tries[pause.as_millis() as usize / 100] += 1;
