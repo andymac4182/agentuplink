@@ -59,78 +59,11 @@ use std::{
 
 use tokio_util::sync::CancellationToken;
 
-use crate::server::TransportError;
-
-/// How recently a connection must have arrived with every permit held for
-/// the listener to be under pressure.
-pub const PRESSURE_WINDOW: Duration = Duration::from_secs(1);
-
-/// Default [`ListenerTurnover::max_age`].
-pub const DEFAULT_TURNOVER_MAX_AGE: Duration = Duration::from_secs(10);
-
-/// Default [`ListenerTurnover::max_requests`].
-pub const DEFAULT_TURNOVER_MAX_REQUESTS: u64 = 1_000;
-
-/// Smallest accepted [`ListenerTurnover::max_age`].
-pub const MIN_TURNOVER_MAX_AGE: Duration = Duration::from_secs(1);
-
-/// Largest accepted [`ListenerTurnover::max_age`].
-pub const MAX_TURNOVER_MAX_AGE: Duration = Duration::from_secs(3_600);
-
-/// Largest accepted [`ListenerTurnover::max_requests`].
-pub const MAX_TURNOVER_MAX_REQUESTS: u64 = 1_000_000;
-
-/// How long a connection accepted over the limit on a listener with turnover
-/// waits for a freed permit, before TLS, before it is refused.  Half the
-/// refusal's `retry_after_ms`.  The refusal's own deadline
-/// ([`crate::ListenerCapacity::refusal_timeout`]) starts only after this
-/// wait, so a hand-off connection that is refused is bounded by the sum.
-pub const HANDOFF_WAIT: Duration = Duration::from_millis(500);
-
-/// When a served keep-alive connection is recycled while its listener is
-/// under pressure (task row M6-C193).  Set only on the public consumer
-/// listener: device control and data sockets are never recycled.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ListenerTurnover {
-    /// The upper bound of a connection's turnover age.  Each connection draws
-    /// its own age uniformly between 50% and 100% of this value, counted from
-    /// the later of its first byte and the start of the pressure episode,
-    /// and is recycled once it has lived that long.  Default
-    /// [`DEFAULT_TURNOVER_MAX_AGE`]; accepts 1 s..=3600 s.
-    pub max_age: Duration,
-    /// Requests served since the pressure episode began after which the
-    /// connection is recycled.  Default [`DEFAULT_TURNOVER_MAX_REQUESTS`];
-    /// accepts 1..=1,000,000.
-    pub max_requests: u64,
-}
-
-impl Default for ListenerTurnover {
-    fn default() -> Self {
-        Self {
-            max_age: DEFAULT_TURNOVER_MAX_AGE,
-            max_requests: DEFAULT_TURNOVER_MAX_REQUESTS,
-        }
-    }
-}
-
-impl ListenerTurnover {
-    /// Validate both bounds.
-    pub fn validate(&self) -> Result<(), TransportError> {
-        if !(MIN_TURNOVER_MAX_AGE..=MAX_TURNOVER_MAX_AGE).contains(&self.max_age) {
-            return Err(TransportError::InvalidListenerTurnover {
-                field: "max_age",
-                reason: "must be 1s..=3600s",
-            });
-        }
-        if !(1..=MAX_TURNOVER_MAX_REQUESTS).contains(&self.max_requests) {
-            return Err(TransportError::InvalidListenerTurnover {
-                field: "max_requests",
-                reason: "must be 1..=1000000",
-            });
-        }
-        Ok(())
-    }
-}
+use mesh_transport::RecordSocketDiagnostics;
+pub use mesh_transport::{
+    DEFAULT_TURNOVER_MAX_AGE, DEFAULT_TURNOVER_MAX_REQUESTS, HANDOFF_WAIT, ListenerTurnover,
+    MAX_TURNOVER_MAX_AGE, MAX_TURNOVER_MAX_REQUESTS, MIN_TURNOVER_MAX_AGE, PRESSURE_WINDOW,
+};
 
 /// A process-wide, payload-free view of one named listener's pressure and
 /// turnover, for the relay's `/metrics` (task row M6-C193).  Listeners that
@@ -397,31 +330,6 @@ impl ConnectionTurnover {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn turnover_bounds_are_validated() {
-        ListenerTurnover::default().validate().expect("default");
-        for invalid in [
-            ListenerTurnover {
-                max_age: Duration::from_millis(999),
-                ..ListenerTurnover::default()
-            },
-            ListenerTurnover {
-                max_age: Duration::from_secs(3_601),
-                ..ListenerTurnover::default()
-            },
-            ListenerTurnover {
-                max_requests: 0,
-                ..ListenerTurnover::default()
-            },
-            ListenerTurnover {
-                max_requests: 1_000_001,
-                ..ListenerTurnover::default()
-            },
-        ] {
-            invalid.validate().expect_err("out of range");
-        }
-    }
 
     #[test]
     fn nothing_recycles_without_pressure_and_request_budget_recycles_under_it() {

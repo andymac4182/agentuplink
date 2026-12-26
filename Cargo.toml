@@ -1,4 +1,6 @@
 [workspace]
+# Run the patched protocol tests independently of the product feature graph.
+exclude = ["vendor/quinn-proto"]
 members = [
     "crates/mesh-http",
     "crates/mesh-transport",

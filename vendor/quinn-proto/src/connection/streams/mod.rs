@@ -24,6 +24,12 @@ use send::{BytesSource, Send, SendState};
 pub use send::{FinishError, WriteError, Written};
 
 mod state;
+
+// Keep a 16 KiB write and a small header together when the window
+// permits. The reader and writer must use the same update threshold.
+fn credit_quantum(initial: u64) -> u64 {
+    (initial / 3).min(16 * 1024 + 128)
+}
 #[allow(unreachable_pub)] // fuzzing only
 pub use state::StreamsState;
 
@@ -251,7 +257,9 @@ impl<'a> SendStream<'a> {
             .map(get_or_insert_send(max_send_data))
             .ok_or(WriteError::ClosedStream)?;
 
-        if limit == 0 {
+        // A STOP_SENDING wake can be the last one. Let Send::write report
+        // stopped or closed even when no further bytes can be written.
+        if limit == 0 && stream.is_writable() && stream.stop_reason.is_none() {
             trace!(
                 stream = %self.id, max_data = self.state.max_data, data_sent = self.state.data_sent,
                 "write blocked by connection-level flow control or send window"
@@ -270,6 +278,91 @@ impl<'a> SendStream<'a> {
             return Err(WriteError::Blocked);
         }
 
+        // Above the reserve the entire wire window is usable. Inside it each
+        // stream can still spend its guaranteed share plus all credit that its
+        // reader has explicitly returned. Keep this separate from the actual
+        // peer limit so a local pause never emits STREAM_DATA_BLOCKED.
+        let mut limit = limit;
+        if self.state.send_reserve != 0 && stream.is_writable() && stream.stop_reason.is_none() {
+            let initial = max_send_data.into_inner();
+            let surplus = (self.state.max_data - self.state.data_sent)
+                .saturating_sub(self.state.send_reserve);
+            let remaining = stream.max_data - stream.offset();
+            let extension = self.state.shared_extension;
+            if extension != 0 && self.id.dir() == Dir::Bi {
+                // The first credit update includes the fixed extension.
+                // Every other byte of advance is reported consumption.
+                let consumed = stream.max_data.saturating_sub(initial + extension);
+                let outstanding = stream.offset().saturating_sub(consumed);
+                let quantum = credit_quantum(initial);
+                let share = quantum.saturating_sub(outstanding);
+                let burst = self.state.first_burst;
+                // With more live writers than full first flights fit,
+                // require two credit quanta of actual progress before
+                // offering a full burst. An idle prefix earns no growth.
+                let crowded =
+                    (self.state.send_streams as u64).saturating_mul(burst) > self.state.send_window;
+                // Count this stream's outstanding bytes back into the pool.
+                // Splitting the same data into smaller writes costs no extra credit.
+                let room = surplus + outstanding;
+                let target = burst + self.state.stream_growth_limit;
+                let startup = consumed < burst;
+                let writers = (self.state.send_streams as u64).max(1);
+                let keep = self.state.startup_reserve;
+                let (target, allowance) = if startup {
+                    // Allow speculative bursts from the first quarter of the
+                    // pool. Under pressure share one fifth among open writers.
+                    (target, room.saturating_sub(keep).max(room / 5 / writers))
+                } else {
+                    // Let draining transfers fill a fast link, tapering each
+                    // next loan with the space left by previous readers.
+                    (target.max(self.state.bulk_target), room / 5)
+                };
+                let ceiling = target
+                    .min(initial + extension)
+                    .min((2 * burst).max(consumed));
+                let crowded_start = crowded && consumed < 2 * quantum;
+                let cap = if crowded_start {
+                    2 * quantum
+                } else {
+                    ceiling.min(allowance.max(2 * quantum))
+                };
+                if outstanding >= cap && remaining > 0 {
+                    if outstanding < ceiling {
+                        // Ask for a connection wake only when another byte
+                        // could actually fit. Invert the allowance calculation
+                        // here on the blocked path, never on successful writes.
+                        let needed = if crowded_start {
+                            // Only a closing writer or stream credit can help.
+                            u64::MAX - 1
+                        } else {
+                            let next = (outstanding + 1).saturating_mul(5);
+                            if startup {
+                                (keep + 1).min(next.saturating_mul(writers) - outstanding)
+                            } else {
+                                next - outstanding
+                            }
+                        };
+                        self.state.reserve_wake_at = self.state.reserve_wake_at.min(needed);
+                    }
+                    stream.reserve_blocked = true;
+                    return Err(WriteError::Blocked);
+                }
+                limit = limit
+                    .min(cap.saturating_sub(outstanding))
+                    .min(surplus.max(share));
+            } else {
+                let protected = remaining.saturating_sub(initial - initial / 8);
+                limit = limit.min(surplus.max(protected));
+            }
+            if limit == 0 && remaining > 0 {
+                self.state.reserve_wake_at = 1;
+                stream.reserve_blocked = true;
+                return Err(WriteError::Blocked);
+            }
+            stream.reserve_blocked = false;
+        }
+
         let was_pending = stream.is_pending();
         let written = match stream.write(source, limit) {
             Ok(written) => written,
@@ -282,6 +375,27 @@ impl<'a> SendStream<'a> {
             }
             Err(e) => return Err(e),
         };
+        // Piggyback response credit on the first request flight. The
+        // receiver's offset includes the same negotiated extension as
+        // every later update. No extra packet or pre-opened stream.
+        if self.state.shared_extension != 0
+            && self.id.dir() == Dir::Bi
+            && self.id.initiator() == self.state.side
+            && written.bytes != 0
+            && stream.offset() == written.bytes as u64
+        {
+            if let Some(recv) = self
+                .state
+                .recv
+                .get_mut(&self.id)
+                .map(get_or_insert_recv(self.state.stream_receive_window))
+            {
+                if recv.can_send_flow_control() {
+                    recv.extra_credit = self.state.shared_extension;
+                    self.pending.max_stream_data.insert(self.id);
+                }
+            }
+        }
         self.state.data_sent += written.bytes as u64;
         self.state.buffered_data += written.bytes as u64;
         trace!(stream = %self.id, "wrote {} bytes", written.bytes);

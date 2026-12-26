@@ -62,6 +62,7 @@ use tunnel_acp::message::{
     AcpMessage, AcpRejection, AcpRule, MessageKind, validate_delete, validate_get, validate_post,
 };
 use tunnel_acp::{AcpLimits, AcpProfile};
+use tunnel_http_bridge::body::collect_limited;
 use tunnel_http_bridge::{ChannelBody, Profile};
 
 use crate::config::{AcpConfigError, AcpExportConfig, ValidatedAcp};
@@ -2042,22 +2043,6 @@ fn check_result_version(result: &Value) -> Result<(), AcpRejection> {
         ));
     };
     tunnel_acp::message::negotiate_protocol_version(version).map(|_| ())
-}
-
-async fn collect_limited(body: ChannelBody, limit: u64) -> Result<Bytes, ()> {
-    use http_body_util::BodyExt;
-    let mut body = std::pin::pin!(body);
-    let mut out = Vec::new();
-    while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|_| ())?;
-        if let Ok(data) = frame.into_data() {
-            if (out.len() as u64).saturating_add(data.len() as u64) > limit {
-                return Err(());
-            }
-            out.extend_from_slice(&data);
-        }
-    }
-    Ok(Bytes::from(out))
 }
 
 #[cfg(test)]
