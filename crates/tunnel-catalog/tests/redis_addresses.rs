@@ -159,3 +159,40 @@ async fn an_address_has_one_device_and_ends_with_it() {
     assert_eq!(add(third, "laptop").await.unwrap(), AddressAddition::Added);
     catalog.cleanup_fixture_namespace().await.expect("clean up");
 }
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL"]
+async fn all_addresses_of_a_tenant_come_together() {
+    let Fixture {
+        catalog, tenant, ..
+    } = fixture().await;
+    let all = async || {
+        let read = catalog.public_address_records(tenant).await;
+        let mut names: Vec<_> = read.expect("read").into_iter().map(|it| it.name).collect();
+        names.sort();
+        names
+    };
+    assert!(all().await.is_empty());
+    let mut names = Vec::new();
+    let mut last = Uuid::nil();
+    // More than one round trip asks for.
+    for n in 0..130 {
+        let (device, name) = (Uuid::new_v4(), format!("machine-{n:03}"));
+        let mut new = address(tenant, device, &name);
+        new.account = format!("someone-{n}@example.test");
+        let added = catalog.add_public_address(&new, MOST).await;
+        added.expect("add an address");
+        let named = catalog.public_address_named(tenant, &name).await;
+        assert_eq!(named.expect("read").as_ref(), Some(&new));
+        names.push(name);
+        last = device;
+    }
+    assert_eq!(all().await, names);
+    let revoked = catalog.revoke_device(tenant, last, Utc::now()).await;
+    revoked.expect("revoke");
+    let gone = names.pop().unwrap();
+    let gone = catalog.public_address_named(tenant, &gone).await;
+    assert_eq!(gone.expect("read"), None);
+    assert_eq!(all().await, names);
+    catalog.cleanup_fixture_namespace().await.expect("clean up");
+}

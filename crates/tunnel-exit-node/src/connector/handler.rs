@@ -22,7 +22,14 @@ pub(super) const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) fn handle(shared: Arc<Shared>, request: Request<ChannelBody>) -> HttpHandlerFuture {
     Box::pin(async move {
         match request.uri().path() {
+            STREAM_PATH if shared.sealed.is_some() => {
+                Ok(super::sealed::open_stream(shared, request))
+            }
             STREAM_PATH => open_stream(&shared, request).await,
+            // The relay says who asks, and can read what they send.
+            CONNECT_PATH if shared.sealed.as_ref().is_some_and(|sealed| sealed.only()) => {
+                empty(StatusCode::FORBIDDEN)
+            }
             CONNECT_PATH => connect::open(&shared, request).await,
             ORIGIN_PATH => replace_origin(&shared, request).await,
             _ => empty(StatusCode::NOT_FOUND),
@@ -46,22 +53,10 @@ async fn open_stream(
     let Some(origin) = *shared.origin.borrow() else {
         return empty(StatusCode::BAD_GATEWAY);
     };
-    let dialed = tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(origin.socket_addr())).await;
-    let dialed = match dialed {
-        Ok(Ok(socket)) => Ok(socket),
-        Ok(Err(error)) => Err(error.to_string()),
-        Err(_) => Err("timed out".to_owned()),
+    let socket = match dial(shared, origin).await {
+        Some(socket) => socket,
+        None => return empty(StatusCode::BAD_GATEWAY),
     };
-    let socket = match dialed {
-        Ok(socket) => socket,
-        Err(error) => {
-            shared
-                .observer
-                .note(&format!("cannot reach {}: {error}", origin.url()));
-            return empty(StatusCode::BAD_GATEWAY);
-        }
-    };
-    let _ = socket.set_nodelay(true);
     let (from_origin, mut to_origin) = socket.into_split();
     let (unused, _) = tokio::sync::mpsc::channel(1);
     let mut from_client = TunnelIo::new(request.into_body(), unused);
@@ -76,6 +71,28 @@ async fn open_stream(
         }
     });
     Ok(Response::new(SyncBody::boxed(reader_body(from_origin))))
+}
+
+/// A connection to the service, or a note that there is none.
+pub(super) async fn dial(shared: &Shared, origin: LoopbackOrigin) -> Option<TcpStream> {
+    let dialed = tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(origin.socket_addr())).await;
+    let dialed = match dialed {
+        Ok(Ok(socket)) => Ok(socket),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err("timed out".to_owned()),
+    };
+    match dialed {
+        Ok(socket) => {
+            let _ = socket.set_nodelay(true);
+            Some(socket)
+        }
+        Err(error) => {
+            shared
+                .observer
+                .note(&format!("cannot reach {}: {error}", origin.url()));
+            None
+        }
+    }
 }
 
 async fn replace_origin(
