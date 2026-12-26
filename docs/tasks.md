@@ -1694,6 +1694,12 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 | PERF-03 | Keep large CONNECT-UDP datagrams working on macOS. | implemented awaiting verification | Codex | The default 9,216-byte send buffer returned EMSGSIZE at 65,507 bytes. The new socket regression and the existing full-size relay exchange passed on macOS. See [checks](shared-mesh.md). Confirm the complete public suite and hosted OS jobs. | — |
 | PERF-04 | Keep a peer stream moving alongside 127 paused readers without increasing aggregate credit. | implemented, verification in progress | Codex | [H3 flow control](shared-mesh.md). Fixed-slot credit sharing and duplex sizing pass the 127-reader release cases in both consumers. Recheck delayed and impaired paths, resource use and real inter-host throughput. Retain hosted M7 verification as an open gate. | — |
 
+## Links that lose packets
+
+| ID | Task | Status | Owner | Acceptance or evidence | Completed at |
+|---|---|---|---|---|---|
+| LOSS-07 | [ ] Read HTTP/3 packets on a thread of their own. | implemented awaiting verification | Claude | **Found:** when 10,200 HTTP/3 exits moved to another address in the same second, the relay's one UDP socket overflowed, because its reader waited for its turn among all other tasks. Two thirds lost their session, and with a thread for the reader none did. [How it works and its limit](device-transports.md). The thread ends with the listener or its runtime (`the_reader_waits_for_connections_that_have_no_turn`, `the_thread_ends_once_its_connections_have_drained`, `the_thread_ends_with_the_runtime`). Applies to every relay with an HTTP/3 device listener, without a setting. **Open:** the same for the links between relays, and a crowd on several machines. | — |
+
 ## Updating rules
 
 1. Add a stable-ID task when a defect, implementation slice, or missing test is
@@ -5290,3 +5296,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-26T21:13:49+10:00 | T3C-56 | evidence | The run of 25 hours was stopped after 5 h 55 min because the owner wants short tests now. Five hourly closes, each working again in 2 to 3 seconds, and nothing else dropped. The 24 hours of a stream were not reached. |
 | 2026-12-26T21:32:00+10:00 | M6-C897 | new scope and first completion | The unit tests of the public edge pass on Linux. |
 | 2026-12-26T20:19:00+10:00 | M6-C895 | new scope and first completion | Found in the logs of 9,000 exits on a slowed Redis, where 43 of them ended this way. The tests of the exit node pass on Linux. |
+| 2026-12-26T22:54:41+10:00 | LOSS-07 | new scope and evidence | Found while 20,000 exits changed address at once. On Linux, on `846673c4`: formatting, clippy for the workspace, the 1626 tests of `tunnel-masque` and `tunnel-relay`, and the evidence guard. The crowd ran with other changes, not with this branch alone. Hosted CI has not run. |
