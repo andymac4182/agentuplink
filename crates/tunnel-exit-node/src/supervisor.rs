@@ -155,7 +155,7 @@ impl Resilience {
     fn classify(self, error: SupervisorError) -> SupervisorError {
         let published = match (self, error.cause) {
             (Self::Published, Cause::RelayUntrusted) => Cause::CredentialError,
-            (Self::Published, Cause::TlsVersionUnsupported) => Cause::ProtocolError,
+            (Self::Published, Cause::TlsVersionUnsupported) => Cause::ProtocolUnsupported,
             _ => return error,
         };
         SupervisorError {
@@ -541,6 +541,8 @@ pub enum Cause {
     ResourceExhausted,
     Cancelled,
     ProtocolError,
+    /// The relay stated that it does not speak this client's protocol major.
+    ProtocolUnsupported,
     SupervisorFailed,
     SignalError,
     /// This client could not validate the certificate the endpoint at
@@ -588,7 +590,7 @@ impl Cause {
             Self::OwnerBusy => "OWNER_BUSY",
             Self::ResourceExhausted => "RESOURCE_EXHAUSTED",
             Self::Cancelled => "CANCELLED",
-            Self::ProtocolError => "PROTOCOL_ERROR",
+            Self::ProtocolError | Self::ProtocolUnsupported => "PROTOCOL_ERROR",
             Self::SupervisorFailed => "SUPERVISOR_FAILED",
             Self::SignalError => "SIGNAL_ERROR",
             Self::RelayUntrusted => "RELAY_UNTRUSTED",
@@ -680,7 +682,10 @@ impl Cause {
             Self::SupervisorRunning | Self::SupervisorLockFailed => 9,
             Self::SupervisorAbsent => 8,
             Self::Cancelled => 130,
-            Self::ProtocolError | Self::SupervisorFailed | Self::SignalError => 1,
+            Self::ProtocolError
+            | Self::ProtocolUnsupported
+            | Self::SupervisorFailed
+            | Self::SignalError => 1,
         }
     }
 
@@ -693,6 +698,7 @@ impl Cause {
             ClientError::Credential(_) => Self::CredentialError,
             ClientError::Invalid(_) => Self::InvalidInvocation,
             ClientError::Protocol(_) => Self::ProtocolError,
+            ClientError::ProtocolUnsupported(_) => Self::ProtocolUnsupported,
             ClientError::Transport { .. }
             | ClientError::ConnectionLimit { .. }
             | ClientError::RetryAfter { .. } => Self::TransportError,
@@ -1030,6 +1036,9 @@ enum ReconnectClass {
     /// Retryable only while the owner slot the relay reports busy can be
     /// this process's own previous session, whose lease has not yet lapsed.
     OwnerBusy,
+    /// Terminal for `connect` until a session was ready in this process, and
+    /// otherwise as [`ReconnectClass::RetryableAtMax`] (M6-C895).
+    Violation,
     Terminal,
 }
 
@@ -1068,12 +1077,19 @@ impl Cause {
             // library's own doc says the caller must start a fresh session.
             Self::ResourceExhausted => ReconnectClass::Retryable,
             Self::OwnerBusy => ReconnectClass::OwnerBusy,
-            // Our own cancellation; a protocol violation (version skew or a
-            // defect: TLS rules out corruption); a panicked supervisor; a
+            // The peer broke the protocol: a defect on either side, met under
+            // load or in a rare order, or something on the way. It says
+            // nothing about this device. On an operator's first attempt it is
+            // more likely the wrong address, so `connect` reports it then.
+            // A device that has served must not leave for good over it.
+            Self::ProtocolError => ReconnectClass::Violation,
+            // Our own cancellation; a relay that stated that it does not
+            // speak this client's protocol major; a panicked supervisor; a
             // broken signal subsystem. A retry repeats each of them.
-            Self::Cancelled | Self::ProtocolError | Self::SupervisorFailed | Self::SignalError => {
-                ReconnectClass::Terminal
-            }
+            Self::Cancelled
+            | Self::ProtocolUnsupported
+            | Self::SupervisorFailed
+            | Self::SignalError => ReconnectClass::Terminal,
             // Supervisor IPC causes arise before the first attempt (the
             // profile lock) or in `status`, never from a session.
             Self::SupervisorAbsent
@@ -1459,6 +1475,9 @@ impl ReconnectState {
         let retryable = match class {
             ReconnectClass::Retryable | ReconnectClass::RetryableAtMax => true,
             ReconnectClass::Terminal => false,
+            ReconnectClass::Violation => {
+                self.sessions != 0 || policy.tolerance.resilience == Resilience::Unattended
+            }
             ReconnectClass::OwnerBusy => {
                 // This process's own previous session, or -- when the host
                 // asked for the grace -- a previous process's.
@@ -1482,7 +1501,9 @@ impl ReconnectState {
         ReconnectDecision::Retry {
             attempt: self.failures,
             delay: match class {
-                ReconnectClass::RetryableAtMax => policy.delay_at_max(random),
+                ReconnectClass::RetryableAtMax | ReconnectClass::Violation => {
+                    policy.delay_at_max(random)
+                }
                 ReconnectClass::OwnerBusy => policy.delay_owner_busy(self.failures, random),
                 ReconnectClass::Retryable | ReconnectClass::Terminal => {
                     policy.delay(self.failures, random)
@@ -3770,7 +3791,7 @@ mod tests {
     /// change to any arm must change this table and the document together.
     #[test]
     fn reconnect_classification_matches_the_documented_table() {
-        use ReconnectClass::{OwnerBusy, Retryable, RetryableAtMax, Terminal};
+        use ReconnectClass::{OwnerBusy, Retryable, RetryableAtMax, Terminal, Violation};
         let table = [
             (Cause::InvalidInvocation, Terminal),
             (Cause::ConfigError, Terminal),
@@ -3783,7 +3804,8 @@ mod tests {
             (Cause::OwnerBusy, OwnerBusy),
             (Cause::ResourceExhausted, Retryable),
             (Cause::Cancelled, Terminal),
-            (Cause::ProtocolError, Terminal),
+            (Cause::ProtocolError, Violation),
+            (Cause::ProtocolUnsupported, Terminal),
             (Cause::SupervisorFailed, Terminal),
             (Cause::SignalError, Terminal),
             (Cause::RelayUntrusted, RetryableAtMax),
@@ -3796,6 +3818,37 @@ mod tests {
         let refused = SupervisorError::from_client(ClientError::TlsRefused("synthetic"));
         assert_eq!(refused.cause.reconnect_class(), Terminal);
         assert!(!refused.retryable);
+    }
+
+    /// M6-C895: a violation ends `connect` only before its first session.
+    /// 33 of 20,000 exits had stayed away for good after a relay's restart.
+    #[test]
+    fn a_device_that_has_served_comes_back_after_a_violation() {
+        let published = policy(1_000, 60_000, 0);
+        let mut unattended = published;
+        unattended.tolerance.resilience = Resilience::Unattended;
+        let now = tokio::time::Instant::now();
+        let at_max = |attempt| ReconnectDecision::Retry {
+            attempt,
+            delay: std::time::Duration::from_secs(30),
+        };
+        let mut state = ReconnectState::default();
+        let mut decide = |policy, cause, ready| state.decide(policy, cause, ready, now, 0);
+        assert_eq!(
+            decide(&published, Cause::ProtocolError, None),
+            ReconnectDecision::Exit
+        );
+        assert_eq!(decide(&unattended, Cause::ProtocolError, None), at_max(1));
+        // A session that was ready and then met one, and the attempts after.
+        let ready = Some(std::time::Duration::from_secs(1));
+        assert_eq!(decide(&published, Cause::ProtocolError, ready), at_max(2));
+        assert_eq!(decide(&published, Cause::ProtocolError, None), at_max(3));
+        // What the relay states about the version or this device stands.
+        for policy in [&published, &unattended] {
+            for cause in [Cause::ProtocolUnsupported, Cause::CredentialError] {
+                assert_eq!(decide(policy, cause, None), ReconnectDecision::Exit);
+            }
+        }
     }
 
     /// Review round 2, item 2: an endpoint whose certificate this client
@@ -3818,7 +3871,7 @@ mod tests {
             (
                 ClientError::TlsVersionUnsupported,
                 "TLS_VERSION_UNSUPPORTED",
-                Cause::ProtocolError,
+                Cause::ProtocolUnsupported,
                 "PROTOCOL_ERROR",
             ),
         ] {
