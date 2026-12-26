@@ -34,9 +34,18 @@ under the installed app's name.
 
    ```sh
    mkdir ~/t3-encryption-try && cd ~/t3-encryption-try
-   git clone --depth 1 --branch sealed-connections https://github.com/andymac4182/t3code
-   git clone --depth 1 --branch claude/e2e-machine https://github.com/andymac4182/agentuplink
+   git clone --depth 1 --branch sealed-tickets https://github.com/andymac4182/t3code
+   git clone --depth 1 --branch claude/sealed-tickets https://github.com/andymac4182/agentuplink
    git clone --depth 1 --branch claude/e2e-encryption https://github.com/andymac4182/agentuplink trial
+   ```
+
+   With a folder from an earlier try, bring each checkout up to date instead. `git status --short` must print
+   nothing in it first, and the names of the old runs must not be used again.
+
+   ```sh
+   (cd t3code && git fetch --depth 1 origin sealed-tickets && git checkout --detach FETCH_HEAD)
+   (cd agentuplink && git fetch --depth 1 origin claude/sealed-tickets && git checkout --detach FETCH_HEAD)
+   (cd trial && git fetch --depth 1 origin claude/e2e-encryption && git checkout --detach FETCH_HEAD)
    ```
 
 2. Build. Needs Node 26.15.1 as `node`, pnpm 12, Rust as agentuplink pins it, Xcode's command line tools and
