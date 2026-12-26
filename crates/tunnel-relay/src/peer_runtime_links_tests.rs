@@ -161,6 +161,27 @@ async fn one_link_does_not_speak_for_the_others() {
     fixture.shutdown().await;
 }
 
+/// Without room for its envelope nothing of a request is sent, and its caller
+/// may try again.
+#[tokio::test]
+async fn a_request_without_room_for_its_envelope_was_not_sent() {
+    let fixture = fixture(2, None).await;
+    let bound = binding(DESTINATION_NODE, DESTINATION_BOOT, &fixture.target);
+    let destination =
+        Arc::new(move |_: &str, _: &str, _: DateTime<Utc>| std::future::ready(Ok(bound.clone())));
+    let runtime = within(&fixture.client_runtime, destination, &TotalBytes::new(16));
+    let refused = open(&runtime, &fixture.target).await.map(drop);
+    assert!(
+        matches!(
+            refused,
+            Err(PeerRuntimeError::Transport(PeerTransportError::Capacity))
+        ),
+        "{refused:?}"
+    );
+    drop(runtime);
+    fixture.shutdown().await;
+}
+
 /// A link that drains keeps its streams, and its successor starts with none.
 #[tokio::test]
 async fn the_successor_of_a_draining_link_has_a_record_budget_of_its_own() {

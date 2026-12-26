@@ -63,6 +63,8 @@ use self::peer_readiness::{
     PeerListenerState, PeerProbeState, PeerReadiness, PeerReadinessError, PeerRouteTarget,
     ProbeFailure, RouteRefusal,
 };
+use crate::actor::HttpOpening;
+use crate::http::exit_load::Told;
 use crate::owner_task::OwnerTask;
 use crate::relay_beacon::{PeerBeaconObservation, RelayLiveness};
 use crate::{
@@ -169,6 +171,17 @@ const PEER_RETRY_AFTER_MS_HEADER: &str = "x-agent-tunnel-retry-after-ms";
 /// so the stream then stays plain.
 pub(crate) const PEER_BODY_ZSTD_HEADER: &str = "x-agent-tunnel-body-zstd";
 const PEER_BODY_ZSTD_V1: &str = "v1";
+/// On the owner's acceptance of a forwarded HTTP request: the calls that its
+/// exit has not answered yet and all that it runs, whichever relay they came
+/// through, as `unanswered,open`. A hint for the choice of an exit in a
+/// group, which an older relay ignores. It ends here: only
+/// [`PeerExchangeRecv::accept_response`] reads it, and takes it off.
+pub(crate) const PEER_EXIT_LOAD_HEADER: &str = "x-agent-tunnel-exit-load";
+/// On a forwarded HTTP request: what the request will be, so that the owner
+/// can open it on an exit's offer without waiting for the head
+/// ([`HttpOpening::peer_value`]). It grants nothing. An older relay ignores
+/// it and opens the stream the ordinary way.
+const PEER_HTTP_OPENING_HEADER: &str = "x-agent-tunnel-http-opening";
 pub(crate) const OWNER_NOT_READY_RETRY_AFTER_MS: u64 = 250;
 /// Retry hint for a request whose owner relay is excused as absent
 /// (E1-14).  One route refresh interval: the soonest a returned peer can be
@@ -410,6 +423,9 @@ pub enum PeerRuntimeError {
     PeerIdentityMismatch,
     /// A private peer transport operation failed.
     Transport(PeerTransportError),
+    /// There was no connection to the peer and none could be made, so nothing
+    /// was sent and nothing ran.
+    NotReached(PeerTransportError),
     /// The bounded envelope codec rejected the request.
     Envelope(tunnel_cluster::envelope::EnvelopeError),
     /// The bounded peer-record codec rejected a message.
@@ -458,7 +474,9 @@ impl fmt::Display for PeerRuntimeError {
             Self::PeerIdentityMismatch => {
                 formatter.write_str("peer identity does not match membership")
             }
-            Self::Transport(_) => formatter.write_str("peer transport failed"),
+            Self::Transport(_) | Self::NotReached(_) => {
+                formatter.write_str("peer transport failed")
+            }
             Self::Envelope(_) => formatter.write_str("peer envelope is invalid"),
             Self::Frame(_) => formatter.write_str("peer record is invalid"),
             Self::RemoteStatus(status) => {
@@ -566,6 +584,7 @@ fn attribute_admission_failure<T>(
                 | PeerTransportError::Quic(_)
                 | PeerTransportError::Cancelled,
             )
+            | PeerRuntimeError::NotReached(PeerTransportError::H3(_) | PeerTransportError::Quic(_))
             | PeerRuntimeError::Closed,
         ) if cancellation.trust_expired() => Err(PeerRuntimeError::MembershipExpired),
         other => other,
@@ -576,7 +595,7 @@ fn attribute_admission_failure<T>(
 /// without forwarding credentials, envelopes, or catalog details to a peer.
 fn peer_transport_error(error: PeerRuntimeError) -> PeerTransportError {
     match error {
-        PeerRuntimeError::Transport(error) => error,
+        PeerRuntimeError::Transport(error) | PeerRuntimeError::NotReached(error) => error,
         PeerRuntimeError::Closed | PeerRuntimeError::MembershipExpired => {
             PeerTransportError::Cancelled
         }
@@ -1218,7 +1237,7 @@ fn probe_failure_may_be_absence(error: &PeerRuntimeError) -> bool {
                 | PeerTransportError::Silent
                 | PeerTransportError::Quic(_)
                 | PeerTransportError::H3(_)
-        )
+        ) | PeerRuntimeError::NotReached(_)
     )
 }
 
@@ -2192,7 +2211,7 @@ impl PeerRuntime {
     /// Route to the owner that the caller's own authority read returned,
     /// `since` the wall time it was started at.  The same checks and epoch
     /// fence apply as to a read made here.
-    async fn resolve_read(
+    pub(crate) async fn resolve_read(
         &self,
         scope: OwnerScope,
         owner: tunnel_catalog::OwnerRead,
@@ -2259,7 +2278,8 @@ impl PeerRuntime {
         route: &OwnerRoute,
         envelope: RequestEnvelope,
     ) -> Result<PeerExchange, PeerRuntimeError> {
-        self.open_inner(route, envelope, None, None, false).await
+        self.open_inner(route, envelope, None, None, ForwardHints::NONE)
+            .await
     }
 
     /// Open one request through the ordinary validation/readiness path while
@@ -2280,7 +2300,7 @@ impl PeerRuntime {
             envelope,
             diagnostic,
             Some((barrier, scope, budget)),
-            false,
+            ForwardHints::NONE,
         )
         .await
     }
@@ -2297,7 +2317,24 @@ impl PeerRuntime {
         diagnostic: &PeerOpenDiagnostic,
         body_zstd: bool,
     ) -> Result<PeerExchange, PeerRuntimeError> {
-        self.open_inner(route, envelope, Some(diagnostic), None, body_zstd)
+        let hints = ForwardHints {
+            body_zstd,
+            ..ForwardHints::NONE
+        };
+        self.open_forwarded_http(route, envelope, diagnostic, hints)
+            .await
+    }
+
+    /// The same for a forwarded HTTP request, with what this relay already
+    /// knows about it.
+    pub(crate) async fn open_forwarded_http(
+        &self,
+        route: &OwnerRoute,
+        envelope: RequestEnvelope,
+        diagnostic: &PeerOpenDiagnostic,
+        hints: ForwardHints,
+    ) -> Result<PeerExchange, PeerRuntimeError> {
+        self.open_inner(route, envelope, Some(diagnostic), None, hints)
             .await
     }
 
@@ -2307,7 +2344,7 @@ impl PeerRuntime {
         envelope: RequestEnvelope,
         diagnostic: Option<&PeerOpenDiagnostic>,
         admission_barrier: Option<(&PeerAdmissionBarrier, PeerAdmissionScope, Duration)>,
-        body_zstd: bool,
+        hints: ForwardHints,
     ) -> Result<PeerExchange, PeerRuntimeError> {
         if let Some(diagnostic) = diagnostic {
             diagnostic.set_runtime_stage(PeerOpenDiagnosticStage::Validation);
@@ -2353,9 +2390,7 @@ impl PeerRuntime {
             .header("content-type", "application/octet-stream")
             .body(())
             .map_err(|_| PeerRuntimeError::Closed)?;
-        if body_zstd {
-            set_body_zstd(request.headers_mut());
-        }
+        hints.write(request.headers_mut());
         let readiness_target = PeerRouteTarget::from_verified_binding(binding);
         // A route the refresh pass currently excuses as absent is not
         // routable (E1-14).  Answer at once instead of spending the peer
@@ -2398,17 +2433,24 @@ impl PeerRuntime {
                 // that would clear it again needs the same missing evidence.
                 // Every other transport error did reach, or fail to reach,
                 // the peer, and still marks the route.
+                let says_nothing = matches!(error, PeerTransportError::PinsUnavailable)
+                    || self.readiness.as_ref().is_some_and(|readiness| {
+                        self.tells_full(readiness) && says_nothing_of_peer(&error, false)
+                    });
+                let error = match error {
+                    PeerTransportError::Timeout
+                    | PeerTransportError::Quic(_)
+                    | PeerTransportError::H3(_) => PeerRuntimeError::NotReached(error),
+                    error => error.into(),
+                };
                 if let Some(readiness) = &self.readiness
-                    && !matches!(error, PeerTransportError::PinsUnavailable)
-                    && !(self.tells_full(readiness) && says_nothing_of_peer(&error, false))
+                    && !says_nothing
                     && !self.client.first_link_answers(&link).await
                 {
-                    let error = error.into();
                     self.withdraw_route(readiness, &readiness_target, &error)
                         .await;
-                    return Err(error);
                 }
-                return Err(error.into());
+                return Err(error);
             }
         };
         let identity = connection.peer_identity();
@@ -2590,7 +2632,7 @@ impl PeerRuntime {
     ) -> Result<Vec<u8>, PeerRuntimeError> {
         let framed_body = frame_consumer_unary_body(body)?;
         let exchange = self
-            .open_inner(route, envelope, diagnostic, None, false)
+            .open_inner(route, envelope, diagnostic, None, ForwardHints::NONE)
             .await?;
         let (mut send, mut recv) = exchange.split();
         if let Some(diagnostic) = diagnostic {
@@ -2802,9 +2844,10 @@ impl PeerExchange {
         route_hook: Option<Arc<RouteUnreachableHook>>,
     ) -> Result<Self, PeerRuntimeError> {
         let (mut send, recv) = stream.split();
-        let budget = connection_budget
-            .open_stream()
-            .map_err(PeerFrameError::from)?;
+        // No room for the envelope is no room for the request: nothing of it
+        // has been sent, and the caller hears that.
+        let full = |_| PeerRuntimeError::Transport(PeerTransportError::Capacity);
+        let budget = connection_budget.open_stream().map_err(full)?;
         let admission_cancellation = admission_context
             .as_ref()
             .map(PeerAdmissionCancellation::token);
@@ -2817,7 +2860,10 @@ impl PeerExchange {
                 },
             ));
         }
-        let record = budget.encode_parts(PeerRecordKind::CompleteControlText, &[&bytes])?;
+        let record = match budget.encode_parts(PeerRecordKind::CompleteControlText, &[&bytes]) {
+            Err(PeerFrameError::Resource(error)) => return Err(full(error)),
+            encoded => encoded?,
+        };
         if let Err(error) =
             send_record(&mut send, &budget, &record, admission_context.as_ref()).await
         {
@@ -2982,7 +3028,7 @@ impl PeerExchangeRecv {
 
     /// Accept the owner's response headers before reading records.
     pub async fn accept_response(&mut self) -> Result<Response<()>, PeerRuntimeError> {
-        let response =
+        let mut response =
             match recv_client_response(&mut self.recv, self.admission_context.as_ref()).await {
                 Ok(response) => response,
                 Err(error) => {
@@ -2990,6 +3036,7 @@ impl PeerExchangeRecv {
                     return Err(error);
                 }
             };
+        take_exit_load(&mut response);
         if !response.status().is_success() {
             if let Some(retry_after_ms) = owner_not_ready_retry_after(&response) {
                 return Err(PeerRuntimeError::OwnerNotReady { retry_after_ms });
@@ -3302,6 +3349,66 @@ impl PeerBodyZstd {
     }
 }
 
+/// Take what an owner says of its exit off the head that answers a forwarded
+/// call, and keep it beside the head as a [`Told`].  Only the relays' own link
+/// carries that head: the caller's and the exit's headers travel as records
+/// behind it.  An older owner says nothing, and anything but one pair of
+/// plain numbers counts as nothing.
+fn take_exit_load(response: &mut Response<()>) {
+    let told = {
+        let mut values = response.headers().get_all(PEER_EXIT_LOAD_HEADER).iter();
+        match (values.next(), values.next()) {
+            (Some(value), None) => value.to_str().ok().and_then(Told::read),
+            _ => None,
+        }
+    };
+    response.headers_mut().remove(PEER_EXIT_LOAD_HEADER);
+    if let Some(told) = told {
+        response.extensions_mut().insert(told);
+    }
+}
+
+/// What an ingress relay tells the owner about a forwarded HTTP request.
+/// Every part is optional, and an older owner ignores each of them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ForwardHints {
+    /// The ingress can handle BODY_ZSTD records on this stream.
+    pub(crate) body_zstd: bool,
+    pub(crate) opening: HttpOpening,
+}
+
+impl ForwardHints {
+    /// For a request that is not a forwarded HTTP one.
+    pub(crate) const NONE: Self = Self {
+        body_zstd: false,
+        opening: HttpOpening::Ordinary,
+    };
+
+    fn write(self, headers: &mut axum::http::HeaderMap) {
+        if self.body_zstd {
+            set_body_zstd(headers);
+        }
+        if let Some(value) = self
+            .opening
+            .peer_value()
+            .and_then(|value| axum::http::HeaderValue::try_from(value).ok())
+        {
+            headers.insert(PEER_HTTP_OPENING_HEADER, value);
+        }
+    }
+
+    /// The opening counts only once. Repeated or unknown, it is ordinary.
+    pub(crate) fn opening(headers: &axum::http::HeaderMap) -> HttpOpening {
+        let mut values = headers.get_all(PEER_HTTP_OPENING_HEADER).iter();
+        match (values.next(), values.next()) {
+            (Some(value), None) => value
+                .to_str()
+                .map_or(HttpOpening::Ordinary, HttpOpening::from_peer_value),
+            _ => HttpOpening::Ordinary,
+        }
+    }
+}
+
 fn set_body_zstd(headers: &mut axum::http::HeaderMap) {
     headers.insert(
         PEER_BODY_ZSTD_HEADER,
@@ -3329,6 +3436,7 @@ impl InboundPeerSend {
     pub(crate) async fn accept_http_stream(
         &mut self,
         body_zstd: bool,
+        exit: Option<Told>,
     ) -> Result<(), PeerRuntimeError> {
         let mut response = Response::builder()
             .status(StatusCode::OK)
@@ -3337,6 +3445,9 @@ impl InboundPeerSend {
             .map_err(|_| PeerRuntimeError::Closed)?;
         if body_zstd {
             set_body_zstd(response.headers_mut());
+        }
+        if let Some(value) = exit.and_then(|told| told.to_string().try_into().ok()) {
+            response.headers_mut().insert(PEER_EXIT_LOAD_HEADER, value);
         }
         self.respond_with_headers(response).await
     }
@@ -3902,6 +4013,33 @@ mod tests {
     };
     use tunnel_transport::DEFAULT_PEER_BODY_CHUNK_BYTES;
 
+    /// The relays' own hint is read once and taken off, so that nothing behind
+    /// this point can pass it on. Anything odd counts as no hint.
+    #[test]
+    fn exit_load_is_taken_off_an_owners_answer() {
+        let told = crate::http::exit_load::Told {
+            unanswered: 3,
+            open: 17,
+        };
+        for (values, expected) in [
+            (&["3,17"][..], Some(told)),
+            (&[], None),
+            (&["3"], None),
+            (&["3,17,1"], None),
+            (&["-3,17"], None),
+            (&["3,17", "3,17"], None),
+        ] {
+            let mut answer = Response::builder().header("x-kept", "1");
+            for value in values {
+                answer = answer.header(PEER_EXIT_LOAD_HEADER, *value);
+            }
+            let mut answer = answer.body(()).unwrap();
+            take_exit_load(&mut answer);
+            assert_eq!(answer.extensions().get(), expected.as_ref(), "{values:?}");
+            assert_eq!(answer.headers().len(), 1);
+        }
+    }
+
     #[test]
     fn the_body_zstd_header_counts_only_once_and_only_as_v1() {
         use PeerBodyZstd::{Absent, Unexpected, V1};
@@ -3924,6 +4062,47 @@ mod tests {
         let mut headers = axum::http::HeaderMap::new();
         set_body_zstd(&mut headers);
         assert_eq!(PeerBodyZstd::read(&headers), V1);
+    }
+
+    #[test]
+    fn a_forwarded_opening_counts_only_once_and_only_in_its_one_spelling() {
+        use HttpOpening::{BodylessRead, FixedPost, Ordinary, Proxy};
+        for (values, expected) in [
+            (&[][..], Ordinary),
+            (&["read"], BodylessRead),
+            (&["post=1"], FixedPost(1)),
+            (&["post=65536"], FixedPost(65_536)),
+            (&["read", "read"], Ordinary),
+            (&["read", "post=1"], Ordinary),
+            (&["READ"], Ordinary),
+            (&["post=0"], Ordinary),
+            (&["post=+1"], Ordinary),
+            (&["post=01"], Ordinary),
+            (&["post="], Ordinary),
+            (&["post=18446744073709551616"], Ordinary),
+            (&["upload=1"], Ordinary),
+        ] {
+            let mut headers = axum::http::HeaderMap::new();
+            for value in values {
+                headers.append(PEER_HTTP_OPENING_HEADER, value.parse().unwrap());
+            }
+            assert_eq!(ForwardHints::opening(&headers), expected, "{values:?}");
+        }
+        for (opening, seen) in [
+            (Ordinary, Ordinary),
+            (Proxy, Ordinary),
+            (BodylessRead, BodylessRead),
+            (FixedPost(7), FixedPost(7)),
+        ] {
+            let mut headers = axum::http::HeaderMap::new();
+            ForwardHints {
+                body_zstd: false,
+                opening,
+            }
+            .write(&mut headers);
+            assert_eq!(headers.is_empty(), seen == Ordinary);
+            assert_eq!(ForwardHints::opening(&headers), seen);
+        }
     }
 
     #[test]

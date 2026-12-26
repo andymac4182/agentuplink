@@ -54,7 +54,7 @@ use tokio::time::{sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{OwnerToken, RedisMembershipPublisher};
 use tunnel_exit_node::{ConnectOptions, ConnectionHandle};
-use tunnel_relay::{MembershipReadiness, RelaySnapshot};
+use tunnel_relay::{MembershipReadiness, PeerRuntimeError, RelaySnapshot};
 
 /// The identity whose peer key is rotated out.
 pub(super) const TARGET_NODE: &str = "relay-a";
@@ -92,23 +92,37 @@ pub(super) const INCOMING_SPKI: &str =
 
 /// The typed public outcome observed for the withdrawn key's fresh admission.
 ///
-/// The ingress relay's own membership is untouched by this rotation, so it
-/// answers about the peer rather than about itself: a withdrawn peer key is
-/// attributed as `PEER_UNTRUSTED`.  The neighbouring typed codes are named so a
-/// behaviour change surfaces as a precise diagnostic instead of "untyped".
+/// The ingress relay's own membership is untouched by this rotation.  It has
+/// two safe answers, and which one comes depends on who notices the withdrawn
+/// key first (task row MPATH-11).  The admission itself is refused
+/// `PEER_UNTRUSTED`.  Once the relay's periodic route probe has met the key,
+/// the relay is unready and refuses every admission `CLUSTER_UNREADY`.  The
+/// neighbouring typed codes are named so a behaviour change surfaces as a
+/// precise diagnostic instead of "untyped".
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WithdrawnAdmissionOutcome {
-    /// HTTP 503 `PEER_UNTRUSTED` with `execution=not_dispatched`.  The only
-    /// outcome this gate accepts: it names the withdrawn key as the cause.
+    /// HTTP 503 `PEER_UNTRUSTED` with `execution=not_dispatched`.  It names
+    /// the withdrawn key as the cause.
     PeerUntrusted,
-    /// HTTP 503 `CLUSTER_UNREADY` with `execution=not_dispatched`.  Typed, but
-    /// attributes the refusal to the ingress rather than to the peer key.
+    /// HTTP 503 `CLUSTER_UNREADY` with `execution=not_dispatched`, and a probe
+    /// of the ingress's routes right after it was refused for the peer's
+    /// identity.  So the withdrawn key is what made the relay unready.
+    ClusterUnreadyForKey,
+    /// The same answer without that proof.  Never valid: a slow machine alone
+    /// can make a relay unready.
     ClusterUnready,
     /// HTTP 503 `PEER_UNAVAILABLE` with `execution=not_dispatched`.  Typed, but
     /// reads as a transient reachability fault rather than a trust withdrawal.
     PeerUnavailable,
     /// Any other response, including a successful upgrade.  Never valid.
     Untyped,
+}
+
+impl WithdrawnAdmissionOutcome {
+    /// Whether the withdrawn key is shown to be what refused the admission.
+    const fn names_the_key(self) -> bool {
+        matches!(self, Self::PeerUntrusted | Self::ClusterUnreadyForKey)
+    }
 }
 
 /// Payload-free evidence from the real three-relay hint-drop gate.
@@ -235,9 +249,9 @@ pub fn validate_membership_hint_drop_evidence(evidence: &MembershipHintDropEvide
     // The refusal must name the withdrawn key as its cause.  A typed answer
     // that blames the ingress or a transient reachability fault would not prove
     // the rotation was what refused the admission.
-    if evidence.withdrawn_admission_outcome != WithdrawnAdmissionOutcome::PeerUntrusted {
+    if !evidence.withdrawn_admission_outcome.names_the_key() {
         return Err(HarnessError::Process(format!(
-            "hint-drop withdrawn_admission_outcome was {:?}, not the PEER_UNTRUSTED no-dispatch refusal",
+            "hint-drop withdrawn_admission_outcome was {:?}, not a no-dispatch refusal for the withdrawn key",
             evidence.withdrawn_admission_outcome
         )));
     }
@@ -289,7 +303,7 @@ pub fn validate_membership_hint_drop_evidence(evidence: &MembershipHintDropEvide
 mod c17_validator_tests {
     use super::{
         MEMBERSHIP_REFRESH_BOUND, MembershipHintDropEvidence, WithdrawnAdmissionOutcome,
-        validate_membership_hint_drop_evidence,
+        classify_withdrawn_admission, validate_membership_hint_drop_evidence,
     };
     use crate::acceptance_test_support::assert_rejected;
 
@@ -425,13 +439,49 @@ mod c17_validator_tests {
 
     #[test]
     fn hint_drop_validator_accepts_complete_evidence() {
-        validate_membership_hint_drop_evidence(&valid_evidence())
-            .expect("complete hint-drop evidence is valid");
+        for outcome in [
+            WithdrawnAdmissionOutcome::PeerUntrusted,
+            WithdrawnAdmissionOutcome::ClusterUnreadyForKey,
+        ] {
+            let mut evidence = valid_evidence();
+            evidence.withdrawn_admission_outcome = outcome;
+            validate_membership_hint_drop_evidence(&evidence)
+                .expect("complete hint-drop evidence is valid");
+        }
     }
 
     #[test]
-    fn hint_drop_validator_rejects_every_outcome_but_peer_untrusted() {
-        // A typed answer is not enough: one that blames the ingress or a
+    fn hint_drop_classifies_only_a_typed_refusal() {
+        let answer = |status, code: &str, execution: &str| {
+            let body = serde_json::json!({ "code": code, "execution": execution });
+            classify_withdrawn_admission(status, Some(body.to_string().as_bytes()))
+        };
+        for (code, outcome) in [
+            ("PEER_UNTRUSTED", WithdrawnAdmissionOutcome::PeerUntrusted),
+            ("CLUSTER_UNREADY", WithdrawnAdmissionOutcome::ClusterUnready),
+            (
+                "PEER_UNAVAILABLE",
+                WithdrawnAdmissionOutcome::PeerUnavailable,
+            ),
+            ("DEVICE_OFFLINE", WithdrawnAdmissionOutcome::Untyped),
+        ] {
+            assert_eq!(answer(503, code, "not_dispatched"), outcome);
+            for (status, execution) in [(503, "unknown"), (500, "not_dispatched")] {
+                assert_eq!(
+                    answer(status, code, execution),
+                    WithdrawnAdmissionOutcome::Untyped
+                );
+            }
+        }
+        assert_eq!(
+            classify_withdrawn_admission(503, None),
+            WithdrawnAdmissionOutcome::Untyped
+        );
+    }
+
+    #[test]
+    fn hint_drop_validator_rejects_every_outcome_that_does_not_name_the_key() {
+        // A typed answer is not enough: one that blames the ingress alone or a
         // transient reachability fault does not attribute the refusal to the
         // withdrawn key, so the gate would not prove what it claims.
         for outcome in [
@@ -1007,11 +1057,17 @@ async fn run_inner(
     };
     let observed_refusal_ms =
         u64::try_from(withdrawal_observed.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let withdrawn_key_admission_refused =
-        withdrawn_admission_outcome == WithdrawnAdmissionOutcome::PeerUntrusted;
+    let withdrawn_admission_outcome = match withdrawn_admission_outcome {
+        WithdrawnAdmissionOutcome::ClusterUnready => {
+            require_unready_for_withdrawn_key(cluster.relay(AFFECTED_INGRESS)?).await?;
+            WithdrawnAdmissionOutcome::ClusterUnreadyForKey
+        }
+        outcome => outcome,
+    };
+    let withdrawn_key_admission_refused = withdrawn_admission_outcome.names_the_key();
     if !withdrawn_key_admission_refused {
         return Err(HarnessError::Process(format!(
-            "hint-drop withdrawn key admission did not return the PEER_UNTRUSTED 503 not_dispatched refusal: {withdrawn_admission_detail}"
+            "hint-drop withdrawn key admission returned neither the PEER_UNTRUSTED nor the CLUSTER_UNREADY 503 not_dispatched refusal: {withdrawn_admission_detail}"
         )));
     }
     // IN-05: the withdrawn key is refused inside the pooled peer connect, at
@@ -1019,29 +1075,32 @@ async fn run_inner(
     // presents is no longer an approved membership key, so the binding recheck
     // that follows the handshake fails while the observer is still at
     // `pool_connect`.  This is the gate's own fault, so the tuple must carry
-    // the scope of the admission it just refused.
-    let peer_faults_after_refusal = cluster.peer_fault_stages().await?;
-    let withdrawn_pool_connect_fault = super::require_peer_fault_stage(
-        "hint-drop withdrawn-key admission",
-        &peer_faults_before_refusal,
-        &peer_faults_after_refusal,
-        "ingress",
-        "pool_connect",
-        "membership",
-        super::PeerFaultCorrelation {
-            tenant_id: device_a.tenant_id,
-            device_id: device_a.id,
-            owner_node_id: Some(TARGET_NODE),
-            owner_epoch: Some(owner_a.token.epoch),
-            service_id: Some(service_a),
-            require_request_identity: true,
-        },
-    )?;
-    if withdrawn_pool_connect_fault.node_id != AFFECTED_INGRESS {
-        return Err(HarnessError::Process(format!(
-            "hint-drop pool_connect fault was recorded by {} rather than the affected ingress {AFFECTED_INGRESS}",
-            withdrawn_pool_connect_fault.node_id
-        )));
+    // the scope of the admission it just refused.  An unready relay refuses
+    // before it looks at any peer, so that refusal has no such fault.
+    if withdrawn_admission_outcome == WithdrawnAdmissionOutcome::PeerUntrusted {
+        let peer_faults_after_refusal = cluster.peer_fault_stages().await?;
+        let withdrawn_pool_connect_fault = super::require_peer_fault_stage(
+            "hint-drop withdrawn-key admission",
+            &peer_faults_before_refusal,
+            &peer_faults_after_refusal,
+            "ingress",
+            "pool_connect",
+            "membership",
+            super::PeerFaultCorrelation {
+                tenant_id: device_a.tenant_id,
+                device_id: device_a.id,
+                owner_node_id: Some(TARGET_NODE),
+                owner_epoch: Some(owner_a.token.epoch),
+                service_id: Some(service_a),
+                require_request_identity: true,
+            },
+        )?;
+        if withdrawn_pool_connect_fault.node_id != AFFECTED_INGRESS {
+            return Err(HarnessError::Process(format!(
+                "hint-drop pool_connect fault was recorded by {} rather than the affected ingress {AFFECTED_INGRESS}",
+                withdrawn_pool_connect_fault.node_id
+            )));
+        }
     }
     let dispatch_after_refusal = cluster
         .relay(TARGET_NODE)?
@@ -1152,6 +1211,28 @@ async fn run_inner(
         fanout_peak_open: cluster.device_fanout.diagnostics().peak_open,
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
+}
+
+/// Require that `ingress` is unready because its peer still presents the
+/// withdrawn key.  A probe that the machine was too slow for says nothing and
+/// is made again; one that succeeds means that the key is still trusted.
+async fn require_unready_for_withdrawn_key(ingress: &ProductionRelay) -> Result<()> {
+    let deadline = Instant::now() + TEARDOWN_BOUND;
+    loop {
+        let targets = super::required_peer_routes(&ingress.membership, &ingress.node_id);
+        let probed = ingress.peer_runtime.refresh_required_routes(targets).await;
+        match probed {
+            Err(PeerRuntimeError::PeerIdentityMismatch) => return Ok(()),
+            Err(PeerRuntimeError::Transport(_)) if Instant::now() < deadline => {
+                sleep(Duration::from_millis(50)).await;
+            }
+            other => {
+                return Err(HarnessError::Process(format!(
+                    "hint-drop ingress answered CLUSTER_UNREADY, but a probe of its routes was not refused for the peer's identity: {other:?}"
+                )));
+            }
+        }
+    }
 }
 
 fn classify_withdrawn_admission(status: u16, body: Option<&[u8]>) -> WithdrawnAdmissionOutcome {

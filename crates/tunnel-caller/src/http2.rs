@@ -13,9 +13,10 @@ use http::Version;
 use http_body_util::Full;
 use hyper::client::conn::http2;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use mesh_cache::budget::{Capacity, Charge};
 use rustls::ClientConfig;
 use thiserror::Error;
-use tokio::{sync::Semaphore, task::JoinSet};
+use tokio::task::JoinSet;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
@@ -66,7 +67,17 @@ struct Http2Inner {
     config: CallerConfig,
     connections: Box<[Connection]>,
     next: AtomicUsize,
-    in_flight: Arc<Semaphore>,
+    in_flight: Arc<Capacity>,
+}
+
+// Admission is fail-fast. No task waits for or needs to be woken on a
+// return. Keep just the budget alive in a queued request, since retaining
+// Http2Inner there would also keep its connection sender and driver alive.
+fn admit(budget: &Arc<Capacity>) -> Result<Arc<Charge>, Http2CallError> {
+    budget
+        .try_charge(1)
+        .map(Arc::new)
+        .ok_or(Http2CallError::Busy)
 }
 
 struct Connection {
@@ -155,7 +166,7 @@ impl Caller {
                     config: self.config.clone(),
                     connections: ready.into_boxed_slice(),
                     next: AtomicUsize::new(0),
-                    in_flight: Arc::new(Semaphore::new(self.config.http2_max_in_flight)),
+                    in_flight: Arc::new(Capacity::new(self.config.http2_max_in_flight)),
                 }),
             })
         })
@@ -211,13 +222,7 @@ impl Http2Caller {
             self.inner.config.request_body_bytes,
             Version::HTTP_2,
         )?;
-        let permit = self
-            .inner
-            .in_flight
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Http2CallError::Busy)?;
-        let permit = Arc::new(permit);
+        let permit = admit(&self.inner.in_flight)?;
         // Hyper's HTTP/2 dispatcher uses an unbounded request channel. This
         // extension retains the slot even if the response future is canceled
         // while the request is still queued there.
@@ -236,5 +241,53 @@ impl Http2Caller {
         })
         .await
         .map_err(Http2CallError::Call)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_and_response_release_one_shared_permit_in_either_order() {
+        let budget = Arc::new(Capacity::new(1));
+        for cancel_caller in [false, true] {
+            let mut queued = http::Request::new(());
+            let permit = admit(&budget).unwrap();
+            queued.extensions_mut().insert(Arc::clone(&permit));
+            let busy = || assert!(matches!(admit(&budget), Err(Http2CallError::Busy)));
+            if cancel_caller {
+                drop(permit);
+                busy();
+                drop(queued);
+            } else {
+                drop(queued);
+                busy();
+                drop(permit);
+            }
+            assert_eq!(budget.available(), 1);
+        }
+    }
+
+    #[test]
+    fn competing_clones_share_one_ceiling() {
+        let budget = Arc::new(Capacity::new(2));
+        let sync = std::sync::Barrier::new(8);
+        let winners = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    sync.wait();
+                    let permit = admit(&budget);
+                    if permit.is_ok() {
+                        winners.fetch_add(1, Ordering::Relaxed);
+                    }
+                    sync.wait();
+                    drop(permit);
+                });
+            }
+        });
+        assert_eq!(winners.load(Ordering::Relaxed), 2);
+        assert_eq!(budget.available(), 2);
     }
 }
