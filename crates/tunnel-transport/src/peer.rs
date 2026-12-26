@@ -1432,6 +1432,38 @@ async fn send_server_chunk(
     send_server_chunk_until(stream, budget, Instant::now() + idle_timeout, chunk).await
 }
 
+/// The half of a request that can reset its send direction.
+trait ResetSend {
+    fn reset_send(&mut self);
+}
+
+impl ResetSend for wire::ClientTx {
+    fn reset_send(&mut self) {
+        self.cancel();
+    }
+}
+
+impl ResetSend for wire::ServerTx {
+    fn reset_send(&mut self) {
+        self.cancel();
+    }
+}
+
+/// Resets the stream when a write is dropped before it ends, as when the
+/// task that sends is aborted. Quinn finishes a dropped stream. After half a
+/// DATA frame the peer reads that as `H3_FRAME_ERROR` and closes the whole
+/// connection, with every other call on it. HTTP/2 would tell the peer
+/// nothing until the receive half goes as well.
+struct UnfinishedWrite<'a, T: ResetSend>(Option<&'a mut T>);
+
+impl<T: ResetSend> Drop for UnfinishedWrite<'_, T> {
+    fn drop(&mut self) {
+        if let Some(stream) = self.0.take() {
+            stream.reset_send();
+        }
+    }
+}
+
 /// Write one bounded body chunk against an already-created absolute deadline.
 ///
 /// The deadline belongs to the caller's operation.  It is never recomputed
@@ -1451,7 +1483,15 @@ async fn send_server_chunk_until(
         });
     }
     let charge = budget.reserve(chunk.len())?;
-    let result = match timeout_at(deadline, stream.send_data(chunk)).await {
+    let mut write = UnfinishedWrite(Some(stream));
+    let sent = match write.0.as_mut() {
+        Some(stream) => timeout_at(deadline, stream.send_data(chunk)).await,
+        None => unreachable!("the write was just armed"),
+    };
+    let Some(stream) = write.0.take() else {
+        unreachable!("only a dropped write disarms itself");
+    };
+    let result = match sent {
         Ok(result) => result,
         Err(_) => {
             stream.cancel();
@@ -1763,7 +1803,15 @@ async fn send_client_chunk_until(
         });
     }
     let charge = budget.reserve(chunk.len())?;
-    let result = match timeout_at(deadline, stream.send_data(chunk)).await {
+    let mut write = UnfinishedWrite(Some(stream));
+    let sent = match write.0.as_mut() {
+        Some(stream) => timeout_at(deadline, stream.send_data(chunk)).await,
+        None => unreachable!("the write was just armed"),
+    };
+    let Some(stream) = write.0.take() else {
+        unreachable!("only a dropped write disarms itself");
+    };
+    let result = match sent {
         Ok(result) => result,
         Err(_) => {
             stream.cancel();

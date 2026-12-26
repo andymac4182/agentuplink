@@ -116,6 +116,8 @@ struct Server {
     /// How many `/hold` requests were admitted.
     held: Arc<Notify>,
     release: watch::Sender<bool>,
+    /// Whether the last of them was read to its end.
+    whole: watch::Receiver<Option<bool>>,
     task: JoinHandle<Result<(), PeerTransportError>>,
     stats: Arc<tunnel_transport::PeerServerDiagnostics>,
 }
@@ -151,10 +153,12 @@ impl Server {
         let held = Arc::new(Notify::new());
         let (release, released) = watch::channel(false);
         let handler_held = held.clone();
+        let (read, whole) = watch::channel(None);
         let handler =
             move |identity: TlsIdentity, request: Request<()>, stream: PeerServerStream| {
                 let held = handler_held.clone();
                 let mut released = released.clone();
+                let read = read.clone();
                 async move {
                     assert_eq!(identity.role_id(), "relay-a");
                     let mut stream = stream;
@@ -162,7 +166,9 @@ impl Server {
                         "/hold" => {
                             held.notify_one();
                             let _ = released.wait_for(|released| *released).await;
-                            echo(stream).await
+                            let result = echo(stream).await;
+                            read.send_replace(Some(result.is_ok()));
+                            result
                         }
                         "/refuse" => {
                             // An owner refuses before reading a body, then ends
@@ -203,6 +209,7 @@ impl Server {
             planned,
             held,
             release,
+            whole,
             task,
             stats,
         })
@@ -755,6 +762,55 @@ async fn streams_that_nobody_reads_do_not_block_the_others() -> TestResult {
         assert!(full <= most, "{carrier}: {full} of {most}");
         stuck.abort_all();
         drop(client);
+        server.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_that_is_dropped_part_way_ends_its_own_stream_alone() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits::default();
+    for carrier in PeerCarrier::ALL {
+        let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+        let (client, _) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
+        let address = server.address(carrier);
+        let destination = PeerDestination::new(address, SERVER_NAME);
+        let mut beside = client.open(destination.clone(), post("/echo")).await?;
+        timeout(PATIENCE, beside.recv_response()).await??;
+
+        // Nobody reads `/hold`, so its sender ends up waiting in a write.
+        let stream = client.open(destination, post("/hold")).await?;
+        timeout(PATIENCE, server.held.notified()).await?;
+        let (mut send, mut recv) = stream.split();
+        let block = Bytes::from_static(&[7; 64 * 1024]);
+        let sending = async {
+            loop {
+                send.send_chunk(block.clone()).await?;
+            }
+        };
+        let sent: Result<Result<(), PeerTransportError>, _> =
+            timeout(Duration::from_millis(500), sending).await;
+        assert!(sent.is_err(), "{carrier}: {sent:?}");
+        drop(send);
+
+        // The reader learns that the body is not whole while the receive half
+        // is still there.
+        server.release.send_replace(true);
+        let answer = async {
+            recv.recv_response().await?;
+            while recv.recv_chunk().await?.is_some() {}
+            Ok::<_, PeerTransportError>(())
+        };
+        let _ = timeout(PATIENCE, answer).await?;
+        let mut whole = server.whole.clone();
+        let whole = *timeout(PATIENCE, whole.wait_for(Option::is_some)).await??;
+        assert_eq!(whole, Some(false), "{carrier}: half a body looked whole");
+
+        echoes(&mut beside, b"still here").await?;
+        assert_eq!(exchange(&client, address, "/echo", b"x").await?, b"x");
+        assert_eq!(server.stats.snapshot().connections.len(), 1, "{carrier}");
         server.stop().await?;
     }
     Ok(())
