@@ -8,7 +8,8 @@
 //! empty the queue. Such a call now keeps its slot and tries again.
 //!
 //! It tries again only after the two typed refusals that prove nothing was
-//! sent, and only until the deadline of its wait. Nothing has read its body.
+//! sent, and only until the deadline of its wait. Nothing has read its body,
+//! or the body was taken back from an owner that never read it ([`rewind`]).
 //! Before each try the relay reads the grant and the owner again.
 //!
 //! Any call is tried again while its exit moves from one relay to another
@@ -21,6 +22,7 @@ use tokio::time::{Instant, sleep, timeout_at};
 
 use super::super::exit_node_group::select_device;
 use super::*;
+use crate::peer_runtime::PeerExchange;
 use crate::routing::{MAX_MOVE_WAIT, OwnerRoutingError, Whereabouts};
 use tunnel_catalog::OwnerToken;
 
@@ -42,13 +44,40 @@ pub(super) enum Opened {
         registration: Box<HttpStreamRegistration>,
         opening: HttpOpening,
     },
-    Remote {
-        admission: Box<RemoteConsumerAdmission>,
-        request_id: String,
-        aggregate: Arc<HopAggregate>,
-        /// Both relays agreed on BODY_ZSTD records for this hop.
-        body_zstd: bool,
-    },
+    Remote(OpenedRemote),
+}
+
+/// A call that is open at a remote owner.
+pub(super) struct OpenedRemote {
+    pub(super) hop: RemoteHop,
+    pub(super) request_id: String,
+    pub(super) aggregate: Arc<HopAggregate>,
+    /// Whether both relays agree on BODY_ZSTD records for this hop. An
+    /// unanswered hop tells it with the owner's answer.
+    pub(super) body_zstd: BodyZstdAnswer,
+}
+
+/// When the request may follow the envelope to a remote owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RequestStart {
+    /// At once.  What went is kept until the owner has answered.
+    AtOnce,
+    /// Once the owner has admitted it.
+    Admitted,
+}
+
+/// A stream open at the remote owner.
+pub(super) enum RemoteHop {
+    Admitted(Box<RemoteConsumerAdmission>),
+    Unanswered(Box<UnansweredHop>),
+}
+
+/// A stream whose owner has yet to admit or refuse it.
+pub(super) struct UnansweredHop {
+    pub(super) exchange: PeerExchange,
+    pub(super) answer_by: tokio::time::Instant,
+    pub(super) fault: PeerFaultObserver,
+    pub(super) asked_body_zstd: bool,
 }
 
 /// Why the owner did not take a call.
@@ -129,6 +158,7 @@ pub(super) async fn open_exchange(
     opening: HttpOpening,
     validated: &tunnel_catalog::ValidatedAccessToken,
     bearer_token: &str,
+    start: RequestStart,
 ) -> Result<Opened, OpenRefusal> {
     let service_id = prepared.service_id;
     let Some((peer, route @ OwnerRoute::Remote { .. })) = route else {
@@ -174,7 +204,8 @@ pub(super) async fn open_exchange(
         return Err(OpenRefusal::Peer(error));
     };
     let ask_body_zstd = prepared.export.body_zstd && state.limits.http_body_zstd;
-    let open = open_remote_http_admission(
+    let answer_by = tokio::time::Instant::now() + state.limits.operation_timeout;
+    let open = open_remote_http_exchange(
         &peer,
         &route,
         service_id,
@@ -183,31 +214,66 @@ pub(super) async fn open_exchange(
         fault.diagnostic(),
         ask_body_zstd,
     );
-    match timeout(state.limits.operation_timeout, open).await {
-        Ok(Ok((admission, body_zstd))) => {
+    let exchange = match tokio::time::timeout_at(answer_by, open).await {
+        Ok(Ok(exchange)) => exchange,
+        Ok(Err(error)) => return Err(Unanswered::Refused(error).refusal(&state.handle, &fault)),
+        Err(_) => return Err(Unanswered::Late.refusal(&state.handle, &fault)),
+    };
+    let body_zstd = BodyZstdAnswer::default();
+    if !ask_body_zstd {
+        body_zstd.tell(false);
+    }
+    if start == RequestStart::AtOnce {
+        return Ok(Opened::Remote(OpenedRemote {
+            hop: RemoteHop::Unanswered(Box::new(UnansweredHop {
+                exchange,
+                answer_by,
+                fault,
+                asked_body_zstd: ask_body_zstd,
+            })),
+            request_id,
+            aggregate,
+            body_zstd,
+        }));
+    }
+    let (send, recv) = exchange.split();
+    let mut admission = RemoteConsumerAdmission::new(request_id.clone(), send, recv);
+    match tokio::time::timeout_at(answer_by, admission.accept_response()).await {
+        Ok(Ok(response)) => {
             fault.mark(PeerOpenDiagnosticStage::Body);
-            state.handle.http_forward_diagnostics().body_zstd().hop(
-                HopOutcome::at_ingress(ask_body_zstd, body_zstd),
+            tell_body_zstd(
+                &state.handle,
+                ask_body_zstd,
+                &response,
                 &request_id,
+                &body_zstd,
             );
-            Ok(Opened::Remote {
-                admission: Box::new(admission),
+            Ok(Opened::Remote(OpenedRemote {
+                hop: RemoteHop::Admitted(Box::new(admission)),
                 request_id,
                 aggregate,
-                body_zstd: ask_body_zstd && body_zstd == PeerBodyZstd::V1,
-            })
+                body_zstd,
+            }))
         }
-        Ok(Err(error)) => {
-            state.handle.record_peer_fault(&fault, &error);
-            Err(OpenRefusal::Peer(error))
-        }
-        Err(_) => {
-            state
-                .handle
-                .record_peer_fault_tuple(&fault, fault.stage(), PeerFaultCause::Deadline);
-            Err(OpenRefusal::Peer(PeerRuntimeError::Closed))
-        }
+        Ok(Err(error)) => Err(Unanswered::Refused(error).refusal(&state.handle, &fault)),
+        Err(_) => Err(Unanswered::Late.refusal(&state.handle, &fault)),
     }
+}
+
+/// Take what an admitting owner says about BODY_ZSTD records.
+pub(super) fn tell_body_zstd(
+    handle: &RelayHandle,
+    asked: bool,
+    response: &http::Response<()>,
+    request_id: &str,
+    answer: &BodyZstdAnswer,
+) {
+    let said = PeerBodyZstd::read(response.headers());
+    handle
+        .http_forward_diagnostics()
+        .body_zstd()
+        .hop(HopOutcome::at_ingress(asked, said), request_id);
+    answer.tell(asked && said == PeerBodyZstd::V1);
 }
 
 /// The call as it was checked again for its next try.
@@ -474,7 +540,7 @@ async fn check_again(
     }
     let authorized = authorize_forward(state, target, None).await?;
     let scope = OwnerScope::new(authorized.grant.tenant_id, target.device_id);
-    let route = owner_route(state, scope).await;
+    let route = owner_route(state, scope, None).await;
     Ok((authorized, route))
 }
 

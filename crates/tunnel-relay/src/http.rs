@@ -532,9 +532,9 @@ use crate::{
         TaskClosureScope, TaskClosureStage,
     },
     peer_runtime::{
-        InboundPeerRequest, OWNER_NOT_READY_RETRY_AFTER_MS, PeerExchangeRecv, PeerExchangeSend,
-        PeerIngressHandler, PeerOpenDiagnostic, PeerOpenDiagnosticStage, PeerRuntime,
-        PeerRuntimeError, STREAM_LIMIT_RETRY_AFTER_MS, device_authentication_context,
+        InboundPeerRequest, OWNER_NOT_READY_RETRY_AFTER_MS, OwnerReadAt, PeerExchangeRecv,
+        PeerExchangeSend, PeerIngressHandler, PeerOpenDiagnostic, PeerOpenDiagnosticStage,
+        PeerRuntime, PeerRuntimeError, STREAM_LIMIT_RETRY_AFTER_MS, device_authentication_context,
         forwarded_consumer_bearer,
     },
     peer_transport_diagnostics::{PeerTransportDiagnosticOutcome, PeerTransportDiagnosticRole},
@@ -1422,7 +1422,7 @@ async fn echo(
             PeerFaultRole::Ingress,
             PeerFaultContext::unrouted(grant.tenant_id, device_id, Some(service_id)),
         );
-        match consumer_route(&state, &peer, scope).await {
+        match consumer_route(&state, &peer, scope, None).await {
             Ok(route @ OwnerRoute::Remote { .. }) => {
                 let request_id = Uuid::new_v4().to_string();
                 fault.set_context(PeerFaultContext::for_owner(
@@ -1772,7 +1772,7 @@ async fn echo_stream(
     );
     if let Some(peer) = state.peer.clone() {
         let scope = OwnerScope::new(grant.tenant_id, device_id);
-        match consumer_route(&state, &peer, scope).await {
+        match consumer_route(&state, &peer, scope, None).await {
             Ok(route @ OwnerRoute::Remote { .. }) => {
                 let request_id = Uuid::new_v4().to_string();
                 fault.set_context(PeerFaultContext::for_owner(
@@ -3776,8 +3776,9 @@ async fn consumer_route(
     state: &HttpState,
     peer: &PeerRuntime,
     scope: OwnerScope,
+    known: Option<OwnerReadAt>,
 ) -> Result<OwnerRoute, PeerRuntimeError> {
-    peer.locate(scope, |owner| state.handle.holds_session(owner))
+    peer.locate(scope, known, |owner| state.handle.holds_session(owner))
         .await
 }
 
@@ -4119,10 +4120,34 @@ async fn handle_peer_ingress_inner(
     let now = Utc::now();
     // Every refusal before the stream is split is answered on this request's
     // own stream (task row M7-C110); see `reject_owner_changed`.
-    let owner = match catalog
-        .current_owner(destination.tenant_id, destination.device_id, now)
-        .await
-    {
+    // A permitted consumer's read brings the ownership with it.  Any other
+    // request reads ownership by itself.  The answers are judged in the order
+    // below either way: a request for another owner is refused as that
+    // whatever its credential is.
+    let owner_access = authenticate_forwarded_consumer(&oidc, &catalog, &envelope).await;
+    // A catalog that failed that read is not read again for the owner: the
+    // two waits would add up, and the ingress would give up on this refusal.
+    // It never evaluated the credential: retryable, as for the public
+    // boundary (2aefebca).  Only a rejected credential is a 401.
+    if let Some(Err(tunnel_catalog::OidcError::Catalog(_))) = &owner_access {
+        let _ = request.reject_owner_not_ready().await;
+        return Err(PeerRuntimeError::Membership(
+            OWNER_AUTHORIZATION_UNAVAILABLE.to_owned(),
+        ));
+    }
+    let owner = match &owner_access {
+        Some(Ok((_, Some(tunnel_catalog::ServiceRead::Device(read))))) => read.owner.clone(),
+        _ => None,
+    };
+    let owner = match owner {
+        Some(read) => Ok(read.0),
+        None => {
+            catalog
+                .current_owner(destination.tenant_id, destination.device_id, now)
+                .await
+        }
+    };
+    let owner = match owner {
         Ok(Some(owner)) => owner,
         Ok(None) => {
             // The owner the request named no longer holds the device.  The
@@ -4170,37 +4195,15 @@ async fn handle_peer_ingress_inner(
             "peer envelope rejected".to_owned(),
         ));
     };
-    let owner_access = match &envelope.request {
-        InternalRequest::ConsumerStreams(stream) => {
-            let authorization = format!("Bearer {}", stream.bearer.token());
-            match oidc
-                .authenticate_for_scope(
-                    &*catalog,
-                    &authorization,
-                    Some(destination.tenant_id),
-                    &stream.required_scope,
-                )
-                .await
-            {
-                Ok(access) => Some(access),
-                Err(error) => {
-                    // A catalog the owner could not read never evaluated the
-                    // credential: retryable, as for the public boundary
-                    // (2aefebca).  Only a rejected credential is a 401.
-                    if matches!(error, tunnel_catalog::OidcError::Catalog(_)) {
-                        let _ = request.reject_owner_not_ready().await;
-                        return Err(PeerRuntimeError::Membership(
-                            OWNER_AUTHORIZATION_UNAVAILABLE.to_owned(),
-                        ));
-                    }
-                    let _ = request.reject_refused(StatusCode::UNAUTHORIZED).await;
-                    return Err(PeerRuntimeError::Membership(
-                        "consumer authentication failed".to_owned(),
-                    ));
-                }
-            }
+    let (owner_access, service_read) = match owner_access {
+        None => (None, None),
+        Some(Ok((access, read))) => (Some(access), read),
+        Some(Err(_)) => {
+            let _ = request.reject_refused(StatusCode::UNAUTHORIZED).await;
+            return Err(PeerRuntimeError::Membership(
+                "consumer authentication failed".to_owned(),
+            ));
         }
-        _ => None,
     };
     if envelope
         .validate(now, &verified_peer, &destination, owner_access.as_ref())
@@ -4259,6 +4262,7 @@ async fn handle_peer_ingress_inner(
                 access.expires_at,
                 crate::HTTP_FORWARD_SERVICE_TYPE,
                 crate::HTTP_FORWARD_OPERATION,
+                service_read,
             )
             .await
             {
@@ -4307,6 +4311,7 @@ async fn handle_peer_ingress_inner(
                 destination.device_id,
                 destination.service_id,
                 access.expires_at,
+                service_read,
             )
             .await
             {
@@ -4392,12 +4397,61 @@ async fn resolve_peer_device(
     Ok(device)
 }
 
+/// Authenticate the consumer a forwarded request names, reading the device,
+/// service and grant it addresses in the same authority operation where the
+/// catalog can.  `None` for a request that carries no consumer.
+///
+/// The read is this owner's own and is made for this request; nothing the
+/// forwarding relay read is used.
+async fn authenticate_forwarded_consumer(
+    oidc: &OidcVerifier,
+    catalog: &SharedCatalog,
+    envelope: &RequestEnvelope,
+) -> Option<
+    Result<
+        (
+            tunnel_catalog::ValidatedAccessToken,
+            Option<tunnel_catalog::ServiceRead>,
+        ),
+        tunnel_catalog::OidcError,
+    >,
+> {
+    let InternalRequest::ConsumerStreams(stream) = &envelope.request else {
+        return None;
+    };
+    let destination = &envelope.destination;
+    let authorization = format!("Bearer {}", stream.bearer.token());
+    let tenant = Some(destination.tenant_id);
+    // A filesystem session reads its own service and grant revision.
+    let reads_service = stream.required_scope == crate::HTTP_FORWARD_OPERATION
+        || stream.required_scope == crate::ECHO_OPERATION;
+    Some(if reads_service {
+        oidc.authenticate_for_service(
+            &**catalog,
+            &authorization,
+            tenant,
+            tunnel_catalog::ServiceQuery::Device {
+                device_id: destination.device_id,
+                service_id: destination.service_id,
+                operation: &stream.required_scope,
+                owner: true,
+            },
+        )
+        .await
+    } else {
+        oidc.authenticate_for_scope(&**catalog, &authorization, tenant, &stream.required_scope)
+            .await
+            .map(|access| (access, None))
+    })
+}
+
 async fn owner_stream_grant(
     catalog: &SharedCatalog,
     consumer: &tunnel_catalog::AuthenticatedConsumer,
     device_id: Uuid,
     service_id: Uuid,
     expires_at: chrono::DateTime<Utc>,
+    read: Option<tunnel_catalog::ServiceRead>,
 ) -> Result<tunnel_catalog::GrantSnapshot, PeerRuntimeError> {
     owner_stream_grant_of_type(
         catalog,
@@ -4407,11 +4461,13 @@ async fn owner_stream_grant(
         expires_at,
         crate::ECHO_SERVICE_TYPE,
         crate::ECHO_OPERATION,
+        read,
     )
     .await
     .map(|(grant, _)| grant)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn owner_stream_grant_of_type(
     catalog: &SharedCatalog,
     consumer: &tunnel_catalog::AuthenticatedConsumer,
@@ -4420,11 +4476,29 @@ async fn owner_stream_grant_of_type(
     expires_at: chrono::DateTime<Utc>,
     service_type: &str,
     operation: &str,
+    read: Option<tunnel_catalog::ServiceRead>,
 ) -> Result<(tunnel_catalog::GrantSnapshot, serde_json::Value), PeerRuntimeError> {
-    let Some(device) = catalog
-        .visible_device(consumer, device_id, Utc::now())
-        .await
-        .map_err(|_| PeerRuntimeError::Membership(OWNER_DEVICE_CATALOG_UNAVAILABLE.to_owned()))?
+    // The device and the grant are one consistent authority read: the one
+    // made with the consumer's identity, or one of its own.
+    let (device, grant) = match read {
+        Some(tunnel_catalog::ServiceRead::Device(read))
+            if read.device_id == device_id && read.service_id == service_id =>
+        {
+            (read.device, read.grant)
+        }
+        Some(_) => {
+            return Err(PeerRuntimeError::Membership(
+                OWNER_AUTHORIZATION_UNAVAILABLE.to_owned(),
+            ));
+        }
+        None => catalog
+            .visible_device_and_grant(consumer, device_id, service_id, Utc::now())
+            .await
+            .map_err(|_| {
+                PeerRuntimeError::Membership(OWNER_DEVICE_CATALOG_UNAVAILABLE.to_owned())
+            })?,
+    };
+    let Some(device) = device
         .filter(|device| device.tenant_id == consumer.tenant_id && device.device_id == device_id)
     else {
         return Err(PeerRuntimeError::Membership(
@@ -4448,12 +4522,11 @@ async fn owner_stream_grant_of_type(
         .map_or(serde_json::Value::Null, |candidate| {
             candidate.capabilities.clone()
         });
-    let grant = catalog
-        .authorize(consumer, device_id, service_id, Utc::now(), Utc::now())
-        .await
-        .map_err(|_| PeerRuntimeError::Membership(OWNER_AUTHORIZATION_UNAVAILABLE.to_owned()))?
+    // The read above can be a round trip older than this check, so the
+    // deadline is judged again here with the scope and the operation.
+    let grant = grant
         .ok_or_else(|| PeerRuntimeError::Membership("service is not authorized".to_owned()))?;
-    if !grant.permissions.allows(operation) {
+    if !grant.permits(consumer, device_id, service_id, operation, Utc::now()) {
         return Err(PeerRuntimeError::Membership(
             "service is not authorized".to_owned(),
         ));

@@ -49,12 +49,12 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tunnel_http_bridge::{
-    Addressed, BridgeConfig, CarrierClosed, CarrierEvent, CarrierReader, CarrierWriter,
-    ExchangeReport, Execution, FrameSender, GatewayError, HANDOFF_CAPACITY, InboundEnd, Origin,
-    OutboundEnd, Outcome, PauseController, PauseSignal, PlainBodies, Profile, QueueStats,
-    ResetDetail, ResetNotifier, ResetSignal, SignaledReset, begin_paused, channel,
-    detail_from_reason, detail_from_status, gateway_status, pump_inbound, pump_outbound,
-    rejection_response, reset_reason_for, reset_signal_pair,
+    Addressed, BodyZstdAnswer, BridgeConfig, CarrierClosed, CarrierEvent, CarrierReader,
+    CarrierWriter, ChannelBody, ExchangeReport, Execution, FrameSender, GatewayError,
+    HANDOFF_CAPACITY, InboundEnd, Origin, OutboundEnd, Outcome, PauseController, PauseSignal,
+    PendingHead, PlainBodies, Profile, QueueStats, ResetDetail, ResetNotifier, ResetSignal,
+    SignaledReset, begin_paused, channel, detail_from_reason, detail_from_status, gateway_status,
+    pump_inbound, pump_outbound, rejection_response, reset_reason_for, reset_signal_pair,
 };
 use tunnel_http_forward::HttpErrorCode;
 use tunnel_protocol::{ResultDetail, reset_reason};
@@ -70,24 +70,37 @@ use crate::body_zstd::{HopOutcome, RefusedCall, exchange_label, log_refused_call
 use crate::http_forward_diagnostics::{
     HopBytePair, HopLivePair, HttpExchangeRecord, HttpForwardDiagnostics,
 };
-use crate::peer_runtime::PeerBodyZstd;
+use crate::peer_runtime::{OwnerReadAt, PeerBodyZstd, PeerExchange};
 
 mod aggregate;
 pub(crate) mod authorization;
 mod hold;
 mod open_retry;
 mod owner_relay;
+mod rewind;
 mod websocket;
 
 pub use aggregate::HOP_AGGREGATE_BYTES;
 pub(crate) use aggregate::{HopAggregate, HopAggregates};
 pub use hold::{HttpRelayHoldPoint, HttpRelayInterposer};
-use open_retry::{Held, OpenRefusal, Opened, Refused, Retry, open_exchange};
+use open_retry::{
+    Held, OpenRefusal, Opened, OpenedRemote, Refused, RemoteHop, RequestStart, Retry,
+    UnansweredHop, open_exchange,
+};
 use owner_relay::{OwnerRequestWriter, OwnerResponseWriter, OwnerVerdict};
 
 /// The peer hop's per-direction window, in encoded record bytes: three
 /// maximum records, inside the 256 KiB per-stream peer budget.
 pub const PEER_HOP_WINDOW_BYTES: usize = 196_608;
+/// Encoded DATA that may go to an owner that has not admitted the stream yet
+/// (task row MPATH-02).  Nothing reads it there until then, so a full peer
+/// connection of such streams must leave its admitted streams room: 128 of
+/// them hold half of [`aggregate::HOP_AGGREGATE_BYTES`].
+const EARLY_HOP_BYTES: usize = 16 * 1024;
+const _: () = assert!(
+    EARLY_HOP_BYTES * tunnel_cluster::peer_frame::MAX_CONCURRENT_STREAMS
+        <= aggregate::HOP_AGGREGATE_BYTES / 2
+);
 /// The peer hop's per-direction window, in records.
 pub const PEER_HOP_WINDOW_RECORDS: usize = 64;
 /// How long a reader waits for the device's `RESULT_STATUS` after its RESET
@@ -759,6 +772,11 @@ const EXECUTIONS: [Execution; 3] = [
     Execution::Unknown,
 ];
 
+/// The tag a DATA payload is sent behind, and none for a record that is
+/// already encoded.
+const DATA_TAG: &[u8] = &[TAG_DATA];
+const NO_TAG: &[u8] = &[];
+
 fn encode_hop(record: &HopRecord) -> Vec<u8> {
     match record {
         HopRecord::Data(data) => {
@@ -800,11 +818,13 @@ fn encode_hop(record: &HopRecord) -> Vec<u8> {
     }
 }
 
-fn decode_hop(body: &[u8]) -> Option<HopRecord> {
+/// Decode one hop record; a DATA payload shares the record's allocation.
+fn decode_hop(body: impl Into<Bytes>) -> Option<HopRecord> {
+    let body: Bytes = body.into();
     let (&tag, rest) = body.split_first()?;
     match tag {
         TAG_DATA if !rest.is_empty() && rest.len() <= MAX_HOP_DATA => {
-            Some(HopRecord::Data(Bytes::copy_from_slice(rest)))
+            Some(HopRecord::Data(body.slice(1..)))
         }
         TAG_FIN if rest.is_empty() => Some(HopRecord::Fin),
         TAG_RESET if rest.len() == 4 => {
@@ -839,7 +859,7 @@ fn hop_cost(payload: usize) -> u64 {
 pub(crate) trait PeerSendHalf: Send + 'static {
     fn send_record<'a>(
         &'a mut self,
-        body: &'a [u8],
+        parts: &'a [&'a [u8]],
     ) -> impl Future<Output = Result<(), PeerRuntimeError>> + Send + 'a;
     fn finish(&mut self) -> impl Future<Output = Result<(), PeerRuntimeError>> + Send + '_;
     fn cancel(&mut self);
@@ -852,14 +872,28 @@ pub(crate) trait PeerRecvHalf: Send + 'static {
         deadline: tokio::time::Instant,
     ) -> impl Future<Output = Result<Option<PeerRecord>, PeerRuntimeError>> + Send + '_;
     fn cancel(&mut self);
+
+    /// Whether the peer has admitted this stream.
+    fn is_admitted(&self) -> bool {
+        true
+    }
+
+    /// Resolves once the peer has answered, or has failed to.  No record can
+    /// be read before that.
+    fn answered(
+        &mut self,
+        _deadline: tokio::time::Instant,
+    ) -> impl Future<Output = ()> + Send + '_ {
+        std::future::ready(())
+    }
 }
 
 impl PeerSendHalf for PeerExchangeSend {
     fn send_record<'a>(
         &'a mut self,
-        body: &'a [u8],
+        parts: &'a [&'a [u8]],
     ) -> impl Future<Output = Result<(), PeerRuntimeError>> + Send + 'a {
-        self.send_message(PeerRecordKind::ConsumerChunk, body)
+        self.send_parts(PeerRecordKind::ConsumerChunk, parts)
     }
 
     fn finish(&mut self) -> impl Future<Output = Result<(), PeerRuntimeError>> + Send + '_ {
@@ -887,9 +921,9 @@ impl PeerRecvHalf for PeerExchangeRecv {
 impl PeerSendHalf for crate::peer_runtime::InboundPeerSend {
     fn send_record<'a>(
         &'a mut self,
-        body: &'a [u8],
+        parts: &'a [&'a [u8]],
     ) -> impl Future<Output = Result<(), PeerRuntimeError>> + Send + 'a {
-        self.send_message(PeerRecordKind::ConsumerChunk, body)
+        self.send_parts(PeerRecordKind::ConsumerChunk, parts)
     }
 
     fn finish(&mut self) -> impl Future<Output = Result<(), PeerRuntimeError>> + Send + '_ {
@@ -928,10 +962,20 @@ struct CreditState {
     peer_consumed_bytes: AtomicU64,
     peer_consumed_records: AtomicU64,
     in_flight_high_water: AtomicUsize,
+    /// The peer has yet to admit the stream: only [`EARLY_HOP_BYTES`] may go.
+    unanswered: AtomicBool,
     closed: AtomicBool,
 }
 
 impl CreditState {
+    fn window_bytes(&self) -> u64 {
+        if self.unanswered.load(Ordering::Acquire) {
+            EARLY_HOP_BYTES as u64
+        } else {
+            PEER_HOP_WINDOW_BYTES as u64
+        }
+    }
+
     /// Encoded bytes sent and not yet reported consumed.
     fn in_flight_bytes(&self) -> u64 {
         self.sent_bytes
@@ -1070,6 +1114,7 @@ impl HopQueueProducer {
 }
 
 enum HopCommand {
+    Data(Bytes),
     Record(Vec<u8>),
     Fin,
     Reset(ResetDetail),
@@ -1149,7 +1194,7 @@ impl CarrierWriter for PeerHopWriter {
                     return Err(CarrierClosed);
                 }
                 if shared.credit.in_flight_bytes().saturating_add(cost)
-                    <= PEER_HOP_WINDOW_BYTES as u64
+                    <= shared.credit.window_bytes()
                     && shared.credit.in_flight_records().saturating_add(records)
                         <= PEER_HOP_WINDOW_RECORDS as u64
                 {
@@ -1211,7 +1256,7 @@ impl CarrierWriter for PeerHopWriter {
                 .in_flight_high_water
                 .fetch_max(in_flight, Ordering::AcqRel);
             for (permit, piece) in permits.zip(pieces) {
-                permit.send(HopCommand::Record(encode_hop(&HopRecord::Data(piece))));
+                permit.send(HopCommand::Data(piece));
             }
             Ok(())
         }
@@ -1414,6 +1459,8 @@ enum HopWriterEvent {
 enum HopWriterEffect {
     /// Send this encoded hop record.
     Send(Vec<u8>),
+    /// Send this payload as one DATA record.
+    SendData(Bytes),
     Nothing,
 }
 
@@ -1441,7 +1488,7 @@ impl HopWriterState {
 
     /// The only place the writer's state changes.
     fn on_event(self, event: HopWriterEvent) -> Result<(Self, HopWriterEffect), HopWriterRefused> {
-        use HopWriterEffect::{Nothing, Send};
+        use HopWriterEffect::{Nothing, Send, SendData};
         let send = |record: &HopRecord| Send(encode_hop(record));
         Ok(match (self, event) {
             // A stop or a failed send while the terminal RESET is in flight
@@ -1464,6 +1511,9 @@ impl HopWriterState {
             (Self::Open, HopWriterEvent::Command(HopCommand::Record(body))) => {
                 (Self::Open, Send(body))
             }
+            (Self::Open, HopWriterEvent::Command(HopCommand::Data(data))) => {
+                (Self::Open, SendData(data))
+            }
             (Self::Open, HopWriterEvent::Command(HopCommand::Fin)) => {
                 (Self::FinSent, send(&HopRecord::Fin))
             }
@@ -1479,9 +1529,12 @@ impl HopWriterState {
             // DATA after FIN is impossible from the bridge; drop it rather
             // than violate the peer's directional grammar.  A second FIN is
             // dropped likewise.
-            (Self::FinSent, HopWriterEvent::Command(HopCommand::Record(_) | HopCommand::Fin)) => {
-                (Self::FinSent, Nothing)
-            }
+            (
+                Self::FinSent,
+                HopWriterEvent::Command(
+                    HopCommand::Data(_) | HopCommand::Record(_) | HopCommand::Fin,
+                ),
+            ) => (Self::FinSent, Nothing),
             (Self::FinSent, HopWriterEvent::CommandsClosed) => (Self::FinDrained, Nothing),
             (Self::Open | Self::FinSent, HopWriterEvent::Command(HopCommand::Reset(detail))) => {
                 (Self::ResetSent, send(&HopRecord::Reset(detail)))
@@ -1622,7 +1675,10 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
 ) -> (PeerHopWriter, PeerHopReader, PeerHop) {
     let (consumed_tx, mut consumed_rx) = watch::channel((0u64, 0u64));
     let shared = Arc::new(HopShared {
-        credit: CreditState::default(),
+        credit: CreditState {
+            unanswered: AtomicBool::new(!recv.is_admitted()),
+            ..CreditState::default()
+        },
         credit_changed: Notify::new(),
         queue: QueueState::default(),
         consumed_tx,
@@ -1669,11 +1725,12 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
                     HopWriterEvent::PeerTerminal
                 }
             };
-            let body = match state.on_event(event) {
+            let (tag, body) = match state.on_event(event) {
                 Ok((next, effect)) => {
                     state = next;
                     match effect {
-                        HopWriterEffect::Send(body) => body,
+                        HopWriterEffect::Send(body) => (NO_TAG, Bytes::from(body)),
+                        HopWriterEffect::SendData(data) => (DATA_TAG, data),
                         HopWriterEffect::Nothing => continue,
                     }
                 }
@@ -1687,10 +1744,11 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
                     break HopWriterEnd::Cancel;
                 }
             };
+            let parts: [&[u8]; 2] = [tag, &body];
             let sent = tokio::select! {
                 biased;
                 () = shared.stop.cancelled() => Err(None),
-                sent = send.send_record(&body) => sent.map_err(Some),
+                sent = send.send_record(&parts) => sent.map_err(Some),
             };
             let after_send = match sent {
                 Ok(()) => continue,
@@ -1722,6 +1780,17 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
             events,
         };
         let mut state = HopReaderState::Open;
+        if !recv.is_admitted() {
+            tokio::select! {
+                biased;
+                () = shared.stop.cancelled() => {}
+                () = recv.answered(deadline) => {}
+            }
+            if recv.is_admitted() {
+                shared.credit.unanswered.store(false, Ordering::Release);
+                shared.credit_changed.notify_waiters();
+            }
+        }
         loop {
             let received = tokio::select! {
                 biased;
@@ -1742,12 +1811,13 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
                     break;
                 }
             };
-            let Some(decoded) = decode_hop(record.body()) else {
+            // The queue below charges what it keeps to the hop's window and to
+            // the peer's aggregate; the record's own charge ends here.
+            let Some(decoded) = decode_hop(record.into_released_body()) else {
                 state.step(HopReaderEvent::Violation);
                 queue.push(CarrierEvent::Closed);
                 break;
             };
-            drop(record);
             let event = match &decoded {
                 HopRecord::Data(_) => HopReaderEvent::Data,
                 HopRecord::Refused(_) => HopReaderEvent::Refused,
@@ -2909,14 +2979,16 @@ fn prepare_forward(
 /// Which relay owns the exit. `None` on a relay without peers.
 type ForwardRoute = Option<(Arc<PeerRuntime>, OwnerRoute)>;
 
+/// `read` is the owner that came with the caller's grant, where it did.
 async fn owner_route(
     state: &HttpState,
     scope: OwnerScope,
+    read: Option<OwnerReadAt>,
 ) -> Result<ForwardRoute, PeerRuntimeError> {
     let Some(peer) = state.peer.clone() else {
         return Ok(None);
     };
-    let route = super::consumer_route(state, &peer, scope).await?;
+    let route = super::consumer_route(state, &peer, scope, read).await?;
     Ok(Some((peer, route)))
 }
 
@@ -2964,8 +3036,8 @@ async fn http_forward_route_inner(
         None => Cow::Borrowed(bearer(headers)),
     };
     // Parse the selector once. Keep malformed-target errors behind the
-    // bearer challenge. Only a scoped and verified proxy request on a
-    // local-only relay can combine the identity and selection reads.
+    // bearer challenge. Only a scoped and verified request can combine the
+    // identity and selection reads, and a group's only on a local-only relay.
     let proxy = if let Some(addressed) = &addressed {
         addressed_target(addressed, request.version(), request.uri())
             .ok()
@@ -2981,49 +3053,70 @@ async fn http_forward_route_inner(
     } else {
         None
     };
+    // A request that names one device and one service by identifier reads both
+    // with the consumer's identity.  That read says nothing about the owner,
+    // so it is the same read on a relay with peers.
+    let pinned_target = match (&proxy, &target) {
+        (Some((target, _)), _) => match target.selector {
+            HttpProxySelector::ExitNode(device_id) => Some((device_id, target.service_id)),
+            HttpProxySelector::Group(_) => None,
+        },
+        (None, PublicForwardTarget::ServicePath { device, service }) => {
+            match (parse_uuid(device), ServiceTarget::parse(service)) {
+                (Ok(device_id), ServiceTarget::Id(service_id)) => Some((device_id, service_id)),
+                _ => None,
+            }
+        }
+        (None, PublicForwardTarget::HttpProxy) => None,
+    };
     let mut group_budget = None;
-    let authentication = match &proxy {
-        Some((target, workload)) if state.peer.is_none() => {
-            let caps;
-            let query = match target.selector {
-                HttpProxySelector::ExitNode(device_id) => tunnel_catalog::ServiceQuery::Device {
+    let read_start = crate::routing::AuthorityReadStart::here();
+    let authentication =
+        match (&proxy, pinned_target) {
+            (_, Some((device_id, service_id))) => {
+                let query = tunnel_catalog::ServiceQuery::Device {
                     device_id,
-                    service_id: target.service_id,
+                    service_id,
                     operation: crate::HTTP_FORWARD_OPERATION,
-                },
-                HttpProxySelector::Group(group) => {
-                    group_budget = Some(super::exit_node_group::SelectionBudget::new(
-                        state.limits.operation_timeout,
-                    ));
-                    caps = super::exit_node_group::group_capabilities(group);
-                    tunnel_catalog::ServiceQuery::Group(super::exit_node_group::group_query(
-                        target.service_id,
-                        group,
-                        *workload,
-                        &caps,
-                    ))
-                }
-            };
-            let verify = oidc.authenticate_for_service(&**catalog, &authorization, None, query);
-            if let Some(budget) = group_budget {
+                    owner: state.peer.is_some(),
+                };
+                oidc.authenticate_for_service(&**catalog, &authorization, None, query)
+                    .await
+            }
+            (
+                Some((
+                    HttpProxyTarget {
+                        selector: HttpProxySelector::Group(group),
+                        service_id,
+                        ..
+                    },
+                    workload,
+                )),
+                None,
+            ) if state.peer.is_none() => {
+                let budget =
+                    super::exit_node_group::SelectionBudget::new(state.limits.operation_timeout);
+                group_budget = Some(budget);
+                let caps = super::exit_node_group::group_capabilities(*group);
+                let query = tunnel_catalog::ServiceQuery::Group(
+                    super::exit_node_group::group_query(*service_id, *group, *workload, &caps),
+                );
+                let verify = oidc.authenticate_for_service(&**catalog, &authorization, None, query);
                 match budget.run(verify).await {
                     Ok(auth) => auth,
                     Err(response) => return response,
                 }
-            } else {
-                verify.await
             }
-        }
-        _ => oidc
-            .authenticate_for_scope(
-                &**catalog,
-                &authorization,
-                None,
-                crate::HTTP_FORWARD_OPERATION,
-            )
-            .await
-            .map(|v| (v, None)),
-    };
+            _ => oidc
+                .authenticate_for_scope(
+                    &**catalog,
+                    &authorization,
+                    None,
+                    crate::HTTP_FORWARD_OPERATION,
+                )
+                .await
+                .map(|v| (v, None)),
+        };
     let (validated, read) = match authentication {
         Ok(value) => value,
         Err(error) => {
@@ -3052,13 +3145,18 @@ async fn http_forward_route_inner(
             Some(budget),
             Some(tunnel_catalog::ServiceRead::Group(snapshot)),
         ) => (None, Some((budget, snapshot))),
-        (
-            Some(HttpProxySelector::ExitNode(_)),
-            None,
-            Some(tunnel_catalog::ServiceRead::Device(snapshot)),
-        ) => (Some(snapshot), None),
+        (_, None, Some(tunnel_catalog::ServiceRead::Device(snapshot)))
+            if pinned_target.is_some() =>
+        {
+            (Some(snapshot), None)
+        }
         _ => return failure_outcome("AUTHORIZATION_UNAVAILABLE", "not_dispatched"),
     };
+    // Read with the grant and used only once that grant is judged below.
+    let mut owner_read = pinned
+        .as_ref()
+        .and_then(|read| read.owner.clone())
+        .map(|owner| (owner, read_start));
     let identity_us = proxy_stage_us(&mut stage_start);
     let bearer_token = match &addressed {
         Some(addressed) => addressed.bearer.to_string(),
@@ -3184,21 +3282,24 @@ async fn http_forward_route_inner(
                         }
                     };
                     wait = Some(waited);
+                    // The owner above is as old as the wait, too.
+                    owner_read = None;
                     selection.permit
                 }
                 None => return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS),
             }
         }
     };
-    let (mut parts, body) = request.into_parts();
+    let (mut parts, mut body) = request.into_parts();
     let is_http_proxy = proxy_path.is_some();
     let mut retry = Retry::default();
     let mut known_route = None;
     let mut admission_us = 0;
     // Nothing has left the caller's body until this loop ends. Only a call
     // that waited for its slot, or whose exit is on its way to another relay,
-    // runs it more than once.
-    let (prepared, opened) = loop {
+    // runs it more than once. The loop can end before a remote owner has
+    // answered. Its refusal then comes further down.
+    let (prepared, registration, opening) = loop {
         let spare = (wait.is_some() || state.peer.is_some()).then(|| parts.clone());
         let (prepared, grant) =
             match prepare_forward(&state, &target, proxy_path.as_deref(), parts, authorized) {
@@ -3212,7 +3313,7 @@ async fn http_forward_route_inner(
             };
         let route = match known_route.take() {
             Some(route) => route,
-            None => owner_route(&state, prepared.scope).await,
+            None => owner_route(&state, prepared.scope, owner_read.take()).await,
         };
         // The owner can have changed since the sender chose this way for it.
         if let Ok(Some((_, route @ OwnerRoute::Remote { .. }))) = &route
@@ -3245,6 +3346,7 @@ async fn http_forward_route_inner(
             }
         }
         admission_us += proxy_stage_us(&mut stage_start);
+        let scope = prepared.scope;
         let owner = match &route {
             Ok(Some((_, route))) => Some(route.owner_token().clone()),
             _ => None,
@@ -3259,6 +3361,14 @@ async fn http_forward_route_inner(
                     prepared.opening(is_http_proxy, &body),
                     &validated,
                     &bearer_token,
+                    // A call that waited may move to another exit when its
+                    // owner refuses, so its body stays here until the owner
+                    // has answered.
+                    if wait.is_some() {
+                        RequestStart::Admitted
+                    } else {
+                        RequestStart::AtOnce
+                    },
                 )
                 .await
             }
@@ -3269,7 +3379,21 @@ async fn http_forward_route_inner(
                 if let Some(wait) = &mut wait {
                     wait.end(WaitOutcome::Admitted);
                 }
-                break (prepared, opened);
+                let remote = match opened {
+                    Opened::Local {
+                        registration,
+                        opening,
+                    } => break (prepared, registration, opening),
+                    Opened::Remote(remote) => remote,
+                };
+                let permits = (permit, scope_permit);
+                let sent = forward_remote(&state, remote, prepared, body, permits).await;
+                let unread = match sent {
+                    Ok(response) => return response,
+                    Err(unread) => *unread,
+                };
+                (body, permit, scope_permit) = (unread.body, unread.relay, unread.slot);
+                unread.refusal
             }
             Err(refusal) => refusal,
         };
@@ -3277,7 +3401,7 @@ async fn http_forward_route_inner(
             return refusal.into_response();
         };
         let refused = Refused {
-            scope: prepared.scope,
+            scope,
             owner,
             refusal,
         };
@@ -3301,245 +3425,357 @@ async fn http_forward_route_inner(
 
     let PreparedForward {
         parts,
+        scope: OwnerScope {
+            tenant_id,
+            device_id: _,
+        },
+        service_id,
+        export,
+        config,
+        declared,
+        exchange_deadline: _,
+    } = prepared;
+    let write_mode = ActorWriteMode::for_request(is_http_proxy, declared);
+    let request = http::Request::from_parts(parts, body);
+    let diagnostics = state.handle.http_forward_diagnostics().clone();
+
+    let mut registration = *registration;
+    let watch = watches_principal_sessions(&export).then_some(validated.consumer);
+    let bodyless_reply = request.method() == http::Method::HEAD;
+    let open_us = proxy_stage_us(&mut stage_start);
+    if let Some(consumer) = watch {
+        state.handle.watch_principal_sessions(
+            registration.base.key.clone(),
+            consumer,
+            service_id,
+            tenant_id,
+        );
+    }
+    let key = registration.base.key.clone();
+    let stream_id = registration.base.stream_id;
+    let operation_id = registration.base.operation_id.clone();
+    let growth = (key.clone(), operation_id.clone());
+    let mut cleanup = state.handle.echo_cleanup_guard(
+        key.clone(),
+        stream_id,
+        operation_id.clone(),
+        registration.base.place.take(),
+        None,
+    );
+    let open_refusal = registration.base.open_refusal_handle();
+    let result_status = registration.result_status.clone();
+    let body_zstd = registration.body_zstd;
+    let (to_device_tx, to_device_rx, request_handoff) =
+        channel(registration.request_handoff_capacity);
+    let (writer, reader, signal_task, freeze) = carriers(&state.handle, registration, write_mode);
+    let outbound = tokio::spawn(pump_outbound(to_device_rx, writer));
+    let inbound = tokio::spawn(pump_inbound(reader, from_device_tx));
+    let (exchange, head) = begin_paused(
+        request,
+        export.profile,
+        config.with_body_zstd(body_zstd),
+        to_device_tx,
+        from_device_rx,
+        freeze,
+    );
+    // As for the remote route: recorded even if the consumer leaves
+    // before any response head (M3-14).
+    let (body_stats_tx, body_stats_rx) = tokio::sync::oneshot::channel();
+    let handle = state.handle.clone();
+    tokio::spawn(async move {
+        let _permits = (permit, scope_permit);
+        let (report, outbound_end, inbound_end) =
+            tokio::join!(exchange.report(), outbound, inbound);
+        if report.error.is_some() && crate::http_forward_diagnostics::exchange_log_enabled() {
+            // M6-C190: how each carrier pump ended, beside the
+            // exchange record logged by `record_exchange`.
+            tracing::warn!(
+                target: "tunnel_relay::http_forward_exchange",
+                phase = "http_forward_exchange_pumps",
+                stream_id,
+                outbound = ?outbound_end.ok(),
+                inbound = ?inbound_end.ok(),
+            );
+        }
+        let body_stats: std::sync::Arc<QueueStats> = body_stats_rx.await.unwrap_or_default();
+        signal_task.abort();
+        if let Some(refusal) = report.body_zstd {
+            let call = RefusedCall {
+                role: "ingress_local",
+                direction: "response",
+                tenant_id: key.tenant_id,
+                device_id: key.device_id,
+                session: Some((&key, stream_id)),
+                request_id: None,
+            };
+            log_refused_call(&call, refusal);
+        }
+        if matches!(
+            timeout(
+                Duration::from_secs(5),
+                handle.close_echo_stream_with_cause(key, stream_id, operation_id, None),
+            )
+            .await,
+            Ok(true)
+        ) {
+            cleanup.disarm();
+        }
+        record_exchange(
+            &diagnostics,
+            "ingress_local",
+            None,
+            Some(stream_id),
+            &request_handoff,
+            &response_handoff,
+            &body_stats,
+            None,
+            report,
+            body_zstd,
+        );
+    });
+    let response = head.await;
+    let _ = body_stats_tx.send(response.body().stats());
+    if let Some(explained) = explain_interruption(
+        &response,
+        matches!(opening, HttpOpening::FixedPost(_)),
+        &open_refusal,
+        &result_status,
+    )
+    .await
+    {
+        return explained;
+    }
+    if is_http_proxy
+        && !bodyless_reply
+        && let Some(declared) = large_reply_length(&response)
+    {
+        let (key, operation_id) = growth;
+        state
+            .handle
+            .grow_http_response(key, stream_id, operation_id, declared);
+    }
+    // A bridge failure has a GatewayError extension. Count only
+    // completed origin heads, including application error statuses.
+    if is_http_proxy && response.extensions().get::<GatewayError>().is_none() {
+        state
+            .handle
+            .http_forward_diagnostics()
+            .record_http_proxy_local_head([
+                identity_us,
+                selection_us,
+                grant_us,
+                admission_us,
+                open_us,
+                proxy_stage_us(&mut stage_start),
+            ]);
+    }
+    response.map(axum::body::Body::new)
+}
+
+/// A call that its remote owner refused before anything of it ran, with all
+/// that another try needs.
+struct RefusedUnread {
+    refusal: OpenRefusal,
+    body: axum::body::Body,
+    relay: OwnedSemaphorePermit,
+    slot: ScopedAdmissionPermit,
+}
+
+type CallPermits = (OwnedSemaphorePermit, ScopedAdmissionPermit);
+
+fn lock_permits(
+    permits: &std::sync::Mutex<Option<CallPermits>>,
+) -> std::sync::MutexGuard<'_, Option<CallPermits>> {
+    permits
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Run a call that is open at a remote owner, or may be refused by it yet.
+async fn forward_remote(
+    state: &HttpState,
+    opened: OpenedRemote,
+    prepared: PreparedForward,
+    body: axum::body::Body,
+    permits: CallPermits,
+) -> Result<Response, Box<RefusedUnread>> {
+    let OpenedRemote {
+        hop,
+        request_id,
+        aggregate,
+        body_zstd,
+    } = opened;
+    let (from_device_tx, from_device_rx, response_handoff) = channel(HANDOFF_CAPACITY);
+
+    let PreparedForward {
+        parts,
         scope:
             OwnerScope {
                 tenant_id,
                 // The exit that took the call. A group call may have moved to it.
                 device_id,
             },
-        service_id,
+        service_id: _,
         export,
         config,
-        declared,
+        declared: _,
         exchange_deadline,
     } = prepared;
-    let write_mode = ActorWriteMode::for_request(is_http_proxy, declared);
-    let request = http::Request::from_parts(parts, body);
+    // Whatever goes to an owner before its answer can be taken back until then.
+    let (body, rewind) = match &hop {
+        RemoteHop::Admitted(_) => (body, None),
+        RemoteHop::Unanswered(_) => {
+            let (body, rewind) = rewind::lend(body);
+            (body, Some(rewind))
+        }
+    };
+    let mut request = http::Request::from_parts(parts, body);
+    let permits = Arc::new(std::sync::Mutex::new(Some(permits)));
+    let held = Arc::clone(&permits);
     let diagnostics = state.handle.http_forward_diagnostics().clone();
 
-    match opened {
-        Opened::Remote {
-            admission,
-            request_id,
-            aggregate,
-            body_zstd,
-        } => {
-            let (to_device_tx, to_device_rx, request_handoff) = channel(HANDOFF_CAPACITY);
+    let (to_device_tx, to_device_rx, request_handoff) = channel(HANDOFF_CAPACITY);
+    let (send, recv, answer) = match hop {
+        RemoteHop::Admitted(admission) => {
             let (_, send, recv) = admission.into_parts();
-            let (hop_writer, hop_reader, hop) =
-                spawn_peer_hop(send, recv, exchange_deadline, aggregate);
-            // Publish this hop's live pair while the exchange runs.  The
-            // terminated-exchange record below cannot be seen by an
-            // observation window shorter than the exchange (task row M8-C22).
-            diagnostics.register_live_hop(
-                "ingress_remote",
-                Some(request_id.clone()),
-                None,
-                PEER_HOP_WINDOW_BYTES,
-                hop.live_pair(),
-            );
-            let owner_freeze = hop.peer_pause_signal();
-            let owner_refusal = hop.open_refusal_handle();
-            let outbound = tokio::spawn(pump_outbound(to_device_rx, hop_writer));
-            let inbound = tokio::spawn(pump_inbound(hop_reader, from_device_tx));
-            let (exchange, head) = begin_paused(
-                request,
-                export.profile,
-                config.with_body_zstd(body_zstd),
-                to_device_tx,
-                from_device_rx,
-                owner_freeze,
-            );
-            // The record is written by a task that exists before the head
-            // is awaited, so a consumer that leaves while the request is
-            // dispatched and unanswered is still recorded (M3-14): dropping
-            // this handler drops only `head`, which cancels the exchange.
-            let (body_stats_tx, body_stats_rx) = tokio::sync::oneshot::channel();
-            tokio::spawn(async move {
-                let _permits = (permit, scope_permit);
-                let (report, _, _) = tokio::join!(exchange.report(), outbound, inbound);
-                // Absent when no head reached the consumer.
-                let body_stats: std::sync::Arc<QueueStats> =
-                    body_stats_rx.await.unwrap_or_default();
-                if let Some(refusal) = report.body_zstd {
-                    let call = RefusedCall {
-                        role: "ingress_remote",
-                        direction: "response",
-                        tenant_id,
-                        device_id,
-                        session: None,
-                        request_id: Some(&request_id),
-                    };
-                    log_refused_call(&call, refusal);
-                }
-                hop_finish_and_record(
-                    hop,
-                    diagnostics,
-                    "ingress_remote",
-                    Some(request_id),
-                    None,
-                    &request_handoff,
-                    &response_handoff,
-                    &body_stats,
-                    report,
-                    body_zstd,
-                )
-                .await;
-            });
-            let response = head.await;
-            let _ = body_stats_tx.send(response.body().stats());
-            // The owner's connector refused the OPEN and the owner said so
-            // before its RESET (task row M6-C213): the consumer gets the
-            // answer the owner's local consumer gets, not the bridge's
-            // `unknown`.  A freeze refusal is not counted here: through a
-            // peer hop it is the owner's refusal, not this relay's.
-            if let Some(refused) =
-                forwarded_refusal_response(&response, owner_refusal.get().copied())
-            {
-                return refused;
-            }
-            response.map(axum::body::Body::new)
+            let answer = OwnerAnswer::Admitted;
+            (send, OwnerRecv { recv, answer }, None)
         }
-        Opened::Local {
-            registration,
-            opening,
-        } => {
-            let mut registration = *registration;
-            let watch = watches_principal_sessions(&export).then_some(validated.consumer);
-            let bodyless_reply = request.method() == http::Method::HEAD;
-            let open_us = proxy_stage_us(&mut stage_start);
-            if let Some(consumer) = watch {
-                state.handle.watch_principal_sessions(
-                    registration.base.key.clone(),
-                    consumer,
-                    service_id,
-                    tenant_id,
-                );
-            }
-            let key = registration.base.key.clone();
-            let stream_id = registration.base.stream_id;
-            let operation_id = registration.base.operation_id.clone();
-            let growth = (key.clone(), operation_id.clone());
-            let mut cleanup = state.handle.echo_cleanup_guard(
-                key.clone(),
-                stream_id,
-                operation_id.clone(),
-                registration.base.place.take(),
-                None,
-            );
-            let open_refusal = registration.base.open_refusal_handle();
-            let result_status = registration.result_status.clone();
-            let body_zstd = registration.body_zstd;
-            let (to_device_tx, to_device_rx, request_handoff) =
-                channel(registration.request_handoff_capacity);
-            let (writer, reader, signal_task, freeze) =
-                carriers(&state.handle, registration, write_mode);
-            let outbound = tokio::spawn(pump_outbound(to_device_rx, writer));
-            let inbound = tokio::spawn(pump_inbound(reader, from_device_tx));
-            let (exchange, head) = begin_paused(
-                request,
-                export.profile,
-                config.with_body_zstd(body_zstd),
-                to_device_tx,
-                from_device_rx,
-                freeze,
-            );
-            // As for the remote route: recorded even if the consumer leaves
-            // before any response head (M3-14).
-            let (body_stats_tx, body_stats_rx) = tokio::sync::oneshot::channel();
-            let handle = state.handle.clone();
-            tokio::spawn(async move {
-                let _permits = (permit, scope_permit);
-                let (report, outbound_end, inbound_end) =
-                    tokio::join!(exchange.report(), outbound, inbound);
-                if report.error.is_some() && crate::http_forward_diagnostics::exchange_log_enabled()
-                {
-                    // M6-C190: how each carrier pump ended, beside the
-                    // exchange record logged by `record_exchange`.
-                    tracing::warn!(
-                        target: "tunnel_relay::http_forward_exchange",
-                        phase = "http_forward_exchange_pumps",
-                        stream_id,
-                        outbound = ?outbound_end.ok(),
-                        inbound = ?inbound_end.ok(),
-                    );
-                }
-                let body_stats: std::sync::Arc<QueueStats> =
-                    body_stats_rx.await.unwrap_or_default();
-                signal_task.abort();
-                if let Some(refusal) = report.body_zstd {
-                    let call = RefusedCall {
-                        role: "ingress_local",
-                        direction: "response",
-                        tenant_id: key.tenant_id,
-                        device_id: key.device_id,
-                        session: Some((&key, stream_id)),
-                        request_id: None,
-                    };
-                    log_refused_call(&call, refusal);
-                }
-                if matches!(
-                    timeout(
-                        Duration::from_secs(5),
-                        handle.close_echo_stream_with_cause(key, stream_id, operation_id, None),
-                    )
-                    .await,
-                    Ok(true)
-                ) {
-                    cleanup.disarm();
-                }
-                record_exchange(
-                    &diagnostics,
-                    "ingress_local",
-                    None,
-                    Some(stream_id),
-                    &request_handoff,
-                    &response_handoff,
-                    &body_stats,
-                    None,
-                    report,
-                    body_zstd,
-                );
-            });
-            let response = head.await;
-            let _ = body_stats_tx.send(response.body().stats());
-            if let Some(explained) = explain_interruption(
-                &response,
-                matches!(opening, HttpOpening::FixedPost(_)),
-                &open_refusal,
-                &result_status,
-            )
-            .await
-            {
-                return explained;
-            }
-            if is_http_proxy
-                && !bodyless_reply
-                && let Some(declared) = large_reply_length(&response)
-            {
-                let (key, operation_id) = growth;
-                state
-                    .handle
-                    .grow_http_response(key, stream_id, operation_id, declared);
-            }
-            // A bridge failure has a GatewayError extension. Count only
-            // completed origin heads, including application error statuses.
-            if is_http_proxy && response.extensions().get::<GatewayError>().is_none() {
-                state
-                    .handle
-                    .http_forward_diagnostics()
-                    .record_http_proxy_local_head([
-                        identity_us,
-                        selection_us,
-                        grant_us,
-                        admission_us,
-                        open_us,
-                        proxy_stage_us(&mut stage_start),
-                    ]);
-            }
-            response.map(axum::body::Body::new)
+        // The request follows the envelope at once instead of waiting
+        // a round trip for the owner's answer: the hop's receive half
+        // reads that answer first and reports it here.  The owner
+        // reads nothing before it admits, so little goes before that.
+        RemoteHop::Unanswered(unanswered) => {
+            let UnansweredHop {
+                exchange,
+                answer_by,
+                fault,
+                asked_body_zstd,
+            } = *unanswered;
+            let (send, recv) = exchange.split();
+            let (tell, answer) = tokio::sync::oneshot::channel();
+            let pending = OwnerAnswer::Unanswered(Box::new(PendingAnswer {
+                answer_by,
+                given_up: to_device_rx.reset_signal(),
+                handle: state.handle.clone(),
+                fault,
+                asked_body_zstd,
+                request_id: request_id.clone(),
+                body_zstd: body_zstd.clone(),
+                tell,
+            }));
+            let recv = OwnerRecv {
+                recv,
+                answer: pending,
+            };
+            (send, recv, Some(answer))
         }
+    };
+    let (hop_writer, hop_reader, hop) = spawn_peer_hop(send, recv, exchange_deadline, aggregate);
+    // Publish this hop's live pair while the exchange runs.  The
+    // terminated-exchange record below cannot be seen by an
+    // observation window shorter than the exchange (task row M8-C22).
+    diagnostics.register_live_hop(
+        "ingress_remote",
+        Some(request_id.clone()),
+        None,
+        PEER_HOP_WINDOW_BYTES,
+        hop.live_pair(),
+    );
+    let owner_freeze = hop.peer_pause_signal();
+    let owner_refusal = hop.open_refusal_handle();
+    let outbound = tokio::spawn(pump_outbound(to_device_rx, hop_writer));
+    let inbound = tokio::spawn(pump_inbound(hop_reader, from_device_tx));
+    request.extensions_mut().insert(body_zstd.clone());
+    let (exchange, mut head) = begin_paused(
+        request,
+        export.profile,
+        config.with_body_zstd(body_zstd.get() != Some(false)),
+        to_device_tx,
+        from_device_rx,
+        owner_freeze,
+    );
+    // The record is written by a task that exists before the head
+    // is awaited, so a consumer that leaves while the request is
+    // dispatched and unanswered is still recorded (M3-14): dropping
+    // this handler drops only `head`, which cancels the exchange.
+    let (body_stats_tx, body_stats_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _permits = held;
+        let (report, _, _) = tokio::join!(exchange.report(), outbound, inbound);
+        let body_stats: std::sync::Arc<QueueStats> = match body_stats_rx.await {
+            Ok(Some(stats)) => stats,
+            // The owner refused this request before it ran, so there
+            // was no exchange; the refusal is recorded as a fault.
+            Ok(None) => {
+                hop.finish(RELAY_TERMINAL_GRACE).await;
+                return;
+            }
+            // No head reached the consumer.
+            Err(_) => std::sync::Arc::default(),
+        };
+        if let Some(refusal) = report.body_zstd {
+            let call = RefusedCall {
+                role: "ingress_remote",
+                direction: "response",
+                tenant_id,
+                device_id,
+                session: None,
+                request_id: Some(&request_id),
+            };
+            log_refused_call(&call, refusal);
+        }
+        hop_finish_and_record(
+            hop,
+            diagnostics,
+            "ingress_remote",
+            Some(request_id),
+            None,
+            &request_handoff,
+            &response_handoff,
+            &body_stats,
+            report,
+            body_zstd.agreed(),
+        )
+        .await;
+    });
+    let (refusal, response) = match answer {
+        Some(answer) => first_answer(answer, &mut head).await,
+        None => (None, None),
+    };
+    if let Some(refusal) = refusal {
+        if refusal.not_dispatched {
+            let _ = body_stats_tx.send(None);
+        }
+        let body = rewind.filter(|_| refusal.not_dispatched);
+        let body = body.and_then(rewind::Rewind::take_back);
+        let permits = lock_permits(&permits).take();
+        return match (body, permits) {
+            (Some(body), Some((relay, slot))) => Err(Box::new(RefusedUnread {
+                refusal: refusal.answer,
+                body,
+                relay,
+                slot,
+            })),
+            _ => Ok(refusal.answer.into_response()),
+        };
     }
+    // The owner took the call, or the call has ended without it.
+    drop(rewind);
+    let response = match response {
+        Some(response) => response,
+        None => head.await,
+    };
+    let _ = body_stats_tx.send(Some(response.body().stats()));
+    // The owner's connector refused the OPEN and the owner said so
+    // before its RESET (task row M6-C213): the consumer gets the
+    // answer the owner's local consumer gets, not the bridge's
+    // `unknown`.  A freeze refusal is not counted here: through a
+    // peer hop it is the owner's refusal, not this relay's.
+    if let Some(refused) = forwarded_refusal_response(&response, owner_refusal.get().copied()) {
+        return Ok(refused);
+    }
+    Ok(response.map(axum::body::Body::new))
 }
 
 /// The local `http-forward/1` answer for a stream whose OPEN the connector
@@ -3731,9 +3967,8 @@ fn record_exchange(
     diagnostics.record_exchange(record);
 }
 
-/// Open a forwarded HTTP stream, and report what the owner answered about
-/// BODY_ZSTD records.
-async fn open_remote_http_admission(
+#[allow(clippy::too_many_arguments)]
+async fn open_remote_http_exchange(
     peer: &PeerRuntime,
     route: &OwnerRoute,
     service_id: Uuid,
@@ -3741,7 +3976,7 @@ async fn open_remote_http_admission(
     request_id: String,
     diagnostic: &PeerOpenDiagnostic,
     ask_body_zstd: bool,
-) -> Result<(RemoteConsumerAdmission, PeerBodyZstd), PeerRuntimeError> {
+) -> Result<PeerExchange, PeerRuntimeError> {
     let destination = Destination::new(route.owner_token().clone(), service_id);
     let bearer = forwarded_consumer_bearer(bearer_token, route.owner_token().clone())?;
     let envelope = RequestEnvelope::new(
@@ -3752,7 +3987,7 @@ async fn open_remote_http_admission(
         20_000,
         None,
         InternalRequest::ConsumerStreams(tunnel_cluster::envelope::ConsumerStreamsRequest {
-            stream_id: request_id.clone(),
+            stream_id: request_id,
             required_scope: crate::HTTP_FORWARD_OPERATION.to_owned(),
             bearer,
             bytes: Vec::new(),
@@ -3761,11 +3996,214 @@ async fn open_remote_http_admission(
     let exchange = peer
         .open_with_diagnostics(route, envelope, diagnostic, ask_body_zstd)
         .await?;
-    let (send, recv) = exchange.split();
-    let mut admission = RemoteConsumerAdmission::new(request_id, send, recv);
     diagnostic.mark(PeerOpenDiagnosticStage::Head);
-    let response = admission.accept_response().await?;
-    Ok((admission, PeerBodyZstd::read(response.headers())))
+    Ok(exchange)
+}
+
+/// Why an owner's admission answer is not an admission.
+enum Unanswered {
+    /// The owner refused the request, or the stream failed before it answered.
+    Refused(PeerRuntimeError),
+    /// No answer came by the deadline.
+    Late,
+}
+
+impl Unanswered {
+    /// Whether the owner's own answer says that nothing ran.  It decides
+    /// whether the exchange is recorded, so it must agree with the outcome
+    /// that `peer_failure_response` gives the caller.
+    fn not_dispatched(&self) -> bool {
+        match self {
+            Self::Refused(PeerRuntimeError::RemoteStatus(status)) => {
+                matches!(*status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+            }
+            Self::Refused(error) => matches!(
+                error,
+                PeerRuntimeError::OwnerNotReady { .. }
+                    | PeerRuntimeError::RotationFreeze { .. }
+                    | PeerRuntimeError::Capacity { .. }
+                    | PeerRuntimeError::OwnerChanged { .. }
+                    // Once a request is open, only `H3_REQUEST_REJECTED`, and
+                    // over HTTP/2 the relays' two refusals, give these: a
+                    // relay that stops, or has no room for the stream, resets
+                    // it so before any handler sees it.
+                    | PeerRuntimeError::Transport(
+                        PeerTransportError::GoAway | PeerTransportError::Capacity
+                    )
+            ),
+            Self::Late => false,
+        }
+    }
+
+    /// Record the fault, and what the call is told.
+    fn refusal(self, handle: &RelayHandle, fault: &PeerFaultObserver) -> OpenRefusal {
+        match self {
+            Self::Refused(error) => {
+                handle.record_peer_fault(fault, &error);
+                OpenRefusal::Peer(error)
+            }
+            Self::Late => {
+                handle.record_peer_fault_tuple(fault, fault.stage(), PeerFaultCause::Deadline);
+                OpenRefusal::Peer(PeerRuntimeError::Closed)
+            }
+        }
+    }
+}
+
+/// An owner's answer to a request that followed its envelope at once, when
+/// it is not an admission.  Only a request that is `not_dispatched` may be sent
+/// again; any other may have run.
+struct EarlyRefusal {
+    answer: OpenRefusal,
+    not_dispatched: bool,
+}
+
+/// What the wait for an owner's answer needs.
+struct PendingAnswer {
+    answer_by: tokio::time::Instant,
+    /// The call's own RESET, whether or not its FIN went first.
+    given_up: ResetSignal,
+    handle: RelayHandle,
+    fault: PeerFaultObserver,
+    asked_body_zstd: bool,
+    request_id: String,
+    /// Told before any response bytes are read.
+    body_zstd: BodyZstdAnswer,
+    tell: tokio::sync::oneshot::Sender<Option<EarlyRefusal>>,
+}
+
+/// Whether an ingress hop's owner has admitted the request.
+///
+/// | state        | event                          | next       |
+/// |--------------|--------------------------------|------------|
+/// | `Unanswered` | the owner admits               | `Admitted` |
+/// | `Unanswered` | refusal, failure or deadline   | `Refused`  |
+/// | `Unanswered` | the call ends here first       | `GivenUp`  |
+///
+/// Leaving `Unanswered` records any fault and tells the call, once.  A call
+/// that ended here is no fault of the owner, and is told nothing.  Only
+/// `Admitted` reads records.
+enum OwnerAnswer {
+    Unanswered(Box<PendingAnswer>),
+    Admitted,
+    Refused,
+    GivenUp,
+}
+
+/// The receive half of an ingress hop.
+struct OwnerRecv {
+    recv: PeerExchangeRecv,
+    answer: OwnerAnswer,
+}
+
+impl PeerRecvHalf for OwnerRecv {
+    fn is_admitted(&self) -> bool {
+        matches!(self.answer, OwnerAnswer::Admitted)
+    }
+
+    async fn answered(&mut self, deadline: tokio::time::Instant) {
+        let OwnerAnswer::Unanswered(pending) = &mut self.answer else {
+            return;
+        };
+        let answer_by = pending.answer_by.min(deadline);
+        let head = {
+            let mut head = pin!(self.recv.accept_response());
+            let head = tokio::time::timeout_at(answer_by, async {
+                let reset = tokio::select! {
+                    biased;
+                    head = &mut head => return Some(head),
+                    reset = pending.given_up.wait() => reset.detail,
+                };
+                // Nothing that waits here, its FIN and RESET included, can
+                // reach an owner that does not read.  But an owner that
+                // refuses interrupts the call too, and its answer may be
+                // just behind.
+                if reset.code != HttpErrorCode::StreamInterrupted {
+                    return None;
+                }
+                tokio::time::timeout(RELAY_TERMINAL_GRACE, head).await.ok()
+            });
+            head.await
+        };
+        let (next, unanswered) = match head {
+            Ok(None) => (OwnerAnswer::GivenUp, None),
+            Ok(Some(Ok(response))) => {
+                open_retry::tell_body_zstd(
+                    &pending.handle,
+                    pending.asked_body_zstd,
+                    &response,
+                    &pending.request_id,
+                    &pending.body_zstd,
+                );
+                (OwnerAnswer::Admitted, None)
+            }
+            Ok(Some(Err(error))) => (OwnerAnswer::Refused, Some(Unanswered::Refused(error))),
+            Err(_) => (OwnerAnswer::Refused, Some(Unanswered::Late)),
+        };
+        let OwnerAnswer::Unanswered(pending) = std::mem::replace(&mut self.answer, next) else {
+            return;
+        };
+        if matches!(self.answer, OwnerAnswer::GivenUp) {
+            self.recv.cancel();
+            return;
+        }
+        let refusal = unanswered.map(|unanswered| EarlyRefusal {
+            not_dispatched: unanswered.not_dispatched(),
+            answer: unanswered.refusal(&pending.handle, &pending.fault),
+        });
+        if refusal.is_some() {
+            self.recv.cancel();
+        } else {
+            pending.fault.mark(PeerOpenDiagnosticStage::Body);
+        }
+        let _ = pending.tell.send(refusal);
+    }
+
+    async fn recv_record(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<PeerRecord>, PeerRuntimeError> {
+        if !self.is_admitted() {
+            return Err(PeerRuntimeError::Closed);
+        }
+        self.recv.recv_record(deadline).await
+    }
+
+    fn cancel(&mut self) {
+        PeerRecvHalf::cancel(&mut self.recv);
+    }
+}
+
+/// Wait for the owner's answer, but not past a call that has already ended
+/// here, as one with a broken body has: that call's own head is returned.
+///
+/// An owner that refuses also stops the request's stream, and that end can be
+/// seen first.  So an interrupted call gives the refusal a moment to arrive,
+/// since it says more.
+async fn first_answer(
+    mut answer: tokio::sync::oneshot::Receiver<Option<EarlyRefusal>>,
+    head: &mut PendingHead,
+) -> (Option<EarlyRefusal>, Option<http::Response<ChannelBody>>) {
+    let response = tokio::select! {
+        biased;
+        // An `Err` is a hop stopped before the owner answered; the call's own
+        // head says how that ended.
+        told = &mut answer => return (told.ok().flatten(), None),
+        response = head => response,
+    };
+    // A body that the consumer broke off has the same code, and is a 400.
+    let hop_ended = response.status().is_server_error()
+        && response
+            .extensions()
+            .get::<GatewayError>()
+            .is_some_and(|error| error.code == HttpErrorCode::StreamInterrupted);
+    let refusal = if hop_ended {
+        let told = tokio::time::timeout(RELAY_TERMINAL_GRACE, answer).await;
+        told.ok().and_then(Result::ok).flatten()
+    } else {
+        None
+    };
+    (refusal, Some(response))
 }
 
 // ---------------------------------------------------------------------------
@@ -4792,9 +5230,9 @@ mod tests {
     impl PeerSendHalf for FakeSend {
         fn send_record<'a>(
             &'a mut self,
-            body: &'a [u8],
+            parts: &'a [&'a [u8]],
         ) -> impl Future<Output = Result<(), PeerRuntimeError>> + Send + 'a {
-            let sent = self.tx.send(body.to_vec());
+            let sent = self.tx.send(parts.concat());
             async move { sent.map_err(|_| PeerRuntimeError::Closed) }
         }
 
@@ -4975,12 +5413,12 @@ mod tests {
                 records: 3,
             },
         ] {
-            assert_eq!(decode_hop(&encode_hop(&record)), Some(record));
+            assert_eq!(decode_hop(encode_hop(&record)), Some(record));
         }
-        assert_eq!(decode_hop(&[]), None);
-        assert_eq!(decode_hop(&[TAG_DATA]), None);
-        assert_eq!(decode_hop(&[TAG_FIN, 0]), None);
-        assert_eq!(decode_hop(&[9]), None);
+        assert_eq!(decode_hop(Vec::new()), None);
+        assert_eq!(decode_hop(vec![TAG_DATA]), None);
+        assert_eq!(decode_hop(vec![TAG_FIN, 0]), None);
+        assert_eq!(decode_hop(vec![9]), None);
         // An unregistered reason, or one that disagrees with the detail, is
         // not a private extension: it is rejected.
         let mut reset = encode_hop(&HopRecord::Reset(ResetDetail {
@@ -4988,11 +5426,11 @@ mod tests {
             execution: Execution::Unknown,
         }));
         reset[1..3].copy_from_slice(&reset_reason::ADAPTER_FAILURE.to_be_bytes());
-        assert_eq!(decode_hop(&reset), None);
+        assert_eq!(decode_hop(reset.clone()), None);
         reset[1..3].copy_from_slice(&9_999u16.to_be_bytes());
-        assert_eq!(decode_hop(&reset), None);
+        assert_eq!(decode_hop(reset.clone()), None);
         let oversized = vec![TAG_DATA; MAX_CONSUMER_PEER_BODY + 1];
-        assert_eq!(decode_hop(&oversized), None);
+        assert_eq!(decode_hop(oversized), None);
     }
 
     /// M6-C213: the owner's `Refused` hop record round-trips each code the
@@ -5003,13 +5441,13 @@ mod tests {
     fn m6c213_refused_hop_records_round_trip_only_known_codes() {
         for code in HOP_REFUSAL_CODES {
             let record = HopRecord::Refused(code);
-            assert_eq!(decode_hop(&encode_hop(&record)), Some(record));
+            assert_eq!(decode_hop(encode_hop(&record)), Some(record));
         }
-        assert_eq!(decode_hop(&[TAG_REFUSED]), None);
-        assert_eq!(decode_hop(&[TAG_REFUSED, 3]), None);
-        assert_eq!(decode_hop(&[TAG_REFUSED, 0, 0]), None);
+        assert_eq!(decode_hop(vec![TAG_REFUSED]), None);
+        assert_eq!(decode_hop(vec![TAG_REFUSED, 3]), None);
+        assert_eq!(decode_hop(vec![TAG_REFUSED, 0, 0]), None);
         assert_eq!(
-            decode_hop(&encode_hop(&HopRecord::Refused("AUTHORIZATION_REVOKED"))),
+            decode_hop(encode_hop(&HopRecord::Refused("AUTHORIZATION_REVOKED"))),
             None
         );
     }
