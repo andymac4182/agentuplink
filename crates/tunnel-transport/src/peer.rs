@@ -61,7 +61,8 @@ pub const DEFAULT_PEER_CONNECTION_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// 192 KiB on the way, and HTTP/2 may hold back credit for half of this one.
 /// HTTP/3 has credit of its own ([`mesh_transport::flow`]).
 pub const DEFAULT_PEER_STREAM_WINDOW_BYTES: usize = 384 * 1024;
-/// How long a client begins with the less preferred carrier that worked last.
+/// How long a client stays with a less preferred carrier before it tries a
+/// preferred one again.
 pub const DEFAULT_PREFERRED_CARRIER_RETRY: Duration = Duration::from_secs(30);
 
 /// The default number of simultaneously admitted peer connections.
@@ -193,9 +194,10 @@ pub struct PeerTransportLimits {
     pub stream_window_bytes: usize,
     /// How this side's sending reacts to loss.
     pub congestion: PeerCongestion,
-    /// How long a client remembers that a carrier other than the first of its
-    /// list worked ([`PeerClient::with_carriers`]). A connection it makes in
-    /// that time begins there, and a later one begins with the first again.
+    /// How long a client stays with a carrier that is not the first of its
+    /// list before it tries the ones before it again
+    /// ([`PeerClient::with_carriers`]). Each further try waits twice as long,
+    /// up to twenty times this.
     pub preferred_carrier_retry: Duration,
 }
 
@@ -1928,6 +1930,8 @@ struct ClientConnection {
     runs_over: PeerCarrier,
     /// What it carries; see [`lanes`].
     load: Arc<lanes::Load>,
+    /// A better carrier is being tried for it.
+    moving: AtomicBool,
     _connection_permit: OwnedSemaphorePermit,
 }
 
@@ -2811,6 +2815,10 @@ struct DrainingConnection {
     local_generation: u64,
 }
 
+/// A connection beside the one in use is only tried while this many
+/// connection permits are free: its own, and one for whoever else dials.
+const PERMITS_TO_TRY: usize = 2;
+
 /// The most connections a client keeps draining under a superseded local
 /// peer identity at once.
 ///
@@ -2901,6 +2909,12 @@ enum PoolCommand {
     },
     /// Forget every pooled connection.
     Clear { reply: oneshot::Sender<()> },
+    /// Use `connection`, over a carrier that comes earlier in the list, for
+    /// new requests to its destination. Answers whether the pool took it.
+    Prefer {
+        connection: Arc<ClientConnection>,
+        reply: oneshot::Sender<bool>,
+    },
 }
 
 /// The pool's answer to a checkout.
@@ -2908,6 +2922,9 @@ enum Checkout {
     /// The pooled connection is usable as it is.
     Reuse {
         handle: PeerConnectionHandle,
+        /// It is time to see whether a carrier that comes earlier in the list
+        /// works again. Told to one caller each time.
+        try_earlier: bool,
         /// A lane to dial now for the requests that come next.
         further: Option<u16>,
     },
@@ -3015,6 +3032,13 @@ struct PeerPool {
     draining: Vec<DrainingConnection>,
     /// Where `draining` is published for synchronous readers.
     draining_view: watch::Sender<Vec<std::sync::Weak<ClientConnection>>>,
+    /// Connections that new requests left for a better carrier.  Nothing is
+    /// wrong with them, and their requests may be long, so nothing ends them:
+    /// each closes when its last handle and stream let go of it.  They are
+    /// known here only to be closed when their key is retired.
+    left: Vec<std::sync::Weak<ClientConnection>>,
+    /// The client's connection permits.
+    permits: Arc<Semaphore>,
     /// Which carrier works for each destination. Empty for a client that has
     /// only one.
     choices: choice::Choices,
@@ -3027,10 +3051,13 @@ impl PeerPool {
         limits: PeerTransportLimits,
         cancel: CancellationToken,
         draining_view: watch::Sender<Vec<std::sync::Weak<ClientConnection>>>,
+        permits: Arc<Semaphore>,
         choices: choice::Choices,
         groups: lanes::Groups,
     ) -> Self {
         Self {
+            left: Vec::new(),
+            permits,
             choices,
             groups,
             limits,
@@ -3117,6 +3144,9 @@ impl PeerPool {
                     connection.close_for_shutdown();
                 }
                 let _ = reply.send(self.connections.values().cloned().collect());
+            }
+            PoolCommand::Prefer { connection, reply } => {
+                let _ = reply.send(self.prefer(connection));
             }
             PoolCommand::Clear { reply } => {
                 let all: Vec<PeerDestination> = self.connections.keys().cloned().collect();
@@ -3321,6 +3351,8 @@ impl PeerPool {
                     return Served::Reused;
                 }
                 if !draining {
+                    let room = self.permits.available_permits() >= PERMITS_TO_TRY;
+                    let try_earlier = self.choices.try_earlier(&connection, room);
                     let place = place
                         .filter(|_| connection.free() > 0)
                         .map(|of_all| lanes::Place::keep(&connection.load, of_all));
@@ -3329,7 +3361,11 @@ impl PeerPool {
                         _lease: lease,
                         place,
                     };
-                    let _ = reply.send(Ok(Checkout::Reuse { handle, further }));
+                    let _ = reply.send(Ok(Checkout::Reuse {
+                        handle,
+                        try_earlier,
+                        further,
+                    }));
                     return Served::Reused;
                 }
                 self.remove(destination);
@@ -3343,7 +3379,7 @@ impl PeerPool {
         match reply.send(Ok(Checkout::Dial {
             previous,
             local_generation,
-            begin_with: self.choices.begin_with(destination, Instant::now()),
+            begin_with: self.choices.begin_with(destination),
             lane: destination.lane,
             place,
             turn: DialTurn { outcome },
@@ -3351,6 +3387,29 @@ impl PeerPool {
             Ok(()) => Served::TurnGranted(turn_ended),
             Err(_) => Served::TurnAbandoned,
         }
+    }
+
+    /// Take a connection that was made beside the pooled one, over a carrier
+    /// that comes earlier in the list. What the pooled one carries ends there,
+    /// and so does what the handles given out for it still open.
+    fn prefer(&mut self, connection: Arc<ClientConnection>) -> bool {
+        let destination = connection.destination.clone();
+        let idle = matches!(self.dials.get(&destination), Some(DialSlot::Idle));
+        let better = self.connections.get(&destination).is_some_and(|pooled| {
+            pooled.carrier > connection.carrier
+                && pooled.local_generation <= connection.local_generation
+        });
+        if self.cancel.is_cancelled() || connection.has_ended() || !idle || !better {
+            return false;
+        }
+        self.choices.connected(&connection);
+        let pooled = self.connections.get(&destination).cloned();
+        self.insert(connection);
+        if let Some(pooled) = pooled {
+            self.left.retain(|left| left.strong_count() > 0);
+            self.left.push(Arc::downgrade(&pooled));
+        }
+        true
     }
 
     /// Move `connection` into the bounded drain set, or refuse when the set
@@ -3413,6 +3472,13 @@ impl PeerPool {
             }
         });
         self.publish_draining();
+        self.left.retain(|connection| match connection.upgrade() {
+            Some(connection) if connection.local_generation < generation => {
+                retired.push(connection);
+                false
+            }
+            connection => connection.is_some(),
+        });
         let stale: Vec<PeerDestination> = self
             .connections
             .iter()
@@ -3551,6 +3617,7 @@ impl PeerClient {
                     self.limits.clone(),
                     self.cancel.clone(),
                     self.state.draining.clone(),
+                    self.connections.clone(),
                     choice::Choices::new(&self.dialers, &self.limits),
                     lanes::Groups::new(self.lanes, &self.limits),
                 ),
@@ -3699,9 +3766,16 @@ impl PeerClient {
             .await?
             .map_err(|_| PeerTransportError::Cancelled)??;
         let (previous, local_generation, begin_with, lane, place, turn) = match checkout {
-            Checkout::Reuse { handle, further } => {
+            Checkout::Reuse {
+                handle,
+                try_earlier,
+                further,
+            } => {
                 if let Some(lane) = further {
                     self.dial_ahead(destination.on_lane(lane));
+                }
+                if try_earlier {
+                    self.try_earlier_carriers(&handle.inner);
                 }
                 return Ok(handle);
             }
@@ -3825,16 +3899,40 @@ impl PeerClient {
             // The rest is for first connections, to other peers.
             return Err(PeerTransportError::Capacity);
         }
-        let connection_permit = match self.connections.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
-                let grace = deadline.min(Instant::now() + CAPACITY_RELEASE_GRACE);
-                match timeout_at(grace, self.connections.clone().acquire_owned()).await {
-                    Ok(Ok(permit)) => permit,
-                    Ok(Err(_)) | Err(_) => return Err(PeerTransportError::Capacity),
-                }
-            }
-        };
+        let connection_permit = self.connection_permit(deadline).await?;
+        self.dial_with(
+            connection_permit,
+            destination,
+            local_generation,
+            deadline,
+            order,
+        )
+        .await
+    }
+
+    async fn connection_permit(
+        &self,
+        deadline: Instant,
+    ) -> Result<OwnedSemaphorePermit, PeerTransportError> {
+        if let Ok(permit) = self.connections.clone().try_acquire_owned() {
+            return Ok(permit);
+        }
+        let grace = deadline.min(Instant::now() + CAPACITY_RELEASE_GRACE);
+        match timeout_at(grace, self.connections.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(_)) | Err(_) => Err(PeerTransportError::Capacity),
+        }
+    }
+
+    /// [`Self::dial`] with a connection permit in hand.
+    async fn dial_with(
+        &self,
+        connection_permit: OwnedSemaphorePermit,
+        destination: PeerDestination,
+        local_generation: u64,
+        deadline: Instant,
+        order: &[usize],
+    ) -> Result<Arc<ClientConnection>, PeerTransportError> {
         let choice::Reached {
             carrier,
             dialed:
@@ -3895,6 +3993,7 @@ impl PeerClient {
             carrier,
             runs_over: self.dialers[carrier].carrier(),
             load,
+            moving: AtomicBool::new(false),
             _connection_permit: connection_permit,
         });
         Ok(pooled)
@@ -6178,6 +6277,7 @@ mod tests {
             },
             CancellationToken::new(),
             watch::Sender::new(Vec::new()),
+            Arc::new(Semaphore::new(4)),
             choice::Choices::new(&[choice::Dialer::Quic], &PeerTransportLimits::default()),
             lanes::Groups::new(1, &PeerTransportLimits::default()),
         )
