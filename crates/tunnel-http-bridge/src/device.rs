@@ -492,20 +492,23 @@ async fn response_pump<P, R, H, F, B, E>(
     // be compressed already.
     let body_zstd = body_zstd && !profile.response.opened_websocket(&prepared.head);
     let declared = prepared.head.body_length;
-    let encoder = Encoder::for_body(body_zstd, private, &parts.headers, declared);
-    let result = match pump::send(exchange, prepared.record).await {
-        Ok(()) => {
-            pump::pump_body(
-                exchange,
-                body,
-                prepared.head.body_length,
-                profile.response.body_limit_for(&prepared.head),
-                encoder,
-            )
-            .await
-        }
-        Err(error) => Err(error),
-    };
+    let mut encoder = Encoder::for_body(body_zstd, private, &parts.headers, declared);
+    let limit = profile.response.body_limit_for(&prepared.head);
+    let result = async {
+        let (lead, rest) = pump::Opening::gather(
+            exchange,
+            prepared.record,
+            body.as_mut(),
+            declared,
+            limit,
+            &mut encoder,
+        )
+        .await?
+        .into_parts();
+        pump::send(exchange, lead).await?;
+        pump::pump_body(exchange, body, declared, limit, encoder, rest).await
+    }
+    .await;
     match result {
         Ok(()) => exchange.complete(Dir::Response),
         Err(PumpError::Stopped) => {}

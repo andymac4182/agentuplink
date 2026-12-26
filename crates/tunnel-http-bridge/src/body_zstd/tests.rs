@@ -101,7 +101,7 @@ async fn writes(chunks: &[Vec<u8>], encoder: Option<Encoder>) -> Vec<Bytes> {
     }
     sender.finish();
     let body = std::pin::pin!(body);
-    crate::pump::pump_body(&exchange, body, None, u64::MAX, encoder)
+    crate::pump::pump_body(&exchange, body, None, u64::MAX, encoder, Default::default())
         .await
         .unwrap();
     let mut out = Vec::new();
