@@ -20,11 +20,65 @@ if [ -z "${C11_BUILD_ID:-}" ]; then
   export C11_BUILD_ID="local-$(date -u +%Y%m%dT%H%M%SZ)"
 fi
 
+# Keep source cargo-run lines for m7-gates-parallel.sh and resolve the exact compiler artifact once.
+m7_harness_bin=
+
+m7_run_harness() {
+  if [ -z "$m7_harness_bin" ]; then
+    # Capture only the path; Cargo stderr remains in the CI log.
+    m7_harness_bin=$(python3 - <<'PY'
+import json
+import subprocess
+
+result = subprocess.run(
+    ["cargo", "build", "--locked", "-p", "tunnel-test-harness",
+     "--message-format=json-render-diagnostics"],
+    check=True, stdout=subprocess.PIPE, text=True,
+)
+paths = []
+for line in result.stdout.splitlines():
+    try:
+        message = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    target = message.get("target", {})
+    if (
+        message.get("reason") == "compiler-artifact"
+        and target.get("name") == "tunnel-test-harness"
+        and "bin" in target.get("kind", [])
+        and message.get("profile", {}).get("test") is False
+        and isinstance(message.get("executable"), str)
+    ):
+        paths.append(message["executable"])
+if len(paths) != 1:
+    raise SystemExit(f"expected one tunnel-test-harness executable, found {len(paths)}")
+print(paths[0])
+PY
+    ) || {
+      echo "m7-harness-verify: failed to build or identify tunnel-test-harness" >&2
+      return 1
+    }
+    if [ ! -x "$m7_harness_bin" ]; then
+      echo "m7-harness-verify: harness is not executable: $m7_harness_bin" >&2
+      return 1
+    fi
+  fi
+  "$m7_harness_bin" "$@"
+}
+
 gate() {
   label=$1
   shift
   echo "m7-harness-verify: ${label}" >&2
-  "$@"
+  # Dispatch only harness runs; cargo test/helper gates remain unchanged.
+  if [ "$#" -ge 7 ] &&
+     [ "$1" = cargo ] && [ "$2" = run ] && [ "$3" = --locked ] &&
+     [ "$4" = -p ] && [ "$5" = tunnel-test-harness ] && [ "$6" = -- ]; then
+    shift 6
+    m7_run_harness "$@"
+  else
+    "$@"
+  fi
 }
 
 gate "build locked workspace binaries" \

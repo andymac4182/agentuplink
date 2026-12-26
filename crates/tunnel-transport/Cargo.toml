@@ -8,10 +8,11 @@ license = "MIT"
 publish = false
 
 [dependencies]
+mesh-transport = { path = "../mesh-transport", features = ["pinned-origin"] }
+mesh-http = { path = "../mesh-http" }
 tunnel-identity = { path = "../tunnel-identity", features = ["peer-support"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "tokio", "ws"] }
 bytes = "1.12.2"
-mesh-http = { path = "../mesh-http" }
 h3 = "0.0.9"
 h3-quinn = "0.0.12"
 http = "1.6.0"
@@ -31,6 +32,7 @@ tracing = "0.1.45"
 rustix = { version = "1.1.6", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+mesh-test-support = { path = "../mesh-test-support", features = ["quic", "listener"] }
 rustls-pki-types = { version = "1.16.0", features = ["std"] }
 # HTTP/2 client, streamed bodies and body collection for the M6-C193
 # turnover tests; all already in Cargo.lock.

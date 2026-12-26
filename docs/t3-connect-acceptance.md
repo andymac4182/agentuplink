@@ -253,6 +253,10 @@ a terminal that counts, and renews its sign-in every 55 minutes. Whatever closes
 stands still is written down with its time and opened again. It fails at the end if
 anything took longer than 60 seconds, or stood still without the app being told.
 
+Day-long runs are on hold. The only one so far was stopped after 5 h 55 min on
+2026-12-26: five hourly closes, each working again in 2 to 3 seconds. It did not reach
+the 24 hours of a stream, so line 15 stays open.
+
 The other parts are `use`, `work`, `path`, `machine`, `cloudfront`, `relay`, `redis`,
 `remove` and `reboot`, and run in that order. Every run joins two people and links their
 machines first, which is lines 1, 2, 5, 7, 9 and 10.
