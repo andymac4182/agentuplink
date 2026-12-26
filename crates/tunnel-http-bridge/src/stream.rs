@@ -118,6 +118,18 @@ impl ResponseBudget {
         }
     }
 
+    /// The bytes that all grants together may promise.
+    #[must_use]
+    pub const fn pool(&self) -> usize {
+        self.pool
+    }
+
+    /// The places that this budget has a floor for.
+    #[must_use]
+    pub const fn slots(&self) -> usize {
+        self.slots
+    }
+
     /// Account for a still-active limit, even when its buffer is empty.
     pub fn reserve(&mut self, window: usize) {
         self.active = self.active.saturating_add(1);
