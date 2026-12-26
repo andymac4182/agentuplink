@@ -899,8 +899,19 @@ async fn streams_that_nobody_reads_do_not_block_the_others() -> TestResult {
                 }
             });
         }
-        sleep(Duration::from_secs(1)).await;
-        let full = sent.load(Ordering::Relaxed);
+        // A busy machine takes longer to fill them all.
+        let full = timeout(PATIENCE, async {
+            let mut before = 0;
+            loop {
+                sleep(Duration::from_millis(500)).await;
+                let now = sent.load(Ordering::Relaxed);
+                if now > 0 && now == before {
+                    break now;
+                }
+                before = now;
+            }
+        })
+        .await?;
         let body = vec![5; 200 * 1024];
         let answer = timeout(PATIENCE, exchange(&client, address, "/echo", &body)).await;
         assert!(
