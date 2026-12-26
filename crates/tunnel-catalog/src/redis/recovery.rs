@@ -215,15 +215,6 @@ impl RedisCatalog {
             }
         }
     }
-
-    /// Compatibility spelling for callers that name the approval explicitly.
-    pub async fn activate_deployment_incarnation_with_recovery_approval(
-        &self,
-        approval: &VerifiedRecoveryApproval,
-    ) -> Result<(), CatalogError> {
-        self.activate_deployment_incarnation_with_approval(approval)
-            .await
-    }
 }
 
 enum ActivationResult {

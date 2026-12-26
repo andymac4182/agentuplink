@@ -28,8 +28,6 @@ pub const MAX_SIGNED_RECORD_BYTES: usize = 16 * 1024;
 pub const MAX_RECORD_BYTES: usize = MAX_SIGNED_RECORD_BYTES;
 /// A deployment cannot authorize more than this many relay nodes.
 pub const MAX_AUTHORIZED_NODES: usize = 32;
-/// Compatibility name for the deployment node bound.
-pub const MAX_NODES: usize = MAX_AUTHORIZED_NODES;
 /// A node may publish a current and a next peer certificate key.
 pub const MAX_KEYS_PER_NODE: usize = 2;
 /// Compatibility name for the per-node key bound.
@@ -1176,11 +1174,7 @@ pub fn spki_sha256_hex(spki_der: &[u8]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Compatibility aliases for callers that use the shorter design names.
-pub type MembershipKey = RelayKey;
-pub type SignedMembership = SignedMembershipRecord;
 pub type Checkpoint = MembershipCheckpoint;
-pub type SignedCheckpoint = SignedMembershipCheckpoint;
 
 /// Namespace for issuer-only integration and fixture helpers.  Keeping this
 /// separate makes it harder for relay wiring to accidentally depend on a

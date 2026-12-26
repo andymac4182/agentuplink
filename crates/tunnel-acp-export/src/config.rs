@@ -58,8 +58,6 @@ pub const DEFAULT_OUTPUT_STALL_MS: u64 = 30_000;
 pub const MAX_OUTPUT_STALL_MS: u64 = 600_000;
 /// `docs/acp.md`: 8 sessions per ACP connection.
 pub const DEFAULT_SESSION_LIMIT: usize = tunnel_acp::lifecycle::MAX_SESSIONS_PER_CONNECTION;
-/// `docs/acp.md`: 1 MiB, rejected before unbounded reassembly.
-pub const DEFAULT_MESSAGE_LIMIT: u64 = 1 << 20;
 /// The stderr diagnostic sink's cap.
 pub const DEFAULT_STDERR_CAP: u64 = 1 << 20;
 

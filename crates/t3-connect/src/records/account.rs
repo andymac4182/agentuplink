@@ -33,12 +33,7 @@ pub struct Environment {
     pub machine: Option<String>,
 }
 
-impl Environment {
-    /// Whether this server carries the traffic.
-    pub fn is_managed(&self) -> bool {
-        self.endpoint_key.is_some()
-    }
-}
+impl Environment {}
 
 /// An environment as its key proves it.  Anyone can claim an id, so an id
 /// alone identifies nothing.
