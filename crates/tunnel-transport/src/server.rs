@@ -492,6 +492,9 @@ pub struct AcceptedSocketOptions {
     /// accepted is served until the listener's own cancellation.  `None`,
     /// the default, accepts until that cancellation.
     pub stop_accepting: Option<CancellationToken>,
+    /// The kernel's name of the congestion controller for this listener's
+    /// replies. Linux only. A refusal leaves the host's own choice in place.
+    pub congestion: Option<&'static str>,
 }
 
 /// An opt-in callback for an authenticated device connection that negotiated
@@ -1251,6 +1254,12 @@ fn configure_accepted_socket(
     {
         // This is a hint. A refused option must never stop the listener.
         tracing::debug!(%error, "loopback caller send buffer hint was declined");
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(name) = options.congestion
+        && let Err(error) = SockRef::from(stream).set_tcp_congestion(name.as_bytes())
+    {
+        tracing::debug!(%remote_addr, %error, "the host refused this congestion controller");
     }
     if options.send_buffer_bytes.is_none() && options.diagnostics.is_none() {
         return Ok(());
@@ -2610,6 +2619,35 @@ mod tests {
         }
     }
 
+    /// Every Linux kernel offers Reno to every process.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn accepted_sockets_use_the_chosen_congestion_controller() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let _caller = TcpStream::connect(address).await.expect("connect");
+        let (accepted, peer) = listener.accept().await.expect("accept");
+        let current = || {
+            let name = SockRef::from(&accepted).tcp_congestion().expect("name");
+            String::from_utf8_lossy(&name)
+                .trim_end_matches('\0')
+                .to_owned()
+        };
+        let choose = |congestion| {
+            let options = AcceptedSocketOptions {
+                congestion,
+                ..Default::default()
+            };
+            configure_accepted_socket(&accepted, &options, peer).expect("still served");
+        };
+        choose(Some("reno"));
+        assert_eq!(current(), "reno");
+        for kept in [Some("no-such-control"), None] {
+            choose(kept);
+            assert_eq!(current(), "reno", "a refusal changes nothing");
+        }
+    }
+
     #[tokio::test]
     async fn accepted_socket_send_buffer_option_is_observed_after_accept() {
         let listener = TcpListener::bind(("127.0.0.1", 0))
@@ -2630,6 +2668,7 @@ mod tests {
                 capacity: ListenerCapacity::default(),
                 turnover: None,
                 stop_accepting: None,
+                congestion: None,
             },
         ));
 
@@ -2683,6 +2722,7 @@ mod tests {
                 capacity: ListenerCapacity::default(),
                 turnover: None,
                 stop_accepting: None,
+                congestion: None,
             },
         ));
 
@@ -2748,6 +2788,7 @@ mod tests {
                 },
                 turnover: None,
                 stop_accepting: None,
+                congestion: None,
             },
         ));
 
@@ -2814,6 +2855,7 @@ mod tests {
                 capacity: ListenerCapacity::default(),
                 turnover: None,
                 stop_accepting: None,
+                congestion: None,
             },
         ));
 

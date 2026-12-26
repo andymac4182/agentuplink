@@ -48,6 +48,7 @@ use tunnel_transport::{
 };
 use uuid::Uuid;
 
+use crate::silence::SilenceCheck;
 use crate::{
     config::{RelayLimits, RelayOptions},
     consumer_write_diagnostics::{ConsumerWriteDiagnostics, ConsumerWriteScope},
@@ -3150,6 +3151,7 @@ impl QueuedBytes {
 }
 
 pub(crate) struct ControlRegistration {
+    pub(crate) silence_check: SilenceCheck,
     pub(crate) key: SessionKey,
     pub(crate) welcome: String,
     pub(crate) rx: mpsc::Receiver<ControlOutbound>,
@@ -4861,6 +4863,7 @@ struct RecoveryRuntime {
 }
 
 struct DeviceSession {
+    silence_check: SilenceCheck,
     identity: DeviceIdentity,
     owner: OwnerToken,
     key: SessionKey,
@@ -8187,7 +8190,7 @@ impl RelayActor {
         }
         let scope = DeviceScope::new(device.tenant_id, device.device_id);
         if self.sessions.contains_key(&scope) || !self.registering.insert(scope.clone()) {
-            self.record_control_registration_conflict();
+            self.refuse_live_device(device.device_id, &spki);
             let _ = response.send(Err(RelayError::OwnerBusy));
             return;
         }
@@ -8373,7 +8376,7 @@ impl RelayActor {
                 if let Some(cleanup) = owner_cleanup.as_mut() {
                     cleanup.disarm();
                 }
-                self.record_control_registration_conflict();
+                self.refuse_live_device(device_id, &spki);
                 let _ = response.send(Err(RelayError::OwnerBusy));
                 return;
             }
@@ -8621,6 +8624,7 @@ impl RelayActor {
             self.options.limits.max_queue_bytes
         };
         let (control_tx, rx) = mpsc::channel(session_queue_messages);
+        let silence_check = SilenceCheck::default();
         let queue_budget = QueueBudget::new(session_queue_bytes);
         let welcome = match profile {
             RuntimeProfile::M1 => wire::welcome(
@@ -8813,6 +8817,7 @@ impl RelayActor {
                 owner: claim.token,
                 key: key.clone(),
                 control_tx,
+                silence_check: silence_check.clone(),
                 active_carrier: None,
                 generation: 1,
                 connection_id: data_connection_id.clone(),
@@ -8891,6 +8896,7 @@ impl RelayActor {
             .body_zstd()
             .session(http_body_zstd, &key);
         let registration = ControlRegistration {
+            silence_check,
             key,
             welcome,
             rx,
@@ -23112,6 +23118,22 @@ impl RelayActor {
         }
     }
 
+    /// Another connection for a device whose session still stands. Ask that
+    /// session whether anyone is still there.
+    fn refuse_live_device(&mut self, device_id: Uuid, spki: &str) {
+        self.record_control_registration_conflict();
+        if !self.options.device_follow_network {
+            return;
+        }
+        // The refused connection proved this key. Match it too, because two
+        // tenants may use one device ID.
+        for session in self.sessions.values() {
+            if session.key.device_id == device_id && session.identity.spki_fingerprint == spki {
+                session.silence_check.ask();
+            }
+        }
+    }
+
     fn record_control_registration_conflict(&mut self) {
         self.control_registration_conflicts = self.control_registration_conflicts.saturating_add(1);
     }
@@ -24684,6 +24706,8 @@ pub struct ListenerSocketOptions {
     pub device_masque: bool,
     /// The relay's HTTP/3 MASQUE sender. The exit chooses its own.
     pub device_masque_congestion: tunnel_protocol::congestion::MasqueCongestion,
+    /// Let an HTTP/3 device connection move to another address.
+    pub device_follow_network: bool,
     /// Require a pinned CloudFront TLS peer and authenticate the viewer
     /// certificate on every device WebSocket request.
     pub cloudfront: Option<crate::CloudFrontOptions>,
@@ -25023,6 +25047,7 @@ impl Relay {
                             tunnel_masque::WindowProfile::Standard
                         },
                         congestion: listener_options.device_masque_congestion,
+                        follow_network: listener_options.device_follow_network,
                     },
                 )
                 .map_err(|error| {
@@ -26214,6 +26239,7 @@ mod stream_identity_tests {
             owner,
             key: key.clone(),
             control_tx,
+            silence_check: Default::default(),
             active_carrier: None,
             generation: 1,
             connection_id: "test-data".to_owned(),
@@ -26338,6 +26364,7 @@ mod stream_identity_tests {
         (
             actor,
             ControlRegistration {
+                silence_check: Default::default(),
                 key,
                 welcome: String::new(),
                 rx: control_rx,
@@ -28116,7 +28143,9 @@ mod stream_identity_tests {
         )
         .expect("test OIDC config");
         let oidc = Arc::new(OidcVerifier::new(oidc_config).expect("test OIDC verifier"));
-        let handle = RelayHandle::spawn(super::RelayOptions::new(oidc), Arc::new(catalog.clone()));
+        let mut options = super::RelayOptions::new(oidc);
+        options.device_follow_network = true;
+        let handle = RelayHandle::spawn(options, Arc::new(catalog.clone()));
 
         let registration_a = handle
             .register_forwarded_control(identity_a, spki_a.clone(), hello(device_id, "hello-a"))
@@ -28139,6 +28168,13 @@ mod stream_identity_tests {
             )
             .await;
         assert!(matches!(duplicate_a, Err(RelayError::OwnerBusy)));
+        // The refusal asks the same device's session to answer, and never
+        // another tenant's with the same device ID.
+        let soon = std::time::Duration::from_millis(100);
+        let asked_a = tokio::time::timeout(soon, registration_a.silence_check.asked());
+        assert!(asked_a.await.is_ok());
+        let asked_b = tokio::time::timeout(soon, registration_b.silence_check.asked());
+        assert!(asked_b.await.is_err());
 
         handle.disconnect_control(registration_a.key).await;
         let snapshot = handle
@@ -28353,6 +28389,7 @@ mod stream_identity_tests {
                     },
                     key: successor_key.clone(),
                     control_tx,
+                    silence_check: Default::default(),
                     active_carrier: None,
                     generation: 1,
                     connection_id: "successor-data".to_owned(),
@@ -32704,6 +32741,7 @@ mod stream_identity_tests {
             },
             key,
             control_tx,
+            silence_check: Default::default(),
             active_carrier: None,
             generation: 1,
             connection_id: "test-data".to_owned(),

@@ -51,6 +51,8 @@ pub mod control;
 pub mod control_journal;
 pub mod device_proof;
 pub mod frame;
+#[cfg(feature = "network")]
+pub mod network;
 pub mod open_refusal;
 pub mod owner_fencing;
 pub mod replay;

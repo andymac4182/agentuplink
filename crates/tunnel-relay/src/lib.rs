@@ -44,6 +44,7 @@ pub mod redis_connection;
 pub mod relay_beacon;
 pub mod routing;
 mod runtime;
+mod silence;
 pub mod startup;
 mod wire;
 

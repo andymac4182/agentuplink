@@ -155,9 +155,13 @@ pub async fn connect_h2_with_profile(
     role: Role,
     ticket: Option<&str>,
     max_message: usize,
-    profile: WindowProfile,
+    profile: impl Into<crate::TcpProfile>,
 ) -> Result<Socket, Error> {
     role.check_limit(max_message)?;
+    let crate::TcpProfile {
+        windows: profile,
+        congestion,
+    } = profile.into();
 
     let (tcp_host, server_name) = split_host(host)?;
     let authority = authority(&tcp_host, port);
@@ -170,7 +174,15 @@ pub async fn connect_h2_with_profile(
         Ok(Err(_)) | Err(_) => return Err(Error::Unavailable),
     };
     tcp.set_nodelay(true).map_err(|_| Error::Transport)?;
+    // A host that does not offer it keeps its own controller.
+    #[cfg(target_os = "linux")]
+    if let Some(name) = congestion.kernel_name() {
+        let _ = socket2::SockRef::from(&tcp).set_tcp_congestion(name.as_bytes());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = congestion;
     let local_addr = tcp.local_addr().map_err(|_| Error::Transport)?;
+    let peer = tcp.peer_addr().ok();
 
     // Do not inherit a caller's session cache or early-data choice for this
     // carrier.  The device profile has no 0-RTT request and every association
@@ -288,6 +300,7 @@ pub async fn connect_h2_with_profile(
     }
 
     let mut socket = Socket::h2_client(H2Stream { tx, rx }, role, max_message, local_addr, guard);
+    socket.set_tcp_peer(peer);
     if large {
         socket.set_window_profile(profile);
     }

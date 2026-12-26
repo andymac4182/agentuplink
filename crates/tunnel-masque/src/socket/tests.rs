@@ -28,6 +28,7 @@ fn socket(credit: oneshot::Receiver<()>, output: mpsc::Sender<Message>) -> Pin<B
     });
     let reader = stream::iter([Ok::<_, Error>(Message::Ping(Bytes::from_static(PING)))]);
     Box::pin(Socket {
+        tcp_peer: None,
         local_addr: "127.0.0.1:0".parse().expect("test address"),
         window_profile: WindowProfile::Standard,
         writer: Box::pin(writer),

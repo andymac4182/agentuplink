@@ -35,14 +35,20 @@ fn endpoint(
     )
 }
 
-/// Like [`quinn::Endpoint::client`], including its dual-stack IPv6 socket.
-pub(crate) fn client(addr: SocketAddr) -> io::Result<quinn::Endpoint> {
+/// Like the socket of [`quinn::Endpoint::client`], dual-stack for IPv6.
+pub(crate) fn client_socket(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     if addr.is_ipv6() {
         let _ = socket.set_only_v6(false);
     }
     socket.bind(&addr.into())?;
-    endpoint(socket.into(), None)
+    let socket = socket.into();
+    grow(&socket);
+    Ok(socket)
+}
+
+pub(crate) fn client(addr: SocketAddr) -> io::Result<quinn::Endpoint> {
+    endpoint(client_socket(addr)?, None)
 }
 
 pub(crate) fn server(config: quinn::ServerConfig, addr: SocketAddr) -> io::Result<quinn::Endpoint> {

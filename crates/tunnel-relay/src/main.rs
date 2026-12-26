@@ -1283,6 +1283,11 @@ async fn start_with(
     {
         eprintln!("{warning}");
     }
+    if let Some(warning) =
+        tunnel_protocol::congestion::tcp_warning("tunnel-relay", config.device_tcp_congestion)
+    {
+        eprintln!("{warning}");
+    }
     // M6-C24: the private metrics listener, bound with the others so a busy
     // or refused address stops startup before anything serves.
     let metrics_listener = match config.metrics_bind {
