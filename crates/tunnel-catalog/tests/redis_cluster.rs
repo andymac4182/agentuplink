@@ -692,6 +692,76 @@ async fn m7_membership_publisher_is_separate_and_reads_opaque_bytes() {
     catalog.cleanup_fixture_namespace().await.ok();
 }
 
+/// The single-slot record that the directory replaced.  Recovery still accepts
+/// its key, so a store can hold it: it is never read as a membership, alone or
+/// beside the directory, and publishing leaves it as it is.
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn the_replaced_single_slot_membership_is_never_read() {
+    let url = std::env::var("TUNNEL_CATALOG_REDIS_URL")
+        .expect("M7 Redis tests require TUNNEL_CATALOG_REDIS_URL");
+    let namespace = format!("test-cluster-membership-slot-{}", Uuid::new_v4());
+    let catalog = RedisCatalog::connect(&url, &namespace)
+        .await
+        .expect("connect catalog");
+    let publisher = RedisMembershipPublisher::connect(&url, &namespace)
+        .await
+        .expect("connect publisher");
+    let mut connection = redis::Client::open(url)
+        .expect("Redis client")
+        .get_multiplexed_async_connection()
+        .await
+        .expect("Redis connection");
+    let slot = format!("tunnel-catalog:{namespace}:membership:operator:current");
+    let old = br#"{"node_id":"relay-old"}"#.to_vec();
+    let _: () = redis::pipe()
+        .cmd("HSET")
+        .arg(&slot)
+        .arg("version")
+        .arg("9")
+        .arg("bytes")
+        .arg(&old)
+        .ignore()
+        .cmd("EXPIRE")
+        .arg(&slot)
+        .arg(60)
+        .ignore()
+        .query_async(&mut connection)
+        .await
+        .expect("write the old record");
+
+    assert_eq!(catalog.read_signed_membership().await.unwrap(), None);
+    assert_eq!(catalog.read_signed_memberships().await.unwrap(), []);
+
+    // An older version than the slot's: the slot takes no part in ordering.
+    let record = SignedMembershipRecord {
+        version: 1,
+        bytes: br#"{"node_id":"relay-a"}"#.to_vec(),
+    };
+    publisher
+        .publish_signed_membership_for_node("relay-a", &record)
+        .await
+        .expect("publish beside the old record");
+    assert_eq!(
+        catalog.read_signed_membership().await.unwrap().as_ref(),
+        Some(&record)
+    );
+    assert_eq!(catalog.read_signed_memberships().await.unwrap(), [record]);
+    let kept: Vec<u8> = redis::cmd("HGET")
+        .arg(&slot)
+        .arg("bytes")
+        .query_async(&mut connection)
+        .await
+        .expect("read the old record");
+    assert_eq!(kept, old);
+    let _: () = redis::cmd("DEL")
+        .arg(&slot)
+        .query_async(&mut connection)
+        .await
+        .expect("remove the old record");
+    catalog.cleanup_fixture_namespace().await.ok();
+}
+
 #[tokio::test]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn m7_membership_directory_reads_all_nodes_with_per_node_versions() {
