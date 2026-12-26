@@ -973,3 +973,129 @@ async fn the_task_of_a_quiet_data_socket_stays_small() {
     assert!(task <= 800, "the data socket's task has {task} bytes");
     server.abort();
 }
+
+/// Rows of frames that arrive together are cut by how many frames and bytes
+/// one command may hold, and by whatever else the exit says in between.
+/// Neither loses a frame, turns two around or holds up what follows them.
+#[tokio::test]
+async fn frames_that_arrive_together_keep_their_order_around_a_ping_and_a_close() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+    use tunnel_protocol::{Frame, FrameKind};
+
+    let mut stage = Stage::start("frames-together").await;
+    let consumer = AuthenticatedConsumer {
+        tenant_id: tenant_id(),
+        principal_id: user_id(),
+    };
+    let now = Utc::now();
+    let grant = stage
+        .catalog
+        .authorize(&consumer, device_id(), service_id(), now, now)
+        .await
+        .expect("authorize consumer")
+        .expect("grant snapshot");
+    let expires = now + ChronoDuration::minutes(1);
+    let (handle, key) = (stage.handle.clone(), stage.key.clone());
+    let stream = handle
+        .open_echo_stream(consumer, device_id(), service_id(), grant, expires)
+        .await
+        .expect("open consumer stream");
+    let open = loop {
+        let Some(crate::actor::ControlOutbound::Text(mut text)) = stage._control_rx.recv().await
+        else {
+            panic!("the control queue ended");
+        };
+        let message = wire::parse_control(text.as_bytes()).expect("control");
+        text.release();
+        if let ControlMessage::Open(open) = message {
+            break open;
+        }
+    };
+    let opened = tunnel_protocol::Opened::new(
+        "frames-together-opened".to_owned(),
+        open.message_id,
+        key.session_id.clone(),
+        key.epoch,
+        stream.stream_id,
+        stream.operation_id.clone(),
+        open.initial_receive_window,
+        open.initial_send_window,
+    );
+    handle
+        .inbound_control(key.clone(), ControlMessage::Opened(opened))
+        .await
+        .expect("opened");
+
+    let generation = stage.data.carrier.generation;
+    let (socket, mut exit, server) = data_socket().await;
+    let served = tokio::spawn(super::serve_data(
+        socket,
+        stage.data,
+        Arc::new(handle.clone()),
+    ));
+    // One response record that never becomes whole: its length, and then a
+    // few bytes in each of many frames.
+    let mut sequence = 0;
+    let mut frame = |payload: Vec<u8>| {
+        sequence += 1;
+        let frame = Frame::data(
+            key.epoch,
+            generation,
+            stream.stream_id,
+            sequence,
+            0,
+            payload,
+        );
+        Message::Binary(frame.encode().expect("frame").into())
+    };
+    let mut row = vec![frame(60_000_u32.to_be_bytes().to_vec())];
+    row.extend((0..40).map(|byte| frame(vec![byte; 3])));
+    row.push(Message::Ping(vec![1].into()));
+    // Together more bytes than one command may hold.
+    row.extend((0..3).map(|byte| frame(vec![byte; 12_000])));
+    row.extend((0..5).map(|byte| frame(vec![byte; 3])));
+    row.push(Message::Ping(vec![2].into()));
+    row.push(frame(vec![9; 3]));
+    let last = 50;
+    for message in row {
+        exit.feed(message).await.expect("write");
+    }
+    exit.flush().await.expect("one write");
+    let (mut acked, mut pongs) = (0, Vec::new());
+    timeout(BUDGET, async {
+        while acked < last || pongs.len() < 2 {
+            match exit.next().await.expect("open").expect("message") {
+                Message::Binary(bytes) => {
+                    let reply = Frame::decode(&bytes).expect("frame");
+                    if reply.kind == FrameKind::Ack {
+                        assert!(reply.ack >= acked, "an ACK never goes back");
+                        acked = reply.ack;
+                    }
+                }
+                Message::Pong(payload) => pongs.push(payload[0]),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("got ACK {acked} and pongs {pongs:?}"));
+    assert_eq!((acked, pongs), (last, vec![1, 2]));
+
+    // The end of the socket right behind frames is seen, and seen as that.
+    exit.feed(frame(vec![9; 3])).await.expect("write");
+    exit.feed(frame(vec![9; 3])).await.expect("write");
+    exit.send(Message::Close(None)).await.expect("close");
+    timeout(BUDGET, served)
+        .await
+        .expect("the socket task ends")
+        .expect("in good order");
+    server.abort();
+    let snapshot = timeout(BUDGET, handle.snapshot())
+        .await
+        .expect("snapshot within its bound")
+        .expect("relay snapshot");
+    let closure = closure_for(&snapshot, &key, TaskClosureStage::Data);
+    assert_eq!(closure.cause, TaskClosureCause::PeerClosed);
+    let _ = handle.shutdown().await;
+}

@@ -2290,14 +2290,21 @@ async fn m4_47_malformed_frame_still_fences_session() {
     );
 }
 
+/// What the exit heard about one stream.
+#[derive(Debug, Default, PartialEq)]
+struct Replies {
+    ack: u64,
+    window: u64,
+    ends: Vec<(FrameKind, u64)>,
+}
+
 /// Everything that a row of frames may change and someone else can see.
 #[derive(Debug, PartialEq)]
 struct RowOutcome {
     /// What each reader got, in order, with bytes joined: how they are cut
     /// into reads is the only thing that a row may change.
     read: Vec<(Vec<u8>, Option<HttpRead>)>,
-    /// The last ACK, the last credit and the terminal for each stream.
-    replies: Vec<(u64, u64, Vec<(FrameKind, u64)>)>,
+    replies: [Replies; 2],
     credit_owed: Vec<Option<u64>>,
     budget: (usize, usize),
     ended: Option<String>,
@@ -2309,7 +2316,7 @@ async fn row_outcome(frames: &[Vec<u8>], cuts: &[usize], reading: bool) -> RowOu
     let mut f = HttpFixture::new(2).await;
     let mut waiting: Vec<_> = [1, 2].map(|id| reading.then(|| f.read(id))).into();
     let mut read = vec![(Vec::new(), None), (Vec::new(), None)];
-    let mut replies = vec![(0, 0, Vec::new()), (0, 0, Vec::new())];
+    let mut replies = [Replies::default(), Replies::default()];
     let mut rest = frames;
     for &cut in cuts {
         let (row, behind) = rest.split_at(cut);
@@ -2347,7 +2354,7 @@ async fn row_outcome(frames: &[Vec<u8>], cuts: &[usize], reading: bool) -> RowOu
                     }
                     // As `ActorReader` reads a stream that a RESET ended.
                     Ok(HttpRead::Closed) => {
-                        let reset = f.registration(id).peer_reset.borrow().clone();
+                        let reset = *f.registration(id).peer_reset.borrow();
                         read[slot].1 = Some(
                             reset.map_or(HttpRead::Closed, |reset| HttpRead::Reset(reset.reason)),
                         );
@@ -2360,14 +2367,14 @@ async fn row_outcome(frames: &[Vec<u8>], cuts: &[usize], reading: bool) -> RowOu
             let reply = &mut replies[frame.stream_id as usize - 1];
             match frame.kind {
                 FrameKind::Ack => {
-                    assert!(frame.ack >= reply.0, "an ACK never goes back");
-                    reply.0 = frame.ack;
+                    assert!(frame.ack >= reply.ack, "an ACK never goes back");
+                    reply.ack = frame.ack;
                 }
                 FrameKind::WindowUpdate => {
-                    assert!(frame.window >= reply.1, "credit never goes back");
-                    reply.1 = frame.window;
+                    assert!(frame.window >= reply.window, "credit never goes back");
+                    reply.window = frame.window;
                 }
-                kind => reply.2.push((kind, frame.sequence)),
+                kind => reply.ends.push((kind, frame.sequence)),
             }
         }
     }
