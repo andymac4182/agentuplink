@@ -167,6 +167,10 @@ fn rendered() -> String {
             heads: 2,
             stage_microseconds: [11, 22, 33, 44, 55, 66],
         },
+        call_waits: LineTotals {
+            current: 5,
+            outcomes: [71, 72, 73, 74],
+        },
         exit_waits: ExitWaitTotals {
             current: 4,
             outcomes: [51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61],
@@ -228,6 +232,8 @@ fn rendered() -> String {
             maintenance_oldest_confirmed_lease_age_millis: 29_000,
             maintenance_queued: 7,
             maintenance_in_flight: 5,
+            pauses: 2,
+            longest_pause_millis: 41_000,
             renewals_unanswered: 6,
             renewals_answered_late: 2,
         },
@@ -450,6 +456,8 @@ fn m6c24_a_scrape_reports_the_aggregates() {
         "tunnel_relay_actor_maintenance_oldest_confirmed_lease_age_milliseconds 29000",
         "tunnel_relay_actor_maintenance_queued 7",
         "tunnel_relay_actor_maintenance_in_flight 5",
+        "tunnel_relay_actor_pauses_total 2",
+        "tunnel_relay_actor_longest_pause_milliseconds 41000",
         "tunnel_relay_actor_stream_renewals_unanswered_total 6",
         "tunnel_relay_actor_stream_renewals_answered_late_total 2",
     ] {
@@ -582,6 +590,10 @@ fn m0_03_a_relay_without_membership_renders_no_membership_series() {
             heads: 2,
             stage_microseconds: [11, 22, 33, 44, 55, 66],
         },
+        call_waits: LineTotals {
+            current: 5,
+            outcomes: [71, 72, 73, 74],
+        },
         exit_waits: ExitWaitTotals {
             current: 4,
             outcomes: [51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61],
@@ -616,6 +628,8 @@ fn m0_03_a_relay_without_membership_renders_no_membership_series() {
             maintenance_oldest_confirmed_lease_age_millis: 0,
             maintenance_queued: 0,
             maintenance_in_flight: 0,
+            pauses: 0,
+            longest_pause_millis: 0,
             renewals_unanswered: 0,
             renewals_answered_late: 0,
         },
@@ -732,6 +746,11 @@ fn exit_waits_and_rotation_series_are_scraped() {
     let text = rendered();
     for line in [
         "tunnel_relay_exit_wait_current 4",
+        "tunnel_relay_call_wait_current 5",
+        "tunnel_relay_call_wait_total{outcome=\"admitted\"} 71",
+        "tunnel_relay_call_wait_total{outcome=\"timed_out\"} 72",
+        "tunnel_relay_call_wait_total{outcome=\"line_full\"} 73",
+        "tunnel_relay_call_wait_total{outcome=\"caller_left\"} 74",
         "tunnel_relay_exit_wait_total{outcome=\"admitted\"} 51",
         "tunnel_relay_exit_wait_total{outcome=\"timed_out\"} 52",
         "tunnel_relay_exit_wait_total{outcome=\"exit_queue_full\"} 53",

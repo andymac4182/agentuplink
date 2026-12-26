@@ -592,4 +592,4 @@ pub(super) fn try_device_socket_permit(
 
 #[cfg(test)]
 #[path = "device_proof_tests.rs"]
-mod tests;
+pub(super) mod tests;
