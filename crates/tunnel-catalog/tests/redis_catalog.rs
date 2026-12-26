@@ -13,6 +13,8 @@ use tunnel_catalog::{
 };
 use uuid::Uuid;
 
+#[path = "redis_catalog/dates.rs"]
+mod dates;
 #[path = "redis_catalog/exit_groups.rs"]
 mod exit_groups;
 
