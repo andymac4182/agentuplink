@@ -106,6 +106,13 @@ pub fn test_body(capacity: usize) -> (BodyTx, TestBody) {
     (tx, TestBody { rx, exact: None })
 }
 
+/// As [`test_body`], with a length that is declared but not checked.
+pub fn declared_body(capacity: usize, length: u64) -> (BodyTx, TestBody) {
+    let (tx, mut body) = test_body(capacity);
+    body.exact = Some(length);
+    (tx, body)
+}
+
 /// A finished body of the given frames.
 pub fn frames_body(
     frames: Vec<Result<BodyFrame<Bytes>, TestError>>,
