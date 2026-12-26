@@ -167,6 +167,7 @@ async fn hold(kind: Kind, exit: Exit, place: Arc<(Fleet, Vec<u8>, PathBuf)>, mut
         },
         Exit::T3 { token, .. } => {
             let options = ConnectorOptions {
+                sealing: None,
                 token,
                 state_dir: directory.join("machines"),
                 extra_ca_file: Some(directory.join("public-ca.pem")),
