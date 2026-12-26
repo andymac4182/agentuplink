@@ -17,8 +17,8 @@ impl StaticTable {
         }
     }
 
-    pub fn find(field: &HeaderField) -> Option<usize> {
-        match (&field.name[..], &field.value[..]) {
+    pub fn find(name: &[u8], value: &[u8]) -> Option<usize> {
+        match (name, value) {
             (b":authority", b"") => Some(0),
             (b":path", b"/") => Some(1),
             (b"age", b"0") => Some(2),
@@ -352,9 +352,9 @@ mod tests {
     #[test]
     fn find() {
         assert_eq!(
-            StaticTable::find(&HeaderField::new(":method", "GET")),
+            StaticTable::find(b":method", b"GET"),
             Some(17usize)
         );
-        assert_eq!(StaticTable::find(&HeaderField::new("foo", "bar")), None);
+        assert_eq!(StaticTable::find(b"foo", b"bar"), None);
     }
 }

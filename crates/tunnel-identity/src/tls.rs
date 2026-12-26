@@ -126,8 +126,13 @@ impl SanName {
 /// There is intentionally no public constructor.  Consumers obtain this
 /// value from `serve`'s request extension, and the transport
 /// crate creates it only from the peer certificate chain returned by rustls.
+///
+/// A clone is cheap: a relay hands one to every request of a connection.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TlsIdentity {
+pub struct TlsIdentity(Arc<Observed>);
+
+#[derive(Debug, Eq, PartialEq)]
+struct Observed {
     role: CertificateRole,
     spki_sha256: SpkiSha256,
     certificate_serial: String,
@@ -141,13 +146,13 @@ impl TlsIdentity {
     /// Return the role parsed from the URI SAN.
     #[must_use]
     pub fn role(&self) -> &CertificateRole {
-        &self.role
+        &self.0.role
     }
 
     /// Return the SPKI SHA-256 public-key pin.
     #[must_use]
-    pub const fn spki_sha256(&self) -> SpkiSha256 {
-        self.spki_sha256
+    pub fn spki_sha256(&self) -> SpkiSha256 {
+        self.0.spki_sha256
     }
 
     /// Return the leaf certificate serial as lower-case, colon-separated
@@ -158,7 +163,7 @@ impl TlsIdentity {
     /// record by the caller.
     #[must_use]
     pub fn certificate_serial(&self) -> &str {
-        &self.certificate_serial
+        &self.0.certificate_serial
     }
 
     /// Return the leaf certificate's `notBefore` value as Unix seconds.
@@ -167,32 +172,32 @@ impl TlsIdentity {
     /// decision and must still be checked against the authoritative
     /// credential validity window by the caller.
     #[must_use]
-    pub const fn certificate_not_before(&self) -> i64 {
-        self.certificate_not_before
+    pub fn certificate_not_before(&self) -> i64 {
+        self.0.certificate_not_before
     }
 
     /// Return the leaf certificate's `notAfter` value as Unix seconds.
     #[must_use]
-    pub const fn certificate_expires_at(&self) -> i64 {
-        self.certificate_expires_at
+    pub fn certificate_expires_at(&self) -> i64 {
+        self.0.certificate_expires_at
     }
 
     /// Return the RFC 4514-like subject rendering supplied by x509-parser.
     #[must_use]
     pub fn subject(&self) -> &str {
-        &self.subject
+        &self.0.subject
     }
 
     /// Return the parsed SAN values.
     #[must_use]
     pub fn subject_alt_names(&self) -> &[SanName] {
-        &self.subject_alt_names
+        &self.0.subject_alt_names
     }
 
     /// Return the role identifier from the authoritative SAN marker.
     #[must_use]
     pub fn role_id(&self) -> &str {
-        self.role.id()
+        self.0.role.id()
     }
 }
 
@@ -283,7 +288,7 @@ pub fn parse_leaf_identity(chain: &[CertificateDer<'_>]) -> Result<TlsIdentity, 
     let role = role_from_sans(&subject_alt_names)?;
     let spki_sha256 = spki_sha256_from_der(leaf.as_ref())?;
 
-    Ok(TlsIdentity {
+    Ok(TlsIdentity(Arc::new(Observed {
         role,
         spki_sha256,
         certificate_serial: certificate.raw_serial_as_string(),
@@ -291,7 +296,7 @@ pub fn parse_leaf_identity(chain: &[CertificateDer<'_>]) -> Result<TlsIdentity, 
         certificate_expires_at: certificate.validity().not_after.timestamp(),
         subject,
         subject_alt_names,
-    })
+    })))
 }
 
 /// Derive the metadata view of one DER leaf certificate with the same parser
@@ -1422,7 +1427,7 @@ mod tests {
 
     #[test]
     fn identity_exposes_observed_certificate_validity_and_serial() {
-        let identity = TlsIdentity {
+        let identity = TlsIdentity(Arc::new(Observed {
             role: CertificateRole::Peer {
                 id: "relay-01".into(),
             },
@@ -1432,7 +1437,7 @@ mod tests {
             certificate_expires_at: 1_700_100_000,
             subject: "CN=relay-01".into(),
             subject_alt_names: vec![SanName::Uri("urn:agent-tunnel:peer:relay-01".into())],
-        };
+        }));
 
         assert_eq!(identity.certificate_serial(), "01:02:ff");
         assert_eq!(identity.certificate_not_before(), 1_700_000_000);
