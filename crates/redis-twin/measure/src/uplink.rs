@@ -1,5 +1,5 @@
 //! Optional baseline against an external batcher over the same duplex.
-//! Only the successful GET path is timed. Keep the enclosing interface small.
+//! Only successful command paths are timed. Keep the enclosing interface small.
 use crate::duplex::Client;
 use redis::{AsyncConnectionConfig, RedisConnectionInfo, Value, aio::MultiplexedConnection};
 use std::time::Duration;
@@ -24,6 +24,18 @@ fn redis_timeout() -> redis::RedisError {
 pub struct Uplink(batch::BatchedConnection);
 
 impl Uplink {
+    pub(crate) async fn array(&self, args: &[Vec<u8>]) -> Vec<Value> {
+        let mut connection = self.sender();
+        let mut cmd = redis::cmd(std::str::from_utf8(&args[0]).unwrap());
+        for arg in &args[1..] {
+            cmd.arg(arg);
+        }
+        let Value::Array(rows) = cmd.query_async(&mut connection).await.unwrap() else {
+            panic!("missing array")
+        };
+        rows
+    }
+
     fn sender(&self) -> batch::BatchedConnection {
         let mut connection = self.0.clone();
         connection.send_before(Instant::now() + REDIS_OPERATION_TIMEOUT);

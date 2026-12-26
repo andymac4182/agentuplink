@@ -32,8 +32,29 @@ pub(crate) struct Reservation {
     amount: u64,
 }
 
+impl Reservation {
+    // The single driver stages a batch synchronously. Hand back its count and
+    // byte credit together when the batch ends. Failed commits, lookahead and
+    // queued cancellations keep their normal per-request drop semantics.
+    pub fn accumulate(mut self, group: &mut Option<Self>) {
+        match group {
+            Some(batch) => {
+                debug_assert!(Arc::ptr_eq(&batch.owner, &self.owner));
+                // The sum never exceeds the currently reserved credit. The
+                // configured byte ceiling therefore precludes a carry.
+                batch.amount += self.amount;
+                self.amount = 0;
+            }
+            None => *group = Some(self),
+        }
+    }
+}
+
 impl Drop for Reservation {
     fn drop(&mut self) {
+        if self.amount == 0 {
+            return;
+        }
         let before = self.owner.used.fetch_sub(self.amount, Ordering::AcqRel);
         if before & WAITING != 0 {
             self.owner.released.notify_one();
@@ -70,11 +91,14 @@ impl Capacity {
         self.released.notify_one();
     }
 
-    pub async fn reserve(
+    // Ordinary calls do not construct the semaphore, notification or
+    // timeout futures. Both paths check the same limits and FIFO turn.
+    #[inline]
+    pub fn try_reserve(
         self: &Arc<Self>,
         n: usize,
         deadline: Instant,
-    ) -> Result<Reservation, Error> {
+    ) -> Result<Option<Reservation>, Error> {
         let n = n as u64;
         if n == 0 || n > self.bytes || Instant::now() >= deadline {
             return Err(Error::NotDispatched);
@@ -83,12 +107,24 @@ impl Capacity {
         // wait-list lock on the ordinary path. Handoff to another waiter keeps
         // the count at zero until all older waiters have had a turn.
         if self.turn.available_permits() != 0 && self.claim(n, false)? {
-            return Ok(Reservation {
+            return Ok(Some(Reservation {
                 owner: self.clone(),
                 amount: ITEM + n,
-            });
+            }));
         }
-        timeout_at(deadline, self.wait(n, deadline))
+        Ok(None)
+    }
+
+    #[cold]
+    pub async fn reserve(
+        self: &Arc<Self>,
+        n: usize,
+        deadline: Instant,
+    ) -> Result<Reservation, Error> {
+        if let Some(credit) = self.try_reserve(n, deadline)? {
+            return Ok(credit);
+        }
+        timeout_at(deadline, self.wait(n as u64, deadline))
             .await
             .unwrap_or(Err(Error::NotDispatched))
     }
@@ -154,6 +190,29 @@ impl Capacity {
 mod tests {
     use super::*;
     use std::{future::poll_fn, pin::Pin, task::Poll, time::Duration};
+
+    #[tokio::test(start_paused = true)]
+    async fn one_return_releases_all_bytes_and_waiting_counts() {
+        let gate = Capacity::new(3, 19);
+        let mut group = None;
+        let keep = gate.reserve(3, deadline()).await.unwrap();
+        gate.reserve(4, deadline())
+            .await
+            .unwrap()
+            .accumulate(&mut group);
+        gate.reserve(12, deadline())
+            .await
+            .unwrap()
+            .accumulate(&mut group);
+        assert_eq!(gate.occupied(), (3, 19));
+        let mut waiter = Box::pin(gate.reserve(16, deadline()));
+        pending(waiter.as_mut()).await;
+        drop(group);
+        let claim = waiter.await.unwrap();
+        assert_eq!(gate.occupied(), (2, 19));
+        drop((claim, keep));
+        assert_eq!(gate.occupied(), (0, 0));
+    }
 
     fn deadline() -> Instant {
         Instant::now() + Duration::from_secs(10)
@@ -256,5 +315,27 @@ mod tests {
             result.unwrap();
         }
         assert_eq!(gate.occupied(), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn immediate_claim_respects_clock_close_and_an_older_large_waiter() {
+        let gate = Capacity::new(2, 12);
+        let held = gate.try_reserve(4, deadline()).unwrap().unwrap();
+        assert!(matches!(
+            gate.try_reserve(1, Instant::now()),
+            Err(Error::NotDispatched)
+        ));
+        let mut head = Box::pin(gate.reserve(12, deadline()));
+        pending(head.as_mut()).await;
+        assert!(gate.try_reserve(1, deadline()).unwrap().is_none());
+        drop(head);
+        assert!(gate.try_reserve(8, deadline()).unwrap().is_some());
+        drop(held);
+        assert_eq!(gate.occupied(), (0, 0));
+        gate.close();
+        assert!(matches!(
+            gate.try_reserve(1, deadline()),
+            Err(Error::NotDispatched)
+        ));
     }
 }

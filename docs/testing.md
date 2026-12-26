@@ -86,6 +86,73 @@ through HTTP/2 over TCP. The last gate requires three real five-minute
 rotations on each of the two MASQUE carriers while checking echo responses
 and socket counts. Run the WebSocket M2 suite separately.
 
+## TCP slow-start checks
+
+`tunnel-tcp-start` is the crate behind the opt-in `until-loss` start of long
+TCP device links (M6-C846). The relay's device listener and the exit's
+WebSocket and HTTP/2 MASQUE dials wrap their sockets with it. Its rules, its reply parser and its stream are tested on every system:
+
+```sh
+cargo test --locked -p tunnel-tcp-start
+```
+
+On Linux the same command also uses real sockets and the real kernel, as an
+ordinary user. It prints `NOT TESTED` with `--nocapture` where the system has
+no BBR or no IPv6. The tests in `tests/packets.rs` are ignored, because each
+needs its own network. Build them first, then run each in a new network
+namespace. Only `ip` and `tc` need `NET_ADMIN`; run the test itself as an
+ordinary user, for example with `setpriv --reuid 65534 --regid 65534
+--clear-groups`.
+
+```sh
+ip link set lo mtu 1500
+tc qdisc add dev lo root netem delay 30ms limit 1000000 loss 0.1%
+<packets test binary> --ignored --exact --nocapture a_forced_loss_returns_to_cubic
+```
+
+| Test | `netem` settings |
+| --- | --- |
+| `a_forced_loss_returns_to_cubic` | `delay 30ms limit 1000000 loss 0.1%`, and again with `delay 30ms rate 100mbit limit 200`, where the sender's own queue drops packets |
+| `a_loss_that_the_kernel_takes_back_keeps_reno` | `delay 30ms limit 1000000 reorder 100% gap 3000` |
+| `a_clean_link_keeps_reno_until_lookups_are_blocked` | `delay 30ms limit 1000000` |
+| `a_nearer_link_stays_on_cubic` | `delay 10ms limit 1000000` |
+| `blocked_netlink_keeps_the_feature_off` | none; a seccomp profile must refuse `socket` with family 16 |
+
+The tests with `tcp_start_` in their names cover the wiring in
+`tunnel-exit-node` (with `masque`), `tunnel-transport` and `tunnel-relay`:
+
+- `tcp_start_opt_in_...`: each device socket gets one decision, over a direct
+  WebSocket, through a proxy and over HTTP/2 MASQUE, and at the relay's
+  listener. A consumer socket and a refused connection get none. Run them on a
+  loopback with `delay 40ms` and `--nocapture` to see `reno`, or `delay 10ms`
+  to see `short_rtt`.
+- `tcp_start_default_...`: the same connections with the default setting.
+
+To prove that the default makes no extra system call, run the built test
+binaries in a container with this seccomp profile. It kills the process at the
+first read or change of `TCP_CONGESTION` and at the first `sock_diag` socket.
+The default tests must pass, and each opt-in test must die with status 159:
+
+```json
+{"defaultAction": "SCMP_ACT_ALLOW", "syscalls": [
+  {"names": ["setsockopt", "getsockopt"], "action": "SCMP_ACT_KILL_PROCESS",
+   "args": [{"index": 1, "value": 6, "op": "SCMP_CMP_EQ"},
+            {"index": 2, "value": 13, "op": "SCMP_CMP_EQ"}]},
+  {"names": ["socket"], "action": "SCMP_ACT_KILL_PROCESS",
+   "args": [{"index": 0, "value": 16, "op": "SCMP_CMP_EQ"},
+            {"index": 2, "value": 4, "op": "SCMP_CMP_EQ"}]}]}
+```
+
+To compare the setting with the default on delayed, limited and lossy links, use
+the [`slow-start` trials](http-load.md#compare-the-tcp-slow-start-setting).
+
+Measure one lookup with
+`TCP_START_SOCKETS=30000 cargo test --release --locked -p tunnel-tcp-start --lib measure -- --ignored --nocapture`.
+That opens 60,000 sockets, so raise the descriptor limit first. In a Linux VM
+on an Apple M1 Pro one lookup had a median of 3.2 to 3.3 µs and a mean of
+3.5 to 4.7 µs, with and without those sockets. The limit of 2,000 samples a second
+is then about 1% of one CPU.
+
 ## Repeatable M7 harness commands
 
 Build the workspace binaries with `cargo build --workspace --locked` before

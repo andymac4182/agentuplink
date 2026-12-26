@@ -111,12 +111,16 @@ impl Records {
         let active_key = self.active_key(new.environment_id, &new.key_thumbprint);
         let mailbox_key = self.mailbox_key(&new.address_digest);
         for _ in 0..ATTEMPTS {
-            let active = self.load::<Pointer>(&active_key, "host key").await?;
-            let mut loaded = self.mailbox(&new.address_digest).await?;
-            let mut mailbox = loaded.value.take().unwrap_or_default();
+            let (active, loaded) = self
+                .load_pair::<Pointer, Mailbox>(
+                    (&active_key, "host key"),
+                    (&mailbox_key, "host request"),
+                )
+                .await?;
+            let mut mailbox = loaded.value.unwrap_or_default();
             let mut batch = Batch::default();
-            batch.unchanged(&active_key, &active);
-            batch.unchanged(&mailbox_key, &loaded);
+            batch.unchanged_raw(&active_key, active.raw);
+            batch.unchanged_raw(&mailbox_key, loaded.raw);
 
             let same_key = |request: &HostRequest| {
                 request.environment_id == new.environment_id
@@ -130,7 +134,7 @@ impl Records {
             {
                 current.last_seen_at = now;
                 let reused = current.clone();
-                batch.set_for(&mailbox_key, &encode(&mailbox)?, KEPT_SECONDS);
+                batch.set_for_owned(&mailbox_key, encode(&mailbox)?, KEPT_SECONDS);
                 if self.commit(batch).await? {
                     return Ok(CreateOutcome::Request(Box::new(reused)));
                 }
@@ -164,12 +168,12 @@ impl Records {
             {
                 let other_key = self.mailbox_key(&pointer.address_digest);
                 let other = self.mailbox(&pointer.address_digest).await?;
-                batch.unchanged(&other_key, &other);
+                batch.unchanged_raw(&other_key, other.raw);
                 if let Some(mut other) = other.value {
                     for request in other.requests.iter_mut().filter(|r| same_key(r)) {
                         decide(request, HostRequestStatus::Cancelled, now);
                     }
-                    batch.set_for(&other_key, &encode(&other)?, KEPT_SECONDS);
+                    batch.set_for_owned(&other_key, encode(&other)?, KEPT_SECONDS);
                 }
             }
             make_room(&mut mailbox, &new.network_digest, now);
@@ -195,9 +199,9 @@ impl Records {
                 address_digest: new.address_digest.clone(),
                 request_id: new.request_id.clone(),
             })?;
-            batch.set_for(&mailbox_key, &encode(&mailbox)?, KEPT_SECONDS);
+            batch.set_for_owned(&mailbox_key, encode(&mailbox)?, KEPT_SECONDS);
             batch.set_for(&self.request_key(&new.request_id), &pointer, KEPT_SECONDS);
-            batch.set_for(&active_key, &pointer, KEPT_SECONDS);
+            batch.set_for_owned(&active_key, pointer, KEPT_SECONDS);
             if self.commit(batch).await? {
                 return Ok(CreateOutcome::Request(Box::new(request)));
             }
@@ -258,8 +262,8 @@ impl Records {
         };
         let key = self.mailbox_key(&pointer.address_digest);
         for _ in 0..ATTEMPTS {
-            let mut loaded = self.mailbox(&pointer.address_digest).await?;
-            let mut mailbox = loaded.value.take().unwrap_or_default();
+            let loaded = self.mailbox(&pointer.address_digest).await?;
+            let mut mailbox = loaded.value.unwrap_or_default();
             let Some(request) = mailbox
                 .requests
                 .iter_mut()
@@ -272,8 +276,8 @@ impl Records {
             }
             let moved = request.clone();
             let mut batch = Batch::default();
-            batch.unchanged(&key, &loaded);
-            batch.set_for(&key, &encode(&mailbox)?, KEPT_SECONDS);
+            batch.unchanged_raw(&key, loaded.raw);
+            batch.set_for_owned(&key, encode(&mailbox)?, KEPT_SECONDS);
             if self.commit(batch).await? {
                 return Ok(TransitionOutcome::Moved(Box::new(moved)));
             }

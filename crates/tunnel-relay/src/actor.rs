@@ -25077,6 +25077,8 @@ pub struct RunningRelay {
     /// A single relay's Redis authority state (M6-C67) and the clock-offset
     /// state (M7-C175), for the private metrics listener.
     readiness: crate::health::ReadinessChecks,
+    /// The device listener's `device_tcp_slow_start` counters, for the same.
+    device_tcp_start: tunnel_tcp_start::TcpStart,
     /// The consumer listener's address.  Unspecified (`0.0.0.0:0`) for an
     /// embedded relay, which opens no public listener.
     pub consumer_addr: std::net::SocketAddr,
@@ -25401,6 +25403,7 @@ impl RunningRelay {
             self.handle.clone(),
             self.peer_runtime.clone(),
             self.readiness.clone(),
+            self.device_tcp_start.clone(),
         )
     }
 
@@ -26134,6 +26137,7 @@ impl Relay {
             device_key_proof,
         )?;
         let stop_accepting = CancellationToken::new();
+        let device_tcp_start = listener_options.device.tcp_start.clone();
         let (consumer_task, device_task, embedded) = match listeners {
             PublicListeners::Sockets {
                 consumer_listener,
@@ -26273,6 +26277,7 @@ impl Relay {
             peer_planned_cancel,
             peer_stop,
             readiness,
+            device_tcp_start,
             consumer_addr,
             device_addr,
             embedded,

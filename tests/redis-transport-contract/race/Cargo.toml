@@ -1,0 +1,29 @@
+[package]
+name = "redis-contract-race"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[workspace]
+
+[dependencies]
+bytes = "=1.12.2"
+redis = { version = "=1.8.5", default-features = false, features = ["tokio-comp"] }
+redis-transport = { path = "../../../crates/redis-transport" }
+redis-twin = { path = "../../../crates/redis-twin" }
+tokio = { version = "=1.54.2", features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+
+[[bin]]
+name = "redis-contract-race"
+path = "src/main.rs"
+
+[dev-dependencies]
+tokio = { version = "=1.54.2", features = ["test-util"] }
