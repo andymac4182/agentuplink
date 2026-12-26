@@ -526,6 +526,8 @@ What to expect:
 
 ### Leave answers compressed for callers that read zstd
 
+> **Do not merge or switch on in this form (M6-C950).** The relay passes one zstd frame for each piece. Some decoders stop after the first frame without an error, among them the one in Node 22, so a caller can take the beginning of an answer for all of it. An answer has to reach the caller as one frame.
+
 `http_body_zstd_to_callers = true` at the top level of the relay configuration is off by default. With it, a caller whose `Accept-Encoding` names `zstd` gets an answer's compressed pieces as they came from the exit, with `Content-Encoding: zstd`. The relay no longer expands them, and the answer is as small to the caller as it was in the tunnel. It needs a restart, and only the relay that the caller reaches has to have it.
 
 - **Which answers:** a `200` that the tunnel may compress and that has no `Content-Encoding` of its own. So everything above that stays plain in the tunnel stays plain here too. So do `HEAD`, `206`, `304` and every other status, event streams, `Cache-Control: no-transform`, and answers with a digest or a signature of their bytes.
