@@ -61,7 +61,8 @@ use tunnel_protocol::{ResultDetail, reset_reason};
 
 use tunnel_http_forward::proxy;
 
-use super::exit_node_group::{Choice, Selection};
+use super::exit_load::{Behind, CallWatch};
+use super::exit_node_group::{Choice, Prefetched, Selection};
 use super::exit_wait::{ExitWait, Target, WaitOutcome};
 use super::waiting::WaitRefusal;
 use super::*;
@@ -2539,6 +2540,27 @@ pub(crate) async fn http_proxy_route(State(state): State<HttpState>, request: Re
     http_forward_route_inner(state, request, PublicForwardTarget::HttpProxy).await
 }
 
+/// Forward one call and tell its exit's counts, where calls are counted, how
+/// it was answered.
+async fn http_forward_route_inner(
+    state: HttpState,
+    request: Request,
+    target: PublicForwardTarget,
+) -> Response {
+    let mut watch = None;
+    let response = forward_call(state, request, target, &mut watch).await;
+    if let Some(watch) = watch {
+        watch.answered(failed(response.status().as_u16()));
+    }
+    response
+}
+
+/// Whether an answer says that its exit, or the service behind it, had better
+/// not get the next call.
+fn failed(status: u16) -> bool {
+    status == 429 || (500..600).contains(&status)
+}
+
 /// One authenticated call and the exact device and service it names.
 struct ForwardTarget<'a> {
     exports: &'a HttpForwardExports,
@@ -2716,6 +2738,7 @@ async fn wait_for_exit(
     relay_permit: OwnedSemaphorePermit,
     tenant: Uuid,
     device: Uuid,
+    service: Uuid,
 ) -> Result<Waited, Response> {
     drop(relay_permit);
     let mut wait = ExitWait::begin(
@@ -2729,7 +2752,7 @@ async fn wait_for_exit(
     );
     let selection = state
         .scoped_admission
-        .wait(tenant, vec![device], None, wait.deadline())
+        .wait(tenant, vec![device], service, None, wait.deadline())
         .await
         .map_err(|refusal| wait_refused(&mut wait, refusal))?;
     wait.slot();
@@ -2760,7 +2783,13 @@ async fn wait_for_group(
     loop {
         let selection = state
             .scoped_admission
-            .wait(scope.tenant, exits, Some(scope), wait.deadline())
+            .wait(
+                scope.tenant,
+                exits,
+                scope.service,
+                Some(scope),
+                wait.deadline(),
+            )
             .await
             .map_err(|refusal| wait_refused(&mut wait, refusal))?;
         wait.slot();
@@ -3031,10 +3060,11 @@ async fn owner_route(
     Ok(Some((peer, route)))
 }
 
-async fn http_forward_route_inner(
+async fn forward_call(
     state: HttpState,
     mut request: Request,
     target: PublicForwardTarget,
+    watch: &mut Option<Arc<CallWatch>>,
 ) -> Response {
     let mut stage_start = matches!(&target, PublicForwardTarget::HttpProxy).then(Instant::now);
     if let Some(response) = cluster_unready_response(&state) {
@@ -3076,7 +3106,7 @@ async fn http_forward_route_inner(
     };
     // Parse the selector once. Keep malformed-target errors behind the
     // bearer challenge. Only a scoped and verified request can combine the
-    // identity and selection reads, and a group's only on a local-only relay.
+    // identity and selection reads.
     let proxy = if let Some(addressed) = &addressed {
         addressed_target(addressed, request.version(), request.uri())
             .ok()
@@ -3110,52 +3140,51 @@ async fn http_forward_route_inner(
     };
     let mut group_budget = None;
     let read_start = crate::routing::AuthorityReadStart::here();
-    let authentication =
-        match (&proxy, pinned_target) {
-            (_, Some((device_id, service_id))) => {
-                let query = tunnel_catalog::ServiceQuery::Device {
-                    device_id,
-                    service_id,
-                    operation: crate::HTTP_FORWARD_OPERATION,
-                    owner: state.peer.is_some(),
-                };
-                oidc.authenticate_for_service(&**catalog, &authorization, None, query)
-                    .await
-            }
-            (
-                Some((
-                    HttpProxyTarget {
-                        selector: HttpProxySelector::Group(group),
-                        service_id,
-                        ..
-                    },
-                    workload,
-                )),
-                None,
-            ) if state.peer.is_none() => {
-                let budget =
-                    super::exit_node_group::SelectionBudget::new(state.limits.operation_timeout);
-                group_budget = Some(budget);
-                let caps = super::exit_node_group::group_capabilities(*group);
-                let query = tunnel_catalog::ServiceQuery::Group(
-                    super::exit_node_group::group_query(*service_id, *group, *workload, &caps),
-                );
-                let verify = oidc.authenticate_for_service(&**catalog, &authorization, None, query);
-                match budget.run(verify).await {
-                    Ok(auth) => auth,
-                    Err(response) => return response,
-                }
-            }
-            _ => oidc
-                .authenticate_for_scope(
-                    &**catalog,
-                    &authorization,
-                    None,
-                    crate::HTTP_FORWARD_OPERATION,
-                )
+    let authentication = match (&proxy, pinned_target) {
+        (_, Some((device_id, service_id))) => {
+            let query = tunnel_catalog::ServiceQuery::Device {
+                device_id,
+                service_id,
+                operation: crate::HTTP_FORWARD_OPERATION,
+                owner: state.peer.is_some(),
+            };
+            oidc.authenticate_for_service(&**catalog, &authorization, None, query)
                 .await
-                .map(|v| (v, None)),
-        };
+        }
+        (
+            Some((
+                HttpProxyTarget {
+                    selector: HttpProxySelector::Group(group),
+                    service_id,
+                    ..
+                },
+                _,
+            )),
+            None,
+        ) => {
+            let budget =
+                super::exit_node_group::SelectionBudget::new(state.limits.operation_timeout);
+            group_budget = Some(budget);
+            let query = tunnel_catalog::ServiceQuery::Group(super::exit_node_group::group_query(
+                *service_id,
+                *group,
+            ));
+            let verify = oidc.authenticate_for_service(&**catalog, &authorization, None, query);
+            match budget.run(verify).await {
+                Ok(auth) => auth,
+                Err(response) => return response,
+            }
+        }
+        _ => oidc
+            .authenticate_for_scope(
+                &**catalog,
+                &authorization,
+                None,
+                crate::HTTP_FORWARD_OPERATION,
+            )
+            .await
+            .map(|v| (v, None)),
+    };
     let (validated, read) = match authentication {
         Ok(value) => value,
         Err(error) => {
@@ -3177,25 +3206,22 @@ async fn http_forward_route_inner(
             return response;
         }
     };
-    let (pinned, candidates) = match (proxy.as_ref().map(|(t, _)| t.selector), group_budget, read) {
-        (_, _, None) => (None, None),
-        (
-            Some(HttpProxySelector::Group(_)),
-            Some(budget),
-            Some(tunnel_catalog::ServiceRead::Group(snapshot)),
-        ) => (None, Some((budget, snapshot))),
-        (_, None, Some(tunnel_catalog::ServiceRead::Device(snapshot)))
-            if pinned_target.is_some() =>
-        {
-            (Some(snapshot), None)
+    let (mut pinned, group_read) = match read {
+        None => (None, None),
+        Some(tunnel_catalog::ServiceRead::Group(read)) if group_budget.is_some() => {
+            (None, Some((read, read_start)))
         }
-        _ => return failure_outcome("AUTHORIZATION_UNAVAILABLE", "not_dispatched"),
+        Some(tunnel_catalog::ServiceRead::Device(read)) if pinned_target.is_some() => {
+            (Some(read), None)
+        }
+        Some(_) => return failure_outcome("AUTHORIZATION_UNAVAILABLE", "not_dispatched"),
     };
-    // Read with the grant and used only once that grant is judged below.
-    let mut owner_read = pinned
-        .as_ref()
-        .and_then(|read| read.owner.clone())
-        .map(|owner| (owner, read_start));
+    // The time to choose began with the read of the caller, also when that
+    // read brought no group.
+    let mut prefetched = group_budget.map(|budget| Prefetched {
+        budget,
+        read: group_read,
+    });
     let identity_us = proxy_stage_us(&mut stage_start);
     let bearer_token = match &addressed {
         Some(addressed) => addressed.bearer.to_string(),
@@ -3229,10 +3255,10 @@ async fn http_forward_route_inner(
                         target.service_id,
                         workload,
                         None,
-                        candidates,
+                        prefetched.take(),
                     )
                     .await;
-                    let selection = match choice {
+                    let mut selection = match choice {
                         Ok(Choice::Selected(selection)) => selection,
                         // The exact service and grant are read after this wait.
                         Ok(Choice::Full { scope, exits }) => {
@@ -3249,6 +3275,7 @@ async fn http_forward_route_inner(
                         }
                         Err(response) => return response,
                     };
+                    pinned = selection.read.take();
                     (selection.device, Some((group_id, selection.permit)))
                 }
             };
@@ -3281,6 +3308,11 @@ async fn http_forward_route_inner(
         websocket,
         addressed: addressed.is_some(),
     };
+    // Read with the grant and used only once that grant is judged.
+    let mut owner_read = pinned
+        .as_mut()
+        .and_then(|read| read.owner.take())
+        .map(|owner| (owner, read_start));
     let mut authorized = match authorize_forward(&state, &target, pinned).await {
         Ok(value) => value,
         Err(response) => {
@@ -3297,12 +3329,17 @@ async fn http_forward_route_inner(
             let tenant = authorized.grant.tenant_id;
             match state
                 .scoped_admission
-                .try_acquire(OwnerScope::new(tenant, device_id))
+                .try_call(Behind {
+                    exit: OwnerScope::new(tenant, device_id),
+                    service: authorized.service_id,
+                })
                 .await
             {
                 Some(permit) => permit,
                 None if proxy_path.is_some() => {
-                    let waited = wait_for_exit(&state, permit, tenant, device_id).await;
+                    let waited =
+                        wait_for_exit(&state, permit, tenant, device_id, authorized.service_id)
+                            .await;
                     let Waited {
                         permit: relay,
                         selection,
@@ -3339,6 +3376,12 @@ async fn http_forward_route_inner(
     // runs it more than once. The loop can end before a remote owner has
     // answered. Its refusal then comes further down.
     let (prepared, registration, opening) = loop {
+        // A call that moved to another exit leaves a refusal behind.
+        if let Some(left) = std::mem::replace(watch, scope_permit.watch.clone())
+            && !watch.as_ref().is_some_and(|now| Arc::ptr_eq(now, &left))
+        {
+            left.answered(true);
+        }
         let spare = (wait.is_some() || state.peer.is_some()).then(|| parts.clone());
         let (prepared, grant) =
             match prepare_forward(&state, &target, proxy_path.as_deref(), parts, authorized) {
@@ -3408,6 +3451,7 @@ async fn http_forward_route_inner(
                     } else {
                         RequestStart::AtOnce
                     },
+                    watch.as_ref(),
                 )
                 .await
             }
@@ -3712,6 +3756,7 @@ async fn forward_remote(
                 request_id: request_id.clone(),
                 body_zstd: body_zstd.clone(),
                 tell,
+                watch: slot.watch.clone(),
             }));
             let recv = OwnerRecv {
                 recv,
@@ -4134,6 +4179,14 @@ struct PendingAnswer {
     /// Told before any response bytes are read.
     body_zstd: BodyZstdAnswer,
     tell: tokio::sync::oneshot::Sender<Option<EarlyRefusal>>,
+    watch: Option<Arc<CallWatch>>,
+}
+
+/// Keep what an owner says of its exit, where calls are counted.
+fn hear_exit(watch: Option<&Arc<CallWatch>>, accepted: &http::Response<()>) {
+    if let (Some(watch), Some(told)) = (watch, accepted.extensions().get()) {
+        watch.hear(*told);
+    }
 }
 
 /// Whether an ingress hop's owner has admitted the request.
@@ -4192,6 +4245,7 @@ impl PeerRecvHalf for OwnerRecv {
         let (next, unanswered) = match head {
             Ok(None) => (OwnerAnswer::GivenUp, None),
             Ok(Some(Ok(response))) => {
+                hear_exit(pending.watch.as_ref(), &response);
                 open_retry::tell_body_zstd(
                     &pending.handle,
                     pending.asked_body_zstd,
@@ -4348,6 +4402,7 @@ pub(crate) async fn handle_peer_http_stream(
     consumer_expires_at: chrono::DateTime<Utc>,
     fault: &PeerFaultObserver,
     export: Option<HttpForwardExport>,
+    watch_exit: Option<Arc<CallWatch>>,
 ) -> Result<(), PeerRuntimeError> {
     let Some(export) = export else {
         tracing::debug!(phase = "http_forward_owner_without_profile");
@@ -4452,7 +4507,10 @@ pub(crate) async fn handle_peer_http_stream(
         admission_context.clone(),
     );
     let (mut send, recv) = request.split();
-    if let Err(error) = send.accept_http_stream(body_zstd).await {
+    if let Err(error) = send
+        .accept_http_stream(body_zstd, watch_exit.as_ref().map(|watch| watch.tell()))
+        .await
+    {
         let _ = handle
             .close_echo_stream_with_cause(key, stream_id, operation_id, None)
             .await;
@@ -4505,6 +4563,7 @@ pub(crate) async fn handle_peer_http_stream(
         Arc::clone(&verdict),
         up_tx.clone(),
     )
+    .with_watch(watch_exit)
     .with_body_zstd(body_zstd);
     let up_in = tokio::spawn(pump_inbound_shared(hop_reader, up_tx));
     let up_out = tokio::spawn(pump_outbound(
