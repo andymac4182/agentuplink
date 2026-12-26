@@ -167,16 +167,26 @@ runs, on December 27, 2026:
 
 | Processors, exits | Calls a second | Before (µs) | Now (µs) | Slowest 1% before (ms) | Now (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 1, WebSocket | 500 | 1,052 | 869 | 4.7 | 3.8 |
-| 1, WebSocket | as many as it can | 386 (2,556 a second) | 352 (2,788) | 41.7 | 34.3 |
-| 2, WebSocket | 500 | 1,742 | 1,301 | 5.7 | 5.2 |
-| 2, WebSocket | as many as it can | 613 (3,068 a second) | 623 (2,910) | 34.2 | 36.3 |
-| 2, all four kinds | 500 | 1,823 | 1,350 | 4.9 | 5.6 |
-| 2, all four kinds | as many as it can | 688 (2,794 a second) | 643 (2,857) | 36.3 | 36.5 |
+| 1, WebSocket | 500 | 692 | 631 | 3.2 | 2.9 |
+| 1, WebSocket | as many as it can | 275 (3,540 a second) | 257 (3,772) | 32.0 | 33.1 |
+| 2, WebSocket | 500 | 1,257 | 933 | 3.5 | 3.7 |
+| 2, WebSocket | as many as it can | 398 (4,790 a second) | 387 (4,636) | 19.9 | 24.3 |
+| 2, all four kinds | 500 | 1,411 | 1,045 | 4.1 | 3.6 |
+| 2, all four kinds | as many as it can | 517 (3,688 a second) | 463 (3,932) | 27.7 | 25.2 |
 
-At full load on two processors the differences are within what one run differs
-from the next.
+While 1,500 exits joined at 1,000 a second on one processor, the slowest 1% of
+200 other calls a second took, in two runs each:
 
+| Exits that join | Before (ms) | Now (ms) | With handshakes on threads of their own (ms) |
+| --- | ---: | ---: | ---: |
+| HTTP/3 | 1,708 and 1,843 | 60 and 71 | 1,163 to 1,503 |
+| WebSocket | 500 and 500 | 538 and 509 | 764 to 2,096 |
+
+So handshakes have no threads of their own. There they run as fast as the
+system lets them, and what a join needs after its handshake piles up in front
+of the calls.
+
+@@CRASH@@
 ### What one join costs
 
 Processor time for one exit that joins, in milliseconds, on the machine above on December 26, 2026.
