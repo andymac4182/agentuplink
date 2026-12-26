@@ -237,3 +237,20 @@ JSON: `slowest_second` is the least number of answers in a whole second, and
 `back_seconds` says when each part of the exits was back. 20,000 exits need
 16 GB of memory and 20,000 open files for a process. `--drop` ends one
 process with all its exits at once and checks the others.
+
+A crash has a pass mark. This run fails unless each of 10,000 exits has
+answered a call 30 s after the relay was killed, and takes about 90 s. It fits
+a computer with four cores and 16 GB that holds the relay and the exits:
+
+```sh
+scripts/relay-fleet.py --ws 1250 --h2 1250 --h3 5500 --t3 2000 --rate 700 \
+  --per-process 2750 --idle 6 --restart kill --restart-seconds 45 --within 30 \
+  --settings "$(cat fleet.toml)"
+```
+
+`answered_seconds` says when each part had answered, which is later than
+`back_seconds`: a connected exit may not answer yet. `--idle 6` lets every
+session last 5 s first: one that ends sooner counts as a failure, and the exit
+waits longer after the crash than it would in real use. `--crashes 4` kills the
+relay four times, 3 s apart, and counts from the last. The file `last-*.jsonl`
+in the log directory holds the last failure of each exit.
