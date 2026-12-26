@@ -30,6 +30,7 @@ pub mod peer_readiness;
 pub(crate) mod peer_runtime_probe_tests;
 
 use axum::http::{Request, Response, StatusCode};
+use bytes::Bytes;
 use chrono::{DateTime, TimeZone, Utc};
 use futures_util::stream::{self, StreamExt};
 use tokio::{
@@ -45,15 +46,15 @@ use tunnel_cluster::{
     },
     membership::VerifiedPeerBinding,
     peer_frame::{
-        ConnectionBudget, PeerFrameError, PeerRecord, PeerRecordDecoder, PeerRecordKind,
-        StreamBudget, TotalBytes,
+        ConnectionBudget, EncodedRecord, PeerFrameError, PeerRecord, PeerRecordDecoder,
+        PeerRecordKind, StreamBudget, TotalBytes,
     },
 };
 use tunnel_transport::{
     PeerClient, PeerClientRecv, PeerClientSend, PeerClientStream, PeerDestination,
-    PeerHandlerFuture, PeerOpenProgress, PeerRequestHandler, PeerRequestPolicy, PeerServerRecv,
-    PeerServerSend, PeerServerStream, PeerSilence, PeerTransportError, PeerTransportOpenStage,
-    TlsIdentity,
+    PeerHandlerFuture, PeerOpenProgress, PeerRequestHandler, PeerRequestPolicy, PeerSendBody,
+    PeerServerRecv, PeerServerSend, PeerServerStream, PeerSilence, PeerTransportError,
+    PeerTransportOpenStage, TlsIdentity,
 };
 use uuid::Uuid;
 
@@ -80,10 +81,7 @@ impl PeerBindingProvider for crate::MembershipRuntime {
     ) -> PeerBindingFuture<'a> {
         Box::pin(async move {
             let membership = self
-                .snapshot()
-                .memberships
-                .into_iter()
-                .find(|membership| membership.node_id == node_id)
+                .membership_snapshot_of(node_id)
                 .ok_or_else(|| PeerRuntimeError::Membership("peer is not trusted".to_owned()))?;
             for spki in membership.spki_sha256 {
                 let identity = crate::membership_runtime::PeerIdentity::new(node_id, boot_id, spki);
@@ -1318,6 +1316,12 @@ async fn look_for_departure(
     tokio::time::sleep(DEPARTURE_LOOK_PAUSES[3]).await;
 }
 
+/// An owner read by the caller, and when that read was started.
+pub(crate) type OwnerReadAt = (
+    tunnel_catalog::OwnerRead,
+    crate::routing::AuthorityReadStart,
+);
+
 impl PeerRuntime {
     async fn withdraw_route(
         &self,
@@ -2105,17 +2109,28 @@ impl PeerRuntime {
     /// that the device is here for seconds after it went to another relay, so
     /// `held` is asked first.  What it finds out is remembered for the
     /// requests that wait for the device ([`Self::whereabouts`]).
+    ///
+    /// `known` is an owner that the caller has just read together with its
+    /// grant.  It takes the place of the first resolution and counts as what
+    /// it is, a read.
     pub(crate) async fn locate<F>(
         &self,
         scope: OwnerScope,
+        known: Option<OwnerReadAt>,
         held: impl Fn(tunnel_catalog::OwnerToken) -> F,
     ) -> Result<OwnerRoute, PeerRuntimeError>
     where
         F: Future<Output = Custody>,
     {
-        let mut asked = std::time::Instant::now();
-        let mut route = self.resolve(scope, Utc::now()).await;
-        for read in [false, true] {
+        let first_is_read = known.is_some();
+        let (mut asked, mut route) = match known {
+            Some((owner, since)) => (since.asked(), self.resolve_read(scope, owner, since).await),
+            None => (
+                std::time::Instant::now(),
+                self.resolve(scope, Utc::now()).await,
+            ),
+        };
+        for read in [first_is_read, true] {
             match &route {
                 Ok(OwnerRoute::Local { owner }) => {
                     match held(owner.token.clone()).await {
@@ -2172,6 +2187,23 @@ impl PeerRuntime {
     /// relay to another.  They hold no relay-wide permit meanwhile.
     pub(crate) fn waiting_place(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.waiting_places).try_acquire_owned().ok()
+    }
+
+    /// Route to the owner that the caller's own authority read returned,
+    /// `since` the wall time it was started at.  The same checks and epoch
+    /// fence apply as to a read made here.
+    async fn resolve_read(
+        &self,
+        scope: OwnerScope,
+        owner: tunnel_catalog::OwnerRead,
+        since: crate::routing::AuthorityReadStart,
+    ) -> Result<OwnerRoute, PeerRuntimeError> {
+        let observed_at = since.now();
+        let route = self
+            .router
+            .route_read(scope, owner.0, observed_at, None)
+            .await?;
+        self.bind_observed_route(scope, route, observed_at).await
     }
 
     /// Recheck the directory before a device attachment or a new filesystem
@@ -2564,19 +2596,25 @@ impl PeerRuntime {
         if let Some(diagnostic) = diagnostic {
             diagnostic.mark(PeerOpenDiagnosticStage::Head);
         }
-        // The owner sends response headers before it consumes the request
-        // body.  Accept them first so a committed-but-not-ready owner can
-        // return its bounded retry classification without receiving any
-        // application bytes.
+        // The body follows the envelope at once instead of waiting a round
+        // trip for the owner's head.  An owner decides admission from the
+        // envelope alone and reads no body before it has admitted the
+        // request, so a refusal is still the typed, not-dispatched answer it
+        // was.  It also ends the body's stream, so the head is read whatever
+        // became of the body, and says more than that failure does.
+        let sent = async {
+            for chunk in framed_body.chunks(tunnel_cluster::peer_frame::MAX_CONSUMER_CHUNK_BODY) {
+                send.send_message(PeerRecordKind::ConsumerChunk, chunk)
+                    .await?;
+            }
+            send.finish().await
+        }
+        .await;
         recv.accept_response().await?;
         if let Some(diagnostic) = diagnostic {
             diagnostic.mark(PeerOpenDiagnosticStage::Body);
         }
-        for chunk in framed_body.chunks(tunnel_cluster::peer_frame::MAX_CONSUMER_CHUNK_BODY) {
-            send.send_message(PeerRecordKind::ConsumerChunk, chunk)
-                .await?;
-        }
-        send.finish().await?;
+        sent?;
         let mut response = ConsumerUnaryResponse::default();
         while let Some(record) = recv.recv_message().await? {
             if record.kind() != PeerRecordKind::ConsumerChunk {
@@ -2779,9 +2817,9 @@ impl PeerExchange {
                 },
             ));
         }
-        let record = budget.record_from_slice(PeerRecordKind::CompleteControlText, &bytes)?;
+        let record = budget.encode_parts(PeerRecordKind::CompleteControlText, &[&bytes])?;
         if let Err(error) =
-            send_record(&mut send, &budget, record, admission_context.as_ref()).await
+            send_record(&mut send, &budget, &record, admission_context.as_ref()).await
         {
             observe_route_error(route_hook.as_ref(), &error).await;
             return Err(error);
@@ -2851,11 +2889,20 @@ impl PeerExchangeSend {
         kind: PeerRecordKind,
         body: &[u8],
     ) -> Result<(), PeerRuntimeError> {
-        let record = self.budget.record_from_slice(kind, body)?;
+        self.send_parts(kind, &[body]).await
+    }
+
+    /// [`Self::send_message`] for a body the caller holds in pieces.
+    pub(crate) async fn send_parts(
+        &mut self,
+        kind: PeerRecordKind,
+        parts: &[&[u8]],
+    ) -> Result<(), PeerRuntimeError> {
+        let record = self.budget.encode_parts(kind, parts)?;
         let result = send_record(
             &mut self.send,
             &self.budget,
-            record,
+            &record,
             self.admission_context.as_ref(),
         )
         .await;
@@ -3310,11 +3357,20 @@ impl InboundPeerSend {
         kind: PeerRecordKind,
         body: &[u8],
     ) -> Result<(), PeerRuntimeError> {
-        let record = self.budget.record_from_slice(kind, body)?;
+        self.send_parts(kind, &[body]).await
+    }
+
+    /// [`Self::send_message`] for a body the caller holds in pieces.
+    pub(crate) async fn send_parts(
+        &mut self,
+        kind: PeerRecordKind,
+        parts: &[&[u8]],
+    ) -> Result<(), PeerRuntimeError> {
+        let record = self.budget.encode_parts(kind, parts)?;
         send_server_record(
             &mut self.send,
             &self.budget,
-            record,
+            &record,
             self.admission_context.as_ref(),
         )
         .await
@@ -3478,32 +3534,26 @@ fn send_failure_cancels_stream(result: &Result<(), PeerRuntimeError>) -> bool {
 async fn send_record(
     send: &mut PeerClientSend,
     budget: &StreamBudget,
-    record: PeerRecord,
+    record: &EncodedRecord,
     admission_cancellation: Option<&PeerAdmissionCancellation>,
 ) -> Result<(), PeerRuntimeError> {
     let deadline = record_send_deadline(budget, admission_cancellation);
-    let encoded = record
-        .encode_charged(budget)
-        .map_err(|error| PeerRuntimeError::Frame(PeerFrameError::from(error)))?;
-    send_client_chunks(send, encoded.as_ref(), deadline, admission_cancellation).await
+    send_client_chunks(send, record.wire(), deadline, admission_cancellation).await
 }
 
 async fn send_server_record(
     send: &mut PeerServerSend,
     budget: &StreamBudget,
-    record: PeerRecord,
+    record: &EncodedRecord,
     admission_cancellation: Option<&PeerAdmissionCancellation>,
 ) -> Result<(), PeerRuntimeError> {
     let deadline = record_send_deadline(budget, admission_cancellation);
-    let encoded = record
-        .encode_charged(budget)
-        .map_err(|error| PeerRuntimeError::Frame(PeerFrameError::from(error)))?;
-    send_server_chunks(send, encoded.as_ref(), deadline, admission_cancellation).await
+    send_server_chunks(send, record.wire(), deadline, admission_cancellation).await
 }
 
 async fn send_client_chunks(
     send: &mut PeerClientSend,
-    bytes: &[u8],
+    bytes: Bytes,
     deadline: TokioInstant,
     admission_cancellation: Option<&PeerAdmissionCancellation>,
 ) -> Result<(), PeerRuntimeError> {
@@ -3517,14 +3567,14 @@ async fn send_client_chunks(
             _ = admission_cancellation.cancelled() => {
                 Err(admission_cancellation_error(Some(admission_cancellation)))
             },
-            result = send.send_chunked_until(bytes, deadline) => {
+            result = send.send_body_until(PeerSendBody::Owned(bytes), deadline) => {
                 attribute_admission_failure(result.map_err(Into::into), admission_cancellation)
             }
         }
     } else {
         // The absolute deadline is the only bound on this branch, so it must
         // not be omitted: there is no admission token to cancel the write.
-        send.send_chunked_until(bytes, deadline)
+        send.send_body_until(PeerSendBody::Owned(bytes), deadline)
             .await
             .map_err(Into::into)
     };
@@ -3536,7 +3586,7 @@ async fn send_client_chunks(
 
 async fn send_server_chunks(
     send: &mut PeerServerSend,
-    bytes: &[u8],
+    bytes: Bytes,
     deadline: TokioInstant,
     admission_cancellation: Option<&PeerAdmissionCancellation>,
 ) -> Result<(), PeerRuntimeError> {
@@ -3550,14 +3600,14 @@ async fn send_server_chunks(
             _ = admission_cancellation.cancelled() => {
                 Err(admission_cancellation_error(Some(admission_cancellation)))
             },
-            result = send.send_chunked_until(bytes, deadline) => {
+            result = send.send_body_until(PeerSendBody::Owned(bytes), deadline) => {
                 attribute_admission_failure(result.map_err(Into::into), admission_cancellation)
             }
         }
     } else {
         // See `send_client_chunks`: the absolute deadline is the only bound
         // when no admission context exists for this stream.
-        send.send_chunked_until(bytes, deadline)
+        send.send_body_until(PeerSendBody::Owned(bytes), deadline)
             .await
             .map_err(Into::into)
     };

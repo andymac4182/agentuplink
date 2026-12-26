@@ -59,3 +59,5 @@ mod stalled;
 mod support;
 #[path = "public/tenants.rs"]
 mod tenants;
+#[path = "public/tickets.rs"]
+mod tickets;
